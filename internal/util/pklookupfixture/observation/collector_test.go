@@ -334,3 +334,28 @@ func TestWrongReaderIdentity(t *testing.T) {
 		require.Error(t, err, field)
 	}
 }
+
+func TestPeerManifestCatchUp(t *testing.T) {
+	for _, want := range []Read{
+		{Node: 4, Segment: 7, Returned: 4096, Manifest: 3, Path: "pk2offset"},
+		{Node: 4, Segment: 7, Returned: 4096, Manifest: 3, Path: "system_reader", IndexID: -100},
+	} {
+		old := want
+		old.Manifest--
+		bad := old
+		bad.IndexID = 101
+		c := Collector{calls: map[string][]Read{"old": {old}, "bad": {bad}, "now": {want}}}
+		_, _, err := c.AwaitProbe(t.Context(), "bad", []Read{want}, true)
+		require.Error(t, err)
+		_, _, err = c.AwaitProbe(t.Context(), "old", []Read{want}, false)
+		require.Error(t, err, "reload requires the exact revision")
+		_, ready, err := c.AwaitProbe(t.Context(), "old", []Read{want}, true)
+		require.NoError(t, err)
+		require.False(t, ready)
+		_, ready, err = c.AwaitProbe(t.Context(), "now", []Read{want}, true)
+		require.NoError(t, err)
+		require.True(t, ready)
+		_, _, err = c.AwaitProbe(t.Context(), "old", []Read{want}, true)
+		require.ErrorContains(t, err, "reader regressed")
+	}
+}

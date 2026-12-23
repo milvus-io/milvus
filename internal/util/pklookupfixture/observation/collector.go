@@ -265,9 +265,16 @@ func (c *Collector) AwaitProbe(ctx context.Context, trace string, want []Read, a
 			if obs.Path == expected.Path && obs.Manifest == expected.Manifest && obs.IndexID == expected.IndexID && obs.Readable == expected.Readable {
 				continue
 			}
-			if allowOlder && expected.Path == "system_reader" && obs.Path == "pk2offset" && obs.IndexID == 0 && obs.Readable <= expected.Readable && obs.Manifest > 0 && obs.Manifest < expected.Manifest {
-				ready = false
-				continue
+			if allowOlder && obs.Manifest > 0 && obs.Manifest < expected.Manifest {
+				// A peer index can advance the manifest before the QN applies
+				// it. Retry only an identical reader or the pre-index fallback.
+				// confirm still rejects a regression on any observed segment.
+				same := obs.Path == expected.Path && obs.IndexID == expected.IndexID && obs.Readable == expected.Readable
+				fallback := expected.Path == "system_reader" && obs.Path == "pk2offset" && obs.IndexID == 0 && obs.Readable <= expected.Readable
+				if fallback || (len(want) == 1 && same) {
+					ready = false
+					continue
+				}
 			}
 		}
 		return nil, false, merr.WrapErrServiceInternalMsg("trace %s: expected %+v, observed %+v", trace, expected, obs)

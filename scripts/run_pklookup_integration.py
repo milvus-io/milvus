@@ -17,6 +17,7 @@
 """Select a PK lookup tier and validate gotestsum events against the independent case list."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,69 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 INVENTORY = ROOT / "tests/integration/pklookup/testdata/required_cases.v1.txt"
-TIERS = {"basic": ("Basic",), "related": ("Basic", "Read", "Pipeline"), "full": ()}
+TIERS = {
+    "basic": ("Basic",),
+    "related": ("Basic", "Read", "Pipeline", "Recovery"),
+    "full": (),
+}
+RELATED = (
+    "internal/util/pklookupfixture/",
+    "pkg/util/indexparams/pk_lookup",
+    "internal/util/segmentutil/query_view_index",
+    "internal/core/src/index/contracts/query/IPkLookupReader",
+    "internal/core/src/index/scalar/sort/",
+    "internal/core/src/index/Meta.h",
+    "internal/core/src/segcore/Utils.cpp",
+    "internal/core/src/segcore/ChunkedSegmentSealedImpl",
+    "internal/core/src/segcore/SegmentGrowingImpl",
+    "internal/core/src/segcore/indexing/FieldIndexCapability",
+    "internal/core/src/query/ExecPlanNodeVisitor",
+    "internal/datacoord/index/",
+    "internal/datacoord/index_service",
+    "internal/datacoord/segment_change_inspector",
+    "internal/datacoord/stats/",
+    "internal/datacoord/meta/index_artifact_reader",
+    "internal/datacoord/meta/dataview_compaction",
+    "internal/datacoord/meta/segment_readiness",
+    "internal/datacoord/meta/segment_manifest_commit",
+    "internal/datacoord/meta/pk_lookup",
+    "internal/datacoord/compaction/task/mix",
+    "internal/datacoord/compaction/policy/",
+    "internal/compaction/merge_sort",
+    "internal/datanode/compactor/compactor_common",
+    "internal/datanode/index/",
+    "internal/datanode/index_services",
+    "internal/querynodev2/qnview/",
+    "internal/querynodev2/segments/segment_loader",
+    "tests/integration/pklookup/",
+    "tests/scripts/test_pklookup_integration.py",
+    ".github/workflows/pk-lookup-nightly.yml",
+    "scripts/run_pklookup_integration.py",
+    "scripts/build_failpoint_fixture.sh",
+)
+
+
+def select_tier(paths):
+    return "related" if any(path.startswith(RELATED) for path in paths) else "basic"
+
+
+def auto_tier():
+    # No fetch in builders. Use the whole PR when a base ref is available.
+    base = os.getenv("PULL_BASE_SHA") or "origin/" + os.getenv(
+        "GITHUB_BASE_REF", "master"
+    )
+    try:
+        diff = subprocess.check_output(
+            ["git", "diff", "--name-only", "-z", f"{base}...HEAD", "--"],
+            cwd=ROOT,
+            text=True,
+            stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        # A PR-only ref or source archive cannot prove a change is unrelated.
+        print("PK lookup: base diff unavailable, selecting related")
+        return "related"
+    return select_tier(diff.split("\0"))
 
 
 def check_events(lines, names, tier):
@@ -59,6 +122,9 @@ def check_events(lines, names, tier):
 
 
 def main(gotestsum, tier):
+    if tier == "auto":
+        tier = auto_tier()
+    print(f"PK lookup integration tier: {tier}", flush=True)
     suites = TIERS[tier]
     pattern = "^TestPKLookup(" + "|".join(suites) + ")$" if suites else "."
     with tempfile.TemporaryDirectory() as temp:

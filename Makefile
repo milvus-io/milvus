@@ -431,7 +431,7 @@ FAILPOINT_FIXTURE_PATH ?= $(PWD)/cmake_build/failpoint-fixture
 build-failpoint-fixture:
 	@bash $(PWD)/scripts/build_failpoint_fixture.sh "$(FAILPOINT_FIXTURE_PATH)"
 
-MILVUS_PK_LOOKUP_SUITE ?= basic
+MILVUS_PK_LOOKUP_SUITE ?= auto
 .PHONY: integration-test-pklookup
 integration-test-pklookup: getdeps build-failpoint-fixture
 	@env MILVUS_FAILPOINT_WORK_DIR="$(FAILPOINT_FIXTURE_PATH)" MILVUS_INTEGRATION_COVERAGE_APPEND="$(MILVUS_INTEGRATION_COVERAGE_APPEND)" python3 scripts/run_pklookup_integration.py "$(INSTALL_PATH)/gotestsum" "$(MILVUS_PK_LOOKUP_SUITE)"

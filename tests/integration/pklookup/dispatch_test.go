@@ -87,6 +87,7 @@ func (s *dispatchSuite) SetupSuite() {
 			env["DATACOORD_INDEX_WRITESEGMENTINDEXTOMANIFEST"] = s.config[writeModeKey]
 			env["GO_FAILPOINTS"] = fmt.Sprintf("%s=return(%q);%s=return(%q);%s=return(%q)", pklookupfixture.BindPoint, path, pklookupfixture.ResultPoint, path, pklookupfixture.CommitPoint, path)
 			env["GO_FAILPOINTS"] += fmt.Sprintf(";%s=return(%q)", pklookupfixture.StatsPoint, path)
+			env["GO_FAILPOINTS"] += fmt.Sprintf(";%s=return(%q)", pklookupfixture.BeforeNotifyPoint, path)
 		case "datanode":
 			env["GO_FAILPOINTS"] = fmt.Sprintf("%s=return(%q);%s=return(true);%s=return(true)", pklookupfixture.AcceptPoint, path, pklookupfixture.HoldPoint, pklookupfixture.BeforeUploadPoint)
 			env["GO_FAILPOINTS"] += fmt.Sprintf(";%s=return(%q)", pklookupfixture.DeferTextPoint, path)
@@ -353,6 +354,10 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 		return
 	}
 	initial := s.verifyL1(heldCtx, reader, pk, before, ids, &hit, userID)
+	if tc.fault == pklookupfixture.Committed {
+		s.restartBeforeNotify(ctx, heldCtx, name, reader, pk, before, initial, target, hit)
+		return
+	}
 	if tc.switchMode {
 		s.switchMode(heldCtx, name, reader, pk, before, initial, target, hit)
 		return

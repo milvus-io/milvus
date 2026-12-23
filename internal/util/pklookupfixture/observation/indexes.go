@@ -81,3 +81,15 @@ func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo
 	}
 	return nil
 }
+
+// RowRanges tracks the next expected row of a single writer's column group.
+// The caller also compares the final boundary with the physical segment size.
+type RowRanges int64
+
+func (next *RowRanges) Append(start, end int64) error {
+	if int64(*next) != start || end <= start {
+		return merr.WrapErrServiceInternalMsg("expected contiguous rows from %d, got [%d,%d)", *next, start, end)
+	}
+	*next = RowRanges(end)
+	return nil
+}

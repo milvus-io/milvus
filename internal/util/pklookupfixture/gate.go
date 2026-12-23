@@ -103,6 +103,15 @@ func Bind(value any, req *workerpb.CreateJobRequest, indexID, workerID int64, co
 		(t.SegmentID != 0 && t.SegmentID != req.GetSegmentID()) || t.pid(workerID) <= 0 {
 		return
 	}
+	// A committed build must not be dispatched again, even with a new BuildID.
+	if t.Fault == Committed {
+		if hit, ok := t.CommittedHit(); ok && hit.SegmentID == req.GetSegmentID() {
+			if err := write(filepath.Join(t.Dir, "redispatch.json"), dispatch(req, workerID)); err != nil {
+				panic(err)
+			}
+			return
+		}
+	}
 	// Record successful routing to another attempt even after the gate is released.
 	if t.Fault != "" {
 		var first Dispatch

@@ -3,7 +3,7 @@
 `TestPKLookupBasic` checks the publication boundary for an unsorted Storage V3
 segment. It uses a subprocess MiniCluster with one shard and a
 fresh collection for each case. The dispatch cases use unique INT64 keys. The
-read cases also cover VARCHAR. The package has 55 leaf cases. Worker crash cases start a second
+read cases also cover VARCHAR. The package has 56 leaf cases. Worker crash cases start a second
 DataNode so the cluster can dispatch a replacement build.
 
 | Case | Rows | Result held at the DataNode | Expected while held |
@@ -62,9 +62,14 @@ QueryNode ID, manifest revision, readable version and native row count for
 each segment. The reader must report the signed prebuilt index ID from the
 selected registration. An identically typed positive user index cannot
 satisfy a system read. The initial readable version is explicitly zero for
-these fixtures. The
-receiver checks pending spans once more at the export deadline. During the
+these fixtures. The receiver checks pending spans once more at the export
+deadline. During the
 first publication of each segment, the test permits an older fallback view.
+During a single-segment handoff, a peer index can also advance the catalog
+before the same reader observes that revision. An older manifest with the
+same node, path, signed index ID, readable version and row count requires
+a fresh probe. It never completes the check. Regressions and mismatched
+revisions on reload fail immediately.
 Once a segment serves a system reader, a later query cannot revert to a
 fallback, even while a peer is converging or the query limit changes. A
 sealed segment cannot revert to Growing. Each retry must return the correct
@@ -163,9 +168,16 @@ same-segment comparison.
   old StreamingNode, verify a new write on the same shard, a native growing
   read on the replacement node and a flush watermark covering that write.
   `TestWriteModeSwitch` restarts MixCoord with a changed manifest write mode.
+- `TestCommittedBeforeNotify` pauses the selected commit after the catalog
+  and in-memory update, outside the manifest locks and before DataView
+  notification. Confirm the persisted revision, retired task and old native
+  reader, then kill the matching MixCoord. Wait for the old session to expire
+  before starting the replacement. Check the recovered live reader
+  before reload, unchanged index files and no second dispatch for the segment.
 - `TestReplaceFieldDuringBuild` drops and re-adds a scalar field under the
   same name with a new ID. `TestFunctionMaterialization` orders BM25
-  materialization before and after lookup publication.
+  materialization before and after lookup publication. Capture the published
+  manifest entry, index digests and stats before adding BM25 in lookup-first mode.
 - `TestStatsCoexistence` delays text or JSON statistics while the peer job
   publishes. It checks the stored build IDs, manifest references and objects.
   `TestMixPublication` exercises explicit compaction with ordinary, staged
@@ -178,6 +190,8 @@ same-segment comparison.
   output must take over before the scalar index publishes. Two cases hold
   required text or JSON stats. The text case suppresses inline construction
   only on the target collection so the stats inspector builds it separately.
+  Require the parents to leave the serving view and verify the new reader,
+  complete rows and text/JSON predicates both before and after reload.
 - `TestForceMergeWhileHeld` holds a lookup on one collection while another
   collection creates two indexed segments and merges them with a target size.
   It checks the original held task again before permitting publication.
@@ -190,22 +204,31 @@ for reader and field transitions, `TestPKLookupRecovery` for worker faults,
 `TestPKLookupPipeline` for compaction, stats and BM25, and
 `TestPKLookupRestart` for restart and replay cases.
 
-`testdata/required_cases.v1.txt` lists the 55 required leaf tests by full Go
+`testdata/required_cases.v1.txt` lists the 56 required leaf tests by full Go
 name. The Make targets check gotestsum JSON run and pass events against the
 selected leaves and their parents. The check rejects
 missing, skipped, duplicate or unexpected cases. The list is independent of
 test discovery. Update it when the intended suite changes.
+
+The default `auto` tier uses the merge base with `PULL_BASE_SHA` or
+`origin/${GITHUB_BASE_REF:-master}`. Changes in the PK reader, scheduler,
+worker, loading or fixture paths select `related`, including worker recovery.
+An unavailable base also selects `related`. Other changes select `basic`.
+The upstream nightly workflow selects `full` at 18:17 UTC. To reproduce a
+specific tier, pass it explicitly.
 
 From the repository root, with the native build, etcd, MinIO and Pulsar
 available, run the package alone or run both failpoint suites with a shared
 fixture.
 
 ```bash
-# Default PR coverage, 17 leaves plus the idempotency package
+# Automatic selection plus the idempotency package
 make integration-test-failpoint
-# Reader and pipeline changes, 44 leaves including Basic
+# Basic, 17 leaves
+make integration-test-pklookup MILVUS_PK_LOOKUP_SUITE=basic
+# Related, 52 leaves including recovery
 make integration-test-pklookup MILVUS_PK_LOOKUP_SUITE=related
-# Full regression including recovery and process restarts, 55 leaves
+# Full regression including recovery and process restarts, 56 leaves
 make integration-test-pklookup MILVUS_PK_LOOKUP_SUITE=full
 # Direct local debugging, all suites without the CI inventory check
 bash scripts/run_intergration_test.sh --package ./pklookup

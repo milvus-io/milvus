@@ -60,6 +60,10 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 			if order == "lookup_first" {
 				s.Require().NoError(target.Release())
 				s.Require().Eventually(func() bool { return table.indexesReady(s.segment(table.name, hit.SegmentID)) }, remaining(ctx, time.Minute), 250*time.Millisecond)
+				original = s.segment(table.name, hit.SegmentID)
+				published := s.verifyL1(ctx, r, table.pk, original, r.orderedIDs(), nil)
+				s.verifyPublication(initial, published, -table.pk)
+				initial = published
 			}
 			c := s.Cluster.MilvusClient
 			added, err := c.AlterCollectionSchema(ctx, &milvuspb.AlterCollectionSchemaRequest{
@@ -105,6 +109,9 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 			s.Require().True(hasColumn(data, sparse))
 			for id, snapshot := range initial.indexes {
 				s.Require().Equal(snapshot, data.indexes[id], "materialization changed index %d", id)
+			}
+			for key, snapshot := range initial.stats {
+				s.Require().Equal(snapshot, data.stats[key], "materialization changed stats %s", key)
 			}
 			for file, digest := range initial.dataDigests {
 				s.Require().Equal(digest, data.dataDigests[file])

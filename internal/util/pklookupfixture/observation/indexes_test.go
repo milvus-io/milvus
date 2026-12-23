@@ -85,3 +85,14 @@ func TestPKIndexMetadata(t *testing.T) {
 		seg.IndexSummaries = append(seg.IndexSummaries, nil)
 	}
 }
+
+func TestContiguousRowRanges(t *testing.T) {
+	var next RowRanges
+	require.Error(t, next.Append(1, 2049))
+	require.NoError(t, next.Append(0, 2048))
+	require.Error(t, next.Append(1024, 3072))
+	require.Error(t, next.Append(2049, 4096))
+	require.Error(t, next.Append(2048, 2048))
+	require.NoError(t, next.Append(2048, 4096))
+	require.EqualValues(t, 4096, next)
+}

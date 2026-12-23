@@ -50,6 +50,7 @@ TestPKLookupRecovery/TestWorkerRecovery/reject_commit
 TestPKLookupRecovery/TestWorkerRecovery/retrieved
 TestPKLookupRecovery/TestWorkerRecovery/retry
 TestPKLookupRecovery/TestWorkerRecovery/uploaded
+TestPKLookupRestart/TestCommittedBeforeNotify
 TestPKLookupRestart/TestVersionReplay/Int64
 TestPKLookupRestart/TestVersionReplay/VarChar
 TestPKLookupRestart/TestWriteModeSwitch

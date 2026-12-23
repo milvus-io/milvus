@@ -48,10 +48,8 @@ type statsSnapshot struct {
 }
 
 type indexSnapshot struct {
-	field            int64
-	kind             string
-	buildID, version int64
-	files            map[string][32]byte
+	entry packed.ManifestIndexInfo
+	files map[string][32]byte
 }
 
 // The old physical rows and their Bloom filter survive logical deletes.
@@ -136,10 +134,9 @@ func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg
 	var columns []string
 	for _, g := range groups {
 		columns = append(columns, g.Columns...)
-		var rows int64
+		var ranges observation.RowRanges
 		for _, file := range g.Files {
-			s.Require().Greater(file.EndIndex, file.StartIndex)
-			rows += file.EndIndex - file.StartIndex
+			s.Require().NoError(ranges.Append(file.StartIndex, file.EndIndex), file.Path)
 			// These fixtures contain at most 4096 rows. Read the small objects
 			// to catch in-place rewrites that preserve their path and size.
 			data, err := s.Cluster.ChunkManager.Read(ctx, file.Path)
@@ -147,7 +144,7 @@ func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg
 			s.Require().NotEmpty(data, file.Path)
 			dataDigests[file.Path] = sha256.Sum256(data)
 		}
-		s.Equal(seg.GetNumOfRows(), rows, "group %+v", g)
+		s.Require().EqualValues(seg.GetNumOfRows(), ranges, "group %+v", g)
 	}
 	s.Require().Contains(columns, strconv.FormatInt(pk, 10))
 	stats, err := packed.GetManifestStats(manifest, cfg)
@@ -279,7 +276,7 @@ func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInf
 	}
 	s.Equal(entry.SerializedSize, size, "serialized size mismatch for index %d", indexID)
 	s.T().Logf("published segment=%d index=%d build=%d version=%d files=%d bytes=%d serialized=%d", seg.GetID(), entry.IndexID, build, entry.IndexVersion, len(seen), size, entry.SerializedSize)
-	return indexSnapshot{field: entry.FieldID, kind: entry.IndexType, buildID: build, version: entry.IndexVersion, files: seen}
+	return indexSnapshot{entry: entry, files: seen}
 }
 
 func (s *dispatchSuite) verifyMutationStorage(ctx context.Context, name string, r *readCase, pk int64, old, next *datapb.SegmentInfo, want map[any]uint64) mutationSnapshot {

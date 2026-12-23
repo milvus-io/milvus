@@ -29,6 +29,8 @@ import (
 )
 
 const (
+	BeforeNotifyPoint = "github.com/milvus-io/milvus/internal/datacoord/meta/beforePKLookupNotify"
+	Committed         = "committed_before_notify"
 	BeforeUploadPoint = "github.com/milvus-io/milvus/internal/datanode/index/beforePKLookupUpload"
 	ResultPoint       = "github.com/milvus-io/milvus/internal/datacoord/index/inspectPKLookupResult"
 	CommitPoint       = "github.com/milvus-io/milvus/internal/datacoord/meta/rejectPKLookupCommit"
@@ -146,4 +148,32 @@ func RejectPublication(value any, segment, build, version int64) bool {
 func (t Target) Injected() bool {
 	_, err := os.Stat(filepath.Join(t.Dir, "injected"))
 	return err == nil
+}
+
+// CommitReceipt identifies the coordinator that published the immutable revision.
+type CommitReceipt struct {
+	SegmentID int64
+	Manifest  string
+	PID       int
+}
+
+func (t Target) CommittedHit() (CommitReceipt, bool) {
+	var hit CommitReceipt
+	ok := read(filepath.Join(t.Dir, "committed.json"), &hit)
+	return hit, ok
+}
+
+func BeforeNotify(value any, segment, index, build, version int64, manifest string) {
+	t, r, ok := match(value, build, version)
+	if !ok || t.Fault != Committed || segment != r.SegmentID || index != r.IndexID || manifest == "" {
+		return
+	}
+	// A replacement process cannot inherit this pause.
+	if os.Mkdir(filepath.Join(t.Dir, "notifying"), 0o700) != nil {
+		return
+	}
+	if err := write(filepath.Join(t.Dir, "committed.json"), CommitReceipt{segment, manifest, os.Getpid()}); err != nil {
+		panic(err)
+	}
+	t.wait(context.Background(), r.HoldDeadline)
 }

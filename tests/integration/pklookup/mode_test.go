@@ -18,6 +18,7 @@ package pklookup
 
 import (
 	"context"
+	"os/exec"
 	"path"
 	"time"
 
@@ -124,4 +125,52 @@ func (s *dispatchSuite) switchMode(ctx context.Context, name string, r *readCase
 	s.load(ctx, name)
 	s.verifyRead(ctx, name, r, after, "Reload", "system_reader")
 	s.Require().True(proto.Equal(persisted, readTask()))
+}
+
+func (s *restartSuite) TestCommittedBeforeNotify() {
+	s.runCase(dispatchCase{rows: 3, fault: pklookupfixture.Committed, read: &readCase{pk: schemapb.DataType_Int64, rows: 3}})
+}
+
+func (s *dispatchSuite) restartBeforeNotify(ctx, hold context.Context, name string, r *readCase, pk int64, before *datapb.SegmentInfo, initial physicalData, target pklookupfixture.Target, hit pklookupfixture.Receipt) {
+	s.Require().NoError(target.Unmask())
+	var receipt pklookupfixture.CommitReceipt
+	s.Require().Eventually(func() bool {
+		var ok bool
+		receipt, ok = target.CommittedHit()
+		return ok
+	}, remaining(hold, 30*time.Second), 100*time.Millisecond, "commit notification gate missed")
+	previous := s.coord
+	s.Require().Equal(previous.PID(), receipt.PID)
+	s.Require().Equal(hit.SegmentID, receipt.SegmentID)
+	// Read the committed catalog before killing the coordinator. The QN must
+	// still serve the old snapshot, even though the task has been retired.
+	committed := s.segment(name, hit.SegmentID)
+	s.Require().Equal(receipt.Manifest, committed.GetManifestPath())
+	s.Require().Greater(manifestVersion(committed), manifestVersion(before))
+	idx := summary(committed, -pk)
+	s.Require().Equal(hit.BuildID, idx.GetBuildId())
+	s.Require().Equal(hit.IndexVersion, idx.GetIndexVersion())
+	published := s.verifyL1(hold, r, pk, committed, r.orderedIDs(), nil)
+	s.verifyPublication(initial, published, -pk)
+	s.verifyRead(hold, name, r, before, "BeforeNotify", "pk2offset")
+	s.Require().NoError(hold.Err())
+	s.T().Logf("crashing MixCoord before notification: %+v build=%d version=%d", receipt, hit.BuildID, hit.IndexVersion)
+	var exit *exec.ExitError
+	s.Require().ErrorAs(previous.Kill(), &exit)
+	s.Require().False(exit.Success())
+	s.Require().NoError(target.Release())
+	// GetAddress resolves the singleton MixCoord key once. After SIGKILL
+	// the dead address is still discoverable until its lease expires.
+	session := path.Join(s.Cluster.RootPath(), "meta/session/mixcoord")
+	s.Require().Eventually(func() bool {
+		res, err := s.Cluster.EtcdCli.Get(ctx, session)
+		return err == nil && len(res.Kvs) == 0
+	}, remaining(ctx, time.Minute), 200*time.Millisecond, "old MixCoord session still registered")
+	s.coord = s.Cluster.AddMixCoord()
+	s.Require().NotEqual(previous.GetNodeID(), s.coord.GetNodeID())
+	s.awaitRestart(ctx, name, r, hit.SegmentID)
+	s.verifyRead(ctx, name, r, committed, "Recovered", "system_reader")
+	s.verifyStaticReload(ctx, name, r, pk, committed, r.orderedIDs(), published)
+	retry, ok := target.Redispatch()
+	s.Require().False(ok, "committed segment dispatched again: %+v", retry)
 }

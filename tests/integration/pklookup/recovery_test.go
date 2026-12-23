@@ -131,7 +131,7 @@ func (s *dispatchSuite) dropUserAndVerify(ctx context.Context, name string, r *r
 	}
 	now := s.verifyL1(ctx, r, pk, current, ids, nil, retained...)
 	for id, index := range prior.indexes {
-		if id > 0 && index.field == pk && summary(current, id) == nil {
+		if id > 0 && index.entry.FieldID == pk && summary(current, id) == nil {
 			delete(prior.indexes, id)
 		}
 	}

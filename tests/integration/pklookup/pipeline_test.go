@@ -547,7 +547,7 @@ func (s *pipelineSuite) TestMixPrerequisites() {
 			})
 			defer restore()
 			table := s.newPipeline(ctx, true)
-			_, ids, want := s.prepareMix(ctx, table, false)
+			parents, ids, want := s.prepareMix(ctx, table, false)
 			field, index, kind := table.token, table.scalar, ""
 			switch tc.stats {
 			case indexpb.StatsSubJob_TextIndexJob:
@@ -615,6 +615,11 @@ func (s *pipelineSuite) TestMixPrerequisites() {
 				if merr.CheckRPCCall(info, err) != nil || !observation.AllSealed(info.GetInfos(), []int64{after.GetID()}) {
 					return false
 				}
+				for _, serving := range info.GetInfos() {
+					if parents[serving.GetSegmentID()] != nil {
+						return false
+					}
+				}
 				state, err := c.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{CompactionID: compact.GetCompactionID()})
 				return merr.CheckRPCCall(state, err) == nil && state.GetState() == commonpb.CompactionState_Completed
 			}, remaining(ctx, 90*time.Second), 300*time.Millisecond, "no complete view after release")
@@ -629,6 +634,9 @@ func (s *pipelineSuite) TestMixPrerequisites() {
 			} else {
 				s.verifyStatsPublication(initial, published, table, stats.Field)
 			}
+			// A reload can repair stale readers. First verify the live takeover.
+			s.verifyRead(ctx, table.name, r, after, "MixPublished", "system_reader")
+			s.checkStatsQuery(ctx, table)
 			s.verifyStaticReload(ctx, table.name, r, table.pk, after, r.orderedIDs(), published)
 			s.checkStatsQuery(ctx, table)
 		})

@@ -305,7 +305,7 @@ func (s *dispatchSuite) exerciseMutation(ctx, heldCtx context.Context, name stri
 // A ready process can still be waiting for assignment. In particular, the
 // previous QN can remain in the coordinator view until its session expires.
 // Never retry a successful query with incorrect rows.
-func (s *dispatchSuite) awaitRestart(ctx context.Context, name string, r *readCase, first, second int64) {
+func (s *dispatchSuite) awaitRestart(ctx context.Context, name string, r *readCase, ids ...int64) {
 	node := s.Cluster.GetAllQueryNodes()[0].GetNodeID()
 	wait, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -320,7 +320,7 @@ func (s *dispatchSuite) awaitRestart(ctx context.Context, name string, r *readCa
 					assigned[info.GetSegmentID()] = true
 				}
 			}
-			if assigned[first] && assigned[second] {
+			if !slices.ContainsFunc(ids, func(id int64) bool { return !assigned[id] }) {
 				trace := strings.ReplaceAll(uuid.NewString(), "-", "")
 				rows, err := s.fetchRows(wait, name, r, fullReadLimit, trace)
 				last = merr.CheckRPCCall(rows, err)
@@ -335,7 +335,7 @@ func (s *dispatchSuite) awaitRestart(ctx context.Context, name string, r *readCa
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
-	s.FailNowf("restart did not converge", "node=%d segments=%d,%d last error=%v", node, first, second, last)
+	s.FailNowf("restart did not converge", "node=%d segments=%v last error=%v", node, ids, last)
 }
 
 // A Strong read of sealed data alone can succeed before WAL reassignment.

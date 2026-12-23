@@ -225,7 +225,19 @@ type SegmentManifestCommit struct {
 // the fieldIndexLock read side are released (still under keyLock).
 func (m *Meta) CommitSegmentManifest(ctx context.Context, commit SegmentManifestCommit) error {
 	var manifestUpdates []*SegmentInfo
-	defer func() { m.NotifyQueryViewSegmentUpdates(ctx, manifestUpdates) }()
+	defer func() {
+		// The manifest and build locks have already been released here.
+		failpoint.Inject("beforePKLookupNotify", func(value failpoint.Value) {
+			for _, segment := range manifestUpdates {
+				for _, idx := range segment.GetIndexSummaries() {
+					if idx.GetIndexId() < 0 && idx.GetHasArtifact() {
+						pklookupfixture.BeforeNotify(value, segment.GetID(), idx.GetIndexId(), idx.GetBuildId(), idx.GetIndexVersion(), segment.GetManifestPath())
+					}
+				}
+			}
+		})
+		m.NotifyQueryViewSegmentUpdates(ctx, manifestUpdates)
+	}()
 	if commit.SegmentID == 0 {
 		return merr.WrapErrServiceInternalMsg("segment manifest commit requires a segment ID")
 	}

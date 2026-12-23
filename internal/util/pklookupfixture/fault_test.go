@@ -181,3 +181,41 @@ func TestRecordRedispatchAfterRelease(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, dispatch(req, 9), d)
 }
+
+func TestBeforeNotify(t *testing.T) {
+	target, path, req := setup(t)
+	target.Fault = Committed
+	require.NoError(t, target.Arm(path))
+	var g Gate
+	Bind(path, req, target.IndexID, 8, nil)
+	g.Accept(path, req, 8)
+	for range 2 {
+		require.True(t, g.Hold(req.ClusterID, req.BuildID))
+	}
+	require.NoError(t, target.Unmask())
+	BeforeNotify(path, 5, 100, 42, 3, "user")
+	BeforeNotify(path, 5, -100, 42, 4, "retry")
+	_, ok := target.CommittedHit()
+	require.False(t, ok)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		BeforeNotify(path, 5, -100, 42, 3, "published")
+	}()
+	require.Eventually(t, func() bool {
+		hit, ok := target.CommittedHit()
+		return ok && hit == (CommitReceipt{5, "published", os.Getpid()})
+	}, time.Second, time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("gate released early")
+	default:
+	}
+	require.NoError(t, target.Release())
+	<-done
+	req.BuildID++
+	Bind(path, req, target.IndexID, 8, nil)
+	retry, ok := target.Redispatch()
+	require.True(t, ok)
+	require.Equal(t, req.BuildID, retry.BuildID)
+}
