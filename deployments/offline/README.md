@@ -21,11 +21,6 @@ Download requirements.txt and save_image.py, which will be used later.
 $ wget https://raw.githubusercontent.com/milvus-io/milvus/master/deployments/docker/standalone/docker-compose.yml -O docker-compose.yml
 ```
 
-&nbsp;&nbsp;&nbsp; or download Milvus cluster docker-compose.yml
-
-```shell
-$ wget https://raw.githubusercontent.com/milvus-io/milvus/master/deployments/docker/cluster/docker-compose.yml -O docker-compose.yml
-```
 
 #### 2. Pull and save Docker images
 ```shell
