@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -41,7 +42,7 @@ func exitWhenStopTimeout(stop func() error, timeout time.Duration) error {
 			mlog.FieldComponent(paramtable.GetRole()),
 			mlog.Duration("cost", time.Since(start)),
 			mlog.Err(stopErr))
-		return errors.Wrap(stopErr, "failed to stop component")
+		return merr.Wrap(stopErr, "failed to stop component")
 	}
 
 	mlog.Info(context.TODO(), "stop progress timeout, force exit",
@@ -62,7 +63,7 @@ func stopWithTimeout(stop func() error, timeout time.Duration) (*conc.Future[str
 	if stopped, _ := waitForStop(future, timeout, nil); !stopped {
 		return future, errStopTimeout
 	}
-	return future, errors.Wrap(future.Err(), "failed to stop component")
+	return future, merr.Wrap(future.Err(), "failed to stop component")
 }
 
 func waitForStop(future *conc.Future[struct{}], timeout time.Duration, dumpDone <-chan struct{}) (stopped, dumpCompleted bool) {
