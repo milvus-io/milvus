@@ -5111,6 +5111,72 @@ func TestSnapshotExportManager_DeleteOnlyGCWithoutSpace(t *testing.T) {
 		_, ok = meta.GetJob(1)
 		require.False(t, ok)
 		require.Empty(t, catalog2.jobs)
+
+		// Case 3: independent snapshot GC sweeps expired pin while pre-unpin job save fails ->
+		// observed expiry survives across retries without reverting to EndTime + retention.
+		m3, catalog3, snapCatalog3, job3 := newExpiredFixture(t)
+		var origSave func(*snapshotExportCatalogFake, context.Context, *datapb.ExportSnapshotJob) error
+		saveHook := mockey.Mock((*snapshotExportCatalogFake).SaveExportSnapshotJob).Origin(&origSave).To(
+			func(f *snapshotExportCatalogFake, ctx context.Context, rec *datapb.ExportSnapshotJob) error {
+				if f == catalog3 {
+					_ = m3.snapshotManager.snapshotMeta.CleanExpiredPinsForCollection(ctx, 100)
+					return context.DeadlineExceeded
+				}
+				return origSave(f, ctx, rec)
+			}).Build()
+		m3.checker.recycleJob(job3, uint64(pinExpireMs)+5_000)
+		saveHook.UnPatch()
+
+		_, present = m3.snapshotManager.snapshotMeta.PinExpireAtMs(7001)
+		require.False(t, present, "independent snapshot GC should have swept expired pin")
+		_, ok = m3.meta.GetJob(1)
+		require.True(t, ok, "job must not be dropped early when pin expiry was observed before sweep")
+
+		catalog3.saveErr = rpctypes.ErrNoSpace
+		m3.checker.recycleJob(job3, cutoff-1)
+		_, ok = m3.meta.GetJob(1)
+		require.True(t, ok)
+		visible3, err := m3.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible3.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible3.GetSnapshotMetadataUri())
+
+		// Restart after snapshot GC already swept the pin while legacy job still has CleanupTime==0 under NOSPACE:
+		// retention counts once from first post-restart observation without resetting on retries.
+		reloadedSnapshots3, err := NewSnapshotMeta(context.Background(), snapCatalog3, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots3.Close()
+		_, present = reloadedSnapshots3.PinExpireAtMs(7001)
+		require.False(t, present)
+		restarted3, meta3 := newSnapshotExportTestManager(t, context.Background(), catalog3, &Manager{snapshotMeta: reloadedSnapshots3})
+		defer restarted3.Close()
+		stale3, ok := meta3.GetJob(1)
+		require.True(t, ok)
+		require.Zero(t, stale3.record.GetCleanupTime())
+		const restartNow = uint64(pinExpireMs) + 5_000
+		const restartCutoff = restartNow + retentionMs
+
+		restarted3.checker.recycleJob(stale3, restartNow)
+		_, ok = meta3.GetJob(1)
+		require.True(t, ok)
+		restarted3.checker.recycleJob(stale3, restartCutoff-1)
+		_, ok = meta3.GetJob(1)
+		require.True(t, ok)
+		visibleRestart3, err := restarted3.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visibleRestart3.GetState())
+
+		restarted3.checker.recycleJob(stale3, restartCutoff)
+		_, ok = meta3.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog3.jobs)
+
+		// Verify original checker also drops at cutoff and cleans its cached deadline.
+		m3.checker.recycleJob(job3, cutoff)
+		_, ok = m3.meta.GetJob(1)
+		require.False(t, ok)
+		_, stillCached := m3.checker.legacyCleanupDeadlines.Load(int64(1))
+		require.False(t, stillCached)
 	})
 
 	t.Run("legacy active pin persists cleanup deadline before unpin and survives repeated save failure", func(t *testing.T) {
