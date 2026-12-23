@@ -24,23 +24,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-type resourceEstimateFactor struct {
-	deltaDataExpansionFactor        float64
-	jsonKeyStatsExpansionFactor     float64
-	textIndexExpansionFactor        float64
-	TieredEvictionEnabled           bool
-	TieredEvictableMemoryCacheRatio float64
-	TieredEvictableDiskCacheRatio   float64
-}
 
 // prepareFinalEstimateInput supplies manifest sizes only to the final
 // estimator. FinalizeLoad consumes this temporary copy without installing it on
@@ -109,39 +98,4 @@ func prepareFinalEstimateInput(ctx context.Context, collection *Collection, info
 		}
 	}
 	return prepared, nil
-}
-
-// estimateLogicalResourceUsageOfSegment returns the segment's final logical
-// resource usage, applying cache ratios to evictable resources when tiered
-// eviction is enabled.
-// TODO: Include interim indexes and default-value columns whose final resource
-// usage is not known before loading.
-func estimateLogicalResourceUsageOfSegment(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
-	options := loadresource.DefaultSegmentFinalEstimateOptions()
-	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
-	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
-	options.TextIndexExpansionFactor = multiplyFactor.textIndexExpansionFactor
-	options.TieredEvictionEnabled = multiplyFactor.TieredEvictionEnabled
-	options.TieredEvictableMemoryCacheRatio = multiplyFactor.TieredEvictableMemoryCacheRatio
-	options.TieredEvictableDiskCacheRatio = multiplyFactor.TieredEvictableDiskCacheRatio
-	estimate, err := loadresource.EstimateSegmentFinalResource(ctx, schema, loadInfo, options, func(fn func() error) error {
-		_, err := GetDynamicPool().Submit(func() (any, error) {
-			return nil, fn()
-		}).Await()
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	mlog.Debug(ctx, "estimate logical resource usage result",
-		mlog.FieldSegmentID(loadInfo.GetSegmentID()),
-		mlog.Uint64("memorySize", estimate.MemoryBytes),
-		mlog.Uint64("diskSize", estimate.DiskBytes),
-	)
-
-	return &ResourceUsage{
-		MemorySize: estimate.MemoryBytes,
-		DiskSize:   estimate.DiskBytes,
-	}, nil
 }

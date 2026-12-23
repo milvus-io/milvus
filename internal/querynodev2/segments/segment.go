@@ -221,19 +221,8 @@ func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo, schema 
 	}
 }
 
-// FinalizeLoad caches resource estimates and discards load-only metadata after
-// all data, index, delta and PK metadata consumers have finished. The load's
-// manifest must remain open until this returns. Failure leaves metadata intact
-// for cleanup and must prevent publishing the segment.
-func FinalizeLoad(ctx context.Context, segment Segment) error {
-	if local, ok := segment.(*LocalSegment); ok {
-		return local.finalizeLoad(ctx)
-	}
-	return nil
-}
-
-func (s *baseSegment) finalizeLoad(ctx context.Context) error {
-	if s.segmentType != SegmentTypeSealed || s.Level() == datapb.SegmentLevel_L0 {
+func (s *baseSegment) compactLoadInfoForRuntime(ctx context.Context) error {
+	if s.segmentType != SegmentTypeSealed {
 		return nil
 	}
 	loadInfo := s.LoadInfo()
@@ -242,19 +231,15 @@ func (s *baseSegment) finalizeLoad(ctx context.Context) error {
 		return err
 	}
 	schema := s.collection.Schema()
-	usage, err := estimateLogicalResourceUsageOfSegment(ctx, schema, estimateInfo, resourceEstimateFactor{
-		deltaDataExpansionFactor:        paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
-		jsonKeyStatsExpansionFactor:     paramtable.Get().QueryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
-		textIndexExpansionFactor:        paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
-		TieredEvictionEnabled:           paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(),
-		TieredEvictableMemoryCacheRatio: paramtable.Get().QueryNodeCfg.TieredEvictableMemoryCacheRatio.GetAsFloat(),
-		TieredEvictableDiskCacheRatio:   paramtable.Get().QueryNodeCfg.TieredEvictableDiskCacheRatio.GetAsFloat(),
-	})
+	usage, err := estimateLogicalResourceUsageOfSegment(ctx, schema, estimateInfo, loadresource.DefaultSegmentFinalEstimateOptions())
 	if err != nil {
 		return err
 	}
 	s.resourceUsageCache.Store(usage)
-	s.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo, schema))
+	// L0 needs its delta estimate before detaching the collection but has no data columns to compact.
+	if loadInfo.GetLevel() != datapb.SegmentLevel_L0 {
+		s.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo, schema))
+	}
 	return nil
 }
 
@@ -332,14 +317,7 @@ func (s *baseSegment) ResourceUsageEstimate() ResourceUsage {
 		return *cache
 	}
 
-	usage, err := estimateLogicalResourceUsageOfSegment(context.TODO(), s.collection.Schema(), s.LoadInfo(), resourceEstimateFactor{
-		deltaDataExpansionFactor:        paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
-		jsonKeyStatsExpansionFactor:     paramtable.Get().QueryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
-		textIndexExpansionFactor:        paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
-		TieredEvictionEnabled:           paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(),
-		TieredEvictableMemoryCacheRatio: paramtable.Get().QueryNodeCfg.TieredEvictableMemoryCacheRatio.GetAsFloat(),
-		TieredEvictableDiskCacheRatio:   paramtable.Get().QueryNodeCfg.TieredEvictableDiskCacheRatio.GetAsFloat(),
-	})
+	usage, err := estimateLogicalResourceUsageOfSegment(context.TODO(), s.collection.Schema(), s.LoadInfo(), loadresource.DefaultSegmentFinalEstimateOptions())
 	if err != nil {
 		// Should never failure, if failed, segment should never be loaded.
 		mlog.Warn(context.TODO(), "unreachable: failed to get resource usage estimate of segment", mlog.Err(err), mlog.FieldCollectionID(s.Collection()), mlog.FieldSegmentID(s.ID()))
@@ -396,7 +374,7 @@ func NewSegment(ctx context.Context,
 	segmentType SegmentType,
 	version int64,
 	loadInfo *querypb.SegmentLoadInfo,
-) (Segment, error) {
+) (*LocalSegment, error) {
 	base, err := newBaseSegment(collection, segmentType, version, loadInfo)
 	if err != nil {
 		return nil, err

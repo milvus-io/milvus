@@ -85,7 +85,7 @@ func TestRealQVSegmentLoader_NewSegmentUsesCollection(t *testing.T) {
 
 	var usedCollection *segments.Collection
 	patch := mockey.Mock(segments.NewSegment).
-		To(func(_ context.Context, collection *segments.Collection, _ segments.SegmentManager, _ segments.SegmentType, _ int64, _ *querypb.SegmentLoadInfo) (segments.Segment, error) {
+		To(func(_ context.Context, collection *segments.Collection, _ segments.SegmentManager, _ segments.SegmentType, _ int64, _ *querypb.SegmentLoadInfo) (*segments.LocalSegment, error) {
 			usedCollection = collection
 			return nil, assert.AnError
 		}).
@@ -127,7 +127,7 @@ func TestRealQVSegmentLoaderKeepsManifestStatsOutOfLoadInfo(t *testing.T) {
 	collection := segments.NewCollectionWithoutSegcoreForTest(1, schema).WithLoadScope(nil, []int64{100, 101})
 	runtime := &queryViewCollectionRuntimeGuard{collection: collection, collectionID: 1, schema: schema}
 	input := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 7, StorageVersion: storage.StorageV3, ManifestPath: pointer}
-	patch := mockey.Mock(segments.NewSegment).To(func(_ context.Context, _ *segments.Collection, _ segments.SegmentManager, _ segments.SegmentType, _ int64, info *querypb.SegmentLoadInfo) (segments.Segment, error) {
+	patch := mockey.Mock(segments.NewSegment).To(func(_ context.Context, _ *segments.Collection, _ segments.SegmentManager, _ segments.SegmentType, _ int64, info *querypb.SegmentLoadInfo) (*segments.LocalSegment, error) {
 		require.Same(t, input, info)
 		require.Empty(t, info.GetTextStatsLogs())
 		require.Empty(t, info.GetStatslogs())
@@ -146,7 +146,7 @@ func TestRealQVSegmentLoaderFinalizeFailureKeepsCollection(t *testing.T) {
 	collection := segments.NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{})
 	local := &qvLocalSegment{segment: &segments.LocalSegment{}, collection: collection}
 	ctx := t.Context()
-	patch := mockey.Mock(segments.FinalizeLoad).To(func(actualCtx context.Context, segment segments.Segment) error {
+	patch := mockey.Mock((*segments.LocalSegment).FinalizeLoad).To(func(segment *segments.LocalSegment, actualCtx context.Context) error {
 		require.Same(t, ctx, actualCtx)
 		require.Same(t, local.segment, segment)
 		return merr.ErrServiceResourceInsufficient

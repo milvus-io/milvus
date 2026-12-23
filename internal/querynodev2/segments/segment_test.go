@@ -304,7 +304,7 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 
 	manifest, manifestInfo, _ := finalEstimateManifest(t, t.TempDir(), packed.TextIndexStatEntries(loadInfo.GetTextStatsLogs(), 3))
 	loadInfo.ManifestPath = manifestInfo.GetManifestPath()
-	require.NoError(t, FinalizeLoad(packed.WithLoadManifest(t.Context(), manifest), segment))
+	require.NoError(t, segment.FinalizeLoad(packed.WithLoadManifest(t.Context(), manifest)))
 
 	assert.Empty(t, segment.LoadInfo().GetBinlogPaths())
 	assert.Nil(t, segment.LoadInfo().GetStats())
@@ -392,7 +392,6 @@ func (suite *SegmentSuite) TestResourceUsageEstimate() {
 	// mmap is on
 	suite.NotZero(usage.MemorySize)
 	suite.Zero(usage.DiskSize)
-	suite.Zero(usage.MmapFieldCount)
 }
 
 func (suite *SegmentSuite) TestDelete() {

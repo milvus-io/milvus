@@ -140,8 +140,10 @@ func TestSegmentLoadPacerNativePlanIntegration(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
 	mockSharedLimit(t, 500)
 	plan := &segcore.SegmentLoadPlan{
-		SharedOverhead: LoadResource{MemorySize: 400},
-		NativeLoading:  loadresource.SegmentResourceUsage{MemoryBytes: 110},
+		SegmentLoadEstimate: segcore.SegmentLoadEstimate{
+			SharedOverhead: LoadResource{MemorySize: 400},
+			NativeLoading:  loadresource.SegmentResourceUsage{MemoryBytes: 110},
+		},
 	}
 	a, err := loader.admitNativePlan(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1}, plan, skipPK)
 	require.NoError(t, err)

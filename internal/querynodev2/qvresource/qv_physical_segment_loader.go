@@ -212,10 +212,7 @@ func (l realQVSegmentLoader) FinalizeLoad(ctx context.Context, segment qvLoadedS
 	if err != nil {
 		return err
 	}
-	if err := segments.FinalizeLoad(ctx, local.segment); err != nil {
-		return err
-	}
-	if err := local.segment.(*segments.LocalSegment).DetachPreparingCollection(); err != nil {
+	if err := local.segment.(*segments.LocalSegment).FinalizeLoad(ctx); err != nil {
 		return err
 	}
 	local.collection = nil

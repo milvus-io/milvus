@@ -123,7 +123,7 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 				ptrLock:            state.NewLoadStateLock(state.LoadStateDataLoaded),
 				csegment:           native,
 			}
-			plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}
+			plan := &segcore.SegmentLoadPlan{SegmentLoadEstimate: segcore.SegmentLoadEstimate{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}}
 			if outcome == "zero" {
 				plan.NativeLoading.MemoryBytes = 0
 			}
@@ -232,7 +232,7 @@ func TestLoaderInitialPlanFailureRetainsAdmissionForCleanup(t *testing.T) {
 		ptrLock:     state.NewLoadStateLock(state.LoadStateOnlyMeta),
 		csegment:    &readinessNativeSegment{},
 	}
-	plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}
+	plan := &segcore.SegmentLoadPlan{SegmentLoadEstimate: segcore.SegmentLoadEstimate{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}}
 	defer mockey.Mock(segcore.PrepareSegmentLoadPlan).Return(plan, nil).Build().UnPatch()
 	defer mockey.Mock((*segmentLoader).loadSealedSegment).To(func(_ *segmentLoader, _ context.Context, _ *querypb.SegmentLoadInfo, target *LocalSegment, actual *segcore.SegmentLoadPlan) error {
 		require.Same(t, local, target)
@@ -263,7 +263,7 @@ func TestLoaderInitialPlanReleasesAdmissionOnPKPanic(t *testing.T) {
 		ptrLock:     state.NewLoadStateLock(state.LoadStateOnlyMeta),
 		csegment:    &readinessNativeSegment{},
 	}
-	plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}
+	plan := &segcore.SegmentLoadPlan{SegmentLoadEstimate: segcore.SegmentLoadEstimate{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}}
 	defer mockey.Mock(segcore.PrepareSegmentLoadPlan).Return(plan, nil).Build().UnPatch()
 	timing := &PhysicalLoadTiming{}
 	ctx := WithPhysicalLoadTiming(t.Context(), timing)
@@ -322,7 +322,7 @@ func TestLoaderSingleAdmission(t *testing.T) {
 		Statslogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 7}}}},
 		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 3}}}},
 	}
-	plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10, DiskBytes: 1}}
+	plan := &segcore.SegmentLoadPlan{SegmentLoadEstimate: segcore.SegmentLoadEstimate{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10, DiskBytes: 1}}}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true}}}
 	for _, mode := range []pkLoadMode{eagerPK, lazyPK, skipPK, reusePK} {
 		a, err := loader.admitNativePlan(t.Context(), schema, info, plan, mode)

@@ -28,26 +28,20 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
-	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -55,10 +49,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
-	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -127,35 +119,6 @@ var _ Loader = (*segmentLoader)(nil)
 
 func (loader *segmentLoader) GetLocalDiskUsage() (int64, error) {
 	return loader.duf.GetDiskUsage()
-}
-
-// PrepareSegmentLoadInfo creates a private load info with node-local parameters.
-// Call it before constructing a native segment or reopening it; neither the
-// coordinator's metadata nor a shared watch snapshot may be modified in place.
-func PrepareSegmentLoadInfo(info *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) (*querypb.SegmentLoadInfo, error) {
-	prepared := proto.Clone(info).(*querypb.SegmentLoadInfo)
-	if len(prepared.GetIndexInfos()) > 0 {
-		// Historical JSON flat indexes are logical-only.
-		prepared.IndexInfos = slices.DeleteFunc(prepared.IndexInfos, func(index *querypb.FieldIndexInfo) bool {
-			return indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams())
-		})
-	}
-	configureUseTakeForOutput(prepared, schema)
-	if err := prepareIndexLoadParams(prepared.GetIndexInfos()); err != nil {
-		return nil, err
-	}
-	return prepared, nil
-}
-
-func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) {
-	if loadInfo == nil {
-		return
-	}
-	if typeutil.IsExternalCollection(schema) {
-		loadInfo.UseTakeForOutput = paramtable.Get().QueryNodeCfg.ExternalCollectionUseTakeForOutput.GetAsBool()
-		return
-	}
-	loadInfo.UseTakeForOutput = paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput.GetAsBool()
 }
 
 func (loader *segmentLoader) GetChunkManager() storage.ChunkManager {
@@ -248,219 +211,6 @@ func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, s
 	}
 
 	return bfSets, nil
-}
-
-func separateIndexAndBinlog(loadInfo *querypb.SegmentLoadInfo) (map[int64]*IndexedFieldInfo, []*datapb.FieldBinlog) {
-	fieldID2IndexInfo := make(map[int64][]*querypb.FieldIndexInfo)
-	for _, indexInfo := range loadInfo.IndexInfos {
-		if len(indexInfo.GetIndexFilePaths()) > 0 {
-			fieldID := indexInfo.FieldID
-			fieldID2IndexInfo[fieldID] = append(fieldID2IndexInfo[fieldID], indexInfo)
-		}
-	}
-
-	preferFieldData := paramtable.Get().QueryNodeCfg.PreferFieldDataWhenIndexHasRawData.GetAsBool()
-
-	indexedFieldInfos := make(map[int64]*IndexedFieldInfo)
-	fieldBinlogs := make([]*datapb.FieldBinlog, 0, len(loadInfo.BinlogPaths))
-
-	for _, fieldBinlog := range loadInfo.BinlogPaths {
-		fieldID := fieldBinlog.FieldID
-		// check num rows of data meta and index meta are consistent
-		if indexInfo, ok := fieldID2IndexInfo[fieldID]; ok {
-			for _, index := range indexInfo {
-				fieldInfo := &IndexedFieldInfo{
-					FieldBinlog: fieldBinlog,
-					IndexInfo:   index,
-				}
-				indexedFieldInfos[index.IndexID] = fieldInfo
-			}
-			if preferFieldData {
-				fieldBinlogs = append(fieldBinlogs, fieldBinlog)
-			}
-		} else {
-			fieldBinlogs = append(fieldBinlogs, fieldBinlog)
-		}
-	}
-
-	return indexedFieldInfos, fieldBinlogs
-}
-
-func separateLoadInfoV2(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) (
-	map[int64]*IndexedFieldInfo, // indexed info
-	[]*datapb.FieldBinlog, // fields info
-	map[int64]*datapb.TextIndexStats, // text indexed info
-	map[int64]struct{}, // unindexed text fields
-	map[int64]*datapb.JsonKeyStats, // json key stats info
-	map[int64]string, // text index base paths
-	map[int64]string, // json key stats base paths
-) {
-	storageVersion := loadInfo.GetStorageVersion()
-
-	// Build a map of external field IDs for quick lookup
-	// External fields are skipped during loading (lazy loaded on demand)
-	externalFieldIDs := make(map[int64]bool)
-	isExternalColl := typeutil.IsExternalCollection(schema)
-	if isExternalColl {
-		for _, field := range schema.GetFields() {
-			if IsExternalField(field) {
-				externalFieldIDs[field.GetFieldID()] = true
-			}
-		}
-	}
-
-	fieldID2IndexInfo := make(map[int64][]*querypb.FieldIndexInfo)
-	for _, indexInfo := range loadInfo.IndexInfos {
-		if len(indexInfo.GetIndexFilePaths()) > 0 {
-			fieldID := indexInfo.FieldID
-			fieldID2IndexInfo[fieldID] = append(fieldID2IndexInfo[fieldID], indexInfo)
-		}
-	}
-
-	preferFieldData := paramtable.Get().QueryNodeCfg.PreferFieldDataWhenIndexHasRawData.GetAsBool()
-
-	indexedFieldInfos := make(map[int64]*IndexedFieldInfo)
-	fieldBinlogs := make([]*datapb.FieldBinlog, 0, len(loadInfo.BinlogPaths))
-
-	if storageVersion == storage.StorageV2 || storageVersion == storage.StorageV3 {
-		for _, fieldBinlog := range loadInfo.BinlogPaths {
-			fieldID := fieldBinlog.FieldID
-
-			// Skip external fields - they are lazy loaded on demand
-			if externalFieldIDs[fieldID] {
-				continue
-			}
-
-			if fieldID == storagecommon.DefaultShortColumnGroupID {
-				allFields := typeutil.GetAllFieldSchemas(schema)
-				// for short column group, we need to load all fields in the group
-				for _, field := range allFields {
-					// Skip external fields in short column group
-					if externalFieldIDs[field.GetFieldID()] {
-						continue
-					}
-					if infos, ok := fieldID2IndexInfo[field.GetFieldID()]; ok {
-						for _, indexInfo := range infos {
-							fieldInfo := &IndexedFieldInfo{
-								FieldBinlog: fieldBinlog,
-								IndexInfo:   indexInfo,
-							}
-							indexedFieldInfos[indexInfo.IndexID] = fieldInfo
-						}
-					}
-				}
-				fieldBinlogs = append(fieldBinlogs, fieldBinlog)
-			} else {
-				// for single file field, such as vector field, text field
-				if infos, ok := fieldID2IndexInfo[fieldID]; ok {
-					for _, indexInfo := range infos {
-						fieldInfo := &IndexedFieldInfo{
-							FieldBinlog: fieldBinlog,
-							IndexInfo:   indexInfo,
-						}
-						indexedFieldInfos[indexInfo.IndexID] = fieldInfo
-					}
-					if preferFieldData {
-						fieldBinlogs = append(fieldBinlogs, fieldBinlog)
-					}
-				} else {
-					fieldBinlogs = append(fieldBinlogs, fieldBinlog)
-				}
-			}
-		}
-	} else {
-		for _, fieldBinlog := range loadInfo.BinlogPaths {
-			fieldID := fieldBinlog.FieldID
-
-			// Skip external fields - they are lazy loaded on demand
-			if externalFieldIDs[fieldID] {
-				continue
-			}
-
-			if infos, ok := fieldID2IndexInfo[fieldID]; ok {
-				for _, indexInfo := range infos {
-					fieldInfo := &IndexedFieldInfo{
-						FieldBinlog: fieldBinlog,
-						IndexInfo:   indexInfo,
-					}
-					indexedFieldInfos[indexInfo.IndexID] = fieldInfo
-				}
-				if preferFieldData {
-					fieldBinlogs = append(fieldBinlogs, fieldBinlog)
-				}
-			} else {
-				fieldBinlogs = append(fieldBinlogs, fieldBinlog)
-			}
-		}
-	}
-
-	// For external table segments (ManifestPath set, BinlogPaths empty), extract
-	// indexes directly from fieldID2IndexInfo without a corresponding FieldBinlog,
-	// because the segment data lives in the external store rather than Milvus binlogs.
-	if loadInfo.GetManifestPath() != "" {
-		for _, infos := range fieldID2IndexInfo {
-			for _, indexInfo := range infos {
-				if _, exists := indexedFieldInfos[indexInfo.IndexID]; !exists {
-					indexedFieldInfos[indexInfo.IndexID] = &IndexedFieldInfo{
-						FieldBinlog: &datapb.FieldBinlog{},
-						IndexInfo:   indexInfo,
-					}
-				}
-			}
-		}
-	}
-
-	statsResult := packed.NewStatsResolverFromLoadInfo(loadInfo).
-		WithLoadManifest(ctx).
-		WithManifestReadOrigin(packed.ManifestReadPreload).TextAndJSONIndexStatsWithBasePaths()
-	textIndexedInfo := statsResult.TextIndexStats
-	jsonKeyIndexInfo := statsResult.JSONKeyStats
-	textBasePaths := statsResult.TextBasePaths
-	jsonBasePaths := statsResult.JSONBasePaths
-	if statsResult.Err() != nil {
-		mlog.Warn(context.TODO(), "failed to load text/json stats from manifest",
-			mlog.String("manifestPath", loadInfo.GetManifestPath()), mlog.Err(statsResult.Err()))
-		textIndexedInfo = make(map[int64]*datapb.TextIndexStats)
-		jsonKeyIndexInfo = make(map[int64]*datapb.JsonKeyStats)
-		textBasePaths = make(map[int64]string)
-		jsonBasePaths = make(map[int64]string)
-	}
-
-	if textBasePaths == nil {
-		textBasePaths = make(map[int64]string)
-	}
-	if jsonBasePaths == nil {
-		jsonBasePaths = make(map[int64]string)
-	}
-
-	// For V2 (non-manifest) segments, compute basePaths from metadata.
-	// The resolver returns empty basePaths for V2; we compute them here.
-	// Match the writer's primary storage root; local stats do not use MinIO's prefix.
-	rootPath := binlog.GetRootPath()
-	for fieldID, stats := range textIndexedInfo {
-		if _, ok := textBasePaths[fieldID]; !ok {
-			textBasePaths[fieldID] = metautil.BuildTextIndexPrefix(rootPath,
-				stats.GetBuildID(), stats.GetVersion(),
-				loadInfo.GetCollectionID(), loadInfo.GetPartitionID(), loadInfo.GetSegmentID(), fieldID)
-		}
-	}
-	for fieldID, stats := range jsonKeyIndexInfo {
-		if _, ok := jsonBasePaths[fieldID]; !ok {
-			jsonBasePaths[fieldID] = metautil.BuildJSONKeyStatsPrefix(rootPath, stats.GetJsonKeyStatsDataFormat(),
-				stats.GetBuildID(), stats.GetVersion(),
-				loadInfo.GetCollectionID(), loadInfo.GetPartitionID(), loadInfo.GetSegmentID(), fieldID)
-		}
-	}
-
-	unindexedTextFields := make(map[int64]struct{})
-	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		_, textIndexExist := textIndexedInfo[field.GetFieldID()]
-		if typeutil.IsTextMatchEnabled(field) && !textIndexExist {
-			unindexedTextFields[field.GetFieldID()] = struct{}{}
-		}
-	}
-
-	return indexedFieldInfos, fieldBinlogs, textIndexedInfo, unindexedTextFields, jsonKeyIndexInfo, textBasePaths, jsonBasePaths
 }
 
 func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, segment *LocalSegment, plan *segcore.SegmentLoadPlan) (err error) {
@@ -790,7 +540,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		}
 	}
 
-	var metadata deltaStorageMetadata
+	var metadata DeltaStorageMetadata
 	if local, ok := segment.(*LocalSegment); ok && local.sealedMetadata != nil {
 		metadata = local.sealedMetadata.delta
 	} else {
@@ -800,7 +550,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		}
 		metadata = newDeltaStorageMetadata(collection.Schema())
 	}
-	deltaData, err := storage.NewDeltaDataWithPkType(rowNums, metadata.primaryKeyType)
+	deltaData, err := storage.NewDeltaDataWithPkType(rowNums, metadata.PrimaryKeyType)
 	if err != nil {
 		return err
 	}
@@ -818,7 +568,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 
 			for i := 0; i < dl.Len(); i++ {
 				var pk storage.PrimaryKey
-				switch metadata.primaryKeyType {
+				switch metadata.PrimaryKeyType {
 				case schemapb.DataType_Int64:
 					pk = storage.NewInt64PrimaryKey(dl.Column(0).(*array.Int64).Value(i))
 				case schemapb.DataType_VarChar:
@@ -834,17 +584,17 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		return nil
 	}
 
-	if metadata.external && !metadata.milvusTable {
+	if metadata.External && !metadata.MilvusTable {
 		mlog.Info(context.TODO(), "skip loading delta logs for non-milvus-table external collection")
 		return nil
 	}
-	isMilvusTableRealPK := metadata.milvusTableRealPK
+	isMilvusTableRealPK := metadata.MilvusTableRealPK
 	useExplicitDeltalogs := isMilvusTableRealPK && len(deltaLogs) > 0
 	readPaths := func(paths []string, opts ...storage.RwOption) error {
 		if len(paths) == 0 {
 			return nil
 		}
-		reader, err := storage.NewDeltalogReader(ctx, metadata.primaryKeyType, paths, opts...)
+		reader, err := storage.NewDeltalogReader(ctx, metadata.PrimaryKeyType, paths, opts...)
 		if err != nil {
 			return err
 		}
@@ -859,8 +609,8 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 			// deltalogs are only valid for virtual-PK translation.
 			extfs := packed.ExternalSpecContext{
 				CollectionID: segment.Collection(),
-				Source:       metadata.source,
-				Spec:         metadata.spec,
+				Source:       metadata.Source,
+				Spec:         metadata.Spec,
 			}
 			sourceDeltalogs, err := packed.GetDeltaLogsFromManifestWithExtfs(
 				manifestPath,
@@ -894,7 +644,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 				if len(storageV3Paths) > 0 {
 					reader, err := storage.NewDeltalogReader(
 						ctx,
-						metadata.primaryKeyType,
+						metadata.PrimaryKeyType,
 						storageV3Paths,
 						storage.WithVersion(storage.StorageV3),
 						storage.WithStorageConfig(createStorageConfig()),
@@ -910,7 +660,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 				if len(legacyPaths) > 0 {
 					reader, err := storage.NewDeltalogReader(
 						ctx,
-						metadata.primaryKeyType,
+						metadata.PrimaryKeyType,
 						legacyPaths,
 						storage.WithVersion(storage.StorageV1),
 						storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
@@ -1165,48 +915,6 @@ func (loader *segmentLoader) patchEntryNumber(ctx context.Context, segment *Loca
 		return true
 	})
 	return err
-}
-
-// prepareIndexLoadParams injects QueryNode-local index load parameters into each
-// index's IndexParams in place. These params (e.g. DISKANN num_load_thread) are
-// derived from local QueryNode resources/config and are never persisted in the
-// index metadata, so they must be re-injected on every load path before the load
-// info reaches segcore, including QueryView read-state preparation (#51249).
-func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
-	for _, indexInfo := range indexInfos {
-		if indexInfo == nil {
-			continue
-		}
-		indexParams := funcutil.KeyValuePair2Map(indexInfo.GetIndexParams())
-
-		// some build params also exist in indexParams, which are useless during loading process
-		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexParams["index_type"]) {
-			if err := indexparams.SetDiskIndexLoadParams(paramtable.Get(), indexParams, indexInfo.GetNumRows()); err != nil {
-				return err
-			}
-		}
-
-		// set whether enable offset cache for bitmap index
-		if indexParams["index_type"] == indexparamcheck.IndexBitmap {
-			indexparams.SetBitmapIndexLoadParams(paramtable.Get(), indexParams)
-		}
-
-		if err := indexparams.AppendPrepareLoadParams(paramtable.Get(), indexParams); err != nil {
-			return err
-		}
-
-		indexInfo.IndexParams = funcutil.Map2KeyValuePair(indexParams)
-	}
-	return nil
-}
-
-func getBinlogDataMemorySize(fieldBinlog *datapb.FieldBinlog) int64 {
-	fieldSize := int64(0)
-	for _, binlog := range fieldBinlog.Binlogs {
-		fieldSize += binlog.GetMemorySize()
-	}
-
-	return fieldSize
 }
 
 func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresholdPercentage float32) error {
