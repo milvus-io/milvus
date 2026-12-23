@@ -120,17 +120,6 @@ func compressionTestServer(t *testing.T, enabled bool, rows int, needAuth ...boo
 	return srv, inserts, decodedBodyReads
 }
 
-// countingBody counts every Read call, including reads that return zero bytes.
-type countingBody struct {
-	io.ReadCloser
-	reads *atomic.Int64
-}
-
-func (b *countingBody) Read(p []byte) (int, error) {
-	b.reads.Add(1)
-	return b.ReadCloser.Read(p)
-}
-
 var compressionInsertBody = []byte(`{
 	"collectionName": "book",
 	"data": [{"book_id": 1, "word_count": 10, "book_intro": [0.1, 0.2], "text_field": "rest text value"}]
