@@ -79,7 +79,7 @@ func RunQNQueryPipeline(
 	selection := &queryutil.ArrowSelection{}
 
 	if retrievePlan.IsIgnoreNonPk() {
-		pipeline, msg, err = buildIgnoreNonPkPipeline(req, schema, segcoreResults, segments, manager, retrievePlan)
+		pipeline, msg, err = buildIgnoreNonPkPipeline(req, schema, plan, segcoreResults, segments, manager, retrievePlan)
 	} else {
 		pipeline, msg, err = buildStandardQNPipeline(req, schema, plan, segcoreResults, arrowRecords, selection)
 	}
@@ -109,6 +109,7 @@ func RunQNQueryPipeline(
 func buildIgnoreNonPkPipeline(
 	req *querypb.QueryRequest,
 	schema *schemapb.CollectionSchema,
+	plan *planpb.PlanNode,
 	segcoreResults []*segcorepb.RetrieveResults,
 	segments []Segment,
 	manager *Manager,
@@ -129,11 +130,7 @@ func buildIgnoreNonPkPipeline(
 		validSegments = append(validSegments, segments[i])
 	}
 
-	allFields := typeutil.GetAllFieldSchemas(schema)
-	fieldSchemaMap := make(map[int64]*schemapb.FieldSchema, len(allFields))
-	for _, f := range allFields {
-		fieldSchemaMap[f.GetFieldID()] = f
-	}
+	fieldSchemaMap := fetchedFieldDefinitions(schema, plan.GetProjectionItems())
 
 	builder := queryutil.NewPipelineBuilder(queryutil.PipelineNameQNIgnoreNonPk)
 	builder.Add(
@@ -151,6 +148,26 @@ func buildIgnoreNonPkPipeline(
 
 	msg := queryutil.OpMsg{queryutil.PipelineInput: validResults}
 	return builder.Build(), msg, nil
+}
+
+// fetchedFieldDefinitions describes the columns the second phase of the
+// two-phase retrieve can fetch. Projection items are output columns without
+// a schema entry. The Arrow conversion of the fetched fields skips a column
+// it cannot describe, so each item is described by its request-local ID and
+// type.
+func fetchedFieldDefinitions(schema *schemapb.CollectionSchema, items []*planpb.ProjectionItem) map[int64]*schemapb.FieldSchema {
+	allFields := typeutil.GetAllFieldSchemas(schema)
+	definitions := make(map[int64]*schemapb.FieldSchema, len(allFields)+len(items))
+	for _, f := range allFields {
+		definitions[f.GetFieldID()] = f
+	}
+	for _, item := range items {
+		definitions[item.GetOutputId()] = &schemapb.FieldSchema{
+			FieldID:  item.GetOutputId(),
+			DataType: item.GetDataType(),
+		}
+	}
+	return definitions
 }
 
 // buildStandardQNPipeline builds the pipeline for non-IgnoreNonPk queries

@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -28,6 +29,8 @@ type QueryFieldReads struct {
 
 	limit    int64
 	useArrow bool
+	// projectionItems are the plan's output columns without a schema entry.
+	projectionItems []*planpb.ProjectionItem
 }
 
 func newQueryFieldReads(plan *segcore.RetrievePlan, segs []Segment, merged *MergedResultWithOffsets, arrowMode bool, limit int64) (*QueryFieldReads, error) {
@@ -111,7 +114,7 @@ func (p *QueryOutputPlan) Release() {
 }
 
 // PrepareQueryFields mirrors the two operators of the IgnoreNonPk pipeline.
-func PrepareQueryFields(ctx context.Context, req *querypb.QueryRequest, schema *schemapb.CollectionSchema, results []RetrieveSegmentResult, plan *segcore.RetrievePlan) (*QueryOutputPlan, error) {
+func PrepareQueryFields(ctx context.Context, req *querypb.QueryRequest, schema *schemapb.CollectionSchema, results []RetrieveSegmentResult, plan *segcore.RetrievePlan, projectionItems []*planpb.ProjectionItem) (*QueryOutputPlan, error) {
 	raw := make([]*segcorepb.RetrieveResults, len(results))
 	var valid []*segcorepb.RetrieveResults
 	var segs []Segment
@@ -135,6 +138,7 @@ func PrepareQueryFields(ctx context.Context, req *querypb.QueryRequest, schema *
 	if err != nil {
 		return nil, err
 	}
+	fields.projectionItems = projectionItems
 	return &QueryOutputPlan{Fields: fields, Finish: func(ctx context.Context) (*segcorepb.RetrieveResults, error) {
 		ret, err := fields.assemble(schema, merged)
 		if err != nil {
@@ -161,11 +165,7 @@ func (f *QueryFieldReads) assemble(schema *schemapb.CollectionSchema, merged *Me
 		return nil, err
 	}
 	defer rec.Release()
-	definitions := make(map[int64]*schemapb.FieldSchema)
-	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		definitions[field.FieldID] = field
-	}
-	columns, err := decodeFetchedArrowFields(rec, definitions)
+	columns, err := decodeFetchedArrowFields(rec, fetchedFieldDefinitions(schema, f.projectionItems))
 	if err != nil {
 		return nil, err
 	}

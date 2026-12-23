@@ -2485,7 +2485,8 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	}
 	body, _ := c.Get(gin.BodyBytesKey)
 	rawBody, _ := body.([]byte)
-	req, collSchema, err := h.buildSearchRequest(ctx, c, anyReq.(*SearchReqV2), rawBody, dbName)
+	httpReq := anyReq.(*SearchReqV2)
+	req, collSchema, err := h.buildSearchRequest(ctx, c, httpReq, rawBody, dbName)
 	if err != nil {
 		return nil, err
 	}
@@ -2494,7 +2495,7 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	})
 	if err == nil {
 		allowJS, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))
-		response, stream := buildRESTSearchResponse(ctx, resp.(*milvuspb.SearchResults), allowJS, collSchema, vectorEncoding)
+		response, stream := buildRESTSearchResponse(ctx, resp.(*milvuspb.SearchResults), httpReq.OutputFields, allowJS, collSchema, vectorEncoding)
 		if stream {
 			HTTPReturnStream(c, http.StatusOK, response)
 		} else {
@@ -2504,7 +2505,9 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	return resp, err
 }
 
-func buildRESTSearchResponse(ctx context.Context, response *milvuspb.SearchResults, allowJS bool, collSchema *schemapb.CollectionSchema, vectorEncoding floatVectorEncoding) (gin.H, bool) {
+// outputFields is the output_fields of the request: a request that names
+// $score or $distance gets no built-in distance key, see builtinDistanceScores.
+func buildRESTSearchResponse(ctx context.Context, response *milvuspb.SearchResults, outputFields []string, allowJS bool, collSchema *schemapb.CollectionSchema, vectorEncoding floatVectorEncoding) (gin.H, bool) {
 	result := response.GetResults()
 	if result == nil {
 		return gin.H{
@@ -2526,7 +2529,7 @@ func buildRESTSearchResponse(ctx context.Context, response *milvuspb.SearchResul
 		output, err = buildSearchAggregationResp(result, allowJS, collSchema)
 		body[HTTPReturnAggTopks] = result.GetAggTopks()
 	} else {
-		rows, buildErr := buildQueryRespWithEncoding(0, result.OutputFields, result.FieldsData, result.Ids, result.Scores, allowJS, collSchema, vectorEncoding)
+		rows, buildErr := buildQueryRespWithEncoding(0, result.OutputFields, result.FieldsData, result.Ids, builtinDistanceScores(outputFields, result.Scores), allowJS, collSchema, vectorEncoding)
 		err = buildErr
 		if err == nil {
 			err = setSearchElementOffsets(rows, result.GetElementIndices())
@@ -2768,7 +2771,7 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 			HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: []interface{}{}, HTTPReturnCost: cost})
 		} else {
 			allowJS, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))
-			outputData, err := buildQueryRespWithEncoding(0, searchResp.Results.OutputFields, searchResp.Results.FieldsData, searchResp.Results.Ids, searchResp.Results.Scores, allowJS, collSchema, vectorEncoding)
+			outputData, err := buildQueryRespWithEncoding(0, searchResp.Results.OutputFields, searchResp.Results.FieldsData, searchResp.Results.Ids, builtinDistanceScores(httpReq.OutputFields, searchResp.Results.Scores), allowJS, collSchema, vectorEncoding)
 			if err == nil {
 				err = setSearchElementOffsets(outputData, searchResp.Results.GetElementIndices())
 			}
