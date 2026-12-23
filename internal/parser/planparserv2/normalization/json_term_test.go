@@ -1,0 +1,64 @@
+package normalization
+
+import (
+	"testing"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+)
+
+func TestNormalizeJSONMembership(t *testing.T) {
+	col := &planpb.ColumnInfo{FieldId: 102, DataType: schemapb.DataType_JSON, NestedPath: []string{"v"}}
+	eq := func(v *planpb.GenericValue) *planpb.Expr { return comparison(col, planpb.OpType_Equal, v) }
+	or := planpb.BinaryExpr_LogicalOr
+	mixed := logical(or, logical(or, term(col, boolean(true)), intTerm(col, 1, 2)), logical(or, term(col, floating(2.5)), term(col, text("3"), text("4"))))
+	a := arrayLiteral(schemapb.DataType_Int64, integer(1), integer(2))
+	b := arrayLiteral(schemapb.DataType_Int64, integer(3), integer(4))
+	call := func(e *planpb.Expr) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_CallExpr{CallExpr: &planpb.CallExpr{FunctionName: "test", FunctionParameters: []*planpb.Expr{e}}}}
+	}
+	split := logical(or, term(col, integer(1)), term(col, text("1")))
+	missing := &planpb.GenericValue{}
+	unsupported := &planpb.GenericValue{Val: &planpb.GenericValue_BytesVal{BytesVal: []byte{1}}}
+	for _, tc := range []struct {
+		name        string
+		input, want *planpb.Expr
+	}{
+		{"mixed", term(col, integer(1), integer(2), text("3"), text("4"), boolean(true), floating(2.5)), mixed},
+		{"homogeneous", intTerm(col, 3, 1, 3), intTerm(col, 3, 1, 3)},
+		{
+			"preserve bucket order and duplicates", term(col, text("4"), integer(2), text("3"), integer(1), text("4"), integer(2)),
+			logical(or, intTerm(col, 2, 1, 2), term(col, text("4"), text("3"), text("4"))),
+		},
+		{"not", negate(term(col, integer(1), integer(2), text("3"))), negate(logical(or, intTerm(col, 1, 2), term(col, text("3"))))},
+		{"distinct kinds", term(col, integer(1), text("1")), split},
+		{"call", call(term(col, integer(1), text("1"))), call(split)},
+		{"large integer", term(col, integer(9007199254740993), floating(1.5)), logical(or, term(col, integer(9007199254740993)), term(col, floating(1.5)))},
+		{"scalar and array", term(col, a, text("1"), integer(1)), logical(or, split, eq(a))},
+		{"arrays", term(col, a, b), logical(or, eq(a), eq(b))},
+		{
+			"preserve missing and unsupported kinds", term(col, unsupported, missing, integer(1)),
+			logical(or, logical(or, intTerm(col, 1), term(col, missing)), term(col, unsupported)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) { requireNormalized(t, tc.input, tc.want) })
+	}
+}
+
+func TestNormalizeMixedConjunction(t *testing.T) {
+	x := &planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_Int64}
+	j := &planpb.ColumnInfo{FieldId: 103, DataType: schemapb.DataType_JSON, NestedPath: []string{"k"}}
+	a := &planpb.ColumnInfo{FieldId: 104, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64}
+	eq, or := planpb.OpType_Equal, planpb.BinaryExpr_LogicalOr
+	conjunction := func(l, m, r *planpb.Expr) *planpb.Expr {
+		return logical(planpb.BinaryExpr_LogicalAnd, logical(planpb.BinaryExpr_LogicalAnd, l, m), r)
+	}
+	jsonTerm := term(j, integer(1), text("v"))
+	split := logical(or, intTerm(j, 1), term(j, text("v")))
+	empty, one := arrayLiteral(a.ElementType), arrayLiteral(a.ElementType, integer(1))
+	scalar := logical(or, comparison(x, eq, integer(1)), comparison(x, eq, integer(3)))
+	requireNormalized(t, conjunction(scalar, jsonTerm, comparison(a, eq, empty)),
+		conjunction(scalar, split, comparison(a, eq, empty)))
+	requireNormalized(t, conjunction(intTerm(x, 3, 1, 3), jsonTerm, term(a, empty, one)),
+		conjunction(intTerm(x, 1, 3), split, logical(or, comparison(a, eq, empty), comparison(a, eq, one))))
+}
