@@ -108,7 +108,11 @@ impl IndexReaderWrapper {
     // split the query string into multiple tokens using index's default tokenizer,
     // and then execute the disconjunction of term query.
     pub(crate) fn phrase_match_query(&self, q: &str, slop: u32, bitset: *mut c_void) -> Result<()> {
-        let terms_with_offset = self.tokenize_terms(q);
+        let mut terms_with_offset = self.tokenize_terms(q);
+        // An analyzer can emit a token twice at one position. One copy is enough,
+        // and PhraseQuery would read its posting list once for each copy.
+        terms_with_offset.sort_unstable();
+        terms_with_offset.dedup();
         if terms_with_offset.len() <= 1 {
             // tantivy will panic when terms.len() <= 1, so we forward to text match instead.
             let terms: Vec<Term> = terms_with_offset.into_iter().map(|(_, t)| t).collect();
@@ -299,6 +303,60 @@ mod tests {
             .phrase_match_query("网球滑雪", slop, &mut res as *mut _ as *mut c_void)
             .unwrap();
         assert_eq!(res, vec![0, 1].into_iter().collect::<HashSet<u32>>());
+    }
+
+    // jieba also emits the parts of a long word, and the pinyin filter spells out
+    // the word and each part: 上海市 has "shang" twice at one position. A
+    // decompounder does the same to a word that repeats a part.
+    #[test]
+    fn test_phrase_match_with_a_token_twice_at_one_position() {
+        let pinyin = r#"{"tokenizer": "jieba", "filter": ["pinyin"]}"#;
+        let decompounder = r#"{"tokenizer": "standard",
+            "filter": [{"type": "decompounder", "word_list": ["bank"]}]}"#;
+        for (params, texts, phrase, expected) in [
+            (pinyin, ["我在上海市工作", "伤害是"], "上海市", vec![0]),
+            (pinyin, ["向量数据库", "数据"], "数据库", vec![0]),
+            (
+                decompounder,
+                ["a bankbank", "bankbank a"],
+                "a bankbank",
+                vec![0],
+            ),
+            (decompounder, ["bankbank", "note"], "bankbank", vec![0]),
+            // A repeated word is at two positions and stays two tokens.
+            (decompounder, ["x x", "x y"], "x x", vec![0]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut writer = IndexWriterWrapper::create_text_writer(
+                "text",
+                dir.path().to_str().unwrap(),
+                "doubled",
+                params,
+                "",
+                1,
+                50_000_000,
+                false,
+                false,
+                TantivyIndexVersion::default_version(),
+            )
+            .unwrap();
+            for (row, text) in texts.iter().enumerate() {
+                writer.add(*text, Some(row as i64)).unwrap();
+            }
+            writer.commit().unwrap();
+            let reader = writer.create_reader(set_bitset).unwrap();
+            for slop in [0, 1] {
+                let mut hits: HashSet<u32> = HashSet::new();
+                reader
+                    .phrase_match_query(phrase, slop, &mut hits as *mut _ as *mut c_void)
+                    .unwrap();
+                assert_eq!(
+                    hits,
+                    expected.iter().copied().collect(),
+                    "{phrase}, slop {slop}"
+                );
+            }
+        }
     }
 
     #[test]
