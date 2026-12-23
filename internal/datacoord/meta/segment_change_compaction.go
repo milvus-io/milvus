@@ -30,6 +30,12 @@ import (
 
 // SegmentChangeL0Channels returns channels protected by nonterminal groups.
 func (m *Meta) SegmentChangeL0Channels(copyCollectionIDs []int64) typeutil.Set[string] {
+	return m.SegmentChangeL0ChannelsExcept(copyCollectionIDs, nil)
+}
+
+// SegmentChangeL0ChannelsExcept excludes a Mix group only while its original
+// plan still reserves the frozen parents. Copy and other groups always win.
+func (m *Meta) SegmentChangeL0ChannelsExcept(copyCollectionIDs []int64, plans map[int64]*datapb.CompactionTask) typeutil.Set[string] {
 	channels := typeutil.NewSet[string]()
 	for _, id := range copyCollectionIDs {
 		if coll := m.GetCollection(id); coll != nil {
@@ -40,6 +46,12 @@ func (m *Meta) SegmentChangeL0Channels(copyCollectionIDs []int64) typeutil.Set[s
 	defer m.groupMu.RUnlock()
 	for _, g := range m.segmentChangeGroups {
 		if g.IsTerminal() {
+			continue
+		}
+		plan := plans[g.GroupID]
+		if g.Source == model.SegmentChangeSourceMixCompaction && plan != nil && plan.GetType() == datapb.CompactionType_MixCompaction &&
+			plan.GetCoverage().GetAllowOverlap() && plan.GetPlanID() == g.SourceJobID && plan.GetCollectionID() == g.CollectionID &&
+			plan.GetPartitionID() == g.PartitionID && segmentIDSetEqual(plan.GetInputSegments(), g.SupersededSegmentIDs) {
 			continue
 		}
 		if g.VChannel != "" {

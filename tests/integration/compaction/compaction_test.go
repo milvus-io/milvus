@@ -39,3 +39,26 @@ func (s *CompactionSuite) SetupSuite() {
 func TestCompaction(t *testing.T) {
 	suite.Run(t, new(CompactionSuite))
 }
+
+// Start a separate cluster because the protocol is a startup setting.
+type coverageSuite struct {
+	integration.MiniClusterSuite
+}
+
+func (s *coverageSuite) SetupSuite() {
+	s.WithMilvusConfig("mq.type", "woodpecker")
+	cfg := &paramtable.Get().DataCoordCfg
+	s.WithMilvusConfig(cfg.NonExclusiveMode.Key, "enabled")
+	s.WithMilvusConfig(cfg.SegmentChangeEnabled.Key, "true")
+	s.WithMilvusConfig(cfg.L0CompactionTriggerInterval.Key, "1")
+	s.WithMilvusConfig(cfg.MixCompactionTriggerInterval.Key, "1")
+	s.MiniClusterSuite.SetupSuite()
+}
+
+func (s *coverageSuite) TestDeleteVisibilityAfterReload() {
+	runL0Compaction(&s.MiniClusterSuite, "auto", true)
+}
+
+func TestCompactionCoverage(t *testing.T) {
+	suite.Run(t, new(coverageSuite))
+}

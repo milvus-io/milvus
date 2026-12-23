@@ -1324,3 +1324,21 @@ func TestMeta_LoadSegmentChangeGroups_MemberConflictFailClosed(t *testing.T) {
 	_, _, _, err = m.loadSegmentChangeGroups(ctx)
 	require.Error(t, err, "persisted member overlap must fail recovery")
 }
+
+func TestSegmentChangeL0ExemptionRequiresOriginalMix(t *testing.T) {
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	g := NewTestGroup()
+	g.SourceJobID = g.GroupID
+	g.VChannel = "ch"
+	require.NoError(t, m.AddSegmentChangeGroup(t.Context(), g))
+	plan := &datapb.CompactionTask{PlanID: g.GroupID, Type: datapb.CompactionType_MixCompaction, CollectionID: g.CollectionID, PartitionID: g.PartitionID, Channel: "ch", InputSegments: g.SupersededSegmentIDs, Coverage: &datapb.CompactionCoverage{AllowOverlap: true}}
+	plans := map[int64]*datapb.CompactionTask{g.GroupID: plan}
+	require.True(t, m.SegmentChangeL0Channels(nil).Contain("ch"))
+	require.False(t, m.SegmentChangeL0ChannelsExcept(nil, plans).Contain("ch"))
+	plan.InputSegments = []int64{1234}
+	require.True(t, m.SegmentChangeL0ChannelsExcept(nil, plans).Contain("ch"))
+	plan.InputSegments = g.SupersededSegmentIDs
+	plan.Type = datapb.CompactionType_SortCompaction
+	require.True(t, m.SegmentChangeL0ChannelsExcept(nil, plans).Contain("ch"))
+}

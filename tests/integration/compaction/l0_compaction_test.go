@@ -42,12 +42,12 @@ import (
 func (s *CompactionSuite) TestL0Compaction() {
 	for _, policy := range []string{"auto", "sorted"} {
 		s.Run(policy, func() {
-			s.runL0Compaction(policy)
+			runL0Compaction(&s.MiniClusterSuite, policy, false)
 		})
 	}
 }
 
-func (s *CompactionSuite) runL0Compaction(policy string) {
+func runL0Compaction(s *integration.MiniClusterSuite, policy string, covered bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute*10)
 	defer cancel()
 	c := s.Cluster
@@ -142,6 +142,7 @@ func (s *CompactionSuite) runL0Compaction(policy string) {
 	s.NoError(err)
 	s.WaitForIndexBuilt(ctx, collectionName, integration.FloatVecField)
 
+	var initialCursor uint64
 	// Sorting replaces the flush input and can leave a dropped record behind.
 	// The PK index path keeps the original segment.
 	s.Require().EventuallyWithT(func(t *assert.CollectT) {
@@ -156,6 +157,7 @@ func (s *CompactionSuite) runL0Compaction(policy string) {
 		if !assert.Len(t, inputs, 1) {
 			return
 		}
+		initialCursor = inputs[0].GetTransformStartAfterTimetick()
 		assert.Equal(t, int64(rowNum), inputs[0].GetNumOfRows())
 		assert.Equal(t, policy == "sorted", inputs[0].GetIsSorted())
 	}, time.Minute, 200*time.Millisecond, "wait for the visible L1 input under %s", policy)
@@ -207,7 +209,8 @@ func (s *CompactionSuite) runL0Compaction(policy string) {
 		s.NotEmpty(segments)
 		mlog.Info(context.TODO(), "ShowSegments result", mlog.Any("segments", segments))
 		flushed := lo.Filter(segments, func(segment *datapb.SegmentInfo, _ int) bool {
-			return segment.GetState() == commonpb.SegmentState_Flushed
+			// Retained L0 may outlive Mix on a delete-only channel.
+			return segment.GetState() == commonpb.SegmentState_Flushed && (!covered || segment.GetLevel() != datapb.SegmentLevel_L0)
 		})
 		if len(flushed) == 1 &&
 			flushed[0].GetLevel() == datapb.SegmentLevel_L1 &&
@@ -216,7 +219,8 @@ func (s *CompactionSuite) runL0Compaction(policy string) {
 		}
 		return len(flushed) == 1 &&
 			flushed[0].GetLevel() == datapb.SegmentLevel_L1 &&
-			flushed[0].GetNumOfRows() == rowNum-deleteCnt
+			flushed[0].GetNumOfRows() == rowNum-deleteCnt &&
+			(!covered || (initialCursor != 0 && flushed[0].GetTransformStartAfterTimetick() > initialCursor))
 	}
 	for !showSegments() {
 		select {
@@ -259,7 +263,23 @@ func (s *CompactionSuite) runL0Compaction(policy string) {
 	err = merr.CheckRPCCall(status, err)
 	s.NoError(err)
 
-	mlog.Info(context.TODO(), "Test compaction succeed")
+	if covered {
+		loaded, err := c.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: collectionName})
+		s.Require().NoError(merr.CheckRPCCall(loaded, err))
+		s.WaitForLoad(ctx, collectionName)
+		for _, check := range []struct {
+			expr string
+			want int64
+		}{
+			{fmt.Sprintf("%s < %d", integration.Int64Field, deleteCnt), 0},
+			{fmt.Sprintf("%s >= %d", integration.Int64Field, deleteCnt), rowNum - deleteCnt},
+		} {
+			result, err := c.MilvusClient.Query(ctx, &milvuspb.QueryRequest{CollectionName: collectionName, Expr: check.expr, OutputFields: []string{"count(*)"}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong})
+			s.Require().NoError(merr.CheckRPCCall(result, err))
+			s.Equal(check.want, result.GetFieldsData()[0].GetScalars().GetLongData().GetData()[0])
+		}
+	}
+	mlog.Info(ctx, "Test compaction succeed")
 }
 
 // TestL0CompactionDeltaLogOnV3Segment verifies that after L0 compaction,
