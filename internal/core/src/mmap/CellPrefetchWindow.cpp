@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <unordered_set>
 #include <utility>
+#include <folly/CancellationToken.h>
 #include "cachinglayer/CacheSlot.h"
 #include "common/PrefetchContext.h"
 #include "mmap/ChunkStorage.h"
@@ -93,14 +94,21 @@ CellPrefetchWindow::Submit(int64_t begin, int64_t previous_cell) {
         batch.resume_at = last_candidate < 0 ? batch.end : last_candidate + 1;
     } else if (!cells.empty()) {
         auto ctx = ScopedPrefetchOpContext::MakeDetached(ctx_);
-        // A started cache fill can have waiters from another request.
+        // A started cache fill can have waiters from another request. Keep
+        // cancellation_token empty so issued shared reads finish, and pass the
+        // merged stop token via prefetch_stop_token so unsubmitted batches stop.
         ctx->ctx.cancellation_token = {};
         batch.task = std::make_unique<exec::BestEffortPrefetchTask>();
         batch.task->Start(executor_,
                           [ctx, read = source_.read, cells = std::move(cells)](
                               const auto& stop) {
-                              if (!stop.isCancellationRequested())
-                                  read(ctx->get(), cells);
+                              if (stop.isCancellationRequested()) {
+                                  return;
+                              }
+                              ctx->ctx.prefetch_stop_token =
+                                  folly::cancellation_token_merge(
+                                      ctx->ctx.prefetch_stop_token, stop);
+                              read(ctx->get(), cells);
                           });
     }
     return batch;

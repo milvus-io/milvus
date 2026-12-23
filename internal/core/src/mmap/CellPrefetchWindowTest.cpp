@@ -355,6 +355,12 @@ TEST(CellPrefetchWindowTest, RollingLookaheadSurvivesExpiredOpContext) {
         8,
         [](int64_t id) { return id; },
         1);
+    auto release_gate = folly::makeGuard([&] {
+        try {
+            release.set_value();
+        } catch (const std::future_error&) {
+        }
+    });
     window->Prime(0);
     ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
 
@@ -363,6 +369,7 @@ TEST(CellPrefetchWindowTest, RollingLookaheadSurvivesExpiredOpContext) {
     caller_ctx.reset();
 
     release.set_value();
+    release_gate.dismiss();
     // Window destructor joins the task so ScopedPrefetchOpContext destroys and
     // publishes physical cold bytes before assertions run.
     window.reset();
@@ -378,6 +385,73 @@ TEST(CellPrefetchWindowTest, RollingLookaheadSurvivesExpiredOpContext) {
     EXPECT_TRUE(observed_speculative);
     EXPECT_FALSE(observed_cancellable);
     EXPECT_EQ(ReadPrefetchColdBytes(), before + 4096);
+}
+
+TEST(CellPrefetchWindowTest,
+     RollingLookaheadMergesStopTokenIntoPrefetchStopToken) {
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+
+    for (const bool cancel_via_existing_stop : {false, true}) {
+        SCOPED_TRACE(cancel_via_existing_stop);
+        folly::CancellationSource request_cancel;
+        folly::CancellationSource existing_stop;
+        PrefetchExecutor executor(pool, request_cancel.getToken());
+
+        OpContext caller_ctx(request_cancel.getToken());
+        caller_ctx.prefetch_stop_token = existing_stop.getToken();
+
+        std::promise<void> entered, release;
+        auto gate = release.get_future();
+        bool observed_cancel_cancellable = true;
+        bool observed_stop_before = true;
+        bool observed_stop_after = false;
+
+        detail::CellPrefetchSource source{
+            [](int64_t) { return 1; },
+            [&](OpContext* task_ctx, const auto&) {
+                ASSERT_NE(task_ctx, nullptr);
+                observed_cancel_cancellable =
+                    task_ctx->cancellation_token.canBeCancelled();
+                observed_stop_before =
+                    task_ctx->prefetch_stop_token.isCancellationRequested();
+                entered.set_value();
+                gate.wait();
+                observed_stop_after =
+                    task_ctx->prefetch_stop_token.isCancellationRequested();
+            },
+            [](OpContext*, int64_t, bool*) { return PinWrapper<Chunk*>{}; }};
+
+        std::optional<detail::CellPrefetchWindow> window;
+        window.emplace(
+            std::move(source),
+            &caller_ctx,
+            executor,
+            8,
+            [](int64_t id) { return id; },
+            1);
+        auto release_gate = folly::makeGuard([&] {
+            try {
+                release.set_value();
+            } catch (const std::future_error&) {
+            }
+        });
+        window->Prime(0);
+        ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+        if (cancel_via_existing_stop) {
+            existing_stop.requestCancellation();
+        } else {
+            request_cancel.requestCancellation();
+        }
+
+        release.set_value();
+        release_gate.dismiss();
+        window.reset();
+
+        EXPECT_FALSE(observed_cancel_cancellable);
+        EXPECT_FALSE(observed_stop_before);
+        EXPECT_TRUE(observed_stop_after);
+    }
 }
 
 struct TestCell {

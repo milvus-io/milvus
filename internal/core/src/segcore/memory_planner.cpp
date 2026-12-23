@@ -588,11 +588,13 @@ LoadCellBatchesAsync(OpContext* op_ctx,
             if (speculative) {
                 const bool admitted =
                     budget.TryAcquire(request, budget_priority);
+                if (admitted) {
+                    lease = ScopedLoadAdmission(&budget, request);
+                }
                 budget_timer.End(!admitted);
                 if (!admitted) {
                     throw cachinglayer::PrefetchDeferred{};
                 }
-                lease = ScopedLoadAdmission(&budget, request);
             } else {
                 lease = ScopedLoadAdmission(co_await budget.AcquireAsync(
                     request, budget_priority, token, sequence_id));
