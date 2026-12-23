@@ -285,6 +285,7 @@ TEST_P(RetrieveOutputFieldsPKTest,
         ASSERT_NE(ctx, nullptr);
         EXPECT_NE(ctx, &parent_ctx);
         EXPECT_EQ(ctx->runtime_load_priority, LoadSchedulingPriority::Low);
+        EXPECT_EQ(ctx->sequence_id, parent_ctx.sequence_id);
         EXPECT_FALSE(ctx->cancellation_token.isCancellationRequested());
         EXPECT_EQ(ctx->storage_usage.scanned_cold_bytes.load(), 0);
         EXPECT_EQ(ctx->storage_usage.scanned_total_bytes.load(), 0);
@@ -472,6 +473,9 @@ TEST_F(RetrieveOutputFieldsTest, FieldReadsDefaultToHighAndPreserveOverrides) {
             segment->before_fetch = [&](FieldId, milvus::OpContext* ctx) {
                 ASSERT_NE(ctx, nullptr);
                 EXPECT_EQ(ctx->runtime_load_priority, expected);
+                if (mode != 0) {
+                    EXPECT_EQ(ctx->sequence_id, parent_ctx.sequence_id);
+                }
                 ++reads;
             };
             auto results = std::make_unique<proto::segcore::RetrieveResults>();

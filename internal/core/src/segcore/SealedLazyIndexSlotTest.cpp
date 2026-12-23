@@ -589,14 +589,14 @@ CheckHybridMetadataScheduling(const SchemaPtr& schema, LoadIndexInfo info) {
     storage::ScopedLoadSequence outer(&background);
     const auto previous = storage::CurrentLoadSchedulingKey();
     OpContext search;
-    search.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    search.runtime_load_priority = LoadSchedulingPriority::Urgent;
     using Pool = milvus::ThreadPool;
     size_t submissions = 0;
     const Pool::SubmitHook hook = [&](Pool::SubmitPhase phase) {
         if (phase == Pool::SubmitPhase::kBeforeEnqueue) {
             ++submissions;
             const auto key = storage::CurrentLoadSchedulingKey();
-            EXPECT_EQ(key.priority, storage::LoadSchedulingPriority::Urgent);
+            EXPECT_EQ(key.priority, LoadSchedulingPriority::Urgent);
             EXPECT_EQ(key.sequence, search.sequence_id);
         }
     };
