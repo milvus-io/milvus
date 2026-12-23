@@ -58,9 +58,9 @@ func newCompactionTaskStats(task *datapb.CompactionTask) *metricsinfo.Compaction
 
 type CompactionTaskMeta struct {
 	sync.RWMutex
-	ctx     context.Context
-	catalog metastore.GenericCatalog
-	// currently only clustering compaction task is stored in persist meta
+	ctx             context.Context
+	catalog         metastore.GenericCatalog
+	reservations    map[int64]*datapb.CompactionTask           // active coverage tasks by plan ID
 	CompactionTasks map[int64]map[int64]*datapb.CompactionTask // triggerID -> planID
 	taskStats       *expirable.LRU[UniqueID, *metricsinfo.CompactionTask]
 }
@@ -175,6 +175,7 @@ func (csm *CompactionTaskMeta) SaveCompactionTaskMemory(task *datapb.CompactionT
 		csm.CompactionTasks[task.TriggerID] = make(map[int64]*datapb.CompactionTask, 0)
 	}
 	csm.CompactionTasks[task.TriggerID][task.PlanID] = task
+	csm.indexReservation(task)
 	csm.taskStats.Add(task.PlanID, newCompactionTaskStats(task))
 }
 
@@ -188,6 +189,7 @@ func (csm *CompactionTaskMeta) DropCompactionTask(ctx context.Context, task *dat
 	_, triggerIDExist := csm.CompactionTasks[task.TriggerID]
 	if triggerIDExist {
 		delete(csm.CompactionTasks[task.TriggerID], task.PlanID)
+		delete(csm.reservations, task.PlanID)
 	}
 	if len(csm.CompactionTasks[task.TriggerID]) == 0 {
 		delete(csm.CompactionTasks, task.TriggerID)
