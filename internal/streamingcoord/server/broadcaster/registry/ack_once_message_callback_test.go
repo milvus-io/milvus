@@ -23,6 +23,7 @@ func TestAckOnceMetadata(t *testing.T) {
 		WithBroadcast([]string{"v1"}).
 		MustBuildBroadcast().WithBroadcastID(9).SplitIntoMutableMessage()[0].
 		WithTimeTick(10).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+	PrepareAckOnceForTest[*message.TruncateCollectionMessageHeader, *message.TruncateCollectionMessageBody]()
 	registerMessageAckOnceMetaCallback(func(_ context.Context, result message.AckResultTruncateCollectionMessageV2) (proto.Message, error) {
 		require.Equal(t, "v1", result.Message.VChannel())
 		if result.AckDataVersion == nil {
