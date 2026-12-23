@@ -150,9 +150,13 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 
 	// Phase 0: acquire the members' manifest locks as one atomic operation, so
 	// the ManifestPath versions read below cannot be advanced by a concurrent
-	// L0 materialization (design R6 / §5.4.2). Superseded parents are only
-	// marked Dropped and need no lock.
-	segmentIDs := sortedUniqueIDs(g.NewSegmentIDs)
+	// L0 materialization (design R6 / §5.4.2). A concurrent L0 commit may also
+	// target a Mix parent up to the publication boundary.
+	members := g.NewSegmentIDs
+	if g.Source == model.SegmentChangeSourceMixCompaction {
+		members = append(append([]int64(nil), members...), g.SupersededSegmentIDs...)
+	}
+	segmentIDs := sortedUniqueIDs(members)
 	locks := m.GetSegmentManifestLocks()
 	if err := AcquireSegmentManifestLocks(ctx, locks, segmentIDs); err != nil {
 		return err

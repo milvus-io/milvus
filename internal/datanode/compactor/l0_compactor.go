@@ -135,6 +135,21 @@ func (t *LevelZeroCompactionTask) Compact() (*datapb.CompactionPlanResult, error
 	targetSegments := lo.Filter(t.plan.GetSegmentBinlogs(), func(s *datapb.CompactionSegmentBinlogs, _ int) bool {
 		return s.Level != datapb.SegmentLevel_L0
 	})
+	if c := t.plan.GetCoverage(); c != nil {
+		if len(c.GetL0Ids()) != len(l0Segments) || len(c.GetToken()) == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid L0 reference set for plan %d", t.GetPlanID())
+		}
+		for i, f := range l0Segments {
+			if c.GetL0Ids()[i] != f.GetSegmentID() {
+				return nil, merr.WrapErrDataIntegrityMsg("unexpected L0 input %d", f.GetSegmentID())
+			}
+		}
+		for _, seg := range targetSegments {
+			if c.GetStarts()[seg.GetSegmentID()] == 0 {
+				return nil, merr.WrapErrDataIntegrityMsg("missing L0 target %d", seg.GetSegmentID())
+			}
+		}
+	}
 	if len(targetSegments) == 0 {
 		mlog.Warn(ctx, "compact wrong, not target sealed segments")
 		// The plan is produced by datacoord, so a malformed plan is an internal
@@ -167,11 +182,12 @@ func (t *LevelZeroCompactionTask) Compact() (*datapb.CompactionPlanResult, error
 	}
 
 	result := &datapb.CompactionPlanResult{
-		PlanID:   t.plan.GetPlanID(),
-		State:    datapb.CompactionTaskState_completed,
-		Segments: resultSegments,
-		Channel:  t.plan.GetChannel(),
-		Type:     t.plan.GetType(),
+		CoverageToken: t.plan.GetCoverage().GetToken(),
+		PlanID:        t.plan.GetPlanID(),
+		State:         datapb.CompactionTaskState_completed,
+		Segments:      resultSegments,
+		Channel:       t.plan.GetChannel(),
+		Type:          t.plan.GetType(),
 	}
 
 	mlog.Info(ctx, "L0 compaction finished", mlog.Duration("elapse", t.tr.ElapseSpan()))
@@ -329,6 +345,12 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 			for _, group := range hits {
 				for j, hit := range group.Segment2Hits[id] {
 					if hit {
+						if c := t.plan.GetCoverage(); c != nil {
+							ts := batch.Tss[group.StartIdx+j]
+							if ts <= c.GetStarts()[id] || ts > c.GetThrough() {
+								continue
+							}
+						}
 						rows = append(rows, group.StartIdx+j)
 					}
 				}
@@ -359,6 +381,11 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 	for i := range outputs {
 		target := &outputs[i]
 		if target.result == nil {
+			// An explicit zero-hit result certifies that the full interval
+			// was scanned. Leave the writer nil to avoid empty delta files.
+			if t.plan.GetCoverage() != nil {
+				results = append(results, &datapb.CompactionSegment{SegmentID: target.input.GetSegmentID(), Channel: t.plan.GetChannel()})
+			}
 			continue
 		}
 		if err := ctx.Err(); err != nil {
