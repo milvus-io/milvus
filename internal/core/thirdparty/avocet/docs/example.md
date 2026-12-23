@@ -1,11 +1,11 @@
 # Build, save and query an integer index
 
 Which rows of `[7, 42, 7, 9]` satisfy `value IN (7, 9)`? We will build an
-inverted index, discard the builder and its result, then answer the question
+inverted index, discard the writer and its result, then answer the question
 from the saved bytes. Rows 0, 2 and 3 should match.
 
 ```text
-Arrow rows → builder → BuildResult → WriteTo → one file + properties
+Arrow rows → writer → BuildResult → WriteTo → one file + properties
                                                      ↓
 hits or count ← Searcher ← Index ← Open ← admission
 ```
@@ -22,9 +22,9 @@ and propagate its status.
 
 ## 1. Build from Arrow rows
 
-The builder borrows each batch during `AddRows`. Set `row_count` to the
+The writer borrows each batch during `AddRows`. Set `row_count` to the
 total across all batches. A successful [`Finish`](api.md#finish) consumes
-the builder.
+the writer.
 
 ```cpp
 #include <arrow/api.h>
@@ -41,10 +41,10 @@ using Key = int64_t;
 using Index = avocet::InvertedIndex<Key>;
 
 std::unique_ptr<avocet::BuildResult<Key>> Build(const arrow::Array& rows) {
-    auto builder = Index::Builder::Create(
+    auto writer = Index::Writer::Create(
         {.row_count = static_cast<uint64_t>(rows.length())}).value();
-    builder->AddRows(rows, nullptr).value();
-    return std::move(*builder).Finish(nullptr).value();
+    writer->AddRows(rows, nullptr).value();
+    return std::move(*writer).Finish(nullptr).value();
 }
 ```
 

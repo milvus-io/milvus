@@ -136,7 +136,7 @@ struct SearchCapabilities {
     bool positions = false;
 };
 
-/** @brief Immutable search interface. Builders and persistence belong to
+/** @brief Immutable search interface. Writers and persistence belong to
  * individual index families. Row IDs always refer to the caller's row domain.
  */
 template <ScalarKey Key>
@@ -241,25 +241,25 @@ class BuildResult : public BuildResultBase {
  * Each top-level Arrow element occupies one row, including null and empty rows.
  */
 template <ScalarKey Key>
-class IndexBuilder {
+class IndexWriter {
  public:
-    virtual ~IndexBuilder() = default;
+    virtual ~IndexWriter() = default;
 
-    /** @brief Whether the builder still accepts rows or a finish attempt.
+    /** @brief Whether the writer still accepts rows or a finish attempt.
      * Check after failure. Cancellation can occur before or after dispatch.
      */
     [[nodiscard]] virtual bool
     IsUsable() const noexcept = 0;
 
     /** @brief Borrow the array for this call. A rejected batch leaves the
-     * builder usable. If backend append fails, replay all batches on a new builder.
+     * writer usable. If backend append fails, replay all batches on a new writer.
      */
     [[nodiscard]] virtual Result<void>
     AddRows(const arrow::Array& rows, milvus::OpContext* context) noexcept = 0;
 
     /** @brief Finalize exactly BuildConfig::row_count rows and return the build.
      * Call on an rvalue. Missing rows or cancellation before dispatch leave
-     * the builder usable. Dispatch consumes it even if finalization fails.
+     * the writer usable. Dispatch consumes it even if finalization fails.
      */
     [[nodiscard]] virtual Result<std::unique_ptr<BuildResult<Key>>>
     Finish(milvus::OpContext* context) && noexcept = 0;
@@ -272,15 +272,15 @@ class IndexBuilder {
 template <class I, class Key>
 concept IndexContract =
     ScalarKey<Key> && std::derived_from<I, Index<Key>> &&
-    std::derived_from<typename I::Builder, IndexBuilder<Key>> &&
+    std::derived_from<typename I::Writer, IndexWriter<Key>> &&
     std::derived_from<typename I::BuildResult, BuildResult<Key>> &&
     std::derived_from<typename I::Searcher, Searcher<Key>> &&
     requires(const BuildConfig& config) {
         typename I::Source;
         {
-            I::Builder::Create(config)
+            I::Writer::Create(config)
         } noexcept
-            -> std::same_as<Result<std::unique_ptr<typename I::Builder>>>;
+            -> std::same_as<Result<std::unique_ptr<typename I::Writer>>>;
     };
 
 /** @brief Estimate without I/O and support both synchronous and asynchronous

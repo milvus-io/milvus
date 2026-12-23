@@ -26,7 +26,7 @@ class Backend {
  public:
     virtual ~Backend() = default;
 
-    [[nodiscard]] virtual std::unique_ptr<InvertedIndexBuilder<Key>>
+    [[nodiscard]] virtual std::unique_ptr<InvertedIndexWriter<Key>>
     CreateBuilder(const BuildConfig& config) const = 0;
 
     [[nodiscard]] virtual bool
@@ -93,7 +93,7 @@ class BuildResult : public avocet::BuildResult<Key> {
     OpenBuilt(milvus::OpContext*) && = 0;
 
  private:
-    friend class InvertedIndexBuilder<Key>;
+    friend class InvertedIndexWriter<Key>;
     friend class BuildSerializer<Key>;
 
     void

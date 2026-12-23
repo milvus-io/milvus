@@ -25,7 +25,7 @@ using Properties = std::unordered_map<std::string, std::string>;
 /** @brief Row domain, indexing requirements and host execution resources.
  * A backend must honor the requested semantics or reject them. Dictionary
  * formats, block sizes, spill strategies, concurrency and backend-specific
- * budgets belong in options. The builder forwards them unchanged.
+ * budgets belong in options. The writer forwards them unchanged.
  */
 struct BuildConfig {
     // The inverted family accepts 0 through 2^32 rows (uint32_t row IDs).

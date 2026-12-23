@@ -24,7 +24,7 @@ class BuildResult;
 template <ScalarKey Key>
 class InvertedIndex;
 template <ScalarKey Key>
-class InvertedIndexBuilder;
+class InvertedIndexWriter;
 
 /** @brief Request state that pins its inverted index through destruction.
  * Backends implement DoSearch for bitmaps and may add DoCount for counts.
@@ -48,7 +48,7 @@ template <ScalarKey Key>
 class InvertedIndex : public Index<Key>,
                       public std::enable_shared_from_this<InvertedIndex<Key>> {
  public:
-    using Builder = InvertedIndexBuilder<Key>;
+    using Writer = InvertedIndexWriter<Key>;
     using BuildResult = avocet::BuildResult<Key>;
     using Searcher = InvertedSearcher<Key>;
     using Source = IndexFile;
@@ -105,12 +105,12 @@ class InvertedIndex : public Index<Key>,
 
 /** @brief Sequential row ingestion with shared validation and recovery rules. */
 template <ScalarKey Key>
-class InvertedIndexBuilder : public IndexBuilder<Key> {
+class InvertedIndexWriter : public IndexWriter<Key> {
  public:
     /** @brief Borrow config during creation. Only Utf8 supports positions. */
-    [[nodiscard]] static Result<std::unique_ptr<InvertedIndexBuilder>>
+    [[nodiscard]] static Result<std::unique_ptr<InvertedIndexWriter>>
     Create(const BuildConfig& config) noexcept;
-    ~InvertedIndexBuilder() override;
+    ~InvertedIndexWriter() override;
 
     [[nodiscard]] bool
     IsUsable() const noexcept final {
@@ -129,8 +129,8 @@ class InvertedIndexBuilder : public IndexBuilder<Key> {
      * Sliced arrays are accepted. Successful calls append consecutive row IDs.
      * All buffers, including nested fields, must be CPU-accessible. The backend
      * must retain or copy data it needs after this synchronous call.
-     * Preflight failures leave the builder usable. If backend append fails,
-     * discard the builder and replay all batches with a new one.
+     * Preflight failures leave the writer usable. If backend append fails,
+     * discard the writer and replay all batches with a new one.
      */
     [[nodiscard]] Result<void>
     AddRows(const arrow::Array& rows,
@@ -142,8 +142,8 @@ class InvertedIndexBuilder : public IndexBuilder<Key> {
  protected:
     // Forward the requested row count and position mode. Create verifies
     // the row domain before dispatch and attaches optional validity.
-    InvertedIndexBuilder(uint64_t row_count, bool with_positions);
-    // A throw from either hook invalidates the builder.
+    InvertedIndexWriter(uint64_t row_count, bool with_positions);
+    // A throw from either hook invalidates the writer.
     virtual void
     DoAddRows(const arrow::Array& rows, milvus::OpContext* context) = 0;
     virtual std::unique_ptr<inverted::BuildResult<Key>>

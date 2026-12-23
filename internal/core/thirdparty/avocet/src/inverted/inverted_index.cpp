@@ -227,7 +227,7 @@ ValidateKeys(const arrow::Array& values, milvus::OpContext* context) {
     if (!AcceptsKeyType<Key>(values.type_id()))
         throw milvus::SegcoreError(
             milvus::InvalidParameter,
-            "Avocet Arrow key type differs from builder key type");
+            "Avocet Arrow key type differs from writer key type");
     ValidateFlat(values, context);
 }
 
@@ -647,8 +647,8 @@ InvertedIndex<Key>::CreateSearcher(milvus::OpContext* context,
 }
 
 template <ScalarKey Key>
-Result<std::unique_ptr<InvertedIndexBuilder<Key>>>
-InvertedIndexBuilder<Key>::Create(const BuildConfig& config) noexcept {
+Result<std::unique_ptr<InvertedIndexWriter<Key>>>
+InvertedIndexWriter<Key>::Create(const BuildConfig& config) noexcept {
     return avocet::internal::Capture([&] {
         if (config.row_count > (uint64_t{1} << 32))
             throw milvus::SegcoreError(milvus::InvalidParameter,
@@ -658,36 +658,36 @@ InvertedIndexBuilder<Key>::Create(const BuildConfig& config) noexcept {
                                        "Avocet positions require Utf8 keys");
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
-        auto builder = backend->CreateBuilder(config);
-        if (!builder)
-            InvalidState("Avocet backend returned a null builder");
-        if (builder->remaining_rows_ != config.row_count ||
-            builder->with_positions_ != config.with_positions)
+        auto writer = backend->CreateBuilder(config);
+        if (!writer)
+            InvalidState("Avocet backend returned a null writer");
+        if (writer->remaining_rows_ != config.row_count ||
+            writer->with_positions_ != config.with_positions)
             InvalidState("Avocet backend changed the requested row domain");
         if (config.store_validity)
-            builder->validity_ =
+            writer->validity_ =
                 std::make_unique<avocet::internal::RowValidity>(
                     config.row_count);
-        return builder;
+        return writer;
     });
 }
 
 template <ScalarKey Key>
-InvertedIndexBuilder<Key>::InvertedIndexBuilder(uint64_t row_count,
+InvertedIndexWriter<Key>::InvertedIndexWriter(uint64_t row_count,
                                                 bool with_positions)
     : remaining_rows_(row_count), with_positions_(with_positions) {
 }
 
 template <ScalarKey Key>
-InvertedIndexBuilder<Key>::~InvertedIndexBuilder() = default;
+InvertedIndexWriter<Key>::~InvertedIndexWriter() = default;
 
 template <ScalarKey Key>
 Result<void>
-InvertedIndexBuilder<Key>::AddRows(const arrow::Array& rows,
+InvertedIndexWriter<Key>::AddRows(const arrow::Array& rows,
                                    milvus::OpContext* context) noexcept {
     return avocet::internal::Capture([&] {
         if (!usable_)
-            InvalidState("Avocet index builder has already been consumed");
+            InvalidState("Avocet index writer has already been consumed");
         internal::CheckCancelled(context);
         if (rows.length() < 0)
             throw milvus::SegcoreError(milvus::InvalidParameter,
@@ -716,11 +716,11 @@ InvertedIndexBuilder<Key>::AddRows(const arrow::Array& rows,
 
 template <ScalarKey Key>
 Result<std::unique_ptr<BuildResult<Key>>>
-InvertedIndexBuilder<Key>::Finish(milvus::OpContext* context) && noexcept {
+InvertedIndexWriter<Key>::Finish(milvus::OpContext* context) && noexcept {
     return avocet::internal::Capture([&]()
                                          -> std::unique_ptr<BuildResult<Key>> {
         if (!usable_)
-            InvalidState("Avocet index builder has already been consumed");
+            InvalidState("Avocet index writer has already been consumed");
         internal::CheckCancelled(context);
         if (remaining_rows_ != 0)
             throw milvus::SegcoreError(
@@ -782,7 +782,7 @@ InvertedIndex<Key>::OpenAsync(Source input,
 
 #define AVOCET_INSTANTIATE_INDEX(Key)                       \
     template class InvertedIndex<Key>;                      \
-    template class InvertedIndexBuilder<Key>;               \
+    template class InvertedIndexWriter<Key>;               \
     template class inverted::Backend<Key>;                  \
     template class inverted::BuildResult<Key>;              \
     static_assert(IndexContract<InvertedIndex<Key>, Key> && \

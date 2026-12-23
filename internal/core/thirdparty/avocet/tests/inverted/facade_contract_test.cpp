@@ -39,7 +39,7 @@ static_assert(
     std::derived_from<inverted::BuildResult<int64_t>, Family::BuildResult>);
 static_assert(!std::copy_constructible<FileKey>);
 static_assert(std::is_abstract_v<avocet::Index<int64_t>>);
-static_assert(std::is_abstract_v<IndexBuilder<int64_t>>);
+static_assert(std::is_abstract_v<IndexWriter<int64_t>>);
 static_assert(std::is_abstract_v<avocet::BuildResult<int64_t>>);
 static_assert(std::is_abstract_v<Searcher<int64_t>>);
 
@@ -47,7 +47,7 @@ struct WrongSearcher : Family {
     using Searcher = InvertedSearcher<int32_t>;
 };
 struct MissingFactory : Family {
-    struct Builder : IndexBuilder<int64_t> {};
+    struct Writer : IndexWriter<int64_t> {};
 };
 struct WrongOpen : Family {
     static Result<std::shared_ptr<avocet::Index<int64_t>>>
@@ -69,7 +69,7 @@ struct WrongAsync : SyncOnly {
     OpenAsync(Source, LoadConfig, milvus::OpContext*);
 };
 struct MissingSource : avocet::Index<int64_t> {
-    using Builder = Family::Builder;
+    using Writer = Family::Writer;
     using BuildResult = Family::BuildResult;
     using Searcher = Family::Searcher;
 };
@@ -261,10 +261,10 @@ TEST(AvocetBuildResult, SerializationGuardsReleaseOnFailure) {
 }
 
 template <ScalarKey Key>
-class Builder final : public InvertedIndexBuilder<Key> {
+class Builder final : public InvertedIndexWriter<Key> {
  public:
     Builder(const BuildConfig& config, State& state)
-        : InvertedIndexBuilder<Key>(config.row_count, config.with_positions),
+        : InvertedIndexWriter<Key>(config.row_count, config.with_positions),
           state_(state) {
     }
 
@@ -334,7 +334,7 @@ class RecordingBackend final : public inverted::Backend<Key> {
         : state_(std::move(state)) {
     }
 
-    std::unique_ptr<InvertedIndexBuilder<Key>>
+    std::unique_ptr<InvertedIndexWriter<Key>>
     CreateBuilder(const BuildConfig& config) const override {
         state_->calls.push_back("builder");
         state_->build = config.options;
@@ -484,7 +484,7 @@ class DeviceBuffer final : public arrow::Buffer {
 
 void
 CheckDeviceBuffers(const Properties& options, State& state) {
-    auto builder = InvertedIndexBuilder<Utf8>::Create({.row_count = 2,
+    auto builder = InvertedIndexWriter<Utf8>::Create({.row_count = 2,
                                                        .with_positions = true,
                                                        .store_validity = true,
                                                        .options = options})
@@ -519,7 +519,7 @@ CheckAppendFailures(const Properties& options, State& state) {
     const auto rows = Array<arrow::Int64Builder, int64_t>({7, 9});
     for (bool validity : {false, true}) {
         for (bool cancel : {false, true}) {
-            auto builder = InvertedIndexBuilder<int64_t>::Create(
+            auto builder = InvertedIndexWriter<int64_t>::Create(
                                {.row_count = 2,
                                 .store_validity = validity,
                                 .options = options})
@@ -545,7 +545,7 @@ CheckAppendFailures(const Properties& options, State& state) {
     }
 
     auto builder =
-        InvertedIndexBuilder<int64_t>::Create(
+        InvertedIndexWriter<int64_t>::Create(
             {.row_count = 2, .store_validity = true, .options = options})
             .value();
     builder->AddRows(*rows->Slice(0, 1), nullptr).value();
@@ -612,20 +612,20 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                                      {"private_key", "value"}};
     for (bool validity : {false, true}) {
         auto too_many =
-            Family::Builder::Create({.row_count = (uint64_t{1} << 32) + 1,
+            Family::Writer::Create({.row_count = (uint64_t{1} << 32) + 1,
                                      .store_validity = validity,
                                      .options = options});
         ASSERT_FALSE(too_many);
         EXPECT_EQ(too_many.error().Code(), ErrorCode::InvalidParameter);
     }
     EXPECT_TRUE(state->calls.empty());
-    auto builder = InvertedIndexBuilder<int64_t>::Create(
+    auto builder = InvertedIndexWriter<int64_t>::Create(
                        {.row_count = 2, .options = options})
                        .value();
     EXPECT_EQ(state->build, options);
-    EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create({.row_count = 0})));
+    EXPECT_FALSE((InvertedIndexWriter<int64_t>::Create({.row_count = 0})));
     EXPECT_FALSE(inverted::RegisterBackend<int64_t>("late", backend));
-    EXPECT_FALSE((InvertedIndexBuilder<int64_t>::Create(
+    EXPECT_FALSE((InvertedIndexWriter<int64_t>::Create(
         {.row_count = 0, .options = {{"inverted_backend", "unknown"}}})));
 
     const std::array<int64_t, 2> keys{7, 9};
@@ -765,7 +765,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                                         "search"}));
 
     const auto make_view = [&] {
-        auto next = InvertedIndexBuilder<int64_t>::Create(
+        auto next = InvertedIndexWriter<int64_t>::Create(
                         {.row_count = 0, .options = options})
                         .value();
         auto built = std::move(*next).Finish(nullptr).value();
@@ -800,7 +800,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
 
     const Properties empty_selector{{"inverted_backend", ""}};
     const auto before_config = state->calls;
-    expect_code(InvertedIndexBuilder<int64_t>::Create(
+    expect_code(InvertedIndexWriter<int64_t>::Create(
                     {.row_count = 0, .options = empty_selector}),
                 milvus::ConfigInvalid);
     LoadConfig load;
@@ -821,11 +821,11 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     EXPECT_EQ(state->calls, before_config);
 
     state->null_builder = true;
-    expect_code(Family::Builder::Create({.row_count = 0, .options = options}),
+    expect_code(Family::Writer::Create({.row_count = 0, .options = options}),
                 milvus::UnexpectedError);
     state->null_builder = false;
     state->wrong_rows = true;
-    expect_code(Family::Builder::Create({.row_count = 0, .options = options}),
+    expect_code(Family::Writer::Create({.row_count = 0, .options = options}),
                 milvus::UnexpectedError);
     state->wrong_rows = false;
 
@@ -834,15 +834,15 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                                {"inverted_backend", "contract-test"},
                                {"component_option", "opaque"}};
     const Properties long_id{{"inverted_backend", long_name}};
-    EXPECT_TRUE(Family::Builder::Create({.row_count = 0, .options = long_id}));
+    EXPECT_TRUE(Family::Writer::Create({.row_count = 0, .options = long_id}));
     CheckAppendFailures(options, *state);
 
-    auto selected = InvertedIndexBuilder<int64_t>::Create(
+    auto selected = InvertedIndexWriter<int64_t>::Create(
                         {.row_count = 0, .options = selection})
                         .value();
     EXPECT_EQ(state->build, selection);
 
-    auto validated = InvertedIndexBuilder<int64_t>::Create(
+    auto validated = InvertedIndexWriter<int64_t>::Create(
                          {.row_count = 7, .options = options})
                          .value();
     const auto wrong = Array<arrow::Int32Builder, int32_t>({7, 9});
@@ -1006,11 +1006,11 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     // Validity is emitted by the family before the backend payload.
     for (bool validity : {false, true}) {
         auto concrete =
-            InvertedIndexBuilder<int64_t>::Create({.row_count = 2,
+            InvertedIndexWriter<int64_t>::Create({.row_count = 2,
                                                    .store_validity = validity,
                                                    .options = options})
                 .value();
-        IndexBuilder<int64_t>& input = *concrete;
+        IndexWriter<int64_t>& input = *concrete;
         input.AddRows(*rows->Slice(0, 1), nullptr).value();
         const auto calls = state->calls;
         expect_code(input.AddRows(*rows, nullptr), milvus::InvalidParameter);
@@ -1069,7 +1069,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     // A backend that only consumes keys can still expose row validity.
     {
         auto tracking =
-            InvertedIndexBuilder<int64_t>::Create(
+            InvertedIndexWriter<int64_t>::Create(
                 {.row_count = 4, .store_validity = true, .options = options})
                 .value();
         tracking->AddRows(*slice, nullptr).value();
@@ -1097,7 +1097,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     for (bool return_null : {false, true}) {
         state->fail_finish = !return_null;
         state->null_finish = return_null;
-        auto failing = InvertedIndexBuilder<int64_t>::Create(
+        auto failing = InvertedIndexWriter<int64_t>::Create(
                            {.row_count = 0, .options = options})
                            .value();
         expect_code(std::move(*failing).Finish(nullptr),
@@ -1115,7 +1115,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     // The same validity bitmap constrains saved metadata and a direct transfer.
     {
         auto builder =
-            Family::Builder::Create(
+            Family::Writer::Create(
                 {.row_count = 0, .store_validity = true, .options = options})
                 .value();
         auto built = std::move(*builder).Finish(nullptr).value();
@@ -1130,7 +1130,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     }
 
     for (bool return_null : {false, true}) {
-        auto next = InvertedIndexBuilder<int64_t>::Create(
+        auto next = InvertedIndexWriter<int64_t>::Create(
                         {.row_count = 0, .options = options})
                         .value();
         auto built = std::move(*next).Finish(nullptr).value();
@@ -1160,7 +1160,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     for (bool positioned : {false, true}) {
         const uint64_t count = positioned ? 11 : 3;
         auto source =
-            InvertedIndexBuilder<Utf8>::Create({.row_count = count,
+            InvertedIndexWriter<Utf8>::Create({.row_count = count,
                                                 .with_positions = positioned,
                                                 .options = options})
                 .value();
@@ -1210,7 +1210,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     }
 
     auto text =
-        InvertedIndexBuilder<Utf8>::Create({.row_count = 4, .options = options})
+        InvertedIndexWriter<Utf8>::Create({.row_count = 4, .options = options})
             .value();
     auto large_strings =
         Array<arrow::LargeStringBuilder, std::string>({"中文", ""});
@@ -1240,7 +1240,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
 
     const auto check_slice = [&](const arrow::Array& input, bool positioned) {
         auto sliced =
-            InvertedIndexBuilder<Utf8>::Create({.row_count = 2,
+            InvertedIndexWriter<Utf8>::Create({.row_count = 2,
                                                 .with_positions = positioned,
                                                 .options = options})
                 .value();
@@ -1258,7 +1258,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     check_slice(*mixed_positioned, true);
 
     expect_code(
-        InvertedIndexBuilder<int64_t>::Create(
+        InvertedIndexWriter<int64_t>::Create(
             {.row_count = 0, .with_positions = true, .options = options}),
         milvus::InvalidParameter);
 }
@@ -1270,14 +1270,14 @@ CheckScalarInput(Value value) {
     inverted::RegisterBackend<Key>(
         "default", std::make_shared<RecordingBackend<Key>>(state))
         .value();
-    auto builder = InvertedIndexBuilder<Key>::Create({.row_count = 1}).value();
+    auto builder = InvertedIndexWriter<Key>::Create({.row_count = 1}).value();
     auto rows = Array<ArrowBuilder, Value>({value});
     builder->AddRows(*rows, nullptr).value();
     EXPECT_EQ(state->last_rows, rows->data());
     auto built = std::move(*builder).Finish(nullptr).value();
     EXPECT_TRUE(InvertedIndex<Key>::EstimateResources(
         avocet::test::DescribeBuild(*built).value(), {}));
-    EXPECT_FALSE((InvertedIndexBuilder<Key>::Create(
+    EXPECT_FALSE((InvertedIndexWriter<Key>::Create(
         {.row_count = 1, .options = {{"inverted_backend", "missing"}}})));
 }
 
@@ -1290,7 +1290,7 @@ TEST(AvocetArrowInput, ScalarTypesAndDefaultBackend) {
     CheckScalarInput<double, arrow::DoubleBuilder>(2.5);
     CheckScalarInput<Bytes, arrow::BinaryBuilder>(std::string("a\0b", 3));
 
-    auto bytes = InvertedIndexBuilder<Bytes>::Create({.row_count = 2}).value();
+    auto bytes = InvertedIndexWriter<Bytes>::Create({.row_count = 2}).value();
     auto large = Array<arrow::LargeBinaryBuilder, std::string>(
         {std::string(1, char(0xff))});
     EXPECT_NO_THROW(bytes->AddRows(*large, nullptr).value());

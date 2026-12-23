@@ -28,7 +28,7 @@ Registration belongs to the library.
 | Use Avocet directly | [Build, save, reopen and query four integers](docs/example.md) |
 | Write and load an encrypted file | [Key ownership](docs/api.md#filekey) and [Milvus adapter](docs/milvus.md#2-write-one-index-file) |
 | Adapt Avocet to Milvus | [From a sealed text build to a request reader](docs/milvus.md) |
-| Build an index or recover from a failed batch | [Build API](docs/api.md#indexbuilder) and [recovery table](docs/api.md#failure-recovery) |
+| Build an index or recover from a failed batch | [Build API](docs/api.md#indexwriter) and [recovery table](docs/api.md#failure-recovery) |
 | Plan a query and manage request state | [Search API](docs/api.md#index) and [async lifetimes](docs/api.md#searchasync) |
 | Understand the internal implementation | [Backend interfaces and registration](../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md#internal-inverted-backends) |
 | Understand the design | [Lifecycle and ownership](../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md) |

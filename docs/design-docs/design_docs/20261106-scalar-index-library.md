@@ -13,14 +13,14 @@ Existing Milvus index selection and Tantivy readers are unchanged.
 
 ## Index families and backend selection
 
-The host chooses a family by calling its builder or `Open` function. Within
+The host chooses a family by calling its writer or `Open` function. Within
 the inverted family, `inverted_backend` selects a registered implementation
 for the key type. Avocet has no registry of index families.
 
 ```text
 Shared interface        Inverted family                   Backend supplies
 ──────────────────      ─────────────────────────────     ───────────────────
-IndexBuilder<Key> ◄──── InvertedIndexBuilder<Key> ◄────── row encoder
+IndexWriter<Key>  ◄──── InvertedIndexWriter<Key> ◄─────── row encoder
 BuildResult<Key>  ◄──── inverted::BuildResult<Key> ◄───── encoded components
 Index<Key>        ◄──── InvertedIndex<Key> ◄───────────── immutable readers
 Searcher<Key>     ◄──── InvertedSearcher<Key> ◄────────── request executor
@@ -51,7 +51,7 @@ selects a compatible combination of readers and writers.
 Arrow batches
       │ AddRows
       ▼
-IndexBuilder<Key> ── Finish ──► BuildResult<Key> ── IntoIndex ──┐
+IndexWriter<Key> ─── Finish ──► BuildResult<Key> ── IntoIndex ──┐
                                        │                        │
                                WriteTo(stream, ctx, key)        │
                                        ▼                        ▼
@@ -64,17 +64,17 @@ IndexBuilder<Key> ── Finish ──► BuildResult<Key> ── IntoIndex ─�
                                                    caller bitmap or hit count
 ```
 
-### Who creates the builder?
+### Who creates the writer?
 
 The host resolves the family and key type. For an inverted index over
-64-bit integers it calls `InvertedIndex<int64_t>::Builder::Create(config)`.
-The returned `unique_ptr` owns the builder. Shared code can borrow it
-as an `IndexBuilder<int64_t>&`. The key type stays fixed through
+64-bit integers it calls `InvertedIndex<int64_t>::Writer::Create(config)`.
+The returned `unique_ptr` owns the writer. Shared code can borrow it
+as an `IndexWriter<int64_t>&`. The key type stays fixed through
 `Finish`, `IntoIndex` and `Search`.
 
 If the host receives a family name at runtime, it dispatches to the
-corresponding builder or `Open` function. For example, an n-gram adapter can pass
-`index_type=NGRAM` through to an inverted builder. Only `inverted_backend`
+corresponding writer or `Open` function. For example, an n-gram adapter can pass
+`index_type=NGRAM` through to an inverted writer. Only `inverted_backend`
 selects the backend within that family.
 
 ### How do I get a searchable index?
@@ -133,14 +133,14 @@ associates four names with `InvertedIndex<Key>`.
 
 | Name | Type | Lifetime |
 | --- | --- | --- |
-| `Builder` | `InvertedIndexBuilder<Key>` | Exclusive, through `Finish` |
+| `Writer` | `InvertedIndexWriter<Key>` | Exclusive, through `Finish` |
 | `BuildResult` | `avocet::BuildResult<Key>` | Exclusive, through writes and optional `IntoIndex` |
 | `Searcher` | `InvertedSearcher<Key>` | Exclusive to a request, pins the index |
 | `Source` | `IndexFile` | Moved into open |
 
 The [C++20 contracts](../../../internal/core/thirdparty/avocet/include/avocet/index.h)
 are checked for each supported key. `IndexContract` checks public inheritance,
-the four names and the builder factory. `LoadableIndex` requires
+the four names and the writer factory. `LoadableIndex` requires
 `EstimateResources`, `Open` and `OpenAsync`. Both open methods accept the
 family's source and return the same concrete family type. Check both concepts
 when instantiating each supported key. The [application tests](../../../internal/core/thirdparty/avocet/tests/result_test.cpp)
@@ -184,11 +184,11 @@ its destructor will not run at process exit.
 
 `CreateBuilder` and `Open` return the backend's concrete family objects.
 The family owns validation and the optional row bitmap. It moves the
-bitmap from builder to result to index and verifies the row count.
+bitmap from writer to result to index and verifies the row count.
 
 | Family class | Backend hooks |
 | --- | --- |
-| `InvertedIndexBuilder` | `DoAddRows` appends validated rows. `DoFinish` produces the completed result. |
+| `InvertedIndexWriter` | `DoAddRows` appends validated rows. `DoFinish` produces the completed result. |
 | [`inverted::BuildResult`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h) | `PayloadBytes` reports memory use. `WritePayload` emits the components and `Describe` supplies their metadata. `OpenBuilt` transfers the payload to an index. |
 | `InvertedIndex` | `Count`, `TermCount` and `Caps` describe the artifact. `DoCreateSearcher` binds request state. |
 | `InvertedSearcher` | `DoSearch` runs a query. `DoCount` returns the number of matching rows. Override `DoSearchAsync` and `DoCountAsync` for reads that suspend. |
@@ -226,10 +226,10 @@ Two examples illustrate the boundary.
 
 ## Failure boundaries
 
-An Arrow validation failure leaves the builder usable. Once a backend
+An Arrow validation failure leaves the writer usable. Once a backend
 starts appending, it can fail after accepting a prefix. Avocet invalidates
-the builder in that case so retrying a batch cannot duplicate rows.
-The host must replay all batches on a new builder.
+the writer in that case so retrying a batch cannot duplicate rows.
+The host must replay all batches on a new writer.
 
 Cancellation can happen on either side of that boundary. Check
 `IsUsable()` before retrying. The same rule applies to the one-shot
@@ -247,7 +247,7 @@ separates file ownership from index layout.
 | Avocet | Write the file, resolve ranges, authenticate encrypted reads and schedule only the data the selected readers need. |
 | Backend | Encode dictionary, postings and optional positions. Read logical byte ranges independent of their physical location. |
 
-The builder needs no key to ingest rows. The publisher supplies a resolved
+The writer needs no key to ingest rows. The publisher supplies a resolved
 file key to `WriteTo`. The loader supplies a key for the same version to
 `Open` through `IndexFile`. An absent key explicitly requests plaintext.
 Failure to obtain a required key aborts the operation. The service owns

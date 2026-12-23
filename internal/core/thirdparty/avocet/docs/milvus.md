@@ -41,7 +41,7 @@ encryption. An `IIndexReaderBase` serves a query against a pinned version.
 
 | Milvus contract | Avocet state or operation | Lifetime |
 | --- | --- | --- |
-| [`IArtifactBuilder<Input>`](../../../src/index/contracts/build/IArtifactBuilder.h) | `InvertedIndexBuilder<Utf8>` | One build |
+| [`IArtifactBuilder<Input>`](../../../src/index/contracts/build/IArtifactBuilder.h) | `InvertedIndexWriter<Utf8>` | One build |
 | [`storage::Artifact`](../../../src/storage/artifact/Artifact.h) | `BuildResult<Utf8>` | Through serialization and retries |
 | [`IndexLoader`](../../../src/index/IndexLoader.h) | Index file and load config | One index construction |
 | [`IIndex`](../../../src/index/contracts/IIndex.h) | Cache slot for the shared Avocet index | One published version |
@@ -96,22 +96,22 @@ using Inverted = avocet::InvertedIndex<Text>;
 avocet::Result<std::unique_ptr<avocet::BuildResult<Text>>>
 BuildTokens(const arrow::Array& tokens, avocet::Properties options,
             milvus::OpContext* ctx) {
-    auto created = Inverted::Builder::Create(
+    auto created = Inverted::Writer::Create(
         {.row_count = static_cast<uint64_t>(tokens.length()),
          .with_positions = true,
          .store_validity = true,
          .options = std::move(options)});
     if (!created)
         return folly::makeUnexpected(std::move(created).error());
-    auto builder = std::move(created).value();
-    auto added = builder->AddRows(tokens, ctx);
+    auto writer = std::move(created).value();
+    auto added = writer->AddRows(tokens, ctx);
     if (!added)
         return folly::makeUnexpected(std::move(added).error());
-    return std::move(*builder).Finish(ctx);
+    return std::move(*writer).Finish(ctx);
 }
 ```
 
-For multiple batches, create one builder with the total row count, call
+For multiple batches, create one writer with the total row count, call
 `AddRows` per batch and finish once. Move the returned
 `unique_ptr<BuildResult<Text>>` into the adapter that implements
 `storage::Artifact` and return the artifact to the session.
