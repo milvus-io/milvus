@@ -496,6 +496,10 @@ func TestPlanHedgeFailurePriority(t *testing.T) {
 				require.False(t, retry.extraUsed)
 				key := hedgeKey{channel: query.VChannel, op: "plan_query", consistency: query.Req.ConsistencyLevel}
 				stats := client.hedging.bucket(key).keys[key]
+				if isQueryInputError(tc.want) {
+					require.Nil(t, stats)
+					return
+				}
 				require.NotNil(t, stats)
 				require.Empty(t, stats.samples.ring)
 				require.Equal(t, 1, stats.outcomes.count)
