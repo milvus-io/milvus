@@ -43,6 +43,7 @@ type database struct {
 
 	writes   chan writeRequest
 	closed   chan error
+	stalled  chan struct{} // holds one token while Pebble is waiting for write space
 	failOnce sync.Once
 	failed   chan struct{}
 	err      error // published by closing failed
@@ -109,13 +110,30 @@ func openDatabase(root string, nodeID int64, opts *pebble.Options) (*database, e
 	opts.Levels = []pebble.LevelOptions{{FilterPolicy: bloom.FilterPolicy(10), FilterType: pebble.TableFilter}}
 	opts.FlushDelayDeleteRange = time.Minute
 	d := &database{
-		dir:    dir,
-		lock:   lock,
-		writes: make(chan writeRequest),
-		closed: make(chan error, 1),
-		failed: make(chan struct{}),
+		dir:     dir,
+		lock:    lock,
+		writes:  make(chan writeRequest),
+		closed:  make(chan error, 1),
+		stalled: make(chan struct{}, 1),
+		failed:  make(chan struct{}),
 	}
-	opts.AddEventListener(pebble.EventListener{BackgroundError: d.fail})
+	opts.AddEventListener(pebble.EventListener{
+		BackgroundError: d.fail,
+		// Pebble serializes stall events under the commit lock. Close may
+		// already have consumed the token while the writer was stalled.
+		WriteStallBegin: func(pebble.WriteStallBeginInfo) {
+			select {
+			case d.stalled <- struct{}{}:
+			default:
+			}
+		},
+		WriteStallEnd: func() {
+			select {
+			case <-d.stalled:
+			default:
+			}
+		},
+	})
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		_ = lock.Close()
@@ -168,12 +186,19 @@ func (d *database) run() {
 
 func (d *database) Close() error {
 	close(d.writes)
+	// A transient background error still allows synchronous cleanup. Only
+	// a failed DB with an active write stall can leave the worker behind.
+	var err error
 	select {
-	case err := <-d.closed:
-		return errors.Join(d.failure(), err)
+	case err = <-d.closed:
 	case <-d.failed:
-		return d.err
+		select {
+		case err = <-d.closed:
+		case <-d.stalled:
+			return d.err
+		}
 	}
+	return errors.Join(d.failure(), err)
 }
 
 // Only reclaim known spill directories for which we can acquire the same
