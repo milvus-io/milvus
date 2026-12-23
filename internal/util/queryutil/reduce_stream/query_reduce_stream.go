@@ -182,6 +182,8 @@ type OrderedReduceStream struct {
 	deduplicatePKs bool                          // Per-vchannel Query: resolve duplicate PK versions by timestamp.
 	outputBuffer   []queryReduceUnit             // Holds an oversize Unit deferred to the next Chunk.
 	seenPKs        map[any]struct{}              // Query ORDER BY: detect duplicate PKs across vchannels.
+	hasLimit       bool                          // Enforces remaining on Proxy plain non-ORDER BY Query.
+	remaining      int64                         // Positive candidate window (rows or elements) when hasLimit is true.
 	orderByLimit   int64                         // Per-vchannel Query ORDER BY: candidate limit after deduplication.
 	outputChunks   []*internalpb.RetrieveResults // Query ORDER BY: sorted Chunks prepared after draining workers.
 	outputIndex    int                           // Index of the next prepared ORDER BY Chunk.
@@ -240,6 +242,9 @@ func NewReduceStream(
 	}
 	if len(stream.orderByFields) > 0 {
 		stream.seenPKs = make(map[any]struct{})
+	} else if request.GetLimit() > 0 {
+		stream.hasLimit = true
+		stream.remaining = request.GetLimit()
 	}
 	return stream, nil
 }
@@ -252,6 +257,7 @@ func NewShardReduceStream(ctx context.Context, request *internalpb.RetrieveReque
 		return nil, err
 	}
 	if ordered, ok := stream.(*OrderedReduceStream); ok {
+		ordered.hasLimit = false
 		if len(ordered.orderByFields) == 0 {
 			ordered.deduplicatePKs = true
 		} else {
@@ -282,7 +288,7 @@ func (s *OrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 	for _, unit := range outputBuffer {
 		outputBytes += unit.byteSize
 	}
-	for s.deduplicatePKs || outputBytes < s.chunkBytes {
+	for s.deduplicatePKs || (outputBytes < s.chunkBytes && (!s.hasLimit || s.remaining > 0)) {
 		readyBuffers, err := s.getReadyBuffers()
 		if err != nil {
 			return nil, s.fail(err)
@@ -392,8 +398,27 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 			return outputBuffer, outputBytes, false, merr.WrapErrServiceInternalMsg("Query child streams are not ordered by primary key")
 		}
 	}
+	if !s.deduplicatePKs && s.seenPKs == nil {
+		// Plain cross-vchannel Query: verify no sibling vchannel head carries
+		// the same PK before emitting, even if this row fills the LIMIT window.
+		for _, candidate := range readyBuffers {
+			if candidate.hasUnit() && queryutil.ComparePK(candidate.front().pk(), unit.pk()) == 0 {
+				return outputBuffer, outputBytes, false, merr.WrapErrDataIntegrityMsg("duplicate PK %v found across Query child streams", unit.pk())
+			}
+		}
+	}
 	s.lastPK = unit.pk()
 	s.hasLastPK = true
+	if s.hasLimit {
+		n := int64(1)
+		if s.elementLevel {
+			n = int64(len(unit.result.GetElementIndices()[unit.rowIndex].GetIndices()))
+		}
+		s.remaining -= n
+		if s.remaining <= 0 {
+			return append(outputBuffer, unit), outputBytes + unitBytes, true, nil
+		}
+	}
 	return append(outputBuffer, unit), outputBytes + unitBytes, false, nil
 }
 

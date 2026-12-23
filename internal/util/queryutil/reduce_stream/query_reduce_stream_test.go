@@ -497,7 +497,7 @@ func TestOrderedReduceStreamMergesChildChunks(t *testing.T) {
 	}}
 	stream, err := NewReduceStream(
 		t.Context(),
-		&internalpb.RetrieveRequest{IsIterator: true, Limit: 5},
+		&internalpb.RetrieveRequest{IsIterator: true, Limit: 6},
 		nil,
 		[]ReduceStream{childA, childB},
 		queryChunkBytes(t, newQueryTestChunk([]int64{1, 2}, []int64{10, 20}), 2),
@@ -1268,4 +1268,68 @@ func TestSplitRetrieveResultRangeSlicesAndClearsSentPointers(t *testing.T) {
 	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, gotIDs)
 	require.Equal(t, []string{"alpha", "beta", "gamma"}, gotStrs)
 	require.Equal(t, [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`), []byte(`{"c":3}`)}, gotJSONs)
+}
+
+func TestOrderedReduceStreamPlainQueryLimitAndDuplicatePKInvariance(t *testing.T) {
+	// Duplicate PK=2 on the LIMIT=2 boundary must fail across both small and large chunkBytes.
+	for _, chunkBytes := range []int{1, 1 << 20} {
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{
+			&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1, 2}, []int64{10, 20})}}},
+			&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{2, 3}, []int64{20, 30})}}},
+		}, chunkBytes)
+		require.NoError(t, err)
+		var gotErr error
+		for {
+			_, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				break
+			}
+			if recvErr != nil {
+				gotErr = recvErr
+				break
+			}
+		}
+		require.ErrorIs(t, gotErr, merr.ErrDataIntegrity, "chunkBytes=%d", chunkBytes)
+		require.NoError(t, stream.Close())
+	}
+
+	// Duplicate PK=3 beyond LIMIT=2 must succeed identically across small and large chunkBytes.
+	for _, chunkBytes := range []int{1, 1 << 20} {
+		childA := &queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1, 3}, []int64{10, 30})}}}
+		childB := &queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{2, 3}, []int64{20, 30})}}}
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{childA, childB}, chunkBytes)
+		require.NoError(t, err)
+		var got []int64
+		for {
+			chunk, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				break
+			}
+			require.NoError(t, recvErr, "chunkBytes=%d", chunkBytes)
+			got = append(got, queryTestIDs(chunk)...)
+		}
+		require.Equal(t, []int64{1, 2}, got, "chunkBytes=%d", chunkBytes)
+		require.Equal(t, 1, childA.closeCount())
+		require.Equal(t, 1, childB.closeCount())
+	}
+
+	// Unlimited plain Query still scans past row 2 and rejects duplicate PK=3.
+	unlimited, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: typeutil.Unlimited}, nil, []ReduceStream{
+		&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1, 3}, []int64{10, 30})}}},
+		&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{2, 3}, []int64{20, 30})}}},
+	}, 1)
+	require.NoError(t, err)
+	var unlimitedErr error
+	for {
+		_, recvErr := unlimited.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			unlimitedErr = recvErr
+			break
+		}
+	}
+	require.ErrorIs(t, unlimitedErr, merr.ErrDataIntegrity)
+	require.NoError(t, unlimited.Close())
 }
