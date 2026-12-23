@@ -539,7 +539,10 @@ func UpdateTieredStorageConfig(params *paramtable.ComponentParam) error {
 }
 
 // Serialize reads with the native apply so a delayed watcher cannot reinstall stale settings.
-var diskFileWriterConfigMu sync.Mutex
+var (
+	diskFileWriterConfigMu sync.Mutex
+	appliedWriterSettings  *paramtable.DiskWriterSettings
+)
 
 func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentParam) error {
 	diskFileWriterConfigMu.Lock()
@@ -562,10 +565,16 @@ func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentP
 		nr_threads:          C.int(cfg.Workers),
 		rate_limiter_config: diskWriteRateLimiterConfig,
 	}
+	if appliedWriterSettings == nil || cfg.Workers != appliedWriterSettings.Workers || cfg.BufferSizeKb != appliedWriterSettings.BufferSizeKb {
+		defer BeginLoadScratchUpdate()()
+	}
 	status := C.InitDiskFileWriterConfig(diskWriteConfig)
 	if err := HandleCStatus(&status, "InitDiskFileWriterConfig failed"); err != nil {
+		// The native pool or buffer may have changed before a later step failed.
+		appliedWriterSettings = nil
 		return err
 	}
+	appliedWriterSettings = &cfg
 	mlog.Info(ctx, "QueryNode applied file writer configuration",
 		mlog.String("mode", cfg.Mode),
 		mlog.Uint64("requestedBufferSizeKiB", cfg.BufferSizeKb),

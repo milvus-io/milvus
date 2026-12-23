@@ -2006,7 +2006,7 @@ func TestGpuIndexRequiresGpuLoadOverride(t *testing.T) {
 							{Key: common.IndexTypeKey, Value: indexType},
 							{Key: "adapt_for_cpu", Value: stored},
 						}
-						require.Equal(t, load == "false", gpuIndexRequiresGpu(indexParams))
+						require.Equal(t, load == "false", loadresource.IndexRequiresGPU(indexParams))
 						require.Equal(t, stored, indexParams[1].Value)
 					})
 				}
@@ -2071,7 +2071,7 @@ func TestGpuIndexRequiresGpu(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.expected, gpuIndexRequiresGpu(test.params))
+			assert.Equal(t, test.expected, loadresource.IndexRequiresGPU(test.params))
 		})
 	}
 
@@ -2092,7 +2092,7 @@ func TestGpuIndexRequiresGpu(t *testing.T) {
 		params.Save(params.KnowhereConfig.Enable.Key, "true")
 		params.Save(adaptKey, "true")
 
-		assert.False(t, gpuIndexRequiresGpu([]*commonpb.KeyValuePair{
+		assert.False(t, loadresource.IndexRequiresGPU([]*commonpb.KeyValuePair{
 			{Key: common.IndexTypeKey, Value: "GPU_CAGRA"},
 		}))
 	})
@@ -2247,7 +2247,7 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 	loadInfo := newLoadInfo()
 
 	binlogs := loadresource.ResolveSegmentEstimateFields(schema, loadInfo)
-	deltaBytes := loadresource.EstimateDeltaLoadingBytes(schema, loadInfo, 1)
+	deltaBytes := loadresource.EstimateDeltaResources(schema, loadInfo, 1, 0).MemoryBytes
 	assert.Empty(t, loadInfo.GetBinlogPaths())
 	assert.Len(t, binlogs, 1)
 	assert.Equal(t, int64(0), binlogs[0].GetFieldID())
@@ -2288,13 +2288,13 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		info := newLoadInfo()
 		info.Stats.LoadResource = nil
 		info.Deltalogs = nil
-		assert.EqualValues(t, 100, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
+		assert.EqualValues(t, 100, loadresource.EstimateDeltaResources(schema, info, 3, 0).MemoryBytes)
 		info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 99}}
-		assert.EqualValues(t, 100, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
+		assert.EqualValues(t, 100, loadresource.EstimateDeltaResources(schema, info, 3, 0).MemoryBytes)
 		info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
 			{MemorySize: 50}, {LogSize: 10},
 		}}}
-		assert.EqualValues(t, 130, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
+		assert.EqualValues(t, 130, loadresource.EstimateDeltaResources(schema, info, 3, 0).MemoryBytes)
 	})
 
 	for name, mutate := range map[string]func(*querypb.SegmentLoadInfo, *schemapb.CollectionSchema){
@@ -2320,7 +2320,7 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 			testSchema := newSchema()
 			mutate(info, testSchema)
 			gotBinlogs := loadresource.ResolveSegmentEstimateFields(testSchema, info)
-			gotDeltaBytes := loadresource.EstimateDeltaLoadingBytes(testSchema, info, 1)
+			gotDeltaBytes := loadresource.EstimateDeltaResources(testSchema, info, 1, 0).MemoryBytes
 			assert.Equal(t, info.GetBinlogPaths(), gotBinlogs)
 			assert.EqualValues(t, 40, gotDeltaBytes)
 		})
@@ -2332,7 +2332,7 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		info.Stats.LoadResource.ColumnGroups = nil
 
 		gotBinlogs := loadresource.ResolveSegmentEstimateFields(schema, info)
-		gotDeltaBytes := loadresource.EstimateDeltaLoadingBytes(schema, info, 1)
+		gotDeltaBytes := loadresource.EstimateDeltaResources(schema, info, 1, 0).MemoryBytes
 		assert.Empty(t, gotBinlogs)
 		assert.EqualValues(t, 100, gotDeltaBytes)
 	})

@@ -29,7 +29,6 @@ import (
 	"io"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -1210,37 +1209,6 @@ func getBinlogDataMemorySize(fieldBinlog *datapb.FieldBinlog) int64 {
 	return fieldSize
 }
 
-func gpuIndexRequiresGpu(indexParams []*commonpb.KeyValuePair) bool {
-	indexParamMap := funcutil.KeyValuePair2Map(indexParams)
-	indexType := indexParamMap[common.IndexTypeKey]
-
-	switch indexType {
-	case "GPU_CAGRA", "GPU_CUVS_CAGRA":
-	case "GPU_BRUTE_FORCE", "GPU_CUVS_BRUTE_FORCE",
-		"GPU_IVF_FLAT", "GPU_CUVS_IVF_FLAT",
-		"GPU_IVF_PQ", "GPU_CUVS_IVF_PQ":
-		return true
-	default:
-		return false
-	}
-
-	err := indexparams.AppendPrepareLoadParams(paramtable.Get(), indexParamMap)
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to append prepare load params for gpu index resource check",
-			mlog.String("indexType", indexType),
-			mlog.Err(err))
-	}
-
-	adaptForCPU, ok := indexParamMap["adapt_for_cpu"]
-	if ok {
-		enabled, err := strconv.ParseBool(adaptForCPU)
-		if err == nil && enabled {
-			return false
-		}
-	}
-	return true
-}
-
 func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresholdPercentage float32) error {
 	if len(fieldGpuMemSizeList) == 0 {
 		return nil
@@ -1291,7 +1259,7 @@ func estimatePlanGPUResources(ctx context.Context, schema *schemapb.CollectionSc
 	var helper *typeutil.SchemaHelper
 	var sizes []uint64
 	for _, index := range info.GetIndexInfos() {
-		if len(index.GetIndexFilePaths()) == 0 || !gpuIndexRequiresGpu(index.GetIndexParams()) {
+		if len(index.GetIndexFilePaths()) == 0 || !loadresource.IndexRequiresGPU(index.GetIndexParams()) {
 			continue
 		}
 		if helper == nil {
