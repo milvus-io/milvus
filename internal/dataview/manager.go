@@ -64,6 +64,7 @@ type Option func(*managerOptions)
 type managerOptions struct {
 	frontierProjector         FrontierProjector
 	pendingTransformProjector PendingTransformProjector
+	rewriteProjector          PendingTransformProjector
 	listedViews               []*viewpb.DataViewOfCollection
 	hasListedViews            bool
 	recoveryConcurrency       int
@@ -79,6 +80,12 @@ func collectOptions(options []Option) managerOptions {
 
 func WithFrontierProjector(project FrontierProjector) Option {
 	return func(o *managerOptions) { o.frontierProjector = project }
+}
+
+// WithRewriteProjector supplies the reservation set only to new publications.
+// Historical versions always recover their own frozen bound.
+func WithRewriteProjector(project PendingTransformProjector) Option {
+	return func(o *managerOptions) { o.rewriteProjector = project }
 }
 
 func WithPendingTransformProjector(project PendingTransformProjector) Option {
@@ -268,6 +275,7 @@ type dataViewManager struct {
 	projector                 Projector
 	frontierProjector         FrontierProjector
 	pendingTransformProjector PendingTransformProjector
+	rewriteProjector          PendingTransformProjector
 	// workerCtx bounds the async Recompute worker's lifetime. NewManager uses
 	// a process-lifetime context; RecoverManager derives it from the caller's
 	// ctx so the worker stops when the coordinator does.
@@ -316,6 +324,7 @@ func newSizedManager(ctx context.Context, catalog metastore.GenericCatalog, proj
 
 		frontierProjector:         opts.frontierProjector,
 		pendingTransformProjector: opts.pendingTransformProjector,
+		rewriteProjector:          opts.rewriteProjector,
 	}
 	m.queue = newDataViewRecomputeQueue(m)
 	return m
@@ -969,6 +978,7 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 			RequiredStreamingVersion:             shard.GetRequiredStreamingVersion(),
 			GrowingTransformStartAfterTimetick:   shard.GetGrowingTransformStartAfterTimetick(),
 			CompactedTransformStartAfterTimetick: shard.GetCompactedTransformStartAfterTimetick(),
+			RewriteTransformStartAfterTimetick:   shard.GetRewriteTransformStartAfterTimetick(),
 			Partitions:                           make([]*api.PartitionDataView, 0, len(shard.GetPartitions())),
 		}
 		for _, partition := range shard.GetPartitions() {

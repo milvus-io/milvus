@@ -187,6 +187,7 @@ func shardDataViewToProto(shard *ShardDataView) *viewpb.DataViewOfShard {
 		RequiredStreamingVersion:             shard.RequiredStreamingVersion,
 		GrowingTransformStartAfterTimetick:   shard.GrowingTransformStartAfterTimetick,
 		CompactedTransformStartAfterTimetick: shard.CompactedTransformStartAfterTimetick,
+		RewriteTransformStartAfterTimetick:   shard.RewriteTransformStartAfterTimetick,
 		Partitions:                           make([]*viewpb.DataViewOfPartition, 0, len(shard.Partitions)),
 	}
 	for _, partition := range shard.Partitions {

@@ -93,6 +93,8 @@ message DataViewOfShard {
     uint64 compacted_transform_start_after_timetick = 4;
     // Collection StreamingVersion of this shard's latest Growing-to-Sealed publication.
     int64 required_streaming_version = 5;
+    // R: minimum frozen input cursor of pending rewrites. Zero means no reservation.
+    uint64 rewrite_transform_start_after_timetick = 6;
 }
 
 message DataViewOfPartition {
