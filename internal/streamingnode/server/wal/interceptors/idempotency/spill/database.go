@@ -26,13 +26,14 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
+	"github.com/cockroachdb/pebble/vfs"
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// The node directory lock outlives Pebble's own db/LOCK. It covers both
-// startup cleanup and removal after the last WAL releases its store.
+// The on-disk node lock covers both startup cleanup and removal after the
+// last WAL releases its store.
 type database struct {
 	*pebble.DB
 	dir  string
@@ -68,7 +69,15 @@ func openDatabase(root string, nodeID int64, opts *pebble.Options) (*database, e
 		_ = lock.Close()
 		return nil, merr.Wrap(err, "clear stale idempotency spill database")
 	}
+	if err := ensureDirectory(dir); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
 	opts.DisableWAL = true
+	// Rotate in-memory manifests sooner than the on-disk default (128 MiB).
+	if opts.MaxManifestFileSize == 0 {
+		opts.MaxManifestFileSize = 1 << 20
+	}
 	opts.Levels = []pebble.LevelOptions{{FilterPolicy: bloom.FilterPolicy(10), FilterType: pebble.TableFilter}}
 	opts.FlushDelayDeleteRange = time.Minute
 	d := &database{
@@ -96,6 +105,8 @@ func openDatabase(root string, nodeID int64, opts *pebble.Options) (*database, e
 			}
 		},
 	})
+	opts.WithFSDefaults() // retain Pebble's disk health checks on SSTs
+	opts.FS = &spillFS{FS: vfs.NewMem(), disk: opts.FS, fail: d.fail}
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		_ = lock.Close()
@@ -113,7 +124,7 @@ func (d *database) fail(err error) {
 		return
 	}
 	d.failOnce.Do(func() {
-		d.err = merr.Wrap(err, "idempotency spill background failure")
+		d.err = merr.Wrap(err, "idempotency spill database failure")
 		close(d.failed)
 	})
 }

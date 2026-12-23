@@ -138,7 +138,9 @@ func TestRestartWithStaleSameTermSST(t *testing.T) {
 	// A second independent owner cannot clear ranges in a locked directory.
 	_, err = new(Pool).Open(root, ch)
 	require.Error(t, err)
-	_, err = new(Pool).Open(filepath.Join(dir, "CURRENT"), ch)
+	invalidRoot := filepath.Join(root, "file")
+	require.NoError(t, os.WriteFile(invalidRoot, nil, 0o600))
+	_, err = new(Pool).Open(invalidRoot, ch)
 	require.Error(t, err)
 }
 
@@ -181,7 +183,9 @@ func TestNodeSpillDirectoryOwnership(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, third.Close())
 	require.NoDirExists(t, second.dir)
-	require.FileExists(t, filepath.Join(first.dir, "CURRENT"))
+	ssts, err := filepath.Glob(filepath.Join(first.dir, "*.sst"))
+	require.NoError(t, err)
+	require.NotEmpty(t, ssts)
 	value, closer, err := first.Get([]byte("live"))
 	require.NoError(t, err)
 	require.Equal(t, "value", string(value))

@@ -425,8 +425,10 @@ owns bundle layouts, credentials and relocation.
 ## StreamingNode idempotency spill
 
 StreamingNode opens Pebble under
-`<localStorage.path>/idempotency_spill/<nodeID>/db/`. The local-only root is
-reserved against ordinary imports. A node claims an empty directory with a
+`<localStorage.path>/idempotency_spill/<nodeID>/db/`. Only SSTs are written
+to `db/`. Pebble's MANIFEST, CURRENT, OPTIONS and internal lock are in memory
+and are recreated on every open. The local-only root is reserved against
+ordinary imports. A node claims an empty directory with a
 `.milvus-idempotency-spill-v1` marker. Leave unmarked nonempty directories
 untouched, including any existing `LOCK` file. Verify the marker before
 locking and again under the lock. Keep the exclusive `LOCK` throughout

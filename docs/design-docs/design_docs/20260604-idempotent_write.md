@@ -292,6 +292,15 @@ hot. A background storage failure wakes all WALs sharing the database and
 makes them unavailable. One database writer owns submitted batches so a WAL
 can stop waiting if a failed flush blocks a commit. The writer closes Pebble
 and releases its directory lock only after the outstanding commit returns.
+The last store waits for this cleanup unless a failure coincides with an
+active write stall.
+
+Only SSTs use the local disk inside the database directory. Pebble keeps
+MANIFEST, CURRENT and OPTIONS in memory because the spill database is rebuilt
+on every open and a MANIFEST I/O failure can terminate the process. Manifest
+rotation targets 1 MiB. A missing live SST invalidates the shared database
+and stops new admissions. The node's ownership marker and exclusive lock
+remain on disk outside the database directory.
 
 At startup, WAL replay brings Summary to the recovery barrier. Recovery then
 streams unexpired keyed facts from durable chunks, sealed chunks and pending
