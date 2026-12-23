@@ -220,8 +220,9 @@ cancellation bridge is stopped before successful submission so ordinary
 NodeScheduler completion does not cancel an asynchronous load. Resource demand
 and PhysicalLoadScheduler cancellation remain active after handoff.
 
-The prepared task owns its manifest through Execute and companion reads. The
-manager retains the base and source ReadState under its lock. PrepareLoad pins
+`qnview.segmentPreparation` owns the manifest and closes it during cleanup.
+The prepared plan borrows it for Execute and companion reads.
+The manager retains the base and source ReadState under its lock. PrepareLoad pins
 a private read, so the manager releases the source reference before queueing.
 The base stays pinned through cleanup. If the original view leaves before
 dispatch and a compatible successor still needs the load, the task takes
@@ -250,9 +251,11 @@ Execute (if started)
   -> scheduler drain completion
 ```
 
-A task canceled while queued skips Execute and has no admission to release. Pool
-startup failure is observed through its Future so it cannot strand a plan or
-reservation. Completion callbacks must defer their own manager-reference
+A task canceled in `waiting` or `delayed` skips Execute and holds no reservation.
+After admission, cleanup releases the reservation even if the task is canceled
+before the worker starts. The scheduler observes pool startup failures through
+the Future so they cannot strand a plan or reservation.
+Completion callbacks must defer their own manager-reference
 release: recovering a callback panic cannot reconstruct arbitrary business state.
 Native cancellation is cooperative; Close waits for actual execution and cleanup,
 not just the cancellation signal. Preparing owners must finish cleanup and return
@@ -333,7 +336,8 @@ underestimate both peak memory and in-flight bytes.
 ### Resource checks
 
 The pacer counts added bytes for admitted loads and provisional cache requests.
-Queued plans retain metadata but do not count against either pacer limit.
+Plans in `waiting` or `delayed` retain metadata but do not count against
+either pacer limit.
 Only admitted loads contribute to `reserved`. For each of memory and disk, the
 ledger computes the peak as the sum of fixed costs plus shared demand capped
 at the largest allowance observed by users of that resource since its shared
@@ -390,7 +394,7 @@ keeps its preparation permit. The refusal reason determines how long it waits.
 | Added bytes would exceed the limit alongside other loads, but the task fits alone | Retry after 1 second or earlier on a qualifying release. After two consecutive byte refusals, pause new dispatches until the task has room. There is no five-refusal cutoff. |
 | Another GPU load holds the GPU slot | Retry after 1 second or earlier when the slot and sufficient bytes are available. This wait does not count as a physical refusal. |
 | The task alone exceeds the byte limit and another reservation exists | Retry after 100 ms. On the second consecutive oversized refusal, pause new dispatches to let existing reservations drain. A GPU task that passes the placement check counts toward this rule even while the GPU slot is busy. |
-| Non-retryable failure, such as a non-tiered standalone peak above a threshold | Clean up immediately and return the error to the manager. |
+| Non-retryable for the current prepared plan, such as a non-tiered standalone peak above a threshold | Clean up immediately and return the error to the manager. |
 
 Timed retries add 0–24 ms of jitter. Cache exceptions are errors. A cache
 refusal can also mean an oversized request or cache shutdown. Once the
