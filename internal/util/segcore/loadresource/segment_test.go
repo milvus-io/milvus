@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -803,6 +804,14 @@ func TestAncillaryPKStatsFallback(t *testing.T) {
 	mixed := EstimateAncillaryLoadingResource(schema, info, &peak, 2)
 	require.EqualValues(t, 131, mixed.MemoryBytes)
 	require.EqualValues(t, 80, mixed.InflightBytes)
+}
+
+func TestTryReserveRejectsUnrepresentableSize(t *testing.T) {
+	for _, usage := range []LoadResource{{MemorySize: math.MaxInt64 + 1}, {DiskSize: math.MaxInt64 + 1}} {
+		reserved, err := TryReserve(t.Context(), usage)
+		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+		require.False(t, reserved)
+	}
 }
 
 func TestSkipRawDataBinlogsAndStorageV3Rule(t *testing.T) {
