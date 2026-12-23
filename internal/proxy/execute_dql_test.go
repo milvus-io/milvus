@@ -272,12 +272,18 @@ func TestExecuteDQLResultByteLimit(t *testing.T) {
 			{name: "exact", results: []*milvuspb.DQLResult{ready, failed}},
 			{name: "one byte over", results: []*milvuspb.DQLResult{ready, failed}, limitDelta: -1},
 			{name: "one oversized item", results: []*milvuspb.DQLResult{ready}, limitDelta: -1, singleItem: true},
+			{name: "oversized second item", results: []*milvuspb.DQLResult{failed, ready}, limitDelta: -1, singleItem: true},
 		} {
 			t.Run(key+"/"+tc.name, func(t *testing.T) {
 				expected := &milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: tc.results}
 				encoded, err := proto.Marshal(expected)
 				require.NoError(t, err)
 				limit := len(encoded) + tc.limitDelta
+				if tc.singleItem {
+					// The last result alone must exceed the limit, even without its siblings.
+					alone := &milvuspb.ExecuteDQLResponse{Status: merr.Success(), Results: tc.results[len(tc.results)-1:]}
+					limit = proto.Size(alone) - 1
+				}
 				setExecuteDQLParam(t, key, strconv.Itoa(limit))
 				p := NewExecuteDQLTestProxy(t, 1, 1)
 				items := make([]ExecuteDQLPrepare, len(tc.results))
@@ -1034,14 +1040,18 @@ func TestExecuteDQLCancelsBackoffOnParentCancellation(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				finished := make(chan error, 1)
-				attempts := 0
+				var calls []string
 				go func() {
-					items := []ExecuteDQLPrepare{executeDQLTestPrepare("limited"), executeDQLTestPrepare("undispatched")}
+					// Serial execution guarantees the first result was stored before the second backs off.
+					items := []ExecuteDQLPrepare{executeDQLTestPrepare("ready"), executeDQLTestPrepare("limited"), executeDQLTestPrepare("undispatched")}
 					results, err := p.RunExecuteDQL(ctx, ExecuteDQLOptions{MaxConcurrency: 1}, items, func(_ context.Context, request *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+						calls = append(calls, request.GetCollectionName())
+						if request.GetCollectionName() == "ready" {
+							return &milvuspb.SearchResults{Status: merr.Success()}, nil
+						}
 						if request.GetCollectionName() != "limited" {
 							t.Error("started an item after cancellation during backoff")
 						}
-						attempts++
 						return nil, merr.ErrServiceRateLimit
 					})
 					if len(results) != 0 {
@@ -1060,7 +1070,7 @@ func TestExecuteDQLCancelsBackoffOnParentCancellation(t *testing.T) {
 				// Cross a retry boundary and cancel during the next backoff.
 				time.Sleep(250 * time.Millisecond)
 				synctest.Wait()
-				require.Equal(t, 2, attempts)
+				require.Equal(t, []string{"ready", "limited", "limited"}, calls)
 				if operator {
 					listed, err := p.ListLocalRunningRequests(t.Context(), &milvuspb.ListRunningRequestsRequest{})
 					require.NoError(t, err)
@@ -1075,7 +1085,7 @@ func TestExecuteDQLCancelsBackoffOnParentCancellation(t *testing.T) {
 					require.ErrorIs(t, <-finished, context.Canceled)
 				}
 				synctest.Wait()
-				require.Equal(t, 2, attempts)
+				require.Equal(t, []string{"ready", "limited", "limited"}, calls)
 				require.Equal(t, beforeRetries+1, testutil.ToFloat64(retries), "cancellation during backoff does not start another retry")
 			})
 		})

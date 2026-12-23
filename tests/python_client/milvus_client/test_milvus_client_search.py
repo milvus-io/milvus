@@ -543,7 +543,7 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
                 actual_metric = json.loads(actual[:-1])
             except json.JSONDecodeError:
                 pytest.fail(f"Expected a JSON metric for {invalid_metric!r}, got {error.message}")
-            assert actual_metric == expected_metric
+            assert json.dumps(actual_metric, sort_keys=True) == json.dumps(expected_metric, sort_keys=True)
         else:
             assert actual[:-1] == expected_metric, error.message
 

@@ -189,15 +189,23 @@ func TestExecuteDQLRESTInvalidOperationSkipsValidNeighbors(t *testing.T) {
 		statusCode, body := recordExecuteDQL(t, handler, strings.NewReader(payload), "")
 		require.Equal(t, http.StatusOK, statusCode)
 		require.Equal(t, merr.Code(merr.ErrParameterInvalid), body.Code, op)
+		require.Contains(t, body.Message, "requests[1]", op)
 		require.Empty(t, body.Data, op)
 		require.Zero(t, prepared.Load(), op)
 		require.Zero(t, executed.Load(), op)
 	}
-	// A valid request must reach both callbacks on the same handler.
-	_, body := recordExecuteDQL(t, handler, strings.NewReader(`{"requests":[`+readySearch+`]}`), "")
+	// Replace only the invalid middle item, keeping both neighbors in place.
+	payload := `{"requests":[` + readySearch + "," + readySearch + "," + readySearch + `]}`
+	statusCode, body := recordExecuteDQL(t, handler, strings.NewReader(payload), "")
+	require.Equal(t, http.StatusOK, statusCode)
 	require.Zero(t, body.Code)
-	require.EqualValues(t, 1, prepared.Load())
-	require.EqualValues(t, 1, executed.Load())
+	require.Len(t, body.Data, 3)
+	for _, item := range body.Data {
+		require.Zero(t, item.Code)
+		require.NotNil(t, item.Search)
+	}
+	require.EqualValues(t, 3, prepared.Load())
+	require.EqualValues(t, 3, executed.Load())
 }
 
 func TestExecuteDQLRESTRejectsBatchLimits(t *testing.T) {

@@ -6,6 +6,8 @@ import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import cache
+from uuid import uuid4
 
 import grpc
 import ml_dtypes
@@ -14,7 +16,6 @@ import pymilvus
 import pytest
 import pytest_asyncio
 from base.client_v2_base import TestMilvusClientV2Base
-from common import common_func as cf
 from common.common_type import CaseLabel
 from pymilvus import AnnSearchRequest, AsyncMilvusClient, DataType, MilvusClient
 from pymilvus.exceptions import MilvusException, ParamError
@@ -22,6 +23,11 @@ from pymilvus.grpc_gen import common_pb2, milvus_pb2, milvus_pb2_grpc, schema_pb
 from utils.util_log import test_log as log
 
 pytestmark = pytest.mark.xdist_group("ExecuteDQL")
+
+
+def resource_name(prefix):
+    # pytest-random-order can seed the global random generator identically on every worker.
+    return f"{prefix}_{uuid4().hex[:16]}"
 
 
 def search(name, **options):
@@ -262,7 +268,7 @@ def clients(request):
     """Use the same collection name in two databases to expose misrouting."""
     main = connect()
     request.addfinalizer(main.close)
-    db = cf.gen_unique_str("execute_dql_db")
+    db = resource_name("execute_dql_db")
     main.create_database(db)
     request.addfinalizer(lambda: main.drop_database(db))
     other = connect(db=db)
@@ -327,40 +333,53 @@ def wait_for_sealed(client, name, expected):
         time.sleep(0.5)
 
 
-@pytest.fixture(scope="module", params=["growing", "sealed", "mixed"])
-def targets(request, clients):
+@pytest.fixture(scope="module")
+def read_only_targets(request, clients):
     main, other, db = clients
-    name = cf.gen_unique_str("execute_dql_" + request.param)
-    for client, start in [(main, 1000), (other, 2000)]:
-        create_target(request, client, name, start, sealed=request.param != "growing")
-        # A flush can be followed by asynchronous handoff. Only count loaded sealed rows.
-        if request.param == "mixed":
-            # Match both filtered searches so each combines a sealed hit with this growing row.
-            sentinel_row = dict(
-                id=start + 300,
-                v=[300.0, 0.0],
-                tag=0,
-                title="growing",
-                meta={"row": 2},
-                labels=[3, 4],
-                source=start,
-                cohort=0,
-            )
-            client.insert(name, [sentinel_row])
-        wait_for_sealed(client, name, 0 if request.param == "growing" else 256)
-        if request.param != "sealed":
-            sentinel = start if request.param == "growing" else start + 300
-            assert client.query(name, filter=f"id == {sentinel}", output_fields=["id"]) == [{"id": sentinel}]
-            assert not client.query(name, filter=f"id == {sentinel}", ignore_growing=True)
-    return name, db, request.param
+
+    # Parametrized fixtures retain only their current value. Random ordering can
+    # revisit each state many times, so keep one pair per state until module teardown.
+    @cache
+    def create(state):
+        name = resource_name("execute_dql_" + state)
+        for client, start in [(main, 1000), (other, 2000)]:
+            create_target(request, client, name, start, sealed=state != "growing")
+            if state == "mixed":
+                # Match both filtered searches so each combines a sealed hit with this growing row.
+                sentinel_row = dict(
+                    id=start + 300,
+                    v=[300.0, 0.0],
+                    tag=0,
+                    title="growing",
+                    meta={"row": 2},
+                    labels=[3, 4],
+                    source=start,
+                    cohort=0,
+                )
+                client.insert(name, [sentinel_row])
+        return name
+
+    def get(state):
+        name = create(state)
+        for client, start in [(main, 1000), (other, 2000)]:
+            wait_for_sealed(client, name, 0 if state == "growing" else 256)
+            if state != "sealed":
+                sentinel = start if state == "growing" else start + 300
+                assert client.query(name, filter=f"id == {sentinel}", output_fields=["id"]) == [{"id": sentinel}]
+                assert not client.query(name, filter=f"id == {sentinel}", ignore_growing=True)
+        return name, db, state
+
+    return get
+
+
+@pytest.fixture(scope="module", params=["growing", "sealed", "mixed"])
+def targets(request, read_only_targets):
+    return read_only_targets(request.param)
 
 
 @pytest.fixture(scope="module")
-def docs(request, clients):
-    name = cf.gen_unique_str("execute_dql_sealed")
-    create_target(request, clients[0], name, 1000)
-    wait_for_sealed(clients[0], name, 256)
-    return name
+def docs(read_only_targets):
+    return read_only_targets("sealed")[0]
 
 
 @pytest.fixture(params=["sync", "async"])
@@ -387,6 +406,13 @@ async def resolve(result):
 
 async def execute(client, *args, **kwargs):
     return await resolve(client.execute_dql(*args, **kwargs))
+
+
+async def check_interleaved_search(api, docs):
+    # Neither an iterator page nor the ORM future can satisfy this request.
+    (item,) = await execute(api, [search(docs, data=[[7.2, 0.0]])])
+    assert ids(item) == [[1007, 1008]]
+    assert [hit["distance"] for hit in item.result[0]] == pytest.approx([0.04, 0.64], abs=1e-6)
 
 
 def segment_matrix(core_level):
@@ -553,7 +579,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
             size=2,
             sub_aggregation=pymilvus.SearchAggregation(fields=["id"], size=2, top_hits=pymilvus.TopHits(size=1)),
         )
-        vectors = [[0.2, 0.0], [7.3, 0.0]]
+        vectors = [center[0], [7.3, 0.0]]
         queries = [
             search(
                 docs, data=center, group_by_field="tag", group_size=2, strict_group_size=True, output_fields=["tag"]
@@ -579,7 +605,8 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         assert ids(aggregated) == [[], []]
         buckets = aggregated.result.agg_buckets
         # Four nearest rows per query give two parity buckets, each with two distinct IDs.
-        expected_groups = [((1000, 1002), (1001, 1003)), ((1007, 1009), (1008, 1006))]
+        first_groups = ((1300, 1254), (1255, 1253)) if mixed else ((1000, 1002), (1001, 1003))
+        expected_groups = [first_groups, ((1007, 1009), (1008, 1006))]
         for vector, group, expected in zip(vectors, buckets, expected_groups, strict=True):
             native = clients[0].search(docs, data=[vector], anns_field="v", limit=2, search_aggregation=agg)
             (reference,) = native.agg_buckets
@@ -661,8 +688,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         iterator = client.search_iterator(docs, data=vector, anns_field="v", batch_size=2, limit=4)
         try:
             assert [hit["id"] for hit in iterator.next()] == expected[:2]
-            (item,) = await execute(api, [search(docs, data=vector)])
-            assert ids(item) == [expected[:2]]
+            await check_interleaved_search(api, docs)
             assert [hit["id"] for hit in iterator.next()] == expected[2:]
             assert not iterator.next()
         finally:
@@ -677,7 +703,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         docs, _, state = targets
         expected = [1253, 1254, 1255, 1300] if state == "mixed" else [1000, 1001, 1002, 1003]
         uri, token = self._connection_params()
-        alias = cf.gen_unique_str("execute_dql_orm")
+        alias = resource_name("execute_dql_orm")
         pymilvus.connections.connect(alias=alias, uri=uri, token=token or "")
         try:
             collection = pymilvus.Collection(docs, using=alias)
@@ -695,8 +721,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
             try:
                 first = await resolve(cursor.next())
                 assert len(first) == 2
-                (item,) = await execute(api, [search(docs)])
-                assert ids(item) == [[1000, 1001]]
+                await check_interleaved_search(api, docs)
                 assert [hit.id for hit in future.result()[0]] == [1000, 1001]
                 assert callbacks == [[1000, 1001]]
                 second = await resolve(cursor.next())
@@ -725,6 +750,56 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
     """Read-only API checks sharing a collection after sealed segment handoff."""
 
     skip_global_role_cleanup = True
+
+    @pytest.fixture(scope="module")
+    def empty_docs(self, clients, request):
+        client = clients[0]
+        name = resource_name("execute_dql_empty")
+        schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("v", DataType.FLOAT_VECTOR, dim=2)
+        index = client.prepare_index_params()
+        index.add_index("v", index_type="FLAT", metric_type="L2")
+        create_test_collection(request, client, name, schema, index_params=index)
+        client.load_collection(name)
+        return name
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.asyncio
+    async def test_query_counts_and_empty_collection(self, api, docs, empty_docs):
+        """Preserve query boundaries and wildcard projection around an empty collection.
+        1. Send 10 and 100 distinct exact matches around two queries on an empty collection.
+        2. Check each ID, zero distance, both empty groups and the projected fields on each side.
+        """
+        first = [[float(i), 0.0] for i in range(10)]
+        last = [[float(i), 0.0] for i in range(199, 99, -1)]
+        full, empty, limited = await execute(
+            api,
+            [
+                search(docs, data=first, limit=1, output_fields=["*"]),
+                search(empty_docs, data=first[:2]),
+                search(docs, data=last, limit=1, output_fields=["tag"]),
+            ],
+        )
+        assert ids(empty) == [[], []]
+        for item, vectors in [(full, first), (limited, last)]:
+            for group, vector in zip(item.unwrap(), vectors, strict=True):
+                (hit,) = group
+                i = int(vector[0])
+                assert hit["id"] == 1000 + i
+                assert hit["distance"] == 0
+                expected = {"tag": i % 2}
+                if item is full:
+                    expected.update(
+                        id=1000 + i,
+                        v=vector,
+                        title=f"title{i}" if i % 2 else None,
+                        meta={"row": i},
+                        labels=[i, i + 1],
+                        source=1000,
+                        cohort=i % 3,
+                    )
+                assert dict(hit["entity"]) == expected
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.asyncio
@@ -930,7 +1005,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             name="recency",
             function_type=pymilvus.FunctionType.RERANK,
             input_field_names=["tag"],
-            params={"reranker": "decay", "function": "gauss", "origin": 0, "scale": 1},
+            params={"reranker": "decay", "function": "gauss", "origin": 1, "scale": 1},
         )
         options = [dict(function_chains=chain), dict(ranker=ranker), {}]
         queries = [dict(data=[[0.2, 0.0]], limit=4, anns_field="v", **params) for params in options]
@@ -939,8 +1014,14 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         distances = [0.04, 0.64, 3.24, 7.84]
         # L2 normalization followed by Gaussian decay. tag = i % 2 is either at the
         # origin (factor 1) or one scale away (default decay 0.5).
-        decayed = [(1 - 2 * math.atan(d) / math.pi) * (0.5 if i % 2 else 1) for i, d in enumerate(distances)]
-        expected = [(keys[::-1], keys[::-1]), (keys, decayed), (keys, distances)]
+        decayed = [(1 - 2 * math.atan(d) / math.pi) * (1 if i % 2 else 0.5) for i, d in enumerate(distances)]
+        # The odd tag now promotes 1001 over 1000. Re-scoring alone cannot pass.
+        order = [1, 0, 2, 3]
+        expected = [
+            (keys[::-1], keys[::-1]),
+            ([keys[i] for i in order], [decayed[i] for i in order]),
+            (keys, distances),
+        ]
         for item, query, (expected_ids, scores) in zip(results, queries, expected, strict=True):
             (hits,) = item.unwrap()
             (native,) = client.search(docs, **query)
@@ -964,7 +1045,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         2. Check per-database IDs, rejection after close and the unchanged default on the parent client.
         """
         main, other, db = clients
-        name = cf.gen_unique_str("execute_dql_session")
+        name = resource_name("execute_dql_session")
         for client, start in [(main, 1000), (other, 2000)]:
             create_target(request, client, name, start, sealed=False)
 
@@ -1003,11 +1084,11 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         2. Check the nearest keys, distinguish item and preparation errors and retry a valid request.
         """
         main, other, db = clients
-        target = cf.gen_unique_str("execute_dql_bytes")
+        target = resource_name("execute_dql_bytes")
         create_target(request, main, target, 1000, vector_type=DataType.FLOAT16_VECTOR)
         create_target(request, other, target, 2000, vector_type=DataType.BFLOAT16_VECTOR)
         # Inserts warm the schema under the collection name. Use a fresh alias in both databases.
-        name = cf.gen_unique_str("execute_dql_alias")
+        name = resource_name("execute_dql_alias")
         for client in (main, other):
             client.create_alias(target, name)
             request.addfinalizer(lambda c=client: c.drop_alias(name))
@@ -1057,7 +1138,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         3. Verify growing visibility before and after flush in both databases.
         """
         main, other, db = clients
-        name = cf.gen_unique_str("execute_dql_writes")
+        name = resource_name("execute_dql_writes")
         for client, start in [(main, 1000), (other, 2000)]:
             create_target(request, client, name, start)
             client.upsert(name, [dict(id=start, v=[720.0, 0.0], tag=0, meta={}, labels=[])])
@@ -1146,11 +1227,17 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                     pytest.fail(f"Sentinels still missing from sealed segments in {pending}")
                 await asyncio.sleep(0.5)
 
+
+class TestExecuteDQLSharedIndexes(TestMilvusClientV2Base):
+    """Read-only searches over shared sparse and multi-vector collections."""
+
+    skip_global_role_cleanup = True
+
     @pytest.fixture(scope="module")
     def text_target(self, request, clients, targets):
         client = clients[0]
         _, _, state = targets
-        name = cf.gen_unique_str("execute_dql_text")
+        name = resource_name("execute_dql_text")
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
         schema.add_field("body", DataType.VARCHAR, max_length=128, enable_analyzer=True)
@@ -1244,11 +1331,13 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         assert [hit["distance"] for hit in dense.result[0]] == pytest.approx([0, 2025] if mixed else [0.04, 0.64])
 
     @staticmethod
-    def _load_indexed(client, request, name, schema, index, rows):
+    def _load_indexed(client, request, name, schema, index, rows, *, mmap_index=None):
         create_test_collection(request, client, name, schema, num_shards=1)
         assert client.insert(name, rows)["insert_count"] == len(rows)
         client.flush(name)
         client.create_index(name, index)
+        if mmap_index:
+            client.alter_index_properties(name, mmap_index, {"mmap.enabled": True})
         client.load_collection(name)
         wait_for_sealed(client, name, len(rows))
         expected = {param.field_name: (param.index_type, param.to_dict()["metric_type"]) for param in index}
@@ -1257,13 +1346,15 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             info = client.describe_index(name, idx)
             log.info(f"ExecuteDQL {name} index {idx} {info}")
             assert info["indexed_rows"] == len(rows), info
+            if idx == mmap_index:
+                assert str(info["mmap.enabled"]).lower() == "true", info
             actual[info["field_name"]] = (info["index_type"], info["metric_type"])
         assert actual == expected
 
     @pytest.fixture(scope="module")
     def vector_target(self, request, clients):
         client = clients[0]
-        name = cf.gen_unique_str("execute_dql_vectors")
+        name = resource_name("execute_dql_vectors")
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.VARCHAR, max_length=32, is_primary=True)
         schema.add_field("parity", DataType.INT64)
@@ -1292,14 +1383,14 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             )
             for i in range(4096)
         ]
-        self._load_indexed(client, request, name, schema, index, rows)
+        self._load_indexed(client, request, name, schema, index, rows, mmap_index="ip")
         return name, rows[0]["cos"], rows[5]["bits"]
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.asyncio
     async def test_index_and_vector_types(self, api, clients, docs, vector_target):
         """F04/F05/F10. Preserve typed results across fields and indexes.
-        1. Mix six encodings, IP grouping, an IP range and two errors before a valid dense search.
+        1. Mix six encodings, grouping and range on mmap-enabled IVF_FLAT, and two errors before a dense search.
         2. Verify the cosine and IP order, compare hits with ordinary Search and distinguish the two errors.
         """
         client = clients[0]
@@ -1380,6 +1471,12 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         assert_failed(results[-2], 1100, "metric", "COSINE", "HAMMING")
         assert ids(results[-1]) == [[1000, 1001]]
 
+
+class TestExecuteDQLIndependentSchemas(TestMilvusClientV2Base):
+    """Isolate per-test struct indexes and partition layouts."""
+
+    skip_global_role_cleanup = True
+
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("embedding_list", [True, False])
     @pytest.mark.asyncio
@@ -1391,7 +1488,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         from pymilvus.client.embedding_list import EmbeddingList
 
         client = clients[0]
-        name = cf.gen_unique_str("execute_dql_struct")
+        name = resource_name("execute_dql_struct")
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
         child = client.create_struct_field_schema()
@@ -1403,6 +1500,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         index.add_index(field, index_type="HNSW", metric_type=metric, params={"M": 8, "efConstruction": 64})
         create_test_collection(request, client, name, schema, index_params=index)
         x, y, z = np.eye(4, dtype=np.float32).tolist()[:3]
+        # These two rows exercise the result shape, not HNSW index construction.
         client.insert(name, [dict(id=1, parts=[{"feature": y}, {"feature": x}]), dict(id=2, parts=[{"feature": z}])])
         client.flush(name)
         client.load_collection(name)
@@ -1435,7 +1533,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         client = clients[0]
         queries = []
         for keyed in (False, True):
-            name = cf.gen_unique_str("execute_dql_partition")
+            name = resource_name("execute_dql_partition")
             schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
             schema.add_field("id", DataType.INT64, is_primary=True)
             schema.add_field("tenant", DataType.INT64, is_partition_key=keyed)

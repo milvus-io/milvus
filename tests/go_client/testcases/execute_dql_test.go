@@ -189,15 +189,15 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 					require.Equal(t, user, candidate.GetUser())
 				}
 				require.True(t, candidate.GetCancellable())
-				// The first Search completed before the controlled wait. Its
-				// completion must not remove or finish the batch registration.
+				// IDs are registered before dispatch. This proves that the parent
+				// and a child are tracked, not that a Search has completed.
 				if candidate.GetState() == "Running" && len(candidate.GetTaskIds()) >= 2 {
 					batch = candidate
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
 			}
-			require.NotNil(t, batch, "the running batch must remain listed after its first Search completes")
+			require.NotNil(t, batch, "the running batch and a child task must be listed together")
 			const reason = "cancel the complete ExecuteDQL batch"
 			canceled, err := service.CancelRequests(ctx, &milvuspb.CancelRequestsRequest{
 				RequestIds: []string{batch.GetRequestId()}, Reason: reason,
@@ -354,6 +354,18 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 			require.NoError(t, err)
 			requests = append(requests, executeDQLSearchRequests(query)...)
 		}
+		// Exercise routing, failure isolation and empty hits beyond the default
+		// concurrency limit. Use a different query from the mixed prefix.
+		tailStart := len(requests)
+		crossDB, err := client.NewSearchOption(name, 1, []entity.Vector{entity.FloatVector{0, 1}}).
+			WithANNSField("vector").WithConsistencyLevel(entity.ClStrong).Request()
+		require.NoError(t, err)
+		crossDB.DbName = "default"
+		tailMissing := proto.CloneOf(crossDB)
+		tailMissing.CollectionName += "_tail_missing"
+		tailEmpty := proto.CloneOf(crossDB)
+		tailEmpty.Dsl = "id > 2"
+		requests = append(requests, executeDQLSearchRequests(tailMissing, crossDB, tailEmpty)...)
 		resp, err := service.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
 			Requests: requests, MaxConcurrency: ^uint32(0),
 		})
@@ -370,9 +382,19 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 				require.Nil(t, item.GetResult(), "item %d", i)
 			}
 		}
-		for i, item := range resp.Results[len(batch.Requests):] {
+		for i, item := range resp.Results[len(batch.Requests):tailStart] {
 			requireExecuteDQLTopOneScore(t, item, []int64{101}, []float32{float32(i+1) / 32})
 		}
+		tail := resp.Results[tailStart:]
+		require.ErrorIs(t, merr.Error(tail[0].GetStatus()), merr.ErrCollectionNotFound)
+		require.Contains(t, tail[0].GetStatus().GetReason(), tailMissing.CollectionName)
+		require.Nil(t, tail[0].GetResult())
+		requireExecuteDQLTopOne(t, tail[1], 2)
+		noHits := requireExecuteDQLSearchData(t, tail[2])
+		require.EqualValues(t, 1, noHits.GetNumQueries())
+		require.Equal(t, []int64{0}, noHits.GetTopks())
+		require.Empty(t, noHits.GetIds().GetIntId().GetData())
+		require.Empty(t, noHits.GetScores())
 	})
 
 	t.Run("unused database metadata", func(t *testing.T) {

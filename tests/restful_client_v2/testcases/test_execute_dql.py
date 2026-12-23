@@ -36,10 +36,12 @@ def search_request(collection, **fields):
     }
 
 
-def post_search(endpoint, token, operation, body, **headers):
+def post_search(endpoint, token, operation, body, *, expected_status=200, **headers):
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
-    return requests.post(f"{endpoint}/v2/vectordb/entities/{operation}", json=body, headers=headers, timeout=30)
+    response = requests.post(f"{endpoint}/v2/vectordb/entities/{operation}", json=body, headers=headers, timeout=30)
+    assert response.status_code == expected_status, response.text
+    return response
 
 
 def assert_error(result, code, *keywords):
@@ -53,7 +55,6 @@ def assert_error(result, code, *keywords):
 def run_batch(endpoint, token, searches, options=None, **headers):
     body = {"requests": [{"search": item} for item in searches], **(options or {})}
     response = post_search(endpoint, token, "execute_dql", body, **headers)
-    assert response.status_code == 200, response.text
     batch = response.json()
     assert batch["code"] == 0, batch
     assert len(batch["data"]) == len(searches), batch
@@ -277,7 +278,6 @@ class TestExecuteDQL:
             ({"requests": [valid_search], "timeoutMs": -1}, 1100, "timeout"),
         ):
             response = post_search(endpoint, token, "execute_dql", payload)
-            assert response.status_code == 200, response.text
             batch = response.json()
             assert_error(batch, code, reason)
             assert "data" not in batch, batch
@@ -322,7 +322,6 @@ class TestExecuteDQLValidation:
         shared, other = default_targets
         body = {"requests": [{"search": search_request(shared)}, invalid, {"search": search_request(other)}]}
         response = post_search(endpoint, token, "execute_dql", body)
-        assert response.status_code == 200, response.text
         batch = response.json()
         assert_error(batch, 1100, "requests[1]")
         assert "data" not in batch, batch
@@ -481,8 +480,7 @@ class TestExecuteDQLValidation:
             assert_two_vector_hits(items[0], 21)
 
         # ExecuteDQL rejects an expired header before reading the body and closes the HTTP/1 connection.
-        expired = post_search(endpoint, token, "execute_dql", body, **{"Request-Timeout": "0"})
-        assert expired.status_code == 408, expired.text
+        expired = post_search(endpoint, token, "execute_dql", body, expected_status=408, **{"Request-Timeout": "0"})
         error = expired.json()
         assert_error(error, TIMEOUT_CODE, "timeout")
         assert "data" not in error, error
@@ -648,13 +646,16 @@ class TestExecuteDQLValidation:
                 session.headers["Authorization"] = f"Bearer {token}"
             url = f"{endpoint}/v2/vectordb/entities/insert"
             malformed = session.post(url, data=b"{", headers={"Content-Type": "application/json"}, timeout=30)
+            assert malformed.status_code == 200, malformed.text
             assert_error(malformed.json(), 1801, "json")
             rsp = session.post(url, json={"collectionName": name, "data": rows}, timeout=30)
+            assert rsp.status_code == 200, rsp.text
             assert rsp.json()["code"] == 0, rsp.text
         fields = ["vector", "title", "source", "parts"]
 
-        def check_rows(values, expected):
+        def check_rows(values, expected, *, search=True):
             for value, row in zip(values, expected, strict=True):
+                assert set(value) == (set(row) | {"distance"} if search else set(row)), value
                 assert int64_value(value["id"]) == row["id"]
                 assert {key: value[key] for key in fields} == {key: row[key] for key in fields}
 
@@ -676,7 +677,6 @@ class TestExecuteDQLValidation:
         deadline = time.monotonic() + 60
         while True:
             response = post_search(endpoint, token, "search", query)
-            assert response.status_code == 200, response.text
             native = response.json()
             assert native["code"] == 0, native
             if not native["data"]:
@@ -702,11 +702,11 @@ class TestExecuteDQLValidation:
         assert full["search"]["topks"] == limited["search"]["topks"] == [1, 1]
         assert limited["search"]["data"] == [{k: hit[k] for k in ("id", "distance", "title")} for hit in hits]
 
-        for op, selector in [("get", {"id": [7, 8]}), ("query", {"filter": "id in [7,8]"})]:
+        for op, selector, expected in [("get", {"id": [7]}, rows[0]), ("query", {"filter": "id == 8"}, rows[1])]:
             body = {"collectionName": name, "outputFields": fields, "consistencyLevel": "Strong", **selector}
             data = post_search(endpoint, token, op, body).json()
             assert data["code"] == 0, data
-            check_rows(sorted(data["data"], key=lambda row: int64_value(row["id"])), rows)
+            check_rows(data["data"], [expected], search=False)
 
         # Only 8 contributes to both lists. Replaying either branch must change the fused ranking.
         fused = {
@@ -723,6 +723,7 @@ class TestExecuteDQLValidation:
         for op in ("advanced_search", "hybrid_search"):
             data = post_search(endpoint, token, op, fused).json()
             assert data["code"] == 0, data
+            assert data["topks"] == [2], data
             check_rows(reversed(data["data"]), rows)
             assert [hit["distance"] for hit in data["data"]] == pytest.approx([1 / 62 + 1 / 61, 1 / 61])
 
@@ -739,8 +740,9 @@ class TestExecuteDQLRBAC:
         (allowed,) = run_batch(endpoint, token, [query])
         assert_two_vector_hits(allowed, BASE_ID)
         for credentials in (None, "unknown:bad"):
-            response = post_search(endpoint, credentials, "execute_dql", {"requests": [{"search": query}]})
-            assert response.status_code == 401, response.text
+            response = post_search(
+                endpoint, credentials, "execute_dql", {"requests": [{"search": query}]}, expected_status=401
+            )
             result = response.json()
             assert_error(result, 1800, "authenticated")
             assert "data" not in result, result
@@ -810,13 +812,11 @@ class TestExecuteDQLRBAC:
             # Dimension validation needs the collection schema. Check privileges first.
             invalid = {**denied, "data": [[1.0, 0.0, 0.0]]}
             authorized = post_search(endpoint, token, "search", invalid)
-            assert authorized.status_code == 200, authorized.text
             assert_error(authorized.json(), 1801, "dimension")
             (invalid_item,) = run_batch(endpoint, token, [invalid])
             assert_error(invalid_item, 1801, "dimension")
 
             check_denied_item(invalid, 1)
-            forbidden = post_search(endpoint, credentials, "search", invalid)
-            assert forbidden.status_code == 403, forbidden.text
+            forbidden = post_search(endpoint, credentials, "search", invalid, expected_status=403)
             body = forbidden.json()
             assert "Search" in body["message"] and "data" not in body, body
