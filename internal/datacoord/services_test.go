@@ -4037,7 +4037,7 @@ func TestServer_CreateSnapshotBarrierBroadcast(t *testing.T) {
 		allocator:       snapshotTestAllocator(t),
 		snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 		handler:         &embeddedHandler{},
-		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
+		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "collection"}}),
 	}
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	resp, err := server.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{Name: "snap", CollectionId: 100})
@@ -4212,7 +4212,7 @@ func TestServer_CreateSnapshot_AdditionalCases(t *testing.T) {
 		server := &Server{
 			snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 			handler:         fakeHandler,
-			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}),
+			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}}),
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
@@ -8358,7 +8358,7 @@ func TestGetImportSegmentIDsByVchannel_V3OnlyAcceptedCompletedOutputs(t *testing
 }
 
 func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
-	for _, scenario := range []string{"collection_error", "collection_missing", "lock_error", "duplicate_after_lock", "unsupported_base", "allocation_error", "broadcast_error"} {
+	for _, scenario := range []string{"collection_error", "collection_missing", "lock_error", "rename", "move", "duplicate_after_lock", "unsupported_base", "allocation_error", "broadcast_error"} {
 		t.Run(scenario, func(t *testing.T) {
 			calls := 0
 			lookup := mockey.Mock((*snapshot.Manager).GetSnapshot).To(func(_ *snapshot.Manager, _ context.Context, _ int64, _ string) (*datapb.SnapshotInfo, error) {
@@ -8379,9 +8379,19 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 				return &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_100v0"}}, nil
 			}).Build()
 			defer collection.UnPatch()
+			var server *Server
 			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
 				if scenario == "lock_error" {
 					return nil, merr.ErrServiceNotReady
+				}
+				if scenario == "rename" || scenario == "move" {
+					current := &meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}}
+					if scenario == "rename" {
+						current.Schema.Name = "new"
+					} else {
+						current.DatabaseName = "other"
+					}
+					server.meta.AddCollection(current)
 				}
 				return &embeddedBroadcastAPI{}, nil
 			}).Build()
@@ -8400,7 +8410,7 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 				return 7001, nil
 			}).Build()
 			defer alloc.UnPatch()
-			server := &Server{allocator: &testAllocator{}, snapshotManager: &snapshot.Manager{}, handler: &embeddedHandler{}, meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100})}
+			server = &Server{allocator: &testAllocator{}, snapshotManager: &snapshot.Manager{}, handler: &embeddedHandler{}, meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}})}
 			if scenario == "unsupported_base" {
 				seg := admissionSegment(5)
 				seg.CollectionID = 100
@@ -8412,6 +8422,10 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 			require.Equal(t, scenario == "allocation_error" || scenario == "broadcast_error", alloc.Times() == 1)
 			require.Equal(t, scenario == "broadcast_error", publish.Times() == 1)
 			switch scenario {
+			case "rename", "move":
+				require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
+				require.Equal(t, 1, calls)
+				require.Equal(t, 1, close.Times())
 			case "collection_missing":
 				require.ErrorIs(t, merr.Error(status), merr.ErrCollectionNotFound)
 			case "duplicate_after_lock":
@@ -8488,7 +8502,7 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 			collection := mockey.Mock((*embeddedHandler).GetCollection).Return(coll, nil).Build()
 			defer collection.UnPatch()
 			server := seedCollections(&Server{allocator: snapshotTestAllocator(t), snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}},
-				&meta.CollectionInfo{ID: tc.collectionID, State: tc.collectionState})
+				&meta.CollectionInfo{ID: tc.collectionID, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, State: tc.collectionState})
 			server.stateCode.Store(tc.state)
 			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
 				if tc.startBroadcastErr != nil {
@@ -8523,7 +8537,7 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 					if metaLookups >= 3 {
 						return nil
 					}
-					return &meta.CollectionInfo{ID: id, State: etcdpb.CollectionState_CollectionCreated}
+					return coll
 				}).Build()
 				defer getColl.UnPatch()
 			}

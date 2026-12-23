@@ -48,7 +48,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func restoreRecipe() *snapshotstorage.SnapshotData {
@@ -300,11 +299,10 @@ func newRestoreReplayManager(t *testing.T) (*Manager, *snapshotstorage.SnapshotD
 	m.Segments = meta.NewSegmentsInfo(m.MetaStore)
 	copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, m, nil, nil, nil)
 	require.NoError(t, err)
-	snapshots := &SnapshotMeta{catalog: catalog, SnapshotID2Info: typeutil.NewConcurrentMap[UniqueID, *datapb.SnapshotInfo](), SnapshotName2ID: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[string, UniqueID]]()}
-	snapshots.SnapshotID2Info.Insert(9001, cloneSnapshotInfo(data.SnapshotInfo))
-	names := typeutil.NewConcurrentMap[string, UniqueID]()
-	names.Insert("snap", 9001)
-	snapshots.SnapshotName2ID.Insert(10, names)
+	require.NoError(t, catalog.SaveSnapshot(ctx, data.SnapshotInfo))
+	snapshots, err := NewSnapshotMeta(ctx, catalog, nil)
+	require.NoError(t, err)
+	t.Cleanup(snapshots.Close)
 	return &Manager{
 		meta:               m,
 		snapshotMeta:       snapshots,
@@ -363,10 +361,7 @@ func TestRestoreCallbackPinReplay(t *testing.T) {
 			require.EqualValues(t, 11, job.GetIdMappings()[0].GetPartitionId())
 			require.NoError(t, sm.ApplyRestoreCollection(ctx, result))
 			require.Equal(t, 2, apply.Times(), "durable replay must not recreate the collection")
-			info := cloneSnapshotInfo(snapshots.activePinSnapshot(expected))
-			info.State = datapb.SnapshotState_SnapshotStateDeleting
-			snapshots.SnapshotID2Info.Insert(9001, info)
-			snapshots.SnapshotName2ID.Remove(10)
+			require.NoError(t, snapshots.DropSnapshot(ctx, 10, "snap"))
 			_, err := snapshots.ReadSnapshotDataByID(ctx, 10, "snap", true, 9001)
 			require.NoError(t, err)
 			_, _, err = snapshots.PinSnapshotWithID(ctx, 10, 9001, "snap", 0, 88)

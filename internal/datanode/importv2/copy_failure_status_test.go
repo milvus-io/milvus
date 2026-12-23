@@ -18,6 +18,7 @@ package importv2
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -88,11 +89,11 @@ func TestCopyAttemptDropJoinsAndCleansSynchronously(t *testing.T) {
 			manager.Update(1, UpdateCopiedFiles([]string{dataFile, dataFile, "files/insert_log/200/20/lobs/shared"}))
 			return task.ctx.Err()
 		}).Build()
-		remove := mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(func(_ *copySegmentChunkManagerTarget, ctx context.Context, files []string) error {
+		remove := mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(func(_ *copySegmentChunkManagerTarget, ctx context.Context, file string) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			cleanup <- append([]string(nil), files...)
+			cleanup <- []string{file}
 			<-releaseCleanup
 			return nil
 		}).Build()
@@ -144,7 +145,7 @@ func TestCopyAttemptZombieDoesNotDeleteFiles(t *testing.T) {
 			manager.Update(1, UpdateCopiedFiles([]string{"files/insert_log/200/20/666/data"}))
 			return merr.ErrServiceUnavailable
 		}).Build()
-		remove := mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).Return(merr.ErrIoFailed).Build()
+		remove := mockey.Mock((*copySegmentChunkManagerTarget).Remove).Return(merr.ErrIoFailed).Build()
 		require.ErrorIs(t, conc.BlockOnAll(task.Execute()...), merr.ErrServiceUnavailable)
 		require.Equal(t, datapb.ImportTaskStateV2_Failed, manager.Get(1).GetState())
 		require.Zero(t, remove.Times())
@@ -174,5 +175,46 @@ func TestCopyAttemptStaleSchedulerCompletion(t *testing.T) {
 	require.Equal(t, datapb.ImportTaskStateV2_Completed, manager.Get(1).GetState())
 	manager.Update(1, UpdateCopiedFiles([]string{"files/insert_log/200/20/666/committed"}))
 	require.NoError(t, manager.DropCopySegment(1, 3), "completed results must keep their referenced files")
+	require.Nil(t, manager.Get(1))
+}
+
+func TestCopyAttemptDropBeforeAdd(t *testing.T) {
+	manager := NewTaskManager()
+	require.NoError(t, manager.DropCopySegment(1, 4))
+	require.NoError(t, manager.DropCopySegment(1, 2))
+	for _, version := range []int64{3, 4} {
+		require.ErrorIs(t, manager.AddCopySegment(newCopyAttempt(t, manager, version), version), merr.ErrServiceNotReady)
+		require.Nil(t, manager.Get(1))
+	}
+	next := newCopyAttempt(t, manager, 5)
+	require.NoError(t, manager.AddCopySegment(next, 5))
+	require.Same(t, next, manager.Get(1))
+}
+
+func TestCopyAttemptDropResumesPartialDelete(t *testing.T) {
+	manager := NewTaskManager()
+	task := newCopyAttempt(t, manager, 4)
+	task.copiedFiles = []string{"one", "two", "absent", "local"}
+	require.NoError(t, manager.AddCopySegment(task, 4))
+	var calls []string
+	defer mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(func(_ context.Context, file string) error {
+		calls = append(calls, file)
+		switch file {
+		case "two":
+			if len(calls) == 2 {
+				return merr.ErrServiceUnavailable
+			}
+		case "absent":
+			return merr.Wrap(merr.ErrIoKeyNotFound, "azure")
+		case "local":
+			return os.ErrNotExist
+		}
+		return nil
+	}).Build().UnPatch()
+	require.ErrorIs(t, manager.DropCopySegment(1, 4), merr.ErrServiceUnavailable)
+	require.Equal(t, []string{"two"}, manager.Get(1).(*CopySegmentTask).copiedFiles)
+	require.Len(t, task.copiedFiles, 4)
+	require.NoError(t, manager.DropCopySegment(1, 4))
+	require.Equal(t, []string{"one", "two", "absent", "local", "two"}, calls)
 	require.Nil(t, manager.Get(1))
 }

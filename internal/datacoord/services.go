@@ -2360,7 +2360,8 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// resolution above and lock acquisition; in that case this request must
 	// terminate before broadcasting a CreateSnapshot message whose ack callback
 	// can no longer generate a valid snapshot.
-	if !s.meta.GetCollection(req.GetCollectionId()).IsCreated() {
+	current := s.meta.GetCollection(req.GetCollectionId())
+	if !current.IsCreated() {
 		recordDuration = false
 		mlog.Warn(ctx, "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
@@ -2370,6 +2371,11 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	if index.HasLivePKIndex(s.indexMeta, req.GetCollectionId()) {
 		recordDuration = false
 		return merr.Status(index.ErrPKIndexRejects("snapshot", req.GetCollectionId())), nil
+	}
+
+	if current.DatabaseName != dbName || current.Schema.GetName() != collectionName {
+		recordDuration = false
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during snapshot admission", req.GetCollectionId())), nil
 	}
 
 	// Double-check after acquiring lock — another goroutine may have created it.

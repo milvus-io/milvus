@@ -444,9 +444,18 @@ func (sm *Manager) CreateSnapshotWithID(
 	compactionProtectionSeconds int64,
 	positions []*msgpb.MsgPosition,
 ) (int64, error) {
-	return sm.CreateSnapshotFromAck(ctx, &message.CreateSnapshotMessageHeader{SnapshotId: snapshotID,
-		CollectionId: collectionID, Name: name, Description: description, CompactionProtectionSeconds: compactionProtectionSeconds,
-	}, positions, nil, false)
+	return sm.createSnapshot(ctx, &message.CreateSnapshotMessageHeader{
+		SnapshotId:                  snapshotID,
+		CollectionId:                collectionID,
+		Name:                        name,
+		Description:                 description,
+		CompactionProtectionSeconds: compactionProtectionSeconds,
+	}, positions, nil)
+}
+
+type snapshotAck struct {
+	results    map[string]*message.AppendResult
+	replicable bool
 }
 
 type dataViewSnapshotGenerator interface {
@@ -462,6 +471,10 @@ func (sm *Manager) CreateSnapshotFromAck(
 	acks map[string]*message.AppendResult,
 	replicable bool,
 ) (int64, error) {
+	return sm.createSnapshot(ctx, header, positions, &snapshotAck{results: acks, replicable: replicable})
+}
+
+func (sm *Manager) createSnapshot(ctx context.Context, header *message.CreateSnapshotMessageHeader, positions []*msgpb.MsgPosition, ack *snapshotAck) (int64, error) {
 	collectionID, name, snapshotID := header.GetCollectionId(), header.GetName(), header.GetSnapshotId()
 	compactionProtectionSeconds := header.GetCompactionProtectionSeconds()
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
@@ -478,6 +491,7 @@ func (sm *Manager) CreateSnapshotFromAck(
 	preAllocated := snapshotID != 0
 	// A crash after catalog commit but before the broadcaster's tombstone
 	// replays the same generation. A different ID is never an equivalent cut.
+	var legacyID int64
 	if existing, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
 		if snapshotID == 0 {
 			sm.clearLegacyPendingID(collectionID, name)
@@ -486,10 +500,14 @@ func (sm *Manager) CreateSnapshotFromAck(
 		if existing.GetId() == snapshotID && existing.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
 			return snapshotID, nil
 		}
-		if !replicable {
+		if ack == nil {
 			return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
 		}
-		return 0, merr.WrapErrDataIntegrityMsg("snapshot %s in collection %d has ID %d, expected committed ID %d", name, collectionID, existing.GetId(), snapshotID)
+		if !ack.replicable || existing.GetReplicable() || existing.GetId() == snapshotID {
+			return 0, merr.WrapErrDataIntegrityMsg("snapshot %s in collection %d has ID %d, expected committed ID %d", name, collectionID, existing.GetId(), snapshotID)
+		}
+		// Keep the local generation visible until the replacement has been written.
+		legacyID = existing.GetId()
 	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
 		return 0, err
 	}
@@ -525,7 +543,7 @@ func (sm *Manager) CreateSnapshotFromAck(
 			var err error
 			snapshotID, err = sm.Allocator.AllocID(ctx)
 			if err != nil {
-				mlog.Error(context.TODO(), "failed to allocate snapshot ID", mlog.Err(err))
+				mlog.Error(ctx, "failed to allocate snapshot ID", mlog.Err(err))
 				return 0, err
 			}
 		}
@@ -533,12 +551,12 @@ func (sm *Manager) CreateSnapshotFromAck(
 
 	var err error
 	var snapshotData *snapshotstorage.SnapshotData
-	if header.GetSnapshotId() != 0 && acks != nil {
+	if preAllocated && ack != nil && ack.results != nil {
 		generator, ok := sm.handler.(dataViewSnapshotGenerator)
 		if !ok {
 			return 0, merr.WrapErrServiceInternalMsg("missing DataView snapshot generator")
 		}
-		snapshotData, err = generator.GenSnapshotFromDataViews(ctx, collectionID, positions, acks)
+		snapshotData, err = generator.GenSnapshotFromDataViews(ctx, collectionID, positions, ack.results)
 	} else {
 		snapshotData, err = sm.handler.GenSnapshot(ctx, collectionID, positions)
 	}
@@ -551,7 +569,7 @@ func (sm *Manager) CreateSnapshotFromAck(
 	snapshotData.SnapshotInfo.Id = snapshotID
 	snapshotData.SnapshotInfo.Name = name
 	snapshotData.SnapshotInfo.Description = header.GetDescription()
-	snapshotData.SnapshotInfo.Replicable = replicable && header.GetSnapshotId() != 0
+	snapshotData.SnapshotInfo.Replicable = ack != nil && ack.replicable && preAllocated
 
 	// Set compaction protection if requested
 	if compactionProtectionSeconds > 0 {
@@ -559,7 +577,12 @@ func (sm *Manager) CreateSnapshotFromAck(
 	}
 
 	// Save to storage
-	if err := sm.snapshotMeta.SaveSnapshot(ctx, snapshotData); err != nil {
+	if legacyID != 0 {
+		err = sm.snapshotMeta.saveSnapshot(ctx, snapshotData, legacyID)
+	} else {
+		err = sm.snapshotMeta.SaveSnapshot(ctx, snapshotData)
+	}
+	if err != nil {
 		if !preAllocated {
 			sm.setLegacyPendingID(collectionID, name, snapshotID)
 		}

@@ -219,6 +219,10 @@ type Task struct {
 	cleanupAdmissionPending atomic.Bool
 	// Serialize scheduler dispatch, polling and teardown of this assignment.
 	attemptMu sync.Mutex
+	// Guarded by attemptMu. On recovery the current build IDs are unknown,
+	// so retain their prefixes for bounded abandoned-attempt cleanup.
+	retryNotBefore       time.Time
+	attemptIndexPrefixes map[string]bool
 
 	Ctx          context.Context
 	CopyMeta     CopySegmentMeta          // For accessing job metadata and updating task state
@@ -451,7 +455,7 @@ func (t *Task) GetTaskVersion() int64 {
 func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	t.attemptMu.Lock()
 	defer t.attemptMu.Unlock()
-	if t.resumeCopyPublication() {
+	if time.Now().Before(t.retryNotBefore) || t.resumeCopyPublication() {
 		return
 	}
 	ctx := t.Ctx
@@ -510,7 +514,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		if !isForwardRetryRestore(job) && job.GetExternal() && errors.Is(err, merr.ErrServiceUnimplemented) {
 			t.markTaskAndJobFailed(merr.Wrap(err, "datanode does not support the requested copy segment task").Error())
 		} else if errors.Is(err, merr.ErrServiceUnimplemented) || errors.Is(err, merr.ErrNodeNotFound) || errors.Is(err, merr.ErrServiceNotReady) {
-			t.resetLostAttempt("")
+			t.resetLostAttempt("", errors.Is(err, merr.ErrNodeNotFound))
 		}
 		return
 	}
@@ -649,17 +653,13 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 			t.cleanupAdmissionPending.Store(false)
 			return
 		}
-		// Confirmed loss: the worker-side task no longer exists (DataNode
-		// restarted/replaced, or its in-memory task manager lost the task).
-		// Leaving the task InProgress would make the scheduler poll a dead
-		// node until the job-level timeout, since only Pending tasks are
-		// re-dispatched. Reset to Pending with NullNodeID so the scheduler
-		// re-dispatches it to a live node.
-		// Re-dispatch is idempotent: target binlog paths are deterministic
-		// transforms of the source paths (same content on overwrite), and each
-		// dispatch allocates fresh buildIDs, so index files from a partial
-		// earlier attempt are never referenced by meta and are removed by GC.
-		t.resetLostAttempt("")
+		// A reachable worker may still be registering a timed-out Create.
+		// Fence that version before releasing the durable assignment.
+		if errors.Is(err, merr.ErrImportSysFailed) {
+			t.dropAndReset(cluster, "")
+		} else {
+			t.resetLostAttempt("", true)
+		}
 		return
 	}
 
@@ -793,6 +793,7 @@ func (t *Task) DropTaskOnWorker(cluster session.Cluster) {
 // No worker-supplied directory is ever promoted into a deletion prefix.
 func (t *Task) PrepareCopyCleanup(ctx context.Context, req *datapb.CopySegmentRequest) error {
 	var prefixes []string
+	indexPrefixes := make(map[string]bool)
 	var operators []meta.UpdateOperator
 	for i, target := range req.GetTargets() {
 		source := req.GetSources()[i]
@@ -824,11 +825,17 @@ func (t *Task) PrepareCopyCleanup(ctx context.Context, req *datapb.CopySegmentRe
 				pathVersion = target.GetIndexStorePathVersion()
 			}
 			builder := metautil.NewIndexPathBuilder(root, pathVersion, target.GetCollectionId(), target.GetPartitionId(), target.GetSegmentId(), buildID, info.GetIndexVersion())
-			prefixes = append(prefixes, builder.BuildPrefix()+"/")
+			prefix := builder.BuildPrefix() + "/"
+			indexPrefixes[prefix] = true
+			prefixes = append(prefixes, prefix)
 		}
 	}
+	t.attemptIndexPrefixes = indexPrefixes
 	if len(prefixes) == 0 {
 		return nil
+	}
+	if err := t.pruneAbandonedIndexes(ctx, req.GetStorageConfig().GetRootPath()); err != nil {
+		return err
 	}
 	if err := t.CopyMeta.UpdateTask(ctx, t.GetTaskId(), appendCopyTaskCleanupPrefixes(prefixes)); err != nil {
 		return err
@@ -2635,7 +2642,7 @@ func loadCopySnapshotWithSegments(ctx context.Context, job CopySegmentJob, snaps
 			return nil, nil, err
 		}
 		if expected := job.GetSnapshotId(); expected > 0 && loaded.SnapshotInfo.GetId() != expected {
-			return nil, merr.WrapErrDataIntegrityMsg("restore source snapshot has ID %d, expected %d", loaded.SnapshotInfo.GetId(), expected)
+			return nil, nil, merr.WrapErrDataIntegrityMsg("restore source snapshot has ID %d, expected %d", loaded.SnapshotInfo.GetId(), expected)
 		}
 		if expected := job.GetSnapshotFingerprint(); expected != "" {
 			matched, fingerprintErr := snapshotstorage.VerifySnapshotFingerprint(loaded, expected)

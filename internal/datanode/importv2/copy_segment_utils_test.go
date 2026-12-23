@@ -3727,7 +3727,7 @@ func TestCopySegmentTask_SharedLOB(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "shared text", string(bytes))
 	var removed []string
-	defer mockey.Mock((*storage.LocalChunkManager).MultiRemove).To(func(_ context.Context, paths []string) error { removed = paths; return nil }).Build().UnPatch()
+	defer mockey.Mock((*storage.LocalChunkManager).Remove).To(func(_ context.Context, file string) error { removed = append(removed, file); return nil }).Build().UnPatch()
 	latest.CleanupCopiedFiles()
 	// Other tasks may reference this partition-level LOB. Clean up only the
 	// two segments' private data and manifest objects; LOB GC owns the shared file.

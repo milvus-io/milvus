@@ -110,7 +110,9 @@ BatchUpdateManifest, RefreshExternalCollection and ManualFlush still set `_ur`.
 4. Completion publishes the target. Permanent failure moves it to
    `CollectionRestoreFailed`, which keeps its name and quota reserved. Other
    collection DDL waits with `ErrServiceNotReady` while restoring. After
-   failure, callbacks log the collection ID and message type, increment
+   failure, release file resource references. Apply replicated renames, database
+   moves and alias changes so names, grants and aliases track the primary.
+   For other mutations, log the collection ID and message type, increment
    `restore_failed_ddl_skipped_total` and acknowledge without applying the DDL.
    A CreateSnapshot business ACK pins the existing DataView on a failed or
    dropping target so the shard queue can advance.

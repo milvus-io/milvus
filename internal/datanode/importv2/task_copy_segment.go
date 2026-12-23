@@ -19,11 +19,13 @@ package importv2
 import (
 	"context"
 	"fmt"
+	"os"
 	"path"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
@@ -429,6 +431,8 @@ func (t *CopySegmentTask) copySegments() error {
 // Cleanup on Failure
 // ============================================================================
 
+const copyCleanupTimeout = 30 * time.Second
+
 // CleanupCopiedFiles removes task-owned copied files for failed tasks.
 //
 // This is called by DropCopySegment RPC when DataCoord inspector detects a failed task.
@@ -450,7 +454,7 @@ func (t *CopySegmentTask) CleanupCopiedFiles() error {
 		return index < 0 || !sharedLOBPrefixes.Contain(file[:index+len("/lobs/")])
 	})
 
-	// Step 2: Early return if no files to cleanup
+	t.copiedFiles = nil
 	if len(files) == 0 {
 		mlog.Info(t.ctx, "no files to cleanup", mlog.Int64("taskID", t.taskID))
 		return nil
@@ -462,11 +466,26 @@ func (t *CopySegmentTask) CleanupCopiedFiles() error {
 		mlog.Int("fileCount", len(files)))
 
 	// Step 3: Delete all copied files with timeout
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.ctx), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.ctx), copyCleanupTimeout)
 	defer cancel()
 
-	if err := t.targetCM.MultiRemove(ctx, files); err != nil {
-		return merr.Wrap(err, "failed to clean up copied files")
+	var firstErr error
+	for i, file := range files {
+		if err := ctx.Err(); err != nil {
+			t.copiedFiles = append(t.copiedFiles, files[i:]...)
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
+		err := t.targetCM.Remove(ctx, file)
+		if err == nil || errors.Is(err, merr.ErrIoKeyNotFound) || errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		t.copiedFiles = append(t.copiedFiles, file)
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return merr.Wrap(firstErr, "failed to clean up copied files")
 }

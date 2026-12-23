@@ -29,7 +29,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -257,10 +259,11 @@ func TestCopyAttemptDispatchFence(t *testing.T) {
 			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, saved.GetState())
 			require.EqualValues(t, 2001, recovered.GetJob(ctx, 100).GetIdMappings()[0].GetTargetSegmentId())
 			prefixes := strings.Join(saved.GetCleanupPrefixes(), ",")
-			require.Contains(t, prefixes, "9001")
 			if dispatched == 1 {
+				require.Contains(t, prefixes, "9001")
 				return merr.ErrServiceUnavailable
 			}
+			require.NotContains(t, prefixes, "9001")
 			require.Contains(t, prefixes, "9002")
 			return nil
 		}).Build()
@@ -538,4 +541,139 @@ func TestRestorePendingJobRecoversTaskBinding(t *testing.T) {
 		require.EqualValues(t, 2001, tasks[0].GetIdMappings()[0].GetTargetSegmentId())
 		require.Zero(t, tasks[0].GetTaskVersion())
 	})
+}
+
+func TestCopyAttemptMissingWorkerFence(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		queryErr, dropErr error
+	}{
+		{"late registration", merr.ErrImportSysFailed, nil},
+		{"lost session after restart", merr.ErrNodeNotFound, nil},
+		{"lost during drop", merr.ErrImportSysFailed, merr.ErrNodeNotFound},
+		{"unknown drop", merr.ErrImportSysFailed, merr.ErrImportSysFailed},
+	} {
+		mockey.PatchConvey(tc.name, t, func() {
+			ctx := t.Context()
+			task, copies, mt, _ := newForwardRetryTestJob(t)
+			id := task.GetTaskId()
+			require.NoError(t, copies.UpdateTask(ctx, id, func(current CopySegmentTask) { current.(*Task).Task.Load().TaskVersion = 7 }))
+			reload := func() *Task {
+				recovered, err := NewCopySegmentMeta(ctx, mt.Catalog, mt, nil, nil, nil)
+				require.NoError(t, err)
+				return recovered.GetTask(ctx, id).(*Task)
+			}
+			task = reload()
+			cluster := &copySegmentClusterMock{}
+			mockey.Mock((*copySegmentClusterMock).QueryCopySegment).Return(nil, tc.queryErr).Build()
+			var calls int
+			mockey.Mock((*copySegmentClusterMock).DropCopySegmentAttempt).To(func(node int64, req *datapb.DropCopySegmentRequest) error {
+				calls++
+				require.EqualValues(t, 42, node)
+				require.EqualValues(t, 7, req.GetTaskVersion())
+				require.Equal(t, id, req.GetTaskID())
+				require.EqualValues(t, 42, task.GetNodeId())
+				if calls == 1 {
+					return merr.ErrServiceUnavailable
+				}
+				return tc.dropErr
+			}).Build()
+			task.QueryTaskOnWorker(cluster)
+			if tc.queryErr == merr.ErrImportSysFailed {
+				require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, task.GetState())
+				require.EqualValues(t, 42, task.GetNodeId())
+				task.QueryTaskOnWorker(cluster)
+				require.Equal(t, 2, calls)
+			} else {
+				require.Zero(t, calls)
+			}
+			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, task.GetState())
+			require.EqualValues(t, meta.NullNodeID, task.GetNodeId())
+			mockey.Mock(AssembleCopySegmentRequest).Return(&datapb.CopySegmentRequest{TaskID: id}, nil).Build()
+			send := mockey.Mock((*copySegmentClusterMock).CreateCopySegment).Return(nil).Build()
+			if tc.queryErr == merr.ErrNodeNotFound || tc.dropErr != nil {
+				require.Greater(t, ambiguousDropCooldown, 30*time.Second)
+				for _, pending := range []*Task{task, reload()} {
+					require.True(t, pending.retryNotBefore.After(time.Now()))
+					pending.CreateTaskOnWorker(43, cluster, pending.GetTaskResource())
+					require.Zero(t, send.Times())
+				}
+				task.retryNotBefore = time.Now().Add(-time.Second)
+			} else {
+				require.True(t, task.retryNotBefore.IsZero())
+			}
+			task.CreateTaskOnWorker(43, cluster, task.GetTaskResource())
+			require.Equal(t, 1, send.Times())
+			require.EqualValues(t, 8, task.GetTaskVersion())
+		})
+	}
+}
+
+func TestCopyAttemptBoundedCleanup(t *testing.T) {
+	for _, scenario := range []string{"confirmed", "abandoned"} {
+		mockey.PatchConvey(scenario, t, func() {
+			ctx := t.Context()
+			task, copies, mt, _ := newForwardRetryTestJob(t)
+			require.NoError(t, copies.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskPending), UpdateCopyTaskNodeID(meta.NullNodeID)))
+			root := t.TempDir()
+			mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
+			cluster := &copySegmentClusterMock{}
+			mockey.Mock(AssembleCopySegmentRequest).To(func(CopySegmentTask, CopySegmentJob) (*datapb.CopySegmentRequest, error) {
+				build := task.GetTaskVersion() + 1
+				return &datapb.CopySegmentRequest{
+					TaskID: task.GetTaskId(), StorageConfig: &indexpb.StorageConfig{RootPath: root},
+					Sources: []*datapb.CopySegmentSource{{IndexFiles: []*indexpb.IndexFilePathInfo{{BuildID: 1, IndexVersion: 1, IndexStorePathVersion: indexpb.IndexStorePathVersion(build % 3)}}}},
+					Targets: []*datapb.CopySegmentTarget{{CollectionId: 100, PartitionId: 10, SegmentId: 2001, NewBuildIds: map[int64]int64{1: build}}},
+				}, nil
+			}).Build()
+			send := mockey.Mock((*copySegmentClusterMock).CreateCopySegment).Return(nil).Build()
+			var dropErr error
+			if scenario == "abandoned" {
+				dropErr = merr.ErrNodeNotFound
+			}
+			mockey.Mock((*copySegmentClusterMock).DropCopySegmentAttempt).Return(dropErr).Build()
+			var first string
+			for i := 1; i <= 100; i++ {
+				if i == maxAbandonedIndexPrefixes+2 && dropErr != nil {
+					failure := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).Return(merr.ErrServiceUnavailable).Build()
+					task.CreateTaskOnWorker(42, cluster, task.GetTaskResource())
+					require.Equal(t, i-1, send.Times())
+					require.Equal(t, 1, failure.Times())
+					require.Contains(t, task.GetCleanupPrefixes(), first)
+					failure.UnPatch()
+				}
+				task.CreateTaskOnWorker(42, cluster, task.GetTaskResource())
+				require.Equal(t, i, send.Times())
+				require.LessOrEqual(t, len(task.GetCleanupPrefixes()), maxAbandonedIndexPrefixes+5)
+				if i == 1 {
+					for prefix := range task.attemptIndexPrefixes {
+						first = prefix
+					}
+					require.NotEmpty(t, first)
+					if dropErr != nil {
+						require.NoError(t, mt.ChunkManager.Write(ctx, first+"owned", []byte("old")))
+						require.NoError(t, mt.ChunkManager.Write(ctx, root+"/insert_log/100/10/2001/data", []byte("keep")))
+					}
+				}
+				task.retryFailedCopy(cluster, "retry")
+				require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskPending, task.GetState())
+				if dropErr == nil {
+					require.True(t, task.retryNotBefore.IsZero())
+					require.Len(t, task.GetCleanupPrefixes(), 4)
+				} else {
+					task.CreateTaskOnWorker(43, cluster, task.GetTaskResource())
+					require.Equal(t, i, send.Times())
+					task.retryNotBefore = time.Now().Add(-time.Second)
+				}
+			}
+			require.NotContains(t, task.GetCleanupPrefixes(), first)
+			if dropErr != nil {
+				_, err := mt.ChunkManager.Read(ctx, first+"owned")
+				require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+				data, err := mt.ChunkManager.Read(ctx, root+"/insert_log/100/10/2001/data")
+				require.NoError(t, err)
+				require.Equal(t, "keep", string(data))
+			}
+		})
+	}
 }

@@ -2909,6 +2909,16 @@ func TestSnapshotExportTimeoutStore(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+func (s *DataNodeServicesSuite) TestCopySegmentCanceledBeforeRegistration() {
+	ctx, cancel := context.WithCancel(s.ctx)
+	cancel()
+	req := &datapb.CopySegmentRequest{JobID: 801, TaskID: 803, TaskVersion: 1, StorageConfig: s.storageConfig}
+	status, err := s.node.copySegment(ctx, req, false, taskcommon.Resource{})
+	s.Require().NoError(err)
+	s.Equal(merr.Code(context.Canceled), status.GetCode())
+	s.Nil(s.node.importTaskMgr.Get(req.TaskID))
+}
+
 func (s *DataNodeServicesSuite) TestCopySegmentAttemptRPC() {
 	manager := s.node.importTaskMgr
 	request := &datapb.CopySegmentRequest{JobID: 801, TaskID: 802, TaskVersion: 5}

@@ -228,10 +228,9 @@ func TestNewCopySegmentTask(t *testing.T) {
 func TestCopySegmentTask_CleanupUsesTargetManager(t *testing.T) {
 	sourceCM := &copySegmentChunkManagerTarget{}
 	targetCM := &copySegmentChunkManagerTarget{}
-	var sourceRemovedFiles, targetRemovedFiles [][]string
-	mockRemove := mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-		func(cm *copySegmentChunkManagerTarget, _ context.Context, filePaths []string) error {
-			removed := append([]string(nil), filePaths...)
+	var sourceRemovedFiles, targetRemovedFiles []string
+	mockRemove := mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(
+		func(cm *copySegmentChunkManagerTarget, _ context.Context, removed string) error {
 			if cm == sourceCM {
 				sourceRemovedFiles = append(sourceRemovedFiles, removed)
 			} else {
@@ -319,9 +318,9 @@ func TestCopySegmentTask_CleanupUsesTargetManager(t *testing.T) {
 
 	assert.Empty(t, sourceRemovedFiles)
 	assert.Len(t, targetRemovedFiles, 1)
-	assert.Len(t, targetRemovedFiles[0], 1)
+
 	assert.Len(t, copyCalls, 2)
-	assert.Equal(t, copyCalls[0].dstObject, targetRemovedFiles[0][0])
+	assert.Equal(t, copyCalls[0].dstObject, targetRemovedFiles[0])
 }
 
 func TestCopySegmentTask_CopySegmentsAllowsManifestOnlyStorageV3(t *testing.T) {
@@ -724,10 +723,10 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 			if scenario == "empty" {
 				files, expected = nil, nil
 			}
-			defer mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-				func(_ *copySegmentChunkManagerTarget, _ context.Context, removed []string) error {
+			defer mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(
+				func(_ *copySegmentChunkManagerTarget, _ context.Context, removed string) error {
+					assert.Equal(t, expected[calls], removed)
 					calls++
-					assert.Equal(t, expected, removed)
 					if scenario == "remove failure" {
 						return errors.New("cleanup failed")
 					}
@@ -749,9 +748,13 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 			case "empty":
 				assert.Zero(t, calls)
 			default:
-				assert.Equal(t, 1, calls)
+				assert.Equal(t, 2, calls)
 			}
-			assert.Equal(t, files, task.copiedFiles, "cleanup keeps the manager-owned inventory")
+			if scenario == "remove failure" {
+				assert.Equal(t, expected, task.copiedFiles)
+			} else {
+				assert.Empty(t, task.copiedFiles)
+			}
 		})
 	}
 
@@ -760,9 +763,9 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 			t.Run(root, func(t *testing.T) {
 				targetCM := &copySegmentChunkManagerTarget{}
 				var removed []string
-				defer mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-					func(_ *copySegmentChunkManagerTarget, _ context.Context, files []string) error {
-						removed = append([]string(nil), files...)
+				defer mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(
+					func(_ *copySegmentChunkManagerTarget, _ context.Context, file string) error {
+						removed = append(removed, file)
 						return nil
 					}).Build().UnPatch()
 				manager, task := newTask(targetCM)
@@ -782,15 +785,15 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 				task = manager.Get(task.GetTaskID()).(*CopySegmentTask)
 				assert.NoError(t, task.CleanupCopiedFiles())
 				assert.Equal(t, private, removed)
-				assert.Len(t, task.copiedFiles, 7, "cleanup must not mutate the manager-owned file list")
+				assert.Empty(t, task.copiedFiles)
 			})
 		}
 	})
 
 	t.Run("only shared LOBs", func(t *testing.T) {
 		targetCM := &copySegmentChunkManagerTarget{}
-		defer mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-			func(_ *copySegmentChunkManagerTarget, _ context.Context, _ []string) error {
+		defer mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(
+			func(_ *copySegmentChunkManagerTarget, _ context.Context, _ string) error {
 				t.Fatal("shared LOBs must never enter task deletion")
 				return nil
 			}).Build().UnPatch()

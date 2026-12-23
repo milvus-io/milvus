@@ -18,6 +18,7 @@ package copysegment
 
 import (
 	"context"
+	"time"
 
 	"golang.org/x/exp/maps"
 
@@ -335,6 +336,11 @@ func NewCopySegmentMeta(ctx context.Context, catalog metastore.GenericCatalog, m
 			Times:        taskcommon.NewTimes(),
 		}
 		t.Task.Store(task)
+		// Pending can have been saved immediately before a restart during a
+		// lost-worker cooldown. No previous dispatch exists for version zero.
+		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending && task.GetTaskVersion() > 0 {
+			t.retryNotBefore = time.Now().Add(ambiguousDropCooldown)
+		}
 		// A failed task may have crashed before persisting cleanup admission or
 		// releasing its worker. Poll it again without reviving the durable state.
 		t.cleanupAdmissionPending.Store(task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed &&

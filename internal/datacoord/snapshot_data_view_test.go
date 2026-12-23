@@ -509,7 +509,7 @@ func TestSnapshotAnchorMixedShardAndIntegrityErrors(t *testing.T) {
 	defer v.Deref()
 	require.ErrorIs(t, h.s.validateSnapshotBases(ctx, 1), merr.ErrOperationNotSupported)
 	_, err = snapshotAt(t, h, c, v)
-	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorIs(t, err, merr.ErrOperationNotSupported)
 	m.Segments.DropSegment(1)
 	require.NoError(t, h.s.validateSnapshotBases(ctx, 1))
 	v2, err := h.s.refreshBroadcastDataView(ctx, 1)
@@ -758,12 +758,14 @@ func TestSnapshotLateImportEligibility(t *testing.T) {
 	for _, edit := range []func(*meta.SegmentInfo){
 		func(seg *meta.SegmentInfo) { seg.StorageVersion = storage.StorageV2 },
 		func(seg *meta.SegmentInfo) { seg.ManifestPath = packed.MarshalManifestPath("import", 0) },
-		func(seg *meta.SegmentInfo) { seg.ManifestPath = "bad" },
 	} {
 		add(12, edit)
 		_, err = snapshotAt(t, h, cut, ref)
-		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.ErrorIs(t, err, merr.ErrOperationNotSupported)
 	}
+	add(12, func(seg *meta.SegmentInfo) { seg.ManifestPath = "bad" })
+	_, err = snapshotAt(t, h, cut, ref)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
 
 func TestSnapshotLateImportSkipsPinnedLineage(t *testing.T) {
@@ -1051,4 +1053,119 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	ref, err := manager.Get(ctx, 1, version)
 	require.NoError(t, err)
 	require.Nil(t, ref)
+}
+
+func TestSnapshotEmptyCollectionRequiresStorageV3(t *testing.T) {
+	h, _ := anchorFixture(t)
+	setSegmentChangeTestParam(t, &Params.CommonCfg.UseLoonFFI, "false")
+	require.ErrorIs(t, h.s.validateSnapshotBases(t.Context(), 1), merr.ErrOperationNotSupported)
+}
+
+func TestSnapshotUnsupportedPinnedBaseAck(t *testing.T) {
+	ctx := t.Context()
+	h, cut := anchorFixture(t)
+	h.s.meta.Segments.SetSegment(1, admissionSegment(1))
+	v, err := h.s.refreshBroadcastDataView(ctx, 1)
+	require.NoError(t, err)
+	defer v.Deref()
+	_, err = snapshotAt(t, h, cut, v)
+	require.ErrorIs(t, err, merr.ErrOperationNotSupported)
+	sm, err := snapshot.NewSnapshotMeta(ctx, datacatalog.NewCatalog(meta.NewMetaMemoryKV(), ""), h.s.meta.ChunkManager)
+	require.NoError(t, err)
+	t.Cleanup(sm.Close)
+	manager := snapshot.NewSnapshotManager(h.s.meta, sm, nil, nil, h, nil, nil, nil)
+	cb := &ddl.Callbacks{Deps: ddl.Deps{Meta: h.s.meta, SnapshotManager: manager}}
+	msg := message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 1, SnapshotId: 42, Name: "cut"}).
+		WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{cut.ChannelName}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast()
+	result := message.BroadcastResultCreateSnapshotMessageV2{Message: message.MustAsBroadcastCreateSnapshotMessageV2(msg), Results: map[string]*message.AppendResult{
+		cut.ChannelName: {TimeTick: cut.Timestamp, LastConfirmedMessageID: rmq.NewRmqID(10), AckDataVersion: v.Version(), DataView: v.DataView},
+	}}
+	require.NoError(t, cb.CreateSnapshotV2AckCallback(ctx, result))
+	_, err = sm.GetSnapshot(ctx, 1, "cut")
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	for _, failure := range []error{merr.ErrIoFailed, merr.ErrDataIntegrity} {
+		patch := mockey.Mock((*ServerHandler).GenSnapshotFromDataViews).Return(nil, failure).Build()
+		err = cb.CreateSnapshotV2AckCallback(ctx, result)
+		patch.UnPatch()
+		require.ErrorIs(t, err, failure)
+	}
+}
+
+func TestSnapshotSupersedesLegacyGeneration(t *testing.T) {
+	for _, scenario := range []string{"unpinned", "pinned"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			h, _ := anchorFixture(t)
+			catalog := datacatalog.NewCatalog(meta.NewMetaMemoryKV(), "")
+			open := func() *snapshot.SnapshotMeta {
+				sm, err := snapshot.NewSnapshotMeta(ctx, catalog, h.s.meta.ChunkManager)
+				require.NoError(t, err)
+				t.Cleanup(sm.Close)
+				return sm
+			}
+			sm := open()
+			manager := snapshot.NewSnapshotManager(h.s.meta, sm, nil, nil, h, nil, nil, nil)
+			data := func() *snapshotstorage.SnapshotData {
+				return &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 1, Name: "cut", Id: 41}, Collection: &datapb.CollectionDescription{Schema: readinessVectorSchema()}}
+			}
+			require.NoError(t, sm.SaveSnapshot(ctx, data()))
+			var pin int64
+			if scenario == "pinned" {
+				var err error
+				pin, _, err = sm.PinSnapshot(ctx, 1, "cut", 0)
+				require.NoError(t, err)
+			}
+			gen := mockey.Mock((*ServerHandler).GenSnapshot).To(func(context.Context, int64, []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
+				return data(), nil
+			}).Build()
+			defer gen.UnPatch()
+			header := &message.CreateSnapshotMessageHeader{CollectionId: 1, SnapshotId: 42, Name: "cut"}
+			_, err := manager.CreateSnapshotFromAck(ctx, header, nil, nil, false)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			fail := mockey.Mock((*datacatalog.Catalog).ReplaceSnapshotCAS).Return(merr.ErrServiceUnavailable).Build()
+			_, err = manager.CreateSnapshotFromAck(ctx, header, nil, nil, true)
+			fail.UnPatch()
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			old, err := sm.GetSnapshot(ctx, 1, "cut")
+			require.NoError(t, err)
+			require.EqualValues(t, 41, old.GetId())
+			id, err := manager.CreateSnapshotFromAck(ctx, header, nil, nil, true)
+			require.NoError(t, err)
+			require.EqualValues(t, 42, id)
+			for _, store := range []*snapshot.SnapshotMeta{sm, open()} {
+				for _, collectionID := range []int64{0, 1} {
+					items, err := store.ListSnapshots(ctx, collectionID, 0)
+					require.NoError(t, err)
+					require.Len(t, items, 1)
+					require.Equal(t, "cut", items[0].GetName())
+				}
+				current, err := store.GetSnapshot(ctx, 1, "cut")
+				require.NoError(t, err)
+				require.EqualValues(t, 42, current.GetId())
+				require.True(t, current.GetReplicable())
+				_, err = store.ReadSnapshotDataByID(ctx, 1, "cut", false, 41)
+				if pin == 0 {
+					require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+					_, ok := store.SnapshotID2Info.Get(41)
+					require.False(t, ok)
+				} else {
+					require.NoError(t, err)
+					old, ok := store.SnapshotID2Info.Get(41)
+					require.True(t, ok)
+					require.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, old.GetState())
+				}
+				manager = snapshot.NewSnapshotManager(h.s.meta, store, nil, nil, h, nil, nil, nil)
+				_, err = manager.CreateSnapshotFromAck(ctx, header, nil, nil, true)
+				require.NoError(t, err)
+				sm = store
+			}
+			require.Equal(t, 2, gen.Times())
+			if pin != 0 {
+				_, _, _, err = sm.UnpinSnapshot(ctx, pin)
+				require.NoError(t, err)
+				_, err = sm.ReadSnapshotDataByID(ctx, 1, "cut", false, 41)
+				require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+			}
+		})
+	}
 }

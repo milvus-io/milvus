@@ -19,6 +19,7 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -335,8 +336,10 @@ func (mt *MetaTable) reload() error {
 			}
 			if collection.ReservesName() {
 				mt.names.insert(dbName, collection.Name, collection.CollectionID)
-				for _, fileResourceID := range collection.FileResourceIds {
-					mt.fileResourceRefCnt[fileResourceID]++
+				if collection.State != pb.CollectionState_CollectionRestoreFailed {
+					for _, fileResourceID := range collection.FileResourceIds {
+						mt.fileResourceRefCnt[fileResourceID]++
+					}
 				}
 				pn := collection.GetPartitionNum(true)
 				mt.generalCnt += pn * int(collection.ShardsNum)
@@ -665,6 +668,11 @@ func (mt *MetaTable) AddCollection(ctx context.Context, coll *model.Collection) 
 		return nil
 	}
 
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		// Only the preparing primary reserved these IDs. A replica or a
+		// replay before collection persistence must acquire its own references.
+		mt.applyAlterCollectionFileResourceRefCntLocked(ctx, coll.CollectionID, coll.FileResourceIds, nil)
+	}
 	mt.setCollectionLocked(coll.Clone())
 	added = true
 	mt.names.insert(coll.DBName, coll.Name, coll.CollectionID)
@@ -730,7 +738,18 @@ func (mt *MetaTable) FailRestoreCollection(ctx context.Context, collectionID Uni
 	}
 	switch coll.State {
 	case pb.CollectionState_CollectionRestoring:
-		return mt.setRestoreStateLocked(ctx, coll, pb.CollectionState_CollectionRestoreFailed)
+		if err := mt.setRestoreStateLocked(ctx, coll, pb.CollectionState_CollectionRestoreFailed); err != nil {
+			return err
+		}
+		mt.releaseCollectionResourcesLocked(ctx, coll)
+		// Recovered pending schema changes will be skipped on this target.
+		for id, count := range mt.fileResourceRefHolds[collectionID] {
+			for range count {
+				mt.releaseFileResourceLocked(ctx, collectionID, id)
+			}
+		}
+		delete(mt.fileResourceRefHolds, collectionID)
+		return nil
 	case pb.CollectionState_CollectionRestoreFailed, pb.CollectionState_CollectionDropping, pb.CollectionState_CollectionDropped:
 		return nil
 	default:
@@ -797,6 +816,20 @@ func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID Un
 	return db.Name, coll.Name, true, nil
 }
 
+func (mt *MetaTable) releaseFileResourceLocked(ctx context.Context, collectionID, fileResourceID int64) {
+	if mt.fileResourceRefCnt[fileResourceID] > 0 {
+		mt.fileResourceRefCnt[fileResourceID]--
+	} else {
+		mlog.Warn(ctx, "collection file resource refCnt underflow", mlog.FieldCollectionID(collectionID), mlog.Int64("fileResourceID", fileResourceID))
+	}
+}
+
+func (mt *MetaTable) releaseCollectionResourcesLocked(ctx context.Context, coll *model.Collection) {
+	for _, id := range coll.FileResourceIds {
+		mt.releaseFileResourceLocked(ctx, coll.CollectionID, id)
+	}
+}
+
 func (mt *MetaTable) publishCollectionDroppingLocked(ctx context.Context, coll *model.Collection, dbName string, ts Timestamp) {
 	collectionID := coll.CollectionID
 	clone := coll.ShallowClone()
@@ -804,13 +837,8 @@ func (mt *MetaTable) publishCollectionDroppingLocked(ctx context.Context, coll *
 	clone.UpdateTimestamp = ts
 
 	mt.setCollectionLocked(clone)
-	for _, fileResourceID := range coll.FileResourceIds {
-		if mt.fileResourceRefCnt[fileResourceID] > 0 {
-			mt.fileResourceRefCnt[fileResourceID]--
-		} else {
-			mlog.Warn(ctx, "DropCollection: file resource refCnt underflow",
-				mlog.Int64("collectionID", collectionID), mlog.Int64("fileResourceID", fileResourceID))
-		}
+	if coll.State != pb.CollectionState_CollectionRestoreFailed {
+		mt.releaseCollectionResourcesLocked(ctx, coll)
 	}
 
 	mlog.Info(ctx, "update coll state to dropping",
@@ -1356,6 +1384,11 @@ func (mt *MetaTable) AlterCollection(ctx context.Context, result message.Broadca
 		// collection not exists, return directly.
 		return errAlterCollectionNotFound
 	}
+	if coll.State == pb.CollectionState_CollectionRestoreFailed {
+		// A mixed mask must not change the failed schema or its resource holds.
+		header = proto.CloneOf(header)
+		header.UpdateMask.Paths = slices.DeleteFunc(header.UpdateMask.Paths, func(p string) bool { return !isCollectionIdentityPath(p) })
+	}
 	oldColl := coll.Clone()
 	newColl := coll.Clone()
 	newColl.ApplyUpdates(header, body)
@@ -1366,7 +1399,7 @@ func (mt *MetaTable) AlterCollection(ctx context.Context, result message.Broadca
 		case message.FieldMaskCollectionSchema:
 			fieldModify = true
 		case message.FieldMaskDB:
-			dbChanged = true
+			dbChanged = oldColl.DBID != newColl.DBID
 		}
 	}
 	newColl.UpdateTimestamp = result.GetMaxTimeTick()
@@ -3022,6 +3055,9 @@ func (mt *MetaTable) RecoverFileResourceRefCnt(pendingCollections map[int64][]in
 	for collID, resourceIds := range pendingCollections {
 		existingResourceIDs := map[int64]struct{}{}
 		if coll, exists := mt.collID2Meta[collID]; exists {
+			if coll.State == pb.CollectionState_CollectionRestoreFailed {
+				continue
+			}
 			for _, id := range coll.FileResourceIds {
 				existingResourceIDs[id] = struct{}{}
 			}

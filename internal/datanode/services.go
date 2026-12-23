@@ -676,6 +676,10 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 		targetBucket,
 		resource,
 	)
+	if err := ctx.Err(); err != nil {
+		task.Cancel()
+		return merr.Status(err), nil
+	}
 	if err := node.importTaskMgr.AddCopySegment(task, req.GetTaskVersion()); err != nil {
 		task.Cancel()
 		return merr.Status(err), nil

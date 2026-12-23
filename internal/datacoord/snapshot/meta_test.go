@@ -4519,6 +4519,10 @@ func TestDeletingSnapshotRetriesCatalogFailures(t *testing.T) {
 	sm.pinID2SnapshotID.Insert(pin, id)
 	sm.RebuildAllSegmentProtection()
 
+	defer mockey.Mock((*kv_datacoord.Catalog).LoadSnapshot).To(func(context.Context, int64, int64) (*datapb.SnapshotInfo, bool, error) {
+		current, ok := sm.SnapshotID2Info.Get(id)
+		return current, ok, nil
+	}).Build().UnPatch()
 	var saves, drops, cleanups int
 	defer patchSnapshotCatalog(&snapshotCatalogHook{
 		save: func(_ context.Context, updated *datapb.SnapshotInfo) error {
@@ -4554,6 +4558,7 @@ func TestDeletingSnapshotRetriesCatalogFailures(t *testing.T) {
 		require.True(t, sm.IsSegmentGCBlocked(1, 3))
 		require.True(t, sm.IsBuildIDGCBlocked(1, 4))
 	}
+	info, _ = sm.SnapshotID2Info.Get(id)
 	deleted, err := sm.CleanupDeletingSnapshot(ctx, info, remove)
 	require.NoError(t, err)
 	require.True(t, deleted)

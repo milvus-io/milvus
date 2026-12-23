@@ -360,12 +360,12 @@ func (sm *SnapshotMeta) evictSnapshotLocked(current *datapb.SnapshotInfo) {
 }
 
 // saveSnapshotInfoLocked persists updated SnapshotInfo and swaps it into memory.
-// For MetaKV snapshots it uses ValueEqual CAS against current so a delayed commit
+// Both backends use ValueEqual CAS against current so a delayed commit
 // or concurrent drop can never be overwritten or resurrected by stale memory state.
 // Caller must hold the per-snapshot pin lock.
 func (sm *SnapshotMeta) saveSnapshotInfoLocked(ctx context.Context, current, updated *datapb.SnapshotInfo) (*datapb.SnapshotInfo, bool, error) {
 	store := sm.getStore()
-	if current.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV && store.payloadCatalog != nil {
+	if store.payloadCatalog != nil {
 		err := store.payloadCatalog.SaveSnapshotCAS(ctx, current, updated)
 		if err == nil {
 			sm.pinMu.Lock()
@@ -697,6 +697,10 @@ func inlineV3SnapshotMetadataEnabled() bool {
 // the same snapshotID so retries with a pre-allocated ID adopt an already
 // committed snapshot with its persisted SegmentIDs/BuildIDs and exact budget.
 func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstorage.SnapshotData) error {
+	return sm.saveSnapshot(ctx, snapshot, 0)
+}
+
+func (sm *SnapshotMeta) saveSnapshot(ctx context.Context, snapshot *snapshotstorage.SnapshotData, legacyID int64) error {
 	if snapshot == nil || snapshot.SnapshotInfo == nil {
 		return merr.WrapErrServiceInternalMsg("snapshot data has no identity")
 	}
@@ -720,7 +724,28 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 
 	// Step 2: Persist via hybridSnapshotStore (MetaKV atomic MultiSave for eligible small
 	// snapshots, or existing 2PC object-storage flow).
-	committed, ambiguous, err := store.Save(ctx, snapshot)
+	// Creates are serialized per collection. Keep the predecessor stable
+	// through the two-key CAS and memory publication. Never hold pinMu for I/O.
+	var replacement *snapshotReplacement
+	var cleanup *dropSnapshotPlan
+	if legacyID != 0 {
+		store.opLocks.Lock(legacyID)
+		defer store.opLocks.Unlock(legacyID)
+		defer func() {
+			if cleanup != nil {
+				sm.cleanupRetiredSnapshot(ctx, cleanup)
+			}
+		}()
+		lock := sm.getPinLock(legacyID)
+		lock.Lock()
+		defer lock.Unlock()
+		legacy, ok := sm.SnapshotID2Info.Get(legacyID)
+		if !ok || legacy.GetState() != datapb.SnapshotState_SnapshotStateCommitted || legacy.GetReplicable() || legacy.GetName() != snapshot.SnapshotInfo.GetName() || legacy.GetCollectionId() != snapshot.SnapshotInfo.GetCollectionId() {
+			return merr.WrapErrServiceNotReadyMsg("snapshot %d changed during replacement", legacyID)
+		}
+		replacement = &snapshotReplacement{legacy: legacy, retiring: deletingSnapshot(legacy)}
+	}
+	committed, ambiguous, err := store.Save(ctx, snapshot, replacement)
 	if err != nil {
 		if ambiguous {
 			sm.recordPendingProtection(snapshotID, snapshot.SnapshotInfo.GetCompactionExpireTime(), snapshot.SegmentIDs, snapshot.BuildIDs)
@@ -730,8 +755,19 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	snapshot.SnapshotInfo = committed
 
 	// Catalog committed — safe to insert into in-memory cache and register protection.
+	sm.pinMu.Lock()
 	sm.adoptCommittedSnapshot(snapshot)
+	if replacement != nil {
+		deleteSnapshotActivePinsGauge(committed.GetCollectionId(), committed.GetName())
+		sm.swapSnapshotInfoLocked(replacement.legacy, replacement.retiring)
+	}
+	sm.pinMu.Unlock()
 	sm.clearPendingProtection(snapshotID)
+	if replacement != nil && len(replacement.retiring.GetPinIds()) == 0 {
+		cancel, done := store.beginDropGate(legacyID)
+		cleanup = &dropSnapshotPlan{deleting: replacement.retiring, cancel: cancel, done: done}
+		sm.forgetSnapshot(legacyID)
+	}
 
 	mlog.Info(ctx, "snapshot saved successfully",
 		mlog.String("storageMode", committed.GetStorageMode().String()),
@@ -803,7 +839,6 @@ func (sm *SnapshotMeta) cleanupRetiredSnapshot(ctx context.Context, plan *dropSn
 	}
 
 	mlog.Info(ctx, "snapshot deleted successfully", mlog.Int64("snapshotID", updated.GetId()))
-	return
 }
 
 type dropSnapshotPlan struct {
@@ -971,6 +1006,8 @@ func (sm *SnapshotMeta) DropSnapshotsByCollection(ctx context.Context, collectio
 //   - []*datapb.SnapshotSummary: Detached summaries matching the filter criteria
 //   - error: Always returns nil (reserved for future error handling)
 func (sm *SnapshotMeta) ListSnapshots(ctx context.Context, collectionID int64, partitionID int64) ([]*datapb.SnapshotSummary, error) {
+	sm.pinMu.RLock()
+	defer sm.pinMu.RUnlock()
 	ret := make([]*datapb.SnapshotSummary, 0)
 
 	// If collectionID is specified, use index for O(M) lookup instead of O(N)
@@ -1039,11 +1076,9 @@ func (sm *SnapshotMeta) ListSnapshots(ctx context.Context, collectionID int64, p
 //   - *datapb.SnapshotInfo: Basic snapshot metadata (name, ID, collection, partitions, S3 location)
 //   - error: Error if snapshot not found
 func (sm *SnapshotMeta) GetSnapshot(ctx context.Context, collectionID int64, snapshotName string) (*datapb.SnapshotInfo, error) {
-	snapshot, err := sm.getSnapshotByName(ctx, collectionID, snapshotName)
-	if err != nil {
-		return nil, err
-	}
-	return snapshot, nil
+	sm.pinMu.RLock()
+	defer sm.pinMu.RUnlock()
+	return sm.getSnapshotByName(ctx, collectionID, snapshotName)
 }
 
 // ReadSnapshotData reads the complete snapshot data including segments and indexes from S3.
@@ -1071,7 +1106,7 @@ func (sm *SnapshotMeta) GetSnapshot(ctx context.Context, collectionID int64, sna
 //     SegmentIDs always populated for new format snapshots)
 //   - error: Error if snapshot not found or S3 read fails
 func (sm *SnapshotMeta) ReadSnapshotData(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
-	snapshotInfo, err := sm.getSnapshotByName(ctx, collectionID, snapshotName)
+	snapshotInfo, err := sm.GetSnapshot(ctx, collectionID, snapshotName)
 	if err != nil {
 		mlog.Error(ctx, "failed to get snapshot by name", mlog.Err(err))
 		return nil, err
@@ -1332,26 +1367,39 @@ func (sm *SnapshotMeta) claimUnpinnedSnapshot(ctx context.Context, snapshot *dat
 	lock := sm.getPinLock(id)
 	lock.Lock()
 	defer lock.Unlock()
-	current, err := sm.getStore().claimCleanup(ctx, snapshot, timeout)
+	resident, ok := sm.SnapshotID2Info.Get(id)
+	if !ok {
+		defer sm.pinLocks.Remove(id)
+	}
+	store := sm.getStore()
+	current, err := store.claimCleanup(ctx, snapshot, timeout)
 	if current == nil || err != nil {
 		return nil, err
 	}
-	resident, ok := sm.SnapshotID2Info.Get(id)
-	if !ok {
-		sm.pinLocks.Remove(id)
-	} else if resident.GetState() == datapb.SnapshotState_SnapshotStateDeleting && sm.getStore().payloadCatalog == nil {
+	if ok && store.payloadCatalog == nil {
+		if resident.GetState() != datapb.SnapshotState_SnapshotStateDeleting {
+			return nil, nil
+		}
 		current = resident
-	}
-	if countActivePins(current) > 0 {
-		return nil, nil
+	} else if ok && !proto.Equal(resident, current) {
+		// GC can observe a committed retirement before a timed-out writer
+		// reconciles it. Retire the stale name and pin indexes as well.
+		sm.pinMu.Lock()
+		sm.swapSnapshotInfoLocked(resident, current)
+		sm.pinMu.Unlock()
 	}
 	if ok && len(current.GetPinIds()) > 0 {
 		updated := deletingSnapshot(current)
-		persisted, exists, err := sm.saveSnapshotInfoLocked(ctx, current, updated)
-		if err != nil || !exists || len(persisted.GetPinIds()) > 0 {
-			return nil, err
+		if len(updated.GetPinIds()) != len(current.GetPinIds()) {
+			persisted, exists, err := sm.saveSnapshotInfoLocked(ctx, current, updated)
+			if err != nil || !exists {
+				return nil, err
+			}
+			current = persisted
 		}
-		current = persisted
+	}
+	if countActivePins(current) > 0 {
+		return nil, nil
 	}
 	return current, nil
 }

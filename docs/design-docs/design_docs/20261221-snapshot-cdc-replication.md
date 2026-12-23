@@ -67,8 +67,8 @@ To keep the CDC core minimal and avoid coupling replication infrastructure to Sn
    - `ExclusiveCollectionName(dbName, collectionName)`
    - `ExclusiveSnapshotName(collectionID, snapshotName)`
 2. Under the lock:
-   - Re-check collection `IsCreated()` and snapshot name absence (`ErrSnapshotNotFound` only; surface all other errors).
-   - Run `validateSnapshotBases(ctx, collectionID)` before allocating an ID or writing a durable barrier: require StorageV3 bases with positive manifest revisions (`version > 0`), checking both live bases and the loadable projection (to catch retired fallback parents). Empty shards and L0-only shards are valid.
+   - Re-check collection `IsCreated()`, database and collection names, and snapshot name absence (`ErrSnapshotNotFound` only; surface all other errors).
+   - Run `validateSnapshotBases(ctx, collectionID)` before allocating an ID or writing a durable barrier: require StorageV3 bases with positive manifest revisions (`version > 0`), checking both live bases and the loadable projection (to catch retired fallback parents). Empty shards and L0-only shards still require `common.storage.useLoonFFI=true`.
    - Pre-allocate `snapshotID` via `Allocator.AllocID(ctx)`.
 3. Broadcast `CreateSnapshotMessageV2` to `coll.VChannelNames` (+ automatic CChannel):
    - `AckMode`: `message.OptBuildBroadcastAckBarrier()`
@@ -91,13 +91,14 @@ To keep the CDC core minimal and avoid coupling replication infrastructure to Sn
 
 ### 3.2 Generating Snapshot from Per-Shard Pinned `DataView` (`AckAll`)
 
-In `CreateSnapshotV2AckCallback` -> `SnapshotManager.CreateSnapshotWithID` -> `ServerHandler.GenSnapshotFromDataViews`:
+In `CreateSnapshotV2AckCallback` -> `SnapshotManager.CreateSnapshotFromAck` -> `ServerHandler.GenSnapshotFromDataViews`:
 
 #### 3.2.1 Replay Idempotency & Replicable Marker
 
 - **Replay Idempotency**: Under `createSnapshotLocks.Lock(collectionID)`, if a `COMMITTED` snapshot with `(collectionID, name)` already exists:
   - When `header.SnapshotId != 0 && existing.Id == header.SnapshotId`: return `(existing.Id, nil)` idempotently (covers crash after `SaveSnapshot` before `TOMBSTONE`).
-  - When `header.SnapshotId != 0 && existing.Id != header.SnapshotId`: return `ErrDataIntegrity`.
+  - When `header.SnapshotId != 0 && existing.Id != header.SnapshotId`: a replicated create may replace a local-only generation. Commit the new generation and mark the old one deleting in one catalog transaction. Existing pins keep the old generation readable by ID. Other conflicts return `ErrDataIntegrity`.
+- If a pinned base has an unsupported storage version or no positive manifest revision, log the error and acknowledge the barrier. Return transient I/O and integrity errors for retry.
 - **Replicable Protocol Marker (`SnapshotInfo.replicable`)**:
   - `replicable = !result.Message.IsUnreplicable() && header.GetSnapshotId() != 0`.
   - Records only whether this snapshot generation was created via the replicable WAL protocol (with a primary-allocated stable `snapshot_id`). `SnapshotInfo` does **not** store cluster topology lists; baseline synchronization across topology additions/migrations belongs to the `backup/restore` workflow.
@@ -307,7 +308,8 @@ In `snapshot_refactor` (`66b2f22693`), a failed restore leaves the target in `Co
    - `checkGC` refuses to delete a `createsCollection` `Failed` job while its target collection is still `CollectionRestoring`, guaranteeing restart self-healing.
 3. **Callback Matrix for `CollectionRestoring` vs `CollectionRestoreFailed`**:
    - **`DropCollection`**: Executes normally on both states.
-   - **All other collection-scoped replicated DDL callbacks** (`AlterCollection`, `RenameCollection`, `CreatePartition`, `DropPartition`, `TruncateCollection`, `CreateIndex`, `AlterIndex`, `DropIndex` (targeted), `AlterLoadConfig`, `Import` / `CommitImport` / `UpdateImport` / `RollbackImport`, `CreateSnapshot`, `DropSnapshot`):
+   - **Rename, database move and alias changes** wait while restoring. After permanent failure, replay identity changes and keep grants, aliases and proxy caches consistent. Release file resource references on failure, once per collection.
+   - **Other collection-scoped replicated DDL callbacks** (non-identity `AlterCollection`, `CreatePartition`, `DropPartition`, `TruncateCollection`, `CreateIndex`, `AlterIndex`, `DropIndex` (targeted), `AlterLoadConfig`, `Import` / `CommitImport` / `UpdateImport` / `RollbackImport`, `CreateSnapshot`, `DropSnapshot`):
      - On `CollectionRestoring`: return `ErrServiceNotReady` (wait for local restore to complete or fail).
      - On `CollectionRestoreFailed`: **short-circuit and return `nil`** (log `ERROR` with `collectionID` + `msgType` and increment `restore_failed_ddl_skipped_total` metric), releasing `ExclusiveCollectionName` immediately so subsequent `DropCollection` can always proceed!
    - **`CreateSnapshot` BARRIER Business ACK (`refreshBroadcastDataView` in `internal/datacoord/queryview_balance_provider.go`)**:
@@ -322,12 +324,16 @@ Preserve `snapshot_refactor`'s clean forward-retry model (`CopySegmentJob.IdMapp
 1. **Strict Synchronous Teardown Before Rescheduling (`retryFailedCopy`)**:
    - DataNode reports `Failed` only after all copy goroutines for that attempt have exited.
    - On DataNode `DropCopySegment(taskID, taskVersion)`: synchronously cancel/join any remaining goroutines for that exact `(taskID, taskVersion)`, synchronously finish `CleanupCopiedFiles()` (excluding shared partition `lobs/`), and remove the task from `TaskManager` **before** returning RPC success.
+   - Delete each owned file separately within a 30-second timeout. Missing keys are already clean. Save only unresolved keys for the next drop.
    - In DataCoord `retryFailedCopy`: only reset the task to `Pending` (`NodeId = NullNodeID`) **after** `DropCopySegment` returns confirmed success (or confirmed `ErrNodeNotFound` / `ErrImportSysFailed`). On transient transport errors, keep the task `InProgress` and retry `DropCopySegment` on the next tick — never re-dispatch while the old attempt may still be writing or cleaning!
 2. **Attempt Fencing via `TaskVersion`**:
    - `CreateTaskOnWorker` persists an incremented `TaskVersion` **before** dispatching `CreateCopySegment` to the target DataNode, and passes `TaskVersion` in `CopySegmentRequest`, `QueryCopySegmentRequest`, and `DropCopySegmentRequest`.
+   - DataNode remembers the highest dropped version even for absent tasks and rejects delayed registrations through that version. When a reachable worker reports a missing task, DataCoord drops its assigned version before resetting the task.
    - DataNode rejects or ignores stale `DropCopySegment` / `QueryCopySegment` calls whose `TaskVersion` does not match the resident task, and DataCoord rejects any `QueryCopySegment` response from a stale `TaskVersion`.
 3. **Partitioned / Zombie Worker Isolation**:
    - When `isCopyTaskLostOnWorker` triggers re-dispatch to a new DataNode B (while old DataNode A was partitioned or restarted):
+     - Delay dispatch by 35 seconds after ambiguous worker loss, including recovered assignments. A confirmed drop permits immediate retry. A recovered versioned pending task waits again because its prior deadline is unknown.
+     - Retire the current index prefixes after confirmed cleanup. Above 64 abandoned index prefixes, remove their objects and persist the shorter list before dispatch. Keep deterministic segment prefixes.
      - Fresh index `buildID`s are allocated per dispatch and recorded in `CopySegmentTask.CleanupPrefixes` before dispatch, so index paths are physically disjoint across attempts.
      - DataNode's `CleanupCopiedFiles()` runs ONLY on explicit `DropCopySegment` (or local `Failed` teardown of its own task before reporting); on a restarted node the old in-memory task is gone. For the rare zombie-node partition where old DataNode A later wakes up and fails its old attempt: DataNode A MUST NOT run `CleanupCopiedFiles()` autonomously on task failure (cleanup of abandoned deterministic target files is driven exclusively by DataCoord's `DropCopySegment` while `TaskVersion` matches, or by `RecycleDroppedSegments` / `CleanupRejectedCopy` on job failure), ensuring a partitioned old attempt can never delete deterministic data/manifest files written by the new attempt on DataNode B!
 
@@ -361,7 +367,7 @@ Preserve `snapshot_refactor`'s clean forward-retry model (`CopySegmentJob.IdMapp
 | Replicated `DropSnapshot` arrives on secondary with active restore/export pin | Marks `SnapshotStateDeleting`, removes name index immediately (unblocking `DropSnapshot` & future same-name `CreateSnapshot`), preserves ID lookup + pins + GC protection across restart until pins drain, then `recycleSnapshots` reaps. |
 | Concurrent `RestoreSnapshot` and `DropCollection(source)` | Ordered by `SharedCollectionName(source)` vs `ExclusiveCollectionName(source)` in one broadcast lock on primary and CChannel order on secondary. |
 | Primary tries `RestoreSnapshot` of legacy `_ur` / local-only snapshot on a replicating cluster | Rejected before broadcast via `SnapshotInfo.replicable` check; cross-topology baseline alignment is handled by `backup/restore`. |
-| Secondary local restore permanently fails, followed by replicated DDLs and `DropCollection` | `Checker` transitions target to `CollectionRestoreFailed`; non-drop replicated DDLs and `CreateSnapshot` BARRIER ACK short-circuit cleanly; `DropCollection` succeeds without deadlock. |
+| Secondary local restore permanently fails, followed by replicated DDLs and `DropCollection` | `Checker` transitions target to `CollectionRestoreFailed`; identity changes still apply, other mutations and the `CreateSnapshot` BARRIER ACK short-circuit cleanly; `DropCollection` succeeds without deadlock. |
 | Worker crashes/partitions during `CopySegmentTask` retry | `retryFailedCopy` waits for synchronous `DropCopySegment` teardown, fences attempts via `TaskVersion`, and disables autonomous worker-side cleanup on partitioned nodes so old attempts cannot delete new attempt files. |
 
 ### 6.2 Rolling Upgrade Order
