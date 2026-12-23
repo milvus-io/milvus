@@ -942,7 +942,7 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			entry.Source == model.SegmentChangeSourceClustering ||
 			entry.Source == model.SegmentChangeSourceBumpSchema) {
 			if err := m.checkCompactionPublicationBlocked(entry.CollectionID, entry.SupersededSegmentIDs); err != nil {
-				return merr.WrapErrServiceUnavailableMsg("segment change group %d publish is waiting for snapshot protection: %v", entry.GroupID, err)
+				return merr.Wrapf(err, "segment change group %d publish is waiting for snapshot protection", entry.GroupID)
 			}
 		}
 	}

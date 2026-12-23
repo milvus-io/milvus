@@ -840,13 +840,11 @@ type UpdateSegmentPack struct {
 	locks    *segmentLockSet
 	Segments map[int64]*SegmentInfo
 	// for update etcd binlog paths
-	Increments                    map[int64]metastore.BinlogsIncrement
-	fromSaveBinlogPathSegmentID   int64 // if true, the operator is from save binlog paths
-	l0ManifestUpdates             []*L0ManifestUpdate
-	l0CompactionCollectionID      *int64
-	compactionBarrierCollectionID *int64
-	compactionBarrierSegmentIDs   []int64
-	err                           error
+	Increments                  map[int64]metastore.BinlogsIncrement
+	fromSaveBinlogPathSegmentID int64 // if true, the operator is from save binlog paths
+	l0ManifestUpdates           []*L0ManifestUpdate
+	l0CompactionCollectionID    *int64
+	err                         error
 }
 
 func (p *UpdateSegmentPack) Fail(err error) bool {
@@ -868,18 +866,6 @@ func (m *Meta) LockBatchSnapshotHandoff() func() {
 func MarkL0Compaction(collectionID int64) UpdateOperator {
 	return func(p *UpdateSegmentPack) bool {
 		p.l0CompactionCollectionID = &collectionID
-		return true
-	}
-}
-
-// MarkSnapshotCompactionBarrier applies the snapshot compaction barrier at
-// publication under the segment writer locks and snapshotBarrierMu.RLock().
-func MarkSnapshotCompactionBarrier(collectionID int64, segmentIDs ...int64) UpdateOperator {
-	return func(p *UpdateSegmentPack) bool {
-		p.compactionBarrierCollectionID = &collectionID
-		if len(segmentIDs) > 0 {
-			p.compactionBarrierSegmentIDs = append(p.compactionBarrierSegmentIDs, segmentIDs...)
-		}
 		return true
 	}
 }
@@ -2284,16 +2270,11 @@ func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ..
 		return nil, nil
 	}
 
-	if updatePack.l0CompactionCollectionID != nil || updatePack.compactionBarrierCollectionID != nil {
+	if updatePack.l0CompactionCollectionID != nil {
 		m.snapshotBarrierMu.RLock()
 		defer m.snapshotBarrierMu.RUnlock()
-		if id := updatePack.l0CompactionCollectionID; id != nil && m.IsCollectionL0CompactionBlocked(*id) {
+		if m.IsCollectionL0CompactionBlocked(*updatePack.l0CompactionCollectionID) {
 			return nil, merr.WrapErrCompactionBlocked("batch or per-collection snapshot in progress")
-		}
-		if id := updatePack.compactionBarrierCollectionID; id != nil {
-			if err := m.checkCompactionPublicationBlocked(*id, updatePack.compactionBarrierSegmentIDs); err != nil {
-				return nil, err
-			}
 		}
 	}
 

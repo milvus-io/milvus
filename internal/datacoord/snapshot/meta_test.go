@@ -2745,6 +2745,17 @@ func TestSnapshotMeta_SetClearSnapshotPending(t *testing.T) {
 		assert.True(t, sm.IsCollectionCompactionBlocked(200))
 	})
 
+	t.Run("set snapshot pending is idempotent", func(t *testing.T) {
+		sm := CreateTestSnapshotMetaLoaded(t)
+
+		sm.SetSnapshotPending(100)
+		sm.SetSnapshotPending(100) // double set should not panic
+		assert.True(t, sm.IsCollectionCompactionBlocked(100))
+
+		sm.ClearSnapshotPending(100) // single clear should unblock
+		assert.False(t, sm.IsCollectionCompactionBlocked(100))
+	})
+
 	t.Run("concurrent set and clear", func(t *testing.T) {
 		sm := CreateTestSnapshotMetaLoaded(t)
 		done := make(chan struct{})

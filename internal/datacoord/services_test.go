@@ -8588,7 +8588,7 @@ func TestServer_CreateAllSnapshots_Broadcast(t *testing.T) {
 			called := false
 			defer mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(func(_ *embeddedBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
 				called = true
-				require.Equal(t, message.MessageType(53), msg.MessageType())
+				require.Equal(t, message.MessageTypeCreateAllSnapshots, msg.MessageType())
 				require.Equal(t, uint64(1234), msg.BarrierTimeTick())
 				require.True(t, msg.IsUnreplicable())
 				require.True(t, msg.IsPChannelLevel())

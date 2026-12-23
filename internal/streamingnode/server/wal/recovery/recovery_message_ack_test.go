@@ -702,6 +702,118 @@ func TestBroadcastCreateAllSnapshotsWaitsForEveryVChannel(t *testing.T) {
 	}
 }
 
+func TestCreateAllSnapshotsAckNoneGatesPersistedV2Checkpoint(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
+		MessageID: rmq.NewRmqID(1),
+		TimeTick:  10,
+		Magic:     utility.RecoveryMagicRecoveryStorageV2,
+	})
+	tasks := make(chan nodescheduler.Task, 8)
+	submit := mockey.Mock(mockey.GetMethod(storage.taskScheduler, "Submit")).To(func(task nodescheduler.Task, _ ...nodescheduler.Option) nodescheduler.TaskHandle {
+		tasks <- task
+		return nil
+	}).Build()
+	defer submit.UnPatch()
+	defer storage.closeRecoveryResources()
+
+	summary := walsummary.NewManager(walsummary.ManagerConfig{})
+	summaryAck := mockey.Mock((*walsummary.Manager).LastAcked).Return(uint64(30)).Build()
+	defer summaryAck.UnPatch()
+
+	lifecycle := segment.NewSegmentLifecycleWriter(nil, 1)
+	var committed []int64
+	commit := mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1SegmentWithTransformStart")).To(func(_ context.Context, meta *streamingpb.SegmentAssignmentMeta, _ uint64) (*viewpb.DataVersion, error) {
+		committed = append(committed, meta.GetSegmentId())
+		return &viewpb.DataVersion{StreamingVersion: 1}, nil
+	}).Build()
+	defer commit.UnPatch()
+
+	l0Mat := mockey.Mock((*l0materializer.SyncMaterializer).Materialize).Return(nil).Build()
+	defer l0Mat.UnPatch()
+
+	manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
+		PChannel: storage.channel.Name,
+		VChannelMetas: map[string]*streamingpb.VChannelMeta{
+			"v1": {Vchannel: "v1", State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, TransformMaterializedTimeTick: 10},
+			"v2": {Vchannel: "v2", State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, TransformMaterializedTimeTick: 10},
+		},
+		Segments: map[int64]*streamingpb.SegmentAssignmentMeta{
+			1: {SegmentId: 1, PartitionId: 1, Vchannel: "v1", State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, CheckpointTimeTick: 10, Stat: &streamingpb.SegmentAssignmentStat{CreateSegmentTimeTick: 5}},
+		},
+		SegmentLifecycle:   lifecycle,
+		L0Materializer:     &l0materializer.SyncMaterializer{},
+		L0MaterializeBytes: 1 << 20, // keep delete buffered until CreateAllSnapshots barrier
+		SummaryManager:     summary,
+		Runtime:            moduleapi.Runtime{Scheduler: storage.taskScheduler, Notifier: storage},
+	})
+	require.NoError(t, err)
+	storage.vchannelManager = manager
+	storage.summaryManager = summary
+	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { return nil }
+
+	var savedCP *streamingpb.WALCheckpoint
+	save := mockey.Mock((*recoveryStorageImpl).saveRecoverySnapshot).To(func(_ *recoveryStorageImpl, _ context.Context, snap *metastore.WALRecoverySnapshot) error {
+		if snap.ConsumeCheckpoint != nil {
+			savedCP = proto.Clone(snap.ConsumeCheckpoint).(*streamingpb.WALCheckpoint)
+		}
+		return nil
+	}).Build()
+	defer save.UnPatch()
+
+	// Buffer an L0 delete on v2 at timetick 15 (stays pending until CreateAllSnapshots).
+	rawDel := message.MustAsImmutableDeleteMessageV1(newRecoveryTestDeleteMessage(t, "v2", 15))
+	delMsg := message.NewDeleteMessageBuilderV1().WithVChannel("v2").WithHeader(rawDel.Header()).WithBody(rawDel.MustBody()).
+		MustBuildMutable().WithTimeTick(15).WithLastConfirmed(rmq.NewRmqID(14)).IntoImmutableMessage(rmq.NewRmqID(15))
+	storage.observeMessage(ctx, delMsg)
+
+	// Production CreateAllSnapshots message uses BroadcastAckModeNone at timetick 20.
+	rawFence := message.NewCreateAllSnapshotsMessageBuilderV2().
+		WithUnreplicable().
+		WithClusterLevelBroadcast(message.ClusterChannels{
+			Channels: []string{storage.channel.Name}, ControlChannel: funcutil.GetControlChannel(storage.channel.Name),
+		}, message.OptBuildBroadcastAckMode(message.BroadcastAckModeNone)).
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 1}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{}).
+		MustBuildBroadcast().
+		WithBroadcastID(1).
+		SplitIntoMutableMessage()[0].
+		WithTimeTick(20).
+		WithLastConfirmed(rmq.NewRmqID(19)).
+		IntoImmutableMessage(rmq.NewRmqID(20))
+	storage.observeMessage(ctx, rawFence)
+
+	tick := message.NewTimeTickMessageBuilderV1().WithAllVChannel().
+		WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+		MustBuildMutable().WithTimeTick(30).WithLastConfirmed(rmq.NewRmqID(29)).IntoImmutableMessage(rmq.NewRmqID(30))
+	storage.observeMessage(ctx, tick)
+
+	// Expect exactly 2 tasks: L1 flush on v1 + L0 materializer on v2 (idle L0 on v1 skipped).
+	require.Len(t, tasks, 2, "must enqueue L1 flush for v1 and L0 flush for v2 only")
+
+	// Before either task finishes, persisted V2 checkpoint must remain below fence (20).
+	require.NoError(t, storage.persistDirtySnapshot(ctx, mlog.DebugLevel))
+	require.Less(t, storage.GetCheckpoint(ctx).TimeTick, uint64(20))
+
+	// Completing only 1 of 2 tasks must still keep persisted V2 checkpoint below fence (20).
+	firstTask := <-tasks
+	require.NoError(t, firstTask.Execute(ctx))
+	require.NoError(t, storage.persistDirtySnapshot(ctx, mlog.DebugLevel))
+	require.Less(t, storage.GetCheckpoint(ctx).TimeTick, uint64(20), "checkpoint must not cross fence while either L1 or L0 is unfinished")
+
+	// Completing the second task and persisting advances V2 WALCheckpoint past fence (20).
+	secondTask := <-tasks
+	require.NoError(t, secondTask.Execute(ctx))
+	require.Equal(t, []int64{1}, committed)
+	require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick >= 20 }, time.Second, time.Millisecond)
+	require.NoError(t, storage.persistDirtySnapshot(ctx, mlog.DebugLevel))
+	require.NotNil(t, savedCP)
+	require.GreaterOrEqual(t, savedCP.GetTimeTick(), uint64(20))
+	require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, savedCP.GetRecoveryMagic())
+	require.GreaterOrEqual(t, storage.GetCheckpoint(ctx).TimeTick, uint64(20))
+	require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, storage.GetCheckpoint(ctx).Magic)
+}
+
 func TestDeletePinsGlobalCheckpointEvenAfterSummaryPersistence(t *testing.T) {
 	ctx := context.Background()
 	initial := &utility.WALCheckpoint{MessageID: rmq.NewRmqID(1), TimeTick: 10}

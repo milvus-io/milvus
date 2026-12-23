@@ -334,6 +334,14 @@ func (sm *SnapshotMeta) evictSnapshotFromMemoryLocked(current *datapb.SnapshotIn
 	if current == nil {
 		return
 	}
+	// Hold SegmentProtectionMu across authoritative map removal and protection
+	// accounting so a concurrent RebuildAllSegmentProtection cannot observe the
+	// snapshot already absent and then have incremental eviction decrement the
+	// same shared segment/build references a second time. Lock order matches
+	// adoptCommittedSnapshot: SegmentProtectionMu -> (pinMu, collectionIndexMu).
+	sm.SegmentProtectionMu.Lock()
+	defer sm.SegmentProtectionMu.Unlock()
+
 	refIndex, _ := sm.SnapshotID2RefIndex.Get(current.GetId())
 	sm.pinMu.Lock()
 	sm.SnapshotID2Info.Remove(current.GetId())
@@ -345,8 +353,18 @@ func (sm *SnapshotMeta) evictSnapshotFromMemoryLocked(current *datapb.SnapshotIn
 	sm.SnapshotID2RefIndex.Remove(current.GetId())
 	sm.removeFromSecondaryIndexes(current)
 
-	// Capture remaining snapshot IDs for this collection BEFORE acquiring
-	// SegmentProtectionMu so lock ordering stays strictly disjoint.
+	_, hadPending := sm.pendingProtections[current.GetId()]
+	delete(sm.pendingProtections, current.GetId())
+	// While any RefIndex is still unloaded (gcBlockedCollections or
+	// CompactionBlockedCollections non-empty), a background loader may have
+	// flipped refIndex.IsLoaded() before the next rebuild; fall back to an
+	// atomic full rebuild under the same lock to avoid mixed accounting.
+	if !sm.protectionRefCountsReady || hadPending ||
+		sm.gcBlockedCollections.Len() > 0 || sm.CompactionBlockedCollections.Len() > 0 {
+		sm.rebuildAllSegmentProtectionLocked()
+		return
+	}
+
 	var remainingCollSnapIDs []int64
 	sm.collectionIndexMu.RLock()
 	if ids, ok := sm.CollectionID2Snapshots.Get(current.GetCollectionId()); ok {
@@ -354,16 +372,7 @@ func (sm *SnapshotMeta) evictSnapshotFromMemoryLocked(current *datapb.SnapshotIn
 	}
 	sm.collectionIndexMu.RUnlock()
 
-	sm.SegmentProtectionMu.Lock()
-	_, hadPending := sm.pendingProtections[current.GetId()]
-	delete(sm.pendingProtections, current.GetId())
-	if !sm.protectionRefCountsReady || hadPending {
-		sm.SegmentProtectionMu.Unlock()
-		sm.RebuildAllSegmentProtection()
-		return
-	}
 	sm.evictSnapshotProtectionLocked(current, refIndex, remainingCollSnapIDs)
-	sm.SegmentProtectionMu.Unlock()
 }
 
 // evictSnapshotLocked removes a snapshot from all in-memory indexes and releases
@@ -740,11 +749,11 @@ func (sm *SnapshotMeta) HasPendingProtection(snapshotID int64) bool {
 	return ok
 }
 
-// ReconcileCommittedSnapshot checks the catalog for an already-committed
-// snapshotID and adopts it into the in-memory cache and reference index.
-// When catalog readback succeeds and confirms snapshotID is not committed,
-// tentative pending protection and MetaKV budget reservations are released.
-func (sm *SnapshotMeta) ReconcileCommittedSnapshot(ctx context.Context, collectionID, snapshotID int64) (bool, error) {
+// AdoptCommittedSnapshot checks the catalog for an already-committed
+// snapshotID and adopts it into memory without fencing or releasing pending
+// protection when the snapshot is not yet committed (used before retrying a
+// save on the same snapshotID).
+func (sm *SnapshotMeta) AdoptCommittedSnapshot(ctx context.Context, collectionID, snapshotID int64) (bool, error) {
 	if sm == nil || snapshotID <= 0 {
 		return false, nil
 	}
@@ -754,6 +763,29 @@ func (sm *SnapshotMeta) ReconcileCommittedSnapshot(ctx context.Context, collecti
 
 	data := &snapshotstorage.SnapshotData{}
 	persisted, _, adopted, err := store.adoptCommittedFromCatalog(ctx, collectionID, snapshotID, data)
+	if err != nil || !adopted {
+		return false, err
+	}
+	sm.adoptCommittedSnapshot(persisted, data.SegmentIDs, data.BuildIDs)
+	sm.clearPendingProtection(snapshotID)
+	return true, nil
+}
+
+// ReconcileCommittedSnapshot resolves an ambiguous snapshotID before abandoning
+// retries and releasing its snapshot name. If the catalog already holds a
+// COMMITTED record, it adopts it into memory; otherwise it fences any in-flight
+// delayed commit via a conditional DELETING mutation before releasing MetaKV
+// budget and pending GC/compaction protection.
+func (sm *SnapshotMeta) ReconcileCommittedSnapshot(ctx context.Context, collectionID, snapshotID int64) (bool, error) {
+	if sm == nil || snapshotID <= 0 {
+		return false, nil
+	}
+	store := sm.getStore()
+	store.opLocks.Lock(snapshotID)
+	defer store.opLocks.Unlock(snapshotID)
+
+	data := &snapshotstorage.SnapshotData{}
+	persisted, adopted, err := store.fenceAndReconcileSnapshot(ctx, collectionID, snapshotID, data)
 	if err != nil {
 		return false, err
 	}
@@ -2123,7 +2155,10 @@ func (sm *SnapshotMeta) registerSnapshotProtectionLocked(info *datapb.SnapshotIn
 func (sm *SnapshotMeta) RebuildAllSegmentProtection() {
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
+	sm.rebuildAllSegmentProtectionLocked()
+}
 
+func (sm *SnapshotMeta) rebuildAllSegmentProtectionLocked() {
 	// Reset all protection state — the rebuild produces a complete, consistent snapshot.
 	// NOTE: snapshotPendingCollections is intentionally NOT reset here. It is a short-lived
 	// intent flag owned by SetSnapshotPending/ClearSnapshotPending (scoped to a single

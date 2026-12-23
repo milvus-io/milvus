@@ -10375,3 +10375,273 @@ func TestSnapshotMeta_IncrementalEvictProtectionPreservesSharedRefs(t *testing.T
 	require.False(t, sm.IsSegmentCompactionProtected(101))
 	require.False(t, sm.IsSegmentCompactionProtected(102))
 }
+
+func TestSnapshotMeta_EvictInterleavedWithRebuildPreservesSharedProtection(t *testing.T) {
+	ctx := t.Context()
+	sm, err := NewSnapshotMeta(ctx, newMemSnapshotCatalog(), nil)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	now := uint64(time.Now().Unix())
+	s1 := &datapb.SnapshotInfo{Id: 1, CollectionId: 10, Name: "s1", State: datapb.SnapshotState_SnapshotStateCommitted, CompactionExpireTime: now + 600}
+	s2 := &datapb.SnapshotInfo{Id: 2, CollectionId: 10, Name: "s2", State: datapb.SnapshotState_SnapshotStateCommitted, CompactionExpireTime: now + 300}
+	sm.adoptCommittedSnapshot(s1, []int64{100, 101}, []int64{1000, 1001})
+	sm.adoptCommittedSnapshot(s2, []int64{101, 102}, []int64{1001, 1002})
+
+	// Force a concurrent RebuildAllSegmentProtection right after s1 is removed
+	// from SnapshotID2Info/SnapshotID2RefIndex inside evictSnapshotFromMemoryLocked.
+	// Because eviction holds SegmentProtectionMu across removal and decrement,
+	// RebuildAllSegmentProtection must wait until eviction completes rather than
+	// rebuilding count=1 and letting eviction decrement a second time to 0.
+	rebuildStarted := make(chan struct{})
+	rebuildDone := make(chan struct{})
+	var origRemove func(*SnapshotMeta, *datapb.SnapshotInfo)
+	patch := mockey.Mock((*SnapshotMeta).removeFromSecondaryIndexes).Origin(&origRemove).
+		To(func(m *SnapshotMeta, info *datapb.SnapshotInfo) {
+			origRemove(m, info)
+			if info.GetId() == 1 {
+				go func() {
+					close(rebuildStarted)
+					m.RebuildAllSegmentProtection()
+					close(rebuildDone)
+				}()
+				<-rebuildStarted
+				// Yield briefly to confirm RebuildAllSegmentProtection is blocked
+				// on SegmentProtectionMu and cannot interleave before decrement.
+				select {
+				case <-rebuildDone:
+					t.Error("RebuildAllSegmentProtection ran concurrently with eviction map removal")
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+		}).Build()
+	defer patch.UnPatch()
+
+	sm.evictSnapshotFromMemoryLocked(s1)
+	<-rebuildDone
+
+	require.False(t, sm.IsSegmentGCBlocked(10, 100))
+	require.True(t, sm.IsSegmentGCBlocked(10, 101), "shared segment 101 must remain GC-protected for s2")
+	require.True(t, sm.IsBuildIDGCBlocked(10, 1001), "shared build 1001 must remain GC-protected for s2")
+	require.True(t, sm.IsSegmentCompactionProtected(101))
+	sm.SegmentProtectionMu.RLock()
+	require.Equal(t, 1, sm.segmentGCRefCount[101])
+	require.Equal(t, 1, sm.buildIDGCRefCount[1001])
+	sm.SegmentProtectionMu.RUnlock()
+}
+
+func TestBatchSnapshotDeferredOutOfOrderRestartCountsOnce(t *testing.T) {
+	ctx := t.Context()
+	cat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+	mt := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p0_10v0"}},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p1_20v0"}},
+	)
+	created := map[int64]int64{}
+	var mu sync.Mutex
+	coll20Saved := make(chan struct{}, 1)
+	newFakeSnaps := func() *testBatchSnapshotService {
+		return &testBatchSnapshotService{
+			create: func(_ context.Context, _ int64, collID int64, _ string, _ []*msgpb.MsgPosition) (int64, error) {
+				mu.Lock()
+				id, ok := created[collID]
+				if !ok {
+					id = collID + 1000
+					created[collID] = id
+				}
+				mu.Unlock()
+				return id, nil
+			},
+		}
+	}
+	cps := &fakePChannelCheckpoints{
+		cps: map[string]*streamingpb.WALCheckpoint{
+			"p0": {RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 50},
+			"p1": {RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 200},
+		},
+	}
+
+	batchMgr1 := NewBatchSnapshotManager(ctx, jobs, mt, newFakeSnaps())
+	batchMgr1.Checkpoints = cps
+	job := &datapb.BatchSnapshotJob{
+		JobId:            500,
+		SnapshotName:     "daily",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		TotalCollections: 2,
+		PchannelFences: []*datapb.BatchSnapshotPChannelFence{
+			{Pchannel: "p0", TimeTick: 150},
+			{Pchannel: "p1", TimeTick: 150},
+		},
+		DeadlineTime: uint64(time.Now().Add(30 * time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+
+	var origSave func(*batchCheckpointCatalog, context.Context, *datapb.BatchSnapshotJob) error
+	saveHook := mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).Origin(&origSave).
+		To(func(c *batchCheckpointCatalog, callCtx context.Context, saved *datapb.BatchSnapshotJob) error {
+			err := origSave(c, callCtx, saved)
+			if err == nil && saved.CursorCollectionId == 10 {
+				select {
+				case coll20Saved <- struct{}{}:
+				default:
+				}
+			}
+			return err
+		}).Build()
+
+	execDone := make(chan error, 1)
+	go func() {
+		execDone <- batchMgr1.execute(jobs.GetJob(500))
+	}()
+	// Wait until collection 20 completes out-of-order and cursor=10 is persisted,
+	// then simulate coordinator shutdown/restart.
+	<-coll20Saved
+	saveHook.UnPatch()
+	batchMgr1.Close()
+	require.ErrorIs(t, <-execDone, context.Canceled)
+
+	// Reload from durable catalog after restart: cursor=10, SucceededCollections=0
+	// (collection 20 is ahead of cursor and must not be double-counted on replay).
+	reloadedJobs, err := NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+	mid := reloadedJobs.GetJob(500)
+	require.EqualValues(t, 10, mid.CursorCollectionId)
+	require.Zero(t, mid.SucceededCollections)
+	require.EqualValues(t, 2, mid.TotalCollections)
+
+	// Advance p0 past fence and complete job on the restarted manager.
+	cps.set("p0", 160)
+	batchMgr2 := NewBatchSnapshotManager(ctx, reloadedJobs, mt, newFakeSnaps())
+	batchMgr2.Checkpoints = cps
+	defer batchMgr2.Close()
+
+	require.NoError(t, batchMgr2.execute(reloadedJobs.GetJob(500)))
+	final := reloadedJobs.GetJob(500)
+	require.Equal(t, batchCompleted, final.State)
+	require.EqualValues(t, 2, final.SucceededCollections, "out-of-order collection 20 must not be double-counted after restart")
+	require.EqualValues(t, 2, final.TotalCollections, "frozen TotalCollections must not inflate")
+}
+
+func TestBatchSnapshotTimeoutReconcilePartialAdoptionAndSaveFailurePreservesCounts(t *testing.T) {
+	ctx := t.Context()
+	cat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, cat)
+	require.NoError(t, err)
+	mt := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+	)
+
+	var fail20 atomic.Bool
+	fail20.Store(true)
+	fakeSnaps := &fakeReconcilingBatchSnapshots{
+		reconcile: func(_ context.Context, collID, _ int64) (bool, error) {
+			if collID == 20 && fail20.Load() {
+				return false, merr.ErrServiceUnavailable
+			}
+			return true, nil
+		},
+	}
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, fakeSnaps)
+	defer batchMgr.Close()
+
+	job := &datapb.BatchSnapshotJob{
+		JobId:            600,
+		SnapshotName:     "daily",
+		State:            batchExecuting,
+		CchannelFreezeTs: 100,
+		TotalCollections: 2,
+		DeadlineTime:     uint64(time.Now().Add(-time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+	batchMgr.setPendingID(600, 10, 7001)
+	batchMgr.setPendingAmbiguous(600, 10)
+	batchMgr.setPendingID(600, 20, 7002)
+	batchMgr.setPendingAmbiguous(600, 20)
+
+	// Attempt 1: 10 adopts, 20 errors, AND checkpoint save fails.
+	// Neither ID may be dropped before its count is durable.
+	var failSave atomic.Bool
+	failSave.Store(true)
+	var origSave func(*batchCheckpointCatalog, context.Context, *datapb.BatchSnapshotJob) error
+	savePatch := mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).Origin(&origSave).
+		To(func(c *batchCheckpointCatalog, callCtx context.Context, saved *datapb.BatchSnapshotJob) error {
+			if failSave.Load() {
+				return merr.ErrServiceUnavailable
+			}
+			return origSave(c, callCtx, saved)
+		}).Build()
+	defer savePatch.UnPatch()
+
+	require.ErrorIs(t, batchMgr.execute(jobs.GetJob(600)), merr.ErrServiceUnavailable)
+	require.Len(t, batchMgr.listJobAmbiguousIDs(600), 2, "adopted ID must stay pending when checkpoint save fails")
+	require.Zero(t, jobs.GetJob(600).SucceededCollections)
+
+	// Attempt 2: both reconcile, but final terminal save still fails.
+	fail20.Store(false)
+	require.ErrorIs(t, batchMgr.execute(jobs.GetJob(600)), merr.ErrServiceUnavailable)
+	require.Len(t, batchMgr.listJobAmbiguousIDs(600), 2, "adopted IDs must stay pending when terminal save fails")
+
+	// Attempt 3: catalog recovers; both adoptions persist cleanly with exact count 2.
+	failSave.Store(false)
+	require.NoError(t, batchMgr.execute(jobs.GetJob(600)))
+	final := jobs.GetJob(600)
+	require.Equal(t, batchFailed, final.State)
+	require.EqualValues(t, 2, final.SucceededCollections)
+	require.Empty(t, batchMgr.listJobAmbiguousIDs(600))
+}
+
+func TestBatchSnapshotReconcileSharesDeadlineAndRespectsClose(t *testing.T) {
+	ctx := t.Context()
+	jobs, err := NewBatchSnapshotMeta(ctx, &batchCheckpointCatalog{})
+	require.NoError(t, err)
+	mt := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+	)
+
+	started := make(chan struct{}, 1)
+	var calls atomic.Int32
+	fakeSnaps := &fakeReconcilingBatchSnapshots{
+		reconcile: func(rctx context.Context, _, _ int64) (bool, error) {
+			calls.Add(1)
+			_, hasDeadline := rctx.Deadline()
+			require.True(t, hasDeadline, "reconcile context must carry shared deadline")
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-rctx.Done()
+			return false, rctx.Err()
+		},
+	}
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, fakeSnaps)
+	job := &datapb.BatchSnapshotJob{
+		JobId:            601,
+		SnapshotName:     "daily",
+		State:            batchExecuting,
+		CchannelFreezeTs: 100,
+		TotalCollections: 2,
+		DeadlineTime:     uint64(time.Now().Add(-time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+	batchMgr.setPendingID(601, 10, 8001)
+	batchMgr.setPendingAmbiguous(601, 10)
+	batchMgr.setPendingID(601, 20, 8002)
+	batchMgr.setPendingAmbiguous(601, 20)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- batchMgr.execute(jobs.GetJob(601))
+	}()
+	<-started
+	closeStart := time.Now()
+	batchMgr.Close()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.Less(t, time.Since(closeStart), time.Second, "Close must cancel reconciliation immediately")
+	require.Equal(t, int32(1), calls.Load(), "loop must stop starting new reconciliations once canceled")
+	require.Len(t, batchMgr.listJobAmbiguousIDs(601), 2)
+}

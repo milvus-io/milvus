@@ -1682,3 +1682,23 @@ func TestPublishClusteringSegmentsPartialRecoveryResumesRetirement(t *testing.T)
 	require.NoError(t, m.PublishClusteringSegments(ctx, 10, 99, []int64{100, 101}, []int64{200}, nil))
 	require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(101).GetState())
 }
+
+func TestApplySegmentChangesPreservesErrCompactionBlocked(t *testing.T) {
+	ctx := t.Context()
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+
+	g := NewTestGroup()
+	g.Source = model.SegmentChangeSourceMixCompaction
+	require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+	g = g.Clone()
+	g.State = model.SegmentChangeStateReady
+	require.NoError(t, m.UpdateSegmentChangeGroup(ctx, g))
+	committed := g.Clone()
+	committed.CommitTS = 99
+	committed.State = model.SegmentChangeStateCommitted
+
+	m.CompactionProtection = blockedCollectionCompaction{collectionID: g.CollectionID}
+	err = m.UpdateSegmentsInfoAndChangeGroups(ctx, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(committed)})
+	require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+}

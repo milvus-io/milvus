@@ -545,9 +545,10 @@ func (sm *Manager) createSnapshot(
 	}
 	// If a previous batch attempt left an ambiguous commit on snapshotID, check
 	// the catalog before GenSnapshot/checkCollection so a concurrent destructive
-	// DDL cannot hide an already-committed snapshot.
+	// DDL cannot hide an already-committed snapshot. Keep pending protection
+	// intact if not yet committed because this retry is about to reuse snapshotID.
 	if idempotent && preAllocated && sm.snapshotMeta.HasPendingProtection(snapshotID) {
-		adopted, recErr := sm.snapshotMeta.ReconcileCommittedSnapshot(ctx, collectionID, snapshotID)
+		adopted, recErr := sm.snapshotMeta.AdoptCommittedSnapshot(ctx, collectionID, snapshotID)
 		if recErr != nil {
 			return snapshotID, errors.Mark(recErr, errAmbiguousSnapshotCommit)
 		}
