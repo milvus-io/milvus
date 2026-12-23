@@ -60,6 +60,20 @@ TEST(ComponentSink, RequiresExactlyOneProducerInvocation) {
     }
 }
 
+TEST(ComponentSink, CopiesShareTheInvocationCount) {
+    milvus::MemoryOutputStream output;
+    int writes = 0;
+    const ComponentSink<Part> sink = [&](Part, const auto& produce) {
+        auto copy = produce;
+        produce(output);
+        EXPECT_THROW(copy(output), milvus::SegcoreError);
+    };
+    EXPECT_THROW(WriteComponent(
+                     sink, Part::Data, [&](auto&) { ++writes; }, nullptr),
+                 milvus::SegcoreError);
+    EXPECT_EQ(writes, 1);
+}
+
 TEST(ComponentSink, CancellationPreventsDispatch) {
     folly::CancellationSource source;
     milvus::OpContext context;

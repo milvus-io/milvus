@@ -57,8 +57,13 @@ The [test targets](tests/CMakeLists.txt) keep the SDK and internal headers separ
   [index contracts](tests/index_contract_test.cpp) check the application API
   and exercise mixed index ownership.
 - `avocet_internal_test` links the recording backend and registration code.
-  The [inverted tests](tests/inverted) cover Arrow input, the writer,
-  validity, load metadata, backend selection and query dispatch.
+  The [shared tests](tests/internal) cover component dispatch, validity
+  encoding and bounded writes. The [inverted tests](tests/inverted) cover
+  Arrow input, the writer, validity, load metadata, backend selection and
+  query dispatch.
+- [`avocet_module_dependencies`](tests/check_dependencies.cmake) checks
+  direct includes. Shared code must stay independent of the inverted
+  family, and storage must stay independent of the component contract.
 - `avocet_registration_boundary` checks that the application archive omits
   backend registration on platforms with `nm`.
 

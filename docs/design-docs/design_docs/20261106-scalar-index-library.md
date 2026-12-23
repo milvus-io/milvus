@@ -172,27 +172,30 @@ to build, open and query an inverted index. The `inverted_backend` option
 selects an implementation provided by the library. Applications cannot add
 implementations through the public API.
 
-Each index family defines its component kinds and how they fit together.
-The [shared types](../../../internal/core/thirdparty/avocet/include/internal/avocet/component.h)
-describe component sources, format IDs and versions. A `ComponentSink<Kind>`
-uses the family's enum to select a stream and calls the producer synchronously.
-[WriteComponent](../../../internal/core/thirdparty/avocet/src/component.cpp)
-checks that the sink invoked the producer exactly once.
-The producer only sees the borrowed stream. It must finish writing before
-it returns and leave the stream open.
-[storage::WriteBytes](../../../internal/core/thirdparty/avocet/include/internal/avocet/storage/write_bytes.h)
-writes up to 64 KiB at a time, retries positive short writes and checks
-cancellation between writes and at completion. It has no dependency on
-component kinds or index families.
+### Component ownership
+
+An index family chooses its component IDs and the combinations that make
+a valid index. Shared encoders work with a stream and the values to encode.
+The storage helpers only see bytes.
+
+| Layer | Read | Write |
+| --- | --- | --- |
+| `avocet::inverted` | `Components` maps named slots to sources. | The serializer selects a `ComponentKind` for each payload. |
+| [`avocet::internal`](../../../internal/core/thirdparty/avocet/include/internal/avocet/component.h) | `ComponentSource` pairs a plaintext range with its CRC32C. | `ComponentSink<Kind>` supplies the selected stream to a `ComponentProducer`. |
+| `avocet::internal::storage` | [`FileRange`](../../../internal/core/thirdparty/avocet/include/internal/avocet/storage/file_range.h) retains the stream, offset and exact byte length. | [`WriteBytes`](../../../internal/core/thirdparty/avocet/include/internal/avocet/storage/write_bytes.h) writes a span to a borrowed stream. |
+
+A reader already has its source, so it needs no component ID. On write,
+`WriteComponent` passes the ID to the sink and [checks](../../../internal/core/thirdparty/avocet/src/component.cpp)
+that it invoked the producer exactly once. The sink must invoke the producer
+synchronously. The producer finishes writing before it returns and leaves
+the stream open. `WriteBytes` writes up to 64 KiB at a time, retries positive
+short writes and checks cancellation between writes and at completion.
 
 The [inverted layout](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/component.h)
 requires a directory, dictionary and postings. Positions and row validity
-are optional. Each present slot holds a `ComponentSource` with a plaintext
-[storage::FileRange](../../../internal/core/thirdparty/avocet/include/internal/avocet/storage/file_range.h)
-and the expected CRC32C over that entire component. The range retains the
-stream and records an offset and an exact byte length. A zero length
-denotes an empty range. The public `IndexFile` also supports an omitted
-length, which selects the rest of the stream. The file codec is still pending.
+are optional. A present source can have a zero-length range. The public
+`IndexFile` also permits an omitted length, which selects the rest of the
+stream. The file codec is still pending.
 
 The inverted family decides whether to emit validity and selects
 `ComponentKind::Validity`. The [validity encoder](../../../internal/core/thirdparty/avocet/src/validity.cpp)
@@ -209,6 +212,8 @@ Adding a component means assigning a stable kind, specifying when its
 range is present and defining how readers handle files that omit it.
 For example, the positions format distinguishes an empty positions
 component from an index built without positions.
+
+### Backend lifecycle
 
 In-tree implementations provide an [`inverted::Backend<Key>`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h).
 The application archive contains backend lookup. Only in-tree backends and
@@ -266,7 +271,8 @@ Two examples illustrate the boundary.
 
 ## Failure boundaries
 
-An Arrow validation failure leaves the writer usable. Once a backend
+The inverted writer [validates each Arrow batch](../../../internal/core/thirdparty/avocet/src/inverted/arrow_input.cpp)
+before dispatch. A validation failure leaves the writer usable. Once a backend
 starts appending, it can fail after accepting a prefix. Avocet invalidates
 the writer in that case so retrying a batch cannot duplicate rows.
 The host must replay all batches on a new writer.

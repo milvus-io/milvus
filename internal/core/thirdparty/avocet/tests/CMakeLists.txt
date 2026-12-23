@@ -11,6 +11,9 @@ add_executable(avocet_sdk_test
 target_link_libraries(avocet_sdk_test PRIVATE avocet::avocet GTest::gtest_main)
 add_test(NAME avocet_sdk_test COMMAND avocet_sdk_test)
 
+add_test(NAME avocet_module_dependencies
+    COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/check_dependencies.cmake")
+
 if(UNIX AND CMAKE_NM)
     add_test(NAME avocet_registration_boundary
         COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}" "-DARCHIVE=$<TARGET_FILE:avocet>"

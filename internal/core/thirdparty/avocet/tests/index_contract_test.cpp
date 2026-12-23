@@ -15,6 +15,10 @@
 #include "common/OpContext.h"
 #include "inverted/recording_index.h"
 
+#if __has_include("avocet/component.h") || \
+                  __has_include("avocet/storage/file_range.h")
+#error "Component and storage contracts are internal to Avocet"
+#endif
 #if __has_include("avocet/inverted/backend.h")
 #error "Backend registration is internal to Avocet"
 #endif
