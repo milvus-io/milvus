@@ -275,7 +275,7 @@ func TestRateLimitInterceptor(t *testing.T) {
 		_, _, _, _, err = GetRequestInfo(context.Background(), mockCache, nil)
 		assert.Error(t, err)
 
-		_, _, _, _, err = GetRequestInfo(context.Background(), mockCache, &milvuspb.CalcDistanceRequest{})
+		_, _, _, _, err = GetRequestInfo(context.Background(), mockCache, &milvuspb.GetMetricsRequest{})
 		assert.NoError(t, err)
 	})
 
