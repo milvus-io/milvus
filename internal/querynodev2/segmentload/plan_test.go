@@ -113,6 +113,90 @@ func (s *preparedReadTestCore) Release() {
 	}
 }
 
+func TestPreparedPhysicalReadTransferAndFailureCleanup(t *testing.T) {
+	for _, scenario := range []string{"success", "execution_failure", "discard_after_load"} {
+		t.Run(scenario, func(t *testing.T) {
+			fail := scenario == "execution_failure"
+			loader := newResourceTestLoader(t, false)
+			info := &querypb.SegmentLoadInfo{
+				CollectionID: 1, SegmentID: 2, Level: datapb.SegmentLevel_L1,
+				Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 3}}}},
+			}
+			segment := newLoadedTestSegment(t, &schemapb.CollectionSchema{}, info)
+			native := &preparedReadTestCore{}
+			plan := &segcore.SegmentLoadPlan{}
+			defer mockey.Mock(segcore.PinSealedReadState).Return(native, nil).Build().UnPatch()
+			defer mockey.Mock(segcore.PrepareReadStateLoadPlan).Return(plan, nil).Build().UnPatch()
+			defer mockey.Mock(loadresource.EstimateAncillaryLoadingResource).Return(loadresource.SegmentResourceUsage{}).Build().UnPatch()
+			var order []string
+			defer mockey.Mock((*Loader).loadDeltalogs).To(func(*Loader, context.Context, *segments.LocalSegment, *querypb.SegmentLoadInfo, uint64) error {
+				order = append(order, "delta")
+				return nil
+			}).Build().UnPatch()
+			injected := merr.WrapErrServiceUnavailableMsg("execute failed")
+			defer mockey.Mock((*segcore.SegmentLoadPlan).Execute).To(func(*segcore.SegmentLoadPlan, context.Context) error {
+				order = append(order, "execute")
+				if fail {
+					return injected
+				}
+				return nil
+			}).Build().UnPatch()
+			prepared, err := loader.PrepareRead(context.Background(), segment, nil, info, segment.GetCollection())
+			require.NoError(t, err)
+			copied := prepared
+			_, err = prepared.TakeReadState(t.Context())
+			require.Error(t, err)
+			err = prepared.Execute(t.Context())
+			require.Equal(t, []string{"execute"}, order)
+			var read segments.ReadState
+			if fail {
+				require.ErrorIs(t, err, injected)
+				_, err = copied.TakeReadState(t.Context())
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				if scenario == "success" {
+					read, err = copied.TakeReadState(t.Context())
+					require.NoError(t, err)
+					require.NotNil(t, read)
+					_, err = prepared.TakeReadState(t.Context())
+					require.Error(t, err)
+				}
+			}
+			require.Error(t, prepared.Execute(t.Context()), "native plans must not execute twice, even after failure")
+			copied.Close()
+			prepared.Close()
+			_, err = prepared.TakeReadState(t.Context())
+			require.Error(t, err)
+			if scenario != "success" {
+				require.Equal(t, 1, native.releases)
+			} else {
+				require.Zero(t, native.releases, "successful result belongs to caller")
+				read.ReleaseReadState()
+				require.Equal(t, 1, native.releases)
+			}
+		})
+	}
+}
+
+func TestNilPlan(t *testing.T) {
+	var resources *Plan
+	resources.Close()
+	_, retry, err := resources.Admit(t.Context())
+	require.Error(t, err)
+	require.False(t, retry)
+	require.Error(t, resources.Execute(t.Context()))
+	_, err = resources.TakeReadState(t.Context())
+	require.Error(t, err)
+}
+
+func TestPreparedPhysicalLoadRejectsUnsupportedLoader(t *testing.T) {
+	_, err := (*Loader)(nil).PrepareBase(context.Background(), nil, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	_, err = (*Loader)(nil).PrepareRead(context.Background(), nil, nil, nil, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
 func assertPreparedSegmentUnpinned(t *testing.T, segment *segments.LocalSegment) {
 	t.Helper()
 	done := make(chan struct{})
@@ -125,6 +209,136 @@ func assertPreparedSegmentUnpinned(t *testing.T, segment *segments.LocalSegment)
 	case <-time.After(time.Second):
 		t.Fatal("prepared operation leaked the parent segment pin")
 	}
+}
+
+func TestPreparedPhysicalReadPrepareFailureClosesFork(t *testing.T) {
+	loader := newResourceTestLoader(t, false)
+	info := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 2}
+	segment := newLoadedTestSegment(t, &schemapb.CollectionSchema{}, info)
+	native := &preparedReadTestCore{}
+	injected := merr.WrapErrServiceUnavailableMsg("prepare failed")
+	defer mockey.Mock(segcore.PinSealedReadState).Return(native, nil).Build().UnPatch()
+	defer mockey.Mock(segcore.PrepareReadStateLoadPlan).Return(nil, injected).Build().UnPatch()
+	prepared, err := loader.PrepareRead(context.Background(), segment, nil, info, segment.GetCollection())
+	require.Zero(t, prepared)
+	require.ErrorIs(t, err, injected)
+	require.Equal(t, 1, native.releases)
+}
+
+func TestPreparedPhysicalReadCloseWithoutExecution(t *testing.T) {
+	loader := newResourceTestLoader(t, false)
+	info := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 2}
+	segment := newLoadedTestSegment(t, &schemapb.CollectionSchema{}, info)
+	native := &preparedReadTestCore{}
+	defer mockey.Mock(segcore.PinSealedReadState).Return(native, nil).Build().UnPatch()
+	defer mockey.Mock(segcore.PrepareReadStateLoadPlan).Return(&segcore.SegmentLoadPlan{}, nil).Build().UnPatch()
+	defer mockey.Mock(loadresource.EstimateAncillaryLoadingResource).Return(loadresource.SegmentResourceUsage{}).Build().UnPatch()
+	prepared, err := loader.PrepareRead(context.Background(), segment, nil, info, segment.GetCollection())
+	require.NoError(t, err)
+	prepared.Close()
+	prepared.Close()
+	require.Equal(t, 1, native.releases)
+	require.Error(t, prepared.Execute(context.Background()))
+}
+
+func TestPreparedPhysicalAdmissionCancellationRollsBack(t *testing.T) {
+	loader := newResourceTestLoader(t, false)
+	info := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 2}
+	prepared := &Plan{native: newTestNativeLoad(t), loader: loader, info: info, usage: &loadEstimate{MemorySize: 100}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	admission, _, err := prepared.Admit(ctx)
+	require.Nil(t, admission)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, loader.pacer.inflight.count)
+
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	defer mockey.Mock((*diskUsageFetcher).GetDiskUsage).To(func(*diskUsageFetcher) (int64, error) { cancel(); return 0, nil }).Build().UnPatch()
+	admission, _, err = prepared.Admit(ctx)
+	require.Nil(t, admission)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, loader.pacer.inflight.count)
+	require.Zero(t, loader.pacer.ledger.reserved())
+}
+
+func TestCanceledExecutionConsumesPreparedPlan(t *testing.T) {
+	p := &Plan{loader: &Loader{}, native: newTestNativeLoad(t)}
+	defer p.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, p.Execute(ctx), context.Canceled)
+	require.False(t, p.native.Prepared())
+	require.Error(t, p.Execute(t.Context()))
+	_, _, err := p.Admit(t.Context())
+	require.Error(t, err)
+}
+
+func TestPreparedPhysicalLoadExecuteOrderAndSingleUse(t *testing.T) {
+	loader := newResourceTestLoader(t, false)
+	info := &querypb.SegmentLoadInfo{
+		CollectionID: 1, SegmentID: 2, Level: datapb.SegmentLevel_L1,
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 3}}}},
+	}
+	segment := newPhysicalTestSegment(t, &schemapb.CollectionSchema{}, info)
+
+	defer mockey.Mock(segcore.PrepareSegmentLoadPlan).Return(&segcore.SegmentLoadPlan{}, nil).Build().UnPatch()
+	defer mockey.Mock(loadresource.EstimateAncillaryLoadingResource).Return(loadresource.SegmentResourceUsage{}).Build().UnPatch()
+	var order []string
+	defer mockey.Mock((*segcore.SegmentLoadPlan).Execute).To(func(*segcore.SegmentLoadPlan, context.Context) error {
+		order = append(order, "load")
+		return nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*segments.LocalSegment).ValidateQueryViewFields).To(func(*segments.LocalSegment, *segments.Collection) error {
+		order = append(order, "validate")
+		return nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*Loader).loadDeltalogs).To(func(*Loader, context.Context, *segments.LocalSegment, *querypb.SegmentLoadInfo, uint64) error {
+		order = append(order, "delta")
+		return nil
+	}).Build().UnPatch()
+	prepared, err := loader.PrepareBase(context.Background(), segment, info)
+	require.NoError(t, err)
+	native := &preparedReadTestCore{}
+	defer mockey.Mock(segcore.PinSealedReadState).Return(native, nil).Build().UnPatch()
+	copied := prepared
+	_, err = copied.TakeReadState(t.Context())
+	require.Error(t, err)
+	require.NoError(t, prepared.Execute(t.Context()))
+	require.Error(t, copied.Execute(t.Context()))
+	require.Equal(t, []string{"load", "validate", "delta"}, order)
+	// Finalization detaches the collection before the initial read is pinned.
+	require.NoError(t, segment.FinalizeLoad(t.Context()))
+	read, err := prepared.TakeReadState(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, read)
+	_, err = copied.TakeReadState(t.Context())
+	require.Error(t, err)
+	copied.Close()
+	prepared.Close()
+	require.Zero(t, native.releases)
+	read.ReleaseReadState()
+	require.Equal(t, 1, native.releases)
+}
+
+func TestPreparedInitialL0AdmitsPKWithRead(t *testing.T) {
+	defer mockey.Mock(newBasePKMode).Return(eagerPK).Build().UnPatch()
+	defer mockey.Mock(eagerBloomPeak).Return(uint64(50), nil).Build().UnPatch()
+	loader := newResourceTestLoader(t, false)
+	info := &querypb.SegmentLoadInfo{Level: datapb.SegmentLevel_L0, SegmentID: 1, Statslogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 25}}}}}
+	seg := newLoadedTestSegment(t, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}}, info)
+	native := &preparedReadTestCore{}
+	defer mockey.Mock(segcore.PinSealedReadState).Return(native, nil).Build().UnPatch()
+	defer mockey.Mock(segcore.PrepareReadStateLoadPlan).Return(&segcore.SegmentLoadPlan{}, nil).Build().UnPatch()
+	p, err := loader.PrepareBase(t.Context(), seg, info)
+	require.NoError(t, err)
+	admission, _, err := p.Admit(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 50, loader.pacer.ledger.reserved().MemorySize)
+	p.Close()
+	admission.Release()
+	require.Equal(t, 1, native.releases)
+	require.Zero(t, loader.pacer.ledger)
 }
 
 func TestPreparedPhysicalAdmissionReplansAfterExecutorGrowth(t *testing.T) {
