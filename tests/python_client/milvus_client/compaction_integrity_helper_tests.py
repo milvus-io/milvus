@@ -19,7 +19,12 @@ pytestmark = pytest.mark.tags("CompactionIntegrityUnit")
 
 @pytest.fixture(autouse=True)
 def isolate_pk_environment(monkeypatch):
-    for key in ("MILVUS_EXPECTED_PK_POLICY", "MILVUS_MANAGEMENT_URI", "MILVUS_MIXCOORD_MANAGEMENT_URI"):
+    for key in (
+        "MILVUS_CLUSTER_ENABLED",
+        "MILVUS_EXPECTED_PK_POLICY",
+        "MILVUS_MANAGEMENT_URI",
+        "MILVUS_MIXCOORD_MANAGEMENT_URI",
+    ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(integrity.requests, "get", Mock(side_effect=AssertionError("unexpected management request")))
 
@@ -1713,7 +1718,7 @@ def test_unsorted_either_requires_actual_lookup_policy(monkeypatch, mode, compac
 
 
 @pytest.mark.parametrize("exact", [True, False])
-@pytest.mark.parametrize("bad", ["rows", "sorted", "storage", "partition"])
+@pytest.mark.parametrize("bad", [None, "rows", "sorted", "storage", "partition"])
 def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
     client = Mock()
     client.list_segments.return_value = [
@@ -1737,7 +1742,8 @@ def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
     serving = integrity._snapshot_compaction_integrity_segments(client.list_loaded_segments.return_value)
     signature = integrity._compaction_integrity_frontier_signature
     aligned = {i: dict(segment, state="Sealed") for i, segment in active.items()}
-    assert signature({"active": active, "serving": aligned}) != signature({"active": active, "serving": serving})
+    matches = signature({"active": active, "serving": aligned}) == signature({"active": active, "serving": serving})
+    assert matches == (bad is None)
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
     monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "pk_indexed")
@@ -1752,8 +1758,11 @@ def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
             sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
         ),
     )
-    with pytest.raises(AssertionError, match="did not reach"):
-        integrity._wait_for_compaction_integrity_checkpoint(
+    # The inner PK readiness check consumes the same deadline as the outer waiter.
+    monkeypatch.setattr(compaction_utils, "time", integrity.time)
+
+    def checkpoint():
+        return integrity._wait_for_compaction_integrity_checkpoint(
             client,
             "c",
             expected_rows=4096 if exact else 4000,
@@ -1762,6 +1771,12 @@ def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
             require_exact_segment_rows=exact,
             timeout=8,
         )
+
+    if bad is None:
+        assert set(checkpoint()["active"]) == {20, 21}
+    else:
+        with pytest.raises(AssertionError, match="did not reach"):
+            checkpoint()
 
 
 @pytest.mark.parametrize("policy", ["either", "pk_indexed"])

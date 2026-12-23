@@ -709,6 +709,15 @@ CI_LOG_PATH=/tmp/compaction-integrity-job \
 
 The addresses and bucket above are examples that the job must replace with its deployment values; job provisioning, dependencies, timeouts, and artifact archival remain the job's responsibility, and no per-PR or Nightly pipeline is extended by this entry.
 
+For distributed deployments, set `MILVUS_MANAGEMENT_URI` to the Proxy management
+URL and `MILVUS_MIXCOORD_MANAGEMENT_URI` to the MixCoord management URL when
+discovery is unavailable. The kind runner discovers the MixCoord NodePort
+independently of the Proxy service. For a ClusterIP-only MixCoord, forward port
+9091 to an address reachable from the pytest container and set the MixCoord
+URL explicitly. A host loopback URL inside the container points to the
+container itself. With `MILVUS_CLUSTER_ENABLED=true`, checks that need
+DataCoord settings fail with a configuration message if the URL is missing.
+
 Each invocation must use its own `CI_LOG_PATH` so reports are not overwritten by another run; `--collect-only` and `-k` remain available for selection checks and targeted diagnosis without a second hidden pytest invocation.
 
 Before each workload, the test records the original dynamic config, updates the Storage V3 feature flag through the test deployment's etcd endpoint, and verifies the committed value and revision; when the target schema contains V3-only TEXT, creation of the actual workload collection retries only the specific pre-adoption rejection for up to 30 seconds, so successful creation proves Proxy adoption without an extra probe collection, while later Flushed-segment checkpoints prove the persisted storage version.

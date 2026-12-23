@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 from common import compaction_utils
-from pymilvus import MilvusException
+from pymilvus import DataType, MilvusException
 from pymilvus.grpc_gen import common_pb2
 
 pytestmark = pytest.mark.tags("CompactionIntegrityUnit")
@@ -826,3 +826,55 @@ def test_pk_search_rejects_reversed_scores_for_equidistant_rows():
         assert_filtered_search(client, "c", "", rows, [0.0])
     client.search.return_value[0].reverse()
     assert_filtered_search(client, "c", "", rows, [0.0])
+
+
+@pytest.mark.parametrize("is_sorted", [None, False, True])
+def test_inline_v3_snapshot_sort_flag(monkeypatch, is_sorted):
+    from common import snapshot_import_common as snapshot
+
+    meta = {"partition_id": "4", "num_of_rows": "4096", "segment_level": "L1", "channel_name": "c0"}
+    if is_sorted is not None:
+        meta["is_sorted"] = is_sorted
+    data = {
+        "layout": 1,
+        "format_version": 6,
+        "segment_ids": [21],
+        "storagev2_manifest_list": [{"segment_id": 21, "segment_meta": meta}],
+    }
+    monkeypatch.setattr(snapshot, "_read_object", lambda *args: json.dumps(data).encode())
+    _, segments, _, _ = snapshot._read_snapshot_segments(
+        None, "b", "s3://minio/b/root/snapshots/9/metadata/8.json", "referenced"
+    )
+    assert segments[0]["is_sorted"] is bool(is_sorted)
+
+
+@pytest.mark.parametrize("dtype", [DataType.INT64, DataType.VARCHAR])
+def test_filtered_search_rejects_stale_vector_score(dtype):
+    from common.pk_lookup_oracle import assert_filtered_search, make_row
+
+    probe = make_row(dtype, 0, 2)["vector"]
+    updated = make_row(dtype, 4095, 2)
+    stale = make_row(dtype, 4095)
+
+    def distance(row):
+        return sum((x - y) ** 2 for x, y in zip(row["vector"], probe, strict=True))
+
+    key = updated["id"]
+    hit = {"id": key, "entity": updated, "distance": distance(stale)}
+    client = Mock()
+    client.search.return_value = [[hit]]
+    with pytest.raises(AssertionError):
+        assert_filtered_search(client, "c", "", {key: updated}, probe)
+    hit["distance"] = distance(updated)
+    assert_filtered_search(client, "c", "", {key: updated}, probe)
+
+
+def test_cluster_never_reads_mixcoord_settings_from_proxy(monkeypatch):
+    monkeypatch.setenv("MILVUS_CLUSTER_ENABLED", "true")
+    monkeypatch.setenv("MILVUS_MANAGEMENT_URI", "http://proxy:9091")
+    monkeypatch.setenv("MILVUS_MIXCOORD_MANAGEMENT_URI", "")
+    get = Mock()
+    monkeypatch.setattr(compaction_utils, "management_get", get)
+    with pytest.raises(AssertionError, match="MILVUS_MIXCOORD_MANAGEMENT_URI"):
+        compaction_utils.pk_ready_policy(1)
+    get.assert_not_called()

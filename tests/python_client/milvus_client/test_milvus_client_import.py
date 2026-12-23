@@ -620,6 +620,8 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         assert client.upsert(name, changed)["upsert_count"] == 2
         rows[0], rows[-1] = changed
         assert_visible(client, name, rows, affected=affected)
+        for row in changed:
+            assert_version(client, name, row, visible=True)
         for row in old[:2]:
             assert_version(client, name, row, visible=False)
         deleted = affected[2:]
@@ -631,6 +633,8 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
 
         def check_mutations():
             assert_visible(client, name, rows, deleted[1:], affected=affected)
+            for row in [*changed, rows[1]]:
+                assert_version(client, name, row, visible=True)
             for row in old:
                 assert_version(client, name, row, visible=False)
 

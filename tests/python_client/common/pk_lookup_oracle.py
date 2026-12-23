@@ -92,7 +92,8 @@ def assert_filtered_search(client, name, expr, expected, probe, *, top_k=None):
         assert key in expected, key
         assert "id" not in entity or entity["id"] == key, (key, entity.get("id"))
         actual.append(dict(entity, id=key))
-        np.testing.assert_allclose(hit["distance"], distances[key], rtol=1e-5, atol=1e-5)
+        # Allow float32 rounding without masking a version change at large L2 distances.
+        np.testing.assert_allclose(hit["distance"], distances[key], rtol=2e-7, atol=1e-5)
     # Compare ordered scores independently of the returned IDs. Any subset
     # tied at the cutoff is valid, but repeated keys and farther hits are not.
     assert [distances[row["id"]] for row in actual] == nearest

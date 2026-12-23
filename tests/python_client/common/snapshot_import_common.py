@@ -311,6 +311,8 @@ def _read_snapshot_segments(store, bucket, metadata_uri, layout, *, allow_empty=
                     "segment_id": int(item["segment_id"]),
                     "partition_id": int(meta.get("partition_id", 0)),
                     "segment_level": level,
+                    # Inline protojson omits the default false value.
+                    "is_sorted": meta.get("is_sorted", False),
                     "channel_name": channel,
                     "num_of_rows": int(meta.get("num_of_rows", 0)),
                     "commit_timestamp": int(meta.get("commit_timestamp", 0)),

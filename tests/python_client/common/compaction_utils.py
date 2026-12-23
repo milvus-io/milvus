@@ -438,10 +438,13 @@ def management_get(path, params, timeout, endpoint=None):
 
 def _mixcoord_settings(keys, timeout):
     """Read requested configuration keys from the coordinator, including absent defaults."""
-    payload = management_get(
-        "/management/config/get", {"keys": ",".join(keys)}, timeout, os.environ.get("MILVUS_MIXCOORD_MANAGEMENT_URI")
-    )
-
+    endpoint = os.environ.get("MILVUS_MIXCOORD_MANAGEMENT_URI")
+    if not endpoint and os.getenv("MILVUS_CLUSTER_ENABLED") == "true":
+        raise AssertionError(
+            "BLOCKED set MILVUS_MIXCOORD_MANAGEMENT_URI to the MixCoord management endpoint "
+            "(port 9091) reachable from the test runner"
+        )
+    payload = management_get("/management/config/get", {"keys": ",".join(keys)}, timeout, endpoint)
     return payload["configs"]
 
 

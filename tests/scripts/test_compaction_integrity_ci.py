@@ -319,21 +319,35 @@ def test_helm_mixcoord_endpoint(cluster, override, expected):
     assert result.stdout.splitlines() == ["mdp-12-n-milvus.milvus-ci", "mdp-12-n-minio.milvus-ci", expected]
 
 
-@pytest.mark.parametrize("override", [False, True])
-def test_kind_nodeport_management_uris(tmp_path, override):
+@pytest.mark.parametrize(
+    "service,cluster,mix_port,override",
+    [
+        ("NodePort", True, "32091", False),
+        ("NodePort", True, "", False),
+        ("NodePort", False, "", False),
+        ("LoadBalancer", True, "32091", False),
+        ("LoadBalancer", True, "", False),
+        ("LoadBalancer", True, "", True),
+        ("NodePort", True, "32091", True),
+    ],
+)
+def test_kind_management_uris(tmp_path, service, cluster, mix_port, override):
     import yaml
 
     compose = yaml.safe_load((ROOT / "tests/docker/docker-compose.yml").read_text())
     environment = compose["services"]["pytest"]["environment"]
+    assert environment["MILVUS_CLUSTER_ENABLED"] == "${MILVUS_CLUSTER_ENABLED:-false}"
     keys = ["MILVUS_MANAGEMENT_URI", "MILVUS_MIXCOORD_MANAGEMENT_URI", "MILVUS_EXPECTED_PK_POLICY"]
     for key in keys[:2]:
         assert environment[key] == "${" + key + ":-}"
     assert environment["MILVUS_EXPECTED_PK_POLICY"] == "${MILVUS_EXPECTED_PK_POLICY:-either}"
     commands = {
         "kubectl": """case "$*" in
-        *spec.type*) echo NodePort ;;
+        *spec.type*) echo "$TEST_SERVICE" ;;
+        *loadBalancer*) echo 10.0.0.3 ;;
         *addresses*) echo 10.0.0.2 ;;
-        *mixcoord*9091*) echo 32091 ;;
+        *mixcoord*9091*) echo "$TEST_MIX_PORT" ;;
+        *ports*0*.port*) echo 19530 ;;
         *9091*) echo 31091 ;;
         *nodePort*) echo 31530 ;;
         *) exit 1 ;;
@@ -344,7 +358,14 @@ def test_kind_nodeport_management_uris(tmp_path, override):
         command = tmp_path / name
         command.write_text("#!/bin/bash\n" + script)
         command.chmod(0o755)
-    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", TEST_ENV="kind", MILVUS_CLUSTER_ENABLED="true")
+    env = dict(
+        os.environ,
+        PATH=f"{tmp_path}:{os.environ['PATH']}",
+        TEST_ENV="kind",
+        TEST_SERVICE=service,
+        TEST_MIX_PORT=mix_port,
+        MILVUS_CLUSTER_ENABLED=str(cluster).lower(),
+    )
     env.update(dict.fromkeys(keys, ""))
     env["MILVUS_EXPECTED_PK_POLICY"] = "pk_indexed"
     if override:
@@ -352,8 +373,12 @@ def test_kind_nodeport_management_uris(tmp_path, override):
     result = subprocess.run(
         ["bash", ROOT / "tests/scripts/e2e.sh"], env=env, check=True, capture_output=True, text=True
     )
-    expected = "http://proxy:9091 http://mix:9091" if override else "http://10.0.0.2:31091 http://10.0.0.2:32091"
-    assert f"31530 {expected} pk_indexed" in result.stdout
+    port, proxy = ("31530", "http://10.0.0.2:31091") if service == "NodePort" else ("19530", "")
+    mix = f"http://10.0.0.2:{mix_port}" if mix_port else ""
+    if override:
+        proxy, mix = "http://proxy:9091", "http://mix:9091"
+    assert f"{port} {proxy} {mix} pk_indexed" in result.stdout
+    assert ("forward MixCoord port 9091" in result.stderr) == (cluster and not mix)
 
 
 @pytest.mark.parametrize(
