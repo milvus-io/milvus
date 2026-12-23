@@ -250,6 +250,8 @@ struct CommonMeta {
 /** @brief Numeric posting count alongside the shared coordinate-domain metadata. */
 struct NumericMeta : CommonMeta {
     size_t index_length{0};
+    // The single-cell V3 metadata carries sort_format::kIdxToOffsetsExact.
+    bool exact_offsets{false};
 };
 
 // Read numeric metadata, falling back to entry count for legacy artifacts
@@ -306,12 +308,13 @@ ResolveNested(CommonMeta& meta, bool runtime_nested) {
     }
 }
 
+// Read an optional boolean of the packed metadata; an absent key is false.
 bool
-ReadPackedNested(const nlohmann::json& metadata) {
-    if (!metadata.contains(sort_format::kNested)) {
+ReadPackedFlag(const nlohmann::json& metadata, std::string_view key) {
+    if (!metadata.contains(key)) {
         return false;
     }
-    return ReadRequiredIndexMeta<bool>(metadata, sort_format::kNested.data());
+    return ReadRequiredIndexMeta<bool>(metadata, key.data());
 }
 
 // Enforce the int32 coordinate domain used by sorted reverse offsets.
@@ -594,9 +597,10 @@ struct PersistedOffsetsCheck {
 // FieldData under-reported its null count, their offset loop ran past the
 // sorted entries and overwrote rows with positions >= index_length; a valid
 // row hit this way lost its correct position (issue #57291). Both need a null
-// row, so callers skip this pass when every row is valid. One sequential pass
-// reads the map and validity once and writes nothing. A valid row at -1 counts
-// as misplaced.
+// row, so callers skip this pass when every row is valid. They also skip it
+// when the file carries sort_format::kIdxToOffsetsExact, which those builders
+// never wrote. One sequential pass reads the map and validity once and writes
+// nothing. A valid row at -1 counts as misplaced.
 PersistedOffsetsCheck
 CheckPersistedOffsets(const int32_t* offsets,
                       const TargetBitmap& validity,
@@ -900,13 +904,16 @@ MapSortedTarget(const storage::IndexFileTarget& file) {
 
 // A persisted numeric map is checked only in the single-cell layout of engine
 // versions 0-6, which older builders wrote; blocked forward cells (engine 7)
-// are written only by the current builder, with -1 for null rows. It is
-// checked only where readers consult it (one value per coordinate) and only
-// when a null row exists; see CheckPersistedOffsets.
+// are written only by the current builder, with -1 for null rows. Nor is a
+// single-cell map checked when its file carries kIdxToOffsetsExact, which the
+// current builder writes on every map that readers consult. It is checked
+// only where readers consult it (one value per coordinate) and only when a
+// null row exists; see CheckPersistedOffsets.
 bool
 NeedsOffsetsCheck(const PackedSortedState& state) {
     return state.part == SortedPart::Whole && state.has_offsets &&
-           state.params.value_lookup && !state.validity->all();
+           !state.meta.exact_offsets && state.params.value_lookup &&
+           !state.validity->all();
 }
 
 template <typename T>
@@ -1146,7 +1153,7 @@ SortedIndexLoader::PreparePackedState(const storage::IndexEntryDirectory&,
         ReadRequiredIndexMeta<size_t>(metadata, sort_format::kNumRows.data());
     CheckCount(state.meta.count);
     state.meta.has_nested = metadata.contains(sort_format::kNested);
-    state.meta.nested = ReadPackedNested(metadata);
+    state.meta.nested = ReadPackedFlag(metadata, sort_format::kNested);
     ResolveNested(state.meta, state.params.nested);
     const bool string = IsStringDataType(state.params.value_type);
     if (string) {
@@ -1165,6 +1172,8 @@ SortedIndexLoader::PreparePackedState(const storage::IndexEntryDirectory&,
         state.meta.index_length = ReadRequiredIndexMeta<size_t>(
             metadata, sort_format::kIndexLength.data());
         CheckCount(state.meta.index_length);
+        state.meta.exact_offsets =
+            ReadPackedFlag(metadata, sort_format::kIdxToOffsetsExact);
     }
     return state;
 }
@@ -1233,7 +1242,8 @@ SortedIndexLoader::CheckNestedCompatible(const OpenedIndexSource& source,
         ReadRequiredNestedParam(params, "sorted loader");
     if (const auto* packed = std::get_if<PackedIndexSource>(&source)) {
         UsesBlockedFormat(&packed->Metadata(), params);
-        co_return ReadPackedNested(packed->Metadata()) == runtime_nested;
+        co_return ReadPackedFlag(packed->Metadata(), sort_format::kNested) ==
+            runtime_nested;
     }
     UsesBlockedFormat(nullptr, params);
     const auto& legacy = std::get<LegacyIndexSource>(source);

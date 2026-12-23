@@ -1355,10 +1355,22 @@ struct LegacyOffsetsArtifact {
     std::vector<int32_t> current;
 };
 
+// Remove the exact-map marker the current builder writes, so that `artifact`
+// stands for one an older builder wrote.
+void
+RemoveExactMarker(TestArtifactData& artifact) {
+    ASSERT_EQ(
+        artifact.metadata.erase(std::string(sort_format::kIdxToOffsetsExact)),
+        1);
+}
+
+// Unless `marked`, the artifact lacks the exact-map marker, as older builders
+// wrote it, and its map is checked at load.
 LegacyOffsetsArtifact
 BuildLegacyOffsetsArtifact(const ReaderBackend& backend,
                            const std::vector<int64_t>& values,
-                           const TargetBitmap& validity) {
+                           const TargetBitmap& validity,
+                           bool marked = false) {
     ScalarTestData<int64_t> input_data(values);
     input_data.validity = validity.clone();
     const ScalarTestInput<int64_t> input(input_data);
@@ -1367,6 +1379,12 @@ BuildLegacyOffsetsArtifact(const ReaderBackend& backend,
         {}};
     result.current = DecodeOffsets(
         result.persisted.entries.at(std::string(sort_format::kIdxToOffsets)));
+    EXPECT_EQ(result.persisted.metadata.at(
+                  std::string(sort_format::kIdxToOffsetsExact)),
+              true);
+    if (!marked) {
+        RemoveExactMarker(result.persisted);
+    }
     return result;
 }
 
@@ -1380,9 +1398,9 @@ PersistOffsets(LegacyOffsetsArtifact& artifact,
     std::memcpy(bytes.data(), offsets.data(), bytes.size());
 }
 
-// Load an artifact whose persisted map has `kind`'s shape on the heap and
-// through mmap, synchronously and asynchronously, and check what the loader
-// publishes and every query.
+// Load an artifact without the exact-map marker whose persisted map has
+// `kind`'s shape on the heap and through mmap, synchronously and
+// asynchronously, and check what the loader publishes and every query.
 void
 ExpectPersistedOffsetsLoad(PersistedOffsets kind, bool majority_null) {
     const auto data = MakeLegacyOffsetsData(majority_null);
@@ -1472,7 +1490,10 @@ ExpectPersistedOffsetsLoad(PersistedOffsets kind, bool majority_null) {
     }
 }
 
-TEST(SortedIndexLegacyOffsetsTest, CurrentBuilderMapIsKeptUnmasked) {
+// The current builder wrote this map before it marked its maps exact. Such a
+// map is checked like any unmarked one, passes, and is published unchanged
+// and unflagged. CancelledCheckFailsLoad shows that the check runs.
+TEST(SortedIndexLegacyOffsetsTest, UnmarkedCurrentBuilderMapIsKeptUnmasked) {
     for (bool majority_null : {false, true}) {
         ExpectPersistedOffsetsLoad(PersistedOffsets::Current, majority_null);
     }
@@ -1501,9 +1522,10 @@ TEST(SortedIndexLegacyOffsetsTest, OverrunMapIsRebuilt) {
 }
 
 // Older builders misplace positions only when a null row exists, so a map
-// without null rows is published without being read. No builder writes the
-// map below, a valid row past the sorted entries; it is published as persisted,
-// which shows the loader did not read it.
+// without null rows is published without being read, even without the
+// exact-map marker. No builder writes the map below, a valid row past the
+// sorted entries; it is published as persisted, which shows the loader did
+// not read it.
 TEST(SortedIndexLegacyOffsetsTest, AllValidMapIsPublishedUnread) {
     constexpr size_t kRows = 100;
     std::vector<int64_t> values;
@@ -1517,6 +1539,7 @@ TEST(SortedIndexLegacyOffsetsTest, AllValidMapIsPublishedUnread) {
         const ScalarTestInput<int64_t> input(data);
         auto persisted =
             SerializeV3(*backend.Build(input.View(), {.row_count = kRows}));
+        RemoveExactMarker(persisted);
         auto& bytes =
             persisted.entries.at(std::string(sort_format::kIdxToOffsets));
         auto offsets = DecodeOffsets(bytes);
@@ -1543,9 +1566,53 @@ TEST(SortedIndexLegacyOffsetsTest, AllValidMapIsPublishedUnread) {
     }
 }
 
+// The map of a file with the exact-map marker is published as persisted,
+// without being read, on the heap and through mmap. No builder marks the maps
+// below: null rows at 0, and an overrun over valid and null rows. Without the
+// marker, the first would be reset on the heap and flagged through mmap, and
+// the second rebuilt. With it, each is published as written and unflagged,
+// and a mapped one is opened only by its published read-only mapping.
+TEST(SortedIndexLegacyOffsetsTest, MarkedMapIsPublishedUnread) {
+    const auto data = MakeLegacyOffsetsData(false);
+    const auto rows = data.values.size();
+    for (const auto kind :
+         {PersistedOffsets::NullsAtZero, PersistedOffsets::Overrun}) {
+        for (const std::string name : {"SortedInt64", "SortedInt64Mmap"}) {
+            SCOPED_TRACE(name + ":" + PersistedOffsetsName(kind));
+            const auto& backend = ScalarReaderBackends().Get<int64_t>(name);
+            auto artifact = BuildLegacyOffsetsArtifact(
+                backend, data.values, data.validity, true);
+            const auto written =
+                RewriteOffsets(artifact.current, data.validity, kind);
+            ASSERT_NE(written, artifact.current);
+            PersistOffsets(artifact, written);
+            auto storage = OpenV3StorageWith<SortedIndexLoader>(
+                backend,
+                artifact.persisted,
+                {.row_count = rows},
+                {},
+                &FinishLoggingOffsetsAccess);
+            EXPECT_FALSE(storage->state.nulls_hold_positions);
+            EXPECT_TRUE(storage->state.valid_bitset->clone() == data.validity);
+            ExpectPublishedOffsets(*storage, written);
+            storage.reset();
+#ifdef __linux__
+            ASSERT_EQ(OffsetsAccessLog().has_value(), backend.MmapRequested());
+            if (backend.MmapRequested()) {
+                const std::vector<std::string> expected{"open",
+                                                        "close_nowrite"};
+                EXPECT_EQ(OffsetsAccessLog()->Events(), expected);
+                OffsetsAccessLog().reset();
+            }
+#endif
+        }
+    }
+}
+
 // An ARRAY row holds any number of values, so readers never consult its map,
-// and a valid empty row holds -1 like a misplaced row would. The loader must
-// leave such a map alone: a rebuild would turn the empty rows into nulls.
+// and a valid empty row holds -1 like a misplaced row would. The builder does
+// not mark such a map exact, and the loader must leave it alone: a rebuild
+// would turn the empty rows into nulls.
 TEST(SortedIndexLegacyOffsetsTest, ArrayMapIsNotChecked) {
     constexpr size_t kRows = 64;
     std::vector<OwnedArrayValue> values;
@@ -1573,6 +1640,8 @@ TEST(SortedIndexLegacyOffsetsTest, ArrayMapIsNotChecked) {
             persisted.entries.at(std::string(sort_format::kIdxToOffsets)));
         ASSERT_TRUE(data.validity[4]);
         ASSERT_EQ(offsets[4], -1);
+        EXPECT_FALSE(persisted.metadata.contains(
+            std::string(sort_format::kIdxToOffsetsExact)));
         auto storage = OpenV3Storage<SortedIndexLoader, int64_t>(
             backend, persisted, {.row_count = kRows});
         EXPECT_FALSE(storage->state.nulls_hold_positions);
@@ -1750,13 +1819,15 @@ ExpectCancelledMmapLoadLeftNothing(const std::string& staging) {
 #endif
 }
 
-// A cancelled load fails at the check of a persisted map, before the map is
-// read, whether or not the map would then be rebuilt.
+// A cancelled load fails at the check of a persisted map without the
+// exact-map marker, before the map is read, whether the map would then be
+// kept, as the current builder's map is, or rebuilt.
 TEST(SortedIndexLegacyOffsetsTest, CancelledCheckFailsLoad) {
     const auto data = MakeLegacyOffsetsData(false);
     const auto rows = data.values.size();
-    for (const auto kind :
-         {PersistedOffsets::NullsAtZero, PersistedOffsets::Overrun}) {
+    for (const auto kind : {PersistedOffsets::Current,
+                            PersistedOffsets::NullsAtZero,
+                            PersistedOffsets::Overrun}) {
         for (const std::string name : {"SortedInt64", "SortedInt64Mmap"}) {
             SCOPED_TRACE(name + ":" + PersistedOffsetsName(kind));
             const auto& backend = ScalarReaderBackends().Get<int64_t>(name);
