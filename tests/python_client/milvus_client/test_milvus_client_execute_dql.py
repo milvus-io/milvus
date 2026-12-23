@@ -918,7 +918,6 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
                 search(docs, data=last, limit=1, output_fields=["tag"]),
             ],
         )
-        assert [len(item.unwrap()) for item in (full, empty, limited)] == [10, 2, 100]
         assert ids(empty) == [[], []]
         for item, vectors, keys in [(full, first, first_keys), (limited, last, last_keys)]:
             assert vectors == [[float(i), 0.0] for i in keys]
@@ -944,15 +943,20 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
     async def test_all_failed_and_recovery(self, api, docs):
         """S07/S08. Preserve the client after item failures.
         1. Mix precisions around a missing target, then fail all items and retry.
-        2. Check the rounded distances, both error positions and the recovered IDs.
+        2. Check the errors and rounding, then verify IDs, L2 distances and JSON fields again after recovery.
         """
+
+        def check_valid(item):
+            (hits,) = item.unwrap()
+            assert [hit["id"] for hit in hits] == [1000, 1001]
+            assert [hit["distance"] for hit in hits] == pytest.approx([0.04, 0.64])
+            assert [dict(hit["entity"]) for hit in hits] == [{"meta": {"row": i}} for i in (0, 1)]
+
         valid = search(docs, output_fields=["meta"])
         missing = search(docs + "_missing")
         rounded = search(docs, data=[[0.4, 0.0]], limit=1, round_decimal=1, output_fields=["tag"])
         first, bad, last = await execute(api, [valid, missing, rounded])
-        assert ids(first) == [[1000, 1001]]
-        assert [hit["distance"] for hit in first.result[0]] == pytest.approx([0.04, 0.64])
-        assert [dict(hit["entity"]) for hit in first.result[0]] == [{"meta": {"row": i}} for i in (0, 1)]
+        check_valid(first)
         assert_failed(bad, 100, docs + "_missing")
         assert ids(last) == [[1000]]
         assert last.result[0][0]["distance"] == pytest.approx(0.2)
@@ -962,7 +966,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         for item, name in zip(errors, absent, strict=True):
             assert_failed(item, 100, name)
         (recovered,) = await execute(api, [valid])
-        assert ids(recovered) == [[1000, 1001]]
+        check_valid(recovered)
 
     @client_matrix(CaseLabel.L0)
     @pytest.mark.asyncio

@@ -474,7 +474,7 @@ class TestExecuteDQLValidation:
     def test_invalid_concurrency_and_connection_reuse(self, endpoint, token, default_targets):
         """R04. Recover from malformed requests and an HTTP timeout on one connection.
         1. Check concurrency boundaries, then alternate malformed and valid POSTs under each encoding.
-        2. Verify wire encoding, ordered results and reuse of the original socket after a timeout.
+        2. Verify encoding, query groups, projected markers, scores and reuse of the socket after a timeout.
         """
         _, other = default_targets
         body = {"requests": [{"search": search_request(other)}]}
@@ -545,18 +545,16 @@ class TestExecuteDQLValidation:
                     if operation == "entities/execute_dql":
                         (item,) = result["data"]
                         assert item["code"] == item["search"]["code"] == 0, item
-                        assert item["search"]["topks"] == [2, 2]
-                        hits = item["search"]["data"]
+                        search = item["search"]
                     elif operation == "entities/search":
-                        hits = result["data"]
+                        search = result
                     elif operation == "entities/query":
                         assert [int64_value(row["id"]) for row in result["data"]] == [21]
                         continue
                     else:
                         assert result["data"]["collectionName"] == other
                         continue
-                    assert [int64_value(hit["id"]) for hit in hits] == [21, 22, 22, 21]
-                    assert [hit["distance"] for hit in hits] == pytest.approx([1, 0, 1, 0])
+                    assert_hits(search, 21, [0, 1, 1, 0], [2, 2], [1, 0, 1, 0])
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("allow_int64", ["true", "false"])
@@ -601,7 +599,7 @@ class TestExecuteDQLValidation:
     @pytest.mark.tags(CaseLabel.L2)
     def test_write_and_projection_round_trip(self, endpoint, token, request):
         """R02/R04. Preserve nulls, vectors and dynamic values after an invalid insert.
-        1. Contrast growing visibility before flush, then check sealed projections via Search, Get and Query.
+        1. Contrast growing visibility before flush, then check sealed Search and single- and two-row Get and Query.
         2. Compare scalar, vector and struct fields across ordinary and fused searches. Check title-only projection.
         """
         name = resource_name("dql_projection")
@@ -713,11 +711,17 @@ class TestExecuteDQLValidation:
         assert full["search"]["topks"] == limited["search"]["topks"] == [1, 1]
         assert limited["search"]["data"] == [{k: hit[k] for k in ("id", "distance", "title")} for hit in hits]
 
-        for op, selector, expected in [("get", {"id": [7]}, rows[0]), ("query", {"filter": "id == 8"}, rows[1])]:
+        # Single rows distinguish the selectors. Reading both rows checks alignment across a null title.
+        for op, selector, expected in [
+            ("get", {"id": [7]}, rows[:1]),
+            ("query", {"filter": "id == 8"}, rows[1:]),
+            ("get", {"id": [7, 8]}, rows),
+            ("query", {"filter": "id in [7,8]"}, rows),
+        ]:
             body = {"collectionName": name, "outputFields": fields, "consistencyLevel": "Strong", **selector}
             data = post_search(endpoint, token, op, body).json()
             assert data["code"] == 0, data
-            check_rows(data["data"], [expected], search=False)
+            check_rows(sorted(data["data"], key=lambda row: int64_value(row["id"])), expected, search=False)
 
         # Only 8 contributes to both lists. Replaying either branch must change the fused ranking.
         fused = {
