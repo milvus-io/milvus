@@ -190,6 +190,7 @@ def test_compaction_waits_for_every_pk_lookup_and_restarts_after_regression(comp
     snapshot.infos[1].is_sorted = snapshot.infos[2].is_sorted = False
     stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: snapshot
     ready = Mock(side_effect=[{2, 4}, {2, 3}, {3}, {2, 3}, {2, 3}])
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "either")
     monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
 
     assert [s.segment_id for s in wait(index_name="vector")] == [1, 2, 3]
@@ -198,12 +199,67 @@ def test_compaction_waits_for_every_pk_lookup_and_restarts_after_regression(comp
     assert stub.DescribeIndex.call_count == 3
 
 
+@pytest.mark.parametrize("policy", ["none", "sorted"])
+def test_mix_requires_sorted_inputs_without_lookup_builds(compaction_index_wait, monkeypatch, policy):
+    clock, stub, wait = compaction_index_wait
+    unsorted = _compaction_candidate_response()
+    unsorted.infos[1].is_sorted = False
+    stub.GetPersistentSegmentInfo.side_effect = [
+        unsorted,
+        unsorted,
+        _compaction_candidate_response(),
+        _compaction_candidate_response(),
+    ]
+    get_policy = Mock(return_value=policy)
+    ready = Mock(return_value={1, 2, 3})
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", get_policy)
+    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
+    assert all(s.is_sorted for s in wait(index_name="vector"))
+    assert clock.now == 3
+    assert get_policy.call_count == 2
+    ready.assert_not_called()
+    assert stub.DescribeIndex.call_count == 2
+
+
+def test_mix_cannot_use_none_readiness(compaction_index_wait, monkeypatch):
+    clock, stub, wait = compaction_index_wait
+    candidates = _compaction_candidate_response()
+    for segment in candidates.infos:
+        segment.is_sorted = False
+    stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: candidates
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "none")
+    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", Mock(return_value={1, 2, 3}))
+    with pytest.raises(AssertionError, match=r"pending PK lookup: \[1, 2, 3\].*policy=none"):
+        wait(index_name="vector")
+    assert clock.now == 5
+    stub.DescribeIndex.assert_not_called()
+
+
+def test_mix_rechecks_policy_and_shares_deadline(compaction_index_wait, monkeypatch):
+    clock, stub, wait = compaction_index_wait
+    candidates = _compaction_candidate_response()
+    candidates.infos[1].is_sorted = False
+    stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: candidates
+    modes = iter(["either", "none", "pk_indexed", "pk_indexed"])
+
+    def policy(timeout):
+        clock.now += 0.25
+        return next(modes)
+
+    ready = Mock(return_value={2})
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", policy)
+    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
+    assert len(wait()) == 3
+    assert [call.args for call in ready.call_args_list] == [(1, 4.75), (1, 2.25), (1, 1.0)]
+
+
 def test_pending_pk_does_not_block_backup(compaction_index_wait, monkeypatch):
     clock, stub, wait = compaction_index_wait
     snapshot = _compaction_candidate_response()
     snapshot.infos[1].is_sorted = False
     stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: snapshot
     ready = Mock(return_value=set())
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "either")
     monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
     with pytest.raises(AssertionError, match=r"pending PK lookup: \[2\]"):
         wait()
@@ -292,6 +348,7 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
         segment.index_name = "INVERTED"
     if bad == "wrong_vector":
         segment.index_id, segment.index_name = 6, "IVF_FLAT"
+    client.list_segments.return_value = [segment]
     client.list_loaded_segments.side_effect = [[SimpleNamespace(segment_id=20, num_rows=4096)], [segment]]
     client.describe_index.return_value = {
         "field_name": "vec",
@@ -304,7 +361,7 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
         snapshot.wait_for_owned_indexes(
             client,
             "test",
-            {"eligible_segments": [21], "nonempty_segments": [21], "index_id": 7},
+            {"eligible_segments": [21], "segment_rows": {21: 4096}, "index_id": 7},
             "vec_index",
             "IVF_FLAT",
             4096,
@@ -318,7 +375,7 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
     assert gate.call_count == 2
 
 
-@pytest.mark.parametrize("delay", ["small_pk", "stale", "missing_small"])
+@pytest.mark.parametrize("delay", ["small_pk", "stale", "missing_small", "stale_dc"])
 def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
     from common import snapshot_import_common as snapshot
 
@@ -333,16 +390,48 @@ def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
     small = SimpleNamespace(segment_id=11, num_rows=196, index_id=0)
     old = SimpleNamespace(segment_id=9, num_rows=196)
     first = {"small_pk": [large, small], "stale": [large, small, old], "missing_small": [large, old]}
-    client.list_loaded_segments.side_effect = [first[delay], [large, small]]
+    client.list_loaded_segments.side_effect = [first.get(delay, [large, small]), [large, small]]
+    client.list_segments.side_effect = [[large, old] if delay == "stale_dc" else [large, small], [large, small]]
     client.describe_index.return_value = {
         "field_name": "vec",
         "index_type": "IVF_FLAT",
         "pending_index_rows": 0,
         "indexed_rows": 4096,
     }
-    evidence = {"nonempty_segments": [10, 11], "eligible_segments": [10], "index_id": 7}
+    evidence = {"segment_rows": {10: 3900, 11: 196}, "eligible_segments": [10], "index_id": 7}
     snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
     assert gate.call_count == 2
+
+
+@pytest.mark.parametrize("view", ["DataCoord", "QueryView"])
+@pytest.mark.parametrize("counts", [(1, 1), (3899, 197), (3900, 195)])
+@pytest.mark.parametrize("policy", ["either", "pk_indexed"])
+def test_snapshot_rejects_per_segment_row_corruption(monkeypatch, view, counts, policy):
+    from common import snapshot_import_common as snapshot
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", policy)
+    monkeypatch.setattr(snapshot, "pk_ready_policy", lambda timeout: policy)
+    monkeypatch.setattr(snapshot, "pk_lookup_snapshot", lambda *args: {10: True, 11: True})
+    client = Mock()
+    client.describe_collection.return_value = {"collection_id": 1, "fields": [{"is_primary": True, "field_id": 100}]}
+    client.describe_index.return_value = {
+        "field_name": "vec",
+        "index_type": "IVF_FLAT",
+        "pending_index_rows": 0,
+        "indexed_rows": 4096,
+    }
+
+    def segments(rows):
+        return [
+            SimpleNamespace(segment_id=10, num_rows=rows[0], index_id=-100, index_name="STL_SORT"),
+            SimpleNamespace(segment_id=11, num_rows=rows[1], index_id=0),
+        ]
+
+    client.list_segments.return_value = segments(counts if view == "DataCoord" else (3900, 196))
+    client.list_loaded_segments.return_value = segments(counts if view == "QueryView" else (3900, 196))
+    evidence = {"segment_rows": {10: 3900, 11: 196}, "eligible_segments": [10], "index_id": 7}
+    with pytest.raises(AssertionError, match=f"{view} row mismatch"):
+        snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
 
 
 def test_imported_mix_frontier():

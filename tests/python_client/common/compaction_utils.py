@@ -506,7 +506,12 @@ def wait_for_compaction_eligible_segments(
     index_names=(),
     expected_rows=None,
 ):
-    """Wait for stable PK-ready sources and any requested user indexes under one deadline."""
+    """Wait for stable Mix inputs and any requested user indexes under one deadline.
+
+    For unsorted inputs, set MILVUS_MIXCOORD_MANAGEMENT_URI when MixCoord
+    has a separate management endpoint. The query gate alone can pass under
+    the none policy without a usable system index.
+    """
     required_indexes = set(index_names)
     if index_name is not None:
         required_indexes.add(index_name)
@@ -537,6 +542,7 @@ def _wait_for_segments(
 ):
     deadline = time.monotonic() + timeout
     pending_pk = set()
+    policy = None
     # DescribeIndex with an empty name returns all indexes for the same DataCoord view.
     request_name = next(iter(required_indexes)) if len(required_indexes) == 1 else ""
     previous_snapshot = None
@@ -565,7 +571,14 @@ def _wait_for_segments(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                pending_pk -= _pk_ready_segment_ids(latest_segments[0].collection_id, remaining)
+                # IsMixCompactionSelectable requires a system artifact on
+                # unsorted inputs. Under "none" the query gate is always true.
+                policy = pk_ready_policy(remaining)
+                if policy in ("either", "pk_indexed"):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    pending_pk -= _pk_ready_segment_ids(latest_segments[0].collection_id, remaining)
                 all_segments_eligible = not pending_pk
             if all_segments_eligible and required_indexes:
                 remaining = deadline - time.monotonic()
@@ -650,7 +663,7 @@ def _wait_for_segments(
         f"Segments for {collection_name} did not become stable {target} "
         f"(Flushed, L1) within {timeout} seconds; "
         f"last snapshot: {previous_snapshot}"
-        + (f"; pending PK lookup: {sorted(pending_pk)}" if pending_pk else "")
+        + (f"; pending PK lookup: {sorted(pending_pk)}, policy={policy}" if pending_pk else "")
         + (f"; expected rows: {expected_rows}" if expected_rows is not None else "")
         + (f"; index {request_name or sorted(required_indexes)}: {latest_index}" if required_indexes else "")
     )

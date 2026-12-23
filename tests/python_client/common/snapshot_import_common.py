@@ -35,7 +35,7 @@ from minio.commonconfig import CopySource
 from minio.credentials import StaticProvider
 from minio.error import MinioAdminException, S3Error
 from minio.minioadmin import MinioAdmin
-from pymilvus import DataType, Function, FunctionType
+from pymilvus import DataType, Function, FunctionType, SegmentState
 from shapely import wkt
 from utils.util_log import test_log as log
 
@@ -1841,7 +1841,7 @@ def inspect_snapshot_ownership(
     found = {
         "index_id": int(definition["indexID"]),
         "segment_ids": [],
-        "nonempty_segments": [s["segment_id"] for s in segments if s["num_of_rows"] > 0],
+        "segment_rows": {s["segment_id"]: s["num_of_rows"] for s in segments if s["num_of_rows"] > 0},
         "metadata_files": set(captured),
         "data_files": set(),
         "lob_files": set(),
@@ -1921,11 +1921,28 @@ def inspect_snapshot_ownership(
     return found
 
 
+def _snapshot_segment_rows(segments, expected, view):
+    """A nonempty sealed segment has immutable physical rows across handoff."""
+    rows = {}
+    for segment in segments:
+        sid = segment.segment_id
+        if sid not in expected and segment.num_rows == 0:
+            continue
+        assert sid not in rows, f"FN-17 duplicate {view} segment {sid}"
+        if sid in expected:
+            assert segment.num_rows == expected[sid], (
+                f"FN-17 {view} row mismatch for segment {sid}: snapshot={expected[sid]}, observed={segment.num_rows}"
+            )
+        rows[sid] = segment.num_rows
+    return rows
+
+
 def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_rows):
     """Correlate a captured target manifest with the serving segments."""
     eligible = set(evidence["eligible_segments"])
-    expected = set(evidence["nonempty_segments"])
-    assert eligible and eligible <= expected
+    expected = evidence["segment_rows"]
+    assert eligible and eligible <= expected.keys()
+    assert sum(expected.values()) == num_rows, expected
     # Import can finish with a sorted L1 before its system index is scheduled.
     # Strict mode allows one DataCoord reconciliation (10 x 60s by default).
     strict = os.getenv("MILVUS_EXPECTED_PK_POLICY") == "pk_indexed"
@@ -1935,10 +1952,15 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
         collection_id = schema["collection_id"]
     started = time.monotonic()
     deadline = started + (660 if strict else 90)
-    observed, readiness = [], {}
+    persisted, serving, readiness = {}, {}, {}
     while (remaining := deadline - time.monotonic()) > 0:
+        segments = client.list_segments(name, states=[SegmentState.Flushed], timeout=min(30, remaining))
+        persisted = _snapshot_segment_rows(segments, expected, "DataCoord")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            continue
         observed = client.list_loaded_segments(name, timeout=min(30, remaining))
-        serving = {segment.segment_id for segment in observed if segment.num_rows > 0}
+        serving = _snapshot_segment_rows(observed, expected, "QueryView")
         if strict:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1946,12 +1968,16 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
             readiness = pk_lookup_snapshot(collection_id, min(10, remaining))
             absent = [sid for sid in expected if sid in readiness and not isinstance(readiness[sid], bool)]
             assert not absent, f"FN-17 missing DataCoord readiness for {absent}"
-        if serving == expected and (not strict or all(readiness.get(sid) is True for sid in expected)):
+        if time.monotonic() >= deadline:
+            continue
+        if persisted == serving == expected and (not strict or all(readiness.get(sid) is True for sid in expected)):
             log.info(f"FN-17 {name} serving {expected} after {time.monotonic() - started:.1f}s")
             break
         time.sleep(min(2, max(0, deadline - time.monotonic())))
     else:
-        raise AssertionError(f"FN-17 expected {expected} in {name}, loaded={observed}, pk_ready={readiness}")
+        raise AssertionError(
+            f"FN-17 expected {expected} in {name}, DataCoord={persisted}, QueryView={serving}, pk_ready={readiness}"
+        )
     # QueryView sorts required indexes by signed ID and exposes only
     # the first through GetQuerySegmentInfo. A system lookup can occupy
     # this slot. The snapshot already proves the vector ID/type/files
