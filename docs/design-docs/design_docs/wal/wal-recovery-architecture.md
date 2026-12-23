@@ -78,17 +78,19 @@ Broadcast ACKs run in independent retry goroutines. Each VChannel and the
 CChannel preserve FIFO order. Ordinary PChannel-wide tasks wait for earlier
 consuming ACKs and gate later ACKs on that PChannel.
 [ForcePromote](broadcast_ack_module.md#3-wal-observation-order) instead registers
-unfinished earlier replicated copies in WAL order using `Ack` with
-`OptBroadcastAckObserveOnly()` (`BroadcastAckRequest.observe_only=true`)
-before its own consuming ACK. Each RPC holds a retained handle to prevent
-checkpoint advancement past the observed copy. Promotion waits on poisoned
-predecessors and previous promotions. Earlier PChannel-wide gates still
-apply to all later ordinary copies. The coordinator uses ACK positions and
+unfinished earlier replicated copies in WAL order through the batch
+`Observe` RPC before its own consuming ACK. Each RPC retains a handle for
+every included copy to prevent checkpoint advancement. Retries resume
+at the failed batch. Poisoned predecessors and previous promotions block
+promotion. Earlier PChannel-wide gates still apply to later ordinary copies.
+The coordinator uses ACK positions and
 `observed_checkpoints` to validate the recovery DAG before supplementing
 missing copies. All pre-promotion tasks must reach durable TOMBSTONE before
-the final promotion callback. Upgrade all coordinators, including failover
-targets, before StreamingNodes. Older coordinators ignore field 4 and treat
-observations as consuming ACKs.
+the final promotion callback. Rolling upgrades fail closed because older
+coordinators return `Unimplemented` for `Observe` without consuming any
+copy. Upgrade coordinators first, including failover targets, to keep
+ForcePromote available. Delay coordinator downgrades until unfinished tasks
+with `observed_checkpoints` or `Ignore=true` reach durable TOMBSTONE.
 BARRIER holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.
 
 No production DDL registers a business AckOnce callback. CommitImport exposes

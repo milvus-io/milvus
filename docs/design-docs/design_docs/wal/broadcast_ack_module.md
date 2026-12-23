@@ -63,14 +63,15 @@ DataView could prevent promotion from repairing the collection's missing shards.
    replicated copy under the queue lock, in WAL order. Include copies whose
    exclusive callbacks have not fired. Work behind the BARRIER may be waiting
    for a flush and may never have contacted the coordinator.
-2. Inside persistence admission, recheck each task under `ackTaskMu`.
-   Skip completed or poisoned tasks. Clone the unfinished task's owner
-   under that lock, then release the lock before calling `Ack` with
-   `OptBroadcastAckObserveOnly()` (`BroadcastAckRequest.observe_only=true`).
-   Release the retained handle as soon as the RPC returns so exclusive
-   readiness can fire during retry backoff. Retry from the first failed
-   observation. Send the consuming promotion ACK after all observations
-   succeed or their copies have finished.
+2. Inside persistence admission, recheck tasks under `ackTaskMu`. Skip
+   completed copies and stop promotion on a poisoned predecessor. Clone
+   every included owner under the lock. Release the lock before calling
+   the dedicated `Observe` RPC. Normally one batch suffices. Split larger
+   backlogs at 4 MiB of estimated message sizes, sending an oversized
+   message alone. Release all clones when the RPC returns, before retry
+   backoff, or immediately if a poisoned predecessor aborts the batch.
+   Resume at the failed batch and recheck its entries. Once all copies
+   have been observed or completed, retry only the consuming promotion ACK.
 3. Publish consuming ACK completion under the queue lock before releasing
    the owner. A concurrent observation still holds its clone, so finalization,
    checkpoint advancement past that copy and tombstone GC wait for the RPC.
@@ -80,11 +81,12 @@ DataView could prevent promotion from repairing the collection's missing shards.
    FlushAll continues to gate all later ordinary copies on the PChannel,
    including supplements on other VChannels, until its consuming ACK.
 
-Upgrade all coordinators, including failover targets, before upgrading
-StreamingNodes. An older coordinator ignores field 4 and processes an
-observation as a consuming ACK. Ordinary ACKs omit the field and retain
-their existing behavior. Downgrading coordinators is unsafe while unfinished
-etcd tasks carry `observed_checkpoints` or a superseded ForcePromote has
+Rolling upgrades fail closed. Older coordinators return `Unimplemented`
+for `Observe`, so an observation cannot consume a copy. ForcePromote waits
+until all pending copies are observed or consumed. Upgrade coordinators
+first, including failover targets, to keep ForcePromote available. Ordinary
+ACKs retain their existing behavior. Downgrading coordinators is unsafe
+while unfinished etcd tasks carry `observed_checkpoints` or a superseded ForcePromote has
 `Ignore=true`. Let those tasks reach durable TOMBSTONE first.
 
 Once all promotion copies ACK, the coordinator can distinguish missing shards

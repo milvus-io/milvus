@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -354,7 +355,7 @@ func TestForcePromoteObservationCursorSurvivesTombstoneGC(t *testing.T) {
 	var attempts atomic.Int32
 	observedFirst, resumeFirst := make(chan struct{}), make(chan struct{})
 	promoting, retryPromotion := make(chan struct{}), make(chan struct{})
-	m.ack = func(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
+	m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
 		id := msg.BroadcastHeader().BroadcastID
 		if id == 4 {
 			if attempts.Add(1) == 1 {
@@ -368,10 +369,16 @@ func TestForcePromoteObservationCursorSurvivesTombstoneGC(t *testing.T) {
 			}
 			return nil
 		}
-		if err := coord.Ack(ctx, msg, opts...); err != nil {
+		return coord.Ack(ctx, msg)
+	}
+	m.observe = func(ctx context.Context, msgs ...message.ImmutableMessage) error {
+		if err := coord.Observe(ctx, msgs...); err != nil {
 			return err
 		}
-		if types.ApplyBroadcastAckOptions(opts...).ObserveOnly && observations[id].Add(1) == 1 && id == 1 {
+		for _, msg := range msgs {
+			observations[msg.BroadcastHeader().BroadcastID].Add(1)
+		}
+		if msgs[0].BroadcastHeader().BroadcastID == 1 {
 			close(observedFirst)
 			select {
 			case <-resumeFirst:
@@ -394,9 +401,14 @@ func TestForcePromoteObservationCursorSurvivesTombstoneGC(t *testing.T) {
 	for i, ch := range []string{"p_1v0", "p_2v0", "p_3v0"} {
 		id := i + 1
 		pos := walimplstest.NewTestMessageID(int64(id))
+		body := &msgpb.CreatePartitionRequest{}
+		if id == 1 {
+			// The first RPC must leave the second copy outside its guards.
+			body.PartitionName = strings.Repeat("a", maxObserveBatchBytes)
+		}
 		part := message.NewCreatePartitionMessageBuilderV1().
 			WithHeader(&message.CreatePartitionMessageHeader{CollectionId: int64(id)}).
-			WithBody(&msgpb.CreatePartitionRequest{}).WithBroadcast([]string{ch}).
+			WithBody(body).WithBroadcast([]string{ch}).
 			MustBuildBroadcast().WithBroadcastID(uint64(id)).SplitIntoMutableMessage()[0].
 			WithReplicateHeader(&message.ReplicateHeader{ClusterID: "primary", MessageID: pos, LastConfirmedMessageID: pos}).
 			WithTimeTick(uint64(id)).WithLastConfirmed(pos).IntoImmutableMessage(pos)

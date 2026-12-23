@@ -19,6 +19,37 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func TestObserveGroupsCopiesInFirstSeenOrder(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
+	var writes []uint64
+	saved := make(map[uint64]*streamingpb.BroadcastTask)
+	defer mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).To(func(_ context.Context, id uint64, row *streamingpb.BroadcastTask) error {
+		writes = append(writes, id)
+		saved[id] = proto.CloneOf(row)
+		return nil
+	}).Build().UnPatch()
+	bm := newBroadcastTaskManager(nil)
+	defer bm.Close()
+	first := createNewBroadcastMsg([]string{"p_7v0", "p_7v1"}).WithBroadcastID(42)
+	second := createNewBroadcastMsg([]string{"p_8v0"}).WithBroadcastID(7)
+	batch := []message.ImmutableMessage{
+		schemaTestAck(first, "p_7v1", 10),
+		schemaTestAck(second, "p_8v0", 20),
+		schemaTestAck(first, "p_7v0", 30),
+		schemaTestAck(first, "p_7v1", 40),
+	}
+	require.NoError(t, bm.Observe(t.Context(), batch...))
+	require.Equal(t, []uint64{42, 7}, writes)
+	for ch, tick := range map[string]uint64{"p_7v0": 30, "p_7v1": 10} {
+		idx := findIdxOfVChannel(ch, first.BroadcastHeader().VChannels)
+		require.Equal(t, tick, saved[42].ObservedCheckpoints[idx].GetTimeTick())
+	}
+	require.EqualValues(t, 20, saved[7].ObservedCheckpoints[0].GetTimeTick())
+	require.NoError(t, bm.Observe(t.Context(), batch...))
+	require.Len(t, writes, 2)
+}
+
 func TestObserveRecoveryAndAck(t *testing.T) {
 	paramtable.Init()
 	registry.ResetRegistration()
@@ -46,11 +77,11 @@ func TestObserveRecoveryAndAck(t *testing.T) {
 	acked[pIdx] = 1
 	bm := newBroadcastTaskManager(nil)
 	defer func() { bm.Close() }()
-	require.NoError(t, bm.Ack(t.Context(), msg.SplitIntoMutableMessage()[0].IntoImmutableMessage(copyP.MessageID()), types.OptBroadcastAckObserveOnly()))
+	require.NoError(t, bm.Observe(t.Context(), msg.SplitIntoMutableMessage()[0].IntoImmutableMessage(copyP.MessageID())))
 	require.Empty(t, bm.tasks)
-	require.ErrorIs(t, bm.Ack(t.Context(), copyP, types.OptBroadcastAckObserveOnly()), merr.ErrServiceUnavailable)
-	require.NoError(t, bm.Ack(t.Context(), copyP, types.OptBroadcastAckObserveOnly()))
-	require.NoError(t, bm.Ack(t.Context(), copyP, types.OptBroadcastAckObserveOnly()))
+	require.ErrorIs(t, bm.Observe(t.Context(), copyP), merr.ErrServiceUnavailable)
+	require.NoError(t, bm.Observe(t.Context(), copyP))
+	require.NoError(t, bm.Observe(t.Context(), copyP))
 	require.Equal(t, 2, writes)
 	task := bm.tasks[42]
 	invalid := createNewBroadcastMsg([]string{"unknown"}).WithBroadcastID(42)
@@ -67,22 +98,22 @@ func TestObserveRecoveryAndAck(t *testing.T) {
 	require.Equal(t, []byte{0, 0, 0}, saved.AckedVchannelBitmap)
 	require.Zero(t, saved.AckedCheckpoints[pIdx].GetTimeTick())
 	bm.Close()
-	require.Error(t, bm.Ack(t.Context(), copyP, types.OptBroadcastAckObserveOnly()))
+	require.Error(t, bm.Observe(t.Context(), copyP))
 
 	bm = newBroadcastTaskManager([]*streamingpb.BroadcastTask{saved})
 	task = bm.tasks[42]
 	require.Len(t, task.PendingBroadcastMessages(), 2)
 	views := &testViewProvider{}
 	require.NoError(t, bm.AttachDataViews(t.Context(), views.source()))
-	require.NoError(t, bm.Ack(t.Context(), schemaTestAck(msg, "x_vcchan", 110), types.OptBroadcastAckObserveOnly()))
+	require.NoError(t, bm.Observe(t.Context(), schemaTestAck(msg, "x_vcchan", 110)))
 	require.False(t, task.joinAckCallbackScheduled)
 	require.Empty(t, views.refreshed)
 	require.ErrorIs(t, bm.Ack(t.Context(), copyP), merr.ErrServiceUnavailable)
 	// An observation racing an uncertain ACK must make the checkpoint durable before promotion.
-	require.NoError(t, bm.Ack(t.Context(), copyP, types.OptBroadcastAckObserveOnly()))
+	require.NoError(t, bm.Observe(t.Context(), copyP))
 	require.NoError(t, bm.Ack(t.Context(), copyP))
 	require.Equal(t, []int64{7}, views.refreshed)
-	require.NoError(t, bm.Ack(t.Context(), copyP, types.OptBroadcastAckObserveOnly()))
+	require.NoError(t, bm.Observe(t.Context(), copyP))
 	require.Equal(t, 5, writes)
 	require.Equal(t, acked, saved.AckedVchannelBitmap)
 	require.Zero(t, saved.ObservedCheckpoints[pIdx].GetTimeTick())
@@ -90,7 +121,7 @@ func TestObserveRecoveryAndAck(t *testing.T) {
 	require.NotNil(t, saved.ObservedCheckpoints[controlIdx].MessageId)
 	require.NotNil(t, saved.AckedCheckpoints[pIdx].GetAckDataVersion())
 	require.Len(t, task.PendingBroadcastMessages(), 1)
-	require.NoError(t, bm.Ack(t.Context(), schemaTestAck(msg, "x_7v1", 120), types.OptBroadcastAckObserveOnly()))
+	require.NoError(t, bm.Observe(t.Context(), schemaTestAck(msg, "x_7v1", 120)))
 	require.Empty(t, task.PendingBroadcastMessages())
 	require.False(t, task.joinAckCallbackScheduled)
 	require.False(t, task.allAckedClosed)
@@ -127,7 +158,7 @@ func TestForcePromoteWaitsForObservedConfig(t *testing.T) {
 	first, second := schemaTestAck(msg, "p0_vcchan", 10), schemaTestAck(msg, "p1", 20)
 	bm := newBroadcastTaskManager(nil)
 	require.NoError(t, bm.Ack(t.Context(), first))
-	require.NoError(t, bm.Ack(t.Context(), second, types.OptBroadcastAckObserveOnly()))
+	require.NoError(t, bm.Observe(t.Context(), second))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	runRepair := func(manager *broadcastTaskManager) <-chan error {
@@ -170,7 +201,7 @@ func TestForcePromoteWaitsForObservedConfig(t *testing.T) {
 	require.NoError(t, bm.Ack(ctx, second))
 	require.NoError(t, <-done)
 	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, task.State())
-	require.NoError(t, bm.Ack(ctx, second, types.OptBroadcastAckObserveOnly()))
+	require.NoError(t, bm.Observe(ctx, second))
 	require.NoError(t, task.observe(ctx, second))
 	require.NoError(t, task.MarkIgnore(ctx))
 }
@@ -414,7 +445,7 @@ func TestForcePromoteDrainsFullyObservedAlias(t *testing.T) {
 	defer bm.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	require.NoError(t, bm.Ack(ctx, copy, types.OptBroadcastAckObserveOnly()))
+	require.NoError(t, bm.Observe(ctx, copy))
 	task := bm.tasks[12]
 	require.Nil(t, newPendingBroadcastTask(task))
 	waiting := make(chan struct{})

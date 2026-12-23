@@ -60,8 +60,11 @@ type BroadcastService interface {
 	// Broadcast sends a broadcast message to the streaming service.
 	Broadcast(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error)
 
-	// Ack sends a consuming ACK or a WAL observation before ForcePromote.
-	Ack(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error
+	// Ack sends a broadcast ack to the streaming service.
+	Ack(ctx context.Context, msg message.ImmutableMessage) error
+
+	// Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
+	Observe(ctx context.Context, msgs ...message.ImmutableMessage) error
 }
 
 // Client is the interface of log service client.

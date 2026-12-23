@@ -49,8 +49,11 @@ type Broadcaster interface {
 	// LegacyAck is the legacy ack interface for the 2.6.0 import message.
 	LegacyAck(ctx context.Context, broadcastID uint64, vchannel string) error
 
-	// Ack records consumption by default. OptBroadcastAckObserveOnly records WAL presence.
-	Ack(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error
+	// Ack acknowledges the message at the specified vchannel.
+	Ack(ctx context.Context, msg message.ImmutableMessage) error
+
+	// Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
+	Observe(ctx context.Context, msgs ...message.ImmutableMessage) error
 
 	// HasPendingBroadcast reports whether a collection has an unfinished broadcast
 	// of any requested type. Omitting the types matches all collection broadcasts.

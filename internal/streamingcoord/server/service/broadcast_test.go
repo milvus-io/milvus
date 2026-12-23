@@ -82,7 +82,7 @@ func TestBroadcastService(t *testing.T) {
 	reached := make(chan struct{})
 	done := make(chan struct{})
 	mb.EXPECT().Ack(mock.Anything, mock.Anything).Unset()
-	mb.EXPECT().Ack(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, msg message.ImmutableMessage, _ ...streamtypes.BroadcastAckOption) error {
+	mb.EXPECT().Ack(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, msg message.ImmutableMessage) error {
 		close(reached)
 		select {
 		case <-ctx.Done():

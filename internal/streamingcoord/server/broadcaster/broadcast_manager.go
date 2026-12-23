@@ -438,8 +438,8 @@ func (bm *broadcastTaskManager) LegacyAck(ctx context.Context, broadcastID uint6
 	return bm.Ack(ctx, msg)
 }
 
-// Ack records consumption or, before ForcePromote, the presence of a replicated WAL copy.
-func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
+// Ack acknowledges consumption of one broadcast copy.
+func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMessage) error {
 	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return status.NewOnShutdownError("broadcaster is closing")
 	}
@@ -447,10 +447,6 @@ func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMe
 	ctx, cancel := contextutil.MergeContext(ctx, bm.ctx)
 	defer cancel()
 
-	observeOnly := types.ApplyBroadcastAckOptions(opts...).ObserveOnly
-	if observeOnly && msg.ReplicateHeader() == nil {
-		return nil
-	}
 	t, ok := bm.getOrCreateBroadcastTask(msg)
 	if !ok {
 		bm.Logger().Debug(ctx,
@@ -459,10 +455,41 @@ func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMe
 			mlog.String("vchannel", msg.VChannel()))
 		return nil
 	}
-	if observeOnly {
-		return t.observe(ctx, msg)
-	}
 	return t.Ack(ctx, msg)
+}
+
+// Observe persists each task once, in the order its first copy appeared in the WAL.
+func (bm *broadcastTaskManager) Observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
+	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return status.NewOnShutdownError("broadcaster is closing")
+	}
+	defer bm.lifetime.Done()
+	ctx, cancel := contextutil.MergeContext(ctx, bm.ctx)
+	defer cancel()
+
+	groups := make(map[uint64][]message.ImmutableMessage)
+	var order []uint64
+	for _, msg := range msgs {
+		if msg.ReplicateHeader() == nil {
+			continue
+		}
+		id := msg.BroadcastHeader().BroadcastID
+		if _, ok := groups[id]; !ok {
+			order = append(order, id)
+		}
+		groups[id] = append(groups[id], msg)
+	}
+	for _, id := range order {
+		taskMsgs := groups[id]
+		t, ok := bm.getOrCreateBroadcastTask(taskMsgs[0])
+		if !ok {
+			continue
+		}
+		if err := t.observe(ctx, taskMsgs...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DropTombstones drops the tombstones of the broadcast tasks with one catalog

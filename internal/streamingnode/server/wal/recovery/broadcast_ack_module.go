@@ -12,7 +12,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -20,7 +19,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
-const broadcastAckRetryInterval = 200 * time.Millisecond
+const (
+	broadcastAckRetryInterval = 200 * time.Millisecond
+	maxObserveBatchBytes      = 4 << 20
+)
 
 type broadcastAckModule struct {
 	runtime    moduleapi.Runtime
@@ -36,7 +38,8 @@ type broadcastAckModule struct {
 	ackTaskMu  sync.Mutex
 	ackTasks   []*broadcastAckTask
 	wakeup     chan struct{}
-	ack        func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error
+	ack        func(context.Context, message.ImmutableMessage) error
+	observe    func(context.Context, ...message.ImmutableMessage) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
@@ -47,8 +50,11 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 		cancel:     cancel,
 		retryDelay: broadcastAckRetryInterval,
 		wakeup:     make(chan struct{}, 1),
-		ack: func(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
-			return streaming.WAL().Broadcast().Ack(ctx, msg, opts...)
+		ack: func(ctx context.Context, msg message.ImmutableMessage) error {
+			return streaming.WAL().Broadcast().Ack(ctx, msg)
+		},
+		observe: func(ctx context.Context, msgs ...message.ImmutableMessage) error {
+			return streaming.WAL().Broadcast().Observe(ctx, msgs...)
 		},
 	}
 	m.workerWG.Add(1)
@@ -245,38 +251,55 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pend
 		}
 		defer done()
 
-		// Resume at the first unobserved copy. Completed copies may already
-		// have lost their coordinator tombstones since the dispatch snapshot.
+		// Advance only after a whole batch succeeds. Completed copies may have
+		// lost their coordinator tombstones since the dispatch snapshot.
 		for next < len(pendingReplicated) {
-			entry := pendingReplicated[next]
-			t.module.ackTaskMu.Lock()
-			// Keep the replay checkpoint behind this copy even if its consuming
-			// ACK finishes during the RPC and releases the owner.
-			var guard message.RetainedImmutableMessage
+			var msgs []message.ImmutableMessage
+			var guards []message.RetainedImmutableMessage
 			var poisoned bool
-			if !entry.task.completed {
-				poisoned = entry.task.isPoisoned()
-				if !poisoned && entry.task.owner != nil {
-					guard = entry.task.owner.Clone()
+			end, batchBytes := next, 0
+			t.module.ackTaskMu.Lock()
+			for ; end < len(pendingReplicated); end++ {
+				entry := pendingReplicated[end]
+				if entry.task.completed {
+					continue
+				}
+				if entry.task.isPoisoned() {
+					poisoned = true
+					break
+				}
+				size := entry.msg.EstimateSize()
+				if len(msgs) > 0 && batchBytes+size > maxObserveBatchBytes {
+					break
+				}
+				if entry.task.owner != nil {
+					// Keep each checkpoint pinned even if its ACK finishes during the RPC.
+					guards = append(guards, entry.task.owner.Clone())
+					msgs = append(msgs, entry.msg)
+					batchBytes += size
 				}
 			}
 			t.module.ackTaskMu.Unlock()
+
+			var err error
+			if !poisoned && len(msgs) > 0 {
+				err = t.module.observe(runCtx, msgs...)
+			}
+			for _, guard := range guards {
+				// Another consumer may have poisoned a copy during the RPC.
+				poisoned = poisoned || guard.IsPoisoned()
+				guard.Release()
+			}
 			if poisoned {
 				return false, nil
 			}
-			if guard == nil {
-				next++
-				continue
-			}
-			err := t.module.ack(runCtx, entry.msg, types.OptBroadcastAckObserveOnly())
-			guard.Release()
 			if canceled := runCtx.Err(); canceled != nil {
 				return false, canceled
 			}
 			if err != nil {
-				return true, merr.Wrapf(err, "observe broadcast %d on vchannel %s", entry.msg.BroadcastHeader().BroadcastID, entry.msg.VChannel())
+				return true, merr.Wrapf(err, "observe %d replicated broadcasts before force promote", len(msgs))
 			}
-			next++
+			next = end
 		}
 
 		// Historical business-channel CommitImport must finish its RPC before ACK.

@@ -566,7 +566,7 @@ func TestFrozenSnapshotStagedBroadcastAck(t *testing.T) {
 			var newModule func(moduleapi.Runtime) *broadcastAckModule
 			defer mockey.Mock(newBroadcastAckModule).Origin(&newModule).To(func(runtime moduleapi.Runtime) *broadcastAckModule {
 				m := newModule(runtime)
-				m.ack = func(_ context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+				m.ack = func(_ context.Context, msg message.ImmutableMessage) error {
 					events <- msg.TimeTick()
 					return nil
 				}

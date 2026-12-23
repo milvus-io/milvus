@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,7 +20,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -63,7 +63,7 @@ func TestBroadcastAckIndependentLanesDoNotOccupyNodeWorker(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{Scheduler: scheduler})
 	release := make(chan struct{})
 	events := make(chan uint64, 4)
-	m.ack = func(ctx context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+	m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
 		events <- msg.TimeTick()
 		if msg.TimeTick() == 10 {
 			select {
@@ -108,7 +108,7 @@ func TestBroadcastAckOwnerReadinessPoisonAndClose(t *testing.T) {
 			m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: b})
 			t.Cleanup(m.Close)
 			events := make(chan uint64, 3)
-			m.ack = func(_ context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+			m.ack = func(_ context.Context, msg message.ImmutableMessage) error {
 				events <- msg.TimeTick()
 				return nil
 			}
@@ -155,7 +155,7 @@ func TestBroadcastAckRetryRetainsBarrierAndCancels(t *testing.T) {
 	events := make(chan uint64, 4)
 	release := make(chan struct{})
 	var attempts atomic.Int32
-	m.ack = func(ctx context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+	m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
 		events <- msg.TimeTick()
 		if attempts.Add(1) == 1 {
 			return merr.ErrServiceNotReady
@@ -181,7 +181,7 @@ func TestBroadcastAckRetryRetainsBarrierAndCancels(t *testing.T) {
 	// An unfinished call canceled at close must not acknowledge or release its fence.
 	m.Close()
 	m = newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: &moduleapi.FlushBarrier{}})
-	m.ack = func(ctx context.Context, _ message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+	m.ack = func(ctx context.Context, _ message.ImmutableMessage) error {
 		events <- 20
 		<-ctx.Done()
 		return nil // A late success must leave the canceled task for replay.
@@ -226,7 +226,7 @@ func TestBroadcastAckLegacyImport(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{})
 	t.Cleanup(m.Close)
 	m.retryDelay = time.Millisecond
-	m.ack = func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error { return nil }
+	m.ack = func(context.Context, message.ImmutableMessage) error { return nil }
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	msg := newBroadcastAckMessageWith(t, message.NewCommitImportMessageBuilderV2().WithHeader(&message.CommitImportMessageHeader{JobId: 42}).WithBody(&message.CommitImportMessageBody{}).WithBroadcast([]string{"v1"}), 1, 100)
 	m.Accept(tracker.Track(msg))
@@ -255,7 +255,7 @@ func TestDropThenEmptyManualFlushPreservesShardOrderAcrossRename(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{})
 	t.Cleanup(m.Close)
 	events := make(chan uint64, 3)
-	m.ack = func(_ context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+	m.ack = func(_ context.Context, msg message.ImmutableMessage) error {
 		events <- msg.TimeTick()
 		return nil
 	}
@@ -283,7 +283,7 @@ func TestPChannelAckOrdersControlAndBusinessLanes(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: barrier})
 	t.Cleanup(m.Close)
 	events := make(chan uint64, 4)
-	m.ack = func(_ context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+	m.ack = func(_ context.Context, msg message.ImmutableMessage) error {
 		events <- msg.TimeTick()
 		return nil
 	}
@@ -320,14 +320,14 @@ func TestForcePromoteObservesReplicatedDDLAndOrdersLaterAcks(t *testing.T) {
 		promoted := make(chan struct{})
 		var attempts atomic.Int32
 		observations := make(chan uint64, 2)
-		m.ack = func(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
-			if types.ApplyBroadcastAckOptions(opts...).ObserveOnly {
-				observations <- msg.TimeTick()
-				if len(observations) == 1 {
-					return merr.ErrServiceNotReady
-				}
-				return nil
+		m.observe = func(_ context.Context, msgs ...message.ImmutableMessage) error {
+			observations <- msgs[0].TimeTick()
+			if len(observations) == 1 {
+				return merr.ErrServiceNotReady
 			}
+			return nil
+		}
+		m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
 			if msg.TimeTick() == 10 && attempts.Add(1) == 1 {
 				return merr.ErrServiceNotReady
 			}
@@ -394,7 +394,7 @@ func TestBroadcastAckStagedRetryOrder(t *testing.T) {
 		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 		calls := make(chan uint64, 8)
 		var attempts int
-		m.ack = func(_ context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+		m.ack = func(_ context.Context, msg message.ImmutableMessage) error {
 			calls <- msg.TimeTick()
 			attempts++
 			switch attempts {
@@ -440,7 +440,7 @@ func TestBroadcastAckPersistenceDrain(t *testing.T) {
 				reply := make(chan struct{})
 				finish := sync.OnceFunc(func() { close(reply) })
 				defer finish()
-				m.ack = func(ctx context.Context, _ message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+				m.ack = func(ctx context.Context, _ message.ImmutableMessage) error {
 					calls <- ctx
 					<-reply
 					if outcome == "retry" {
@@ -500,14 +500,16 @@ func TestForcePromoteObservationOrderAndShutdown(t *testing.T) {
 				m.setAdmission(gate)
 				tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 				events := make(chan uint64, 12)
-				m.ack = func(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
-					if types.ApplyBroadcastAckOptions(opts...).ObserveOnly {
+				m.observe = func(ctx context.Context, msgs ...message.ImmutableMessage) error {
+					for _, msg := range msgs {
 						events <- msg.TimeTick()
-						if mode == "close" || mode == "drain" {
-							<-ctx.Done()
-						}
-						return nil // Even a late success must leave the promotion for replay.
 					}
+					if mode == "close" || mode == "drain" {
+						<-ctx.Done()
+					}
+					return nil // Even a late success must leave the promotion for replay.
+				}
+				m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
 					events <- 100 + msg.TimeTick()
 					return nil
 				}
@@ -576,8 +578,8 @@ func TestForcePromoteObservationOrderAndShutdown(t *testing.T) {
 				case "poison":
 					require.Empty(t, events)
 				case "close", "drain":
-					require.Len(t, events, 1)
-					require.EqualValues(t, 10, <-events)
+					require.Len(t, events, 2)
+					require.Equal(t, []uint64{10, 20}, []uint64{<-events, <-events})
 					if mode == "drain" {
 						require.True(t, status.IsHandoffForced(gate.Drain(t.Context(), time.Second)))
 					}
@@ -606,7 +608,7 @@ func TestForcePromoteSerializesConsecutivePromotions(t *testing.T) {
 		m := newBroadcastAckModule(moduleapi.Runtime{})
 		defer m.Close()
 		events := make(chan uint64, 3)
-		m.ack = func(_ context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+		m.ack = func(_ context.Context, msg message.ImmutableMessage) error {
 			events <- msg.TimeTick()
 			return nil
 		}
@@ -629,56 +631,150 @@ func TestForcePromoteSerializesConsecutivePromotions(t *testing.T) {
 	})
 }
 
-func TestForcePromoteObservationRetainsInFlightOwner(t *testing.T) {
+func replicatedPartitionCopy(tt int64, channel string, name string) message.ImmutableMessage {
+	id := walimplstest.NewTestMessageID(tt)
+	return message.NewCreatePartitionMessageBuilderV1().
+		WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 1}).
+		WithBody(&msgpb.CreatePartitionRequest{PartitionName: name}).WithBroadcast([]string{channel}).
+		MustBuildBroadcast().WithBroadcastID(uint64(tt)).SplitIntoMutableMessage()[0].
+		WithReplicateHeader(&message.ReplicateHeader{ClusterID: "primary", MessageID: id, LastConfirmedMessageID: id}).
+		WithTimeTick(uint64(tt)).WithLastConfirmed(id).IntoImmutableMessage(id)
+}
+
+func TestForcePromoteObservationRetainsInFlightOwners(t *testing.T) {
+	for _, outcome := range []string{"success", "error", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newBroadcastAckModule(moduleapi.Runtime{})
+				defer m.Close()
+				consuming := make(chan struct{}, 2)
+				observing := make(chan []message.ImmutableMessage, 1)
+				allowAck, allowObservation := make(chan struct{}), make(chan struct{})
+				finalized := make(chan int, 2)
+				promoted := make(chan struct{}, 1)
+				m.observe = func(ctx context.Context, msgs ...message.ImmutableMessage) error {
+					observing <- msgs
+					select {
+					case <-allowObservation:
+						if outcome == "error" {
+							return merr.ErrServiceUnavailable
+						}
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+					if msg.TimeTick() == 30 {
+						promoted <- struct{}{}
+						return nil
+					}
+					consuming <- struct{}{}
+					select {
+					case <-allowAck:
+					case <-ctx.Done():
+					}
+					return ctx.Err()
+				}
+				for i, ch := range []string{"p_1v0", "p_2v0"} {
+					part := replicatedPartitionCopy(int64(i+1)*10, ch, "")
+					m.Accept(message.NewOwnedImmutableMessage(part, func() { finalized <- i }))
+				}
+				<-consuming
+				<-consuming
+				m.Accept(message.NewOwnedImmutableMessage(promotionAckMessage(t, 30), nil))
+				batch := <-observing
+				require.Len(t, batch, 2)
+				require.Equal(t, []uint64{10, 20}, []uint64{batch[0].TimeTick(), batch[1].TimeTick()})
+				close(allowAck)
+				synctest.Wait()
+				require.Len(t, m.ackTasks, 1)
+				require.Empty(t, finalized, "both copies must remain pinned during Observe")
+				if outcome == "cancel" {
+					m.Close()
+				} else {
+					close(allowObservation)
+				}
+				synctest.Wait()
+				require.Len(t, finalized, 2, "all guards must be released before retry backoff")
+				require.ElementsMatch(t, []int{0, 1}, []int{<-finalized, <-finalized})
+				if outcome == "error" {
+					require.Empty(t, promoted)
+					time.Sleep(time.Second)
+					synctest.Wait()
+					require.Empty(t, observing, "completed copies must be skipped on retry")
+				}
+				require.Equal(t, outcome != "cancel", len(promoted) == 1)
+			})
+		})
+	}
+}
+
+func TestForcePromoteObserveChunkRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := newBroadcastAckModule(moduleapi.Runtime{})
 		defer m.Close()
-		consuming, observing := make(chan struct{}), make(chan struct{})
-		allowAck, allowObservation := make(chan struct{}), make(chan struct{})
-		finalized := make(chan struct{})
-		m.ack = func(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
-			if types.ApplyBroadcastAckOptions(opts...).ObserveOnly {
-				close(observing)
-				select {
-				case <-allowObservation:
-				case <-ctx.Done():
-				}
-			} else if msg.TimeTick() == 10 {
-				close(consuming)
-				select {
-				case <-allowAck:
-				case <-ctx.Done():
-				}
+		var batches [][]uint64
+		var acks int
+		m.observe = func(_ context.Context, msgs ...message.ImmutableMessage) error {
+			var ticks []uint64
+			for _, msg := range msgs {
+				ticks = append(ticks, msg.TimeTick())
 			}
-			return ctx.Err()
+			batches = append(batches, ticks)
+			if len(batches) == 2 {
+				return merr.ErrServiceUnavailable
+			}
+			return nil
 		}
-		id := walimplstest.NewTestMessageID(10)
-		part := message.NewCreatePartitionMessageBuilderV1().
-			WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 1}).
-			WithBody(&msgpb.CreatePartitionRequest{}).WithBroadcast([]string{"p_1v0"}).
-			MustBuildBroadcast().WithBroadcastID(1).SplitIntoMutableMessage()[0].
-			WithReplicateHeader(&message.ReplicateHeader{ClusterID: "primary", MessageID: id, LastConfirmedMessageID: id}).
-			WithTimeTick(10).WithLastConfirmed(id).IntoImmutableMessage(id)
-		m.Accept(message.NewOwnedImmutableMessage(part, func() { close(finalized) }))
-		<-consuming
-		m.Accept(message.NewOwnedImmutableMessage(promotionAckMessage(t, 20), nil))
-		<-observing
-		close(allowAck)
-		synctest.Wait()
-		require.Len(t, m.ackTasks, 1, "the consuming ACK must finish while ObserveOnly is in flight")
-		select {
-		case <-finalized:
-			t.Fatal("checkpoint could advance while ObserveOnly was in flight")
-		default:
+		m.ack = func(_ context.Context, msg message.ImmutableMessage) error {
+			acks++
+			if acks == 1 {
+				return merr.ErrServiceUnavailable
+			}
+			return nil
 		}
-		close(allowObservation)
-		synctest.Wait()
-		select {
-		case <-finalized:
-		default:
-			t.Fatal("ObserveOnly leaked its retained message")
+		large := strings.Repeat("a", maxObserveBatchBytes/2)
+		for i, name := range []string{large, "", large, "", large} {
+			msg := replicatedPartitionCopy(int64(i+1), "p_1v0", name)
+			owner := message.NewOwnedImmutableMessage(msg, nil)
+			defer owner.Clone().Release()
+			m.Accept(owner)
 		}
+		done := make(chan struct{})
+		m.Accept(message.NewOwnedImmutableMessage(promotionAckMessage(t, 6), func() { close(done) }))
+		<-done
+		require.Equal(t, [][]uint64{{1, 2}, {3, 4}, {3, 4}, {5}}, batches)
+		require.Equal(t, 2, acks)
 	})
+}
+
+func TestForcePromoteReleasesPartialBatchOnPoison(t *testing.T) {
+	m := newBroadcastAckModule(moduleapi.Runtime{})
+	defer m.Close()
+	m.observe = func(context.Context, ...message.ImmutableMessage) error {
+		t.Fatal("a partially collected batch must not be sent")
+		return nil
+	}
+	m.ack = func(context.Context, message.ImmutableMessage) error {
+		t.Fatal("a poisoned predecessor must block promotion")
+		return nil
+	}
+	var pending []pendingObservation
+	finalized := 0
+	for i := int64(1); i <= 3; i++ {
+		msg := replicatedPartitionCopy(i, "p_1v0", "")
+		owner := message.NewOwnedImmutableMessage(msg, func() { finalized++ })
+		pending = append(pending, pendingObservation{task: &broadcastAckTask{owner: owner}, msg: msg})
+	}
+	// Poison after the dispatch snapshot, before collecting the last guard.
+	pending[2].task.owner.Clone().PoisonedRelease()
+	promotion := &broadcastAckTask{module: m, msg: promotionAckMessage(t, 4)}
+	promotion.execute(t.Context(), pending)
+	for _, entry := range pending {
+		entry.task.owner.Release()
+	}
+	require.Equal(t, 3, finalized)
 }
 
 func TestForcePromoteStopsWhenPredecessorPoisonedAfterDispatch(t *testing.T) {
@@ -688,33 +784,24 @@ func TestForcePromoteStopsWhenPredecessorPoisonedAfterDispatch(t *testing.T) {
 		firstObserved := make(chan struct{})
 		allowFirst := make(chan struct{})
 		promoted := make(chan struct{}, 1)
-		m.ack = func(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
-			if types.ApplyBroadcastAckOptions(opts...).ObserveOnly && msg.TimeTick() == 10 {
-				close(firstObserved)
-				select {
-				case <-allowFirst:
-				case <-ctx.Done():
-				}
-				return ctx.Err()
+		m.observe = func(ctx context.Context, msgs ...message.ImmutableMessage) error {
+			close(firstObserved)
+			select {
+			case <-allowFirst:
+			case <-ctx.Done():
 			}
-			if !types.ApplyBroadcastAckOptions(opts...).ObserveOnly && msg.TimeTick() == 30 {
+			return ctx.Err()
+		}
+		m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+			if msg.TimeTick() == 30 {
 				promoted <- struct{}{}
 			}
 			return nil
 		}
-		makeReplicated := func(tt int64) message.ImmutableMessage {
-			id := walimplstest.NewTestMessageID(tt)
-			return message.NewCreatePartitionMessageBuilderV1().
-				WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 1}).
-				WithBody(&msgpb.CreatePartitionRequest{}).WithBroadcast([]string{"p_1v0"}).
-				MustBuildBroadcast().WithBroadcastID(uint64(tt)).SplitIntoMutableMessage()[0].
-				WithReplicateHeader(&message.ReplicateHeader{ClusterID: "primary", MessageID: id, LastConfirmedMessageID: id}).
-				WithTimeTick(uint64(tt)).WithLastConfirmed(id).IntoImmutableMessage(id)
-		}
-		first := message.NewOwnedImmutableMessage(makeReplicated(10), nil)
+		finalized := make(chan struct{}, 2)
+		first := message.NewOwnedImmutableMessage(replicatedPartitionCopy(10, "p_1v0", ""), func() { finalized <- struct{}{} })
 		firstHold := first.Clone()
-		defer firstHold.Release()
-		second := message.NewOwnedImmutableMessage(makeReplicated(20), nil)
+		second := message.NewOwnedImmutableMessage(replicatedPartitionCopy(20, "p_1v0", ""), func() { finalized <- struct{}{} })
 		secondHold := second.Clone()
 		m.Accept(first)
 		m.Accept(second)
@@ -722,7 +809,9 @@ func TestForcePromoteStopsWhenPredecessorPoisonedAfterDispatch(t *testing.T) {
 		<-firstObserved
 		secondHold.PoisonedRelease()
 		close(allowFirst)
+		firstHold.Release()
 		synctest.Wait()
+		require.Len(t, finalized, 2)
 		require.Empty(t, promoted, "promotion must not ACK past a predecessor poisoned after dispatch")
 	})
 }

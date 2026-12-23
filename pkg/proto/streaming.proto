@@ -140,8 +140,11 @@ service StreamingCoordBroadcastService {
     // It performs an atomic broadcast to all wal, achieve eventual consistency.
     rpc Broadcast(BroadcastRequest) returns (BroadcastResponse) {}
 
-    // Ack records broadcast consumption or WAL presence before ForcePromote.
+    // Ack acknowledge broadcast message is consumed.
     rpc Ack(BroadcastAckRequest) returns (BroadcastAckResponse) {}
+
+    // Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
+    rpc Observe(BroadcastObserveRequest) returns (BroadcastObserveResponse) {}
 }
 
 // BroadcastRequest is the request of the Broadcast RPC.
@@ -159,10 +162,16 @@ message BroadcastAckRequest {
     uint64 broadcast_id = 1 [deprecated = true]; // broadcast id.
     string vchannel = 2 [deprecated = true];     // the vchannel that acked the message.
     common.ImmutableMessage message = 3;       // the message that to be acked.
-    bool observe_only = 4; // Register WAL presence before ForcePromote without acknowledging consumption.
 }
 
 message BroadcastAckResponse {
+}
+
+message BroadcastObserveRequest {
+    repeated common.ImmutableMessage messages = 1;
+}
+
+message BroadcastObserveResponse {
 }
 
 //

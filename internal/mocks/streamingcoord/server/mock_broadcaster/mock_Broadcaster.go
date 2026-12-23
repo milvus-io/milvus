@@ -7,7 +7,6 @@ import (
 
 	broadcaster "github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	message "github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	types "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	mock "github.com/stretchr/testify/mock"
 )
 
@@ -24,24 +23,17 @@ func (_m *MockBroadcaster) EXPECT() *MockBroadcaster_Expecter {
 	return &MockBroadcaster_Expecter{mock: &_m.Mock}
 }
 
-// Ack provides a mock function with given fields: ctx, msg, opts
-func (_m *MockBroadcaster) Ack(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
-	_va := make([]interface{}, len(opts))
-	for _i := range opts {
-		_va[_i] = opts[_i]
-	}
-	var _ca []interface{}
-	_ca = append(_ca, ctx, msg)
-	_ca = append(_ca, _va...)
-	ret := _m.Called(_ca...)
+// Ack provides a mock function with given fields: ctx, msg
+func (_m *MockBroadcaster) Ack(ctx context.Context, msg message.ImmutableMessage) error {
+	ret := _m.Called(ctx, msg)
 
 	if len(ret) == 0 {
 		panic("no return value specified for Ack")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error); ok {
-		r0 = rf(ctx, msg, opts...)
+	if rf, ok := ret.Get(0).(func(context.Context, message.ImmutableMessage) error); ok {
+		r0 = rf(ctx, msg)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -57,21 +49,13 @@ type MockBroadcaster_Ack_Call struct {
 // Ack is a helper method to define mock.On call
 //   - ctx context.Context
 //   - msg message.ImmutableMessage
-//   - opts ...types.BroadcastAckOption
-func (_e *MockBroadcaster_Expecter) Ack(ctx interface{}, msg interface{}, opts ...interface{}) *MockBroadcaster_Ack_Call {
-	return &MockBroadcaster_Ack_Call{Call: _e.mock.On("Ack",
-		append([]interface{}{ctx, msg}, opts...)...)}
+func (_e *MockBroadcaster_Expecter) Ack(ctx interface{}, msg interface{}) *MockBroadcaster_Ack_Call {
+	return &MockBroadcaster_Ack_Call{Call: _e.mock.On("Ack", ctx, msg)}
 }
 
-func (_c *MockBroadcaster_Ack_Call) Run(run func(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption)) *MockBroadcaster_Ack_Call {
+func (_c *MockBroadcaster_Ack_Call) Run(run func(ctx context.Context, msg message.ImmutableMessage)) *MockBroadcaster_Ack_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		variadicArgs := make([]types.BroadcastAckOption, len(args)-2)
-		for i, a := range args[2:] {
-			if a != nil {
-				variadicArgs[i] = a.(types.BroadcastAckOption)
-			}
-		}
-		run(args[0].(context.Context), args[1].(message.ImmutableMessage), variadicArgs...)
+		run(args[0].(context.Context), args[1].(message.ImmutableMessage))
 	})
 	return _c
 }
@@ -81,7 +65,7 @@ func (_c *MockBroadcaster_Ack_Call) Return(_a0 error) *MockBroadcaster_Ack_Call 
 	return _c
 }
 
-func (_c *MockBroadcaster_Ack_Call) RunAndReturn(run func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error) *MockBroadcaster_Ack_Call {
+func (_c *MockBroadcaster_Ack_Call) RunAndReturn(run func(context.Context, message.ImmutableMessage) error) *MockBroadcaster_Ack_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -375,6 +359,67 @@ func (_c *MockBroadcaster_LegacyAck_Call) Return(_a0 error) *MockBroadcaster_Leg
 }
 
 func (_c *MockBroadcaster_LegacyAck_Call) RunAndReturn(run func(context.Context, uint64, string) error) *MockBroadcaster_LegacyAck_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// Observe provides a mock function with given fields: ctx, msgs
+func (_m *MockBroadcaster) Observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
+	_va := make([]interface{}, len(msgs))
+	for _i := range msgs {
+		_va[_i] = msgs[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Observe")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, ...message.ImmutableMessage) error); ok {
+		r0 = rf(ctx, msgs...)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockBroadcaster_Observe_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Observe'
+type MockBroadcaster_Observe_Call struct {
+	*mock.Call
+}
+
+// Observe is a helper method to define mock.On call
+//   - ctx context.Context
+//   - msgs ...message.ImmutableMessage
+func (_e *MockBroadcaster_Expecter) Observe(ctx interface{}, msgs ...interface{}) *MockBroadcaster_Observe_Call {
+	return &MockBroadcaster_Observe_Call{Call: _e.mock.On("Observe",
+		append([]interface{}{ctx}, msgs...)...)}
+}
+
+func (_c *MockBroadcaster_Observe_Call) Run(run func(ctx context.Context, msgs ...message.ImmutableMessage)) *MockBroadcaster_Observe_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]message.ImmutableMessage, len(args)-1)
+		for i, a := range args[1:] {
+			if a != nil {
+				variadicArgs[i] = a.(message.ImmutableMessage)
+			}
+		}
+		run(args[0].(context.Context), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockBroadcaster_Observe_Call) Return(_a0 error) *MockBroadcaster_Observe_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockBroadcaster_Observe_Call) RunAndReturn(run func(context.Context, ...message.ImmutableMessage) error) *MockBroadcaster_Observe_Call {
 	_c.Call.Return(run)
 	return _c
 }

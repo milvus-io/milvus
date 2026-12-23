@@ -113,7 +113,7 @@ func TestBroadcastDataMessageCompletesAfterConsumersAndCoordinatorAck(t *testing
 	t.Cleanup(storage.broadcastAck.Close)
 	events := make(chan uint64, 1)
 	release := make(chan struct{})
-	storage.broadcastAck.ack = func(ctx context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+	storage.broadcastAck.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
 		events <- msg.TimeTick()
 		select {
 		case <-release:
@@ -533,7 +533,7 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 			storage.vchannelManager = manager
 			storage.summaryManager = summary
 			acked := make(chan struct{})
-			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error {
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
 				close(acked)
 				return nil
 			}
@@ -591,7 +591,7 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	storage.vchannelManager = manager
 	storage.summaryManager = summary
 	acked := make(chan struct{})
-	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error {
+	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
 		close(acked)
 		return nil
 	}
@@ -782,7 +782,7 @@ func TestObservedBroadcastBarrierScopes(t *testing.T) {
 			t.Cleanup(storage.broadcastAck.Close)
 			module := &retainingRecoveryModule{}
 			installRetainingManager(t, storage, module)
-			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error { return nil }
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { return nil }
 			var msg message.ImmutableMessage
 			if tc.global {
 				msg = newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().

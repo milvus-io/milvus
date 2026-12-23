@@ -437,27 +437,35 @@ func (b *broadcastTask) getImmutableMessageFromVChannel(vchannel string, result 
 }
 
 // observe records WAL presence without starting AckOnce or scheduling AckAll.
-func (b *broadcastTask) observe(ctx context.Context, msg message.ImmutableMessage) error {
+func (b *broadcastTask) observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	idx := findIdxOfVChannel(msg.VChannel(), b.header().VChannels)
-	if idx < 0 {
-		panic("observed channel is not in broadcast")
-	}
 	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
 		b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
 		return nil
 	}
-	acked := b.task.AckedVchannelBitmap[idx] != 0 || b.task.AckedCheckpoints[idx].GetTimeTick() != 0
-	observed := idx < len(b.task.ObservedCheckpoints) && b.task.ObservedCheckpoints[idx].GetTimeTick() != 0
-	if !acked && !observed {
-		task := b.cloneTask()
+	channels := b.header().VChannels
+	task := b.task
+	for _, msg := range msgs {
+		idx := findIdxOfVChannel(msg.VChannel(), channels)
+		if idx < 0 {
+			panic("observed channel is not in broadcast")
+		}
+		if task.AckedVchannelBitmap[idx] != 0 || task.AckedCheckpoints[idx].GetTimeTick() != 0 ||
+			(idx < len(task.ObservedCheckpoints) && task.ObservedCheckpoints[idx].GetTimeTick() != 0) {
+			continue
+		}
+		if task == b.task {
+			task = b.cloneTask()
+		}
 		task.ObservedCheckpoints[idx] = &streamingpb.AckedCheckpoint{
 			TimeTick:               msg.TimeTick(),
 			MessageId:              message.MustMarshalMessageID(msg.MessageID()),
 			LastConfirmedMessageId: message.MustMarshalMessageID(msg.LastConfirmedMessageID()),
 		}
+	}
+	if task != b.task {
 		b.task = task
 		b.dirty = true
 	}

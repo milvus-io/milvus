@@ -286,23 +286,27 @@ Created. Waiting for this ACK before promotion would prevent the coordinator
 from repairing the missing shard. The BARRIER can also hold back a flush
 needed by another replicated broadcast that has never sent an ACK.
 
-Before acknowledging ForcePromote, each StreamingNode calls `Ack` with
-`OptBroadcastAckObserveOnly()` (`BroadcastAckRequest.observe_only=true`, field 4)
-in WAL order for **every unfinished earlier replicated copy** on its PChannel,
-including copies still waiting for exclusive ownership. The first observation
-or consuming ACK registers the task on the standby. The coordinator stores
-the local WAL position in `BroadcastTask.observed_checkpoints` (field 5)
+Before acknowledging ForcePromote, each StreamingNode calls the dedicated
+`Observe` RPC with **every unfinished earlier replicated copy** on its
+PChannel in WAL order, including copies still waiting for exclusive ownership.
+The node normally sends one batch and splits large backlogs at an estimated
+4 MiB per batch. The coordinator validates the whole request, groups copies
+by BroadcastID in first-seen order and saves each task's newly observed
+VChannels in one catalog write per batch. The first observation or consuming
+ACK registers the task on the standby. The coordinator stores the local WAL
+position in `BroadcastTask.observed_checkpoints` (field 5)
 in the existing `streamingcoord-meta/broadcast-task/<broadcastID>` row.
 Each slot corresponds to one entry in `BroadcastHeader.VChannels`.
 A missing slot or zero TimeTick means there is no observation.
 
-The node clones the earlier message owner under the queue lock and releases
-the lock before the RPC. It retains the clone until the RPC returns.
-This keeps the replay checkpoint behind that copy
-and prevents tombstone GC even if its consuming ACK completes concurrently.
-A retry resumes at the first unsuccessful observation and skips completed
-copies. Only ForcePromote may overtake ordinary ACKs. A replayed FlushAll
-continues to gate later ordinary copies, including repair appends.
+The node clones each pending owner under the queue lock and releases the
+lock before the RPC. It retains every clone until the RPC returns.
+This keeps the replay checkpoint behind each copy and prevents tombstone
+GC even if its consuming ACK completes concurrently.
+A retry resumes at the failed batch and skips completed copies. A retry of
+the promotion ACK alone never resends successful batches. Only ForcePromote
+may overtake ordinary ACKs. A replayed FlushAll continues to gate later
+ordinary copies, including repair appends.
 
 | VChannel state | Durable evidence | Repair action |
 | --- | --- | --- |
@@ -344,13 +348,12 @@ callbacks run while an earlier reader still holds the cluster key. Each
 AckAll retry reads the current broadcast message so an older configuration
 sees a concurrent `MarkIgnore` update.
 
-**Rolling upgrades require coordinators first.** Upgrade every coordinator
-that can serve `Ack`, including failover targets, before upgrading StreamingNodes.
-An older coordinator ignores unknown field 4 and treats an observation as a
-consuming ACK. Keep all coordinators on a compatible version while upgraded
-nodes can send observations. Requests that omit `observe_only` default to
-consuming ACKs, so older nodes retain their original ACK ordering.
-Coordinator downgrade is also unsafe while unfinished etcd tasks carry
+**Rolling upgrades fail closed.** An older coordinator returns
+`Unimplemented` for `Observe`. No copy is acknowledged by that request,
+and ForcePromote waits until each pending copy is observed or consumed.
+Upgrade coordinators first, including failover targets, to keep promotion
+available during the rollout. Older StreamingNodes retain their ACK ordering.
+Coordinator downgrade is unsafe while unfinished etcd tasks carry
 `observed_checkpoints` or a superseded ForcePromote carries `Ignore=true`.
 Wait for those tasks to reach durable TOMBSTONE before downgrading.
 See [WAL observation order](../../../design-docs/design_docs/wal/broadcast_ack_module.md#3-wal-observation-order).
