@@ -42,6 +42,8 @@
 #include "storage/IndexEntryEncryptedLocalWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LocalChunkManager.h"
+#include "storage/MemFileManagerImpl.h"
 #include "storage/PluginLoader.h"
 #include "storage/RemoteInputStream.h"
 #include "storage/RemoteOutputStream.h"
@@ -1190,6 +1192,59 @@ class IndexEntryEncryptedV3Test : public IndexEntryWriterV3Test {
 
     std::shared_ptr<MockCipherPlugin> mock_cipher_;
 };
+
+TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRequiresCipherPlugin) {
+    auto& loader = PluginLoader::GetInstance();
+    FileManagerContext context({100, 2, 3, 101},
+                               {3, 101, 1000, 1},
+                               std::make_shared<LocalChunkManager>("remote"),
+                               fs_);
+    context.set_plugin_context(
+        loader.registerCipherPluginContext(1, 100, "key"));
+    MemFileManagerImpl manager(context);
+    loader.unregisterPluginForTest("CipherPlugin");
+
+    for (bool is_index : {true, false}) {
+        const auto prefix = is_index ? manager.GetRemoteIndexObjectPrefix()
+                                     : manager.GetRemoteTextLogPrefix();
+        try {
+            manager.CreateIndexEntryWriterUnified(kV3FilePath, is_index);
+            ADD_FAILURE() << "opened a plaintext writer for an encrypted index";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::ConfigInvalid);
+        }
+        auto info = fs_->GetFileInfo(prefix + "/" + kV3FilePath);
+        ASSERT_TRUE(info.ok());
+        EXPECT_EQ(info.ValueOrDie().type(), arrow::fs::FileType::NotFound);
+    }
+}
+
+TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRoundtrip) {
+    FileManagerContext context({100, 2, 3, 101},
+                               {3, 101, 1000, 1},
+                               std::make_shared<LocalChunkManager>("remote"),
+                               fs_);
+    const auto data = GeneratePattern(1024);
+    for (bool encrypted : {false, true}) {
+        if (encrypted) {
+            context.set_plugin_context(
+                PluginLoader::GetInstance().registerCipherPluginContext(
+                    1, 100, "key"));
+        }
+        MemFileManagerImpl manager(context);
+        const auto prefix = manager.GetRemoteIndexObjectPrefix();
+        ASSERT_TRUE(fs_->CreateDir(prefix, true).ok());
+        auto writer = manager.CreateIndexEntryWriterUnified(kV3FilePath);
+        EXPECT_EQ(dynamic_cast<IndexEntryEncryptedLocalWriter*>(writer.get()) !=
+                      nullptr,
+                  encrypted);
+        writer->WriteEntry("data", data.data(), data.size());
+        writer->Finish();
+        auto input = manager.OpenInputStream(kV3FilePath);
+        auto reader = IndexEntryReader::Open(input, input->Size(), 100);
+        EXPECT_EQ(reader->ReadEntry("data").data, data);
+    }
+}
 
 TEST_F(IndexEntryEncryptedV3Test, EncryptedSmallEntryRoundtrip) {
     const std::string file_path = kV3FilePath + "_enc_small";
