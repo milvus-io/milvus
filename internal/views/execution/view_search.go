@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
@@ -155,6 +156,7 @@ func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedV
 		if err != nil {
 			return nil, err
 		}
+		t.placementItems = placementProjectionItems(plan)
 	}
 	if collect {
 		fields := querymeter.SearchFieldIDs(plan, filterOnly)
@@ -261,6 +263,8 @@ type ViewSearchHits struct {
 	relatedDataSize int64
 	count           int64
 	l1              *viewL1Inputs
+	// virtual[member] holds the virtual columns this layer computes.
+	virtual [][]*schemapb.FieldData
 }
 type viewHit struct {
 	member, row int
@@ -294,6 +298,7 @@ func ReduceViewSearch(ctx context.Context, parts []*ViewSearchPart) (*ViewSearch
 	t := p.search
 	t.ctx = ctx
 	hits := &ViewSearchHits{parts: parts, outputs: make([]*schemapb.SearchResultData, len(t.originNqs)), rows: make([][]viewHit, len(parts)), fields: make([][]*schemapb.FieldData, len(parts))}
+	t.setPlacement(lo.Map(parts, func(part *ViewSearchPart, _ int) int64 { return part.segment.ID() }))
 	frames := make([]*chain.DataFrame, len(parts))
 	results := make([]*segments.SearchResult, len(parts))
 	var count int64
@@ -349,6 +354,18 @@ func (hits *ViewSearchHits) storeOutput(i int, reduced *mergeResult) error {
 		ids[j] = strings.Clone(id)
 	}
 	hits.outputs[i] = out
+	// reduced is released on return, so the virtual columns are built here.
+	// Results appends them after the fetched fields.
+	columns := &schemapb.SearchResultData{}
+	if err := t.placement.appendColumns(reduced, columns); err != nil {
+		return err
+	}
+	if len(columns.FieldsData) > 0 {
+		if hits.virtual == nil {
+			hits.virtual = make([][]*schemapb.FieldData, len(hits.outputs))
+		}
+		hits.virtual[i] = columns.FieldsData
+	}
 	if p.request.Plan().HasTargetEntries() {
 		row := 0
 		for _, perNQ := range reduced.Sources {
@@ -513,6 +530,10 @@ func (h *ViewSearchHits) Results(ctx context.Context) ([]*internalpb.SearchResul
 	t := p.search
 	t.ctx = ctx
 	for member, out := range h.outputs {
+		if member < len(h.virtual) {
+			out.FieldsData = append(out.FieldsData, h.virtual[member]...)
+			h.virtual[member] = nil
+		}
 		if err := t.encodeAndAssignReducedResult(member, out, p.request.Plan().GetMetricType(), t.tr, h.relatedDataSize); err != nil {
 			return nil, err
 		}

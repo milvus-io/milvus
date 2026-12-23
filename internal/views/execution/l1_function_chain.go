@@ -127,11 +127,17 @@ func (t *Search) runL1Rerank(reduced *mergeResult, prepared *preparedL1FunctionC
 	if err != nil {
 		return nil, err
 	}
+	var distances [][]float32
+	if reduced.Distances != nil {
+		if distances, err = rebuildL1Sources(reduced.Distances, reranked); err != nil {
+			return nil, err
+		}
+	}
 	finalDF, err := stripL1InternalColumns(reranked)
 	if err != nil {
 		return nil, err
 	}
-	return &mergeResult{DF: finalDF, Sources: sources}, nil
+	return &mergeResult{DF: finalDF, Sources: sources, Distances: distances}, nil
 }
 
 func validateL1MergeResult(reduced *mergeResult) error {
@@ -212,7 +218,9 @@ func assembleL1Input(pool memory.Allocator, reduced *mergeResult, inputPlan *cha
 	return builder.Build(), nil
 }
 
-func rebuildL1Sources(original [][]segmentSource, reranked *chain.DataFrame) ([][]segmentSource, error) {
+// rebuildL1Sources puts per-row values of the reduced result, such as its
+// sources, in the row order of the reranked result.
+func rebuildL1Sources[T any](original [][]T, reranked *chain.DataFrame) ([][]T, error) {
 	tokens := reranked.Column(l1SourceIndexColumn)
 	if tokens == nil {
 		return nil, merr.WrapErrServiceInternalMsg("l1_rerank: provenance column %q is missing", l1SourceIndexColumn)
@@ -224,7 +232,7 @@ func rebuildL1Sources(original [][]segmentSource, reranked *chain.DataFrame) ([]
 		return nil, merr.WrapErrServiceInternalMsg("l1_rerank: provenance chunks do not match source chunks")
 	}
 
-	result := make([][]segmentSource, len(original))
+	result := make([][]T, len(original))
 	chunkSizes := reranked.ChunkSizes()
 	for chunkIdx, sourceChunk := range original {
 		arr, ok := tokens.Chunk(chunkIdx).(*array.Int64)
@@ -234,7 +242,7 @@ func rebuildL1Sources(original [][]segmentSource, reranked *chain.DataFrame) ([]
 		if int64(arr.Len()) != chunkSizes[chunkIdx] {
 			return nil, merr.WrapErrServiceInternalMsg("l1_rerank: provenance chunk %d has %d rows, expected %d", chunkIdx, arr.Len(), chunkSizes[chunkIdx])
 		}
-		result[chunkIdx] = make([]segmentSource, arr.Len())
+		result[chunkIdx] = make([]T, arr.Len())
 		for row := 0; row < arr.Len(); row++ {
 			if arr.IsNull(row) {
 				return nil, merr.WrapErrServiceInternalMsg("l1_rerank: provenance token is null at chunk %d row %d", chunkIdx, row)

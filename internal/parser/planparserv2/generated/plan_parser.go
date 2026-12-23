@@ -34,191 +34,209 @@ func planParserInit() {
 	staticData.LiteralNames = []string{
 		"", "'('", "')'", "'['", "','", "']'", "'{'", "'}'", "'<'", "'<='",
 		"'>'", "'>='", "'=='", "'!='", "", "", "", "", "", "", "", "", "", "",
-		"", "", "", "", "", "'=~'", "'!~'", "'='", "'+'", "'-'", "'*'", "'/'",
-		"'%'", "'**'", "'<<'", "'>>'", "'&'", "'|'", "'^'", "", "", "", "",
-		"'~'", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
-		"", "", "", "", "", "", "", "", "'$meta'",
+		"", "", "", "", "", "", "'=~'", "'!~'", "'='", "'+'", "'-'", "'*'",
+		"'/'", "'%'", "'**'", "'<<'", "'>>'", "'&'", "'|'", "'^'", "", "", "",
+		"", "'~'", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+		"", "", "", "", "", "", "", "", "", "'$meta'", "'$score'", "'$distance'",
+		"'$rank'", "'$seg_id'", "'$seg_offset'",
 	}
 	staticData.SymbolicNames = []string{
 		"", "", "", "", "", "", "LBRACE", "RBRACE", "LT", "LE", "GT", "GE",
 		"EQ", "NE", "LIKE", "EXISTS", "TEXTMATCH", "TEXTMATCHFUZZY", "PHRASEMATCH",
 		"RANDOMSAMPLE", "MATCH_ALL", "MATCH_ANY", "MATCH_LEAST", "MATCH_MOST",
 		"MATCH_EXACT", "INTERVAL", "ISO", "MINIMUM_SHOULD_MATCH", "THRESHOLD",
-		"REGEXMATCH", "REGEXNOTMATCH", "ASSIGN", "ADD", "SUB", "MUL", "DIV",
-		"MOD", "POW", "SHL", "SHR", "BAND", "BOR", "BXOR", "AND", "OR", "ISNULL",
-		"ISNOTNULL", "BNOT", "NOT", "IN", "EmptyArray", "JSONContains", "JSONContainsAll",
-		"JSONContainsAny", "ArrayContains", "ArrayContainsAll", "ArrayContainsAny",
-		"ArrayLength", "ElementFilter", "STEuqals", "STTouches", "STOverlaps",
-		"STCrosses", "STContains", "STIntersects", "STWithin", "STDWithin",
-		"STIsValid", "BooleanConstant", "IntegerConstant", "FloatingConstant",
-		"Identifier", "Meta", "StringLiteral", "RawStringLiteral", "JSONIdentifier",
-		"StructIndexFieldIdentifier", "StructFieldIdentifier", "StructSubFieldIdentifier",
-		"Whitespace", "Newline",
+		"AS", "REGEXMATCH", "REGEXNOTMATCH", "ASSIGN", "ADD", "SUB", "MUL",
+		"DIV", "MOD", "POW", "SHL", "SHR", "BAND", "BOR", "BXOR", "AND", "OR",
+		"ISNULL", "ISNOTNULL", "BNOT", "NOT", "IN", "EmptyArray", "JSONContains",
+		"JSONContainsAll", "JSONContainsAny", "ArrayContains", "ArrayContainsAll",
+		"ArrayContainsAny", "ArrayLength", "ElementFilter", "STEuqals", "STTouches",
+		"STOverlaps", "STCrosses", "STContains", "STIntersects", "STWithin",
+		"STDWithin", "STIsValid", "BooleanConstant", "IntegerConstant", "FloatingConstant",
+		"Identifier", "Meta", "VSCORE", "VDISTANCE", "VRANK", "VSEGID", "VSEGOFFSET",
+		"StringLiteral", "RawStringLiteral", "JSONIdentifier", "StructIndexFieldIdentifier",
+		"StructFieldIdentifier", "StructSubFieldIdentifier", "Whitespace", "Newline",
 	}
 	staticData.RuleNames = []string{
-		"expr", "fieldName", "fieldReference", "textField", "textMatchOption",
-		"entry",
+		"selectItem", "aggregateCall", "expr", "fieldName", "fieldReference",
+		"textField", "textMatchOption", "entry",
 	}
 	staticData.PredictionContextCache = antlr.NewPredictionContextCache()
 	staticData.serializedATN = []int32{
-		4, 1, 80, 327, 2, 0, 7, 0, 2, 1, 7, 1, 2, 2, 7, 2, 2, 3, 7, 3, 2, 4, 7,
-		4, 2, 5, 7, 5, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 3, 0, 18, 8, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 3, 0, 31, 8, 0, 1,
-		0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 3, 0, 40, 8, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 5, 0, 58, 8, 0, 10, 0, 12, 0, 61, 9, 0, 1, 0, 3, 0, 64, 8, 0, 1,
-		0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 3,
-		0, 78, 8, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 3, 0, 100,
-		8, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		3, 0, 185, 8, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 5, 0, 204, 8, 0, 10, 0,
-		12, 0, 207, 9, 0, 1, 0, 3, 0, 210, 8, 0, 3, 0, 212, 8, 0, 1, 0, 1, 0, 1,
-		0, 1, 0, 1, 0, 1, 0, 3, 0, 220, 8, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
-		0, 3, 0, 228, 8, 0, 1, 0, 3, 0, 231, 8, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 3, 0, 256, 8, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 3, 0, 266, 8, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 3, 0, 276, 8, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
-		1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 5, 0, 301, 8, 0, 10, 0, 12, 0, 304,
-		9, 0, 1, 1, 1, 1, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 2, 314, 8, 2,
-		1, 3, 1, 3, 3, 3, 318, 8, 3, 1, 4, 1, 4, 1, 4, 1, 4, 1, 5, 1, 5, 1, 5,
-		1, 5, 0, 1, 0, 6, 0, 2, 4, 6, 8, 10, 0, 16, 1, 0, 32, 33, 1, 0, 8, 13,
-		1, 0, 20, 21, 1, 0, 22, 24, 2, 0, 32, 33, 47, 48, 2, 0, 51, 51, 54, 54,
-		2, 0, 52, 52, 55, 55, 2, 0, 53, 53, 56, 56, 1, 0, 59, 65, 1, 0, 34, 36,
-		1, 0, 38, 39, 1, 0, 8, 9, 1, 0, 10, 11, 1, 0, 8, 11, 1, 0, 12, 13, 4, 0,
-		17, 17, 20, 28, 58, 67, 71, 71, 407, 0, 230, 1, 0, 0, 0, 2, 305, 1, 0,
-		0, 0, 4, 313, 1, 0, 0, 0, 6, 317, 1, 0, 0, 0, 8, 319, 1, 0, 0, 0, 10, 323,
-		1, 0, 0, 0, 12, 13, 6, 0, -1, 0, 13, 17, 3, 2, 1, 0, 14, 15, 7, 0, 0, 0,
-		15, 16, 5, 25, 0, 0, 16, 18, 5, 73, 0, 0, 17, 14, 1, 0, 0, 0, 17, 18, 1,
-		0, 0, 0, 18, 19, 1, 0, 0, 0, 19, 20, 7, 1, 0, 0, 20, 21, 5, 26, 0, 0, 21,
-		22, 5, 73, 0, 0, 22, 231, 1, 0, 0, 0, 23, 24, 5, 26, 0, 0, 24, 25, 5, 73,
-		0, 0, 25, 26, 7, 1, 0, 0, 26, 30, 3, 2, 1, 0, 27, 28, 7, 0, 0, 0, 28, 29,
-		5, 25, 0, 0, 29, 31, 5, 73, 0, 0, 30, 27, 1, 0, 0, 0, 30, 31, 1, 0, 0,
-		0, 31, 231, 1, 0, 0, 0, 32, 231, 5, 69, 0, 0, 33, 231, 5, 70, 0, 0, 34,
-		231, 5, 68, 0, 0, 35, 231, 5, 73, 0, 0, 36, 231, 5, 74, 0, 0, 37, 40, 3,
-		2, 1, 0, 38, 40, 5, 72, 0, 0, 39, 37, 1, 0, 0, 0, 39, 38, 1, 0, 0, 0, 40,
-		231, 1, 0, 0, 0, 41, 231, 5, 75, 0, 0, 42, 231, 5, 77, 0, 0, 43, 231, 5,
-		76, 0, 0, 44, 231, 5, 78, 0, 0, 45, 46, 5, 6, 0, 0, 46, 47, 3, 2, 1, 0,
-		47, 48, 5, 7, 0, 0, 48, 231, 1, 0, 0, 0, 49, 50, 5, 1, 0, 0, 50, 51, 3,
-		0, 0, 0, 51, 52, 5, 2, 0, 0, 52, 231, 1, 0, 0, 0, 53, 54, 5, 3, 0, 0, 54,
-		59, 3, 0, 0, 0, 55, 56, 5, 4, 0, 0, 56, 58, 3, 0, 0, 0, 57, 55, 1, 0, 0,
-		0, 58, 61, 1, 0, 0, 0, 59, 57, 1, 0, 0, 0, 59, 60, 1, 0, 0, 0, 60, 63,
-		1, 0, 0, 0, 61, 59, 1, 0, 0, 0, 62, 64, 5, 4, 0, 0, 63, 62, 1, 0, 0, 0,
-		63, 64, 1, 0, 0, 0, 64, 65, 1, 0, 0, 0, 65, 66, 5, 5, 0, 0, 66, 231, 1,
-		0, 0, 0, 67, 231, 5, 50, 0, 0, 68, 69, 5, 15, 0, 0, 69, 231, 3, 0, 0, 37,
-		70, 71, 5, 16, 0, 0, 71, 72, 5, 1, 0, 0, 72, 73, 3, 6, 3, 0, 73, 74, 5,
-		4, 0, 0, 74, 77, 3, 0, 0, 0, 75, 76, 5, 4, 0, 0, 76, 78, 3, 8, 4, 0, 77,
-		75, 1, 0, 0, 0, 77, 78, 1, 0, 0, 0, 78, 79, 1, 0, 0, 0, 79, 80, 5, 2, 0,
-		0, 80, 231, 1, 0, 0, 0, 81, 82, 5, 17, 0, 0, 82, 83, 5, 1, 0, 0, 83, 84,
-		3, 6, 3, 0, 84, 85, 5, 4, 0, 0, 85, 86, 3, 0, 0, 0, 86, 87, 5, 4, 0, 0,
-		87, 88, 5, 71, 0, 0, 88, 89, 5, 31, 0, 0, 89, 90, 5, 69, 0, 0, 90, 91,
-		5, 2, 0, 0, 91, 231, 1, 0, 0, 0, 92, 93, 5, 18, 0, 0, 93, 94, 5, 1, 0,
-		0, 94, 95, 3, 6, 3, 0, 95, 96, 5, 4, 0, 0, 96, 99, 3, 0, 0, 0, 97, 98,
-		5, 4, 0, 0, 98, 100, 3, 0, 0, 0, 99, 97, 1, 0, 0, 0, 99, 100, 1, 0, 0,
-		0, 100, 101, 1, 0, 0, 0, 101, 102, 5, 2, 0, 0, 102, 231, 1, 0, 0, 0, 103,
-		104, 5, 19, 0, 0, 104, 105, 5, 1, 0, 0, 105, 106, 3, 0, 0, 0, 106, 107,
-		5, 2, 0, 0, 107, 231, 1, 0, 0, 0, 108, 109, 5, 58, 0, 0, 109, 110, 5, 1,
-		0, 0, 110, 111, 3, 2, 1, 0, 111, 112, 5, 4, 0, 0, 112, 113, 3, 0, 0, 0,
-		113, 114, 5, 2, 0, 0, 114, 231, 1, 0, 0, 0, 115, 116, 7, 2, 0, 0, 116,
-		117, 5, 1, 0, 0, 117, 118, 3, 2, 1, 0, 118, 119, 5, 4, 0, 0, 119, 120,
-		3, 0, 0, 0, 120, 121, 5, 2, 0, 0, 121, 231, 1, 0, 0, 0, 122, 123, 7, 3,
-		0, 0, 123, 124, 5, 1, 0, 0, 124, 125, 3, 2, 1, 0, 125, 126, 5, 4, 0, 0,
-		126, 127, 3, 0, 0, 0, 127, 128, 5, 4, 0, 0, 128, 129, 5, 28, 0, 0, 129,
-		130, 5, 31, 0, 0, 130, 131, 5, 69, 0, 0, 131, 132, 5, 2, 0, 0, 132, 231,
-		1, 0, 0, 0, 133, 134, 7, 4, 0, 0, 134, 231, 3, 0, 0, 25, 135, 136, 7, 5,
-		0, 0, 136, 137, 5, 1, 0, 0, 137, 138, 3, 0, 0, 0, 138, 139, 5, 4, 0, 0,
-		139, 140, 3, 0, 0, 0, 140, 141, 5, 2, 0, 0, 141, 231, 1, 0, 0, 0, 142,
-		143, 7, 6, 0, 0, 143, 144, 5, 1, 0, 0, 144, 145, 3, 0, 0, 0, 145, 146,
-		5, 4, 0, 0, 146, 147, 3, 0, 0, 0, 147, 148, 5, 2, 0, 0, 148, 231, 1, 0,
-		0, 0, 149, 150, 7, 7, 0, 0, 150, 151, 5, 1, 0, 0, 151, 152, 3, 0, 0, 0,
-		152, 153, 5, 4, 0, 0, 153, 154, 3, 0, 0, 0, 154, 155, 5, 2, 0, 0, 155,
-		231, 1, 0, 0, 0, 156, 157, 7, 8, 0, 0, 157, 158, 5, 1, 0, 0, 158, 159,
-		3, 2, 1, 0, 159, 160, 5, 4, 0, 0, 160, 161, 3, 0, 0, 0, 161, 162, 5, 2,
-		0, 0, 162, 231, 1, 0, 0, 0, 163, 164, 5, 66, 0, 0, 164, 165, 5, 1, 0, 0,
-		165, 166, 3, 2, 1, 0, 166, 167, 5, 4, 0, 0, 167, 168, 3, 0, 0, 0, 168,
-		169, 5, 4, 0, 0, 169, 170, 3, 0, 0, 0, 170, 171, 5, 2, 0, 0, 171, 231,
-		1, 0, 0, 0, 172, 173, 5, 67, 0, 0, 173, 174, 5, 1, 0, 0, 174, 175, 3, 2,
-		1, 0, 175, 176, 5, 2, 0, 0, 176, 231, 1, 0, 0, 0, 177, 178, 5, 57, 0, 0,
-		178, 184, 5, 1, 0, 0, 179, 185, 3, 2, 1, 0, 180, 185, 5, 75, 0, 0, 181,
-		185, 5, 77, 0, 0, 182, 185, 5, 78, 0, 0, 183, 185, 5, 76, 0, 0, 184, 179,
-		1, 0, 0, 0, 184, 180, 1, 0, 0, 0, 184, 181, 1, 0, 0, 0, 184, 182, 1, 0,
-		0, 0, 184, 183, 1, 0, 0, 0, 185, 186, 1, 0, 0, 0, 186, 231, 5, 2, 0, 0,
-		187, 188, 5, 71, 0, 0, 188, 189, 5, 1, 0, 0, 189, 190, 3, 4, 2, 0, 190,
-		191, 5, 4, 0, 0, 191, 192, 3, 0, 0, 0, 192, 193, 5, 4, 0, 0, 193, 194,
-		5, 71, 0, 0, 194, 195, 5, 31, 0, 0, 195, 196, 5, 71, 0, 0, 196, 197, 5,
-		2, 0, 0, 197, 231, 1, 0, 0, 0, 198, 199, 5, 71, 0, 0, 199, 211, 5, 1, 0,
-		0, 200, 205, 3, 0, 0, 0, 201, 202, 5, 4, 0, 0, 202, 204, 3, 0, 0, 0, 203,
-		201, 1, 0, 0, 0, 204, 207, 1, 0, 0, 0, 205, 203, 1, 0, 0, 0, 205, 206,
-		1, 0, 0, 0, 206, 209, 1, 0, 0, 0, 207, 205, 1, 0, 0, 0, 208, 210, 5, 4,
-		0, 0, 209, 208, 1, 0, 0, 0, 209, 210, 1, 0, 0, 0, 210, 212, 1, 0, 0, 0,
-		211, 200, 1, 0, 0, 0, 211, 212, 1, 0, 0, 0, 212, 213, 1, 0, 0, 0, 213,
-		231, 5, 2, 0, 0, 214, 220, 3, 2, 1, 0, 215, 220, 5, 75, 0, 0, 216, 220,
-		5, 77, 0, 0, 217, 220, 5, 76, 0, 0, 218, 220, 5, 78, 0, 0, 219, 214, 1,
-		0, 0, 0, 219, 215, 1, 0, 0, 0, 219, 216, 1, 0, 0, 0, 219, 217, 1, 0, 0,
-		0, 219, 218, 1, 0, 0, 0, 220, 221, 1, 0, 0, 0, 221, 231, 5, 45, 0, 0, 222,
-		228, 3, 2, 1, 0, 223, 228, 5, 75, 0, 0, 224, 228, 5, 77, 0, 0, 225, 228,
-		5, 76, 0, 0, 226, 228, 5, 78, 0, 0, 227, 222, 1, 0, 0, 0, 227, 223, 1,
-		0, 0, 0, 227, 224, 1, 0, 0, 0, 227, 225, 1, 0, 0, 0, 227, 226, 1, 0, 0,
-		0, 228, 229, 1, 0, 0, 0, 229, 231, 5, 46, 0, 0, 230, 12, 1, 0, 0, 0, 230,
-		23, 1, 0, 0, 0, 230, 32, 1, 0, 0, 0, 230, 33, 1, 0, 0, 0, 230, 34, 1, 0,
-		0, 0, 230, 35, 1, 0, 0, 0, 230, 36, 1, 0, 0, 0, 230, 39, 1, 0, 0, 0, 230,
-		41, 1, 0, 0, 0, 230, 42, 1, 0, 0, 0, 230, 43, 1, 0, 0, 0, 230, 44, 1, 0,
-		0, 0, 230, 45, 1, 0, 0, 0, 230, 49, 1, 0, 0, 0, 230, 53, 1, 0, 0, 0, 230,
-		67, 1, 0, 0, 0, 230, 68, 1, 0, 0, 0, 230, 70, 1, 0, 0, 0, 230, 81, 1, 0,
-		0, 0, 230, 92, 1, 0, 0, 0, 230, 103, 1, 0, 0, 0, 230, 108, 1, 0, 0, 0,
-		230, 115, 1, 0, 0, 0, 230, 122, 1, 0, 0, 0, 230, 133, 1, 0, 0, 0, 230,
-		135, 1, 0, 0, 0, 230, 142, 1, 0, 0, 0, 230, 149, 1, 0, 0, 0, 230, 156,
-		1, 0, 0, 0, 230, 163, 1, 0, 0, 0, 230, 172, 1, 0, 0, 0, 230, 177, 1, 0,
-		0, 0, 230, 187, 1, 0, 0, 0, 230, 198, 1, 0, 0, 0, 230, 219, 1, 0, 0, 0,
-		230, 227, 1, 0, 0, 0, 231, 302, 1, 0, 0, 0, 232, 233, 10, 36, 0, 0, 233,
-		234, 5, 14, 0, 0, 234, 301, 3, 0, 0, 37, 235, 236, 10, 35, 0, 0, 236, 237,
-		5, 29, 0, 0, 237, 301, 3, 0, 0, 36, 238, 239, 10, 34, 0, 0, 239, 240, 5,
-		30, 0, 0, 240, 301, 3, 0, 0, 35, 241, 242, 10, 26, 0, 0, 242, 243, 5, 37,
-		0, 0, 243, 301, 3, 0, 0, 27, 244, 245, 10, 24, 0, 0, 245, 246, 7, 9, 0,
-		0, 246, 301, 3, 0, 0, 25, 247, 248, 10, 23, 0, 0, 248, 249, 7, 0, 0, 0,
-		249, 301, 3, 0, 0, 24, 250, 251, 10, 22, 0, 0, 251, 252, 7, 10, 0, 0, 252,
-		301, 3, 0, 0, 23, 253, 255, 10, 21, 0, 0, 254, 256, 5, 48, 0, 0, 255, 254,
-		1, 0, 0, 0, 255, 256, 1, 0, 0, 0, 256, 257, 1, 0, 0, 0, 257, 258, 5, 49,
-		0, 0, 258, 301, 3, 0, 0, 22, 259, 260, 10, 11, 0, 0, 260, 265, 7, 11, 0,
-		0, 261, 266, 3, 2, 1, 0, 262, 266, 5, 75, 0, 0, 263, 266, 5, 78, 0, 0,
-		264, 266, 5, 76, 0, 0, 265, 261, 1, 0, 0, 0, 265, 262, 1, 0, 0, 0, 265,
-		263, 1, 0, 0, 0, 265, 264, 1, 0, 0, 0, 266, 267, 1, 0, 0, 0, 267, 268,
-		7, 11, 0, 0, 268, 301, 3, 0, 0, 12, 269, 270, 10, 10, 0, 0, 270, 275, 7,
-		12, 0, 0, 271, 276, 3, 2, 1, 0, 272, 276, 5, 75, 0, 0, 273, 276, 5, 78,
-		0, 0, 274, 276, 5, 76, 0, 0, 275, 271, 1, 0, 0, 0, 275, 272, 1, 0, 0, 0,
-		275, 273, 1, 0, 0, 0, 275, 274, 1, 0, 0, 0, 276, 277, 1, 0, 0, 0, 277,
-		278, 7, 12, 0, 0, 278, 301, 3, 0, 0, 11, 279, 280, 10, 9, 0, 0, 280, 281,
-		7, 13, 0, 0, 281, 301, 3, 0, 0, 10, 282, 283, 10, 8, 0, 0, 283, 284, 7,
-		14, 0, 0, 284, 301, 3, 0, 0, 9, 285, 286, 10, 7, 0, 0, 286, 287, 5, 40,
-		0, 0, 287, 301, 3, 0, 0, 8, 288, 289, 10, 6, 0, 0, 289, 290, 5, 42, 0,
-		0, 290, 301, 3, 0, 0, 7, 291, 292, 10, 5, 0, 0, 292, 293, 5, 41, 0, 0,
-		293, 301, 3, 0, 0, 6, 294, 295, 10, 4, 0, 0, 295, 296, 5, 43, 0, 0, 296,
-		301, 3, 0, 0, 5, 297, 298, 10, 3, 0, 0, 298, 299, 5, 44, 0, 0, 299, 301,
-		3, 0, 0, 4, 300, 232, 1, 0, 0, 0, 300, 235, 1, 0, 0, 0, 300, 238, 1, 0,
-		0, 0, 300, 241, 1, 0, 0, 0, 300, 244, 1, 0, 0, 0, 300, 247, 1, 0, 0, 0,
-		300, 250, 1, 0, 0, 0, 300, 253, 1, 0, 0, 0, 300, 259, 1, 0, 0, 0, 300,
-		269, 1, 0, 0, 0, 300, 279, 1, 0, 0, 0, 300, 282, 1, 0, 0, 0, 300, 285,
-		1, 0, 0, 0, 300, 288, 1, 0, 0, 0, 300, 291, 1, 0, 0, 0, 300, 294, 1, 0,
-		0, 0, 300, 297, 1, 0, 0, 0, 301, 304, 1, 0, 0, 0, 302, 300, 1, 0, 0, 0,
-		302, 303, 1, 0, 0, 0, 303, 1, 1, 0, 0, 0, 304, 302, 1, 0, 0, 0, 305, 306,
-		7, 15, 0, 0, 306, 3, 1, 0, 0, 0, 307, 314, 3, 2, 1, 0, 308, 314, 5, 72,
-		0, 0, 309, 314, 5, 75, 0, 0, 310, 314, 5, 77, 0, 0, 311, 314, 5, 76, 0,
-		0, 312, 314, 5, 78, 0, 0, 313, 307, 1, 0, 0, 0, 313, 308, 1, 0, 0, 0, 313,
-		309, 1, 0, 0, 0, 313, 310, 1, 0, 0, 0, 313, 311, 1, 0, 0, 0, 313, 312,
-		1, 0, 0, 0, 314, 5, 1, 0, 0, 0, 315, 318, 3, 2, 1, 0, 316, 318, 5, 78,
-		0, 0, 317, 315, 1, 0, 0, 0, 317, 316, 1, 0, 0, 0, 318, 7, 1, 0, 0, 0, 319,
-		320, 5, 27, 0, 0, 320, 321, 5, 31, 0, 0, 321, 322, 5, 69, 0, 0, 322, 9,
-		1, 0, 0, 0, 323, 324, 3, 0, 0, 0, 324, 325, 5, 0, 0, 1, 325, 11, 1, 0,
-		0, 0, 21, 17, 30, 39, 59, 63, 77, 99, 184, 205, 209, 211, 219, 227, 230,
-		255, 265, 275, 300, 302, 313, 317,
+		4, 1, 86, 361, 2, 0, 7, 0, 2, 1, 7, 1, 2, 2, 7, 2, 2, 3, 7, 3, 2, 4, 7,
+		4, 2, 5, 7, 5, 2, 6, 7, 6, 2, 7, 7, 7, 1, 0, 1, 0, 1, 0, 1, 0, 3, 0, 21,
+		8, 0, 1, 0, 1, 0, 1, 0, 3, 0, 26, 8, 0, 3, 0, 28, 8, 0, 1, 1, 1, 1, 1,
+		1, 1, 1, 3, 1, 34, 8, 1, 1, 1, 1, 1, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 2,
+		43, 8, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 3, 2, 56, 8, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 2, 65,
+		8, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 2, 72, 8, 2, 1, 2, 3, 2, 75, 8,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 5, 2, 92, 8, 2, 10, 2, 12, 2, 95, 9, 2, 1, 2, 3, 2,
+		98, 8, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 3, 2, 112, 8, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 3, 2, 134, 8, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 3, 2, 219, 8, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 5, 2, 238,
+		8, 2, 10, 2, 12, 2, 241, 9, 2, 1, 2, 3, 2, 244, 8, 2, 3, 2, 246, 8, 2,
+		1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 2, 254, 8, 2, 1, 2, 1, 2, 1, 2,
+		1, 2, 1, 2, 1, 2, 3, 2, 262, 8, 2, 1, 2, 3, 2, 265, 8, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 2, 290, 8, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 2, 300, 8, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 2, 310, 8, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1,
+		2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 5, 2, 335, 8, 2, 10,
+		2, 12, 2, 338, 9, 2, 1, 3, 1, 3, 1, 4, 1, 4, 1, 4, 1, 4, 1, 4, 1, 4, 3,
+		4, 348, 8, 4, 1, 5, 1, 5, 3, 5, 352, 8, 5, 1, 6, 1, 6, 1, 6, 1, 6, 1, 7,
+		1, 7, 1, 7, 1, 7, 0, 1, 4, 8, 0, 2, 4, 6, 8, 10, 12, 14, 0, 17, 1, 0, 33,
+		34, 1, 0, 8, 13, 1, 0, 74, 78, 1, 0, 20, 21, 1, 0, 22, 24, 2, 0, 33, 34,
+		48, 49, 2, 0, 52, 52, 55, 55, 2, 0, 53, 53, 56, 56, 2, 0, 54, 54, 57, 57,
+		1, 0, 60, 66, 1, 0, 35, 37, 1, 0, 39, 40, 1, 0, 8, 9, 1, 0, 10, 11, 1,
+		0, 8, 11, 1, 0, 12, 13, 4, 0, 17, 17, 20, 29, 59, 68, 72, 72, 448, 0, 27,
+		1, 0, 0, 0, 2, 29, 1, 0, 0, 0, 4, 264, 1, 0, 0, 0, 6, 339, 1, 0, 0, 0,
+		8, 347, 1, 0, 0, 0, 10, 351, 1, 0, 0, 0, 12, 353, 1, 0, 0, 0, 14, 357,
+		1, 0, 0, 0, 16, 28, 5, 35, 0, 0, 17, 20, 3, 2, 1, 0, 18, 19, 5, 29, 0,
+		0, 19, 21, 3, 6, 3, 0, 20, 18, 1, 0, 0, 0, 20, 21, 1, 0, 0, 0, 21, 28,
+		1, 0, 0, 0, 22, 25, 3, 4, 2, 0, 23, 24, 5, 29, 0, 0, 24, 26, 3, 6, 3, 0,
+		25, 23, 1, 0, 0, 0, 25, 26, 1, 0, 0, 0, 26, 28, 1, 0, 0, 0, 27, 16, 1,
+		0, 0, 0, 27, 17, 1, 0, 0, 0, 27, 22, 1, 0, 0, 0, 28, 1, 1, 0, 0, 0, 29,
+		30, 5, 72, 0, 0, 30, 33, 5, 1, 0, 0, 31, 34, 3, 6, 3, 0, 32, 34, 5, 35,
+		0, 0, 33, 31, 1, 0, 0, 0, 33, 32, 1, 0, 0, 0, 33, 34, 1, 0, 0, 0, 34, 35,
+		1, 0, 0, 0, 35, 36, 5, 2, 0, 0, 36, 3, 1, 0, 0, 0, 37, 38, 6, 2, -1, 0,
+		38, 42, 3, 6, 3, 0, 39, 40, 7, 0, 0, 0, 40, 41, 5, 25, 0, 0, 41, 43, 5,
+		79, 0, 0, 42, 39, 1, 0, 0, 0, 42, 43, 1, 0, 0, 0, 43, 44, 1, 0, 0, 0, 44,
+		45, 7, 1, 0, 0, 45, 46, 5, 26, 0, 0, 46, 47, 5, 79, 0, 0, 47, 265, 1, 0,
+		0, 0, 48, 49, 5, 26, 0, 0, 49, 50, 5, 79, 0, 0, 50, 51, 7, 1, 0, 0, 51,
+		55, 3, 6, 3, 0, 52, 53, 7, 0, 0, 0, 53, 54, 5, 25, 0, 0, 54, 56, 5, 79,
+		0, 0, 55, 52, 1, 0, 0, 0, 55, 56, 1, 0, 0, 0, 56, 265, 1, 0, 0, 0, 57,
+		265, 5, 70, 0, 0, 58, 265, 5, 71, 0, 0, 59, 265, 5, 69, 0, 0, 60, 265,
+		5, 79, 0, 0, 61, 265, 5, 80, 0, 0, 62, 65, 3, 6, 3, 0, 63, 65, 5, 73, 0,
+		0, 64, 62, 1, 0, 0, 0, 64, 63, 1, 0, 0, 0, 65, 265, 1, 0, 0, 0, 66, 265,
+		5, 81, 0, 0, 67, 74, 7, 2, 0, 0, 68, 71, 5, 1, 0, 0, 69, 72, 3, 6, 3, 0,
+		70, 72, 5, 70, 0, 0, 71, 69, 1, 0, 0, 0, 71, 70, 1, 0, 0, 0, 72, 73, 1,
+		0, 0, 0, 73, 75, 5, 2, 0, 0, 74, 68, 1, 0, 0, 0, 74, 75, 1, 0, 0, 0, 75,
+		265, 1, 0, 0, 0, 76, 265, 5, 83, 0, 0, 77, 265, 5, 82, 0, 0, 78, 265, 5,
+		84, 0, 0, 79, 80, 5, 6, 0, 0, 80, 81, 3, 6, 3, 0, 81, 82, 5, 7, 0, 0, 82,
+		265, 1, 0, 0, 0, 83, 84, 5, 1, 0, 0, 84, 85, 3, 4, 2, 0, 85, 86, 5, 2,
+		0, 0, 86, 265, 1, 0, 0, 0, 87, 88, 5, 3, 0, 0, 88, 93, 3, 4, 2, 0, 89,
+		90, 5, 4, 0, 0, 90, 92, 3, 4, 2, 0, 91, 89, 1, 0, 0, 0, 92, 95, 1, 0, 0,
+		0, 93, 91, 1, 0, 0, 0, 93, 94, 1, 0, 0, 0, 94, 97, 1, 0, 0, 0, 95, 93,
+		1, 0, 0, 0, 96, 98, 5, 4, 0, 0, 97, 96, 1, 0, 0, 0, 97, 98, 1, 0, 0, 0,
+		98, 99, 1, 0, 0, 0, 99, 100, 5, 5, 0, 0, 100, 265, 1, 0, 0, 0, 101, 265,
+		5, 51, 0, 0, 102, 103, 5, 15, 0, 0, 103, 265, 3, 4, 2, 37, 104, 105, 5,
+		16, 0, 0, 105, 106, 5, 1, 0, 0, 106, 107, 3, 10, 5, 0, 107, 108, 5, 4,
+		0, 0, 108, 111, 3, 4, 2, 0, 109, 110, 5, 4, 0, 0, 110, 112, 3, 12, 6, 0,
+		111, 109, 1, 0, 0, 0, 111, 112, 1, 0, 0, 0, 112, 113, 1, 0, 0, 0, 113,
+		114, 5, 2, 0, 0, 114, 265, 1, 0, 0, 0, 115, 116, 5, 17, 0, 0, 116, 117,
+		5, 1, 0, 0, 117, 118, 3, 10, 5, 0, 118, 119, 5, 4, 0, 0, 119, 120, 3, 4,
+		2, 0, 120, 121, 5, 4, 0, 0, 121, 122, 5, 72, 0, 0, 122, 123, 5, 32, 0,
+		0, 123, 124, 5, 70, 0, 0, 124, 125, 5, 2, 0, 0, 125, 265, 1, 0, 0, 0, 126,
+		127, 5, 18, 0, 0, 127, 128, 5, 1, 0, 0, 128, 129, 3, 10, 5, 0, 129, 130,
+		5, 4, 0, 0, 130, 133, 3, 4, 2, 0, 131, 132, 5, 4, 0, 0, 132, 134, 3, 4,
+		2, 0, 133, 131, 1, 0, 0, 0, 133, 134, 1, 0, 0, 0, 134, 135, 1, 0, 0, 0,
+		135, 136, 5, 2, 0, 0, 136, 265, 1, 0, 0, 0, 137, 138, 5, 19, 0, 0, 138,
+		139, 5, 1, 0, 0, 139, 140, 3, 4, 2, 0, 140, 141, 5, 2, 0, 0, 141, 265,
+		1, 0, 0, 0, 142, 143, 5, 59, 0, 0, 143, 144, 5, 1, 0, 0, 144, 145, 3, 6,
+		3, 0, 145, 146, 5, 4, 0, 0, 146, 147, 3, 4, 2, 0, 147, 148, 5, 2, 0, 0,
+		148, 265, 1, 0, 0, 0, 149, 150, 7, 3, 0, 0, 150, 151, 5, 1, 0, 0, 151,
+		152, 3, 6, 3, 0, 152, 153, 5, 4, 0, 0, 153, 154, 3, 4, 2, 0, 154, 155,
+		5, 2, 0, 0, 155, 265, 1, 0, 0, 0, 156, 157, 7, 4, 0, 0, 157, 158, 5, 1,
+		0, 0, 158, 159, 3, 6, 3, 0, 159, 160, 5, 4, 0, 0, 160, 161, 3, 4, 2, 0,
+		161, 162, 5, 4, 0, 0, 162, 163, 5, 28, 0, 0, 163, 164, 5, 32, 0, 0, 164,
+		165, 5, 70, 0, 0, 165, 166, 5, 2, 0, 0, 166, 265, 1, 0, 0, 0, 167, 168,
+		7, 5, 0, 0, 168, 265, 3, 4, 2, 25, 169, 170, 7, 6, 0, 0, 170, 171, 5, 1,
+		0, 0, 171, 172, 3, 4, 2, 0, 172, 173, 5, 4, 0, 0, 173, 174, 3, 4, 2, 0,
+		174, 175, 5, 2, 0, 0, 175, 265, 1, 0, 0, 0, 176, 177, 7, 7, 0, 0, 177,
+		178, 5, 1, 0, 0, 178, 179, 3, 4, 2, 0, 179, 180, 5, 4, 0, 0, 180, 181,
+		3, 4, 2, 0, 181, 182, 5, 2, 0, 0, 182, 265, 1, 0, 0, 0, 183, 184, 7, 8,
+		0, 0, 184, 185, 5, 1, 0, 0, 185, 186, 3, 4, 2, 0, 186, 187, 5, 4, 0, 0,
+		187, 188, 3, 4, 2, 0, 188, 189, 5, 2, 0, 0, 189, 265, 1, 0, 0, 0, 190,
+		191, 7, 9, 0, 0, 191, 192, 5, 1, 0, 0, 192, 193, 3, 6, 3, 0, 193, 194,
+		5, 4, 0, 0, 194, 195, 3, 4, 2, 0, 195, 196, 5, 2, 0, 0, 196, 265, 1, 0,
+		0, 0, 197, 198, 5, 67, 0, 0, 198, 199, 5, 1, 0, 0, 199, 200, 3, 6, 3, 0,
+		200, 201, 5, 4, 0, 0, 201, 202, 3, 4, 2, 0, 202, 203, 5, 4, 0, 0, 203,
+		204, 3, 4, 2, 0, 204, 205, 5, 2, 0, 0, 205, 265, 1, 0, 0, 0, 206, 207,
+		5, 68, 0, 0, 207, 208, 5, 1, 0, 0, 208, 209, 3, 6, 3, 0, 209, 210, 5, 2,
+		0, 0, 210, 265, 1, 0, 0, 0, 211, 212, 5, 58, 0, 0, 212, 218, 5, 1, 0, 0,
+		213, 219, 3, 6, 3, 0, 214, 219, 5, 81, 0, 0, 215, 219, 5, 83, 0, 0, 216,
+		219, 5, 84, 0, 0, 217, 219, 5, 82, 0, 0, 218, 213, 1, 0, 0, 0, 218, 214,
+		1, 0, 0, 0, 218, 215, 1, 0, 0, 0, 218, 216, 1, 0, 0, 0, 218, 217, 1, 0,
+		0, 0, 219, 220, 1, 0, 0, 0, 220, 265, 5, 2, 0, 0, 221, 222, 5, 72, 0, 0,
+		222, 223, 5, 1, 0, 0, 223, 224, 3, 8, 4, 0, 224, 225, 5, 4, 0, 0, 225,
+		226, 3, 4, 2, 0, 226, 227, 5, 4, 0, 0, 227, 228, 5, 72, 0, 0, 228, 229,
+		5, 32, 0, 0, 229, 230, 5, 72, 0, 0, 230, 231, 5, 2, 0, 0, 231, 265, 1,
+		0, 0, 0, 232, 233, 5, 72, 0, 0, 233, 245, 5, 1, 0, 0, 234, 239, 3, 4, 2,
+		0, 235, 236, 5, 4, 0, 0, 236, 238, 3, 4, 2, 0, 237, 235, 1, 0, 0, 0, 238,
+		241, 1, 0, 0, 0, 239, 237, 1, 0, 0, 0, 239, 240, 1, 0, 0, 0, 240, 243,
+		1, 0, 0, 0, 241, 239, 1, 0, 0, 0, 242, 244, 5, 4, 0, 0, 243, 242, 1, 0,
+		0, 0, 243, 244, 1, 0, 0, 0, 244, 246, 1, 0, 0, 0, 245, 234, 1, 0, 0, 0,
+		245, 246, 1, 0, 0, 0, 246, 247, 1, 0, 0, 0, 247, 265, 5, 2, 0, 0, 248,
+		254, 3, 6, 3, 0, 249, 254, 5, 81, 0, 0, 250, 254, 5, 83, 0, 0, 251, 254,
+		5, 82, 0, 0, 252, 254, 5, 84, 0, 0, 253, 248, 1, 0, 0, 0, 253, 249, 1,
+		0, 0, 0, 253, 250, 1, 0, 0, 0, 253, 251, 1, 0, 0, 0, 253, 252, 1, 0, 0,
+		0, 254, 255, 1, 0, 0, 0, 255, 265, 5, 46, 0, 0, 256, 262, 3, 6, 3, 0, 257,
+		262, 5, 81, 0, 0, 258, 262, 5, 83, 0, 0, 259, 262, 5, 82, 0, 0, 260, 262,
+		5, 84, 0, 0, 261, 256, 1, 0, 0, 0, 261, 257, 1, 0, 0, 0, 261, 258, 1, 0,
+		0, 0, 261, 259, 1, 0, 0, 0, 261, 260, 1, 0, 0, 0, 262, 263, 1, 0, 0, 0,
+		263, 265, 5, 47, 0, 0, 264, 37, 1, 0, 0, 0, 264, 48, 1, 0, 0, 0, 264, 57,
+		1, 0, 0, 0, 264, 58, 1, 0, 0, 0, 264, 59, 1, 0, 0, 0, 264, 60, 1, 0, 0,
+		0, 264, 61, 1, 0, 0, 0, 264, 64, 1, 0, 0, 0, 264, 66, 1, 0, 0, 0, 264,
+		67, 1, 0, 0, 0, 264, 76, 1, 0, 0, 0, 264, 77, 1, 0, 0, 0, 264, 78, 1, 0,
+		0, 0, 264, 79, 1, 0, 0, 0, 264, 83, 1, 0, 0, 0, 264, 87, 1, 0, 0, 0, 264,
+		101, 1, 0, 0, 0, 264, 102, 1, 0, 0, 0, 264, 104, 1, 0, 0, 0, 264, 115,
+		1, 0, 0, 0, 264, 126, 1, 0, 0, 0, 264, 137, 1, 0, 0, 0, 264, 142, 1, 0,
+		0, 0, 264, 149, 1, 0, 0, 0, 264, 156, 1, 0, 0, 0, 264, 167, 1, 0, 0, 0,
+		264, 169, 1, 0, 0, 0, 264, 176, 1, 0, 0, 0, 264, 183, 1, 0, 0, 0, 264,
+		190, 1, 0, 0, 0, 264, 197, 1, 0, 0, 0, 264, 206, 1, 0, 0, 0, 264, 211,
+		1, 0, 0, 0, 264, 221, 1, 0, 0, 0, 264, 232, 1, 0, 0, 0, 264, 253, 1, 0,
+		0, 0, 264, 261, 1, 0, 0, 0, 265, 336, 1, 0, 0, 0, 266, 267, 10, 36, 0,
+		0, 267, 268, 5, 14, 0, 0, 268, 335, 3, 4, 2, 37, 269, 270, 10, 35, 0, 0,
+		270, 271, 5, 30, 0, 0, 271, 335, 3, 4, 2, 36, 272, 273, 10, 34, 0, 0, 273,
+		274, 5, 31, 0, 0, 274, 335, 3, 4, 2, 35, 275, 276, 10, 26, 0, 0, 276, 277,
+		5, 38, 0, 0, 277, 335, 3, 4, 2, 27, 278, 279, 10, 24, 0, 0, 279, 280, 7,
+		10, 0, 0, 280, 335, 3, 4, 2, 25, 281, 282, 10, 23, 0, 0, 282, 283, 7, 0,
+		0, 0, 283, 335, 3, 4, 2, 24, 284, 285, 10, 22, 0, 0, 285, 286, 7, 11, 0,
+		0, 286, 335, 3, 4, 2, 23, 287, 289, 10, 21, 0, 0, 288, 290, 5, 49, 0, 0,
+		289, 288, 1, 0, 0, 0, 289, 290, 1, 0, 0, 0, 290, 291, 1, 0, 0, 0, 291,
+		292, 5, 50, 0, 0, 292, 335, 3, 4, 2, 22, 293, 294, 10, 11, 0, 0, 294, 299,
+		7, 12, 0, 0, 295, 300, 3, 6, 3, 0, 296, 300, 5, 81, 0, 0, 297, 300, 5,
+		84, 0, 0, 298, 300, 5, 82, 0, 0, 299, 295, 1, 0, 0, 0, 299, 296, 1, 0,
+		0, 0, 299, 297, 1, 0, 0, 0, 299, 298, 1, 0, 0, 0, 300, 301, 1, 0, 0, 0,
+		301, 302, 7, 12, 0, 0, 302, 335, 3, 4, 2, 12, 303, 304, 10, 10, 0, 0, 304,
+		309, 7, 13, 0, 0, 305, 310, 3, 6, 3, 0, 306, 310, 5, 81, 0, 0, 307, 310,
+		5, 84, 0, 0, 308, 310, 5, 82, 0, 0, 309, 305, 1, 0, 0, 0, 309, 306, 1,
+		0, 0, 0, 309, 307, 1, 0, 0, 0, 309, 308, 1, 0, 0, 0, 310, 311, 1, 0, 0,
+		0, 311, 312, 7, 13, 0, 0, 312, 335, 3, 4, 2, 11, 313, 314, 10, 9, 0, 0,
+		314, 315, 7, 14, 0, 0, 315, 335, 3, 4, 2, 10, 316, 317, 10, 8, 0, 0, 317,
+		318, 7, 15, 0, 0, 318, 335, 3, 4, 2, 9, 319, 320, 10, 7, 0, 0, 320, 321,
+		5, 41, 0, 0, 321, 335, 3, 4, 2, 8, 322, 323, 10, 6, 0, 0, 323, 324, 5,
+		43, 0, 0, 324, 335, 3, 4, 2, 7, 325, 326, 10, 5, 0, 0, 326, 327, 5, 42,
+		0, 0, 327, 335, 3, 4, 2, 6, 328, 329, 10, 4, 0, 0, 329, 330, 5, 44, 0,
+		0, 330, 335, 3, 4, 2, 5, 331, 332, 10, 3, 0, 0, 332, 333, 5, 45, 0, 0,
+		333, 335, 3, 4, 2, 4, 334, 266, 1, 0, 0, 0, 334, 269, 1, 0, 0, 0, 334,
+		272, 1, 0, 0, 0, 334, 275, 1, 0, 0, 0, 334, 278, 1, 0, 0, 0, 334, 281,
+		1, 0, 0, 0, 334, 284, 1, 0, 0, 0, 334, 287, 1, 0, 0, 0, 334, 293, 1, 0,
+		0, 0, 334, 303, 1, 0, 0, 0, 334, 313, 1, 0, 0, 0, 334, 316, 1, 0, 0, 0,
+		334, 319, 1, 0, 0, 0, 334, 322, 1, 0, 0, 0, 334, 325, 1, 0, 0, 0, 334,
+		328, 1, 0, 0, 0, 334, 331, 1, 0, 0, 0, 335, 338, 1, 0, 0, 0, 336, 334,
+		1, 0, 0, 0, 336, 337, 1, 0, 0, 0, 337, 5, 1, 0, 0, 0, 338, 336, 1, 0, 0,
+		0, 339, 340, 7, 16, 0, 0, 340, 7, 1, 0, 0, 0, 341, 348, 3, 6, 3, 0, 342,
+		348, 5, 73, 0, 0, 343, 348, 5, 81, 0, 0, 344, 348, 5, 83, 0, 0, 345, 348,
+		5, 82, 0, 0, 346, 348, 5, 84, 0, 0, 347, 341, 1, 0, 0, 0, 347, 342, 1,
+		0, 0, 0, 347, 343, 1, 0, 0, 0, 347, 344, 1, 0, 0, 0, 347, 345, 1, 0, 0,
+		0, 347, 346, 1, 0, 0, 0, 348, 9, 1, 0, 0, 0, 349, 352, 3, 6, 3, 0, 350,
+		352, 5, 84, 0, 0, 351, 349, 1, 0, 0, 0, 351, 350, 1, 0, 0, 0, 352, 11,
+		1, 0, 0, 0, 353, 354, 5, 27, 0, 0, 354, 355, 5, 32, 0, 0, 355, 356, 5,
+		70, 0, 0, 356, 13, 1, 0, 0, 0, 357, 358, 3, 4, 2, 0, 358, 359, 5, 0, 0,
+		1, 359, 15, 1, 0, 0, 0, 27, 20, 25, 27, 33, 42, 55, 64, 71, 74, 93, 97,
+		111, 133, 218, 239, 243, 245, 253, 261, 264, 289, 299, 309, 334, 336, 347,
+		351,
 	}
 	deserializer := antlr.NewATNDeserializer(nil)
 	staticData.atn = deserializer.Deserialize(staticData.serializedATN)
@@ -285,69 +303,608 @@ const (
 	PlanParserISO                        = 26
 	PlanParserMINIMUM_SHOULD_MATCH       = 27
 	PlanParserTHRESHOLD                  = 28
-	PlanParserREGEXMATCH                 = 29
-	PlanParserREGEXNOTMATCH              = 30
-	PlanParserASSIGN                     = 31
-	PlanParserADD                        = 32
-	PlanParserSUB                        = 33
-	PlanParserMUL                        = 34
-	PlanParserDIV                        = 35
-	PlanParserMOD                        = 36
-	PlanParserPOW                        = 37
-	PlanParserSHL                        = 38
-	PlanParserSHR                        = 39
-	PlanParserBAND                       = 40
-	PlanParserBOR                        = 41
-	PlanParserBXOR                       = 42
-	PlanParserAND                        = 43
-	PlanParserOR                         = 44
-	PlanParserISNULL                     = 45
-	PlanParserISNOTNULL                  = 46
-	PlanParserBNOT                       = 47
-	PlanParserNOT                        = 48
-	PlanParserIN                         = 49
-	PlanParserEmptyArray                 = 50
-	PlanParserJSONContains               = 51
-	PlanParserJSONContainsAll            = 52
-	PlanParserJSONContainsAny            = 53
-	PlanParserArrayContains              = 54
-	PlanParserArrayContainsAll           = 55
-	PlanParserArrayContainsAny           = 56
-	PlanParserArrayLength                = 57
-	PlanParserElementFilter              = 58
-	PlanParserSTEuqals                   = 59
-	PlanParserSTTouches                  = 60
-	PlanParserSTOverlaps                 = 61
-	PlanParserSTCrosses                  = 62
-	PlanParserSTContains                 = 63
-	PlanParserSTIntersects               = 64
-	PlanParserSTWithin                   = 65
-	PlanParserSTDWithin                  = 66
-	PlanParserSTIsValid                  = 67
-	PlanParserBooleanConstant            = 68
-	PlanParserIntegerConstant            = 69
-	PlanParserFloatingConstant           = 70
-	PlanParserIdentifier                 = 71
-	PlanParserMeta                       = 72
-	PlanParserStringLiteral              = 73
-	PlanParserRawStringLiteral           = 74
-	PlanParserJSONIdentifier             = 75
-	PlanParserStructIndexFieldIdentifier = 76
-	PlanParserStructFieldIdentifier      = 77
-	PlanParserStructSubFieldIdentifier   = 78
-	PlanParserWhitespace                 = 79
-	PlanParserNewline                    = 80
+	PlanParserAS                         = 29
+	PlanParserREGEXMATCH                 = 30
+	PlanParserREGEXNOTMATCH              = 31
+	PlanParserASSIGN                     = 32
+	PlanParserADD                        = 33
+	PlanParserSUB                        = 34
+	PlanParserMUL                        = 35
+	PlanParserDIV                        = 36
+	PlanParserMOD                        = 37
+	PlanParserPOW                        = 38
+	PlanParserSHL                        = 39
+	PlanParserSHR                        = 40
+	PlanParserBAND                       = 41
+	PlanParserBOR                        = 42
+	PlanParserBXOR                       = 43
+	PlanParserAND                        = 44
+	PlanParserOR                         = 45
+	PlanParserISNULL                     = 46
+	PlanParserISNOTNULL                  = 47
+	PlanParserBNOT                       = 48
+	PlanParserNOT                        = 49
+	PlanParserIN                         = 50
+	PlanParserEmptyArray                 = 51
+	PlanParserJSONContains               = 52
+	PlanParserJSONContainsAll            = 53
+	PlanParserJSONContainsAny            = 54
+	PlanParserArrayContains              = 55
+	PlanParserArrayContainsAll           = 56
+	PlanParserArrayContainsAny           = 57
+	PlanParserArrayLength                = 58
+	PlanParserElementFilter              = 59
+	PlanParserSTEuqals                   = 60
+	PlanParserSTTouches                  = 61
+	PlanParserSTOverlaps                 = 62
+	PlanParserSTCrosses                  = 63
+	PlanParserSTContains                 = 64
+	PlanParserSTIntersects               = 65
+	PlanParserSTWithin                   = 66
+	PlanParserSTDWithin                  = 67
+	PlanParserSTIsValid                  = 68
+	PlanParserBooleanConstant            = 69
+	PlanParserIntegerConstant            = 70
+	PlanParserFloatingConstant           = 71
+	PlanParserIdentifier                 = 72
+	PlanParserMeta                       = 73
+	PlanParserVSCORE                     = 74
+	PlanParserVDISTANCE                  = 75
+	PlanParserVRANK                      = 76
+	PlanParserVSEGID                     = 77
+	PlanParserVSEGOFFSET                 = 78
+	PlanParserStringLiteral              = 79
+	PlanParserRawStringLiteral           = 80
+	PlanParserJSONIdentifier             = 81
+	PlanParserStructIndexFieldIdentifier = 82
+	PlanParserStructFieldIdentifier      = 83
+	PlanParserStructSubFieldIdentifier   = 84
+	PlanParserWhitespace                 = 85
+	PlanParserNewline                    = 86
 )
 
 // PlanParser rules.
 const (
-	PlanParserRULE_expr            = 0
-	PlanParserRULE_fieldName       = 1
-	PlanParserRULE_fieldReference  = 2
-	PlanParserRULE_textField       = 3
-	PlanParserRULE_textMatchOption = 4
-	PlanParserRULE_entry           = 5
+	PlanParserRULE_selectItem      = 0
+	PlanParserRULE_aggregateCall   = 1
+	PlanParserRULE_expr            = 2
+	PlanParserRULE_fieldName       = 3
+	PlanParserRULE_fieldReference  = 4
+	PlanParserRULE_textField       = 5
+	PlanParserRULE_textMatchOption = 6
+	PlanParserRULE_entry           = 7
 )
+
+// ISelectItemContext is an interface to support dynamic dispatch.
+type ISelectItemContext interface {
+	antlr.ParserRuleContext
+
+	// GetParser returns the parser.
+	GetParser() antlr.Parser
+	// IsSelectItemContext differentiates from other interfaces.
+	IsSelectItemContext()
+}
+
+type SelectItemContext struct {
+	antlr.BaseParserRuleContext
+	parser antlr.Parser
+}
+
+func NewEmptySelectItemContext() *SelectItemContext {
+	var p = new(SelectItemContext)
+	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, nil, -1)
+	p.RuleIndex = PlanParserRULE_selectItem
+	return p
+}
+
+func InitEmptySelectItemContext(p *SelectItemContext) {
+	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, nil, -1)
+	p.RuleIndex = PlanParserRULE_selectItem
+}
+
+func (*SelectItemContext) IsSelectItemContext() {}
+
+func NewSelectItemContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *SelectItemContext {
+	var p = new(SelectItemContext)
+
+	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
+
+	p.parser = parser
+	p.RuleIndex = PlanParserRULE_selectItem
+
+	return p
+}
+
+func (s *SelectItemContext) GetParser() antlr.Parser { return s.parser }
+
+func (s *SelectItemContext) CopyAll(ctx *SelectItemContext) {
+	s.CopyFrom(&ctx.BaseParserRuleContext)
+}
+
+func (s *SelectItemContext) GetRuleContext() antlr.RuleContext {
+	return s
+}
+
+func (s *SelectItemContext) ToStringTree(ruleNames []string, recog antlr.Recognizer) string {
+	return antlr.TreesStringTree(s, ruleNames, recog)
+}
+
+type SelectStarContext struct {
+	SelectItemContext
+}
+
+func NewSelectStarContext(parser antlr.Parser, ctx antlr.ParserRuleContext) *SelectStarContext {
+	var p = new(SelectStarContext)
+
+	InitEmptySelectItemContext(&p.SelectItemContext)
+	p.parser = parser
+	p.CopyAll(ctx.(*SelectItemContext))
+
+	return p
+}
+
+func (s *SelectStarContext) GetRuleContext() antlr.RuleContext {
+	return s
+}
+
+func (s *SelectStarContext) MUL() antlr.TerminalNode {
+	return s.GetToken(PlanParserMUL, 0)
+}
+
+func (s *SelectStarContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
+	switch t := visitor.(type) {
+	case PlanVisitor:
+		return t.VisitSelectStar(s)
+
+	default:
+		return t.VisitChildren(s)
+	}
+}
+
+type SelectExprContext struct {
+	SelectItemContext
+	alias IFieldNameContext
+}
+
+func NewSelectExprContext(parser antlr.Parser, ctx antlr.ParserRuleContext) *SelectExprContext {
+	var p = new(SelectExprContext)
+
+	InitEmptySelectItemContext(&p.SelectItemContext)
+	p.parser = parser
+	p.CopyAll(ctx.(*SelectItemContext))
+
+	return p
+}
+
+func (s *SelectExprContext) GetAlias() IFieldNameContext { return s.alias }
+
+func (s *SelectExprContext) SetAlias(v IFieldNameContext) { s.alias = v }
+
+func (s *SelectExprContext) GetRuleContext() antlr.RuleContext {
+	return s
+}
+
+func (s *SelectExprContext) Expr() IExprContext {
+	var t antlr.RuleContext
+	for _, ctx := range s.GetChildren() {
+		if _, ok := ctx.(IExprContext); ok {
+			t = ctx.(antlr.RuleContext)
+			break
+		}
+	}
+
+	if t == nil {
+		return nil
+	}
+
+	return t.(IExprContext)
+}
+
+func (s *SelectExprContext) AS() antlr.TerminalNode {
+	return s.GetToken(PlanParserAS, 0)
+}
+
+func (s *SelectExprContext) FieldName() IFieldNameContext {
+	var t antlr.RuleContext
+	for _, ctx := range s.GetChildren() {
+		if _, ok := ctx.(IFieldNameContext); ok {
+			t = ctx.(antlr.RuleContext)
+			break
+		}
+	}
+
+	if t == nil {
+		return nil
+	}
+
+	return t.(IFieldNameContext)
+}
+
+func (s *SelectExprContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
+	switch t := visitor.(type) {
+	case PlanVisitor:
+		return t.VisitSelectExpr(s)
+
+	default:
+		return t.VisitChildren(s)
+	}
+}
+
+type SelectAggregateContext struct {
+	SelectItemContext
+	alias IFieldNameContext
+}
+
+func NewSelectAggregateContext(parser antlr.Parser, ctx antlr.ParserRuleContext) *SelectAggregateContext {
+	var p = new(SelectAggregateContext)
+
+	InitEmptySelectItemContext(&p.SelectItemContext)
+	p.parser = parser
+	p.CopyAll(ctx.(*SelectItemContext))
+
+	return p
+}
+
+func (s *SelectAggregateContext) GetAlias() IFieldNameContext { return s.alias }
+
+func (s *SelectAggregateContext) SetAlias(v IFieldNameContext) { s.alias = v }
+
+func (s *SelectAggregateContext) GetRuleContext() antlr.RuleContext {
+	return s
+}
+
+func (s *SelectAggregateContext) AggregateCall() IAggregateCallContext {
+	var t antlr.RuleContext
+	for _, ctx := range s.GetChildren() {
+		if _, ok := ctx.(IAggregateCallContext); ok {
+			t = ctx.(antlr.RuleContext)
+			break
+		}
+	}
+
+	if t == nil {
+		return nil
+	}
+
+	return t.(IAggregateCallContext)
+}
+
+func (s *SelectAggregateContext) AS() antlr.TerminalNode {
+	return s.GetToken(PlanParserAS, 0)
+}
+
+func (s *SelectAggregateContext) FieldName() IFieldNameContext {
+	var t antlr.RuleContext
+	for _, ctx := range s.GetChildren() {
+		if _, ok := ctx.(IFieldNameContext); ok {
+			t = ctx.(antlr.RuleContext)
+			break
+		}
+	}
+
+	if t == nil {
+		return nil
+	}
+
+	return t.(IFieldNameContext)
+}
+
+func (s *SelectAggregateContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
+	switch t := visitor.(type) {
+	case PlanVisitor:
+		return t.VisitSelectAggregate(s)
+
+	default:
+		return t.VisitChildren(s)
+	}
+}
+
+func (p *PlanParser) SelectItem() (localctx ISelectItemContext) {
+	localctx = NewSelectItemContext(p, p.GetParserRuleContext(), p.GetState())
+	p.EnterRule(localctx, 0, PlanParserRULE_selectItem)
+	var _la int
+
+	p.SetState(27)
+	p.GetErrorHandler().Sync(p)
+	if p.HasError() {
+		goto errorExit
+	}
+
+	switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 2, p.GetParserRuleContext()) {
+	case 1:
+		localctx = NewSelectStarContext(p, localctx)
+		p.EnterOuterAlt(localctx, 1)
+		{
+			p.SetState(16)
+			p.Match(PlanParserMUL)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 2:
+		localctx = NewSelectAggregateContext(p, localctx)
+		p.EnterOuterAlt(localctx, 2)
+		{
+			p.SetState(17)
+			p.AggregateCall()
+		}
+		p.SetState(20)
+		p.GetErrorHandler().Sync(p)
+		if p.HasError() {
+			goto errorExit
+		}
+		_la = p.GetTokenStream().LA(1)
+
+		if _la == PlanParserAS {
+			{
+				p.SetState(18)
+				p.Match(PlanParserAS)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+			{
+				p.SetState(19)
+
+				var _x = p.FieldName()
+
+				localctx.(*SelectAggregateContext).alias = _x
+			}
+
+		}
+
+	case 3:
+		localctx = NewSelectExprContext(p, localctx)
+		p.EnterOuterAlt(localctx, 3)
+		{
+			p.SetState(22)
+			p.expr(0)
+		}
+		p.SetState(25)
+		p.GetErrorHandler().Sync(p)
+		if p.HasError() {
+			goto errorExit
+		}
+		_la = p.GetTokenStream().LA(1)
+
+		if _la == PlanParserAS {
+			{
+				p.SetState(23)
+				p.Match(PlanParserAS)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+			{
+				p.SetState(24)
+
+				var _x = p.FieldName()
+
+				localctx.(*SelectExprContext).alias = _x
+			}
+
+		}
+
+	case antlr.ATNInvalidAltNumber:
+		goto errorExit
+	}
+
+errorExit:
+	if p.HasError() {
+		v := p.GetError()
+		localctx.SetException(v)
+		p.GetErrorHandler().ReportError(p, v)
+		p.GetErrorHandler().Recover(p, v)
+		p.SetError(nil)
+	}
+	p.ExitRule()
+	return localctx
+	goto errorExit // Trick to prevent compiler error if the label is not used
+}
+
+// IAggregateCallContext is an interface to support dynamic dispatch.
+type IAggregateCallContext interface {
+	antlr.ParserRuleContext
+
+	// GetParser returns the parser.
+	GetParser() antlr.Parser
+
+	// GetFunction returns the function token.
+	GetFunction() antlr.Token
+
+	// GetStar returns the star token.
+	GetStar() antlr.Token
+
+	// SetFunction sets the function token.
+	SetFunction(antlr.Token)
+
+	// SetStar sets the star token.
+	SetStar(antlr.Token)
+
+	// GetArg returns the arg rule contexts.
+	GetArg() IFieldNameContext
+
+	// SetArg sets the arg rule contexts.
+	SetArg(IFieldNameContext)
+
+	// Getter signatures
+	Identifier() antlr.TerminalNode
+	FieldName() IFieldNameContext
+	MUL() antlr.TerminalNode
+
+	// IsAggregateCallContext differentiates from other interfaces.
+	IsAggregateCallContext()
+}
+
+type AggregateCallContext struct {
+	antlr.BaseParserRuleContext
+	parser   antlr.Parser
+	function antlr.Token
+	arg      IFieldNameContext
+	star     antlr.Token
+}
+
+func NewEmptyAggregateCallContext() *AggregateCallContext {
+	var p = new(AggregateCallContext)
+	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, nil, -1)
+	p.RuleIndex = PlanParserRULE_aggregateCall
+	return p
+}
+
+func InitEmptyAggregateCallContext(p *AggregateCallContext) {
+	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, nil, -1)
+	p.RuleIndex = PlanParserRULE_aggregateCall
+}
+
+func (*AggregateCallContext) IsAggregateCallContext() {}
+
+func NewAggregateCallContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *AggregateCallContext {
+	var p = new(AggregateCallContext)
+
+	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
+
+	p.parser = parser
+	p.RuleIndex = PlanParserRULE_aggregateCall
+
+	return p
+}
+
+func (s *AggregateCallContext) GetParser() antlr.Parser { return s.parser }
+
+func (s *AggregateCallContext) GetFunction() antlr.Token { return s.function }
+
+func (s *AggregateCallContext) GetStar() antlr.Token { return s.star }
+
+func (s *AggregateCallContext) SetFunction(v antlr.Token) { s.function = v }
+
+func (s *AggregateCallContext) SetStar(v antlr.Token) { s.star = v }
+
+func (s *AggregateCallContext) GetArg() IFieldNameContext { return s.arg }
+
+func (s *AggregateCallContext) SetArg(v IFieldNameContext) { s.arg = v }
+
+func (s *AggregateCallContext) Identifier() antlr.TerminalNode {
+	return s.GetToken(PlanParserIdentifier, 0)
+}
+
+func (s *AggregateCallContext) FieldName() IFieldNameContext {
+	var t antlr.RuleContext
+	for _, ctx := range s.GetChildren() {
+		if _, ok := ctx.(IFieldNameContext); ok {
+			t = ctx.(antlr.RuleContext)
+			break
+		}
+	}
+
+	if t == nil {
+		return nil
+	}
+
+	return t.(IFieldNameContext)
+}
+
+func (s *AggregateCallContext) MUL() antlr.TerminalNode {
+	return s.GetToken(PlanParserMUL, 0)
+}
+
+func (s *AggregateCallContext) GetRuleContext() antlr.RuleContext {
+	return s
+}
+
+func (s *AggregateCallContext) ToStringTree(ruleNames []string, recog antlr.Recognizer) string {
+	return antlr.TreesStringTree(s, ruleNames, recog)
+}
+
+func (s *AggregateCallContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
+	switch t := visitor.(type) {
+	case PlanVisitor:
+		return t.VisitAggregateCall(s)
+
+	default:
+		return t.VisitChildren(s)
+	}
+}
+
+func (p *PlanParser) AggregateCall() (localctx IAggregateCallContext) {
+	localctx = NewAggregateCallContext(p, p.GetParserRuleContext(), p.GetState())
+	p.EnterRule(localctx, 2, PlanParserRULE_aggregateCall)
+	p.EnterOuterAlt(localctx, 1)
+	{
+		p.SetState(29)
+
+		var _m = p.Match(PlanParserIdentifier)
+
+		localctx.(*AggregateCallContext).function = _m
+		if p.HasError() {
+			// Recognition error - abort rule
+			goto errorExit
+		}
+	}
+	{
+		p.SetState(30)
+		p.Match(PlanParserT__0)
+		if p.HasError() {
+			// Recognition error - abort rule
+			goto errorExit
+		}
+	}
+	p.SetState(33)
+	p.GetErrorHandler().Sync(p)
+	if p.HasError() {
+		goto errorExit
+	}
+	switch p.GetTokenStream().LA(1) {
+	case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+		{
+			p.SetState(31)
+
+			var _x = p.FieldName()
+
+			localctx.(*AggregateCallContext).arg = _x
+		}
+
+	case PlanParserMUL:
+		{
+			p.SetState(32)
+
+			var _m = p.Match(PlanParserMUL)
+
+			localctx.(*AggregateCallContext).star = _m
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case PlanParserT__1:
+
+	default:
+	}
+	{
+		p.SetState(35)
+		p.Match(PlanParserT__1)
+		if p.HasError() {
+			// Recognition error - abort rule
+			goto errorExit
+		}
+	}
+
+errorExit:
+	if p.HasError() {
+		v := p.GetError()
+		localctx.SetException(v)
+		p.GetErrorHandler().ReportError(p, v)
+		p.GetErrorHandler().Recover(p, v)
+		p.SetError(nil)
+	}
+	p.ExitRule()
+	return localctx
+	goto errorExit // Trick to prevent compiler error if the label is not used
+}
 
 // IExprContext is an interface to support dynamic dispatch.
 type IExprContext interface {
@@ -3912,6 +4469,89 @@ func (s *RegexMatchContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
 	}
 }
 
+type VirtualColumnContext struct {
+	ExprContext
+	name     antlr.Token
+	argField IFieldNameContext
+	argIndex antlr.Token
+}
+
+func NewVirtualColumnContext(parser antlr.Parser, ctx antlr.ParserRuleContext) *VirtualColumnContext {
+	var p = new(VirtualColumnContext)
+
+	InitEmptyExprContext(&p.ExprContext)
+	p.parser = parser
+	p.CopyAll(ctx.(*ExprContext))
+
+	return p
+}
+
+func (s *VirtualColumnContext) GetName() antlr.Token { return s.name }
+
+func (s *VirtualColumnContext) GetArgIndex() antlr.Token { return s.argIndex }
+
+func (s *VirtualColumnContext) SetName(v antlr.Token) { s.name = v }
+
+func (s *VirtualColumnContext) SetArgIndex(v antlr.Token) { s.argIndex = v }
+
+func (s *VirtualColumnContext) GetArgField() IFieldNameContext { return s.argField }
+
+func (s *VirtualColumnContext) SetArgField(v IFieldNameContext) { s.argField = v }
+
+func (s *VirtualColumnContext) GetRuleContext() antlr.RuleContext {
+	return s
+}
+
+func (s *VirtualColumnContext) VSCORE() antlr.TerminalNode {
+	return s.GetToken(PlanParserVSCORE, 0)
+}
+
+func (s *VirtualColumnContext) VDISTANCE() antlr.TerminalNode {
+	return s.GetToken(PlanParserVDISTANCE, 0)
+}
+
+func (s *VirtualColumnContext) VRANK() antlr.TerminalNode {
+	return s.GetToken(PlanParserVRANK, 0)
+}
+
+func (s *VirtualColumnContext) VSEGID() antlr.TerminalNode {
+	return s.GetToken(PlanParserVSEGID, 0)
+}
+
+func (s *VirtualColumnContext) VSEGOFFSET() antlr.TerminalNode {
+	return s.GetToken(PlanParserVSEGOFFSET, 0)
+}
+
+func (s *VirtualColumnContext) FieldName() IFieldNameContext {
+	var t antlr.RuleContext
+	for _, ctx := range s.GetChildren() {
+		if _, ok := ctx.(IFieldNameContext); ok {
+			t = ctx.(antlr.RuleContext)
+			break
+		}
+	}
+
+	if t == nil {
+		return nil
+	}
+
+	return t.(IFieldNameContext)
+}
+
+func (s *VirtualColumnContext) IntegerConstant() antlr.TerminalNode {
+	return s.GetToken(PlanParserIntegerConstant, 0)
+}
+
+func (s *VirtualColumnContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
+	switch t := visitor.(type) {
+	case PlanVisitor:
+		return t.VisitVirtualColumn(s)
+
+	default:
+		return t.VisitChildren(s)
+	}
+}
+
 type StructSubFieldContext struct {
 	ExprContext
 }
@@ -4028,30 +4668,30 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 	localctx = NewExprContext(p, p.GetParserRuleContext(), _parentState)
 	var _prevctx IExprContext = localctx
 	var _ antlr.ParserRuleContext = _prevctx // TODO: To prevent unused variable warning.
-	_startState := 0
-	p.EnterRecursionRule(localctx, 0, PlanParserRULE_expr, _p)
+	_startState := 4
+	p.EnterRecursionRule(localctx, 4, PlanParserRULE_expr, _p)
 	var _la int
 
 	var _alt int
 
 	p.EnterOuterAlt(localctx, 1)
-	p.SetState(230)
+	p.SetState(264)
 	p.GetErrorHandler().Sync(p)
 	if p.HasError() {
 		goto errorExit
 	}
 
-	switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 13, p.GetParserRuleContext()) {
+	switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 19, p.GetParserRuleContext()) {
 	case 1:
 		localctx = NewTimestamptzCompareForwardContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 
 		{
-			p.SetState(13)
+			p.SetState(38)
 			p.FieldName()
 		}
-		p.SetState(17)
+		p.SetState(42)
 		p.GetErrorHandler().Sync(p)
 		if p.HasError() {
 			goto errorExit
@@ -4060,7 +4700,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 		if _la == PlanParserADD || _la == PlanParserSUB {
 			{
-				p.SetState(14)
+				p.SetState(39)
 
 				var _lt = p.GetTokenStream().LT(1)
 
@@ -4078,7 +4718,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 				}
 			}
 			{
-				p.SetState(15)
+				p.SetState(40)
 				p.Match(PlanParserINTERVAL)
 				if p.HasError() {
 					// Recognition error - abort rule
@@ -4086,7 +4726,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 				}
 			}
 			{
-				p.SetState(16)
+				p.SetState(41)
 
 				var _m = p.Match(PlanParserStringLiteral)
 
@@ -4099,7 +4739,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 		}
 		{
-			p.SetState(19)
+			p.SetState(44)
 
 			var _lt = p.GetTokenStream().LT(1)
 
@@ -4117,7 +4757,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(20)
+			p.SetState(45)
 			p.Match(PlanParserISO)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4125,7 +4765,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(21)
+			p.SetState(46)
 
 			var _m = p.Match(PlanParserStringLiteral)
 
@@ -4141,7 +4781,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(23)
+			p.SetState(48)
 			p.Match(PlanParserISO)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4149,7 +4789,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(24)
+			p.SetState(49)
 
 			var _m = p.Match(PlanParserStringLiteral)
 
@@ -4160,7 +4800,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(25)
+			p.SetState(50)
 
 			var _lt = p.GetTokenStream().LT(1)
 
@@ -4178,15 +4818,15 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(26)
+			p.SetState(51)
 			p.FieldName()
 		}
-		p.SetState(30)
+		p.SetState(55)
 		p.GetErrorHandler().Sync(p)
 
-		if p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 1, p.GetParserRuleContext()) == 1 {
+		if p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 5, p.GetParserRuleContext()) == 1 {
 			{
-				p.SetState(27)
+				p.SetState(52)
 
 				var _lt = p.GetTokenStream().LT(1)
 
@@ -4204,7 +4844,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 				}
 			}
 			{
-				p.SetState(28)
+				p.SetState(53)
 				p.Match(PlanParserINTERVAL)
 				if p.HasError() {
 					// Recognition error - abort rule
@@ -4212,7 +4852,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 				}
 			}
 			{
-				p.SetState(29)
+				p.SetState(54)
 
 				var _m = p.Match(PlanParserStringLiteral)
 
@@ -4232,7 +4872,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(32)
+			p.SetState(57)
 			p.Match(PlanParserIntegerConstant)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4245,7 +4885,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(33)
+			p.SetState(58)
 			p.Match(PlanParserFloatingConstant)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4258,7 +4898,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(34)
+			p.SetState(59)
 			p.Match(PlanParserBooleanConstant)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4271,7 +4911,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(35)
+			p.SetState(60)
 			p.Match(PlanParserStringLiteral)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4284,7 +4924,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(36)
+			p.SetState(61)
 			p.Match(PlanParserRawStringLiteral)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4296,22 +4936,22 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		localctx = NewIdentifierContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
-		p.SetState(39)
+		p.SetState(64)
 		p.GetErrorHandler().Sync(p)
 		if p.HasError() {
 			goto errorExit
 		}
 
 		switch p.GetTokenStream().LA(1) {
-		case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+		case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
 			{
-				p.SetState(37)
+				p.SetState(62)
 				p.FieldName()
 			}
 
 		case PlanParserMeta:
 			{
-				p.SetState(38)
+				p.SetState(63)
 				p.Match(PlanParserMeta)
 				if p.HasError() {
 					// Recognition error - abort rule
@@ -4329,7 +4969,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(41)
+			p.SetState(66)
 			p.Match(PlanParserJSONIdentifier)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4338,11 +4978,91 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 
 	case 10:
+		localctx = NewVirtualColumnContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
+			p.SetState(67)
+
+			var _lt = p.GetTokenStream().LT(1)
+
+			localctx.(*VirtualColumnContext).name = _lt
+
+			_la = p.GetTokenStream().LA(1)
+
+			if !((int64((_la-74)) & ^0x3f) == 0 && ((int64(1)<<(_la-74))&31) != 0) {
+				var _ri = p.GetErrorHandler().RecoverInline(p)
+
+				localctx.(*VirtualColumnContext).name = _ri
+			} else {
+				p.GetErrorHandler().ReportMatch(p)
+				p.Consume()
+			}
+		}
+		p.SetState(74)
+		p.GetErrorHandler().Sync(p)
+
+		if p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 8, p.GetParserRuleContext()) == 1 {
+			{
+				p.SetState(68)
+				p.Match(PlanParserT__0)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+			p.SetState(71)
+			p.GetErrorHandler().Sync(p)
+			if p.HasError() {
+				goto errorExit
+			}
+
+			switch p.GetTokenStream().LA(1) {
+			case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+				{
+					p.SetState(69)
+
+					var _x = p.FieldName()
+
+					localctx.(*VirtualColumnContext).argField = _x
+				}
+
+			case PlanParserIntegerConstant:
+				{
+					p.SetState(70)
+
+					var _m = p.Match(PlanParserIntegerConstant)
+
+					localctx.(*VirtualColumnContext).argIndex = _m
+					if p.HasError() {
+						// Recognition error - abort rule
+						goto errorExit
+					}
+				}
+
+			default:
+				p.SetError(antlr.NewNoViableAltException(p, nil, nil, nil, nil, nil))
+				goto errorExit
+			}
+			{
+				p.SetState(73)
+				p.Match(PlanParserT__1)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+
+		} else if p.HasError() { // JIM
+			goto errorExit
+		}
+
+	case 11:
 		localctx = NewStructFieldContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(42)
+			p.SetState(76)
 			p.Match(PlanParserStructFieldIdentifier)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4350,12 +5070,12 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 
-	case 11:
+	case 12:
 		localctx = NewStructIndexFieldContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(43)
+			p.SetState(77)
 			p.Match(PlanParserStructIndexFieldIdentifier)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4363,12 +5083,12 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 
-	case 12:
+	case 13:
 		localctx = NewStructSubFieldContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(44)
+			p.SetState(78)
 			p.Match(PlanParserStructSubFieldIdentifier)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4376,12 +5096,12 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 
-	case 13:
+	case 14:
 		localctx = NewTemplateVariableContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(45)
+			p.SetState(79)
 			p.Match(PlanParserLBRACE)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4389,11 +5109,11 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(46)
+			p.SetState(80)
 			p.FieldName()
 		}
 		{
-			p.SetState(47)
+			p.SetState(81)
 			p.Match(PlanParserRBRACE)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4401,12 +5121,12 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 
-	case 14:
+	case 15:
 		localctx = NewParensContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(49)
+			p.SetState(83)
 			p.Match(PlanParserT__0)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4414,90 +5134,12 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(50)
+			p.SetState(84)
 			p.expr(0)
 		}
 		{
-			p.SetState(51)
+			p.SetState(85)
 			p.Match(PlanParserT__1)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-
-	case 15:
-		localctx = NewArrayContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		{
-			p.SetState(53)
-			p.Match(PlanParserT__2)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(54)
-			p.expr(0)
-		}
-		p.SetState(59)
-		p.GetErrorHandler().Sync(p)
-		if p.HasError() {
-			goto errorExit
-		}
-		_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 3, p.GetParserRuleContext())
-		if p.HasError() {
-			goto errorExit
-		}
-		for _alt != 2 && _alt != antlr.ATNInvalidAltNumber {
-			if _alt == 1 {
-				{
-					p.SetState(55)
-					p.Match(PlanParserT__3)
-					if p.HasError() {
-						// Recognition error - abort rule
-						goto errorExit
-					}
-				}
-				{
-					p.SetState(56)
-					p.expr(0)
-				}
-
-			}
-			p.SetState(61)
-			p.GetErrorHandler().Sync(p)
-			if p.HasError() {
-				goto errorExit
-			}
-			_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 3, p.GetParserRuleContext())
-			if p.HasError() {
-				goto errorExit
-			}
-		}
-		p.SetState(63)
-		p.GetErrorHandler().Sync(p)
-		if p.HasError() {
-			goto errorExit
-		}
-		_la = p.GetTokenStream().LA(1)
-
-		if _la == PlanParserT__3 {
-			{
-				p.SetState(62)
-				p.Match(PlanParserT__3)
-				if p.HasError() {
-					// Recognition error - abort rule
-					goto errorExit
-				}
-			}
-
-		}
-		{
-			p.SetState(65)
-			p.Match(PlanParserT__4)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
@@ -4505,149 +5147,12 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 
 	case 16:
-		localctx = NewEmptyArrayContext(p, localctx)
+		localctx = NewArrayContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
-		{
-			p.SetState(67)
-			p.Match(PlanParserEmptyArray)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-
-	case 17:
-		localctx = NewExistsContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		{
-			p.SetState(68)
-			p.Match(PlanParserEXISTS)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(69)
-			p.expr(37)
-		}
-
-	case 18:
-		localctx = NewTextMatchContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		{
-			p.SetState(70)
-			p.Match(PlanParserTEXTMATCH)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(71)
-			p.Match(PlanParserT__0)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(72)
-			p.TextField()
-		}
-		{
-			p.SetState(73)
-			p.Match(PlanParserT__3)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(74)
-			p.expr(0)
-		}
-		p.SetState(77)
-		p.GetErrorHandler().Sync(p)
-		if p.HasError() {
-			goto errorExit
-		}
-		_la = p.GetTokenStream().LA(1)
-
-		if _la == PlanParserT__3 {
-			{
-				p.SetState(75)
-				p.Match(PlanParserT__3)
-				if p.HasError() {
-					// Recognition error - abort rule
-					goto errorExit
-				}
-			}
-			{
-				p.SetState(76)
-				p.TextMatchOption()
-			}
-
-		}
-		{
-			p.SetState(79)
-			p.Match(PlanParserT__1)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-
-	case 19:
-		localctx = NewTextMatchFuzzyContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		{
-			p.SetState(81)
-			p.Match(PlanParserTEXTMATCHFUZZY)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(82)
-			p.Match(PlanParserT__0)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(83)
-			p.TextField()
-		}
-		{
-			p.SetState(84)
-			p.Match(PlanParserT__3)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(85)
-			p.expr(0)
-		}
-		{
-			p.SetState(86)
-			p.Match(PlanParserT__3)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
 		{
 			p.SetState(87)
-			p.Match(PlanParserIdentifier)
+			p.Match(PlanParserT__2)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
@@ -4655,66 +5160,44 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 		{
 			p.SetState(88)
-			p.Match(PlanParserASSIGN)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(89)
-			p.Match(PlanParserIntegerConstant)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(90)
-			p.Match(PlanParserT__1)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-
-	case 20:
-		localctx = NewPhraseMatchContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		{
-			p.SetState(92)
-			p.Match(PlanParserPHRASEMATCH)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(93)
-			p.Match(PlanParserT__0)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(94)
-			p.TextField()
-		}
-		{
-			p.SetState(95)
-			p.Match(PlanParserT__3)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(96)
 			p.expr(0)
 		}
-		p.SetState(99)
+		p.SetState(93)
+		p.GetErrorHandler().Sync(p)
+		if p.HasError() {
+			goto errorExit
+		}
+		_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 9, p.GetParserRuleContext())
+		if p.HasError() {
+			goto errorExit
+		}
+		for _alt != 2 && _alt != antlr.ATNInvalidAltNumber {
+			if _alt == 1 {
+				{
+					p.SetState(89)
+					p.Match(PlanParserT__3)
+					if p.HasError() {
+						// Recognition error - abort rule
+						goto errorExit
+					}
+				}
+				{
+					p.SetState(90)
+					p.expr(0)
+				}
+
+			}
+			p.SetState(95)
+			p.GetErrorHandler().Sync(p)
+			if p.HasError() {
+				goto errorExit
+			}
+			_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 9, p.GetParserRuleContext())
+			if p.HasError() {
+				goto errorExit
+			}
+		}
+		p.SetState(97)
 		p.GetErrorHandler().Sync(p)
 		if p.HasError() {
 			goto errorExit
@@ -4723,43 +5206,61 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 		if _la == PlanParserT__3 {
 			{
-				p.SetState(97)
+				p.SetState(96)
 				p.Match(PlanParserT__3)
 				if p.HasError() {
 					// Recognition error - abort rule
 					goto errorExit
 				}
 			}
-			{
-				p.SetState(98)
-				p.expr(0)
-			}
 
 		}
 		{
-			p.SetState(101)
-			p.Match(PlanParserT__1)
+			p.SetState(99)
+			p.Match(PlanParserT__4)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
 			}
 		}
 
-	case 21:
-		localctx = NewRandomSampleContext(p, localctx)
+	case 17:
+		localctx = NewEmptyArrayContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(103)
-			p.Match(PlanParserRANDOMSAMPLE)
+			p.SetState(101)
+			p.Match(PlanParserEmptyArray)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 18:
+		localctx = NewExistsContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
+			p.SetState(102)
+			p.Match(PlanParserEXISTS)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
 			}
 		}
 		{
+			p.SetState(103)
+			p.expr(37)
+		}
+
+	case 19:
+		localctx = NewTextMatchContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
 			p.SetState(104)
-			p.Match(PlanParserT__0)
+			p.Match(PlanParserTEXTMATCH)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
@@ -4767,31 +5268,6 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 		{
 			p.SetState(105)
-			p.expr(0)
-		}
-		{
-			p.SetState(106)
-			p.Match(PlanParserT__1)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-
-	case 22:
-		localctx = NewElementFilterContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		{
-			p.SetState(108)
-			p.Match(PlanParserElementFilter)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(109)
 			p.Match(PlanParserT__0)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4799,11 +5275,11 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(110)
-			p.FieldName()
+			p.SetState(106)
+			p.TextField()
 		}
 		{
-			p.SetState(111)
+			p.SetState(107)
 			p.Match(PlanParserT__3)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4811,8 +5287,30 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(112)
+			p.SetState(108)
 			p.expr(0)
+		}
+		p.SetState(111)
+		p.GetErrorHandler().Sync(p)
+		if p.HasError() {
+			goto errorExit
+		}
+		_la = p.GetTokenStream().LA(1)
+
+		if _la == PlanParserT__3 {
+			{
+				p.SetState(109)
+				p.Match(PlanParserT__3)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+			{
+				p.SetState(110)
+				p.TextMatchOption()
+			}
+
 		}
 		{
 			p.SetState(113)
@@ -4823,26 +5321,16 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 
-	case 23:
-		localctx = NewMatchSimpleContext(p, localctx)
+	case 20:
+		localctx = NewTextMatchFuzzyContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
 			p.SetState(115)
-
-			var _lt = p.GetTokenStream().LT(1)
-
-			localctx.(*MatchSimpleContext).op = _lt
-
-			_la = p.GetTokenStream().LA(1)
-
-			if !(_la == PlanParserMATCH_ALL || _la == PlanParserMATCH_ANY) {
-				var _ri = p.GetErrorHandler().RecoverInline(p)
-
-				localctx.(*MatchSimpleContext).op = _ri
-			} else {
-				p.GetErrorHandler().ReportMatch(p)
-				p.Consume()
+			p.Match(PlanParserTEXTMATCHFUZZY)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
 			}
 		}
 		{
@@ -4855,7 +5343,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 		{
 			p.SetState(117)
-			p.FieldName()
+			p.TextField()
 		}
 		{
 			p.SetState(118)
@@ -4871,77 +5359,22 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 		{
 			p.SetState(120)
-			p.Match(PlanParserT__1)
+			p.Match(PlanParserT__3)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
 			}
 		}
-
-	case 24:
-		localctx = NewMatchThresholdContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
+		{
+			p.SetState(121)
+			p.Match(PlanParserIdentifier)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
 		{
 			p.SetState(122)
-
-			var _lt = p.GetTokenStream().LT(1)
-
-			localctx.(*MatchThresholdContext).op = _lt
-
-			_la = p.GetTokenStream().LA(1)
-
-			if !((int64(_la) & ^0x3f) == 0 && ((int64(1)<<_la)&29360128) != 0) {
-				var _ri = p.GetErrorHandler().RecoverInline(p)
-
-				localctx.(*MatchThresholdContext).op = _ri
-			} else {
-				p.GetErrorHandler().ReportMatch(p)
-				p.Consume()
-			}
-		}
-		{
-			p.SetState(123)
-			p.Match(PlanParserT__0)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(124)
-			p.FieldName()
-		}
-		{
-			p.SetState(125)
-			p.Match(PlanParserT__3)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(126)
-			p.expr(0)
-		}
-		{
-			p.SetState(127)
-			p.Match(PlanParserT__3)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(128)
-			p.Match(PlanParserTHRESHOLD)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(129)
 			p.Match(PlanParserASSIGN)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4949,7 +5382,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(130)
+			p.SetState(123)
 			p.Match(PlanParserIntegerConstant)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4957,7 +5390,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(131)
+			p.SetState(124)
 			p.Match(PlanParserT__1)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -4965,50 +5398,20 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 
-	case 25:
-		localctx = NewUnaryContext(p, localctx)
+	case 21:
+		localctx = NewPhraseMatchContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(133)
-
-			var _lt = p.GetTokenStream().LT(1)
-
-			localctx.(*UnaryContext).op = _lt
-
-			_la = p.GetTokenStream().LA(1)
-
-			if !((int64(_la) & ^0x3f) == 0 && ((int64(1)<<_la)&422225349967872) != 0) {
-				var _ri = p.GetErrorHandler().RecoverInline(p)
-
-				localctx.(*UnaryContext).op = _ri
-			} else {
-				p.GetErrorHandler().ReportMatch(p)
-				p.Consume()
+			p.SetState(126)
+			p.Match(PlanParserPHRASEMATCH)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
 			}
 		}
 		{
-			p.SetState(134)
-			p.expr(25)
-		}
-
-	case 26:
-		localctx = NewJSONContainsContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		{
-			p.SetState(135)
-			_la = p.GetTokenStream().LA(1)
-
-			if !(_la == PlanParserJSONContains || _la == PlanParserArrayContains) {
-				p.GetErrorHandler().RecoverInline(p)
-			} else {
-				p.GetErrorHandler().ReportMatch(p)
-				p.Consume()
-			}
-		}
-		{
-			p.SetState(136)
+			p.SetState(127)
 			p.Match(PlanParserT__0)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -5016,12 +5419,67 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(137)
+			p.SetState(128)
+			p.TextField()
+		}
+		{
+			p.SetState(129)
+			p.Match(PlanParserT__3)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(130)
 			p.expr(0)
+		}
+		p.SetState(133)
+		p.GetErrorHandler().Sync(p)
+		if p.HasError() {
+			goto errorExit
+		}
+		_la = p.GetTokenStream().LA(1)
+
+		if _la == PlanParserT__3 {
+			{
+				p.SetState(131)
+				p.Match(PlanParserT__3)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+			{
+				p.SetState(132)
+				p.expr(0)
+			}
+
+		}
+		{
+			p.SetState(135)
+			p.Match(PlanParserT__1)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 22:
+		localctx = NewRandomSampleContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
+			p.SetState(137)
+			p.Match(PlanParserRANDOMSAMPLE)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
 		}
 		{
 			p.SetState(138)
-			p.Match(PlanParserT__3)
+			p.Match(PlanParserT__0)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
@@ -5040,19 +5498,16 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 
-	case 27:
-		localctx = NewJSONContainsAllContext(p, localctx)
+	case 23:
+		localctx = NewElementFilterContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
 			p.SetState(142)
-			_la = p.GetTokenStream().LA(1)
-
-			if !(_la == PlanParserJSONContainsAll || _la == PlanParserArrayContainsAll) {
-				p.GetErrorHandler().RecoverInline(p)
-			} else {
-				p.GetErrorHandler().ReportMatch(p)
-				p.Consume()
+			p.Match(PlanParserElementFilter)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
 			}
 		}
 		{
@@ -5065,7 +5520,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 		{
 			p.SetState(144)
-			p.expr(0)
+			p.FieldName()
 		}
 		{
 			p.SetState(145)
@@ -5088,16 +5543,23 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 
-	case 28:
-		localctx = NewJSONContainsAnyContext(p, localctx)
+	case 24:
+		localctx = NewMatchSimpleContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
 			p.SetState(149)
+
+			var _lt = p.GetTokenStream().LT(1)
+
+			localctx.(*MatchSimpleContext).op = _lt
+
 			_la = p.GetTokenStream().LA(1)
 
-			if !(_la == PlanParserJSONContainsAny || _la == PlanParserArrayContainsAny) {
-				p.GetErrorHandler().RecoverInline(p)
+			if !(_la == PlanParserMATCH_ALL || _la == PlanParserMATCH_ANY) {
+				var _ri = p.GetErrorHandler().RecoverInline(p)
+
+				localctx.(*MatchSimpleContext).op = _ri
 			} else {
 				p.GetErrorHandler().ReportMatch(p)
 				p.Consume()
@@ -5113,7 +5575,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 		{
 			p.SetState(151)
-			p.expr(0)
+			p.FieldName()
 		}
 		{
 			p.SetState(152)
@@ -5136,8 +5598,8 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 
-	case 29:
-		localctx = NewSpatialBinaryContext(p, localctx)
+	case 25:
+		localctx = NewMatchThresholdContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
@@ -5145,14 +5607,14 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 			var _lt = p.GetTokenStream().LT(1)
 
-			localctx.(*SpatialBinaryContext).op = _lt
+			localctx.(*MatchThresholdContext).op = _lt
 
 			_la = p.GetTokenStream().LA(1)
 
-			if !((int64((_la-59)) & ^0x3f) == 0 && ((int64(1)<<(_la-59))&127) != 0) {
+			if !((int64(_la) & ^0x3f) == 0 && ((int64(1)<<_la)&29360128) != 0) {
 				var _ri = p.GetErrorHandler().RecoverInline(p)
 
-				localctx.(*SpatialBinaryContext).op = _ri
+				localctx.(*MatchThresholdContext).op = _ri
 			} else {
 				p.GetErrorHandler().ReportMatch(p)
 				p.Consume()
@@ -5184,6 +5646,209 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 		{
 			p.SetState(161)
+			p.Match(PlanParserT__3)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(162)
+			p.Match(PlanParserTHRESHOLD)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(163)
+			p.Match(PlanParserASSIGN)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(164)
+			p.Match(PlanParserIntegerConstant)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(165)
+			p.Match(PlanParserT__1)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 26:
+		localctx = NewUnaryContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
+			p.SetState(167)
+
+			var _lt = p.GetTokenStream().LT(1)
+
+			localctx.(*UnaryContext).op = _lt
+
+			_la = p.GetTokenStream().LA(1)
+
+			if !((int64(_la) & ^0x3f) == 0 && ((int64(1)<<_la)&844450699935744) != 0) {
+				var _ri = p.GetErrorHandler().RecoverInline(p)
+
+				localctx.(*UnaryContext).op = _ri
+			} else {
+				p.GetErrorHandler().ReportMatch(p)
+				p.Consume()
+			}
+		}
+		{
+			p.SetState(168)
+			p.expr(25)
+		}
+
+	case 27:
+		localctx = NewJSONContainsContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
+			p.SetState(169)
+			_la = p.GetTokenStream().LA(1)
+
+			if !(_la == PlanParserJSONContains || _la == PlanParserArrayContains) {
+				p.GetErrorHandler().RecoverInline(p)
+			} else {
+				p.GetErrorHandler().ReportMatch(p)
+				p.Consume()
+			}
+		}
+		{
+			p.SetState(170)
+			p.Match(PlanParserT__0)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(171)
+			p.expr(0)
+		}
+		{
+			p.SetState(172)
+			p.Match(PlanParserT__3)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(173)
+			p.expr(0)
+		}
+		{
+			p.SetState(174)
+			p.Match(PlanParserT__1)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 28:
+		localctx = NewJSONContainsAllContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
+			p.SetState(176)
+			_la = p.GetTokenStream().LA(1)
+
+			if !(_la == PlanParserJSONContainsAll || _la == PlanParserArrayContainsAll) {
+				p.GetErrorHandler().RecoverInline(p)
+			} else {
+				p.GetErrorHandler().ReportMatch(p)
+				p.Consume()
+			}
+		}
+		{
+			p.SetState(177)
+			p.Match(PlanParserT__0)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(178)
+			p.expr(0)
+		}
+		{
+			p.SetState(179)
+			p.Match(PlanParserT__3)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(180)
+			p.expr(0)
+		}
+		{
+			p.SetState(181)
+			p.Match(PlanParserT__1)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 29:
+		localctx = NewJSONContainsAnyContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
+			p.SetState(183)
+			_la = p.GetTokenStream().LA(1)
+
+			if !(_la == PlanParserJSONContainsAny || _la == PlanParserArrayContainsAny) {
+				p.GetErrorHandler().RecoverInline(p)
+			} else {
+				p.GetErrorHandler().ReportMatch(p)
+				p.Consume()
+			}
+		}
+		{
+			p.SetState(184)
+			p.Match(PlanParserT__0)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(185)
+			p.expr(0)
+		}
+		{
+			p.SetState(186)
+			p.Match(PlanParserT__3)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(187)
+			p.expr(0)
+		}
+		{
+			p.SetState(188)
 			p.Match(PlanParserT__1)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -5192,19 +5857,29 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 
 	case 30:
-		localctx = NewSTDWithinContext(p, localctx)
+		localctx = NewSpatialBinaryContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(163)
-			p.Match(PlanParserSTDWithin)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
+			p.SetState(190)
+
+			var _lt = p.GetTokenStream().LT(1)
+
+			localctx.(*SpatialBinaryContext).op = _lt
+
+			_la = p.GetTokenStream().LA(1)
+
+			if !((int64((_la-60)) & ^0x3f) == 0 && ((int64(1)<<(_la-60))&127) != 0) {
+				var _ri = p.GetErrorHandler().RecoverInline(p)
+
+				localctx.(*SpatialBinaryContext).op = _ri
+			} else {
+				p.GetErrorHandler().ReportMatch(p)
+				p.Consume()
 			}
 		}
 		{
-			p.SetState(164)
+			p.SetState(191)
 			p.Match(PlanParserT__0)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -5212,11 +5887,11 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(165)
+			p.SetState(192)
 			p.FieldName()
 		}
 		{
-			p.SetState(166)
+			p.SetState(193)
 			p.Match(PlanParserT__3)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -5224,23 +5899,11 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(167)
+			p.SetState(194)
 			p.expr(0)
 		}
 		{
-			p.SetState(168)
-			p.Match(PlanParserT__3)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(169)
-			p.expr(0)
-		}
-		{
-			p.SetState(170)
+			p.SetState(195)
 			p.Match(PlanParserT__1)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -5249,19 +5912,19 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 
 	case 31:
-		localctx = NewSTIsValidContext(p, localctx)
+		localctx = NewSTDWithinContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(172)
-			p.Match(PlanParserSTIsValid)
+			p.SetState(197)
+			p.Match(PlanParserSTDWithin)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
 			}
 		}
 		{
-			p.SetState(173)
+			p.SetState(198)
 			p.Match(PlanParserT__0)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -5269,11 +5932,35 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(174)
+			p.SetState(199)
 			p.FieldName()
 		}
 		{
-			p.SetState(175)
+			p.SetState(200)
+			p.Match(PlanParserT__3)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(201)
+			p.expr(0)
+		}
+		{
+			p.SetState(202)
+			p.Match(PlanParserT__3)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(203)
+			p.expr(0)
+		}
+		{
+			p.SetState(204)
 			p.Match(PlanParserT__1)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -5282,11 +5969,44 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 
 	case 32:
+		localctx = NewSTIsValidContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
+			p.SetState(206)
+			p.Match(PlanParserSTIsValid)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(207)
+			p.Match(PlanParserT__0)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(208)
+			p.FieldName()
+		}
+		{
+			p.SetState(209)
+			p.Match(PlanParserT__1)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 33:
 		localctx = NewArrayLengthContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
 		{
-			p.SetState(177)
+			p.SetState(211)
 			p.Match(PlanParserArrayLength)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -5294,29 +6014,29 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 		}
 		{
-			p.SetState(178)
+			p.SetState(212)
 			p.Match(PlanParserT__0)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
 			}
 		}
-		p.SetState(184)
+		p.SetState(218)
 		p.GetErrorHandler().Sync(p)
 		if p.HasError() {
 			goto errorExit
 		}
 
 		switch p.GetTokenStream().LA(1) {
-		case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+		case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
 			{
-				p.SetState(179)
+				p.SetState(213)
 				p.FieldName()
 			}
 
 		case PlanParserJSONIdentifier:
 			{
-				p.SetState(180)
+				p.SetState(214)
 				p.Match(PlanParserJSONIdentifier)
 				if p.HasError() {
 					// Recognition error - abort rule
@@ -5326,7 +6046,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 		case PlanParserStructFieldIdentifier:
 			{
-				p.SetState(181)
+				p.SetState(215)
 				p.Match(PlanParserStructFieldIdentifier)
 				if p.HasError() {
 					// Recognition error - abort rule
@@ -5336,253 +6056,8 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 		case PlanParserStructSubFieldIdentifier:
 			{
-				p.SetState(182)
-				p.Match(PlanParserStructSubFieldIdentifier)
-				if p.HasError() {
-					// Recognition error - abort rule
-					goto errorExit
-				}
-			}
-
-		case PlanParserStructIndexFieldIdentifier:
-			{
-				p.SetState(183)
-				p.Match(PlanParserStructIndexFieldIdentifier)
-				if p.HasError() {
-					// Recognition error - abort rule
-					goto errorExit
-				}
-			}
-
-		default:
-			p.SetError(antlr.NewNoViableAltException(p, nil, nil, nil, nil, nil))
-			goto errorExit
-		}
-		{
-			p.SetState(186)
-			p.Match(PlanParserT__1)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-
-	case 33:
-		localctx = NewMembershipMatchWithOptionContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		{
-			p.SetState(187)
-
-			var _m = p.Match(PlanParserIdentifier)
-
-			localctx.(*MembershipMatchWithOptionContext).function = _m
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(188)
-			p.Match(PlanParserT__0)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(189)
-
-			var _x = p.FieldReference()
-
-			localctx.(*MembershipMatchWithOptionContext).field = _x
-		}
-		{
-			p.SetState(190)
-			p.Match(PlanParserT__3)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(191)
-			p.expr(0)
-		}
-		{
-			p.SetState(192)
-			p.Match(PlanParserT__3)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(193)
-
-			var _m = p.Match(PlanParserIdentifier)
-
-			localctx.(*MembershipMatchWithOptionContext).option = _m
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(194)
-			p.Match(PlanParserASSIGN)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(195)
-
-			var _m = p.Match(PlanParserIdentifier)
-
-			localctx.(*MembershipMatchWithOptionContext).kind = _m
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(196)
-			p.Match(PlanParserT__1)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-
-	case 34:
-		localctx = NewCallContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		{
-			p.SetState(198)
-			p.Match(PlanParserIdentifier)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		{
-			p.SetState(199)
-			p.Match(PlanParserT__0)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-		p.SetState(211)
-		p.GetErrorHandler().Sync(p)
-		if p.HasError() {
-			goto errorExit
-		}
-		_la = p.GetTokenStream().LA(1)
-
-		if ((int64(_la) & ^0x3f) == 0 && ((int64(1)<<_la)&-703674020036534) != 0) || ((int64((_la-64)) & ^0x3f) == 0 && ((int64(1)<<(_la-64))&32767) != 0) {
-			{
-				p.SetState(200)
-				p.expr(0)
-			}
-			p.SetState(205)
-			p.GetErrorHandler().Sync(p)
-			if p.HasError() {
-				goto errorExit
-			}
-			_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 8, p.GetParserRuleContext())
-			if p.HasError() {
-				goto errorExit
-			}
-			for _alt != 2 && _alt != antlr.ATNInvalidAltNumber {
-				if _alt == 1 {
-					{
-						p.SetState(201)
-						p.Match(PlanParserT__3)
-						if p.HasError() {
-							// Recognition error - abort rule
-							goto errorExit
-						}
-					}
-					{
-						p.SetState(202)
-						p.expr(0)
-					}
-
-				}
-				p.SetState(207)
-				p.GetErrorHandler().Sync(p)
-				if p.HasError() {
-					goto errorExit
-				}
-				_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 8, p.GetParserRuleContext())
-				if p.HasError() {
-					goto errorExit
-				}
-			}
-			p.SetState(209)
-			p.GetErrorHandler().Sync(p)
-			if p.HasError() {
-				goto errorExit
-			}
-			_la = p.GetTokenStream().LA(1)
-
-			if _la == PlanParserT__3 {
-				{
-					p.SetState(208)
-					p.Match(PlanParserT__3)
-					if p.HasError() {
-						// Recognition error - abort rule
-						goto errorExit
-					}
-				}
-
-			}
-
-		}
-		{
-			p.SetState(213)
-			p.Match(PlanParserT__1)
-			if p.HasError() {
-				// Recognition error - abort rule
-				goto errorExit
-			}
-		}
-
-	case 35:
-		localctx = NewIsNullContext(p, localctx)
-		p.SetParserRuleContext(localctx)
-		_prevctx = localctx
-		p.SetState(219)
-		p.GetErrorHandler().Sync(p)
-		if p.HasError() {
-			goto errorExit
-		}
-
-		switch p.GetTokenStream().LA(1) {
-		case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
-			{
-				p.SetState(214)
-				p.FieldName()
-			}
-
-		case PlanParserJSONIdentifier:
-			{
-				p.SetState(215)
-				p.Match(PlanParserJSONIdentifier)
-				if p.HasError() {
-					// Recognition error - abort rule
-					goto errorExit
-				}
-			}
-
-		case PlanParserStructFieldIdentifier:
-			{
 				p.SetState(216)
-				p.Match(PlanParserStructFieldIdentifier)
+				p.Match(PlanParserStructSubFieldIdentifier)
 				if p.HasError() {
 					// Recognition error - abort rule
 					goto errorExit
@@ -5599,23 +6074,198 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 				}
 			}
 
-		case PlanParserStructSubFieldIdentifier:
-			{
-				p.SetState(218)
-				p.Match(PlanParserStructSubFieldIdentifier)
-				if p.HasError() {
-					// Recognition error - abort rule
-					goto errorExit
-				}
-			}
-
 		default:
 			p.SetError(antlr.NewNoViableAltException(p, nil, nil, nil, nil, nil))
 			goto errorExit
 		}
 		{
+			p.SetState(220)
+			p.Match(PlanParserT__1)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 34:
+		localctx = NewMembershipMatchWithOptionContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
 			p.SetState(221)
-			p.Match(PlanParserISNULL)
+
+			var _m = p.Match(PlanParserIdentifier)
+
+			localctx.(*MembershipMatchWithOptionContext).function = _m
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(222)
+			p.Match(PlanParserT__0)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(223)
+
+			var _x = p.FieldReference()
+
+			localctx.(*MembershipMatchWithOptionContext).field = _x
+		}
+		{
+			p.SetState(224)
+			p.Match(PlanParserT__3)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(225)
+			p.expr(0)
+		}
+		{
+			p.SetState(226)
+			p.Match(PlanParserT__3)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(227)
+
+			var _m = p.Match(PlanParserIdentifier)
+
+			localctx.(*MembershipMatchWithOptionContext).option = _m
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(228)
+			p.Match(PlanParserASSIGN)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(229)
+
+			var _m = p.Match(PlanParserIdentifier)
+
+			localctx.(*MembershipMatchWithOptionContext).kind = _m
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(230)
+			p.Match(PlanParserT__1)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 35:
+		localctx = NewCallContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		{
+			p.SetState(232)
+			p.Match(PlanParserIdentifier)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		{
+			p.SetState(233)
+			p.Match(PlanParserT__0)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+		p.SetState(245)
+		p.GetErrorHandler().Sync(p)
+		if p.HasError() {
+			goto errorExit
+		}
+		_la = p.GetTokenStream().LA(1)
+
+		if ((int64(_la) & ^0x3f) == 0 && ((int64(1)<<_la)&-1407348040040374) != 0) || ((int64((_la-64)) & ^0x3f) == 0 && ((int64(1)<<(_la-64))&2097151) != 0) {
+			{
+				p.SetState(234)
+				p.expr(0)
+			}
+			p.SetState(239)
+			p.GetErrorHandler().Sync(p)
+			if p.HasError() {
+				goto errorExit
+			}
+			_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 14, p.GetParserRuleContext())
+			if p.HasError() {
+				goto errorExit
+			}
+			for _alt != 2 && _alt != antlr.ATNInvalidAltNumber {
+				if _alt == 1 {
+					{
+						p.SetState(235)
+						p.Match(PlanParserT__3)
+						if p.HasError() {
+							// Recognition error - abort rule
+							goto errorExit
+						}
+					}
+					{
+						p.SetState(236)
+						p.expr(0)
+					}
+
+				}
+				p.SetState(241)
+				p.GetErrorHandler().Sync(p)
+				if p.HasError() {
+					goto errorExit
+				}
+				_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 14, p.GetParserRuleContext())
+				if p.HasError() {
+					goto errorExit
+				}
+			}
+			p.SetState(243)
+			p.GetErrorHandler().Sync(p)
+			if p.HasError() {
+				goto errorExit
+			}
+			_la = p.GetTokenStream().LA(1)
+
+			if _la == PlanParserT__3 {
+				{
+					p.SetState(242)
+					p.Match(PlanParserT__3)
+					if p.HasError() {
+						// Recognition error - abort rule
+						goto errorExit
+					}
+				}
+
+			}
+
+		}
+		{
+			p.SetState(247)
+			p.Match(PlanParserT__1)
 			if p.HasError() {
 				// Recognition error - abort rule
 				goto errorExit
@@ -5623,25 +6273,25 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		}
 
 	case 36:
-		localctx = NewIsNotNullContext(p, localctx)
+		localctx = NewIsNullContext(p, localctx)
 		p.SetParserRuleContext(localctx)
 		_prevctx = localctx
-		p.SetState(227)
+		p.SetState(253)
 		p.GetErrorHandler().Sync(p)
 		if p.HasError() {
 			goto errorExit
 		}
 
 		switch p.GetTokenStream().LA(1) {
-		case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+		case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
 			{
-				p.SetState(222)
+				p.SetState(248)
 				p.FieldName()
 			}
 
 		case PlanParserJSONIdentifier:
 			{
-				p.SetState(223)
+				p.SetState(249)
 				p.Match(PlanParserJSONIdentifier)
 				if p.HasError() {
 					// Recognition error - abort rule
@@ -5651,7 +6301,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 		case PlanParserStructFieldIdentifier:
 			{
-				p.SetState(224)
+				p.SetState(250)
 				p.Match(PlanParserStructFieldIdentifier)
 				if p.HasError() {
 					// Recognition error - abort rule
@@ -5661,7 +6311,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 		case PlanParserStructIndexFieldIdentifier:
 			{
-				p.SetState(225)
+				p.SetState(251)
 				p.Match(PlanParserStructIndexFieldIdentifier)
 				if p.HasError() {
 					// Recognition error - abort rule
@@ -5671,7 +6321,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 		case PlanParserStructSubFieldIdentifier:
 			{
-				p.SetState(226)
+				p.SetState(252)
 				p.Match(PlanParserStructSubFieldIdentifier)
 				if p.HasError() {
 					// Recognition error - abort rule
@@ -5684,7 +6334,77 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			goto errorExit
 		}
 		{
-			p.SetState(229)
+			p.SetState(255)
+			p.Match(PlanParserISNULL)
+			if p.HasError() {
+				// Recognition error - abort rule
+				goto errorExit
+			}
+		}
+
+	case 37:
+		localctx = NewIsNotNullContext(p, localctx)
+		p.SetParserRuleContext(localctx)
+		_prevctx = localctx
+		p.SetState(261)
+		p.GetErrorHandler().Sync(p)
+		if p.HasError() {
+			goto errorExit
+		}
+
+		switch p.GetTokenStream().LA(1) {
+		case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+			{
+				p.SetState(256)
+				p.FieldName()
+			}
+
+		case PlanParserJSONIdentifier:
+			{
+				p.SetState(257)
+				p.Match(PlanParserJSONIdentifier)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+
+		case PlanParserStructFieldIdentifier:
+			{
+				p.SetState(258)
+				p.Match(PlanParserStructFieldIdentifier)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+
+		case PlanParserStructIndexFieldIdentifier:
+			{
+				p.SetState(259)
+				p.Match(PlanParserStructIndexFieldIdentifier)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+
+		case PlanParserStructSubFieldIdentifier:
+			{
+				p.SetState(260)
+				p.Match(PlanParserStructSubFieldIdentifier)
+				if p.HasError() {
+					// Recognition error - abort rule
+					goto errorExit
+				}
+			}
+
+		default:
+			p.SetError(antlr.NewNoViableAltException(p, nil, nil, nil, nil, nil))
+			goto errorExit
+		}
+		{
+			p.SetState(263)
 			p.Match(PlanParserISNOTNULL)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -5696,12 +6416,12 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 		goto errorExit
 	}
 	p.GetParserRuleContext().SetStop(p.GetTokenStream().LT(-1))
-	p.SetState(302)
+	p.SetState(336)
 	p.GetErrorHandler().Sync(p)
 	if p.HasError() {
 		goto errorExit
 	}
-	_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 18, p.GetParserRuleContext())
+	_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 24, p.GetParserRuleContext())
 	if p.HasError() {
 		goto errorExit
 	}
@@ -5711,24 +6431,24 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 				p.TriggerExitRuleEvent()
 			}
 			_prevctx = localctx
-			p.SetState(300)
+			p.SetState(334)
 			p.GetErrorHandler().Sync(p)
 			if p.HasError() {
 				goto errorExit
 			}
 
-			switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 17, p.GetParserRuleContext()) {
+			switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 23, p.GetParserRuleContext()) {
 			case 1:
 				localctx = NewLikeContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(232)
+				p.SetState(266)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 36)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 36)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(233)
+					p.SetState(267)
 					p.Match(PlanParserLIKE)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -5736,21 +6456,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(234)
+					p.SetState(268)
 					p.expr(37)
 				}
 
 			case 2:
 				localctx = NewRegexMatchContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(235)
+				p.SetState(269)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 35)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 35)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(236)
+					p.SetState(270)
 					p.Match(PlanParserREGEXMATCH)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -5758,21 +6478,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(237)
+					p.SetState(271)
 					p.expr(36)
 				}
 
 			case 3:
 				localctx = NewRegexNotMatchContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(238)
+				p.SetState(272)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 34)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 34)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(239)
+					p.SetState(273)
 					p.Match(PlanParserREGEXNOTMATCH)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -5780,21 +6500,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(240)
+					p.SetState(274)
 					p.expr(35)
 				}
 
 			case 4:
 				localctx = NewPowerContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(241)
+				p.SetState(275)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 26)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 26)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(242)
+					p.SetState(276)
 					p.Match(PlanParserPOW)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -5802,21 +6522,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(243)
+					p.SetState(277)
 					p.expr(27)
 				}
 
 			case 5:
 				localctx = NewMulDivModContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(244)
+				p.SetState(278)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 24)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 24)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(245)
+					p.SetState(279)
 
 					var _lt = p.GetTokenStream().LT(1)
 
@@ -5824,7 +6544,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 					_la = p.GetTokenStream().LA(1)
 
-					if !((int64(_la) & ^0x3f) == 0 && ((int64(1)<<_la)&120259084288) != 0) {
+					if !((int64(_la) & ^0x3f) == 0 && ((int64(1)<<_la)&240518168576) != 0) {
 						var _ri = p.GetErrorHandler().RecoverInline(p)
 
 						localctx.(*MulDivModContext).op = _ri
@@ -5834,21 +6554,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(246)
+					p.SetState(280)
 					p.expr(25)
 				}
 
 			case 6:
 				localctx = NewAddSubContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(247)
+				p.SetState(281)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 23)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 23)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(248)
+					p.SetState(282)
 
 					var _lt = p.GetTokenStream().LT(1)
 
@@ -5866,21 +6586,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(249)
+					p.SetState(283)
 					p.expr(24)
 				}
 
 			case 7:
 				localctx = NewShiftContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(250)
+				p.SetState(284)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 22)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 22)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(251)
+					p.SetState(285)
 
 					var _lt = p.GetTokenStream().LT(1)
 
@@ -5898,20 +6618,20 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(252)
+					p.SetState(286)
 					p.expr(23)
 				}
 
 			case 8:
 				localctx = NewTermContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(253)
+				p.SetState(287)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 21)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 21)", ""))
 					goto errorExit
 				}
-				p.SetState(255)
+				p.SetState(289)
 				p.GetErrorHandler().Sync(p)
 				if p.HasError() {
 					goto errorExit
@@ -5920,7 +6640,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 				if _la == PlanParserNOT {
 					{
-						p.SetState(254)
+						p.SetState(288)
 
 						var _m = p.Match(PlanParserNOT)
 
@@ -5933,7 +6653,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 				}
 				{
-					p.SetState(257)
+					p.SetState(291)
 					p.Match(PlanParserIN)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -5941,21 +6661,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(258)
+					p.SetState(292)
 					p.expr(22)
 				}
 
 			case 9:
 				localctx = NewRangeContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(259)
+				p.SetState(293)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 11)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 11)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(260)
+					p.SetState(294)
 
 					var _lt = p.GetTokenStream().LT(1)
 
@@ -5972,22 +6692,22 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 						p.Consume()
 					}
 				}
-				p.SetState(265)
+				p.SetState(299)
 				p.GetErrorHandler().Sync(p)
 				if p.HasError() {
 					goto errorExit
 				}
 
 				switch p.GetTokenStream().LA(1) {
-				case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+				case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
 					{
-						p.SetState(261)
+						p.SetState(295)
 						p.FieldName()
 					}
 
 				case PlanParserJSONIdentifier:
 					{
-						p.SetState(262)
+						p.SetState(296)
 						p.Match(PlanParserJSONIdentifier)
 						if p.HasError() {
 							// Recognition error - abort rule
@@ -5997,7 +6717,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 				case PlanParserStructSubFieldIdentifier:
 					{
-						p.SetState(263)
+						p.SetState(297)
 						p.Match(PlanParserStructSubFieldIdentifier)
 						if p.HasError() {
 							// Recognition error - abort rule
@@ -6007,7 +6727,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 				case PlanParserStructIndexFieldIdentifier:
 					{
-						p.SetState(264)
+						p.SetState(298)
 						p.Match(PlanParserStructIndexFieldIdentifier)
 						if p.HasError() {
 							// Recognition error - abort rule
@@ -6020,7 +6740,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					goto errorExit
 				}
 				{
-					p.SetState(267)
+					p.SetState(301)
 
 					var _lt = p.GetTokenStream().LT(1)
 
@@ -6038,21 +6758,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(268)
+					p.SetState(302)
 					p.expr(12)
 				}
 
 			case 10:
 				localctx = NewReverseRangeContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(269)
+				p.SetState(303)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 10)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 10)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(270)
+					p.SetState(304)
 
 					var _lt = p.GetTokenStream().LT(1)
 
@@ -6069,22 +6789,22 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 						p.Consume()
 					}
 				}
-				p.SetState(275)
+				p.SetState(309)
 				p.GetErrorHandler().Sync(p)
 				if p.HasError() {
 					goto errorExit
 				}
 
 				switch p.GetTokenStream().LA(1) {
-				case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+				case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
 					{
-						p.SetState(271)
+						p.SetState(305)
 						p.FieldName()
 					}
 
 				case PlanParserJSONIdentifier:
 					{
-						p.SetState(272)
+						p.SetState(306)
 						p.Match(PlanParserJSONIdentifier)
 						if p.HasError() {
 							// Recognition error - abort rule
@@ -6094,7 +6814,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 				case PlanParserStructSubFieldIdentifier:
 					{
-						p.SetState(273)
+						p.SetState(307)
 						p.Match(PlanParserStructSubFieldIdentifier)
 						if p.HasError() {
 							// Recognition error - abort rule
@@ -6104,7 +6824,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 
 				case PlanParserStructIndexFieldIdentifier:
 					{
-						p.SetState(274)
+						p.SetState(308)
 						p.Match(PlanParserStructIndexFieldIdentifier)
 						if p.HasError() {
 							// Recognition error - abort rule
@@ -6117,7 +6837,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					goto errorExit
 				}
 				{
-					p.SetState(277)
+					p.SetState(311)
 
 					var _lt = p.GetTokenStream().LT(1)
 
@@ -6135,21 +6855,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(278)
+					p.SetState(312)
 					p.expr(11)
 				}
 
 			case 11:
 				localctx = NewRelationalContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(279)
+				p.SetState(313)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 9)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 9)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(280)
+					p.SetState(314)
 
 					var _lt = p.GetTokenStream().LT(1)
 
@@ -6167,21 +6887,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(281)
+					p.SetState(315)
 					p.expr(10)
 				}
 
 			case 12:
 				localctx = NewEqualityContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(282)
+				p.SetState(316)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 8)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 8)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(283)
+					p.SetState(317)
 
 					var _lt = p.GetTokenStream().LT(1)
 
@@ -6199,21 +6919,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(284)
+					p.SetState(318)
 					p.expr(9)
 				}
 
 			case 13:
 				localctx = NewBitAndContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(285)
+				p.SetState(319)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 7)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 7)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(286)
+					p.SetState(320)
 					p.Match(PlanParserBAND)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -6221,21 +6941,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(287)
+					p.SetState(321)
 					p.expr(8)
 				}
 
 			case 14:
 				localctx = NewBitXorContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(288)
+				p.SetState(322)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 6)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 6)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(289)
+					p.SetState(323)
 					p.Match(PlanParserBXOR)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -6243,21 +6963,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(290)
+					p.SetState(324)
 					p.expr(7)
 				}
 
 			case 15:
 				localctx = NewBitOrContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(291)
+				p.SetState(325)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 5)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 5)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(292)
+					p.SetState(326)
 					p.Match(PlanParserBOR)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -6265,21 +6985,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(293)
+					p.SetState(327)
 					p.expr(6)
 				}
 
 			case 16:
 				localctx = NewLogicalAndContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(294)
+				p.SetState(328)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 4)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 4)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(295)
+					p.SetState(329)
 					p.Match(PlanParserAND)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -6287,21 +7007,21 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(296)
+					p.SetState(330)
 					p.expr(5)
 				}
 
 			case 17:
 				localctx = NewLogicalOrContext(p, NewExprContext(p, _parentctx, _parentState))
 				p.PushNewRecursionContext(localctx, _startState, PlanParserRULE_expr)
-				p.SetState(297)
+				p.SetState(331)
 
 				if !(p.Precpred(p.GetParserRuleContext(), 3)) {
 					p.SetError(antlr.NewFailedPredicateException(p, "p.Precpred(p.GetParserRuleContext(), 3)", ""))
 					goto errorExit
 				}
 				{
-					p.SetState(298)
+					p.SetState(332)
 					p.Match(PlanParserOR)
 					if p.HasError() {
 						// Recognition error - abort rule
@@ -6309,7 +7029,7 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 					}
 				}
 				{
-					p.SetState(299)
+					p.SetState(333)
 					p.expr(4)
 				}
 
@@ -6318,12 +7038,12 @@ func (p *PlanParser) expr(_p int) (localctx IExprContext) {
 			}
 
 		}
-		p.SetState(304)
+		p.SetState(338)
 		p.GetErrorHandler().Sync(p)
 		if p.HasError() {
 			goto errorExit
 		}
-		_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 18, p.GetParserRuleContext())
+		_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 24, p.GetParserRuleContext())
 		if p.HasError() {
 			goto errorExit
 		}
@@ -6351,6 +7071,7 @@ type IFieldNameContext interface {
 
 	// Getter signatures
 	Identifier() antlr.TerminalNode
+	AS() antlr.TerminalNode
 	ISO() antlr.TerminalNode
 	INTERVAL() antlr.TerminalNode
 	MINIMUM_SHOULD_MATCH() antlr.TerminalNode
@@ -6410,6 +7131,10 @@ func (s *FieldNameContext) GetParser() antlr.Parser { return s.parser }
 
 func (s *FieldNameContext) Identifier() antlr.TerminalNode {
 	return s.GetToken(PlanParserIdentifier, 0)
+}
+
+func (s *FieldNameContext) AS() antlr.TerminalNode {
+	return s.GetToken(PlanParserAS, 0)
 }
 
 func (s *FieldNameContext) ISO() antlr.TerminalNode {
@@ -6512,15 +7237,15 @@ func (s *FieldNameContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
 
 func (p *PlanParser) FieldName() (localctx IFieldNameContext) {
 	localctx = NewFieldNameContext(p, p.GetParserRuleContext(), p.GetState())
-	p.EnterRule(localctx, 2, PlanParserRULE_fieldName)
+	p.EnterRule(localctx, 6, PlanParserRULE_fieldName)
 	var _la int
 
 	p.EnterOuterAlt(localctx, 1)
 	{
-		p.SetState(305)
+		p.SetState(339)
 		_la = p.GetTokenStream().LA(1)
 
-		if !((int64((_la-17)) & ^0x3f) == 0 && ((int64(1)<<(_la-17))&20263999299915769) != 0) {
+		if !((int64((_la-17)) & ^0x3f) == 0 && ((int64(1)<<(_la-17))&40527998599831545) != 0) {
 			p.GetErrorHandler().RecoverInline(p)
 		} else {
 			p.GetErrorHandler().ReportMatch(p)
@@ -6648,25 +7373,25 @@ func (s *FieldReferenceContext) Accept(visitor antlr.ParseTreeVisitor) interface
 
 func (p *PlanParser) FieldReference() (localctx IFieldReferenceContext) {
 	localctx = NewFieldReferenceContext(p, p.GetParserRuleContext(), p.GetState())
-	p.EnterRule(localctx, 4, PlanParserRULE_fieldReference)
-	p.SetState(313)
+	p.EnterRule(localctx, 8, PlanParserRULE_fieldReference)
+	p.SetState(347)
 	p.GetErrorHandler().Sync(p)
 	if p.HasError() {
 		goto errorExit
 	}
 
 	switch p.GetTokenStream().LA(1) {
-	case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+	case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
 		p.EnterOuterAlt(localctx, 1)
 		{
-			p.SetState(307)
+			p.SetState(341)
 			p.FieldName()
 		}
 
 	case PlanParserMeta:
 		p.EnterOuterAlt(localctx, 2)
 		{
-			p.SetState(308)
+			p.SetState(342)
 			p.Match(PlanParserMeta)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -6677,7 +7402,7 @@ func (p *PlanParser) FieldReference() (localctx IFieldReferenceContext) {
 	case PlanParserJSONIdentifier:
 		p.EnterOuterAlt(localctx, 3)
 		{
-			p.SetState(309)
+			p.SetState(343)
 			p.Match(PlanParserJSONIdentifier)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -6688,7 +7413,7 @@ func (p *PlanParser) FieldReference() (localctx IFieldReferenceContext) {
 	case PlanParserStructFieldIdentifier:
 		p.EnterOuterAlt(localctx, 4)
 		{
-			p.SetState(310)
+			p.SetState(344)
 			p.Match(PlanParserStructFieldIdentifier)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -6699,7 +7424,7 @@ func (p *PlanParser) FieldReference() (localctx IFieldReferenceContext) {
 	case PlanParserStructIndexFieldIdentifier:
 		p.EnterOuterAlt(localctx, 5)
 		{
-			p.SetState(311)
+			p.SetState(345)
 			p.Match(PlanParserStructIndexFieldIdentifier)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -6710,7 +7435,7 @@ func (p *PlanParser) FieldReference() (localctx IFieldReferenceContext) {
 	case PlanParserStructSubFieldIdentifier:
 		p.EnterOuterAlt(localctx, 6)
 		{
-			p.SetState(312)
+			p.SetState(346)
 			p.Match(PlanParserStructSubFieldIdentifier)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -6823,25 +7548,25 @@ func (s *TextFieldContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
 
 func (p *PlanParser) TextField() (localctx ITextFieldContext) {
 	localctx = NewTextFieldContext(p, p.GetParserRuleContext(), p.GetState())
-	p.EnterRule(localctx, 6, PlanParserRULE_textField)
-	p.SetState(317)
+	p.EnterRule(localctx, 10, PlanParserRULE_textField)
+	p.SetState(351)
 	p.GetErrorHandler().Sync(p)
 	if p.HasError() {
 		goto errorExit
 	}
 
 	switch p.GetTokenStream().LA(1) {
-	case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
+	case PlanParserTEXTMATCHFUZZY, PlanParserMATCH_ALL, PlanParserMATCH_ANY, PlanParserMATCH_LEAST, PlanParserMATCH_MOST, PlanParserMATCH_EXACT, PlanParserINTERVAL, PlanParserISO, PlanParserMINIMUM_SHOULD_MATCH, PlanParserTHRESHOLD, PlanParserAS, PlanParserElementFilter, PlanParserSTEuqals, PlanParserSTTouches, PlanParserSTOverlaps, PlanParserSTCrosses, PlanParserSTContains, PlanParserSTIntersects, PlanParserSTWithin, PlanParserSTDWithin, PlanParserSTIsValid, PlanParserIdentifier:
 		p.EnterOuterAlt(localctx, 1)
 		{
-			p.SetState(315)
+			p.SetState(349)
 			p.FieldName()
 		}
 
 	case PlanParserStructSubFieldIdentifier:
 		p.EnterOuterAlt(localctx, 2)
 		{
-			p.SetState(316)
+			p.SetState(350)
 			p.Match(PlanParserStructSubFieldIdentifier)
 			if p.HasError() {
 				// Recognition error - abort rule
@@ -6947,10 +7672,10 @@ func (s *TextMatchOptionContext) Accept(visitor antlr.ParseTreeVisitor) interfac
 
 func (p *PlanParser) TextMatchOption() (localctx ITextMatchOptionContext) {
 	localctx = NewTextMatchOptionContext(p, p.GetParserRuleContext(), p.GetState())
-	p.EnterRule(localctx, 8, PlanParserRULE_textMatchOption)
+	p.EnterRule(localctx, 12, PlanParserRULE_textMatchOption)
 	p.EnterOuterAlt(localctx, 1)
 	{
-		p.SetState(319)
+		p.SetState(353)
 		p.Match(PlanParserMINIMUM_SHOULD_MATCH)
 		if p.HasError() {
 			// Recognition error - abort rule
@@ -6958,7 +7683,7 @@ func (p *PlanParser) TextMatchOption() (localctx ITextMatchOptionContext) {
 		}
 	}
 	{
-		p.SetState(320)
+		p.SetState(354)
 		p.Match(PlanParserASSIGN)
 		if p.HasError() {
 			// Recognition error - abort rule
@@ -6966,7 +7691,7 @@ func (p *PlanParser) TextMatchOption() (localctx ITextMatchOptionContext) {
 		}
 	}
 	{
-		p.SetState(321)
+		p.SetState(355)
 		p.Match(PlanParserIntegerConstant)
 		if p.HasError() {
 			// Recognition error - abort rule
@@ -7074,14 +7799,14 @@ func (s *EntryContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
 
 func (p *PlanParser) Entry() (localctx IEntryContext) {
 	localctx = NewEntryContext(p, p.GetParserRuleContext(), p.GetState())
-	p.EnterRule(localctx, 10, PlanParserRULE_entry)
+	p.EnterRule(localctx, 14, PlanParserRULE_entry)
 	p.EnterOuterAlt(localctx, 1)
 	{
-		p.SetState(323)
+		p.SetState(357)
 		p.expr(0)
 	}
 	{
-		p.SetState(324)
+		p.SetState(358)
 		p.Match(PlanParserEOF)
 		if p.HasError() {
 			// Recognition error - abort rule
@@ -7104,7 +7829,7 @@ errorExit:
 
 func (p *PlanParser) Sempred(localctx antlr.RuleContext, ruleIndex, predIndex int) bool {
 	switch ruleIndex {
-	case 0:
+	case 2:
 		var t *ExprContext = nil
 		if localctx != nil {
 			t = localctx.(*ExprContext)
