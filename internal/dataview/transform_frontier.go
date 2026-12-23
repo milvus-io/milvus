@@ -226,3 +226,24 @@ func transformFrontiersReady(view *viewpb.DataViewOfCollection) bool {
 func transformStart(shard *viewpb.DataViewOfShard) uint64 {
 	return shard.ReplayStart()
 }
+
+// ReserveRewrite serializes the last B >= F check and durable task insertion
+// with every projection of this collection. The callback may only save the
+// task; it must not reenter the view manager or lock segment metadata.
+func ReserveRewrite(manager Manager, collectionID int64, channel string, bound uint64, save func() error) error {
+	m, ok := manager.(*dataViewManager)
+	if !ok || m.rewriteProjector == nil {
+		return merr.WrapErrServiceNotReadyMsg("missing rewrite projector")
+	}
+	state, unlock := m.lockStateForMutation(collectionID)
+	if state == nil {
+		return merr.WrapErrServiceNotReadyMsg("collection view unavailable")
+	}
+	defer unlock()
+	for _, shard := range latestView(state).GetShards() {
+		if shard.GetVchannel() == channel && shard.ReplayStart() > 0 && bound >= shard.ReplayStart() {
+			return save()
+		}
+	}
+	return merr.WrapErrCompactionPlanConflict("rewrite start no longer covers the published frontier")
+}

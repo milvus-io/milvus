@@ -194,6 +194,9 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			log.Info(ctx, "Compaction trigger manager checkLoop quit")
 			return
 		case <-l0Ticker.C:
+			if inspector, ok := m.inspector.(*Inspector); ok {
+				inspector.maintainCoverage(ctx)
+			}
 			m.handleTicker(ctx, L0Ticker)
 		case <-clusteringTicker.C:
 			m.handleTicker(ctx, ClusteringTicker)

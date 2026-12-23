@@ -75,6 +75,8 @@ type CompactionInspector interface {
 var _ CompactionInspector = (*Inspector)(nil)
 
 type Inspector struct {
+	// Serialize the inventory-to-pin interval with logical retirement.
+	coverageMu       sync.Mutex
 	LookupRestoreJob func(context.Context, int64) *datapb.CopySegmentJob
 	queueTasks       *CompactionQueue
 
@@ -560,6 +562,15 @@ func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *data
 		return err
 	}
 	log := mlog.With(mlog.Int64("planID", task.GetPlanID()), mlog.Int64("triggerID", task.GetTriggerID()), mlog.FieldCollectionID(task.GetCollectionID()), mlog.String("type", task.GetType().String()))
+	if needsCoverage(task, c.compactionTaskMeta) {
+		c.coverageMu.Lock()
+		defer c.coverageMu.Unlock()
+		planned, err := c.planCoverage(ctx, task)
+		if err != nil {
+			return err
+		}
+		task = planned
+	}
 	t, err := c.admitCompactionTask(task)
 	if err != nil {
 		// Conflict is normal
@@ -583,7 +594,7 @@ func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *data
 		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
 		return err
 	}
-	err = c.compactionTaskMeta.SaveCompactionTask(ctx, t.GetTaskProto())
+	err = c.saveWithReservation(ctx, t.GetTaskProto())
 	if err != nil {
 		if ctx.Err() != nil {
 			if dropErr := c.compactionTaskMeta.DropCompactionTask(context.Background(), t.GetTaskProto()); dropErr != nil {
