@@ -189,6 +189,10 @@ def search_targets(endpoint, token, request, default_targets):
 class TestExecuteDQL:
     @pytest.mark.parametrize("allow_int64", ["true", "false"])
     def test_ordered_native_results(self, endpoint, token, search_targets, allow_int64):
+        """Preserve result order and INT64 encoding across valid and invalid searches.
+        1. Compare each valid item with ordinary Search under both INT64 header settings.
+        2. Check exact IDs, markers, signed IP scores, empty hits and errors 1802 and 1801 in the last two slots.
+        """
         _, shared, other, _ = search_targets
         searches = [
             search_request(shared, filter=f"id == {BASE_ID}"),
@@ -218,17 +222,27 @@ class TestExecuteDQL:
         assert_error(malformed, 1801, "data")
 
     def test_high_concurrency_preserves_every_result(self, endpoint, token, search_targets):
+        """Detect dropped, duplicated or reordered results at maximum requested concurrency.
+        1. Interleave 21 filtered searches across two collections with a distinct query vector per position.
+        2. Check each row, projected marker and signed IP score against its original position.
+        """
         _, shared, other, _ = search_targets
         targets = [(shared, BASE_ID, 0), (other, 21, 0), (shared, BASE_ID, 1)] * 7
+        # The two stored unit vectors select opposite coordinates. Multiples of 1/32 are exact in float32.
         searches = [
-            search_request(name, filter=f"id == {first_id + offset}", data=[[1.0, 0.0]])
-            for name, first_id, offset in targets
+            search_request(name, filter=f"id == {first_id + offset}", data=[[i / 32, -i / 32]])
+            for i, (name, first_id, offset) in enumerate(targets, start=1)
         ]
         results = run_batch(endpoint, token, searches, {"maxConcurrency": 2**32 - 1})
-        for (_, first_id, offset), item in zip(targets, results, strict=True):
-            assert_hits(item["search"], first_id, [offset], [1], [1 - offset])
+        for i, ((_, first_id, offset), item) in enumerate(zip(targets, results, strict=True), start=1):
+            score = i / 32 if offset == 0 else -i / 32
+            assert_hits(item["search"], first_id, [offset], [1], [score])
 
     def test_database_precedence(self, endpoint, token, search_targets):
+        """Resolve each search against the correct database.
+        1. Mix explicit, empty and omitted dbName values with valid, missing and absent DB-Name headers.
+        2. Verify that explicit names override headers, empty names inherit them and no header selects default.
+        """
         db, shared, _, alias = search_targets
         headers = {"DB-Name": db}
         results = run_batch(
@@ -245,6 +259,10 @@ class TestExecuteDQL:
         assert_two_vector_hits(default[0], BASE_ID)
 
     def test_structure_and_expired_budget(self, endpoint, token, search_targets):
+        """Distinguish invalid batches from per-item failures and expired budgets.
+        1. Send malformed envelopes, missing targets and valid searches with omitted, zero and positive timeouts.
+        2. Expect no batch data for malformed input, named errors for missing targets and deadlines only at zero.
+        """
         _, shared, other, _ = search_targets
         valid_search = {"search": search_request(shared)}
         for payload, code, reason in (
@@ -676,6 +694,10 @@ class TestExecuteDQLValidation:
 @pytest.mark.tags(CaseLabel.RBAC)
 class TestExecuteDQLRBAC:
     def test_invalid_credentials_rejected(self, endpoint, token, search_targets):
+        """Require authentication before serving a cached search.
+        1. Run an authorized search and repeat it with missing and invalid credentials.
+        2. Expect HTTP 401 with code 1800 and no result data in both rejected responses.
+        """
         _, shared, _, _ = search_targets
         query = search_request(shared)
         (allowed,) = run_batch(endpoint, token, [query])
@@ -688,6 +710,10 @@ class TestExecuteDQLRBAC:
             assert "data" not in result, result
 
     def test_cached_targets_still_require_search_privilege(self, endpoint, token, search_targets, request):
+        """Enforce collection privileges in each batch position, including after cache warmup.
+        1. Grant Search on one collection and interleave denied requests within and across databases.
+        2. Check code 1401 without a payload for the denied item and exact hits for both allowed neighbors.
+        """
         db, shared, other, _ = search_targets
         user, role, password = resource_name("searcher"), resource_name("search_role"), "searcher123"
         users, roles = UserClient(endpoint, token), RoleClient(endpoint, token)

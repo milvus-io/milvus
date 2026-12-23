@@ -516,10 +516,9 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("invalid_metric", ct.get_invalid_metric_type)
     def test_search_param_invalid_metric_type(self, invalid_metric):
-        """
-        target: test search with invalid parameter values
-        method: search with invalid metric type
-        expected: raise exception and report the error
+        """Reject an invalid metric on the shared COSINE collection.
+        1. Search with each unsupported metric value.
+        2. Expect error 1100 with the message "metric type not match".
         """
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_invalid_metric_type: searching with invalid metric_type")
@@ -536,10 +535,9 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_search_param_metric_type_not_match(self):
-        """
-        target: test search with invalid parameter values
-        method: search with invalid metric type
-        expected: raise exception and report the error
+        """Report a valid metric that conflicts with the index.
+        1. Request L2 on the shared COSINE collection.
+        2. Expect error 1100 identifying COSINE as expected and L2 as actual.
         """
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_metric_type_not_match: searching with not matched metric_type")

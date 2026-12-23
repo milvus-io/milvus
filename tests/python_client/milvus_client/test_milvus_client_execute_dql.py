@@ -143,7 +143,18 @@ def targets(request, clients):
         create_target(request, client, name, start, sealed=request.param != "growing")
         # A flush can be followed by asynchronous handoff. Only count loaded sealed rows.
         if request.param == "mixed":
-            client.insert(name, [dict(id=start + 300, v=[300.0, 0.0], tag=0, meta={}, labels=[], source=start)])
+            # Match both filtered searches so each combines a sealed hit with this growing row.
+            sentinel_row = dict(
+                id=start + 300,
+                v=[300.0, 0.0],
+                tag=0,
+                title="growing",
+                meta={"row": 2},
+                labels=[3, 4],
+                source=start,
+                cohort=0,
+            )
+            client.insert(name, [sentinel_row])
         wait_for_sealed(client, name, 0 if request.param == "growing" else 256)
         if request.param != "sealed":
             sentinel = start if request.param == "growing" else start + 300
@@ -260,13 +271,16 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
     async def test_independent_parameters(self, api, targets):
         """F01. Keep search parameters local to each item.
         1. Use opposite parity filters with distinct offsets, limits, rounding and projections.
-        2. Expect ID 1000 with tag only and IDs 1003 and 1005 with title only.
+        2. Check tag-only hits for 1000 and, in mixed mode, 1300. Expect titles only for 1003 and 1005.
         """
-        name, _, _ = targets
+        name, _, state = targets
+        even_vectors = [[0.8, 0.0]]
+        if state == "mixed":
+            even_vectors.append([300.0, 0.0])
         queries = [
             search(
                 name,
-                data=[[0.23 if i else 0.8, 0.0]],
+                data=[[0.23, 0.0]] if i else even_vectors,
                 filter="tag == {parity}",
                 filter_params={"parity": i},
                 output_fields=[field],
@@ -277,34 +291,45 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
             for i, field in enumerate(("tag", "title"))
         ]
         a, b = await execute(api, tuple(queries))
-        assert ids(a) == [[1000]]
+        assert ids(a) == ([[1000], [1300]] if state == "mixed" else [[1000]])
         assert ids(b) == [[1003, 1005]]
         # Without the even filter 0.8 would select 1001. Rounding 0.64 to zero places would give 1.
-        assert a.result[0][0]["distance"] == pytest.approx(0.6)
+        distances = [0.6, 0.0] if state == "mixed" else [0.6]
+        assert [group[0]["distance"] for group in a.result] == pytest.approx(distances)
         # Squared distances 7.6729 and 22.7529 must both round to two decimal places.
         assert [hit["distance"] for hit in b.result[0]] == pytest.approx([7.67, 22.75])
-        assert dict(a.result[0][0]["entity"]) == {"tag": 0}
+        for group in a.result:
+            assert dict(group[0]["entity"]) == {"tag": 0}
         assert [dict(hit["entity"]) for hit in b.result[0]] == [{"title": "title3"}, {"title": "title5"}]
 
     @pytest.mark.tags(CaseLabel.L1)
     async def test_filter_and_output_isolation(self, api, targets):
         """F02/F03/N09. Isolate predicates and output fields.
         1. Put an invalid expression between JSON and array predicates.
-        2. Check error 1100 in the middle and exact IDs, nulls and vectors on the valid items.
+        2. Check error 1100 and both projections. In mixed mode both filters must also return growing ID 1300.
         """
-        name, _, _ = targets
+        name, _, state = targets
         reqs = [
             search(name, filter='meta["row"] == 2', output_fields=["labels", "v", "title", "source"]),
             search(name, filter="id =="),
-            # Both 1002 and 1003 contain 3. Only the latter belongs to cohort 0.
+            # The cohort predicate excludes 1002 even though its labels contain 3.
             search(name, filter="array_contains(labels, 3) and cohort == 0", partition_names=["_default"]),
         ]
         a, bad, b = await execute(api, reqs)
-        assert ids(a) == [[1002]]
+        growing = [1300] if state == "mixed" else []
+        assert ids(a) == [[1002, *growing]]
         assert dict(a.result[0][0]["entity"]) == {"labels": [2, 3], "v": [2.0, 0.0], "title": None, "source": 1000}
+        if growing:
+            assert dict(a.result[0][1]["entity"]) == {
+                "labels": [3, 4],
+                "v": [300.0, 0.0],
+                "title": "growing",
+                "source": 1000,
+            }
         assert_failed(bad, 1100, "expression", "id ==")
-        assert ids(b) == [[1003]]
-        assert dict(b.result[0][0]["entity"]) == {}
+        assert ids(b) == [[1003, *growing]]
+        for hit in b.result[0]:
+            assert dict(hit["entity"]) == {}
 
     @segment_matrix(CaseLabel.L0)
     async def test_mixed_results(self, api, targets):
@@ -490,15 +515,16 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
             pymilvus.connections.remove_connection(alias)
 
 
-# The ordered batch already exercises both clients at L0.
-sync_smoke_async_nightly = pytest.mark.parametrize(
-    "client_kind",
-    [
-        pytest.param("sync", marks=pytest.mark.tags(CaseLabel.L0)),
-        pytest.param("async", marks=pytest.mark.tags(CaseLabel.L2)),
-    ],
-    indirect=True,
-)
+def client_matrix(sync_level):
+    """Keep the sync case at its CI level and run the async variant nightly."""
+    return pytest.mark.parametrize(
+        "client_kind",
+        [
+            pytest.param("sync", marks=pytest.mark.tags(sync_level)),
+            pytest.param("async", marks=pytest.mark.tags(CaseLabel.L2)),
+        ],
+        indirect=True,
+    )
 
 
 class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
@@ -531,7 +557,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         (recovered,) = await execute(api, [valid])
         assert ids(recovered) == [[1000, 1001]]
 
-    @sync_smoke_async_nightly
+    @client_matrix(CaseLabel.L0)
     @pytest.mark.asyncio
     async def test_zero_budget(self, api, docs):
         """T01. Enforce a zero execution budget.
@@ -689,7 +715,8 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             await client.close()
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_ranker_and_chain(self, clients, docs):
+    @pytest.mark.asyncio
+    async def test_ranker_and_chain(self, api, clients, docs):
         """F08. Apply reranking independently.
         1. Compare a function chain, a ranker and a plain sibling with separate Search calls.
         2. Check descending ID scores, Gaussian decay of normalized L2 scores and rejection of conflicting options.
@@ -710,7 +737,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         )
         options = [dict(function_chains=chain), dict(ranker=ranker), {}]
         queries = [dict(data=[[0.2, 0.0]], limit=4, anns_field="v", **params) for params in options]
-        results = client.execute_dql([search(docs, **q) for q in queries])
+        results = await execute(api, [search(docs, **q) for q in queries])
         keys = [1000, 1001, 1002, 1003]
         distances = [0.04, 0.64, 3.24, 7.84]
         # L2 normalization followed by Gaussian decay. tag = i % 2 is either at the
@@ -724,7 +751,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             assert [h["distance"] for h in hits] == pytest.approx(scores)
             assert hits == native
         with pytest.raises(ParamError, match="function_chains.*ranker"):
-            client.execute_dql([search(docs), search(docs, ranker=ranker, function_chains=chain)])
+            await execute(api, [search(docs), search(docs, ranker=ranker, function_chains=chain)])
 
 
 class TestExecuteDQLIndependent(TestMilvusClientV2Base):
@@ -1160,8 +1187,9 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         assert group == reference
         assert ids(sibling) == [[1000, 1001]]
 
-    @pytest.mark.tags(CaseLabel.L1)
-    def test_partition_key_and_explicit_partitions(self, clients, request):
+    @client_matrix(CaseLabel.L1)
+    @pytest.mark.asyncio
+    async def test_partition_key_and_explicit_partitions(self, api, clients, request):
         """F02. Isolate explicit partitions and partition-key filters.
         1. Mix two partition names and two tenant predicates in a single batch.
         2. Expect one hit per request in the order 1, 2, 101, 102.
@@ -1190,4 +1218,5 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                     client.insert(name, [row], partition_name=partition)
                     queries.append(search(name, partition_names=[partition]))
             client.load_collection(name)
-        assert [ids(item) for item in client.execute_dql(queries)] == [[[1]], [[2]], [[101]], [[102]]]
+        results = await execute(api, queries)
+        assert [ids(item) for item in results] == [[[1]], [[2]], [[101]], [[102]]]
