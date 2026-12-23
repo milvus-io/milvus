@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -22,7 +23,8 @@ import (
 func percentileArray(values ...[]int64) *schemapb.FieldData {
 	rows := make([]*schemapb.ScalarField, len(values))
 	for index, samples := range values {
-		rows[index] = &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: testSummary(samples)}}}
+		// One bucket leaves the interior ranks to the rescan.
+		rows[index] = &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: testSummary(samples, 1)}}}
 	}
 	return &schemapb.FieldData{
 		Type: schemapb.DataType_Array,
@@ -35,14 +37,18 @@ func percentileArray(values ...[]int64) *schemapb.FieldData {
 	}
 }
 
-// One bucket per observation makes the expected summary independent of the implementation.
-func testSummary(samples []int64) []int64 {
+// testSummary cuts sorted samples into equal-depth buckets, as segcore does.
+func testSummary(samples []int64, buckets int) []int64 {
 	if len(samples) == 0 {
 		return nil
 	}
-	words := []int64{int64(len(samples)), samples[0], int64(len(samples))}
-	for _, v := range samples {
-		words = append(words, v, 1)
+	k := min(len(samples), buckets)
+	words := []int64{int64(len(samples)), samples[0], int64(k)}
+	last := 0
+	for j := 1; j <= k; j++ {
+		end := (j*len(samples) + k - 1) / k
+		words = append(words, samples[end-1], int64(end-last))
+		last = end
 	}
 	return words
 }
@@ -104,7 +110,7 @@ func TestPercentileSharedPhysicalArrayAndHierarchicalMerge(t *testing.T) {
 	reducer := NewGroupAggReducer([]int64{1}, plans, 1, makeTestSchema())
 	merged, err := reducer.Merge(context.Background(), []*PartialAggregationResult{first, empty, second})
 	require.NoError(t, err)
-	require.Equal(t, append(testSummary([]int64{1}), testSummary([]int64{2, 3, 100})...), merged.fieldDatas[1].GetScalars().GetArrayData().GetData()[0].GetLongData().GetData())
+	require.Equal(t, append(testSummary([]int64{1}, 1), testSummary([]int64{2, 3, 100}, 1)...), merged.fieldDatas[1].GetScalars().GetArrayData().GetData()[0].GetLongData().GetData())
 
 	// Ordinary FieldsData must survive both RPC boundaries without special state columns.
 	wire, err := reducer.EncodePartial(merged)
@@ -459,7 +465,7 @@ func TestPercentileDiscreteRankUsesFloat64Product(t *testing.T) {
 	for i := range samples {
 		samples[i] = int64(i + 1)
 	}
-	bounds, err := readBounds(percentileSources{testSummary(samples)})
+	bounds, err := readBounds(percentileSources{testSummary(samples, 100)})
 	require.NoError(t, err)
 	target := bounds.target(&PercentileAggregate{p: 0.07})
 	require.Equal(t, int64(8), target.k)
@@ -472,6 +478,34 @@ func TestPercentileContinuousFractionUsesRoundedPosition(t *testing.T) {
 	require.Equal(t, int64(24), target.k)
 	require.Equal(t, int64(25), target.j)
 	require.Equal(t, float64(23.990000000000002)-23, target.fraction)
+}
+
+// Buckets of one sample determine every rank, however the rows are split into
+// segments. The estimate is exact, and exact percentiles need no rescan.
+func TestPercentileOneSamplePerBucket(t *testing.T) {
+	for _, sources := range []percentileSources{
+		{testSummary([]int64{100, 200, 300, 400}, 4)},
+		{testSummary([]int64{100}, 4), testSummary([]int64{200}, 4), testSummary([]int64{300}, 4), testSummary([]int64{400}, 4)},
+	} {
+		bounds, err := readBounds(sources)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			percentile PercentileAggregate
+			want       int64
+		}{
+			{PercentileAggregate{p: 0.5, approximate: true}, 200},
+			{PercentileAggregate{p: 0.99, approximate: true}, 400},
+			{PercentileAggregate{p: 0.5}, 200},
+			{PercentileAggregate{p: 0.5, continuous: true}, floatWord(250)},
+			{PercentileAggregate{p: 1, continuous: true}, floatWord(400)},
+		} {
+			rank := bounds.target(&tc.percentile)
+			require.True(t, rank.resolved)
+			got, err := rank.value(&tc.percentile, bounds.n, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		}
+	}
 }
 
 func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
@@ -487,15 +521,7 @@ func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
 			}
 			all = append(all, raw...)
 			slices.Sort(raw)
-			k := min(len(raw), buckets)
-			words := []int64{int64(len(raw)), raw[0], int64(k)}
-			last := 0
-			for j := 1; j <= k; j++ {
-				end := (j*len(raw) + k - 1) / k
-				words = append(words, raw[end-1], int64(end-last))
-				last = end
-			}
-			sources = append(sources, words)
+			sources = append(sources, testSummary(raw, buckets))
 		}
 		slices.Sort(all)
 		bounds, err := readBounds(sources)
@@ -515,6 +541,13 @@ func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
 				}
 				require.LessOrEqual(t, target.lo, all[target.k-1])
 				require.GreaterOrEqual(t, target.hi, all[target.j-1])
+				if target.resolved {
+					require.Equal(t, all[target.k-1], target.lo)
+					require.Equal(t, all[target.j-1], target.hi)
+				}
+				// target.lo is the estimate. Its rank is less than N/B below k.
+				rank := sort.Search(len(all), func(i int) bool { return all[i] > target.lo })
+				require.Less(t, (int(target.k)-rank)*buckets, len(all))
 			}
 		}
 		scan := scanTarget("", targets)
@@ -662,7 +695,7 @@ func TestPercentileSelectionBorrowsOnlySelectedCells(t *testing.T) {
 	for i, row := range []int{2, 0} {
 		sources := selected.stateInputs[0].(percentileColumn)[i]
 		require.Same(t, &result.stateInputs[0].(percentileColumn)[row][0][0], &sources[0][0])
-		require.Equal(t, percentileSources{testSummary([]int64{10 * int64(row+1)})}, sources)
+		require.Equal(t, percentileSources{testSummary([]int64{10 * int64(row+1)}, 1)}, sources)
 	}
 }
 
