@@ -5143,9 +5143,22 @@ func (s *RefreshExternalCollectionTaskSuite) TestIsRetryableSegmentManifestErr()
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	noSuchUploadErr := merr.Wrap(
-		merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=101): ERROR: AwsErrorNoSuchUpload"),
-		"close output writer",
+	noSuchUploadErr := merr.Mark(
+		merr.Wrap(
+			merr.Mark(
+				merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=101): ERROR: AwsErrorNoSuchUpload"),
+				packed.ErrLoonNoSuchUpload,
+			),
+			"close output writer",
+		),
+		errWriterUploadStarted,
+	)
+	postWrite503Err := merr.Mark(
+		merr.Wrap(
+			merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=113): ERROR: StorageTransientService 503"),
+			"close output writer",
+		),
+		errWriterUploadStarted,
 	)
 	embeddingRateLimitErr := merr.Wrap(
 		merr.Wrap(merr.WrapErrServiceUnavailable("call service failed, 429"), "text embedding"),
@@ -5160,6 +5173,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestIsRetryableSegmentManifestErr()
 	s.False(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrParameterInvalidMsg("bad field")))
 	s.False(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrServiceInternalMsg("internal bug")))
 	s.False(isRetryableSegmentManifestErr(context.Background(), embeddingRateLimitErr))
+	s.False(isRetryableSegmentManifestErr(context.Background(), postWrite503Err))
 	s.True(isRetryableSegmentManifestErr(context.Background(), noSuchUploadErr))
 	s.True(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrStorage(packed.ErrLoonTransient, "commit manifest")))
 	s.True(isRetryableSegmentManifestErr(context.Background(), merr.Wrap(merr.ErrIoTooManyRequests, "throttled")))
@@ -5227,9 +5241,18 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 		_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
 		_ *indexpb.StorageConfig, _ int64,
 	) (storage.RecordReader, error) {
-		return &fakeRecordReader{}, nil
+		return &fakeRecordReader{
+			records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"hello"})},
+		}, nil
 	}).Build()
 	defer mockOpen.UnPatch()
+
+	mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+	defer mockRun.UnPatch()
+	mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+	defer mockAcc.UnPatch()
+	mockWrite := mockey.Mock(writeOutputBatch).Return(nil).Build()
+	defer mockWrite.UnPatch()
 
 	var writerBasePaths []string
 	var createdWriters []*packed.FFIPackedWriter
@@ -5247,7 +5270,10 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	var closeCalls atomic.Int32
 	mockClose := mockey.Mock((*packed.FFIPackedWriter).Close).To(func(w *packed.FFIPackedWriter) (packed.WriterOutput, error) {
 		if closeCalls.Add(1) == 1 {
-			return nil, merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=101): ERROR: AwsErrorNoSuchUpload")
+			return nil, merr.Mark(
+				merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=101): ERROR: AwsErrorNoSuchUpload"),
+				packed.ErrLoonNoSuchUpload,
+			)
 		}
 		return new(packed.ColumnGroups), nil
 	}).Build()
@@ -5734,7 +5760,11 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Sibl
 	}).Build()
 	defer mockNewWriter.UnPatch()
 
-	mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+	mockRun := mockey.Mock(embedding.RunAll).To(func(
+		ctx context.Context, _ *schemapb.CollectionSchema, _ *storage.InsertData, _ embedding.RunOptions,
+	) error {
+		return ctx.Err()
+	}).Build()
 	defer mockRun.UnPatch()
 	mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
 	defer mockAcc.UnPatch()
@@ -5927,5 +5957,123 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_
 		s.Equal(int64(9810), segID)
 		s.Equal(int32(1), execCalls.Load(), "attempt 2 must not rebuild after callback-entry cancellation")
 		s.Equal(int32(0), allocCalls.Load(), "callback-entry cancellation must happen before allocating a fresh ID")
+	})
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_DoesNotRetryFunctionUploadOnGenericTransient503() {
+	defer s.setFastSegmentManifestRetry(time.Millisecond)()
+
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+	service503Err := merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=113): ERROR: StorageTransientService 503")
+
+	s.Run("last part 503 during Close does not rebuild", func() {
+		task := s.newFunctionRefreshTask(9900, 9910)
+
+		mockCreateInput := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).To(func(
+			_ context.Context, basePath string, _ string, _ []string, _ []packed.Fragment,
+			_ *indexpb.StorageConfig, _ packed.ExternalSpecContext,
+		) (string, error) {
+			return packed.MarshalManifestPath(basePath, 1), nil
+		}).Build()
+		defer mockCreateInput.UnPatch()
+
+		mockOpen := mockey.Mock(openInputReader).To(func(
+			_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
+			_ *indexpb.StorageConfig, _ int64,
+		) (storage.RecordReader, error) {
+			return &fakeRecordReader{
+				records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"part-1"})},
+			}, nil
+		}).Build()
+		defer mockOpen.UnPatch()
+
+		mockNewWriter := mockey.Mock(packed.NewFFIPackedWriter).To(func(
+			_ string, _ *arrow.Schema, _ []storagecommon.ColumnGroup,
+			_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ ...map[string]string,
+		) (*packed.FFIPackedWriter, error) {
+			return &packed.FFIPackedWriter{}, nil
+		}).Build()
+		defer mockNewWriter.UnPatch()
+
+		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		defer mockRun.UnPatch()
+		mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+		defer mockAcc.UnPatch()
+		mockWrite := mockey.Mock(writeOutputBatch).Return(nil).Build()
+		defer mockWrite.UnPatch()
+
+		var closeCalls atomic.Int32
+		mockClose := mockey.Mock((*packed.FFIPackedWriter).Close).To(func(*packed.FFIPackedWriter) (packed.WriterOutput, error) {
+			closeCalls.Add(1)
+			return nil, service503Err
+		}).Build()
+		defer mockClose.UnPatch()
+		mockDestroy := mockey.Mock((*packed.FFIPackedWriter).Destroy).Return().Build()
+		defer mockDestroy.UnPatch()
+
+		segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+		s.ErrorIs(err, packed.ErrLoonTransient)
+		s.False(isRetryableSegmentManifestErr(context.Background(), err))
+		s.Nil(segs)
+		s.Equal(int32(1), closeCalls.Load(), "must not multiply potentially un-aborted multipart uploads on generic 503")
+		s.Equal(int64(9902), task.nextAllocID, "must not allocate a fresh segment ID when retry is suppressed")
+	})
+
+	s.Run("part 503 during writeOutputBatch does not rebuild", func() {
+		task := s.newFunctionRefreshTask(9920, 9930)
+
+		mockCreateInput := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).To(func(
+			_ context.Context, basePath string, _ string, _ []string, _ []packed.Fragment,
+			_ *indexpb.StorageConfig, _ packed.ExternalSpecContext,
+		) (string, error) {
+			return packed.MarshalManifestPath(basePath, 1), nil
+		}).Build()
+		defer mockCreateInput.UnPatch()
+
+		mockOpen := mockey.Mock(openInputReader).To(func(
+			_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
+			_ *indexpb.StorageConfig, _ int64,
+		) (storage.RecordReader, error) {
+			return &fakeRecordReader{
+				records: []storage.Record{s.makeStringStorageRecord(100, "text_col", []string{"part-1"})},
+			}, nil
+		}).Build()
+		defer mockOpen.UnPatch()
+
+		mockNewWriter := mockey.Mock(packed.NewFFIPackedWriter).To(func(
+			_ string, _ *arrow.Schema, _ []storagecommon.ColumnGroup,
+			_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ ...map[string]string,
+		) (*packed.FFIPackedWriter, error) {
+			return &packed.FFIPackedWriter{}, nil
+		}).Build()
+		defer mockNewWriter.UnPatch()
+
+		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		defer mockRun.UnPatch()
+		mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+		defer mockAcc.UnPatch()
+
+		var writeCalls atomic.Int32
+		mockWrite := mockey.Mock(writeOutputBatch).To(func(
+			_ *storage.InsertData, _ *schemapb.CollectionSchema, _ *arrow.Schema, _ *packed.FFIPackedWriter,
+		) error {
+			writeCalls.Add(1)
+			return service503Err
+		}).Build()
+		defer mockWrite.UnPatch()
+
+		var destroyCalls atomic.Int32
+		mockDestroy := mockey.Mock((*packed.FFIPackedWriter).Destroy).To(func(*packed.FFIPackedWriter) {
+			destroyCalls.Add(1)
+		}).Build()
+		defer mockDestroy.UnPatch()
+
+		segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+		s.ErrorIs(err, packed.ErrLoonTransient)
+		s.False(isRetryableSegmentManifestErr(context.Background(), err))
+		s.Nil(segs)
+		s.Equal(int32(1), writeCalls.Load(), "must not retry after WriteRecordBatch may have started multipart upload")
+		s.Equal(int32(1), destroyCalls.Load(), "must destroy native writer handle on write failure")
+		s.Equal(int64(9922), task.nextAllocID, "must not allocate a fresh segment ID when retry is suppressed")
 	})
 }

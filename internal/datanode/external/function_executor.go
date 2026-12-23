@@ -10,6 +10,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -25,6 +26,13 @@ import (
 
 // defaultReadBufferSize matches the buffer size used elsewhere for FFIPackedReader.
 const defaultReadBufferSize = 64 * 1024 * 1024
+
+// errWriterUploadStarted marks an error returned after at least one batch was
+// handed to FFIPackedWriter.WriteRecordBatch without a subsequent successful
+// Close. Until milvus-storage aborts unfinished SDK/GCS multipart uploads on
+// error/destroy, retrying such failures without a structured NoSuchUpload
+// confirmation could multiply un-aborted multipart uploads invisible to GC.
+var errWriterUploadStarted = errors.New("function output writer upload started")
 
 // ExecuteFunctionsForSegment computes function-output columns for an external
 // segment and returns a manifest that references both the external original
@@ -120,7 +128,11 @@ func ExecuteFunctionsForSegment(
 
 	output, err := writer.Close()
 	if err != nil {
-		return "", merr.Wrap(err, "close output writer")
+		closeErr := merr.Wrap(err, "close output writer")
+		if totalRows > 0 {
+			closeErr = merr.Mark(closeErr, errWriterUploadStarted)
+		}
+		return "", closeErr
 	}
 	if output != nil {
 		defer output.Destroy()
@@ -338,13 +350,20 @@ func streamBatches(
 	clusterID string,
 ) (int64, error) {
 	var totalRows int64
+	writeStarted := false
+	markIfWriteStarted := func(err error) error {
+		if writeStarted {
+			return merr.Mark(err, errWriterUploadStarted)
+		}
+		return err
+	}
 	for {
 		// Only honor context cancellation before any rows have been written
 		// to the native writer. Once WriteRecordBatch has been called,
 		// milvus-storage's loon_writer_destroy does not call Abort() on
 		// SDK/GCS multipart streams, so skipping Close() mid-upload could
 		// leave un-aborted multipart parts invisible to object GC.
-		if totalRows == 0 {
+		if !writeStarted {
 			if err := ensureContext(ctx); err != nil {
 				return totalRows, err
 			}
@@ -354,7 +373,7 @@ func streamBatches(
 			break
 		}
 		if err != nil {
-			return totalRows, merr.Wrap(err, "read input batch")
+			return totalRows, markIfWriteStarted(merr.Wrap(err, "read input batch"))
 		}
 		if rec == nil {
 			break
@@ -362,7 +381,7 @@ func streamBatches(
 
 		batch, err := storage.RecordToInsertData(rec, executionSchema, requiredInputFields)
 		if err != nil {
-			return totalRows, merr.Wrap(err, "record to InsertData")
+			return totalRows, markIfWriteStarted(merr.Wrap(err, "record to InsertData"))
 		}
 		if batch.GetRowNum() == 0 {
 			continue
@@ -372,15 +391,16 @@ func streamBatches(
 			ClusterID: clusterID,
 			DBName:    schema.GetDbName(),
 		}); err != nil {
-			return totalRows, merr.Wrap(err, "execute functions")
+			return totalRows, markIfWriteStarted(merr.Wrap(err, "execute functions"))
 		}
 
 		if err := accumulateBM25Stats(batch, bm25Acc); err != nil {
-			return totalRows, err
+			return totalRows, markIfWriteStarted(err)
 		}
 
+		writeStarted = true
 		if err := writeOutputBatch(batch, outputSchema, outputArrow, writer); err != nil {
-			return totalRows, merr.Wrap(err, "write output batch")
+			return totalRows, markIfWriteStarted(merr.Wrap(err, "write output batch"))
 		}
 		totalRows += int64(batch.GetRowNum())
 	}
