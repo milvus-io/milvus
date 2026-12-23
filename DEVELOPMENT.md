@@ -264,6 +264,59 @@ make generated-proto-go
 
 If you want to know more, you can read Makefile.
 
+#### Building with a specific compiler version (gcc 12-16 / clang 17-23)
+
+Milvus C++ is validated across the gcc-12..16 / clang-17..23 toolchain matrix (see the
+[conanfiles BUILD_MATRIX](https://github.com/milvus-io/conanfiles/blob/master/BUILD_MATRIX.md)).
+To build on your own machine with a compiler different from the runner default, point
+both the Conan dependency graph and the compilation at the requested toolchain:
+
+| Variable | Purpose |
+|---|---|
+| `CONAN_REQUIRED_VERSION` | Overrides the hardcoded conan 2.25.1 pin in `scripts/3rdparty_build.sh` (default unchanged). Needed to express `gcc-16`/`clang-22`/`clang-23` settings, which conan 2.33.0 is the first to know. |
+| `CONAN_EXTRA` | Appended to every `conan install`: `-s compiler=... -s compiler.version=... -s compiler.libcxx=...` to select the dependency toolchain. |
+| `CC` / `CXX` | The actual compilers used by CMake and the conan recipes. |
+
+The requested compiler must be reachable under its generic name on `PATH`
+(`gcc`/`g++` or `clang`/`clang++`) — Conan resolves those names, not `gcc-16`.
+
+Linux (gcc-16):
+
+```bash
+# Make gcc/g++ resolve to gcc-16 (update-alternatives, or prepend its bin dir to PATH)
+sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-16 100
+sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-16 100
+
+pip install conan==2.33.0
+
+export CONAN_REQUIRED_VERSION=2.33.0
+export CONAN_EXTRA="-s compiler=gcc -s compiler.version=16 -s compiler.libcxx=libstdc++11"
+export CC=gcc CXX=g++
+make build-cpp
+```
+
+macOS (clang-23):
+
+```bash
+brew install llvm@23
+
+export CC=/opt/homebrew/opt/llvm@23/bin/clang
+export CXX=/opt/homebrew/opt/llvm@23/bin/clang++
+export CONAN_REQUIRED_VERSION=2.33.0
+export CONAN_EXTRA="-s compiler=clang -s compiler.version=23 -s compiler.libcxx=libc++"
+make build-cpp
+```
+
+Notes:
+
+- `make build-cpp` compiles only the C++ library; `make` additionally builds the Go
+  server and the pyudf runtime.
+- For a Debug build of the C++ part, keep the Conan dependency graph at Release to
+  avoid exhausting disk (every dependency's DWARF debug info is huge): export
+  `CONAN_BUILD_TYPE=Release` so only `milvus_core` builds with the requested type.
+- On macOS, `scripts/setenv.sh` honors a preset `CC`/`CXX` only when they are a
+  Homebrew LLVM clang (`*/llvm*/bin/clang`); macOS/gcc is not supported by the C++ build.
+
 ## A Quick Start for Testing Milvus
 
 ### Pre-submission Verification
