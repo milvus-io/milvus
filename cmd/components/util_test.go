@@ -1,6 +1,8 @@
 package components
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -75,7 +77,6 @@ func TestExitWithTimeout(t *testing.T) {
 				defer func() {
 					close(release)
 					synctest.Wait()
-					assert.False(t, dumpPprofRunning.Load())
 				}()
 
 				start := time.Now()
@@ -89,10 +90,6 @@ func TestExitWithTimeout(t *testing.T) {
 
 				assert.ErrorIs(t, err, tc.wantErr)
 				assert.Equal(t, tc.wantElapsed, time.Since(start))
-				if tc.blockDump {
-					assert.True(t, dumpPprofRunning.Load())
-					assert.Nil(t, startDumpPprofAsync())
-				}
 				synctest.Wait()
 				var got []string
 				for len(calls) > 0 {
@@ -104,20 +101,80 @@ func TestExitWithTimeout(t *testing.T) {
 	}
 }
 
-func TestStopWithTimeout(t *testing.T) {
+func TestExitWithTimeout_ConcurrentTimeoutsDeduplicateDump(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ch := make(chan struct{})
-		future, err := stopWithTimeout(func() error {
-			<-ch
+		releaseDump1 := make(chan struct{})
+		releaseDump2 := make(chan struct{})
+		releaseBlockedStop := make(chan struct{})
+		var closePhase1 sync.Once
+		unblockPhase1 := func() {
+			closePhase1.Do(func() {
+				close(releaseDump1)
+				close(releaseBlockedStop)
+			})
+		}
+		var dumpCalls atomic.Int32
+		var exitCalls atomic.Int32
+		var revokeCalls atomic.Int32
+
+		dump := mockey.Mock(dumpPprof).To(func() {
+			if dumpCalls.Add(1) == 1 {
+				<-releaseDump1
+				return
+			}
+			<-releaseDump2
+		}).Build()
+		defer dump.UnPatch()
+		revoke := mockey.Mock(sessionutil.RevokeLeasesBeforeExit).To(func(timeout time.Duration) {
+			assert.Equal(t, time.Second, timeout)
+			revokeCalls.Add(1)
+		}).Build()
+		defer revoke.UnPatch()
+		cleanup := mockey.Mock(mlog.Cleanup).Return().Build()
+		defer cleanup.UnPatch()
+		originalExit := forceExit
+		forceExit = func(code int) {
+			assert.Equal(t, 1, code)
+			exitCalls.Add(1)
+		}
+		defer func() { forceExit = originalExit }()
+		defer func() {
+			unblockPhase1()
+			close(releaseDump2)
+			synctest.Wait()
+		}()
+
+		errCh1 := make(chan error, 1)
+		errCh2 := make(chan error, 1)
+		go func() {
+			errCh1 <- exitWhenStopTimeout(func() error {
+				time.Sleep(2 * time.Second)
+				return nil
+			}, time.Second)
+		}()
+		go func() {
+			errCh2 <- exitWhenStopTimeout(func() error {
+				<-releaseBlockedStop
+				return nil
+			}, time.Second)
+		}()
+
+		require.NoError(t, <-errCh1)
+		assert.ErrorIs(t, <-errCh2, errStopTimeout)
+		assert.Equal(t, int32(1), dumpCalls.Load())
+		assert.Equal(t, int32(1), revokeCalls.Load())
+		assert.Equal(t, int32(1), exitCalls.Load())
+
+		unblockPhase1()
+		synctest.Wait()
+
+		// Once the prior dump finishes, a later timeout can start a new dump.
+		err := exitWhenStopTimeout(func() error {
+			time.Sleep(2 * time.Second)
 			return nil
 		}, time.Second)
-		assert.ErrorIs(t, err, errStopTimeout)
-		close(ch)
-		require.NoError(t, future.Err())
-
-		targetErr := errors.New("stop error")
-		_, err = stopWithTimeout(func() error { return targetErr }, time.Second)
-		assert.ErrorIs(t, err, targetErr)
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), dumpCalls.Load())
 	})
 }
 
@@ -127,8 +184,10 @@ func TestWaitForStop_PrefersCompletedStop(t *testing.T) {
 	dumpDone := make(chan struct{})
 	close(dumpDone)
 
-	stopped, _ := waitForStop(future, time.Second, dumpDone)
-	assert.True(t, stopped)
-	stopped, _ = waitForStop(future, 0, nil)
-	assert.True(t, stopped)
+	for range 64 {
+		stopped, _ := waitForStop(future, time.Second, dumpDone)
+		require.True(t, stopped)
+		stopped, _ = waitForStop(future, 0, nil)
+		require.True(t, stopped)
+	}
 }
