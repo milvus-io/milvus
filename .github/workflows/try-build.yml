@@ -74,6 +74,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.run_id }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   try-build-cpp:
     name: Try build C++ (${{ github.event.inputs.runner }} / ${{ github.event.inputs.compiler }})
@@ -86,7 +89,7 @@ jobs:
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Dependency
         run: |

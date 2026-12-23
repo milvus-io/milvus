@@ -9,13 +9,16 @@ on:
       - 'build/ci/jenkins/**.groovy'
       - 'ci/jenkins/**.groovy'
       - '.github/workflows/jenkins-checker.yaml'
+permissions:
+  contents: read
+
 jobs:
   check-jenkinsfile:
     name: Jenkinsfile Checker
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Validate Jenkinsfile
         shell: bash
         run: |
@@ -57,4 +60,3 @@ jobs:
             done
           }
           validate_path "ci/jenkins/*" "https://jenkins.milvus.io:18080/"
-    

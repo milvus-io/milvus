@@ -14,6 +14,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.inputs.branch || github.sha }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   mac:
     name: Code Checker MacOS
@@ -21,11 +24,11 @@ jobs:
     timeout-minutes: 480
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.branch || github.ref }}
       - name: Setup Python environment
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Install CMake 3.31.8
@@ -50,7 +53,7 @@ jobs:
           cmake --version
           which cmake
       - name: Setup Go environment
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@7b8cf10d4e4a01d4992d18a89f4d7dc5a3e6d6f4 # v4
         with:
           go-version: '1.26.11'
           cache: false
@@ -84,7 +87,7 @@ jobs:
           pip3 install conan==2.25.1
           make milvus
       - name: Upload Cmake log
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ failure() }}
         with:
           name: cmake-log
