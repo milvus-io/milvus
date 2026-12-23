@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -448,6 +449,81 @@ func (s *CollectionManagerSuite) TestPublishedIndexMetaReplacesGPUAndSurvivesSta
 	s.False(coll.IsGpuIndex())
 	s.Require().NoError(s.cm.UpdateIndexMeta(ctx, 2, gpu, 35))
 	s.Empty(coll.GetCCollection().IndexMeta().GetIndexMetas())
+}
+
+// routingTask exercises pool selection without running a native search.
+type routingTask struct {
+	ctx        context.Context
+	collection *Collection
+	onRoute    func()
+	done       chan error
+}
+
+func (t *routingTask) IsGpuIndex() bool {
+	if t.onRoute != nil {
+		t.onRoute()
+	}
+	return t.collection.IsGpuIndex()
+}
+
+func (t *routingTask) Context() context.Context                { return t.ctx }
+func (t *routingTask) Username() string                        { return "" }
+func (t *routingTask) PreExecute() error                       { return nil }
+func (t *routingTask) Execute() error                          { return nil }
+func (t *routingTask) Done(err error)                          { t.done <- err }
+func (t *routingTask) Wait() error                             { return <-t.done }
+func (t *routingTask) NQ() int64                               { return 1 }
+func (t *routingTask) SearchResult() *internalpb.SearchResults { return nil }
+
+func (s *CollectionManagerSuite) TestPendingIndexUpdateDoesNotBlockReadDispatch() {
+	a := s.cm.Get(1)
+	b := NewCollectionWithoutSegcoreForTest(2, a.Schema())
+	reads := scheduler.NewScheduler("fifo")
+	reads.Start()
+	defer reads.Stop()
+
+	// Hold the same read lock as CreateCSegment and queue an index writer.
+	a.mu.RLock()
+	updated := make(chan error, 1)
+	go func() {
+		updated <- s.cm.UpdateIndexMeta(context.Background(), a.ID(), []*indexpb.IndexInfo{{
+			CollectionID: a.ID(), FieldID: 200, IndexID: 300,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "GPU_IVF_FLAT"}},
+		}}, 1)
+	}()
+	defer func() {
+		a.mu.RUnlock()
+		s.Require().NoError(<-updated)
+		s.True(a.IsGpuIndex())
+	}()
+	s.Require().Eventually(func() bool {
+		if !a.mu.TryRLock() {
+			return true
+		}
+		a.mu.RUnlock()
+		return false
+	}, 5*time.Second, time.Millisecond)
+
+	// Cancel A after dequeue. Both tasks must finish before the writer proceeds.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := &routingTask{ctx: ctx, collection: a, onRoute: cancel, done: make(chan error, 1)}
+	second := &routingTask{ctx: context.Background(), collection: b, done: make(chan error, 1)}
+	s.Require().NoError(reads.Add(first))
+	s.Require().NoError(reads.Add(second))
+	select {
+	case err := <-second.done:
+		s.Require().NoError(err)
+	case <-time.After(5 * time.Second):
+		s.T().Fatal("collection B blocked behind collection A during pool selection")
+	}
+	select {
+	case err := <-first.done:
+		s.ErrorIs(err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		s.T().Fatal("canceled search on collection A was not completed")
+	}
+	s.False(a.IsGpuIndex())
 }
 
 func (s *CollectionManagerSuite) TestPutOrRefUpdateIndexMetaWaitsForCollectionNativeLock() {
