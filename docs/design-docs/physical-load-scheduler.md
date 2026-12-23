@@ -66,9 +66,10 @@ a manifest version may share a fresh snapshot if they were waiting when the
 request started. A later unversioned binding needs its own request and returns
 to NodeScheduler for another turn. If no remaining binding can use a pending
 response, the manager cancels its wait and discards the result. If the segment
-is missing or the response identifies the wrong segment, all live bindings
-waiting for it at request time fail together. This excludes later arrivals
-and bindings in backoff. On a transient fetch or physical load failure, the
+is missing or the response identifies the wrong segment, only original
+consumers that still need the response fail. This excludes later arrivals,
+bindings in backoff and reads that caught up during the RPC.
+On a transient fetch or physical load failure, the
 consumers of that operation retry together at the latest of their backoff
 deadlines. The manager rejects older manifests and earlier replay cursors
 within a manifest. Otherwise a response can serve some bindings immediately

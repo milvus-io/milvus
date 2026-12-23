@@ -615,7 +615,18 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 					return !pending.isPendingLocked() || pending.canPlanFrom(&snapshot, version)
 				})
 			}
-			if !terminal && len(fetch.consumers) != 0 {
+			var failed []*viewResources
+			if terminal {
+				// Catch-up may have satisfied an original consumer during the RPC.
+				for _, pending := range fetch.consumers {
+					if !invalidSegment && pending != b {
+						continue
+					}
+					if r.canUseFetchLocked(pending, currentVersion) && pending.view.markFailedLocked() {
+						failed = append(failed, pending.view)
+					}
+				}
+			} else if len(fetch.consumers) != 0 {
 				backoffBindingsLocked(fetch.consumers)
 			}
 			if err != nil {
@@ -624,13 +635,8 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 				permit.Release(err)
 				permit = nil
 				yieldPreparation = true
-				// Only a missing or mismatched segment invalidates every original consumer.
-				if invalidSegment {
-					for _, pending := range fetch.consumers {
-						m.failView(pending.view, err)
-					}
-				} else if terminal {
-					m.failView(b.view, err)
+				for _, view := range failed {
+					view.notifyFailure(err)
 				}
 				mlog.RatedWarn(r.ctx, rate.Limit(0.2), "query view segment metadata acquisition failed", mlog.FieldSegmentID(r.id), mlog.Err(err))
 				m.mu.Lock()

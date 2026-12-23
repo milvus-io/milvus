@@ -2,6 +2,7 @@ package qnview
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -635,9 +636,18 @@ func TestSegmentResourceSharesLaggingSnapshotByManifest(t *testing.T) {
 }
 
 func TestMetadataFetchDoesNotFailCaughtUpExternalRead(t *testing.T) {
-	for _, publish := range []bool{false, true} {
-		name := map[bool]string{false: "cursor advanced", true: "read already published"}[publish]
-		runResourceSchedulingTest(t, name, func(t *testing.T, f *resourceSchedulingFixture) {
+	for _, tc := range []struct {
+		name    string
+		publish bool
+		err     error
+	}{
+		{"cursor advanced", false, nil},
+		{"read already published", true, nil},
+		{"missing segment after publication", true, merr.WrapErrSegmentNotFound(1000)},
+		{"missing segment after cursor advance", false, merr.WrapErrSegmentNotFound(1000)},
+		{"batch failure after publication", true, merr.WrapErrServiceInternalMsg("unexpected result")},
+	} {
+		runResourceSchedulingTest(t, tc.name, func(t *testing.T, f *resourceSchedulingFixture) {
 			b := f.r.bindings[0]
 			b.manifest = 7
 			b.view.collection.Schema().Fields = []*schemapb.FieldSchema{{ExternalField: "external_id"}}
@@ -648,19 +658,19 @@ func TestMetadataFetchDoesNotFailCaughtUpExternalRead(t *testing.T) {
 			cached.LoadInfo.TransformStartAfterTimetick = 100
 			f.r.snapshot = &cached
 			reg := newFakeTransformRegistration()
-			base := &segmentBase{segment: &fakeTransformSegment{startAfter: 100}, registration: reg, caughtUp: !publish}
+			base := &segmentBase{segment: &fakeTransformSegment{startAfter: 100}, registration: reg, caughtUp: !tc.publish}
 			read := &preparedSegmentRead{schema: 1, load: 1, manifest: 7, snapshot: &cached, base: base, read: &resourceTestRead{}}
 			f.r.reads = []*preparedSegmentRead{read}
 			f.getMock.To(func(*resourceTestMetadata, context.Context, int64, int64) (SegmentLoadInfoSnapshot, error) {
 				reg.appliedTimeTick.Store(200)
-				if publish {
+				if tc.publish {
 					f.r.manager.mu.Lock()
 					base.caughtUp = true
 					f.r.publishReadyLocked()
 					f.r.wakeLocked()
 					f.r.manager.mu.Unlock()
 				}
-				return f.snapshot(8), nil
+				return f.snapshot(8), tc.err
 			})
 
 			f.wake()
@@ -669,8 +679,18 @@ func TestMetadataFetchDoesNotFailCaughtUpExternalRead(t *testing.T) {
 			require.True(t, b.reported)
 			require.Same(t, read, b.prepared)
 			require.Nil(t, b.retryBackoff)
-			require.True(t, future.retryAfter.After(time.Now()))
+			if tc.err == nil {
+				require.True(t, future.retryAfter.After(time.Now()))
+			} else {
+				require.Equal(t, errors.Is(tc.err, merr.ErrSegmentNotFound), future.view.failed)
+			}
 			require.Zero(t, f.prepares)
+			close(reg.waitCh)
+			mockey.Mock((*resourceTestRead).RetainReadState).Return(func() {}).Build()
+			handles, err := f.r.manager.AcquireSealedSegmentHandles(t.Context(), b.view.req.Key, b.view.req.View, 200)
+			require.NoError(t, err)
+			require.Len(t, handles, 1)
+			handles[0].Release()
 		})
 	}
 }
