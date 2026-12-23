@@ -87,12 +87,12 @@ func (w *roWALAdaptorImpl) GetSalvageCheckpoint() []*wal.ReplicateCheckpoint {
 
 // Append writes a record to the log.
 func (w *roWALAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage) (*wal.AppendResult, error) {
-	return nil, status.NewChannelFenced(w.Channel().Name)
+	return nil, status.MarkAppendNotSubmitted(status.NewChannelFenced(w.Channel().Name))
 }
 
 // Append a record to the log asynchronously.
 func (w *roWALAdaptorImpl) AppendAsync(ctx context.Context, msg message.MutableMessage, cb func(*wal.AppendResult, error)) {
-	cb(nil, status.NewChannelFenced(w.Channel().Name))
+	cb(nil, status.MarkAppendNotSubmitted(status.NewChannelFenced(w.Channel().Name)))
 }
 
 // Read returns a scanner for reading records from the wal.

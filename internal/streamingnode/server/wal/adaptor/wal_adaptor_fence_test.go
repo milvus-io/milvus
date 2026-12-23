@@ -13,6 +13,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/adaptor/rate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	lockinterceptor "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
@@ -431,6 +432,37 @@ func TestWALAdaptorMarksPreDoAppendFailures(t *testing.T) {
 		_, err := w.Append(context.Background(), msg)
 		require.True(t, status.IsAppendNotSubmitted(err))
 		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+	})
+
+	t.Run("AppendAsync after shutdown", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unexpected physical append")
+			return nil, nil
+		})
+		w := newFenceTestWAL(t, walImpls)
+		w.lifetime.SetState(typeutil.LifetimeStateStopped)
+		var err error
+		w.AppendAsync(context.Background(), msg, func(_ *wal.AppendResult, appendErr error) {
+			err = appendErr
+		})
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+	})
+
+	t.Run("read-only WAL", func(t *testing.T) {
+		walImpls := newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("unexpected physical append")
+			return nil, nil
+		})
+		ro := adaptImplsToROWAL(walImpls, func() {})
+		_, err := ro.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsFenced())
+		ro.AppendAsync(context.Background(), msg, func(_ *wal.AppendResult, appendErr error) {
+			err = appendErr
+		})
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsFenced())
 	})
 
 	t.Run("fenced during DoAppend stays ambiguous", func(t *testing.T) {
