@@ -1205,6 +1205,7 @@ func resolveSnapshotStats(source *datapb.CopySegmentSource, inventory packed.Man
 	source.TextIndexFiles, source.JsonKeyIndexFiles = segment.TextIndexFiles, segment.JsonKeyIndexFiles
 	return nil
 }
+
 func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.SnapshotLayout) (string, error) {
 	root, found := snapshotstorage.DeriveSnapshotRootPath(snapshotS3Location)
 	if !found {
