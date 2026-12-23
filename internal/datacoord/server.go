@@ -953,6 +953,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
 				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
 			}),
+			dataview.WithRewriteProjector(recoveredDomainMetas.compactionTaskMeta.RewriteBounds),
 			dataview.WithPendingTransformProjector(func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error) {
 				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
 			}),

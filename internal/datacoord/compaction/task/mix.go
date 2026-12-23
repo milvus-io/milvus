@@ -325,6 +325,9 @@ func (t *MixCompactionTask) SaveTaskMeta() error {
 }
 
 func (t *MixCompactionTask) SaveSegmentMeta(result *datapb.CompactionPlanResult) error {
+	if err := checkCoverageResult(t.GetTaskProto(), result); err != nil {
+		return err
+	}
 	if err := binlog.CompressCompactionBinlogs(result.GetSegments()); err != nil {
 		return err
 	}
@@ -438,6 +441,9 @@ func (t *MixCompactionTask) doClean() error {
 	if err != nil {
 		mlog.Warn(context.TODO(), "mixCompactionTask fail to updateAndSaveTaskMeta", mlog.Err(err))
 		return err
+	}
+	if t.GetTaskProto().GetCoverage() != nil {
+		t.Meta.RecomputeCompactionDataView(context.TODO(), t.GetTaskProto().GetCollectionID())
 	}
 	// resetSegmentCompacting must be the last step of Clean, to make sure resetSegmentCompacting only called once
 	// otherwise, it may unlock segments locked by other compaction tasks

@@ -153,7 +153,7 @@ func (m *Meta) stagedCompactionResultLocked(task *datapb.CompactionTask, result 
 // Sorting incomplete outputs remain private members of this group until their
 // sort results replace them through completeGroupSortLocked.
 func (m *Meta) canStageCompactionOutputs(task *datapb.CompactionTask, outputs []*SegmentInfo) bool {
-	return Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && task.GetType() == datapb.CompactionType_MixCompaction
+	return (task.GetCoverage() != nil || Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool()) && task.GetType() == datapb.CompactionType_MixCompaction
 }
 
 func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.CompactionTask, outputs []*SegmentInfo) error {
