@@ -20,7 +20,7 @@ $ ./etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls http:/
 #### Refer: https://min.io/download#/linux
 
 ```shell
-$ wget https://dl.min.io/server/minio/release/linux-amd64/minio
+# Download the MinIO binary for your platform from https://min.io/download#/linux
 $ chmod +x minio
 $ ./minio server /minio
 ```
