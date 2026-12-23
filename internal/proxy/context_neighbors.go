@@ -51,9 +51,11 @@ type neighborPlan struct {
 }
 
 type neighborReader struct {
-	resolve   func(context.Context, neighborPlan) (int64, error)
-	authorize PrivilegeFunc
-	query     func(context.Context, *milvuspb.QueryRequest) (*milvuspb.QueryResults, error)
+	parallelism int // zero selects the default cap
+	rangesOnly  bool
+	resolve     func(context.Context, neighborPlan) (int64, error)
+	authorize   PrivilegeFunc
+	query       func(context.Context, *milvuspb.QueryRequest) (*milvuspb.QueryResults, error)
 }
 
 func (node *Proxy) neighborReader() neighborReader {
@@ -65,7 +67,7 @@ type neighborBatch[ID int64 | string] struct {
 	projection *milvuspb.QueryResults
 }
 
-// readNeighbors prefers ordered ranges for non-null integer keys.
+// readNeighbors prefers batched groups or ordered ranges for supported keys.
 // Other schemas use one bounded, strongly consistent distributed Query.
 // The iterator barrier covers the anchors, candidates and projected values.
 // Scope applies to every row. Never push an anchor-only predicate into it.
@@ -110,15 +112,14 @@ func readNeighbors[ID int64 | string](ctx context.Context, r neighborReader, p n
 	}
 	var res *milvuspb.QueryResults
 	var collectionID int64
-	intIDs, integer := any(ids).([]int64)
-	if integer && r.resolve != nil {
+	if r.resolve != nil {
 		collectionID, err = r.resolve(ctx, p)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if collectionID > 0 {
-		res, err = r.seekNeighbors(ctx, req, p, intIDs, collectionID)
+		res, err = seekNeighbors(ctx, r, req, p, ids, collectionID)
 	} else {
 		res, err = r.query(dql.WithCompleteShardRead(ctx), req)
 	}

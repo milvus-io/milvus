@@ -20,6 +20,8 @@ package proxy
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
 
@@ -33,21 +35,33 @@ type NeighborReadStats struct{ Calls, Rows, Bytes int }
 
 // ReadNeighborsForTest runs the internal reader without exposing a new RPC.
 // Disable resolution to force the pre-pushdown bounded read on the same data.
-func (node *Proxy) ReadNeighborsForTest(ctx context.Context, collection, pk string, ids []int64, push bool, afterAnchor func()) (*neighbors.Result[int64], *milvuspb.QueryResults, NeighborReadStats, error) {
+func (node *Proxy) ReadNeighborsForTest(ctx context.Context, collection, pk string, ids []int64, mode string, afterAnchor func()) (*neighbors.Result[int64], *milvuspb.QueryResults, NeighborReadStats, error) {
 	p := neighborPlan{db: "default", collection: collection, scope: pk + " >= 100", primary: pk, group: "topic",
 		order: []neighborOrder{{"stamp", false}, {"priority", true}}, output: []string{pk, "stamp", "priority", "topic"},
 		before: 7, after: 7, maxScan: 8192,
 		limits: neighbors.Limits{MaxAnchors: 32, MaxPerSide: 7, MaxOccurrences: 448, MaxCandidates: 448, MaxBytes: 1 << 20}}
 	r := node.neighborReader()
-	if !push {
+	switch mode {
+	case "bounded":
 		r.resolve = nil
+	case "serial":
+		r.parallelism = 1
+		r.rangesOnly = true
+	case "parallel":
+		r.rangesOnly = true
+	case "auto":
+	default:
+		return nil, nil, NeighborReadStats{}, neighbors.ErrInvalid
 	}
+	var mu sync.Mutex
 	var stats NeighborReadStats
 	query := r.query
 	r.query = func(ctx context.Context, q *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
 		res, err := query(ctx, q)
+		mu.Lock()
+		defer mu.Unlock()
 		stats.Calls++
-		if push && stats.Calls == 1 && err == nil && res.GetSessionTs() != 0 && afterAnchor != nil {
+		if mode != "bounded" && stats.Calls == 1 && err == nil && res.GetSessionTs() != 0 && afterAnchor != nil {
 			afterAnchor()
 		}
 		if err == nil {
@@ -66,4 +80,21 @@ func (node *Proxy) ReadNeighborsForTest(ctx context.Context, collection, pk stri
 		return nil, nil, stats, err
 	}
 	return result.Result, result.projection, stats, nil
+}
+
+// ReadStringNeighborsForTest exercises bound string parameters on the real query path.
+func (node *Proxy) ReadStringNeighborsForTest(ctx context.Context, name string, ids []string) (*neighbors.Result[string], int, error) {
+	p := neighborPlan{db: "default", collection: name, primary: "uid", group: "topic", order: []neighborOrder{{"stamp", false}}, output: []string{"uid"}, before: 1, after: 1, maxScan: 100, limits: neighbors.Limits{MaxAnchors: 4, MaxPerSide: 1, MaxOccurrences: 8, MaxCandidates: 8, MaxBytes: 1 << 20}}
+	r := node.neighborReader()
+	query := r.query
+	var calls atomic.Int32
+	r.query = func(ctx context.Context, q *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+		calls.Add(1)
+		return query(ctx, q)
+	}
+	result, err := readNeighbors(ctx, r, p, ids, func(b neighborBatch[string]) (int, error) { return proto.Size(b.projection), nil })
+	if err != nil {
+		return nil, 0, err
+	}
+	return result.Result, int(calls.Load()), nil
 }

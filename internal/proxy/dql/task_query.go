@@ -6,6 +6,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -1282,10 +1283,21 @@ func WithCompleteShardRead(ctx context.Context) context.Context {
 	return context.WithValue(ctx, completeShardReadKey{}, true)
 }
 
+// TrackShardTruncation lets a speculative group read discard an incomplete
+// prefix and retry with strict ranges at the same snapshot.
+func TrackShardTruncation(ctx context.Context) (context.Context, func() bool) {
+	flag := new(atomic.Bool)
+	return context.WithValue(ctx, completeShardReadKey{}, flag), flag.Load
+}
+
 func checkShardCoverage(ctx context.Context, results []*internalpb.RetrieveResults) error {
-	if ctx.Value(completeShardReadKey{}) == true {
+	if mode := ctx.Value(completeShardReadKey{}); mode != nil {
 		for _, r := range results {
 			if r.GetHasMoreResult() {
+				if flag, ok := mode.(*atomic.Bool); ok {
+					flag.Store(true)
+					return nil
+				}
 				return merr.WrapErrParameterInvalidMsg("incomplete shard result for bounded query")
 			}
 		}

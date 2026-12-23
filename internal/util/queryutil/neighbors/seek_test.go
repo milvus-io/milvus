@@ -39,3 +39,16 @@ func TestSeekStrictTuple(t *testing.T) {
 		}
 	}
 }
+
+func TestSeekBoundTuple(t *testing.T) {
+	group := SeekKey{Field: "topic", Parameter: "g"}
+	keys := []SeekKey{{Field: "stamp", Parameter: "s"}, {Field: "id", Parameter: "pk"}}
+	expr, order, err := Seek("", group, keys, true)
+	if err != nil || expr != "topic == {g} and (stamp < {s} or (stamp == {s} and (id < {pk})))" || order != "stamp:desc,id:desc" {
+		t.Fatalf("unexpected seek: %q %q %v", expr, order, err)
+	}
+	keys[0].Parameter = "bad} or true"
+	if _, _, err := Seek("", group, keys, false); err != ErrInvalid {
+		t.Fatal("invalid binding accepted")
+	}
+}

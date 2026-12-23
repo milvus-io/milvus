@@ -2257,6 +2257,11 @@ func TestQueryTaskIteratorByPrimaryKey(t *testing.T) {
 func TestContextNeighborsShardCoverage(t *testing.T) {
 	partial := []*internalpb.RetrieveResults{{}, {HasMoreResult: true}}
 	require.NoError(t, checkShardCoverage(t.Context(), partial))
+	probe, truncated := TrackShardTruncation(t.Context())
+	require.NoError(t, checkShardCoverage(probe, partial[:1]))
+	require.False(t, truncated())
+	require.NoError(t, checkShardCoverage(probe, partial))
+	require.True(t, truncated())
 	ctx := WithCompleteShardRead(t.Context())
 	require.Error(t, checkShardCoverage(ctx, partial))
 	require.NoError(t, checkShardCoverage(ctx, partial[:1]))

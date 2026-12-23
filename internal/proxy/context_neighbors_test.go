@@ -19,7 +19,9 @@ package proxy
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -176,8 +178,9 @@ func TestContextNeighborsSeek(t *testing.T) {
 	p, _ := neighborFixture()
 	calls := 0
 	r := neighborReader{
-		resolve:   func(context.Context, neighborPlan) (int64, error) { return 101, nil },
-		authorize: func(ctx context.Context, _ any) (context.Context, error) { return ctx, nil },
+		parallelism: 1,
+		resolve:     func(context.Context, neighborPlan) (int64, error) { return 101, nil },
+		authorize:   func(ctx context.Context, _ any) (context.Context, error) { return ctx, nil },
 		query: func(ctx context.Context, q *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
 			calls++
 			require.Contains(t, q.Expr, "visible == true")
@@ -218,4 +221,84 @@ func TestContextNeighborsSeek(t *testing.T) {
 	require.Equal(t, got.Slots[0], got.Slots[1])
 	require.False(t, got.Slots[2].Found)
 	require.Equal(t, []string{"five", "four"}, got.projection.FieldsData[0].GetScalars().GetStringData().Data)
+}
+
+// A speculative read that crosses maxScan must never become a partial window.
+// Hold the first four requests open to exercise the concurrency cap and cancel
+// a sibling on failure without depending on the order of goroutine scheduling.
+func TestContextNeighborsRangeFallback(t *testing.T) {
+	for _, failure := range []bool{false, true} {
+		t.Run(map[bool]string{true: "cancel", false: "complete"}[failure], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			p, _ := neighborFixture()
+			p.output = []string{"id"}
+			p.maxScan = 4
+			p.limits.MaxCandidates = 8
+			ids := []int64{1, 2, 3, 4}
+			response := func(values ...int64) *milvuspb.QueryResults {
+				groups := make([]int64, len(values))
+				return &milvuspb.QueryResults{Status: &commonpb.Status{}, PrimaryFieldName: "id", FieldsData: []*schemapb.FieldData{
+					neighborInts("id", values...), neighborInts("ts", values...), neighborInts("priority", values...), neighborInts("topic", groups...)}}
+			}
+			var active, peak, calls, fetch atomic.Int32
+			ready := make(chan struct{})
+			failed := errors.New("range failed")
+			r := neighborReader{resolve: func(context.Context, neighborPlan) (int64, error) { return 101, nil },
+				authorize: func(ctx context.Context, _ any) (context.Context, error) { return ctx, nil },
+				query: func(ctx context.Context, q *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+					if q.GuaranteeTimestamp == 0 {
+						result := response(ids...)
+						result.SessionTs = 321
+						return result, nil
+					}
+					if q.GuaranteeTimestamp != 321 {
+						return nil, errors.New("snapshot changed")
+					}
+					if q.QueryParams[0].Key == "iterator" {
+						if q.Expr == "(visible == true) and topic == 0" {
+							return response(1, 2, 3, 4, 5), nil
+						}
+						fetch.Add(1)
+						return response(ids...), nil
+					}
+					n := active.Add(1)
+					defer active.Add(-1)
+					for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+					}
+					call := calls.Add(1)
+					if call == 4 {
+						close(ready)
+					}
+					select {
+					case <-ready:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					if failure {
+						if call == 4 {
+							return nil, failed
+						}
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return response(), nil
+				}}
+			got, err := readNeighbors(ctx, r, p, ids, func(neighborBatch[int64]) (int, error) { return 128, nil })
+			require.Equal(t, int32(4), peak.Load())
+			if failure {
+				require.ErrorIs(t, err, failed)
+				require.Nil(t, got)
+				require.Zero(t, fetch.Load())
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, int32(8), calls.Load())
+				require.Equal(t, int32(1), fetch.Load())
+				// Rows follow first use, starting with anchor 1's successor.
+				require.Equal(t, []int64{2, 1, 3, 4}, got.Rows)
+				require.Equal(t, []int{0}, got.Slots[0].After)
+				require.Equal(t, []int{1}, got.Slots[1].Before)
+			}
+		})
+	}
 }
