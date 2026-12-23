@@ -2336,6 +2336,43 @@ func Test_parseIndexParams_AutoIndex(t *testing.T) {
 		assert.Equal(t, "4", funcutil.KeyValuePair2Map(task.newIndexParams)[common.MRLDimKey])
 	})
 
+	t.Run("case 3b, AutoIndex strips explicitly disabled MRL parameters", func(t *testing.T) {
+		for _, extra := range [][]*commonpb.KeyValuePair{
+			{
+				{Key: common.IndexTypeKey, Value: AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "-1"},
+			},
+			{
+				{Key: common.IndexTypeKey, Value: AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.WithMRLRefineKey, Value: "false"},
+			},
+			{
+				{Key: common.IndexTypeKey, Value: AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "-1"},
+				{Key: common.WithMRLRefineKey, Value: "False"},
+			},
+		} {
+			task := &CreateIndexTask{
+				fieldSchema: fieldSchema,
+				req: &milvuspb.CreateIndexRequest{
+					ExtraParams: extra,
+				},
+			}
+			err := task.parseIndexParams(context.TODO())
+			assert.NoError(t, err)
+			assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+			}, task.newExtraParams)
+			newIndexParams := funcutil.KeyValuePair2Map(task.newIndexParams)
+			assert.NotContains(t, newIndexParams, common.MRLDimKey)
+			assert.NotContains(t, newIndexParams, common.WithMRLRefineKey)
+		}
+	})
+
 	t.Run("case 4, duplicate and useless parameters passed", func(t *testing.T) {
 		task := &CreateIndexTask{
 			fieldSchema: fieldSchema,
