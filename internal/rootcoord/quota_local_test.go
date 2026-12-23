@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/quotasync"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
@@ -86,6 +87,77 @@ func (s *localQuotaTestSource) put(id, bytes int64) {
 	value := &metricsinfo.CollectionQuotaSnapshot{Present: true, HasQuota: true, HasRows: true, Bytes: bytes, Rows: 12, PartitionBytes: map[int64]int64{id * 10: bytes}}
 	s.values[id] = value
 	s.changes[id] = value
+}
+
+func TestQuotaLocalReportsTotalEntityMetrics(t *testing.T) {
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, "true")
+	for _, tc := range []struct {
+		mode                      string
+		initial, updated, cleared map[string]float64
+	}{
+		{
+			mode:    metrics.CollectionLevelMetricsModeFull,
+			initial: map[string]float64{"c100": 12, "c101": 12, "c102": 12},
+			updated: map[string]float64{"c100": 50, "c101": 12, "c102": 12},
+			cleared: map[string]float64{"c100": 50, "c102": 12},
+		},
+		{
+			mode:    metrics.CollectionLevelMetricsModeAggregate,
+			initial: map[string]float64{metrics.AllLabel: 36},
+			updated: map[string]float64{metrics.AllLabel: 74},
+			cleared: map[string]float64{metrics.AllLabel: 62},
+		},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			previousMode := metrics.CollectionLevelMetricsMode()
+			metrics.SetCollectionLevelMetricsMode(tc.mode)
+			metrics.RootCoordNumEntities.Reset()
+			t.Cleanup(func() {
+				metrics.SetCollectionLevelMetricsMode(previousMode)
+				metrics.RootCoordNumEntities.Reset()
+			})
+
+			mixCoord := mocks.NewMixCoord(t)
+			mixCoord.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).
+				Return(&metricsinfo.QueryCoordTopology{}, nil)
+			// DataNodes report their node ID only.
+			mixCoord.EXPECT().GetConnectedDataNodeMetrics(mock.Anything, mock.Anything).
+				Return([]metricsinfo.DataNodeInfos{{
+					BaseComponentInfos: metricsinfo.BaseComponentInfos{ID: 12},
+					QuotaMetrics:       &metricsinfo.DataNodeQuotaMetrics{Effect: metricsinfo.NodeEffect{NodeID: 12}},
+				}}, nil)
+			source := &localQuotaTestSource{
+				MixCoord: mixCoord,
+				values:   make(map[int64]*metricsinfo.CollectionQuotaSnapshot),
+				changes:  make(map[int64]*metricsinfo.CollectionQuotaSnapshot),
+			}
+			meta := quotaMetaWithNamesForTest(3)
+			for id := range meta.collID2Meta {
+				source.put(id, 100)
+			}
+			manager := proxyutil.NewMockProxyClientManager(t)
+			manager.EXPECT().GetProxyCount().Return(1)
+			q := NewQuotaCenter(manager, source, nil, meta)
+			t.Cleanup(q.cancel)
+
+			require.NoError(t, q.collectMetrics())
+			require.NotNil(t, q.localQuota)
+			require.Equal(t, tc.initial, totalEntitySeries(t))
+
+			// Only the changed collection is in the snapshot; the others keep their values.
+			source.put(100, 100)
+			source.values[100].Rows = 50
+			require.NoError(t, q.collectMetrics())
+			require.Equal(t, tc.updated, totalEntitySeries(t))
+
+			// The collection still exists but has no segments left.
+			delete(source.values, 101)
+			source.changes[101] = &metricsinfo.CollectionQuotaSnapshot{}
+			require.NoError(t, q.collectMetrics())
+			require.Equal(t, tc.cleared, totalEntitySeries(t))
+		})
+	}
 }
 
 func TestQuotaLocalCalculationMatchesReference(t *testing.T) {

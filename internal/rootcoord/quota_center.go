@@ -170,6 +170,9 @@ type QuotaCenter struct {
 
 	collectionProps map[int64]map[string]string // collection id -> collection properties
 
+	// Collections whose total entity gauge was exported in the last round; used to remove stale series.
+	publishedTotals map[collectionMetricLabels]struct{}
+
 	rateLimiter *rlinternal.RateLimiterTree
 
 	tsoAllocator tso.Allocator
@@ -434,6 +437,42 @@ type indexedEntitiesKey struct {
 	isVectorIndex string
 }
 
+// collectionMetricLabels identifies the series of one collection.
+type collectionMetricLabels struct {
+	dbName         string
+	collectionName string
+}
+
+// publishTotalEntities reports the total entities of every collection in rows,
+// which must hold all collections known to DataCoord. In aggregate mode it only
+// adds them to totalByDB, which publishAggregateEntityMetrics exports later.
+//
+// It owns the per-collection series: one that is not reported again, because the
+// collection was dropped, renamed or has no segments left, is removed. Series are
+// compared by label, so a collection recreated under the same name keeps its series.
+func (q *QuotaCenter) publishTotalEntities(ctx context.Context, rows map[int64]int64, aggregate bool, totalByDB map[string]int64) {
+	published := make(map[collectionMetricLabels]struct{}, len(rows))
+	for collectionID, numEntities := range rows {
+		coll, err := q.quotaCollection(ctx, collectionID)
+		if err != nil {
+			// The collection has been removed from rootcoord meta.
+			continue
+		}
+		if aggregate {
+			totalByDB[coll.DBName] += numEntities
+			continue
+		}
+		metrics.RootCoordNumEntities.WithLabelValues(coll.DBName, coll.Name, metrics.TotalLabel).Set(float64(numEntities))
+		published[collectionMetricLabels{dbName: coll.DBName, collectionName: coll.Name}] = struct{}{}
+	}
+	for labels := range q.publishedTotals {
+		if _, ok := published[labels]; !ok {
+			metrics.RootCoordNumEntities.DeleteLabelValues(labels.dbName, labels.collectionName, metrics.TotalLabel)
+		}
+	}
+	q.publishedTotals = published
+}
+
 // publishAggregateEntityMetrics replaces the aggregate entity gauges with the
 // values of one complete refresh.
 func publishAggregateEntityMetrics(loadedByDB, totalByDB map[string]int64, indexedByKey map[indexedEntitiesKey]int64) {
@@ -599,18 +638,20 @@ func (q *QuotaCenter) collectMetrics() error {
 			return true
 		})
 
-		// DataNodes no longer enumerate collections; publish entity metrics from DataCoord.
+		// DataNodes do not report their collections, so entity metrics follow DataCoord's.
+		totalRows := make(map[int64]int64, len(collectionMetrics))
+		for collectionID, collectionMetric := range collectionMetrics {
+			totalRows[collectionID] = collectionMetric.NumEntitiesTotal
+		}
+		q.publishTotalEntities(ctx, totalRows, aggregateCollectionMetrics, numEntitiesTotalByDB)
+
 		for collectionID, datacoordCollectionMetric := range collectionMetrics {
-			coll, getErr := q.meta.GetCollectionByIDWithMaxTs(context.TODO(), collectionID)
-			if getErr != nil {
-				// The collection may have been removed since DataCoord collected its metrics.
+			if len(datacoordCollectionMetric.IndexInfo) == 0 {
 				continue
 			}
-
-			if aggregateCollectionMetrics {
-				numEntitiesTotalByDB[coll.DBName] += datacoordCollectionMetric.NumEntitiesTotal
-			} else {
-				metrics.RootCoordNumEntities.WithLabelValues(coll.DBName, coll.Name, metrics.TotalLabel).Set(float64(datacoordCollectionMetric.NumEntitiesTotal))
+			coll, getErr := q.quotaCollection(ctx, collectionID)
+			if getErr != nil {
+				continue
 			}
 			fields := lo.KeyBy(coll.Fields, func(v *model.Field) int64 { return v.FieldID })
 			for _, indexInfo := range datacoordCollectionMetric.IndexInfo {

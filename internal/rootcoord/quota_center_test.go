@@ -25,7 +25,9 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -1396,7 +1398,7 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 	meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, collectionID int64) (*model.Collection, error) {
 			return collections[collectionID], nil
-		}).Times(4)
+		}).Times(6)
 	meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{{
 		ID:   10,
 		Name: databaseName,
@@ -1473,6 +1475,136 @@ func TestQuotaCenterReportsTotalEntityMetricsWithoutDataNodes(t *testing.T) {
 				assert.Zero(t, testutil.ToFloat64(
 					metrics.RootCoordNumEntities.WithLabelValues(databaseName, "collection-2", metrics.TotalLabel)))
 			}
+		})
+	}
+}
+
+// totalEntitySeries returns the exported total entity gauges by collection label.
+func totalEntitySeries(t *testing.T) map[string]float64 {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 64)
+	go func() {
+		defer close(ch)
+		metrics.RootCoordNumEntities.Collect(ch)
+	}()
+	series := make(map[string]float64)
+	for metric := range ch {
+		var value dto.Metric
+		require.NoError(t, metric.Write(&value))
+		labels := make(map[string]string)
+		for _, label := range value.GetLabel() {
+			labels[label.GetName()] = label.GetValue()
+		}
+		if labels["status"] == metrics.TotalLabel {
+			series[labels["collection_name"]] = value.GetGauge().GetValue()
+		}
+	}
+	return series
+}
+
+// quotaMetaWithNamesForTest names the collections of quotaMetaForTest c100, c101...
+func quotaMetaWithNamesForTest(collections int) *MetaTable {
+	meta := quotaMetaForTest(collections)
+	for id, coll := range meta.collID2Meta {
+		coll.DBName = "quota"
+		coll.Name = fmt.Sprintf("c%d", id)
+	}
+	return meta
+}
+
+func TestQuotaCenterRemovesStaleTotalEntityMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		change   func(meta *MetaTable, rows map[int64]int64)
+		err      error
+		expected map[string]float64
+	}{
+		{
+			name: "dropped collection",
+			change: func(meta *MetaTable, rows map[int64]int64) {
+				delete(meta.collID2Meta, 100)
+				delete(rows, 100)
+			},
+			expected: map[string]float64{"c101": 2000},
+		},
+		{
+			name: "dropped collection still counted by DataCoord",
+			change: func(meta *MetaTable, _ map[int64]int64) {
+				delete(meta.collID2Meta, 100)
+			},
+			expected: map[string]float64{"c101": 2000},
+		},
+		{
+			name: "renamed collection",
+			change: func(meta *MetaTable, _ map[int64]int64) {
+				renamed := meta.collID2Meta[100].Clone()
+				renamed.Name = "renamed"
+				meta.collID2Meta[100] = renamed
+			},
+			expected: map[string]float64{"renamed": 1000, "c101": 2000},
+		},
+		{
+			name: "collection without segments left",
+			change: func(_ *MetaTable, rows map[int64]int64) {
+				delete(rows, 100)
+			},
+			expected: map[string]float64{"c101": 2000},
+		},
+		{
+			name: "collection recreated with the same name",
+			change: func(meta *MetaTable, rows map[int64]int64) {
+				recreated := meta.collID2Meta[100].Clone()
+				recreated.CollectionID = 200
+				delete(meta.collID2Meta, 100)
+				meta.collID2Meta[200] = recreated
+				delete(rows, 100)
+				rows[200] = 5
+			},
+			expected: map[string]float64{"c100": 5, "c101": 2000},
+		},
+		{
+			name: "failed refresh keeps the last values",
+			change: func(_ *MetaTable, rows map[int64]int64) {
+				delete(rows, 100)
+			},
+			err:      merr.ErrServiceNotReady,
+			expected: map[string]float64{"c100": 1000, "c101": 2000},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics.RootCoordNumEntities.Reset()
+			t.Cleanup(metrics.RootCoordNumEntities.Reset)
+
+			meta := quotaMetaWithNamesForTest(2)
+			rows := map[int64]int64{100: 1000, 101: 2000}
+			var topologyErr error
+			mixCoord := mocks.NewMixCoord(t)
+			mixCoord.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).
+				Return(&metricsinfo.QueryCoordTopology{}, nil)
+			mixCoord.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).
+				RunAndReturn(func(context.Context, *milvuspb.GetMetricsRequest) (*metricsinfo.DataCoordTopology, error) {
+					collections := make(map[int64]*metricsinfo.DataCoordCollectionInfo, len(rows))
+					for id, count := range rows {
+						collections[id] = &metricsinfo.DataCoordCollectionInfo{NumEntitiesTotal: count}
+					}
+					return &metricsinfo.DataCoordTopology{
+						Cluster: metricsinfo.DataClusterTopology{
+							Self: metricsinfo.DataCoordInfos{
+								CollectionMetrics: &metricsinfo.DataCoordCollectionMetrics{Collections: collections},
+							},
+						},
+					}, topologyErr
+				})
+			quotaCenter := NewQuotaCenter(proxyutil.NewMockProxyClientManager(t), mixCoord, nil, meta)
+			t.Cleanup(quotaCenter.cancel)
+
+			require.NoError(t, quotaCenter.collectMetrics())
+			require.Equal(t, map[string]float64{"c100": 1000, "c101": 2000}, totalEntitySeries(t))
+
+			tc.change(meta, rows)
+			topologyErr = tc.err
+			require.ErrorIs(t, quotaCenter.collectMetrics(), tc.err)
+			require.Equal(t, tc.expected, totalEntitySeries(t))
 		})
 	}
 }
