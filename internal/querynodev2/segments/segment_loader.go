@@ -91,7 +91,7 @@ type Loader interface {
 }
 
 type LoadResourceReservation interface {
-	Release()
+	Release(succeeded bool)
 }
 
 type LoadResource = loadresource.LoadResource
@@ -111,7 +111,6 @@ func NewLoader(
 	cm storage.ChunkManager,
 ) *segmentLoader {
 	duf := NewDiskUsageFetcher(ctx)
-	go duf.Start()
 
 	loader := &segmentLoader{
 		manager: manager,
@@ -119,6 +118,7 @@ func NewLoader(
 		duf:     duf,
 	}
 
+	go duf.Start(&loader.pacer)
 	return loader
 }
 
@@ -582,7 +582,7 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 		if cause := recover(); cause != nil {
 			guard.Done(context.Canceled)
 			if reservation != nil {
-				reservation.Release()
+				reservation.Release(false)
 			}
 			panic(cause)
 		}
@@ -790,15 +790,6 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 	defer sp.End()
 	mlog.Debug(ctx, "loading delta...")
 
-	var rowNums int64
-	for _, group := range deltaLogs {
-		for _, log := range group.GetBinlogs() {
-			if loadresource.DeltaLogPending(log, watermark) {
-				rowNums += log.GetEntriesNum()
-			}
-		}
-	}
-
 	var metadata deltaStorageMetadata
 	if local, ok := segment.(*LocalSegment); ok && local.sealedMetadata != nil {
 		metadata = local.sealedMetadata.delta
@@ -808,6 +799,23 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 			collection = local.GetCollection()
 		}
 		metadata = newDeltaStorageMetadata(collection.Schema())
+	}
+	isMilvusTableRealPK := metadata.milvusTableRealPK
+	readExplicitDeltalogs := loadInfo.GetManifestPath() == "" || (isMilvusTableRealPK && len(deltaLogs) > 0)
+	var paths []string
+	var rowNums int64
+	if readExplicitDeltalogs {
+		for _, deltalog := range deltaLogs {
+			for _, binlog := range deltalog.GetBinlogs() {
+				if !loadresource.DeltaLogPending(binlog, watermark) {
+					continue
+				}
+				if p := binlog.GetLogPath(); p != "" {
+					paths = append(paths, p)
+					rowNums += binlog.GetEntriesNum()
+				}
+			}
+		}
 	}
 	deltaData, err := storage.NewDeltaDataWithPkType(rowNums, metadata.primaryKeyType)
 	if err != nil {
@@ -847,8 +855,6 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		mlog.Info(context.TODO(), "skip loading delta logs for non-milvus-table external collection")
 		return nil
 	}
-	isMilvusTableRealPK := metadata.milvusTableRealPK
-	useExplicitDeltalogs := isMilvusTableRealPK && len(deltaLogs) > 0
 	readPaths := func(paths []string, opts ...storage.RwOption) error {
 		if len(paths) == 0 {
 			return nil
@@ -956,23 +962,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		return nil
 	}
 
-	if manifestPath := loadInfo.GetManifestPath(); manifestPath != "" && !useExplicitDeltalogs {
-		if err := readManifestDeltas(manifestPath); err != nil {
-			return err
-		}
-	} else {
-		// V1: delta data referenced by Deltalogs entries
-		paths := make([]string, 0)
-		for _, deltalog := range deltaLogs {
-			for _, binlog := range deltalog.GetBinlogs() {
-				if !loadresource.DeltaLogPending(binlog, watermark) {
-					continue
-				}
-				if p := binlog.GetLogPath(); p != "" {
-					paths = append(paths, p)
-				}
-			}
-		}
+	if readExplicitDeltalogs {
 		if err := readPaths(paths,
 			storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
 				return loader.cm.MultiRead(ctx, paths)
@@ -980,6 +970,8 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		); err != nil {
 			return err
 		}
+	} else if err := readManifestDeltas(loadInfo.GetManifestPath()); err != nil {
+		return err
 	}
 
 	// Child manifests are loaded after the parent delete source so all delete
@@ -1462,11 +1454,11 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 
 // PrepareReadState admits historical deletes with the private plan. Only a
 // new L0 base needs a PK candidate here, since it skips the sealed data load.
-func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (ReadState, error) {
+func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (state ReadState, err error) {
 	var reservation LoadResourceReservation
 	defer func() {
 		if reservation != nil {
-			reservation.Release()
+			reservation.Release(state != nil)
 		}
 	}()
 	return segment.prepareReadState(ctx, reuse, info, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
