@@ -261,6 +261,11 @@ PKs and row offsets. Concurrent requests for the same key continue to share a
 pending owner. The commit TimeTick determines expiry in memory, on disk and
 during recovery. A duplicate hit changes only its hot LRU position.
 
+The WAL assigns the TimeTick before the physical append and keeps it across
+backend retries. Time spent retrying consumes the TTL. If the append takes
+longer than the TTL, callers already waiting on the owner still receive its
+result. A retry arriving after completion can append again immediately.
+
 Each VChannel keeps at most 64 committed records hot. All VChannels share the
 PChannel hot-byte budget and the existing soft-count preference. Under either
 limit, an unexpired victim is written to local Pebble before releasing its hot

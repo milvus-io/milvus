@@ -56,6 +56,29 @@ func TestPChannelAccessRefreshesLRUButExpiresAtCommitTTL(t *testing.T) {
 	require.Same(t, owner, a.inflight["a"])
 }
 
+func TestSlowAppendPreservesWaitersWithoutExtendingTTL(t *testing.T) {
+	now := time.Now()
+	w := NewWindow(WindowConfig{TTL: time.Minute, Now: func() time.Time { return now }})
+	owner := w.Begin("key", nil)
+	require.Equal(t, BeginDecisionOwner, owner.Decision)
+	tick := tsoutil.ComposeTSByTime(now)
+
+	// Physical WAL retries keep the original TimeTick while the owner is pending.
+	now = now.Add(70 * time.Second)
+	waiter := w.Begin("key", nil)
+	require.Equal(t, BeginDecisionWait, waiter.Decision)
+	completed, _ := w.Complete(owner.Pending, CommitResult{CommitTimeTick: tick}, nil)
+	require.True(t, completed)
+
+	retry := w.Begin("key", nil)
+	require.NoError(t, retry.Err)
+	require.Equal(t, BeginDecisionOwner, retry.Decision)
+	result := waiter.Pending.Wait(t.Context(), nil)
+	require.NoError(t, result.Err)
+	require.NotNil(t, result.Entry)
+	require.Equal(t, tick, result.Entry.SourceTimeTick)
+}
+
 func TestPChannelRetentionSoftMinCount(t *testing.T) {
 	m := newWindowManager(WindowConfig{MaxSize: 36, MinCount: 2})
 	cold, hot := m.newWindow("cold"), m.newWindow("hot")

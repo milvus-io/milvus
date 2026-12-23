@@ -145,10 +145,18 @@ func (b pkLookupInjectingBuilder) Build(param *interceptors.InterceptorBuildPara
 	return b.inner.Build(param)
 }
 
+func usePKIndexChainTempStorage(t *testing.T) {
+	t.Helper()
+	path := &paramtable.Get().LocalStorageCfg.Path
+	oldPath := path.SwapTempValue(t.TempDir())
+	t.Cleanup(func() { path.SwapTempValue(oldPath) })
+}
+
 func openPKIndexTestWAL(t *testing.T, pchannel, vchannel string) wal.WAL {
 	t.Helper()
 	walimplstest.Reset()
 	initResourceForTest(t)
+	usePKIndexChainTempStorage(t)
 
 	lookup := newChainPKIndexLookup(vchannel, schemapb.DataType_Int64)
 	t.Cleanup(lookup.closeAll)
@@ -503,6 +511,7 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 	)
 	walimplstest.Reset()
 	paramtable.Init()
+	usePKIndexChainTempStorage(t)
 	params := paramtable.Get()
 	params.Save(params.StreamingCfg.WALWriteAheadBufferKeepalive.Key, "500ms")
 	params.Save(params.StreamingCfg.WALWriteAheadBufferCapacity.Key, "10k")
@@ -649,6 +658,7 @@ func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
 	)
 	walimplstest.Reset()
 	paramtable.Init()
+	usePKIndexChainTempStorage(t)
 	params := paramtable.Get()
 	params.Save(params.StreamingCfg.WALWriteAheadBufferKeepalive.Key, "500ms")
 	params.Save(params.StreamingCfg.WALWriteAheadBufferCapacity.Key, "10k")
@@ -931,6 +941,7 @@ func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
 	)
 	walimplstest.Reset()
 	paramtable.Init()
+	usePKIndexChainTempStorage(t)
 	params := paramtable.Get()
 	params.Save(params.StreamingCfg.WALWriteAheadBufferKeepalive.Key, "500ms")
 	params.Save(params.StreamingCfg.WALWriteAheadBufferCapacity.Key, "10k")
@@ -1098,6 +1109,7 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	)
 	walimplstest.Reset()
 	paramtable.Init()
+	usePKIndexChainTempStorage(t)
 	params := paramtable.Get()
 	params.Save(params.StreamingCfg.WALWriteAheadBufferKeepalive.Key, "500ms")
 	params.Save(params.StreamingCfg.WALWriteAheadBufferCapacity.Key, "10k")
