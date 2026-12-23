@@ -68,19 +68,20 @@ struct FailingSearch final : Searcher<int64_t> {
     }
 
     folly::coro::Task<void>
-    DoSearchAsync(const Query<int64_t>& query, BitmapCollector out) override {
+    DoSearchAsync(const InvertedQuery<int64_t>& query,
+                  BitmapCollector out) override {
         co_await folly::coro::co_reschedule_on_current_executor;
         DoSearch(query, out);
     }
 
     uint64_t
-    DoCount(const Query<int64_t>& query) override {
+    DoCount(const InvertedQuery<int64_t>& query) override {
         DoSearch(query, {});
         return uint64_t{1} << 32;
     }
 
     folly::coro::Task<uint64_t>
-    DoCountAsync(const Query<int64_t>& query) override {
+    DoCountAsync(const InvertedQuery<int64_t>& query) override {
         co_await folly::coro::co_reschedule_on_current_executor;
         if (cancel_on_resume)
             cancel_on_resume->requestCancellation();
@@ -90,7 +91,7 @@ struct FailingSearch final : Searcher<int64_t> {
     folly::CancellationSource* cancel_on_resume = nullptr;
 
     void
-    DoSearch(const Query<int64_t>& query, BitmapCollector) override {
+    DoSearch(const InvertedQuery<int64_t>& query, BitmapCollector) override {
         switch (std::get<In<int64_t>>(query).values.front()) {
             case 0:
                 throw milvus::SegcoreError(milvus::FollyCancel, "cancelled");

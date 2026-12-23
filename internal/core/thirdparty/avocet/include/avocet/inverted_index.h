@@ -43,13 +43,29 @@ class InvertedSearcher : public Searcher<Key> {
     std::shared_ptr<const InvertedIndex<Key>> index_;
 };
 
+/** @brief Query families available on a particular open index.
+ * Positions are only necessary for phrases with more than one term.
+ */
+struct InvertedCapabilities {
+    bool in = false;
+    bool range = false;
+    bool numeric_range = false;
+    bool pattern = false;
+    bool prefixed_utf8_pattern = false;
+    bool fuzzy = false;
+    bool match = false;
+    bool phrase = false;
+    bool positions = false;
+};
+
 /** @brief Immutable inverted index. Backends implement the index directly. */
 template <ScalarKey Key>
-class InvertedIndex : public Index<Key>,
+class InvertedIndex : public Index,
                       public std::enable_shared_from_this<InvertedIndex<Key>> {
  public:
     using Writer = InvertedIndexWriter<Key>;
     using Searcher = InvertedSearcher<Key>;
+    using Query = InvertedQuery<Key>;
     using Source = IndexFile;
 
     /** @brief Estimate one load from saved metadata without I/O or reservations. */
@@ -70,20 +86,37 @@ class InvertedIndex : public Index<Key>,
     OpenAsync(Source source, LoadConfig config, milvus::OpContext* context);
 
     ~InvertedIndex() override;
-    InvertedIndex(const InvertedIndex&) = delete;
-    InvertedIndex&
-    operator=(const InvertedIndex&) = delete;
+
+    /** @brief Number of input rows, including rows with no indexed keys. */
+    [[nodiscard]] virtual int64_t
+    Count() const noexcept = 0;
+
+    /** @brief Operations available on this open index. */
+    [[nodiscard]] virtual InvertedCapabilities
+    Caps() const noexcept = 0;
+
+    /** @brief Check capabilities for planning. Search still validates inputs
+     * and resource limits. Multi-term phrases also require stored positions.
+     */
+    [[nodiscard]] bool
+    Supports(const Query& query) const noexcept;
 
     /** @brief Number of distinct terms in the dictionary. */
     [[nodiscard]] virtual uint64_t
     TermCount() const noexcept = 0;
 
+    /** @brief Borrow row validity until the index is destroyed.
+     * Absent when validity was omitted at build or open.
+     */
     [[nodiscard]] std::optional<ValidityView>
-    Validity() const noexcept final;
+    Validity() const noexcept;
 
-    [[nodiscard]] Result<std::unique_ptr<avocet::Searcher<Key>>>
+    /** @brief Bind a request to this index and borrow context until destruction.
+     * Use separate searchers for concurrent queries.
+     */
+    [[nodiscard]] Result<std::unique_ptr<Searcher>>
     CreateSearcher(milvus::OpContext* context,
-                   const SearchConfig& config = {}) const noexcept final;
+                   const SearchConfig& config = {}) const noexcept;
 
  protected:
     InvertedIndex();

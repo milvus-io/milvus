@@ -128,9 +128,9 @@ struct Phrase {
     uint32_t slop{0};
 };
 
-/** @brief Query values borrow their input until Search or SearchAsync completes. */
+/** @brief Inverted queries borrow inputs until Search or SearchAsync completes. */
 template <ScalarKey Key>
-using Query = std::conditional_t<
+using InvertedQuery = std::conditional_t<
     NumericKey<Key>,
     std::variant<In<Key>, Range<Key>, NumericRange>,
     std::conditional_t<

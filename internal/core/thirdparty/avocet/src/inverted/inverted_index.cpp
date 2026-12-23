@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <utility>
+#include <variant>
 
 #include "avocet/cancellation.h"
 #include "avocet/component_writer.h"
@@ -612,6 +613,34 @@ InvertedIndex<Key>::AttachValidity(
 }
 
 template <ScalarKey Key>
+bool
+InvertedIndex<Key>::Supports(const Query& query) const noexcept {
+    const auto caps = Caps();
+    return std::visit(
+        [&]<typename Q>(const Q& q) {
+            if constexpr (std::same_as<Q, In<Key>>)
+                return caps.in;
+            else if constexpr (std::same_as<Q, Range<Key>>)
+                return caps.range;
+            else if constexpr (std::same_as<Q, NumericRange>)
+                return caps.numeric_range;
+            else if constexpr (std::same_as<Q, Pattern>)
+                return caps.pattern;
+            else if constexpr (std::same_as<Q, PrefixedUtf8Pattern>)
+                return caps.prefixed_utf8_pattern;
+            else if constexpr (std::same_as<Q, Fuzzy>)
+                return caps.fuzzy;
+            else if constexpr (std::same_as<Q, Match>)
+                return caps.match;
+            else {
+                static_assert(std::same_as<Q, Phrase>);
+                return caps.phrase && (q.terms.size() <= 1 || caps.positions);
+            }
+        },
+        query);
+}
+
+template <ScalarKey Key>
 std::optional<ValidityView>
 InvertedIndex<Key>::Validity() const noexcept {
     if (!validity_)
@@ -620,17 +649,16 @@ InvertedIndex<Key>::Validity() const noexcept {
 }
 
 template <ScalarKey Key>
-Result<std::unique_ptr<avocet::Searcher<Key>>>
+Result<std::unique_ptr<InvertedSearcher<Key>>>
 InvertedIndex<Key>::CreateSearcher(milvus::OpContext* context,
                                    const SearchConfig& config) const noexcept {
-    return avocet::internal::Capture(
-        [&]() -> std::unique_ptr<avocet::Searcher<Key>> {
-            internal::CheckCancelled(context);
-            auto searcher = DoCreateSearcher(context, config);
-            if (!searcher)
-                InvalidState("Avocet backend returned a null searcher");
-            return searcher;
-        });
+    return avocet::internal::Capture([&] {
+        internal::CheckCancelled(context);
+        auto searcher = DoCreateSearcher(context, config);
+        if (!searcher)
+            InvalidState("Avocet backend returned a null searcher");
+        return searcher;
+    });
 }
 
 template <ScalarKey Key>
@@ -772,14 +800,14 @@ InvertedIndex<Key>::OpenAsync(Source input,
     }
 }
 
-#define AVOCET_INSTANTIATE_INDEX(Key)                       \
-    template class InvertedIndex<Key>;                      \
-    template class InvertedIndexWriter<Key>;                \
-    template class inverted::Writer<Key>;                   \
-    template class inverted::Backend<Key>;                  \
-    template class inverted::BuildResult<Key>;              \
-    static_assert(IndexContract<InvertedIndex<Key>, Key> && \
-                  LoadableIndex<InvertedIndex<Key>>);       \
+#define AVOCET_INSTANTIATE_INDEX(Key)                  \
+    template class InvertedIndex<Key>;                 \
+    template class InvertedIndexWriter<Key>;           \
+    template class inverted::Writer<Key>;              \
+    template class inverted::Backend<Key>;             \
+    template class inverted::BuildResult<Key>;         \
+    static_assert(IndexContract<InvertedIndex<Key>> && \
+                  LoadableIndex<InvertedIndex<Key>>);  \
     template class inverted::BuildSerializer<Key>
 
 AVOCET_INSTANTIATE_INDEX(bool);

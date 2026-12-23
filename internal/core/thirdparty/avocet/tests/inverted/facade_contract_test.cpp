@@ -31,7 +31,8 @@ using namespace avocet;
 static_assert(ScalarKey<int64_t> && ScalarKey<Utf8>);
 static_assert(!ScalarKey<std::vector<int64_t>>);
 using Family = InvertedIndex<int64_t>;
-static_assert(IndexContract<Family, int64_t> && LoadableIndex<Family>);
+static_assert(IndexContract<Family> && LoadableIndex<Family>);
+static_assert(std::same_as<Family::Query, InvertedQuery<int64_t>>);
 static_assert(std::same_as<Family::Searcher, InvertedSearcher<int64_t>>);
 static_assert(std::same_as<Family::Source, IndexFile>);
 static_assert(std::same_as<Family::Writer, InvertedIndexWriter<int64_t>>);
@@ -39,18 +40,16 @@ template <class I>
 concept ExposesBuildResult = requires { typename I::BuildResult; };
 static_assert(!ExposesBuildResult<Family>);
 static_assert(!std::copy_constructible<FileKey>);
-static_assert(std::is_abstract_v<avocet::Index<int64_t>>);
+static_assert(std::has_virtual_destructor_v<avocet::Index> &&
+              !std::copy_constructible<avocet::Index>);
 static_assert(std::is_abstract_v<IndexWriter<Family>>);
 static_assert(std::is_abstract_v<Searcher<int64_t>>);
 
-struct WrongSearcher : Family {
-    using Searcher = InvertedSearcher<int32_t>;
-};
 struct MissingFactory : Family {
     struct Writer : IndexWriter<MissingFactory> {};
 };
 struct WrongOpen : Family {
-    static Result<std::shared_ptr<avocet::Index<int64_t>>>
+    static Result<std::shared_ptr<avocet::Index>>
     Open(Source, const LoadConfig&, milvus::OpContext*) noexcept;
     static folly::coro::Task<Result<std::shared_ptr<WrongOpen>>>
     OpenAsync(Source, LoadConfig, milvus::OpContext*);
@@ -68,13 +67,8 @@ struct WrongAsync : SyncOnly {
     static folly::coro::Task<Result<std::shared_ptr<SyncOnly>>>
     OpenAsync(Source, LoadConfig, milvus::OpContext*);
 };
-struct MissingSource : avocet::Index<int64_t> {
-    using Writer = Family::Writer;
-    using Searcher = Family::Searcher;
-};
-static_assert(!IndexContract<WrongSearcher, int64_t>);
-static_assert(!IndexContract<MissingFactory, int64_t>);
-static_assert(!IndexContract<MissingSource, int64_t>);
+struct MissingSource : avocet::Index {};
+static_assert(!IndexContract<MissingFactory>);
 static_assert(!LoadableIndex<MissingSource>);
 static_assert(!LoadableIndex<WrongOpen>);
 static_assert(!LoadableIndex<SyncOnly>);
@@ -129,7 +123,7 @@ class RequestState final : public avocet::InvertedSearcher<Key> {
     }
 
     void
-    DoSearch(const Query<Key>&, BitmapCollector) override {
+    DoSearch(const InvertedQuery<Key>&, BitmapCollector) override {
         EXPECT_EQ(state_.indexes, 1);
         state_.calls.push_back("search");
     }
@@ -140,13 +134,13 @@ class RequestState final : public avocet::InvertedSearcher<Key> {
 };
 
 template <ScalarKey Key>
-class Index final : public InvertedIndex<Key> {
+class RecordingIndex final : public InvertedIndex<Key> {
  public:
-    explicit Index(State& state) : state_(state) {
+    explicit RecordingIndex(State& state) : state_(state) {
         ++state_.indexes;
     }
 
-    ~Index() override {
+    ~RecordingIndex() override {
         --state_.indexes;
     }
 
@@ -155,7 +149,7 @@ class Index final : public InvertedIndex<Key> {
         return state_.documents;
     }
 
-    SearchCapabilities
+    InvertedCapabilities
     Caps() const noexcept override {
         return {.in = true};
     }
@@ -223,7 +217,7 @@ class Built final : public inverted::BuildResult<Key> {
                                        "injected conversion cancellation");
         if (state_.null_into)
             return nullptr;
-        return std::make_shared<Index<Key>>(state_);
+        return std::make_shared<RecordingIndex<Key>>(state_);
     }
 
  private:
@@ -781,13 +775,12 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                               .options = {{"private_search", "value"}}};
     std::array<uint64_t, 1> bits{};
     {
-        const avocet::Index<int64_t>& shared = *index;
-        EXPECT_TRUE(shared.Supports(In<int64_t>{keys}));
-        EXPECT_FALSE(shared.Supports(Range<int64_t>{}));
-        EXPECT_FALSE(shared.Validity());
-        auto searcher = shared.CreateSearcher(nullptr, search).value();
+        EXPECT_TRUE(index->Supports(In<int64_t>{keys}));
+        EXPECT_FALSE(index->Supports(Range<int64_t>{}));
+        EXPECT_FALSE(index->Validity());
+        auto searcher = index->CreateSearcher(nullptr, search).value();
         static_assert(std::same_as<decltype(searcher),
-                                   std::unique_ptr<Searcher<int64_t>>>);
+                                   std::unique_ptr<Family::Searcher>>);
         const auto calls = state->calls;
         for (const auto output : {BitmapView{bits, 1},
                                   BitmapView{bits, 2, 63},

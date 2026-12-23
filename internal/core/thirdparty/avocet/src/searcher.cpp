@@ -30,7 +30,7 @@ CheckOutput(const BitmapCollector& collector, int64_t rows) {
 
 template <ScalarKey Key>
 Result<void>
-Searcher<Key>::Search(const Query<Key>& query,
+Searcher<Key>::Search(const InvertedQuery<Key>& query,
                       BitmapCollector collector) noexcept {
     return avocet::internal::Capture([&] {
         internal::CheckCancelled(context_);
@@ -41,7 +41,7 @@ Searcher<Key>::Search(const Query<Key>& query,
 
 template <ScalarKey Key>
 Result<uint64_t>
-Searcher<Key>::Search(const Query<Key>& query,
+Searcher<Key>::Search(const InvertedQuery<Key>& query,
                       std::same_as<CountCollector> auto) noexcept {
     return avocet::internal::Capture([&] {
         internal::CheckCancelled(context_);
@@ -51,7 +51,7 @@ Searcher<Key>::Search(const Query<Key>& query,
 
 template <ScalarKey Key>
 uint64_t
-Searcher<Key>::DoCount(const Query<Key>&) {
+Searcher<Key>::DoCount(const InvertedQuery<Key>&) {
     throw milvus::SegcoreError(milvus::Unsupported,
                                "Avocet searcher does not support counting");
 }
@@ -68,7 +68,8 @@ CheckRequest(const milvus::OpContext* context,
 
 template <ScalarKey Key>
 folly::coro::Task<Result<void>>
-Searcher<Key>::SearchAsync(Query<Key> query, BitmapCollector collector) & {
+Searcher<Key>::SearchAsync(InvertedQuery<Key> query,
+                           BitmapCollector collector) & {
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
         CheckRequest(context_, token);
@@ -83,7 +84,7 @@ Searcher<Key>::SearchAsync(Query<Key> query, BitmapCollector collector) & {
 
 template <ScalarKey Key>
 folly::coro::Task<Result<uint64_t>>
-Searcher<Key>::SearchAsync(Query<Key> query,
+Searcher<Key>::SearchAsync(InvertedQuery<Key> query,
                            std::same_as<CountCollector> auto) & {
     try {
         const auto token = co_await folly::coro::co_current_cancellation_token;
@@ -96,12 +97,12 @@ Searcher<Key>::SearchAsync(Query<Key> query,
     }
 }
 
-#define AVOCET_INSTANTIATE_SEARCHER(Key)                                      \
-    template class Searcher<Key>;                                             \
-    template Result<uint64_t> Searcher<Key>::Search(const Query<Key>&,        \
-                                                    CountCollector) noexcept; \
-    template folly::coro::Task<Result<uint64_t>> Searcher<Key>::SearchAsync(  \
-        Query<Key>, CountCollector)&
+#define AVOCET_INSTANTIATE_SEARCHER(Key)                                       \
+    template class Searcher<Key>;                                              \
+    template Result<uint64_t> Searcher<Key>::Search(const InvertedQuery<Key>&, \
+                                                    CountCollector) noexcept;  \
+    template folly::coro::Task<Result<uint64_t>> Searcher<Key>::SearchAsync(   \
+        InvertedQuery<Key>, CountCollector)&
 
 AVOCET_INSTANTIATE_SEARCHER(bool);
 AVOCET_INSTANTIATE_SEARCHER(int8_t);
