@@ -1,7 +1,7 @@
 # Avocet
 
 Avocet is a C++20 scalar index library. Feed it Arrow arrays in row order,
-then ask a [searcher](docs/api.md#searcher) to write matching row IDs
+then ask a [searcher](docs/api.md#invertedsearcher) to write matching row IDs
 to your bitmap or return a [count](docs/api.md#countcollector).
 
 **What you can run here.** The contract tests use a recording backend to
@@ -16,7 +16,9 @@ Create an `InvertedIndex<Key>::Writer`, append batches with `AddRows` and
 call `Finish` once. The writer keeps the finished build for `WriteTo`
 or transfers it to an index through `IntoIndex`.
 To query a saved index, call `InvertedIndex<Key>::Open`.
-Both paths give you an index that creates a searcher for each request.
+Both paths return the same `InvertedIndex<Key>` type. Use its `Query`
+type and create a searcher per request. A host can keep a mix of index
+types in a `std::vector<std::shared_ptr<avocet::Index>>`.
 
 See [which headers to include](docs/api.md#which-headers-do-i-need) for
 family-independent code. Applications can [select an available backend](docs/api.md#backend-selection).
@@ -31,7 +33,7 @@ Registration belongs to the library.
 | Write and load an encrypted file | [Key ownership](docs/api.md#filekey) and [Milvus adapter](docs/milvus.md#2-write-one-index-file) |
 | Adapt Avocet to Milvus | [From a sealed text build to a request reader](docs/milvus.md) |
 | Build an index or recover from a failed batch | [Build API](docs/api.md#indexwriter) and [recovery table](docs/api.md#failure-recovery) |
-| Plan a query and manage request state | [Search API](docs/api.md#index) and [async lifetimes](docs/api.md#searchasync) |
+| Plan a query and manage request state | [Search API](docs/api.md#invertedindex) and [async lifetimes](docs/api.md#searchasync) |
 | Understand the internal implementation | [Backend interfaces and registration](../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md#internal-inverted-backends) |
 | Understand the design | [Lifecycle and ownership](../../../../docs/design-docs/design_docs/20261106-scalar-index-library.md) |
 

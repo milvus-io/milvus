@@ -9,8 +9,8 @@ public header. For usage and integration guidance, see the
 | [Common types](#common-types) | [ScalarKey](#scalarkey), [Result](#result), [Status](#status), [Properties](#properties) |
 | [Configuration](#configuration) | [BuildConfig](#buildconfig), [LoadConfig](#loadconfig), [SearchConfig](#searchconfig) |
 | [Index construction](#index-construction) | [IndexWriter](#indexwriter), [Finish](#finish), [WriteTo](#writeto), [IntoIndex](#intoindex), [failure recovery](#failure-recovery) |
-| [Index access](#index-access) | [Index](#index), [ValidityView](#validityview), [Searcher](#searcher), [Query](#query), [BitmapCollector](#bitmapcollector), [CountCollector](#countcollector) |
-| [Inverted index](#inverted-index) | [InvertedIndexWriter](#invertedindexwriter), [InvertedIndex](#invertedindex), [InvertedSearcher](#invertedsearcher), [GetIndexFamily](#getindexfamily), [EstimateResources](#estimateresources), [Open](#open) |
+| [Index access](#index-access) | [Index](#index), [ValidityView](#validityview), [BitmapCollector](#bitmapcollector), [CountCollector](#countcollector) |
+| [Inverted index](#inverted-index) | [InvertedIndexWriter](#invertedindexwriter), [InvertedIndex](#invertedindex), [InvertedSearcher](#invertedsearcher), [InvertedQuery](#invertedquery), [GetIndexFamily](#getindexfamily), [EstimateResources](#estimateresources), [Open](#open) |
 | [Storage interfaces](#storage-interfaces) | [WriteTo](#writeto), [WrittenIndex](#writtenindex), [FileKey](#filekey), [IndexFile](#indexfile) |
 
 **Availability.** This framework revision has a test backend only.
@@ -27,9 +27,9 @@ smaller part of the API or request an additional operation.
 
 | Task | Include |
 | --- | --- |
-| Build or open an inverted index | [`avocet/inverted_index.h`](../include/avocet/inverted_index.h) |
-| Share a writer, index or searcher across families | [`avocet/index.h`](../include/avocet/index.h) |
-| Describe a query, bitmap or count | [`avocet/query.h`](../include/avocet/query.h) |
+| Build, open or query an inverted index | [`avocet/inverted_index.h`](../include/avocet/inverted_index.h) |
+| Hold indexes of different families or borrow a writer for storage | [`avocet/index.h`](../include/avocet/index.h) |
+| Describe individual predicates and collectors | [`avocet/query.h`](../include/avocet/query.h) |
 | Supply build, load or search options | [`avocet/config.h`](../include/avocet/config.h) |
 | Supply a file, byte range or key | [`avocet/index_file.h`](../include/avocet/index_file.h) |
 | Check a result or status | [`avocet/result.h`](../include/avocet/result.h) |
@@ -40,8 +40,8 @@ smaller part of the API or request an additional operation.
 
 [`avocet/query.h`](../include/avocet/query.h) · `ScalarKey<Key>`
 
-The key type determines the [Arrow input](#addrows) and the available
-[query alternatives](#query). `KeyValue<Key>` is the type of a query value.
+For inverted indexes, the key type determines the [Arrow input](#addrows) and the available
+[query alternatives](#invertedquery). `KeyValue<Key>` is the type of a query value.
 
 | Key | Query value | Scalar Arrow type |
 | --- | --- | --- |
@@ -128,12 +128,12 @@ of both maps.
 
 ### IndexWriter
 
-[`avocet/index.h`](../include/avocet/index.h) · `IndexWriter<Key>`
+[`avocet/index.h`](../include/avocet/index.h) · `IndexWriter<I>`
 
 Create a writer with [InvertedIndexWriter](#invertedindexwriter). It owns
 one batch build. Use one operation at a time. The writer inherits the
-key-independent operations from `IndexWriterBase` and adds `IntoIndex`
-for the selected key type.
+batch and storage operations from `IndexWriterBase`. The template
+argument `I` is the index returned by `IntoIndex`, such as `InvertedIndex<Utf8>`.
 
 | Writer state | Available operations | `IsUsable()` |
 | --- | --- | --- |
@@ -216,12 +216,13 @@ attempt at a time and wait for it to return before calling [IntoIndex](#intoinde
 #### IntoIndex
 
 ```cpp
-[[nodiscard]] virtual Result<std::shared_ptr<Index<Key>>>
+[[nodiscard]] virtual Result<std::shared_ptr<I>>
 IntoIndex(milvus::OpContext* context) && noexcept = 0;
 ```
 
 Call `std::move(*writer).IntoIndex(context)` for immediate search without
-serialization. Returns a shared [Index](#index). Cancellation before
+serialization. The result has the same index type as [Open](#open) for
+a loadable family. Cancellation before
 dispatch preserves the finished build. Dispatch consumes it even on failure.
 
 #### Failure recovery
@@ -244,35 +245,18 @@ failure. Moving the `unique_ptr` itself leaves the source pointer empty.
 
 ### Index
 
-[`avocet/index.h`](../include/avocet/index.h) · `Index<Key>`
+[`avocet/index.h`](../include/avocet/index.h) · `Index`
 
-Immutable interface shared by concurrent requests. Each family supplies
-its own loader. [InvertedIndex](#invertedindex) implements this interface.
+Use `std::shared_ptr<Index>` to keep different immutable index types in
+one container. The base class provides lifetime management only. Keep
+the typed handle returned by [IntoIndex](#intoindex) or [Open](#open)
+to call [CreateSearcher](#createsearcher). When retrieving a base pointer,
+check the expected family and key type first.
 
-| Member | Result |
-| --- | --- |
-| `int64_t Count() const noexcept` | Input rows, including rows with no indexed keys. |
-| `SearchCapabilities Caps() const noexcept` | Supported predicate families and availability of positions. |
-| `bool Supports(const Query<Key>& query) const noexcept` | Whether capabilities allow this predicate. A multi-term phrase also needs positions. |
-| `std::optional<ValidityView> Validity() const noexcept` | Borrowed [validity](#validityview). Absence means validity is unknown. |
-
-Use `Supports` for planning. It skips input validation, cancellation
-checks and scratch accounting.
-
-#### CreateSearcher
-
-```cpp
-[[nodiscard]] virtual Result<std::unique_ptr<Searcher<Key>>>
-CreateSearcher(milvus::OpContext* context,
-               const SearchConfig& config = {}) const noexcept = 0;
-```
-
-Returns exclusive ownership of a [Searcher](#searcher) for one request. Keep
-`context` alive until the searcher is destroyed. Create separate
-searchers for concurrent requests.
-
-Creation fails if the backend cannot enforce a finite
-[scratch limit](#searchconfig).
+Code shared across families can take `const I&` and `const typename I::Query&`
+with `template <avocet::IndexContract I>`. The contract checks the writer
+factory, the family's searcher factory and both search modes with each
+collector. [InvertedIndex](#invertedindex) also satisfies `LoadableIndex`.
 
 ### ValidityView
 
@@ -290,67 +274,6 @@ Index implementations call `ValidityView::Create(bitmap, rows)`. It returns
 | `uint64_t RowCount() const noexcept` | Number of top-level rows. |
 | `Result<bool> IsValid(uint64_t row) const noexcept` | Validity bit, or `InvalidParameter` for an out-of-bounds row. |
 | `std::span<const uint8_t> DenseBitmap() const noexcept` | Borrowed bytes in Arrow bit order, low bit first. An empty index has zero bytes. |
-
-### Searcher
-
-[`avocet/index.h`](../include/avocet/index.h) · `Searcher<Key>`
-
-Run one query at a time. Both methods use the context passed to
-[CreateSearcher](#createsearcher). Discard partial output after failure
-or cancellation.
-
-An [InvertedSearcher](#invertedsearcher) keeps the index alive. You can
-release the caller's index pointer after creating a searcher. Keep an
-index owner alive for any borrowed [validity view](#validityview).
-
-#### Search
-
-```cpp
-[[nodiscard]] Result<void>
-Search(const Query<Key>& query, BitmapCollector collector) noexcept;
-
-[[nodiscard]] Result<uint64_t>
-Search(const Query<Key>& query, std::same_as<CountCollector> auto) noexcept;
-```
-
-Checks host cancellation and borrows the query until return. Pass a
-[BitmapCollector](#bitmapcollector) to write hits to borrowed words or
-[CountCollector](#countcollector) to receive the number of matching rows.
-
-#### SearchAsync
-
-```cpp
-[[nodiscard]] folly::coro::Task<Result<void>>
-SearchAsync(Query<Key> query, BitmapCollector collector) &;
-
-[[nodiscard]] folly::coro::Task<Result<uint64_t>>
-SearchAsync(Query<Key> query, std::same_as<CountCollector> auto) &;
-```
-
-Returns a lazy task. It owns the descriptors and borrows the searcher,
-key arrays, string data, offsets and any output words. The owning `unique_ptr`
-can move. Await completion before destroying or reusing the searcher or
-releasing the buffers.
-The task checks host and inherited Folly cancellation before dispatch
-and after successful execution.
-
-### Query
-
-[`avocet/query.h`](../include/avocet/query.h) · `Query<Key>`
-
-A variant of the following predicates. Only indexed keys can match.
-All spans and string views borrow their inputs through query completion.
-
-| Predicate | Key types | Meaning |
-| --- | --- | --- |
-| `In<Key>` | All | Match any value in `values`. |
-| `Range<Key>` | All | Compare in key order. Missing bounds are unbounded. `RangeBound::inclusive` defaults to true. |
-| `NumericRange` | Numeric | Compare `int64_t`, `uint64_t` or `double` bounds by numeric value. Signed zeros compare equal. NaN keys never match and a NaN bound matches nothing. |
-| `Pattern` | `Bytes`, `Utf8` | Literal prefix, suffix or substring, SQL-like wildcard pattern, or RE2 substring match. |
-| `PrefixedUtf8Pattern` | `Bytes` | Match an exact binary prefix and apply a UTF-8 pattern to the suffix. |
-| `Fuzzy` | `Utf8` | Match any analyzed term within 0–2 Unicode scalar edits. Adjacent swaps cost one edit. |
-| `Match` | `Utf8` | Require `minimum_should_match` analyzed clauses. Zero means one. Duplicate query clauses count separately. |
-| `Phrase` | `Utf8` | Match analyzed `terms` at relative `offsets` within `slop`. Both spans must have equal length. Two or more terms require stored positions. |
 
 ### BitmapCollector
 
@@ -382,7 +305,7 @@ selects counting. Bare `{}` still selects `BitmapCollector{}`.
 The count equals the number of set bits for the same predicate in
 `BitmapMode::Overwrite`.
 Each matching row contributes one, even if multiple values or repeated
-terms match. An empty result returns zero. `Index::Count()` reports the
+terms match. An empty result returns zero. `InvertedIndex<Key>::Count()` reports the
 total input rows, including rows without keys.
 
 A backend without a count hook returns `Unsupported`.
@@ -417,21 +340,13 @@ exclusively owned writer. Requesting positions for a key other than `Utf8`
 returns `InvalidParameter`. See [AddRows](#addrows) for the accepted
 input and [Finish](#finish) for the transition to a finished build.
 
-### InvertedSearcher
-
-[`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedSearcher<Key>` derives from [Searcher](#searcher)
-
-[CreateSearcher](#createsearcher) returns this object through the common
-`Searcher<Key>` interface. It retains a shared reference to the inverted
-index through destruction of its request state.
-
 ### InvertedIndex
 
 [`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedIndex<Key>` derives from [Index](#index)
 
-The associated types `Writer`, `Searcher` and `Source` name
-[InvertedIndexWriter](#invertedindexwriter),
-[InvertedSearcher](#invertedsearcher) and [IndexFile](#indexfile).
+The associated types `Writer`, `Searcher`, `Query` and `Source` name
+[InvertedIndexWriter](#invertedindexwriter), [InvertedSearcher](#invertedsearcher),
+[InvertedQuery](#invertedquery) and [IndexFile](#indexfile).
 Each supported key is checked against
 [`IndexContract` and `LoadableIndex`](../include/avocet/index.h).
 A loadable family must provide `EstimateResources`, `Open` and `OpenAsync`.
@@ -442,8 +357,29 @@ Both open methods return the same family type on success.
 | [`EstimateResources`](#estimateresources) | Estimate a load from saved metadata. |
 | [`Open` and `OpenAsync`](#open) | Open one [IndexFile](#indexfile). |
 | `uint64_t TermCount() const noexcept` | Number of distinct dictionary terms. |
-| [`Count`, `Caps`, `Supports`, `Validity`](#index) | Access the common row and query interface. |
+| `int64_t Count() const noexcept` | Input rows, including rows with no indexed keys. |
+| `InvertedCapabilities Caps() const noexcept` | Supported predicate families and availability of positions. |
+| `bool Supports(const InvertedQuery<Key>& query) const noexcept` | Whether capabilities allow this predicate. A multi-term phrase also needs positions. |
+| `std::optional<ValidityView> Validity() const noexcept` | Borrowed [validity](#validityview). Absence means validity is unknown. |
 | [`CreateSearcher`](#createsearcher) | Create a request for [Search](#search) or [SearchAsync](#searchasync). |
+
+Use `Supports` for planning. It skips input validation, cancellation
+checks and scratch accounting.
+
+#### CreateSearcher
+
+```cpp
+[[nodiscard]] Result<std::unique_ptr<InvertedSearcher<Key>>>
+CreateSearcher(milvus::OpContext* context,
+               const SearchConfig& config = {}) const noexcept;
+```
+
+Returns an [InvertedSearcher](#invertedsearcher) owned by one request.
+Keep `context` alive until the searcher is destroyed. Create separate
+searchers for concurrent requests.
+
+Creation fails if the backend cannot enforce a finite
+[scratch limit](#searchconfig).
 
 #### EstimateResources
 
@@ -502,8 +438,67 @@ the stream's backing data alive through completion.
 [file reader](../src/inverted/index_file.cpp) returns `NotImplemented`
 in this revision.
 
-To share the open index with family-independent code, convert the returned
-`std::shared_ptr<InvertedIndex<Key>>` to `std::shared_ptr<Index<Key>>`.
+### InvertedSearcher
+
+[`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedSearcher<Key>`
+
+Run one query at a time. Both methods use the context passed to
+[CreateSearcher](#createsearcher). Discard partial output after failure
+or cancellation.
+
+The searcher keeps the index alive until destruction. You can
+release the caller's index pointer after creating a searcher. Keep an
+index owner alive for any borrowed [validity view](#validityview).
+
+#### Search
+
+```cpp
+[[nodiscard]] Result<void>
+Search(const InvertedQuery<Key>& query, BitmapCollector collector) noexcept;
+
+[[nodiscard]] Result<uint64_t>
+Search(const InvertedQuery<Key>& query, std::same_as<CountCollector> auto) noexcept;
+```
+
+Checks host cancellation and borrows the query until return. Pass a
+[BitmapCollector](#bitmapcollector) to write hits to borrowed words or
+[CountCollector](#countcollector) to receive the number of matching rows.
+
+#### SearchAsync
+
+```cpp
+[[nodiscard]] folly::coro::Task<Result<void>>
+SearchAsync(InvertedQuery<Key> query, BitmapCollector collector) &;
+
+[[nodiscard]] folly::coro::Task<Result<uint64_t>>
+SearchAsync(InvertedQuery<Key> query, std::same_as<CountCollector> auto) &;
+```
+
+Returns a lazy task. It owns the descriptors and borrows the searcher,
+key arrays, string data, offsets and any output words. The owning `unique_ptr`
+can move. Await completion before destroying or reusing the searcher or
+releasing the buffers.
+The task checks host and inherited Folly cancellation before dispatch
+and after successful execution.
+
+### InvertedQuery
+
+[`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedQuery<Key>`
+
+`InvertedIndex<Key>::Query` is a variant of the following predicates from
+[`avocet/query.h`](../include/avocet/query.h). Only indexed keys can match.
+All spans and string views borrow their inputs through query completion.
+
+| Predicate | Key types | Meaning |
+| --- | --- | --- |
+| `In<Key>` | All | Match any value in `values`. |
+| `Range<Key>` | All | Compare in key order. Missing bounds are unbounded. `RangeBound::inclusive` defaults to true. |
+| `NumericRange` | Numeric | Compare `int64_t`, `uint64_t` or `double` bounds by numeric value. Signed zeros compare equal. NaN keys never match and a NaN bound matches nothing. |
+| `Pattern` | `Bytes`, `Utf8` | Literal prefix, suffix or substring, SQL-like wildcard pattern, or RE2 substring match. |
+| `PrefixedUtf8Pattern` | `Bytes` | Match an exact binary prefix and apply a UTF-8 pattern to the suffix. |
+| `Fuzzy` | `Utf8` | Match any analyzed term within 0–2 Unicode scalar edits. Adjacent swaps cost one edit. |
+| `Match` | `Utf8` | Require `minimum_should_match` analyzed clauses. Zero means one. Duplicate query clauses count separately. |
+| `Phrase` | `Utf8` | Match analyzed `terms` at relative `offsets` within `slop`. Both spans must have equal length. Two or more terms require stored positions. |
 
 ### GetIndexFamily
 

@@ -1,9 +1,9 @@
 # Avocet scalar index library
 
 Milvus needs to build a scalar index once, optionally persist it, and share
-it across queries. Avocet gives C++20 callers the same build and search
-interfaces across index families. A planner can work with row IDs and
-predicates without knowing how a backend represents a key.
+it across queries. Avocet gives C++20 callers a common way to own indexes
+and collect matching row IDs. Each family chooses its query type and
+defines how to evaluate it.
 
 **Scope.** This change defines the interfaces and the inverted backend
 registry. The [recording backend](../../../internal/core/thirdparty/avocet/tests/inverted/facade_contract_test.cpp)
@@ -18,14 +18,20 @@ the inverted family, `inverted_backend` selects a registered implementation
 for the key type. Avocet has no registry of index families.
 
 ```text
-Shared interface        Inverted family                 Implementation
-──────────────────      ───────────────────────────     ──────────────────
-IndexWriter<Key>  ◄──── InvertedIndexWriter<Key> ◄───── inverted::Writer<Key>
-Index<Key>        ◄──── InvertedIndex<Key> ◄─────────── backend index
-Searcher<Key>     ◄──── InvertedSearcher<Key> ◄──────── backend searcher
+Index
+└── InvertedIndex<Key>
+    └── backend index
+
+IndexWriterBase
+└── IndexWriter<InvertedIndex<Key>>
+    └── InvertedIndexWriter<Key>
+        └── inverted::Writer<Key>
+
+InvertedSearcher<Key>
+└── backend searcher
 ```
 
-Arrows point to base classes. The public API lives in `avocet`. Shared
+The public API lives in `avocet`. Shared
 implementation helpers live in `avocet::internal`, and each index family
 keeps its implementation in its own namespace. The inverted writer owns
 the backend's row encoder until `Finish` and the encoded components
@@ -46,16 +52,16 @@ selects a compatible combination of readers and writers.
 Arrow batches
       │ AddRows
       ▼
-IndexWriter<Key>
+InvertedIndexWriter<Key>
       │ Finish
       ▼
 Finished writer ────────────── IntoIndex ──────┐
       │ WriteTo                                │
       ▼                                        ▼
-file + properties ──────────── Open ───► shared Index<Key>
+file + properties ──────────── Open ───► shared InvertedIndex<Key>
                                                │ CreateSearcher
                                                ▼
-                                      request-local Searcher<Key>
+                                      request-local InvertedSearcher<Key>
                                                │ Search
                                                ▼
                                       caller bitmap or hit count
@@ -66,8 +72,8 @@ file + properties ──────────── Open ───► shared 
 The host resolves the family and key type. For an inverted index over
 64-bit integers it calls `InvertedIndex<int64_t>::Writer::Create(config)`.
 The returned `unique_ptr` owns the writer. Shared code can borrow it
-as an `IndexWriter<int64_t>&`. The key type stays fixed through
-`Finish`, `IntoIndex` and `Search`.
+as an `IndexWriterBase&` for batch input and storage. The typed writer
+returns the same index type as the family's `Open` function.
 
 If the host receives a family name at runtime, it dispatches to the
 corresponding writer factory or `Open` function. For example, an n-gram adapter can pass
@@ -77,16 +83,18 @@ selects the backend within that family.
 ### How do I get a searchable index?
 
 - **After building**, `std::move(*writer).IntoIndex(ctx)` transfers the
-  completed build to a shared `Index<Key>`. It needs no file round trip.
+  completed build to a shared `InvertedIndex<Key>` without a file round trip.
 - **From a saved file**, `InvertedIndex<Key>::Open(source, config, ctx)`
   returns a shared `InvertedIndex<Key>`. Use `OpenAsync` to await the read.
   Both accept one `IndexFile` and check the directory and formats before
   dispatching to the backend.
 
 Opening belongs to the family. Another family, such as a sorted index,
-can take a different source and validate a different layout. The common
-`Index<Key>` interface starts with a ready index. A caller can pass the
-returned pointer directly to code that only needs the shared interface.
+can take a different source and validate a different layout. A host
+can use `std::vector<std::shared_ptr<avocet::Index>>` to own a mix of
+families and keys. Keep the typed handle for queries. When retrieving a
+base pointer, check the type once at the dispatch boundary, for example
+with `std::dynamic_pointer_cast<InvertedIndex<Utf8>>`.
 
 In this revision the file codec used by `WriteTo` and `Open` returns
 `NotImplemented`.
@@ -110,11 +118,11 @@ needed to finish a query even if the host releases its index handle.
 Concurrent requests use separate searchers. The host still owns the query
 buffers and the output bitmap.
 
-`CreateSearcher` returns a `unique_ptr<Searcher<Key>>`. The
-`InvertedSearcher<Key>` base holds a shared reference to its index.
-This keeps readers alive through destruction of the request executor.
-The shared search methods check cancellation and translate exceptions
-into `Status`, including exceptions thrown after suspension.
+An open inverted index is the read handle. `CreateSearcher` returns a
+`unique_ptr<InvertedSearcher<Key>>` that pins the index until request
+state has been destroyed. Shared helpers check cancellation and bitmap
+bounds and translate exceptions into `Status`, including failures after
+suspension.
 
 Choose a collector for each call. `BitmapCollector` writes row IDs into
 caller-owned words. `CountCollector{}` returns the number of distinct
@@ -125,28 +133,36 @@ hits with another filter or a visibility mask.
 ## Inheritance and ownership
 
 The [family header](../../../internal/core/thirdparty/avocet/include/avocet/inverted_index.h)
-associates three names with `InvertedIndex<Key>`.
+associates four names with `InvertedIndex<Key>`.
 
 | Name | Type | Lifetime |
 | --- | --- | --- |
 | `Writer` | `InvertedIndexWriter<Key>` | Exclusive, through writes and optional `IntoIndex` |
 | `Searcher` | `InvertedSearcher<Key>` | Exclusive to a request, pins the index |
+| `Query` | `InvertedQuery<Key>` | Predicate buffers borrowed through completion |
 | `Source` | `IndexFile` | Moved into open |
 
 The [C++20 contracts](../../../internal/core/thirdparty/avocet/include/avocet/index.h)
-are checked for each supported key. `IndexContract` checks public inheritance,
-the three names and the writer factory. `LoadableIndex` requires
-`EstimateResources`, `Open` and `OpenAsync`. Both open methods accept the
-family's source and return the same concrete family type. Check both concepts
-when instantiating each supported key. The [application tests](../../../internal/core/thirdparty/avocet/tests/result_test.cpp)
+are checked for every supported key. `IndexContract<I>` checks the
+writer and searcher factories and both search methods with `I::Query`
+and each collector. `LoadableIndex<I>` separately checks
+`EstimateResources`, `Open` and `OpenAsync`. Both open methods take
+the family's source and return a shared `I`. The [application tests](../../../internal/core/thirdparty/avocet/tests/result_test.cpp)
 call both methods to catch missing definitions at link time.
 
-`IntoIndex` and `CreateSearcher` return owning pointers to the common
-interfaces. This lets
-one host pipeline use any family. `Caps()` describes what the open index
-supports, and `Supports(query)` evaluates the requirements of a particular
-query. A reader can report different capabilities for different artifacts,
-such as phrase support with or without stored positions.
+### Why does the family choose the query?
+
+An inverted index over UTF-8 accepts analyzed terms and positions.
+A text index over the same strings could accept raw text and an analyzer
+name. Keeping the query on the family lets a compiler reject a raw text
+query passed to an inverted searcher. The [contract tests](../../../internal/core/thirdparty/avocet/tests/inverted/facade_contract_test.cpp)
+use a second family with these signatures only. Tokenization still
+belongs to the host in this revision.
+
+The open inverted index exposes `Count()`, `Validity()` and `Caps()`.
+Its `Supports(query)` checks artifact-specific requirements, such as
+stored positions for a multi-term phrase. The base `Index` has no query
+or row interface.
 
 ## Internal inverted backends
 
@@ -317,7 +333,7 @@ Milvus                                             Avocet
                                                       ├── Read footer
                                                       ├── Validate formats
                                                       └── Open backend
-  Query through Index<Key> ◄─────────────────────── Shared index
+  Create a searcher ◄────────────────────────────── shared InvertedIndex<Key>
 ```
 
 For example, a Milvus `NGRAM` adapter can choose `InvertedIndex<Utf8>`

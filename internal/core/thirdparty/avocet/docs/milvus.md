@@ -28,7 +28,7 @@ QueryNode                   ▼
   plan with properties ─────────────────────────► EstimateResources
   LoaderEntry::Load → IIndex + cache slot
   warmup, Prefetch or first access
-    unwrap key and pass raw input stream ───────► Open → shared Index<Utf8>
+    unwrap key and pass raw input stream ───────► Open → shared InvertedIndex<Utf8>
   IIndex::CreateReader(ctx) → request reader
     ITextMatchReader::PhraseMatchQuery ─────────► CreateSearcher → Search
     INullReader::IsNotNull ◄───────────────────── Validity
@@ -37,7 +37,9 @@ QueryNode                   ▼
 The proposed publisher and loader handle one immutable file per index.
 Milvus resolves the file identity, enforces collection policy and owns the
 key service. Avocet selects byte ranges, issues reads and handles file
-encryption. An `IIndexReaderBase` serves a query against a pinned version.
+encryption. The Milvus request reader holds a storage pin and creates an
+Avocet searcher on the pinned `InvertedIndex<Utf8>`. The immutable
+index already serves as the read handle.
 
 | Milvus contract | Avocet state or operation | Lifetime |
 | --- | --- | --- |
@@ -45,7 +47,7 @@ encryption. An `IIndexReaderBase` serves a query against a pinned version.
 | [`storage::Artifact`](../../../src/storage/artifact/Artifact.h) | Finished `InvertedIndexWriter<Utf8>` | Through serialization and retries |
 | [`IndexLoader`](../../../src/index/IndexLoader.h) | Index file and load config | One index construction |
 | [`IIndex`](../../../src/index/contracts/IIndex.h) | Cache slot for the shared Avocet index | One published version |
-| [`IIndexReaderBase`](../../../src/index/contracts/query/IIndexReaderBase.h) | Storage pin and `Searcher<Utf8>` on demand | One request |
+| [`IIndexReaderBase`](../../../src/index/contracts/query/IIndexReaderBase.h) | Storage pin and `InvertedSearcher<Utf8>` on demand | One request |
 
 ## 1. Build one document per row
 
@@ -332,7 +334,7 @@ the following calls.
 
 ```cpp
 avocet::Result<void>
-SearchText(const avocet::Index<Text>& index, milvus::OpContext* ctx,
+SearchText(const Inverted& index, milvus::OpContext* ctx,
            avocet::BitmapView term_hits, avocet::BitmapView phrase_hits) {
     const std::array<std::string_view, 1> term{"red"};
     const std::array<std::string_view, 2> phrase{"red", "fox"};

@@ -120,10 +120,10 @@ bool RoundTrip(KeyHandle key = {}) {
 
     const std::array<Key, 2> wanted{7, 9};
     std::array<uint64_t, 1> hits{};
-    searcher->Search(avocet::In<Key>{wanted},
-                     avocet::BitmapCollector{{hits, 4}}).value();
+    const Index::Query query = avocet::In<Key>{wanted};
+    searcher->Search(query, avocet::BitmapCollector{{hits, 4}}).value();
     const auto count =
-        searcher->Search(avocet::In<Key>{wanted}, avocet::CountCollector{}).value();
+        searcher->Search(query, avocet::CountCollector{}).value();
     return hits[0] == 0b1101 && count == 3;
 }
 ```
@@ -136,5 +136,5 @@ shows how the writer and loader obtain their handles independently.
 
 For immediate queries, call `std::move(*writer).IntoIndex(nullptr).value()`
 after `Build`. This consumes the finished writer and skips serialization. In both
-paths, `CreateSearcher` returns a pointer to the common search interface.
-The inverted searcher keeps the index alive for the request.
+paths, the resulting `InvertedIndex<int64_t>` creates an
+`InvertedSearcher<int64_t>` that keeps the index alive for the request.
