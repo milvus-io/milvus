@@ -28,15 +28,17 @@ type SQScheduler struct {
 	queue         pendingQueue
 	handles       map[*SQHandle]struct{}
 	slots         executionSlots
-	cpuAdmission  admissionQueue
-	gpuAdmission  admissionQueue
-	lastCleanup   atomic.Pointer[time.Time]
-	canceled      chan *SQHandle
-	stop          chan struct{}
-	closed        bool
-	wg            sync.WaitGroup
-	serverID      int64
-	metrics       *metrics.SQSchedulerMetrics
+
+	narrowCPUAdmission, narrowGPUAdmission admissionQueue
+	wideCPUAdmission, wideGPUAdmission     admissionQueue
+
+	lastCleanup atomic.Pointer[time.Time]
+	canceled    chan *SQHandle
+	stop        chan struct{}
+	closed      bool
+	wg          sync.WaitGroup
+	serverID    int64
+	metrics     *metrics.SQSchedulerMetrics
 }
 
 // A physical task claims one segment from each logical member. Each member

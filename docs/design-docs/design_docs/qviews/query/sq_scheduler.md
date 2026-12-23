@@ -158,7 +158,9 @@ queue admission. It leaves cancellation, execution and NQ batching deadlines
 unchanged. After the source wins, subsequent background fanouts omit the hint
 and Proxy bounds warmup using the timeout supplied by SN.
 
-Before publishing the initial scans, the scheduler refuses a submission with `TooManyRequests` if sustained wait exceeds half of its budget. Each resource class tracks handles waiting for their first claim in submission order. A handle that can start on either class uses the CPU queue. The estimate is the minimum of the current head's wait and the shortest wait to first claim observed over `queryNode.scheduler.queueWaitSustainWindow` (default 100 ms). A monotonic deque maintains this minimum in amortized constant time. An empty queue contributes zero at the start of a burst. With no recent observations or a zero window, only the current head counts.
+Before publishing the initial scans, the scheduler refuses a submission with `TooManyRequests` if sustained wait exceeds half of its budget. Four admission queues match the dispatch classes. Narrow CPU, narrow GPU, wide CPU and wide GPU each track their own first-claim waiters in submission order and keep separate wait samples. A handle with any nonempty CPU branch uses its width class's CPU queue, even if it also has GPU work. Only handles with exclusively GPU work use a GPU queue.
+
+Within each queue, the estimate is the minimum of the current head's wait and the shortest wait to first claim observed over `queryNode.scheduler.queueWaitSustainWindow` (default 100 ms). A monotonic deque maintains this minimum in amortized constant time. An empty queue contributes zero at the start of a burst. With no recent observations or a zero window, only that queue's head counts. Fast narrow claims cannot mask a wide backlog, and a stalled wide head cannot trigger early refusal of a narrow request.
 
 Each handle contributes one dispatch sample, including a first claim in a merged scan. Extra segments of running handles and later stage waits do not enter this estimate. Disabling the queue budget also disables early refusal. RPC capacity and cancellation still apply.
 

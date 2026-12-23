@@ -53,21 +53,18 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 		return context.DeadlineExceeded
 	}
 	expires := queueDeadline(h.admissionDeadline, now)
-	// A mixed handle can start on a CPU slot even when the GPU is full.
-	var admission *admissionQueue
 	totalPending := 0
+	gpuOnly := true
 	for _, r := range requests {
 		totalPending += len(r.entries)
-		if len(r.entries) == 0 {
-			continue
-		}
-		if !r.gpu {
-			admission = &s.cpuAdmission
-		} else if admission == nil {
-			admission = &s.gpuAdmission
+		// A mixed handle can start on a CPU slot even when the GPU is full.
+		if !r.gpu && len(r.entries) > 0 {
+			gpuOnly = false
 		}
 	}
-	if admission != nil {
+	narrow := totalPending <= s.slots.capacity()
+	if totalPending > 0 {
+		admission := s.admissionFor(narrow, gpuOnly)
 		if err := admission.admit(h, now, expires); err != nil {
 			return err
 		}
@@ -75,7 +72,7 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 	s.sequence++
 	h.rank = s.sequence
 	h.initialPending = totalPending
-	h.narrow = totalPending <= s.slots.capacity()
+	h.narrow = narrow
 	h.started = false
 	h.run = &handleExecution{done: make(chan struct{}), remaining: len(requests)}
 	h.run.stopCancel = context.AfterFunc(h.ctx, h.notify)
