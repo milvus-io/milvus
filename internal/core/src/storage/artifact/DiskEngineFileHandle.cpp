@@ -16,6 +16,8 @@
 
 #include "storage/artifact/DiskEngineFileHandle.h"
 
+#include <folly/futures/Future.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -62,6 +64,9 @@ class RecordingInputStream final : public milvus::InputStream {
 
     size_t
     ReadAt(void* data, size_t offset, size_t size) override;
+
+    folly::SemiFuture<size_t>
+    ReadAtAsync(void* data, size_t offset, size_t size) override;
 
     size_t
     Read(int fd, size_t size) override;
@@ -289,6 +294,16 @@ RecordingInputStream::ReadAt(void* data, size_t offset, size_t size) {
     return Invoke([this, data, offset, size] {
         return input_->ReadAt(data, offset, size);
     });
+}
+
+folly::SemiFuture<size_t>
+RecordingInputStream::ReadAtAsync(void* data, size_t offset, size_t size) {
+    return folly::makeSemiFutureWith(
+               [&] { return input_->ReadAtAsync(data, offset, size); })
+        .deferError([manager = manager_](folly::exception_wrapper&& error) {
+            manager->RecordFailure(error.to_exception_ptr());
+            return folly::makeSemiFuture<size_t>(std::move(error));
+        });
 }
 
 size_t
