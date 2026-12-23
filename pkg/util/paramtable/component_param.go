@@ -8494,7 +8494,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 
 	p.NonExclusiveMode = ParamItem{
 		Key: "dataCoord.compaction.nonExclusiveMode", Version: "3.0.4", DefaultValue: "disabled",
-		Doc: "Use exclusive for watermark retirement with serialized L0 and Mix compaction. Requires segmentChange.enabled, drained legacy work and verified L0 history.", Export: true,
+		Doc: "Use exclusive for watermark retirement or enabled to also overlap protected L0 and Mix compaction. Requires segmentChange.enabled, drained legacy work and verified L0 history.", Export: true,
 	}
 	p.NonExclusiveMode.Init(base.mgr)
 

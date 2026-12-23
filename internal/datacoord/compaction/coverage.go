@@ -37,7 +37,8 @@ import (
 
 func coverageEnabled() bool {
 	cfg := &paramtable.Get().DataCoordCfg
-	return cfg.NonExclusiveMode.GetValue() == "exclusive" && cfg.SegmentChangeEnabled.GetAsBool()
+	mode := cfg.NonExclusiveMode.GetValue()
+	return (mode == "exclusive" || mode == "enabled") && cfg.SegmentChangeEnabled.GetAsBool()
 }
 
 func needsCoverage(job *datapb.CompactionTask, tasks *ctask.CompactionTaskMeta) bool {
@@ -162,7 +163,7 @@ func (s *coverageSnapshot) freeze(job *datapb.CompactionTask) error {
 			job.InputSegments = slices.Clone(w.IDs)
 			job.PartitionID = partition
 		}
-		job.Coverage = &datapb.CompactionCoverage{Starts: starts, Through: w.Through, L0Ids: w.IDs}
+		job.Coverage = &datapb.CompactionCoverage{AllowOverlap: overlapEnabled(), Starts: starts, Through: w.Through, L0Ids: w.IDs}
 		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(job)
 		if err != nil {
 			return merr.Wrap(err, "encode compaction coverage")

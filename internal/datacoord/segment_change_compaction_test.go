@@ -381,3 +381,57 @@ func TestSegmentChangeCompactionInitPreservesRecoveryConflict(t *testing.T) {
 	require.Len(t, taskMeta.GetCompactionTasksByTriggerID(task.GetTriggerID()), 1)
 	require.NotNil(t, m.GetSegmentChangeGroup(t.Context(), task.GetCollectionID(), task.GetPlanID()))
 }
+
+// Freeze Mix at 100, let L0 advance both parents to 250, then publish the
+// rewrite with a pull through 200. The remaining suffix must stay replayable.
+func TestSegmentChangeReservedMixAfterL0(t *testing.T) {
+	ctx := t.Context()
+	m, job, result := seedMixProducerWithTransformStarts(t, map[string]uint64{"ch-1": 100})
+	tasks := newSegmentChangeTaskMeta(t, m)
+	manager, err := dataview.RecoverManager(ctx, m.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil,
+		dataview.WithRewriteProjector(tasks.RewriteBounds),
+		dataview.WithFrontierProjector(func(context.Context, int64) (map[string]uint64, error) { return map[string]uint64{"ch-1": 250}, nil }))
+	require.NoError(t, err)
+	m.DataViewManager = manager
+	job.Coverage = &datapb.CompactionCoverage{Starts: map[int64]uint64{2001: 100, 2002: 100}, Through: 200, Token: []byte{1}, AllowOverlap: true}
+	result.CoverageToken = job.Coverage.Token
+	require.NoError(t, dataview.ReserveRewrite(manager, 10, "ch-1", 100, func() error { return tasks.SaveCompactionTask(ctx, job) }))
+	l0 := ctask.NewL0CompactionTask(&datapb.CompactionTask{
+		PlanID: 6000, CollectionID: 10, PartitionID: 100, Channel: "ch-1", Type: datapb.CompactionType_Level0DeleteCompaction,
+		Coverage: &datapb.CompactionCoverage{Starts: job.Coverage.Starts, Through: 250, AllowOverlap: true},
+	}, nil, m, tasks)
+	outputs := []*datapb.CompactionSegment{{SegmentID: 2001}, {SegmentID: 2002}}
+	require.NoError(t, l0.SaveSegmentMeta(outputs))
+	check := func(a, frontier uint64) {
+		t.Helper()
+		_, err := manager.RecomputeNow(ctx, 10, m.LoadableProjection)
+		require.NoError(t, err)
+		ref, err := manager.Latest(ctx, 10)
+		require.NoError(t, err)
+		defer ref.Deref()
+		shard := ref.DataView().GetShards()[0]
+		require.EqualValues(t, 250, shard.GetGrowingTransformStartAfterTimetick())
+		require.Equal(t, a, shard.GetCompactedTransformStartAfterTimetick())
+		require.Equal(t, frontier, shard.ReplayStart())
+	}
+	// Only Flush supplies a new WAL certificate. A recompute alone
+	// must not infer W from the newly advanced parent cursors.
+	_, commit, _, err := manager.PrepareFlush(ctx, dataview.FlushDataViewEvent{CollectionID: 10, GrowingTransformStarts: map[string]uint64{"ch-1": 250}})
+	require.NoError(t, err)
+	commit()
+	check(250, 100)
+	mt := ctask.NewMixCompactionTask(job, meta.NewMockAllocator(t), m, tasks, index.NewTestVersionManager())
+	require.NoError(t, mt.SaveSegmentMeta(result))
+	require.EqualValues(t, 200, m.GetSegment(ctx, 1001).GetTransformStartAfterTimetick())
+	inspector := newSegmentChangeInspector(ctx, m, meta.NewMockAllocator(t))
+	for range 3 {
+		inspector.checkAllGroups(ctx)
+	}
+	require.Equal(t, []int64{1001}, segmentChangeViewIDs(t, m))
+	check(200, 100)
+	require.True(t, mt.Clean())
+	require.NoError(t, l0.SaveSegmentMeta(outputs))
+	check(200, 200)
+	require.Nil(t, m.GetHealthySegment(ctx, 2001))
+	require.Nil(t, m.GetHealthySegment(ctx, 2002))
+}
