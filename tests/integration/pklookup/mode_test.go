@@ -98,13 +98,20 @@ func (s *dispatchSuite) switchMode(ctx context.Context, name string, r *readCase
 		persisted = readTask()
 		return persisted != nil && persisted.GetState() == commonpb.IndexState_Finished
 	}, remaining(ctx, 90*time.Second), 300*time.Millisecond, "old task was not recovered: %s", key)
+	verifyLive := func(phase string) {
+		s.awaitRestart(ctx, name, r, hit.SegmentID)
+		s.verifyRead(ctx, name, r, after, phase, "system_reader")
+		s.checkFilters(ctx, name, r)
+	}
 	if manifest {
 		got := summary(after, -pk)
 		s.Require().Equal(hit.BuildID, got.GetBuildId())
 		s.Require().GreaterOrEqual(got.GetIndexVersion(), hit.IndexVersion)
 		published := s.verifyL1(ctx, r, pk, after, r.orderedIDs(), nil)
 		s.verifyPublication(initial, published, -pk)
+		verifyLive("ManifestSwitch")
 		s.verifyStaticReload(ctx, name, r, pk, after, r.orderedIDs(), published)
+		s.checkFilters(ctx, name, r)
 		return
 	}
 	s.Require().Equal(hit.BuildID, persisted.GetBuildID())
@@ -119,12 +126,15 @@ func (s *dispatchSuite) switchMode(ctx context.Context, name string, r *readCase
 	s.Require().EqualValues(persisted.GetSerializeSize(), size)
 	s.Require().Equal(before.GetManifestPath(), after.GetManifestPath())
 	s.Require().Nil(summary(after, -pk))
-	s.verifyManifest(ctx, after)
+	s.Require().Equal(initial, s.verifyPhysicalL1(ctx, r, pk, after, r.orderedIDs(), nil, nil))
+	verifyLive("CatalogSwitch")
 	status, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{CollectionName: name})
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	s.load(ctx, name)
 	s.verifyRead(ctx, name, r, after, "Reload", "system_reader")
+	s.checkFilters(ctx, name, r)
 	s.Require().True(proto.Equal(persisted, readTask()))
+	s.Require().Equal(initial, s.verifyPhysicalL1(ctx, r, pk, s.segment(name, hit.SegmentID), r.orderedIDs(), nil, nil))
 }
 
 func (s *restartSuite) TestCommittedBeforeNotify() {

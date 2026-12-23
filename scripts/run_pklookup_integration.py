@@ -95,7 +95,15 @@ def auto_tier():
     base = base or "origin/" + os.getenv("GITHUB_BASE_REF", "master")
     try:
         diff = subprocess.check_output(
-            ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD", "--"],
+            [
+                "git",
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                f"{base}...HEAD",
+                "--",
+            ],
             cwd=ROOT,
             text=True,
             stderr=subprocess.PIPE,
@@ -142,15 +150,42 @@ def check_events(lines, names, tier):
     print(f"Verified {len(required)} PK lookup leaves in {tier}")
 
 
-def main(gotestsum, tier):
+def validate_groups(suites, pattern):
+    # CILoop copies the complete discovery map to every shard. A missing
+    # top-level test would otherwise disappear from every -run filter.
+    package = "github.com/milvus-io/milvus/tests/integration/pklookup"
+    groups = json.loads((ROOT / ".ciloop-test-groups.json").read_text())
+    tests = []
+    filters = set()
+    for task, group in groups.items():
+        if task.partition("#")[0] != package:
+            continue
+        if group["package"] != package or not group["tests"]:
+            raise ValueError(f"invalid PK lookup group {task}")
+        tests.extend(group["tests"])
+        filters.add("^(" + "|".join(map(re.escape, group["tests"])) + ")$")
+    if Counter(tests) != Counter(suites):
+        raise ValueError(f"PK lookup discovery mismatch: {tests=} {suites=}")
+    if pattern not in filters:
+        raise ValueError(f"unknown PK lookup group filter {pattern}")
+
+
+def main(gotestsum, tier, pattern=""):
     if tier == "auto":
         tier = auto_tier()
     if gotestsum == "--plan":
         # Direct package runners do not expose the gotestsum JSON file.
         names = INVENTORY.read_text().splitlines()
         _, expected = required_cases(names, tier)
-        excluded = {name.split("/")[0] for name in names} - expected
-        print(json.dumps({"tier": tier, "cases": sorted(expected), "excluded": sorted(excluded)}))
+        suites = {name.split("/")[0] for name in names}
+        if pattern:
+            validate_groups(suites, pattern)
+        excluded = suites - expected
+        print(
+            json.dumps(
+                {"tier": tier, "cases": sorted(expected), "excluded": sorted(excluded)}
+            )
+        )
         return
     print(f"PK lookup integration tier: {tier}", flush=True)
     suites = TIERS[tier]

@@ -54,8 +54,9 @@ func TestMain(m *testing.M) {
 		tier = "auto"
 	}
 	script := filepath.Join(os.Getenv("MILVUS_WORK_DIR"), "scripts", "run_pklookup_integration.py")
+	pattern := flag.Lookup("test.run").Value.String()
 	// #nosec G204 G702 -- the runner provides the trusted Milvus checkout.
-	cmd := exec.Command("python3", script, "--plan", tier)
+	cmd := exec.Command("python3", script, "--plan", tier, pattern)
 	cmd.Stderr = os.Stderr
 	data, err := cmd.Output()
 	if err != nil {
@@ -73,7 +74,7 @@ func TestMain(m *testing.M) {
 	}
 	// The group filter matches top-level names only. Keep the runner's
 	// filter intact so it can account for excluded suites as explicit skips.
-	group := regexp.MustCompile(flag.Lookup("test.run").Value.String())
+	group := regexp.MustCompile(pattern)
 	excludedSuites = plan.Excluded
 	pending = make(map[string]bool)
 	for _, name := range plan.Cases {

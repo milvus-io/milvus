@@ -141,3 +141,33 @@ def test_direct_runner_plan(tier):
     assert len(plan["excluded"]) == {"basic": 4, "related": 1, "full": 0}[tier]
     events = [json.dumps({"Test": n, "Action": a}) for n in plan["cases"] for a in ("run", "pass")]
     runner["check_events"](events, runner["INVENTORY"].read_text().splitlines(), tier)
+
+
+def test_ciloop_group_discovery(tmp_path, monkeypatch):
+    plan = runner["main"]
+    monkeypatch.setitem(plan.__globals__, "ROOT", tmp_path)
+    package = "github.com/milvus-io/milvus/tests/integration/pklookup"
+    manifest = tmp_path / ".ciloop-test-groups.json"
+    basic, restart = "TestPKLookupBasic", "TestPKLookupRestart"
+    first = f"^({basic}|{restart})$"
+    other = ["TestPKLookupRead", "TestPKLookupRecovery", "TestPKLookupPipeline"]
+
+    def write(names):
+        groups = {
+            package + "#group-1": {"package": package, "tests": [basic, restart]},
+            package + "#group-2": {"package": package, "tests": names},
+            "other#group-1": {"package": "other", "tests": ["TestOther"]},
+        }
+        manifest.write_text(json.dumps(groups))
+
+    with pytest.raises(FileNotFoundError):
+        plan("--plan", "related", first)
+    write(other)
+    plan("--plan", "related", first)
+    plan("--plan", "basic", "^(" + "|".join(other) + ")$")
+    with pytest.raises(ValueError, match="group filter"):
+        plan("--plan", "related", f"^({basic})$")
+    for invalid in [other[:-1], other + [basic], other + ["TestUnexpected"]]:
+        write(invalid)
+        with pytest.raises(ValueError, match="discovery mismatch"):
+            plan("--plan", "related", first)

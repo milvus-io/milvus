@@ -359,3 +359,31 @@ func TestPeerManifestCatchUp(t *testing.T) {
 		require.ErrorContains(t, err, "reader regressed")
 	}
 }
+
+func TestCatalogHandoffWithoutManifestChange(t *testing.T) {
+	before := Read{Node: 4, Segment: 7, Returned: 3, Manifest: 5, Path: "pk2offset"}
+	after := before
+	after.Path, after.IndexID = "system_reader", -100
+	c := Collector{calls: map[string][]Read{"pending": {before}, "ready": {after}, "late": {before}}}
+	for _, allowOlder := range []bool{true, false} {
+		_, _, err := c.AwaitProbe(t.Context(), "pending", []Read{after}, allowOlder)
+		require.Error(t, err)
+	}
+	for _, bad := range []Read{
+		{Node: 4, Segment: 7, Returned: 2, Manifest: 5, Path: "pk2offset"},
+		{Node: 4, Segment: 7, Returned: 3, Manifest: 4, Path: "pk2offset"},
+		{Node: 4, Segment: 7, Returned: 3, Manifest: 5, Path: "system_reader", IndexID: 100},
+	} {
+		c.calls["bad"] = []Read{bad}
+		_, err := c.AwaitCatalogRead(t.Context(), "bad", after)
+		require.Error(t, err)
+	}
+	got, err := c.AwaitCatalogRead(t.Context(), "pending", after)
+	require.NoError(t, err)
+	require.Equal(t, before, got)
+	got, err = c.AwaitCatalogRead(t.Context(), "ready", after)
+	require.NoError(t, err)
+	require.Equal(t, after, got)
+	_, err = c.AwaitCatalogRead(t.Context(), "late", after)
+	require.ErrorContains(t, err, "regressed")
+}

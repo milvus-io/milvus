@@ -248,6 +248,22 @@ func (c *Collector) await(ctx context.Context, trace string, segment int64) (Rea
 	}
 }
 
+// AwaitCatalogRead checks a live V3 segment after a catalog-only completion.
+// A binding to the same manifest may reuse its pre-index read. A refreshed
+// binding must use the exact system reader. Neither may regress after refresh.
+func (c *Collector) AwaitCatalogRead(ctx context.Context, trace string, system Read) (Read, error) {
+	got, err := c.await(ctx, trace, system.Segment)
+	if err != nil {
+		return Read{}, err
+	}
+	fallback := system
+	fallback.Path, fallback.IndexID = "pk2offset", 0
+	if system.Manifest <= 0 || system.Path != "system_reader" || system.IndexID >= 0 || (got != fallback && got != system) {
+		return Read{}, merr.WrapErrServiceInternalMsg("trace %s: expected %+v or %+v, observed %+v", trace, fallback, system, got)
+	}
+	return got, c.confirm(trace, []int64{system.Segment}, got)
+}
+
 // All segments must match on one request. An older fallback may require a
 // fresh query, but it must never hide an invalid result on another segment.
 func (c *Collector) AwaitProbe(ctx context.Context, trace string, want []Read, allowOlder bool) ([]Read, bool, error) {

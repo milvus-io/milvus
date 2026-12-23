@@ -172,7 +172,13 @@ same-segment comparison.
   visibility across QueryNode and StreamingNode restarts. After killing the
   old StreamingNode, verify a new write on the same shard, a native growing
   read on the replacement node and a flush watermark covering that write.
-  `TestWriteModeSwitch` restarts MixCoord with a changed manifest write mode.
+- `TestWriteModeSwitch` restarts MixCoord in both write-mode directions.
+  Verify the original task layout, unchanged data and PK stats, filtered
+  results and native reads before release and after reload. Manifest
+  publication must switch the live reader. An etcd-only completion leaves
+  the V3 manifest unchanged, so a live binding may retain `pk2offset` or
+  use the exact system reader. Reject regressions. Both directions require
+  the system reader after reload.
 - `TestCommittedBeforeNotify` pauses the selected commit after the catalog
   and in-memory update, outside the manifest locks and before DataView
   notification. Confirm the persisted revision, retired task and old native
@@ -231,7 +237,9 @@ An unavailable base also selects `related`. Other changes select `basic`.
 Jenkins CILoop runs Go packages directly. When `MCI_RUNNER_SOURCE` is
 `jenkins-shared-library`, the package uses the same Python selector and
 inventory. It uses the PR merge base from `.ciloop_base_commit` when
-`PULL_BASE_SHA` is unset. Each shard verifies the successful completion of
+`PULL_BASE_SHA` is unset. For split packages each shard checks the complete
+`.ciloop-test-groups.json` against the inventory, including excluded suites,
+and validates its own filter before applying the tier. Each shard verifies the successful completion of
 all selected methods and subtests in its top-level Go test group. Excluded
 suites report a top-level skip. Test discovery and fully excluded groups
 do not build a failpoint binary.

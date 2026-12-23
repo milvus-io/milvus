@@ -298,6 +298,9 @@ func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase
 }
 
 func (s *dispatchSuite) verifyProbe(ctx context.Context, name string, r *readCase, phase string, want []observation.Read, limit int) {
+	if phase == "CatalogSwitch" {
+		s.Require().Len(want, 1)
+	}
 	streams := s.Cluster.GetAllStreamingNodes()
 	s.Require().Len(streams, 1)
 	ctx, cancelProbe := context.WithTimeout(ctx, time.Minute)
@@ -306,6 +309,13 @@ func (s *dispatchSuite) verifyProbe(ctx context.Context, name string, r *readCas
 	for {
 		trace := s.queryRows(ctx, name, r, limit)
 		wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if phase == "CatalogSwitch" {
+			got, err := s.reads.AwaitCatalogRead(wait, trace, want[0])
+			cancel()
+			s.Require().NoError(err)
+			s.T().Logf("CatalogSwitch trace=%s limit=%d FindFirstN=%+v", trace, limit, got)
+			return
+		}
 		got, ready, err := s.reads.AwaitProbe(wait, trace, want, phase != "Reload")
 		cancel()
 		// A single growing segment can still serve the initial query during
