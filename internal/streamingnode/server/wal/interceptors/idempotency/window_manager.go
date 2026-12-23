@@ -342,20 +342,33 @@ func (m *windowManager) restoreOrdered(snapshot *idempotencyview.RecoverySnapsho
 
 func (m *windowManager) start() {
 	m.stop, m.done = make(chan struct{}), make(chan struct{})
-	if m.config.TTL <= 0 {
+	var failed <-chan struct{}
+	if m.spill != nil {
+		failed = m.spill.Failed()
+	}
+	if m.config.TTL <= 0 && failed == nil {
 		close(m.done)
 		return
 	}
 	go func() {
 		defer close(m.done)
-		ticker := time.NewTicker(min(time.Second, m.config.TTL))
-		defer ticker.Stop()
+		var ticks <-chan time.Time
+		if m.config.TTL > 0 {
+			ticker := time.NewTicker(min(time.Second, m.config.TTL))
+			defer ticker.Stop()
+			ticks = ticker.C
+		}
 		var nextDiskSweep time.Time
 		for {
 			select {
 			case <-m.stop:
 				return
-			case <-ticker.C:
+			case <-failed:
+				m.mu.Lock()
+				m.storageFailure(m.spill.Err())
+				m.mu.Unlock()
+				return
+			case <-ticks:
 				now := m.config.Now()
 				scanDisk := m.spill != nil && !now.Before(nextDiskSweep)
 				if scanDisk {
@@ -454,7 +467,9 @@ func (h expiryHeap) Swap(i, j int) {
 	h[i].expiryIndex = i
 	h[j].expiryIndex = j
 }
+
 func (h *expiryHeap) Push(x any) { r := x.(*cachedRecord); r.expiryIndex = len(*h); *h = append(*h, r) }
+
 func (h *expiryHeap) Pop() any {
 	n := len(*h) - 1
 	r := (*h)[n]

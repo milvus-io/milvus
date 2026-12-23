@@ -139,6 +139,33 @@ func TestSpillFailurePreservesCommittedResult(t *testing.T) {
 	require.ErrorIs(t, w.Begin("new", nil).Err, syscall.ENOSPC)
 }
 
+func TestIdleWindowObservesSharedDatabaseFailure(t *testing.T) {
+	paramtable.Init()
+	m := newWindowManager(WindowConfig{TTL: time.Minute})
+	var err error
+	m.spill, err = new(spill.Pool).Open(t.TempDir(), types.PChannelInfo{Name: "idle"})
+	require.NoError(t, err)
+	failed := make(chan struct{})
+	signal := mockey.Mock((*spill.Store).Failed).Return((<-chan struct{})(failed)).Build()
+	defer signal.UnPatch()
+	fault := mockey.Mock((*spill.Store).Err).Return(syscall.EIO).Build()
+	defer fault.UnPatch()
+	fatal := make(chan error, 1)
+	m.onFatal = func(err error) { fatal <- err }
+	m.start()
+	defer m.shutdown()
+	close(failed)
+	select {
+	case err := <-fatal:
+		require.ErrorIs(t, err, syscall.EIO)
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle WAL missed the shared spill failure")
+	}
+	w := m.acquireWindow("v")
+	defer w.release()
+	require.ErrorIs(t, w.Begin("new", nil).Err, syscall.EIO)
+}
+
 func TestIdleSweepDropsExpiredColdPair(t *testing.T) {
 	paramtable.Init()
 	var clock atomic.Int64

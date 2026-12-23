@@ -287,15 +287,19 @@ serialized response under the result key. The record type precedes the VChannel
 in the key, so TTL scans read the metadata range. On a hot miss, channels with
 no spills skip disk. Otherwise a short snapshot probes metadata and reads the
 payload only for a valid retry. Idle cleanup deletes expired pairs in bounded
-batches, serialized with key reuse. On spill failure the committed result stays
-hot and the affected WAL becomes unavailable.
+batches, serialized with key reuse. A failed spill leaves the committed result
+hot. A background storage failure wakes all WALs sharing the database and
+makes them unavailable. One database writer owns submitted batches so a WAL
+can stop waiting if a failed flush blocks a commit. The writer closes Pebble
+and releases its directory lock only after the outstanding commit returns.
 
 At startup, WAL replay brings Summary to the recovery barrier. Recovery then
 streams unexpired keyed facts from durable chunks, sealed chunks and pending
 records into the same two tiers before admitting writes. GC protects the full
 unexpired keyed range regardless of the hot-byte budget. Local shutdown retires
-only that WAL's range. A fresh database open clears stale ranges under Pebble's
-directory lock and reconstructs the window from Summary and WAL.
+only that WAL's range while other WALs are active. The last close removes
+the database files. A fresh open clears abandoned database files under an
+exclusive node directory lock and reconstructs the window from Summary and WAL.
 
 ### DDL that empties a collection
 

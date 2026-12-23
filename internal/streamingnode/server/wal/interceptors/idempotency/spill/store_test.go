@@ -2,11 +2,18 @@ package spill
 
 import (
 	"encoding/binary"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/golang/snappy"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -135,11 +142,28 @@ func TestRestartWithStaleSameTermSST(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestSpillPreservesUnownedDirectories(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, common.IdempotencySpillRootPath)
+	dir := filepath.Join(base, "101", "db")
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	_, err := openDatabase(root, 101, &pebble.Options{})
+	require.Error(t, err)
+	require.NoFileExists(t, filepath.Join(base, "101", "LOCK"))
+	require.NoError(t, os.Symlink(filepath.Dir(dir), filepath.Join(base, "102")))
+	_, err = openDatabase(root, 102, &pebble.Options{})
+	require.Error(t, err)
+	other, err := openDatabase(root, 103, &pebble.Options{})
+	require.NoError(t, err)
+	require.NoError(t, other.Close())
+	require.DirExists(t, dir)
+}
+
 func TestNodeSpillDirectoryOwnership(t *testing.T) {
 	root := t.TempDir()
 	first, err := openDatabase(root, 101, &pebble.Options{})
 	require.NoError(t, err)
-	defer func() { require.NoError(t, first.close()) }()
+	defer func() { require.NoError(t, first.Close()) }()
 	require.Equal(t, filepath.Join(root, common.IdempotencySpillRootPath, "101", "db"), first.dir)
 	require.NoError(t, first.Set([]byte("live"), []byte("value"), pebble.NoSync))
 	require.NoError(t, first.Flush())
@@ -147,7 +171,7 @@ func TestNodeSpillDirectoryOwnership(t *testing.T) {
 	second, err := openDatabase(root, 102, &pebble.Options{})
 	require.NoError(t, err)
 	require.NotEqual(t, first.dir, second.dir)
-	require.NoError(t, second.close())
+	require.NoError(t, second.Close())
 	require.NoDirExists(t, second.dir)
 	// Simulate a leftover database belonging to a previous node ID.
 	stale, err := pebble.Open(second.dir, &pebble.Options{})
@@ -155,13 +179,128 @@ func TestNodeSpillDirectoryOwnership(t *testing.T) {
 	require.NoError(t, stale.Close())
 	third, err := openDatabase(root, 103, &pebble.Options{})
 	require.NoError(t, err)
-	require.NoError(t, third.close())
+	require.NoError(t, third.Close())
 	require.NoDirExists(t, second.dir)
 	require.FileExists(t, filepath.Join(first.dir, "CURRENT"))
 	value, closer, err := first.Get([]byte("live"))
 	require.NoError(t, err)
 	require.Equal(t, "value", string(value))
 	require.NoError(t, closer.Close())
+}
+
+// Hold the first SST creation until the foreground writer has entered a
+// memtable stall, then keep failing flushes until the test repairs the disk.
+type stalledSSTFS struct {
+	vfs.FS
+	resume chan struct{}
+	broken atomic.Bool
+}
+
+func (fs *stalledSSTFS) Create(name string) (vfs.File, error) {
+	if strings.HasSuffix(name, ".sst") {
+		<-fs.resume
+		if fs.broken.Load() {
+			return nil, syscall.EIO
+		}
+	}
+	return fs.FS.Create(name)
+}
+
+func TestFlushFailureReleasesSharedWriters(t *testing.T) {
+	for _, broken := range []bool{false, true} {
+		t.Run(map[bool]string{false: "slow", true: "failed"}[broken], func(t *testing.T) {
+			root := t.TempDir()
+			fs := &stalledSSTFS{FS: vfs.Default, resume: make(chan struct{})}
+			resume := sync.OnceFunc(func() { close(fs.resume) })
+			defer resume()
+			defer fs.broken.Store(false)
+			stalled := make(chan struct{})
+			stall := sync.OnceFunc(func() { close(stalled) })
+			db, err := openDatabase(root, 42, &pebble.Options{
+				FS: fs, MemTableSize: 128 << 10,
+				EventListener: &pebble.EventListener{
+					WriteStallBegin: func(pebble.WriteStallBeginInfo) { stall() },
+				},
+			})
+			require.NoError(t, err)
+			pool := &Pool{db: db}
+			first, err := pool.Open(root, types.PChannelInfo{Name: "first"})
+			require.NoError(t, err)
+			second, err := pool.Open(root, types.PChannelInfo{Name: "second"})
+			require.NoError(t, err)
+			idle, err := pool.Open(root, types.PChannelInfo{Name: "idle"})
+			require.NoError(t, err)
+
+			writes := make(chan error, 2)
+			go func() {
+				r := Pack(record("k", 1))
+				r.Id.Id = strings.Repeat("a", 8192)
+				for i := range 128 {
+					r.IdempotencyKey = strconv.Itoa(i)
+					if err := first.Put("v", r); err != nil {
+						writes <- err
+						return
+					}
+				}
+				writes <- nil
+			}()
+			select {
+			case <-stalled:
+			case <-time.After(10 * time.Second):
+				t.Fatal("foreground commit did not reach the memtable stall")
+			}
+			require.NoError(t, first.Err())
+			go func() { writes <- second.Put("v", Pack(record("second", 1))) }()
+			fs.broken.Store(broken)
+			resume()
+			checkResult := func(results <-chan error) {
+				t.Helper()
+				select {
+				case err := <-results:
+					if broken {
+						require.ErrorIs(t, err, syscall.EIO)
+					} else {
+						require.NoError(t, err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("operation still blocked after flush notification")
+				}
+			}
+			checkResult(writes)
+			checkResult(writes)
+			if broken {
+				require.ErrorIs(t, idle.Err(), syscall.EIO)
+				_, err := pool.Open(root, types.PChannelInfo{Name: "late"})
+				require.ErrorIs(t, err, syscall.EIO)
+				_, err = second.Get("v", "missing", 0)
+				require.ErrorIs(t, err, syscall.EIO)
+			}
+			done := make(chan error, 3)
+			go func() {
+				done <- idle.Close()
+				done <- second.Close()
+				done <- first.Close()
+			}()
+			for range 3 {
+				checkResult(done)
+			}
+			if broken {
+				// Pebble's commit is still blocked. A new owner cannot remove its files.
+				_, err := openDatabase(root, 42, &pebble.Options{})
+				require.Error(t, err)
+				fs.broken.Store(false)
+				select {
+				case err := <-db.closed:
+					require.NoError(t, err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("database did not close after disk recovery")
+				}
+			}
+			reopened, err := openDatabase(root, 42, &pebble.Options{})
+			require.NoError(t, err)
+			require.NoError(t, reopened.Close())
+		})
+	}
 }
 
 func TestCachedResultRoundTrip(t *testing.T) {

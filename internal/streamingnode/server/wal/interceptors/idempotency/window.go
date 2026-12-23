@@ -142,6 +142,10 @@ func (w *Window) begin(key IdempotencyKey, msg message.MutableMessage) (BeginRes
 	if pending, ok := w.inflight[key]; ok {
 		return BeginResult{Decision: BeginDecisionWait, Pending: pending}, nil
 	}
+	// A shared DB failure can precede the background notification to this WAL.
+	if w.manager.spill != nil {
+		w.manager.storageFailure(w.manager.spill.Err())
+	}
 	if w.manager.storageErr != nil {
 		return BeginResult{Err: w.manager.storageErr}, nil
 	}

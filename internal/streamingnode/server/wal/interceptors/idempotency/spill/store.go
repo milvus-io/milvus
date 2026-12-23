@@ -51,12 +51,23 @@ func (p *Pool) Open(root string, ch types.PChannelInfo) (*Store, error) {
 		}
 		p.db = db
 	}
+	if err := p.db.failure(); err != nil {
+		if p.users == 0 {
+			_ = p.db.Close()
+			p.db = nil
+		}
+		return nil, err
+	}
 	p.users++
 	p.generation++
 	prefix := field([]byte{1}, ch.Name)
 	prefix = binary.BigEndian.AppendUint64(prefix, uint64(ch.Term))
 	prefix = binary.BigEndian.AppendUint64(prefix, p.generation)
-	return &Store{pool: p, db: p.db, prefix: prefix, channels: make(map[string]struct{})}, nil
+	return &Store{
+		pool: p, db: p.db, prefix: prefix,
+		channels:  make(map[string]struct{}),
+		committed: make(chan error, 1),
+	}, nil
 }
 
 const (
@@ -66,11 +77,12 @@ const (
 
 // The owning window manager serializes all operations, including sweep batches.
 type Store struct {
-	pool     *Pool
-	db       *database
-	prefix   []byte
-	channels map[string]struct{}
-	cursor   []byte
+	pool      *Pool
+	db        *database
+	prefix    []byte
+	channels  map[string]struct{}
+	cursor    []byte
+	committed chan error
 }
 
 func field(dst []byte, s string) []byte {
@@ -82,16 +94,52 @@ func (s *Store) key(kind byte, vc, key string) []byte {
 }
 func (s *Store) MayContain(vc string) bool { _, ok := s.channels[vc]; return ok }
 
+// Failed wakes all WALs sharing the database, including idle ones.
+func (s *Store) Failed() <-chan struct{} { return s.db.failed }
+
+func (s *Store) Err() error { return s.db.failure() }
+
+// Operations on one Store are serialized. The single buffered reply allows
+// the writer to finish after a failure, when this store stops accepting work.
+func (s *Store) write(prepare func(*pebble.Batch) error) error {
+	if err := s.Err(); err != nil {
+		return err
+	}
+	batch := s.db.NewBatch()
+	if err := prepare(batch); err != nil || batch.Empty() {
+		_ = batch.Close()
+		return err
+	}
+	select {
+	case s.db.writes <- writeRequest{batch: batch, done: s.committed}:
+	case <-s.Failed():
+		_ = batch.Close()
+		return s.Err()
+	}
+	select {
+	case err := <-s.committed:
+		if err != nil {
+			return err
+		}
+		// A successful commit and a failed background flush may race.
+		return s.Err()
+	case <-s.Failed():
+		return s.Err()
+	}
+}
+
 func (s *Store) Close() error {
 	p := s.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.users--
 	if p.users > 0 {
-		return s.db.DeleteRange(s.bound(meta), s.bound(result+1), pebble.NoSync)
+		return s.write(func(b *pebble.Batch) error {
+			return b.DeleteRange(s.bound(meta), s.bound(result+1), nil)
+		})
 	}
 	p.db = nil
-	return s.db.close()
+	return s.db.Close()
 }
 
 func (s *Store) Put(vc string, r Record) error {
@@ -99,15 +147,13 @@ func (s *Store) Put(vc string, r Record) error {
 	if err != nil {
 		return err
 	}
-	b := s.db.NewBatch()
-	defer b.Close()
-	if err = b.Set(s.key(meta, vc, r.IdempotencyKey), binary.BigEndian.AppendUint64(nil, r.SourceTimeTick), nil); err != nil {
-		return err
-	}
-	if err = b.Set(s.key(result, vc, r.IdempotencyKey), value, nil); err != nil {
-		return err
-	}
-	if err = b.Commit(pebble.NoSync); err == nil {
+	err = s.write(func(b *pebble.Batch) error {
+		if err := b.Set(s.key(meta, vc, r.IdempotencyKey), binary.BigEndian.AppendUint64(nil, r.SourceTimeTick), nil); err != nil {
+			return err
+		}
+		return b.Set(s.key(result, vc, r.IdempotencyKey), value, nil)
+	})
+	if err == nil {
 		s.channels[vc] = struct{}{}
 	}
 	return err
@@ -116,6 +162,9 @@ func (s *Store) Put(vc string, r Record) error {
 // Get returns nil only for an absent or expired key. Missing result data for a
 // valid timestamp is corruption and must not start another append.
 func (s *Store) Get(vc, key string, cutoff uint64) (*Record, error) {
+	if err := s.Err(); err != nil {
+		return nil, err
+	}
 	if !s.MayContain(vc) {
 		return nil, nil
 	}
@@ -172,6 +221,9 @@ func (s *Store) deletePair(b *pebble.Batch, key []byte) error {
 // Forget removes a previous cold version before replay or replication installs
 // a newer hot result. A new key needs only a metadata probe.
 func (s *Store) Forget(vc, key string) error {
+	if err := s.Err(); err != nil {
+		return err
+	}
 	if !s.MayContain(vc) {
 		return nil
 	}
@@ -189,12 +241,10 @@ func (s *Store) Forget(vc, key string) error {
 }
 
 func (s *Store) remove(vc, key string) error {
-	b := s.db.NewBatch()
-	defer b.Close()
-	if err := s.deletePair(b, s.key(meta, vc, key)); err != nil {
-		return err
-	}
-	if err := b.Commit(pebble.NoSync); err != nil {
+	err := s.write(func(b *pebble.Batch) error {
+		return s.deletePair(b, s.key(meta, vc, key))
+	})
+	if err != nil {
 		return err
 	}
 	return s.pruneEmpty(map[string]struct{}{vc: {}})
@@ -218,10 +268,12 @@ func (s *Store) pruneEmpty(channels map[string]struct{}) error {
 	return nil
 }
 
-// Sweep inspects at most limit metadata keys. No iterator, snapshot or batch
-// survives unlocking the window manager, so a reused key cannot be deleted
-// based on a timestamp observed by an earlier sweep.
+// Sweep inspects at most limit metadata keys. A failure fences the store before
+// the caller can reuse a key whose deletion is still pending.
 func (s *Store) Sweep(cutoff uint64, limit int) (bool, error) {
+	if err := s.Err(); err != nil {
+		return false, err
+	}
 	if len(s.channels) == 0 {
 		return false, nil
 	}
@@ -235,40 +287,38 @@ func (s *Store) Sweep(cutoff uint64, limit int) (bool, error) {
 	if start == nil {
 		start = lo
 	}
-	b := s.db.NewBatch()
-	defer b.Close()
 	changed := make(map[string]struct{})
 	ok := it.SeekGE(start)
-	for n := 0; ok && n < limit; n++ {
-		key := it.Key()
-		value, err := it.ValueAndErr()
-		if err != nil {
-			return false, err
-		}
-		tick, err := readTick(value)
-		if err != nil {
-			return false, err
-		}
-		if tick <= cutoff {
-			rest := key[len(lo):]
-			size, off := binary.Uvarint(rest)
-			if off <= 0 || size > uint64(len(rest)-off) {
-				return false, merr.WrapErrDataIntegrityMsg("invalid idempotency spill channel")
+	err = s.write(func(b *pebble.Batch) error {
+		for n := 0; ok && n < limit; n++ {
+			key := it.Key()
+			value, err := it.ValueAndErr()
+			if err != nil {
+				return err
 			}
-			changed[string(rest[off:off+int(size)])] = struct{}{}
-			if err := s.deletePair(b, key); err != nil {
-				return false, err
+			tick, err := readTick(value)
+			if err != nil {
+				return err
 			}
+			if tick <= cutoff {
+				rest := key[len(lo):]
+				size, off := binary.Uvarint(rest)
+				if off <= 0 || size > uint64(len(rest)-off) {
+					return merr.WrapErrDataIntegrityMsg("invalid idempotency spill channel")
+				}
+				changed[string(rest[off:off+int(size)])] = struct{}{}
+				if err := s.deletePair(b, key); err != nil {
+					return err
+				}
+			}
+			ok = it.Next()
 		}
-		ok = it.Next()
-	}
-	if err := it.Error(); err != nil {
+		return it.Error()
+	})
+	if err != nil {
 		return false, err
 	}
 	if len(changed) > 0 {
-		if err := b.Commit(pebble.NoSync); err != nil {
-			return false, err
-		}
 		if err := s.pruneEmpty(changed); err != nil {
 			return false, err
 		}

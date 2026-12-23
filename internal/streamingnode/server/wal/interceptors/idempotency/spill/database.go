@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -39,29 +40,66 @@ type database struct {
 	*pebble.DB
 	dir  string
 	lock *pebble.Lock
+
+	writes   chan writeRequest
+	closed   chan error
+	failOnce sync.Once
+	failed   chan struct{}
+	err      error // published by closing failed
+}
+
+type writeRequest struct {
+	batch *pebble.Batch
+	done  chan error
+}
+
+func ensureDirectory(path string) error {
+	if err := os.MkdirAll(path, 0o750); err != nil {
+		return merr.Wrap(err, "create idempotency spill directory")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return merr.Wrap(err, "inspect idempotency spill directory")
+	}
+	if !info.IsDir() {
+		return merr.WrapErrServiceInternalMsg("invalid idempotency spill directory %q", path)
+	}
+	return nil
+}
+
+func lockNodeDirectory(node string) (*pebble.Lock, error) {
+	if err := ensureDirectory(node); err != nil {
+		return nil, err
+	}
+	// This local-only root may have contained caller files before the upgrade.
+	// Never create the ownership marker over an unrecognized database.
+	info, err := os.Lstat(filepath.Join(node, "LOCK"))
+	if errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(filepath.Join(node, "db")); err == nil {
+			return nil, merr.WrapErrServiceInternalMsg("refusing to clear unowned spill database under %q", node)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, merr.Wrap(err, "inspect idempotency spill database")
+		}
+	} else if err != nil {
+		return nil, merr.Wrap(err, "inspect idempotency spill lock")
+	} else if !info.Mode().IsRegular() {
+		return nil, merr.WrapErrServiceInternalMsg("invalid idempotency spill lock in %q", node)
+	}
+	return pebble.LockDirectory(node, vfs.Default)
 }
 
 func openDatabase(root string, nodeID int64, opts *pebble.Options) (*database, error) {
 	base := filepath.Join(root, common.IdempotencySpillRootPath)
+	if err := ensureDirectory(base); err != nil {
+		return nil, err
+	}
+	// Reclaim abandoned databases before allocating a new node directory.
 	node := filepath.Join(base, strconv.FormatInt(nodeID, 10))
-	if err := os.MkdirAll(node, 0o750); err != nil {
-		return nil, merr.Wrap(err, "create idempotency spill directory")
-	}
-	for _, path := range []string{base, node} {
-		info, err := os.Lstat(path)
-		if err != nil {
-			return nil, merr.Wrap(err, "inspect idempotency spill directory")
-		}
-		if !info.IsDir() {
-			return nil, merr.WrapErrServiceInternalMsg("invalid idempotency spill directory %q", path)
-		}
-	}
-	lock, err := pebble.LockDirectory(node, vfs.Default)
+	cleanIdleDatabases(base, node)
+	lock, err := lockNodeDirectory(node)
 	if err != nil {
 		return nil, merr.Wrap(err, "lock idempotency spill directory")
 	}
-	// A new process may have a different node ID even on the same volume.
-	cleanIdleDatabases(base, node)
 	dir := filepath.Join(node, "db")
 	if err := os.RemoveAll(dir); err != nil {
 		_ = lock.Close()
@@ -70,20 +108,72 @@ func openDatabase(root string, nodeID int64, opts *pebble.Options) (*database, e
 	opts.DisableWAL = true
 	opts.Levels = []pebble.LevelOptions{{FilterPolicy: bloom.FilterPolicy(10), FilterType: pebble.TableFilter}}
 	opts.FlushDelayDeleteRange = time.Minute
+	d := &database{
+		dir:    dir,
+		lock:   lock,
+		writes: make(chan writeRequest),
+		closed: make(chan error, 1),
+		failed: make(chan struct{}),
+	}
+	opts.AddEventListener(pebble.EventListener{BackgroundError: d.fail})
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		_ = lock.Close()
 		return nil, merr.Wrap(err, "open idempotency spill database")
 	}
-	return &database{DB: db, dir: dir, lock: lock}, nil
+	d.DB = db
+	go d.run()
+	return d, nil
 }
 
-func (d *database) close() error {
+// Pebble invokes listeners under internal locks. Publish the first error
+// without calling into a window, the pool or the database.
+func (d *database) fail(err error) {
+	if errors.Is(err, pebble.ErrCancelledCompaction) {
+		return
+	}
+	d.failOnce.Do(func() {
+		d.err = merr.Wrap(err, "idempotency spill background failure")
+		close(d.failed)
+	})
+}
+
+func (d *database) failure() error {
+	select {
+	case <-d.failed:
+		return d.err
+	default:
+		return nil
+	}
+}
+
+// Commit cannot be canceled once Pebble starts waiting for memtable space.
+// One writer owns outstanding batches, even after a failed flush has released
+// the callers. Close Pebble only after the last such commit returns.
+func (d *database) run() {
+	for req := range d.writes {
+		err := d.failure()
+		if err == nil {
+			err = req.batch.Commit(pebble.NoSync)
+		}
+		_ = req.batch.Close()
+		req.done <- err
+	}
 	err := d.DB.Close()
 	if err == nil {
 		err = os.RemoveAll(d.dir)
 	}
-	return errors.Join(err, d.lock.Close())
+	d.closed <- errors.Join(err, d.lock.Close())
+}
+
+func (d *database) Close() error {
+	close(d.writes)
+	select {
+	case err := <-d.closed:
+		return errors.Join(d.failure(), err)
+	case <-d.failed:
+		return d.err
+	}
 }
 
 // Only reclaim known spill directories for which we can acquire the same
