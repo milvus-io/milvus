@@ -47,7 +47,9 @@ if(AVOCET_BUILD_TESTS)
     add_executable(avocet_internal_test
         tests/component_writer_test.cpp
         tests/inverted/arrow_input_test.cpp
-        tests/inverted/facade_contract_test.cpp
+        tests/inverted/backend_test.cpp
+        tests/inverted/index_test.cpp
+        tests/inverted/validity_test.cpp
         tests/inverted/metadata_test.cpp
         tests/inverted/writer_test.cpp
         src/inverted/backend_registration.cpp)

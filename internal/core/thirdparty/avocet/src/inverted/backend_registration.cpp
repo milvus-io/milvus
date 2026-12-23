@@ -30,8 +30,10 @@ RegisterBackend(std::string id,
         [&] { Registry<Key>().Register(std::move(id), std::move(backend)); });
 }
 
-#define AVOCET_INSTANTIATE_REGISTRATION(Key)    \
-    template Result<void> RegisterBackend<Key>( \
+#define AVOCET_INSTANTIATE_REGISTRATION(Key)               \
+    template void BackendRegistry<Key>::Register(          \
+        std::string, std::shared_ptr<const Backend<Key>>); \
+    template Result<void> RegisterBackend<Key>(            \
         std::string, std::shared_ptr<const Backend<Key>>) noexcept
 
 AVOCET_INSTANTIATE_REGISTRATION(bool);

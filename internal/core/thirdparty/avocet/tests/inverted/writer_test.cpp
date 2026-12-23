@@ -1,10 +1,11 @@
 // Copyright 2026 Zilliz
 // SPDX-License-Identifier: Apache-2.0
 
+#include "arrow_helpers.h"
+#include "common/OpContext.h"
 #include "filemanager/impl/MemoryOutputStream.h"
-#include "serialization.h"
-
 #include "recording_backend.h"
+#include "serialization.h"
 
 namespace avocet::test {
 namespace {
@@ -78,12 +79,131 @@ TEST(InvertedWriter, SerializationGuardsReleaseOnFailure) {
     state.fail_write = true;
     const inverted::ComponentWriter sink =
         [](inverted::ComponentKind, const internal::ComponentProducer&) {};
-    auto failed = avocet::test::EmitComponents(writer, sink, nullptr);
+    auto failed = EmitComponents(writer, sink, nullptr);
     ASSERT_FALSE(failed);
     EXPECT_EQ(failed.error().NativeCode(), milvus::FollyCancel);
     state.fail_write = false;
-    EXPECT_TRUE(avocet::test::EmitComponents(writer, sink, nullptr));
+    EXPECT_TRUE(EmitComponents(writer, sink, nullptr));
     EXPECT_TRUE(writer.IsUsable());
+}
+
+TEST(InvertedWriter, PartialAppendInvalidatesTheWriter) {
+    auto state = StartRecording<int64_t>();
+    const auto rows = Array<arrow::Int64Builder, int64_t>({7, 9});
+    for (bool validity : {false, true}) {
+        for (bool cancel : {false, true}) {
+            auto writer = InvertedIndexWriter<int64_t>::Create(
+                              {.row_count = 2,
+                               .store_validity = validity,
+                               .options = kOptions})
+                              .value();
+            state->append_failure =
+                cancel ? std::make_exception_ptr(milvus::SegcoreError(
+                             milvus::FollyCancel, "injected cancellation"))
+                       : std::make_exception_ptr(std::bad_alloc{});
+            auto result = writer->AddRows(*rows, nullptr);
+            state->append_failure = nullptr;
+            ASSERT_FALSE(result);
+            EXPECT_FALSE(writer->IsUsable());
+            EXPECT_EQ(result.error().Code(),
+                      cancel ? ErrorCode::Cancelled : ErrorCode::OutOfMemory);
+            EXPECT_EQ(result.error().NativeCode(),
+                      cancel ? milvus::FollyCancel : milvus::MemAllocateFailed);
+            EXPECT_EQ(state->keys, (std::vector<int64_t>{7}));
+            const auto before = state->calls;
+            EXPECT_FALSE(writer->AddRows(*rows, nullptr));
+            EXPECT_FALSE(writer->Finish(nullptr));
+            EXPECT_EQ(state->calls, before);
+        }
+    }
+}
+
+TEST(InvertedWriter, CancellationAndFailedWritesPreserveTheBuild) {
+    auto state = StartRecording<int64_t>();
+    const auto rows = Array<arrow::Int64Builder, int64_t>({7, 9});
+    const inverted::ComponentWriter sink =
+        [](inverted::ComponentKind, const internal::ComponentProducer&) {};
+    auto validated = InvertedIndexWriter<int64_t>::Create(
+                         {.row_count = 2, .options = kOptions})
+                         .value();
+    folly::CancellationSource cancellation;
+    milvus::OpContext cancelled;
+    cancelled.cancellation_token = cancellation.getToken();
+    cancellation.requestCancellation();
+    auto before = state->calls;
+    ExpectNativeCode(validated->AddRows(*rows, &cancelled),
+                     milvus::FollyCancel);
+    ExpectNativeCode(validated->Finish(&cancelled), milvus::FollyCancel);
+    EXPECT_EQ(state->calls, before);
+
+    validated->AddRows(*rows, nullptr).value();
+    validated->Finish(nullptr).value();
+    before = state->calls;
+    auto key = FileKey::FromBytes(std::string(16, char(0))).value();
+    milvus::MemoryOutputStream unpublished;
+    ExpectNativeCode(validated->WriteTo(unpublished, &cancelled, key.get()),
+                     milvus::FollyCancel);
+    EXPECT_EQ(unpublished.Tell(), 0);
+    EXPECT_TRUE(validated->IsUsable());
+    ExpectNativeCode(std::move(*validated).IntoIndex(&cancelled),
+                     milvus::FollyCancel);
+    EXPECT_EQ(state->calls, before);
+
+    ExpectNativeCode(validated->WriteTo(unpublished, nullptr, key.get()),
+                     milvus::NotImplemented);
+    EXPECT_EQ(unpublished.Tell(), 0);
+    EXPECT_TRUE(validated->IsUsable());
+    state->fail_write = true;
+    ExpectNativeCode(EmitComponents(*validated, sink, nullptr),
+                     milvus::FollyCancel);
+    state->fail_write = false;
+    EmitComponents(*validated, sink, nullptr).value();
+    EXPECT_TRUE(std::move(*validated).IntoIndex(nullptr));
+}
+
+TEST(InvertedWriter, FailedFinishClosesTheWriter) {
+    auto state = StartRecording<int64_t>();
+    const auto empty_rows = Array<arrow::Int64Builder, int64_t>({});
+    for (bool return_null : {false, true}) {
+        state->fail_finish = !return_null;
+        state->null_finish = return_null;
+        auto failing = InvertedIndexWriter<int64_t>::Create(
+                           {.row_count = 0, .options = kOptions})
+                           .value();
+        ExpectNativeCode(failing->Finish(nullptr), milvus::UnexpectedError);
+        EXPECT_FALSE(failing->IsUsable());
+        const auto before = state->calls;
+        ExpectNativeCode(failing->Finish(nullptr), milvus::UnexpectedError);
+        ExpectNativeCode(failing->AddRows(*empty_rows, nullptr),
+                         milvus::UnexpectedError);
+        EXPECT_EQ(state->calls, before);
+    }
+}
+
+TEST(InvertedWriter, FailedTransferConsumesTheBuild) {
+    auto state = StartRecording<int64_t>();
+    const inverted::ComponentWriter sink =
+        [](inverted::ComponentKind, const internal::ComponentProducer&) {};
+    for (bool return_null : {false, true}) {
+        auto next = InvertedIndexWriter<int64_t>::Create(
+                        {.row_count = 0, .options = kOptions})
+                        .value();
+        next->Finish(nullptr).value();
+        state->fail_into = !return_null;
+        state->null_into = return_null;
+        ExpectNativeCode(
+            std::move(*next).IntoIndex(nullptr),
+            return_null ? milvus::UnexpectedError : milvus::FollyCancel);
+        const auto before = state->calls;
+        EXPECT_FALSE(next->IsUsable());
+        EXPECT_EQ(next->MemoryUsage(), 0);
+        ExpectNativeCode(EmitComponents(*next, sink, nullptr),
+                         milvus::UnexpectedError);
+        ExpectNativeCode(std::move(*next).IntoIndex(nullptr),
+                         milvus::UnexpectedError);
+        EXPECT_EQ(state->calls, before);
+    }
+    EXPECT_EQ(state->indexes, 0);
 }
 
 }  // namespace

@@ -17,7 +17,7 @@
 
 namespace avocet::test {
 
-struct RecordingState : test::IndexState {
+struct RecordingState : IndexState {
     LoadingResourceUsage estimate{{256, 128}, {64, 8}, {32, 4}};
     Properties build;
     std::shared_ptr<arrow::ArrayData> last_rows;
@@ -188,5 +188,37 @@ class RecordingBackend final : public inverted::Backend<Key> {
  private:
     std::shared_ptr<RecordingState> state_;
 };
+
+inline const Properties kOptions{{"index_type", "INVERTED"},
+                                 {"inverted_backend", "recording"},
+                                 {"private_key", "value"}};
+
+// The first lookup freezes each key's registry. Register once and clear only
+// the observations between tests, after the preceding test's handles expire.
+template <ScalarKey Key>
+std::shared_ptr<RecordingState>
+StartRecording() {
+    static const auto state = [] {
+        auto record = std::make_shared<RecordingState>();
+        auto backend = std::make_shared<RecordingBackend<Key>>(record);
+        if constexpr (std::same_as<Key, int64_t> || std::same_as<Key, Utf8>)
+            inverted::RegisterBackend<Key>("recording", backend).value();
+        else
+            inverted::RegisterBackend<Key>("default", backend).value();
+        if constexpr (std::same_as<Key, int64_t>)
+            inverted::RegisterBackend<Key>(std::string(80, 'x'), backend)
+                .value();
+        return record;
+    }();
+    *state = RecordingState{};
+    return state;
+}
+
+template <class T>
+void
+ExpectNativeCode(const T& result, milvus::ErrorCode code) {
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().NativeCode(), code);
+}
 
 }  // namespace avocet::test
