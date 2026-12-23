@@ -49,7 +49,7 @@ Each business VChannel and the CChannel has a FIFO lane. A task may start after
 its exclusive callback fires and every earlier task in its lane finishes.
 Different lanes can make progress concurrently. A PChannel-level message such
 as FlushAll waits for all earlier tasks on the PChannel, including ordinary
-control copies. Later ordinary tasks in every lane normally wait for that ACK.
+control copies. Later ordinary tasks in every lane wait for that ACK.
 
 An AlterReplicateConfig with `ForcePromote=true` and `Ignore=false` is the
 exception. It still needs its own exclusive callback and cannot pass a
@@ -63,36 +63,34 @@ DataView could prevent promotion from repairing the collection's missing shards.
    replicated copy under the queue lock, in WAL order. Include copies whose
    exclusive callbacks have not fired. Work behind the BARRIER may be waiting
    for a flush and may never have contacted the coordinator.
-2. Inside persistence admission, call `Ack` with `OptBroadcastAckObserveOnly()`
-   (`BroadcastAckRequest.observe_only=true`) for each copy in order. Retry
-   failures starting at the first unsuccessful observation. Skip copies that
-   completed after dispatch. Send the consuming promotion ACK only after
-   all remaining observations succeed. Each observation records WAL presence
-   only. Earlier owners keep their dependencies and BARRIER copies hold
-   their FlushBarrier through
-   consuming ACK retries.
-3. Under the queue lock, publish completion before releasing the owner.
-   Release can advance the checkpoint and allow coordinator tombstone GC.
-   Wake the dispatcher after release. Retrying a successful observation
-   after GC could recreate the old broadcast.
-4. The local promotion ACK opens unrelated lanes for later repair appends
-   without waiting for promotion AckAll. Each earlier PChannel-wide gate
-   remembers the queue sequence of the first completed promotion that
-   passed it. A replayed FlushAll stuck behind a BARRIER still gates copies
-   queued before that promotion, even after queue compaction. Copies queued
-   after promotion can pass that FlushAll on other lanes. Same-VChannel FIFO,
-   poisoned gates, PChannel-wide dependencies of a new FlushAll and local
-   flush fences still apply.
+2. Inside persistence admission, recheck each task under `ackTaskMu`.
+   Skip completed or poisoned tasks. Clone the unfinished task's owner
+   under that lock, then release the lock before calling `Ack` with
+   `OptBroadcastAckObserveOnly()` (`BroadcastAckRequest.observe_only=true`).
+   Release the retained handle as soon as the RPC returns so exclusive
+   readiness can fire during retry backoff. Retry from the first failed
+   observation. Send the consuming promotion ACK after all observations
+   succeed or their copies have finished.
+3. Publish consuming ACK completion under the queue lock before releasing
+   the owner. A concurrent observation still holds its clone, so finalization,
+   checkpoint advancement past that copy and tombstone GC wait for the RPC.
+   An observation records only the WAL position. BARRIER keeps its
+   FlushBarrier through consuming ACK retries.
+4. Completing the promotion ACK removes only its own gate. A replayed
+   FlushAll continues to gate all later ordinary copies on the PChannel,
+   including supplements on other VChannels, until its consuming ACK.
 
 Upgrade all coordinators, including failover targets, before upgrading
 StreamingNodes. An older coordinator ignores field 4 and processes an
 observation as a consuming ACK. Ordinary ACKs omit the field and retain
 their existing behavior. Downgrading coordinators is unsafe while unfinished
-etcd tasks carry `observed_vchannel_bitmap` or a superseded ForcePromote has
+etcd tasks carry `observed_checkpoints` or a superseded ForcePromote has
 `Ignore=true`. Let those tasks reach durable TOMBSTONE first.
 
 Once all promotion copies ACK, the coordinator can distinguish missing shards
-from observed copies awaiting consumption. See
+from observed copies awaiting consumption. It validates a resource-conflict
+DAG using WAL order before appending supplements, then waits for each
+pre-promotion task to reach durable TOMBSTONE. See
 [ForcePromote repair](../../../agent_guides/streaming-system/coordination/broadcaster.md#forcepromote-repair)
 for persistence, callback ordering and recovery.
 

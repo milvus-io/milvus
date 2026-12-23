@@ -57,19 +57,23 @@ func newBroadcastTaskFromProto(proto *streamingpb.BroadcastTask, metrics *broadc
 func fixAckInfoFromProto(proto *streamingpb.BroadcastTask, vchannelCount int) {
 	bitmap := make([]byte, vchannelCount)
 	copy(bitmap, proto.AckedVchannelBitmap)
-	observed := make([]byte, vchannelCount)
-	copy(observed, proto.ObservedVchannelBitmap)
-	proto.ObservedVchannelBitmap = observed
-
-	checkpoints := make([]*streamingpb.AckedCheckpoint, vchannelCount)
-	for i, cp := range proto.AckedCheckpoints {
-		if cp != nil && cp.TimeTick == 0 {
-			cp = nil
-		}
-		checkpoints[i] = cp
-	}
 	proto.AckedVchannelBitmap = bitmap
-	proto.AckedCheckpoints = checkpoints
+	proto.AckedCheckpoints = normalizeCheckpoints(proto.AckedCheckpoints, vchannelCount)
+	proto.ObservedCheckpoints = normalizeCheckpoints(proto.ObservedCheckpoints, vchannelCount)
+}
+
+func normalizeCheckpoints(cps []*streamingpb.AckedCheckpoint, count int) []*streamingpb.AckedCheckpoint {
+	if len(cps) != count {
+		resized := make([]*streamingpb.AckedCheckpoint, count)
+		copy(resized, cps)
+		cps = resized
+	}
+	for i, cp := range cps {
+		if cp.GetTimeTick() == 0 {
+			cps[i] = nil
+		}
+	}
+	return cps
 }
 
 // newBroadcastTaskFromBroadcastMessage creates a new broadcast task from the broadcast message.
@@ -85,11 +89,11 @@ func newBroadcastTaskFromBroadcastMessage(msg message.BroadcastMutableMessage, m
 		messageTypeWithVersion: msg.MessageTypeWithVersion(),
 		idempotencyScope:       idempotencyScopeOfMessage(msg),
 		task: &streamingpb.BroadcastTask{
-			Message:                msg.IntoMessageProto(),
-			State:                  streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
-			AckedVchannelBitmap:    make([]byte, len(header.VChannels)),
-			ObservedVchannelBitmap: make([]byte, len(header.VChannels)),
-			AckedCheckpoints:       make([]*streamingpb.AckedCheckpoint, len(header.VChannels)),
+			Message:             msg.IntoMessageProto(),
+			State:               streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
+			AckedVchannelBitmap: make([]byte, len(header.VChannels)),
+			ObservedCheckpoints: make([]*streamingpb.AckedCheckpoint, len(header.VChannels)),
+			AckedCheckpoints:    make([]*streamingpb.AckedCheckpoint, len(header.VChannels)),
 		},
 		dirty:                true,
 		ackCallbackScheduler: ackCallbackScheduler,
@@ -226,6 +230,29 @@ func (b *broadcastTask) BroadcastMessage() message.BroadcastMutableMessage {
 	return b.msg
 }
 
+// walPositionsByPChannel snapshots the first local WAL copy on each PChannel.
+// Consuming ACKs replace observations without changing the copy's position.
+func (b *broadcastTask) walPositionsByPChannel() map[string]*streamingpb.AckedCheckpoint {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	positions := make(map[string]*streamingpb.AckedCheckpoint)
+	for i, vc := range b.header().VChannels {
+		cp := b.task.AckedCheckpoints[i]
+		if cp.GetTimeTick() == 0 {
+			cp = b.task.ObservedCheckpoints[i]
+		}
+		if cp.GetTimeTick() == 0 {
+			continue
+		}
+		channel := funcutil.ToPhysicalChannel(vc)
+		if first := positions[channel]; first == nil || compareWALCheckpoints(cp, first) < 0 {
+			positions[channel] = proto.CloneOf(cp)
+		}
+	}
+	return positions
+}
+
 // ControlChannelTimeTick returns the time tick of the control channel.
 func (b *broadcastTask) ControlChannelTimeTick() uint64 {
 	b.mu.Lock()
@@ -263,7 +290,7 @@ func (b *broadcastTask) pendingBroadcastMessages() []message.MutableMessage {
 	pendingMessages := make([]message.MutableMessage, 0, len(msgs))
 	for i, msg := range msgs {
 		if b.task.AckedVchannelBitmap[i] != 0 || (i < len(b.task.AckedCheckpoints) && b.task.AckedCheckpoints[i].GetTimeTick() != 0) ||
-			(i < len(b.task.ObservedVchannelBitmap) && b.task.ObservedVchannelBitmap[i] != 0) {
+			(i < len(b.task.ObservedCheckpoints) && b.task.ObservedCheckpoints[i].GetTimeTick() != 0) {
 			continue
 		}
 		pendingMessages = append(pendingMessages, msg)
@@ -410,11 +437,11 @@ func (b *broadcastTask) getImmutableMessageFromVChannel(vchannel string, result 
 }
 
 // observe records WAL presence without starting AckOnce or scheduling AckAll.
-func (b *broadcastTask) observe(ctx context.Context, channel string) error {
+func (b *broadcastTask) observe(ctx context.Context, msg message.ImmutableMessage) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	idx := findIdxOfVChannel(channel, b.header().VChannels)
+	idx := findIdxOfVChannel(msg.VChannel(), b.header().VChannels)
 	if idx < 0 {
 		panic("observed channel is not in broadcast")
 	}
@@ -423,9 +450,14 @@ func (b *broadcastTask) observe(ctx context.Context, channel string) error {
 		return nil
 	}
 	acked := b.task.AckedVchannelBitmap[idx] != 0 || b.task.AckedCheckpoints[idx].GetTimeTick() != 0
-	if !acked && b.task.ObservedVchannelBitmap[idx] == 0 {
+	observed := idx < len(b.task.ObservedCheckpoints) && b.task.ObservedCheckpoints[idx].GetTimeTick() != 0
+	if !acked && !observed {
 		task := b.cloneTask()
-		task.ObservedVchannelBitmap[idx] = 1
+		task.ObservedCheckpoints[idx] = &streamingpb.AckedCheckpoint{
+			TimeTick:               msg.TimeTick(),
+			MessageId:              message.MustMarshalMessageID(msg.MessageID()),
+			LastConfirmedMessageId: message.MustMarshalMessageID(msg.LastConfirmedMessageID()),
+		}
 		b.task = task
 		b.dirty = true
 	}
@@ -595,11 +627,9 @@ func (b *broadcastTask) BlockUntilAllAck(ctx context.Context) error {
 // nil entries of repeated messages as empty checkpoints, hiding missing copies.
 func (b *broadcastTask) cloneTask() *streamingpb.BroadcastTask {
 	task := proto.CloneOf(b.task)
-	for i, cp := range task.AckedCheckpoints {
-		if cp.GetTimeTick() == 0 {
-			task.AckedCheckpoints[i] = nil
-		}
-	}
+	count := len(b.header().VChannels)
+	task.AckedCheckpoints = normalizeCheckpoints(task.AckedCheckpoints, count)
+	task.ObservedCheckpoints = normalizeCheckpoints(task.ObservedCheckpoints, count)
 	return task
 }
 
@@ -615,17 +645,14 @@ func (b *broadcastTask) copyAndSetAckedCheckpoints(msgs ...message.ImmutableMess
 		if len(task.AckedVchannelBitmap) == 0 {
 			task.AckedVchannelBitmap = make([]byte, len(b.header().VChannels))
 		}
-		if len(task.AckedCheckpoints) == 0 {
-			task.AckedCheckpoints = make([]*streamingpb.AckedCheckpoint, len(b.header().VChannels))
-		}
 		if cp := task.AckedCheckpoints[idx]; cp != nil && cp.TimeTick != 0 {
 			continue
 		}
 		// the ack result is dirty, so we need to set the dirty flag to true.
 		b.dirty = true
 		task.AckedVchannelBitmap[idx] = 1
-		if idx < len(task.ObservedVchannelBitmap) {
-			task.ObservedVchannelBitmap[idx] = 0
+		if idx < len(task.ObservedCheckpoints) {
+			task.ObservedCheckpoints[idx] = nil
 		}
 		task.AckedCheckpoints[idx] = &streamingpb.AckedCheckpoint{
 			MessageId:              msg.MessageID().IntoProto(),

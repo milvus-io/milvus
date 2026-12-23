@@ -34,7 +34,6 @@ type broadcastAckModule struct {
 	closed     bool
 	workerWG   sync.WaitGroup
 	ackTaskMu  sync.Mutex
-	nextSeq    uint64
 	ackTasks   []*broadcastAckTask
 	wakeup     chan struct{}
 	ack        func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error
@@ -80,8 +79,6 @@ func (m *broadcastAckModule) Accept(
 		}
 	}
 	m.ackTaskMu.Lock()
-	m.nextSeq++
-	task.seq = m.nextSeq
 	m.ackTasks = append(m.ackTasks, task)
 	m.ackTaskMu.Unlock()
 	owner.RegisterExclusiveCallback(func() {
@@ -203,18 +200,6 @@ func (m *broadcastAckModule) beginWorker() bool {
 
 func (m *broadcastAckModule) finishTask(task *broadcastAckTask) {
 	m.ackTaskMu.Lock()
-	if task.isForcePromote {
-		// Keep the first promotion boundary on each bypassed gate. Compaction
-		// can remove the promotion while a replayed FlushAll is still waiting.
-		for _, earlier := range m.ackTasks {
-			if earlier == task {
-				break
-			}
-			if earlier.pchannelWide && earlier.bypassedAt == 0 {
-				earlier.bypassedAt = task.seq
-			}
-		}
-	}
 	task.completed = true
 	task.msg = nil
 	task.inFlight = false
@@ -243,8 +228,6 @@ type broadcastAckTask struct {
 	replicated     bool
 	vchannel       string
 	pchannelWide   bool
-	seq            uint64 // PChannel queue order, assigned under ackTaskMu.
-	bypassedAt     uint64 // First completed promotion that passed this PChannel gate.
 	exclusive      atomic.Bool
 	poisoned       bool // Protected by ackTaskMu, even before exclusive ownership.
 	inFlight       bool
@@ -267,13 +250,26 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pend
 		for next < len(pendingReplicated) {
 			entry := pendingReplicated[next]
 			t.module.ackTaskMu.Lock()
-			completed := entry.task.completed
+			// Keep the replay checkpoint behind this copy even if its consuming
+			// ACK finishes during the RPC and releases the owner.
+			var guard message.RetainedImmutableMessage
+			var poisoned bool
+			if !entry.task.completed {
+				poisoned = entry.task.isPoisoned()
+				if !poisoned && entry.task.owner != nil {
+					guard = entry.task.owner.Clone()
+				}
+			}
 			t.module.ackTaskMu.Unlock()
-			if completed {
+			if poisoned {
+				return false, nil
+			}
+			if guard == nil {
 				next++
 				continue
 			}
 			err := t.module.ack(runCtx, entry.msg, types.OptBroadcastAckObserveOnly())
+			guard.Release()
 			if canceled := runCtx.Err(); canceled != nil {
 				return false, canceled
 			}
@@ -321,10 +317,7 @@ func hasEarlierBroadcastAckConflict(earlier []*broadcastAckTask, task *broadcast
 			}
 			continue
 		}
-		if task.pchannelWide || candidate.vchannel == task.vchannel {
-			return true
-		}
-		if candidate.pchannelWide && (candidate.bypassedAt == 0 || task.seq <= candidate.bypassedAt || candidate.isPoisoned()) {
+		if task.pchannelWide || candidate.pchannelWide || candidate.vchannel == task.vchannel {
 			return true
 		}
 	}

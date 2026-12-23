@@ -273,7 +273,7 @@ flushed-segment listing. See [Flush API completion](../../../design-docs/design_
 
 StreamingNode preserves FIFO order within each business VChannel and the
 CChannel. Ordinary PChannel-level copies wait for earlier consuming ACKs
-and normally gate later copies until their own ACK. BARRIER fences later
+and gate later ordinary copies until their own ACK. BARRIER fences later
 L1/L0 output in scope until its local ACK succeeds. Ordinary control copies have no
 data fence. Coordinator resource keys continue to order callbacks.
 See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
@@ -291,43 +291,51 @@ Before acknowledging ForcePromote, each StreamingNode calls `Ack` with
 in WAL order for **every unfinished earlier replicated copy** on its PChannel,
 including copies still waiting for exclusive ownership. The first observation
 or consuming ACK registers the task on the standby. The coordinator stores
-WAL presence in `BroadcastTask.observed_vchannel_bitmap` (field 5), one byte
-per `BroadcastHeader.VChannels` entry. It uses the existing
-`streamingcoord-meta/broadcast-task/<broadcastID>` row. Legacy rows start
-with zero observation bits.
+the local WAL position in `BroadcastTask.observed_checkpoints` (field 5)
+in the existing `streamingcoord-meta/broadcast-task/<broadcastID>` row.
+Each slot corresponds to one entry in `BroadcastHeader.VChannels`.
+A missing slot or zero TimeTick means there is no observation.
 
-On retry, promotion resumes at the first unsuccessful observation. The node
-skips copies that have completed since dispatch.
-The node publishes completion before releasing the WAL owner, since release
-can advance the checkpoint and allow tombstone GC. Resending an observation
-after GC could recreate a finished task on the standby.
-
-Once the local promotion ACK succeeds, a repair append on an unrelated
-VChannel can pass a replayed FlushAll that preceded the promotion. That
-FlushAll still gates copies queued before promotion. Same-VChannel FIFO
-and poisoned gates still apply.
+The node clones the earlier message owner under the queue lock and releases
+the lock before the RPC. It retains the clone until the RPC returns.
+This keeps the replay checkpoint behind that copy
+and prevents tombstone GC even if its consuming ACK completes concurrently.
+A retry resumes at the first unsuccessful observation and skips completed
+copies. Only ForcePromote may overtake ordinary ACKs. A replayed FlushAll
+continues to gate later ordinary copies, including repair appends.
 
 | VChannel state | Durable evidence | Repair action |
 | --- | --- | --- |
 | Missing | No ACK or observation | Append the missing copy |
-| Observed | Observation bit only | Leave the original copy to finish consuming |
+| Observed | Observation checkpoint only | Wait for the original copy to finish consuming |
 | Acked | ACK bitmap or checkpoint | Skip the copy |
 
-A channel moves from Missing to Observed to Acked, or directly to Acked.
-An observation never downgrades an ACK, runs AckOnce, pins a DataView, writes an
-ACK position, or schedules a callback. The consuming ACK clears the observation
-bit and records the checkpoint, including the pinned DataVersion for a BARRIER
-business copy. Replay and duplicate requests preserve this ordering.
+An observation never downgrades an ACK, runs AckOnce, pins a DataView or
+schedules AckAll. The consuming ACK clears the observation and records the
+ACK checkpoint, including the pinned DataVersion for a BARRIER business copy.
 
-After all promotion ACKs, the coordinator snapshots PENDING and REPLICATED
-tasks excluding promotion itself. It first calls `MarkIgnore` to persist
-`Ignore=true` on unfinished older AlterReplicateConfig tasks so recovery
-retains the decision. It then processes tasks in ascending BroadcastID
-order, strips replication headers from **missing copies only**,
-appends them and waits for each supplemented task to reach durable TOMBSTONE.
-An older configuration with no missing copies also waits for TOMBSTONE before
-promotion can publish its configuration. Other complete WAL deliveries can
-finish consuming asynchronously.
+After all promotion ACKs, the coordinator snapshots incomplete PENDING and
+REPLICATED tasks excluding active promotions. Before appending anything it
+constructs a recovery DAG. Two tasks need an edge only when their locks
+share a (Domain, Key) and at least one requests exclusive access. This lets
+independent collections and shared readers recover concurrently.
+
+1. For each VChannel use its ACK checkpoint if present, otherwise its
+   observation. Keep the earliest position per physical channel. Compare
+   local WAL TimeTicks on each common PChannel (breaking equal-TimeTick ties
+   with same-backend MessageIDs). Conflicting signs across common PChannels
+   abort recovery.
+2. If conflicting tasks share no common PChannel with existing WAL copies,
+   fall back to BroadcastID (allocated monotonically by the coordinator under
+   resource-key locks; source `ReplicateHeader.TimeTick` cannot be compared
+   across PChannels because StreamingNodes cache independent TSO batches).
+3. Check the entire graph for cycles before any supplement. Persist
+   `Ignore=true` via `MarkIgnore` for every superseded AlterReplicateConfig.
+4. Run ready tasks concurrently. Strip replication headers only from
+   missing copies and submit them to the broadcast scheduler. Every task
+   waits for durable TOMBSTONE, even when all copies were already observed
+   or ACKed. Only then can its successors start. On error the coordinator
+   cancels and joins the remaining recovery workers.
 
 After repair, the final ForcePromote callback acquires `ExclusiveCluster`
 with non-blocking `FastLock` attempts. It waits for a key release or a short
@@ -343,7 +351,7 @@ consuming ACK. Keep all coordinators on a compatible version while upgraded
 nodes can send observations. Requests that omit `observe_only` default to
 consuming ACKs, so older nodes retain their original ACK ordering.
 Coordinator downgrade is also unsafe while unfinished etcd tasks carry
-`observed_vchannel_bitmap` or a superseded ForcePromote carries `Ignore=true`.
+`observed_checkpoints` or a superseded ForcePromote carries `Ignore=true`.
 Wait for those tasks to reach durable TOMBSTONE before downgrading.
 See [WAL observation order](../../../design-docs/design_docs/wal/broadcast_ack_module.md#3-wal-observation-order).
 

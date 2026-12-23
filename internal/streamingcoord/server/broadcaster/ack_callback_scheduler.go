@@ -13,7 +13,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -216,15 +215,15 @@ func (s *ackCallbackScheduler) doForcePromoteFixIncompleteBroadcasts(bt *broadca
 	ctx := s.notifier.Context()
 
 	if err := bt.BlockUntilAllAck(ctx); err != nil {
-		logger.Warn(context.TODO(), "force promote BlockUntilAllAck failed", mlog.Err(err))
+		logger.Warn(ctx, "force promote BlockUntilAllAck failed", mlog.Err(err))
 		return
 	}
 
 	if err := s.fixIncompleteBroadcastsForForcePromote(ctx); err != nil {
-		logger.Warn(context.TODO(), "force promote fix incomplete broadcasts aborted", mlog.Err(err))
+		logger.Warn(ctx, "force promote fix incomplete broadcasts aborted", mlog.Err(err))
 		return
 	}
-	logger.Info(context.TODO(), "completed fixing incomplete broadcasts for force promote")
+	logger.Info(ctx, "completed fixing incomplete broadcasts for force promote")
 
 	// A waiting RWMutex writer would block new SharedCluster readers, including
 	// callbacks needed by the current readers. Retry without parking a writer.
@@ -250,68 +249,6 @@ func (s *ackCallbackScheduler) doForcePromoteFixIncompleteBroadcasts(bt *broadca
 		case <-ticker.C:
 		}
 	}
-}
-
-// fixIncompleteBroadcastsForForcePromote fixes incomplete broadcasts for force promote.
-// Fence older configurations, then delegate missing copies to broadcastScheduler.
-// Only supplemented tasks and superseded configurations must finish here.
-func (s *ackCallbackScheduler) fixIncompleteBroadcastsForForcePromote(ctx context.Context) error {
-	incompleteTasks := s.bm.getIncompleteBroadcastTasks()
-
-	// Sort by broadcastID to preserve the original order of DDL messages.
-	sort.Slice(incompleteTasks, func(i, j int) bool {
-		return incompleteTasks[i].Header().BroadcastID < incompleteTasks[j].Header().BroadcastID
-	})
-
-	if len(incompleteTasks) == 0 {
-		s.Logger().Info(ctx, "No incomplete broadcasts to fix for force promote")
-		return nil
-	}
-
-	s.Logger().Info(ctx, "Fixing incomplete broadcasts for force promote", mlog.Int("incompleteTasks", len(incompleteTasks)))
-
-	// Persist Ignore before any supplement can unblock an older config.
-	for _, task := range incompleteTasks {
-		if !task.IsAlterReplicateConfigMessage() {
-			continue
-		}
-		policy := backoff.NewExponentialBackOff()
-		policy.MaxElapsedTime = 0
-		if err := backoff.RetryNotify(func() error { return task.MarkIgnore(ctx) }, backoff.WithContext(policy, ctx), func(err error, delay time.Duration) {
-			s.Logger().Warn(ctx, "retrying persistence of superseded replication config",
-				mlog.FieldBroadcastID(task.Header().BroadcastID), mlog.Duration("nextInterval", delay), mlog.Err(err))
-		}); err != nil {
-			return err
-		}
-	}
-
-	// Delegate all incomplete tasks to broadcastScheduler for supplement.
-	// broadcastScheduler handles WAL append with retry; AddTask blocks until the task
-	// reaches tombstone (broadcast → ack → callback → tombstone).
-	for _, task := range incompleteTasks {
-		pending := newPendingBroadcastTask(task)
-		if pending == nil {
-			if task.IsAlterReplicateConfigMessage() {
-				if _, err := task.BlockUntilDone(ctx); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		for i, msg := range pending.pendingMessages {
-			pending.pendingMessages[i] = message.ClearReplicateHeader(msg)
-		}
-		s.Logger().Info(ctx,
-			"Delegating incomplete task to broadcastScheduler",
-			mlog.FieldBroadcastID(task.Header().BroadcastID),
-			mlog.String("messageType", task.BroadcastMessage().MessageType().String()),
-			mlog.Int("pendingVChannels", len(pending.pendingMessages)))
-		if _, err := s.bm.broadcastScheduler.AddTask(ctx, pending); err != nil {
-			return merr.Wrapf(err, "failed to supplement task %d via broadcastScheduler", task.Header().BroadcastID)
-		}
-	}
-	s.Logger().Info(ctx, "Force promote supplements and superseded configurations completed")
-	return nil
 }
 
 // doAckCallback executes the ack callback.

@@ -460,7 +460,7 @@ func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMe
 		return nil
 	}
 	if observeOnly {
-		return t.observe(ctx, msg.VChannel())
+		return t.observe(ctx, msg)
 	}
 	return t.Ack(ctx, msg)
 }
@@ -625,7 +625,7 @@ func (bm *broadcastTaskManager) removeBroadcastTask(broadcastIDs ...uint64) {
 	}
 }
 
-// Include fully observed tasks so old configurations are fenced even when
+// Include fully observed tasks so promotion waits for durable completion even when
 // there is nothing to append. Never wait on the promotion doing the repair.
 func (bm *broadcastTaskManager) getIncompleteBroadcastTasks() []*broadcastTask {
 	var result []*broadcastTask

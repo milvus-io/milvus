@@ -161,21 +161,31 @@ func runPromotionRepair(t *testing.T, scenario string) {
 		t.Fatal("missing replicated channel", ch)
 		return nil
 	}
+	deliverBatch := func(expected map[uint64][]string) {
+		t.Helper()
+		for len(expected) > 0 {
+			select {
+			case batch := <-batches:
+				require.NotEmpty(t, batch)
+				id := batch[0].BroadcastHeader().BroadcastID
+				require.Contains(t, expected, id)
+				var got []string
+				for _, m := range batch {
+					require.Equal(t, id, m.BroadcastHeader().BroadcastID)
+					require.Nil(t, m.ReplicateHeader())
+					got = append(got, m.VChannel())
+					accept(m, false)
+				}
+				require.ElementsMatch(t, expected[id], got)
+				delete(expected, id)
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for broadcasts %v", expected)
+			}
+		}
+	}
 	deliver := func(id uint64, channels ...string) {
 		t.Helper()
-		select {
-		case batch := <-batches:
-			var got []string
-			for _, m := range batch {
-				require.Equal(t, id, m.BroadcastHeader().BroadcastID)
-				require.Nil(t, m.ReplicateHeader())
-				got = append(got, m.VChannel())
-				accept(m, false)
-			}
-			require.ElementsMatch(t, channels, got)
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for broadcast %d", id)
-		}
+		deliverBatch(map[uint64][]string{id: channels})
 	}
 	rows := func() map[uint64]*streamingpb.BroadcastTask {
 		tasks, err := store.ListBroadcastTask(ctx)
@@ -190,8 +200,13 @@ func runPromotionRepair(t *testing.T, scenario string) {
 	c1 := []string{"p0_1v0", "p1_1v1", control}
 	c2 := []string{"p0_2v0", "p1_2v1", control}
 	create := func(id int64, channels []string) message.BroadcastMutableMessage {
+		var opts []message.OptBuildBroadcast
+		if scenario == "cross_incomplete" {
+			// Hold both roots at the consuming ACK until both appends arrive.
+			opts = append(opts, message.OptBuildBroadcastAckSyncUp())
+		}
 		return message.NewCreateCollectionMessageBuilderV1().WithHeader(&message.CreateCollectionMessageHeader{CollectionId: id}).
-			WithBody(&msgpb.CreateCollectionRequest{}).WithBroadcast(channels).MustBuildBroadcast().
+			WithBody(&msgpb.CreateCollectionRequest{}).WithBroadcast(channels, opts...).MustBuildBroadcast().
 			OverwriteBroadcastHeader(uint64(id), message.NewSharedClusterResourceKey(), message.NewExclusiveCollectionNameResourceKey("db", channels[0]))
 	}
 	snapshot := func(id int64, channels []string) message.BroadcastMutableMessage {
@@ -202,7 +217,8 @@ func runPromotionRepair(t *testing.T, scenario string) {
 	first := create(1, c1)
 	if scenario == "restore" {
 		first = message.NewRestoreSnapshotMessageBuilderV2().WithHeader(&message.RestoreSnapshotMessageHeader{CollectionId: 1}).
-			WithBody(&message.RestoreSnapshotMessageBody{}).WithBroadcast(c1, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(1)
+			WithBody(&message.RestoreSnapshotMessageBody{}).WithBroadcast(c1, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().
+			OverwriteBroadcastHeader(1, first.BroadcastHeader().ResourceKeys.Collect()...)
 	}
 	replicate(first, c1[1], 10, false)
 	replicate(snapshot(1, c1), c1[1], 30, false)
@@ -224,7 +240,8 @@ func runPromotionRepair(t *testing.T, scenario string) {
 		finishInsert := accept(insert, true)
 		require.False(t, fence.Allows(c1[1], 40))
 		third := message.NewCreatePartitionMessageBuilderV1().WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 1}).
-			WithBody(&msgpb.CreatePartitionRequest{}).WithBroadcast(c1, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(5)
+			WithBody(&msgpb.CreatePartitionRequest{}).WithBroadcast(c1, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().
+			OverwriteBroadcastHeader(5, first.BroadcastHeader().ResourceKeys.Collect()...)
 		finishThird := replicate(third, c1[1], 50, true)
 		release = func() {
 			finishInsert()
@@ -247,13 +264,18 @@ func runPromotionRepair(t *testing.T, scenario string) {
 		}
 		header := message.NewBroadcastMutableMessageBeforeAppend(row.Message.Payload, row.Message.Properties).BroadcastHeader()
 		i := slices.Index(header.VChannels, c1[1])
-		return row.ObservedVchannelBitmap[i] == 1 && row.AckedCheckpoints[i].GetTimeTick() == 0
+		cp := row.ObservedCheckpoints[i]
+		return cp.GetTimeTick() == 30 && cp.GetMessageId() != nil && row.AckedCheckpoints[i].GetTimeTick() == 0
 	}, time.Second, time.Millisecond)
-	deliver(1, c1[0], control)
 	if scenario == "cross_incomplete" {
-		deliver(2, c2[1])
+		require.Eventually(t, func() bool { return len(batches) == 2 }, 3*time.Second, time.Millisecond,
+			"both create supplements must be submitted before either consuming ACK")
+		deliverBatch(map[uint64][]string{1: {c1[0], control}, 2: {c2[1]}})
+		deliverBatch(map[uint64][]string{3: {c1[0], control}, 4: {c2[1]}})
+	} else {
+		deliver(1, c1[0], control)
+		deliver(3, c1[0], control)
 	}
-	deliver(3, c1[0], control)
 	if scenario == "restore" {
 		require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, rows()[1].State)
 		require.Equal(t, etcdpb.CollectionState_CollectionRestoring, collections[1].Load().State)
@@ -263,15 +285,14 @@ func runPromotionRepair(t *testing.T, scenario string) {
 		require.Zero(t, pins.Load())
 		created(1) // CompleteRestoreCollection publishes the restored data.
 	}
-	if scenario == "cross_incomplete" {
-		deliver(4, c2[1])
-	}
 	if release != nil {
 		deliver(5, c1[0], control)
 		require.Eventually(t, func() bool { return fence.Allows(c1[1], 50) }, time.Second, time.Millisecond)
 		row := rows()[5]
 		header := message.NewBroadcastMutableMessageBeforeAppend(row.Message.Payload, row.Message.Properties).BroadcastHeader()
-		require.Equal(t, byte(1), row.ObservedVchannelBitmap[slices.Index(header.VChannels, c1[1])])
+		cp := row.ObservedCheckpoints[slices.Index(header.VChannels, c1[1])]
+		require.EqualValues(t, 50, cp.GetTimeTick())
+		require.NotNil(t, cp.GetMessageId())
 		release()
 	}
 	require.Eventually(t, func() bool {
@@ -291,7 +312,9 @@ func runPromotionRepair(t *testing.T, scenario string) {
 	}
 	for _, id := range snapshots {
 		row := final[id]
-		require.Equal(t, []byte{0, 0, 0}, row.ObservedVchannelBitmap)
+		for _, observed := range row.ObservedCheckpoints {
+			require.Zero(t, observed.GetTimeTick())
+		}
 		header := message.NewBroadcastMutableMessageBeforeAppend(row.Message.Payload, row.Message.Properties).BroadcastHeader()
 		for i, ch := range header.VChannels {
 			cp := row.AckedCheckpoints[i]

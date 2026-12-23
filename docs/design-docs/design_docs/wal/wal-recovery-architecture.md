@@ -80,8 +80,13 @@ consuming ACKs and gate later ACKs on that PChannel.
 [ForcePromote](broadcast_ack_module.md#3-wal-observation-order) instead registers
 unfinished earlier replicated copies in WAL order using `Ack` with
 `OptBroadcastAckObserveOnly()` (`BroadcastAckRequest.observe_only=true`)
-before its own consuming ACK. It still waits on poisoned predecessors and
-gates later ordinary copies. Upgrade all coordinators, including failover
+before its own consuming ACK. Each RPC holds a retained handle to prevent
+checkpoint advancement past the observed copy. Promotion waits on poisoned
+predecessors and previous promotions. Earlier PChannel-wide gates still
+apply to all later ordinary copies. The coordinator uses ACK positions and
+`observed_checkpoints` to validate the recovery DAG before supplementing
+missing copies. All pre-promotion tasks must reach durable TOMBSTONE before
+the final promotion callback. Upgrade all coordinators, including failover
 targets, before StreamingNodes. Older coordinators ignore field 4 and treat
 observations as consuming ACKs.
 BARRIER holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.

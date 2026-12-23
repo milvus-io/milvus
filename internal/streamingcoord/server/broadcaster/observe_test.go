@@ -42,8 +42,8 @@ func TestObserveRecoveryAndAck(t *testing.T) {
 	copyP := schemaTestAck(msg, "p_7v0", 100)
 	pIdx := findIdxOfVChannel("p_7v0", msg.BroadcastHeader().VChannels)
 	controlIdx := findIdxOfVChannel("x_vcchan", msg.BroadcastHeader().VChannels)
-	observed := make([]byte, 3)
-	observed[pIdx] = 1
+	acked := make([]byte, 3)
+	acked[pIdx] = 1
 	bm := newBroadcastTaskManager(nil)
 	defer func() { bm.Close() }()
 	require.NoError(t, bm.Ack(t.Context(), msg.SplitIntoMutableMessage()[0].IntoImmutableMessage(copyP.MessageID()), types.OptBroadcastAckObserveOnly()))
@@ -53,11 +53,17 @@ func TestObserveRecoveryAndAck(t *testing.T) {
 	require.NoError(t, bm.Ack(t.Context(), copyP, types.OptBroadcastAckObserveOnly()))
 	require.Equal(t, 2, writes)
 	task := bm.tasks[42]
-	require.Panics(t, func() { _ = task.observe(t.Context(), "unknown") })
+	invalid := createNewBroadcastMsg([]string{"unknown"}).WithBroadcastID(42)
+	require.Panics(t, func() { _ = task.observe(t.Context(), schemaTestAck(invalid, "unknown", 100)) })
 	require.False(t, task.joinAckCallbackScheduled)
 	require.False(t, task.allAckedClosed)
 	require.Len(t, task.PendingBroadcastMessages(), 2)
-	require.Equal(t, observed, saved.ObservedVchannelBitmap)
+	require.Len(t, saved.ObservedCheckpoints, 3)
+	cp := saved.ObservedCheckpoints[pIdx]
+	require.EqualValues(t, 100, cp.GetTimeTick())
+	require.True(t, proto.Equal(copyP.MessageID().IntoProto(), cp.MessageId))
+	require.True(t, proto.Equal(copyP.LastConfirmedMessageID().IntoProto(), cp.LastConfirmedMessageId))
+	require.Nil(t, cp.AckDataVersion)
 	require.Equal(t, []byte{0, 0, 0}, saved.AckedVchannelBitmap)
 	require.Zero(t, saved.AckedCheckpoints[pIdx].GetTimeTick())
 	bm.Close()
@@ -78,10 +84,10 @@ func TestObserveRecoveryAndAck(t *testing.T) {
 	require.Equal(t, []int64{7}, views.refreshed)
 	require.NoError(t, bm.Ack(t.Context(), copyP, types.OptBroadcastAckObserveOnly()))
 	require.Equal(t, 5, writes)
-	require.Equal(t, observed, saved.AckedVchannelBitmap)
-	observed[pIdx] = 0
-	observed[controlIdx] = 1
-	require.Equal(t, observed, saved.ObservedVchannelBitmap)
+	require.Equal(t, acked, saved.AckedVchannelBitmap)
+	require.Zero(t, saved.ObservedCheckpoints[pIdx].GetTimeTick())
+	require.EqualValues(t, 110, saved.ObservedCheckpoints[controlIdx].GetTimeTick())
+	require.NotNil(t, saved.ObservedCheckpoints[controlIdx].MessageId)
 	require.NotNil(t, saved.AckedCheckpoints[pIdx].GetAckDataVersion())
 	require.Len(t, task.PendingBroadcastMessages(), 1)
 	require.NoError(t, bm.Ack(t.Context(), schemaTestAck(msg, "x_7v1", 120), types.OptBroadcastAckObserveOnly()))
@@ -165,7 +171,7 @@ func TestForcePromoteWaitsForObservedConfig(t *testing.T) {
 	require.NoError(t, <-done)
 	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, task.State())
 	require.NoError(t, bm.Ack(ctx, second, types.OptBroadcastAckObserveOnly()))
-	require.NoError(t, task.observe(ctx, second.VChannel()))
+	require.NoError(t, task.observe(ctx, second))
 	require.NoError(t, task.MarkIgnore(ctx))
 }
 
@@ -175,7 +181,7 @@ func TestLegacyAckLeavesMissingCopiesRepairable(t *testing.T) {
 	task := &broadcastTask{msg: msg, task: &streamingpb.BroadcastTask{Message: msg.IntoMessageProto()}}
 	require.Zero(t, task.ControlChannelTimeTick(), "legacy task has no control channel")
 	task.copyAndSetAckedCheckpoints(schemaTestAck(msg, "p1", 10))
-	require.Empty(t, task.task.ObservedVchannelBitmap)
+	require.Equal(t, []*streamingpb.AckedCheckpoint{nil, nil}, task.task.ObservedCheckpoints)
 	pending := task.PendingBroadcastMessages()
 	require.Len(t, pending, 1)
 	require.Equal(t, "p0", pending[0].VChannel())
@@ -389,4 +395,44 @@ func TestForcePromoteCallbackLock(t *testing.T) {
 			g.Unlock()
 		})
 	}
+}
+
+func TestForcePromoteDrainsFullyObservedAlias(t *testing.T) {
+	paramtable.Init()
+	registry.ResetRegistration()
+	defer registry.ResetRegistration()
+	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
+	defer mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(nil).Build().UnPatch()
+	registry.RegisterAlterAliasV2AckCallback(func(context.Context, message.BroadcastResultAlterAliasMessageV2) error {
+		return nil
+	})
+	msg := message.NewAlterAliasMessageBuilderV2().
+		WithHeader(&message.AlterAliasMessageHeader{}).WithBody(&message.AlterAliasMessageBody{}).
+		WithBroadcast([]string{"p0_vcchan"}).MustBuildBroadcast().WithBroadcastID(12)
+	copy := schemaTestAck(msg, "p0_vcchan", 10)
+	bm := newBroadcastTaskManager(nil)
+	defer bm.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, bm.Ack(ctx, copy, types.OptBroadcastAckObserveOnly()))
+	task := bm.tasks[12]
+	require.Nil(t, newPendingBroadcastTask(task))
+	waiting := make(chan struct{})
+	var block func(*broadcastTask, context.Context) (*types.BroadcastAppendResult, error)
+	defer mockey.Mock((*broadcastTask).BlockUntilDone).Origin(&block).To(func(bt *broadcastTask, ctx context.Context) (*types.BroadcastAppendResult, error) {
+		close(waiting)
+		return block(bt, ctx)
+	}).Build().UnPatch()
+	done := make(chan error, 1)
+	go func() { done <- bm.ackScheduler.fixIncompleteBroadcastsForForcePromote(ctx) }()
+	select {
+	case <-waiting:
+	case err := <-done:
+		t.Fatalf("promotion returned before consuming ACK, err=%v", err)
+	case <-ctx.Done():
+		t.Fatal("promotion did not wait for the observed alias")
+	}
+	require.NoError(t, bm.Ack(ctx, copy))
+	require.NoError(t, <-done)
+	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, task.State())
 }
