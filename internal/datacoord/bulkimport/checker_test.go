@@ -25,12 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
-	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -87,81 +85,84 @@ func TestUpdateJobIDRanges_SetsRangesAndPersists(t *testing.T) {
 func TestImportCheckerSortingCollection(t *testing.T) {
 	paramtable.Init()
 	type handler struct{ meta.Handler }
+	type collectionBroker struct{ broker.Broker }
 	type inspector struct{ compaction.CompactionInspector }
-	type alloc struct{ allocator.Allocator }
 	created := &meta.CollectionInfo{ID: 1}
-	invalidTTL := &meta.CollectionInfo{ID: 1, Properties: map[string]string{common.CollectionTTLConfigKey: "invalid"}}
+	sortTask := &datapb.CompactionTask{InputSegments: []int64{10}}
 	for _, tc := range []struct {
-		name                            string
-		rows                            int64
-		compacting, sorted              bool
-		options                         importutilv2.Options
-		collection                      *meta.CollectionInfo
-		lookupErr, allocErr, enqueueErr error
-		wantLookups                     int
-		wantState                       internalpb.ImportJobState
-		wantInputs                      []int64
+		name                                 string
+		cached, allDropped, sorted           bool
+		options                              importutilv2.Options
+		lookup                               *meta.CollectionInfo
+		lookupErr                            error
+		hasCollection                        bool
+		task                                 *datapb.CompactionTask
+		createErr, enqueueErr                error
+		wantLookups, wantChecks, wantCreates int
+		wantState                            internalpb.ImportJobState
 	}{
-		{name: "empty", rows: 0, wantState: internalpb.ImportJobState_IndexBuilding},
-		{name: "L0", rows: 100, options: importutilv2.Options{{Key: importutilv2.L0Import, Value: "true"}}, wantState: internalpb.ImportJobState_IndexBuilding},
-		{name: "sorted", rows: 100, sorted: true, wantState: internalpb.ImportJobState_IndexBuilding},
-		{name: "compacting", rows: 100, compacting: true, wantState: internalpb.ImportJobState_Sorting},
-		{name: "missing", rows: 100, lookupErr: merr.WrapErrCollectionNotFound(1), wantLookups: 1, wantState: internalpb.ImportJobState_Failed},
-		{name: "nil collection", rows: 100, wantLookups: 1, wantState: internalpb.ImportJobState_Failed},
-		{name: "transient", rows: 100, lookupErr: merr.ErrServiceUnavailable, wantLookups: 1, wantState: internalpb.ImportJobState_Sorting},
-		{name: "healthy", rows: 100, collection: created, wantLookups: 1, wantState: internalpb.ImportJobState_Sorting, wantInputs: []int64{10, 11}},
-		{name: "invalid TTL", rows: 100, collection: invalidTTL, wantLookups: 1, wantState: internalpb.ImportJobState_Sorting},
-		{name: "allocation failed", rows: 100, collection: created, allocErr: merr.ErrServiceUnavailable, wantLookups: 1, wantState: internalpb.ImportJobState_Sorting},
-		{name: "enqueue failed", rows: 100, collection: created, enqueueErr: merr.ErrServiceUnavailable, wantLookups: 1, wantState: internalpb.ImportJobState_Sorting, wantInputs: []int64{10, 11}},
+		{name: "missing", lookupErr: merr.WrapErrCollectionNotFound(1), wantLookups: 1, wantChecks: 1, wantState: internalpb.ImportJobState_Failed},
+		{name: "all origins dropped and collection missing", allDropped: true, wantLookups: 1, wantChecks: 1, wantState: internalpb.ImportJobState_Failed},
+		{name: "cache miss with live collection", lookup: created, task: sortTask, wantLookups: 1, wantCreates: 1, wantState: internalpb.ImportJobState_Sorting},
+		{name: "transient lookup error", lookupErr: merr.ErrServiceUnavailable, hasCollection: true, wantLookups: 1, wantChecks: 1, wantState: internalpb.ImportJobState_Sorting},
+		{name: "healthy", cached: true, task: sortTask, wantCreates: 1, wantState: internalpb.ImportJobState_Sorting},
+		{name: "L0", options: importutilv2.Options{{Key: importutilv2.L0Import, Value: "true"}}, wantState: internalpb.ImportJobState_IndexBuilding},
+		{name: "sorted", cached: true, sorted: true, wantState: internalpb.ImportJobState_IndexBuilding},
+		{name: "empty", cached: true, wantCreates: 1, wantState: internalpb.ImportJobState_IndexBuilding},
+		{name: "create failed", cached: true, createErr: merr.ErrServiceUnavailable, wantCreates: 1, wantState: internalpb.ImportJobState_Sorting},
+		{name: "enqueue failed", cached: true, task: sortTask, enqueueErr: merr.ErrServiceUnavailable, wantCreates: 1, wantState: internalpb.ImportJobState_Sorting},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			mt, err := meta.NewMemoryMeta(t)
 			require.NoError(t, err)
+			if tc.cached {
+				mt.AddCollection(created)
+			}
 			job := &Job{ImportJob: &datapb.ImportJob{JobID: 2, CollectionID: 1, State: internalpb.ImportJobState_Sorting, Options: tc.options}}
 			im := NewMetaForTest(mt.Catalog, job)
-			for _, id := range []int64{10, 11} {
-				task := &Task{}
-				task.Task.Store(&datapb.ImportTaskV2{
-					JobID: 2, TaskID: id, CollectionID: 1, State: datapb.ImportTaskStateV2_Completed,
-					// The second origin was already dropped by a previous tick.
-					SegmentIDs: []int64{id, id + 100}, SortedSegmentIDs: []int64{id + 10, id + 110},
-				})
-				require.NoError(t, im.AddTask(ctx, task))
-				require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{IsCompacting: tc.compacting, SegmentInfo: &datapb.SegmentInfo{
-					ID: id, CollectionID: 1, State: commonpb.SegmentState_Flushed, NumOfRows: tc.rows, IsImporting: true,
+			task := &Task{}
+			task.Task.Store(&datapb.ImportTaskV2{
+				JobID: 2, TaskID: 3, CollectionID: 1, State: datapb.ImportTaskStateV2_Completed,
+				// Origin 11 has already been dropped.
+				SegmentIDs: []int64{10, 11}, SortedSegmentIDs: []int64{20, 21},
+			})
+			require.NoError(t, im.AddTask(ctx, task))
+			if !tc.allDropped {
+				require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+					ID: 10, CollectionID: 1, State: commonpb.SegmentState_Flushed, NumOfRows: 100, IsImporting: true,
 				}}))
-				if tc.sorted {
-					require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-						ID: id + 10, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true,
-					}}))
-				}
 			}
-			lookup := mockey.Mock((*handler).GetCollection).Return(tc.collection, tc.lookupErr).Build()
+			if tc.sorted {
+				require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+					ID: 20, CollectionID: 1, State: commonpb.SegmentState_Flushed, IsSorted: true,
+				}}))
+			}
+			lookup := mockey.Mock((*handler).GetCollection).Return(tc.lookup, tc.lookupErr).Build()
 			defer lookup.UnPatch()
-			ids := mockey.Mock((*alloc).AllocN).Return(int64(100), int64(102), tc.allocErr).Build()
-			defer ids.UnPatch()
-			var inputs []int64
-			enqueue := mockey.Mock((*inspector).EnqueueCompaction).To(func(_ *inspector, task *datapb.CompactionTask) error {
-				inputs = append(inputs, task.GetInputSegments()...)
-				return tc.enqueueErr
-			}).Build()
+			check := mockey.Mock((*collectionBroker).HasCollection).Return(tc.hasCollection, nil).Build()
+			defer check.UnPatch()
+			// Count only the checker's lookups. The real task builder does its own per-segment lookup.
+			create := mockey.Mock(createSortCompactionTask).Return(tc.task, tc.createErr).Build()
+			defer create.UnPatch()
+			enqueue := mockey.Mock((*inspector).EnqueueCompaction).Return(tc.enqueueErr).Build()
 			defer enqueue.UnPatch()
 
-			checker := &Checker{ctx: ctx, Meta: mt, IndexMeta: &index.IndexMeta{}, importMeta: im, handler: &handler{}, alloc: &alloc{}, Ci: &inspector{}}
+			checker := &Checker{ctx: ctx, Meta: mt, importMeta: im, handler: &handler{}, Broker: &collectionBroker{}, Ci: &inspector{}}
 			checker.CheckSortingJob(job)
 			got := im.GetJob(ctx, job.GetJobID())
-			if tc.rows == 0 {
-				assert.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 10).GetState())
-				assert.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 11).GetState())
-			}
 			assert.Equal(t, tc.wantLookups, lookup.Times())
+			assert.Equal(t, tc.wantChecks, check.Times())
+			assert.Equal(t, tc.wantCreates, create.Times())
+			if tc.task == nil {
+				assert.Zero(t, enqueue.Times())
+			} else {
+				assert.Equal(t, 1, enqueue.Times())
+			}
 			assert.Equal(t, tc.wantState, got.GetState())
 			if tc.wantState == internalpb.ImportJobState_Failed {
 				assert.Equal(t, "collection 1 dropped", got.GetReason())
 			}
-			assert.Equal(t, len(tc.wantInputs), enqueue.Times())
-			assert.ElementsMatch(t, tc.wantInputs, inputs)
 		})
 	}
 }

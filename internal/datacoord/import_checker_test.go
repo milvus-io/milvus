@@ -265,6 +265,7 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 	s.Equal(internalpb.ImportJobState_Sorting, s.importMeta.GetJob(context.TODO(), job.GetJobID()).GetState())
 
 	// test check stats job
+	s.checker.Meta.AddCollection(&meta.CollectionInfo{ID: job.GetCollectionID()})
 	alloc.EXPECT().AllocID(mock.Anything).Return(rand.Int63(), nil).Maybe()
 	cim := s.checker.Ci.(*compaction.MockCompactionInspector)
 	cim.EXPECT().EnqueueCompaction(mock.Anything).Return(nil)
@@ -2113,6 +2114,7 @@ func TestImportCheckerCompaction(t *testing.T) {
 	assert.NoError(t, err)
 	jobID := job.GetJobID()
 
+	checker.Meta.AddCollection(&meta.CollectionInfo{ID: job.GetCollectionID()})
 	// start check
 	go checker.Start()
 
