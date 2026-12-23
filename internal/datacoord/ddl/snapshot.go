@@ -31,7 +31,9 @@ import (
 )
 
 // createSnapshotV2AckCallback handles the callback for CreateSnapshot DDL message.
-// ID allocation happens inside SnapshotManager.CreateSnapshot.
+// New CreateSnapshot broadcasts carry a pre-allocated snapshot_id in the header
+// so WAL replays converge on the same catalog key under KeyNotExist CAS; legacy
+// messages with snapshot_id == 0 ask the manager to allocate one.
 func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result message.BroadcastResultCreateSnapshotMessageV2) error {
 	header := result.Message.Header()
 	log := mlog.With(
@@ -40,7 +42,6 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	)
 	log.Info(ctx, "createSnapshotV2AckCallback received")
 
-	// Create snapshot - ID is allocated inside CreateSnapshot
 	positions := make([]*msgpb.MsgPosition, 0, len(result.Results))
 	for channel, fence := range result.Results {
 		if funcutil.IsControlChannel(channel) {
@@ -54,7 +55,8 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 		})
 	}
 	sort.Slice(positions, func(i, j int) bool { return positions[i].GetChannelName() < positions[j].GetChannelName() })
-	snapshotID, err := c.SnapshotManager.CreateSnapshot(ctx, header.CollectionId, header.Name, header.Description, header.CompactionProtectionSeconds, positions)
+	snapshotID, err := c.SnapshotManager.CreateSnapshotWithID(ctx, header.GetSnapshotId(), header.CollectionId,
+		header.Name, header.Description, header.CompactionProtectionSeconds, positions)
 	if err != nil {
 		log.Error(ctx, "failed to create snapshot via DDL callback", mlog.Err(err))
 		return err

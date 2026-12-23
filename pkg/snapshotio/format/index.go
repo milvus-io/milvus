@@ -22,7 +22,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
@@ -177,16 +177,47 @@ func readSnapshotManifestIndexes(ctx context.Context, rootPath string, read Mani
 	if err != nil {
 		return nil, merr.Wrapf(err, "read indexes for snapshot segment %d", segment.GetSegmentId())
 	}
+	return SelectManifestIndexFiles(rootPath, manifestPath, collectionID, segment, entries, definitions, pending)
+}
+
+// LiveSnapshotIndexes excludes retired JSON flat indexes (and indexes targeting
+// fields absent from a provided schema) from manifest fallback.
+func LiveSnapshotIndexes(schema *schemapb.CollectionSchema, indexes []*indexpb.IndexInfo) map[int64]*indexpb.IndexInfo {
+	live := make(map[int64]*indexpb.IndexInfo, len(indexes))
+	for _, index := range indexes {
+		if index == nil {
+			continue
+		}
+		if schema != nil {
+			field := typeutil.GetFieldByID(schema, index.GetFieldID())
+			if field == nil || IsJSONFlatIndex(field.GetDataType(), index.GetIndexParams()) {
+				continue
+			}
+		}
+		live[index.GetIndexID()] = index
+	}
+	return live
+}
+
+// SelectManifestIndexFiles validates segment-rooted artifacts selected by the
+// snapshot's pending BuildIDs. Inline snapshots without summaries pass nil
+// for pending and select entries by live index definition instead.
+func SelectManifestIndexFiles(rootPath, manifestPath string, collectionID int64, segment *datapb.SegmentDescription,
+	entries []storagev2.ManifestIndexInfo, definitions map[int64]*indexpb.IndexInfo, pending typeutil.UniqueSet,
+) ([]*indexpb.IndexFilePathInfo, error) {
 	seen := typeutil.NewUniqueSet()
 	for _, index := range segment.GetIndexFiles() {
 		seen.Insert(index.GetIndexID())
 	}
 	var files []*indexpb.IndexFilePathInfo
 	for _, entry := range entries {
-		if !pending.Contain(entry.BuildID) {
+		if pending != nil && !pending.Contain(entry.BuildID) {
 			continue
 		}
 		definition := definitions[entry.IndexID]
+		if pending == nil && definition == nil {
+			continue
+		}
 		if definition == nil || entry.FieldID != definition.GetFieldID() || seen.Contain(entry.IndexID) ||
 			!metautil.IsSegmentRooted(entry.IndexStorePathVersion) {
 			return nil, merr.WrapErrDataIntegrityMsg("invalid index identity for snapshot segment %d build %d", segment.GetSegmentId(), entry.BuildID)
@@ -196,14 +227,7 @@ func readSnapshotManifestIndexes(ctx context.Context, rootPath string, read Mani
 		if !valid {
 			return nil, merr.WrapErrDataIntegrityMsg("invalid index paths for snapshot segment %d build %d", segment.GetSegmentId(), entry.BuildID)
 		}
-		info.IndexName = definition.GetIndexName()
-		info.IndexParams = common.CloneKeyValuePairs(definition.GetIndexParams())
-		info.IndexParams = append(info.IndexParams, common.CloneKeyValuePairs(definition.GetTypeParams())...)
-		for _, param := range info.IndexParams {
-			if param.GetKey() == common.IndexTypeKey {
-				param.Value = info.GetIndexType()
-			}
-		}
+		PopulateSnapshotIndexInfo(info, definition)
 		seen.Insert(entry.IndexID)
 		files = append(files, info)
 	}
