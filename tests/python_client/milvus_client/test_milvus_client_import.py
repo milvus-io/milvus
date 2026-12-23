@@ -15,7 +15,7 @@ import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
-from common.compaction_utils import reload_compaction_outputs, wait_for_stable_flushed_segments
+from common.compaction_utils import imported_mix_outputs, reload_compaction_outputs, wait_for_stable_flushed_segments
 from common.pk_lookup_oracle import (
     assert_version,
     assert_visible,
@@ -86,7 +86,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
 
     @pytest.fixture
     def upload_import_file(self, minio_host, minio_bucket, tmp_path):
-        storage_client = Minio(f"{minio_host}:9000", access_key="minioadmin", secret_key="minioadmin", secure=False)
+        storage_client = new_minio_client(minio_host)
         prefix = f"bulkinsert_data/{uuid4()}"
         objects = []
 
@@ -636,11 +636,8 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         compact_id = self.compact(client, name)[0]
         self.wait_for_compaction_ready(client, compact_id, timeout=180)
         plans = client.get_compaction_plans(compact_id).plans
-        assert any(all(group & set(plan.sources) for group in sources) for plan in plans), (sources, plans)
-        retired = {sid for plan in plans for sid in plan.sources}
-        before = {s.segment_id for s in segments}
-        assert retired <= before
-        reload_compaction_outputs(client, name, (before - retired) | {plan.target for plan in plans}, retired)
+        outputs, retired = imported_mix_outputs({s.segment_id for s in segments}, sources, plans)
+        reload_compaction_outputs(client, name, outputs, retired)
         check_mutations()
 
     @pytest.mark.tags(CaseLabel.L1)

@@ -2327,20 +2327,19 @@ def _active_pk_ready(active, collection_id, policy, timeout):
     # pk_lookup_ready is policy-dependent. A sorted segment under "either"
     # and every segment under "none" may be ready without a system index.
     try:
-        if policy == "pk_indexed":
-            deadline = time.monotonic() + timeout
-            actual = pk_ready_policy(timeout)
-            assert actual == policy, f"expected {policy}, MixCoord reports {actual}"
-            timeout = deadline - time.monotonic()
-            if timeout <= 0:
-                return False
+        deadline = time.monotonic() + timeout
+        actual = pk_ready_policy(timeout)
+        assert actual == policy, f"expected {policy}, MixCoord reports {actual}"
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            return False
         snapshot = pk_lookup_snapshot(collection_id, timeout)
     except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
         pytest.fail(
             f"BLOCKED PK readiness for collection {collection_id}, policy={policy}, "
             f"{type(exc).__name__}, HTTP status={status}. Check MILVUS_MANAGEMENT_URI "
-            "and the MixCoord endpoint MILVUS_MIXCOORD_MANAGEMENT_URI for pk_indexed.",
+            "and the MixCoord endpoint MILVUS_MIXCOORD_MANAGEMENT_URI.",
             pytrace=False,
         )
     unavailable = [sid for sid in required if sid in snapshot and not isinstance(snapshot[sid], bool)]

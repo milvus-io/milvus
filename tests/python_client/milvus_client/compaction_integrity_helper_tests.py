@@ -1571,7 +1571,7 @@ def test_v2_ddl_workload_validates_each_stage_and_restores_bump_config(monkeypat
     ],
 )
 def test_active_pk_policy(monkeypatch, policy, ordered, ready, expected):
-    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: "pk_indexed")
+    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: policy)
     snapshot = Mock(return_value={20: ready, 21: True})
     monkeypatch.setattr(integrity, "pk_lookup_snapshot", snapshot)
     if ready is None and (policy == "pk_indexed" or (policy == "either" and not ordered)):
@@ -1584,6 +1584,7 @@ def test_active_pk_policy(monkeypatch, policy, ordered, ready, expected):
 
 
 def test_pk_checkpoint_restarts_on_regression_and_replacement(monkeypatch):
+    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: "either")
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "either")
     monkeypatch.setattr(integrity.time, "sleep", lambda _: None)
     client = Mock()
@@ -1605,7 +1606,13 @@ def test_pk_checkpoint_restarts_on_regression_and_replacement(monkeypatch):
 def test_pk_indexed_rejects_weaker_gate(monkeypatch, actual):
     monkeypatch.setenv("MILVUS_MIXCOORD_MANAGEMENT_URI", "http://coord:9091")
     response = Mock()
-    response.json.return_value = {"configs": [{"key": "dataCoord.segmentPKReadyPolicy", "value": actual}]}
+    response.json.return_value = {
+        "configs": [
+            {"key": "dataCoord.segmentPKReadyPolicy", "value": actual},
+            {"key": "dataCoord.enableCompaction", "value": "true"},
+            {"key": "dataCoord.sortCompaction.enable", "value": "true"},
+        ]
+    }
     get = Mock(return_value=response)
     monkeypatch.setattr(integrity.requests, "get", get)
     monkeypatch.setattr(integrity, "pk_lookup_snapshot", Mock(return_value={20: True}))
@@ -1670,3 +1677,35 @@ def test_pk_search_top_k(bad):
         hits.pop()
     with pytest.raises(AssertionError):
         check()
+
+
+@pytest.mark.parametrize(
+    "mode,compact,sort,legacy,ready",
+    [
+        ("none", True, True, None, False),
+        ("auto", False, True, None, False),
+        ("auto", True, False, True, False),
+        ("auto", True, None, False, False),
+        ("auto", True, None, None, True),
+        ("auto", True, True, False, True),
+        ("either", False, False, None, True),
+    ],
+)
+def test_unsorted_either_requires_actual_lookup_policy(monkeypatch, mode, compact, sort, legacy, ready):
+    def read_config(url, *, params, **kwargs):
+        configs = []
+        for key, value in zip(params["keys"].split(","), (mode, compact, sort, legacy), strict=True):
+            entry = {"error": f"{key}: key not found"} if value is None else {"value": str(value).lower()}
+            configs.append(dict(entry, key=key))
+        return Mock(**{"json.return_value": {"configs": configs}})
+
+    monkeypatch.setattr(integrity.requests, "get", read_config)
+    snapshot = Mock(return_value={10: True})
+    monkeypatch.setattr(integrity, "pk_lookup_snapshot", snapshot)
+    if ready:
+        assert integrity._active_pk_ready({10: {"is_sorted": False}}, 1, "either", 3)
+        snapshot.assert_called_once()
+    else:
+        with pytest.raises(AssertionError, match="MixCoord reports none"):
+            integrity._active_pk_ready({10: {"is_sorted": False}}, 1, "either", 3)
+        snapshot.assert_not_called()

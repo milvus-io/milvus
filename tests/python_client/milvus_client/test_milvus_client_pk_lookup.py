@@ -6,6 +6,7 @@ import random
 import pytest
 from base.client_v2_base import TestMilvusClientV2Base
 from common.common_type import CaseLabel
+from common.compaction_utils import management_get
 from common.pk_lookup_oracle import (
     assert_filtered_search,
     assert_rows,
@@ -30,16 +31,32 @@ def _scrambled(dtype, n):
 def _check_iterator(client, name, expected, batch_size, expr=""):
     iterator = client.query_iterator(name, filter=expr, batch_size=batch_size, output_fields=["id", "row_token"])
     pending = dict(expected)
+    previous = None
     try:
         while page := iterator.next():
             assert len(page) <= batch_size
             for row in page:
                 key = row["id"]
                 assert key in pending, f"unexpected or repeated key {key}"
+                assert previous is None or previous < key, f"PK order regressed: {previous!r} -> {key!r}"
+                previous = key
                 assert pending.pop(key) == row["row_token"], key
     finally:
         iterator.close()
     assert not pending, f"missing {len(pending)} keys"
+
+
+def _query_window():
+    # This fixture creates a regular collection without large_topk. Read the
+    # Proxy's local overrides. The projected view omits unset ParamItem defaults.
+    config = management_get("/api/v1/_cluster/configs", {}, timeout=10)
+    key = "quotaandlimits.limits.maxqueryresultwindow"
+    if not isinstance(config, dict) or not config or "error" in config:
+        raise ValueError("Proxy configuration unavailable")
+    value = config.get(key.replace(".", ""), config.get(key, 16384))
+    window = int(str(value).split("[", 1)[0])
+    assert window > 0
+    return window
 
 
 class TestMilvusClientPKLookup(TestMilvusClientV2Base):
@@ -200,14 +217,14 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
             expected.update({row["id"]: row["row_token"] for row in rows})
         client.flush(name)
         reload_collection(client, name)
-        window = 16384
+        window = _query_window()
         keys = sorted(expected)
-        result = client.query(name, filter=f"id <= {json.dumps(keys[window - 1])}", limit=window, output_fields=["id"])
-        assert len(result) == window
-        assert sorted(row["id"] for row in result) == keys[:window]
+        # Exercise offset + limit without a large response even when W > 100k.
+        result = client.query(name, filter="", offset=window - 1, limit=1, output_fields=["id"])
+        assert [row["id"] for row in result] == keys[window - 1 : window]
         with pytest.raises(MilvusException, match="max query result window"):
-            client.query(name, filter="", limit=window + 1, output_fields=["id"])
-        _check_iterator(client, name, expected, 2048)
+            client.query(name, filter="", offset=window, limit=1, output_fields=["id"])
+        _check_iterator(client, name, expected, min(window, 2048))
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("dtype", PK_TYPES)

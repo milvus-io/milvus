@@ -285,14 +285,14 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
     monkeypatch.setattr(snapshot, "pk_lookup_snapshot", gate)
     client = Mock()
     client.describe_collection.return_value = {"collection_id": 11, "fields": [{"is_primary": True, "field_id": 102}]}
-    segment = SimpleNamespace(segment_id=21, index_id=-102, index_name="STL_SORT")
+    segment = SimpleNamespace(segment_id=21, num_rows=4096, index_id=-102, index_name="STL_SORT")
     if bad == "wrong_pk":
         segment.index_id = -100
     if bad == "wrong_type":
         segment.index_name = "INVERTED"
     if bad == "wrong_vector":
         segment.index_id, segment.index_name = 6, "IVF_FLAT"
-    client.list_loaded_segments.side_effect = [[SimpleNamespace(segment_id=20)], [segment]]
+    client.list_loaded_segments.side_effect = [[SimpleNamespace(segment_id=20, num_rows=4096)], [segment]]
     client.describe_index.return_value = {
         "field_name": "vec",
         "index_type": "IVF_FLAT",
@@ -302,7 +302,12 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
 
     def check():
         snapshot.wait_for_owned_indexes(
-            client, "test", {"eligible_segments": [21], "index_id": 7}, "vec_index", "IVF_FLAT", 4096
+            client,
+            "test",
+            {"eligible_segments": [21], "nonempty_segments": [21], "index_id": 7},
+            "vec_index",
+            "IVF_FLAT",
+            4096,
         )
 
     if bad:
@@ -311,3 +316,85 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
     else:
         check()
     assert gate.call_count == 2
+
+
+@pytest.mark.parametrize("delay", ["small_pk", "stale", "missing_small"])
+def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
+    from common import snapshot_import_common as snapshot
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
+    monkeypatch.setattr(snapshot, "pk_ready_policy", lambda timeout: "pk_indexed")
+    monkeypatch.setattr(snapshot.time, "sleep", lambda _: None)
+    gate = Mock(side_effect=[{10: True, 11: delay != "small_pk"}, {10: True, 11: True}])
+    monkeypatch.setattr(snapshot, "pk_lookup_snapshot", gate)
+    client = Mock()
+    client.describe_collection.return_value = {"collection_id": 1, "fields": [{"is_primary": True, "field_id": 100}]}
+    large = SimpleNamespace(segment_id=10, num_rows=3900, index_id=-100, index_name="STL_SORT")
+    small = SimpleNamespace(segment_id=11, num_rows=196, index_id=0)
+    old = SimpleNamespace(segment_id=9, num_rows=196)
+    first = {"small_pk": [large, small], "stale": [large, small, old], "missing_small": [large, old]}
+    client.list_loaded_segments.side_effect = [first[delay], [large, small]]
+    client.describe_index.return_value = {
+        "field_name": "vec",
+        "index_type": "IVF_FLAT",
+        "pending_index_rows": 0,
+        "indexed_rows": 4096,
+    }
+    evidence = {"nonempty_segments": [10, 11], "eligible_segments": [10], "index_id": 7}
+    snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
+    assert gate.call_count == 2
+
+
+def test_imported_mix_frontier():
+    from pymilvus.client.types import CompactionTaskState, CompactionType
+
+    def plan(sources, targets, kind=CompactionType.MixCompaction, state=CompactionTaskState.Completed):
+        return SimpleNamespace(sources=sources, targets=targets, compaction_type=kind, state=state, failure_reason="")
+
+    inputs, groups = {1, 2, 3}, [{1}, {2}]
+    outputs = compaction_utils.imported_mix_outputs(inputs, groups, [plan([4], [6, 7]), plan([1, 2], [4, 5])])
+    assert outputs == ({3, 5, 6, 7}, {1, 2, 4})
+    for wrong in [
+        plan([1, 2], [4], CompactionType.Level0DeleteCompaction),
+        plan([1, 2], [4], state=CompactionTaskState.Failed),
+        plan([1, 3], [4]),
+    ]:
+        with pytest.raises(AssertionError, match="no successful Mix"):
+            compaction_utils.imported_mix_outputs(inputs, groups, [wrong])
+
+
+@pytest.mark.parametrize("keys", [[1, 3, 2, 4], ["k1", "k2", "k10", "k3"]])
+def test_pk_cursor_rejects_cross_page_regression(keys):
+    from milvus_client.test_milvus_client_pk_lookup import _check_iterator
+
+    client = Mock()
+    cursor = client.query_iterator.return_value
+    rows = [{"id": key, "row_token": str(key)} for key in keys]
+    cursor.next.side_effect = [rows[:2], rows[2:], []]
+    with pytest.raises(AssertionError, match="PK order regressed"):
+        _check_iterator(client, "test", {key: str(key) for key in keys}, 2)
+    cursor.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ({"datacoordsegmentpkreadypolicy": "auto[FileSource]"}, 16384),
+        ({"quotaandlimits.limits.maxqueryresultwindow": "8192[FileSource]"}, 8192),
+        ({"quotaandlimitslimitsmaxqueryresultwindow": "32768[EtcdSource]"}, 32768),
+    ],
+)
+def test_query_window(monkeypatch, config, expected):
+    from milvus_client import test_milvus_client_pk_lookup as lookup
+
+    monkeypatch.setattr(lookup, "management_get", lambda *args, **kwargs: config)
+    assert lookup._query_window() == expected
+
+
+@pytest.mark.parametrize("config", [{}, {"error": "access denied"}, []])
+def test_query_window_requires_proxy_config(monkeypatch, config):
+    from milvus_client import test_milvus_client_pk_lookup as lookup
+
+    monkeypatch.setattr(lookup, "management_get", lambda *args, **kwargs: config)
+    with pytest.raises(ValueError, match="Proxy configuration unavailable"):
+        lookup._query_window()

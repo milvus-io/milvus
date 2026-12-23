@@ -12,7 +12,7 @@ import requests
 from pymilvus.client.call_context import _api_level_md
 from pymilvus.client.grpc_handler import GrpcHandler
 from pymilvus.client.prepare import Prepare
-from pymilvus.client.types import SegmentInfo, Status
+from pymilvus.client.types import CompactionTaskState, CompactionType, SegmentInfo, Status
 from pymilvus.client.utils import check_status
 from pymilvus.decorators import IGNORE_RETRY_CODES
 from pymilvus.exceptions import ErrorCode, MilvusException
@@ -74,6 +74,37 @@ def reload_collection_with_deadline(client, collection_name, remaining, poll_int
         if progress >= 100:
             return
         time.sleep(min(poll_interval, budget))
+
+
+def imported_mix_outputs(before, groups, plans):
+    """Follow successful Mix plans in dependency order across both import jobs."""
+    active = {sid: {sid} for sid in before}
+    pending = [
+        plan
+        for plan in plans
+        if plan.compaction_type == CompactionType.MixCompaction
+        and plan.state in (CompactionTaskState.Completed, CompactionTaskState.Cleaned)
+        and not plan.failure_reason
+    ]
+    joined = False
+    retired = set()
+    while pending:
+        deferred = []
+        for plan in pending:
+            sources, targets = set(plan.sources), set(plan.targets)
+            assert sources and targets, plan
+            if not sources <= active.keys():
+                deferred.append(plan)
+                continue
+            origin = set().union(*(active.pop(sid) for sid in sources))
+            retired.update(sources)
+            assert targets.isdisjoint(retired | active.keys()), plan
+            joined |= all(origin & group for group in groups)
+            active.update(dict.fromkeys(targets, origin))
+        assert len(deferred) < len(pending), f"unresolved Mix inputs: {deferred}"
+        pending = deferred
+    assert joined, f"no successful Mix connects both import jobs: {groups}, {plans}"
+    return set(active), retired
 
 
 def reload_compaction_outputs(
@@ -404,15 +435,36 @@ def management_get(path, params, timeout, endpoint=None):
 
 
 def pk_ready_policy(timeout):
-    """Read the coordinator's own configuration, including per-process overrides."""
-    key = "dataCoord.segmentPKReadyPolicy"
+    """Resolve auto on MixCoord, including the deprecated sort switch fallback."""
+    policy = "dataCoord.segmentPKReadyPolicy"
+    compact = "dataCoord.enableCompaction"
+    sort = "dataCoord.sortCompaction.enable"
+    legacy = "dataCoord.statsTask.enable"
+    keys = (policy, compact, sort, legacy)
     payload = management_get(
-        "/management/config/get", {"keys": key}, timeout, os.environ.get("MILVUS_MIXCOORD_MANAGEMENT_URI")
+        "/management/config/get", {"keys": ",".join(keys)}, timeout, os.environ.get("MILVUS_MIXCOORD_MANAGEMENT_URI")
     )
-    values = [item.get("value") for item in payload["configs"] if item["key"] == key and not item.get("error")]
-    if len(values) != 1 or not values[0]:
-        raise ValueError(f"cannot verify {key}")
-    return values[0]
+
+    def read(key, default=None):
+        items = [item for item in payload["configs"] if item["key"] == key]
+        if len(items) != 1:
+            raise ValueError(f"cannot verify {key}")
+        item = items[0]
+        # Only an explicitly absent setting permits the ParamItem default.
+        if item.get("error", "").endswith("key not found"):
+            return default
+        if item.get("error") or not item.get("value"):
+            raise ValueError(f"cannot verify {key}")
+        return item["value"]
+
+    mode = read(policy, "auto")
+    if mode != "auto":
+        return mode
+    enabled = read(compact, "true").lower()
+    sorting = (read(sort) or read(legacy, "true")).lower()
+    if not {enabled, sorting} <= {"true", "false"}:
+        raise ValueError("invalid compaction settings")
+    return "either" if enabled == sorting == "true" else "none"
 
 
 def pk_lookup_snapshot(collection_id, timeout):

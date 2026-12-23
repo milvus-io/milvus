@@ -1841,6 +1841,7 @@ def inspect_snapshot_ownership(
     found = {
         "index_id": int(definition["indexID"]),
         "segment_ids": [],
+        "nonempty_segments": [s["segment_id"] for s in segments if s["num_of_rows"] > 0],
         "metadata_files": set(captured),
         "data_files": set(),
         "lob_files": set(),
@@ -1923,7 +1924,8 @@ def inspect_snapshot_ownership(
 def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_rows):
     """Correlate a captured target manifest with the serving segments."""
     eligible = set(evidence["eligible_segments"])
-    assert eligible
+    expected = set(evidence["nonempty_segments"])
+    assert eligible and eligible <= expected
     # Import can finish with a sorted L1 before its system index is scheduled.
     # Strict mode allows one DataCoord reconciliation (10 x 60s by default).
     strict = os.getenv("MILVUS_EXPECTED_PK_POLICY") == "pk_indexed"
@@ -1936,30 +1938,31 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
     observed, readiness = [], {}
     while (remaining := deadline - time.monotonic()) > 0:
         observed = client.list_loaded_segments(name, timeout=min(30, remaining))
-        loaded = [segment for segment in observed if segment.segment_id in eligible]
-        missing = eligible - {segment.segment_id for segment in loaded}
+        serving = {segment.segment_id for segment in observed if segment.num_rows > 0}
         if strict:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 continue
             readiness = pk_lookup_snapshot(collection_id, min(10, remaining))
-            absent = [sid for sid in eligible if sid in readiness and not isinstance(readiness[sid], bool)]
+            absent = [sid for sid in expected if sid in readiness and not isinstance(readiness[sid], bool)]
             assert not absent, f"FN-17 missing DataCoord readiness for {absent}"
-        if not missing and (not strict or all(readiness.get(sid) is True for sid in eligible)):
-            log.info(f"FN-17 {name} serving {eligible} after {time.monotonic() - started:.1f}s")
+        if serving == expected and (not strict or all(readiness.get(sid) is True for sid in expected)):
+            log.info(f"FN-17 {name} serving {expected} after {time.monotonic() - started:.1f}s")
             break
         time.sleep(min(2, max(0, deadline - time.monotonic())))
     else:
-        raise AssertionError(f"FN-17 expected {eligible} in {name}, loaded={observed}, pk_ready={readiness}")
+        raise AssertionError(f"FN-17 expected {expected} in {name}, loaded={observed}, pk_ready={readiness}")
     # QueryView sorts required indexes by signed ID and exposes only
     # the first through GetQuerySegmentInfo. A system lookup can occupy
     # this slot. The snapshot already proves the vector ID/type/files
     # on every eligible segment. Also require current public coverage.
     pk = next(field["field_id"] for field in schema["fields"] if field.get("is_primary"))
-    for segment in loaded:
+    for segment in observed:
+        if segment.segment_id not in expected:
+            continue
         if segment.index_id < 0:
             assert (segment.index_id, segment.index_name) == (-pk, "STL_SORT"), segment
-        else:
+        elif segment.segment_id in eligible:
             assert segment.index_id == evidence["index_id"], segment
             assert segment.index_name in (index_name, index_type), segment
     vector = client.describe_index(name, index_name)
