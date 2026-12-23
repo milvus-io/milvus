@@ -339,8 +339,15 @@ func streamBatches(
 ) (int64, error) {
 	var totalRows int64
 	for {
-		if err := ensureContext(ctx); err != nil {
-			return totalRows, err
+		// Only honor context cancellation before any rows have been written
+		// to the native writer. Once WriteRecordBatch has been called,
+		// milvus-storage's loon_writer_destroy does not call Abort() on
+		// SDK/GCS multipart streams, so skipping Close() mid-upload could
+		// leave un-aborted multipart parts invisible to object GC.
+		if totalRows == 0 {
+			if err := ensureContext(ctx); err != nil {
+				return totalRows, err
+			}
 		}
 		rec, err := reader.Next()
 		if err == io.EOF {

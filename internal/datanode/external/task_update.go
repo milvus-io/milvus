@@ -78,6 +78,11 @@ const (
 
 var segmentManifestRetrySleep = 500 * time.Millisecond
 
+type manifestBuildResult struct {
+	segmentID    int64
+	manifestPath string
+}
+
 func isRetryableSegmentManifestErr(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -1365,10 +1370,6 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 	if workers > len(works) {
 		workers = len(works)
 	}
-	type manifestBuildResult struct {
-		segmentID    int64
-		manifestPath string
-	}
 	pool := conc.NewPool[manifestBuildResult](workers)
 	defer pool.Release()
 
@@ -1387,51 +1388,48 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 		}
 	}
 
+	// phase2Ctx cancels unqueued/unstarted segments and retry backoff once any
+	// worker fails terminally, while in-flight attempts keep caller ctx so a
+	// sibling failure never interrupts a healthy writer mid-upload (where
+	// milvus-storage's Destroy does not Abort SDK/GCS multipart streams).
 	phase2Ctx, cancelPhase2 := context.WithCancel(ctx)
 	defer cancelPhase2()
 
-	type manifestFuture struct {
-		idx int
-		fut *conc.Future[manifestBuildResult]
-	}
 	manifestPaths := make([]string, len(works))
-	futures := make([]manifestFuture, 0, len(works))
+	futures := make([]*conc.Future[manifestBuildResult], 0, len(works))
 	for i := range works {
 		if phase2Ctx.Err() != nil {
 			break
 		}
-		i, work := i, works[i]
-		futures = append(futures, manifestFuture{
-			idx: i,
-			fut: pool.Submit(func() (manifestBuildResult, error) {
-				// Honor cancellation so workers bail out quickly once the
-				// caller gives up or a sibling segment fails terminally.
-				if err := phase2Ctx.Err(); err != nil {
-					return manifestBuildResult{}, err
-				}
-				segID, manifestPath, err := t.createSegmentManifestWithRetry(phase2Ctx, work.segmentID, work.fragments, allocFreshSegmentID)
-				if err != nil {
-					cancelPhase2()
-					return manifestBuildResult{}, err
-				}
-				return manifestBuildResult{segmentID: segID, manifestPath: manifestPath}, nil
-			}),
-		})
+		work := works[i]
+		futures = append(futures, pool.Submit(func() (manifestBuildResult, error) {
+			// Honor cancellation so workers bail out quickly once the
+			// caller gives up or a sibling segment fails terminally.
+			if err := phase2Ctx.Err(); err != nil {
+				return manifestBuildResult{}, err
+			}
+			segID, manifestPath, err := t.createSegmentManifestWithRetry(ctx, phase2Ctx, work.segmentID, work.fragments, allocFreshSegmentID)
+			if err != nil {
+				cancelPhase2()
+				return manifestBuildResult{}, err
+			}
+			return manifestBuildResult{segmentID: segID, manifestPath: manifestPath}, nil
+		}))
 	}
 
 	// Wait for all submitted futures; preserve the first non-cancellation error
 	// while still waiting for every goroutine to finish.
 	var firstErr error
-	for _, mf := range futures {
-		res, err := mf.fut.Await()
+	for i, f := range futures {
+		res, err := f.Await()
 		if err != nil {
 			if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(err, context.Canceled)) {
 				firstErr = err
 			}
 			continue
 		}
-		works[mf.idx].segmentID = res.segmentID
-		manifestPaths[mf.idx] = res.manifestPath
+		works[i].segmentID = res.segmentID
+		manifestPaths[i] = res.manifestPath
 	}
 	t.nextAllocID = nextAllocID.Load()
 
@@ -1605,7 +1603,8 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 // the task's pre-allocated range so abandoned files under the failed segment
 // prefix stay unregistered and eligible for V3 orphan GC.
 func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
-	ctx context.Context,
+	attemptCtx context.Context,
+	retryCtx context.Context,
 	initialSegmentID int64,
 	fragments []packed.Fragment,
 	allocFreshSegmentID func() (int64, bool),
@@ -1614,15 +1613,15 @@ func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
 	var manifestPath string
 	var attempt uint
 	var lastTransientErr error
-	err := retry.Do(ctx, func() error {
+	err := retry.Do(retryCtx, func() error {
 		attempt++
-		if err := ensureContext(ctx); err != nil {
+		if err := ensureContext(retryCtx); err != nil {
 			return retry.Unrecoverable(err)
 		}
 		if attempt > 1 {
 			nextID, ok := allocFreshSegmentID()
 			if !ok {
-				mlog.Warn(ctx, "pre-allocated segment IDs exhausted; cannot rebuild segment after transient manifest failure",
+				mlog.Warn(attemptCtx, "pre-allocated segment IDs exhausted; cannot rebuild segment after transient manifest failure",
 					mlog.FieldTaskID(t.req.GetTaskID()),
 					mlog.FieldCollectionID(t.req.GetCollectionID()),
 					mlog.FieldSegmentID(segmentID),
@@ -1630,7 +1629,7 @@ func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
 					mlog.Err(lastTransientErr))
 				return retry.Unrecoverable(lastTransientErr)
 			}
-			mlog.Warn(ctx, "rebuilding external segment with fresh segment ID after transient manifest failure",
+			mlog.Warn(attemptCtx, "rebuilding external segment with fresh segment ID after transient manifest failure",
 				mlog.FieldTaskID(t.req.GetTaskID()),
 				mlog.FieldCollectionID(t.req.GetCollectionID()),
 				mlog.FieldSegmentID(segmentID),
@@ -1642,9 +1641,9 @@ func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
 		var path string
 		var err error
 		if t.hasFunctions() {
-			path, err = t.createManifestWithFunctions(ctx, segmentID, fragments)
+			path, err = t.createManifestWithFunctions(attemptCtx, segmentID, fragments)
 		} else {
-			path, err = t.createManifestForSegment(ctx, segmentID, fragments)
+			path, err = t.createManifestForSegment(attemptCtx, segmentID, fragments)
 		}
 		if err == nil {
 			manifestPath = path
@@ -1657,11 +1656,11 @@ func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
 		retry.Attempts(segmentManifestRetryAttempts),
 		retry.Sleep(segmentManifestRetrySleep),
 		retry.RetryErr(func(err error) bool {
-			return isRetryableSegmentManifestErr(ctx, err)
+			return isRetryableSegmentManifestErr(retryCtx, err)
 		}),
 	)
 	if err != nil {
-		if ctxErr := ensureContext(ctx); ctxErr != nil {
+		if ctxErr := ensureContext(retryCtx); ctxErr != nil {
 			return segmentID, "", ctxErr
 		}
 		return segmentID, "", err

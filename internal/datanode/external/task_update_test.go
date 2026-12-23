@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -5618,7 +5619,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegment_Stre
 		s.True(destroyed.Load(), "writer.Destroy must run when streamBatches fails before Close")
 	})
 
-	s.Run("streamBatches honors context cancellation", func() {
+	s.Run("streamBatches honors context cancellation before first write", func() {
 		canceledCtx, cancel := context.WithCancel(context.Background())
 		cancel()
 
@@ -5626,5 +5627,305 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegment_Stre
 		rows, err := streamBatches(canceledCtx, nil, nil, nil, nil, nil, reader, nil, nil, "cluster")
 		s.ErrorIs(err, context.Canceled)
 		s.Equal(int64(0), rows)
+	})
+
+	s.Run("streamBatches completes remaining batches after first write", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		schema := &schemapb.CollectionSchema{DbName: "db"}
+		executionSchema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar},
+			},
+		}
+		reader := &fakeRecordReader{
+			records: []storage.Record{
+				s.makeStringStorageRecord(100, "text_col", []string{"batch-1"}),
+				s.makeStringStorageRecord(100, "text_col", []string{"batch-2"}),
+			},
+		}
+		mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+		defer mockRun.UnPatch()
+		mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+		defer mockAcc.UnPatch()
+		var writes atomic.Int32
+		mockWrite := mockey.Mock(writeOutputBatch).To(func(
+			_ *storage.InsertData, _ *schemapb.CollectionSchema, _ *arrow.Schema, _ *packed.FFIPackedWriter,
+		) error {
+			if writes.Add(1) == 1 {
+				cancel()
+			}
+			return nil
+		}).Build()
+		defer mockWrite.UnPatch()
+
+		rows, err := streamBatches(ctx, schema, executionSchema, nil, nil,
+			typeutil.NewSet[int64](100), reader, &packed.FFIPackedWriter{}, nil, "cluster")
+		s.NoError(err)
+		s.Equal(int64(2), rows)
+		s.Equal(int32(2), writes.Load(), "must finish streaming once data has been written so caller reaches Close")
+	})
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_SiblingFailureDoesNotInterruptInFlightWriter() {
+	defer s.setFastSegmentManifestRetry(5 * time.Second)()
+
+	task := s.newFunctionRefreshTask(9600, 9620)
+	task.req.TargetRowsPerSegment = 100
+	fragments := []packed.Fragment{
+		{FilePath: "s3://bucket/data/healthy.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+		{FilePath: "s3://bucket/data/retrying.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+		{FilePath: "s3://bucket/data/perm.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+	}
+
+	firstBatchWritten := make(chan struct{})
+	retryingInBackoff := make(chan struct{})
+	phaseCanceled := make(chan struct{})
+	var closeCanceledOnce sync.Once
+	mockEnsure := mockey.Mock(ensureContext).To(func(ctx context.Context) error {
+		if ctx == nil {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			closeCanceledOnce.Do(func() { close(phaseCanceled) })
+			return err
+		}
+		return nil
+	}).Build()
+	defer mockEnsure.UnPatch()
+
+	mockCreateInput := mockey.Mock(packed.CreateSegmentManifestWithBasePathAndExtfs).To(func(
+		_ context.Context, basePath string, _ string, _ []string, frags []packed.Fragment,
+		_ *indexpb.StorageConfig, _ packed.ExternalSpecContext,
+	) (string, error) {
+		switch frags[0].FilePath {
+		case "s3://bucket/data/retrying.parquet":
+			close(retryingInBackoff)
+			return "", merr.Wrap(packed.ErrLoonTransient, "transient upload failure")
+		case "s3://bucket/data/perm.parquet":
+			<-firstBatchWritten
+			<-retryingInBackoff
+			return "", merr.Wrap(packed.ErrLoonPermanent, "access denied")
+		default:
+			return packed.MarshalManifestPath(basePath, 1), nil
+		}
+	}).Build()
+	defer mockCreateInput.UnPatch()
+
+	mockOpen := mockey.Mock(openInputReader).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ string, _ *schemapb.CollectionSchema,
+		_ *indexpb.StorageConfig, _ int64,
+	) (storage.RecordReader, error) {
+		return &fakeRecordReader{
+			records: []storage.Record{
+				s.makeStringStorageRecord(100, "text_col", []string{"part-1"}),
+				s.makeStringStorageRecord(100, "text_col", []string{"part-2"}),
+			},
+		}, nil
+	}).Build()
+	defer mockOpen.UnPatch()
+
+	mockNewWriter := mockey.Mock(packed.NewFFIPackedWriter).To(func(
+		_ string, _ *arrow.Schema, _ []storagecommon.ColumnGroup,
+		_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ ...map[string]string,
+	) (*packed.FFIPackedWriter, error) {
+		return &packed.FFIPackedWriter{}, nil
+	}).Build()
+	defer mockNewWriter.UnPatch()
+
+	mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+	defer mockRun.UnPatch()
+	mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
+	defer mockAcc.UnPatch()
+
+	var writes atomic.Int32
+	mockWrite := mockey.Mock(writeOutputBatch).To(func(
+		_ *storage.InsertData, _ *schemapb.CollectionSchema, _ *arrow.Schema, _ *packed.FFIPackedWriter,
+	) error {
+		if writes.Add(1) == 1 {
+			close(firstBatchWritten)
+			<-phaseCanceled
+		}
+		return nil
+	}).Build()
+	defer mockWrite.UnPatch()
+
+	var closeCalls atomic.Int32
+	mockClose := mockey.Mock((*packed.FFIPackedWriter).Close).To(func(*packed.FFIPackedWriter) (packed.WriterOutput, error) {
+		closeCalls.Add(1)
+		return new(packed.ColumnGroups), nil
+	}).Build()
+	defer mockClose.UnPatch()
+	mockDestroy := mockey.Mock((*packed.FFIPackedWriter).Destroy).Return().Build()
+	defer mockDestroy.UnPatch()
+	mockAppendStats := mockey.Mock(appendBM25Stats).Return(nil).Build()
+	defer mockAppendStats.UnPatch()
+	mockCommit := mockey.Mock(packed.CommitManifestUpdates).To(func(
+		inputManifestPath string, _ *indexpb.StorageConfig, _ *packed.ManifestUpdates,
+	) (string, error) {
+		basePath, _, err := packed.UnmarshalManifestPath(inputManifestPath)
+		if err != nil {
+			return "", err
+		}
+		return packed.MarshalManifestPath(basePath, 2), nil
+	}).Build()
+	defer mockCommit.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.ErrorIs(err, packed.ErrLoonPermanent)
+	s.Nil(segs)
+	s.Equal(int32(2), writes.Load(), "in-flight healthy writer must finish streaming instead of aborting mid-upload")
+	s.Equal(int32(1), closeCalls.Load(), "in-flight healthy writer must reach Close so started uploads finalize into GC-visible objects")
+	s.Equal(int64(9606), task.nextAllocID, "no fresh retry IDs should be allocated")
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_SubmittedUnstartedWorkerExitsOnPhaseCancel() {
+	defer s.setFastSegmentManifestRetry(time.Millisecond)()
+
+	task := s.newFunctionRefreshTask(9700, 9720)
+	task.req.TargetRowsPerSegment = 100
+	fragments := []packed.Fragment{
+		{FilePath: "s3://bucket/data/seg1.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+		{FilePath: "s3://bucket/data/seg2.parquet", StartRow: 0, EndRow: 100, RowCount: 100},
+	}
+
+	var workerEntered atomic.Int32
+	var worker2ExitedPreHandler atomic.Bool
+	worker2PausedBeforeBody := make(chan struct{})
+	releaseWorker2 := make(chan struct{})
+
+	var origNewPool func(int, ...conc.PoolOption) *conc.Pool[manifestBuildResult]
+	mockPool := mockey.MockGeneric(conc.NewPool[manifestBuildResult]).
+		Origin(&origNewPool).
+		To(func(cap int, opts ...conc.PoolOption) *conc.Pool[manifestBuildResult] {
+			opts = append(opts, conc.WithPreHandler(func() {
+				if workerEntered.Add(1) == 2 {
+					close(worker2PausedBeforeBody)
+					<-releaseWorker2
+					worker2ExitedPreHandler.Store(true)
+				}
+			}))
+			return origNewPool(cap, opts...)
+		}).Build()
+	defer mockPool.UnPatch()
+
+	var watchOnce sync.Once
+	var origRetry func(*RefreshExternalCollectionTask, context.Context, context.Context, int64, []packed.Fragment, func() (int64, bool)) (int64, string, error)
+	mockRetry := mockey.Mock((*RefreshExternalCollectionTask).createSegmentManifestWithRetry).
+		Origin(&origRetry).
+		To(func(t *RefreshExternalCollectionTask, attemptCtx, retryCtx context.Context, segID int64, frags []packed.Fragment, alloc func() (int64, bool)) (int64, string, error) {
+			watchOnce.Do(func() {
+				go func() {
+					<-retryCtx.Done()
+					close(releaseWorker2)
+				}()
+			})
+			return origRetry(t, attemptCtx, retryCtx, segID, frags, alloc)
+		}).Build()
+	defer mockRetry.UnPatch()
+
+	var execCalls atomic.Int32
+	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+	) (string, error) {
+		execCalls.Add(1)
+		<-worker2PausedBeforeBody
+		return "", merr.Wrap(packed.ErrLoonPermanent, "access denied")
+	}).Build()
+	defer mockExec.UnPatch()
+
+	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
+	s.ErrorIs(err, packed.ErrLoonPermanent, "must preserve the real terminal error over queued worker cancellation")
+	s.Nil(segs)
+	s.True(worker2ExitedPreHandler.Load(), "must wait for all submitted workers to exit")
+	s.Equal(int32(1), execCalls.Load(), "submitted-but-unstarted worker must exit at phase2Ctx.Err() without building")
+	s.Equal(int64(9704), task.nextAllocID, "must not allocate any fresh segment IDs")
+}
+
+func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_ContextCanceledAtCallbackEntry() {
+	defer s.setFastSegmentManifestRetry(time.Millisecond)()
+
+	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
+
+	s.Run("canceled at attempt 1 callback entry", func() {
+		task := s.newFunctionRefreshTask(9800, 9810)
+		retryCtx, cancelRetry := context.WithCancel(context.Background())
+		defer cancelRetry()
+
+		var ensureCalls atomic.Int32
+		var origEnsure func(context.Context) error
+		mockEnsure := mockey.Mock(ensureContext).Origin(&origEnsure).To(func(ctx context.Context) error {
+			if ensureCalls.Add(1) == 1 {
+				cancelRetry()
+			}
+			return origEnsure(ctx)
+		}).Build()
+		defer mockEnsure.UnPatch()
+
+		var execCalls atomic.Int32
+		mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+			_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+			_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+		) (string, error) {
+			execCalls.Add(1)
+			return "", nil
+		}).Build()
+		defer mockExec.UnPatch()
+
+		var allocCalls atomic.Int32
+		segID, manifestPath, err := task.createSegmentManifestWithRetry(
+			context.Background(), retryCtx, 9800, fragments,
+			func() (int64, bool) {
+				allocCalls.Add(1)
+				return 9802, true
+			},
+		)
+		s.ErrorIs(err, context.Canceled)
+		s.Empty(manifestPath)
+		s.Equal(int64(9800), segID)
+		s.Equal(int32(0), execCalls.Load())
+		s.Equal(int32(0), allocCalls.Load())
+	})
+
+	s.Run("canceled at attempt 2 callback entry before allocating fresh ID", func() {
+		task := s.newFunctionRefreshTask(9810, 9820)
+		retryCtx, cancelRetry := context.WithCancel(context.Background())
+		defer cancelRetry()
+
+		var ensureCalls atomic.Int32
+		var origEnsure func(context.Context) error
+		mockEnsure := mockey.Mock(ensureContext).Origin(&origEnsure).To(func(ctx context.Context) error {
+			if ensureCalls.Add(1) == 2 {
+				cancelRetry()
+			}
+			return origEnsure(ctx)
+		}).Build()
+		defer mockEnsure.UnPatch()
+
+		var execCalls atomic.Int32
+		mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
+			_ context.Context, _ *schemapb.CollectionSchema, _ []packed.Fragment, _ string,
+			_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
+		) (string, error) {
+			execCalls.Add(1)
+			return "", merr.Wrap(packed.ErrLoonTransient, "close output writer")
+		}).Build()
+		defer mockExec.UnPatch()
+
+		var allocCalls atomic.Int32
+		segID, manifestPath, err := task.createSegmentManifestWithRetry(
+			context.Background(), retryCtx, 9810, fragments,
+			func() (int64, bool) {
+				allocCalls.Add(1)
+				return 9812, true
+			},
+		)
+		s.ErrorIs(err, context.Canceled)
+		s.Empty(manifestPath)
+		s.Equal(int64(9810), segID)
+		s.Equal(int32(1), execCalls.Load(), "attempt 2 must not rebuild after callback-entry cancellation")
+		s.Equal(int32(0), allocCalls.Load(), "callback-entry cancellation must happen before allocating a fresh ID")
 	})
 }
