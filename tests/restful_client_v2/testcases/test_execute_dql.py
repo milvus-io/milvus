@@ -556,17 +556,20 @@ class TestExecuteDQLValidation:
                     assert [hit["distance"] for hit in hits] == pytest.approx([1, 0, 1, 0])
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_mixed_aggregation(self, endpoint, token, default_targets):
+    @pytest.mark.parametrize("allow_int64", ["true", "false"])
+    def test_mixed_aggregation(self, endpoint, token, default_targets, allow_int64):
         """F06. Isolate aggregation conflicts.
         1. Mix two invalid aggregations with valid aggregated and ordinary searches.
-        2. Check both errors and one marker bucket per query with a single score-1 hit for ID 21 or 22.
+        2. Check both errors, one marker bucket per query and two ordinary hits per query.
         """
         _, other = default_targets
-        valid = search_request(other, limit=1)
-        agg = {**valid, "searchAggregation": {"fields": ["marker"], "size": 1, "topHits": {"size": 1}}}
+        valid = search_request(other, limit=2)
+        agg = {**valid, "limit": 1, "searchAggregation": {"fields": ["marker"], "size": 1, "topHits": {"size": 1}}}
         by_id = {k: v for k, v in agg.items() if k != "data"}
         by_id["ids"] = [21]
-        result = run_batch(endpoint, token, [agg, by_id, {**agg, "offset": 1}, valid])
+        headers = {"Accept-Type-Allow-Int64": allow_int64}
+        as_json = int if allow_int64 == "true" else str
+        result = run_batch(endpoint, token, [agg, by_id, {**agg, "offset": 1}, valid], **headers)
         assert_error(result[1], 1100, "ids", "searchAggregation")
         assert_error(result[2], 1100, "offset", "searchAggregation")
         aggregated = result[0]["search"]
@@ -577,15 +580,20 @@ class TestExecuteDQLValidation:
             (bucket,) = group["buckets"]
             (key,) = bucket["key"]
             assert key["fieldName"] == "marker"
-            assert int64_value(key["value"]) == FIRST_MARKER[21] + i
-            assert int64_value(bucket["count"]) == 1
             (hit,) = bucket["hits"]
-            assert int64_value(hit["id"]) == 21 + i
-            assert int64_value(hit["marker"]) == FIRST_MARKER[21] + i
+            assert set(hit) == {"id", "marker", "distance"}
+            marker = FIRST_MARKER[21] + i
+            for actual, expected in (
+                (key["value"], marker),
+                (bucket["count"], 1),
+                (hit["id"], 21 + i),
+                (hit["marker"], marker),
+            ):
+                assert type(actual) is as_json and actual == as_json(expected)
             assert hit["distance"] == pytest.approx(1.0)
         plain = result[3]["search"]
         assert "aggTopks" not in plain
-        assert_hits(plain, 21, [0, 1], [1, 1], [1, 1])
+        assert_hits(plain, 21, [0, 1, 1, 0], [2, 2], [1, 0, 1, 0], as_json=as_json)
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_write_and_projection_round_trip(self, endpoint, token, request):
@@ -637,7 +645,7 @@ class TestExecuteDQLValidation:
                 "id": 8,
                 "vector": [0.0, 1.0],
                 "title": "faq",
-                "source": "faq",
+                "source": "manual",
                 "parts": [{"position": 2}, {"position": 3}],
             },
         ]

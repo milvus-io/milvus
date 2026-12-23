@@ -372,15 +372,15 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 		requireExecuteDQLSuccess(t, resp, err, len(requests))
 		for i, item := range resp.Results[:len(batch.Requests)] {
 			want := response.Results[i]
-			require.NotNil(t, item.GetStatus())
-			require.Equal(t, want.GetStatus().GetCode(), item.GetStatus().GetCode(), "item %d", i)
-			if merr.Ok(item.GetStatus()) {
-				require.NotNil(t, item.GetSearch().GetStatus(), "item %d", i)
-				require.NoError(t, merr.Error(item.GetSearch().GetStatus()), "item %d", i)
-				require.True(t, proto.Equal(want.GetSearch().GetResults(), item.GetSearch().GetResults()), "item %d", i)
-			} else {
+			// A legacy error may have Code == 0. Select the checks from the known
+			// result so an unexpected failure cannot skip the success assertions.
+			if !merr.Ok(want.GetStatus()) {
+				require.ErrorIs(t, merr.Error(item.GetStatus()), merr.ErrCollectionNotFound, "item %d", i)
 				require.Nil(t, item.GetResult(), "item %d", i)
+				continue
 			}
+			data := requireExecuteDQLSearchData(t, item)
+			require.True(t, proto.Equal(want.GetSearch().GetResults(), data), "item %d", i)
 		}
 		for i, item := range resp.Results[len(batch.Requests):tailStart] {
 			requireExecuteDQLTopOneScore(t, item, []int64{101}, []float32{float32(i+1) / 32})

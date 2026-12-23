@@ -6,7 +6,6 @@ import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from functools import cache
 from uuid import uuid4
 
 import grpc
@@ -80,6 +79,96 @@ def loopback_server(service):
             yield f"http://127.0.0.1:{port}"
         finally:
             server.stop(None).wait()
+
+
+@pytest_asyncio.fixture
+async def recording_client(client_kind):
+    """Expose schema lookups and actual batch dispatch during client-side preparation."""
+    calls, lookups = [], []
+
+    class Service(milvus_pb2_grpc.MilvusServiceServicer):
+        def Connect(self, request, context):
+            return milvus_pb2.ConnectResponse(identifier=1)
+
+        def DescribeCollection(self, request, context):
+            lookups.append(request.collection_name)
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "unexpected schema lookup")
+
+        def ExecuteDQL(self, request, context):
+            calls.append(request)
+            data = schema_pb2.SearchResultData(
+                num_queries=1,
+                top_k=2,
+                topks=[2],
+                scores=[0.04, 0.64],
+                ids=schema_pb2.IDs(int_id=schema_pb2.LongArray(data=[1000, 1001])),
+            )
+            item = milvus_pb2.DQLResult(search=milvus_pb2.SearchResults(results=data))
+            return milvus_pb2.ExecuteDQLResponse(results=[item] * len(request.requests))
+
+    client_type = MilvusClient if client_kind == "sync" else AsyncMilvusClient
+    with loopback_server(Service()) as uri:
+        client = client_type(uri=uri, dedicated=True)
+        try:
+            yield client, calls, lookups
+        finally:
+            await resolve(client.close())
+
+
+@pytest.mark.tags(CaseLabel.L1)
+@pytest.mark.asyncio
+async def test_unsupported_request_types(recording_client):
+    """S02/N04/N07. Reject invalid batches before dispatch.
+    1. Exercise unsupported request types and conflicting batch options.
+    2. Check the exception type and cause, then reuse the original valid request twice.
+    """
+    api, calls, lookups = recording_client
+    docs = "docs"
+    valid = search(docs)
+    ann = AnnSearchRequest(data=[[0.2, 0.0]], anns_field="v", param={}, limit=1)
+    missing_input = pymilvus.SearchRequest(docs, anns_field="v")
+    for bad, reason in (
+        ([], "reqs.*empty"),
+        ("text", "reqs.*str"),
+        ((i for i in [valid]), "reqs.*generator"),
+        ([valid, {}], r"reqs\[1\].*dict"),
+        ([valid, ann], r"reqs\[1\].*AnnSearchRequest"),
+        ([valid, missing_input, valid], "ids.*data"),
+    ):
+        with pytest.raises(ParamError, match=reason):
+            await execute(api, bad)
+        assert not calls and not lookups, reason
+    with pytest.raises(TypeError, match="positional"):
+        await execute(api, [valid], 2)
+    assert not calls and not lookups
+    with pytest.raises(ParamError, match="db_name"):
+        await execute(api, [valid], db_name="default")
+    assert not calls and not lookups
+    assert [ids(item) for item in await execute(api, [valid, valid])] == [[[1000, 1001]]] * 2
+    (batch,) = calls
+    assert [item.search.collection_name for item in batch.requests] == [docs, docs]
+
+
+@pytest.mark.tags(CaseLabel.L2)
+@pytest.mark.asyncio
+async def test_explicit_schema_encoding(recording_client):
+    """S03. Encode raw FP16 bytes without fetching a collection schema.
+    1. Send a single request with a fresh name and an explicit FP16 schema.
+    2. Check that only ExecuteDQL ran and that its placeholder retained the type and bytes.
+    """
+    api, calls, lookups = recording_client
+    name = resource_name("execute_dql_alias")
+    vector = np.array([0.2, 0], dtype=np.float16).tobytes()
+    schema = {"fields": [{"name": "v", "type": DataType.FLOAT16_VECTOR, "params": {"dim": 2}}]}
+    (item,) = await execute(api, [search(name, data=[vector], schema=schema)])
+    assert ids(item) == [[1000, 1001]]
+    assert not lookups
+    (batch,) = calls
+    (entry,) = batch.requests
+    assert entry.search.collection_name == name
+    (placeholder,) = common_pb2.PlaceholderGroup.FromString(entry.search.placeholder_group).placeholders
+    assert placeholder.type == common_pb2.PlaceholderType.Float16Vector
+    assert list(placeholder.values) == [vector]
 
 
 @pytest.mark.tags(CaseLabel.L2)
@@ -320,26 +409,50 @@ def create_target(request, client, name, start, *, sealed=True, vector_type=Data
     client.load_collection(name)
 
 
+def sealed_segments(client, name):
+    """Count each loaded sealed segment once across replicas."""
+    return {s.segment_id: s.num_rows for s in client.list_loaded_segments(name) if s.state_name == "Sealed"}
+
+
 def wait_for_sealed(client, name, expected):
-    """Check loaded rows after handoff without counting replicas more than once."""
+    """Wait for handoff of freshly flushed rows."""
     deadline = time.monotonic() + 60
     while True:
-        loaded = {s.segment_id: s.num_rows for s in client.list_loaded_segments(name) if s.state_name == "Sealed"}
-        if sum(loaded.values()) == expected:
+        loaded = sealed_segments(client, name)
+        count = sum(loaded.values())
+        if count == expected:
             log.info(f"ExecuteDQL {name} sealed segments {loaded}")
             return
-        if time.monotonic() >= deadline or not expected:
+        if time.monotonic() >= deadline or count > expected:
             pytest.fail(f"{name}: expected {expected} sealed rows, loaded {loaded}")
         time.sleep(0.5)
 
 
+def cache_by_segment_state(create, clients, base_rows):
+    """Reuse read-only collections across randomized test order, checking for external flushes."""
+    names = {}
+
+    def get(state):
+        name = names.get(state)
+        if name is not None and state != "sealed":
+            # Another suite can flush all databases. If any growing rows became
+            # sealed, retire the entire same-name pair before reusing this state.
+            expected = 0 if state == "growing" else base_rows
+            if any(sum(sealed_segments(client, name).values()) > expected for client in clients):
+                for client in clients:
+                    client.drop_collection(name)
+                del names[state]
+        if state not in names:
+            names[state] = create(state)
+        return names[state]
+
+    return get
+
+
 @pytest.fixture(scope="module")
 def read_only_targets(request, clients):
-    main, other, db = clients
+    main, other, _ = clients
 
-    # Parametrized fixtures retain only their current value. Random ordering can
-    # revisit each state many times, so keep one pair per state until module teardown.
-    @cache
     def create(state):
         name = resource_name("execute_dql_" + state)
         for client, start in [(main, 1000), (other, 2000)]:
@@ -357,29 +470,26 @@ def read_only_targets(request, clients):
                     cohort=0,
                 )
                 client.insert(name, [sentinel_row])
-        return name
-
-    def get(state):
-        name = create(state)
-        for client, start in [(main, 1000), (other, 2000)]:
             wait_for_sealed(client, name, 0 if state == "growing" else 256)
             if state != "sealed":
                 sentinel = start if state == "growing" else start + 300
                 assert client.query(name, filter=f"id == {sentinel}", output_fields=["id"]) == [{"id": sentinel}]
                 assert not client.query(name, filter=f"id == {sentinel}", ignore_growing=True)
-        return name, db, state
+        return name
 
-    return get
+    return cache_by_segment_state(create, (main, other), base_rows=256)
 
 
-@pytest.fixture(scope="module", params=["growing", "sealed", "mixed"])
-def targets(request, read_only_targets):
-    return read_only_targets(request.param)
+@pytest.fixture(params=["growing", "sealed", "mixed"])
+def targets(request, clients, read_only_targets):
+    # Check the cached state for every case, even for consecutive identical parameters.
+    state = request.param
+    return read_only_targets(state), clients[2], state
 
 
 @pytest.fixture(scope="module")
 def docs(read_only_targets):
-    return read_only_targets("sealed")[0]
+    return read_only_targets("sealed")
 
 
 @pytest.fixture(params=["sync", "async"])
@@ -427,7 +537,6 @@ def segment_matrix(core_level):
             for kind in ("sync", "async")
         ],
         indirect=["targets"],
-        scope="module",
     )
 
 
@@ -484,7 +593,6 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
             pytest.param("mixed", marks=pytest.mark.tags(CaseLabel.L2)),
         ],
         indirect=True,
-        scope="module",
     )
     async def test_independent_parameters(self, api, targets):
         """F01. Keep search parameters local to each item.
@@ -771,8 +879,10 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         1. Send 10 and 100 distinct exact matches around two queries on an empty collection.
         2. Check each ID, zero distance, both empty groups and the projected fields on each side.
         """
-        first = [[float(i), 0.0] for i in range(10)]
-        last = [[float(i), 0.0] for i in range(199, 99, -1)]
+        # SearchRequest retains its input lists. Keep the oracle independent of any SDK mutation.
+        first_keys, last_keys = range(10), range(199, 99, -1)
+        first = [[float(i), 0.0] for i in first_keys]
+        last = [[float(i), 0.0] for i in last_keys]
         full, empty, limited = await execute(
             api,
             [
@@ -781,18 +891,19 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
                 search(docs, data=last, limit=1, output_fields=["tag"]),
             ],
         )
+        assert [len(item.unwrap()) for item in (full, empty, limited)] == [10, 2, 100]
         assert ids(empty) == [[], []]
-        for item, vectors in [(full, first), (limited, last)]:
-            for group, vector in zip(item.unwrap(), vectors, strict=True):
+        for item, vectors, keys in [(full, first, first_keys), (limited, last, last_keys)]:
+            assert vectors == [[float(i), 0.0] for i in keys]
+            for group, i in zip(item.unwrap(), keys, strict=True):
                 (hit,) = group
-                i = int(vector[0])
                 assert hit["id"] == 1000 + i
                 assert hit["distance"] == 0
                 expected = {"tag": i % 2}
                 if item is full:
                     expected.update(
                         id=1000 + i,
-                        v=vector,
+                        v=[float(i), 0.0],
                         title=f"title{i}" if i % 2 else None,
                         meta={"row": i},
                         labels=[i, i + 1],
@@ -841,32 +952,6 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         for item in expired:
             assert_failed(item, 10001, "deadline")
         assert [ids(item) for item in await execute(api, requests, timeout=30)] == expected
-
-    @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.asyncio
-    async def test_unsupported_request_types(self, api, docs):
-        """S02/N04/N07. Reject invalid batches before dispatch.
-        1. Exercise unsupported request types and conflicting batch options.
-        2. Check the exception type and cause, then reuse the original valid request twice.
-        """
-        valid = search(docs)
-        ann = AnnSearchRequest(data=[[0.2, 0.0]], anns_field="v", param={}, limit=1)
-        missing_input = pymilvus.SearchRequest(docs, anns_field="v")
-        for bad, reason in (
-            ([], "reqs.*empty"),
-            ("text", "reqs.*str"),
-            ((i for i in [valid]), "reqs.*generator"),
-            ([valid, {}], r"reqs\[1\].*dict"),
-            ([valid, ann], r"reqs\[1\].*AnnSearchRequest"),
-            ([valid, missing_input, valid], "ids.*data"),
-        ):
-            with pytest.raises(ParamError, match=reason):
-                await execute(api, bad)
-        with pytest.raises(TypeError, match="positional"):
-            await execute(api, [valid], 2)
-        with pytest.raises(ParamError, match="db_name"):
-            await execute(api, [valid], db_name="default")
-        assert [ids(item) for item in await execute(api, [valid, valid])] == [[[1000, 1001]]] * 2
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.asyncio
@@ -1234,9 +1319,17 @@ class TestExecuteDQLSharedIndexes(TestMilvusClientV2Base):
     skip_global_role_cleanup = True
 
     @pytest.fixture(scope="module")
-    def text_target(self, request, clients, targets):
-        client = clients[0]
-        _, _, state = targets
+    def text_targets(self, request, clients):
+        def create(state):
+            return self._create_text_target(request, clients[0], state)
+
+        return cache_by_segment_state(create, (clients[0],), base_rows=4096)
+
+    @pytest.fixture
+    def text_target(self, targets, text_targets):
+        return text_targets(targets[2])
+
+    def _create_text_target(self, request, client, state):
         name = resource_name("execute_dql_text")
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
