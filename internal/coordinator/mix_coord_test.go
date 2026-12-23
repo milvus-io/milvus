@@ -178,7 +178,9 @@ func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {
 		rootcoordServer:  &rootcoord.Core{},
 		session:          &sessionutil.Session{},
 	}
+	checks := 0
 	checkAbnormal := func() {
+		checks++
 		states, err := core.GetComponentStates(t.Context(), &milvuspb.GetComponentStatesRequest{})
 		require.NoError(t, err)
 		assert.Equal(t, commonpb.StateCode_Abnormal, states.GetState().GetStateCode())
@@ -196,12 +198,14 @@ func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {
 
 	core.UpdateStateCode(commonpb.StateCode_Healthy)
 	core.GracefulStop()
+	require.Equal(t, 1, checks)
 	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
 
 	core.UpdateStateCode(commonpb.StateCode_Healthy)
 	// Stop must mark the component unhealthy before it reaches GracefulStop.
 	core.posixCleanupCancel = checkAbnormal
 	require.NoError(t, core.Stop())
+	require.Equal(t, 2, checks)
 	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
 }
 

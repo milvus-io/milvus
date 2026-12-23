@@ -18,29 +18,31 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-const defaultDumpPprofTimeout = 3 * time.Second
+const dumpPprofTimeout = 3 * time.Second
 
 var (
 	errStopTimeout   = errors.New("stop timeout")
-	dumpPprofTimeout = defaultDumpPprofTimeout
 	dumpPprofRunning atomic.Bool
 	forceExit        = os.Exit
 )
 
-// exitWhenStopTimeout forces an exit only if stop is still pending after diagnostics.
 func exitWhenStopTimeout(stop func() error, timeout time.Duration) error {
-	future, err := stopWithTimeout(stop, timeout)
-	if !errors.Is(err, errStopTimeout) {
-		return err
+	future := conc.Go(func() (struct{}, error) {
+		return struct{}{}, stop()
+	})
+	if stopped, _ := waitForStop(future, timeout, nil); stopped {
+		return merr.Wrap(future.Err(), "failed to stop component")
 	}
 
 	start := time.Now()
-	stopped, dumpCompleted := waitForStop(future, dumpPprofTimeout, startDumpPprofAsync())
+	dumpDone := startDumpPprofAsync()
+	stopped, dumpCompleted := waitForStop(future, dumpPprofTimeout, dumpDone)
 	if stopped {
 		stopErr := future.Err()
 		mlog.Info(context.TODO(), "stop finished during timeout diagnostics",
 			mlog.FieldComponent(paramtable.GetRole()),
 			mlog.Duration("cost", time.Since(start)),
+			mlog.Bool("dumpStarted", dumpDone != nil),
 			mlog.Err(stopErr))
 		return merr.Wrap(stopErr, "failed to stop component")
 	}
@@ -48,22 +50,13 @@ func exitWhenStopTimeout(stop func() error, timeout time.Duration) error {
 	mlog.Info(context.TODO(), "stop progress timeout, force exit",
 		mlog.FieldComponent(paramtable.GetRole()),
 		mlog.Duration("cost", time.Since(start)),
+		mlog.Bool("dumpStarted", dumpDone != nil),
 		mlog.Bool("dumpCompleted", dumpCompleted),
-		mlog.Err(err))
+		mlog.Err(errStopTimeout))
 	sessionutil.RevokeLeasesBeforeExit(time.Second)
 	mlog.Cleanup()
 	forceExit(1)
-	return err
-}
-
-func stopWithTimeout(stop func() error, timeout time.Duration) (*conc.Future[struct{}], error) {
-	future := conc.Go(func() (struct{}, error) {
-		return struct{}{}, stop()
-	})
-	if stopped, _ := waitForStop(future, timeout, nil); !stopped {
-		return future, errStopTimeout
-	}
-	return future, merr.Wrap(future.Err(), "failed to stop component")
+	return errStopTimeout
 }
 
 func waitForStop(future *conc.Future[struct{}], timeout time.Duration, dumpDone <-chan struct{}) (stopped, dumpCompleted bool) {
