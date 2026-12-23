@@ -47,13 +47,6 @@ var (
 // for the StorageV3 manifest retry policy.
 var ErrLoonCommitRetryable = errors.New("loon transaction commit retryable")
 
-// ErrLoonNoSuchUpload marks an AwsErrorNoSuchUpload (code 101) failure where
-// the remote multipart upload ID is already gone (completed, aborted, or
-// expired), so rebuilding under a fresh path cannot multiply unfinished
-// multipart uploads. Matched by both standard library errors.Is and
-// cockroachdb/errors.Is while keeping ErrLoonTransient in the unwrap chain.
-var ErrLoonNoSuchUpload = errors.New("loon aws no such upload")
-
 var loonErrCodeAwsNoSuchUpload = int32(C.loon_errcode_aws_no_such_upload)
 
 type noSuchUploadError struct {
@@ -62,8 +55,14 @@ type noSuchUploadError struct {
 
 func (e noSuchUploadError) Error() string { return e.err.Error() }
 func (e noSuchUploadError) Unwrap() error { return e.err }
-func (e noSuchUploadError) Is(target error) bool {
-	return target == ErrLoonNoSuchUpload
+
+// IsNoSuchUpload reports whether err wraps an AwsErrorNoSuchUpload (code 101)
+// failure where the remote multipart upload ID is already gone (completed,
+// aborted, or expired), so rebuilding under a fresh path cannot multiply
+// unfinished multipart uploads.
+func IsNoSuchUpload(err error) bool {
+	var target noSuchUploadError
+	return errors.As(err, &target)
 }
 
 // Property keys exported by milvus-storage/ffi_c.h.

@@ -5143,10 +5143,11 @@ func (s *RefreshExternalCollectionTaskSuite) TestIsRetryableSegmentManifestErr()
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	noSuchUploadErr := merr.Wrap(
-		merr.Wrapf(packed.ErrLoonNoSuchUpload, "FFI operation failed (code=101): ERROR: AwsErrorNoSuchUpload"),
-		"close output writer",
-	)
+	rawNoSuchUploadErr := packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload")
+	s.True(packed.IsNoSuchUpload(rawNoSuchUploadErr))
+	s.ErrorIs(rawNoSuchUploadErr, packed.ErrLoonTransient)
+
+	noSuchUploadErr := merr.Wrap(rawNoSuchUploadErr, "close output writer")
 	service503Err := merr.Wrap(
 		merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=110): ERROR: StorageTransientService 503"),
 		"close output writer",
@@ -5169,7 +5170,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestIsRetryableSegmentManifestErr()
 	s.False(isRetryableSegmentManifestErr(context.Background(), merr.Wrap(merr.ErrIoTooManyRequests, "throttled")))
 	s.False(isRetryableSegmentManifestErr(context.Background(), merr.Wrap(merr.ErrIoUnexpectEOF, "read interrupted")))
 	s.True(isRetryableSegmentManifestErr(context.Background(), noSuchUploadErr))
-	s.True(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrStorage(packed.ErrLoonNoSuchUpload, "commit manifest")))
+	s.True(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrStorage(rawNoSuchUploadErr, "commit manifest")))
 }
 
 func (s *RefreshExternalCollectionTaskSuite) setFastSegmentManifestRetry(sleep time.Duration) func() {
@@ -5259,10 +5260,14 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	}).Build()
 	defer mockNewWriter.UnPatch()
 
+	noSuchUploadErr := packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload")
+	s.True(packed.IsNoSuchUpload(noSuchUploadErr))
+	s.ErrorIs(noSuchUploadErr, packed.ErrLoonTransient)
+
 	var closeCalls atomic.Int32
 	mockClose := mockey.Mock((*packed.FFIPackedWriter).Close).To(func(w *packed.FFIPackedWriter) (packed.WriterOutput, error) {
 		if closeCalls.Add(1) == 1 {
-			return nil, merr.Wrapf(packed.ErrLoonNoSuchUpload, "FFI operation failed (code=101): ERROR: AwsErrorNoSuchUpload")
+			return nil, noSuchUploadErr
 		}
 		return new(packed.ColumnGroups), nil
 	}).Build()
@@ -5340,7 +5345,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	) (string, error) {
 		seenBasePaths = append(seenBasePaths, basePath)
 		if len(seenBasePaths) == 1 {
-			return "", merr.WrapErrStorage(packed.ErrLoonNoSuchUpload, "loon_transaction_commit failed")
+			return "", merr.WrapErrStorage(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "loon_transaction_commit failed")
 		}
 		return packed.MarshalManifestPath(basePath, 1), nil
 	}).Build()
@@ -5418,7 +5423,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	) (string, error) {
 		seenSegIDs = append(seenSegIDs, segmentID)
 		return "", merr.Wrap(
-			merr.Wrapf(packed.ErrLoonNoSuchUpload, "FFI operation failed (code=101): ERROR: AwsErrorNoSuchUpload"),
+			packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"),
 			"close output writer",
 		)
 	}).Build()
@@ -5426,7 +5431,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 
 	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
 	s.Error(err)
-	s.ErrorIs(err, packed.ErrLoonNoSuchUpload)
+	s.True(packed.IsNoSuchUpload(err))
+	s.ErrorIs(err, packed.ErrLoonTransient)
 	s.Nil(segs)
 	s.Equal([]int64{3000, 3002, 3003}, seenSegIDs)
 	s.Equal(int64(3004), task.nextAllocID)
@@ -5445,13 +5451,14 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_PreA
 		_ *indexpb.StorageConfig, _ int64, segmentID int64, _ string, _ string,
 	) (string, error) {
 		seenSegIDs = append(seenSegIDs, segmentID)
-		return "", merr.Wrap(packed.ErrLoonNoSuchUpload, "close output writer")
+		return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
 	}).Build()
 	defer mockExec.UnPatch()
 
 	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
 	s.Error(err)
-	s.ErrorIs(err, packed.ErrLoonNoSuchUpload)
+	s.True(packed.IsNoSuchUpload(err))
+	s.ErrorIs(err, packed.ErrLoonTransient)
 	s.Nil(segs)
 	s.Equal([]int64{5000}, seenSegIDs)
 	s.Equal(int64(5002), task.nextAllocID)
@@ -5476,7 +5483,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Cont
 			time.Sleep(10 * time.Millisecond)
 			cancel()
 		}()
-		return "", merr.Wrap(packed.ErrLoonNoSuchUpload, "close output writer")
+		return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
 	}).Build()
 	defer mockExec.UnPatch()
 
@@ -5510,7 +5517,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Conc
 		attempt := attemptsByFile[frags[0].FilePath]
 		mu.Unlock()
 		if attempt == 1 {
-			return "", merr.Wrap(packed.ErrLoonNoSuchUpload, "close output writer")
+			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
 		}
 		return packed.MarshalManifestPath(basePath, 2), nil
 	}).Build()
@@ -5552,7 +5559,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Perm
 			if transientCalls.Add(1) == 1 {
 				close(transientEntered)
 			}
-			return "", merr.Wrap(packed.ErrLoonNoSuchUpload, "close output writer")
+			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
 		}
 		<-transientEntered
 		return "", merr.Wrap(packed.ErrLoonPermanent, "access denied")
@@ -5583,7 +5590,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	) (string, error) {
 		seenSegIDs = append(seenSegIDs, segmentID)
 		if len(seenSegIDs) == 1 {
-			return "", merr.Wrap(packed.ErrLoonNoSuchUpload, "close output writer")
+			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
 		}
 		return "", merr.Wrap(context.DeadlineExceeded, "text embedding")
 	}).Build()
@@ -5813,8 +5820,20 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Subm
 
 	var workerEntered atomic.Int32
 	var worker2ExitedPreHandler atomic.Bool
+	var waitTimedOut atomic.Bool
 	worker2PausedBeforeBody := make(chan struct{})
 	releaseWorker2 := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseQueuedWorker := func() {
+		releaseOnce.Do(func() {
+			close(releaseWorker2)
+		})
+	}
+	testDone := make(chan struct{})
+	defer func() {
+		releaseQueuedWorker()
+		close(testDone)
+	}()
 
 	var origNewPool func(int, ...conc.PoolOption) *conc.Pool[manifestBuildResult]
 	mockPool := mockey.MockGeneric(conc.NewPool[manifestBuildResult]).
@@ -5823,7 +5842,11 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Subm
 			opts = append(opts, conc.WithPreHandler(func() {
 				if workerEntered.Add(1) == 2 {
 					close(worker2PausedBeforeBody)
-					<-releaseWorker2
+					select {
+					case <-releaseWorker2:
+					case <-time.After(5 * time.Second):
+						waitTimedOut.Store(true)
+					}
 					worker2ExitedPreHandler.Store(true)
 				}
 			}))
@@ -5838,8 +5861,15 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Subm
 		To(func(t *RefreshExternalCollectionTask, attemptCtx, retryCtx context.Context, segID int64, frags []packed.Fragment, alloc func() (int64, bool)) (int64, string, error) {
 			watchOnce.Do(func() {
 				go func() {
-					<-retryCtx.Done()
-					close(releaseWorker2)
+					select {
+					case <-retryCtx.Done():
+						releaseQueuedWorker()
+					case <-testDone:
+						releaseQueuedWorker()
+					case <-time.After(5 * time.Second):
+						waitTimedOut.Store(true)
+						releaseQueuedWorker()
+					}
 				}()
 			})
 			return origRetry(t, attemptCtx, retryCtx, segID, frags, alloc)
@@ -5852,7 +5882,11 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Subm
 		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
 	) (string, error) {
 		execCalls.Add(1)
-		<-worker2PausedBeforeBody
+		select {
+		case <-worker2PausedBeforeBody:
+		case <-time.After(5 * time.Second):
+			waitTimedOut.Store(true)
+		}
 		return "", merr.Wrap(packed.ErrLoonPermanent, "access denied")
 	}).Build()
 	defer mockExec.UnPatch()
@@ -5860,6 +5894,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Subm
 	segs, err := task.balanceFragmentsToSegments(context.Background(), fragments)
 	s.ErrorIs(err, packed.ErrLoonPermanent, "must preserve the real terminal error over queued worker cancellation")
 	s.Nil(segs)
+	s.False(waitTimedOut.Load(), "phase2 cancellation must release queued worker without timing out")
 	s.True(worker2ExitedPreHandler.Load(), "must wait for all submitted workers to exit")
 	s.Equal(int32(1), execCalls.Load(), "submitted-but-unstarted worker must exit at phase2Ctx.Err() without building")
 	s.Equal(int64(9704), task.nextAllocID, "must not allocate any fresh segment IDs")
@@ -5931,7 +5966,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_
 			_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
 		) (string, error) {
 			execCalls.Add(1)
-			return "", merr.Wrap(packed.ErrLoonNoSuchUpload, "close output writer")
+			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
 		}).Build()
 		defer mockExec.UnPatch()
 

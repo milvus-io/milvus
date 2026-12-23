@@ -105,7 +105,7 @@ func isRetryableSegmentManifestErr(ctx context.Context, err error) bool {
 	// are not retried because milvus-storage's SDK/GCS CustomOutputStream does
 	// not abort unfinished multipart uploads on error/destroy, so retrying
 	// could multiply un-aborted uploads invisible to object GC.
-	return errors.Is(err, packed.ErrLoonNoSuchUpload)
+	return packed.IsNoSuchUpload(err)
 }
 
 func ensureContext(ctx context.Context) error {
