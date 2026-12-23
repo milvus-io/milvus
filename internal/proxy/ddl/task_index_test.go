@@ -2711,7 +2711,28 @@ func newPrimaryKeyIndexTask(t *testing.T, field *schemapb.FieldSchema, extra ...
 			Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateIndex},
 			CollectionName: "pk_index_test",
 			FieldName:      field.GetName(),
-			ExtraParams:    append([]*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexPrimaryKey}}, extra...),
+			ExtraParams: append([]*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			}, extra...),
+		},
+	}
+}
+
+func newCustomIndexTask(t *testing.T, field *schemapb.FieldSchema, extra ...*commonpb.KeyValuePair) *CreateIndexTask {
+	schema := &schemapb.CollectionSchema{Name: "pk_index_test", Fields: []*schemapb.FieldSchema{field}}
+	mockCache := NewMockCache(t)
+	mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil).Maybe()
+	mockCache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Return(mustNewSchemaInfo(schema), nil).Maybe()
+	mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{}, nil).Maybe()
+	return &CreateIndexTask{
+		baseTask: baseTask{MetaCache: mockCache},
+		ctx:      context.Background(),
+		req: &milvuspb.CreateIndexRequest{
+			Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_CreateIndex},
+			CollectionName: "pk_index_test",
+			FieldName:      field.GetName(),
+			ExtraParams:    extra,
 		},
 	}
 }
@@ -2738,7 +2759,109 @@ func TestCreateIndexTask_PrimaryKeyIndex(t *testing.T) {
 		cit := newPrimaryKeyIndexTask(t, pk)
 		assert.NoError(t, cit.PreExecute(context.Background()))
 		assert.False(t, cit.isAutoIndex)
-		assert.Equal(t, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexPrimaryKey}}, cit.newIndexParams)
+		assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		}, cit.newIndexParams)
+	})
+
+	t.Run("json params unique true and uppercase TRUE canonicalized", func(t *testing.T) {
+		cit := newCustomIndexTask(t, pk,
+			&commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+			&commonpb.KeyValuePair{Key: common.ParamsKey, Value: `{"unique": true}`},
+		)
+		assert.NoError(t, cit.PreExecute(context.Background()))
+		assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		}, cit.newIndexParams)
+
+		citUpper := newCustomIndexTask(t, pk,
+			&commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+			&commonpb.KeyValuePair{Key: common.IndexUniqueKey, Value: "TRUE"},
+		)
+		assert.NoError(t, citUpper.PreExecute(context.Background()))
+		assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		}, citUpper.newIndexParams)
+	})
+
+	t.Run("unique missing, false, or invalid rejected", func(t *testing.T) {
+		citMissing := newCustomIndexTask(t, pk,
+			&commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+		)
+		assert.ErrorIs(t, citMissing.PreExecute(context.Background()), merr.ErrParameterInvalid)
+
+		citFalse := newCustomIndexTask(t, pk,
+			&commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+			&commonpb.KeyValuePair{Key: common.IndexUniqueKey, Value: "false"},
+		)
+		assert.ErrorIs(t, citFalse.PreExecute(context.Background()), merr.ErrParameterInvalid)
+
+		citJSONFalse := newCustomIndexTask(t, pk,
+			&commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+			&commonpb.KeyValuePair{Key: common.ParamsKey, Value: `{"unique": false}`},
+		)
+		assert.ErrorIs(t, citJSONFalse.PreExecute(context.Background()), merr.ErrParameterInvalid)
+
+		citInvalid := newCustomIndexTask(t, pk,
+			&commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: indexparamcheck.IndexKV},
+			&commonpb.KeyValuePair{Key: common.IndexUniqueKey, Value: "not_a_bool"},
+		)
+		assert.ErrorIs(t, citInvalid.PreExecute(context.Background()), merr.ErrParameterInvalid)
+	})
+
+	t.Run("non-KV index types reject unique param", func(t *testing.T) {
+		vecField := &schemapb.FieldSchema{
+			FieldID:    101,
+			Name:       "vec",
+			DataType:   schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+		}
+		for _, tc := range []struct {
+			name   string
+			field  *schemapb.FieldSchema
+			params []*commonpb.KeyValuePair
+		}{
+			{
+				name:  "INVERTED with unique=true",
+				field: pk,
+				params: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+					{Key: common.IndexUniqueKey, Value: "true"},
+				},
+			},
+			{
+				name:  "STL_SORT with unique=false",
+				field: pk,
+				params: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: indexparamcheck.IndexSTLSORT},
+					{Key: common.IndexUniqueKey, Value: "false"},
+				},
+			},
+			{
+				name:  "omitted index_type with unique=true",
+				field: pk,
+				params: []*commonpb.KeyValuePair{
+					{Key: common.IndexUniqueKey, Value: "true"},
+				},
+			},
+			{
+				name:  "HNSW with unique=true",
+				field: vecField,
+				params: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "HNSW"},
+					{Key: common.MetricTypeKey, Value: "L2"},
+					{Key: common.IndexUniqueKey, Value: "true"},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cit := newCustomIndexTask(t, tc.field, tc.params...)
+				assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)
+			})
+		}
 	})
 
 	t.Run("varchar primary key", func(t *testing.T) {
@@ -2771,9 +2894,20 @@ func TestCreateIndexTask_PrimaryKeyIndex(t *testing.T) {
 		assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)
 	})
 
-	t.Run("mmap enabled", func(t *testing.T) {
-		cit := newPrimaryKeyIndexTask(t, pk, &commonpb.KeyValuePair{Key: common.MmapEnabledKey, Value: "true"})
-		assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)
+	t.Run("mmap enabled or disabled rejected", func(t *testing.T) {
+		citTrue := newPrimaryKeyIndexTask(t, pk, &commonpb.KeyValuePair{Key: common.MmapEnabledKey, Value: "true"})
+		assert.ErrorIs(t, citTrue.PreExecute(context.Background()), merr.ErrParameterInvalid)
+
+		citFalse := newPrimaryKeyIndexTask(t, pk, &commonpb.KeyValuePair{Key: common.MmapEnabledKey, Value: "false"})
+		assert.ErrorIs(t, citFalse.PreExecute(context.Background()), merr.ErrParameterInvalid)
+	})
+
+	t.Run("visible rejected", func(t *testing.T) {
+		citTrue := newPrimaryKeyIndexTask(t, pk, &commonpb.KeyValuePair{Key: common.IndexVisibleKey, Value: "true"})
+		assert.ErrorIs(t, citTrue.PreExecute(context.Background()), merr.ErrParameterInvalid)
+
+		citFalse := newPrimaryKeyIndexTask(t, pk, &commonpb.KeyValuePair{Key: common.IndexVisibleKey, Value: "false"})
+		assert.ErrorIs(t, citFalse.PreExecute(context.Background()), merr.ErrParameterInvalid)
 	})
 
 	t.Run("extra index param", func(t *testing.T) {
@@ -2785,9 +2919,12 @@ func TestCreateIndexTask_PrimaryKeyIndex(t *testing.T) {
 func TestFieldIndexIDByFieldSkipsPKIndex(t *testing.T) {
 	infos := []*indexpb.IndexInfo{
 		{
-			FieldID:     100,
-			IndexID:     10,
-			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
+			FieldID: 100,
+			IndexID: 10,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.KVIndexType},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
 		},
 		{
 			FieldID:     101,

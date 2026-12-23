@@ -9,10 +9,12 @@
 ## Summary
 
 A user enables the primary key index of a collection with
-`create_index(field=<pk>, index_type="PRIMARY_KEY")` and removes it with
-`drop_index`. This document describes how the create reaches every vchannel,
-where each vchannel decides whether it can enable the index, how the decisions
-come back to DataCoord, and how DataCoord removes an index that failed.
+`create_index(field=<pk>, index_type="KV", params={"unique": True})` (wire:
+`index_type="KV"`, `unique="true"`) and removes it with `drop_index` (by
+`index_name`, or drop-all). This document describes how the create reaches every
+vchannel, where each vchannel decides whether it can enable the index, how the
+decisions come back to DataCoord, and how DataCoord removes an index that
+failed.
 
 The first phase has no backfill. So the index can start on a vchannel only at a
 position where the vchannel holds no row. The CreateIndex goes to every
@@ -61,13 +63,28 @@ the primary key index first.
 
 ## Product semantics
 
-- API: `create_index(field=<pk>, index_type="PRIMARY_KEY")`. There is no
-  `unique` param.
+- API: `create_index(field=<pk>, index_type="KV", params={"unique": True})`
+  (wire KV: `index_type="KV"`, `unique="true"` — flat KV or nested JSON
+  `params='{"unique": true}'`, expanded by Proxy).
+  - `unique=true` is explicitly required for `KV` index in phase 1 (missing,
+    `false`, or non-bool values are rejected with `ParameterInvalid`),
+    preserving forward compatibility for future non-unique `KV` indexes. Valid
+    truthy bool spellings (e.g. `"true"`, `"TRUE"`) are canonicalized to
+    `"true"` in persisted `IndexParams`.
+  - Passing `unique` on any non-`KV` index type (including omitted
+    `index_type`, `AUTOINDEX`, scalar, or vector indexes) is rejected with
+    `ParameterInvalid`.
+  - `index_name` is optional, following Milvus Multi-Index default naming
+    (`PlanCreateIndex`): defaults to the field name, and a name collision with a
+    different index requires an explicit `index_name`. Idempotent re-create
+    matches an existing `KV` (`unique=true`) index on the primary key field when
+    `index_name` is empty or matches.
 - Limits:
   - The field must be the primary key, of type Int64 or VarChar, without
     autoID.
-  - No index param other than the index type. `mmap.enabled=true` is
-    rejected.
+  - No index param other than `index_type` (`KV`) and `unique` (`true`). Any
+    extra param (including `mmap.enabled` true/false, `visible` true/false,
+    `warmup`, etc.) is rejected (`ParameterInvalid`).
   - A field has at most one index that is not deleted. So the primary key index
     blocks every other index on the primary key field, and an index on that
     field (for example STL_SORT) blocks the primary key index.
@@ -87,19 +104,22 @@ the primary key index first.
   deduplicate. A duplicate key that one of them overwrote in that window stays
   overwritten. PostgreSQL documents the same kind of window for an INVALID
   index.
-- A user can drop the primary key index. `alter_index` on a `PRIMARY_KEY` index is rejected (`ParameterInvalid`).
+- A user can drop the primary key index via `drop_index` by `index_name` (or
+  drop-all), as with all other Milvus indexes. `alter_index` on a `KV` index is
+  rejected (`ParameterInvalid`), and `unique` is not a configurable index
+  property.
 
 ## Flow
 
 ```
-proxy:      check the params (indexparamcheck PRIMARY_KEY checker)
+proxy:      check the params (indexparamcheck kvChecker + ValidateUniqueIndexParams)
                │
 DataCoord:  under the collection lock of the broadcast
               switch, field, external collection      → Input error
               a streaming node outside the version range → ServiceNotReady
               precheck: a segment that is not dropped,
                         or a running snapshot restore  → Input error, no broadcast
-            broadcast CreateIndex(header.index_type=PRIMARY_KEY)
+            broadcast CreateIndex(header.index_type=KV)
               to every vchannel (the broadcaster adds the CChannel)
               ExclusiveRequired, AckSyncUp
                │
@@ -123,7 +143,7 @@ DataCoord ack callback (the only writer of the index meta):
 DataCoord:  state Failed → the RPC returns fail_reason as an Input error
                │
                ▼ only for Failed, only on the primary cluster
-index inspector: broadcast DropIndex(header.index_type=PRIMARY_KEY) to every vchannel
+index inspector: broadcast DropIndex(header.index_type=KV) to every vchannel
               interceptor: forget the target after the append
               observe: clear pk_index, close the Index, remove its local directory
               ack callback: MarkIndexAsDeleted
@@ -149,11 +169,12 @@ not apply.
 ### Messages
 
 - `CreateIndexMessageHeader` and `DropIndexMessageHeader` get `index_type`
-  (`pkg/proto/messages.proto`). A streaming node finds a primary key index
-  message from the header and does not read the body. The CreateIndex header
-  carries the type for every index type.
-- The DropIndex header carries `PRIMARY_KEY` when `index_ids` holds the primary
-  key index, or when `index_ids` is empty (drop all) and the collection has a
+  (`pkg/proto/messages.proto`), carrying `"KV"` (`common.KVIndexType`) for the
+  primary key index. A streaming node finds a primary key index message from the
+  header and does not read the body. The CreateIndex header carries the type for
+  every index type.
+- The DropIndex header carries `KV` when `index_ids` holds the primary key
+  index, or when `index_ids` is empty (drop all) and the collection has a
   primary key index. The streaming node acts only on the ID of its own index.
 - `MessageTypeCreateIndex` and `MessageTypeDropIndex` are `ExclusiveRequired`
   (`message_type.go`). The copy on the control channel keeps the shared lock.
@@ -226,8 +247,8 @@ PKIndexOfVChannel pk_index = 5; // unset means not enabled
 | CreateCollection | NEVER | unset | moves |
 | Insert, Upsert, Txn, Import, CommitImport, RestoreSnapshot | WRITTEN (one way) | no change | no change |
 | TruncateCollection at T | NEVER | no change, the Index resets in place ([lifecycle.md](lifecycle.md)) | moves |
-| CreateIndex(PRIMARY_KEY) at X | no change | `{index_id, field_id, X}` when NEVER, else no change | moves |
-| DropIndex(PRIMARY_KEY) that names the index or names no index | no change | unset | moves |
+| CreateIndex(KV) at X | no change | `{index_id, field_id, X}` when NEVER, else no change | moves |
+| DropIndex(KV) that names the index or names no index | no change | unset | moves |
 
 - An enum and not a bool: a proto3 bool reads as false when the field is
   absent. A vchannel meta from before the field would read as "never written".
@@ -250,7 +271,12 @@ Why not derive "empty" from the state that exists:
 
 ### The index meta
 
-The index reuses `FieldIndex` (`index_coord.proto`). Before this change, the
+The index reuses `FieldIndex` (`index_coord.proto`). Persisted `IndexParams`
+stores `index_type="KV"` (`common.KVIndexType`) and `unique="true"`
+(`common.IndexUniqueKey`), while `UserIndexParams` preserves the user's extra
+params (returned by `DescribeIndex`). `datacoord/index.IsPKIndex` identifies a
+primary key index by checking both `index_type == "KV"` and `unique == true`
+via `common.IsIndexUnique`. Before this change, the
 state of an index was not persisted: `completeIndexInfo` computed it from the
 segments at each describe. The primary key index has no build per segment, so
 `model.Index` gets `State` and `FailReason`, persisted in the existing
@@ -272,7 +298,7 @@ blocks another create of the same collection.
 ### Append side
 
 The write path (`wal/interceptors/shard/pkindex.go` and
-`wal/adaptor/pkindex_adapter.go`) handles a CreateIndex of type `PRIMARY_KEY` on
+`wal/adaptor/pkindex_adapter.go`) handles a CreateIndex of type `KV` on
 a data vchannel that is not replicated:
 
 1. It reads the vchannel write history before the append. The CreateIndex holds
@@ -350,11 +376,15 @@ the index from the schema. See [recovery](recovery.md).
 
 ## Coordinator and proxy
 
-- **Proxy.** The `PRIMARY_KEY` checker in `indexparamcheck` accepts only the
-  primary key field without autoID, of type Int64 or VarChar, and no index param
-  other than the index type and the mmap switch. The proxy rejects the type
-  when `streaming.pkindex.enabled` is off, and keeps it out of the scalar
-  AUTOINDEX rewrite.
+- **Proxy.** `indexparamcheck.ValidateUniqueIndexParams` requires `unique=true`
+  for `KV` (`common.KVIndexType`, `common.IndexUniqueKey`, canonicalized to
+  `"true"` in `IndexParams`) and rejects `unique` on any non-`KV` index type.
+  `kvChecker` (`internal/util/indexparamcheck/kv_checker.go`) accepts only the
+  primary key field without autoID, of type Int64 or VarChar, and allows only
+  `index_type` and `unique` (rejecting any other param, including
+  `mmap.enabled`, `visible`, `warmup`, etc.). The proxy rejects `KV` when
+  `streaming.pkindex.enabled` is off, and keeps it out of the scalar AUTOINDEX
+  rewrite (`IsScalarIndexType(IndexKV)` is `false`).
 - **DataCoord checks** (`checkPKIndexCreate`), under the collection lock of the
   broadcast:
   - the switch, the field and the external collection: Input errors.
@@ -379,24 +409,26 @@ the index from the schema. See [recovery](recovery.md).
 - **Segment-level vs channel-level indexes.** The primary key index is a
   channel-level index: it has no build task and no index files per segment. The
   shared predicate `indexparamcheck.IsSegmentLevelIndex` (and DataCoord's
-  `index.IsSegmentLevelIndex`) reads the index type. The segment index code uses
-  it and does not test for
-  `PRIMARY_KEY` in each place: the index inspector creates no segment index, the
-  unindexed and indexed segment queries, `HasIndex`, the segment readiness, the
-  clustering compaction wait, the copied segment targets and the metrics skip
-  it, Proxy's `fieldIndexIDByField` omits it from load requests, and QueryCoord's
-  `prepareAutoLoadRequest` and index checker skip it. `DescribeIndex`,
-  `GetIndexState` and `GetSegmentIndexState` return the persisted state and
-  report every row as indexed. `AlterIndex` on a `PRIMARY_KEY` index is rejected
-  with `ParameterInvalid`.
+  `index.IsSegmentLevelIndex`) returns `false` for `IndexKV` (`"KV"`), while
+  `datacoord/index.IsPKIndex` checks `index_type == "KV"` with `unique == true`
+  (`common.IsIndexUnique`). The segment index code uses `IsSegmentLevelIndex`
+  and does not test for `KV` in each place: the index inspector creates no
+  segment index, the unindexed and indexed segment queries, `HasIndex`, the
+  segment readiness, the clustering compaction wait, the copied segment targets
+  and the metrics skip it, Proxy's `fieldIndexIDByField` omits it from load
+  requests, and QueryCoord's `prepareAutoLoadRequest` and index checker skip
+  it. `DescribeIndex`, `GetIndexState` and `GetSegmentIndexState` return the
+  persisted state and report every row as indexed. `AlterIndex` on a `KV` index
+  is rejected with `ParameterInvalid`.
 
 ### Error classes
 
 | Where | Condition | Error | Class |
 |---|---|---|---|
-| Proxy, DataCoord | not the primary key, autoID, mmap, extra param, external collection | `ParameterInvalid` | Input |
+| Proxy, DataCoord | missing, `false`, or non-bool `unique` on `KV`, or `unique` on a non-`KV` index | `ParameterInvalid` | Input |
+| Proxy, DataCoord | not the primary key, autoID, unsupported type, extra param (e.g. `mmap.enabled`, `visible`, `warmup`), external collection | `ParameterInvalid` | Input |
 | Proxy, DataCoord | `streaming.pkindex.enabled` is false | `ParameterInvalid` | Input |
-| DataCoord `AlterIndex` | target index is `PRIMARY_KEY` | `ParameterInvalid` | Input |
+| DataCoord `AlterIndex` | target index is `KV` | `ParameterInvalid` | Input |
 | DataCoord | a streaming node outside the version range | `ServiceNotReady` | System, retriable |
 | DataCoord precheck | a segment that is not dropped, or a running restore | `ParameterInvalid` | Input |
 | DataCoord after the callback | a vchannel did not enable the index | `ParameterInvalid` with `fail_reason` | Input |
@@ -434,7 +466,7 @@ different states. See [Not done](#not-done).
 ## Not done
 
 - **End-to-end coverage is partial.** The integration suite
-  `tests/integration/pkindex` creates the `PRIMARY_KEY` index on an empty
+  `tests/integration/pkindex` creates the `KV` (`unique=true`) index on an empty
   collection, deduplicates inserts, commits a handover at flush, and keeps the
   deduplication across a graceful restart of the streaming node. It does not
   cover a kill -9, a measured recovery time, or a real S3 throttle.
@@ -463,10 +495,14 @@ Unit tests cover these behaviors.
 
 Proxy and the checker (`indexparamcheck`, `proxy/ddl`):
 
-- The checker accepts an Int64 or VarChar primary key without autoID, and
-  rejects another field, an autoID primary key, `mmap.enabled=true` and an
-  extra param. The proxy rejects the type when the switch is off and keeps it
-  out of the scalar AUTOINDEX rewrite.
+- `ValidateUniqueIndexParams` and `kvChecker` accept `index_type="KV"` with
+  `unique=true` (canonicalizing truthy bool spellings to `"true"`) on an Int64
+  or VarChar primary key without autoID, and reject missing `unique`,
+  `unique=false`, non-bool `unique`, `unique` on any non-`KV` index type, a
+  non-primary-key field, an autoID primary key, unsupported types, and any
+  extra param (including `mmap.enabled`, `visible`, `warmup`). The proxy
+  rejects `KV` when the switch is off and keeps it out of the scalar AUTOINDEX
+  rewrite.
 
 Messages and the broadcaster (`pkg/streaming/util/message`,
 `streamingcoord`, `distributed/streaming`):

@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -56,39 +57,42 @@ import (
 // migrating onto such an older 3.0 node.
 var pkIndexStreamingNodeVersions = semver.MustParseRange(">=3.0.0-beta")
 
-// checkPKIndexCreateRequest validates the static schema properties of a
-// PRIMARY_KEY create request before planning so invalid requests cannot
+// checkPKIndexCreateRequest validates the static schema and param properties of a
+// KV create request before planning so invalid requests cannot
 // match an existing index.
 func (s *Server) checkPKIndexCreateRequest(coll *meta.CollectionInfo, req *indexpb.CreateIndexRequest) error {
 	schema := coll.Schema
 	field := typeutil.GetField(schema, req.GetFieldID())
-	checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(common.PrimaryKeyIndexType)
+	checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(common.KVIndexType)
 	if err != nil {
 		return err
 	}
-	if err := checker.CheckValidDataType(indexparamcheck.IndexPrimaryKey, field); err != nil {
+	if err := checker.CheckValidDataType(indexparamcheck.IndexKV, field); err != nil {
+		return err
+	}
+	if err := checker.CheckTrain(field.GetDataType(), field.GetElementType(), funcutil.KeyValuePair2Map(req.GetIndexParams())); err != nil {
 		return err
 	}
 	// An external collection gets its rows from a refresh job, not from the
 	// writes of the WAL, so its index would miss them.
 	if typeutil.IsExternalCollection(schema) {
 		return merr.WrapErrParameterInvalidMsg("%s index is not supported on the external collection %d",
-			common.PrimaryKeyIndexType, req.GetCollectionID())
+			common.KVIndexType, req.GetCollectionID())
 	}
 	return nil
 }
 
 // checkPKIndexCreatePreconditions checks the dynamic preconditions for creating
-// a new PRIMARY_KEY index: the switch, the streaming node versions, and the
+// a new KV index: the switch, the streaming node versions, and the
 // precheck that the collection is empty. It runs AFTER PlanCreateIndex under
 // the collection lock of the broadcast, so an idempotent retry for an already
-// existing PRIMARY_KEY index succeeds even on a populated collection. Writes
+// existing KV index succeeds even on a populated collection. Writes
 // still can race: each streaming node decides again at the position of the
 // CreateIndex.
 func (s *Server) checkPKIndexCreatePreconditions(ctx context.Context, req *indexpb.CreateIndexRequest) error {
 	if !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
 		return merr.WrapErrParameterInvalidMsg("%s index is disabled, set %s to true to enable it",
-			common.PrimaryKeyIndexType, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
+			common.KVIndexType, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
 	}
 	if err := s.checkPKIndexStreamingNodeVersions(ctx); err != nil {
 		return err
@@ -114,7 +118,7 @@ func (s *Server) checkPKIndexStreamingNodeVersions(ctx context.Context) error {
 	for key, session := range all {
 		if _, ok := supported[key]; !ok {
 			return merr.WrapErrServiceNotReadyMsg("%s index needs every streaming node to support it, streaming node %d has version %s (a rolling upgrade may still be in progress)",
-				common.PrimaryKeyIndexType, session.ServerID, session.Version.String())
+				common.KVIndexType, session.ServerID, session.Version.String())
 		}
 	}
 	return nil
@@ -133,14 +137,14 @@ func (s *Server) checkPKIndexCollectionEmpty(ctx context.Context, collectionID i
 	}))
 	if len(segments) > 0 {
 		return merr.WrapErrParameterInvalidMsg("%s index can only be created on an empty collection, collection %d is not empty (%d segments)",
-			common.PrimaryKeyIndexType, collectionID, len(segments))
+			common.KVIndexType, collectionID, len(segments))
 	}
 	if s.copySegmentMeta != nil {
 		running := s.copySegmentMeta.CountJobBy(ctx, copysegment.WithCopyJobCollectionID(collectionID),
 			copysegment.WithoutCopyJobStates(datapb.CopySegmentJobState_CopySegmentJobCompleted, datapb.CopySegmentJobState_CopySegmentJobFailed))
 		if running > 0 {
 			return merr.WrapErrParameterInvalidMsg("%s index can only be created on an empty collection, a snapshot restore into collection %d is running",
-				common.PrimaryKeyIndexType, collectionID)
+				common.KVIndexType, collectionID)
 		}
 	}
 	if s.importMeta != nil {
@@ -148,7 +152,7 @@ func (s *Server) checkPKIndexCollectionEmpty(ctx context.Context, collectionID i
 			bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed))
 		if unfinished > 0 {
 			return merr.WrapErrParameterInvalidMsg("%s index can only be created on an empty collection, collection %d has %d unfinished import jobs",
-				common.PrimaryKeyIndexType, collectionID, unfinished)
+				common.KVIndexType, collectionID, unfinished)
 		}
 	}
 	return nil
@@ -218,7 +222,7 @@ func (s *Server) buildDropIndexMessage(ctx context.Context, collectionID int64, 
 	if err != nil {
 		return nil, err
 	}
-	header.IndexType = common.PrimaryKeyIndexType
+	header.IndexType = common.KVIndexType
 	return builder.WithHeader(header).WithBroadcast(coll.VChannelNames).MustBuildBroadcast(), nil
 }
 

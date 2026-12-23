@@ -466,7 +466,7 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 }
 
 // checkNoActivePKIndexWhenManagerNil fails WAL open when PKIndexManager is nil
-// while any non-dropped vchannel still carries an active PRIMARY_KEY index,
+// while any non-dropped vchannel still carries an active KV primary key index,
 // preventing silent deduplication bypass and WAL checkpoint advancement past
 // uncommitted index writes.
 func checkNoActivePKIndexWhenManagerNil(vchannels map[string]*streamingpb.VChannelMeta) error {

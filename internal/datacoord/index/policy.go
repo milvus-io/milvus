@@ -309,7 +309,7 @@ func (m *IndexMeta) PlanCreateIndex(
 			// The index inspector drops a failed primary key index without
 			// user action, so the create can succeed once the drop is done.
 			return 0, "", merr.WrapErrServiceNotReadyMsg("the failed %s index %s of collection %d is being dropped, retry later",
-				common.PrimaryKeyIndexType, idx.IndexName, req.GetCollectionID())
+				common.KVIndexType, idx.IndexName, req.GetCollectionID())
 		}
 		if idx.FieldID == req.GetFieldID() {
 			idxPath, _ := GetIndexParam(idx.IndexParams, common.JSONPathKey)
@@ -331,9 +331,22 @@ func (m *IndexMeta) PlanCreateIndex(
 		return hasReqKey && ok && idxKey == reqKey
 	}
 
-	// 1. Idempotency check (normalized build key first, then legacy scalar AutoIndex drift fallback).
+	reqIsPKIndex := common.GetIndexType(req.GetIndexParams()) == common.KVIndexType
+	// 1. Idempotency check (PK index, vector index, normalized build key first, then legacy scalar AutoIndex drift fallback).
 	var matchedIdx *model.Index
-	if isVector {
+	if reqIsPKIndex {
+		reqUnique, reqHasUnique := common.IsIndexUnique(req.GetIndexParams()...)
+		matchedIdx, _ = lo.Find(candidates, func(idx *model.Index) bool {
+			if reqName != "" && idx.IndexName != reqName {
+				return false
+			}
+			if !IsPKIndex(idx) {
+				return false
+			}
+			idxUnique, idxHasUnique := common.IsIndexUnique(idx.IndexParams...)
+			return reqHasUnique && idxHasUnique && reqUnique == idxUnique
+		})
+	} else if isVector {
 		matchedIdx, _ = lo.Find(candidates, func(idx *model.Index) bool {
 			return (reqName == "" || idx.IndexName == reqName) && checkParams(ctx, idx, req)
 		})
@@ -377,12 +390,11 @@ func (m *IndexMeta) PlanCreateIndex(
 
 	// 2. Permanent InputError validations (single vector index, primary key index exclusivity, scalar dedup, per-field cap,
 	// and explicit collection-wide index name collision).
-	reqIsPKIndex := common.GetIndexType(req.GetIndexParams()) == common.PrimaryKeyIndexType
 	if reqIsPKIndex || slices.ContainsFunc(candidates, IsPKIndex) {
 		if len(candidates) > 0 {
 			return 0, "", merr.WrapErrParameterInvalidMsg(
 				"creating multiple indexes alongside a %s index on field %d is not supported",
-				common.PrimaryKeyIndexType, req.GetFieldID())
+				common.KVIndexType, req.GetFieldID())
 		}
 	}
 	if isVector {

@@ -173,14 +173,14 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
      observe to apply all previously replicated writes before deciding.
    - **ManualFlush & FlushAll**: call `RequestFlush` / `RequestFlushAll`.
    - **CreateIndex / DropIndex / TruncateCollection / DropCollection**:
-     `CreateIndex(PRIMARY_KEY)` on a data vchannel opens the index on the
+     `CreateIndex(KV)` on a data vchannel opens the index on the
      append path (`pkIndexWALAdapter.OnCreateIndexAppended`) when `ever_written == NEVER`
      and no earlier dropped index is still attached, or marks the vchannel
      pending so concurrent writes wait outside the WAL lock via
      `*redo.WaitRequiredError` (`WaitObserved`). In observe, `vchannel` decides
      whether `ever_written == NEVER` and sets `pk_index`, after which
      `observeCreateIndex` opens/adopts the index or drops a speculatively opened
-     index. `DropIndex(PRIMARY_KEY)` hides the index on append and detaches it
+     index. `DropIndex(KV)` hides the index on append and detaches it
      in observe (`observeDropIndex`), returning an `after` closure to close the
      index and remove `<root>/<vchannel>/<indexID>` outside `r.mu`.
      `TruncateCollection` resets the open index in place via `ResetIndex` (see
@@ -241,7 +241,7 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
 ## Out of Scope / Follow-up
 
 - Switching index enablement from `CreateCollection` to
-  `CreateIndex(index_type="PRIMARY_KEY")` with per-vchannel `ever_written`
+  `CreateIndex(index_type="KV", unique="true")` with per-vchannel `ever_written`
   tracking and `DropIndex` / `TruncateCollection` lifecycle handling.
 - Injecting the concrete manifest service RPC `Committer` adapter in
   `streamingnode/server/pkindex.go`.

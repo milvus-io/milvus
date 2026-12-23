@@ -815,7 +815,7 @@ message AlterIndexMessageBody {
 message DropIndexMessageHeader {
     int64 collection_id = 1;
     repeated int64 index_ids = 2; // drop all indexes if empty.
-    // PRIMARY_KEY when index_ids include the primary key index of the
+    // KV when index_ids include the primary key index of the
     // collection, or index_ids is empty and the collection has one. Empty otherwise.
     string index_type = 3;
 }

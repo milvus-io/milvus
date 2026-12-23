@@ -36,7 +36,7 @@ type droppedPKIndex struct {
 	dropTT   uint64
 }
 
-// pendingEnableWaitError signals that a PRIMARY_KEY CreateIndex on vchannel (or
+// pendingEnableWaitError signals that a KV primary key CreateIndex on vchannel (or
 // a pchannel-wide SwitchOver promotion barrier when vchannel == "") is waiting
 // for the WAL observe loop. The write-path Acquire turns it into
 // *redo.WaitRequiredError so the write waits outside the WAL lock.

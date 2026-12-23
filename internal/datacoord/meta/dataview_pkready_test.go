@@ -137,7 +137,7 @@ func (c *failedPKIndexCatalog) GetSegmentIndexState(_, _, indexID int64) *indexp
 }
 
 // TestLoadableProjectionSkipsNonPerSegmentPKIndex verifies that a Failed
-// PRIMARY_KEY index (which is not built per segment) does not block compaction
+// KV primary key index (which is not built per segment) does not block compaction
 // results from entering the DataView.
 func TestLoadableProjectionSkipsNonPerSegmentPKIndex(t *testing.T) {
 	previous := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
@@ -186,8 +186,11 @@ func TestLoadableProjectionSkipsNonPerSegmentPKIndex(t *testing.T) {
 				FieldID:      1,
 				IndexID:      900,
 				IndexName:    "pk_idx",
-				IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
-				State:        commonpb.IndexState_Failed,
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: common.KVIndexType},
+					{Key: common.IndexUniqueKey, Value: "true"},
+				},
+				State: commonpb.IndexState_Failed,
 			}},
 		},
 	}

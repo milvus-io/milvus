@@ -75,7 +75,7 @@ func immCreatePKIndexMsg(vchannel string, colID, indexID int64, tt uint64) messa
 			CollectionId: colID,
 			FieldId:      100,
 			IndexId:      indexID,
-			IndexType:    common.PrimaryKeyIndexType,
+			IndexType:    common.KVIndexType,
 		}).
 		WithBody(&message.CreateIndexMessageBody{}).
 		MustBuildMutable().
@@ -90,7 +90,7 @@ func immDropPKIndexMsg(vchannel string, colID int64, indexIDs []int64, tt uint64
 		WithHeader(&message.DropIndexMessageHeader{
 			CollectionId: colID,
 			IndexIds:     indexIDs,
-			IndexType:    common.PrimaryKeyIndexType,
+			IndexType:    common.KVIndexType,
 		}).
 		WithBody(&message.DropIndexMessageBody{}).
 		MustBuildMutable().

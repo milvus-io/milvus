@@ -76,7 +76,7 @@ func (b *ServerBuilder) Build() *Server {
 	// The index manager uses the same chunk manager as the resource. It reads
 	// the ID allocator from the resource only when a WAL opens, which is after
 	// resource.Init. Always initialize it regardless of streaming.pkindex.enabled
-	// (which only gates creating new PRIMARY_KEY indexes) so existing indexes
+	// (which only gates creating new KV primary key indexes) so existing indexes
 	// keep recovering and deduplicating across restarts and migrations.
 	store := objstore.New(b.chunkManager)
 	pkindexManifestClient := pkindexclient.NewClient(b.etcdClient)

@@ -185,19 +185,19 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 	}
 
 	specifyIndexType, exist := indexParamsMap[common.IndexTypeKey]
-	if specifyIndexType == indexparamcheck.IndexPrimaryKey {
+	if specifyIndexType == indexparamcheck.IndexKV {
 		if !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
 			return merr.WrapErrParameterInvalidMsg("%s index is not enabled, set %s to true to use it",
-				indexparamcheck.IndexPrimaryKey, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
+				indexparamcheck.IndexKV, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
 		}
 		// Validate the field type BEFORE any AutoIndex branch runs so cloud
-		// vector AutoIndex cannot overwrite PRIMARY_KEY on a vector field into
-		// a vector index while leaving UserIndexParams as PRIMARY_KEY.
-		checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(indexparamcheck.IndexPrimaryKey)
+		// vector AutoIndex cannot overwrite KV on a vector field into
+		// a vector index while leaving UserIndexParams as KV.
+		checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(indexparamcheck.IndexKV)
 		if err != nil {
 			return err
 		}
-		if err := checker.CheckValidDataType(indexparamcheck.IndexPrimaryKey, cit.fieldSchema); err != nil {
+		if err := checker.CheckValidDataType(indexparamcheck.IndexKV, cit.fieldSchema); err != nil {
 			return err
 		}
 	}
@@ -225,14 +225,22 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		mlog.Warn(ctx, "Invalid visible params", mlog.Err(err))
 		return err
 	}
+	if err := indexparamcheck.ValidateUniqueIndexParams(specifyIndexType, indexParamsMap); err != nil {
+		mlog.Warn(ctx, "Invalid unique params", mlog.String(common.IndexTypeKey, specifyIndexType), mlog.Err(err))
+		return err
+	}
+	if specifyIndexType == indexparamcheck.IndexKV {
+		// Canonicalize valid boolean spellings (e.g. "TRUE", "1") to "true".
+		indexParamsMap[common.IndexUniqueKey] = "true"
+	}
 
 	if !isVecIndex {
 		specifyIndexType, exist := indexParamsMap[common.IndexTypeKey]
 		autoIndexEnable := paramtable.Get().AutoIndexConfig.ScalarAutoIndexEnable.GetAsBool()
 
 		// TEXT supports explicit NGRAM only, and the scalar AUTOINDEX rewrite
-		// keeps the primary key index type.
-		if !isTextField && specifyIndexType != indexparamcheck.IndexPrimaryKey && (autoIndexEnable || !exist || specifyIndexType == AutoIndexName) {
+		// keeps the KV index type.
+		if !isTextField && specifyIndexType != indexparamcheck.IndexKV && (autoIndexEnable || !exist || specifyIndexType == AutoIndexName) {
 			getPrimitiveIndexType := func(dataType schemapb.DataType) string {
 				if typeutil.IsBoolType(dataType) {
 					return paramtable.Get().AutoIndexConfig.ScalarBoolIndexType.GetValue()

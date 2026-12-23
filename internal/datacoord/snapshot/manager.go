@@ -1032,7 +1032,7 @@ func (sm *Manager) finishRestoreSnapshot(
 	// The restore copies the rows without the writes of the WAL, so the
 	// primary key index of the snapshot would miss their keys.
 	for _, idx := range snapshotData.Indexes {
-		if common.GetIndexType(idx.GetIndexParams()) == common.PrimaryKeyIndexType {
+		if common.GetIndexType(idx.GetIndexParams()) == common.KVIndexType {
 			return 0, index.ErrPKIndexRejects("snapshot restore", sourceCollectionID)
 		}
 	}

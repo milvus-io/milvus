@@ -737,9 +737,12 @@ func TestPrepareAutoLoadRequestWithoutVectorField(t *testing.T) {
 			Status: merr.Success(),
 			IndexInfos: []*indexpb.IndexInfo{
 				{
-					FieldID:     100,
-					IndexID:     999,
-					IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
+					FieldID: 100,
+					IndexID: 999,
+					IndexParams: []*commonpb.KeyValuePair{
+						{Key: common.IndexTypeKey, Value: common.KVIndexType},
+						{Key: common.IndexUniqueKey, Value: "true"},
+					},
 				},
 				{FieldID: 101, IndexID: 1000},
 			},

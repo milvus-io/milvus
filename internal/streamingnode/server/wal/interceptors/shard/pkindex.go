@@ -324,7 +324,7 @@ func (a *pkIndexAdapter) translateDecideError(ctx context.Context, vchannel stri
 }
 
 // pkIndexWaitError is an optional error returned by interceptors.PKIndexLookup
-// when a PRIMARY_KEY CreateIndex (or SwitchOver promotion barrier) is awaiting
+// when a KV primary key CreateIndex (or SwitchOver promotion barrier) is awaiting
 // observe. Acquire converts it into *redo.WaitRequiredError so the write waits
 // outside the WAL lock.
 type pkIndexWaitError interface {
@@ -333,7 +333,7 @@ type pkIndexWaitError interface {
 }
 
 // pkIndexDDLHandler is an optional extension of interceptors.PKIndexLookup
-// implemented by the WAL opener adapter to handle PRIMARY_KEY index DDL
+// implemented by the WAL opener adapter to handle KV primary key index DDL
 // messages under the vchannel exclusive lock.
 type pkIndexDDLHandler interface {
 	OnCreateIndexPending(vchannel string, indexID int64, tt uint64)

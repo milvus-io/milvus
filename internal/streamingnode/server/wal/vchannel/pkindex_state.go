@@ -53,7 +53,7 @@ func (info *VChannelView) ObserveWrite(timetick uint64) bool {
 }
 
 // ObserveRestoreSnapshot marks a vchannel created by RestoreSnapshot as WRITTEN
-// so a subsequent CreateIndex(PRIMARY_KEY) never treats restored rows as empty.
+// so a subsequent CreateIndex(KV) never treats restored rows as empty.
 // Unlike ObserveWrite, it accepts timetick == CheckpointTimeTick because the
 // RestoreSnapshot message itself just created the view at that timetick; a
 // replay of an older RestoreSnapshot before a later TruncateCollection has
@@ -78,7 +78,7 @@ func (info *VChannelView) ObserveRestoreSnapshot(timetick uint64) bool {
 // of the message does not decide again.
 func (info *VChannelView) ObserveCreateIndexMessageV2(msg message.ImmutableCreateIndexMessageV2) bool {
 	header := msg.Header()
-	if header.GetIndexType() != common.PrimaryKeyIndexType {
+	if header.GetIndexType() != common.KVIndexType {
 		return false
 	}
 	info.mu.Lock()
@@ -103,7 +103,7 @@ func (info *VChannelView) ObserveCreateIndexMessageV2(msg message.ImmutableCreat
 // when the DropIndex names it, or names no index.
 func (info *VChannelView) ObserveDropIndexMessageV2(msg message.ImmutableDropIndexMessageV2) bool {
 	header := msg.Header()
-	if header.GetIndexType() != common.PrimaryKeyIndexType {
+	if header.GetIndexType() != common.KVIndexType {
 		return false
 	}
 	info.mu.Lock()

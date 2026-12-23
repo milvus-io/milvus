@@ -579,7 +579,7 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Term 1: create collection, enable PRIMARY_KEY index, and insert pk=10 twice.
+	// Term 1: create collection, enable KV primary key index, and insert pk=10 twice.
 	opener1, w1 := openWAL(1)
 	createMsg := message.NewCreateCollectionMessageBuilderV1().
 		WithVChannel(vchannel).
@@ -595,7 +595,7 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 			CollectionId: colID,
 			FieldId:      100,
 			IndexId:      200,
-			IndexType:    common.PrimaryKeyIndexType,
+			IndexType:    common.KVIndexType,
 		}).
 		WithBody(&message.CreateIndexMessageBody{}).
 		MustBuildMutable()
@@ -668,7 +668,7 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 		WithHeader(&message.DropIndexMessageHeader{
 			CollectionId: colID,
 			IndexIds:     []int64{200},
-			IndexType:    common.PrimaryKeyIndexType,
+			IndexType:    common.KVIndexType,
 		}).
 		WithBody(&message.DropIndexMessageBody{}).
 		MustBuildMutable()
@@ -866,7 +866,7 @@ func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
 			CollectionId: colID,
 			FieldId:      100,
 			IndexId:      indexID,
-			IndexType:    common.PrimaryKeyIndexType,
+			IndexType:    common.KVIndexType,
 		}).
 		WithBody(&message.CreateIndexMessageBody{}).
 		MustBuildMutable()
@@ -1100,7 +1100,7 @@ func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
 			CollectionId: colID,
 			FieldId:      100,
 			IndexId:      200,
-			IndexType:    common.PrimaryKeyIndexType,
+			IndexType:    common.KVIndexType,
 		}).
 		WithBody(&message.CreateIndexMessageBody{}).
 		MustBuildMutable()
@@ -1246,7 +1246,7 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { w.Close() })
 
-	// Create collection with two partitions and enable PRIMARY_KEY index.
+	// Create collection with two partitions and enable KV primary key index.
 	createMsg := message.NewCreateCollectionMessageBuilderV1().
 		WithVChannel(vchannel).
 		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{part1, part2}}).
@@ -1261,7 +1261,7 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 			CollectionId: colID,
 			FieldId:      100,
 			IndexId:      200,
-			IndexType:    common.PrimaryKeyIndexType,
+			IndexType:    common.KVIndexType,
 		}).
 		WithBody(&message.CreateIndexMessageBody{}).
 		MustBuildMutable()

@@ -218,12 +218,18 @@ func newPKIndexTestServer(t *testing.T, schema *schemapb.CollectionSchema) (*Ser
 	return s, rec
 }
 
-func pkCreateRequest(indexType string) *indexpb.CreateIndexRequest {
+func pkCreateRequest(indexType string, extra ...*commonpb.KeyValuePair) *indexpb.CreateIndexRequest {
+	params := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexType}}
+	if indexType == common.KVIndexType && len(extra) == 0 {
+		params = append(params, &commonpb.KeyValuePair{Key: common.IndexUniqueKey, Value: "true"})
+	} else {
+		params = append(params, extra...)
+	}
 	return &indexpb.CreateIndexRequest{
 		CollectionID: pkTestCollectionID,
 		FieldID:      pkTestFieldID,
 		IndexName:    "pk_idx",
-		IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexType}},
+		IndexParams:  params,
 		Timestamp:    100,
 	}
 }
@@ -234,16 +240,52 @@ func TestPKIndexCreateRejections(t *testing.T) {
 	t.Run("switch off", func(t *testing.T) {
 		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
 		paramtable.Get().Save(paramtable.Get().StreamingCfg.PKIndexEnabled.Key, "false")
-		status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 		require.NoError(t, err)
 		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+		assert.Empty(t, rec.list())
+	})
+
+	t.Run("unique missing, false, invalid, or extra param", func(t *testing.T) {
+		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+
+		reqMissing := &indexpb.CreateIndexRequest{
+			CollectionID: pkTestCollectionID,
+			FieldID:      pkTestFieldID,
+			IndexName:    "pk_idx",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.KVIndexType}},
+			Timestamp:    100,
+		}
+		status, err := s.CreateIndex(ctx, reqMissing)
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+
+		status, err = s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType, &commonpb.KeyValuePair{Key: common.IndexUniqueKey, Value: "false"}))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+
+		status, err = s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType, &commonpb.KeyValuePair{Key: common.IndexUniqueKey, Value: "invalid"}))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+
+		status, err = s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType,
+			&commonpb.KeyValuePair{Key: common.IndexUniqueKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.IndexVisibleKey, Value: "false"},
+		))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+
+		status, err = s.CreateIndex(ctx, pkCreateRequest("INVERTED", &commonpb.KeyValuePair{Key: common.IndexUniqueKey, Value: "true"}))
+		require.NoError(t, err)
+		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+
 		assert.Empty(t, rec.list())
 	})
 
 	t.Run("old streaming node", func(t *testing.T) {
 		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
 		s.session = pkTestSession(t, "2.6.5")
-		status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 		require.NoError(t, err)
 		assert.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
 		assert.Empty(t, rec.list())
@@ -251,7 +293,7 @@ func TestPKIndexCreateRejections(t *testing.T) {
 
 	t.Run("not the primary key", func(t *testing.T) {
 		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
-		req := pkCreateRequest(common.PrimaryKeyIndexType)
+		req := pkCreateRequest(common.KVIndexType)
 		req.FieldID = 101
 		status, err := s.CreateIndex(ctx, req)
 		require.NoError(t, err)
@@ -261,7 +303,7 @@ func TestPKIndexCreateRejections(t *testing.T) {
 
 	t.Run("external collection", func(t *testing.T) {
 		s, rec := newPKIndexTestServer(t, pkTestSchema(true))
-		status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 		require.NoError(t, err)
 		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
 		assert.Empty(t, rec.list())
@@ -272,7 +314,7 @@ func TestPKIndexCreateRejections(t *testing.T) {
 		s.meta.Segments.SetSegment(9, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 			ID: 9, CollectionID: pkTestCollectionID, State: commonpb.SegmentState_Flushed,
 		}})
-		status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 		require.NoError(t, err)
 		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
 		assert.Contains(t, status.GetReason(), "not empty")
@@ -282,7 +324,7 @@ func TestPKIndexCreateRejections(t *testing.T) {
 	t.Run("snapshot restore is running", func(t *testing.T) {
 		s, rec := newPKIndexTestServer(t, pkTestSchema(false))
 		s.copySegmentMeta = &runningCopyJobs{n: 1}
-		status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 		require.NoError(t, err)
 		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
 		assert.Empty(t, rec.list())
@@ -293,7 +335,7 @@ func TestPKIndexCreateRejections(t *testing.T) {
 		importMeta := bulkimport.NewMockImportMeta(t)
 		importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything, mock.Anything).Return(1)
 		s.importMeta = importMeta
-		status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+		status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 		require.NoError(t, err)
 		assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
 		assert.Contains(t, status.GetReason(), "unfinished import")
@@ -310,7 +352,7 @@ func TestPKIndexCreateOfAnEmptyCollection(t *testing.T) {
 	}})
 	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 
@@ -320,7 +362,7 @@ func TestPKIndexCreateOfAnEmptyCollection(t *testing.T) {
 	assert.ElementsMatch(t, []string{pkTestVChannel0, pkTestVChannel1}, bh.VChannels)
 	assert.Equal(t, message.BroadcastAckModeSyncUp, bh.AckMode)
 	header := message.MustAsBroadcastCreateIndexMessageV2(msgs[0]).Header()
-	assert.Equal(t, common.PrimaryKeyIndexType, header.GetIndexType())
+	assert.Equal(t, common.KVIndexType, header.GetIndexType())
 
 	indexes := s.indexMeta.GetIndexesForCollection(pkTestCollectionID, "")
 	require.Len(t, indexes, 1)
@@ -336,7 +378,15 @@ func TestPKIndexCreateOfAnEmptyCollection(t *testing.T) {
 	s.meta.Segments.SetSegment(10, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 		ID: 10, CollectionID: pkTestCollectionID, State: commonpb.SegmentState_Flushed,
 	}})
-	status, err = s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	status, err = s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(status))
+	assert.Len(t, rec.list(), 1)
+
+	// Unnamed duplicate request with uppercase TRUE is also idempotent.
+	reqUnnamed := pkCreateRequest(common.KVIndexType, &commonpb.KeyValuePair{Key: common.IndexUniqueKey, Value: "TRUE"})
+	reqUnnamed.IndexName = ""
+	status, err = s.CreateIndex(ctx, reqUnnamed)
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 	assert.Len(t, rec.list(), 1)
@@ -352,7 +402,7 @@ func TestPKIndexCreateFailedAndCompensated(t *testing.T) {
 		return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED)
 	}
 
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	assert.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
 	assert.Contains(t, status.GetReason(), pkTestVChannel1)
@@ -364,7 +414,7 @@ func TestPKIndexCreateFailedAndCompensated(t *testing.T) {
 	assert.Equal(t, pkTestCollectionID, <-s.pkIndexCompensateCh)
 
 	// Retry while the failed index is not yet dropped returns ServiceNotReady.
-	status, err = s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	status, err = s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	assert.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
 	assert.Len(t, rec.list(), 1)
@@ -376,7 +426,7 @@ func TestPKIndexCreateFailedAndCompensated(t *testing.T) {
 	assert.ErrorIs(t, err, index.ErrNotPrimaryCluster)
 	assert.Len(t, rec.list(), 1)
 
-	// Primary cluster broadcasts DropIndex to all vchannels with IndexType=PRIMARY_KEY.
+	// Primary cluster broadcasts DropIndex to all vchannels with IndexType=KV.
 	rolePatch = mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RolePrimary, nil, nil).Build()
 	err = s.dropFailedPKIndex(ctx, indexes[0])
 	rolePatch.UnPatch()
@@ -385,7 +435,7 @@ func TestPKIndexCreateFailedAndCompensated(t *testing.T) {
 	msgs := rec.list()
 	require.Len(t, msgs, 2)
 	dropMsg := message.MustAsBroadcastDropIndexMessageV2(msgs[1])
-	assert.Equal(t, common.PrimaryKeyIndexType, dropMsg.Header().GetIndexType())
+	assert.Equal(t, common.KVIndexType, dropMsg.Header().GetIndexType())
 	assert.ElementsMatch(t, []string{pkTestVChannel0, pkTestVChannel1}, msgs[1].BroadcastHeader().VChannels)
 	assert.Empty(t, s.indexMeta.GetIndexesForCollection(pkTestCollectionID, ""))
 }
@@ -395,7 +445,7 @@ func TestPKIndexAlterIndexRejected(t *testing.T) {
 	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
 	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 
@@ -406,7 +456,7 @@ func TestPKIndexAlterIndexRejected(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.ErrorIs(t, merr.Error(alterStatus), merr.ErrParameterInvalid)
-	assert.Len(t, rec.list(), 1, "AlterIndex on PRIMARY_KEY must not broadcast")
+	assert.Len(t, rec.list(), 1, "AlterIndex on KV must not broadcast")
 }
 
 func TestPKIndexDropBroadcastTarget(t *testing.T) {
@@ -414,7 +464,7 @@ func TestPKIndexDropBroadcastTarget(t *testing.T) {
 	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
 	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 
@@ -428,7 +478,7 @@ func TestPKIndexDropBroadcastTarget(t *testing.T) {
 	msgs := rec.list()
 	require.Len(t, msgs, 2)
 	dropMsg := message.MustAsBroadcastDropIndexMessageV2(msgs[1])
-	assert.Equal(t, common.PrimaryKeyIndexType, dropMsg.Header().GetIndexType())
+	assert.Equal(t, common.KVIndexType, dropMsg.Header().GetIndexType())
 	assert.ElementsMatch(t, []string{pkTestVChannel0, pkTestVChannel1}, msgs[1].BroadcastHeader().VChannels)
 }
 
@@ -437,7 +487,7 @@ func TestPKIndexRejectsImportAndSnapshot(t *testing.T) {
 	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
 	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 
@@ -491,7 +541,7 @@ func TestPKIndexCompleteIndexInfoUsesPersistedState(t *testing.T) {
 	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
 	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_ENABLED) }
 
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(status))
 
@@ -508,7 +558,7 @@ func TestPKIndexCreateResultSurvivesFastCompensationDelete(t *testing.T) {
 	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
 	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_NOT_EMPTY) }
 
-	status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	status, err := s.CreateIndex(ctx, pkCreateRequest(common.KVIndexType))
 	require.NoError(t, err)
 	require.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
 

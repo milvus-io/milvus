@@ -899,7 +899,7 @@ func TestShardCreateIndexAndDropIndexNotifyPKIndex(t *testing.T) {
 				CollectionId: colID,
 				FieldId:      100,
 				IndexId:      indexID,
-				IndexType:    common.PrimaryKeyIndexType,
+				IndexType:    common.KVIndexType,
 			}).
 			WithBody(&message.CreateIndexMessageBody{}).
 			MustBuildMutable()
@@ -945,7 +945,7 @@ func TestShardCreateIndexAndDropIndexNotifyPKIndex(t *testing.T) {
 		WithHeader(&message.DropIndexMessageHeader{
 			CollectionId: colID,
 			IndexIds:     []int64{indexID},
-			IndexType:    common.PrimaryKeyIndexType,
+			IndexType:    common.KVIndexType,
 		}).
 		WithBody(&message.DropIndexMessageBody{}).
 		MustBuildMutable()

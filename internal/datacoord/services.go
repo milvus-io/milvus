@@ -3195,7 +3195,7 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimpor
 		}
 	}
 	// Reject committing an import into a collection that now has a live
-	// PRIMARY_KEY index (for example after a TruncateCollection raced with an
+	// KV primary key index (for example after a TruncateCollection raced with an
 	// already-created Pending/PreImporting import job), unless the commit
 	// broadcast may already be durable.
 	if index.HasLivePKIndex(s.indexMeta, job.GetCollectionID()) && !mayBeDurable() {

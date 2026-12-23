@@ -44,7 +44,8 @@ func newPKIndexModel(collID, fieldID, indexID int64, name string, state commonpb
 		IndexID:      indexID,
 		IndexName:    name,
 		IndexParams: []*commonpb.KeyValuePair{
-			{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType},
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
 		},
 		State:      state,
 		FailReason: failReason,
@@ -74,6 +75,17 @@ func TestPKIndexHelpers(t *testing.T) {
 	assert.True(t, IsPKIndex(pkIdx))
 	assert.False(t, IsPKIndex(vecIdx))
 	assert.False(t, IsPKIndex(nil))
+	assert.False(t, IsPKIndex(&model.Index{
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+		},
+	}))
+	assert.False(t, IsPKIndex(&model.Index{
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "false"},
+		},
+	}))
 
 	assert.False(t, IsSegmentLevelIndex(pkIdx))
 	assert.True(t, IsSegmentLevelIndex(vecIdx))
@@ -84,7 +96,7 @@ func TestPKIndexHelpers(t *testing.T) {
 	assert.False(t, HasLivePKIndex(m, 2))
 	assert.False(t, HasLivePKIndex(nil, 1))
 
-	// A deleted PRIMARY_KEY index is no longer live.
+	// A deleted KV index is no longer live.
 	require.NoError(t, m.MarkIndexAsDeleted(context.Background(), 1, []int64{10}))
 	assert.False(t, HasLivePKIndex(m, 1))
 }
@@ -131,31 +143,31 @@ func TestIndexMetaSkipsPKIndexInSegmentBuild(t *testing.T) {
 	}
 	m := newTestPKIndexMeta(t, pkIdx, vecIdx)
 
-	// Physical indexes exclude PRIMARY_KEY.
+	// Physical indexes exclude KV.
 	phys := m.GetPhysicalIndexesForCollection(1)
 	require.Len(t, phys, 1)
 	assert.Equal(t, int64(11), phys[0].IndexID)
 
-	// Segment-level indexes exclude PRIMARY_KEY.
+	// Segment-level indexes exclude KV.
 	built := m.GetSegmentLevelIndexes(1)
 	require.Len(t, built, 1)
 	assert.Equal(t, int64(11), built[0].IndexID)
 
-	// Unindexed segment queries skip PRIMARY_KEY (coll 3 only has PRIMARY_KEY).
+	// Unindexed segment queries skip KV (coll 3 only has KV).
 	mOnlyPK := newTestPKIndexMeta(t, newPKIndexModel(3, 100, 30, "pk_only", commonpb.IndexState_Finished, ""))
 	assert.Empty(t, mOnlyPK.GetUnindexedSegments(3, []int64{1000, 1001}))
 	assert.Empty(t, mOnlyPK.GetUnIndexedSegmentIDsForIndexTask(3, []int64{1000, 1001}))
 	assert.False(t, mOnlyPK.HasIndex(3))
 
-	// GetSegmentIndexState reports persisted state for PRIMARY_KEY.
+	// GetSegmentIndexState reports persisted state for KV.
 	st := m.GetSegmentIndexState(1, 1000, 10)
 	assert.Equal(t, commonpb.IndexState_Finished, st.State)
 	assert.Empty(t, st.FailReason)
 
-	// GetIndexedSegments returns all candidate segments for a Finished PRIMARY_KEY index.
+	// GetIndexedSegments returns all candidate segments for a Finished KV index.
 	assert.Equal(t, []int64{1000, 1001}, m.GetIndexedSegments(1, []int64{1000, 1001}, []int64{100}))
 
-	// Failed PRIMARY_KEY index reports Failed state in GetSegmentIndexState.
+	// Failed KV index reports Failed state in GetSegmentIndexState.
 	failedIdx := newPKIndexModel(2, 100, 20, "pk_idx", commonpb.IndexState_Failed, "not empty")
 	require.NoError(t, m.CreateIndex(context.Background(), failedIdx))
 	stFailed := m.GetSegmentIndexState(2, 2000, 20)
@@ -173,7 +185,10 @@ func TestPlanCreateIndexPKIndexRules(t *testing.T) {
 			CollectionID: 1,
 			FieldID:      100,
 			IndexName:    name,
-			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.KVIndexType},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
 		}
 	}
 
@@ -204,7 +219,11 @@ func TestPlanCreateIndexPKIndexRules(t *testing.T) {
 		_, _, err := m.PlanCreateIndex(ctx, pkReq("pk_idx"), "pk_idx", false, false)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 
-		// Reverse order: existing PRIMARY_KEY blocks a new scalar index on the same field.
+		// Unnamed KV request on a field with an existing scalar index is also rejected (not falsely idempotent).
+		_, _, err = m.PlanCreateIndex(ctx, pkReq(""), "pk", false, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+
+		// Reverse order: existing KV blocks a new scalar index on the same field.
 		m2 := newTestPKIndexMeta(t, newPKIndexModel(1, 100, 11, "pk_idx", commonpb.IndexState_Finished, ""))
 		_, _, err = m2.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
 			CollectionID: 1,
@@ -217,9 +236,51 @@ func TestPlanCreateIndexPKIndexRules(t *testing.T) {
 
 	t.Run("idempotent duplicate Finished PK index is ignored", func(t *testing.T) {
 		existing := newPKIndexModel(1, 100, 10, "pk_idx", commonpb.IndexState_Finished, "")
+		existing.UserIndexParams = []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.ParamsKey, Value: `{"unique": true}`},
+		}
 		m := newTestPKIndexMeta(t, existing)
-		_, _, err := m.PlanCreateIndex(ctx, pkReq("pk_idx"), "pk_idx", false, false)
+
+		// Matching explicit name.
+		_, _, err := m.PlanCreateIndex(ctx, pkReq("pk_idx"), "pk", false, false)
 		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
+
+		// Unnamed request matches existing KV+unique=true regardless of UserIndexParams spelling.
+		reqUnnamed := pkReq("")
+		reqUnnamed.UserIndexParams = []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "TRUE"},
+		}
+		_, _, err = m.PlanCreateIndex(ctx, reqUnnamed, "pk", false, false)
+		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
+
+		// Different explicit name is rejected.
+		_, _, err = m.PlanCreateIndex(ctx, pkReq("other_pk_idx"), "pk", false, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("unnamed KV uses default field name and reports collision with another field", func(t *testing.T) {
+		m := newTestPKIndexMeta(t)
+		_, resolvedName, err := m.PlanCreateIndex(ctx, pkReq(""), "pk", false, false)
+		assert.NoError(t, err)
+		assert.Equal(t, "pk", resolvedName)
+
+		otherFieldIdx := &model.Index{
+			CollectionID: 1,
+			FieldID:      101,
+			IndexID:      20,
+			IndexName:    "pk",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+		}
+		m2 := newTestPKIndexMeta(t, otherFieldIdx)
+		_, _, err = m2.PlanCreateIndex(ctx, pkReq(""), "pk", false, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorContains(t, err, "specify index_name explicitly")
+
+		_, resolvedName, err = m2.PlanCreateIndex(ctx, pkReq("pk_kv_idx"), "pk", false, false)
+		assert.NoError(t, err)
+		assert.Equal(t, "pk_kv_idx", resolvedName)
 	})
 }
 

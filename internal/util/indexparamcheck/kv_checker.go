@@ -22,38 +22,42 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// primaryKeyChecker checks if a primary key index can be created.
-type primaryKeyChecker struct {
+// kvChecker checks if a KV index can be created.
+// Currently only unique=true on an Int64 or VarChar primary key field (without autoID) is supported.
+type kvChecker struct {
 	scalarIndexChecker
 }
 
 // CheckValidDataType accepts only the primary key field, without autoID,
 // of type Int64 or VarChar.
-func (c *primaryKeyChecker) CheckValidDataType(indexType IndexType, field *schemapb.FieldSchema) error {
+func (c *kvChecker) CheckValidDataType(indexType IndexType, field *schemapb.FieldSchema) error {
 	if !field.GetIsPrimaryKey() {
-		return merr.WrapErrParameterInvalidMsg("%s index can only be created on the primary key field, got field %s", IndexPrimaryKey, field.GetName())
+		return merr.WrapErrParameterInvalidMsg("%s index can only be created on the primary key field, got field %s", IndexKV, field.GetName())
 	}
 	if field.GetAutoID() {
-		return merr.WrapErrParameterInvalidMsg("%s index does not support an autoID primary key field %s", IndexPrimaryKey, field.GetName())
+		return merr.WrapErrParameterInvalidMsg("%s index does not support an autoID primary key field %s", IndexKV, field.GetName())
 	}
 	switch field.GetDataType() {
 	case schemapb.DataType_Int64, schemapb.DataType_VarChar:
 		return nil
 	default:
-		return merr.WrapErrParameterInvalidMsg("%s index is only supported on an Int64 or VarChar primary key, got %s", IndexPrimaryKey, field.GetDataType())
+		return merr.WrapErrParameterInvalidMsg("%s index is only supported on an Int64 or VarChar primary key, got %s", IndexKV, field.GetDataType())
 	}
 }
 
-// CheckTrain accepts no index param other than the index type and the mmap switch.
-func (c *primaryKeyChecker) CheckTrain(dataType schemapb.DataType, elementType schemapb.DataType, params map[string]string) error {
+// CheckTrain requires unique=true and accepts no index param other than index_type and unique.
+func (c *kvChecker) CheckTrain(dataType schemapb.DataType, elementType schemapb.DataType, params map[string]string) error {
+	if err := ValidateUniqueIndexParams(IndexKV, params); err != nil {
+		return err
+	}
 	for key := range params {
-		if key != common.IndexTypeKey && key != common.MmapEnabledKey {
-			return merr.WrapErrParameterInvalidMsg("%s index does not support the index param %s", IndexPrimaryKey, key)
+		if key != common.IndexTypeKey && key != common.IndexUniqueKey {
+			return merr.WrapErrParameterInvalidMsg("%s index does not support the index param %s", IndexKV, key)
 		}
 	}
 	return c.scalarIndexChecker.CheckTrain(dataType, elementType, params)
 }
 
-func newPrimaryKeyChecker() *primaryKeyChecker {
-	return &primaryKeyChecker{}
+func newKVChecker() *kvChecker {
+	return &kvChecker{}
 }

@@ -37,9 +37,13 @@ import (
 // DropIndex of the primary reaches it through the replication.
 var ErrNotPrimaryCluster = errors.New("the cluster is not the primary of the replication")
 
-// IsPKIndex reports whether idx is a primary key index.
+// IsPKIndex reports whether idx is a primary key index (KV with unique=true).
 func IsPKIndex(idx *model.Index) bool {
-	return idx != nil && common.GetIndexType(idx.IndexParams) == common.PrimaryKeyIndexType
+	if idx == nil || common.GetIndexType(idx.IndexParams) != common.KVIndexType {
+		return false
+	}
+	unique, ok := common.IsIndexUnique(idx.IndexParams...)
+	return ok && unique
 }
 
 // IsSegmentLevelIndex reports whether segments build idx: the index has a build
@@ -65,7 +69,7 @@ func HasLivePKIndex(m *IndexMeta, collectionID int64) bool {
 // key index.
 func ErrPKIndexRejects(operation string, collectionID int64) error {
 	return merr.WrapErrParameterInvalidMsg("%s is not supported on collection %d, which has a %s index",
-		operation, collectionID, common.PrimaryKeyIndexType)
+		operation, collectionID, common.KVIndexType)
 }
 
 // PKIndexStateOf turns the acks of a primary key index CreateIndex into the

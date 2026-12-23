@@ -129,11 +129,11 @@ func (impl *shardInterceptor) handleCreateCollection(ctx context.Context, msg me
 }
 
 // handleCreateIndex marks the primary key index of a data vchannel pending
-// observe when a PRIMARY_KEY CreateIndex message (native or replicated) is
+// observe when a KV primary key CreateIndex message (native or replicated) is
 // appended under the vchannel exclusive lock.
 func (impl *shardInterceptor) handleCreateIndex(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	header := message.MustAsMutableCreateIndexMessageV2(msg).Header()
-	if impl.pkIndex == nil || header.GetIndexType() != common.PrimaryKeyIndexType {
+	if impl.pkIndex == nil || header.GetIndexType() != common.KVIndexType {
 		return appendOp(ctx, msg)
 	}
 	msgID, err := appendOp(ctx, msg)
@@ -145,14 +145,14 @@ func (impl *shardInterceptor) handleCreateIndex(ctx context.Context, msg message
 }
 
 // handleDropIndex marks the primary key index dropped on the append path after
-// a PRIMARY_KEY DropIndex message is appended.
+// a KV primary key DropIndex message is appended.
 func (impl *shardInterceptor) handleDropIndex(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	msgID, err := appendOp(ctx, msg)
 	if err != nil {
 		return msgID, err
 	}
 	header := message.MustAsMutableDropIndexMessageV2(msg).Header()
-	if impl.pkIndex != nil && header.GetIndexType() == common.PrimaryKeyIndexType {
+	if impl.pkIndex != nil && header.GetIndexType() == common.KVIndexType {
 		impl.pkIndex.onDropIndexAppended(msg.VChannel(), header.GetIndexIds(), msg.TimeTick())
 	}
 	return msgID, nil

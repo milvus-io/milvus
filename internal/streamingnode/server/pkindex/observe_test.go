@@ -424,7 +424,7 @@ func TestObserveCreatesAndDropsIndexes(t *testing.T) {
 	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 10))
 	assert.Nil(t, m.get("v2"))
 
-	// CreateIndex(PRIMARY_KEY) opens the Index when VChannelState enabled it at tt.
+	// CreateIndex(KV) opens the Index when VChannelState enabled it at tt.
 	states["v2"] = VChannelState{
 		EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
 		PKIndex: &streamingpb.PKIndexOfVChannel{
@@ -434,7 +434,7 @@ func TestObserveCreatesAndDropsIndexes(t *testing.T) {
 		},
 		Schema: testMeta("v2", 2, schemapb.DataType_Int64, false).GetCollectionInfo().GetSchemas()[0].GetSchema(),
 	}
-	rec.ObserveMessage(ctx, createIndexMsg("v2", 2, testIndexID, common.PrimaryKeyIndexType, 11))
+	rec.ObserveMessage(ctx, createIndexMsg("v2", 2, testIndexID, common.KVIndexType, 11))
 	idx := m.get("v2")
 	require.NotNil(t, idx)
 	assert.True(t, idx.Ready(), "an index enabled in this term has no manifest")
@@ -446,7 +446,7 @@ func TestObserveCreatesAndDropsIndexes(t *testing.T) {
 	assert.Empty(t, present(t, idx, 1))
 
 	// DropIndex detaches immediately and returns close closure.
-	after := rec.ObserveMessage(ctx, dropIndexMsg("v2", 2, []int64{testIndexID}, common.PrimaryKeyIndexType, 14))
+	after := rec.ObserveMessage(ctx, dropIndexMsg("v2", 2, []int64{testIndexID}, common.KVIndexType, 14))
 	require.NotNil(t, after)
 	assert.Nil(t, m.get("v2"), "DetachIndex removes the index immediately so a new CreateIndex can open")
 	after(ctx)

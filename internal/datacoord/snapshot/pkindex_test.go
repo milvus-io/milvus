@@ -43,9 +43,12 @@ import (
 func TestRestoreSnapshotRejectedWithPKIndex(t *testing.T) {
 	ctx := context.Background()
 	pkIndexInfo := &indexpb.IndexInfo{
-		FieldID:     100,
-		IndexName:   "pk_idx",
-		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
+		FieldID:   100,
+		IndexName: "pk_idx",
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
 	}
 	finish := func(sm *Manager, data *snapshotstorage.SnapshotData, rollbacks *int) (int64, error) {
 		bapi := mock_broadcaster.NewMockBroadcastAPI(t)
@@ -56,7 +59,7 @@ func TestRestoreSnapshotRejectedWithPKIndex(t *testing.T) {
 			func(context.Context, int64, *snapshotstorage.SnapshotData) error { return nil })
 	}
 
-	t.Run("snapshot contains PRIMARY_KEY index", func(t *testing.T) {
+	t.Run("snapshot contains KV index", func(t *testing.T) {
 		restored := false
 		patch := mockey.Mock((*Manager).RestoreCollection).To(
 			func(*Manager, context.Context, *snapshotstorage.SnapshotData, string, string) (int64, error) {
@@ -75,7 +78,7 @@ func TestRestoreSnapshotRejectedWithPKIndex(t *testing.T) {
 		assert.Zero(t, rollbacks)
 	})
 
-	t.Run("PRIMARY_KEY index created on restored collection triggers rollback", func(t *testing.T) {
+	t.Run("KV index created on restored collection triggers rollback", func(t *testing.T) {
 		catalog := catalogmocks.NewGenericCatalog(t)
 		catalogmocks.ExpectSaves(catalog, metastore.IndexType, nil)
 		idxMeta := index.NewSegmentIndexMeta(catalog)
@@ -84,8 +87,11 @@ func TestRestoreSnapshotRejectedWithPKIndex(t *testing.T) {
 			FieldID:      100,
 			IndexID:      10,
 			IndexName:    "pk_idx",
-			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
-			State:        commonpb.IndexState_Finished,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.KVIndexType},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+			State: commonpb.IndexState_Finished,
 		}))
 
 		patchRestore := mockey.Mock((*Manager).RestoreCollection).Return(int64(2), nil).Build()

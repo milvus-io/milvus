@@ -41,7 +41,7 @@ func (r *recoveryStorageImpl) broadcastAckExtraLocked(msg message.ImmutableMessa
 		return nil
 	}
 	header := message.MustAsImmutableCreateIndexMessageV2(msg).Header()
-	if header.GetIndexType() != common.PrimaryKeyIndexType {
+	if header.GetIndexType() != common.KVIndexType {
 		return nil
 	}
 	outcome := pkindexpb.CreateIndexAckResult_NOT_EMPTY

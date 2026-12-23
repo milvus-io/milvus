@@ -156,13 +156,15 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
-	isPKIndexType := common.GetIndexType(req.GetIndexParams()) == common.PrimaryKeyIndexType
+	isPKIndexType := common.GetIndexType(req.GetIndexParams()) == common.KVIndexType
 	if isPKIndexType {
 		if err := s.checkPKIndexCreateRequest(coll, req); err != nil {
 			mlog.Warn(ctx, "primary key index request is invalid", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
 			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
 			return merr.Status(err), nil
 		}
+		// Canonicalize valid boolean spellings (e.g. "TRUE", "1") to "true".
+		setIndexParam(req.GetIndexParams(), common.IndexUniqueKey, "true")
 	}
 
 	if err := index.CheckOrdinaryArraySortIndex(field, common.GetIndexType(req.GetIndexParams()), s.indexEngineVersionManager); err != nil {
@@ -317,7 +319,7 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 
 	// Run creation preconditions (switch, streaming node versions, empty
 	// collection) AFTER PlanCreateIndex so idempotent re-sends of an already
-	// existing PRIMARY_KEY index succeed even after data has been written.
+	// existing KV index succeed even after data has been written.
 	if isPKIndexType {
 		if err := s.checkPKIndexCreatePreconditions(ctx, req); err != nil {
 			mlog.Warn(ctx, "primary key index can not be created", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
@@ -429,7 +431,7 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 	}
 	for _, idx := range indexes {
 		if index.IsPKIndex(idx) {
-			return merr.Status(merr.WrapErrParameterInvalidMsg("altering %s index %s is not supported", common.PrimaryKeyIndexType, idx.IndexName)), nil
+			return merr.Status(merr.WrapErrParameterInvalidMsg("altering %s index %s is not supported", common.KVIndexType, idx.IndexName)), nil
 		}
 	}
 

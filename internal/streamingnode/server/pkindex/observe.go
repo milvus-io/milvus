@@ -149,7 +149,7 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 			return nil, nil
 		}
 		header := message.MustAsImmutableCreateIndexMessageV2(msg).Header()
-		if header.GetIndexType() != common.PrimaryKeyIndexType {
+		if header.GetIndexType() != common.KVIndexType {
 			return nil, nil
 		}
 		return r.observeCreateIndex(ctx, msg.VChannel(), header, msg.TimeTick())
@@ -158,7 +158,7 @@ func (r *Recovery) observe(ctx context.Context, msg message.ImmutableMessage) (f
 			return nil, nil
 		}
 		header := message.MustAsImmutableDropIndexMessageV2(msg).Header()
-		if header.GetIndexType() != common.PrimaryKeyIndexType {
+		if header.GetIndexType() != common.KVIndexType {
 			return nil, nil
 		}
 		return r.observeDropIndex(msg.VChannel(), header.GetIndexIds(), msg.TimeTick()), nil

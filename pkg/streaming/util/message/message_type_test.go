@@ -29,8 +29,8 @@ func TestIndexMessagesAreExclusive(t *testing.T) {
 }
 
 func TestIndexMessageHeadersCarryIndexType(t *testing.T) {
-	create := &CreateIndexMessageHeader{IndexType: "PRIMARY_KEY"}
-	assert.Equal(t, "PRIMARY_KEY", create.GetIndexType())
-	drop := &DropIndexMessageHeader{IndexType: "PRIMARY_KEY"}
-	assert.Equal(t, "PRIMARY_KEY", drop.GetIndexType())
+	create := &CreateIndexMessageHeader{IndexType: "KV"}
+	assert.Equal(t, "KV", create.GetIndexType())
+	drop := &DropIndexMessageHeader{IndexType: "KV"}
+	assert.Equal(t, "KV", drop.GetIndexType())
 }

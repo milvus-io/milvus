@@ -86,7 +86,7 @@ func setNodePKIndexEnabled(t *testing.T, value string) {
 
 func TestBroadcastAckExtra(t *testing.T) {
 	paramtable.Init()
-	pk := common.PrimaryKeyIndexType
+	pk := common.KVIndexType
 
 	t.Run("enabled on an empty vchannel", func(t *testing.T) {
 		setNodePKIndexEnabled(t, "true")
@@ -141,7 +141,7 @@ func TestBroadcastAckModulePassesExtraAcrossRetry(t *testing.T) {
 		}
 		return nil
 	}
-	msg := newAckExtraCreateIndex(t, "v1", 10, common.PrimaryKeyIndexType)
+	msg := newAckExtraCreateIndex(t, "v1", 10, common.KVIndexType)
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	module.Accept(tracker.Track(msg), extra)
 

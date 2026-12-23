@@ -208,7 +208,10 @@ func (s *WriteDedupSuite) createAndLoadCollection(ctx context.Context, collectio
 		CollectionName: collectionName,
 		FieldName:      dedupPKField,
 		IndexName:      dedupPKIndexName,
-		ExtraParams:    []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
+		ExtraParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
 	})
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(pkIndexResp), pkIndexResp.GetReason())

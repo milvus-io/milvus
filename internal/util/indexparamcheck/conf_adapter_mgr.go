@@ -58,7 +58,7 @@ func (mgr *indexCheckerMgrImpl) registerIndexChecker() {
 	mgr.checkers[AutoIndex] = newAUTOINDEXChecker()
 	mgr.checkers[IndexNGRAM] = newNgramIndexChecker()
 	mgr.checkers[IndexFMINDEX] = newFMIndexChecker()
-	mgr.checkers[IndexPrimaryKey] = newPrimaryKeyChecker()
+	mgr.checkers[IndexKV] = newKVChecker()
 }
 
 func newIndexCheckerMgr() *indexCheckerMgrImpl {

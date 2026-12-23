@@ -159,7 +159,7 @@ func requirePKState(t *testing.T, manager *PChannelRecoveryManager, everWritten 
 
 func TestPKIndexState(t *testing.T) {
 	enabledAt5 := &streamingpb.PKIndexOfVChannel{IndexId: pkStateIndexID, FieldId: pkStateFieldID, CheckpointTimeTick: 5}
-	pk := common.PrimaryKeyIndexType
+	pk := common.KVIndexType
 	for _, tc := range []struct {
 		name        string
 		msgs        func(t *testing.T) []message.ImmutableMessage
@@ -231,12 +231,12 @@ func TestPKIndexStateUnknownWriteHistory(t *testing.T) {
 	meta.CollectionInfo.EverWritten = unknown
 
 	restarted := newPKStateManager(t, map[string]*streamingpb.VChannelMeta{pkStateVChannel: meta})
-	observePKState(t, restarted, pkStateCreateIndex(5, common.PrimaryKeyIndexType))
+	observePKState(t, restarted, pkStateCreateIndex(5, common.KVIndexType))
 	requirePKState(t, restarted, unknown, nil)
 }
 
 func TestPKIndexStateReplay(t *testing.T) {
-	pk := common.PrimaryKeyIndexType
+	pk := common.KVIndexType
 	t.Run("a persisted create index is not decided again", func(t *testing.T) {
 		manager := newPKStateManager(t, nil)
 		observePKState(t, manager, pkStateCreateCollection(t, 1), pkStateCreateIndex(5, pk), pkStateInsert(6))
@@ -261,7 +261,7 @@ func TestPKIndexStateReplay(t *testing.T) {
 }
 
 func TestPKIndexStateDirtyAndCheckpoint(t *testing.T) {
-	pk := common.PrimaryKeyIndexType
+	pk := common.KVIndexType
 	manager := newPKStateManager(t, nil)
 	observePKState(t, manager, pkStateCreateCollection(t, 1))
 	persistPKState(manager)
@@ -292,7 +292,7 @@ func TestPKIndexStateDirtyAndCheckpoint(t *testing.T) {
 
 func TestPKIndexStateReturnsCopy(t *testing.T) {
 	manager := newPKStateManager(t, nil)
-	observePKState(t, manager, pkStateCreateCollection(t, 1), pkStateCreateIndex(5, common.PrimaryKeyIndexType))
+	observePKState(t, manager, pkStateCreateCollection(t, 1), pkStateCreateIndex(5, common.KVIndexType))
 	state, ok := manager.PKIndexState(pkStateVChannel)
 	require.True(t, ok)
 	state.PKIndex.IndexId = 99
@@ -301,7 +301,7 @@ func TestPKIndexStateReturnsCopy(t *testing.T) {
 }
 
 func TestPKIndexStateUpsertAndRestoreSnapshot(t *testing.T) {
-	pk := common.PrimaryKeyIndexType
+	pk := common.KVIndexType
 
 	t.Run("upsert marks vchannel written", func(t *testing.T) {
 		manager := newPKStateManager(t, nil)

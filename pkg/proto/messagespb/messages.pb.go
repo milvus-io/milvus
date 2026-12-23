@@ -6226,7 +6226,7 @@ type DropIndexMessageHeader struct {
 
 	CollectionId int64   `protobuf:"varint,1,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"`
 	IndexIds     []int64 `protobuf:"varint,2,rep,packed,name=index_ids,json=indexIds,proto3" json:"index_ids,omitempty"` // drop all indexes if empty.
-	// PRIMARY_KEY when index_ids include the primary key index of the
+	// KV when index_ids include the primary key index of the
 	// collection, or index_ids is empty and the collection has one. Empty otherwise.
 	IndexType string `protobuf:"bytes,3,opt,name=index_type,json=indexType,proto3" json:"index_type,omitempty"`
 }
