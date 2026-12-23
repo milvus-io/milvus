@@ -2,10 +2,11 @@ package execution
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/cockroachdb/errors"
 )
 
 func TestMergedCacheLifetime(t *testing.T) {
