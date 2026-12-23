@@ -555,6 +555,9 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		}
 		saveLast(idx)
 
+		if err := rb.appendClusterRows(recs[idx.ri], int(idx.i), int(idx.i)+1); err != nil {
+			return 0, err
+		}
 		if err := rb.appendColumns(outputColumns[idx.ri], int(idx.i), int(idx.i)+1); err != nil {
 			return 0, err
 		}
