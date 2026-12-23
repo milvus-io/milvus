@@ -228,8 +228,11 @@ routing from sorting. Sorting can hold input, reordered columns and
 encoder state at once.
 The admission factor is shared by the import tasks. With `t = 1 GiB`, the default factor of two gives 256 MiB per read round and 512 MiB across the accumulating buffers.
 
-`fragmentSizeInMB` guides source grouping and sets the logical target
-of a sorted fragment independently of the write share.
+Reshard sorts a full fragment even when the input estimate is small.
+For admission, it takes the larger of the segment-bounded input and
+`fragmentSizeInMB` (in bytes). The shared import factor covers sorting
+and I/O together. The fragment target also guides source grouping and
+sets sort boundaries independently of the read and write buffers.
 
 Reshard counts logical row widths during selection. Each bucket records
 the row count and total bytes for each planned fragment. A row that
