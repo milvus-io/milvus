@@ -167,8 +167,8 @@ minio:
   region:  # Specify minio storage system location region
   useVirtualHost: false # Whether use virtual host mode for bucket. WARNING: For Aliyun OSS and Tencent COS, this parameter is useless and is set to true by default
   requestTimeoutMs: 10000 # minio timeout for request time in milliseconds
-  maxConnections: 250 # Maximum concurrent HTTP connections to object storage
-  crt_queue_sizes: 250 # S3 CRT queue sizes, converted to the SDK throughput target as value * 0.4 Gbps. Requires restart.
+  maxConnections: 250 # Maximum concurrent HTTP connections to object storage. The limit applies to the storage connections used by Segcore reads (loaded data accessed through the storage client), compaction jobs, and other jobs that carry a storage configuration — not to every HTTP request issued by Milvus. Raise it when query latency is dominated by connection queuing against busy object storage; lower it to bound the request rate a node sends to the storage service. Requires restart.
+  crt_queue_sizes: 250 # S3 CRT queue sizes for the Segcore-side (C++) storage client, converted to the SDK throughput target as value * 0.4 Gbps. This bounds the throughput target of the CRT-based client, not its connection count (see minio.maxConnections). Requires restart.
   # The maximum number of objects requested per batch in minio ListObjects rpc, 
   # 0 means using oss client by default, decrease these configuration if ListObjects timeout
   listObjectsMaxKeys: 0
@@ -413,6 +413,9 @@ rocksmq:
 
 # Related configuration of mixCoord
 mixCoord:
+  # Whether to enable active-standby mode for mixCoord. When enabled, a standby mixCoord
+  # keeps its progress synchronized with the active one and takes over if the active instance fails.
+  # If this key is not set, the value of rootCoord.enableActiveStandby applies.
   enableActiveStandby: false
 
 # Related configuration of rootCoord, used to handle data definition language (DDL) and data control language (DCL) requests
@@ -425,6 +428,10 @@ rootCoord:
   # The minimum row count of a segment required for creating index.
   # Segments with smaller size than this parameter will not be indexed, and will be searched with brute force.
   minSegmentSizeToEnableIndex: 1024
+  # Whether to enable active-standby mode for rootCoord. When enabled, a standby rootCoord
+  # keeps its progress synchronized with the active one and takes over if the active instance fails.
+  # In mixed-coordination deployments, mixCoord.enableActiveStandby takes precedence and falls
+  # back to this key when unset.
   enableActiveStandby: false
   maxDatabaseNum: 64 # Maximum number of database
   maxGeneralCapacity: 65536 # upper limit for the sum of of product of partitionNumber and shardNumber
@@ -551,7 +558,17 @@ proxy:
   queryView:
     enableReduceStream: true # Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.
     reduceStreamChunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.
-  partialResultRequiredDataRatio: 1 # partial result required data ratio, default to 1 which means disable partial result, otherwise, it will be used as the minimum data ratio for partial result
+  # The minimum data ratio required to return a partial search result instead of failing. The default of
+  # 1 disables partial results: a search fails when the shard distribution is not fully serviceable.
+  # Any value below 1, including 0, enables partial results. When this value is below 1, searches do not wait
+  # for the latest streaming data to become visible and read at the current timestamp instead. Coverage is
+  # checked against the loaded sealed-segment row count in two stages: shard admission requires the channel-wide
+  # loaded ratio to reach this value, and when segment search subtasks fail or required sealed segments are
+  # offline or still loading, a partial result is returned if the required segments, after partition filtering
+  # and pruning, meet the ratio (evaluated per sub-request in hybrid search). A search over growing segments
+  # only still fails even at 0. Despite the proxy. prefix, this parameter is defined in the QueryNode
+  # configuration and read by QueryNodes; it is hot-updatable.
+  partialResultRequiredDataRatio: 1
   http:
     enabled: true # Whether to enable the http server
     # Whether to register /v1/vector/* on the proxy HTTP port and /api/v1/_* on the metrics port.
@@ -869,12 +886,11 @@ queryNode:
   load:
     poolSizeFactor: auto # Go LoadPool and C++ load executor. Auto uses common.threadCoreCoefficient.middlePriority (default 5 workers per CPU). Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
   exprCache:
-    enabled: true # enable expression result cache
     mode: disk # cache mode: 'disk' or 'memory' (sealed segments only)
     minEvalDurationUs: 1000 # global latency filter: skip expressions that eval faster than this (0=disabled)
     admissionThreshold: 2 # per-cache-key frequency admission for memory and disk mode: cache after N+ occurrences (1=no gating)
     materialization:
-      maxBytes: 268435456 # max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB)
+      maxBytes: 268435456 # max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB). When the budget is exhausted, queries still run: the affected results are computed without a materialized (cached) bitmap.
     memory:
       maxBytes: 268435456 # max memory for expression cache in memory mode (default 256MB)
       compressionEnabled: true # enable Roaring/Raw adaptive compression in memory mode
@@ -914,15 +930,18 @@ queryNode:
 
 indexCoord:
   bindIndexNodeMode:
-    enable: false
-    address: localhost:22930
-    withCred: false
-    nodeID: 0
+    enable: false # Whether the coordinator binds directly to a fixed worker node by address and server ID instead of discovering workers through session registration. When true, worker session events are ignored.
+    address: localhost:22930 # Address of the worker node to bind to when indexCoord.bindIndexNodeMode.enable is true.
+    withCred: false # Whether the client created for the bound worker node uses credentials when indexCoord.bindIndexNodeMode.enable is true.
+    nodeID: 0 # Server ID of the worker node to bind to when indexCoord.bindIndexNodeMode.enable is true.
   segment:
     minSegmentNumRowsToEnableIndex: 1024 # It's a threshold. When the segment num rows is less than this value, the segment will not be indexed
 
 indexNode:
   scheduler:
+    # Parallel factor for index build tasks on the worker node. A node's slot capacity reported
+    # to the coordinator is multiplied by this value, so it determines how many index build tasks
+    # the coordinator assigns to the node in parallel. Values below 1 are treated as 1.
     buildParallel: 1
 
 dataCoord:
@@ -1263,7 +1282,6 @@ dataNode:
     useMergeSort: true # Whether to enable mergeSort mode when performing mixCompaction.
     maxSegmentMergeSort: 30 # The maximum number of segments to be merged in mergeSort mode.
     lobHoleRatioThreshold: 0.3 # The hole ratio threshold for TEXT column compaction. If hole_ratio >= threshold, rewrite LOB files; otherwise reuse existing LOB files.
-    enableDeferredBloomFilter: true # DataCoord reads this flag and passes it to DataNode via plan.JsonParams to size blocked Bloom filters from the rows written by Mix, Sort, and BumpSchemaVersion compactions.
   text:
     inlineThreshold: 65536 # TEXT values smaller than this threshold (in bytes) are stored inline instead of in LOB files.
     maxLobFileBytes: 67108864 # Maximum size of a single LOB file for TEXT column storage (in bytes).
@@ -1358,7 +1376,7 @@ grpc:
     level: WARNING
   gracefulStopTimeout: 3 # second, time to wait graceful stop finish
   client:
-    compressionEnabled: false
+    compressionEnabled: false # Whether to enable compression for outgoing gRPC messages.
     # The compression tier for gRPC messages: fastest, default, better, best.
     # snappy and s2 have three tiers rather than four, so fastest and default behave identically for them.
     compressionLevel: default
@@ -1385,16 +1403,16 @@ grpc:
     # once that state sees a message above 128KB, so RSS reaches that figure in two steps.
     # Raising this at a high compressionLevel is therefore expensive.
     compressionConcurrency: 2
-    dialTimeout: 200
-    keepAliveTime: 10000
-    keepAliveTimeout: 2000
-    maxMaxAttempts: 10
-    initialBackoff: 0.2
-    maxBackoff: 10
-    backoffMultiplier: 2
-    minResetInterval: 1000
-    maxCancelError: 32
-    minSessionCheckInterval: 200
+    dialTimeout: 200 # Timeout in milliseconds for establishing a gRPC connection.
+    keepAliveTime: 10000 # Interval in milliseconds between client keepalive probes on an idle gRPC connection.
+    keepAliveTimeout: 2000 # Timeout in milliseconds to wait for a keepalive probe response before treating the connection as dead.
+    maxMaxAttempts: 10 # Maximum number of attempts for a retried gRPC call, including the original attempt.
+    initialBackoff: 0.2 # Initial backoff, in seconds, before the first retry of a failed gRPC call.
+    maxBackoff: 10 # Upper bound, in seconds, on the backoff between retries of a failed gRPC call.
+    backoffMultiplier: 2 # Multiplier applied to the retry backoff after each failed attempt of a gRPC call.
+    minResetInterval: 1000 # Minimum interval in milliseconds between gRPC connection resets; forced resets bypass this limit.
+    maxCancelError: 32 # Number of consecutive context-cancel errors tolerated before the gRPC client resets its connection; the counter resets after each reconnect.
+    minSessionCheckInterval: 200 # Minimum interval in milliseconds between gRPC session verification checks; more frequent checks are skipped.
 
 # Configure external tls.
 tls:
@@ -1454,7 +1472,7 @@ common:
       splitByAvgSize:
         enabled: true # enable split by average size policy in storage v2
         threshold: 1024 # split by average size policy threshold(in bytes) in storage v2
-    useLoonFFI: true
+    useLoonFFI: true # Whether to use Storage V3 for new writes and compaction output. This parameter is refreshable.
     iops:
       # Initial ObjectStore request rate used by the Lance AIMD limiter for External Table reads.
       # The value must be greater than 0. Values above a positive maxRate are reduced to maxRate.
@@ -1484,7 +1502,7 @@ common:
   # This configuration is only used by querynode and indexnode, it selects CPU instruction set for Searching and Index-building.
   simdType: auto
   security:
-    authorizationEnabled: false
+    authorizationEnabled: false # Whether to enable authorization. When true, requests are authenticated and checked against role-based access control (RBAC) privileges.
     # Whether the metrics port (default 9091) requires root HTTP Basic authentication
     # for /management/*, /log/level, /eventlog, /debug/pprof/* and the web console.
     # Probes and scrapes remain open; the retired /api/v1/health endpoint is no longer served.
@@ -1521,6 +1539,7 @@ common:
     # Redirects follow storage SDK defaults; redirect targets are not checked.
     # JSON array string, not a YAML list or comma-separated URLs.
     # Example: '["https://broker.example.com/token?scope=a,b"]'
+    # Credential broker requests whose endpoint is not on this allow-list are rejected.
     # Empty or [] denies all Brokers. Restart all components after changing this value.
     credentialBrokerAllowedEndpoints: "[]"
     # Whether External Tables may read with the cloud identity of the Milvus components that open their files:
@@ -1528,8 +1547,8 @@ common:
     # When false, an External Table uses access keys or a Broker listed in credentialBrokerAllowedEndpoints.
     # Restart all components after changing this value. It cannot be changed through the management API.
     allowExternalTableServerIdentity: false
-    internaltlsEnabled: false
-    tlsMode: 0
+    internaltlsEnabled: false # Whether to enable TLS for internal gRPC communication among Milvus components.
+    tlsMode: 0 # TLS mode for the Milvus service: 0 disables TLS, 1 enables one-way TLS (the server presents a certificate), 2 enables two-way TLS (mutual authentication; clients must also present a certificate).
   featureUsage:
     # Whether the components count feature usage on their request paths (Proxy, QueryNode)
     # and at task creation (DataCoord). One branch and one atomic add per counted feature.
