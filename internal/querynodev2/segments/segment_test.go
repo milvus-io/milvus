@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -575,6 +576,42 @@ func (suite *SegmentSuite) TestLoadDeltaData_OutOfOrderKeepsEarliestDelete() {
 	suite.ElementsMatch([]int64{1, 2, 3}, retrieve())
 	loadDelete(2, 500)
 	suite.ElementsMatch([]int64{1, 3}, retrieve())
+}
+
+func (suite *SegmentSuite) TestLoadDeltaData_CanceledBeforeReplay() {
+	segment := suite.sealed.(*LocalSegment)
+	before := segment.LastDeltaTimestamp()
+	pks := storage.NewInt64PrimaryKeys(1)
+	pks.AppendRaw(1)
+	delta, err := storage.NewDeltaDataWithData(pks, []uint64{before + 1})
+	suite.Require().NoError(err)
+	ids, err := storage.ParsePrimaryKeysBatch2IDs(pks)
+	suite.Require().NoError(err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	parsing := mockey.Mock(storage.ParsePrimaryKeysBatch2IDs).To(func(storage.PrimaryKeys) (*schemapb.IDs, error) {
+		cancel()
+		return ids, nil
+	}).Build()
+	defer parsing.UnPatch()
+
+	suite.ErrorIs(segment.LoadDeltaData(ctx, delta), context.Canceled, "canceled during encoding")
+	suite.ErrorIs(segment.LoadDeltaData(ctx, delta), context.Canceled, "already canceled at entry")
+	suite.Equal(1, parsing.Times())
+	suite.Equal(before, segment.LastDeltaTimestamp())
+}
+
+func (suite *SegmentSuite) TestLoadDeltaData_FailurePreservesWatermark() {
+	segment := suite.sealed.(*LocalSegment)
+	before := segment.LastDeltaTimestamp()
+	pks := storage.NewInt64PrimaryKeys(1)
+	pks.AppendRaw(1)
+	delta, err := storage.NewDeltaDataWithData(pks, []uint64{before + 1})
+	suite.Require().NoError(err)
+	injected := merr.ErrServiceUnavailable
+	defer mockey.Mock(HandleCStatus).Return(injected).Build().UnPatch()
+	suite.Require().ErrorIs(segment.LoadDeltaData(suite.T().Context(), delta), injected)
+	suite.Equal(before, segment.LastDeltaTimestamp())
 }
 
 // TestAdvanceLastDeltaTimestamp_NeverRegresses verifies the watermark is

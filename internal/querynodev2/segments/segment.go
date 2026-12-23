@@ -958,20 +958,11 @@ func (s *LocalSegment) LoadFieldData(ctx context.Context, fieldID int64, rowCoun
 		Shard:          s.LoadInfo().GetInsertChannel(),
 	}
 
-	GetLoadPool().Submit(func() (any, error) {
-		start := time.Now()
-		defer func() {
-			metrics.QueryNodeCGOCallLatency.WithLabelValues(
-				paramtable.GetStringNodeID(),
-				"LoadFieldData",
-				"Sync",
-			).Observe(float64(time.Since(start).Milliseconds()))
-		}()
-		_, err = s.csegment.LoadFieldData(ctx, req)
-		log.Info(ctx, "submitted loadFieldData task to load pool")
-		return nil, nil
-	}).Await()
-
+	start := time.Now()
+	_, err = s.csegment.LoadFieldData(ctx, req)
+	metrics.QueryNodeCGOCallLatency.WithLabelValues(
+		paramtable.GetStringNodeID(), "LoadFieldData", "Sync",
+	).Observe(float64(time.Since(start).Milliseconds()))
 	if err != nil {
 		log.Warn(ctx, "LoadFieldData failed", mlog.Err(err))
 		return err
@@ -984,6 +975,9 @@ func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.Del
 	if deltaData.DeleteRowCount() == 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	pks, tss := deltaData.DeletePks(), deltaData.DeleteTimestamps()
 	rowNum := deltaData.DeleteRowCount()
@@ -992,15 +986,6 @@ func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.Del
 		return merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
 	}
 	defer s.ptrLock.Unpin()
-
-	log := mlog.With(
-		mlog.FieldCollectionID(s.Collection()),
-		mlog.FieldPartitionID(s.Partition()),
-		mlog.FieldSegmentID(s.ID()),
-	)
-
-	s.deltaMut.Lock()
-	defer s.deltaMut.Unlock()
 
 	// See comment in Delete(): segcore dedups at (PK, ts) level, and tss is
 	// NOT sorted across L0 segments (BufferForwarder appends in iteration
@@ -1022,40 +1007,29 @@ func (s *LocalSegment) LoadDeltaData(ctx context.Context, deltaData *storage.Del
 		primary_keys_size: C.uint64_t(len(idsBlob)),
 		row_count:         C.int64_t(rowNum),
 	}
-	/*
-		CStatus
-		LoadDeletedRecord(CSegmentInterface c_segment, CLoadDeletedRecordInfo deleted_record_info)
-	*/
-	var status C.CStatus
-	// Delta-log replay during segment load runs on the load pool, not the
-	// online-write mutate pool, so a large post-compaction replay cannot starve
-	// online insert/delete (and thus tSafe advancement).
-	GetLoadPool().Submit(func() (any, error) {
-		start := time.Now()
-		defer func() {
-			metrics.QueryNodeCGOCallLatency.WithLabelValues(
-				paramtable.GetStringNodeID(),
-				"LoadDeletedRecord",
-				"Sync",
-			).Observe(float64(time.Since(start).Milliseconds()))
-		}()
-		status = C.LoadDeletedRecord(s.ptr, loadInfo)
-		return nil, nil
-	}).Await()
-
+	// Physical loads already own a LoadPool slot. Never submit another task while holding deltaMut.
+	s.deltaMut.Lock()
+	defer s.deltaMut.Unlock()
+	// Cancellation while encoding or waiting must not advance the shared delta watermark.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	start := time.Now()
+	status := C.LoadDeletedRecord(s.ptr, loadInfo)
+	elapsed := time.Since(start)
+	metrics.QueryNodeCGOCallLatency.WithLabelValues(
+		paramtable.GetStringNodeID(),
+		"LoadDeletedRecord",
+		"Sync",
+	).Observe(float64(elapsed.Milliseconds()))
 	if err := HandleCStatus(ctx, &status, "LoadDeletedRecord failed",
 		mlog.FieldCollectionID(s.Collection()),
 		mlog.FieldPartitionID(s.Partition()),
 		mlog.FieldSegmentID(s.ID())); err != nil {
 		return err
 	}
-
 	s.rowNum.Store(-1)
 	s.advanceLastDeltaTimestamp(tss)
-
-	log.Info(ctx, "load deleted record done",
-		mlog.Int64("rowNum", rowNum),
-		mlog.String("segmentType", s.Type().String()))
 	return nil
 }
 
@@ -1109,21 +1083,15 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 }
 
 func (s *LocalSegment) load(ctx context.Context, info *querypb.SegmentLoadInfo, execute func(context.Context) error) error {
-	physicalLoadTiming := PhysicalLoadTimingFromContext(ctx)
-	startedAt := time.Now()
-	err := execute(ctx)
-	if physicalLoadTiming != nil {
-		physicalLoadTiming.CSegmentLoad = time.Since(startedAt)
-	}
-	if err != nil {
+	if err := measureLoadPhase(nativeLoadStage, func() error { return execute(ctx) }); err != nil {
 		return err
 	}
-	startedAt = time.Now()
-	s.syncFieldJSONStatsFromLoadInfo(ctx, info)
-	if physicalLoadTiming != nil {
-		physicalLoadTiming.SyncJSONStats = time.Since(startedAt)
-	}
-	return nil
+	// Success means the sync returned, including disabled stats, manifest
+	// fallback and fields skipped for an incompatible format.
+	return measureLoadPhase(syncJSONStatsStage, func() error {
+		s.syncFieldJSONStatsFromLoadInfo(ctx, info)
+		return nil
+	})
 }
 
 type ReleaseScope int
