@@ -3,8 +3,10 @@ package broadcaster
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 
+	"github.com/cenkalti/backoff/v4"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -229,8 +231,8 @@ func (b *broadcastTask) ControlChannelTimeTick() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for idx, vc := range b.header().VChannels {
-		if funcutil.IsControlChannel(vc) {
-			return b.task.AckedCheckpoints[idx].TimeTick
+		if funcutil.IsControlChannel(vc) && idx < len(b.task.AckedCheckpoints) {
+			return b.task.AckedCheckpoints[idx].GetTimeTick()
 		}
 	}
 	return 0
@@ -260,7 +262,7 @@ func (b *broadcastTask) pendingBroadcastMessages() []message.MutableMessage {
 	// Observed copies are awaiting consumption in their original WAL.
 	pendingMessages := make([]message.MutableMessage, 0, len(msgs))
 	for i, msg := range msgs {
-		if b.task.AckedVchannelBitmap[i] != 0 || (b.task.AckedCheckpoints != nil && b.task.AckedCheckpoints[i] != nil) ||
+		if b.task.AckedVchannelBitmap[i] != 0 || (i < len(b.task.AckedCheckpoints) && b.task.AckedCheckpoints[i].GetTimeTick() != 0) ||
 			(i < len(b.task.ObservedVchannelBitmap) && b.task.ObservedVchannelBitmap[i] != 0) {
 			continue
 		}
@@ -338,23 +340,19 @@ func (b *broadcastTask) MarkIgnore(ctx context.Context) error {
 		return nil
 	}
 
-	// Deep copy properties to avoid mutating the map shared by the old b.msg.
-	// Without this copy, concurrent readers of the old b.msg (e.g., doAckCallback
-	// reading BroadcastHeader via properties.Get) would race with the Set below.
-	origProps := b.task.Message.Properties
-	copiedProps := make(map[string]string, len(origProps))
-	for k, v := range origProps {
-		copiedProps[k] = v
-	}
-
-	// Parse the message as AlterReplicateConfig using the copied properties
-	msg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, copiedProps)
-	alterMsg, err := message.AsBroadcastAlterReplicateConfigMessageV2(msg)
+	current, err := message.AsBroadcastAlterReplicateConfigMessageV2(b.msg)
 	if err != nil {
-		return merr.Wrap(err, "failed to parse message as AlterReplicateConfigMessage")
+		return backoff.Permanent(merr.Wrap(err, "failed to parse message as AlterReplicateConfigMessage"))
+	}
+	if current.Header().Ignore {
+		// A previous attempt may still need to persist the updated header.
+		return b.saveTaskIfDirty(ctx, b.Logger())
 	}
 
-	// Get current header and set ignore to true
+	// Overwrite only a private copy of the validated message. A running AckAll
+	// may still read the previous properties and header.
+	msg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, maps.Clone(b.task.Message.Properties))
+	alterMsg := message.MustAsBroadcastAlterReplicateConfigMessageV2(msg)
 	header := alterMsg.Header()
 	header.Ignore = true
 	alterMsg.OverwriteHeader(header)

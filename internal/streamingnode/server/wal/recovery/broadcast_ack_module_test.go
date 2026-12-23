@@ -490,7 +490,7 @@ func TestBroadcastAckPersistenceDrain(t *testing.T) {
 }
 
 func TestForcePromoteObservationOrderAndShutdown(t *testing.T) {
-	for _, mode := range []string{"replay", "poison", "close", "drain"} {
+	for _, mode := range []string{"replay", "poison", "poison_before_exclusive", "close", "drain"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				fence := &moduleapi.FlushBarrier{}
@@ -524,6 +524,9 @@ func TestForcePromoteObservationOrderAndShutdown(t *testing.T) {
 				fence.BlockAfter("p_1v0", 10, 10)
 				first := tracker.Track(replicate(10))
 				retained := first.Clone()
+				if mode == "poison_before_exclusive" {
+					first.Clone().PoisonedRelease()
+				}
 				m.Accept(first)
 				if mode == "poison" {
 					retained.PoisonedRelease()
@@ -534,6 +537,7 @@ func TestForcePromoteObservationOrderAndShutdown(t *testing.T) {
 					WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
 					WithClusterLevelBroadcast(channels, message.OptBuildBroadcastAckSyncUp()), 30, 30)
 				m.Accept(tracker.Track(flush))
+				m.Accept(tracker.Track(ackLaneMessage(t, "p_2v0", 35)))
 				for _, tt := range []uint64{40, 50} {
 					promote := newBroadcastAckMessageWith(t, message.NewAlterReplicateConfigMessageBuilderV2().
 						WithHeader(&message.AlterReplicateConfigMessageHeader{ForcePromote: true, Ignore: tt == 40}).
@@ -547,13 +551,28 @@ func TestForcePromoteObservationOrderAndShutdown(t *testing.T) {
 					require.Len(t, events, 3)
 					require.Equal(t, []uint64{10, 20, 150}, []uint64{<-events, <-events, <-events})
 					require.False(t, fence.Allows("p_1v0", 60))
+					// The promotion has been compacted. The replayed FlushAll still
+					// gates 35, but no longer gates the repair on a different lane.
+					require.Len(t, m.ackTasks, 5)
+					m.Accept(tracker.Track(ackLaneMessage(t, "p_3v0", 60)))
+					m.Accept(tracker.Track(ackLaneMessage(t, "p_2v0", 70)))
+					synctest.Wait()
+					require.Len(t, events, 1)
+					require.EqualValues(t, 160, <-events)
+					require.False(t, fence.Allows("p_1v0", 60))
 					retained.Release()
 					synctest.Wait()
-					require.Len(t, events, 4)
-					require.Equal(t, []uint64{110, 120, 130, 140}, []uint64{<-events, <-events, <-events, <-events})
+					require.Len(t, events, 6)
+					require.Equal(t, []uint64{110, 120, 130, 135}, []uint64{<-events, <-events, <-events, <-events})
+					require.ElementsMatch(t, []uint64{140, 170}, []uint64{<-events, <-events})
 					require.True(t, fence.Allows("p_1v0", 60))
-					require.EqualValues(t, 50, tracker.CompletedPoint().TimeTick)
+					require.EqualValues(t, 70, tracker.CompletedPoint().TimeTick)
 					return
+				case "poison_before_exclusive":
+					require.False(t, m.ackTasks[0].exclusive.Load())
+					require.Empty(t, events)
+					retained.Release()
+					synctest.Wait()
 				case "poison":
 					require.Empty(t, events)
 				case "close", "drain":
@@ -571,4 +590,41 @@ func TestForcePromoteObservationOrderAndShutdown(t *testing.T) {
 			})
 		})
 	}
+}
+
+func promotionAckMessage(t *testing.T, id uint64) message.ImmutableMessage {
+	t.Helper()
+	channels := message.ClusterChannels{Channels: []string{"p"}, ControlChannel: funcutil.GetControlChannel("p")}
+	return newBroadcastAckMessageWith(t, message.NewAlterReplicateConfigMessageBuilderV2().
+		WithHeader(&message.AlterReplicateConfigMessageHeader{ForcePromote: true}).
+		WithBody(&message.AlterReplicateConfigMessageBody{}).
+		WithClusterLevelBroadcast(channels, message.OptBuildBroadcastAckSyncUp()), id, id)
+}
+
+func TestForcePromoteSerializesConsecutivePromotions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newBroadcastAckModule(moduleapi.Runtime{})
+		defer m.Close()
+		events := make(chan uint64, 3)
+		m.ack = func(_ context.Context, msg message.ImmutableMessage, _ ...types.BroadcastAckOption) error {
+			events <- msg.TimeTick()
+			return nil
+		}
+		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+		first := tracker.Track(promotionAckMessage(t, 10))
+		retained := first.Clone()
+		m.Accept(first)
+		m.Accept(tracker.Track(promotionAckMessage(t, 20)))
+		old := promotionAckMessage(t, 30)
+		wire := old.IntoImmutableMessageProto()
+		wire.Properties["_v"] = message.VersionV1.String()
+		m.Accept(tracker.Track(message.NewImmutableMesasge(old.MessageID(), wire.Payload, wire.Properties)))
+		synctest.Wait()
+		require.Empty(t, events)
+		require.False(t, m.ackTasks[2].isForcePromote)
+		retained.Release()
+		synctest.Wait()
+		require.Len(t, events, 3)
+		require.Equal(t, []uint64{10, 20, 30}, []uint64{<-events, <-events, <-events})
+	})
 }

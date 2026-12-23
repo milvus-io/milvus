@@ -24,6 +24,7 @@ func newAckCallbackScheduler(logger *mlog.Logger) *ackCallbackScheduler {
 		notifier:           syncutil.NewAsyncTaskNotifier[struct{}](),
 		pending:            typeutil.NewMultipartQueue[*broadcastTask](),
 		triggerChan:        make(chan struct{}, 1),
+		keysReleased:       make(chan struct{}, 1),
 		rkLockerMu:         sync.Mutex{},
 		rkLocker:           newResourceKeyLocker(),
 		tombstoneScheduler: newTombstoneScheduler(logger),
@@ -37,6 +38,7 @@ type ackCallbackScheduler struct {
 
 	notifier           *syncutil.AsyncTaskNotifier[struct{}]
 	triggerChan        chan struct{}
+	keysReleased       chan struct{} // Separate from triggerChan so promotion cannot consume scheduler wakeups.
 	callbacks          sync.WaitGroup
 	tombstoneScheduler *tombstoneScheduler
 	// Only enqueue and queue exchange hold pendingMu; task inspection and
@@ -224,9 +226,30 @@ func (s *ackCallbackScheduler) doForcePromoteFixIncompleteBroadcasts(bt *broadca
 	}
 	logger.Info(context.TODO(), "completed fixing incomplete broadcasts for force promote")
 
-	// Acquire resource key lock before executing ack callback.
-	g := s.rkLocker.Lock(bt.Header().ResourceKeys.Collect()...)
-	s.doAckCallback(bt, g)
+	// A waiting RWMutex writer would block new SharedCluster readers, including
+	// callbacks needed by the current readers. Retry without parking a writer.
+	keys := bt.Header().ResourceKeys.Collect()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.rkLockerMu.Lock()
+		g, err := s.rkLocker.FastLock(keys...)
+		s.rkLockerMu.Unlock()
+		if err == nil {
+			if ctx.Err() != nil {
+				s.releaseCallbackKeys(g)
+				return
+			}
+			s.doAckCallback(bt, g)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.keysReleased:
+		case <-ticker.C:
+		}
+	}
 }
 
 // fixIncompleteBroadcastsForForcePromote fixes incomplete broadcasts for force promote.
@@ -254,7 +277,10 @@ func (s *ackCallbackScheduler) fixIncompleteBroadcastsForForcePromote(ctx contex
 		}
 		policy := backoff.NewExponentialBackOff()
 		policy.MaxElapsedTime = 0
-		if err := backoff.Retry(func() error { return task.MarkIgnore(ctx) }, backoff.WithContext(policy, ctx)); err != nil {
+		if err := backoff.RetryNotify(func() error { return task.MarkIgnore(ctx) }, backoff.WithContext(policy, ctx), func(err error, delay time.Duration) {
+			s.Logger().Warn(ctx, "retrying persistence of superseded replication config",
+				mlog.FieldBroadcastID(task.Header().BroadcastID), mlog.Duration("nextInterval", delay), mlog.Err(err))
+		}); err != nil {
 			return err
 		}
 	}
@@ -298,16 +324,23 @@ func (s *ackCallbackScheduler) doAckCallback(bt *broadcastTask, g *lockGuards) e
 	return nil
 }
 
+func (s *ackCallbackScheduler) releaseCallbackKeys(g *lockGuards) {
+	s.rkLockerMu.Lock()
+	g.Unlock()
+	s.rkLockerMu.Unlock()
+	s.notify()
+	select {
+	case s.keysReleased <- struct{}{}:
+	default:
+	}
+}
+
 // executeAckCallback holds resource keys through callback completion and durable tombstoning.
 func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuards) (err error) {
 	ctx := s.notifier.Context()
 	logger := s.Logger().With(mlog.FieldBroadcastID(bt.Header().BroadcastID))
 	defer func() {
-		s.rkLockerMu.Lock()
-		g.Unlock()
-		s.rkLockerMu.Unlock()
-
-		s.notify()
+		s.releaseCallbackKeys(g)
 		if err == nil {
 			logger.Info(ctx, "execute ack callback done")
 		} else {
@@ -340,7 +373,7 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 	// call the ack callback until done, under the persisted trace context.
 	bt.ObserveAckCallbackBegin()
 	if err := runAckCallbackWithTrace(ctx, msg, func(spanCtx context.Context) error {
-		return s.callMessageAckCallbackUntilDone(spanCtx, msg, makeMap)
+		return s.callMessageAckCallbackUntilDone(spanCtx, bt, makeMap)
 	}); err != nil {
 		return err
 	}
@@ -354,7 +387,7 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 }
 
 // callMessageAckCallbackUntilDone calls the message ack callback until done.
-func (s *ackCallbackScheduler) callMessageAckCallbackUntilDone(ctx context.Context, msg message.BroadcastMutableMessage, result map[string]*message.AppendResult) error {
+func (s *ackCallbackScheduler) callMessageAckCallbackUntilDone(ctx context.Context, bt *broadcastTask, result map[string]*message.AppendResult) error {
 	backoff := backoff.NewExponentialBackOff()
 	backoff.InitialInterval = 10 * time.Millisecond
 	backoff.MaxInterval = 10 * time.Second
@@ -362,6 +395,11 @@ func (s *ackCallbackScheduler) callMessageAckCallbackUntilDone(ctx context.Conte
 	backoff.Reset()
 
 	for {
+		// MarkIgnore may have replaced the configuration during the backoff.
+		msg := bt.BroadcastMessage()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err := registry.CallMessageAckCallback(ctx, msg, result)
 		if err == nil {
 			return nil

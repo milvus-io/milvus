@@ -49,11 +49,13 @@ Each business VChannel and the CChannel has a FIFO lane. A task may start after
 its exclusive callback fires and every earlier task in its lane finishes.
 Different lanes can make progress concurrently. A PChannel-level message such
 as FlushAll waits for all earlier tasks on the PChannel, including ordinary
-control copies. Later ordinary tasks in every lane wait for that ACK.
+control copies. Later ordinary tasks in every lane normally wait for that ACK.
 
 An AlterReplicateConfig with `ForcePromote=true` and `Ignore=false` is the
 exception. It still needs its own exclusive callback and cannot pass a
-poisoned predecessor. It can pass other unfinished ACKs, including a replayed
+previous promotion or a poisoned predecessor. The dispatcher checks the
+owner's poison state even while other consumers retain handles and the
+exclusive callback has yet to fire. It can pass other unfinished ACKs, including a replayed
 FlushAll or legacy CommitImport. Otherwise a BARRIER waiting for a collection
 DataView could prevent promotion from repairing the collection's missing shards.
 
@@ -63,18 +65,31 @@ DataView could prevent promotion from repairing the collection's missing shards.
    for a flush and may never have contacted the coordinator.
 2. Inside persistence admission, call `Ack` with `OptBroadcastAckObserveOnly()`
    (`BroadcastAckRequest.observe_only=true`) for each copy in order. Retry
-   failures and send the consuming promotion ACK only after all observations
-   succeed. Each observation records WAL presence only. Earlier owners keep
-   their dependencies and BARRIER copies hold their FlushBarrier through
+   failures starting at the first unsuccessful observation. Skip copies that
+   completed after dispatch. Send the consuming promotion ACK only after
+   all remaining observations succeed. Each observation records WAL presence
+   only. Earlier owners keep their dependencies and BARRIER copies hold
+   their FlushBarrier through
    consuming ACK retries.
-3. A successful local promotion ACK releases its owner and opens the gate for
-   later copies on that PChannel, including repair appends. The node does not
-   wait for promotion AckAll. Other lane and flush dependencies still apply.
+3. Under the queue lock, publish completion before releasing the owner.
+   Release can advance the checkpoint and allow coordinator tombstone GC.
+   Wake the dispatcher after release. Retrying a successful observation
+   after GC could recreate the old broadcast.
+4. The local promotion ACK opens unrelated lanes for later repair appends
+   without waiting for promotion AckAll. Each earlier PChannel-wide gate
+   remembers the queue sequence of the first completed promotion that
+   passed it. A replayed FlushAll stuck behind a BARRIER still gates copies
+   queued before that promotion, even after queue compaction. Copies queued
+   after promotion can pass that FlushAll on other lanes. Same-VChannel FIFO,
+   poisoned gates, PChannel-wide dependencies of a new FlushAll and local
+   flush fences still apply.
 
 Upgrade all coordinators, including failover targets, before upgrading
 StreamingNodes. An older coordinator ignores field 4 and processes an
 observation as a consuming ACK. Ordinary ACKs omit the field and retain
-their existing behavior.
+their existing behavior. Downgrading coordinators is unsafe while unfinished
+etcd tasks carry `observed_vchannel_bitmap` or a superseded ForcePromote has
+`Ignore=true`. Let those tasks reach durable TOMBSTONE first.
 
 Once all promotion copies ACK, the coordinator can distinguish missing shards
 from observed copies awaiting consumption. See
@@ -227,8 +242,9 @@ receiving VChannel's local WAL position without pinning a DataView or
 blocking suffix flushes. Neither operation has an AckOnce callback. In
 particular a replicated truncate can ACK before collection publication.
 Compaction checks `broadcast.HasPendingBroadcast` for TruncateCollection on
-the collection. The broadcaster tracks each BroadcastID from registration
-(first ACK on a standby) through durable TOMBSTONE, rebuilding the index on
+the collection. The broadcaster's `pendingBroadcastIndex` tracks each
+BroadcastID from registration (first observation or consuming ACK on a
+standby) through durable TOMBSTONE, rebuilding the index on
 recovery. Completing one truncate leaves any overlapping truncate active.
 
 CChannel orders conflicting AckAll callbacks, so earlier CommitImport

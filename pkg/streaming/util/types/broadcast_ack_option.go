@@ -19,7 +19,9 @@ func OptBroadcastAckObserveOnly() BroadcastAckOption {
 func ApplyBroadcastAckOptions(opts ...BroadcastAckOption) BroadcastAckOptions {
 	var options BroadcastAckOptions
 	for _, opt := range opts {
-		opt(&options)
+		if opt != nil {
+			opt(&options)
+		}
 	}
 	return options
 }

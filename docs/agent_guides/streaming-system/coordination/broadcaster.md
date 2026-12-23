@@ -273,8 +273,8 @@ flushed-segment listing. See [Flush API completion](../../../design-docs/design_
 
 StreamingNode preserves FIFO order within each business VChannel and the
 CChannel. Ordinary PChannel-level copies wait for earlier consuming ACKs
-and gate later copies on that PChannel. BARRIER fences later L1/L0 output
-in scope until its local ACK succeeds. Ordinary control copies have no
+and normally gate later copies until their own ACK. BARRIER fences later
+L1/L0 output in scope until its local ACK succeeds. Ordinary control copies have no
 data fence. Coordinator resource keys continue to order callbacks.
 See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
 
@@ -295,6 +295,17 @@ WAL presence in `BroadcastTask.observed_vchannel_bitmap` (field 5), one byte
 per `BroadcastHeader.VChannels` entry. It uses the existing
 `streamingcoord-meta/broadcast-task/<broadcastID>` row. Legacy rows start
 with zero observation bits.
+
+On retry, promotion resumes at the first unsuccessful observation. The node
+skips copies that have completed since dispatch.
+The node publishes completion before releasing the WAL owner, since release
+can advance the checkpoint and allow tombstone GC. Resending an observation
+after GC could recreate a finished task on the standby.
+
+Once the local promotion ACK succeeds, a repair append on an unrelated
+VChannel can pass a replayed FlushAll that preceded the promotion. That
+FlushAll still gates copies queued before promotion. Same-VChannel FIFO
+and poisoned gates still apply.
 
 | VChannel state | Durable evidence | Repair action |
 | --- | --- | --- |
@@ -318,12 +329,22 @@ An older configuration with no missing copies also waits for TOMBSTONE before
 promotion can publish its configuration. Other complete WAL deliveries can
 finish consuming asynchronously.
 
+After repair, the final ForcePromote callback acquires `ExclusiveCluster`
+with non-blocking `FastLock` attempts. It waits for a key release or a short
+retry interval and stops on cancellation. This lets unrelated `SharedCluster`
+callbacks run while an earlier reader still holds the cluster key. Each
+AckAll retry reads the current broadcast message so an older configuration
+sees a concurrent `MarkIgnore` update.
+
 **Rolling upgrades require coordinators first.** Upgrade every coordinator
 that can serve `Ack`, including failover targets, before upgrading StreamingNodes.
 An older coordinator ignores unknown field 4 and treats an observation as a
 consuming ACK. Keep all coordinators on a compatible version while upgraded
 nodes can send observations. Requests that omit `observe_only` default to
 consuming ACKs, so older nodes retain their original ACK ordering.
+Coordinator downgrade is also unsafe while unfinished etcd tasks carry
+`observed_vchannel_bitmap` or a superseded ForcePromote carries `Ignore=true`.
+Wait for those tasks to reach durable TOMBSTONE before downgrading.
 See [WAL observation order](../../../design-docs/design_docs/wal/broadcast_ack_module.md#3-wal-observation-order).
 
 ## Coordinator ACK lifecycle
@@ -353,9 +374,10 @@ each acknowledged business shard, including uncommitted imports.
 See [retirement and replay](../../../design-docs/design_docs/wal/broadcast_ack_module.md#truncate-and-partition-drop).
 
 Compaction uses `broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)`
-to skip manual and automatic merges during a truncate. The collection index
-tracks each BroadcastID from primary registration or the first replicated ACK
-until TOMBSTONE persistence succeeds. Recovery rebuilds it before scheduling
+to skip manual and automatic merges during a truncate. The `pendingBroadcastIndex`
+starts tracking a BroadcastID at primary registration or, on a standby, at
+the first observation or consuming ACK. Tracking ends when TOMBSTONE
+persistence succeeds. Recovery rebuilds the index before scheduling
 tasks. A failed save keeps the entry, and completing one of two overlapping
 truncates leaves the other in place. Tombstone GC can run later. During rolling
 upgrades auto compaction still honors `CollectionOnTruncatingKey` and AckAll

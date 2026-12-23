@@ -34,6 +34,7 @@ type broadcastAckModule struct {
 	closed     bool
 	workerWG   sync.WaitGroup
 	ackTaskMu  sync.Mutex
+	nextSeq    uint64
 	ackTasks   []*broadcastAckTask
 	wakeup     chan struct{}
 	ack        func(context.Context, message.ImmutableMessage, ...types.BroadcastAckOption) error
@@ -73,10 +74,14 @@ func (m *broadcastAckModule) Accept(
 		pchannelWide: msg.IsPChannelLevel(),
 	}
 	if msg.MessageType() == message.MessageTypeAlterReplicateConfig {
-		h := message.MustAsImmutableAlterReplicateConfigMessageV2(msg).Header()
-		task.isForcePromote = h.ForcePromote && !h.Ignore
+		if alter, err := message.AsImmutableAlterReplicateConfigMessageV2(msg); err == nil {
+			h := alter.Header()
+			task.isForcePromote = h.ForcePromote && !h.Ignore
+		}
 	}
 	m.ackTaskMu.Lock()
+	m.nextSeq++
+	task.seq = m.nextSeq
 	m.ackTasks = append(m.ackTasks, task)
 	m.ackTaskMu.Unlock()
 	owner.RegisterExclusiveCallback(func() {
@@ -127,6 +132,11 @@ func (m *broadcastAckModule) beginPersistence(ctx context.Context) (context.Cont
 	return m.admission.Load().Begin(ctx)
 }
 
+type pendingObservation struct {
+	task *broadcastAckTask
+	msg  message.ImmutableMessage
+}
+
 func (m *broadcastAckModule) dispatchReadyTasks() {
 	if m.ctx.Err() != nil || m.staging.Load() {
 		return
@@ -136,7 +146,7 @@ func (m *broadcastAckModule) dispatchReadyTasks() {
 	m.compactCompletedTasksLocked()
 	type dispatch struct {
 		task              *broadcastAckTask
-		pendingReplicated []message.ImmutableMessage
+		pendingReplicated []pendingObservation
 	}
 	var readyTasks []dispatch
 	for idx, task := range m.ackTasks {
@@ -153,7 +163,7 @@ func (m *broadcastAckModule) dispatchReadyTasks() {
 			// depend on a flush fenced by an earlier unacknowledged BARRIER.
 			for _, candidate := range m.ackTasks[:idx] {
 				if !candidate.completed && candidate.replicated && candidate.msg != nil {
-					ready.pendingReplicated = append(ready.pendingReplicated, candidate.msg)
+					ready.pendingReplicated = append(ready.pendingReplicated, pendingObservation{task: candidate, msg: candidate.msg})
 				}
 			}
 		}
@@ -193,10 +203,24 @@ func (m *broadcastAckModule) beginWorker() bool {
 
 func (m *broadcastAckModule) finishTask(task *broadcastAckTask) {
 	m.ackTaskMu.Lock()
+	if task.isForcePromote {
+		// Keep the first promotion boundary on each bypassed gate. Compaction
+		// can remove the promotion while a replayed FlushAll is still waiting.
+		for _, earlier := range m.ackTasks {
+			if earlier == task {
+				break
+			}
+			if earlier.pchannelWide && earlier.bypassedAt == 0 {
+				earlier.bypassedAt = task.seq
+			}
+		}
+	}
 	task.completed = true
 	task.msg = nil
 	task.inFlight = false
 	m.ackTaskMu.Unlock()
+	// Publish completion before release can advance the checkpoint and allow GC.
+	task.owner.Release()
 	m.wakeDispatcher()
 }
 
@@ -219,6 +243,8 @@ type broadcastAckTask struct {
 	replicated     bool
 	vchannel       string
 	pchannelWide   bool
+	seq            uint64 // PChannel queue order, assigned under ackTaskMu.
+	bypassedAt     uint64 // First completed promotion that passed this PChannel gate.
 	exclusive      atomic.Bool
 	poisoned       bool // Protected by ackTaskMu, even before exclusive ownership.
 	inFlight       bool
@@ -227,7 +253,8 @@ type broadcastAckTask struct {
 
 // execute owns no NodeScheduler slot. The same shard stays queued through retry,
 // while CChannel and other shards can finish the prerequisites this ACK needs.
-func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []message.ImmutableMessage) {
+func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pendingObservation) {
+	next := 0
 	_ = retry.Handle(ctx, func() (bool, error) {
 		runCtx, done, admitted := t.module.beginPersistence(ctx)
 		if !admitted {
@@ -235,15 +262,25 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []mess
 		}
 		defer done()
 
-		// Register every unfinished replicated copy before acknowledging promotion.
-		for _, earlier := range pendingReplicated {
-			err := t.module.ack(runCtx, earlier, types.OptBroadcastAckObserveOnly())
+		// Resume at the first unobserved copy. Completed copies may already
+		// have lost their coordinator tombstones since the dispatch snapshot.
+		for next < len(pendingReplicated) {
+			entry := pendingReplicated[next]
+			t.module.ackTaskMu.Lock()
+			completed := entry.task.completed
+			t.module.ackTaskMu.Unlock()
+			if completed {
+				next++
+				continue
+			}
+			err := t.module.ack(runCtx, entry.msg, types.OptBroadcastAckObserveOnly())
 			if canceled := runCtx.Err(); canceled != nil {
 				return false, canceled
 			}
 			if err != nil {
-				return true, err
+				return true, merr.Wrapf(err, "observe broadcast %d on vchannel %s", entry.msg.BroadcastHeader().BroadcastID, entry.msg.VChannel())
 			}
+			next++
 		}
 
 		// Historical business-channel CommitImport must finish its RPC before ACK.
@@ -267,31 +304,36 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []mess
 				t.module.runtime.FlushBarrier.Release(t.vchannel, msg.TimeTick())
 			}
 		}
-		t.owner.Release()
 		t.module.finishTask(t)
 		return false, nil
 	}, retry.AttemptAlways(), retry.Sleep(t.module.retryDelay))
 }
 
+// Caller holds ackTaskMu. An unfinished, unpoisoned task still owns its handle.
 func hasEarlierBroadcastAckConflict(earlier []*broadcastAckTask, task *broadcastAckTask) bool {
 	for _, candidate := range earlier {
 		if candidate.completed {
 			continue
 		}
 		if task.isForcePromote {
-			if candidate.poisoned {
+			if candidate.isForcePromote || candidate.isPoisoned() {
 				return true
 			}
 			continue
 		}
-		if candidate.pchannelWide || task.pchannelWide {
+		if task.pchannelWide || candidate.vchannel == task.vchannel {
 			return true
 		}
-		if candidate.vchannel == task.vchannel {
+		if candidate.pchannelWide && (candidate.bypassedAt == 0 || task.seq <= candidate.bypassedAt || candidate.isPoisoned()) {
 			return true
 		}
 	}
 	return false
+}
+
+// Another consumer can poison the message before the exclusive callback fires.
+func (t *broadcastAckTask) isPoisoned() bool {
+	return t.poisoned || (t.owner != nil && t.owner.IsPoisoned())
 }
 
 // ackLegacyCommitImport preserves the old flusher's completion owner when a

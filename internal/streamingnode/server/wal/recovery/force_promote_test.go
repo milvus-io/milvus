@@ -308,3 +308,126 @@ func runPromotionRepair(t *testing.T, scenario string) {
 		require.True(t, m.runtime.FlushBarrier.Allows(c2[1], 2000))
 	}
 }
+
+func TestForcePromoteObservationCursorSurvivesTombstoneGC(t *testing.T) {
+	paramtable.Init()
+	registry.ResetRegistration()
+	defer registry.ResetRegistration()
+	registry.RegisterCreatePartitionV1AckCallback(func(context.Context, message.BroadcastResultCreatePartitionMessageV1) error { return nil })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := catalog.NewCataLog(&promotionKV{memkv.NewMemoryKV()})
+	coordresource.InitForTest(coordresource.OptStreamingCatalog(store))
+	coord, err := broadcaster.RecoverBroadcaster(ctx)
+	require.NoError(t, err)
+	defer coord.Close()
+	m := newBroadcastAckModule(moduleapi.Runtime{})
+	defer m.Close()
+	m.retryDelay = time.Millisecond
+
+	// Two independent lanes finish at different points in the observation
+	// pass. The third remains unfinished throughout the promotion retry.
+	var observations [4]atomic.Int32
+	var attempts atomic.Int32
+	observedFirst, resumeFirst := make(chan struct{}), make(chan struct{})
+	promoting, retryPromotion := make(chan struct{}), make(chan struct{})
+	m.ack = func(ctx context.Context, msg message.ImmutableMessage, opts ...types.BroadcastAckOption) error {
+		id := msg.BroadcastHeader().BroadcastID
+		if id == 4 {
+			if attempts.Add(1) == 1 {
+				close(promoting)
+				select {
+				case <-retryPromotion:
+					return merr.ErrServiceUnavailable
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+		if err := coord.Ack(ctx, msg, opts...); err != nil {
+			return err
+		}
+		if types.ApplyBroadcastAckOptions(opts...).ObserveOnly && observations[id].Add(1) == 1 && id == 1 {
+			close(observedFirst)
+			select {
+			case <-resumeFirst:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	wait := func(done <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for ACK progress")
+		}
+	}
+	var retained [4]message.RetainedImmutableMessage
+	var released [4]chan struct{}
+	for i, ch := range []string{"p_1v0", "p_2v0", "p_3v0"} {
+		id := i + 1
+		pos := walimplstest.NewTestMessageID(int64(id))
+		part := message.NewCreatePartitionMessageBuilderV1().
+			WithHeader(&message.CreatePartitionMessageHeader{CollectionId: int64(id)}).
+			WithBody(&msgpb.CreatePartitionRequest{}).WithBroadcast([]string{ch}).
+			MustBuildBroadcast().WithBroadcastID(uint64(id)).SplitIntoMutableMessage()[0].
+			WithReplicateHeader(&message.ReplicateHeader{ClusterID: "primary", MessageID: pos, LastConfirmedMessageID: pos}).
+			WithTimeTick(uint64(id)).WithLastConfirmed(pos).IntoImmutableMessage(pos)
+		released[id] = make(chan struct{})
+		var task *broadcastAckTask
+		owner := message.NewOwnedImmutableMessage(part, func() {
+			m.ackTaskMu.Lock()
+			if !task.completed || task.inFlight || task.msg != nil {
+				t.Error("owner released before publishing completion")
+			}
+			m.ackTaskMu.Unlock()
+			close(released[id])
+		})
+		retained[id] = owner.Clone()
+		m.Accept(owner)
+		m.ackTaskMu.Lock()
+		task = m.ackTasks[i]
+		m.ackTaskMu.Unlock()
+	}
+	done := make(chan struct{})
+	m.Accept(message.NewOwnedImmutableMessage(promotionAckMessage(t, 4), func() { close(done) }))
+	wait(observedFirst)
+	retained[2].Release()
+	wait(released[2])
+	close(resumeFirst)
+	wait(promoting)
+	retained[1].Release()
+	wait(released[1])
+	require.Eventually(t, func() bool {
+		rows, err := store.ListBroadcastTask(ctx)
+		if err != nil || len(rows) != 3 {
+			return false
+		}
+		for _, row := range rows {
+			if message.NewBroadcastMutableMessageBeforeAppend(row.Message.Payload, row.Message.Properties).BroadcastHeader().BroadcastID != 3 &&
+				row.State != streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE {
+				return false
+			}
+		}
+		return true
+	}, time.Second, time.Millisecond)
+	gc := coord.(interface {
+		DropTombstones(context.Context, []uint64) error
+	})
+	require.NoError(t, gc.DropTombstones(ctx, []uint64{1, 2}))
+	close(retryPromotion)
+	wait(done)
+	require.EqualValues(t, 2, attempts.Load())
+	require.EqualValues(t, 1, observations[1].Load())
+	require.Zero(t, observations[2].Load(), "completed before its turn")
+	require.EqualValues(t, 1, observations[3].Load(), "successful observation survives promotion retry")
+	rows, err := store.ListBroadcastTask(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1, "neither GC'd broadcast may be resurrected")
+	retained[3].Release()
+	wait(released[3])
+}

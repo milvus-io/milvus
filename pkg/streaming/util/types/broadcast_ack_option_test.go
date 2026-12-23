@@ -8,5 +8,6 @@ import (
 
 func TestBroadcastAckOptions(t *testing.T) {
 	require.False(t, ApplyBroadcastAckOptions().ObserveOnly)
-	require.True(t, ApplyBroadcastAckOptions(OptBroadcastAckObserveOnly()).ObserveOnly)
+	require.False(t, ApplyBroadcastAckOptions(nil).ObserveOnly)
+	require.True(t, ApplyBroadcastAckOptions(nil, OptBroadcastAckObserveOnly(), nil).ObserveOnly)
 }

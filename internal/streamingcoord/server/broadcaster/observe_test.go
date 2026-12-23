@@ -97,18 +97,24 @@ func TestForcePromoteWaitsForObservedConfig(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
 	var mu sync.Mutex
 	var saved *streamingpb.BroadcastTask
-	ignored := make(chan struct{}, 1)
+	waiting := make(chan struct{}, 1)
+	var block func(*broadcastTask, context.Context) (*types.BroadcastAppendResult, error)
+	defer mockey.Mock((*broadcastTask).BlockUntilDone).Origin(&block).To(func(task *broadcastTask, ctx context.Context) (*types.BroadcastAppendResult, error) {
+		waiting <- struct{}{}
+		return block(task, ctx)
+	}).Build().UnPatch()
+	writes := 0
 	defer mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).To(func(_ context.Context, _ uint64, row *streamingpb.BroadcastTask) error {
 		mu.Lock()
 		defer mu.Unlock()
-		saved = proto.CloneOf(row)
 		msg := message.NewBroadcastMutableMessageBeforeAppend(row.Message.Payload, row.Message.Properties)
 		if message.MustAsMutableAlterReplicateConfigMessageV2(msg).Header().Ignore {
-			select {
-			case ignored <- struct{}{}:
-			default:
+			writes++
+			if writes == 1 {
+				return merr.ErrServiceUnavailable
 			}
 		}
+		saved = proto.CloneOf(row)
 		return nil
 	}).Build().UnPatch()
 	msg := createAlterReplicateConfigBroadcastMsg([]string{"p0_vcchan", "p1"}, false).WithBroadcastID(10)
@@ -122,9 +128,9 @@ func TestForcePromoteWaitsForObservedConfig(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- manager.ackScheduler.fixIncompleteBroadcastsForForcePromote(ctx) }()
 		select {
-		case <-ignored:
+		case <-waiting:
 		case <-ctx.Done():
-			t.Fatal("Ignore was not persisted")
+			t.Fatal("repair did not wait for the old configuration")
 		}
 		select {
 		case <-done:
@@ -154,6 +160,7 @@ func TestForcePromoteWaitsForObservedConfig(t *testing.T) {
 	ctx, cancel = context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	done = runRepair(bm)
+	require.Equal(t, 2, writes, "the dirty write retries once, recovery must not rewrite Ignore")
 	require.NoError(t, bm.Ack(ctx, second))
 	require.NoError(t, <-done)
 	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, task.State())
@@ -166,6 +173,7 @@ func TestLegacyAckLeavesMissingCopiesRepairable(t *testing.T) {
 	paramtable.Init()
 	msg := createNewBroadcastMsg([]string{"p0", "p1"}).WithBroadcastID(42)
 	task := &broadcastTask{msg: msg, task: &streamingpb.BroadcastTask{Message: msg.IntoMessageProto()}}
+	require.Zero(t, task.ControlChannelTimeTick(), "legacy task has no control channel")
 	task.copyAndSetAckedCheckpoints(schemaTestAck(msg, "p1", 10))
 	require.Empty(t, task.task.ObservedVchannelBitmap)
 	pending := task.PendingBroadcastMessages()
@@ -191,4 +199,194 @@ func TestForcePromoteCannotRepairBeforeDurableIgnore(t *testing.T) {
 	defer bm.Close()
 	require.ErrorIs(t, bm.ackScheduler.fixIncompleteBroadcastsForForcePromote(ctx), context.Canceled)
 	require.Equal(t, 1, save.Times())
+}
+
+func TestForcePromotePermanentMarkIgnoreError(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
+	msg := createAlterReplicateConfigBroadcastMsg([]string{"p0_vcchan"}, false).WithBroadcastID(12)
+	row := createNewWaitAckBroadcastTaskFromMessage(msg, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED, []byte{0})
+	row.Message.Properties["_v"] = message.VersionV1.String()
+	bm := newBroadcastTaskManager([]*streamingpb.BroadcastTask{row})
+	defer bm.Close()
+	task := bm.tasks[12]
+	require.Zero(t, task.ControlChannelTimeTick())
+	task.mu.Lock()
+	task.task.AckedCheckpoints[0] = &streamingpb.AckedCheckpoint{}
+	task.mu.Unlock()
+	require.Len(t, task.PendingBroadcastMessages(), 1)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := bm.ackScheduler.fixIncompleteBroadcastsForForcePromote(ctx)
+	require.ErrorContains(t, err, "failed to parse message as AlterReplicateConfigMessage")
+	require.NoError(t, ctx.Err())
+
+	promotion := createAlterReplicateConfigBroadcastMsg([]string{"p0_vcchan"}, true).WithBroadcastID(13)
+	pending := createNewWaitAckBroadcastTaskFromMessage(promotion, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, []byte{1})
+	fp := newBroadcastTaskFromProto(pending, bm.metrics, bm.ackScheduler)
+	bm.ackScheduler.doForcePromoteFixIncompleteBroadcasts(fp)
+	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, fp.State(), "permanent repair failure must stop promotion")
+}
+
+func TestAckAllRetryReadsPersistedIgnore(t *testing.T) {
+	paramtable.Init()
+	registry.ResetRegistration()
+	defer registry.ResetRegistration()
+	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
+	save := mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(nil).Build()
+	defer save.UnPatch()
+	first := make(chan struct{})
+	resume := make(chan struct{})
+	var calls int
+	registry.RegisterAlterReplicateConfigV2AckCallback(func(ctx context.Context, result message.BroadcastResultAlterReplicateConfigMessageV2) error {
+		calls++
+		if calls == 1 {
+			if result.Message.Header().Ignore {
+				t.Error("first callback should see the original configuration")
+			}
+			close(first)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return merr.ErrServiceUnavailable
+		}
+		if !result.Message.Header().Ignore {
+			t.Error("retry used stale configuration")
+		}
+		return nil
+	})
+	msg := createAlterReplicateConfigBroadcastMsg([]string{"p0_vcchan"}, false).WithBroadcastID(12)
+	row := createNewWaitAckBroadcastTaskFromMessage(msg, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED, []byte{1})
+	bm := newBroadcastTaskManager([]*streamingpb.BroadcastTask{row})
+	defer bm.Close()
+	task := bm.tasks[12]
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	select {
+	case <-first:
+	case <-ctx.Done():
+		t.Fatal("AckAll did not start")
+	}
+	require.NoError(t, task.MarkIgnore(ctx))
+	updated := task.BroadcastMessage()
+	require.NoError(t, task.MarkIgnore(ctx))
+	require.Same(t, updated, task.BroadcastMessage())
+	require.Equal(t, 1, save.Times())
+	close(resume)
+	_, err := task.BlockUntilDone(ctx)
+	require.NoError(t, err)
+	cancel()
+	require.ErrorIs(t, bm.ackScheduler.callMessageAckCallbackUntilDone(ctx, task, nil), context.Canceled)
+	require.Equal(t, 2, calls)
+}
+
+func TestForcePromoteCallbackLock(t *testing.T) {
+	paramtable.Init()
+	for _, mode := range []string{"progress", "close", "cancel_on_acquire"} {
+		t.Run(mode, func(t *testing.T) {
+			registry.ResetRegistration()
+			defer registry.ResetRegistration()
+			resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
+			defer mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(nil).Build().UnPatch()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			promoted := make(chan struct{}, 1)
+			registry.RegisterAlterReplicateConfigV2AckCallback(func(ctx context.Context, _ message.BroadcastResultAlterReplicateConfigMessageV2) error {
+				if ctx.Err() != nil {
+					t.Error("promotion callback started after cancellation")
+				}
+				promoted <- struct{}{}
+				return nil
+			})
+			bm := newBroadcastTaskManager(nil)
+			s := bm.ackScheduler
+			closeManager := sync.OnceFunc(bm.Close)
+			newTask := func(msg message.BroadcastMutableMessage) *broadcastTask {
+				row := createNewWaitAckBroadcastTaskFromMessage(msg, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED, []byte{1})
+				task := newBroadcastTaskFromProto(row, bm.metrics, s)
+				task.SetLogger(s.Logger())
+				return task
+			}
+			snapshot := func(id uint64) *broadcastTask {
+				return newTask(message.NewCreateSnapshotMessageBuilderV2().
+					WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: int64(id)}).
+					WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{"p0_vcchan"}).
+					MustBuildBroadcast().OverwriteBroadcastHeader(id, message.NewSharedClusterResourceKey()))
+			}
+			holding := make(chan struct{})
+			release := make(chan struct{})
+			registry.RegisterCreateSnapshotV2AckCallback(func(ctx context.Context, result message.BroadcastResultCreateSnapshotMessageV2) error {
+				if result.Message.Header().CollectionId == 1 {
+					close(holding)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			})
+			exclusive := message.NewExclusiveClusterResourceKey()
+			waiting := make(chan struct{}, 1)
+			var fastLock func(*resourceKeyLocker, ...message.ResourceKey) (*lockGuards, error)
+			patch := mockey.Mock((*resourceKeyLocker).FastLock).Origin(&fastLock).To(func(l *resourceKeyLocker, keys ...message.ResourceKey) (*lockGuards, error) {
+				g, err := fastLock(l, keys...)
+				if l == s.rkLocker && len(keys) == 1 && !keys[0].Shared {
+					if err != nil {
+						select {
+						case waiting <- struct{}{}:
+						default:
+						}
+					} else if mode == "cancel_on_acquire" {
+						s.notifier.Cancel()
+					}
+				}
+				return g, err
+			}).Build()
+			defer patch.UnPatch()
+			defer closeManager()
+			s.AddTask(snapshot(1))
+			select {
+			case <-holding:
+			case <-ctx.Done():
+				t.Fatal("snapshot did not acquire SharedCluster")
+			}
+			promotion := newTask(createAlterReplicateConfigBroadcastMsg([]string{"p0_vcchan"}, true).OverwriteBroadcastHeader(2, exclusive))
+			s.AddTask(promotion)
+			select {
+			case <-waiting:
+			case <-ctx.Done():
+				t.Fatal("promotion did not attempt FastLock")
+			}
+			other := snapshot(3)
+			s.AddTask(other)
+			_, err := other.BlockUntilDone(ctx)
+			require.NoError(t, err, "promotion must not starve another SharedCluster reader")
+			require.Empty(t, promoted)
+			if mode != "close" {
+				close(release)
+			}
+			switch mode {
+			case "progress":
+				_, err = promotion.BlockUntilDone(ctx)
+				require.NoError(t, err)
+				require.Len(t, promoted, 1)
+			case "cancel_on_acquire":
+				select {
+				case <-s.notifier.Context().Done():
+				case <-ctx.Done():
+					t.Fatal("promotion did not acquire the released keys")
+				}
+			}
+			closeManager()
+			if mode != "progress" {
+				require.Empty(t, promoted)
+			}
+			g, err := s.rkLocker.FastLock(exclusive)
+			require.NoError(t, err)
+			g.Unlock()
+		})
+	}
 }
