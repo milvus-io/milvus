@@ -575,7 +575,9 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualO
 	plan.Schema, plan.SegmentBinlogs, plan.TotalRows, plan.MaxSize = schema, nil, 2, 1
 	s.task.sortByFieldIDs = []int64{Int64Field}
 	s.task.compactionParams = compaction.GenParams()
-	s.task.compactionParams.UseMergeSort, s.task.compactionParams.BinLogMaxSize = true, 1
+	// Both rows arrive in one merge batch, which the one-byte segment size
+	// splits between two outputs.
+	s.task.compactionParams.UseMergeSort, s.task.compactionParams.BinLogMaxSize = true, 64<<20
 	alloc := allocator.NewLocalAllocator(7777777, math.MaxInt64)
 	expected := make(map[int64]uint64)
 	for _, id := range []int64{1000, 9} {

@@ -26,6 +26,22 @@ func TestMain(m *testing.M) {
 	}
 }
 
+func TestCallerKeepsInitialCapacity(t *testing.T) {
+	pt := paramtable.Get()
+	item := &pt.QueryNodeCfg.SearchPoolSize
+	ch := getCGOCaller().ch
+	require.Equal(t, item.GetAsInt(), cap(ch))
+
+	factor := "0.0001"
+	if cap(ch) == 1 {
+		factor = "2"
+	}
+	t.Cleanup(func() { require.NoError(t, pt.Reset(item.Key)) })
+	require.NoError(t, pt.Save(item.Key, factor))
+	require.NotEqual(t, cap(ch), item.GetAsInt())
+	require.Equal(t, ch, getCGOCaller().ch)
+}
+
 func TestFutureWithConcurrentReleaseAndCancel(t *testing.T) {
 	wg := sync.WaitGroup{}
 	for i := 0; i < 20; i++ {

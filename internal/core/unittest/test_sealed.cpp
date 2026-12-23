@@ -48,6 +48,7 @@
 
 #include "NamedType/named_type_impl.hpp"
 #include "cachinglayer/CacheSlot.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "cachinglayer/Metrics.h"
 #include "common/Common.h"
 #include "common/Consts.h"
@@ -108,7 +109,6 @@
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
-#include "storage/LoadAdmissionController.h"
 #include "storage/LoadConfig.h"
 #include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "storage/FileManager.h"
@@ -5064,8 +5064,7 @@ TEST_P(SealedVectorArrayTest, DISABLED_BulkSubscriptVectorArrayFromDiskIndex) {
                                         metric_type,
                                         dataset_size * emb_list_len);
     milvus::OpContext load_context;
-    load_context.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    load_context.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     auto loaded_index = BuildSourceBackedVectorIndex(
         config, file_mgr_ctx, dataset_size, load_conf, &load_context);
 
@@ -7448,7 +7447,7 @@ TEST(SealedSegmentCowState, SyncReaderPreopenRecordsLoadStages) {
 TEST(SealedSegmentCowState, SplitManifestGroupsShareColdOpenSlots) {
     LazyColumnGroupConfigGuard lazy_guard(false);
     auto async_guard = SetLoadAsyncReadForTest(true);
-    auto& admission = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto previous_slots = admission.CapacitySlots();
     auto restore =
         folly::makeGuard([&] { admission.SetCapacitySlots(previous_slots); });

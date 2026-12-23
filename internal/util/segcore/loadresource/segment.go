@@ -227,7 +227,7 @@ func addFinalArtifactCosts(usage *SegmentResourceUsage, schema *schemapb.Collect
 	}
 }
 
-// EstimateAncillaryLoadingResource counts PK stats for a new base and delta logs for each prepare.
+// EstimateAncillaryLoadingResource counts PK stats and delta logs for a new base.
 //
 // A nil pkPeak skips PK loading. An eager load with an unknown peak uses explicit PK logs.
 // For each plan, EstimateLoadDiffResources in SegmentResourceEstimator.cpp

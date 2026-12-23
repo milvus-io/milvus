@@ -647,7 +647,7 @@ BuildSearchResultFullBatch(CSearchResult c_search_result,
             search_result->op_sequence_id_ != 0
                 ? std::make_optional(search_result->op_sequence_id_)
                 : std::nullopt);
-        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
         for (int64_t i = 0; i < num_extra_fields; i++) {
             milvus::futures::throwIfCancelled(cancel_token);
             auto field_id = milvus::FieldId(extra_field_ids[i]);
@@ -1310,7 +1310,7 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
                               materialized.search_result->op_sequence_id_)
                         : std::nullopt);
                 op_ctx.runtime_load_priority =
-                    milvus::kUrgentRuntimeLoadPriority;
+                    milvus::LoadSchedulingPriority::Urgent;
                 segment->FillTargetEntry(plan, output, &op_ctx);
                 materialized.fields = std::move(output.output_fields_data_);
                 materialized.scanned_remote_bytes =
@@ -1451,7 +1451,7 @@ FillFieldsOrderedAsArrowRecordBatchImpl(
                               materialized.search_result->op_sequence_id_)
                         : std::nullopt);
                 op_ctx.runtime_load_priority =
-                    milvus::kUrgentRuntimeLoadPriority;
+                    milvus::LoadSchedulingPriority::Urgent;
                 auto fetched_fields = milvus::segcore::FetchOutputFields(
                     requested_field_ids,
                     segment->get_segment_id(),
@@ -1733,7 +1733,7 @@ PrepareSearchResultsForExportImpl(
         }
 
         milvus::OpContext op_ctx(cancel_token);
-        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
         milvus::segcore::ReduceHelper helper(search_results,
                                              plan,
                                              placeholder_group,

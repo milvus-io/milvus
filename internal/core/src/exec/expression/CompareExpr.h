@@ -175,25 +175,29 @@ class PhyCompareFilterExpr : public Expr {
         const segcore::SegmentInternalInterface* segment,
         int64_t active_count,
         int64_t batch_size,
-        std::optional<uint64_t> prefetch_group = std::nullopt)
+        std::optional<uint64_t> prefetch_group = std::nullopt,
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           left_field_(expr->left_field_id_),
           right_field_(expr->right_field_id_),
           segment_(segment),
           active_count_(active_count),
           prefetch_group_(prefetch_group),
+          snapshot_(snapshot),
           batch_size_(batch_size),
           expr_(expr),
           left_value_lookup_(segment,
                              op_ctx,
                              left_field_,
                              expr->left_data_type_,
-                             active_count),
+                             active_count,
+                             snapshot),
           right_value_lookup_(segment,
                               op_ctx,
                               right_field_,
                               expr->right_data_type_,
-                              active_count) {
+                              active_count,
+                              snapshot) {
         is_left_indexed_ = left_value_lookup_.HasReader();
         is_right_indexed_ = right_value_lookup_.HasReader();
         AssertInfo(

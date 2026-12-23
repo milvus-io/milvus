@@ -242,7 +242,7 @@ class TestMetricsColumn : public ChunkStorage {
 };
 
 // Records the prefetch requests that reach a column on a driver prefetch
-// worker (thread name prefix MILVUS_PREFETCH). Query execution reads the same
+// worker (thread name prefix SEGC_PFETCH_). Query execution reads the same
 // cells on its own thread, so these requests are what driver prefetch adds.
 // Everything else, including the skip metrics, is delegated to the column.
 class PrefetchWorkerRecordingColumn : public TestMetricsColumn {
@@ -305,7 +305,7 @@ class PrefetchWorkerRecordingColumn : public TestMetricsColumn {
     Record(const std::vector<int64_t>& chunk_ids) const {
         auto name = folly::getCurrentThreadName();
         const bool on_worker =
-            name.has_value() && name->rfind("MILVUS_PREFETCH", 0) == 0;
+            name.has_value() && name->rfind("SEGC_PFETCH_", 0) == 0;
         std::lock_guard<std::mutex> lock(mutex_);
         ++requests_;
         chunk_ids_.insert(chunk_ids.begin(), chunk_ids.end());

@@ -193,6 +193,12 @@ class SortedStorageView {
                const T* values,
                bool match) const;
 
+    void
+    MarkMembership(TargetBitmap& result,
+                   size_t n,
+                   const T* values,
+                   bool match) const;
+
     // O(log n) point membership without materializing a full-row bitmap
     // (SORTED-equivalent PK lookup, design 20261119).
     bool
@@ -203,6 +209,14 @@ class SortedStorageView {
     // and whether more passing rows remain beyond the limit.
     std::pair<std::vector<int64_t>, bool>
     FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
+
+    // Append in global key order. Return true only for another distinct
+    // passing key beyond cap. Numeric duplicates can span adjacent cells.
+    bool
+    AppendPkOffsets(const BitsetTypeView& mask,
+                    size_t cap,
+                    std::vector<int64_t>& rows,
+                    std::optional<T>& tail) const;
 
     // `positions` is the row -> position map (SortedReaderState
     // idx_to_offsets) when every row has at most one value, else nullptr.
@@ -221,6 +235,12 @@ class SortedStorageView {
           bool lo_inc,
           const T& hi,
           bool hi_inc) const;
+
+    size_t
+    Bound(const T& key, bool upper) const;
+
+    void
+    MarkRange(TargetBitmap& result, size_t first, size_t end, bool set) const;
 
     T
     ValueAt(size_t index) const;
@@ -268,6 +288,12 @@ class SortedStorageView<std::string_view> {
                const std::string_view* values,
                bool match) const;
 
+    void
+    MarkMembership(TargetBitmap& result,
+                   size_t n,
+                   const std::string_view* values,
+                   bool match) const;
+
     // O(log n) point membership without materializing a full-row bitmap
     // (SORTED-equivalent PK lookup, design 20261119).
     bool
@@ -276,6 +302,14 @@ class SortedStorageView<std::string_view> {
     // PK-ordered find_first_n over the sorted string layout (design 20261119).
     std::pair<std::vector<int64_t>, bool>
     FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
+
+    // Append in global key order. Return true only for another distinct
+    // passing key beyond cap. Numeric duplicates can span adjacent cells.
+    bool
+    AppendPkOffsets(const BitsetTypeView& mask,
+                    size_t cap,
+                    std::vector<int64_t>& rows,
+                    std::optional<std::string>& tail) const;
 
     // `positions` is the row -> unique value ordinal map (SortedReaderState
     // idx_to_offsets) when every row has at most one value, else nullptr.
@@ -295,6 +329,12 @@ class SortedStorageView<std::string_view> {
           const std::string_view& hi,
           bool hi_inc) const;
 
+    size_t
+    Bound(const std::string_view& key, bool upper) const;
+
+    void
+    MarkRange(TargetBitmap& result, size_t first, size_t end, bool set) const;
+
     std::string_view
     ValueAt(size_t index) const;
 
@@ -307,8 +347,10 @@ class SortedStorageView<std::string_view> {
     int64_t
     FileUsage() const;
 
-    TargetBitmap
-    PatternMatch(size_t count, std::string_view pattern, PatternOp op) const;
+    void
+    MarkPattern(TargetBitmap& result,
+                std::string_view pattern,
+                PatternOp op) const;
 
  private:
     // Rows whose values have unique ordinals [begin, end).
@@ -356,6 +398,11 @@ class SortedIndex final : public IIndex,
         std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot,
         IndexMetadata metadata);
 
+    SortedIndex(
+        std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot,
+        IndexMetadata metadata,
+        cachinglayer::cid_t cell);
+
     IndexMetadata
     Metadata() const override;
 
@@ -371,12 +418,14 @@ class SortedIndex final : public IIndex,
  private:
     friend class SortedIndexReader<T>;
     friend class JsonPathIndex;
+    friend class SortedIndexLoader;
     std::shared_ptr<const SortedIndexStorage<T>>
     PinStorage(milvus::OpContext* op_ctx) const;
 
     struct CachedStorage {
         std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot;
         IndexMetadata metadata;
+        cachinglayer::cid_t cell;
     };
     std::variant<std::shared_ptr<const SortedIndexStorage<T>>, CachedStorage>
         storage_;
@@ -473,8 +522,9 @@ class SortedIndexReader final
     TargetBitmap
     PatternMatchImpl(std::string_view pattern, PatternOp op) const {
         const auto& storage = GetStorage();
-        return storage->values.PatternMatch(
-            storage->state.total_num_rows, pattern, op);
+        TargetBitmap result(storage->state.total_num_rows, false);
+        storage->values.MarkPattern(result, pattern, op);
+        return result;
     }
 
     const std::shared_ptr<const SortedIndexStorage<T>>&

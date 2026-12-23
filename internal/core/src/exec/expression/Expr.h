@@ -664,9 +664,11 @@ class SegmentExpr : public Expr {
                 int32_t consistency_level,
                 bool allow_any_json_cast_type = false,
                 bool is_json_contains = false,
-                const query::PlanOptions& plan_options = {})
+                const query::PlanOptions& plan_options = {},
+                const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
+          snapshot_(snapshot),
           field_id_(field_id),
           nested_path_(nested_path),
           value_type_(value_type),
@@ -687,7 +689,8 @@ class SegmentExpr : public Expr {
 
     void
     InitSegmentExpr() {
-        auto field_meta = segment_->get_field_meta(field_id_);
+        auto field_meta = snapshot_ ? snapshot_->GetFieldMeta(field_id_)
+                                    : segment_->get_field_meta(field_id_);
         field_type_ = field_meta.get_data_type();
         is_nullable_ = field_meta.is_nullable();
         is_native_list_array_ = field_meta.get_data_type() == DataType::ARRAY &&
@@ -695,7 +698,8 @@ class SegmentExpr : public Expr {
         is_nested_array_field_ = field_meta.is_nested_array();
         is_element_nullable_ = field_meta.is_element_nullable();
 
-        if (segment_->is_primary_field(field_id_) &&
+        if ((snapshot_ ? snapshot_->IsPrimaryField(field_id_)
+                       : segment_->is_primary_field(field_id_)) &&
             IsPrimaryKeyDataType(field_meta.get_data_type())) {
             is_pk_field_ = true;
             pk_type_ = field_meta.get_data_type();
@@ -706,7 +710,8 @@ class SegmentExpr : public Expr {
         // fallbacks have been ruled out.
 
         // Index-only fallbacks must not change if a later load publishes field data.
-        has_field_data_at_init_ = segment_->HasFieldData(field_id_);
+        has_field_data_at_init_ = snapshot_ ? snapshot_->HasFieldData(field_id_)
+                                            : segment_->HasFieldData(field_id_);
         auto [column, view] = CaptureDataScanResources();
         skip_view_ = std::move(view);
         if (has_field_data_at_init_ && column &&
@@ -1225,13 +1230,16 @@ class SegmentExpr : public Expr {
         return *cached_index_valid_res_;
     }
 
+    // Segment row at which the next sequential batch starts.
+    int64_t
+    GetCurrentPosition() const {
+        return UseIndexCursor() ? current_index_chunk_pos_
+                                : current_data_global_pos_;
+    }
+
     int64_t
     GetNextBatchSize() {
-        EnsureExecPathDetermined();
-        const auto current_position = UseIndexCursor()
-                                          ? current_index_chunk_pos_
-                                          : current_data_global_pos_;
-        const auto remaining = active_count_ - current_position;
+        const auto remaining = active_count_ - GetCurrentPosition();
         return remaining <= 0 ? 0 : std::min(batch_size_, remaining);
     }
 

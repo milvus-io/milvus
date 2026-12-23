@@ -50,11 +50,11 @@ CheckBitmapCache(bool offset_cache) {
     const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
     auto dlist = std::make_shared<cachinglayer::internal::DList>(
         false, limit, limit, limit, cachinglayer::EvictionConfig{});
-    std::vector<int32_t> priorities;
+    std::vector<LoadSchedulingPriority> priorities;
     auto load = [&](OpContext* ctx)
         -> folly::coro::Task<
             std::unique_ptr<BitmapPostingStorage<std::string, Posting>>> {
-        priorities.push_back(ctx->runtime_load_priority.value_or(-1));
+        priorities.push_back(ctx->runtime_load_priority.value());
         BitmapPostingMap<std::string, Posting> postings;
         if constexpr (std::is_same_v<Posting, roaring::Roaring>) {
             postings["apple"].add(0);
@@ -110,9 +110,9 @@ CheckBitmapCache(bool offset_cache) {
     };
     auto index = make_index();
     OpContext first_ctx;
-    first_ctx.runtime_load_priority = 0;
+    first_ctx.runtime_load_priority = LoadSchedulingPriority::High;
     OpContext second_ctx;
-    second_ctx.runtime_load_priority = 1;
+    second_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     auto first = index->CreateReader(&first_ctx);
     EXPECT_EQ(first->Count(), 2);
     EXPECT_TRUE(priorities.empty());
@@ -140,7 +140,9 @@ CheckBitmapCache(bool offset_cache) {
     EXPECT_EQ(predicates->In(1, &key).count(), 1);
     EXPECT_EQ(predicates->NotIn(1, &key).count(), 0);
     EXPECT_EQ(predicates->Range(key, CompareOp::NotEqual).count(), 0);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
+    EXPECT_EQ(
+        priorities,
+        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
     EXPECT_EQ(first_ctx.storage_usage.scanned_total_bytes.load(),
               scanned_bytes);
     index.reset();
@@ -152,7 +154,9 @@ CheckBitmapCache(bool offset_cache) {
     const auto* nulls = dynamic_cast<const INullReader*>(second.get());
     ASSERT_NE(nulls, nullptr);
     EXPECT_EQ(nulls->IsNull().count(), 1);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0, 1}));
+    EXPECT_EQ(priorities,
+              (std::vector<LoadSchedulingPriority>{
+                  LoadSchedulingPriority::High, LoadSchedulingPriority::Low}));
     index.reset();
     second.reset();
     EXPECT_TRUE(slot_lifetime.expired());

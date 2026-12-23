@@ -2060,7 +2060,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  proto::common::LoadPriority::HIGH);
+                                  LoadSchedulingPriority::High);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());
@@ -5969,8 +5969,7 @@ TEST_P(TestLazyManifest, DriverPrefetchSearchMatchesNoPrefetch) {
             : folly::CPUThreadPoolExecutor(
                   1,
                   folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(1),
-                  std::make_shared<folly::NamedThreadFactory>(
-                      "MILVUS_PREFETCH_")) {
+                  std::make_shared<folly::NamedThreadFactory>("SEGC_PFETCH_")) {
         }
         void
         add(folly::Func f) override {

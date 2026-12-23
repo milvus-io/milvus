@@ -4360,8 +4360,7 @@ TEST(ElementFilter, DriverPrefetchElementSearchMatchesNoPrefetch) {
             : folly::CPUThreadPoolExecutor(
                   1,
                   folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(1),
-                  std::make_shared<folly::NamedThreadFactory>(
-                      "MILVUS_PREFETCH_")) {
+                  std::make_shared<folly::NamedThreadFactory>("SEGC_PFETCH_")) {
         }
         void
         add(folly::Func f) override {

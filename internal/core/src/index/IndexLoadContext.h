@@ -15,29 +15,23 @@
 
 #pragma once
 
-#include <optional>
-
-#include "common/OpContext.h"
 #include "monitor/QueryMetrics.h"
+#include "storage/LoadContext.h"
 
 namespace milvus::index {
 
 // Each load owns its effective priority without mutating a shared caller context.
 // Nested reads made while building a retained pin are physical prefetch I/O.
-class IndexLoadContext {
+// Storage counters are returned even when loading throws.
+class IndexLoadContext : public storage::LoadContext {
  public:
     IndexLoadContext(milvus::OpContext* parent, int32_t configured_priority)
-        : ctx(parent ? parent->cancellation_token : folly::CancellationToken{},
-              parent ? std::make_optional(parent->sequence_id) : std::nullopt),
-          parent_(parent) {
-        ctx.runtime_load_priority = configured_priority;
+        : LoadContext(parent, configured_priority), parent_(parent) {
         if (parent_ != nullptr) {
             // Nested reads are speculative too. Only the outer reader keeps
             // its pin for evaluation.
             ctx.speculative = parent_->speculative;
             ctx.build_id = parent_->build_id;
-            ctx.runtime_load_priority =
-                parent_->runtime_load_priority.value_or(configured_priority);
             ctx.coload_fields = parent_->coload_fields;
             ctx.pinned_segment_state = parent_->pinned_segment_state;
             ctx.pinned_state_owner = parent_->pinned_state_owner;
@@ -59,8 +53,6 @@ class IndexLoadContext {
         parent_->storage_usage.scanned_total_bytes.fetch_add(
             ctx.storage_usage.scanned_total_bytes.load());
     }
-
-    milvus::OpContext ctx;
 
  private:
     milvus::OpContext* parent_;

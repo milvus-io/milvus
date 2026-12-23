@@ -71,7 +71,8 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
 #include "storage/LoadConfig.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionMetrics.h"
 #include "folly/coro/BlockingWait.h"
 #include "storage/Util.h"
 #include "test_utils/DataGen.h"
@@ -432,7 +433,7 @@ class GrowingManifestLoadTest : public ::testing::TestWithParam<bool> {
     void
     SetUp() override {
         async_enabled_ = storage::LoadAsyncReadEnabled();
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         bytes_ = admission.CapacityBytes();
         slots_ = admission.CapacitySlots();
         storage::SetLoadAsyncReadEnabled(GetParam());
@@ -443,7 +444,7 @@ class GrowingManifestLoadTest : public ::testing::TestWithParam<bool> {
     void
     TearDown() override {
         storage::SetLoadAsyncReadEnabled(async_enabled_);
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         admission.SetCapacityBytes(bytes_);
         admission.SetCapacitySlots(slots_);
     }
@@ -525,10 +526,10 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     const auto low_tasks =
         milvus::monitor::internal_storage_pool_task_submitted_total_low.Value();
     if (GetParam()) {
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         admission.SetCapacitySlots(1);
-        auto lease = folly::coro::blockingWait(admission.AcquireAsync(
-            {0, 1}, storage::LoadSchedulingPriority::High));
+        auto lease = folly::coro::blockingWait(
+            admission.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
         auto load = std::async(std::launch::async,
                                [&] { segment->Load(trace_ctx, nullptr); });
         auto release_lease = folly::makeGuard([&] { lease.Release(); });
@@ -539,11 +540,11 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
         do {
             admission.UpdateMetrics();
             pending_low =
-                milvus::monitor::internal_load_admission_pending_requests_low
-                    .Value();
+                cachinglayer::monitor::
+                    internal_load_admission_pending_requests_low.Value();
             pending_high =
-                milvus::monitor::internal_load_admission_pending_requests_high
-                    .Value();
+                cachinglayer::monitor::
+                    internal_load_admission_pending_requests_high.Value();
             if (pending_low + pending_high > 0) {
                 break;
             }
@@ -555,23 +556,17 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
                   std::future_status::timeout);
         lease.Release();
         load.get();
-        EXPECT_EQ(
-            milvus::monitor::internal_storage_pool_task_submitted_total_high
-                .Value(),
-            high_tasks);
     } else {
-        // Both optional admission limits are disabled; synchronous reads must
-        // still execute on the bounded HIGH pool.
+        // Each column group submits one synchronous batch to the LOW pool.
         segment->Load(trace_ctx, nullptr);
-        EXPECT_EQ(
-            milvus::monitor::internal_storage_pool_task_submitted_total_high
-                    .Value() -
-                high_tasks,
-            test_data.NumColumnGroups());
     }
-    EXPECT_EQ(
-        milvus::monitor::internal_storage_pool_task_submitted_total_low.Value(),
-        low_tasks);
+    EXPECT_EQ(milvus::monitor::internal_storage_pool_task_submitted_total_high
+                  .Value(),
+              high_tasks);
+    EXPECT_EQ(milvus::monitor::internal_storage_pool_task_submitted_total_low
+                      .Value() -
+                  low_tasks,
+              GetParam() ? 0 : test_data.NumColumnGroups());
     ASSERT_EQ(segment->get_row_count(), checkpoint_rows);
     EXPECT_EQ(segment->get_real_count(), checkpoint_rows);
 
@@ -902,10 +897,10 @@ TEST_P(GrowingManifestLoadTest,
 
     // Occupy the only admission slot so LoadColumnGroup blocks inside
     // ReadCellsAsync (async mode) or admission.AcquireAsync (sync mode).
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     admission.SetCapacitySlots(1);
     auto lease = folly::coro::blockingWait(
-        admission.AcquireAsync({0, 1}, storage::LoadSchedulingPriority::High));
+        admission.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
 
     folly::CancellationSource cancel_source;
     milvus::OpContext op_ctx(cancel_source.getToken());
@@ -924,10 +919,11 @@ TEST_P(GrowingManifestLoadTest,
     double pending = 0;
     do {
         admission.UpdateMetrics();
-        pending = milvus::monitor::internal_load_admission_pending_requests_low
-                      .Value() +
-                  milvus::monitor::internal_load_admission_pending_requests_high
-                      .Value();
+        pending =
+            cachinglayer::monitor::internal_load_admission_pending_requests_low
+                .Value() +
+            cachinglayer::monitor::internal_load_admission_pending_requests_high
+                .Value();
         if (pending > 0) {
             break;
         }

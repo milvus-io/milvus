@@ -912,7 +912,8 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
         int64_t batch_size,
         int32_t consistency_level,
         const query::PlanOptions& plan_options = {},
-        bool enable_sub_expr_cache_write = true)
+        bool enable_sub_expr_cache_write = true,
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -925,7 +926,8 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
                       consistency_level,
                       false,
                       false,
-                      plan_options),
+                      plan_options,
+                      snapshot),
           expr_(expr),
           enable_sub_expr_cache_write_(enable_sub_expr_cache_write) {
         // Pre-warm the LIKE matcher for general Match: the FMINDEX Match

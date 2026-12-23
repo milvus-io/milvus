@@ -47,7 +47,7 @@
 #include "storage/KeyRetriever.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/ThreadPools.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/Util.h"
 
 namespace milvus::segcore {
@@ -64,6 +64,52 @@ PositiveBytes(int64_t bytes, int64_t fallback) {
     return bytes > 0 ? bytes : fallback;
 }
 
+class ScopedLoadAdmission {
+ public:
+    ScopedLoadAdmission() = default;
+    explicit ScopedLoadAdmission(cachinglayer::LoadAdmissionLease lease)
+        : lease_(std::move(lease)) {
+    }
+    ScopedLoadAdmission(cachinglayer::LoadAdmissionController* controller,
+                        cachinglayer::LoadAdmissionRequest request)
+        : controller_(controller), request_(request) {
+    }
+    ScopedLoadAdmission(const ScopedLoadAdmission&) = delete;
+    ScopedLoadAdmission&
+    operator=(const ScopedLoadAdmission&) = delete;
+    ScopedLoadAdmission(ScopedLoadAdmission&& other) noexcept
+        : lease_(std::move(other.lease_)),
+          controller_(std::exchange(other.controller_, nullptr)),
+          request_(other.request_) {
+    }
+    ScopedLoadAdmission&
+    operator=(ScopedLoadAdmission&& other) noexcept {
+        if (this != &other) {
+            Release();
+            lease_ = std::move(other.lease_);
+            controller_ = std::exchange(other.controller_, nullptr);
+            request_ = other.request_;
+        }
+        return *this;
+    }
+    ~ScopedLoadAdmission() {
+        Release();
+    }
+
+    void
+    Release() {
+        lease_.Release();
+        if (auto* controller = std::exchange(controller_, nullptr)) {
+            controller->Release(request_);
+        }
+    }
+
+ private:
+    cachinglayer::LoadAdmissionLease lease_;
+    cachinglayer::LoadAdmissionController* controller_{nullptr};
+    cachinglayer::LoadAdmissionRequest request_{};
+};
+
 }  // namespace
 
 int64_t
@@ -76,7 +122,8 @@ int64_t
 FieldDataLoadBatchSplitTargetBytes() {
     auto target = FieldDataLoadBatchTargetBytes();
     auto budget_capacity =
-        milvus::storage::LoadAdmissionController::GetInstance().CapacityBytes();
+        milvus::cachinglayer::LoadAdmissionController::GetInstance()
+            .CapacityBytes();
     if (budget_capacity == 0) {
         return target;
     }
@@ -501,7 +548,8 @@ LoadCellBatchesAsync(OpContext* op_ctx,
         cell_count,
         batches.size(),
         memory_limit >> 20,
-        storage::LoadAdmissionController::GetInstance().CapacityBytes() >> 20,
+        cachinglayer::LoadAdmissionController::GetInstance().CapacityBytes() >>
+            20,
         FieldDataReadWindowBytes() >> 20);
 
     AssertInfo(static_cast<bool>(finalize_cell),
@@ -513,11 +561,14 @@ LoadCellBatchesAsync(OpContext* op_ctx,
         caller_token);
     const auto stop_token =
         op_ctx ? op_ctx->prefetch_stop_token : folly::CancellationToken{};
-    const auto pool_priority = milvus::PriorityForLoad(priority);
-    auto& pool = ThreadPools::GetExecutor(pool_priority);
-    auto& budget = storage::LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto budget_priority =
-        storage::LoadAdmissionPriorityForThreadPool(pool_priority);
+        cachinglayer::LoadAdmissionController::ResolvePriority(
+            op_ctx, ToLoadSchedulingPriority(priority));
+    const auto sequence_id = op_ctx ? op_ctx->sequence_id : 0;
+    // Only the worker pool is limited to two classes.
+    auto& pool =
+        ThreadPools::GetExecutor(milvus::PriorityForLoad(budget_priority));
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
     std::vector<LoadedCellBatch> results;
     std::vector<bool> prepared_keys;
@@ -531,20 +582,20 @@ LoadCellBatchesAsync(OpContext* op_ctx,
             }
             milvus::monitor::QueryStageTimer budget_timer(
                 milvus::monitor::QueryStage::LoadBatchBudgetWait);
-            const storage::LoadAdmissionRequest request{
+            const cachinglayer::LoadAdmissionRequest request{
                 batch.batch_loading_overhead_bytes, 1};
-            storage::LoadAdmissionLease lease;
+            ScopedLoadAdmission lease;
             if (speculative) {
-                auto admitted =
-                    budget.TryAcquireLease(request, budget_priority);
+                const bool admitted =
+                    budget.TryAcquire(request, budget_priority);
                 budget_timer.End(!admitted);
                 if (!admitted) {
                     throw cachinglayer::PrefetchDeferred{};
                 }
-                lease = std::move(*admitted);
+                lease = ScopedLoadAdmission(&budget, request);
             } else {
-                lease = co_await budget.AcquireAsync(
-                    request, budget_priority, token);
+                lease = ScopedLoadAdmission(co_await budget.AcquireAsync(
+                    request, budget_priority, token, sequence_id));
                 budget_timer.End();
             }
             if (prepare_file) {

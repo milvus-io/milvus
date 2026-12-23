@@ -37,7 +37,7 @@
 #include "storage/LoadScheduling.h"
 #include "storage/LoadConfig.h"
 #include "storage/ThreadPools.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 
 namespace milvus::segcore::storagev2translator {
 namespace {
@@ -52,6 +52,52 @@ struct AsyncReadWindow {
     std::vector<size_t> request_indices;
     std::vector<int64_t> chunk_indices;
     size_t budget_bytes{0};
+};
+
+class ScopedLoadAdmission {
+ public:
+    ScopedLoadAdmission() = default;
+    explicit ScopedLoadAdmission(cachinglayer::LoadAdmissionLease lease)
+        : lease_(std::move(lease)) {
+    }
+    ScopedLoadAdmission(cachinglayer::LoadAdmissionController* controller,
+                        cachinglayer::LoadAdmissionRequest request)
+        : controller_(controller), request_(request) {
+    }
+    ScopedLoadAdmission(const ScopedLoadAdmission&) = delete;
+    ScopedLoadAdmission&
+    operator=(const ScopedLoadAdmission&) = delete;
+    ScopedLoadAdmission(ScopedLoadAdmission&& other) noexcept
+        : lease_(std::move(other.lease_)),
+          controller_(std::exchange(other.controller_, nullptr)),
+          request_(other.request_) {
+    }
+    ScopedLoadAdmission&
+    operator=(ScopedLoadAdmission&& other) noexcept {
+        if (this != &other) {
+            Release();
+            lease_ = std::move(other.lease_);
+            controller_ = std::exchange(other.controller_, nullptr);
+            request_ = other.request_;
+        }
+        return *this;
+    }
+    ~ScopedLoadAdmission() {
+        Release();
+    }
+
+    void
+    Release() {
+        lease_.Release();
+        if (auto* controller = std::exchange(controller_, nullptr)) {
+            controller->Release(request_);
+        }
+    }
+
+ private:
+    cachinglayer::LoadAdmissionLease lease_;
+    cachinglayer::LoadAdmissionController* controller_{nullptr};
+    cachinglayer::LoadAdmissionRequest request_{};
 };
 
 std::vector<AsyncReadWindow>
@@ -167,7 +213,7 @@ folly::coro::Task<void>
 FinalizeWindowAsync(const int64_t segment_id,
                     AsyncReadWindow window,
                     std::shared_ptr<const CellReadCallback> consume_cell,
-                    storage::LoadAdmissionLease lease,
+                    ScopedLoadAdmission lease,
                     RecordBatches batches,
                     std::shared_ptr<WindowFailureState> failure_state) {
     try {
@@ -194,10 +240,10 @@ LoadWindowAsync(const int64_t segment_id,
                 std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
                 AsyncReadWindow window,
                 std::shared_ptr<const CellReadCallback> consume_cell,
-                storage::LoadAdmissionLease lease,
+                ScopedLoadAdmission lease,
                 std::function<folly::Executor::KeepAlive<>()>
                     finalization_executor_provider,
-                const milvus::proto::common::LoadPriority load_priority,
+                const LoadSchedulingPriority load_priority,
                 std::shared_ptr<WindowFailureState> failure_state) {
     try {
         const auto& cancellation_token =
@@ -241,8 +287,7 @@ LoadWindowAsync(const int64_t segment_id,
         co_await folly::coro::co_withExecutor(
             storage::ResolveLoadExecutor(
                 std::move(finalization_executor),
-                storage::ResolveLoadSchedulingPriority(
-                    co_await folly::coro::co_current_executor, load_priority),
+                load_priority,
                 storage::GetLoadSequence(
                     co_await folly::coro::co_current_executor)),
             FinalizeWindowAsync(segment_id,
@@ -271,8 +316,7 @@ ReadCellsAsyncImpl(
     folly::Executor::KeepAlive<> work_executor,
     std::function<folly::Executor::KeepAlive<>()>
         finalization_executor_provider,
-    const milvus::proto::common::LoadPriority load_priority,
-    const storage::LoadSchedulingPriority admission_priority,
+    const LoadSchedulingPriority load_priority,
     folly::CancellationToken context_cancellation_token,
     folly::CancellationToken prefetch_stop_token,
     bool speculative) {
@@ -303,11 +347,11 @@ ReadCellsAsyncImpl(
         read_window_bytes.value_or(static_cast<size_t>(
             milvus::storage::LoadFieldDataReadWindowSizeBytes()));
     auto windows = BuildAsyncReadWindows(cells, effective_read_window_bytes);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto* const priority_name =
-        admission_priority == storage::LoadSchedulingPriority::Urgent ? "urgent"
-        : admission_priority == storage::LoadSchedulingPriority::High ? "high"
-                                                                      : "low";
+        load_priority == LoadSchedulingPriority::Urgent ? "urgent"
+        : load_priority == LoadSchedulingPriority::High ? "high"
+                                                        : "low";
     LOG_INFO(
         "[StorageV3] async load pipeline: segment {} loads {} cells in {} "
         "windows (read_window={}MB, budget_capacity={}MB, slot_capacity={}, "
@@ -345,22 +389,21 @@ ReadCellsAsyncImpl(
                     windows[i].budget_bytes,
                     priority_name);
             }
-            storage::LoadAdmissionRequest request{windows[i].budget_bytes, 1};
-            storage::LoadAdmissionLease lease;
+            const cachinglayer::LoadAdmissionRequest request{
+                windows[i].budget_bytes, 1};
+            ScopedLoadAdmission lease;
             if (speculative) {
-                auto granted =
-                    admission.TryAcquireLease(request, admission_priority);
-                if (!granted) {
+                if (!admission.TryAcquire(request, load_priority)) {
                     deferred = true;
                     break;
                 }
-                lease = std::move(*granted);
+                lease = ScopedLoadAdmission(&admission, request);
             } else {
-                lease = co_await admission.AcquireAsync(
+                lease = ScopedLoadAdmission(co_await admission.AcquireAsync(
                     request,
-                    admission_priority,
+                    load_priority,
                     window_cancellation_token,
-                    storage::GetLoadSequence(work_executor.get()));
+                    storage::GetLoadSequence(work_executor.get())));
             }
             if (debug_logging_enabled) {
                 const auto admission_wait_us =
@@ -501,12 +544,12 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                CellReadCallback consume_cell,
                AsyncLoadPipelineOptions options) {
     try {
+        const auto priority = storage::ResolveLoadSchedulingPriority(
+            options.executor.get(), options.load_priority, ctx);
         auto executor_keep_alive = storage::ResolveLoadExecutor(
-            std::move(options.executor), ctx, options.load_priority);
+            std::move(options.executor), priority, ctx ? ctx->sequence_id : 0);
         auto finalization_executor_provider =
             std::move(options.finalization_executor_provider);
-        const auto admission_priority = storage::ResolveLoadSchedulingPriority(
-            executor_keep_alive.get(), options.load_priority);
         const auto context_cancellation_token =
             ctx ? ctx->cancellation_token : folly::CancellationToken{};
         const auto prefetch_stop_token =
@@ -520,8 +563,7 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                                options.read_window_bytes,
                                std::move(executor_keep_alive),
                                std::move(finalization_executor_provider),
-                               options.load_priority,
-                               admission_priority,
+                               priority,
                                context_cancellation_token,
                                prefetch_stop_token,
                                options.speculative));

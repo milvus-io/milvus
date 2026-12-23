@@ -13,6 +13,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include "storage/LoadConfig.h"
 #include <folly/futures/Future.h>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -46,7 +47,7 @@
 #include "milvus-storage/common/metadata.h"
 #include "segcore/memory_planner.h"
 #include "storage/EntryStreamUtils.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 
 using namespace milvus::segcore;
@@ -100,7 +101,7 @@ TEST(ParallelDegreeSplitStrategy, ContinuousExceedingAvgSize) {
 }
 
 TEST(FieldDataLoadBatchSplitTargetBytes, UsesBatchTargetByDefault) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     auto cleanup = folly::makeGuard(
         [&budget, old_capacity]() { budget.SetCapacityBytes(old_capacity); });
@@ -113,7 +114,7 @@ TEST(FieldDataLoadBatchSplitTargetBytes, UsesBatchTargetByDefault) {
 
 TEST(FieldDataLoadBatchSplitTargetBytes, CapsTargetByConfiguredBudget) {
     constexpr int64_t MB = 1 << 20;
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     auto cleanup = folly::makeGuard(
         [&budget, old_capacity]() { budget.SetCapacityBytes(old_capacity); });
@@ -124,11 +125,14 @@ TEST(FieldDataLoadBatchSplitTargetBytes, CapsTargetByConfiguredBudget) {
 }
 
 TEST(LoadMemoryOverheadControllerTest, KeepsHandleAcrossPolicySwitches) {
-    auto& owner = milvus::storage::LoadMemoryOverheadController::GetInstance();
-    auto& admission = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& owner =
+        milvus::cachinglayer::LoadMemoryOverheadController::GetInstance();
+    auto& admission =
+        milvus::cachinglayer::LoadAdmissionController::GetInstance();
     const auto slots = admission.CapacitySlots();
     auto budget_bytes =
-        milvus::storage::LoadAdmissionController::GetInstance().CapacityBytes();
+        milvus::cachinglayer::LoadAdmissionController::GetInstance()
+            .CapacityBytes();
     auto cleanup =
         folly::makeGuard([&owner, &admission, slots, budget_bytes]() {
             EXPECT_TRUE(owner.UpdateBudgetBytes(budget_bytes));
@@ -137,15 +141,20 @@ TEST(LoadMemoryOverheadControllerTest, KeepsHandleAcrossPolicySwitches) {
 
     admission.SetCapacitySlots(slots);
     EXPECT_TRUE(owner.UpdateBudgetBytes(/*bytes=*/512));
-    auto group = owner.GetOrCreate();
+    auto group =
+        owner.GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots());
     ASSERT_NE(group, nullptr);
 
     EXPECT_TRUE(owner.UpdateBudgetBytes(/*bytes=*/0));
     admission.SetCapacitySlots(8);
-    EXPECT_EQ(group, owner.GetOrCreate());
+    EXPECT_EQ(
+        group,
+        owner.GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots()));
 
     EXPECT_TRUE(owner.UpdateBudgetBytes(/*bytes=*/1024));
-    EXPECT_EQ(group, owner.GetOrCreate());
+    EXPECT_EQ(
+        group,
+        owner.GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots()));
 }
 
 // ---- LoadCellBatchesAsync tests ----
@@ -392,7 +401,7 @@ TEST(LoadCellBatchesAsync, PublishesEarlierCellBeforeLaterFailure) {
 }
 
 TEST(LoadCellBatchesAsync, ReleasesBatchBudgetBeforeResultConsumption) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     const auto old_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(2);
@@ -440,7 +449,7 @@ TEST(LoadCellBatchesAsync, ReleasesBatchBudgetBeforeResultConsumption) {
     auto acquire_future = std::async(
         std::launch::async, [&budget, token = cancel_source.getToken()] {
             return budget.AcquireUntil(
-                {2, 1}, milvus::storage::LoadSchedulingPriority::High, token);
+                {2, 1}, milvus::LoadSchedulingPriority::High, token);
         });
     bool acquired = false;
     if (acquire_future.wait_for(std::chrono::seconds(2)) ==
@@ -464,7 +473,7 @@ TEST(LoadCellBatchesAsync, ReleasesBatchBudgetBeforeResultConsumption) {
 }
 
 TEST(LoadCellBatchesAsync, KeepsBudgetWhileSharedBatchTablesRemain) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(2);
     auto budget_cleanup = folly::makeGuard(
@@ -534,8 +543,8 @@ TEST(LoadCellBatchesAsync, KeepsBudgetWhileSharedBatchTablesRemain) {
         }));
     }
 
-    auto acquired = budget.TryAcquire(
-        {1, 1}, milvus::storage::LoadSchedulingPriority::High);
+    auto acquired =
+        budget.TryAcquire({1, 1}, milvus::LoadSchedulingPriority::High);
     EXPECT_FALSE(acquired)
         << "batch budget was released while a shared Arrow buffer remained";
     if (acquired) {
@@ -663,14 +672,14 @@ TEST(LoadCellBatchesAsync, CancellationStopsMidBatchFinalize) {
 }
 
 TEST(LoadCellBatchesAsync, SpeculationDeclinesAnOccupiedSlot) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     auto old_slots = budget.CapacitySlots();
     budget.SetCapacitySlots(1);
     auto restore =
         folly::makeGuard([&] { budget.SetCapacitySlots(old_slots); });
-    auto lease = budget.TryAcquireLease(
-        {1, 1}, milvus::storage::LoadSchedulingPriority::High);
-    ASSERT_TRUE(lease);
+    ASSERT_TRUE(
+        budget.TryAcquire({1, 1}, milvus::LoadSchedulingPriority::High));
+    auto release_lease = folly::makeGuard([&] { budget.Release({1, 1}); });
     std::vector<CellSpec> cells{{0, 0, 0, 1, 1}};
     EXPECT_THROW(folly::coro::blockingWait(LoadCellBatchesAsync(
                      nullptr,
@@ -682,7 +691,8 @@ TEST(LoadCellBatchesAsync, SpeculationDeclinesAnOccupiedSlot) {
                      {},
                      true)),
                  milvus::cachinglayer::PrefetchDeferred);
-    lease.reset();
+    release_lease.dismiss();
+    budget.Release({1, 1});
     auto demand = folly::coro::blockingWait(
         LoadCellBatchesAsync(nullptr,
                              cells,
@@ -695,10 +705,10 @@ TEST(LoadCellBatchesAsync, SpeculationDeclinesAnOccupiedSlot) {
 }
 
 TEST(LoadCellBatchesAsync, CancellationWhileWaitingForBudgetSkipsRead) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(1);
-    budget.Acquire({1, 1}, milvus::storage::LoadSchedulingPriority::High);
+    budget.Acquire({1, 1}, milvus::LoadSchedulingPriority::High);
     auto cleanup = folly::makeGuard([&budget, old_capacity]() {
         budget.Release({1, 1});
         budget.SetCapacityBytes(old_capacity);
@@ -760,10 +770,10 @@ TEST(LoadCellBatchesAsync, CancellationWhileWaitingForBudgetSkipsRead) {
 }
 
 TEST(LoadCellBatchesAsync, WaitingForBudgetDoesNotOccupyLoadPoolWorker) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(1);
-    budget.Acquire({1, 1}, milvus::storage::LoadSchedulingPriority::High);
+    budget.Acquire({1, 1}, milvus::LoadSchedulingPriority::High);
     auto budget_cleanup = folly::makeGuard([&budget, old_capacity]() {
         budget.Release({1, 1});
         budget.SetCapacityBytes(old_capacity);
@@ -847,11 +857,45 @@ TEST(LoadCellBatchesAsync, WaitingForBudgetDoesNotOccupyLoadPoolWorker) {
     EXPECT_EQ(read_calls.load(), 0);
 }
 
+TEST(LoadCellBatchesAsync, SearchKeepsUrgentPriorityForBatchAdmission) {
+    using milvus::LoadSchedulingPriority;
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
+    const auto slots = budget.CapacitySlots();
+    auto restore = folly::makeGuard([&] { budget.SetCapacitySlots(slots); });
+    budget.SetCapacitySlots(1);
+    auto blocker = folly::coro::blockingWait(
+        budget.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+    auto earlier =
+        budget.AcquireAsync({0, 1}, LoadSchedulingPriority::High, {}, 1);
+    milvus::OpContext search({}, 2);
+    search.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    folly::ManualExecutor executor;
+    auto load = LoadCellBatchesAsync(&search,
+                                     {{0, 0, 0, 1, 1}},
+                                     MakeMockReaderFactory(),
+                                     1,
+                                     milvus::proto::common::LoadPriority::HIGH,
+                                     MakeMockCellFinalizer())
+                    .semi()
+                    .via(&executor);
+    executor.drain();
+    blocker.Release();
+    const bool high_first = earlier.isReady();
+    EXPECT_FALSE(high_first);
+    if (high_first) {
+        folly::coro::blockingWait(std::move(earlier)).Release();
+    }
+    EXPECT_EQ(std::move(load).getVia(&executor).size(), 1);
+    if (!high_first) {
+        folly::coro::blockingWait(std::move(earlier)).Release();
+    }
+}
+
 TEST(LoadCellBatchesAsync, BudgetWaitLeavesSingleExecutorWorkerResponsive) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     const auto previous_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(1);
-    budget.Acquire({1, 1}, milvus::storage::LoadSchedulingPriority::High);
+    budget.Acquire({1, 1}, milvus::LoadSchedulingPriority::High);
     bool budget_held = true;
     auto restore = folly::makeGuard([&] {
         if (budget_held) {
@@ -975,7 +1019,7 @@ TEST(LoadCellBatchesAsync,
 }
 
 TEST(LoadCellBatchesAsync, DrainsStartedReadersBeforeFailureOrCancellation) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     const auto previous_bytes = budget.CapacityBytes();
     const auto previous_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
@@ -1083,7 +1127,7 @@ TEST(LoadCellBatchesAsync, DrainsStartedReadersBeforeFailureOrCancellation) {
 }
 
 TEST(LoadCellBatchesAsync, RealReadErrorWinsOverEarlierBatchCancellation) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     const auto previous_bytes = budget.CapacityBytes();
     const auto previous_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
@@ -1165,7 +1209,7 @@ TEST(LoadCellBatchesAsync,
     using namespace std::chrono_literals;
     namespace cache = milvus::cachinglayer;
 
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     const auto previous_bytes = budget.CapacityBytes();
     const auto previous_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);

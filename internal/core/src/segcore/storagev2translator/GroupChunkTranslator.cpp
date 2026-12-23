@@ -54,9 +54,10 @@
 #include "storage/EntryStreamUtils.h"
 #include "storage/KeyRetriever.h"
 #include "storage/StatusToErrorCode.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/LoadConfig.h"
 #include "storage/Util.h"
+#include "storage/LoadContext.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::segcore::storagev2translator {
@@ -253,9 +254,11 @@ GroupChunkTranslator::GroupChunkTranslator(
             std::max(FieldDataLoadBatchTargetBytes(), max_overhead_size);
         auto max_file_runtime_unit =
             std::max(FieldDataLoadBatchTargetBytes(), max_cell_sz);
+        const auto executor_slots =
+            milvus::storage::InitialLoadOverheadExecutorSlots();
         auto memory_group =
-            milvus::storage::LoadMemoryOverheadController::GetInstance()
-                .GetOrCreate();
+            milvus::cachinglayer::LoadMemoryOverheadController::GetInstance()
+                .GetOrCreate(executor_slots);
         meta_.loading_overhead_config =
             milvus::cachinglayer::LoadingOverheadConfig{
                 milvus::cachinglayer::LoadingOverheadGroupBinding{
@@ -263,9 +266,9 @@ GroupChunkTranslator::GroupChunkTranslator(
                 use_mmap_
                     ? std::make_optional(
                           milvus::cachinglayer::LoadingOverheadGroupBinding{
-                              milvus::storage::LoadFileOverheadController::
+                              milvus::cachinglayer::LoadFileOverheadController::
                                   GetInstance()
-                                      .GetOrCreate(),
+                                      .GetOrCreate(executor_slots),
                               max_file_runtime_unit})
                     : std::nullopt};
     }
@@ -381,19 +384,15 @@ GroupChunkTranslator::load_impl(OpContext* ctx,
                                 const std::vector<cachinglayer::cid_t>& cids,
                                 Publish publish,
                                 bool speculative) {
-    const auto priority = ResolveLoadPriority(ctx, load_priority_);
-    const auto caller_token =
-        co_await folly::coro::co_current_cancellation_token;
-    milvus::OpContext operation(
-        folly::cancellation_token_merge(
-            ctx ? ctx->cancellation_token : folly::CancellationToken{},
-            caller_token),
-        ctx ? std::make_optional(ctx->sequence_id) : std::nullopt);
-    operation.runtime_load_priority = priority;
-    if (ctx) {
-        operation.prefetch_stop_token = ctx->prefetch_stop_token;
+    storage::LoadContext operation(
+        ctx,
+        load_priority_,
+        co_await folly::coro::co_current_cancellation_token);
+    if (ctx != nullptr) {
+        operation.ctx.prefetch_stop_token = ctx->prefetch_stop_token;
     }
-    ctx = &operation;
+    ctx = &operation.ctx;
+    const auto priority = ResolveLoadPriority(ctx);
     // Check for cancellation before loading group chunks
     CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::get_cells()");
 
@@ -470,7 +469,7 @@ GroupChunkTranslator::load_impl(OpContext* ctx,
         std::move(cell_specs),
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
-        priority,
+        load_priority_,
         std::move(finalize_cell),
         publish,
         speculative,

@@ -56,8 +56,8 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
 #include "storage/EntryStreamUtils.h"
-#include "storage/LoadAdmissionController.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/LoadConfig.h"
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
@@ -319,7 +319,7 @@ TEST_P(GroupChunkTranslatorTest,
         std::vector<std::string> files;
         auto translator = MakeFooterReuseTranslator(fs, files);
         OpContext ctx;
-        ctx.runtime_load_priority = priority;
+        ctx.runtime_load_priority = ToLoadSchedulingPriority(priority);
         folly::CPUThreadPoolExecutor executor(1);
         std::promise<std::string> opened;
         auto opened_future = opened.get_future();
@@ -514,7 +514,7 @@ TEST_P(GroupChunkTranslatorTest,
 
     // Limit admission to one slot so batch 0's ReadCellBatch starts while
     // batch 1 (file 1) cannot race ahead and open file 1 before cancellation.
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     const auto prev_bytes = budget.CapacityBytes();
     const auto prev_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
@@ -615,7 +615,7 @@ TEST_P(GroupChunkTranslatorTest,
 }
 
 TEST_P(GroupChunkTranslatorTest, SpeculativeAdmissionRejectionSkipsFileOpen) {
-    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto& budget = milvus::cachinglayer::LoadAdmissionController::GetInstance();
     const auto prev_bytes = budget.CapacityBytes();
     const auto prev_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
@@ -624,9 +624,9 @@ TEST_P(GroupChunkTranslatorTest, SpeculativeAdmissionRejectionSkipsFileOpen) {
         budget.SetCapacityBytes(prev_bytes);
         budget.SetCapacitySlots(prev_slots);
     });
-    auto occupied = budget.TryAcquireLease(
-        {0, 1}, milvus::storage::LoadSchedulingPriority::High);
-    ASSERT_TRUE(occupied.has_value());
+    ASSERT_TRUE(
+        budget.TryAcquire({0, 1}, milvus::LoadSchedulingPriority::High));
+    auto release_occupied = folly::makeGuard([&] { budget.Release({0, 1}); });
 
     auto fs = std::make_shared<test::CountedFileSystem>(fs_);
     std::vector<std::string> files;
@@ -687,8 +687,8 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     milvus::storage::SetLoadAsyncReadEnabled(false);
 
     auto memory_group =
-        milvus::storage::LoadMemoryOverheadController::GetInstance()
-            .GetOrCreate();
+        milvus::cachinglayer::LoadMemoryOverheadController::GetInstance()
+            .GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots());
     ASSERT_TRUE(translator->meta()->loading_overhead_config.has_value());
     ASSERT_TRUE(
         translator->meta()->loading_overhead_config->memory.has_value());
@@ -703,9 +703,11 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     if (use_mmap) {
         ASSERT_TRUE(
             translator->meta()->loading_overhead_config->file.has_value());
-        EXPECT_EQ(translator->meta()->loading_overhead_config->file->group,
-                  milvus::storage::LoadFileOverheadController::GetInstance()
-                      .GetOrCreate());
+        EXPECT_EQ(
+            translator->meta()->loading_overhead_config->file->group,
+            milvus::cachinglayer::LoadFileOverheadController::GetInstance()
+                .GetOrCreate(
+                    milvus::storage::InitialLoadOverheadExecutorSlots()));
         ASSERT_TRUE(
             translator->meta()
                 ->loading_overhead_config->file->max_runtime_unit.has_value());

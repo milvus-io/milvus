@@ -62,6 +62,7 @@
 #include "storage/ChunkManager.h"
 #include "storage/DataCodec.h"
 #include "storage/FileManager.h"
+#include "storage/LoadContext.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
@@ -302,9 +303,8 @@ LookupSegmentPk(const SegmentInternalInterface& segment,
                                     : folly::CancellationToken{},
                                 sequence_id);
     local_ctx.runtime_load_priority =
-        op_context != nullptr ? op_context->runtime_load_priority.value_or(
-                                    milvus::proto::common::LoadPriority::HIGH)
-                              : milvus::proto::common::LoadPriority::HIGH;
+        cachinglayer::LoadAdmissionController::ResolvePriority(
+            op_context, milvus::LoadSchedulingPriority::High);
     auto field_data =
         segment.bulk_subscript(&local_ctx, pk_field_id, &offset, 1);
     const auto cold_bytes = local_ctx.storage_usage.scanned_cold_bytes.load();

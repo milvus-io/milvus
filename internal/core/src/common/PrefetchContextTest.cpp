@@ -176,7 +176,7 @@ TEST(PrefetchContext, DetachedContextPublishesWithoutReferencingSource) {
     auto source = std::make_unique<OpContext>(stop.getToken());
     source->speculative = true;
     source->build_id = 99;
-    source->runtime_load_priority = 2;
+    source->runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
     source->coload_fields = {7, 8};
     auto pinned = std::make_shared<int>(3);
     source->pinned_segment_state = pinned;
@@ -191,7 +191,8 @@ TEST(PrefetchContext, DetachedContextPublishesWithoutReferencingSource) {
     EXPECT_EQ(detached->get()->sequence_id, expected_seq);
     EXPECT_EQ(detached->get()->build_id, 99);
     EXPECT_EQ(detached->get()->runtime_load_priority,
-              std::optional<int32_t>{2});
+              std::optional<milvus::LoadSchedulingPriority>{
+                  milvus::LoadSchedulingPriority::Urgent});
     EXPECT_EQ(detached->get()->coload_fields, (std::vector<int64_t>{7, 8}));
     EXPECT_EQ(detached->get()->pinned_segment_state, pinned);
     EXPECT_EQ(detached->get()->pinned_state_owner, pinned.get());

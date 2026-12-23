@@ -309,7 +309,7 @@ TEST(CellPrefetchWindowTest, RollingLookaheadSurvivesExpiredOpContext) {
     // cold bytes away from ObservePrefetchColdBytes().
     caller_ctx->speculative = true;
     caller_ctx->build_id = 42;
-    caller_ctx->runtime_load_priority = 1;
+    caller_ctx->runtime_load_priority = milvus::LoadSchedulingPriority::Low;
     caller_ctx->coload_fields = {101, 102};
     auto pinned = std::make_shared<int>(7);
     caller_ctx->pinned_segment_state = pinned;
@@ -320,7 +320,7 @@ TEST(CellPrefetchWindowTest, RollingLookaheadSurvivesExpiredOpContext) {
     auto gate = release.get_future();
     uint64_t observed_seq = 0;
     int64_t observed_build_id = 0;
-    std::optional<int32_t> observed_priority;
+    std::optional<milvus::LoadSchedulingPriority> observed_priority;
     std::vector<int64_t> observed_coload_fields;
     std::shared_ptr<const void> observed_pinned_state;
     const void* observed_pinned_owner = nullptr;
@@ -369,7 +369,9 @@ TEST(CellPrefetchWindowTest, RollingLookaheadSurvivesExpiredOpContext) {
 
     EXPECT_EQ(observed_seq, expected_seq);
     EXPECT_EQ(observed_build_id, 42);
-    EXPECT_EQ(observed_priority, std::optional<int32_t>{1});
+    EXPECT_EQ(observed_priority,
+              std::optional<milvus::LoadSchedulingPriority>{
+                  milvus::LoadSchedulingPriority::Low});
     EXPECT_EQ(observed_coload_fields, (std::vector<int64_t>{101, 102}));
     EXPECT_EQ(observed_pinned_state, pinned);
     EXPECT_EQ(observed_pinned_owner, pinned.get());

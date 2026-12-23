@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -102,12 +103,12 @@ func (s gatedSearchSegment) Search(ctx context.Context, req *segments.SearchRequ
 // Exercise native plan construction, both segment scans, cross-segment refine,
 // Arrow export and the NQ split. Only the provider's pin identity is substituted.
 func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
-	cfg := &paramtable.Get().QueryNodeCfg
-	ratio := &paramtable.Get().QueryNodeCfg.CGOPoolSizeRatio
-	oldRatio := ratio.SwapTempValue("1")
-	defer ratio.SwapTempValue(oldRatio)
-	old := cfg.MaxReadConcurrency.SwapTempValue("1")
-	defer cfg.MaxReadConcurrency.SwapTempValue(old)
+	pt := paramtable.Get()
+	key := pt.QueryNodeCfg.SearchPoolSize.Key
+	const oneSlot = "0.0001"
+	twoSlots := strconv.FormatFloat(1.5/float64(hardware.GetCPUNum()), 'g', -1, 64)
+	require.NoError(t, pt.Save(key, oneSlot))
+	t.Cleanup(func() { require.NoError(t, pt.Reset(key)) })
 	initcore.InitExecExpressionFunctionFactory()
 	require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))
 	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
@@ -264,8 +265,8 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.Eventually(t, func() bool { return pins.Load() == 0 }, 5*time.Second, time.Millisecond)
 		})
 		t.Run("a ready sibling reduces while the first scan waits", func(t *testing.T) {
-			previous := cfg.MaxReadConcurrency.SwapTempValue("2")
-			defer cfg.MaxReadConcurrency.SwapTempValue(previous)
+			require.NoError(t, pt.Save(key, twoSlots))
+			t.Cleanup(func() { require.NoError(t, pt.Save(key, oneSlot)) })
 			started, gate := make(chan int64, 1), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(gate) })
 			reduce := metrics.QueryNodeSQScheduler.StageQueueWait.WithLabelValues("705", "search_reduce")
@@ -673,8 +674,8 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		go func() { _, err := search(t.Context(), 1, false); done <- err }()
 		awaitDepth(t, 2)
 		require.EqualValues(t, 1, plans.Load())
-		previous := cfg.MaxReadConcurrency.SwapTempValue("2")
-		defer cfg.MaxReadConcurrency.SwapTempValue(previous)
+		require.NoError(t, pt.Save(key, twoSlots))
+		t.Cleanup(func() { require.NoError(t, pt.Save(key, oneSlot)) })
 		unblock()
 		require.Same(t, receive(t, entered), receive(t, entered))
 		resumeScans()
