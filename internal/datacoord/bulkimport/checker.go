@@ -721,6 +721,8 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 	var (
 		taskCnt = 0
 		doneCnt = 0
+		// Resolve the collection once per job per tick, only when a segment needs sorting.
+		collection *meta.CollectionInfo
 	)
 	tasks := c.importMeta.GetTaskByJob(c.ctx, job.GetJobID(), WithType(ImportTaskType))
 	for _, importTask := range tasks {
@@ -742,26 +744,40 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 				doneCnt++
 				continue
 			}
-			// if not compacting, trigger sort compaction task
-			isCompacting := c.Meta.IsSegmentCompacting(originSegmentID)
-			if !isCompacting {
-				compactionTask, err := createSortCompactionTask(c.ctx, task, originSegment, sortSegmentIDs[i], c.Meta, c.IndexMeta, c.handler, c.alloc)
-				if err != nil {
-					logger.Warn(c.ctx, "create sort compaction task failed", mlog.Err(err))
-					continue
-				}
-				if compactionTask == nil {
-					logger.Info(c.ctx, "maybe it no need to create sort compaction task")
-					doneCnt++
-					continue
-				}
-				err = c.Ci.EnqueueCompaction(compactionTask)
-				if err != nil {
-					logger.Warn(c.ctx, "sort compaction task enqueue failed", mlog.Err(err))
-					continue
-				}
-				logger.Info(c.ctx, "create sort compaction task and enqueue success")
+			if c.Meta.IsSegmentCompacting(originSegmentID) {
+				continue
 			}
+			if originSegment.GetNumOfRows() == 0 {
+				drop := meta.UpdateStatusOperator(originSegmentID, commonpb.SegmentState_Dropped)
+				if err := c.Meta.UpdateSegmentsInfo(c.ctx, drop); err != nil {
+					logger.RatedWarn(c.ctx, 1, "failed to drop empty import segment", mlog.Err(err))
+					continue
+				}
+				doneCnt++
+				continue
+			}
+			if collection == nil {
+				var err error
+				collection, err = c.handler.GetCollection(c.ctx, job.GetCollectionID())
+				if errors.Is(err, merr.ErrCollectionNotFound) || (err == nil && collection == nil) {
+					updateJobState(internalpb.ImportJobState_Failed, fmt.Sprintf("collection %d dropped", job.GetCollectionID()))
+					return
+				}
+				if err != nil {
+					logger.RatedWarn(c.ctx, 1, "failed to get collection for sort compaction", mlog.Err(err))
+					return
+				}
+			}
+			compactionTask, err := createSortCompactionTask(c.ctx, task, originSegment, sortSegmentIDs[i], collection, c.IndexMeta, c.alloc)
+			if err != nil {
+				logger.Warn(c.ctx, "create sort compaction task failed", mlog.Err(err))
+				continue
+			}
+			if err := c.Ci.EnqueueCompaction(compactionTask); err != nil {
+				logger.Warn(c.ctx, "sort compaction task enqueue failed", mlog.Err(err))
+				continue
+			}
+			logger.Info(c.ctx, "create sort compaction task and enqueue success")
 		}
 	}
 
