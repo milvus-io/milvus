@@ -493,6 +493,7 @@ queryCoord:
   # forever. Completing the watch step resets it; 0 disables escalation. For initial collection/partition
   # Load, ensure queryCoord.loadTimeoutSeconds covers base + retry if needed.
   channelTaskRetryTimeout: 600000
+  defaultLoadPriority: HIGH # Default priority for LoadCollection requests that omit priority. Options are HIGH (default) and LOW.
   segmentTaskTimeout: 300000 # 5 minutes
   # Timeout, in milliseconds, of a segment load retried for the same (replica, segment) after its previous
   # attempt ended on the deadline (10 minutes), so an oversized segment is not canceled and retried forever.

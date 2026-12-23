@@ -323,6 +323,9 @@ type commonConfig struct {
 
 	IndexSliceSize                      ParamItem `refreshable:"false"`
 	StreamBudgetRatio                   ParamItem `refreshable:"true"`
+	HighPriorityNice                    ParamItem `refreshable:"false"`
+	MiddlePriorityNice                  ParamItem `refreshable:"false"`
+	LowPriorityNice                     ParamItem `refreshable:"false"`
 	HighPriorityThreadCoreCoefficient   ParamItem `refreshable:"true"`
 	MiddlePriorityThreadCoreCoefficient ParamItem `refreshable:"true"`
 	LowPriorityThreadCoreCoefficient    ParamItem `refreshable:"true"`
@@ -824,6 +827,28 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Export: true,
 	}
 	p.LowPriorityThreadCoreCoefficient.Init(base.mgr)
+
+	initPoolNice := func(item *ParamItem, key string) {
+		const defaultNice = "10"
+		*item = ParamItem{
+			Key:          "common.threadCoreCoefficient." + key,
+			Version:      "2.6.29",
+			DefaultValue: defaultNice,
+			Doc:          "Linux nice value for storage pool workers (0-19). Higher values lower CPU priority. Requires restart.",
+			Export:       false,
+			Formatter: func(v string) string {
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 0 || n > 19 {
+					return defaultNice
+				}
+				return v
+			},
+		}
+		item.Init(base.mgr)
+	}
+	initPoolNice(&p.HighPriorityNice, "highPriorityNice")
+	initPoolNice(&p.MiddlePriorityNice, "middlePriorityNice")
+	initPoolNice(&p.LowPriorityNice, "lowPriorityNice")
 
 	p.BM25LoadThreadCoreCoefficient = ParamItem{
 		Key:          "common.threadCoreCoefficient.bm25Load",
@@ -2887,6 +2912,7 @@ type queryCoordConfig struct {
 	IndexCheckInterval         ParamItem `refreshable:"true"`
 	ChannelTaskTimeout         ParamItem `refreshable:"true"`
 	ChannelTaskRetryTimeout    ParamItem `refreshable:"true"`
+	DefaultLoadPriority        ParamItem `refreshable:"true"`
 	SegmentTaskTimeout         ParamItem `refreshable:"true"`
 	SegmentTaskRetryTimeout    ParamItem `refreshable:"true"`
 	DistPullInterval           ParamItem `refreshable:"false"`
@@ -3272,6 +3298,15 @@ Load, ensure queryCoord.loadTimeoutSeconds covers base + retry if needed.`,
 		Export: true,
 	}
 	p.ChannelTaskRetryTimeout.Init(base.mgr)
+
+	p.DefaultLoadPriority = ParamItem{
+		Key:          "queryCoord.defaultLoadPriority",
+		Version:      "2.6.29",
+		DefaultValue: "HIGH",
+		Doc:          "Default priority for LoadCollection requests that omit priority. Options are HIGH (default) and LOW.",
+		Export:       true,
+	}
+	p.DefaultLoadPriority.Init(base.mgr)
 
 	p.SegmentTaskTimeout = ParamItem{
 		Key:          "queryCoord.segmentTaskTimeout",

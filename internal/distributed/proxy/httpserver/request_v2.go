@@ -78,6 +78,11 @@ func (req *CollectionNameReq) GetPartitionNames() []string {
 	return req.PartitionNames
 }
 
+type LoadCollectionReq struct {
+	CollectionNameReq
+	Priority string `json:"priority"`
+}
+
 type CollectionReqWithProperties struct {
 	DbName         string                 `json:"dbName"`
 	CollectionName string                 `json:"collectionName" binding:"required"`
