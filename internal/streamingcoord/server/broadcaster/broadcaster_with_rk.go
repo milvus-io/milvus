@@ -54,9 +54,15 @@ func (b *broadcasterWithRK) Broadcast(ctx context.Context, msg message.Broadcast
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		if IsBroadcastTaskNotCreated(err) && status.AsStreamingError(err).IsOnShutdown() {
-			// Classify pre-registration shutdown rejections as retriable service
-			// unavailability for coordinator callers while preserving the inner
-			// StreamingError and ErrBroadcastTaskNotCreated marker via Unwrap().
+			// On-shutdown classification boundaries across broadcast entry points:
+			// - StartUnreplicableBroadcastWithResourceKeys wraps pre-acquisition shutdown
+			//   from WithUnreplicableResourceKeys (StartBroadcastWithResourceKeys/WithResourceKeys
+			//   does not return ON_SHUTDOWN).
+			// - broadcasterWithRK.Broadcast wraps only pre-registration rejections
+			//   (IsBroadcastTaskNotCreated && IsOnShutdown), which are safe for any caller
+			//   to retry, while preserving the inner StreamingError and marker via Unwrap().
+			// - Post-registration shutdown stays unwrapped here; callers carrying an
+			//   idempotency key (e.g. datacoord broadcastManualFlush) opt into retry locally.
 			err = merr.WrapErrServiceUnavailableErr(err, "broadcast unavailable")
 		}
 		return nil, err

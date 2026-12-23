@@ -262,3 +262,64 @@ func TestBroadcast_CanceledContextNotWrapped(t *testing.T) {
 	require.NoError(t, lockErr)
 	nextGuards.Unlock()
 }
+
+func TestBroadcast_PreRegistrationCanceledContextNotWrapped(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		makeCtx func() (context.Context, context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "canceled",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "deadline_exceeded",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			locker := newResourceKeyLocker()
+			collKey := message.NewExclusiveCollectionNameResourceKey("db1", "coll1")
+			guards := locker.Lock(collKey)
+
+			bm := &broadcastTaskManager{
+				lifetime: typeutil.NewLifetime(),
+				mu:       &sync.Mutex{},
+				tasks:    map[uint64]*broadcastTask{},
+			}
+			bm.lifetime.SetState(typeutil.LifetimeStateStopped)
+
+			api := &broadcasterWithRK{
+				broadcaster:    bm,
+				broadcastID:    12,
+				controlChannel: "by-dev-rootcoord-dml_0_vcchan",
+				guards:         guards,
+			}
+
+			ctx, cancel := tc.makeCtx()
+			defer cancel()
+			_, err := api.Broadcast(ctx, createNewBroadcastMsg([]string{"v1"}, collKey))
+			require.Error(t, err)
+			require.True(t, errors.Is(err, tc.wantErr))
+			require.True(t, IsBroadcastTaskNotCreated(err))
+			require.False(t, merr.IsRetryableErr(err))
+			require.False(t, errors.Is(err, merr.ErrServiceUnavailable))
+			require.False(t, status.AsStreamingError(err).IsOnShutdown())
+			require.Empty(t, bm.tasks)
+
+			api.Close()
+			nextGuards, lockErr := locker.FastLock(collKey)
+			require.NoError(t, lockErr)
+			nextGuards.Unlock()
+		})
+	}
+}
