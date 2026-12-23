@@ -506,11 +506,15 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		assert.Equal(t, uint64(2201), task.sessionTS)
 	})
 
-	t.Run("post-append TSO failure preserves retryable error when nothing committed", func(t *testing.T) {
+	t.Run("post-append TSO failure maps retryable error to ErrServiceWriteOutcomeUnknown even when all vchannels ignored", func(t *testing.T) {
 		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
 		wal := mock_streaming.NewMockWALAccesser(t)
 		streaming.SetWALForTest(wal)
 
+		// Even when every vchannel returned IgnoreOperation (maxTS == 0), an
+		// ignored response can come from a ResumableProducer retry of an earlier
+		// attempt that persisted before its response was lost. A retryable TSO
+		// error must therefore map to ErrServiceWriteOutcomeUnknown.
 		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
 			Responses: []streaming.AppendResponse{
 				{Error: status.NewIgnoreOperation("no matching pks")},
@@ -524,8 +528,8 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		}}
 		err := task.Execute(t.Context())
 		require.Error(t, err)
-		assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
-		assert.True(t, merr.IsRetryableErr(err))
+		assert.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		assert.False(t, merr.IsRetryableErr(err))
 		assert.Zero(t, task.count)
 		assert.Zero(t, task.sessionTS)
 	})

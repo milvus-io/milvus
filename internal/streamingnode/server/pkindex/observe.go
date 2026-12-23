@@ -63,8 +63,9 @@ func (r *Recovery) ObserveMessage(ctx context.Context, msg message.ImmutableMess
 	return after
 }
 
-// ObserveVolatileTimeTick forwards a non-persisted TimeTick to the Decider of
-// every vchannel so writes waiting on WaitUntil can proceed, without moving
+// ObserveVolatileTimeTick advances observedTT (waking WaitObserved) and
+// forwards a non-persisted TimeTick to the Decider of every vchannel so writes
+// waiting on WaitUntil or write-path barriers can proceed, without moving
 // lastObserved or evaluating handover triggers.
 func (r *Recovery) ObserveVolatileTimeTick(tt uint64) {
 	r.mu.Lock()

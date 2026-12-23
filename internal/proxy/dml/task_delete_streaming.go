@@ -98,8 +98,13 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		ts, err := dt.tsoAllocator.AllocOne(ctx)
 		if err != nil {
 			mlog.Warn(ctx, "allocate fresh TSO for ignored delete failed", mlog.Err(err))
-			if maxTS > 0 && merr.IsRetryableErr(err) {
-				return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "allocate post-delete TSO failed after earlier delete waves committed")
+			if merr.IsRetryableErr(err) {
+				// Even when every vchannel returned IgnoreOperation (maxTS == 0),
+				// an ignored response can come from a ResumableProducer retry after
+				// an earlier attempt persisted and lost its response. Project
+				// retryable TSO errors to ErrServiceWriteOutcomeUnknown so SDK
+				// interceptors do not silently replay the Delete over reinserted keys.
+				return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "allocate post-delete TSO failed after delete waves completed")
 			}
 			return err
 		}

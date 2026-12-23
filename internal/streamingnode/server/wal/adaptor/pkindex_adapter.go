@@ -66,7 +66,7 @@ type pkIndexWALAdapter struct {
 	mu        sync.Mutex
 	promoteTT uint64                          // pchannel-wide observe barrier set on SwitchOver promotion
 	pending   map[string]pendingPKIndexCreate // vchannel -> CreateIndex awaiting observe
-	dropped   map[string]droppedPKIndex       // vchannel -> drop barrier awaiting lastObserved > dropTT
+	dropped   map[string]droppedPKIndex       // vchannel -> drop barrier awaiting observedTT > dropTT
 }
 
 func newPKIndexWALAdapter(rec *snpkindex.Recovery) *pkIndexWALAdapter {
@@ -94,14 +94,14 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	// Hold a.mu across LastObserved/IndexOf and barrier checks so two concurrent
-	// writers cannot interleave: a writer holding a stale nil idx or stale
-	// lastObserved would otherwise see pending/promoteTT/dropped already retired
-	// by another writer and bypass deduplication or use a dropped index.
+	// Hold a.mu across ObservedTimeTick/IndexOf and barrier checks so two
+	// concurrent writers cannot interleave: a writer holding a stale nil idx or
+	// stale observedTT would otherwise see pending/promoteTT/dropped already
+	// retired by another writer and bypass deduplication or use a dropped index.
 	// Lock order is strictly a.mu -> ch.mu (PChannelIndexManager never calls back).
-	// Memory-order invariant: read LastObserved BEFORE IndexOf so an observe
+	// Memory-order invariant: read ObservedTimeTick BEFORE IndexOf so an observe
 	// position strictly past T always accompanies every Index opened/detached at <= T.
-	lastObserved := ch.LastObserved()
+	observedTT := ch.ObservedTimeTick()
 	idx, err := ch.IndexOf(vchannel)
 	if err != nil {
 		return interceptors.PKIndexTarget{}, false, err
@@ -110,7 +110,7 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 	// 0. Post-SwitchOver promotion barrier: wait until observe has processed
 	//    every replicated message up to promoteTT.
 	if a.promoteTT > 0 {
-		if lastObserved > a.promoteTT {
+		if observedTT > a.promoteTT {
 			a.promoteTT = 0
 		} else {
 			return interceptors.PKIndexTarget{}, false, &pendingEnableWaitError{
@@ -121,9 +121,9 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 		}
 	}
 
-	// 1. Apply and lazily retire drop barrier ONLY after lastObserved > dropTT.
+	// 1. Apply and lazily retire drop barrier ONLY after observedTT > dropTT.
 	if drop, hasDrop := a.dropped[vchannel]; hasDrop {
-		if lastObserved > drop.dropTT {
+		if observedTT > drop.dropTT {
 			delete(a.dropped, vchannel)
 		} else if idx != nil && idx.EnableTimeTick() < drop.dropTT &&
 			(drop.all || slices.Contains(drop.indexIDs, idx.IndexID())) {
@@ -137,7 +137,7 @@ func (a *pkIndexWALAdapter) Lookup(vchannel string) (interceptors.PKIndexTarget,
 			delete(a.pending, vchannel)
 			return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
 		}
-		if lastObserved > pending.tt {
+		if observedTT > pending.tt {
 			delete(a.pending, vchannel)
 			if idx != nil {
 				return interceptors.PKIndexTarget{Decider: idx.Decider(), PKDataType: idx.PKDataType()}, true, nil
@@ -174,12 +174,12 @@ func (a *pkIndexWALAdapter) OnDropIndexAppended(vchannel string, indexIDs []int6
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	lastObserved := ch.LastObserved()
+	observedTT := ch.ObservedTimeTick()
 	idx, _ := ch.IndexOf(vchannel)
 	// Lazily prune expired drop barriers from any vchannel (e.g. previously
 	// dropped collections whose vchannel will never receive another Lookup).
 	for vch, d := range a.dropped {
-		if lastObserved > d.dropTT {
+		if observedTT > d.dropTT {
 			delete(a.dropped, vch)
 		}
 	}

@@ -559,3 +559,42 @@ func TestPKIndexWALAdapterConcurrentLookupNeverBypassesBarriers(t *testing.T) {
 		}
 	})
 }
+
+func TestPKIndexWALAdapterVolatileTimeTickUnblocksEqualPersistedBarrier(t *testing.T) {
+	const (
+		pchannel = "adapter-volatile-unblock-p0"
+		vchannel = "adapter-volatile-unblock-p0_1v0"
+	)
+	adapter, rec := newTestPKIndexAdapter(t, pchannel, func(string) (snpkindex.VChannelState, bool) {
+		return snpkindex.VChannelState{}, false
+	})
+
+	ctx := context.Background()
+	adapter.OnPromote(100)
+	// Persisted TimeTick lands at exactly the promotion barrier tt=100.
+	rec.ObserveMessage(ctx, immTimeTickMsg(pchannel, 100))
+
+	_, ok, err := adapter.Lookup(vchannel)
+	require.False(t, ok)
+	var waitErr *pendingEnableWaitError
+	require.ErrorAs(t, err, &waitErr)
+	assert.Equal(t, uint64(100), waitErr.tt)
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- waitErr.Wait(ctx) }()
+	select {
+	case err := <-waitDone:
+		t.Fatalf("Wait woke before volatile TimeTick passed 100: %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	// Next tick on an idle PChannel is volatile; it must unblock WaitObserved and Lookup
+	// without advancing persisted LastObserved past 100.
+	rec.ObserveVolatileTimeTick(101)
+	require.NoError(t, <-waitDone)
+	_, ok, err = adapter.Lookup(vchannel)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, uint64(100), rec.Manager().LastObserved())
+	assert.Equal(t, uint64(101), rec.Manager().ObservedTimeTick())
+}

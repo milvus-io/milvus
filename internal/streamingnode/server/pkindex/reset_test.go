@@ -223,6 +223,26 @@ func TestWaitObservedWakesOnTimeTickOpenOrClose(t *testing.T) {
 		}
 	})
 
+	t.Run("wakes on volatile TimeTick when lastObserved equals barrier without moving lastObserved", func(t *testing.T) {
+		ch.ObserveTimeTick(50, WALTailSnapshot{})
+		done := make(chan error, 1)
+		go func() { done <- ch.WaitObserved(ctx, "", 50) }()
+		select {
+		case err := <-done:
+			t.Fatalf("woke too early at persisted tt == 50: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		ch.observeVolatileTimeTick(51)
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(waitTimeout):
+			t.Fatal("WaitObserved('') did not wake after observeVolatileTimeTick(51)")
+		}
+		assert.Equal(t, uint64(50), ch.LastObserved(), "volatile TimeTick must not move persisted lastObserved")
+		assert.Equal(t, uint64(51), ch.ObservedTimeTick())
+	})
+
 	t.Run("wakes with ErrClosed on Close", func(t *testing.T) {
 		ch2 := env.openChannel(10)
 		done := make(chan error, 1)

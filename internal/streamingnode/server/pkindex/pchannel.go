@@ -61,8 +61,15 @@ type PChannelIndexManager struct {
 	// writes up to it are applied. The handovers read it as covered, and
 	// LastAcked follows it for a clean Index.
 	lastObserved atomic.Uint64
+	// observedTT is the latest TimeTick (persisted or volatile) observed in
+	// WAL order. Unlike lastObserved, volatile TimeTicks also advance it and
+	// wake obsNotify so write-path barriers (WaitObserved / pkIndexWALAdapter)
+	// do not stall on an idle channel when the last persisted TimeTick equals
+	// the barrier timetick. Handover, LastAcked, and stall/lag continue to use
+	// lastObserved.
+	observedTT atomic.Uint64
 	// obsMu guards obsNotify, which is closed and replaced whenever
-	// lastObserved advances, an Index opens, or the manager closes.
+	// observedTT advances, an Index opens, or the manager closes.
 	// Lock order: obsMu -> mu.
 	obsMu     sync.Mutex
 	obsNotify chan struct{}
@@ -126,6 +133,7 @@ func newPChannelIndexManager(m *Manager, cfg PChannelConfig) *PChannelIndexManag
 		wake:          make(chan struct{}, 1),
 	}
 	c.lastObserved.Store(cfg.Seed)
+	c.observedTT.Store(cfg.Seed)
 	c.tail.Store(&WALTailSnapshot{})
 	return c
 }
@@ -352,6 +360,10 @@ func (c *PChannelIndexManager) get(vchannel string) *Index {
 // LastObserved returns lastObserved, see the field.
 func (c *PChannelIndexManager) LastObserved() uint64 { return c.lastObserved.Load() }
 
+// ObservedTimeTick returns observedTT, the latest TimeTick (persisted or
+// volatile) observed in WAL order.
+func (c *PChannelIndexManager) ObservedTimeTick() uint64 { return c.observedTT.Load() }
+
 // Apply writes w, the change of one WAL message, into the Index of vchannel
 // and adds the Index to the LastAcked heap when the write made it dirty.
 // The observe of the WAL recovery is the only caller: it calls Apply in
@@ -413,18 +425,18 @@ func (c *PChannelIndexManager) ResetIndex(ctx context.Context, vchannel string, 
 	return nil
 }
 
-// WaitObserved waits until the observe advances lastObserved strictly past tt,
-// or (when vchannel != "") an Index with EnableTimeTick >= tt is open on
-// vchannel, or the manager closes, or ctx is canceled. Passing vchannel == ""
-// waits strictly for lastObserved > tt (used for pchannel-wide barriers such as
-// post-SwitchOver promotion).
+// WaitObserved waits until the observe advances observedTT (persisted or
+// volatile) strictly past tt, or (when vchannel != "") an Index with
+// EnableTimeTick >= tt is open on vchannel, or the manager closes, or ctx is
+// canceled. Passing vchannel == "" waits strictly for observedTT > tt (used
+// for pchannel-wide barriers such as post-SwitchOver promotion).
 func (c *PChannelIndexManager) WaitObserved(ctx context.Context, vchannel string, tt uint64) error {
 	for {
 		c.obsMu.Lock()
 		ch := c.obsNotify
-		// Read lastObserved before IndexOf so a position past tt always comes
+		// Read observedTT before IndexOf so a position past tt always comes
 		// with any Index that observe opened at tt.
-		obs := c.lastObserved.Load()
+		obs := c.observedTT.Load()
 		idx, err := c.IndexOf(vchannel)
 		if err != nil {
 			c.obsMu.Unlock()
@@ -452,6 +464,19 @@ func (c *PChannelIndexManager) broadcastObserved() {
 	c.obsMu.Unlock()
 }
 
+func (c *PChannelIndexManager) advanceObservedTT(tt uint64) {
+	for {
+		cur := c.observedTT.Load()
+		if cur >= tt {
+			return
+		}
+		if c.observedTT.CompareAndSwap(cur, tt) {
+			c.broadcastObserved()
+			return
+		}
+	}
+}
+
 // ObserveTimeTick records that the observe of the WAL recovery applied every
 // write up to tt, with the WAL tail as the recovery storage sees it now. It
 // never moves lastObserved back. It passes tt to the Decider of every index,
@@ -461,20 +486,16 @@ func (c *PChannelIndexManager) broadcastObserved() {
 // lock, so the evaluation only reads: the dirty set, the stats of the
 // engines, and atomics.
 func (c *PChannelIndexManager) ObserveTimeTick(tt uint64, tail WALTailSnapshot) {
-	advanced := false
 	for {
 		cur := c.lastObserved.Load()
 		if cur >= tt {
 			break
 		}
 		if c.lastObserved.CompareAndSwap(cur, tt) {
-			advanced = true
 			break
 		}
 	}
-	if advanced {
-		c.broadcastObserved()
-	}
+	c.advanceObservedTT(tt)
 	for _, idx := range c.list() {
 		idx.Decider().Observe(tt, nil)
 	}
@@ -553,10 +574,12 @@ func (c *PChannelIndexManager) deleteMetrics() {
 	metrics.StreamingNodePKIndexCheckpointLagSeconds.DeleteLabelValues(nodeID, ch)
 }
 
-// observeVolatileTimeTick passes a non-persisted TimeTick to the Decider of
-// every vchannel so writes waiting on WaitUntil(T) can wake up, without moving
+// observeVolatileTimeTick advances observedTT (waking WaitObserved) and passes
+// a non-persisted TimeTick to the Decider of every vchannel so writes waiting
+// on WaitUntil(T) or write-path barriers can wake up, without moving
 // lastObserved, updating tail or waking the handover driver.
 func (c *PChannelIndexManager) observeVolatileTimeTick(tt uint64) {
+	c.advanceObservedTT(tt)
 	for _, idx := range c.list() {
 		idx.Decider().Observe(tt, nil)
 	}
