@@ -7015,6 +7015,15 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 		}, nil
 	}
 
+	// Protobuf carries the texts as bytes, so validate the whole batch before either routing path.
+	for i, text := range req.GetPlaceholder() {
+		if !typeutil.IsUTF8Bytes(text) {
+			return &milvuspb.RunAnalyzerResponse{
+				Status: merr.Status(merr.WrapErrParameterInvalidMsg("placeholder[%d] must be valid UTF-8", i)),
+			}, nil
+		}
+	}
+
 	// build and run analyzer at any streaming node/query node
 	// if collection and field not set
 	if req.GetCollectionName() == "" {
