@@ -30,7 +30,8 @@ namespace milvus {
 
 // Only High and Low can come from a configured or wire priority.
 inline constexpr LoadSchedulingPriority
-ToLoadSchedulingPriority(int32_t configured_priority) noexcept {
+ToLoadSchedulingPriority(
+    proto::common::LoadPriority configured_priority) noexcept {
     return configured_priority == proto::common::LoadPriority::HIGH
                ? LoadSchedulingPriority::High
                : LoadSchedulingPriority::Low;
