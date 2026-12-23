@@ -477,7 +477,11 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
         AssertInfo(
             filter_ != nullptr, "raw scan has no filter for Cell {}", cell_id);
         if (!batch_skip_decisions_.empty()) {
-            return batch_skip_decisions_[cell_id] != 0;
+            auto& decision = batch_skip_decisions_[cell_id];
+            if (decision < 0) {
+                decision = filter_->CanSkipPhysicalCell(cell_id) ? 1 : 0;
+            }
+            return decision != 0;
         }
         if (window_ && filter_->Source() ==
                            ColumnFilter::MetricsSource::PreloadedStatistics) {
@@ -711,33 +715,37 @@ RawColumnBase::Scan(milvus::OpContext* op_ctx,
         // needs every Cell for validity can skip the predicate entirely.
         const bool remember =
             preloaded && options.target_type != TargetType::None && first < end;
-        if (remember) {
-            skip_decisions.resize(end);
-        }
-        std::vector<int64_t> ids;
-        ids.reserve(end - first);
-        for (auto id = first; id < end; ++id) {
-            if (bounds[id] == bounds[id + 1]) {
-                continue;
-            }
-            const bool skipped =
-                (prune || remember) && filter->CanSkipPhysicalCell(id);
+        auto plan_and_prefetch = [&] {
             if (remember) {
-                skip_decisions[id] = skipped;
+                skip_decisions.assign(end, -1);
             }
-            if (!prune || !skipped) {
-                ids.push_back(id);
+            std::vector<int64_t> ids;
+            ids.reserve(end - first);
+            for (auto id = first; id < end; ++id) {
+                if (bounds[id] == bounds[id + 1]) {
+                    continue;
+                }
+                const bool skipped =
+                    (prune || remember) && filter->CanSkipPhysicalCell(id);
+                if (remember) {
+                    skip_decisions[id] = skipped ? 1 : 0;
+                }
+                if (!prune || !skipped) {
+                    ids.push_back(id);
+                }
             }
-        }
-        if (!ids.empty()) {
-            if (timer) {
-                timer.emplace(milvus::monitor::QueryStage::FieldPrefetchLoad);
-            }
-            if (demand_eager) {
-                TryPrefetch([&] { PrefetchChunks(op_ctx, ids); });
-            } else {
+            if (!ids.empty()) {
+                if (timer) {
+                    timer.emplace(
+                        milvus::monitor::QueryStage::FieldPrefetchLoad);
+                }
                 PrefetchChunks(op_ctx, ids);
             }
+        };
+        if (demand_eager) {
+            TryPrefetch(plan_and_prefetch);
+        } else {
+            plan_and_prefetch();
         }
         timer.reset();
         if (demand_eager && op_ctx &&
