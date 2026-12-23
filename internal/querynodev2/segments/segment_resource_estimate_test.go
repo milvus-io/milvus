@@ -293,10 +293,14 @@ func TestPrepareFinalEstimateInputStructTextEligibility(t *testing.T) {
 	manifest, info, _ := textEstimateManifest(t, 201, 202)
 	schema := textEstimateSchema()
 	schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Name: "reviews", Fields: []*schemapb.FieldSchema{
-		{FieldID: 201, Name: "reviews[enabled]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
-			TypeParams: []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}, {Key: common.EnableAnalyzerKey, Value: "true"}, {Key: common.EnableMatchKey, Value: "true"}}},
-		{FieldID: 202, Name: "reviews[disabled]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
-			TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}}},
+		{
+			FieldID: 201, Name: "reviews[enabled]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}, {Key: common.EnableAnalyzerKey, Value: "true"}, {Key: common.EnableMatchKey, Value: "true"}},
+		},
+		{
+			FieldID: 202, Name: "reviews[disabled]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}},
+		},
 	}}}
 	collection := NewCollectionWithoutSegcoreForTest(1, schema).WithLoadScope(nil, []int64{100, 201, 202})
 	prepared, err := prepareFinalEstimateInput(packed.WithLoadManifest(t.Context(), manifest), collection, info)
