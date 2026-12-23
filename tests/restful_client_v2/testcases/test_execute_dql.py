@@ -648,8 +648,8 @@ class TestExecuteDQLValidation:
             assert rsp.json()["code"] == 0, rsp.text
         fields = ["vector", "title", "source", "parts"]
 
-        def check_rows(values):
-            for value, row in zip(values, rows, strict=True):
+        def check_rows(values, expected):
+            for value, row in zip(values, expected, strict=True):
                 assert int64_value(value["id"]) == row["id"]
                 assert {key: value[key] for key in fields} == {key: row[key] for key in fields}
 
@@ -657,19 +657,34 @@ class TestExecuteDQLValidation:
         # The sealed-only option must change the answer before flush and stay local to its item.
         visible = {**query, "searchParams": {"ignoreGrowing": False}}
         growing, excluded = run_batch(endpoint, token, [visible, query])
-        check_rows(growing["search"]["data"])
+        check_rows(growing["search"]["data"], rows)
         assert growing["search"]["topks"] == [1, 1]
+        assert [hit["distance"] for hit in growing["search"]["data"]] == pytest.approx([1, 1])
         assert_empty_search(excluded["search"], 2)
 
         flushed = collections.flush(name)
         assert flushed["code"] == 0, flushed
-        # Flush can finish before handoff. Require sealed rows for both ordinary and batched searches.
+        # Flush can finish before handoff. Both queries search the same visible rows.
+        by_id = {row["id"]: row for row in rows}
         deadline = time.monotonic() + 60
         while True:
-            native = post_search(endpoint, token, "search", query).json()
+            response = post_search(endpoint, token, "search", query)
+            assert response.status_code == 200, response.text
+            native = response.json()
             assert native["code"] == 0, native
-            if [int64_value(hit["id"]) for hit in native["data"]] == [7, 8]:
-                break
+            if not native["data"]:
+                assert_empty_search(native, 2)
+            else:
+                # With one sealed row both queries hit it. The orthogonal query scores zero.
+                assert native["topks"] == [1, 1]
+                keys = [int64_value(hit["id"]) for hit in native["data"]]
+                assert keys in ([7, 7], [8, 8], [7, 8]), native
+                check_rows(native["data"], [by_id[pk] for pk in keys])
+                # The query vectors are the two unit axes, so IP selects one coordinate.
+                scores = [by_id[pk]["vector"][i] for i, pk in enumerate(keys)]
+                assert [hit["distance"] for hit in native["data"]] == pytest.approx(scores)
+                if keys == [7, 8]:
+                    break
             if time.monotonic() >= deadline:
                 pytest.fail(f"{name}: expected sealed hits [7, 8], got {native}")
             time.sleep(0.5)
@@ -678,15 +693,13 @@ class TestExecuteDQLValidation:
         hits = full["search"]["data"]
         assert hits == native["data"]
         assert full["search"]["topks"] == limited["search"]["topks"] == [1, 1]
-        check_rows(hits)
-        assert [hit["distance"] for hit in hits] == pytest.approx([1, 1])
         assert limited["search"]["data"] == [{k: hit[k] for k in ("id", "distance", "title")} for hit in hits]
 
         for op, selector in [("get", {"id": [7, 8]}), ("query", {"filter": "id in [7,8]"})]:
             body = {"collectionName": name, "outputFields": fields, "consistencyLevel": "Strong", **selector}
             data = post_search(endpoint, token, op, body).json()
             assert data["code"] == 0, data
-            check_rows(sorted(data["data"], key=lambda row: int64_value(row["id"])))
+            check_rows(sorted(data["data"], key=lambda row: int64_value(row["id"])), rows)
 
         # Only 8 contributes to both lists. Replaying either branch must change the fused ranking.
         fused = {
@@ -703,7 +716,7 @@ class TestExecuteDQLValidation:
         for op in ("advanced_search", "hybrid_search"):
             data = post_search(endpoint, token, op, fused).json()
             assert data["code"] == 0, data
-            check_rows(reversed(data["data"]))
+            check_rows(reversed(data["data"]), rows)
             assert [hit["distance"] for hit in data["data"]] == pytest.approx([1 / 62 + 1 / 61, 1 / 61])
 
 
@@ -729,6 +742,7 @@ class TestExecuteDQLRBAC:
         """Enforce collection privileges in each batch position, including after cache warmup.
         1. Grant Search on one collection and interleave denied requests within and across databases.
         2. Check code 1401 without a payload for the denied item and exact hits for both allowed neighbors.
+        3. Verify that only authorized callers see the dimension error in Search and ExecuteDQL.
         """
         db, shared, other, _ = search_targets
         user, role, password = resource_name("searcher"), resource_name("search_role"), "searcher123"
@@ -764,16 +778,35 @@ class TestExecuteDQLRBAC:
 
         allowed = search_request(shared, dbName="default")
         limited = search_request(shared, dbName="default", limit=1)
+        credentials = f"{user}:{password}"
+
+        def check_denied_item(query, position):
+            searches = [allowed, limited]
+            searches.insert(position, query)
+            results = run_batch(endpoint, credentials, searches, {"maxConcurrency": 2})
+            rejected = results.pop(position)
+            assert_error(rejected, PRIVILEGE_NOT_PERMITTED, "Search")
+            assert_two_vector_hits(results[0], BASE_ID)
+            assert_hits(results[1]["search"], BASE_ID, [0, 1], [1, 1], [1, 1])
+
         for denied, first_id in ((search_request(other), 21), (search_request(shared, dbName=db), 41)):
             # The same credentials must still be denied after a privileged caller warms the target.
             for position in (1, 0, 2):
                 if position == 0:
                     warm = run_batch(endpoint, token, [denied])
                     assert_two_vector_hits(warm[0], first_id)
-                searches = [allowed, limited]
-                searches.insert(position, denied)
-                results = run_batch(endpoint, f"{user}:{password}", searches, {"maxConcurrency": 2})
-                rejected = results.pop(position)
-                assert rejected["code"] == PRIVILEGE_NOT_PERMITTED, rejected
-                assert_two_vector_hits(results[0], BASE_ID)
-                assert_hits(results[1]["search"], BASE_ID, [0, 1], [1, 1], [1, 1])
+                check_denied_item(denied, position)
+
+            # Dimension validation needs the collection schema. Check privileges first.
+            invalid = {**denied, "data": [[1.0, 0.0, 0.0]]}
+            authorized = post_search(endpoint, token, "search", invalid)
+            assert authorized.status_code == 200, authorized.text
+            assert_error(authorized.json(), 1801, "dimension")
+            (invalid_item,) = run_batch(endpoint, token, [invalid])
+            assert_error(invalid_item, 1801, "dimension")
+
+            check_denied_item(invalid, 1)
+            forbidden = post_search(endpoint, credentials, "search", invalid)
+            assert forbidden.status_code == 403, forbidden.text
+            body = forbidden.json()
+            assert "Search" in body["message"] and "data" not in body, body

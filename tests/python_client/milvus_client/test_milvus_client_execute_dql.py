@@ -511,7 +511,9 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
             [1, 2025, 1936, 2116] if mixed else [0.04, 3.24, 0.64, 7.84]
         )
 
-        buckets = aggregated.unwrap().agg_buckets
+        # Aggregation returns buckets, with one empty ordinary hit group per query.
+        assert ids(aggregated) == [[], []]
+        buckets = aggregated.result.agg_buckets
         # Four nearest rows per query give two parity buckets, each with two distinct IDs.
         expected_groups = [((1000, 1002), (1001, 1003)), ((1007, 1009), (1008, 1006))]
         for vector, group, expected in zip(vectors, buckets, expected_groups, strict=True):
@@ -987,7 +989,8 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
     async def test_writes_and_consistency(self, api, clients, request):
         """F09. Verify write visibility in same-named collections in two databases.
         1. Upsert, delete and insert, then read with Session before mixing consistency levels.
-        2. Check exact IDs, updated vectors, weak-read convergence and growing visibility across flush.
+        2. Check row versions, squared L2 and rank on every read, allowing only weak reads to lag.
+        3. Verify growing visibility before and after flush in both databases.
         """
         main, other, db = clients
         name = cf.gen_unique_str("execute_dql_writes")
@@ -1012,26 +1015,43 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             )
             for level, target, start in cases
         ]
+
+        def checked_versions(item, start):
+            # A stale read can see the original row, the upsert or neither.
+            # Neither staleness nor handoff can change a row's vector or its distance.
+            allowed = {start: (0.0, 720.0), start + 1: (1.0,), start + 300: (300.0,)}
+            (hits,) = item.unwrap()
+            versions = []
+            for hit in hits:
+                pk = hit["id"]
+                x, y = hit["entity"]["v"]
+                assert pk in allowed and x in allowed[pk] and y == 0, hit
+                assert hit["distance"] == pytest.approx((x - 0.2) ** 2), hit
+                versions.append((pk, x))
+            assert len({pk for pk, _ in versions}) == len(versions), versions
+            scores = [hit["distance"] for hit in hits]
+            assert scores == sorted(scores)
+            return versions
+
         for sealed in (False, True):
             if sealed:
                 for client in (main, other):
                     client.flush(name)
                     client.load_collection(name)
-            assert [ids(item) for item in await execute(api, session_reads)] == [[[1002, 1003]], [[2002, 2003]]]
+            for item, (_, start) in zip(await execute(api, session_reads), targets, strict=True):
+                assert ids(item) == [[start + 2, start + 3]]
+                assert [hit["distance"] for hit in item.result[0]] == pytest.approx([3.24, 7.84])
             # Weak reads can lag. Session and Strong must be correct on every attempt.
             deadline = time.monotonic() + 60
             while True:
                 pending = {}
                 for item, (level, target, start) in zip(await execute(api, changes), cases, strict=True):
-                    actual = ids(item)
-                    if level in ("Bounded", "Eventually") and actual != [[start + 300, start]]:
-                        (visible_ids,) = actual
-                        assert set(visible_ids) <= {start, start + 1, start + 300}, (level, target, actual)
-                        assert len(set(visible_ids)) == len(visible_ids)
+                    actual = checked_versions(item, start)
+                    expected = [(start + 300, 300.0), (start, 720.0)]
+                    if level in ("Bounded", "Eventually") and actual != expected:
                         pending[level, target] = actual
-                        continue
-                    assert actual == [[start + 300, start]], (level, target, sealed)
-                    assert [hit["entity"]["v"] for hit in item.result[0]] == [[300.0, 0.0], [720.0, 0.0]]
+                    else:
+                        assert actual == expected, (level, target, sealed)
                 if not pending:
                     break
                 if time.monotonic() >= deadline:
@@ -1054,6 +1074,8 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                         continue
                     expected = [] if ignore and not sealed else [pk]
                     assert visible == expected, (target, ignore, sealed, visible)
+                    if visible:
+                        assert item.result[0][0]["distance"] == pytest.approx((300 - 0.2) ** 2)
                 if not pending:
                     break
                 if time.monotonic() >= deadline:

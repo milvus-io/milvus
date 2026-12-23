@@ -71,7 +71,8 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 				httpStatus int
 				code       int32
 				reason     string
-				items      int
+				restData   json.RawMessage
+				grpcItems  int
 				retriable  bool
 				err        error
 			}
@@ -86,7 +87,7 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 					})
 					finished <- outcome{
 						code: response.GetStatus().GetCode(), reason: response.GetStatus().GetReason(),
-						items: len(response.GetResults()), retriable: response.GetStatus().GetRetriable(), err: callErr,
+						grpcItems: len(response.GetResults()), retriable: response.GetStatus().GetRetriable(), err: callErr,
 					}
 				}()
 			} else {
@@ -131,12 +132,12 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 						defer response.Body.Close()
 						got.httpStatus = response.StatusCode
 						var body struct {
-							Code    int32             `json:"code"`
-							Message string            `json:"message"`
-							Data    []json.RawMessage `json:"data"`
+							Code    int32           `json:"code"`
+							Message string          `json:"message"`
+							Data    json.RawMessage `json:"data"`
 						}
 						got.err = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&body)
-						got.code, got.reason, got.items = body.Code, body.Message, len(body.Data)
+						got.code, got.reason, got.restData = body.Code, body.Message, body.Data
 					}
 					finished <- got
 				}()
@@ -197,11 +198,14 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 				require.NoError(t, got.err)
 				if transport == "rest" {
 					require.Equal(t, http.StatusOK, got.httpStatus)
+					// Batch-level REST failures omit data entirely, even for a partially completed batch.
+					require.Nil(t, got.restData)
+				} else {
+					require.Zero(t, got.grpcItems)
+					require.False(t, got.retriable)
 				}
 				require.Equal(t, merr.RequestCanceledCode, got.code)
 				require.Contains(t, got.reason, reason)
-				require.Zero(t, got.items)
-				require.False(t, got.retriable)
 			case <-time.After(5 * time.Second):
 				t.Fatal("the canceled batch did not return")
 			}
