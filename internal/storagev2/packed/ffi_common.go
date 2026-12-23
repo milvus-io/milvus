@@ -50,10 +50,21 @@ var ErrLoonCommitRetryable = errors.New("loon transaction commit retryable")
 // ErrLoonNoSuchUpload marks an AwsErrorNoSuchUpload (code 101) failure where
 // the remote multipart upload ID is already gone (completed, aborted, or
 // expired), so rebuilding under a fresh path cannot multiply unfinished
-// multipart uploads.
+// multipart uploads. Matched by both standard library errors.Is and
+// cockroachdb/errors.Is while keeping ErrLoonTransient in the unwrap chain.
 var ErrLoonNoSuchUpload = errors.New("loon aws no such upload")
 
 var loonErrCodeAwsNoSuchUpload = int32(C.loon_errcode_aws_no_such_upload)
+
+type noSuchUploadError struct {
+	err error
+}
+
+func (e noSuchUploadError) Error() string { return e.err.Error() }
+func (e noSuchUploadError) Unwrap() error { return e.err }
+func (e noSuchUploadError) Is(target error) bool {
+	return target == ErrLoonNoSuchUpload
+}
 
 // Property keys exported by milvus-storage/ffi_c.h.
 var (
@@ -471,22 +482,21 @@ func HandleLoonFFIResult(ffiResult C.LoonFFIResult) error {
 		if errMsg != nil {
 			errStr = C.GoString(errMsg)
 		}
-		code := int32(ffiResult.err_code)
-		return classifyLoonFFIError(code, C.loon_ffi_is_retryable_errcode(C.int(code)) != 0, errStr)
+		return classifyLoonFFIError(int32(ffiResult.err_code), errStr)
 	}
 	return nil
 }
 
-func classifyLoonFFIError(code int32, retryable bool, errStr string) error {
+func classifyLoonFFIError(code int32, errStr string) error {
 	// Classify by the err_code the FFI already carries instead of
 	// flattening every failure to transient: the producer's own
 	// loon_ffi_is_retryable_errcode decides, so a 404/access-denied/
 	// corrupt-data failure stops retry loops instead of spinning them.
-	if retryable {
+	if C.loon_ffi_is_retryable_errcode(C.int(code)) != 0 {
 		err := merr.Wrapf(ErrLoonTransient,
 			"FFI operation failed (code=%d): %s", code, errStr)
 		if code == loonErrCodeAwsNoSuchUpload {
-			return merr.Mark(err, ErrLoonNoSuchUpload)
+			return noSuchUploadError{err: err}
 		}
 		return err
 	}

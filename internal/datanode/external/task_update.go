@@ -99,17 +99,13 @@ func isRetryableSegmentManifestErr(ctx context.Context, err error) bool {
 	if merr.GetErrorType(err) == merr.InputError {
 		return false
 	}
-	// Once a function output writer has started writing rows, milvus-storage's
-	// SDK/GCS output stream does not abort unfinished multipart uploads on
-	// error/destroy. Only rebuild when the storage layer explicitly confirms
-	// the previous upload is already gone (AwsErrorNoSuchUpload / code 101).
-	if errors.Is(err, errWriterUploadStarted) {
-		return errors.Is(err, packed.ErrLoonNoSuchUpload)
-	}
-	// Restrict retries to storage-layer transient errors so non-storage
-	// retryable errors (e.g. TextEmbedding ErrServiceUnavailable after its own
-	// HTTP retries) do not trigger expensive full-segment rebuilds.
-	return errors.IsAny(err, packed.ErrLoonTransient, merr.ErrIoTooManyRequests, merr.ErrIoUnexpectEOF)
+	// Only rebuild whole segments when storage explicitly confirms the prior
+	// multipart upload ID is already gone (AwsErrorNoSuchUpload / code 101).
+	// Generic transient errors (e.g. 503 on Parquet or BM25 stats uploads)
+	// are not retried because milvus-storage's SDK/GCS CustomOutputStream does
+	// not abort unfinished multipart uploads on error/destroy, so retrying
+	// could multiply un-aborted uploads invisible to object GC.
+	return errors.Is(err, packed.ErrLoonNoSuchUpload)
 }
 
 func ensureContext(ctx context.Context) error {

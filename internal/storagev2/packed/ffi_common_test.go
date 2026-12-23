@@ -22,32 +22,53 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestClassifyLoonFFIError(t *testing.T) {
 	assert.Equal(t, int32(101), loonErrCodeAwsNoSuchUpload)
 
-	t.Run("aws no such upload carries both transient and structured no-such-upload markers", func(t *testing.T) {
-		err := classifyLoonFFIError(loonErrCodeAwsNoSuchUpload, true, "AwsErrorNoSuchUpload")
+	t.Run("code 101 aws no such upload matches both transient and structured no-such-upload under std and cockroach errors.Is", func(t *testing.T) {
+		err := classifyLoonFFIError(101, "AwsErrorNoSuchUpload")
 		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrLoonTransient)
+		assert.ErrorIs(t, err, ErrLoonNoSuchUpload)
+		assert.NotErrorIs(t, err, ErrLoonPermanent)
 		assert.True(t, errors.Is(err, ErrLoonTransient))
 		assert.True(t, errors.Is(err, ErrLoonNoSuchUpload))
 		assert.False(t, errors.Is(err, ErrLoonPermanent))
+
+		wrapped := merr.Wrap(err, "close output writer")
+		assert.ErrorIs(t, wrapped, ErrLoonTransient)
+		assert.ErrorIs(t, wrapped, ErrLoonNoSuchUpload)
+		assert.True(t, errors.Is(wrapped, ErrLoonTransient))
+		assert.True(t, errors.Is(wrapped, ErrLoonNoSuchUpload))
 	})
 
-	t.Run("generic transient service 503 does not carry no-such-upload marker", func(t *testing.T) {
-		err := classifyLoonFFIError(113, true, "StorageTransientService: 503")
+	t.Run("code 110 transient service 503 matches transient without no-such-upload", func(t *testing.T) {
+		err := classifyLoonFFIError(110, "StorageTransientService: 503")
 		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrLoonTransient)
+		assert.NotErrorIs(t, err, ErrLoonNoSuchUpload)
+		assert.NotErrorIs(t, err, ErrLoonPermanent)
 		assert.True(t, errors.Is(err, ErrLoonTransient))
 		assert.False(t, errors.Is(err, ErrLoonNoSuchUpload))
-		assert.False(t, errors.Is(err, ErrLoonPermanent))
 	})
 
-	t.Run("non-retryable error maps to permanent", func(t *testing.T) {
-		err := classifyLoonFFIError(105, false, "AwsErrorAccessDenied")
+	t.Run("code 113 async canceled is not retryable under loon_ffi_is_retryable_errcode", func(t *testing.T) {
+		err := classifyLoonFFIError(113, "AsyncCanceled")
 		require.Error(t, err)
-		assert.True(t, errors.Is(err, ErrLoonPermanent))
-		assert.False(t, errors.Is(err, ErrLoonTransient))
-		assert.False(t, errors.Is(err, ErrLoonNoSuchUpload))
+		assert.ErrorIs(t, err, ErrLoonPermanent)
+		assert.NotErrorIs(t, err, ErrLoonTransient)
+		assert.NotErrorIs(t, err, ErrLoonNoSuchUpload)
+	})
+
+	t.Run("code 105 access denied maps to permanent", func(t *testing.T) {
+		err := classifyLoonFFIError(105, "AwsErrorAccessDenied")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrLoonPermanent)
+		assert.NotErrorIs(t, err, ErrLoonTransient)
+		assert.NotErrorIs(t, err, ErrLoonNoSuchUpload)
 	})
 }
