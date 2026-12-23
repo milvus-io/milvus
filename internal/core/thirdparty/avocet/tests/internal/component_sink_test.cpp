@@ -1,7 +1,7 @@
 // Copyright 2026 Zilliz
 // SPDX-License-Identifier: Apache-2.0
 
-#include "avocet/component_sink.h"
+#include "avocet/component.h"
 
 #include <algorithm>
 #include <array>

@@ -176,7 +176,7 @@ Each index family defines its component kinds and how they fit together.
 The [shared types](../../../internal/core/thirdparty/avocet/include/internal/avocet/component.h)
 describe component sources, format IDs and versions. A `ComponentSink<Kind>`
 uses the family's enum to select a stream and calls the producer synchronously.
-[WriteComponent](../../../internal/core/thirdparty/avocet/include/internal/avocet/component_sink.h)
+[WriteComponent](../../../internal/core/thirdparty/avocet/src/component.cpp)
 checks that the sink invoked the producer exactly once.
 The producer only sees the borrowed stream. It must finish writing before
 it returns and leave the stream open.

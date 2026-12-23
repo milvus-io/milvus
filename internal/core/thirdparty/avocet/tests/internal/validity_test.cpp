@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 
-#include "avocet/component_sink.h"
+#include "avocet/component.h"
 #include "filemanager/impl/MemoryOutputStream.h"
 
 namespace avocet::internal {

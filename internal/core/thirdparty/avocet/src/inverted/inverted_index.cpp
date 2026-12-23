@@ -14,7 +14,7 @@
 #include <variant>
 
 #include "avocet/cancellation.h"
-#include "avocet/component_sink.h"
+#include "avocet/component.h"
 #include "common/EasyAssert.h"
 
 #include "capture.h"

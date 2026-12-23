@@ -13,6 +13,7 @@ if(NOT TARGET OpenSSL::Crypto)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 endif()
 add_library(avocet STATIC
+    src/component.cpp
     src/file_key.cpp
     src/inverted/index_file.cpp
     src/status.cpp
