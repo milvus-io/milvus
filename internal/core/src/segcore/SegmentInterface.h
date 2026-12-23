@@ -104,6 +104,22 @@ class SegmentReadSnapshot {
  public:
     virtual ~SegmentReadSnapshot() = default;
 
+    // Choose the data source and open it against this same generation.
+    // The returned metadata is borrowed for the lifetime of this snapshot.
+    virtual const FieldMeta&
+    GetFieldMeta(FieldId field_id) const = 0;
+
+    virtual bool
+    HasFieldData(FieldId field_id) const = 0;
+
+    virtual FieldIndexCapability
+    ResolveIndexCapability(OpContext* op_ctx,
+                           FieldId field_id,
+                           CapabilityResolveOption option = {}) const = 0;
+
+    virtual index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx, const IndexKey& key) const = 0;
+
     virtual exec::ExprCacheGenerationPtr
     GetExprCacheGeneration() const {
         return nullptr;
@@ -244,6 +260,11 @@ class SegmentInterface {
         return primary.has_value() && primary->get() == id.get();
     }
 
+    virtual bool
+    is_sorted_by_pk() const {
+        return false;
+    }
+
     virtual int64_t
     get_deleted_count() const = 0;
 
@@ -291,7 +312,8 @@ class SegmentInterface {
     // inspect registrations must use IndexRegistrations instead.
     virtual FieldIndexCapability
     ResolveIndexCapability(milvus::OpContext* op_ctx,
-                           FieldId field_id) const = 0;
+                           FieldId field_id,
+                           CapabilityResolveOption option = {}) const = 0;
 
     // Reads registrations without initializing lazy indexes. Used for lifecycle
     // operations, vector-index lookup, and feature accounting.
@@ -363,6 +385,14 @@ class SegmentInterface {
     virtual bool
     IsIndexRefineEnabled(FieldId field_id) const {
         return IsIndexRefineEnabled(nullptr, field_id);
+    }
+
+    virtual bool
+    SupportsFilterStrategy(milvus::OpContext* op_ctx,
+                           FieldId field_id,
+                           knowhere::FilterStrategy strategy,
+                           bool* out_is_disk_index = nullptr) const {
+        return strategy == knowhere::FilterStrategy::Pre;
     }
 
     virtual void
@@ -700,6 +730,11 @@ class SegmentInternalInterface : public SegmentInterface {
     virtual bool
     HasIndex(FieldId field_id) const = 0;
 
+    virtual bool
+    HasPkIndex() const {
+        return false;
+    }
+
     bool
     FieldAccessible(FieldId field_id) const {
         return FieldAccessible(field_id, CaptureReadSnapshot());
@@ -708,6 +743,18 @@ class SegmentInternalInterface : public SegmentInterface {
     bool
     FieldAccessible(FieldId field_id,
                     const SegmentReadSnapshotPtr& snapshot) const;
+
+    // Sorted or PK-indexed INT64 primary keys keep their raw column resident
+    // and register user scalar indexes as cold slots until explicitly
+    // requested; row-wise value lookups read the raw column directly instead of
+    // waking cold slots.
+    bool
+    PreferRawColumnForValueLookup(FieldId field_id, DataType data_type) const {
+        return type() == SegmentType::Sealed &&
+               (is_sorted_by_pk() || HasPkIndex()) &&
+               data_type == DataType::INT64 && is_primary_field(field_id) &&
+               HasFieldData(field_id);
+    }
 
     // Returns whether the segment's loaded manifest contains the storage
     // column. Non-manifest segment types default to true.

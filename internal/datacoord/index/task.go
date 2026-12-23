@@ -436,18 +436,16 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 		return false
 	}
 	fieldID := it.indexMeta.GetFieldIDByIndexID(segIndex.CollectionID, segIndex.IndexID)
-	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
-		if field.GetFieldID() != fieldID {
-			continue
-		}
-		// Array indexes use element counts; leave their preparation to dispatch.
-		if typeutil.IsVectorArrayType(field.GetDataType()) {
-			return false
-		}
-		rows, _ := effectiveIndexRows(segment, segIndex.NumRows, field, collection.Schema)
-		return rows < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
+	field := typeutil.FindFieldSchemaByID(collection.Schema, fieldID)
+	if field == nil {
+		return false
 	}
-	return false
+	// Array indexes use element counts; leave their preparation to dispatch.
+	if typeutil.IsVectorArrayType(field.GetDataType()) {
+		return false
+	}
+	rows, _ := effectiveIndexRows(segment, segIndex.NumRows, field, collection.Schema)
+	return rows < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
 }
 
 func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context, cluster session.Cluster) globalTask.CoordinatorResult {
@@ -524,56 +522,53 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 			log.Warn(ctx, "failed to get collection for index preparation, will retry", mlog.Err(err))
 			return nil
 		}
-		for _, f := range typeutil.GetAllFieldSchemas(collectionInfo.Schema) {
-			if f.FieldID == fieldID {
-				effectiveRows, checkRowsOnWorker = effectiveIndexRows(segment, segIndex.NumRows, f, collectionInfo.Schema)
-				isVectorArrayIndex = typeutil.IsVectorArrayType(f.GetDataType())
-				isEmbeddingListIndex = isVectorArrayIndex && isEmbeddingListMetric(indexParams)
-				validElements, exact := exactVectorArrayValidElementCount(segment, f)
-				if exact {
-					estimatedVectorArrayVectors = validElements
-					log.Info(ctx, "vector array valid element count from segment statistics",
+		if f := typeutil.FindFieldSchemaByID(collectionInfo.Schema, fieldID); f != nil {
+			effectiveRows, checkRowsOnWorker = effectiveIndexRows(segment, segIndex.NumRows, f, collectionInfo.Schema)
+			isVectorArrayIndex = typeutil.IsVectorArrayType(f.GetDataType())
+			isEmbeddingListIndex = isVectorArrayIndex && isEmbeddingListMetric(indexParams)
+			validElements, exact := exactVectorArrayValidElementCount(segment, f)
+			if exact {
+				estimatedVectorArrayVectors = validElements
+				log.Info(ctx, "vector array valid element count from segment statistics",
+					mlog.FieldFieldID(f.GetFieldID()),
+					mlog.Int64("validElements", validElements))
+			}
+			if isVectorArrayIndex && !exact {
+				estimate, err := estimateVectorArrayElementCountForIndexBuild(segment.SegmentInfo, collectionInfo.Schema, f)
+				if err != nil {
+					failReason := "failed to estimate vector array element count, count is unknown: " + err.Error()
+					log.Warn(ctx, "failed to estimate vector array element count",
 						mlog.FieldFieldID(f.GetFieldID()),
-						mlog.Int64("validElements", validElements))
-				}
-				if isVectorArrayIndex && !exact {
-					estimate, err := estimateVectorArrayElementCountForIndexBuild(segment.SegmentInfo, collectionInfo.Schema, f)
-					if err != nil {
-						failReason := "failed to estimate vector array element count, count is unknown: " + err.Error()
-						log.Warn(ctx, "failed to estimate vector array element count",
-							mlog.FieldFieldID(f.GetFieldID()),
-							mlog.String("fieldName", f.GetName()),
+						mlog.String("fieldName", f.GetName()),
+						mlog.String("failReason", failReason),
+						mlog.Err(err))
+					if updateErr := it.updateStateWithMeta(ctx, indexpb.JobState_JobStateFailed, failReason); updateErr != nil {
+						log.Warn(ctx, "failed to update vector array index task state to Failed",
 							mlog.String("failReason", failReason),
-							mlog.Err(err))
-						if updateErr := it.updateStateWithMeta(ctx, indexpb.JobState_JobStateFailed, failReason); updateErr != nil {
-							log.Warn(ctx, "failed to update vector array index task state to Failed",
-								mlog.String("failReason", failReason),
-								mlog.Err(updateErr))
-						}
-						return nil
+							mlog.Err(updateErr))
 					}
-					estimatedVectorArrayVectors = estimate.vectorCount
-					if estimate.emptyOnStaleSchema {
-						effectiveRows = 0
-						log.Info(ctx, "vector array field binlog is absent on stale schema segment, treating as empty field",
-							mlog.FieldFieldID(f.GetFieldID()),
-							mlog.String("fieldName", f.GetName()),
-							mlog.Int32("segmentSchemaVersion", segment.GetSchemaVersion()),
-							mlog.Int32("collectionSchemaVersion", collectionInfo.Schema.GetVersion()))
-					}
-					if estimate.manifestBacked {
-						// Recovered StorageV3 segment: the element count can't be derived
-						// from the empty in-memory binlog arrays. Skip the element-count
-						// threshold so DataCoord doesn't fake-finish/block a build that the
-						// manifest-aware worker can complete.
-						skipVectorArrayThreshold = true
-						log.Info(ctx, "vector array element count unknown for manifest-backed segment, skipping element-count threshold",
-							mlog.FieldFieldID(f.GetFieldID()),
-							mlog.String("fieldName", f.GetName()),
-							mlog.String("manifestPath", segment.GetManifestPath()))
-					}
+					return nil
 				}
-				break
+				estimatedVectorArrayVectors = estimate.vectorCount
+				if estimate.emptyOnStaleSchema {
+					effectiveRows = 0
+					log.Info(ctx, "vector array field binlog is absent on stale schema segment, treating as empty field",
+						mlog.FieldFieldID(f.GetFieldID()),
+						mlog.String("fieldName", f.GetName()),
+						mlog.Int32("segmentSchemaVersion", segment.GetSchemaVersion()),
+						mlog.Int32("collectionSchemaVersion", collectionInfo.Schema.GetVersion()))
+				}
+				if estimate.manifestBacked {
+					// Recovered StorageV3 segment: the element count can't be derived
+					// from the empty in-memory binlog arrays. Skip the element-count
+					// threshold so DataCoord doesn't fake-finish/block a build that the
+					// manifest-aware worker can complete.
+					skipVectorArrayThreshold = true
+					log.Info(ctx, "vector array element count unknown for manifest-backed segment, skipping element-count threshold",
+						mlog.FieldFieldID(f.GetFieldID()),
+						mlog.String("fieldName", f.GetName()),
+						mlog.String("manifestPath", segment.GetManifestPath()))
+				}
 			}
 		}
 	}

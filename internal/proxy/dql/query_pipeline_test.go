@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
@@ -33,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func testSchema() *schemapb.CollectionSchema {
@@ -835,4 +837,63 @@ func TestQueryPipelineAggregationQuotaAfterPagination(t *testing.T) {
 			require.Equal(t, []float64{1}, result.FieldsData[0].GetScalars().GetDoubleData().Data)
 		}
 	}
+}
+
+func TestQueryPipelineSharedTimestampProjection(t *testing.T) {
+	op, err := agg.NewAggregate("min", 101, "min(ts)", schemapb.DataType_Timestamptz)
+	require.NoError(t, err)
+	m, err := agg.NewAggregationFieldMap([]string{"min(ts)", "min(ts)"}, nil, []agg.LogicalAggregate{op})
+	require.NoError(t, err)
+	source := &schemapb.TimestamptzArray{Data: []int64{0, 1000000}}
+	col := &schemapb.FieldData{
+		Type:      schemapb.DataType_Timestamptz,
+		ValidData: []bool{true, false},
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_TimestamptzData{TimestamptzData: source},
+		}},
+	}
+	project := func() []*schemapb.FieldData {
+		out, err := m.Finalize([]*schemapb.FieldData{col})
+		require.NoError(t, err)
+		require.NotSame(t, out[0].GetScalars(), out[1].GetScalars())
+		out[1].FieldName = "alias"
+		// Equal field IDs and values alone do not imply a shared payload.
+		distinct := proto.Clone(col).(*schemapb.FieldData)
+		return []*schemapb.FieldData{out[0], distinct, out[1]}
+	}
+	out := project()
+	require.Equal(t, map[int]int{2: 0}, timestampAliases(out))
+	require.NoError(t, timestamptzUTC2IsoStr(out, "UTC"))
+	require.NotSame(t, out[0].GetScalars().GetStringData(), out[1].GetScalars().GetStringData())
+	require.Same(t, out[0].GetScalars().GetStringData(), out[2].GetScalars().GetStringData())
+	require.Equal(t, []string{"1970-01-01T00:00:00Z", "1970-01-01T00:00:01Z"}, out[2].GetScalars().GetStringData().Data)
+	require.Equal(t, "min(ts)", out[0].FieldName)
+	require.Equal(t, "alias", out[2].FieldName)
+	require.Equal(t, col.ValidData, out[2].ValidData)
+	require.Same(t, source, col.GetScalars().GetTimestamptzData())
+	local := project()
+	require.NoError(t, timestamptzUTC2IsoStr(local, "Asia/Shanghai"))
+	require.NotEqual(t, out[0].GetScalars().GetStringData().Data, local[0].GetScalars().GetStringData().Data)
+	extracted := project()
+	require.NoError(t, extractFieldsFromResults(extracted, "UTC", []string{common.TszYear}))
+	require.Equal(t, schemapb.DataType_Array, extracted[2].Type)
+	require.NotSame(t, extracted[0].GetScalars().GetArrayData(), extracted[1].GetScalars().GetArrayData())
+	require.Same(t, extracted[0].GetScalars().GetArrayData(), extracted[2].GetScalars().GetArrayData())
+	require.Equal(t, []int64{1970}, extracted[2].GetScalars().GetArrayData().Data[0].GetLongData().Data)
+}
+
+func TestQueryPipelineDirectAggregationLayout(t *testing.T) {
+	p, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{agg.NewAvgAggregate(101, "avg")})
+	require.NoError(t, err)
+	m, err := p.FieldMap([]string{"avg"}, nil)
+	require.NoError(t, err)
+	p.Physical[0], p.Physical[1] = p.Physical[1], p.Physical[0]
+	// Direct reduction validates at execution, before even an empty result is finalized.
+	pipe, err := NewQueryPipeline(testSchema(), typeutil.Unlimited, 0, reduce.IReduceNoOrder, nil, nil, p.Physical, m, nil, nil, nil)
+	require.NoError(t, err)
+	_, err = pipe.Execute(t.Context(), nil)
+	require.ErrorContains(t, err, "unexpected aggregate partial")
+	// Pagination must validate before changing the physical layout.
+	_, err = NewQueryPipeline(testSchema(), 1, 0, reduce.IReduceNoOrder, nil, nil, p.Physical, m, nil, nil, nil)
+	require.ErrorContains(t, err, "unexpected aggregate partial")
 }

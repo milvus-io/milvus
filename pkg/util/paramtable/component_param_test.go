@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -2879,4 +2880,119 @@ func TestLoadSequenceQueueEnabled(t *testing.T) {
 	assert.False(t, item.GetAsBool())
 	require.NoError(t, pt.Remove(item.Key))
 	assert.True(t, item.GetAsBool())
+}
+
+func TestProxyMetaCacheParams(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	var cfg proxyConfig
+	cfg.init(base)
+
+	// Verify refreshable tags on bounded MetaCache parameters.
+	cfgType := reflect.TypeOf(&cfg).Elem()
+	for _, fieldName := range []string{
+		"MetaCacheEvictionEnabled",
+		"MetaCacheMaxCollections",
+	} {
+		field, ok := cfgType.FieldByName(fieldName)
+		require.True(t, ok, fieldName)
+		assert.Equal(t, "true", field.Tag.Get("refreshable"), fieldName)
+	}
+
+	// Defaults.
+	assert.Equal(t, "proxy.metaCache.evictionEnabled", cfg.MetaCacheEvictionEnabled.Key)
+	assert.False(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
+	assert.Equal(t, "proxy.metaCache.maxCollections", cfg.MetaCacheMaxCollections.Key)
+	assert.Equal(t, int64(100000), cfg.MetaCacheMaxCollections.GetAsInt64())
+
+	// Toggle evictionEnabled dynamically.
+	require.NoError(t, base.Save(cfg.MetaCacheEvictionEnabled.Key, "true"))
+	assert.True(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
+	require.NoError(t, base.Save(cfg.MetaCacheEvictionEnabled.Key, "false"))
+	assert.False(t, cfg.MetaCacheEvictionEnabled.GetAsBool())
+
+	// maxCollections allows 0 (disabled) and rejects negatives / non-integers.
+	require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, "0"))
+	assert.Equal(t, int64(0), cfg.MetaCacheMaxCollections.GetAsInt64())
+	require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, strconv.FormatInt(500, 10)))
+	assert.Equal(t, int64(500), cfg.MetaCacheMaxCollections.GetAsInt64())
+	for _, bad := range []string{"-1", "-100", "invalid"} {
+		require.NoError(t, base.Save(cfg.MetaCacheMaxCollections.Key, bad))
+		assert.Equal(t, int64(100000), cfg.MetaCacheMaxCollections.GetAsInt64(), "maxCollections=%s", bad)
+	}
+}
+
+func TestWALReplicaReadAheadBuffer(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	cfg := &params.StreamingCfg
+	for _, tc := range []struct {
+		item *ParamItem
+		name string
+		mb   int64
+	}{
+		{&cfg.WALReplicaReadAheadBufferMemoryCapacity, "memoryCapacity", 64},
+		{&cfg.WALReplicaReadAheadBufferDiskCapacity, "diskCapacity", 16 * 1024},
+		{&cfg.WALReplicaReadAheadBufferDiskSegmentSize, "diskSegmentSize", 64},
+	} {
+		require.Equal(t, "streaming.walReplica.readAheadBuffer."+tc.name, tc.item.Key)
+		require.Equal(t, tc.mb<<20, tc.item.GetAsSize())
+		require.NoError(t, params.Save(tc.item.Key, "0"))
+		require.Zero(t, tc.item.GetAsSize())
+	}
+}
+
+func TestSnapshotInlineV3MetadataConfig(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	item := &params.DataCoordCfg.SnapshotInlineV3MetadataEnabled
+	require.False(t, item.GetAsBool())
+	require.NoError(t, params.Save("dataCoord.snapshot.inlineV3MetadataEnabled", "true"))
+	require.True(t, item.GetAsBool())
+}
+
+func TestSmallSnapshotConfigRegistrationAndRefresh(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+
+	cases := []struct {
+		item                            *ParamItem
+		key, defaultValue, updatedValue string
+	}{
+		{&params.DataCoordCfg.SnapshotEnableSmallSnapshotOptimize, "dataCoord.snapshot.enableSmallSnapshotOptimize", "false", "true"},
+		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxBytes, "dataCoord.snapshot.smallSnapshotMaxBytes", "524288", "1048576"},
+		{&params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes, "dataCoord.snapshot.smallSnapshotMaxTotalBytes", "0", "8388608"},
+		{&params.DataCoordCfg.SnapshotMaterializeOnDescribe, "dataCoord.snapshot.materializeOnDescribe", "false", "true"},
+	}
+	for _, test := range cases {
+		require.Equal(t, test.key, test.item.Key)
+		require.Equal(t, test.defaultValue, test.item.GetValue())
+		require.NoError(t, params.Save(test.key, test.updatedValue))
+		require.Equal(t, test.updatedValue, test.item.GetValue())
+	}
+}
+
+func TestSmallSnapshotByteLimitsRejectInvalidDynamicValues(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+
+	maxBytes := &params.DataCoordCfg.SnapshotSmallSnapshotMaxBytes
+	maxTotalBytes := &params.DataCoordCfg.SnapshotSmallSnapshotMaxTotalBytes
+	require.Equal(t, int64(524288), maxBytes.GetAsInt64())
+	require.Zero(t, maxTotalBytes.GetAsInt64())
+
+	for _, invalid := range []string{"invalid", "-1", "9223372036854775808"} {
+		require.NoError(t, params.Save(maxBytes.Key, invalid))
+		assert.Equal(t, int64(524288), maxBytes.GetAsInt64(), "invalid max payload size %q must use the default", invalid)
+	}
+	for _, invalid := range []string{"invalid", "-1", "9223372036854775808"} {
+		require.NoError(t, params.Save(maxTotalBytes.Key, invalid))
+		assert.Zero(t, maxTotalBytes.GetAsInt64(), "invalid logical byte budget %q must remain unlimited", invalid)
+	}
+	require.NoError(t, params.Save(maxBytes.Key, "0"))
+	assert.Zero(t, maxBytes.GetAsInt64(), "zero payload limit disables inline eligibility")
+	require.NoError(t, params.Save(maxTotalBytes.Key, "1048576"))
+	assert.Equal(t, int64(1048576), maxTotalBytes.GetAsInt64())
 }

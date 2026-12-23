@@ -70,6 +70,10 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
 		}
 		var params map[string]any
+		autoInFilter, autoSampleRows, explicitInFilter := inspectInFilterSearchParams(queryInfo, isSecondStageSearch)
+		if explicitInFilter && queryInfo.GetHints() == "" {
+			queryInfo.Hints = inFilterHint
+		}
 		if useQueryHook {
 			// use shardNum * segments num in shard to estimate total segment number
 			estSegmentNum := numSegments * int(channelNum)
@@ -137,12 +141,19 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if params != nil {
 			queryInfo.SearchParams = params[common.SearchParamKey].(string)
 		}
+		if autoInFilter {
+			updatedSearchParams, err := setAutoInFilterFlag(queryInfo.GetSearchParams(), true, autoSampleRows)
+			if err != nil {
+				return nil, err
+			}
+			queryInfo.SearchParams = updatedSearchParams
+		}
 
 		changed, err := applyStrictGroupSettings(ctx, queryInfo)
 		if err != nil {
 			return nil, err
 		}
-		if useQueryHook || useKnowhereDefaults || changed {
+		if useQueryHook || useKnowhereDefaults || changed || autoInFilter || explicitInFilter {
 			serializedExprPlan, err := proto.Marshal(&plan)
 			if err != nil {
 				log.Warn(ctx, "failed to marshal optimized plan", mlog.Err(err))

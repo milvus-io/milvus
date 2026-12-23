@@ -266,8 +266,8 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     case proto::plan::GenericValue::ValCase::kInt64Val:
                         if ((has_offset_input_ ||
                              exec_path_ != ExprExecPath::JsonStats) &&
-                            !IsInt64SafeForJsonDoubleIndex(
-                                expr_->val_.int64_val())) {
+                            JsonNumericBoundRequiresPreciseInt64Comparison(
+                                expr_->val_)) {
                             result =
                                 ExecRangeVisitorImplJsonPreciseNumeric(context);
                         } else {
@@ -275,7 +275,15 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                         }
                         break;
                     case proto::plan::GenericValue::ValCase::kFloatVal:
-                        result = ExecRangeVisitorImplJson<double>(context);
+                        if ((has_offset_input_ ||
+                             exec_path_ != ExprExecPath::JsonStats) &&
+                            JsonNumericBoundRequiresPreciseInt64Comparison(
+                                expr_->val_)) {
+                            result =
+                                ExecRangeVisitorImplJsonPreciseNumeric(context);
+                        } else {
+                            result = ExecRangeVisitorImplJson<double>(context);
+                        }
                         break;
                     case proto::plan::GenericValue::ValCase::kStringVal:
                         result = ExecRangeVisitorImplJson<std::string>(context);
@@ -389,12 +397,13 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
                 continue;
             }
 
-            auto number = data[offset].at_numeric(pointer);
-            if (number.error()) {
+            auto number = ExtractJsonNumberWithUint64DoubleFallback(
+                data[offset], pointer);
+            if (!number.has_value()) {
                 res[i] = valid_res[i] = false;
                 continue;
             }
-            auto comparison = CompareJsonNumberToBound(number.value(), bound);
+            auto comparison = CompareExtractedJsonNumberToBound(*number, bound);
             res[i] = comparison.has_value() &&
                      JsonNumberMatchesOp(*comparison, op_type);
         }
@@ -867,33 +876,31 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
 // consistent with the Tantivy index and JSON-stats paths.
 // - 'cmp' must reference 'value' (auto-typed as int64_t or double).
 // Missing path and type mismatch are UNKNOWN/NULL under JSON 3VL semantics.
-#define UnaryRangeJSONCompare(cmp)                                     \
-    do {                                                               \
-        if constexpr (std::is_same_v<GetType, int64_t>) {              \
-            auto x_num = data[offset].at_numeric(pointer);             \
-            if (x_num.error()) {                                       \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto n = x_num.value();                                    \
-            if (n.is_int64()) {                                        \
-                auto value = n.get_int64();                            \
-                res[i] = (cmp);                                        \
-            } else {                                                   \
-                auto value = n.is_uint64()                             \
-                                 ? static_cast<double>(n.get_uint64()) \
-                                 : n.get_double();                     \
-                res[i] = (cmp);                                        \
-            }                                                          \
-        } else {                                                       \
-            auto x = data[offset].template at<GetType>(pointer);       \
-            if (x.error()) {                                           \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto value = x.value();                                    \
-            res[i] = (cmp);                                            \
-        }                                                              \
+#define UnaryRangeJSONCompare(cmp)                                  \
+    do {                                                            \
+        if constexpr (std::is_same_v<GetType, int64_t>) {           \
+            auto x_num = ExtractJsonNumberWithUint64DoubleFallback( \
+                data[offset], pointer);                             \
+            if (!x_num.has_value()) {                               \
+                res[i] = valid_res[i] = false;                      \
+                break;                                              \
+            }                                                       \
+            if (x_num->is_int64) {                                  \
+                auto value = x_num->int64_val;                      \
+                res[i] = (cmp);                                     \
+            } else {                                                \
+                auto value = x_num->double_val;                     \
+                res[i] = (cmp);                                     \
+            }                                                       \
+        } else {                                                    \
+            auto x = data[offset].template at<GetType>(pointer);    \
+            if (x.error()) {                                        \
+                res[i] = valid_res[i] = false;                      \
+                break;                                              \
+            }                                                       \
+            auto value = x.value();                                 \
+            res[i] = (cmp);                                         \
+        }                                                           \
     } while (false)
 
     int processed_cursor = 0;
@@ -2069,11 +2076,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     }
 
     if (data_type == DataType::JSON &&
-        expr_->op_type_ != proto::plan::OpType::Equal &&
-        expr_->op_type_ != proto::plan::OpType::NotEqual &&
-        expr_->val_.val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val &&
-        !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
+        JsonNumericBoundRequiresPreciseInt64Comparison(expr_->val_)) {
         exec_path_ = ExprExecPath::RawData;
         return;
     }
@@ -2144,13 +2147,6 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         data_type == DataType::ARRAY
             ? expr_->column_.element_type_
             : (field_type_ == DataType::JSON ? value_type_ : data_type);
-    if (data_type == DataType::JSON &&
-        expr_->val_.val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val &&
-        !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
-    }
     if (is_pattern && SelectAndCreateIndexReader(req) &&
         ngram_reader_->CanHandle(GetValueFromProto<std::string>(expr_->val_),
                                  ToIndexPatternOp(expr_->op_type_))) {

@@ -50,8 +50,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
-	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -214,24 +214,40 @@ type Task struct {
 }
 
 type CopySegmentSnapshotCache struct {
-	mu   sync.Mutex
-	data *snapshotstorage.SnapshotData
+	mu             sync.Mutex
+	data           *snapshotstorage.SnapshotData
+	inlineSegments map[int64]*datapb.SnapshotSegmentMeta
+	foreignConfig  *indexpb.StorageConfig
+}
+
+// NewCopySegmentSnapshotCache seeds a copy job cache with an already-loaded
+// internal snapshot so the job's first task does not reread manifest metadata.
+func NewCopySegmentSnapshotCache(data *snapshotstorage.SnapshotData) *CopySegmentSnapshotCache {
+	if data == nil {
+		return &CopySegmentSnapshotCache{}
+	}
+	return &CopySegmentSnapshotCache{
+		data:           data,
+		inlineSegments: data.InlineV3Segments(),
+	}
 }
 
 func (c *CopySegmentSnapshotCache) load(
-	loader func() (*snapshotstorage.SnapshotData, error),
-) (*snapshotstorage.SnapshotData, error) {
+	loader func() (*snapshotstorage.SnapshotData, *indexpb.StorageConfig, error),
+) (*snapshotstorage.SnapshotData, map[int64]*datapb.SnapshotSegmentMeta, *indexpb.StorageConfig, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.data != nil {
-		return c.data, nil
+	if c.data == nil {
+		data, config, err := loader()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		c.data, c.foreignConfig = data, config
 	}
-	data, err := loader()
-	if err != nil {
-		return nil, err
+	if c.inlineSegments == nil {
+		c.inlineSegments = c.data.InlineV3Segments()
 	}
-	c.data = data
-	return data, nil
+	return c.data, c.inlineSegments, c.foreignConfig, nil
 }
 
 // ===========================================================================================
@@ -876,7 +892,7 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		)
 	}
 
-	snapshotData, err := loadCopySnapshot(ctx, job, t.SnapshotMeta, t.Meta.ReadManifestIndexesWithIO)
+	snapshotData, inlineSegments, foreignConfig, err := loadCopySnapshotWithSegments(ctx, job, t.SnapshotMeta, t.Meta.ReadManifestIndexesWithIO, t.Meta.ReadManifestSnapshotMetaWithIO)
 	if err != nil {
 		mlog.Error(context.TODO(), "failed to read snapshot data for copy segment task",
 			append(WrapCopySegmentTaskLog(task), mlog.Err(err))...)
@@ -923,9 +939,14 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		targetCollection = t.Meta.GetCollection(job.GetCollectionId())
 	}
 	preparedSources := make([]*datapb.CopySegmentSource, len(idMappings))
-	manifestIndexesByMapping := make([][]packed.ManifestIndexInfo, len(idMappings))
+	manifestMeta := make([]packed.ManifestSnapshotMeta, len(idMappings))
+	readPaths := make([]string, len(idMappings))
 	manifestReadMappings := make([]int, 0, len(idMappings))
 	anyRecomputeStats := false
+	needsStats := func(segmentID int64) bool {
+		meta := inlineSegments[segmentID]
+		return len(meta.GetTextIndexBuildIds()) > 0 || len(meta.GetJsonKeyIndexBuildIds()) > 0
+	}
 	for i, mapping := range idMappings {
 		sourceSegID := mapping.GetSourceSegmentId()
 		sourceSegDesc, ok := sourceSegmentMap[sourceSegID]
@@ -963,31 +984,52 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		}
 		preparedSources[i] = source
 
-		snapshotCarriesIndexFiles := len(source.GetIndexFiles()) > 0
-		manifestKnownEmpty := source.ManifestHasIndex != nil && !source.GetManifestHasIndex()
-		if !snapshotCarriesIndexFiles && !manifestKnownEmpty && !job.GetExternal() &&
-			source.GetStorageVersion() >= storage.StorageV3 && source.GetManifestPath() != "" {
+		// Legacy external exports copied only indexes explicitly listed in Avro.
+		// Inline exports also copy live index files from the pinned manifest unless
+		// IndexFilesFromManifest already resolved deferred manifest indexes by BuildIDs.
+		needIndexes := !snapshotData.IndexFilesFromManifest && len(source.IndexFiles) == 0 && (source.ManifestHasIndex == nil || source.GetManifestHasIndex()) &&
+			(!job.GetExternal() || inlineSegments[sourceSegID] != nil)
+		needStats := needsStats(sourceSegID)
+		if needStats {
+			if cached, ok := snapshotData.ResolvedManifestStats[sourceSegID]; ok {
+				manifestMeta[i] = cached
+				needStats = false
+			}
+		}
+		if (needIndexes || needStats) && source.GetStorageVersion() >= storage.StorageV3 && source.GetManifestPath() != "" {
 			manifestReadMappings = append(manifestReadMappings, i)
 		}
 	}
 
-	snapshotIndexIDs := make(map[int64]struct{}, len(snapshotData.Indexes))
-	for _, index := range snapshotData.Indexes {
-		if index != nil && !indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(sourceSchema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
-			snapshotIndexIDs[index.GetIndexID()] = struct{}{}
-		}
+	manifestConfig := storageConfig
+	if job.GetExternal() {
+		manifestConfig = foreignConfig
 	}
 	if len(manifestReadMappings) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if job.GetExternal() && manifestConfig == nil {
+			return nil, merr.WrapErrServiceInternalMsg("external restore job %d has no source storage config", job.GetJobId())
+		}
 		io := packed.NewManifestIOContext(min(len(manifestReadMappings), meta.SegmentIndexManifestReadConcurrency()))
 		err := meta.RunManifestBatch(ctx, len(manifestReadMappings), func(ctx context.Context, i int, complete func(error)) error {
 			mappingIndex := manifestReadMappings[i]
 			source := preparedSources[mappingIndex]
-			return t.Meta.SubmitManifestIndexRead(ctx, io, source.GetManifestPath(), storageConfig, func(entries []packed.ManifestIndexInfo, err error) {
-				manifestIndexesByMapping[mappingIndex] = entries
-				complete(merr.Wrapf(err, "failed to load source index metadata from manifest for segment %d", source.GetSegmentId()))
+			readPath, err := snapshotstorage.SnapshotManifestReadPath(source.GetManifestPath(), foreignConfig)
+			if err != nil {
+				return err
+			}
+			readPaths[mappingIndex] = readPath
+			onRead := func(inventory packed.ManifestSnapshotMeta, err error) {
+				manifestMeta[mappingIndex] = inventory
+				complete(merr.Wrapf(err, "load snapshot manifest for segment %d", source.GetSegmentId()))
+			}
+			if needsStats(source.GetSegmentId()) {
+				return t.Meta.SubmitManifestSnapshotMetaRead(ctx, io, readPath, manifestConfig, onRead)
+			}
+			return t.Meta.SubmitManifestIndexRead(ctx, io, readPath, manifestConfig, func(entries []packed.ManifestIndexInfo, err error) {
+				onRead(packed.ManifestSnapshotMeta{Indexes: entries}, err)
 			})
 		})
 		io.Close()
@@ -996,12 +1038,12 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		}
 	}
 
+	var liveIndexes map[int64]*indexpb.IndexInfo
 	for i, mapping := range idMappings {
 		sourceSegID := mapping.GetSourceSegmentId()
 		targetSegID := mapping.GetTargetSegmentId()
 		partitionID := mapping.GetPartitionId()
 
-		sourceSegDesc := sourceSegmentMap[sourceSegID]
 		source := preparedSources[i]
 		// WHICH INDEX FILES TO COPY: the snapshot's own index metadata wins.
 		// SegmentDescription.IndexFiles is the snapshot's capture of the etcd
@@ -1016,19 +1058,32 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		// captured marker as proof of an empty index section or enumerates and
 		// retracts inherited entries itself; DataCoord does not need to ship a
 		// second advisory list of the same IDs.
-		if !snapshotCarriesIndexFiles {
-			for _, manifestIndex := range manifestIndexesByMapping[i] {
-				if _, exists := snapshotIndexIDs[manifestIndex.IndexID]; !exists {
-					continue
+		if !snapshotData.IndexFilesFromManifest && !snapshotCarriesIndexFiles && (source.ManifestHasIndex == nil || source.GetManifestHasIndex()) {
+			if liveIndexes == nil {
+				liveIndexes = snapshotformat.LiveSnapshotIndexes(sourceSchema, snapshotData.Indexes)
+			}
+			if inlineSegments[sourceSegID] != nil {
+				files, err := snapshotformat.SelectManifestIndexFiles(manifestConfig.GetRootPath(), readPaths[i],
+					source.GetCollectionId(), sourceSegmentMap[sourceSegID], manifestMeta[i].Indexes, liveIndexes, nil)
+				if err != nil {
+					return nil, err
 				}
-				info, ok := meta.ManifestIndexFilePathInfoForSegment(storageConfig.GetRootPath(), &datapb.SegmentInfo{
-					ID: source.GetSegmentId(), CollectionID: source.GetCollectionId(), PartitionID: source.GetPartitionId(),
-					ManifestPath: source.GetManifestPath(),
-				}, manifestIndex)
-				if !ok {
-					return nil, merr.WrapErrServiceInternalMsg("invalid source index metadata in manifest for segment %d", source.GetSegmentId())
+				source.IndexFiles = files
+			} else {
+				// Legacy Avro snapshots can still reference build-rooted indexes.
+				for _, manifestIndex := range manifestMeta[i].Indexes {
+					if liveIndexes[manifestIndex.IndexID] == nil {
+						continue
+					}
+					info, ok := meta.ManifestIndexFilePathInfoForSegment(manifestConfig.GetRootPath(), &datapb.SegmentInfo{
+						ID: source.GetSegmentId(), CollectionID: source.GetCollectionId(), PartitionID: source.GetPartitionId(),
+						ManifestPath: readPaths[i],
+					}, manifestIndex)
+					if !ok {
+						return nil, merr.WrapErrDataIntegrityMsg("invalid source index metadata in manifest for segment %d", source.GetSegmentId())
+					}
+					source.IndexFiles = append(source.IndexFiles, info)
 				}
-				source.IndexFiles = append(source.IndexFiles, info)
 			}
 		}
 		// The target index definition remains live. Its inspector can build a
@@ -1037,6 +1092,11 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 		source.IndexFiles = lo.Filter(source.GetIndexFiles(), func(index *indexpb.IndexFilePathInfo, _ int) bool {
 			return !hasLegacyRowDomain(index)
 		})
+		if needsStats(sourceSegID) {
+			if err := resolveSnapshotStats(source, manifestMeta[i]); err != nil {
+				return nil, err
+			}
+		}
 		sources = append(sources, source)
 
 		// Collect all unique source build IDs from index files and allocate new ones
@@ -1058,14 +1118,14 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 				return nil, err
 			}
 		}
-		for _, textIndex := range sourceSegDesc.GetTextIndexFiles() {
+		for _, textIndex := range source.GetTextIndexFiles() {
 			if textIndex.GetBuildID() != 0 {
 				if err := allocNewBuildID(textIndex.GetBuildID()); err != nil {
 					return nil, err
 				}
 			}
 		}
-		for _, jsonKeyIndex := range sourceSegDesc.GetJsonKeyIndexFiles() {
+		for _, jsonKeyIndex := range source.GetJsonKeyIndexFiles() {
 			if jsonKeyIndex.GetBuildID() != 0 {
 				if err := allocNewBuildID(jsonKeyIndex.GetBuildID()); err != nil {
 					return nil, err
@@ -1133,6 +1193,18 @@ func hasLegacyRowDomain(index *indexpb.IndexFilePathInfo) bool {
 	})
 }
 
+// The snapshot selects fields and owns their catalog build IDs. A prior restore
+// may have assigned new IDs while keeping the original native stats metadata.
+func resolveSnapshotStats(source *datapb.CopySegmentSource, inventory packed.ManifestSnapshotMeta) error {
+	segment := &datapb.SegmentDescription{
+		SegmentId: source.GetSegmentId(), TextIndexFiles: source.GetTextIndexFiles(), JsonKeyIndexFiles: source.GetJsonKeyIndexFiles(),
+	}
+	if err := snapshotformat.PopulateInlineSegmentManifestStats(segment, inventory.TextIndexStats, inventory.JSONKeyStats); err != nil {
+		return err
+	}
+	source.TextIndexFiles, source.JsonKeyIndexFiles = segment.TextIndexFiles, segment.JsonKeyIndexFiles
+	return nil
+}
 func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.SnapshotLayout) (string, error) {
 	root, found := snapshotstorage.DeriveSnapshotRootPath(snapshotS3Location)
 	if !found {
@@ -2394,16 +2466,24 @@ func syncJSONKeyIndexes(ctx context.Context, result *datapb.CopySegmentResult,
 	return nil
 }
 
-func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader) (*snapshotstorage.SnapshotData, error) {
+func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource,
+	readManifestIndexes snapshotstorage.ManifestIndexReader, readManifestMeta snapshotstorage.ManifestSnapshotMetaReader,
+) (*snapshotstorage.SnapshotData, error) {
+	data, _, _, err := loadCopySnapshotWithSegments(ctx, job, snapshots, readManifestIndexes, readManifestMeta)
+	return data, err
+}
+
+func loadCopySnapshotWithSegments(ctx context.Context, job CopySegmentJob, snapshots SnapshotSource, readManifestIndexes snapshotstorage.ManifestIndexReader, readManifestMeta snapshotstorage.ManifestSnapshotMetaReader) (*snapshotstorage.SnapshotData, map[int64]*datapb.SnapshotSegmentMeta, *indexpb.StorageConfig, error) {
 	concreteJob, ok := job.(*Job)
 	if !ok || concreteJob.SnapshotCache == nil {
-		return nil, merr.WrapErrServiceInternalMsg(
+		return nil, nil, nil, merr.WrapErrServiceInternalMsg(
 			"copy segment job %d has no snapshot cache",
 			job.GetJobId(),
 		)
 	}
-	return concreteJob.SnapshotCache.load(func() (*snapshotstorage.SnapshotData, error) {
+	return concreteJob.SnapshotCache.load(func() (*snapshotstorage.SnapshotData, *indexpb.StorageConfig, error) {
 		var loaded *snapshotstorage.SnapshotData
+		var config *indexpb.StorageConfig
 		var err error
 		if job.GetExternal() {
 			resolved, resolveErr := snapshotstorage.ResolveForeignStorage(
@@ -2414,8 +2494,9 @@ func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots Snapsho
 				job.GetExternalSpec(),
 			)
 			if resolveErr != nil {
-				return nil, resolveErr
+				return nil, nil, resolveErr
 			}
+			config = resolved.ForeignStorageConfig
 			loaded, err = snapshots.ReadExternalSnapshotDataWithChunkManager(
 				ctx,
 				resolved.ForeignCM,
@@ -2423,26 +2504,26 @@ func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots Snapsho
 				true,
 			)
 			if err == nil {
-				err = snapshotstorage.ResolveSnapshotIndexFiles(ctx, loaded, resolved.ForeignStorageConfig, readManifestIndexes)
+				err = snapshotstorage.ResolveSnapshotIndexFilesWithStats(ctx, loaded, resolved.ForeignStorageConfig, readManifestIndexes, readManifestMeta)
 			}
 		} else {
 			loaded, err = snapshots.ReadSnapshotData(ctx, job.GetSourceCollectionId(), job.GetSnapshotName(), true)
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if expected := job.GetSnapshotFingerprint(); expected != "" {
 			matched, fingerprintErr := snapshotstorage.VerifySnapshotFingerprint(loaded, expected)
 			if fingerprintErr != nil {
-				return nil, fingerprintErr
+				return nil, nil, fingerprintErr
 			}
 			if !matched {
-				return nil, merr.WrapErrDataIntegrityMsg("external snapshot changed after restore job creation")
+				return nil, nil, merr.WrapErrDataIntegrityMsg("external snapshot changed after restore job creation")
 			}
 			if snapshotstorage.IsLegacySnapshotFingerprint(expected) {
 				loaded = snapshotstorage.StripSegmentStats(loaded)
 			}
 		}
-		return loaded, nil
+		return loaded, config, nil
 	})
 }

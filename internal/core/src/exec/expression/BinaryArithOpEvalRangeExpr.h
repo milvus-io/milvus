@@ -16,10 +16,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <vector>
 #include <fmt/core.h>
 
 #include "common/EasyAssert.h"
@@ -70,6 +72,55 @@ safe_div(T a, U b) {
         }
     }
     return a / b;
+}
+
+template <typename V>
+inline bool
+TryConvertToInt64ForBitwise(V value, int64_t& out) {
+    if constexpr (std::is_floating_point_v<V>) {
+        // -2^63 (-0x1p63) is exact INT64_MIN in IEEE-754 double, whereas +2^63
+        // (+0x1p63) exceeds INT64_MAX (double(INT64_MAX) rounds up to +2^63).
+        constexpr double kMinInt64AsDouble = -9223372036854775808.0;
+        constexpr double kMaxInt64ExclusiveAsDouble = 9223372036854775808.0;
+        const double d = static_cast<double>(value);
+        if (!std::isfinite(d) || d < kMinInt64AsDouble ||
+            d >= kMaxInt64ExclusiveAsDouble) {
+            return false;
+        }
+        out = static_cast<int64_t>(d);
+        return true;
+    } else {
+        out = static_cast<int64_t>(value);
+        return true;
+    }
+}
+
+template <proto::plan::ArithOpType arith_op, typename T, typename U>
+inline std::optional<int64_t>
+SafeEvalInt64BitwiseOrMod(T lhs, U rhs) {
+    int64_t lhs_i64 = 0;
+    int64_t rhs_i64 = 0;
+    if (!TryConvertToInt64ForBitwise(lhs, lhs_i64) ||
+        !TryConvertToInt64ForBitwise(rhs, rhs_i64)) {
+        return std::nullopt;
+    }
+    if constexpr (arith_op == proto::plan::ArithOpType::Mod) {
+        return safe_mod(lhs_i64, rhs_i64);
+    } else if constexpr (arith_op == proto::plan::ArithOpType::BitAnd) {
+        return lhs_i64 & rhs_i64;
+    } else if constexpr (arith_op == proto::plan::ArithOpType::BitOr) {
+        return lhs_i64 | rhs_i64;
+    } else if constexpr (arith_op == proto::plan::ArithOpType::BitXor) {
+        return lhs_i64 ^ rhs_i64;
+    } else if constexpr (arith_op == proto::plan::ArithOpType::Shl) {
+        return lhs_i64 << rhs_i64;
+    } else if constexpr (arith_op == proto::plan::ArithOpType::Shr) {
+        return lhs_i64 >> rhs_i64;
+    } else {
+        ThrowInfo(UnexpectedError,
+                  fmt::format("unsupported arith type:{} for bitwise/mod op",
+                              arith_op));
+    }
 }
 
 template <proto::plan::OpType cmp_op>
@@ -203,29 +254,20 @@ struct ArithOpElementFunc {
                                          proto::plan::ArithOpType::Div) {
                         res[i] = safe_div(src[offset], right_operand) == val;
                     } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] = safe_mod(long(src[offset]),
-                                          long(right_operand)) == val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitAnd) {
-                        res[i] =
-                            (long(src[offset]) & long(right_operand)) == val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitOr) {
-                        res[i] =
-                            (long(src[offset]) | long(right_operand)) == val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitXor) {
-                        res[i] =
-                            (long(src[offset]) ^ long(right_operand)) == val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shl) {
-                        res[i] =
-                            (long(src[offset]) << long(right_operand)) == val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shr) {
-                        res[i] =
-                            (long(src[offset]) >> long(right_operand)) == val;
+                                             proto::plan::ArithOpType::Mod ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitAnd ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitOr ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitXor ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shl ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shr) {
+                        auto v = SafeEvalInt64BitwiseOrMod<arith_op>(
+                            src[offset], right_operand);
+                        res[i] = v.has_value() && (*v == val);
                     } else {
                         ThrowInfo(UnexpectedError,
                                   fmt::format("unsupported arith type:{} for "
@@ -245,29 +287,20 @@ struct ArithOpElementFunc {
                                          proto::plan::ArithOpType::Div) {
                         res[i] = safe_div(src[offset], right_operand) != val;
                     } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] = safe_mod(long(src[offset]),
-                                          long(right_operand)) != val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitAnd) {
-                        res[i] =
-                            (long(src[offset]) & long(right_operand)) != val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitOr) {
-                        res[i] =
-                            (long(src[offset]) | long(right_operand)) != val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitXor) {
-                        res[i] =
-                            (long(src[offset]) ^ long(right_operand)) != val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shl) {
-                        res[i] =
-                            (long(src[offset]) << long(right_operand)) != val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shr) {
-                        res[i] =
-                            (long(src[offset]) >> long(right_operand)) != val;
+                                             proto::plan::ArithOpType::Mod ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitAnd ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitOr ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitXor ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shl ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shr) {
+                        auto v = SafeEvalInt64BitwiseOrMod<arith_op>(
+                            src[offset], right_operand);
+                        res[i] = v.has_value() && (*v != val);
                     } else {
                         ThrowInfo(UnexpectedError,
                                   fmt::format("unsupported arith type:{} for "
@@ -288,29 +321,20 @@ struct ArithOpElementFunc {
                                          proto::plan::ArithOpType::Div) {
                         res[i] = safe_div(src[offset], right_operand) > val;
                     } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] = safe_mod(long(src[offset]),
-                                          long(right_operand)) > val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitAnd) {
-                        res[i] =
-                            (long(src[offset]) & long(right_operand)) > val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitOr) {
-                        res[i] =
-                            (long(src[offset]) | long(right_operand)) > val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitXor) {
-                        res[i] =
-                            (long(src[offset]) ^ long(right_operand)) > val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shl) {
-                        res[i] =
-                            (long(src[offset]) << long(right_operand)) > val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shr) {
-                        res[i] =
-                            (long(src[offset]) >> long(right_operand)) > val;
+                                             proto::plan::ArithOpType::Mod ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitAnd ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitOr ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitXor ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shl ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shr) {
+                        auto v = SafeEvalInt64BitwiseOrMod<arith_op>(
+                            src[offset], right_operand);
+                        res[i] = v.has_value() && (*v > val);
                     } else {
                         ThrowInfo(UnexpectedError,
                                   fmt::format("unsupported arith type:{} for "
@@ -331,29 +355,20 @@ struct ArithOpElementFunc {
                                          proto::plan::ArithOpType::Div) {
                         res[i] = safe_div(src[offset], right_operand) >= val;
                     } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] = safe_mod(long(src[offset]),
-                                          long(right_operand)) >= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitAnd) {
-                        res[i] =
-                            (long(src[offset]) & long(right_operand)) >= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitOr) {
-                        res[i] =
-                            (long(src[offset]) | long(right_operand)) >= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitXor) {
-                        res[i] =
-                            (long(src[offset]) ^ long(right_operand)) >= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shl) {
-                        res[i] =
-                            (long(src[offset]) << long(right_operand)) >= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shr) {
-                        res[i] =
-                            (long(src[offset]) >> long(right_operand)) >= val;
+                                             proto::plan::ArithOpType::Mod ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitAnd ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitOr ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitXor ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shl ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shr) {
+                        auto v = SafeEvalInt64BitwiseOrMod<arith_op>(
+                            src[offset], right_operand);
+                        res[i] = v.has_value() && (*v >= val);
                     } else {
                         ThrowInfo(UnexpectedError,
                                   fmt::format("unsupported arith type:{} for "
@@ -373,29 +388,20 @@ struct ArithOpElementFunc {
                                          proto::plan::ArithOpType::Div) {
                         res[i] = safe_div(src[offset], right_operand) < val;
                     } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] = safe_mod(long(src[offset]),
-                                          long(right_operand)) < val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitAnd) {
-                        res[i] =
-                            (long(src[offset]) & long(right_operand)) < val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitOr) {
-                        res[i] =
-                            (long(src[offset]) | long(right_operand)) < val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitXor) {
-                        res[i] =
-                            (long(src[offset]) ^ long(right_operand)) < val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shl) {
-                        res[i] =
-                            (long(src[offset]) << long(right_operand)) < val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shr) {
-                        res[i] =
-                            (long(src[offset]) >> long(right_operand)) < val;
+                                             proto::plan::ArithOpType::Mod ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitAnd ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitOr ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitXor ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shl ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shr) {
+                        auto v = SafeEvalInt64BitwiseOrMod<arith_op>(
+                            src[offset], right_operand);
+                        res[i] = v.has_value() && (*v < val);
                     } else {
                         ThrowInfo(UnexpectedError,
                                   fmt::format("unsupported arith type:{} for "
@@ -415,29 +421,20 @@ struct ArithOpElementFunc {
                                          proto::plan::ArithOpType::Div) {
                         res[i] = safe_div(src[offset], right_operand) <= val;
                     } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Mod) {
-                        res[i] = safe_mod(long(src[offset]),
-                                          long(right_operand)) <= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitAnd) {
-                        res[i] =
-                            (long(src[offset]) & long(right_operand)) <= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitOr) {
-                        res[i] =
-                            (long(src[offset]) | long(right_operand)) <= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::BitXor) {
-                        res[i] =
-                            (long(src[offset]) ^ long(right_operand)) <= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shl) {
-                        res[i] =
-                            (long(src[offset]) << long(right_operand)) <= val;
-                    } else if constexpr (arith_op ==
-                                         proto::plan::ArithOpType::Shr) {
-                        res[i] =
-                            (long(src[offset]) >> long(right_operand)) <= val;
+                                             proto::plan::ArithOpType::Mod ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitAnd ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitOr ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::BitXor ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shl ||
+                                         arith_op ==
+                                             proto::plan::ArithOpType::Shr) {
+                        auto v = SafeEvalInt64BitwiseOrMod<arith_op>(
+                            src[offset], right_operand);
+                        res[i] = v.has_value() && (*v <= val);
                     } else {
                         ThrowInfo(UnexpectedError,
                                   fmt::format("unsupported arith type:{} for "
@@ -502,47 +499,34 @@ struct ArithOpIndexFunc {
         }
 
         TargetBitmap res(size);
-        for (size_t i = 0; i < size; ++i) {
-            auto offset = i;
-            if constexpr (filter_type == FilterType::random) {
-                offset = (offsets) ? offsets[i] : i;
-            }
-            auto raw = index->Lookup(offset);
-            if (!raw.has_value()) {
-                res[i] = false;
-                continue;
-            }
+        auto evaluate = [&](size_t i, T raw) {
             if constexpr (cmp_op == proto::plan::OpType::Equal) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) == val;
+                    res[i] = (raw + right_operand) == val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) == val;
+                    res[i] = (raw - right_operand) == val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) == val;
+                    res[i] = (raw * right_operand) == val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) == val;
+                    res[i] = safe_div(raw, right_operand) == val;
                 } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] =
-                        safe_mod(long(raw.value()), long(right_operand)) == val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitAnd) {
-                    res[i] = (long(raw.value()) & long(right_operand)) == val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitOr) {
-                    res[i] = (long(raw.value()) | long(right_operand)) == val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitXor) {
-                    res[i] = (long(raw.value()) ^ long(right_operand)) == val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shl) {
-                    res[i] = (long(raw.value()) << long(right_operand)) == val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shr) {
-                    res[i] = (long(raw.value()) >> long(right_operand)) == val;
+                                         proto::plan::ArithOpType::Mod ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitAnd ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitOr ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitXor ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shl ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shr) {
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
+                    res[i] = v.has_value() && (*v == val);
                 } else {
                     ThrowInfo(
                         UnexpectedError,
@@ -552,35 +536,31 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::NotEqual) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) != val;
+                    res[i] = (raw + right_operand) != val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) != val;
+                    res[i] = (raw - right_operand) != val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) != val;
+                    res[i] = (raw * right_operand) != val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) != val;
+                    res[i] = safe_div(raw, right_operand) != val;
                 } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] =
-                        safe_mod(long(raw.value()), long(right_operand)) != val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitAnd) {
-                    res[i] = (long(raw.value()) & long(right_operand)) != val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitOr) {
-                    res[i] = (long(raw.value()) | long(right_operand)) != val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitXor) {
-                    res[i] = (long(raw.value()) ^ long(right_operand)) != val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shl) {
-                    res[i] = (long(raw.value()) << long(right_operand)) != val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shr) {
-                    res[i] = (long(raw.value()) >> long(right_operand)) != val;
+                                         proto::plan::ArithOpType::Mod ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitAnd ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitOr ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitXor ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shl ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shr) {
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
+                    res[i] = v.has_value() && (*v != val);
                 } else {
                     ThrowInfo(
                         UnexpectedError,
@@ -590,35 +570,31 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::GreaterThan) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) > val;
+                    res[i] = (raw + right_operand) > val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) > val;
+                    res[i] = (raw - right_operand) > val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) > val;
+                    res[i] = (raw * right_operand) > val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) > val;
+                    res[i] = safe_div(raw, right_operand) > val;
                 } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] =
-                        safe_mod(long(raw.value()), long(right_operand)) > val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitAnd) {
-                    res[i] = (long(raw.value()) & long(right_operand)) > val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitOr) {
-                    res[i] = (long(raw.value()) | long(right_operand)) > val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitXor) {
-                    res[i] = (long(raw.value()) ^ long(right_operand)) > val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shl) {
-                    res[i] = (long(raw.value()) << long(right_operand)) > val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shr) {
-                    res[i] = (long(raw.value()) >> long(right_operand)) > val;
+                                         proto::plan::ArithOpType::Mod ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitAnd ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitOr ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitXor ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shl ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shr) {
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
+                    res[i] = v.has_value() && (*v > val);
                 } else {
                     ThrowInfo(
                         UnexpectedError,
@@ -628,35 +604,31 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::GreaterEqual) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) >= val;
+                    res[i] = (raw + right_operand) >= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) >= val;
+                    res[i] = (raw - right_operand) >= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) >= val;
+                    res[i] = (raw * right_operand) >= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) >= val;
+                    res[i] = safe_div(raw, right_operand) >= val;
                 } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] =
-                        safe_mod(long(raw.value()), long(right_operand)) >= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitAnd) {
-                    res[i] = (long(raw.value()) & long(right_operand)) >= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitOr) {
-                    res[i] = (long(raw.value()) | long(right_operand)) >= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitXor) {
-                    res[i] = (long(raw.value()) ^ long(right_operand)) >= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shl) {
-                    res[i] = (long(raw.value()) << long(right_operand)) >= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shr) {
-                    res[i] = (long(raw.value()) >> long(right_operand)) >= val;
+                                         proto::plan::ArithOpType::Mod ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitAnd ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitOr ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitXor ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shl ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shr) {
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
+                    res[i] = v.has_value() && (*v >= val);
                 } else {
                     ThrowInfo(
                         UnexpectedError,
@@ -666,35 +638,31 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::LessThan) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) < val;
+                    res[i] = (raw + right_operand) < val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) < val;
+                    res[i] = (raw - right_operand) < val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) < val;
+                    res[i] = (raw * right_operand) < val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) < val;
+                    res[i] = safe_div(raw, right_operand) < val;
                 } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] =
-                        safe_mod(long(raw.value()), long(right_operand)) < val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitAnd) {
-                    res[i] = (long(raw.value()) & long(right_operand)) < val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitOr) {
-                    res[i] = (long(raw.value()) | long(right_operand)) < val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitXor) {
-                    res[i] = (long(raw.value()) ^ long(right_operand)) < val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shl) {
-                    res[i] = (long(raw.value()) << long(right_operand)) < val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shr) {
-                    res[i] = (long(raw.value()) >> long(right_operand)) < val;
+                                         proto::plan::ArithOpType::Mod ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitAnd ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitOr ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitXor ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shl ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shr) {
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
+                    res[i] = v.has_value() && (*v < val);
                 } else {
                     ThrowInfo(
                         UnexpectedError,
@@ -704,35 +672,31 @@ struct ArithOpIndexFunc {
                 }
             } else if constexpr (cmp_op == proto::plan::OpType::LessEqual) {
                 if constexpr (arith_op == proto::plan::ArithOpType::Add) {
-                    res[i] = (raw.value() + right_operand) <= val;
+                    res[i] = (raw + right_operand) <= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Sub) {
-                    res[i] = (raw.value() - right_operand) <= val;
+                    res[i] = (raw - right_operand) <= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mul) {
-                    res[i] = (raw.value() * right_operand) <= val;
+                    res[i] = (raw * right_operand) <= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = safe_div(raw.value(), right_operand) <= val;
+                    res[i] = safe_div(raw, right_operand) <= val;
                 } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Mod) {
-                    res[i] =
-                        safe_mod(long(raw.value()), long(right_operand)) <= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitAnd) {
-                    res[i] = (long(raw.value()) & long(right_operand)) <= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitOr) {
-                    res[i] = (long(raw.value()) | long(right_operand)) <= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::BitXor) {
-                    res[i] = (long(raw.value()) ^ long(right_operand)) <= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shl) {
-                    res[i] = (long(raw.value()) << long(right_operand)) <= val;
-                } else if constexpr (arith_op ==
-                                     proto::plan::ArithOpType::Shr) {
-                    res[i] = (long(raw.value()) >> long(right_operand)) <= val;
+                                         proto::plan::ArithOpType::Mod ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitAnd ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitOr ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::BitXor ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shl ||
+                                     arith_op ==
+                                         proto::plan::ArithOpType::Shr) {
+                    auto v =
+                        SafeEvalInt64BitwiseOrMod<arith_op>(raw, right_operand);
+                    res[i] = v.has_value() && (*v <= val);
                 } else {
                     ThrowInfo(
                         UnexpectedError,
@@ -741,6 +705,25 @@ struct ArithOpIndexFunc {
                             arith_op));
                 }
             }
+        };
+
+        // Gather lets a blocked index pin each run once. Bound the offset
+        // scratch even when the caller evaluates the entire segment.
+        constexpr size_t kBatchRows = 128 * 1024;
+        std::vector<int64_t> rows(std::min(size, kBatchRows));
+        for (size_t begin = 0; begin < size; begin += rows.size()) {
+            const size_t count = std::min(rows.size(), size - begin);
+            for (size_t i = 0; i < count; ++i) {
+                rows[i] = filter_type == FilterType::random && offsets
+                              ? offsets[begin + i]
+                              : static_cast<int64_t>(begin + i);
+            }
+            index->Gather(
+                rows.data(), count, [&](int64_t i, const T* value, bool valid) {
+                    if (valid) {
+                        evaluate(begin + i, *value);
+                    }
+                });
         }
         return res;
     }
@@ -788,6 +771,11 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
         // JSON, ARRAY and VECTOR_ARRAY types cannot use index for arith ops.
         if (data_type == DataType::JSON || data_type == DataType::ARRAY ||
             data_type == DataType::VECTOR_ARRAY) {
+            exec_path_ = ExprExecPath::RawData;
+            return;
+        }
+
+        if (segment_->PreferRawColumnForValueLookup(field_id_, data_type)) {
             exec_path_ = ExprExecPath::RawData;
             return;
         }

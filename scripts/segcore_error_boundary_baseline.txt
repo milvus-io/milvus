@@ -175,6 +175,8 @@ arrow	internal/core/src/storage/Util.cpp
 arrow	internal/core/src/storage/Util.h
 milvus_storage	internal/core/src/clustering/analyze_c.cpp
 milvus_storage	internal/core/src/common/Schema.cpp
+milvus_storage	internal/core/src/common/StorageTrace.cpp
+milvus_storage	internal/core/src/common/StorageTrace.h
 milvus_storage	internal/core/src/grep/SegmentGrep.cpp
 milvus_storage	internal/core/src/indexbuilder/BuildSession.cpp
 milvus_storage	internal/core/src/indexbuilder/index_c.cpp

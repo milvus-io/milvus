@@ -286,21 +286,6 @@ func (reducer *GroupAggReducer) validatePartialAggregationResults(results []*Par
 	return nil
 }
 
-func (reducer *GroupAggReducer) mergeValues(ctx context.Context, results []*PartialAggregationResult) (*PartialAggregationResult, error) {
-	layout, err := reducer.layout()
-	if err != nil {
-		return nil, err
-	}
-	if len(results) == 1 && !layout.retainAll {
-		return results[0], nil
-	}
-	buffer := reducer.NewBuffer()
-	if err := buffer.merge(ctx, results, layout.core); err != nil {
-		return nil, err
-	}
-	return buffer.result(nil)
-}
-
 type aggregateFieldMetadata struct {
 	fieldID int64
 	name    string
@@ -334,20 +319,12 @@ func (buffer *GroupAggBuffer) Merge(ctx context.Context, results []*PartialAggre
 	if err != nil {
 		return err
 	}
-	return buffer.merge(ctx, results, layout.core)
-}
-
-func (buffer *GroupAggBuffer) merge(ctx context.Context, results []*PartialAggregationResult, core *Core) error {
-	layout, err := buffer.reducer.layout()
-	if err != nil {
-		return err
-	}
 	if err := ctx.Err(); err != nil {
 		return merr.Wrap(err, "aggregate reduce canceled")
 	}
 	keyCount := len(buffer.reducer.groupByFieldIds)
 	if buffer.exec == nil {
-		buffer.exec, err = core.executor(layout.columnTypes[keyCount:], false)
+		buffer.exec, err = layout.core.executor(layout.columnTypes[keyCount:], false)
 		if err != nil {
 			return err
 		}
@@ -625,7 +602,9 @@ func (reducer *GroupAggReducer) Merge(ctx context.Context, results []*PartialAgg
 	if err := ctx.Err(); err != nil {
 		return nil, merr.Wrap(err, "aggregate reduce canceled")
 	}
-	values := make([]*PartialAggregationResult, 0, len(results))
+	// Track the single-contribution shortcut without copying the input slice.
+	var single *PartialAggregationResult
+	var nonEmpty int
 	var count int64
 	for _, result := range results {
 		if result == nil {
@@ -633,17 +612,31 @@ func (reducer *GroupAggReducer) Merge(ctx context.Context, results []*PartialAgg
 		}
 		count += result.allRetrieveCount
 		if !result.IsEmpty() {
-			values = append(values, result)
+			single = result
+			nonEmpty++
+			if nonEmpty == 2 {
+				break
+			}
 		}
 	}
-	if len(values) == 0 {
+	if nonEmpty == 0 {
 		return newPartialAggregationResult(nil, count), nil
 	}
-	merged, err := reducer.mergeValues(ctx, values)
-	if err != nil {
+	if nonEmpty == 1 {
+		layout, err := reducer.layout()
+		if err != nil {
+			return nil, err
+		}
+		if !layout.retainAll {
+			return newPartialAggregationResult(single.fieldDatas, count), nil
+		}
+	}
+	// The buffer skips empty contributions and accounts for their retrieve counts.
+	buffer := reducer.NewBuffer()
+	if err := buffer.Merge(ctx, results); err != nil {
 		return nil, err
 	}
-	return newPartialAggregationResult(merged.fieldDatas, count), nil
+	return buffer.result(nil)
 }
 
 // EncodePartial materializes mergeable columns for the reduction pipeline.

@@ -20,6 +20,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -43,6 +44,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/scalar/ScalarIndexUtils.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
+#include "index/scalar/sort/SortedIndexFormat.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/IndexBuildCapiAdapter.h"
 #include "milvus-storage/column_groups.h"
@@ -113,7 +115,8 @@ class ScalarBuildSessionTest : public ::testing::Test {
     }
 
     index::IIndexReaderBasePtr
-    BuildAndLoad(PreparedBuild prepared) const {
+    BuildAndLoad(PreparedBuild prepared,
+                 nlohmann::json* metadata = nullptr) const {
         const auto family = prepared.request.family;
         const auto params = prepared.request.params;
         const auto context = prepared.file_manager_context;
@@ -128,6 +131,9 @@ class ScalarBuildSessionTest : public ::testing::Test {
         }
         auto source = index::InspectPackedIndexFile(
             {stats.Files()[0].file_name}, context);
+        if (metadata) {
+            *metadata = source.Metadata();
+        }
         const auto resolved_family =
             index::ResolvePackedLoadFamily(family, source.Metadata(), params);
         // Match the sealed translator's typed JSON completeness annotation.
@@ -249,6 +255,42 @@ class ScalarBuildSessionTest : public ::testing::Test {
 
     std::shared_ptr<storage::LocalDirectory> root_;
 };
+
+TEST_F(ScalarBuildSessionTest, SortedWireVersionSelectsPackedLayout) {
+    std::vector<int64_t> values(index::sort_format::kRowsPerBlock + 3);
+    std::iota(values.begin(), values.end(), int64_t{0});
+    for (int version : {5, 6, 7}) {
+        SCOPED_TRACE(version);
+        auto info = Info(DataType::INT64, index::ASCENDING_SORT);
+        info.set_current_scalar_index_version(version);
+        auto* rows = info.add_index_params();
+        rows->set_key("sort_block_rows");
+        rows->set_value("4096");
+        info.set_num_rows(values.size());
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        auto data = storage::CreateFieldData(
+            DataType::INT64, DataType::NONE, false, 1, values.size());
+        data->FillFieldData(values.data(), values.size());
+        info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
+        nlohmann::json metadata;
+        auto reader = BuildAndLoad(
+            AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
+        ASSERT_NE(reader, nullptr);
+        if (version >= index::sort_format::kMinBlockedEngineVersion) {
+            EXPECT_EQ(metadata.at("sort_block_version"), 1);
+            EXPECT_EQ(metadata.at("sort_blocks").size(), 5);
+        } else {
+            EXPECT_FALSE(metadata.contains("sort_blocks"));
+        }
+        const auto& predicate =
+            dynamic_cast<const index::IScalarPredicateReader<int64_t>&>(
+                *reader);
+        const auto hits = predicate.In(1, &values.back());
+        ASSERT_EQ(hits.size(), values.size());
+        EXPECT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[values.size() - 1]);
+    }
+}
 
 TEST_F(ScalarBuildSessionTest, LowVersionFmPublishesPackedArtifact) {
     const std::vector<std::string> values{"alpha", "beta", ""};
