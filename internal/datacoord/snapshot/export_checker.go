@@ -31,6 +31,14 @@ import (
 type snapshotExportChecker struct {
 	manager                *SnapshotExportManager
 	legacyCleanupDeadlines sync.Map // map[int64]uint64
+	nowFn                  func() time.Time
+}
+
+func (c *snapshotExportChecker) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
 }
 
 func (c *snapshotExportChecker) run() {
@@ -54,14 +62,14 @@ func (c *snapshotExportChecker) run() {
 func (c *snapshotExportChecker) check() {
 	m := c.manager
 	jobs := m.meta.GetJobs()
-	nowTime := time.Now()
+	nowTime := c.now()
 	now := uint64(nowTime.UnixMilli())
 	for _, job := range jobs {
 		if isSnapshotExportTerminal(job.record.GetState()) {
 			m.clearPublicationBackoff(job.record.GetJobId())
 			_, drained := m.inspector.drained.Load(job.record.GetJobId())
 			if drained || len(job.copyTasks)+len(job.retiredTasks) == 0 {
-				c.recycleJob(job, now)
+				c.recycleJob(job, uint64(c.now().UnixMilli()))
 			}
 			continue
 		}
@@ -109,7 +117,7 @@ func (c *snapshotExportChecker) check() {
 	}
 }
 
-func (c *snapshotExportChecker) legacyCleanupTime(job *snapshotExportJobView, now uint64, observedExpireAt int64) uint64 {
+func (c *snapshotExportChecker) legacyCleanupTime(job *snapshotExportJobView, observedExpireAt int64) uint64 {
 	retention := max(0, Params.DataCoordCfg.SnapshotExportJobRetention.GetAsDuration(time.Second))
 	retentionMs := uint64(retention.Milliseconds())
 	base := job.record.GetEndTime()
@@ -123,7 +131,7 @@ func (c *snapshotExportChecker) legacyCleanupTime(job *snapshotExportJobView, no
 	if observedExpireAt > 0 {
 		base = max(base, uint64(observedExpireAt))
 	} else {
-		base = max(base, now)
+		base = max(base, uint64(c.now().UnixMilli()))
 	}
 	deadline := base + retentionMs
 	actual, _ := c.legacyCleanupDeadlines.LoadOrStore(jobID, deadline)
@@ -175,7 +183,7 @@ func (c *snapshotExportChecker) recycleJob(job *snapshotExportJobView, now uint6
 				if m.hasActivePin(latest.record.GetPinId()) {
 					latest.record.CleanupTime = m.cleanupTime(uint64(time.Now().UnixMilli()), latest.record.GetPinId())
 				} else {
-					latest.record.CleanupTime = c.legacyCleanupTime(latest, now, observedExpireAt)
+					latest.record.CleanupTime = c.legacyCleanupTime(latest, observedExpireAt)
 				}
 				return false, nil
 			})
@@ -248,7 +256,7 @@ func (c *snapshotExportChecker) recycleJob(job *snapshotExportJobView, now uint6
 		if job.record.GetEndTime() == 0 {
 			return
 		}
-		cleanupTime = c.legacyCleanupTime(job, now, observedExpireAt)
+		cleanupTime = c.legacyCleanupTime(job, observedExpireAt)
 	}
 	if now < cleanupTime {
 		return

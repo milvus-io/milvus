@@ -4897,6 +4897,7 @@ func TestSnapshotExportManager_StartWakesCleanupBeforeTicker(t *testing.T) {
 		origCleanup(i)
 		cleanupOnce()
 	}).Build().UnPatch()
+	start := time.Now()
 	m.Start()
 	defer m.Close()
 
@@ -4918,6 +4919,7 @@ func TestSnapshotExportManager_StartWakesCleanupBeforeTicker(t *testing.T) {
 		info, infoErr := m.GetJobInfo(1)
 		return infoErr == nil && info.GetState() == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted
 	}, 600*time.Millisecond, 5*time.Millisecond)
+	require.Less(t, time.Since(start), snapshotExportReconcileInterval)
 	defer mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build().UnPatch()
 	require.NoError(t, snapshots.DropSnapshot(ctx, source.CollectionId, source.Name))
 }
@@ -5153,12 +5155,17 @@ func TestSnapshotExportManager_DeleteOnlyGCWithoutSpace(t *testing.T) {
 		stale3, ok := meta3.GetJob(1)
 		require.True(t, ok)
 		require.Zero(t, stale3.record.GetCleanupTime())
-		const restartNow = uint64(pinExpireMs) + 5_000
-		const restartCutoff = restartNow + retentionMs
-
-		restarted3.checker.recycleJob(stale3, restartNow)
+		beforeRestart := uint64(time.Now().UnixMilli())
+		restarted3.checker.recycleJob(stale3, beforeRestart)
+		afterRestart := uint64(time.Now().UnixMilli())
 		_, ok = meta3.GetJob(1)
 		require.True(t, ok)
+		cachedVal, cached := restarted3.checker.legacyCleanupDeadlines.Load(int64(1))
+		require.True(t, cached)
+		restartCutoff := cachedVal.(uint64)
+		require.GreaterOrEqual(t, restartCutoff, beforeRestart+retentionMs)
+		require.LessOrEqual(t, restartCutoff, afterRestart+retentionMs)
+
 		restarted3.checker.recycleJob(stale3, restartCutoff-1)
 		_, ok = meta3.GetJob(1)
 		require.True(t, ok)
@@ -5177,6 +5184,81 @@ func TestSnapshotExportManager_DeleteOnlyGCWithoutSpace(t *testing.T) {
 		require.False(t, ok)
 		_, stillCached := m3.checker.legacyCleanupDeadlines.Load(int64(1))
 		require.False(t, stillCached)
+
+		// Case 4: multi-job check() where an earlier job blocks past pin expiry + GC sweep ->
+		// later legacy job starts retention from its actual observation time (t+5s -> t+65s),
+		// not the stale scan-start time (t=0 -> t+60s).
+		t0 := time.Now().Add(-10 * time.Second).Truncate(time.Millisecond)
+		var fakeNowMs atomic.Int64
+		fakeNowMs.Store(t0.UnixMilli())
+
+		pinExpireAt := t0.Add(3 * time.Second).UnixMilli()
+		source4 := &datapb.SnapshotInfo{
+			Id: 1, CollectionId: 100, Name: "legacy-scan-lag", State: datapb.SnapshotState_SnapshotStateCommitted,
+			PinIds: []int64{7002}, PinExpireAtMs: map[int64]int64{7002: pinExpireAt},
+		}
+		snapCatalog4 := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source4)}
+		snapshots4, err := NewSnapshotMeta(context.Background(), snapCatalog4, nil)
+		require.NoError(t, err)
+		defer snapshots4.Close()
+		blockerJob := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			StartTime: 100, EndTime: 1000, ExternalSpec: `{"secret":"redact"}`,
+		}}
+		legacyJob := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 2, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			StartTime: 200, EndTime: 1000, PinId: 7002,
+			SnapshotMetadataUri: "s3://bucket/export/metadata2.json",
+		}}
+		catalog4 := newSnapshotExportCatalogFake(blockerJob, legacyJob)
+		m4, meta4 := newSnapshotExportTestManager(t, context.Background(), catalog4, &Manager{snapshotMeta: snapshots4})
+		defer m4.Close()
+		m4.checker.nowFn = func() time.Time {
+			return time.UnixMilli(fakeNowMs.Load())
+		}
+
+		var origSave4 func(*snapshotExportCatalogFake, context.Context, *datapb.ExportSnapshotJob) error
+		saveHook4 := mockey.Mock((*snapshotExportCatalogFake).SaveExportSnapshotJob).Origin(&origSave4).To(
+			func(f *snapshotExportCatalogFake, ctx context.Context, rec *datapb.ExportSnapshotJob) error {
+				if f == catalog4 && rec.GetJobId() == 1 {
+					// Advance clock across pin expiry (t+3s) and GC sweep (t+4s), finishing blocker at t+5s.
+					fakeNowMs.Store(t0.Add(4 * time.Second).UnixMilli())
+					_ = snapshots4.CleanExpiredPinsForCollection(ctx, 100)
+					fakeNowMs.Store(t0.Add(5 * time.Second).UnixMilli())
+					catalog4.saveErr = rpctypes.ErrNoSpace
+				}
+				return origSave4(f, ctx, rec)
+			}).Build()
+		m4.checker.check()
+		saveHook4.UnPatch()
+
+		_, present = snapshots4.PinExpireAtMs(7002)
+		require.False(t, present)
+		_, ok = meta4.GetJob(2)
+		require.True(t, ok)
+
+		// At t+60s (stale scan-start + retention), job 2 must still be retained and visible.
+		fakeNowMs.Store(t0.Add(60 * time.Second).UnixMilli())
+		m4.checker.check()
+		_, ok = meta4.GetJob(2)
+		require.True(t, ok)
+		visible4, err := m4.GetJobInfo(2)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible4.GetState())
+		require.Equal(t, "s3://bucket/export/metadata2.json", visible4.GetSnapshotMetadataUri())
+
+		// At t+65s-1ms, still retained; at t+65s (observed t+5s + 60s retention), deleted.
+		fakeNowMs.Store(t0.Add(65*time.Second - time.Millisecond).UnixMilli())
+		m4.checker.check()
+		_, ok = meta4.GetJob(2)
+		require.True(t, ok)
+
+		fakeNowMs.Store(t0.Add(65 * time.Second).UnixMilli())
+		m4.checker.check()
+		_, ok = meta4.GetJob(2)
+		require.False(t, ok)
+		_, stillCached4 := m4.checker.legacyCleanupDeadlines.Load(int64(2))
+		require.False(t, stillCached4)
 	})
 
 	t.Run("legacy active pin persists cleanup deadline before unpin and survives repeated save failure", func(t *testing.T) {
