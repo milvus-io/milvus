@@ -766,6 +766,54 @@ func (sm *Manager) validateCMEKCompatibility(
 	return nil
 }
 
+// External snapshots may come from another cluster where the same numeric
+// ezID identifies a different key. Only bulk import can decrypt and rewrite them.
+func (sm *Manager) validateExternalCMEKCompatibility(data *snapshotstorage.SnapshotData, targetDB string) error {
+	if data == nil || data.Collection == nil || data.Collection.Schema == nil {
+		return merr.WrapErrParameterInvalidMsg("invalid snapshot data: missing collection or schema information")
+	}
+
+	// A collection may mirror its ezID in both property lists. Each list must
+	// be unambiguous, and DB-only cipher settings must never imply plaintext.
+	var sourceID uint64
+	for _, props := range [][]*commonpb.KeyValuePair{data.Collection.Schema.Properties, data.Collection.Properties} {
+		var seen bool
+		for _, prop := range props {
+			if !strings.HasPrefix(prop.GetKey(), "cipher.") {
+				continue
+			}
+			if prop.GetKey() != common.EncryptionEzIDKey {
+				return merr.WrapErrParameterInvalidMsg("unexpected cipher property on external snapshot collection")
+			}
+			if seen {
+				return merr.WrapErrParameterInvalidMsg("duplicate %s in external snapshot", common.EncryptionEzIDKey)
+			}
+			seen = true
+			id, err := strconv.ParseUint(prop.GetValue(), 10, 63)
+			if err != nil || id == 0 {
+				return merr.WrapErrParameterInvalidMsg("invalid %s in external snapshot", common.EncryptionEzIDKey)
+			}
+			if sourceID != 0 && sourceID != id {
+				return merr.WrapErrParameterInvalidMsg("conflicting %s in external snapshot", common.EncryptionEzIDKey)
+			}
+			sourceID = id
+		}
+	}
+	if sourceID != 0 {
+		return merr.WrapErrOperationNotSupportedMsg(
+			"physical restore of CMEK-encrypted external snapshots is not supported, use bulk import with source_type=snapshot")
+	}
+
+	db, err := metacache.GetDatabaseOrNotFound(sm.meta.MetaStore, targetDB)
+	if err != nil {
+		return merr.Wrapf(err, "failed to describe target database %s", targetDB)
+	}
+	if hookutil.IsDBEncrypted(db.Properties) {
+		return merr.WrapErrParameterInvalidMsg("cannot restore non-encrypted collection to CMEK-encrypted database %s", targetDB)
+	}
+	return nil
+}
+
 // RestoreSnapshot orchestrates the complete snapshot restoration process.
 //
 // Flow:
@@ -982,7 +1030,7 @@ func (sm *Manager) RestoreExternalSnapshot(
 		mlog.Int("segmentCount", len(snapshotData.Segments)),
 		mlog.Int("indexCount", len(snapshotData.Indexes)))
 
-	if err := sm.validateCMEKCompatibility(ctx, snapshotData, targetDbName); err != nil {
+	if err := sm.validateExternalCMEKCompatibility(snapshotData, targetDbName); err != nil {
 		logger.Warn(ctx, "CMEK compatibility validation failed", mlog.Err(err))
 		return 0, err
 	}
