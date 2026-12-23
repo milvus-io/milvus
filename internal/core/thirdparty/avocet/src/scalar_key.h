@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "avocet/query.h"
+#include "avocet/key.h"
 
 // Keep explicit instantiations in the library and registration target in sync.
 #define AVOCET_FOR_EACH_SCALAR_KEY(F) \

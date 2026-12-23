@@ -29,7 +29,9 @@ smaller part of the API or request an additional operation.
 | --- | --- |
 | Build, open or query an inverted index | [`avocet/inverted_index.h`](../include/avocet/inverted_index.h) |
 | Hold indexes of different families or borrow a writer for storage | [`avocet/index.h`](../include/avocet/index.h) |
-| Describe individual predicates and collectors | [`avocet/query.h`](../include/avocet/query.h) |
+| Select a scalar key type | [`avocet/key.h`](../include/avocet/key.h) |
+| Select a bitmap or count collector | [`avocet/collector.h`](../include/avocet/collector.h) |
+| Describe individual predicates | [`avocet/query.h`](../include/avocet/query.h) |
 | Supply build, load or search options | [`avocet/config.h`](../include/avocet/config.h) |
 | Supply a file, byte range or key | [`avocet/index_file.h`](../include/avocet/index_file.h) |
 | Check a result or status | [`avocet/result.h`](../include/avocet/result.h) |
@@ -38,7 +40,7 @@ smaller part of the API or request an additional operation.
 
 ### ScalarKey
 
-[`avocet/query.h`](../include/avocet/query.h) · `ScalarKey<Key>`
+[`avocet/key.h`](../include/avocet/key.h) · `ScalarKey<Key>`
 
 For inverted indexes, the key type determines the [Arrow input](#addrows) and the available
 [query alternatives](#invertedquery). `KeyValue<Key>` is the type of a query value.
@@ -299,7 +301,7 @@ Index implementations call `ValidityView::Create(bitmap, rows)`. It returns
 
 ### BitmapCollector
 
-[`avocet/query.h`](../include/avocet/query.h) · `BitmapCollector` and `BitmapView`
+[`avocet/collector.h`](../include/avocet/collector.h) · `BitmapCollector` and `BitmapView`
 
 `BitmapCollector::output` is a `BitmapView{words, bit_count, bit_offset}`.
 Provide one bit per row, starting at `bit_offset` (default zero) in aligned
@@ -318,7 +320,7 @@ Even disjoint ranges such as `[0, 32)` and `[32, 64)` share a word.
 
 ### CountCollector
 
-[`avocet/query.h`](../include/avocet/query.h) · `CountCollector`
+[`avocet/collector.h`](../include/avocet/collector.h) · `CountCollector`
 
 Pass `CountCollector{}` to [Search](#search) or [SearchAsync](#searchasync)
 to return a `uint64_t` without supplying a bitmap. The explicit tag

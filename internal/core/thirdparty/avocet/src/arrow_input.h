@@ -6,7 +6,7 @@
 #include <arrow/type_traits.h>
 #include <memory>
 
-#include "avocet/query.h"
+#include "avocet/key.h"
 
 namespace milvus {
 struct OpContext;

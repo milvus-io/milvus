@@ -12,7 +12,7 @@
 
 #include "avocet/config.h"
 #include "avocet/index_file.h"
-#include "avocet/query.h"
+#include "avocet/collector.h"
 #include "avocet/result.h"
 #include "folly/coro/Task.h"
 

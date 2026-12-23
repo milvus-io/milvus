@@ -7,7 +7,7 @@
 #include <utility>
 
 #include "avocet/cancellation.h"
-#include "avocet/query.h"
+#include "avocet/collector.h"
 
 namespace avocet::internal {
 

@@ -3,40 +3,17 @@
 
 #pragma once
 
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string_view>
-#include <type_traits>
 #include <variant>
 
+#include "avocet/collector.h"
+#include "avocet/key.h"
+
 namespace avocet {
-
-template <typename Key>
-concept IntegerKey = std::same_as<Key, bool> || std::same_as<Key, int8_t> ||
-                     std::same_as<Key, int16_t> || std::same_as<Key, int32_t> ||
-                     std::same_as<Key, int64_t>;
-
-template <typename Key>
-concept NumericKey =
-    IntegerKey<Key> || std::same_as<Key, float> || std::same_as<Key, double>;
-
-// Binary key tag; input values borrow arbitrary bytes, including NUL.
-struct Bytes {};
-
-// UTF-8 scalar sequences, without normalization or case folding.
-struct Utf8 {};
-
-template <typename Key>
-concept ByteStringKey = std::same_as<Key, Bytes> || std::same_as<Key, Utf8>;
-
-template <typename Key>
-concept ScalarKey = NumericKey<Key> || ByteStringKey<Key>;
-
-template <typename Key>
-using KeyValue = std::conditional_t<ByteStringKey<Key>, std::string_view, Key>;
 
 template <typename Key>
 struct RangeBound {
@@ -127,35 +104,5 @@ struct Phrase {
     std::span<const uint32_t> offsets;
     uint32_t slop{0};
 };
-
-/** @brief Borrow a mutable output bit range; bit zero is the word's low bit.
- * The caller owns aligned uint64_t storage until query completion. The
- * index validates extent and count before use and preserves all outside bits.
- * A writer needs exclusive access to each touched word until completion.
- * Synchronize access even when disjoint bit ranges share a boundary word.
- * This is a native memory view, not a persisted byte format or an owning bitmap.
- */
-struct BitmapView {
-    std::span<uint64_t> words;
-    size_t bit_count;
-    size_t bit_offset{0};
-};
-
-/** @brief Replace matches, keep existing matching bits, or add matches to existing bits. */
-enum class BitmapMode { Overwrite, Intersect, Union };
-
-/** @brief Write matches directly into the caller's bit range.
- * The descriptor is copied. Its output storage must outlive the search.
- */
-struct BitmapCollector {
-    BitmapView output;
-    BitmapMode mode = BitmapMode::Overwrite;
-};
-
-/** @brief Return the number of distinct matching rows as a uint64_t.
- * Each search starts from zero. Repeated terms and multiple matching values
- * in one row contribute a single hit. No caller-owned bitmap is required.
- */
-struct CountCollector {};
 
 }  // namespace avocet
