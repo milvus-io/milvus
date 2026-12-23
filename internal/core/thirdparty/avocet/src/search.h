@@ -28,6 +28,15 @@ CheckBitmapOutput(const BitmapCollector& collector, int64_t rows) {
                                    "Avocet output bitmap is too short");
 }
 
+inline uint64_t
+CheckedHitCount(uint64_t count, int64_t rows) {
+    if (std::cmp_greater(count, rows))
+        throw milvus::SegcoreError(
+            milvus::UnexpectedError,
+            "Avocet backend returned more hits than rows");
+    return count;
+}
+
 inline void
 CheckSearchCancellation(const milvus::OpContext* context,
                         const folly::CancellationToken& token) {

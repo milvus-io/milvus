@@ -25,7 +25,7 @@ InvertedSearcher<Key>::Search(const InvertedQuery<Key>& query,
                               std::same_as<CountCollector> auto) noexcept {
     return internal::Capture([&] {
         internal::CheckCancelled(context_);
-        return DoCount(query);
+        return internal::CheckedHitCount(DoCount(query), rows_);
     });
 }
 
@@ -61,7 +61,7 @@ InvertedSearcher<Key>::SearchAsync(InvertedQuery<Key> query,
         internal::CheckSearchCancellation(context_, token);
         const auto count = co_await DoCountAsync(query);
         internal::CheckSearchCancellation(context_, token);
-        co_return count;
+        co_return internal::CheckedHitCount(count, rows_);
     } catch (...) {
         co_return internal::CurrentFailure();
     }

@@ -72,9 +72,10 @@ struct FailingSearch final : InvertedSearcher<int64_t> {
 };
 
 struct FailureIndex final : InvertedIndex<int64_t> {
+    int64_t rows = 0;
     int64_t
     Count() const noexcept override {
-        return 0;
+        return rows;
     }
     uint64_t
     TermCount() const noexcept override {
@@ -133,8 +134,24 @@ TEST(InvertedSearcher, OwnsFailuresAcrossSyncAndAsyncDispatch) {
     }
 }
 
+TEST(InvertedSearcher, RejectsMoreHitsThanRows) {
+    auto index = std::make_shared<FailureIndex>();
+    auto s = index->CreateSearcher(nullptr).value();
+    const int64_t key = 6;
+    const In<int64_t> query{{&key, 1}};
+    for (bool async : {false, true}) {
+        auto result = async ? folly::coro::blockingWait(
+                                  s->SearchAsync(query, CountCollector{}))
+                            : s->Search(query, CountCollector{});
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().Code(), ErrorCode::Unexpected);
+        EXPECT_EQ(result.error().NativeCode(), milvus::UnexpectedError);
+    }
+}
+
 TEST(InvertedSearcher, CountPreservesWidthAndDiscardsCancelledResults) {
     auto index = std::make_shared<FailureIndex>();
+    index->rows = int64_t{1} << 32;
     auto s = index->CreateSearcher(nullptr).value();
     // Empty braces still mean an empty bitmap descriptor.
     static_assert(
