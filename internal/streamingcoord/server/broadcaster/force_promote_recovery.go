@@ -50,7 +50,7 @@ func (s *ackCallbackScheduler) recoverBroadcast(ctx context.Context, task *broad
 	pending := newPendingBroadcastTask(task)
 	if pending == nil {
 		// WAL presence alone doesn't imply consuming ACK or durable TOMBSTONE.
-		_, err := task.BlockUntilDone(ctx)
+		_, err := task.BlockUntilDone(ctx, nil)
 		return err
 	}
 	for i, msg := range pending.pendingMessages {

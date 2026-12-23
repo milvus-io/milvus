@@ -104,10 +104,10 @@ func TestForcePromoteWaitsForObservedConfig(t *testing.T) {
 	var mu sync.Mutex
 	var saved *streamingpb.BroadcastTask
 	waiting := make(chan struct{}, 1)
-	var block func(*broadcastTask, context.Context) (*types.BroadcastAppendResult, error)
-	defer mockey.Mock((*broadcastTask).BlockUntilDone).Origin(&block).To(func(task *broadcastTask, ctx context.Context) (*types.BroadcastAppendResult, error) {
+	var block func(*broadcastTask, context.Context, <-chan struct{}) (*types.BroadcastAppendResult, error)
+	defer mockey.Mock((*broadcastTask).BlockUntilDone).Origin(&block).To(func(task *broadcastTask, ctx context.Context, shutdown <-chan struct{}) (*types.BroadcastAppendResult, error) {
 		waiting <- struct{}{}
-		return block(task, ctx)
+		return block(task, ctx, shutdown)
 	}).Build().UnPatch()
 	writes := 0
 	defer mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).To(func(_ context.Context, _ uint64, row *streamingpb.BroadcastTask) error {
@@ -281,7 +281,7 @@ func TestAckAllRetryReadsPersistedIgnore(t *testing.T) {
 	require.Same(t, updated, task.BroadcastMessage())
 	require.Equal(t, 1, save.Times())
 	close(resume)
-	_, err := task.BlockUntilDone(ctx)
+	_, err := task.BlockUntilDone(ctx, nil)
 	require.NoError(t, err)
 	cancel()
 	require.ErrorIs(t, bm.ackScheduler.callMessageAckCallbackUntilDone(ctx, task, nil), context.Canceled)
@@ -368,7 +368,7 @@ func TestForcePromoteCallbackLock(t *testing.T) {
 			}
 			other := snapshot(3)
 			s.AddTask(other)
-			_, err := other.BlockUntilDone(ctx)
+			_, err := other.BlockUntilDone(ctx, nil)
 			require.NoError(t, err, "promotion must not starve another SharedCluster reader")
 			require.Empty(t, promoted)
 			if mode != "close" {
@@ -376,7 +376,7 @@ func TestForcePromoteCallbackLock(t *testing.T) {
 			}
 			switch mode {
 			case "progress":
-				_, err = promotion.BlockUntilDone(ctx)
+				_, err = promotion.BlockUntilDone(ctx, nil)
 				require.NoError(t, err)
 				require.Len(t, promoted, 1)
 			case "cancel_on_acquire":
@@ -418,10 +418,10 @@ func TestForcePromoteDrainsFullyObservedAlias(t *testing.T) {
 	task := bm.tasks[12]
 	require.Nil(t, newPendingBroadcastTask(task))
 	waiting := make(chan struct{})
-	var block func(*broadcastTask, context.Context) (*types.BroadcastAppendResult, error)
-	defer mockey.Mock((*broadcastTask).BlockUntilDone).Origin(&block).To(func(bt *broadcastTask, ctx context.Context) (*types.BroadcastAppendResult, error) {
+	var block func(*broadcastTask, context.Context, <-chan struct{}) (*types.BroadcastAppendResult, error)
+	defer mockey.Mock((*broadcastTask).BlockUntilDone).Origin(&block).To(func(bt *broadcastTask, ctx context.Context, shutdown <-chan struct{}) (*types.BroadcastAppendResult, error) {
 		close(waiting)
-		return block(bt, ctx)
+		return block(bt, ctx, shutdown)
 	}).Build().UnPatch()
 	done := make(chan error, 1)
 	go func() { done <- bm.ackScheduler.fixIncompleteBroadcastsForForcePromote(ctx) }()
