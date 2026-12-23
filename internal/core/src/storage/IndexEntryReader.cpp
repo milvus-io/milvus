@@ -516,6 +516,11 @@ IndexEntryReader::ReadFooterAndDirectory() {
                    kStreamSliceAlignment,
                    slice_size_);
 
+        // Offsets are relative to the first byte after the magic. The data
+        // region includes the encrypted __meta__ entry, but not the directory.
+        const uint64_t data_region_size = static_cast<uint64_t>(file_size_) -
+                                          MILVUS_V3_MAGIC_SIZE - dir_size -
+                                          MILVUS_V3_FOOTER_SIZE;
         for (const auto& entry : dir_json["entries"]) {
             EntryMeta meta;
             meta.encrypted = true;
@@ -525,6 +530,15 @@ IndexEntryReader::ReadFooterAndDirectory() {
             for (const auto& s : entry["slices"]) {
                 auto slice = SliceMeta{s["offset"].get<uint64_t>(),
                                        s["size"].get<uint64_t>()};
+                if (slice.size == 0 || slice.offset > data_region_size ||
+                    slice.size > data_region_size - slice.offset) {
+                    ThrowInfo(ErrorCode::DataFormatBroken,
+                              "Invalid encrypted slice offset {} size {} "
+                              "for data region of {} bytes",
+                              slice.offset,
+                              slice.size,
+                              data_region_size);
+                }
                 meta.enc.slices.push_back(slice);
 
                 AssertInfo(output_offset < meta.enc.original_size,
