@@ -18,11 +18,14 @@ package queryutil
 
 import (
 	"context"
+	"slices"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -34,6 +37,7 @@ type unorderedGroups struct {
 	running     *agg.AggregationResult // Global aggregate only: one partial for all consumed Chunks.
 	reducer     *agg.GroupAggReducer   // Validates partial columns and materializes typed empty results.
 	keys        []int64                // Grouping field IDs; empty for global aggregation.
+	aggregates  []*planpb.Aggregate    // Requested aggregate definitions for group-key ORDER BY position mapping.
 	ops         []agg.AggregateBase    // Partial aggregate operations; AVG is already split into SUM and COUNT.
 	buckets     map[uint64]*agg.Bucket // GROUP BY hash table; nil for global aggregation.
 	template    []*schemapb.FieldData  // Zero-row column headers captured from the first non-empty group Chunk.
@@ -48,9 +52,10 @@ func newUnorderedGroups(req *internalpb.RetrieveRequest, schema *schemapb.Collec
 	}
 	keys := req.GetGroupByFieldIds()
 	g := &unorderedGroups{
-		reducer:   agg.NewGroupAggReducer(keys, req.GetAggregates(), typeutil.Unlimited, schema),
-		keys:      keys,
-		maxGroups: paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64(),
+		reducer:    agg.NewGroupAggReducer(keys, req.GetAggregates(), typeutil.Unlimited, schema),
+		keys:       keys,
+		aggregates: req.GetAggregates(),
+		maxGroups:  paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64(),
 	}
 	if len(keys) > 0 && len(req.GetAggregates()) == 0 && len(req.GetOrderByFields()) == 0 && req.GetLimit() > 0 {
 		g.groupLimit = req.GetLimit()
@@ -198,6 +203,37 @@ func (s *OrderedReduceStream) prepareGroups() error {
 			}
 		}
 		out = &internalpb.RetrieveResults{FieldsData: fieldDatas}
+		if s.shard && len(s.orderBy) > 0 && s.remaining > 0 {
+			// Match Batch safe-TopK pushdown (pipeline_builders.go): when ORDER BY
+			// references only grouping keys, trimming locally to offset+limit is
+			// exact and avoids inflating Proxy's distinct-group count against maxGroups.
+			fields, err := orderby.ConvertFromPlanOrderByFields(s.orderBy, s.schema)
+			if err != nil {
+				return err
+			}
+			allGroupKeys := true
+			for _, field := range fields {
+				if !slices.Contains(g.keys, field.FieldID) {
+					allGroupKeys = false
+					break
+				}
+			}
+			if allGroupKeys {
+				fields, err = orderby.AppendGroupByTieBreakers(fields, g.keys, s.schema)
+				if err != nil {
+					return err
+				}
+				positions, err := ComputeGroupByOrderPositions(fields, g.keys, g.aggregates)
+				if err != nil {
+					return err
+				}
+				ordered, err := NewOrderByLimitOperatorWithPositions(fields, positions, s.remaining).Run(context.Background(), nil, out)
+				if err != nil {
+					return err
+				}
+				out = ordered[0].(*internalpb.RetrieveResults)
+			}
+		}
 	}
 	s.attachMetadata(out)
 	g.running, g.buckets, g.template, g.reducer = nil, nil, nil, nil

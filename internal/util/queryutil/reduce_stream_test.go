@@ -358,7 +358,7 @@ func TestUnorderedGroupMaxGroupsAndMultiChunk(t *testing.T) {
 		}
 	})
 
-	t.Run("merges_aggregates_and_preserves_all_groups_for_order_by", func(t *testing.T) {
+	t.Run("merges_aggregates_and_trims_group_key_order_by_on_shard", func(t *testing.T) {
 		req := &internalpb.RetrieveRequest{
 			GroupByFieldIds: []int64{100},
 			Aggregates: []*planpb.Aggregate{
@@ -378,32 +378,44 @@ func TestUnorderedGroupMaxGroupsAndMultiChunk(t *testing.T) {
 			makeInt64Field(0, "count", []int64{3, 4}),
 			makeInt64Field(101, "sum", []int64{15, 40}),
 		}}
-		s := NewOrderedReduceStream(req, schema, []ReduceStream{splitTestQuery(t, a), splitTestQuery(t, b)}, true, 1)
-		defer s.Close()
-		got := map[int64][2]int64{}
-		chunks := 0
-		for {
-			chunk, err := s.Recv()
-			if errors.Is(err, io.EOF) {
-				break
+		collect := func(shard bool) (int, map[int64][2]int64) {
+			s := NewOrderedReduceStream(req, schema, []ReduceStream{splitTestQuery(t, a), splitTestQuery(t, b)}, shard, 1)
+			defer s.Close()
+			got := map[int64][2]int64{}
+			chunks := 0
+			for {
+				chunk, err := s.Recv()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				require.NoError(t, err)
+				chunks++
+				keys := chunk.FieldsData[0].GetScalars().GetLongData().GetData()
+				counts := chunk.FieldsData[1].GetScalars().GetLongData().GetData()
+				sums := chunk.FieldsData[2].GetScalars().GetLongData().GetData()
+				for i, k := range keys {
+					_, dup := got[k]
+					require.False(t, dup)
+					got[k] = [2]int64{counts[i], sums[i]}
+				}
 			}
-			require.NoError(t, err)
-			chunks++
-			keys := chunk.FieldsData[0].GetScalars().GetLongData().GetData()
-			counts := chunk.FieldsData[1].GetScalars().GetLongData().GetData()
-			sums := chunk.FieldsData[2].GetScalars().GetLongData().GetData()
-			for i, k := range keys {
-				_, dup := got[k]
-				require.False(t, dup)
-				got[k] = [2]int64{counts[i], sums[i]}
-			}
+			return chunks, got
 		}
-		require.Equal(t, 3, chunks)
+		// Proxy (shard=false) preserves all merged groups across Chunks for PostExecute.
+		proxyChunks, proxyGot := collect(false)
+		require.Equal(t, 3, proxyChunks)
 		require.Equal(t, map[int64][2]int64{
 			1: {2, 10},
 			2: {4, 20},
 			3: {4, 40},
-		}, got)
+		}, proxyGot)
+
+		// Delegator (shard=true) pushes down safe group-key TopK (key DESC LIMIT 1).
+		shardChunks, shardGot := collect(true)
+		require.Equal(t, 1, shardChunks)
+		require.Equal(t, map[int64][2]int64{
+			3: {4, 40},
+		}, shardGot)
 	})
 }
 
@@ -900,4 +912,145 @@ func TestOrderedReduceStreamDetectsDuplicatePKOnLimitBoundary(t *testing.T) {
 
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestGroupByOrderByKeySafeTopKMaxGroups(t *testing.T) {
+	paramtable.Init()
+	maxGroups := &paramtable.Get().CommonCfg.GroupByMaxGroups
+	defer maxGroups.SwapTempValue(maxGroups.SwapTempValue("3"))
+
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "g1", DataType: schemapb.DataType_Int64},
+			{FieldID: 102, Name: "g2", DataType: schemapb.DataType_Int64},
+			{FieldID: 103, Name: "val", DataType: schemapb.DataType_Int64},
+		},
+	}
+	makeSingleKeyChunk := func(withCount bool, groups []int64, counts []int64) *internalpb.RetrieveResults {
+		fields := []*schemapb.FieldData{{
+			FieldId: 101, FieldName: "g1", Type: schemapb.DataType_Int64,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: groups}},
+			}},
+		}}
+		if withCount {
+			fields = append(fields, &schemapb.FieldData{
+				FieldId: 103, FieldName: "count", Type: schemapb.DataType_Int64,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: counts}},
+				}},
+			})
+		}
+		return &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: fields}
+	}
+
+	// 2 vchannels x 2 workers producing 4 distinct groups {1, 2, 3, 4} with
+	// maxGroups=3 and GROUP BY g1 ORDER BY g1 ASC LIMIT 1. Each delegator must
+	// trim to its local top-1 group ({1} and {3}) so Proxy merges 2 <= 3 groups,
+	// matching Batch's safe-TopK pushdown.
+	for _, withCount := range []bool{false, true} {
+		name := "without_agg"
+		if withCount {
+			name = "with_count"
+		}
+		t.Run(name, func(t *testing.T) {
+			req := &internalpb.RetrieveRequest{
+				GroupByFieldIds: []int64{101},
+				OrderByFields:   []*planpb.OrderByField{{FieldId: 101, Ascending: true}},
+				Limit:           1,
+			}
+			if withCount {
+				req.Aggregates = []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 103}}
+			}
+
+			shard0 := NewOrderedReduceStream(req, schema, []ReduceStream{
+				&testQueryChunks{chunks: []*internalpb.RetrieveResults{makeSingleKeyChunk(withCount, []int64{2}, []int64{20})}},
+				&testQueryChunks{chunks: []*internalpb.RetrieveResults{makeSingleKeyChunk(withCount, []int64{1}, []int64{10})}},
+			}, true, 1024)
+			shard1 := NewOrderedReduceStream(req, schema, []ReduceStream{
+				&testQueryChunks{chunks: []*internalpb.RetrieveResults{makeSingleKeyChunk(withCount, []int64{4}, []int64{40})}},
+				&testQueryChunks{chunks: []*internalpb.RetrieveResults{makeSingleKeyChunk(withCount, []int64{3}, []int64{30})}},
+			}, true, 1024)
+			proxy := NewOrderedReduceStream(req, schema, []ReduceStream{shard0, shard1}, false, 1024)
+			defer proxy.Close()
+
+			got, err := proxy.Recv()
+			require.NoError(t, err)
+			_, err = proxy.Recv()
+			require.ErrorIs(t, err, io.EOF)
+			gotGroups := got.GetFieldsData()[0].GetScalars().GetLongData().GetData()
+			require.ElementsMatch(t, []int64{1, 3}, gotGroups)
+			if withCount {
+				gotCounts := got.GetFieldsData()[1].GetScalars().GetLongData().GetData()
+				byGroup := map[int64]int64{}
+				for i, g := range gotGroups {
+					byGroup[g] = gotCounts[i]
+				}
+				require.Equal(t, map[int64]int64{1: 10, 3: 30}, byGroup)
+			}
+		})
+	}
+
+	// Composite group keys (g1, g2) with ORDER BY g1 ASC LIMIT 1 must append g2
+	// as a deterministic tie-breaker before trimming on the shard.
+	t.Run("composite_key_tie_breaker", func(t *testing.T) {
+		req := &internalpb.RetrieveRequest{
+			GroupByFieldIds: []int64{101, 102},
+			OrderByFields:   []*planpb.OrderByField{{FieldId: 101, Ascending: true}},
+			Limit:           1,
+		}
+		mkComposite := func(g1, g2 []int64) *internalpb.RetrieveResults {
+			return &internalpb.RetrieveResults{
+				Status: merr.Success(),
+				FieldsData: []*schemapb.FieldData{
+					{
+						FieldId: 101, FieldName: "g1", Type: schemapb.DataType_Int64,
+						Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: g1}},
+						}},
+					},
+					{
+						FieldId: 102, FieldName: "g2", Type: schemapb.DataType_Int64,
+						Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: g2}},
+						}},
+					},
+				},
+			}
+		}
+		shard := NewOrderedReduceStream(req, schema, []ReduceStream{
+			&testQueryChunks{chunks: []*internalpb.RetrieveResults{mkComposite([]int64{1, 1}, []int64{50, 10})}},
+			&testQueryChunks{chunks: []*internalpb.RetrieveResults{mkComposite([]int64{1}, []int64{30})}},
+		}, true, 1024)
+		defer shard.Close()
+
+		got, err := shard.Recv()
+		require.NoError(t, err)
+		_, err = shard.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, []int64{1}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+		require.Equal(t, []int64{10}, got.GetFieldsData()[1].GetScalars().GetLongData().GetData())
+	})
+
+	// When ORDER BY references a non-group-key column (aggregate), the shard must
+	// NOT trim locally because partial aggregates can change across shards.
+	t.Run("non_group_key_order_by_keeps_all_groups", func(t *testing.T) {
+		req := &internalpb.RetrieveRequest{
+			GroupByFieldIds: []int64{101},
+			Aggregates:      []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 103}},
+			OrderByFields:   []*planpb.OrderByField{{FieldId: 103, Ascending: false}},
+			Limit:           1,
+		}
+		shard := NewOrderedReduceStream(req, schema, []ReduceStream{
+			&testQueryChunks{chunks: []*internalpb.RetrieveResults{makeSingleKeyChunk(true, []int64{1, 2}, []int64{5, 20})}},
+		}, true, 1024)
+		defer shard.Close()
+
+		got, err := shard.Recv()
+		require.NoError(t, err)
+		_, err = shard.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		require.ElementsMatch(t, []int64{1, 2}, got.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+	})
 }
