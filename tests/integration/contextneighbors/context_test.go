@@ -38,7 +38,10 @@ import (
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
-type contextSuite struct{ integration.MiniClusterSuite }
+type contextSuite struct {
+	integration.MiniClusterSuite
+	check func(context.Context, *contextSuite, string, []int64)
+}
 
 func (s *contextSuite) SetupSuite() {
 	s.WithMilvusConfig(paramtable.Get().QueryViewCfg.HandoffPolicy.Key, "immediate")
@@ -150,5 +153,9 @@ func (s *contextSuite) TestOrderedRanges() {
 			s.Require().NotEmpty(res.FieldsData)
 			s.Require().True(slices.Equal(want, res.FieldsData[0].GetScalars().GetLongData().GetData()), "anchor %d before %v want %v got %v", id, before, want, res.FieldsData[0])
 		}
+	}
+
+	if s.check != nil {
+		s.check(ctx, s, name, expected)
 	}
 }
