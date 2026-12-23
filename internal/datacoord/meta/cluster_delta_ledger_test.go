@@ -1060,17 +1060,15 @@ func TestBumpSchemaVersionPreservesClusterOwnershipWhenBoundFieldRemainsInSchema
 	paramtable.Init()
 	pt := paramtable.Get()
 	prevSegChange := pt.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
-	prevUseVec := pt.CommonCfg.UseVectorAsClusteringKey.SwapTempValue("false")
 	t.Cleanup(func() {
 		pt.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(prevSegChange)
-		pt.CommonCfg.UseVectorAsClusteringKey.SwapTempValue(prevUseVec)
 	})
 
 	ctx := context.Background()
 	mt, err := NewMemoryMeta(t)
 	require.NoError(t, err)
 
-	// Schema after AddField added a second vector field (102) while UseVectorAsClusteringKey=false:
+	// Schema after AddField added a second vector field (102) without explicit IsClusteringKey:
 	// ResolveExistingClusteringKeyField(twoVecSchema) returns nil, yet bound field 101 is still present!
 	twoVecSchema := &schemapb.CollectionSchema{
 		Name:    "f5_bump_coll",

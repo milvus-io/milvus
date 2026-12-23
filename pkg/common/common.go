@@ -438,6 +438,8 @@ const (
 	JSONPathKey         = "json_path"
 	JSONCastFunctionKey = "json_cast_function"
 
+	ClusteringExtraParamKey = "clustering"
+
 	SchemaVersionConsistencyProportionKey = "schema_version_consistency_proportion"
 	// SchemaVersionConsistentSegmentsKey and SchemaVersionTotalSegmentsKey are emitted by DataCoord
 	// GetCollectionStatistics to surface per-segment schema-version consistency progress.
@@ -521,7 +523,9 @@ const (
 
 // Field properties key
 const (
-	FieldDescriptionKey = "field.description"
+	FieldDescriptionKey  = "field.description"
+	FieldIsClusteringKey = "field.is_clustering_key"
+	IsClusteringKey      = "is_clustering_key"
 )
 
 // local format type

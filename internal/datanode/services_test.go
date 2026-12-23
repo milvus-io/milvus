@@ -336,7 +336,7 @@ func (s *DataNodeServicesSuite) TestCompaction() {
 		s.T().Logf("status=%v", resp)
 	})
 
-	s.Run("compact_clustering", func() {
+	s.Run("compact_clustering_retired", func() {
 		node := s.node
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -360,8 +360,33 @@ func (s *DataNodeServicesSuite) TestCompaction() {
 
 		resp, err := node.CompactionV2(ctx, req)
 		s.NoError(err)
+		s.ErrorIs(merr.Error(resp), merr.ErrClusteringCompactionClusterNotSupport)
+	})
+
+	s.Run("compact_cluster_shuffle", func() {
+		node := s.node
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		jsonParams, err := compaction.GenerateJSONParams(&schemapb.CollectionSchema{})
+		s.Require().NoError(err)
+
+		req := &datapb.CompactionPlan{
+			PlanID:  1000,
+			Channel: dmChannelName,
+			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
+				{SegmentID: 103, Level: datapb.SegmentLevel_L1},
+			},
+			Type:                   datapb.CompactionType_ClusterShuffleCompaction,
+			BeginLogID:             100,
+			PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 100, End: 200},
+			PreAllocatedLogIDs:     &datapb.IDRange{Begin: 200, End: 2000},
+			JsonParams:             jsonParams,
+		}
+
+		resp, err := node.CompactionV2(ctx, req)
+		s.NoError(err)
 		s.True(merr.Ok(resp))
-		s.T().Logf("status=%v", resp)
 	})
 
 	s.Run("bump schema version compaction", func() {
@@ -427,10 +452,9 @@ func (s *DataNodeServicesSuite) TestCompaction() {
 			PlanID:  1000,
 			Channel: dmChannelName,
 			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{
-				{SegmentID: 102, Level: datapb.SegmentLevel_L0},
 				{SegmentID: 103, Level: datapb.SegmentLevel_L1},
 			},
-			Type:                   datapb.CompactionType_ClusteringCompaction,
+			Type:                   datapb.CompactionType_ClusterShuffleCompaction,
 			BeginLogID:             100,
 			PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 0, End: 0},
 			PreAllocatedLogIDs:     &datapb.IDRange{Begin: 200, End: 2000},

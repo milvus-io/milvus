@@ -7,7 +7,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/distance"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -56,45 +55,18 @@ func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemap
 	if collectionSchema == nil {
 		return nil
 	}
-	var clusteringKeyField *schemapb.FieldSchema
-	var partitionKeyField *schemapb.FieldSchema
-	var denseVectorFields []*schemapb.FieldSchema
-	totalVectorFields := 0
 	for _, field := range collectionSchema.GetFields() {
-		if field.IsClusteringKey && clusteringKeyField == nil {
-			clusteringKeyField = field
-		}
-		if field.IsPartitionKey && partitionKeyField == nil {
-			partitionKeyField = field
-		}
-		if typeutil.IsVectorType(field.GetDataType()) {
-			totalVectorFields++
-			if typeutil.IsDenseFloatVectorType(field.GetDataType()) {
-				denseVectorFields = append(denseVectorFields, field)
+		if field.GetIsClusteringKey() {
+			if !typeutil.IsClusteringKeyType(field.GetDataType()) {
+				return nil
 			}
+			return field
 		}
-	}
-	// Priority: explicit clusteringKey > partitionKey (when UsePartitionKeyAsClusteringKey) > single dense float vector (when UseVectorAsClusteringKey).
-	if clusteringKeyField != nil {
-		if !typeutil.IsClusteringKeyType(clusteringKeyField.GetDataType()) {
-			return nil
-		}
-		return clusteringKeyField
-	}
-	if paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.GetAsBool() && partitionKeyField != nil &&
-		typeutil.IsClusteringKeyType(partitionKeyField.GetDataType()) {
-		return partitionKeyField
-	}
-	if paramtable.Get().CommonCfg.UseVectorAsClusteringKey.GetAsBool() &&
-		totalVectorFields == 1 && len(denseVectorFields) == 1 {
-		return denseVectorFields[0]
 	}
 	return nil
 }
 
-// ResolveExistingClusteringKeyField resolves the clustering key field from schema using
-// the exact same deterministic precedence as GetClusteringKeyField so callers never diverge
-// on schemas containing both a partition key and a single dense float vector.
+// ResolveExistingClusteringKeyField resolves the explicit clustering key field from schema.
 func ResolveExistingClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemapb.FieldSchema {
 	return GetClusteringKeyField(collectionSchema)
 }

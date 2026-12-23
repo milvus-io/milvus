@@ -180,7 +180,7 @@ func (m *Meta) compactionChangeGroupLocked(task *datapb.CompactionTask) (*model.
 	}
 	parents := task.GetInputSegments()
 	if task.GetType() == datapb.CompactionType_ClusteringCompaction && !g.HasCluster() {
-		parents = ClusteringPublicationGroup(task).SupersededSegmentIDs
+		parents = legacyClusteringSupersededSegmentIDs(task)
 	}
 	if g.Source != source || g.SourceJobID != task.GetPlanID() || g.CollectionID != task.GetCollectionID() ||
 		!segmentIDSetEqual(g.SupersededSegmentIDs, parents) {
@@ -395,20 +395,12 @@ func (m *Meta) completeGroupSortLocked(task *datapb.CompactionTask, output *Segm
 	return true, err
 }
 
-func ClusteringPublicationGroup(task *datapb.CompactionTask) *model.SegmentChangeGroup {
+func legacyClusteringSupersededSegmentIDs(task *datapb.CompactionTask) []int64 {
 	parents := append([]int64(nil), task.GetInputSegments()...)
 	for _, id := range task.GetTmpSegments() {
 		if !containsInt64(task.GetResultSegments(), id) && !containsInt64(parents, id) {
 			parents = append(parents, id)
 		}
 	}
-	return &model.SegmentChangeGroup{
-		GroupID: task.GetPlanID(), SourceJobID: task.GetPlanID(), Source: model.SegmentChangeSourceClustering,
-		CollectionID: task.GetCollectionID(), PartitionID: task.GetPartitionID(), VChannel: task.GetChannel(),
-		NewSegmentIDs: append([]int64(nil), task.GetResultSegments()...), SupersededSegmentIDs: parents,
-		PartitionStats: &datapb.PartitionStatsInfo{
-			CollectionID: task.GetCollectionID(), PartitionID: task.GetPartitionID(),
-			VChannel: task.GetChannel(), Version: task.GetPlanID(), SegmentIDs: append([]int64(nil), task.GetResultSegments()...), CommitTime: time.Now().Unix(),
-		},
-	}
+	return parents
 }

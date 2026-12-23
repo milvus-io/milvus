@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -168,6 +169,26 @@ type Meta struct {
 	clusterSnapshotCacheMu    sync.Mutex
 	clusterSnapshotCache      map[string]*clusterutil.Snapshot
 	clusterSnapshotCacheOrder []string
+	clusterMaintNotifier      atomic.Value // stores func(int64)
+}
+
+// SetClusterMaintenanceNotifier registers a non-blocking callback invoked when a collection's
+// schema, index, segment readiness, or cluster delta ledger changes.
+func (m *Meta) SetClusterMaintenanceNotifier(fn func(collectionID int64)) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.clusterMaintNotifier.Store(fn)
+}
+
+// NotifyClusterMaintenance schedules an asynchronous Cluster Index maintenance evaluation for collectionID.
+func (m *Meta) NotifyClusterMaintenance(collectionID int64) {
+	if m == nil || collectionID <= 0 {
+		return
+	}
+	if fn, ok := m.clusterMaintNotifier.Load().(func(int64)); ok && fn != nil {
+		fn(collectionID)
+	}
 }
 
 // DeltaLedger returns the pure inline double-buffer CompactionDelta ledger for this Meta instance.
@@ -4023,7 +4044,7 @@ func (m *Meta) isBoundClusteringFieldRemovedFromSchema(
 		if f == nil {
 			continue
 		}
-		if f.GetIsClusteringKey() || f.GetIsPartitionKey() || clusterutil.IsVectorClusterDataType(f.GetDataType()) {
+		if f.GetIsClusteringKey() {
 			return false
 		}
 	}

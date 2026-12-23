@@ -151,7 +151,7 @@ func TestCompactionViewsExposeTotalSizeAndCollectionTTL(t *testing.T) {
 		wantTTL  time.Duration
 	}{
 		{name: "single", view: &policy.MixSegmentView{Segments: segments, CollectionTTL: ttl}, wantSize: 12.5, wantTTL: ttl},
-		{name: "clustering", view: &policy.ClusteringSegmentsView{Segments: segments, CollectionTTL: ttl}, wantSize: 12.5, wantTTL: ttl},
+		{name: "cluster shuffle", view: &policy.ClusterShuffleSegmentsView{Segments: segments, CollectionTTL: ttl}, wantSize: 12.5, wantTTL: ttl},
 		{name: "force merge", view: &view.ForceMergeSegmentView{Segments: forceMergeSegments, CollectionTTL: ttl}, wantSize: 12, wantTTL: ttl},
 		{name: "level zero", view: &view.LevelZeroCompactionView{L0Segments: segments}, wantSize: 12.5},
 		{name: "bump schema version", view: &policy.BumpSchemaVersionView{Segments: segments}, wantSize: 12.5},
@@ -960,57 +960,18 @@ func (s *CompactionTriggerManagerSuite) TestSubmitSingleViewToScheduler() {
 	})
 }
 
-func (s *CompactionTriggerManagerSuite) TestSubmitClusteringViewToScheduler() {
+func (s *CompactionTriggerManagerSuite) TestManualTriggerRejectsMajorClusteringCompaction() {
 	s.SetupTest()
-	pt := paramtable.Get()
-	pt.Save(pt.DataCoordCfg.CompactionPreAllocateIDExpansionFactor.Key, "2")
-	defer pt.Reset(pt.DataCoordCfg.CompactionPreAllocateIDExpansionFactor.Key)
-	pt.Save(pt.DataCoordCfg.SegmentMaxSize.Key, "100")
-	defer pt.Reset(pt.DataCoordCfg.SegmentMaxSize.Key)
-	pt.Save(pt.DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key, "1")
-	defer pt.Reset(pt.DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key)
-
-	s.setIndexMeta(&index.IndexMeta{Indexes: make(map[UniqueID]map[UniqueID]*model.Index)})
-	clusteringKey := &schemapb.FieldSchema{FieldID: 2, Name: "cluster_key", DataType: schemapb.DataType_Int64, IsClusteringKey: true}
-	collectionSchema := &schemapb.CollectionSchema{
-		Name: "test_coll",
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 1, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			clusteringKey,
-			{FieldID: 100, Name: "vec", DataType: schemapb.DataType_FloatVector},
-		},
-	}
 	handler := meta.NewNMockHandler(s.T())
 	handler.EXPECT().GetCollection(mock.Anything, s.testLabel.CollectionID).
-		Return(&meta.CollectionInfo{ID: s.testLabel.CollectionID, Schema: collectionSchema}, nil).Once()
+		Return(&meta.CollectionInfo{ID: s.testLabel.CollectionID, Schema: &schemapb.CollectionSchema{}}, nil).Maybe()
 	s.triggerManager.handler = handler
-
-	const (
-		startID       = int64(800)
-		segmentIDEnd  = int64(806)
-		planID        = int64(806)
-		analyzeTaskID = int64(807)
-		endID         = int64(808)
-	)
-	s.mockAlloc.EXPECT().AllocN(int64(8)).Return(startID, endID, nil).Once()
-	s.inspector.EXPECT().EnqueueCompaction(mock.Anything).
-		RunAndReturn(func(task *datapb.CompactionTask) error {
-			s.Equal(datapb.CompactionType_ClusteringCompaction, task.GetType())
-			s.EqualValues(planID, task.GetPlanID())
-			s.EqualValues(analyzeTaskID, task.GetAnalyzeTaskID())
-			s.Equal(&datapb.IDRange{Begin: startID, End: segmentIDEnd}, task.GetPreAllocatedSegmentIDs())
-			s.Equal(task.GetStartTime(), task.GetLastStateStartTime())
-			return nil
-		}).Return(nil).Once()
-
-	cv := &policy.ClusteringSegmentsView{
-		Label:              s.testLabel,
-		Segments:           []*view.SegmentView{{ID: 200, Label: s.testLabel, NumOfRows: 100, Size: 150 * 1024 * 1024}, {ID: 201, Label: s.testLabel, NumOfRows: 200, Size: 150 * 1024 * 1024}},
-		ClusteringKeyField: clusteringKey,
-		CollectionTTL:      100,
-		TriggerID:          1001,
-	}
-	s.triggerManager.SubmitClusteringViewToScheduler(context.Background(), cv)
+	id, err := s.triggerManager.ManualTrigger(context.Background(), &milvuspb.ManualCompactionRequest{
+		CollectionID:    s.testLabel.CollectionID,
+		MajorCompaction: true,
+	})
+	s.Zero(id)
+	s.ErrorIs(err, merr.ErrClusteringCompactionClusterNotSupport)
 }
 
 func (s *CompactionTriggerManagerSuite) TestSubmitForceMergeViewToScheduler() {
@@ -1078,16 +1039,6 @@ func (s *CompactionTriggerManagerSuite) TestSubmitViewToSchedulerDefensiveReturn
 		}
 	}
 
-	makeClusteringView := func(clusteringKey *schemapb.FieldSchema) *policy.ClusteringSegmentsView {
-		return &policy.ClusteringSegmentsView{
-			Label:              s.testLabel,
-			Segments:           []*view.SegmentView{{ID: 200, Label: s.testLabel, NumOfRows: 100, Size: 150 * 1024 * 1024}},
-			ClusteringKeyField: clusteringKey,
-			CollectionTTL:      100,
-			TriggerID:          1001,
-		}
-	}
-
 	makeForceMergeView := func() *view.ForceMergeSegmentView {
 		segment := view.NewForceMergePlanningSegment(200, 150*1024*1024)
 		segment.NumOfRows = 100
@@ -1120,32 +1071,6 @@ func (s *CompactionTriggerManagerSuite) TestSubmitViewToSchedulerDefensiveReturn
 		s.mockAlloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), errors.New("alloc error")).Once()
 
 		s.triggerManager.SubmitSingleViewToScheduler(context.Background(), makeMixView(), policy.TriggerTypeSingle)
-	})
-
-	s.Run("clustering GetCollection error returns before allocation", func() {
-		s.SetupTest()
-		clusteringKey := &schemapb.FieldSchema{FieldID: 2, Name: "cluster_key", DataType: schemapb.DataType_Int64, IsClusteringKey: true}
-		handler := meta.NewNMockHandler(s.T())
-		handler.EXPECT().GetCollection(mock.Anything, s.testLabel.CollectionID).
-			Return(nil, errors.New("get collection error")).Once()
-		s.triggerManager.handler = handler
-
-		s.triggerManager.SubmitClusteringViewToScheduler(context.Background(), makeClusteringView(clusteringKey))
-	})
-
-	s.Run("clustering AllocN error returns before enqueue", func() {
-		s.SetupTest()
-		s.setIndexMeta(&index.IndexMeta{Indexes: make(map[UniqueID]map[UniqueID]*model.Index)})
-		clusteringKey := &schemapb.FieldSchema{FieldID: 2, Name: "cluster_key", DataType: schemapb.DataType_Int64, IsClusteringKey: true}
-		collectionSchema := makeCollectionSchema(false)
-		collectionSchema.Fields = append(collectionSchema.Fields, clusteringKey)
-		handler := meta.NewNMockHandler(s.T())
-		handler.EXPECT().GetCollection(mock.Anything, s.testLabel.CollectionID).
-			Return(&meta.CollectionInfo{ID: s.testLabel.CollectionID, Schema: collectionSchema}, nil).Once()
-		s.triggerManager.handler = handler
-		s.mockAlloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), errors.New("alloc error")).Once()
-
-		s.triggerManager.SubmitClusteringViewToScheduler(context.Background(), makeClusteringView(clusteringKey))
 	})
 
 	s.Run("force merge GetCollection error returns before allocation", func() {

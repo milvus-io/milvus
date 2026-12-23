@@ -88,7 +88,6 @@ type CompactionTriggerManager struct {
 	policies             map[TickerType]policy.CompactionPolicy
 
 	l0Policy                    *policy.L0CompactionPolicy
-	clusteringPolicy            *policy.ClusteringCompactionPolicy
 	clusterIndexPolicy          *policy.ClusterIndexPolicy
 	clusterMaintenance          *clusterMaintenanceController
 	singlePolicy                *policy.SingleCompactionPolicy
@@ -120,7 +119,6 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 	// Initialize policies and keep separate pointers for frequently accessed ones
 
 	m.l0Policy = policy.NewL0CompactionPolicy(mt, alloc)
-	m.clusteringPolicy = policy.NewClusteringCompactionPolicy(mt, compactionTaskMeta, partitionStatsMeta, m.allocator, m.handler)
 	m.clusterIndexPolicy = policy.NewClusterIndexPolicy(mt, indexMeta, compactionTaskMeta, m.allocator, m.handler)
 	m.singlePolicy = policy.NewSingleCompactionPolicy(mt, indexMeta, m.allocator, m.handler)
 
@@ -143,15 +141,15 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 	return m
 }
 
-// InitClusterMaintenance wires the ClusterStatsInit / ClusterStatsRefresh maintenance controller
+// InitClusterMaintenance constructs and wires the ClusterStatsInit / ClusterStatsRefresh maintenance controller
 // onto GlobalScheduler and AnalyzeInspector completion wakeups.
 func (m *CompactionTriggerManager) InitClusterMaintenance(
 	analyzeMeta *analyze.AnalyzeMeta,
 	analyzeScheduler globalTask.GlobalScheduler,
 	analyzeInspector interface{ SetOnStatsTaskComplete(func()) },
-) {
+) ClusterMaintenance {
 	if m == nil {
-		return
+		return nil
 	}
 	m.clusterMaintenance = newClusterMaintenanceController(
 		m.meta,
@@ -171,8 +169,9 @@ func (m *CompactionTriggerManager) InitClusterMaintenance(
 	)
 	m.clusterMaintenance.setCatalogs(m.indexMeta, m.compactionTaskMeta)
 	if !isNilAnalyzeInspector(analyzeInspector) {
-		analyzeInspector.SetOnStatsTaskComplete(m.clusterMaintenance.signalWake)
+		analyzeInspector.SetOnStatsTaskComplete(m.clusterMaintenance.signalWakeAll)
 	}
+	return m.clusterMaintenance
 }
 
 func isNilAnalyzeInspector(v interface{ SetOnStatsTaskComplete(func()) }) bool {
@@ -186,54 +185,6 @@ func isNilAnalyzeInspector(v interface{ SetOnStatsTaskComplete(func()) }) bool {
 	default:
 		return false
 	}
-}
-
-// ActiveClusterRefreshSnapshots returns in-flight standalone clusterRefreshTask expected and candidate snapshot refs for GC pinning.
-func (m *CompactionTriggerManager) ActiveClusterRefreshSnapshots() (expected, candidates []*clusteringpb.ClusterSnapshotRef) {
-	if m == nil || m.clusterMaintenance == nil {
-		return nil, nil
-	}
-	return m.clusterMaintenance.activeRefreshSnapshots()
-}
-
-// AbortClusterCollectionTasks aborts in-flight ClusterStatsInit and standalone ClusterStatsRefresh tasks for collectionID.
-func (m *CompactionTriggerManager) AbortClusterCollectionTasks(ctx context.Context, collectionID int64) {
-	if m == nil || m.clusterMaintenance == nil {
-		return
-	}
-	m.clusterMaintenance.abortCollectionTasks(ctx, collectionID)
-}
-
-// AbortClusterPartitionTasks aborts in-flight ClusterStatsInit and standalone ClusterStatsRefresh tasks for dropped partitions.
-func (m *CompactionTriggerManager) AbortClusterPartitionTasks(ctx context.Context, collectionID int64, partitionIDs ...int64) {
-	if m == nil || m.clusterMaintenance == nil {
-		return
-	}
-	m.clusterMaintenance.abortPartitionTasks(ctx, collectionID, partitionIDs...)
-}
-
-// ClearClusterCollectionMaintenance clears in-memory per-scope maintenance backoff state on collection drop.
-func (m *CompactionTriggerManager) ClearClusterCollectionMaintenance(collectionID int64) {
-	if m == nil || m.clusterMaintenance == nil {
-		return
-	}
-	m.clusterMaintenance.clearCollectionState(collectionID)
-}
-
-// PatrolClusterMaintenance executes one synchronous ClusterStatsInit / ClusterStatsRefresh patrol cycle.
-func (m *CompactionTriggerManager) PatrolClusterMaintenance(ctx context.Context) {
-	if m == nil || m.clusterMaintenance == nil {
-		return
-	}
-	m.clusterMaintenance.runOnce(ctx, maintenancePatrol)
-}
-
-// SignalClusterMaintenance wakes the maintenance controller when a ClusterStatsInit task finishes.
-func (m *CompactionTriggerManager) SignalClusterMaintenance() {
-	if m == nil || m.clusterMaintenance == nil {
-		return
-	}
-	m.clusterMaintenance.signalWake()
 }
 
 // InitForceMergeMemoryQuerier initializes the topology querier for force merge auto calculation
@@ -259,6 +210,9 @@ func (m *CompactionTriggerManager) lifecycleCtx() context.Context {
 
 func (m *CompactionTriggerManager) Start() {
 	ctx := m.lifecycleCtx()
+	if m.clusterMaintenance != nil {
+		m.clusterMaintenance.Start()
+	}
 	m.closeWg.Add(1)
 	go func() {
 		defer m.closeWg.Done()
@@ -271,6 +225,9 @@ func (m *CompactionTriggerManager) Stop() {
 	if m.cancel != nil {
 		m.cancel()
 	}
+	if m.clusterMaintenance != nil {
+		m.clusterMaintenance.Stop()
+	}
 	m.closeWg.Wait()
 }
 
@@ -280,10 +237,13 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 	log := mlog.With()
 	l0Ticker := time.NewTicker(Params.DataCoordCfg.L0CompactionTriggerInterval.GetAsDuration(time.Second))
 	defer l0Ticker.Stop()
-	patrolInterval := max(100*time.Millisecond, Params.DataCoordCfg.ClusterIndexRefreshPatrolInterval.GetAsDuration(time.Second))
-	clusteringTicker := time.NewTicker(patrolInterval)
-	defer clusteringTicker.Stop()
-	wakeCh := m.clusterMaintenance.wakeChan()
+	var clusteringTickerCh <-chan time.Time
+	if m.clusterMaintenance == nil {
+		patrolInterval := max(100*time.Millisecond, Params.DataCoordCfg.ClusterIndexRefreshPatrolInterval.GetAsDuration(time.Second))
+		clusteringTicker := time.NewTicker(patrolInterval)
+		defer clusteringTicker.Stop()
+		clusteringTickerCh = clusteringTicker.C
+	}
 	singleTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
 	defer singleTicker.Stop()
 	storageVersionTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
@@ -300,17 +260,8 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 			return
 		case <-l0Ticker.C:
 			m.handleTicker(ctx, L0Ticker)
-		case <-clusteringTicker.C:
-			if m.clusterMaintenance != nil {
-				m.clusterMaintenance.runOnce(ctx, maintenancePatrol)
-			}
-			if !Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() || m.clusterMaintenance == nil {
-				m.handleTicker(ctx, ClusteringTicker)
-			}
-		case <-wakeCh:
-			if m.clusterMaintenance != nil {
-				m.clusterMaintenance.runOnce(ctx, maintenanceWake)
-			}
+		case <-clusteringTickerCh:
+			m.handleTicker(ctx, ClusteringTicker)
 		case <-singleTicker.C:
 			m.handleTicker(ctx, SingleTicker)
 		case <-storageVersionTicker.C:
@@ -361,9 +312,6 @@ func (m *CompactionTriggerManager) handleTicker(ctx context.Context, tickerType 
 		}
 	}
 	pol, exists := m.policies[tickerType]
-	if tickerType == ClusteringTicker && !Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() && m.clusteringPolicy != nil {
-		pol, exists = m.clusteringPolicy, true
-	}
 	if !exists {
 		mlog.Warn(ctx, "Policy not found for ticker type", mlog.Any("tickerType", tickerType))
 		return
@@ -485,25 +433,8 @@ func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, req *milvu
 		views, triggerID, err = m.l0Policy.TriggerOneCollection(ctx, collectionID)
 		events[policy.TriggerTypeLevelZeroViewManual] = views
 	} else if isClustering {
-		if Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() {
-			if !Params.DataCoordCfg.EnableCompaction.GetAsBool() {
-				return 0, nil
-			}
-			views, triggerID, err = m.clusterIndexPolicy.TriggerOneCollection(ctx, collectionID, true)
-			if err == nil && len(views) == 0 && m.clusterMaintenance != nil {
-				var scheduled bool
-				triggerID, scheduled, err = m.clusterMaintenance.triggerInitialAnalyzeForCollection(ctx, collection)
-				if err == nil && scheduled {
-					return triggerID, nil
-				}
-			}
-			if len(views) > 0 {
-				events[policy.TriggerTypeClusterShuffle] = views
-			}
-		} else if m.clusteringPolicy != nil {
-			views, triggerID, err = m.clusteringPolicy.TriggerOneCollection(ctx, collectionID, true)
-			events[policy.TriggerTypeClustering] = views
-		}
+		return 0, merr.WrapErrClusteringCompactionClusterNotSupport(
+			"clustering compaction is no longer supported; configure clustering key and create index instead")
 	}
 	if err != nil {
 		if lifecycleCtx.Err() != nil {
@@ -623,10 +554,6 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.
 					if m.SubmitL0ViewToScheduler(ctx, outView) {
 						enqueued = true
 					}
-				case policy.TriggerTypeClustering:
-					if m.SubmitClusteringViewToScheduler(ctx, outView) {
-						enqueued = true
-					}
 				case policy.TriggerTypeClusterShuffle:
 					if m.SubmitClusterShuffleViewToScheduler(ctx, outView) {
 						enqueued = true
@@ -713,80 +640,6 @@ func (m *CompactionTriggerManager) SubmitL0ViewToScheduler(ctx context.Context, 
 		mlog.Int64("planID", task.GetPlanID()),
 		mlog.String("type", task.GetType().String()),
 		mlog.Int64s("L0 segments", levelZeroSegs),
-	)
-	return enqueued
-}
-
-func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.Context, cv view.CompactionView) (enqueued bool) {
-	log := mlog.With(mlog.String("view", cv.String()))
-	collection, err := m.handler.GetCollection(ctx, cv.GetGroupLabel().CollectionID)
-	if err != nil {
-		log.Warn(ctx, "Failed to submit compaction view to scheduler because get collection fail", mlog.Err(err))
-		return
-	}
-	if collection == nil {
-		log.Warn(ctx, "collection not found when submitting clustering compaction", mlog.Int64("collectionID", cv.GetGroupLabel().CollectionID))
-		return
-	}
-	if collection.IsExternal() {
-		log.Info(ctx, "skip submitting clustering compaction for external collection", mlog.Int64("collectionID", collection.ID))
-		return
-	}
-
-	expectedSegmentSize := policy.GetExpectedSegmentSize(m.indexMeta, collection.ID, collection.Schema)
-	maxRows := policy.GetSegmentMaxRows()
-	totalRows, maxSegmentRows, preferSegmentRows, err := policy.CalculateClusteringCompactionConfig(collection, cv, expectedSegmentSize, maxRows)
-	if err != nil {
-		log.Warn(ctx, "Failed to calculate cluster compaction config fail", mlog.Err(err))
-		return
-	}
-
-	totalSize := policy.RowCappedSize(cv.GetTotalSize(), totalRows, expectedSegmentSize, maxRows)
-	preferSegmentSize := float64(expectedSegmentSize) * paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.GetAsFloat()
-	planID, analyzeTaskID, preAllocatedSegmentIDs, err := allocClusteringCompactionPlanIDs(ctx, m.allocator, totalSize, preferSegmentSize)
-	if err != nil {
-		log.Warn(ctx, "failed to pre-allocate result segment IDs", mlog.Err(err))
-		return
-	}
-	now := time.Now().Unix()
-	task := &datapb.CompactionTask{
-		PlanID:                 planID,
-		TriggerID:              cv.(*policy.ClusteringSegmentsView).TriggerID,
-		State:                  datapb.CompactionTaskState_pipelining,
-		StartTime:              now,
-		CollectionTtl:          cv.GetCollectionTTL().Nanoseconds(),
-		Type:                   datapb.CompactionType_ClusteringCompaction,
-		CollectionID:           cv.GetGroupLabel().CollectionID,
-		PartitionID:            cv.GetGroupLabel().PartitionID,
-		Channel:                cv.GetGroupLabel().Channel,
-		Schema:                 collection.Schema,
-		ClusteringKeyField:     cv.(*policy.ClusteringSegmentsView).ClusteringKeyField,
-		InputSegments:          lo.Map(cv.GetSegmentsView(), func(segmentView *view.SegmentView, _ int) int64 { return segmentView.ID }),
-		ResultSegments:         []int64{},
-		MaxSegmentRows:         maxSegmentRows,
-		PreferSegmentRows:      preferSegmentRows,
-		TotalRows:              totalRows,
-		AnalyzeTaskID:          analyzeTaskID,
-		LastStateStartTime:     now,
-		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
-		MaxSize:                expectedSegmentSize,
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	err = enqueueCompaction(ctx, m.inspector, task)
-	if err != nil {
-		log.Warn(ctx, "Failed to execute compaction task",
-			mlog.Int64("planID", task.GetPlanID()),
-			mlog.Err(err))
-		return
-	}
-	enqueued = true
-	log.Info(ctx, "Finish to submit a clustering compaction task",
-		mlog.Int64("triggerID", task.GetTriggerID()),
-		mlog.Int64("planID", task.GetPlanID()),
-		mlog.Int64("MaxSegmentRows", task.MaxSegmentRows),
-		mlog.Int64("PreferSegmentRows", task.PreferSegmentRows),
 	)
 	return enqueued
 }
@@ -970,24 +823,6 @@ func allocCompactionPlanIDs(ctx context.Context, alloc allocator.Allocator, tota
 		return 0, nil, err
 	}
 	return planID, block.segmentIDRange(), nil
-}
-
-func allocClusteringCompactionPlanIDs(ctx context.Context, alloc allocator.Allocator, totalSize float64, preferredSize float64) (int64, int64, *datapb.IDRange, error) {
-	segmentIDCount := estimateResultSegmentCount(totalSize, preferredSize)
-	// Reserve two metadata IDs because this helper returns PlanID and AnalyzeTaskID.
-	block, err := createCompactionIDBlock(ctx, alloc, segmentIDCount, 2)
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	planID, err := block.take()
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	analyzeTaskID, err := block.take()
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	return planID, analyzeTaskID, block.segmentIDRange(), nil
 }
 
 // createCompactionIDBlock allocates one contiguous block where the

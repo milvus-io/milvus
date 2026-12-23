@@ -61,11 +61,25 @@ func (o globalOptimizer) OptimizePlan(ctx context.Context, plan *viewpb.QueryPla
 		excluded := make(map[int64]struct{})
 		var pruningFlags uint32
 		if hasPartitionStats {
-			var idxType string
-			if search != nil {
-				idxType = o.fieldIndexType(search.GetFieldId())
+			legacyCandidates := candidates
+			if hasClusterSnapshots && search != nil {
+				filtered := make(map[int64][]int64, len(candidates))
+				for partID, ids := range candidates {
+					binding := o.clusterView.Partitions[partID]
+					if binding != nil && binding.Snapshot != nil && binding.Snapshot.GetVector() != nil {
+						continue
+					}
+					filtered[partID] = ids
+				}
+				legacyCandidates = filtered
 			}
-			excluded, pruningFlags = pruning.Exclude(ctx, o.schema, o.partitionStats, candidates, search, plan.GetLegacyRetrieveRequest(), paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat(), idxType)
+			if len(legacyCandidates) > 0 {
+				var idxType string
+				if search != nil {
+					idxType = o.fieldIndexType(search.GetFieldId())
+				}
+				excluded, pruningFlags = pruning.Exclude(ctx, o.schema, o.partitionStats, legacyCandidates, search, plan.GetLegacyRetrieveRequest(), paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat(), idxType)
+			}
 		}
 		if hasClusterSnapshots {
 			for partID, ids := range candidates {

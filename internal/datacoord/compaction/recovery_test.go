@@ -45,7 +45,7 @@ func TestNewCompactionTaskHasNoAdmissionSideEffects(t *testing.T) {
 	inspector := &Inspector{} // No metadata/allocator is needed for construction.
 	for _, kind := range []datapb.CompactionType{
 		datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction,
-		datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction,
+		datapb.CompactionType_Level0DeleteCompaction,
 		datapb.CompactionType_ClusterShuffleCompaction,
 		datapb.CompactionType_BumpSchemaVersionCompaction,
 	} {
@@ -63,7 +63,7 @@ func TestNewCompactionTaskHasNoAdmissionSideEffects(t *testing.T) {
 func TestRecoverCompactionTaskFromDurableGroup(t *testing.T) {
 	for _, kind := range []datapb.CompactionType{
 		datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction,
-		datapb.CompactionType_ClusteringCompaction, datapb.CompactionType_ClusterShuffleCompaction,
+		datapb.CompactionType_ClusterShuffleCompaction,
 		datapb.CompactionType_BumpSchemaVersionCompaction,
 	} {
 		for _, state := range []datapb.CompactionTaskState{
@@ -92,7 +92,7 @@ func TestRecoverCompactionTaskFromDurableGroup(t *testing.T) {
 				want := state
 				if state == datapb.CompactionTaskState_executing || state == datapb.CompactionTaskState_pipelining {
 					want = datapb.CompactionTaskState_meta_saved
-					if kind == datapb.CompactionType_ClusteringCompaction || kind == datapb.CompactionType_ClusterShuffleCompaction {
+					if kind == datapb.CompactionType_ClusterShuffleCompaction {
 						want = datapb.CompactionTaskState_indexing
 					}
 					require.Equal(t, taskcommon.Finished, task.GetTaskState(), "durable output must not rerun on a worker")
@@ -358,4 +358,74 @@ func TestLoadMetaReseedsDeltaLedgerInflightForShuffleAndRoutineL2Mix(t *testing.
 	require.EqualValues(t, 4, mt.DeltaLedger().MinInflightVersion(scope, 10))
 	mt.DeltaLedger().UnregisterTaskEverywhere(9001)
 	require.EqualValues(t, 10, mt.DeltaLedger().MinInflightVersion(scope, 10))
+}
+
+func TestLoadMetaRetiresLegacyClusteringCompactionTaskSafely(t *testing.T) {
+	ctx := context.Background()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	mt.DataViewManager = dataview.NewManager(mt.Catalog, nil)
+	mt.AddCollection(&meta.CollectionInfo{
+		ID:            10,
+		Partitions:    []int64{20},
+		VChannelNames: []string{"ch-1"},
+		Schema: &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "ck", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
+			},
+		},
+	})
+	_, err = mt.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{
+		CollectionID: 10,
+		VChannels:    []string{"ch-1"},
+	})
+	require.NoError(t, err)
+
+	inputSeg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 701, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true, NumOfRows: 100,
+		Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 100}}}},
+	})
+	tmpSeg := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 702, CollectionID: 10, PartitionID: 20, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsInvisible: true, NumOfRows: 100,
+	})
+	require.NoError(t, mt.AddSegment(ctx, inputSeg))
+	require.NoError(t, mt.AddSegment(ctx, tmpSeg))
+	mt.SetSegmentsCompacting(ctx, []int64{701}, true)
+
+	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, mt.Catalog)
+	require.NoError(t, err)
+	legacyTask := &datapb.CompactionTask{
+		PlanID:         9901,
+		TriggerID:      8801,
+		Type:           datapb.CompactionType_ClusteringCompaction,
+		State:          datapb.CompactionTaskState_executing,
+		CollectionID:   10,
+		PartitionID:    20,
+		Channel:        "ch-1",
+		InputSegments:  []int64{701},
+		ResultSegments: []int64{702},
+	}
+	require.NoError(t, taskMeta.SaveCompactionTask(ctx, legacyTask))
+
+	inspector := &Inspector{
+		meta:               mt,
+		compactionTaskMeta: taskMeta,
+		executingTasks:     make(map[int64]ctask.CompactionTask),
+		cleaningTasks:      make(map[int64]ctask.CompactionTask),
+		queueTasks:         NewCompactionQueue(8, DefaultPrioritizer),
+		stopCh:             make(chan struct{}),
+	}
+	defer inspector.Stop()
+
+	require.NoError(t, inspector.LoadMeta())
+	require.Empty(t, inspector.executingTasks)
+	require.Zero(t, inspector.queueTasks.Len())
+	require.False(t, mt.GetSegment(ctx, 701).IsCompacting, "rolling-upgrade recovery must release IsCompacting on legacy input segments")
+	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 702).GetState(), "uncommitted legacy output segments must be dropped")
+	saved := taskMeta.GetCompactionTasksByTriggerID(8801)
+	require.Len(t, saved, 1)
+	require.Equal(t, datapb.CompactionTaskState_cleaned, saved[0].GetState())
 }

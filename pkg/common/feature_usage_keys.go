@@ -35,6 +35,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 		HybridLowCardinalityIndexTypeKey, HybridHighCardinalityIndexTypeKey,
 		IgnoreGrowing, ConsistencyLevel, HintsKey,
 		JSONCastTypeKey, JSONPathKey, JSONCastFunctionKey,
+		ClusteringExtraParamKey,
 		ExprUseJSONStatsKey,
 		EnableAnalyzerKey, AnalyzerParamKey,
 
@@ -58,7 +59,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 		DatabaseForceDenyFlushDDLKey, DatabaseForceDenyCompactionDDLKey,
 
 		// field properties
-		FieldDescriptionKey, EnableMatchKey, MultiAnalyzerParamKey,
+		FieldDescriptionKey, EnableMatchKey, MultiAnalyzerParamKey, FieldIsClusteringKey, IsClusteringKey,
 
 		// common properties
 		MmapEnabledKey, LocalFormatKey, LoadPriorityKey, PartitionKeyIsolationKey,

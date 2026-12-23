@@ -880,6 +880,40 @@ func TestValidateSchemaEvolutionClusteringKey(t *testing.T) {
 		setMaxFieldID(newSchema, 106)
 		require.ErrorContains(t, ValidateSchemaEvolution(oldSchema, newSchema), "one clustering key")
 	})
+
+	t.Run("enable clustering key in place on unclustered schema allowed", func(t *testing.T) {
+		oldSchema := evolutionBaseSchema()
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		evolutionFieldByID(newSchema, 103).IsClusteringKey = true
+		require.NoError(t, ValidateSchemaEvolution(oldSchema, newSchema))
+	})
+
+	t.Run("unset clustering key in place rejected", func(t *testing.T) {
+		oldSchema := evolutionBaseSchema()
+		evolutionFieldByID(oldSchema, 103).IsClusteringKey = true
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		evolutionFieldByID(newSchema, 103).IsClusteringKey = false
+		require.ErrorIs(t, ValidateSchemaEvolution(oldSchema, newSchema), merr.ErrParameterInvalid)
+	})
+
+	t.Run("switch clustering key to another field rejected", func(t *testing.T) {
+		oldSchema := evolutionBaseSchema()
+		evolutionFieldByID(oldSchema, 103).IsClusteringKey = true
+		newSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		evolutionFieldByID(newSchema, 104).IsClusteringKey = true
+		require.ErrorIs(t, ValidateSchemaEvolution(oldSchema, newSchema), merr.ErrParameterInvalid)
+	})
+
+	t.Run("enable clustering key on primary key or unsupported type rejected", func(t *testing.T) {
+		oldSchema := evolutionBaseSchema()
+		pkSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		evolutionFieldByID(pkSchema, 100).IsClusteringKey = true
+		require.ErrorIs(t, ValidateSchemaEvolution(oldSchema, pkSchema), merr.ErrParameterInvalid)
+
+		arrSchema := proto.Clone(oldSchema).(*schemapb.CollectionSchema)
+		evolutionFieldByID(arrSchema, 105).IsClusteringKey = true
+		require.ErrorIs(t, ValidateSchemaEvolution(oldSchema, arrSchema), merr.ErrParameterInvalid)
+	})
 }
 
 func evolutionBaseSchema() *schemapb.CollectionSchema {

@@ -88,14 +88,10 @@ func setupClusterIndexPolicyFixture(t *testing.T) (
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "true")
 	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "true")
-	pt.Save(pt.DataCoordCfg.ClusterIndexEnable.Key, "true")
-	pt.Save(pt.DataCoordCfg.ClusterIndexAutoEnable.Key, "true")
 	pt.Save(pt.DataCoordCfg.SegmentChangeEnabled.Key, "true")
 	t.Cleanup(func() {
 		pt.Reset(pt.DataCoordCfg.EnableCompaction.Key)
 		pt.Reset(pt.DataCoordCfg.EnableAutoCompaction.Key)
-		pt.Reset(pt.DataCoordCfg.ClusterIndexEnable.Key)
-		pt.Reset(pt.DataCoordCfg.ClusterIndexAutoEnable.Key)
 		pt.Reset(pt.DataCoordCfg.SegmentChangeEnabled.Key)
 	})
 
@@ -247,18 +243,10 @@ func writeTestVectorClusterSnapshot(
 	}
 }
 
-func TestClusterIndexPolicyDualSwitchesAndLegacyExclusion(t *testing.T) {
+func TestClusterIndexPolicyAutoSwitchesAndHistoricalL2Migration(t *testing.T) {
 	ctx := context.Background()
-	mt, _, ctm, mockAlloc, mockHandler, pol := setupClusterIndexPolicyFixture(t)
-
-	legacyPol := NewClusteringCompactionPolicy(mt, ctm, nil, mockAlloc, mockHandler)
+	mt, _, _, _, mockHandler, pol := setupClusterIndexPolicyFixture(t)
 	pt := paramtable.Get()
-	pt.Save(pt.DataCoordCfg.ClusteringCompactionEnable.Key, "true")
-	pt.Save(pt.DataCoordCfg.ClusteringCompactionAutoEnable.Key, "true")
-	defer pt.Reset(pt.DataCoordCfg.ClusteringCompactionEnable.Key)
-	defer pt.Reset(pt.DataCoordCfg.ClusteringCompactionAutoEnable.Key)
-	// Legacy policy Enable() depends only on its own switches (TriggerManager gates ClusterIndexEnable).
-	require.True(t, legacyPol.Enable())
 
 	schema := &schemapb.CollectionSchema{
 		Name: "bool_cluster_coll",
@@ -292,6 +280,19 @@ func TestClusterIndexPolicyDualSwitchesAndLegacyExclusion(t *testing.T) {
 		IsSorted:      true,
 		Binlogs:       genTestBinlogsWithID(100, 2, 16*meta.MB),
 	})))
+	// Historical legacy ClusteringCompaction output (Level=L2, ClusterGroupId=0) must also enter L1 Shuffle!
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:                    1002,
+		CollectionID:          10,
+		PartitionID:           20,
+		InsertChannel:         "ch-1",
+		NumOfRows:             4000,
+		State:                 commonpb.SegmentState_Flushed,
+		Level:                 datapb.SegmentLevel_L2,
+		IsSorted:              true,
+		PartitionStatsVersion: 77,
+		Binlogs:               genTestBinlogsWithID(100, 3, 16*meta.MB),
+	})))
 	_, err = mt.DataViewManager.RecomputeNow(ctx, 10, mt.LoadableProjection)
 	require.NoError(t, err)
 
@@ -302,14 +303,9 @@ func TestClusterIndexPolicyDualSwitchesAndLegacyExclusion(t *testing.T) {
 	})
 	require.NoError(t, mt.DataViewManager.UpdateClusterStatsSnapshot(ctx, nil, ref))
 
-	// Legacy ClusteringCompactionPolicy skips ClusterIndex-only types (Bool and Vector).
-	legacyViews, _, err := legacyPol.TriggerOneCollection(ctx, 10, true)
-	require.NoError(t, err)
-	require.Empty(t, legacyViews)
-
-	// Disabling ClusterIndexAutoEnable pauses automatic TriggerOneCollection(..., false)
-	// while still allowing manual TriggerOneCollection(..., true).
-	pt.Save(pt.DataCoordCfg.ClusterIndexAutoEnable.Key, "false")
+	// Disabling EnableAutoCompaction pauses automatic TriggerOneCollection(..., false)
+	// while still allowing explicit TriggerOneCollection(..., true).
+	pt.Save(pt.DataCoordCfg.EnableAutoCompaction.Key, "false")
 	require.False(t, pol.Enable())
 	autoViews, _, err := pol.TriggerOneCollection(ctx, 10, false)
 	require.NoError(t, err)
@@ -319,6 +315,8 @@ func TestClusterIndexPolicyDualSwitchesAndLegacyExclusion(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, trigID)
 	require.Len(t, manualViews, 1)
+	shuffleView := manualViews[0].(*ClusterShuffleSegmentsView)
+	require.Len(t, shuffleView.GetSegmentsView(), 2, "both L1 and historical unowned L2 segments must be migrated into Group-owned L2")
 
 	// CMEK-encrypted collections are skipped early in both automatic and manual ClusterIndexPolicy triggers.
 	schema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "1"}}
@@ -327,8 +325,8 @@ func TestClusterIndexPolicyDualSwitchesAndLegacyExclusion(t *testing.T) {
 	require.Empty(t, cmekViews)
 	schema.Properties = nil
 
-	// Disabling ClusterIndexEnable blocks manual triggers too.
-	pt.Save(pt.DataCoordCfg.ClusterIndexEnable.Key, "false")
+	// Disabling EnableCompaction blocks triggers globally.
+	pt.Save(pt.DataCoordCfg.EnableCompaction.Key, "false")
 	manualViewsDisabled, _, err := pol.TriggerOneCollection(ctx, 10, true)
 	require.NoError(t, err)
 	require.Empty(t, manualViewsDisabled)
@@ -466,14 +464,10 @@ func TestClusterIndexPolicyVectorShuffleWorksWithSegmentChangeDisabledAndScopeFi
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.SegmentChangeEnabled.Key, "false")
 
-	// F10: Schema has BOTH a partition key (field 102) and a dense vector (field 101, not explicitly marked IsClusteringKey),
-	// with implicit vector clustering disabled AFTER V=1 was already published on field 101!
+	// F10: Schema has BOTH a partition key (field 102) and a dense vector (field 101, not marked IsClusteringKey).
 	// TriggerOneCollection MUST resolve keyField from activeRef.GetScope().GetFieldId() (101).
-	pt.Save(pt.CommonCfg.UseVectorAsClusteringKey.Key, "false")
-	pt.Save(pt.CommonCfg.UsePartitionKeyAsClusteringKey.Key, "false")
 	t.Cleanup(func() {
-		pt.Reset(pt.CommonCfg.UseVectorAsClusteringKey.Key)
-		pt.Reset(pt.CommonCfg.UsePartitionKeyAsClusteringKey.Key)
+		pt.Reset(pt.DataCoordCfg.SegmentChangeEnabled.Key)
 	})
 
 	schema := &schemapb.CollectionSchema{
@@ -635,7 +629,7 @@ func TestClusterIndexPolicyPublishedScopeAdmissionGatesAndSharedSnapshotCache(t 
 	require.NoError(t, err)
 	require.Empty(t, viewsAfterDrop, "dropping vector index must stop admitting new vector shuffles")
 
-	// 2. Scalar scope (F11): requires SegmentChangeEnabled == true even for an already-published scalar scope!
+	// 2. Scalar scope: admits shuffles regardless of SegmentChangeEnabled (aligned with vector path).
 	scalarSchema := &schemapb.CollectionSchema{
 		Name: "f11_scalar_coll",
 		Fields: []*schemapb.FieldSchema{
@@ -669,9 +663,12 @@ func TestClusterIndexPolicyPublishedScopeAdmissionGatesAndSharedSnapshotCache(t 
 
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.SegmentChangeEnabled.Key, "false")
+	t.Cleanup(func() {
+		pt.Reset(pt.DataCoordCfg.SegmentChangeEnabled.Key)
+	})
 	viewsScalarDisabled, _, err := pol.TriggerOneCollection(ctx, 32, false)
 	require.NoError(t, err)
-	require.Empty(t, viewsScalarDisabled, "published scalar scope must not admit new shuffles when SegmentChangeEnabled=false")
+	require.Len(t, viewsScalarDisabled, 1, "published scalar scope must admit shuffles even when SegmentChangeEnabled=false")
 
 	pt.Save(pt.DataCoordCfg.SegmentChangeEnabled.Key, "true")
 	viewsScalarEnabled, _, err := pol.TriggerOneCollection(ctx, 32, false)

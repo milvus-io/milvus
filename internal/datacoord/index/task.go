@@ -260,6 +260,9 @@ func (it *indexBuildTask) SetJobInfo(result *workerpb.IndexTaskInfo) error {
 	if !published {
 		return it.finishUnpublishedTask(it.meta.Ctx, result)
 	}
+	if result.GetState() == commonpb.IndexState_Finished {
+		it.meta.NotifyClusterMaintenance(it.CollectionID)
+	}
 	it.SetState(indexpb.JobState(result.GetState()), result.GetFailReason())
 	return nil
 }
@@ -270,6 +273,7 @@ func (it *indexBuildTask) finishUnpublishedTask(ctx context.Context, result *wor
 	}
 	if result.GetState() == commonpb.IndexState_Finished {
 		it.meta.RecomputeDataView(ctx, it.CollectionID)
+		it.meta.NotifyClusterMaintenance(it.CollectionID)
 	} else if it.IndexID < 0 && result.GetState() == commonpb.IndexState_Failed {
 		// Wake both consumers only after the failure is durable. They
 		// recheck the current policy and build before taking action.

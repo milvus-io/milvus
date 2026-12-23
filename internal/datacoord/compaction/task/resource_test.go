@@ -355,21 +355,21 @@ func TestCompactionTaskResource_ClusteringAndBump(t *testing.T) {
 	} {
 		task := &datapb.CompactionTask{
 			PlanID:             1,
-			Type:               datapb.CompactionType_ClusteringCompaction,
+			Type:               datapb.CompactionType_ClusterShuffleCompaction,
 			InputSegments:      []int64{10, 11, 12},
 			MaxSize:            128 * mib,
 			ClusteringKeyField: &schemapb.FieldSchema{DataType: tc.key},
 		}
-		clustering := NewClusteringCompactionTask(task,
-			nil, mt, nil, nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
+		clustering := NewClusterShuffleTask(task,
+			nil, mt, nil, nil, index.NewTestVersionManager())
 		mt.EXPECT().GetSegmentInfos(task.InputSegments).Return([]*meta.SegmentInfo{
 			makeSegment(t.Context(), 10), makeSegment(t.Context(), 11), makeSegment(t.Context(), 12),
 		}).Once()
 		assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: tc.memory}, clustering.GetTaskResource())
 	}
 	mt.EXPECT().GetSegmentInfos([]int64(nil)).Return(nil).Once()
-	small := NewClusteringCompactionTask(&datapb.CompactionTask{PlanID: 2, Type: datapb.CompactionType_ClusteringCompaction, MaxSize: 128 * mib},
-		nil, mt, nil, nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
+	small := NewClusterShuffleTask(&datapb.CompactionTask{PlanID: 2, Type: datapb.CompactionType_ClusterShuffleCompaction, MaxSize: 128 * mib},
+		nil, mt, nil, nil, index.NewTestVersionManager())
 	assert.Equal(t, 256*mib, small.GetTaskResource().Memory)
 
 	bumpMeta := NewDefaultMockCompactionMeta(t)

@@ -42,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -115,14 +116,12 @@ func (p *ClusterIndexPolicy) now() time.Time {
 	return time.Now()
 }
 
-// Enable enforces the 4-switch automatic gate:
-// EnableCompaction && EnableAutoCompaction && ClusterIndexEnable && ClusterIndexAutoEnable.
+// Enable enforces the standard automatic compaction gate:
+// EnableCompaction && EnableAutoCompaction.
 func (p *ClusterIndexPolicy) Enable() bool {
 	cfg := &Params.DataCoordCfg
 	return cfg.EnableCompaction.GetAsBool() &&
-		cfg.EnableAutoCompaction.GetAsBool() &&
-		cfg.ClusterIndexEnable.GetAsBool() &&
-		cfg.ClusterIndexAutoEnable.GetAsBool()
+		cfg.EnableAutoCompaction.GetAsBool()
 }
 
 func (p *ClusterIndexPolicy) Name() string {
@@ -169,15 +168,15 @@ func (p *ClusterIndexPolicy) Trigger(ctx context.Context) (map[CompactionTrigger
 }
 
 // TriggerOneCollection plans L1 Shuffle and Score-ordered L2 Shuffle views for collectionID.
-// Automatic triggers require EnableCompaction && EnableAutoCompaction && ClusterIndexEnable && ClusterIndexAutoEnable;
-// manual triggers require EnableCompaction && ClusterIndexEnable (exempting autoEnable).
+// Automatic triggers require EnableCompaction && EnableAutoCompaction;
+// direct programmatic triggers require EnableCompaction.
 func (p *ClusterIndexPolicy) TriggerOneCollection(ctx context.Context, collectionID int64, manual bool) ([]view.CompactionView, int64, error) {
 	if p == nil || p.Meta == nil || p.Meta.DataViewManager == nil || p.Meta.ChunkManager == nil {
 		return nil, 0, nil
 	}
 	cfg := &Params.DataCoordCfg
 	if manual {
-		if !cfg.EnableCompaction.GetAsBool() || !cfg.ClusterIndexEnable.GetAsBool() {
+		if !cfg.EnableCompaction.GetAsBool() {
 			return nil, 0, nil
 		}
 	} else if !p.Enable() {
@@ -391,7 +390,7 @@ func ResolveScopeVectorIndex(indexMeta *index.IndexMeta, collectionID, fieldID i
 		}
 		m, mErr := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, params)
 		if mErr != nil || m == "" {
-			return "L2", true, true, nil
+			return "", true, false, merr.WrapErrParameterInvalidMsg("missing metric_type on vector clustering index %s", idx.IndexName)
 		}
 		normMetric, nErr := clusterutil.NormalizeMetricType(m)
 		if nErr != nil {
@@ -408,9 +407,6 @@ func (p *ClusterIndexPolicy) resolveScopeVectorMetric(
 	md *clusteringpb.ClusterStatsSnapshot,
 ) (string, bool) {
 	if !clusterutil.IsVectorClusterDataType(keyField.GetDataType()) {
-		if !Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() {
-			return "", false
-		}
 		return "", true
 	}
 	snapMetric := md.GetVector().GetMetricType()
@@ -487,7 +483,7 @@ func (p *ClusterIndexPolicy) planScopeShuffles(
 		}
 
 		switch {
-		case lvl == datapb.SegmentLevel_L1 && seg.GetClusterGroupId() <= 0:
+		case !clusterutil.HasClusterOwnership(seg):
 			pendingL1 = append(pendingL1, seg)
 			pendingL1Rows += liveRows
 			if analyzeTime > 0 {
@@ -977,6 +973,41 @@ func CalculateClusterIndexCompactionConfig(
 	maxSegmentRows = max(int64(1), segmentRows)
 	preferSegmentRows = max(int64(1), int64(float64(segmentRows)*preferRatio))
 	return totalRows, maxSegmentRows, preferSegmentRows, nil
+}
+
+func estimateRowsBySegmentSize(segments []*view.SegmentView, expectedSegmentSize int64) (int64, error) {
+	if expectedSegmentSize <= 0 {
+		return 0, merr.WrapErrServiceInternalMsg("invalid expected segment size %d", expectedSegmentSize)
+	}
+
+	var totalSize float64
+	var totalRows int64
+	for _, segment := range segments {
+		if segment == nil {
+			continue
+		}
+		if segment.NumOfRows <= 0 || segment.Size <= 0 {
+			continue
+		}
+		totalSize += segment.Size
+		totalRows += segment.NumOfRows
+	}
+
+	if totalRows == 0 || totalSize == 0 {
+		return 0, merr.WrapErrServiceInternalMsg("segment view does not contain size info to estimate row count")
+	}
+
+	rowSize := totalSize / float64(totalRows)
+	if rowSize <= 0 {
+		return 0, merr.WrapErrServiceInternalMsg("invalid row size calculated from segment view")
+	}
+
+	rows := float64(expectedSegmentSize) / rowSize
+	if rows <= 0 {
+		return 0, merr.WrapErrServiceInternalMsg("estimated max row count is not positive")
+	}
+
+	return int64(rows), nil
 }
 
 var _ view.CompactionView = (*ClusterShuffleSegmentsView)(nil)

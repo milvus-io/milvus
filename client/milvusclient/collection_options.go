@@ -398,6 +398,10 @@ func (opt *alterCollectionFieldPropertiesOption) WithProperty(key string, value 
 	return opt
 }
 
+func (opt *alterCollectionFieldPropertiesOption) WithIsClusteringKey(isClusteringKey bool) *alterCollectionFieldPropertiesOption {
+	return opt.WithProperty("is_clustering_key", isClusteringKey)
+}
+
 func (opt *alterCollectionFieldPropertiesOption) Request() *milvuspb.AlterCollectionFieldRequest {
 	return &milvuspb.AlterCollectionFieldRequest{
 		CollectionName: opt.collectionName,

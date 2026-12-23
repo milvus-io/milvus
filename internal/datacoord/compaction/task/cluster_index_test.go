@@ -468,4 +468,23 @@ func TestPopulateL2CompactionClusterPlanFieldsFailsAndRetriesOnUnreadableActiveV
 	require.NotNil(t, dispatchedPlan)
 	require.Equal(t, "COSINE", dispatchedPlan.GetVectorClusterMetricType())
 	require.EqualValues(t, 909, dispatchedPlan.GetSpecialClusterGroupId())
+
+	// 4. Without an active snapshot ref, taskProto metric, or live index metric_type, plan construction fails instead of defaulting to L2.
+	noMetricTask := NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID:                 9609,
+		TriggerID:              3,
+		Type:                   datapb.CompactionType_MixCompaction,
+		State:                  datapb.CompactionTaskState_pipelining,
+		CollectionID:           10,
+		PartitionID:            999, // partition without published snapshot ref
+		Channel:                "ch-1",
+		Schema:                 schema,
+		InputSegments:          []int64{7101},
+		PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 7106, End: 7107},
+	}, alloc, mt, ctm, vm)
+	// Temporarily point segment 7101 to partition 999 so no published snapshot exists for that scope.
+	mt.Segments.GetSegment(7101).PartitionID = 999
+	_, err = noMetricTask.BuildCompactionRequest()
+	require.Error(t, err)
+	require.ErrorContains(t, err, "lacks metric_type")
 }

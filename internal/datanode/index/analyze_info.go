@@ -260,16 +260,6 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		MaxClusterSize:  req.GetMaxClusterSize(),
 	}
 
-	// Legacy ClusteringCompaction Analyze path (CandidateSnapshot == nil).
-	if req.GetCandidateSnapshot() == nil {
-		trainSize := int64(float64(hardware.GetFreeMemoryCount()) * req.GetMaxTrainSizeRatio())
-		if trainSize <= 0 {
-			trainSize = max(1, totalRows*req.GetDim()*4)
-		}
-		info.TrainSize = trainSize
-		return info
-	}
-
 	// Cluster Index V=1 single-CGO KmeansClustering initialization path.
 	cfg := &paramtable.Get().DataCoordCfg
 	clusterParams := maps.Clone(cfg.GetClusterAnalyzeParams())
