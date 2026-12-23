@@ -15,6 +15,7 @@ endif()
 add_library(avocet STATIC
     src/component.cpp
     src/file_key.cpp
+    src/inverted/arrow_input.cpp
     src/inverted/index_file.cpp
     src/status.cpp
     src/inverted/searcher.cpp
