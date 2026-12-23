@@ -37,4 +37,10 @@ class RowValidity final {
     std::vector<uint8_t> bytes_;
 };
 
+// Encode the v1 row count and Arrow bitmap on a component-relative stream.
+void
+EncodeValidity(milvus::OutputStream& output,
+               ValidityView validity,
+               milvus::OpContext* context);
+
 }  // namespace avocet::internal

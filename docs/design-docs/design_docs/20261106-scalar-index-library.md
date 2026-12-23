@@ -190,6 +190,13 @@ requires a directory, dictionary and postings. Positions and row validity
 are optional. On open, a `FileRange` describes the input stream, offset,
 length and checksum of a component. The file codec is still pending.
 
+The inverted family decides whether to emit validity and selects
+`ComponentKind::Validity`. The [validity encoder](../../../internal/core/thirdparty/avocet/src/validity.cpp)
+takes a stream, a `ValidityView` and a request context. Another family
+can use its own component ID with the same encoder if it stores one
+Arrow validity bit per row, in row order. The encoder writes a version
+tag, a little-endian row count and the bitmap with zero padding.
+
 The family composes these ranges without a common `Component` base.
 A dictionary needs term lookup and postings need iteration. A backend
 can give each format its own reader while sharing the byte range and

@@ -10,13 +10,11 @@
 #include <arrow/util/bitmap_ops.h>
 #include <arrow/util/utf8.h>
 #include <algorithm>
-#include <array>
 #include <utility>
 #include <variant>
 
 #include "avocet/cancellation.h"
 #include "avocet/component_sink.h"
-#include "avocet/storage/write_bytes.h"
 #include "common/EasyAssert.h"
 
 #include "capture.h"
@@ -26,24 +24,6 @@
 namespace avocet {
 
 namespace {
-
-void
-WriteValidity(const inverted::ComponentSink& sink,
-              ValidityView validity,
-              milvus::OpContext* context) {
-    // The inverted validity component starts with a version tag and LE row count.
-    std::array<uint8_t, 16> header{'A', 'V', 'V', 'A', 'L', 'I', 'D', 1};
-    for (size_t i = 0; i < sizeof(uint64_t); ++i)
-        header[8 + i] = static_cast<uint8_t>(validity.RowCount() >> (8 * i));
-    internal::WriteComponent(
-        sink,
-        inverted::ComponentKind::Validity,
-        [&](milvus::OutputStream& out) {
-            internal::storage::WriteBytes(out, header, context);
-            internal::storage::WriteBytes(out, validity.DenseBitmap(), context);
-        },
-        context);
-}
 
 [[noreturn]] void
 InvalidState(const char* message) {
@@ -497,8 +477,16 @@ BuildSerializer<Key>::~BuildSerializer() {
 template <ScalarKey Key>
 void
 BuildSerializer<Key>::Write(const ComponentSink& sink) const {
-    if (writer_.validity_)
-        WriteValidity(sink, writer_.validity_->View(), context_);
+    if (writer_.validity_) {
+        internal::WriteComponent(
+            sink,
+            ComponentKind::Validity,
+            [&](milvus::OutputStream& output) {
+                internal::EncodeValidity(
+                    output, writer_.validity_->View(), context_);
+            },
+            context_);
+    }
     writer_.built_->WritePayload(sink, context_);
 }
 

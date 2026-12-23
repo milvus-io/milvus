@@ -20,6 +20,7 @@ endif()
 # Backend registration is linked only into the internal tests.
 add_executable(avocet_internal_test
     internal/component_sink_test.cpp
+    internal/validity_test.cpp
     internal/write_bytes_test.cpp
     inverted/arrow_input_test.cpp
     inverted/backend_test.cpp
