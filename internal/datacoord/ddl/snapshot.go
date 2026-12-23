@@ -20,6 +20,8 @@ import (
 	"context"
 	"sort"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
@@ -31,8 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// createSnapshotV2AckCallback handles the callback for CreateSnapshot DDL message.
-// The primary allocates the ID. Legacy messages allocate locally in the manager.
+// CreateSnapshotV2AckCallback uses the primary ID or allocates locally for legacy messages.
 func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result message.BroadcastResultCreateSnapshotMessageV2) error {
 	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
 		return err
@@ -66,10 +67,17 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	sort.Slice(positions, func(i, j int) bool { return positions[i].GetChannelName() < positions[j].GetChannelName() })
 	var snapshotID int64
 	var err error
-	if header.GetSnapshotId() == 0 || !message.IsAckBarrier(result.Message) {
+	// Pre-CDC writers allocated IDs for local SYNC_UP messages. Replicable
+	// SYNC_UP still needs its generation identity even without pinned views.
+	if header.GetSnapshotId() == 0 || (result.Message.IsUnreplicable() && !message.IsAckBarrier(result.Message)) {
 		snapshotID, err = c.SnapshotManager.CreateSnapshotWithID(ctx, header.GetSnapshotId(), header.CollectionId, header.Name, header.Description, header.CompactionProtectionSeconds, positions)
 	} else {
 		snapshotID, err = c.SnapshotManager.CreateSnapshotFromAck(ctx, header, positions, acks, !result.Message.IsUnreplicable())
+		// Retrying the same pinned revision cannot upgrade its storage format.
+		if errors.Is(err, merr.ErrOperationNotSupported) {
+			log.Error(ctx, "skipping snapshot with unsupported base", mlog.Int64("snapshotID", header.GetSnapshotId()), mlog.Err(err))
+			return nil
+		}
 	}
 	if err != nil {
 		log.Error(ctx, "failed to create snapshot via DDL callback", mlog.Err(err))

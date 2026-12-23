@@ -3934,8 +3934,9 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 
 		// Mock DropSnapshot internals for DropSnapshotsByCollection: the catalog
 		// saves and deletes of snapshot records
-		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
+		mockSave := mockey.Mock((*datacoord.Catalog).SaveSnapshotCAS).Return(nil).Build()
 		defer mockSave.UnPatch()
+		defer mockey.Mock((*datacoord.Catalog).DropSnapshotCAS).Return(nil).Build().UnPatch()
 		mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 		defer mockWriter.UnPatch()
 
@@ -3993,8 +3994,8 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		defer mockGetPending.UnPatch()
 		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
 		defer mockGetDeleting.UnPatch()
-		// cleanExpiredPinsForCollection persists the reap via SaveSnapshot.
-		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
+		// cleanExpiredPinsForCollection persists the reap via SaveSnapshotCAS.
+		mockSave := mockey.Mock((*datacoord.Catalog).SaveSnapshotCAS).Return(nil).Build()
 		defer mockSave.UnPatch()
 
 		gc.recycleSnapshots(ctx, nil)
@@ -4026,8 +4027,9 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 		defer mockGetPending.UnPatch()
 		mockGetDeleting := mockey.Mock((*snapshot.SnapshotMeta).GetDeletingSnapshots).Return(nil, nil).Build()
 		defer mockGetDeleting.UnPatch()
-		mockSave := mockey.Mock((*datacoord.Catalog).Update).Return(nil).Build()
+		mockSave := mockey.Mock((*datacoord.Catalog).SaveSnapshotCAS).Return(nil).Build()
 		defer mockSave.UnPatch()
+		defer mockey.Mock((*datacoord.Catalog).DropSnapshotCAS).Return(nil).Build().UnPatch()
 		mockWriter := mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build()
 		defer mockWriter.UnPatch()
 

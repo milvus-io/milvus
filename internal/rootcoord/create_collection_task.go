@@ -75,7 +75,11 @@ type createCollectionTask struct {
 // incremented during validation. Called when the task fails before Broadcast.
 func (t *createCollectionTask) releaseFileResources() {
 	if len(t.heldFileResourceIds) > 0 {
-		t.meta.DecFileResourceRefCnt(t.heldFileResourceIds)
+		if t.fromSnapshot {
+			rollbackAlterCollectionFileResourceRefs(t.ctx, t.meta, t.header.CollectionId, t.heldFileResourceIds)
+		} else {
+			t.meta.DecFileResourceRefCnt(t.heldFileResourceIds)
+		}
 		t.heldFileResourceIds = nil
 	}
 }
@@ -291,7 +295,12 @@ func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, sch
 	if len(schema.FileResourceIds) > 0 {
 		// Bind file resources to collection lifecycle: refCnt++ now, refCnt-- on
 		// drop. Under ddLock, atomic with RemoveFileResource. See #48612.
-		if err := reserveFileResourceRefs(t.meta, schema.FileResourceIds); err != nil {
+		if t.fromSnapshot {
+			err = reserveAlterCollectionFileResourceRefs(t.meta, t.header.CollectionId, schema.FileResourceIds)
+		} else {
+			err = reserveFileResourceRefs(t.meta, schema.FileResourceIds)
+		}
+		if err != nil {
 			return err
 		}
 		t.heldFileResourceIds = schema.FileResourceIds

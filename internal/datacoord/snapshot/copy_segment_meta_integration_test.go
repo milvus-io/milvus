@@ -177,12 +177,6 @@ func TestUpdateJobStateAndReleaseRef_UnpinErrorSwallowed(t *testing.T) {
 	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, copyMeta.Jobs[jobID].GetState())
 }
 
-// savesSnapshot matches a kv catalog Update that saves a snapshot.
-func savesSnapshot(_ context.Context, actions ...metastore.UpdateAction) bool {
-	_, ok := mocks.SavedValue[*datapb.SnapshotInfo](actions)
-	return ok
-}
-
 type snapshotPinTestCatalog struct {
 	metastore.GenericCatalog
 }
@@ -441,7 +435,7 @@ func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
 		PinId:              pinID,
 	})))
 	snapshots, jobs := reloadRestoreTestMetas(t, catalog)
-	failUnpin := mockey.Mock((*kvdatacoord.Catalog).Update).When(savesSnapshot).
+	failUnpin := mockey.Mock((*kvdatacoord.Catalog).SaveSnapshotCAS).
 		Return(errors.New("transient etcd error")).Build()
 	err := jobs.UpdateJobStateAndReleaseRef(ctx, jobID, copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted))
 	failUnpin.UnPatch()
@@ -505,7 +499,7 @@ func TestRestoreCheckerGCsJobWithExpiredPinWhenSaveSnapshotFails(t *testing.T) {
 	})))
 	snapMeta, copyMeta := reloadRestoreTestMetas(t, catalog)
 	require.False(t, snapMeta.IsPinActive(404))
-	saveSnapshot := mockey.Mock((*kvdatacoord.Catalog).Update).When(savesSnapshot).
+	saveSnapshot := mockey.Mock((*kvdatacoord.Catalog).SaveSnapshotCAS).
 		Return(errors.New("etcdserver: mvcc: database space exceeded")).Build()
 	defer saveSnapshot.UnPatch()
 	runRestoreCheckerUntil(t, snapMeta, copyMeta, func() bool { return copyMeta.GetJob(ctx, jobID) == nil })

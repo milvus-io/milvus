@@ -129,7 +129,7 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_WithPreAllocatedSnapshotID(t *
 	defer mockCreateWithID.UnPatch()
 
 	server := &Server{snapshotManager: &snapshot.Manager{}}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	broadcastMsg := message.NewCreateSnapshotMessageBuilderV2().
 		WithHeader(&message.CreateSnapshotMessageHeader{
@@ -138,7 +138,8 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_WithPreAllocatedSnapshotID(t *
 			SnapshotId:   4242,
 		}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
-		WithBroadcast([]string{"control_channel"}).
+		WithBroadcast([]string{"control_channel"}, message.OptBuildBroadcastAckSyncUp()).
+		WithUnreplicable().
 		MustBuildBroadcast()
 
 	result := message.BroadcastResultCreateSnapshotMessageV2{

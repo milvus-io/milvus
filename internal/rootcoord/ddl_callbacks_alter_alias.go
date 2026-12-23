@@ -150,7 +150,7 @@ func (c *Core) broadcastAlterAlias(ctx context.Context, req *milvuspb.AlterAlias
 }
 
 func (c *DDLCallback) alterAliasV2AckCallback(ctx context.Context, result message.BroadcastResultAlterAliasMessageV2) error {
-	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+	if _, err := c.checkRestoreDDLState(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType(), true); err != nil {
 		return err
 	}
 	if err := c.meta.AlterAlias(ctx, result); err != nil {

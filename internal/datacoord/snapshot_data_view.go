@@ -40,11 +40,15 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Reject incompatible live inputs before writing a durable barrier. Check the
 // projection too: an unindexed replacement can still serve its retired parents.
 func (s *Server) validateSnapshotBases(ctx context.Context, collectionID int64) error {
+	if !paramtable.Get().CommonCfg.UseLoonFFI.GetAsBool() {
+		return merr.WrapErrOperationNotSupportedMsg("new snapshots require StorageV3 (common.storage.useLoonFFI=true)")
+	}
 	hasBases := false
 	for _, seg := range s.meta.MetaStore.GetSegments(collectionID) {
 		if seg.GetLevel() == datapb.SegmentLevel_L0 || seg.GetIsImporting() || seg.GetIsFake() ||
@@ -313,7 +317,7 @@ func (h *ServerHandler) appendSnapshotBase(ctx context.Context, data *snapshotst
 	id := info.GetID()
 	var historical []int64
 	if version <= 0 || info.StorageVersion != storage.StorageV3 {
-		return merr.WrapErrDataIntegrityMsg("snapshot segment %d requires a committed StorageV3 revision", id)
+		return merr.WrapErrOperationNotSupportedMsg("snapshot segment %d requires a committed StorageV3 revision", id)
 	}
 	base, current, err := packed.UnmarshalManifestPath(info.GetManifestPath())
 	if err != nil || current < version || base == "" {

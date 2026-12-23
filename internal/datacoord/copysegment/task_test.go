@@ -768,6 +768,7 @@ func (s *CopySegmentTaskSuite) TestQueryTaskOnWorker_TaskNotFoundOnWorkerResetsT
 	taskNotFoundErr := merr.Error(merr.Status(
 		merr.WrapErrImportSysFailedMsg("cannot find import task with id %d", 1001)))
 	cluster.EXPECT().QueryCopySegment(mock.Anything, mock.Anything).Return(nil, taskNotFoundErr)
+	defer mockey.Mock((*session.MockCluster).DropCopySegmentAttempt).Return(nil).Build().UnPatch()
 
 	task := CreateTestCopyTask(100, 2001).(*Task)
 	task.Task.Load().NodeId = 10
@@ -3136,12 +3137,12 @@ func TestLoadCopySnapshotKeepsPinnedGeneration(t *testing.T) {
 	}).Build()
 	defer byID.UnPatch()
 	exact := &Job{CopySegmentJob: &datapb.CopySegmentJob{JobId: 12, SourceCollectionId: 1, SnapshotName: "cut", PinId: 901, SnapshotId: 10}, SnapshotCache: &CopySegmentSnapshotCache{}}
-	data, err := loadCopySnapshot(ctx, exact, source, nil)
+	data, err := loadCopySnapshot(ctx, exact, source, nil, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 10, data.SnapshotInfo.GetId())
 	generation = 11
 	exact.SnapshotCache = &CopySegmentSnapshotCache{}
-	_, err = loadCopySnapshot(ctx, exact, source, nil)
+	_, err = loadCopySnapshot(ctx, exact, source, nil, nil)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.Zero(t, byPin.Times())
 	require.Zero(t, byName.Times())
@@ -3150,7 +3151,7 @@ func TestLoadCopySnapshotKeepsPinnedGeneration(t *testing.T) {
 			CopySegmentJob: &datapb.CopySegmentJob{JobId: 12, SourceCollectionId: 1, SnapshotName: "cut", PinId: pinID},
 			SnapshotCache:  &CopySegmentSnapshotCache{},
 		}
-		return loadCopySnapshot(ctx, job, source, nil)
+		return loadCopySnapshot(ctx, job, source, nil, nil)
 	}
 	old, err := load(900)
 	require.NoError(t, err)

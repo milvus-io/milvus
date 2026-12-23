@@ -36,13 +36,15 @@ type TaskManager interface {
 }
 
 type taskManager struct {
-	mu    sync.RWMutex // guards tasks
-	tasks map[int64]Task
+	mu                  sync.RWMutex // guards tasks and droppedCopyVersions
+	droppedCopyVersions map[int64]int64
+	tasks               map[int64]Task
 }
 
 func NewTaskManager() TaskManager {
 	return &taskManager{
-		tasks: make(map[int64]Task),
+		tasks:               make(map[int64]Task),
+		droppedCopyVersions: make(map[int64]int64),
 	}
 }
 
@@ -109,6 +111,9 @@ func (m *taskManager) AddCopySegment(task Task, version int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id := task.GetTaskID()
+	if version > 0 && version <= m.droppedCopyVersions[id] {
+		return merr.WrapErrServiceNotReadyMsg("copy task %d version %d already dropped", id, version)
+	}
 	if existing := m.tasks[id]; existing != nil {
 		resident, ok := existing.(*CopySegmentTask)
 		if !ok || (version > 0 && resident.GetTaskVersion() != version) {
@@ -123,7 +128,14 @@ func (m *taskManager) AddCopySegment(task Task, version int64) error {
 // DropCopySegment cancels and joins the exact attempt. Concurrent Drops share
 // the attempt lock. A late Drop must never clean or remove its replacement.
 func (m *taskManager) DropCopySegment(taskID, version int64) error {
-	task, ok := m.Get(taskID).(*CopySegmentTask)
+	// Fence late registration even if Create timed out before Add. Never
+	// hold the manager lock while joining workers or doing object I/O.
+	m.mu.Lock()
+	if version > m.droppedCopyVersions[taskID] {
+		m.droppedCopyVersions[taskID] = version
+	}
+	task, ok := m.tasks[taskID].(*CopySegmentTask)
+	m.mu.Unlock()
 	if !ok || (version > 0 && task.GetTaskVersion() != version) {
 		return nil
 	}
@@ -140,7 +152,17 @@ func (m *taskManager) DropCopySegment(taskID, version int64) error {
 		return nil
 	}
 	if current.GetState() != datapb.ImportTaskStateV2_Completed {
-		if err := current.CleanupCopiedFiles(); err != nil {
+		// Get returns an immutable snapshot. Publish only unresolved keys
+		// to the same attempt if a later Drop must resume cleanup.
+		cleanup := current.Clone().(*CopySegmentTask)
+		if err := cleanup.CleanupCopiedFiles(); err != nil {
+			m.mu.Lock()
+			if latest, ok := m.tasks[taskID].(*CopySegmentTask); ok && latest.attempt == attempt {
+				updated := latest.Clone().(*CopySegmentTask)
+				updated.copiedFiles = cleanup.copiedFiles
+				m.tasks[taskID] = updated
+			}
+			m.mu.Unlock()
 			return err
 		}
 	}

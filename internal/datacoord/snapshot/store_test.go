@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -2212,4 +2213,229 @@ func TestHybridSnapshotStore_OrphanCleanupDefersConcurrentSave(t *testing.T) {
 	_, exists, err := cat.LoadSnapshotPayload(ctx, 100, 98)
 	require.NoError(t, err)
 	require.True(t, exists)
+}
+
+func (c *memSnapshotCatalog) ReplaceSnapshotCAS(ctx context.Context, legacy, retiring, pending, committed *datapb.SnapshotInfo, payload []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	oldKey, key := memKey(legacy.GetCollectionId(), legacy.GetId()), memKey(committed.GetCollectionId(), committed.GetId())
+	if !proto.Equal(c.infos[oldKey], legacy) || !proto.Equal(c.infos[key], pending) {
+		return predicates.ErrNotMet
+	}
+	err := c.saveErrOnce
+	c.saveErrOnce = nil
+	if err == nil || c.saveCommit {
+		c.infos[oldKey] = cloneSnapshotInfo(retiring)
+		c.infos[key] = cloneSnapshotInfo(committed)
+		if payload != nil {
+			c.payloads[key] = slices.Clone(payload)
+		}
+	}
+	return err
+}
+
+func TestHybridSnapshotCDCReplacement(t *testing.T) {
+	paramtable.Init()
+	enable := &paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize
+	for _, oldKV := range []bool{false, true} {
+		for _, newKV := range []bool{false, true} {
+			for _, pinned := range []bool{false, true} {
+				t.Run(fmt.Sprintf("oldKV=%t/newKV=%t/pinned=%t", oldKV, newKV, pinned), func(t *testing.T) {
+					ctx := t.Context()
+					cat := newMemSnapshotCatalog()
+					cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+					sm, err := NewSnapshotMeta(ctx, cat, cm)
+					require.NoError(t, err)
+					t.Cleanup(sm.Close)
+					defer enable.SwapTempValue(enable.SwapTempValue(fmt.Sprint(oldKV)))
+					old := newTestSmallSnapshotData(100, 10, "cut")
+					old.Segments[0].ManifestPath = storagev2.MarshalManifestPath(cm.RootPath()+"/old", 1)
+					require.NoError(t, sm.SaveSnapshot(ctx, old))
+					if pinned {
+						_, _, err = sm.PinSnapshotWithID(ctx, 100, 10, "cut", 0, 91)
+						require.NoError(t, err)
+					}
+					enable.SwapTempValue(fmt.Sprint(newKV))
+					newData := func(rev int64) *snapshotstorage.SnapshotData {
+						data := newTestSmallSnapshotData(100, 11, "cut")
+						data.SnapshotInfo.Replicable = true
+						data.Segments[0].ManifestPath = storagev2.MarshalManifestPath(cm.RootPath()+"/new", rev)
+						return data
+					}
+					// No durable handoff, followed by a lost response to a committed handoff.
+					cat.saveErrOnce = merr.ErrServiceUnavailable
+					require.ErrorIs(t, sm.saveSnapshot(ctx, newData(1), 10), merr.ErrServiceUnavailable)
+					visible, err := sm.GetSnapshot(ctx, 100, "cut")
+					require.NoError(t, err)
+					require.EqualValues(t, 10, visible.GetId())
+					cat.saveErrOnce, cat.saveCommit = context.DeadlineExceeded, true
+					winner := newData(2)
+					require.NoError(t, sm.saveSnapshot(ctx, winner, 10))
+					require.Equal(t, newKV, winner.SnapshotInfo.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV)
+					require.Empty(t, sm.pendingProtections)
+					visible, err = sm.GetSnapshot(ctx, 100, "cut")
+					require.NoError(t, err)
+					require.EqualValues(t, 11, visible.GetId())
+					items, err := sm.ListSnapshots(ctx, 100, 0)
+					require.NoError(t, err)
+					require.Len(t, items, 1)
+					paths, _, ready := sm.RetainedManifests()
+					require.True(t, ready)
+					require.Equal(t, []string{winner.Segments[0].ManifestPath}, paths[1011])
+					require.Equal(t, pinned, sm.IsSegmentGCBlocked(100, 1010))
+					expected := winner.SnapshotInfo.GetMetakvPayloadBytes()
+					if pinned {
+						expected += old.SnapshotInfo.GetMetakvPayloadBytes()
+						require.Equal(t, []string{old.Segments[0].ManifestPath}, paths[1010])
+						_, err = sm.ReadSnapshotDataByPin(ctx, 100, "cut", false, 91)
+						require.NoError(t, err)
+					}
+					require.Equal(t, expected, sm.getStore().used)
+					_, exists, err := cat.LoadSnapshot(ctx, 100, 10)
+					require.NoError(t, err)
+					require.Equal(t, pinned, exists)
+					_, exists, err = cat.LoadSnapshotPayload(ctx, 100, 10)
+					require.NoError(t, err)
+					require.Equal(t, pinned && oldKV, exists)
+					// A retry with different candidate data must retain the persisted revision.
+					retry := newData(3)
+					require.NoError(t, sm.SaveSnapshot(ctx, retry))
+					paths, _, ready = sm.RetainedManifests()
+					require.True(t, ready)
+					require.Equal(t, []string{winner.Segments[0].ManifestPath}, paths[1011])
+					require.Equal(t, expected, sm.getStore().used)
+				})
+			}
+		}
+	}
+}
+
+func TestHybridSnapshotCDCDeletingPin(t *testing.T) {
+	paramtable.Init()
+	enable := &paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize
+	for _, mode := range []string{"object", "walk", "fallback", "export"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			defer enable.SwapTempValue(enable.SwapTempValue(fmt.Sprint(mode != "object")))
+			cat := newMemSnapshotCatalog()
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			sm, err := NewSnapshotMeta(ctx, cat, cm)
+			require.NoError(t, err)
+			t.Cleanup(sm.Close)
+			sm.getStore().writer = snapshotstorage.NewSnapshotWriter(cm, snapshotstorage.WithInlineV3MetadataProvider(func() bool { return true }))
+			data := newTestSmallSnapshotData(100, 1, "cut")
+			seg := data.Segments[0]
+			seg.StorageVersion, seg.SegmentLevel, seg.ManifestHasIndex = storage.StorageV3, datapb.SegmentLevel_L1, proto.Bool(false)
+			seg.ChannelName = "chan_100v0"
+			seg.ManifestPath = storagev2.MarshalManifestPath(cm.RootPath()+"/insert_log/100/1/1001", 2)
+			require.NoError(t, sm.SaveSnapshot(ctx, data))
+			_, _, err = sm.PinSnapshotWithID(ctx, 100, 1, "cut", 0, 90)
+			require.NoError(t, err)
+			if mode == "fallback" {
+				names, err := sm.DropSnapshotsByCollection(ctx, 100)
+				require.NoError(t, err)
+				require.Equal(t, []string{"cut"}, names)
+			} else {
+				require.NoError(t, sm.DropSnapshot(ctx, 100, "cut"))
+			}
+			sm.Close()
+			if mode == "fallback" {
+				cat.walkErrOnce = context.DeadlineExceeded
+			}
+			sm, err = NewSnapshotMeta(ctx, cat, cm)
+			require.NoError(t, err)
+			t.Cleanup(sm.Close)
+			_, err = sm.GetSnapshot(ctx, 100, "cut")
+			require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+			require.Eventually(t, func() bool {
+				paths, _, ready := sm.RetainedManifests()
+				return ready && slices.Equal(paths[1001], []string{seg.ManifestPath})
+			}, 5*time.Second, 10*time.Millisecond)
+			cat.mu.Lock()
+			perKey := cat.loadPayloadCnt
+			cat.mu.Unlock()
+			require.Equal(t, mode == "fallback", perKey > 0)
+			require.True(t, sm.IsPinActive(90))
+			info, err := sm.snapshotForPin(ctx, 100, "cut", 90)
+			require.NoError(t, err)
+			require.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, info.GetState())
+			loaded, err := sm.ReadSnapshotDataByID(ctx, 100, "cut", false, 1)
+			require.NoError(t, err)
+			require.Len(t, loaded.StorageManifests, 1)
+			require.NotNil(t, loaded.StorageManifests[0].GetSegmentMeta())
+			_, metadata := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 1)
+			calls := 0
+			remove := func(ctx context.Context) error { calls++; return cm.Remove(ctx, metadata) }
+			done, err := sm.CleanupDeletingSnapshot(ctx, info, remove)
+			require.NoError(t, err)
+			require.False(t, done)
+			require.Zero(t, calls)
+			if mode == "export" {
+				job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{JobId: 1, CollectionId: 100, SnapshotName: "cut", PinId: 90, TargetS3Path: "s3://bucket/export", State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, DeadlineTime: uint64(time.Now().Add(time.Minute).UnixMilli())}}
+				exporter, _ := newSnapshotExportTestManager(t, ctx, newSnapshotExportCatalogFake(job), &Manager{snapshotMeta: sm})
+				defer exporter.Close()
+				prepared, err := exporter.prepareWorkerRequest(ctx, job)
+				require.NoError(t, err)
+				require.Equal(t, metadata, prepared.record.GetCopyRequest().GetSnapshotMetadataPath())
+				require.FileExists(t, metadata)
+			}
+			_, _, _, err = sm.UnpinSnapshot(ctx, 90)
+			require.NoError(t, err)
+			current, ok := sm.SnapshotID2Info.Get(1)
+			require.True(t, ok)
+			done, err = sm.CleanupDeletingSnapshot(ctx, current, remove)
+			require.NoError(t, err)
+			require.True(t, done)
+			require.Equal(t, mode == "object" || mode == "export", calls == 1)
+			require.NoFileExists(t, metadata)
+			require.False(t, sm.IsSegmentGCBlocked(100, 1001))
+			require.False(t, sm.SnapshotID2RefIndex.Contain(1))
+			require.Zero(t, sm.getStore().used)
+			_, exists, err := cat.LoadSnapshotPayload(ctx, 100, 1)
+			require.NoError(t, err)
+			require.False(t, exists)
+		})
+	}
+}
+
+func TestHybridSnapshotCDCGCAfterAmbiguousReplacement(t *testing.T) {
+	paramtable.Init()
+	enable := &paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize
+	defer enable.SwapTempValue(enable.SwapTempValue("false"))
+	ctx := t.Context()
+	cat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	t.Cleanup(sm.Close)
+	old := newTestSmallSnapshotData(100, 10, "cut")
+	require.NoError(t, sm.SaveSnapshot(ctx, old))
+	enable.SwapTempValue("true")
+	next := newTestSmallSnapshotData(100, 11, "cut")
+	next.SnapshotInfo.Replicable = true
+	cat.saveErrOnce, cat.saveCommit, cat.loadErrRemaining = context.DeadlineExceeded, true, 1
+	require.Error(t, sm.saveSnapshot(ctx, next, 10))
+	_, _, ready := sm.RetainedManifests()
+	require.False(t, ready)
+
+	// The transaction landed, but its response and immediate read both failed.
+	// The GC scan wins the race with replay.
+	retired, found, err := cat.LoadSnapshot(ctx, 100, 10)
+	require.NoError(t, err)
+	require.True(t, found)
+	done, err := sm.CleanupDeletingSnapshot(ctx, retired, func(ctx context.Context) error {
+		return sm.writer.Drop(ctx, retired.GetS3Location())
+	})
+	require.NoError(t, err)
+	require.True(t, done)
+	require.Empty(t, sm.GetActiveCollectionIDs())
+	require.Zero(t, sm.totalSnapshots)
+	require.NoError(t, sm.SaveSnapshot(ctx, next))
+	visible, err := sm.GetSnapshot(ctx, 100, "cut")
+	require.NoError(t, err)
+	require.EqualValues(t, 11, visible.GetId())
+	require.EqualValues(t, 1, sm.totalSnapshots)
+	require.Equal(t, visible.GetMetakvPayloadBytes(), sm.getStore().used)
+	_, _, ready = sm.RetainedManifests()
+	require.True(t, ready)
 }

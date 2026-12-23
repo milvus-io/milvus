@@ -17,10 +17,24 @@
 package copysegment
 
 import (
+	"context"
+	"path"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+)
+
+const (
+	// Longer than importv2.copyCleanupTimeout. A lost worker may still
+	// be draining an earlier Drop under context.WithoutCancel.
+	ambiguousDropCooldown     = 35 * time.Second
+	maxAbandonedIndexPrefixes = 64
 )
 
 func isForwardRetryRestore(job CopySegmentJob) bool {
@@ -36,20 +50,33 @@ func (t *Task) retryFailedCopy(cluster session.Cluster, reason string) {
 		t.markTaskAndJobFailed("copy worker failed after result installation was admitted; manual intervention required: " + reason)
 		return
 	}
-	if err := t.dropAttempt(cluster); err != nil && !isCopyTaskLostOnWorker(err) {
+	t.dropAndReset(cluster, reason)
+}
+
+func (t *Task) dropAndReset(cluster session.Cluster, reason string) {
+	err := t.dropAttempt(cluster)
+	if err != nil && !isCopyTaskLostOnWorker(err) {
 		mlog.Warn(t.Ctx, "retrying failed copy worker removal", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
 		return
 	}
-	t.resetLostAttempt(reason)
+	t.resetLostAttempt(reason, err != nil)
 }
 
 // Do not revive a task failed concurrently by the job checker.
-func (t *Task) resetLostAttempt(reason string) {
+func (t *Task) resetLostAttempt(reason string, ambiguous bool) {
+	if ambiguous {
+		t.retryNotBefore = time.Now().Add(ambiguousDropCooldown)
+	} else {
+		t.retryNotBefore = time.Time{}
+	}
 	if err := t.CopyMeta.UpdateTask(t.Ctx, t.GetTaskId(), func(current CopySegmentTask) {
 		task := current.(*Task).Task.Load()
 		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskInProgress && !task.GetCleanupRequired() {
 			task.State = datapb.CopySegmentTaskState_CopySegmentTaskPending
 			task.NodeId, task.Reason = meta.NullNodeID, reason
+			if !ambiguous {
+				task.CleanupPrefixes = slices.DeleteFunc(task.CleanupPrefixes, func(prefix string) bool { return t.attemptIndexPrefixes[prefix] })
+			}
 		}
 	}); err != nil {
 		mlog.Warn(t.Ctx, "retrying copy task rescheduling", mlog.FieldTaskID(t.GetTaskId()), mlog.Err(err))
@@ -61,5 +88,50 @@ func (t *Task) dropAttempt(cluster session.Cluster) error {
 	attempt := t.Task.Load()
 	return cluster.DropCopySegmentAttempt(attempt.GetNodeId(), &datapb.DropCopySegmentRequest{
 		TaskID: attempt.GetTaskId(), TaskVersion: attempt.GetTaskVersion(),
+	})
+}
+
+// Only coordinator-planned build directories are disposable between attempts.
+// A segment-rooted index is a child of the deterministic insert_log prefix.
+// Match relative to the configured root, which can itself contain layout names.
+func (t *Task) pruneAbandonedIndexes(ctx context.Context, root string) error {
+	if len(t.GetCleanupPrefixes()) <= maxAbandonedIndexPrefixes {
+		return nil
+	}
+	abandoned := make(map[string]bool)
+	root = path.Clean(root)
+	for _, prefix := range t.GetCleanupPrefixes() {
+		if path.Clean(prefix)+"/" != prefix {
+			continue
+		}
+		relative := strings.TrimSuffix(prefix, "/")
+		if root != "." {
+			var ok bool
+			relative, ok = strings.CutPrefix(relative, strings.TrimSuffix(root, "/")+"/")
+			if !ok {
+				continue
+			}
+		}
+		parts := strings.Split(relative, "/")
+		switch {
+		case len(parts) == 5 && parts[0] == common.SegmentIndexV0Path,
+			len(parts) == 6 && parts[0] == common.SegmentIndexV1Path,
+			len(parts) == 7 && parts[0] == common.SegmentInsertLogPath && parts[4] == "_index":
+			abandoned[prefix] = true
+		}
+	}
+	if len(abandoned) <= maxAbandonedIndexPrefixes {
+		return nil
+	}
+	// This runs under attemptMu on Pending, after any cooldown, before
+	// persisting new build paths. Failed deletion or save retries the same set.
+	for prefix := range abandoned {
+		if err := t.Meta.ChunkManager.RemoveWithPrefix(ctx, prefix); err != nil && !IsAbsentLocalPrefix(t.Meta.ChunkManager, prefix, err) {
+			return err
+		}
+	}
+	return t.CopyMeta.UpdateTask(ctx, t.GetTaskId(), func(current CopySegmentTask) {
+		task := current.(*Task).Task.Load()
+		task.CleanupPrefixes = slices.DeleteFunc(task.CleanupPrefixes, func(prefix string) bool { return abandoned[prefix] })
 	})
 }

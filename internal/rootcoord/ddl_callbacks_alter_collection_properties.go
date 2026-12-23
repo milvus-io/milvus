@@ -2,6 +2,7 @@ package rootcoord
 
 import (
 	"context"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -420,13 +421,18 @@ func (c *Core) getAlterLoadConfigOfAlterCollection(oldProps []*commonpb.KeyValue
 	}
 }
 
+func isCollectionIdentityPath(path string) bool {
+	return path == message.FieldMaskCollectionName || path == message.FieldMaskDB
+}
+
 func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
-	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+	header := result.Message.Header()
+	rename := slices.ContainsFunc(header.GetUpdateMask().GetPaths(), isCollectionIdentityPath)
+	failed, err := c.checkRestoreDDLState(ctx, header.GetCollectionId(), result.Message.MessageType(), rename)
+	if err != nil || (failed && !rename) {
 		return err
 	}
-	header := result.Message.Header()
-	body := result.Message.MustBody()
-	if messageutil.IsSchemaChange(header) {
+	if !failed && messageutil.IsSchemaChange(header) {
 		if err := c.prepareAndPublishCollectionSchema(ctx, result); err != nil {
 			if errors.Is(err, errAlterCollectionNotFound) {
 				return nil
@@ -440,35 +446,33 @@ func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result m
 		}
 		return merr.Wrap(err, "failed to alter collection")
 	}
-	if body.Updates.AlterLoadConfig != nil {
-		err := qvresource.Resource().LoadManager.UpdateReplicaConfig(ctx, header.CollectionId,
-			body.Updates.AlterLoadConfig.ReplicaNumber, body.Updates.AlterLoadConfig.ResourceGroups)
-		if err != nil {
-			if !errors.Is(err, merr.ErrResourceGroupNotFound) {
-				return merr.Wrap(err, "failed to update load config")
+	if !failed {
+		body := result.Message.MustBody()
+		if body.Updates.AlterLoadConfig != nil {
+			err := qvresource.Resource().LoadManager.UpdateReplicaConfig(ctx, header.CollectionId,
+				body.Updates.AlterLoadConfig.ReplicaNumber, body.Updates.AlterLoadConfig.ResourceGroups)
+			if err != nil {
+				if !errors.Is(err, merr.ErrResourceGroupNotFound) {
+					return merr.Wrap(err, "failed to update load config")
+				}
+				// Properties are already persisted; still invalidate Proxy caches.
+				mlog.Warn(ctx, "failed to update load config due to missing resource group, stop retrying", mlog.Err(err))
 			}
-			// Properties are already persisted; still invalidate Proxy caches.
-			mlog.Warn(ctx, "failed to update load config due to missing resource group, stop retrying", mlog.Err(err))
+		}
+		if err := c.cascadeDropFieldIndexesInline(ctx, result); err != nil {
+			return err
 		}
 	}
-	if err := c.cascadeDropFieldIndexesInline(ctx, result); err != nil {
-		return err
-	}
-
 	// If the collection was renamed or moved to a different DB, grants were migrated
 	// in MetaTable.AlterCollection. Refresh the RBAC policy cache on all proxies so
 	// they pick up the new grant keys.
-	for _, path := range header.UpdateMask.GetPaths() {
-		if path == message.FieldMaskCollectionName || path == message.FieldMaskDB {
-			if err := c.proxyClientManager.RefreshPolicyInfoCache(ctx, &proxypb.RefreshPolicyInfoCacheRequest{
-				OpType: int32(typeutil.CacheRefresh),
-			}); err != nil {
-				mlog.Warn(ctx, "failed to refresh RBAC policy cache after collection rename, skipping", mlog.Err(err))
-			}
-			break
+	if rename {
+		if err := c.proxyClientManager.RefreshPolicyInfoCache(ctx, &proxypb.RefreshPolicyInfoCacheRequest{
+			OpType: int32(typeutil.CacheRefresh),
+		}); err != nil {
+			mlog.Warn(ctx, "failed to refresh RBAC policy cache after collection rename, skipping", mlog.Err(err))
 		}
 	}
-
 	return c.ExpireCaches(ctx, header)
 }
 
