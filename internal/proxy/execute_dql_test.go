@@ -287,10 +287,12 @@ func TestExecuteDQLResultByteLimit(t *testing.T) {
 				results, err := p.RunExecuteDQL(t.Context(), ExecuteDQLOptions{MaxConcurrency: 1}, items,
 					func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
 						i, _ := strconv.Atoi(req.GetCollectionName())
-						if search := tc.results[i].GetSearch(); search != nil {
+						// Keep the expected message independent of any in-place changes by the proxy.
+						item := proto.CloneOf(tc.results[i])
+						if search := item.GetSearch(); search != nil {
 							return search, nil
 						}
-						return &milvuspb.SearchResults{Status: tc.results[i].GetStatus(), Results: &schemapb.SearchResultData{TopK: 1}}, nil
+						return &milvuspb.SearchResults{Status: item.GetStatus(), Results: &schemapb.SearchResultData{TopK: 1}}, nil
 					})
 				if tc.limitDelta >= 0 {
 					require.NoError(t, err)

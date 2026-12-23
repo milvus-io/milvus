@@ -192,7 +192,8 @@ class TestExecuteDQL:
         _, shared, other, _ = search_targets
         searches = [
             search_request(shared, filter=f"id == {BASE_ID}"),
-            search_request(other),
+            # Orthogonal rows expose both coordinates, including sign and fractional precision.
+            search_request(other, data=[[0.75, -0.25], [0.25, 0.5]]),
             search_request(shared, filter=f"id == {BASE_ID + 1}", data=[[0.0, 1.0]]),
             search_request(shared, filter="id < 0"),
             {},
@@ -209,7 +210,7 @@ class TestExecuteDQL:
             assert item.keys() == ordinary.keys(), (item, ordinary)
         as_json = int if allow_int64 == "true" else str
         assert_hits(results[0]["search"], BASE_ID, [0, 0], [1, 1], [1, 0], as_json=as_json)
-        assert_hits(results[1]["search"], 21, [0, 1, 1, 0], [2, 2], [1, 0, 1, 0], as_json=as_json)
+        assert_hits(results[1]["search"], 21, [0, 1, 1, 0], [2, 2], [0.75, -0.25, 0.5, 0.25], as_json=as_json)
         assert_hits(results[2]["search"], BASE_ID, [1], [1], [1], as_json=as_json)
         assert_empty_search(results[3]["search"], 2)
         missing, malformed = results[4:]

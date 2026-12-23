@@ -160,9 +160,14 @@ def docs(request, clients):
     return name
 
 
-@pytest_asyncio.fixture(params=["sync", "async"])
-async def api(request, clients):
-    if request.param == "sync":
+@pytest.fixture(params=["sync", "async"])
+def client_kind(request):
+    return request.param
+
+
+@pytest_asyncio.fixture
+async def api(client_kind, clients):
+    if client_kind == "sync":
         yield clients[0]
     else:
         client = connect(AsyncMilvusClient)
@@ -172,10 +177,29 @@ async def api(request, clients):
             await client.close()
 
 
-async def execute(client, *args, **kwargs):
-    """Use identical assertions for the two public clients and their sessions."""
-    result = client.execute_dql(*args, **kwargs)
+async def resolve(result):
+    """Share assertions across the sync and async client APIs."""
     return await result if inspect.isawaitable(result) else result
+
+
+async def execute(client, *args, **kwargs):
+    return await resolve(client.execute_dql(*args, **kwargs))
+
+
+def segment_matrix(core_level):
+    # Keep only the sealed sync case in the short CI run. Reuse module-scoped targets at all levels.
+    return pytest.mark.parametrize(
+        "targets,client_kind",
+        [
+            pytest.param(
+                state, kind, marks=pytest.mark.tags(core_level if (state, kind) == ("sealed", "sync") else CaseLabel.L2)
+            )
+            for state in ("growing", "sealed", "mixed")
+            for kind in ("sync", "async")
+        ],
+        indirect=["targets"],
+        scope="module",
+    )
 
 
 @pytest.mark.asyncio
@@ -282,10 +306,193 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         assert ids(b) == [[1003]]
         assert dict(b.result[0][0]["entity"]) == {}
 
+    @segment_matrix(CaseLabel.L0)
+    async def test_mixed_results(self, api, targets):
+        """A02. Distinguish an error from an empty result in each segment state.
+        1. Place a missing table between a successful search and an empty search.
+        2. Check positions, including the growing hit before its sealed neighbor in mixed mode.
+        """
+        name, _, state = targets
+        missing = name + "_missing"
+        valid = search(name, data=[[300.0, 0.0]]) if state == "mixed" else search(name)
+        a, b, c = await execute(api, [valid, search(missing), search(name, filter="id < 0")])
+        assert ids(a) == ([[1300, 1255]] if state == "mixed" else [[1000, 1001]])
+        assert_failed(b, 100, missing)
+        assert ids(c) == [[]]
+
+    @pytest.mark.tags(CaseLabel.L2)
+    async def test_group_range_and_aggregation(self, api, targets, clients):
+        """F05/F06. Isolate grouping, range search and nested aggregation.
+        1. Mix two aggregation queries with grouped, ranged, empty and ordinary searches.
+        2. Check ordered IDs and L2 scores, then compare each bucket tree with a single-query Search.
+        """
+        docs, _, state = targets
+        # In mixed mode ID 1300 at x=300 must rank ahead of the last sealed rows at x=255,254,253.
+        mixed = state == "mixed"
+        center = [[299.0 if mixed else 0.2, 0.0]]
+        radius = 2000 if mixed else 4
+        agg = pymilvus.SearchAggregation(
+            fields=["tag"],
+            size=2,
+            sub_aggregation=pymilvus.SearchAggregation(fields=["id"], size=2, top_hits=pymilvus.TopHits(size=1)),
+        )
+        vectors = [[0.2, 0.0], [7.3, 0.0]]
+        queries = [
+            search(
+                docs, data=center, group_by_field="tag", group_size=2, strict_group_size=True, output_fields=["tag"]
+            ),
+            search(docs, data=vectors, search_aggregation=agg),
+            search(
+                docs,
+                data=center,
+                limit=4,
+                search_params={"metric_type": "L2", "params": {"radius": radius, "range_filter": 0.5}},
+            ),
+            search(docs, filter="id < 0", search_aggregation=agg),
+            search(docs),
+        ]
+        grouped, aggregated, ranged, empty, plain = await execute(api, queries)
+        assert ids(grouped) == ([[1300, 1254, 1255, 1253]] if mixed else [[1000, 1002, 1001, 1003]])
+        assert [hit["entity"]["tag"] for hit in grouped.result[0]] == [0, 0, 1, 1]
+        assert [hit["distance"] for hit in grouped.result[0]] == pytest.approx(
+            [1, 2025, 1936, 2116] if mixed else [0.04, 3.24, 0.64, 7.84]
+        )
+
+        buckets = aggregated.unwrap().agg_buckets
+        # Four nearest rows per query give two parity buckets, each with two distinct IDs.
+        expected_groups = [((1000, 1002), (1001, 1003)), ((1007, 1009), (1008, 1006))]
+        for vector, group, expected in zip(vectors, buckets, expected_groups, strict=True):
+            native = clients[0].search(docs, data=[vector], anns_field="v", limit=2, search_aggregation=agg)
+            (reference,) = native.agg_buckets
+            for bucket, baseline, keys in zip(group, reference, expected, strict=True):
+                assert bucket.key == baseline.key
+                (key,) = bucket.key
+                assert (key["field_name"], key["value"]) == ("tag", keys[0] % 2)
+                assert bucket.count == baseline.count == 2
+                for child, expected_child, pk in zip(bucket.sub_groups, baseline.sub_groups, keys, strict=True):
+                    assert child.key == expected_child.key
+                    assert child.count == expected_child.count == 1
+                    (hit,) = child.hits
+                    (expected_hit,) = expected_child.hits
+                    (child_key,) = child.key
+                    assert (child_key["field_name"], child_key["value"]) == ("id", pk)
+                    assert hit.pk == expected_hit.pk == pk
+                    distance = (pk - 1000 - float(np.float32(vector[0]))) ** 2
+                    assert [hit.score, expected_hit.score] == pytest.approx([distance, distance])
+        assert ids(ranged) == ([[1300, 1255]] if mixed else [[1001, 1002]])
+        assert [hit["distance"] for hit in ranged.result[0]] == pytest.approx([1, 1936] if mixed else [0.64, 3.24])
+        # PyMilvus exposes NQ on the hits even when there are no serialized buckets.
+        assert ids(empty) == [[]]
+        assert empty.result.agg_buckets == []
+        with pytest.raises(ParamError, match="search_aggregation.*group_by_field"):
+            await execute(api, [search(docs), search(docs, search_aggregation=agg, group_by_field="tag")])
+        assert ids(plain) == [[1000, 1001]]
+        assert plain.result.agg_buckets == []
+
+    @segment_matrix(CaseLabel.L1)
+    async def test_ordinary_search_and_query(self, api, targets):
+        """R01. Preserve ordinary DQL after partial failure.
+        1. Mix a valid search with a dimension error and repeat the search through both entry points.
+        2. Check the baseline, scalar query, reverse ID order and hybrid matches.
+        """
+        docs, _, state = targets
+        mixed = state == "mixed"
+        q = dict(data=[[299.0 if mixed else 0.2, 0.0]], limit=2, anns_field="v", output_fields=["tag"])
+        before = await resolve(api.search(docs, **q))
+        req = search(docs, **q)
+        good, bad = await execute(api, [req, search(docs, data=[[1.0]])])
+        assert_failed(bad, 1100, "vector dimension mismatch")
+        # The typed and ordinary paths share the decoder. Check known rows before comparing them.
+        (baseline,) = before
+        assert [h["id"] for h in baseline] == ([1300, 1255] if mixed else [1000, 1001])
+        assert [h["distance"] for h in baseline] == pytest.approx([1, 1936] if mixed else [0.04, 0.64])
+        assert [dict(h["entity"]) for h in baseline] == [{"tag": 0}, {"tag": 1}]
+        for result in (good.unwrap(), await resolve(api.search(req)), await resolve(api.search(docs, **q))):
+            (group,) = result
+            assert group == baseline
+        first = 1300 if mixed else 1001
+        rows = await resolve(api.query(docs, filter=f"id == {first}", output_fields=["id", "tag"]))
+        assert rows == [{"id": first, "tag": first % 2}]
+        keys = [first, 1000]
+        hits = await resolve(api.search(docs, ids=keys, anns_field="v", limit=1))
+        assert keys == [first, 1000]
+        assert [[hit["id"] for hit in group] for group in hits] == [[first], [1000]]
+        # 1001 ranks second in both lists, behind 1000 and 1002 respectively.
+        branches = [
+            AnnSearchRequest(data=[[x, 0.0]], anns_field="v", param={"metric_type": "L2"}, limit=2) for x in (0.2, 1.8)
+        ]
+        fused = await resolve(api.hybrid_search(docs, branches, pymilvus.RRFRanker(k=60), limit=1))
+        (group,) = fused
+        (winner,) = group
+        assert winner["id"] == 1001
+        assert winner["distance"] == pytest.approx(2 / (60 + 2))
+
+    @pytest.mark.tags(CaseLabel.L2)
+    async def test_interleaved_iterator(self, clients, api, targets):
+        """R07. Preserve search iterator position.
+        1. Run ExecuteDQL between two pages of a four-hit search.
+        2. Check both pages, the growing row on page two in mixed mode and an empty final page.
+        """
+        client = clients[0]
+        docs, _, state = targets
+        # search_iterator is synchronous. Interleave both public ExecuteDQL entry points.
+        mixed = state == "mixed"
+        vector = [[276.75 if mixed else 0.2, 0.0]]
+        expected = [1255, 1254, 1300, 1253] if mixed else [1000, 1001, 1002, 1003]
+        iterator = client.search_iterator(docs, data=vector, anns_field="v", batch_size=2, limit=4)
+        try:
+            assert [hit["id"] for hit in iterator.next()] == expected[:2]
+            (item,) = await execute(api, [search(docs, data=vector)])
+            assert ids(item) == [expected[:2]]
+            assert [hit["id"] for hit in iterator.next()] == expected[2:]
+            assert not iterator.next()
+        finally:
+            iterator.close()
+
+    @pytest.mark.tags(CaseLabel.L2)
+    async def test_orm_future_and_query_iterator(self, api, targets):
+        """R07. Preserve an ORM future and query cursor across a batch.
+        1. Start an async ORM search and fetch one query page before ExecuteDQL.
+        2. Check the callback fires once, the future returns both hits and the cursor loses no rows.
+        """
+        docs, _, state = targets
+        expected = [1253, 1254, 1255, 1300] if state == "mixed" else [1000, 1001, 1002, 1003]
+        uri, token = self._connection_params()
+        alias = cf.gen_unique_str("execute_dql_orm")
+        pymilvus.connections.connect(alias=alias, uri=uri, token=token or "")
+        try:
+            collection = pymilvus.Collection(docs, using=alias)
+            callbacks = []
+
+            def record(hits):
+                callbacks.append([hit.id for hit in hits[0]])
+
+            future = collection.search(
+                [[0.2, 0.0]], "v", {"metric_type": "L2"}, 2, _async=True, _callback=record, timeout=10
+            )
+            cursor = await resolve(
+                api.query_iterator(docs, filter=f"id in {expected}", batch_size=2, output_fields=["id"])
+            )
+            try:
+                first = await resolve(cursor.next())
+                assert len(first) == 2
+                (item,) = await execute(api, [search(docs)])
+                assert ids(item) == [[1000, 1001]]
+                assert [hit.id for hit in future.result()[0]] == [1000, 1001]
+                assert callbacks == [[1000, 1001]]
+                second = await resolve(cursor.next())
+                assert len(second) == 2
+                assert sorted(row["id"] for row in first + second) == expected
+                assert not await resolve(cursor.next())
+            finally:
+                await resolve(cursor.close())
+        finally:
+            pymilvus.connections.remove_connection(alias)
+
 
 # The ordered batch already exercises both clients at L0.
 sync_smoke_async_nightly = pytest.mark.parametrize(
-    "api",
+    "client_kind",
     [
         pytest.param("sync", marks=pytest.mark.tags(CaseLabel.L0)),
         pytest.param("async", marks=pytest.mark.tags(CaseLabel.L2)),
@@ -299,20 +506,6 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
 
     skip_global_role_cleanup = True
 
-    @sync_smoke_async_nightly
-    @pytest.mark.asyncio
-    async def test_mixed_results(self, api, docs):
-        """A02. Distinguish an error from an empty result.
-        1. Search a valid target, a missing target and a filter matching nothing.
-        2. Expect ordered IDs, error 100 and a successful empty group respectively.
-        """
-        valid = search(docs)
-        missing = search(docs + "_missing")
-        a, b, c = await execute(api, [valid, missing, search(docs, filter="id < 0")])
-        assert ids(a) == [[1000, 1001]]
-        assert_failed(b, 100, docs + "_missing")
-        assert ids(c) == [[]]
-
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.asyncio
     async def test_all_failed_and_recovery(self, api, docs):
@@ -322,14 +515,14 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         """
         valid = search(docs, output_fields=["meta"])
         missing = search(docs + "_missing")
-        rounded = search(docs, limit=1, round_decimal=1, output_fields=["tag"])
+        rounded = search(docs, data=[[0.4, 0.0]], limit=1, round_decimal=1, output_fields=["tag"])
         first, bad, last = await execute(api, [valid, missing, rounded])
         assert ids(first) == [[1000, 1001]]
         assert [hit["distance"] for hit in first.result[0]] == pytest.approx([0.04, 0.64])
         assert [dict(hit["entity"]) for hit in first.result[0]] == [{"meta": {"row": i}} for i in (0, 1)]
         assert_failed(bad, 100, docs + "_missing")
         assert ids(last) == [[1000]]
-        assert last.result[0][0]["distance"] == 0.0
+        assert last.result[0][0]["distance"] == pytest.approx(0.2)
         assert dict(last.result[0][0]["entity"]) == {"tag": 0}
         absent = [docs + "_left", docs + "_right"]
         errors = await execute(api, [search(name) for name in absent])
@@ -457,62 +650,6 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.asyncio
-    async def test_group_range_and_aggregation(self, api, docs, clients):
-        """F05/F06. Isolate grouping, range search and nested aggregation.
-        1. Mix two aggregation queries with grouped, ranged, empty and ordinary searches.
-        2. Check ordered IDs and L2 scores, then compare each bucket tree with a single-query Search.
-        """
-        agg = pymilvus.SearchAggregation(
-            fields=["tag"],
-            size=2,
-            sub_aggregation=pymilvus.SearchAggregation(fields=["id"], size=2, top_hits=pymilvus.TopHits(size=1)),
-        )
-        vectors = [[0.2, 0.0], [7.3, 0.0]]
-        queries = [
-            search(docs, group_by_field="tag", group_size=2, strict_group_size=True, output_fields=["tag"]),
-            search(docs, data=vectors, search_aggregation=agg),
-            search(docs, limit=4, search_params={"metric_type": "L2", "params": {"radius": 4, "range_filter": 0.5}}),
-            search(docs, filter="id < 0", search_aggregation=agg),
-            search(docs),
-        ]
-        grouped, aggregated, ranged, empty, plain = await execute(api, queries)
-        assert ids(grouped) == [[1000, 1002, 1001, 1003]]
-        assert [hit["entity"]["tag"] for hit in grouped.result[0]] == [0, 0, 1, 1]
-        assert [hit["distance"] for hit in grouped.result[0]] == pytest.approx([0.04, 3.24, 0.64, 7.84])
-
-        buckets = aggregated.unwrap().agg_buckets
-        # Four nearest rows per query give two parity buckets, each with two distinct IDs.
-        expected_groups = [((1000, 1002), (1001, 1003)), ((1007, 1009), (1008, 1006))]
-        for vector, group, expected in zip(vectors, buckets, expected_groups, strict=True):
-            native = clients[0].search(docs, data=[vector], anns_field="v", limit=2, search_aggregation=agg)
-            (reference,) = native.agg_buckets
-            for bucket, baseline, keys in zip(group, reference, expected, strict=True):
-                assert bucket.key == baseline.key
-                (key,) = bucket.key
-                assert (key["field_name"], key["value"]) == ("tag", keys[0] % 2)
-                assert bucket.count == baseline.count == 2
-                for child, expected_child, pk in zip(bucket.sub_groups, baseline.sub_groups, keys, strict=True):
-                    assert child.key == expected_child.key
-                    assert child.count == expected_child.count == 1
-                    (hit,) = child.hits
-                    (expected_hit,) = expected_child.hits
-                    (child_key,) = child.key
-                    assert (child_key["field_name"], child_key["value"]) == ("id", pk)
-                    assert hit.pk == expected_hit.pk == pk
-                    distance = (pk - 1000 - float(np.float32(vector[0]))) ** 2
-                    assert [hit.score, expected_hit.score] == pytest.approx([distance, distance])
-        assert ids(ranged) == [[1001, 1002]]
-        assert [hit["distance"] for hit in ranged.result[0]] == pytest.approx([0.64, 3.24])
-        # PyMilvus exposes NQ on the hits even when there are no serialized buckets.
-        assert ids(empty) == [[]]
-        assert empty.result.agg_buckets == []
-        with pytest.raises(ParamError, match="search_aggregation.*group_by_field"):
-            await execute(api, [search(docs), search(docs, search_aggregation=agg, group_by_field="tag")])
-        assert ids(plain) == [[1000, 1001]]
-        assert plain.result.agg_buckets == []
-
-    @pytest.mark.tags(CaseLabel.L2)
-    @pytest.mark.asyncio
     async def test_concurrent_reuse_and_cancellation(self, docs):
         """S09. Isolate cancellation on an established async client.
         1. Cancel a long batch while a second batch and an ordinary search share its client.
@@ -541,6 +678,8 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             assert [hit["id"] for hit in hits] == [1013, 1014]
             (retry,) = await client.execute_dql([query])
             assert ids(retry) == [[1000, 1001]]
+            assert query.data == [[0.2, 0.0]]
+            assert other.data == [[7.2, 0.0]]
             assert params == {"metric_type": "L2", "params": {}}
         finally:
             for task in tasks:
@@ -548,59 +687,6 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await client.close()
-
-    @pytest.mark.tags(CaseLabel.L1)
-    def test_ordinary_search_and_query(self, clients, docs):
-        """R01. Preserve ordinary DQL after partial failure.
-        1. Mix a valid search with a dimension error and repeat the search through both entry points.
-        2. Check the baseline, scalar query, reverse ID order and hybrid matches.
-        """
-        client = clients[0]
-        q = dict(data=[[0.2, 0.0]], limit=2, anns_field="v", output_fields=["tag"])
-        before = client.search(docs, **q)
-        req = search(docs, **q)
-        good, bad = client.execute_dql([req, search(docs, data=[[1.0]])])
-        assert_failed(bad, 1100, "vector dimension mismatch")
-        # The typed and ordinary paths share the decoder. Check known rows before comparing them.
-        (baseline,) = before
-        assert [h["id"] for h in baseline] == [1000, 1001]
-        assert [h["distance"] for h in baseline] == pytest.approx([0.04, 0.64])
-        assert [dict(h["entity"]) for h in baseline] == [{"tag": 0}, {"tag": 1}]
-        for result in (good.unwrap(), client.search(req), client.search(docs, **q)):
-            (group,) = result
-            assert group == baseline
-        rows = client.query(docs, filter="id == 1000", output_fields=["id", "tag"])
-        assert rows == [{"id": 1000, "tag": 0}]
-        keys = [1001, 1000]
-        hits = client.search(docs, ids=keys, anns_field="v", limit=1)
-        assert keys == [1001, 1000]
-        assert [[hit["id"] for hit in group] for group in hits] == [[1001], [1000]]
-        # 1001 ranks second in both lists, behind 1000 and 1002 respectively.
-        branches = [
-            AnnSearchRequest(data=[[x, 0.0]], anns_field="v", param={"metric_type": "L2"}, limit=2) for x in (0.2, 1.8)
-        ]
-        fused = client.hybrid_search(docs, branches, pymilvus.RRFRanker(k=60), limit=1)
-        (group,) = fused
-        (winner,) = group
-        assert winner["id"] == 1001
-        assert winner["distance"] == pytest.approx(2 / (60 + 2))
-
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_interleaved_iterator(self, clients, docs):
-        """R07. Preserve search iterator position.
-        1. Run ExecuteDQL between two pages of a four-hit search.
-        2. Require the ordered sequence 1000 through 1003 and an empty final page.
-        """
-        client = clients[0]
-        iterator = client.search_iterator(docs, data=[[0.2, 0.0]], anns_field="v", batch_size=2, limit=4)
-        try:
-            assert [hit["id"] for hit in iterator.next()] == [1000, 1001]
-            (item,) = client.execute_dql([search(docs)])
-            assert ids(item) == [[1000, 1001]]
-            assert [hit["id"] for hit in iterator.next()] == [1002, 1003]
-            assert not iterator.next()
-        finally:
-            iterator.close()
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_ranker_and_chain(self, clients, docs):
@@ -639,43 +725,6 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             assert hits == native
         with pytest.raises(ParamError, match="function_chains.*ranker"):
             client.execute_dql([search(docs), search(docs, ranker=ranker, function_chains=chain)])
-
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_orm_future_and_query_iterator(self, clients, docs):
-        """R07. Preserve an ORM future and query cursor across a batch.
-        1. Start an async ORM search and fetch one query page before ExecuteDQL.
-        2. Check the callback fires once, the future returns both hits and the cursor loses no rows.
-        """
-        client = clients[0]
-        uri, token = self._connection_params()
-        alias = cf.gen_unique_str("execute_dql_orm")
-        pymilvus.connections.connect(alias=alias, uri=uri, token=token or "")
-        try:
-            collection = pymilvus.Collection(docs, using=alias)
-            callbacks = []
-
-            def record(hits):
-                callbacks.append([hit.id for hit in hits[0]])
-
-            future = collection.search(
-                [[0.2, 0.0]], "v", {"metric_type": "L2"}, 2, _async=True, _callback=record, timeout=10
-            )
-            cursor = client.query_iterator(docs, filter="id < 1004", batch_size=2, output_fields=["id"])
-            try:
-                first = cursor.next()
-                assert len(first) == 2
-                (item,) = client.execute_dql([search(docs)])
-                assert ids(item) == [[1000, 1001]]
-                assert [hit.id for hit in future.result()[0]] == [1000, 1001]
-                assert callbacks == [[1000, 1001]]
-                second = cursor.next()
-                assert len(second) == 2
-                assert sorted(row["id"] for row in first + second) == [1000, 1001, 1002, 1003]
-                assert not cursor.next()
-            finally:
-                cursor.close()
-        finally:
-            pymilvus.connections.remove_connection(alias)
 
 
 class TestExecuteDQLIndependent(TestMilvusClientV2Base):
@@ -766,7 +815,8 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
         assert ids(item) == [[1007]]
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_writes_and_consistency(self, clients, request):
+    @pytest.mark.asyncio
+    async def test_writes_and_consistency(self, api, clients, request):
         """F09. Verify write visibility in same-named collections in two databases.
         1. Upsert, delete and insert, then read with Session before mixing consistency levels.
         2. Check exact IDs, updated vectors, weak-read convergence and growing visibility across flush.
@@ -799,12 +849,12 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                 for client in (main, other):
                     client.flush(name)
                     client.load_collection(name)
-            assert [ids(item) for item in main.execute_dql(session_reads)] == [[[1002, 1003]], [[2002, 2003]]]
+            assert [ids(item) for item in await execute(api, session_reads)] == [[[1002, 1003]], [[2002, 2003]]]
             # Weak reads can lag. Session and Strong must be correct on every attempt.
             deadline = time.monotonic() + 60
             while True:
                 pending = {}
-                for item, (level, target, start) in zip(main.execute_dql(changes), cases, strict=True):
+                for item, (level, target, start) in zip(await execute(api, changes), cases, strict=True):
                     actual = ids(item)
                     if level in ("Bounded", "Eventually") and actual != [[start + 300, start]]:
                         (visible_ids,) = actual
@@ -818,7 +868,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                     break
                 if time.monotonic() >= deadline:
                     pytest.fail(f"Stale ExecuteDQL results after flush={sealed}: {pending}")
-                time.sleep(0.5)
+                await asyncio.sleep(0.5)
             probes = [
                 search(name, db_name=target, filter="id in [1300,2300]", ignore_growing=ignore)
                 for target in ("default", db)
@@ -827,20 +877,17 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             expected = [[[1300]], [[1300]] if sealed else [[]], [[2300]], [[2300]] if sealed else [[]]]
             deadline = time.monotonic() + 60
             while True:
-                visible = [ids(item) for item in main.execute_dql(probes)]
+                visible = [ids(item) for item in await execute(api, probes)]
                 if visible == expected:
                     break
                 if not sealed or time.monotonic() >= deadline:
                     pytest.fail(f"Unexpected sentinel visibility after flush={sealed}: {visible}")
-                time.sleep(0.5)
+                await asyncio.sleep(0.5)
 
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_sparse_bm25_and_highlighting(self, clients, docs, request):
-        """F07/F08. Isolate highlighting and generated vector restrictions.
-        1. Mix plain and highlighted BM25 with a raw output request, sparse IP and dense L2.
-        2. Check fragments only on the highlighted item, error 1100 for raw output and exact sparse scores.
-        """
+    @pytest.fixture(scope="module")
+    def text_target(self, request, clients, targets):
         client = clients[0]
+        _, _, state = targets
         name = cf.gen_unique_str("execute_dql_text")
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
@@ -862,7 +909,31 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             dict(id=i, body="red maple leaf" if i == 9 else "blue sky", sparse={1: {4095: 8.0, 4094: 4.0}.get(i, 1.0)})
             for i in range(4096)
         ]
-        self._load_indexed(client, request, name, schema, index, rows)
+        if state == "growing":
+            create_test_collection(request, client, name, schema, index_params=index, num_shards=1)
+            assert client.insert(name, rows)["insert_count"] == len(rows)
+            wait_for_sealed(client, name, 0)
+        else:
+            self._load_indexed(client, request, name, schema, index, rows)
+        if state == "mixed":
+            client.insert(name, [dict(id=4096, body="maple", sparse={1: 16.0})])
+        if state != "sealed":
+            sentinel = 4096 if state == "mixed" else 9
+            assert client.query(name, filter=f"id == {sentinel}", output_fields=["id"]) == [{"id": sentinel}]
+            assert not client.query(name, filter=f"id == {sentinel}", ignore_growing=True)
+        return name
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.asyncio
+    async def test_sparse_bm25_and_highlighting(self, api, clients, targets, text_target):
+        """F07/F08. Isolate highlighting and generated vector restrictions.
+        1. Mix two BM25 queries, a forbidden output, sparse IP and dense L2 in all segment states.
+        2. Check fragments only on the highlighted item and require the new mixed-state row in all three searches.
+        """
+        client = clients[0]
+        name = text_target
+        docs, _, state = targets
+        mixed = state == "mixed"
         query = dict(
             data=["maple"],
             anns_field="generated",
@@ -871,34 +942,41 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             limit=2,
         )
         highlighter = pymilvus.LexicalHighlighter(pre_tags=["<em>"], post_tags=["</em>"], highlight_search_text=True)
-        reference = client.search(name, highlighter=highlighter, **query)
+        (reference,) = client.search(name, highlighter=highlighter, **query)
         sparse_query = dict(anns_field="sparse", data=[{1: 1.0}], output_fields=["sparse"], limit=2)
         requests = [
             search(name, **query),
             search(name, **query, highlighter=highlighter),
             search(name, **{**query, "output_fields": ["generated"]}),
             search(name, **sparse_query),
-            search(docs),
+            search(docs, data=[[300.0 if mixed else 0.2, 0.0]]),
         ]
-        plain, marked, denied, sparse, dense = client.execute_dql(requests)
-        (native_hit,) = reference[0]
-        assert native_hit["id"] == 9 and native_hit["distance"] > 0
-        for item in (plain, marked):
-            assert ids(item) == [[9]]
-            hit = item.result[0][0]
-            assert hit["entity"]["body"] == "red maple leaf"
-            assert hit["distance"] == pytest.approx(native_hit["distance"])
-        assert not plain.result[0][0].get("highlight")
-        fragments = marked.result[0][0]["highlight"]["body"]["fragments"]
-        assert fragments == native_hit["highlight"]["body"]["fragments"]
-        assert any("<em>maple</em>" in fragment for fragment in fragments)
+        plain, marked, denied, sparse, dense = await execute(api, requests)
+        bodies = {9: "red maple leaf"}
+        if mixed:
+            bodies[4096] = "maple"
+        assert sorted(hit["id"] for hit in reference) == sorted(bodies)
+        for item, highlighted in ((plain, False), (marked, True)):
+            (hits,) = item.unwrap()
+            for hit, baseline in zip(hits, reference, strict=True):
+                assert hit["id"] == baseline["id"]
+                assert hit["entity"]["body"] == bodies[hit["id"]]
+                assert baseline["distance"] > 0
+                assert hit["distance"] == pytest.approx(baseline["distance"])
+                if not highlighted:
+                    assert not hit.get("highlight")
+                else:
+                    fragments = hit["highlight"]["body"]["fragments"]
+                    assert fragments == baseline["highlight"]["body"]["fragments"]
+                    assert any("<em>maple</em>" in fragment for fragment in fragments)
         assert_failed(denied, 1100, "generated", "not allowed")
         native = client.search(name, **sparse_query)
-        assert ids(sparse) == [[hit["id"] for hit in native[0]]] == [[4095, 4094]]
-        for hit, baseline, score in zip(sparse.result[0], native[0], (8.0, 4.0), strict=True):
+        expected_ids, scores = ([4096, 4095], (16.0, 8.0)) if mixed else ([4095, 4094], (8.0, 4.0))
+        assert ids(sparse) == [[hit["id"] for hit in native[0]]] == [expected_ids]
+        for hit, baseline, score in zip(sparse.result[0], native[0], scores, strict=True):
             assert hit["distance"] == pytest.approx(score)
             assert hit["entity"]["sparse"] == baseline["entity"]["sparse"] == {1: score}
-        assert ids(dense) == [[1000, 1001]]
+        assert ids(dense) == ([[1300, 1255]] if mixed else [[1000, 1001]])
 
     @staticmethod
     def _load_indexed(client, request, name, schema, index, rows):
@@ -917,12 +995,8 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             actual[info["field_name"]] = (info["index_type"], info["metric_type"])
         assert actual == expected
 
-    @pytest.mark.tags(CaseLabel.L2)
-    def test_index_and_vector_types(self, clients, docs, request):
-        """F04/F05/F10. Preserve typed results across fields and indexes.
-        1. Mix six encodings, IP grouping, an IP range and two errors before a valid dense search.
-        2. Verify the cosine and IP order, compare hits with ordinary Search and distinguish the two errors.
-        """
+    @pytest.fixture(scope="module")
+    def vector_target(self, request, clients):
         client = clients[0]
         name = cf.gen_unique_str("execute_dql_vectors")
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
@@ -954,10 +1028,21 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             for i in range(4096)
         ]
         self._load_indexed(client, request, name, schema, index, rows)
+        return name, rows[0]["cos"], rows[5]["bits"]
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.asyncio
+    async def test_index_and_vector_types(self, api, clients, docs, vector_target):
+        """F04/F05/F10. Preserve typed results across fields and indexes.
+        1. Mix six encodings, IP grouping, an IP range and two errors before a valid dense search.
+        2. Verify the cosine and IP order, compare hits with ordinary Search and distinguish the two errors.
+        """
+        client = clients[0]
+        name, cosine, binary = vector_target
         fields = [
-            ("cos", rows[0]["cos"]),
+            ("cos", cosine),
             ("ip", [1.0, 0.0, 0.0, 0.0]),
-            ("bits", rows[5]["bits"]),
+            ("bits", binary),
             ("tiny", np.array([1, 1] + [0] * 6, dtype=np.int8)),
             ("fp16", np.array([2, 1] + [0] * 6, dtype=np.float16)),
             ("bf16", np.array([1, 3] + [0] * 6, dtype=ml_dtypes.bfloat16)),
@@ -997,11 +1082,11 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
                     search_params={"params": {"nprobe": 16, "radius": 4091.5, "range_filter": 4094.5}},
                 ),
                 search(name, anns_field="cos", data=[[1.0]]),
-                search(name, anns_field="cos", data=[rows[0]["cos"]], search_params={"metric_type": "HAMMING"}),
+                search(name, anns_field="cos", data=[cosine], search_params={"metric_type": "HAMMING"}),
                 search(docs),
             ]
         )
-        results = client.execute_dql(reqs)
+        results = await execute(api, reqs)
         assert len(results) == len(reqs)
         # Expected keys and scores follow the input field order. At each typed IP
         # maximum both coordinates are 63, with query weights summing to 2, 3 or 4.
@@ -1032,7 +1117,8 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("embedding_list", [True, False])
-    def test_struct_vector_and_dense(self, clients, docs, request, embedding_list):
+    @pytest.mark.asyncio
+    async def test_struct_vector_and_dense(self, api, clients, docs, request, embedding_list):
         """F10. Preserve the structure of an embedding-list or element result.
         1. Batch a struct search with a dense search and compare the first with ordinary Search.
         2. Expect document 1, element offset 1 when applicable and both dense IDs.
@@ -1062,7 +1148,7 @@ class TestExecuteDQLIndependent(TestMilvusClientV2Base):
             data=[tensor if embedding_list else x], anns_field=field, limit=1, search_params={"metric_type": metric}
         )
         native = client.search(name, **query)
-        result, sibling = client.execute_dql([search(name, **query), search(docs)])
+        result, sibling = await execute(api, [search(name, **query), search(docs)])
         (group,) = result.unwrap()
         (hit,) = group
         assert hit["id"] == 1
