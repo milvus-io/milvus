@@ -110,6 +110,25 @@ class SegmentReadSnapshot {
     virtual const FieldMeta&
     GetFieldMeta(FieldId field_id) const = 0;
 
+    virtual cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndex(OpContext* op_ctx, FieldId field_id) const = 0;
+
+    virtual cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndexForJson(OpContext* op_ctx,
+                         FieldId field_id,
+                         const std::string& nested_path) const = 0;
+
+    virtual bool
+    HasRawData(FieldId field_id) const = 0;
+
+    virtual std::vector<PinWrapper<const index::IndexBase*>>
+    PinJsonIndex(OpContext* op_ctx,
+                 FieldId field_id,
+                 const std::string& path,
+                 DataType data_type,
+                 bool any_type,
+                 bool is_array) const = 0;
+
     virtual bool
     HasFieldData(FieldId field_id) const = 0;
 

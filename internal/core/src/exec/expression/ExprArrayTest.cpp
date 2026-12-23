@@ -608,6 +608,34 @@ class ArrayEqualityCountingSnapshot : public SegmentReadSnapshot {
         return snapshot_->GetFieldMeta(field_id);
     }
 
+    cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndex(OpContext* op_ctx, FieldId field_id) const override {
+        return snapshot_->GetNgramIndex(op_ctx, field_id);
+    }
+
+    cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndexForJson(OpContext* op_ctx,
+                         FieldId field_id,
+                         const std::string& nested_path) const override {
+        return snapshot_->GetNgramIndexForJson(op_ctx, field_id, nested_path);
+    }
+
+    bool
+    HasRawData(FieldId field_id) const override {
+        return snapshot_->HasRawData(field_id);
+    }
+
+    std::vector<cachinglayer::PinWrapper<const index::IndexBase*>>
+    PinJsonIndex(OpContext* op_ctx,
+                 FieldId field_id,
+                 const std::string& path,
+                 DataType data_type,
+                 bool any_type,
+                 bool is_array) const override {
+        return snapshot_->PinJsonIndex(
+            op_ctx, field_id, path, data_type, any_type, is_array);
+    }
+
     bool
     HasFieldData(FieldId field_id) const override {
         return snapshot_->HasFieldData(field_id);

@@ -151,24 +151,32 @@ class PhyCompareFilterExpr : public Expr {
         milvus::OpContext* op_ctx,
         const segcore::SegmentInternalInterface* segment,
         int64_t active_count,
-        int64_t batch_size)
+        int64_t batch_size,
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           left_field_(expr->left_field_id_),
           right_field_(expr->right_field_id_),
           segment_chunk_reader_(op_ctx, segment, active_count),
           batch_size_(batch_size),
           expr_(expr) {
-        auto schema = segment->get_schema_snapshot();
+        segment_chunk_reader_.SetSnapshot(snapshot);
+        auto schema = segment_chunk_reader_.GetSchemaSnapshot();
         auto& left_field_meta = (*schema)[left_field_];
         auto& right_field_meta = (*schema)[right_field_];
-        pinned_index_left_ = PinIndex(op_ctx_, segment, left_field_meta);
-        pinned_index_right_ = PinIndex(op_ctx_, segment, right_field_meta);
+        pinned_index_left_ =
+            PinIndex(op_ctx_, segment, snapshot, left_field_meta);
+        pinned_index_right_ =
+            PinIndex(op_ctx_, segment, snapshot, right_field_meta);
         is_left_indexed_ = pinned_index_left_.size() > 0;
         is_right_indexed_ = pinned_index_right_.size() > 0;
         left_use_index_data_ =
-            is_left_indexed_ && segment->HasRawData(left_field_.get());
+            is_left_indexed_ &&
+            (snapshot ? snapshot->HasRawData(left_field_)
+                      : segment->HasRawData(left_field_.get()));
         right_use_index_data_ =
-            is_right_indexed_ && segment->HasRawData(right_field_.get());
+            is_right_indexed_ &&
+            (snapshot ? snapshot->HasRawData(right_field_)
+                      : segment->HasRawData(right_field_.get()));
         if (segment->is_chunked()) {
             left_num_chunk_ =
                 left_use_index_data_ ? pinned_index_left_.size()

@@ -517,7 +517,25 @@ ChunkedSegmentSealedImpl::PinJsonIndex(milvus::OpContext* op_ctx,
                                        DataType data_type,
                                        bool any_type,
                                        bool is_array) const {
-    auto runtime = CaptureRuntimeResourceState();
+    return PinJsonIndexFromState(*CapturePublishedState(),
+                                 op_ctx,
+                                 field_id,
+                                 path,
+                                 data_type,
+                                 any_type,
+                                 is_array);
+}
+
+std::vector<PinWrapper<const index::IndexBase*>>
+ChunkedSegmentSealedImpl::PinJsonIndexFromState(
+    const PublishedSegmentState& state,
+    OpContext* op_ctx,
+    FieldId field_id,
+    const std::string& path,
+    DataType data_type,
+    bool any_type,
+    bool is_array) {
+    const auto& runtime = state.runtime;
     index::CacheIndexBasePtr best_match = nullptr;
     for (const auto& index : runtime->json_indices) {
         if (index.field_id != field_id || index.nested_path != path) {
@@ -1218,6 +1236,35 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return (*state_->schema)[field_id];
+    }
+
+    cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndex(OpContext* op_ctx, FieldId field_id) const override {
+        return GetNgramIndexFromState(*state_, op_ctx, field_id);
+    }
+
+    cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndexForJson(OpContext* op_ctx,
+                         FieldId field_id,
+                         const std::string& nested_path) const override {
+        return GetNgramIndexForJsonFromState(
+            *state_, op_ctx, field_id, nested_path);
+    }
+
+    bool
+    HasRawData(FieldId field_id) const override {
+        return HasRawDataFromState(*state_, field_id);
+    }
+
+    std::vector<PinWrapper<const index::IndexBase*>>
+    PinJsonIndex(OpContext* op_ctx,
+                 FieldId field_id,
+                 const std::string& path,
+                 DataType data_type,
+                 bool any_type,
+                 bool is_array) const override {
+        return PinJsonIndexFromState(
+            *state_, op_ctx, field_id, path, data_type, any_type, is_array);
     }
 
     bool
@@ -2160,7 +2207,7 @@ ChunkedSegmentSealedImpl::HasFieldInLoadedManifestFromState(
 
 bool
 ChunkedSegmentSealedImpl::HasRawDataFromState(
-    const PublishedSegmentState& state, FieldId field_id) const {
+    const PublishedSegmentState& state, FieldId field_id) {
     const auto& field_meta = state.schema->operator[](field_id);
     if (IsVectorDataType(field_meta.get_data_type())) {
         if (get_bit(state.index_ready_bitset, field_id)) {
@@ -3869,7 +3916,13 @@ ChunkedSegmentSealedImpl::chunk_array_value_views_by_offsets(
 cachinglayer::PinWrapper<index::NgramInvertedIndex*>
 ChunkedSegmentSealedImpl::GetNgramIndex(milvus::OpContext* op_ctx,
                                         FieldId field_id) const {
-    auto runtime = CaptureRuntimeResourceState();
+    return GetNgramIndexFromState(*CapturePublishedState(), op_ctx, field_id);
+}
+
+cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+ChunkedSegmentSealedImpl::GetNgramIndexFromState(
+    const PublishedSegmentState& state, OpContext* op_ctx, FieldId field_id) {
+    const auto& runtime = state.runtime;
     if (runtime->ngram_fields.find(field_id) == runtime->ngram_fields.end()) {
         return cachinglayer::PinWrapper<index::NgramInvertedIndex*>(nullptr);
     }
@@ -3893,7 +3946,17 @@ ChunkedSegmentSealedImpl::GetNgramIndexForJson(
     milvus::OpContext* op_ctx,
     FieldId field_id,
     const std::string& nested_path) const {
-    auto runtime = CaptureRuntimeResourceState();
+    return GetNgramIndexForJsonFromState(
+        *CapturePublishedState(), op_ctx, field_id, nested_path);
+}
+
+cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+ChunkedSegmentSealedImpl::GetNgramIndexForJsonFromState(
+    const PublishedSegmentState& state,
+    OpContext* op_ctx,
+    FieldId field_id,
+    const std::string& nested_path) {
+    const auto& runtime = state.runtime;
     auto iter = runtime->ngram_indexings.find(field_id);
     if (iter == runtime->ngram_indexings.end()) {
         return cachinglayer::PinWrapper<index::NgramInvertedIndex*>(nullptr);

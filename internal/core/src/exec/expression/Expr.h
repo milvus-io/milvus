@@ -63,6 +63,7 @@ enum class ExprExecPath {
 inline std::vector<PinWrapper<const index::IndexBase*>>
 PinIndex(milvus::OpContext* op_ctx,
          const segcore::SegmentInternalInterface* segment,
+         const segcore::SegmentReadSnapshot* snapshot,
          const FieldMeta& field_meta,
          const std::vector<std::string>& path = {},
          DataType data_type = DataType::NONE,
@@ -70,6 +71,14 @@ PinIndex(milvus::OpContext* op_ctx,
          bool is_array = false) {
     if (field_meta.get_data_type() == DataType::JSON) {
         auto pointer = milvus::Json::pointer(path);
+        if (snapshot) {
+            return snapshot->PinJsonIndex(op_ctx,
+                                          field_meta.get_id(),
+                                          pointer,
+                                          data_type,
+                                          any_type,
+                                          is_array);
+        }
         return segment->PinJsonIndex(op_ctx,
                                      field_meta.get_id(),
                                      pointer,
@@ -77,7 +86,8 @@ PinIndex(milvus::OpContext* op_ctx,
                                      any_type,
                                      is_array);
     } else {
-        return segment->PinIndex(op_ctx, field_meta.get_id());
+        return snapshot ? snapshot->PinIndex(op_ctx, field_meta.get_id())
+                        : segment->PinIndex(op_ctx, field_meta.get_id());
     }
 }
 
@@ -479,9 +489,11 @@ class SegmentExpr : public Expr {
                 int32_t consistency_level,
                 bool allow_any_json_cast_type = false,
                 bool is_json_contains = false,
-                const query::PlanOptions& plan_options = {})
+                const query::PlanOptions& plan_options = {},
+                const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
+          snapshot_(snapshot),
           field_id_(field_id),
           nested_path_(nested_path),
           value_type_(value_type),
@@ -503,7 +515,8 @@ class SegmentExpr : public Expr {
 
     void
     InitSegmentExpr() {
-        auto schema = segment_->get_schema_snapshot();
+        auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                : segment_->get_schema_snapshot();
         auto& field_meta = (*schema)[field_id_];
         field_type_ = field_meta.get_data_type();
         is_native_list_array_ = field_meta.get_data_type() == DataType::ARRAY &&
@@ -532,7 +545,8 @@ class SegmentExpr : public Expr {
         // Snapshot field-data availability together with num_data_chunk_.
         // Execution-path selection may happen after a concurrent reopen/load;
         // both decisions must observe the same construction-time view.
-        has_field_data_at_init_ = segment_->HasFieldData(field_id_);
+        has_field_data_at_init_ = snapshot_ ? snapshot_->HasFieldData(field_id_)
+                                            : segment_->HasFieldData(field_id_);
         if (has_field_data_at_init_) {
             if (segment_->is_chunked()) {
                 num_data_chunk_ = NumChunkData(field_id_);
@@ -555,10 +569,12 @@ class SegmentExpr : public Expr {
             return;
         }
         pinned_index_initialized_ = true;
-        auto schema = segment_->get_schema_snapshot();
+        auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                : segment_->get_schema_snapshot();
         auto& field_meta = (*schema)[field_id_];
         pinned_index_ = PinIndex(op_ctx_,
                                  segment_,
+                                 snapshot_,
                                  field_meta,
                                  nested_path_,
                                  value_type_,
