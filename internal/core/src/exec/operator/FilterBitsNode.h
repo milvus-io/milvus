@@ -24,6 +24,7 @@
 #include "common/Types.h"
 #include "exec/Driver.h"
 #include "exec/expression/Expr.h"
+#include "exec/expression/ExprCache.h"
 #include "exec/operator/Operator.h"
 #include "exec/QueryContext.h"
 
@@ -91,12 +92,28 @@ class PhyFilterBitsNode : public Operator {
 
     void
     WaitPrefetch() override {
-        if (query_context_->offset_predicate == nullptr && exprs_ != nullptr) {
+        if ((!cache_ || !cache_->skip_prefetch) &&
+            query_context_->offset_predicate == nullptr && exprs_ != nullptr) {
             exprs_->WaitPrefetch();
         }
     }
 
  private:
+    struct FilterCache {
+        ExprResCacheManager::Key key;
+        // Zero is the explicit two-stage request path.
+        uint64_t policy_epoch;
+        bool looked_up = false;
+        bool skip_prefetch = false;
+        RowVectorPtr output{};
+    };
+
+    void
+    LookupFilter();
+
+    void
+    StoreFilter(TargetBitmapView data);
+
     void
     EnsureSequentialExprSetInitialized();
     void
@@ -109,10 +126,7 @@ class PhyFilterBitsNode : public Operator {
     QueryContext* query_context_;
     int64_t num_processed_rows_;
     int64_t need_process_rows_;
-    // Expression filter cache for two-stage search.
-    // Cache backend is the process-level ExprResCacheManager.
-    bool enable_expr_cache_ = false;
-    std::optional<ExprCacheSignature> expr_cache_key_;
+    std::optional<FilterCache> cache_;
 };
 }  // namespace exec
 }  // namespace milvus

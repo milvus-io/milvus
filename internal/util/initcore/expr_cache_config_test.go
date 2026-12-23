@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -81,4 +82,31 @@ func TestExprCacheEnableCallbackAppliesConfigBeforeEnabling(t *testing.T) {
 			assert.Equal(t, 1, configCalls, "disabling must not rebuild the backend")
 		})
 	}
+}
+
+func TestExprCacheWholeFilterRefresh(t *testing.T) {
+	pt := &paramtable.ComponentParam{}
+	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	p := &pt.QueryNodeCfg
+	var enabled bool
+	var threshold int64
+	registerExprCacheWholeFilterConfig(pt, func(on bool, n int64) {
+		enabled, threshold = on, n
+	})
+	require.False(t, enabled)
+	require.EqualValues(t, 5, threshold)
+	require.NoError(t, pt.Save(p.ExprResCacheEnabled.Key, "false"))
+	require.NoError(t, pt.Save(p.ExprResCacheWholeFilterEnabled.Key, "true"))
+	require.False(t, enabled)
+	require.NoError(t, pt.Save(p.ExprResCacheEnabled.Key, "true"))
+	require.True(t, enabled)
+	key := p.ExprResCacheWholeFilterAdmissionThreshold.Key
+	require.NoError(t, pt.Save(config.EtcdConfigKey(key), "9"))
+	require.EqualValues(t, 9, threshold)
+	require.EqualValues(t, 2, p.ExprResCacheAdmissionThreshold.GetAsInt64())
+	require.NoError(t, pt.Remove(key))
+	require.EqualValues(t, 5, threshold)
+	require.NoError(t, pt.Remove(p.ExprResCacheWholeFilterEnabled.Key))
+	require.False(t, enabled)
+	require.True(t, p.ExprResCacheEnabled.GetAsBool())
 }

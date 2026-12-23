@@ -40,6 +40,7 @@
 #include "bitset/bitset.h"
 #include "cachinglayer/Metrics.h"
 #include "common/Schema.h"
+#include "common/init_c.h"
 #include "common/Types.h"
 #include "common/ValueOp.h"
 #include "exec/expression/CacheCompressor.h"
@@ -5954,6 +5955,151 @@ TEST_P(ExprCacheGenerationTest, MissingSnapshotBypassesSealedCache) {
     }
     EXPECT_EQ(calls, 3);
     EXPECT_EQ(manager_.GetEntryCount(), 0);
+}
+
+TEST_P(ExprCacheGenerationTest, WholeFilterPolicyRefreshRejectsStaleTickets) {
+    auto reset =
+        folly::makeGuard([] { SetExprResCacheWholeFilterConfig(false, 5); });
+    milvus::test::ExprCacheKey key{73031, "whole"};
+    const auto base_epoch = manager_.ConfigEpoch();
+    SetExprResCacheWholeFilterConfig(true, 1);
+    const auto epoch = manager_.WholeFilterEpoch();
+    ASSERT_NE(epoch, 0);
+    auto ticket =
+        manager_.ObserveMiss(key, 64, SegmentType::Sealed, std::nullopt, epoch);
+    ASSERT_TRUE(ticket.admitted);
+    SetExprResCacheWholeFilterConfig(false, 1);
+    EXPECT_EQ(manager_.WholeFilterEpoch(), 0);
+    manager_.PutAdmitted(key, value_, ticket);
+    EXPECT_FALSE(Hit(key));
+    SetExprResCacheWholeFilterConfig(true, 2);
+    EXPECT_FALSE(
+        manager_.ObserveMiss(key, 64, SegmentType::Sealed, std::nullopt, epoch)
+            .admitted);
+    auto observe = [&] {
+        return manager_
+            .ObserveMiss(key,
+                         64,
+                         SegmentType::Sealed,
+                         std::nullopt,
+                         manager_.WholeFilterEpoch())
+            .admitted;
+    };
+    EXPECT_FALSE(observe());
+    EXPECT_TRUE(observe());
+    EXPECT_EQ(manager_.ConfigEpoch(), base_epoch);
+    manager_.Clear();
+    EXPECT_FALSE(observe());
+    SetExprResCacheWholeFilterConfig(true, 256);
+    EXPECT_EQ(manager_.WholeFilterEpoch(), 0);
+    EXPECT_TRUE(manager_.IsEnabled());
+}
+
+TEST_P(ExprCacheGenerationTest, OrdinaryWholeFilterGatesReadsAndWrites) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    auto reset =
+        folly::makeGuard([] { SetExprResCacheWholeFilterConfig(false, 5); });
+    // No leaf should pass latency admission, even after repeated executions.
+    config_.mem_min_eval_duration_us = 1000000000;
+    config_.disk_min_eval_duration_us = 1000000000;
+    ASSERT_TRUE(manager_.SetConfig(config_));
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto data = DataGen(schema, 64);
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 73030);
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto load_info = PrepareInsertBinlog(kCollectionID,
+                                         kPartitionID,
+                                         73030,
+                                         data,
+                                         cm,
+                                         "",
+                                         {},
+                                         path_ + "/ordinary/");
+    segment->LoadFieldData(load_info);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    struct CountingPredicate : expr::LogicalBinaryExpr {
+        using expr::LogicalBinaryExpr::LogicalBinaryExpr;
+        mutable int signatures = 0;
+        std::string
+        BuildCacheSignature() const override {
+            ++signatures;
+            return ToString();
+        }
+    };
+    auto leaf = [&](int64_t n) {
+        proto::plan::GenericValue value;
+        value.set_int64_val(n);
+        return std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(field, DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            value);
+    };
+    auto predicate = std::make_shared<CountingPredicate>(
+        expr::LogicalBinaryExpr::OpType::And, leaf(10), leaf(20));
+    auto node =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, predicate);
+    auto evaluate = [&](bool two_stage = false) {
+        auto lease = sealed->AcquireReadLease(folly::CancellationToken());
+        auto context = std::make_shared<exec::QueryContext>(
+            "ordinary-filter", sealed, 64, MAX_TIMESTAMP);
+        context->set_read_snapshot(sealed->CaptureReadSnapshot());
+        context->set_enable_expr_cache(two_stage);
+        context->set_enable_sub_expr_cache_write(!two_stage);
+        auto fragment = plan::PlanFragment(node);
+        auto result =
+            query::ExecPlanNodeVisitor::ExecuteTask(fragment, context);
+        auto column =
+            std::dynamic_pointer_cast<ColumnVector>(result->childrens()[0]);
+        return TargetBitmap(
+            TargetBitmapView(column->GetRawData(), column->size()));
+    };
+
+    auto& hits = milvus::monitor::internal_expr_cache_whole_filter_hit_total;
+    auto& misses = milvus::monitor::internal_expr_cache_whole_filter_miss_total;
+    auto& admissions =
+        milvus::monitor::internal_expr_cache_whole_filter_admitted_total;
+    const auto h = hits.Value(), m = misses.Value(), a = admissions.Value();
+    SetExprResCacheWholeFilterConfig(false, 5);
+    auto expected = evaluate();
+    EXPECT_EQ(predicate->signatures, 0);
+    EXPECT_EQ(misses.Value(), m);
+    SetExprResCacheWholeFilterConfig(true, 5);
+    ExprResCacheManager::SetEnabled(false);
+    AssertBitsEqual(expected, evaluate());
+    EXPECT_EQ(predicate->signatures, 0);
+    ExprResCacheManager::SetEnabled(true);
+    for (int i = 1; i <= 5; ++i) {
+        AssertBitsEqual(expected, evaluate());
+        EXPECT_EQ(misses.Value(), m + i);
+        EXPECT_EQ(admissions.Value(), a + (i == 5));
+        EXPECT_EQ(manager_.GetEntryCount(), i == 5 ? 1 : 0);
+    }
+    EXPECT_EQ(predicate->signatures, 1);
+    AssertBitsEqual(expected, evaluate());
+    EXPECT_EQ(hits.Value(), h + 1);
+    EXPECT_EQ(manager_.GetMaterializationBytes(), 0);
+
+    SetExprResCacheWholeFilterConfig(false, 5);
+    const auto all_hits =
+        milvus::monitor::internal_expr_cache_hit_total.Value();
+    AssertBitsEqual(expected, evaluate());
+    EXPECT_EQ(milvus::monitor::internal_expr_cache_hit_total.Value(), all_hits);
+    // Explicit two-stage requests still reuse and populate domain 3.
+    AssertBitsEqual(expected, evaluate(true));
+    EXPECT_EQ(milvus::monitor::internal_expr_cache_hit_total.Value(),
+              all_hits + 1);
+    manager_.Clear();
+    AssertBitsEqual(expected, evaluate(true));
+    EXPECT_EQ(manager_.GetEntryCount(), 1);
+    EXPECT_EQ(hits.Value(), h + 1);
+    EXPECT_EQ(misses.Value(), m + 5);
+    EXPECT_EQ(admissions.Value(), a + 1);
 }
 
 TEST_P(ExprCacheGenerationTest, NullBackfillRecomputesRawAndWholeFilter) {

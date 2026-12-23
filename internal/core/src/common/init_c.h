@@ -94,6 +94,10 @@ LogOpenSSLFIPSStatus();
 void
 SetExprResCacheEnable(bool val);
 
+// Ordinary whole-filter policy is independent of two-stage search.
+void
+SetExprResCacheWholeFilterConfig(bool enabled, int64_t threshold);
+
 // Independent of cache backend configuration; changing these settings does
 // not clear cached results. Invalid limits disable single-flight only.
 bool

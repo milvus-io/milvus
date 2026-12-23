@@ -90,6 +90,9 @@ queryNode:
     mode: disk
     minEvalDurationUs: 1000
     admissionThreshold: 2
+    wholeFilter:
+      enabled: false
+      admissionThreshold: 5
     materialization:
       maxBytes: 268435456
     memory:
@@ -103,6 +106,8 @@ queryNode:
 | Key | Default | Hot-reload | Description |
 |-----|---------|------------|-------------|
 | `queryNode.exprCache.enabled` | `true` | yes | Enable expression result cache. |
+| `queryNode.exprCache.wholeFilter.enabled` | `false` | yes | Allow ordinary search and query requests to cache complete sealed predicates. Requires the cache backend. |
+| `queryNode.exprCache.wholeFilter.admissionThreshold` | `5` | yes | Approximate miss count per sealed predicate snapshot. Values outside 1–255 disable ordinary whole-filter caching. |
 | `queryNode.exprCache.singleFlight.enabled` | `false` | yes | Coalesce eligible concurrent sealed leaf-expression misses. Requires `exprCache.enabled`. |
 | `queryNode.exprCache.singleFlight.maxWaitMs` | `1000` | yes | Maximum synchronous follower wait in milliseconds; valid range is 1–60000. Timeout falls back to computation. |
 | `queryNode.exprCache.singleFlight.maxFlights` | `1024` | yes | Maximum live flight records, including detached records still held by requests. Must be positive. |
@@ -123,6 +128,7 @@ Go-side paramtable refresh propagates config into C++ through:
 
 ```cpp
 void SetExprResCacheEnable(bool val);
+void SetExprResCacheWholeFilterConfig(bool enabled, int64_t threshold);
 
 bool SetExprResCacheSingleFlightConfig(bool enabled,
                                        int64_t max_wait_ms,
@@ -169,6 +175,7 @@ struct AdmissionTicket {
     uint64_t config_epoch;
     uint64_t key_hash;
     bool admitted;
+    uint64_t whole_filter_epoch;
 };
 
 enum class LookupResult { Hit, Miss, ResourceLimit };
@@ -181,7 +188,9 @@ size_t GetMaterializationBytes() const;
 void Put(const Key& key, const Value& value);
 AdmissionTicket ObserveMiss(const Key& key,
                             int64_t active_count,
-                            SegmentType segment_type);
+                            SegmentType segment_type,
+                            std::optional<int64_t> eval_duration_us = std::nullopt,
+                            uint64_t whole_filter_epoch = 0);
 void PutAdmitted(const Key& key,
                  const Value& value,
                  const AdmissionTicket& ticket);
@@ -543,6 +552,11 @@ Refresh behavior is conservative:
 
 When thresholds such as `admissionThreshold` or `minEvalDurationUs` change, existing entries are not reinterpreted. They are dropped, and future evaluations repopulate the cache under the new policy.
 
+Changing the effective `wholeFilter.*` policy resets only its own frequency
+history and invalidates its outstanding tickets. Existing entries remain
+available to eligible readers, including two-stage requests. Already started
+reads and writes may finish. The ordinary tracker is released on disable.
+
 The `singleFlight.*` settings refresh independently. Each update advances the
 coordinator's policy epoch without rebuilding the backend or clearing its map.
 New requests cannot join records from an earlier policy; existing waiters
@@ -619,7 +633,7 @@ must both be considered:
 
 Both backends reject growing segments before lookup or insertion. Scalar-index,
 JSON-statistics, text-index and eligible RawData expressions can use the sealed
-leaf cache. Two-stage requests can additionally use whole-filter caching.
+leaf cache. Two-stage requests and ordinary requests with `wholeFilter.enabled` can additionally use whole-filter caching.
 
 #### RawData and SkipIndex integration
 
@@ -1471,7 +1485,28 @@ request cancellation remain observable through their existing query error
 paths; they are not converted into successful empty results. Leader cleanup
 must abort unfinished coordination and release waiting requests.
 
-### 13. Two-Stage Search and Entity TTL
+### 13. Whole-Filter Caching, Two-Stage Search and Entity TTL
+
+Ordinary Search and Query requests can opt in through
+`queryNode.exprCache.wholeFilter.enabled`. Without both switches, the operator
+skips whole-tree eligibility checks, signature construction, reads, admission
+and writes. Iterative postfilters and element-level output are outside this path.
+
+On eligible sealed snapshots, look up the final exclusion bitmap before
+prefetching leaves, or on first output if driver prefetch is disabled. A hit
+skips leaf prefetch and evaluation. On a miss, ordinary leaf policies still
+apply. After a complete evaluation, observe the miss once, across all batches,
+before reserving temporary space or copying bitmaps. The ordinary tracker uses
+the same approximate counting algorithm and decay interval as the leaf tracker
+with an independent observation count. With a threshold of five, the fifth
+miss normally admits a write and the sixth execution can hit. Warm leaves may
+reduce evaluation time, so whole filters skip latency admission. Backend
+capacity, materialization limits and snapshot checks still apply.
+
+The counters `internal_expr_cache_whole_filter_hit_total`,
+`internal_expr_cache_whole_filter_miss_total` and
+`internal_expr_cache_whole_filter_admitted_total` cover ordinary requests.
+Admissions count frequency decisions before storage and memory limits.
 
 `FilterBitsNode` retains the existing whole-predicate bitmap cache. The two-stage
 request builders set `EnableExprCache` in both stages; stage 1 can insert the
@@ -1482,8 +1517,9 @@ not produce a cacheable full-segment result.
 
 `autoIndex.twoStageSearch.enabled` controls the two-stage algorithm (default
 false, also subject to eligibility thresholds). `queryNode.exprCache.enabled`
-controls the shared expression cache backend (default true). Whole-filter
-reuse requires both the backend and request opt-in. The two-stage algorithm
+controls the shared expression cache backend (default true). Two-stage
+reuse requires both the backend and request opt-in and uses the original
+`admissionThreshold` regardless of the ordinary whole-filter setting. The two-stage algorithm
 can execute without caching; ordinary requests can use leaf caching without
 enabling two-stage search. Request/proto flags and merge compatibility checks
 are retained. Two-stage requests suppress raw/TextMatch leaf writes to avoid
@@ -1491,7 +1527,7 @@ duplicating these entries with whole-filter results.
 
 Whole-filter entries use domain 3 of the memoized logical signature and include
 the TTL field and physical time when applicable. They share snapshot generation
-identity, admission, storage and materialization budgets with leaf entries.
+identity, storage and materialization budgets with leaf entries.
 Hits move the private decoded pair into the output with its lease. Misses and
 budget failures evaluate the predicate normally; downstream MVCC/deletion
 visibility still applies.
