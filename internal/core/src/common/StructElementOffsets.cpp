@@ -470,7 +470,8 @@ StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
     std::vector<int32_t> row_to_element_start(row_count + 1);
     TargetBitmap row_validity(row_count, true);
 
-    column.Prepare(op_ctx);
+    // NumRows is available before lazy materialization. Scan and
+    // ReadArrayLengths prepare the column with op_ctx as needed.
     AssertInfo(
         column.NumRows() == row_count,
         "struct offsets require the full column: expected {} rows, got {}",

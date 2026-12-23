@@ -3872,12 +3872,17 @@ class SegmentExpr : public Expr {
             return;
         }
         auto [column, view] = CaptureDataScanResources();
-        if (column) {
-            column->PrefetchFrom(
-                ctx,
-                raw_data_prefetch_start_,
-                BindColumnFilter(skip, std::move(view), false));
+        if (!column || static_cast<size_t>(raw_data_prefetch_start_) >=
+                           column->NumRows()) {
+            return;
         }
+        // Eval may use Take or a different target and validity contract.
+        // Warm the cache without sharing cursor state with the worker.
+        auto options =
+            ScanOptions::ForData(raw_data_prefetch_start_, TargetType::None);
+        options.prefetch = true;
+        options.filter = BindColumnFilter(skip, std::move(view), false);
+        column->Scan(ctx, options);
     }
 
     void

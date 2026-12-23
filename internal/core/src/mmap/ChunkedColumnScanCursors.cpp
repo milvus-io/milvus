@@ -113,52 +113,34 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
     RawScanCursor(const RawColumnBase* column,
                   const RawColumnPlanner* planner,
                   milvus::OpContext* op_ctx,
-                  int64_t start_offset,
-                  ColumnInterface::TargetType target_type,
-                  ColumnInterface::ScanPinPolicy pin_policy,
-                  bool prefetch,
-                  uint64_t group,
-                  ColumnFilterPtr filter)
+                  const ScanOptions& options,
+                  std::vector<int8_t> skip_decisions)
         : column_(column),
           planner_(planner),
           op_ctx_(op_ctx),
-          target_type_(target_type),
-          pin_policy_(pin_policy),
-          filter_(std::move(filter)),
-          scan_pos_(start_offset) {
+          target_type_(options.target_type),
+          pin_policy_(options.pin_policy),
+          filter_(options.filter),
+          scan_pos_(options.start_offset),
+          batch_skip_decisions_(std::move(skip_decisions)) {
         AssertInfo(column_ != nullptr, "raw scan column is null");
         AssertInfo(planner_ != nullptr, "raw scan planner is null");
-        AssertInfo(start_offset >= 0 && start_offset <= planner_->NumRows(),
+        AssertInfo(scan_pos_ >= 0 && scan_pos_ <= planner_->NumRows(),
                    "data scan start {} out of rows {}",
-                   start_offset,
+                   scan_pos_,
                    planner_->NumRows());
-        SetPhysicalPosition(start_offset);
+        SetPhysicalPosition(scan_pos_);
         if (pin_policy_ == ColumnInterface::ScanPinPolicy::AllCells) {
             all_cell_pins_ = column_->GetAllChunks(op_ctx_);
-        } else if (prefetch && group != 0) {
+        } else if (options.prefetch && options.prefetch_group != 0) {
             window_ = MakeCellPrefetchWindow(
                 *column_,
                 op_ctx_,
-                group,
+                options.prefetch_group,
                 planner_->NumCells(),
                 [this](int64_t id) { return CandidateCell(id); });
             if (window_)
                 window_->Prime(current_chunk_id_);
-        } else if (prefetch) {
-            if (op_ctx_ &&
-                op_ctx_->cancellation_token.isCancellationRequested()) {
-                ThrowInfo(ErrorCode::FollyCancel, "raw scan cancelled");
-            }
-            if (filter_ &&
-                filter_->Source() ==
-                    ColumnFilter::MetricsSource::PreloadedStatistics) {
-                batch_skip_decisions_.assign(planner_->NumCells(), -1);
-            }
-            TryPrefetch([&] { PrefetchRemainingCells(); });
-            if (op_ctx_ &&
-                op_ctx_->cancellation_token.isCancellationRequested()) {
-                ThrowInfo(ErrorCode::FollyCancel, "raw scan cancelled");
-            }
         }
     }
 
@@ -345,23 +327,6 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
     }
 
     void
-    PrefetchRemainingCells() {
-        if (current_chunk_id_ >= planner_->NumCells()) {
-            return;
-        }
-        std::vector<int64_t> remaining;
-        remaining.reserve(planner_->NumCells() - current_chunk_id_);
-        for (int64_t id = current_chunk_id_; id < planner_->NumCells(); ++id) {
-            if (CandidateCell(id) >= 0) {
-                remaining.push_back(id);
-            }
-        }
-        if (!remaining.empty()) {
-            column_->PrefetchChunks(op_ctx_, remaining);
-        }
-    }
-
-    void
     FillValidityOnly(const std::shared_ptr<PinnedScanInput>& input,
                      Chunk* chunk,
                      ColumnInterface::ScanBatch* out) const {
@@ -512,11 +477,7 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
         AssertInfo(
             filter_ != nullptr, "raw scan has no filter for Cell {}", cell_id);
         if (!batch_skip_decisions_.empty()) {
-            auto& decision = batch_skip_decisions_[cell_id];
-            if (decision < 0) {
-                decision = filter_->CanSkipPhysicalCell(cell_id) ? 1 : 0;
-            }
-            return decision != 0;
+            return batch_skip_decisions_[cell_id] != 0;
         }
         if (window_ && filter_->Source() ==
                            ColumnFilter::MetricsSource::PreloadedStatistics) {
@@ -575,50 +536,6 @@ ChunkStorage::CanSkipAll(OpContext* ctx,
         }
     }
     return count != 0;
-}
-
-void
-RawColumnBase::PrefetchFrom(OpContext* ctx,
-                            int64_t start,
-                            const detail::ColumnFilterPtr& filter) const {
-    AssertInfo(start >= 0, "negative prefetch row {}", start);
-    // Keep the existing full-field prepare/load timings out of partial warmups.
-    std::optional<milvus::monitor::QueryStageTimer> timer;
-    if (start == 0 && !filter) {
-        timer.emplace(milvus::monitor::QueryStage::FieldPrefetchPrepare);
-    }
-    Prepare(ctx);
-    const auto& bounds = GetNumRowsUntilChunk();
-    if (bounds.size() < 2 || start >= bounds.back()) {
-        return;
-    }
-    // A partially indexed column may start after row zero. Search cell ends,
-    // not row locations, so a start before the stored suffix is valid.
-    const auto first =
-        start <= bounds.front()
-            ? 0
-            : std::upper_bound(bounds.begin() + 1, bounds.end(), start) -
-                  (bounds.begin() + 1);
-    const auto end = static_cast<int64_t>(bounds.size() - 1);
-    const bool prune =
-        filter &&
-        filter->Source() ==
-            detail::ColumnFilter::MetricsSource::PreloadedStatistics &&
-        (!IsNullable() || !filter->SkippedValidityRequired());
-    std::vector<int64_t> ids;
-    ids.reserve(end - first);
-    for (auto id = first; id < end; ++id) {
-        if (bounds[id] != bounds[id + 1] &&
-            (!prune || !filter->CanSkipPhysicalCell(id))) {
-            ids.push_back(id);
-        }
-    }
-    if (!ids.empty()) {
-        if (timer) {
-            timer.emplace(milvus::monitor::QueryStage::FieldPrefetchLoad);
-        }
-        PrefetchChunks(ctx, ids);
-    }
 }
 
 namespace {
@@ -732,6 +649,16 @@ RawColumnBase::ReadArrayLengths(OpContext* ctx,
 RawColumnBase::ScanResult
 RawColumnBase::Scan(milvus::OpContext* op_ctx,
                     const ScanOptions& options) const {
+    const bool prefetch =
+        options.prefetch && options.pin_policy != ScanPinPolicy::AllCells;
+    const bool eager_prefetch = prefetch && options.prefetch_group == 0;
+    // Keep whole-field warmup timings separate from ordinary data scans.
+    std::optional<milvus::monitor::QueryStageTimer> timer;
+    if (eager_prefetch && options.target_type == TargetType::None &&
+        options.start_offset == 0 && !options.filter) {
+        timer.emplace(milvus::monitor::QueryStage::FieldPrefetchPrepare);
+    }
+    Prepare(op_ctx);
     ValidateArrayViewTarget(options.target_type);
     if (options.output != ScanOutput::Data ||
         options.predicate != ScanPredicate::None) {
@@ -746,15 +673,84 @@ RawColumnBase::Scan(milvus::OpContext* op_ctx,
                "data scan target {} does not match column type {}",
                static_cast<int>(options.target_type),
                *data_type);
-    return std::make_unique<detail::RawScanCursor>(this,
-                                                   &Planner(),
-                                                   op_ctx,
-                                                   options.start_offset,
-                                                   options.target_type,
-                                                   options.pin_policy,
-                                                   options.prefetch,
-                                                   options.prefetch_group,
-                                                   options.filter);
+    std::vector<int8_t> skip_decisions;
+    if (eager_prefetch) {
+        const bool demand_eager = options.target_type != TargetType::None;
+        if (demand_eager && op_ctx &&
+            op_ctx->cancellation_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel, "raw scan cancelled");
+        }
+        // Validate typed scans before loading Cells. A warmup can also
+        // target a column that only stores a suffix.
+        const auto& bounds = options.target_type == TargetType::None
+                                 ? GetNumRowsUntilChunk()
+                                 : Planner().CellBoundaries();
+        if (bounds.size() < 2) {
+            return nullptr;
+        }
+        const auto start = options.start_offset;
+        AssertInfo(start >= 0 && start <= bounds.back(),
+                   "data scan start {} out of rows {}",
+                   start,
+                   bounds.back());
+        // Search Cell ends so a warmup can start before a stored suffix.
+        const auto first =
+            start <= bounds.front()
+                ? 0
+                : std::upper_bound(bounds.begin() + 1, bounds.end(), start) -
+                      (bounds.begin() + 1);
+        const auto end = static_cast<int64_t>(bounds.size() - 1);
+        const auto& filter = options.filter;
+        const bool preloaded =
+            filter &&
+            filter->Source() ==
+                detail::ColumnFilter::MetricsSource::PreloadedStatistics;
+        const bool prune =
+            preloaded && (!IsNullable() || !filter->SkippedValidityRequired());
+        // Only typed scans reuse decisions in Next(). A warmup that
+        // needs every Cell for validity can skip the predicate entirely.
+        const bool remember =
+            preloaded && options.target_type != TargetType::None && first < end;
+        if (remember) {
+            skip_decisions.resize(end);
+        }
+        std::vector<int64_t> ids;
+        ids.reserve(end - first);
+        for (auto id = first; id < end; ++id) {
+            if (bounds[id] == bounds[id + 1]) {
+                continue;
+            }
+            const bool skipped =
+                (prune || remember) && filter->CanSkipPhysicalCell(id);
+            if (remember) {
+                skip_decisions[id] = skipped;
+            }
+            if (!prune || !skipped) {
+                ids.push_back(id);
+            }
+        }
+        if (!ids.empty()) {
+            if (timer) {
+                timer.emplace(milvus::monitor::QueryStage::FieldPrefetchLoad);
+            }
+            if (demand_eager) {
+                TryPrefetch([&] { PrefetchChunks(op_ctx, ids); });
+            } else {
+                PrefetchChunks(op_ctx, ids);
+            }
+        }
+        timer.reset();
+        if (demand_eager && op_ctx &&
+            op_ctx->cancellation_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel, "raw scan cancelled");
+        }
+        // A suffix can be warmed, but cannot provide a dense segment scan.
+        if (bounds.front() != 0) {
+            return nullptr;
+        }
+    }
+    return std::make_unique<detail::RawScanCursor>(
+        this, &Planner(), op_ctx, options, std::move(skip_decisions));
 }
 
 }  // namespace milvus

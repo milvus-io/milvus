@@ -812,7 +812,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         int64_t begin,
                         int64_t end,
                         int64_t backfill_end,
-                        bool record_size);
+                        bool record_size,
+                        bool record_stats);
 
     void
     EnsureStructElementOffsetsForField(const FieldMeta& field_meta,

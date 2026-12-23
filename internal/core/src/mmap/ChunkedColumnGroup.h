@@ -448,12 +448,6 @@ class ProxyChunkColumn : public RawColumnBase {
         }
     }
 
-    ScanResult
-    Scan(milvus::OpContext* op_ctx, const ScanOptions& options) const override {
-        group_->Prepare(op_ctx);
-        return RawColumnBase::Scan(op_ctx, options);
-    }
-
     TakeResultPtr
     Take(milvus::OpContext* op_ctx, TakeOptions options) const override {
         group_->Prepare(op_ctx);

@@ -484,11 +484,12 @@ class BlockingColumn final : public TestMetricsColumn {
             ctx->storage_usage.scanned_cold_bytes.fetch_add(kPrefetchColdBytes);
         }
     }
-    void
-    PrefetchFrom(OpContext* ctx,
-                 int64_t,
-                 const milvus::detail::ColumnFilterPtr&) const override {
-        PrefetchChunks(ctx, {});
+    ScanResult
+    Scan(OpContext* ctx, const ScanOptions& options) const override {
+        if (options.prefetch) {
+            PrefetchChunks(ctx, {});
+        }
+        return TestMetricsColumn::Scan(ctx, options);
     }
 
     mutable std::promise<void> entered;
@@ -715,8 +716,11 @@ TEST_F(DriverPrefetchTest, WriterCanLockDuringWholeColumnAndVectorWarmReads) {
                         field, segment_->CaptureReadSnapshot());
                 warm(nullptr);
             } else {
-                segment_->GetDataScanResources(field).first->PrefetchFrom(
-                    nullptr, 0, {});
+                auto options = ColumnInterface::ScanOptions::ForData(
+                    0, ColumnInterface::TargetType::None);
+                options.prefetch = true;
+                segment_->GetDataScanResources(field).first->Scan(nullptr,
+                                                                  options);
             }
         });
         auto entered = column->entered.get_future().wait_for(5s);

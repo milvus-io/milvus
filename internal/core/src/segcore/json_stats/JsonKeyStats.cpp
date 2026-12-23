@@ -188,7 +188,7 @@ void
 PrefetchStatsColumn(OpContext* ctx,
                     const std::shared_ptr<ColumnInterface>& column,
                     bool rolling) {
-    if (PrefetchCanceled(ctx)) {
+    if (PrefetchCanceled(ctx) || column->NumRows() == 0) {
         return;
     }
     if (const auto* chunks = dynamic_cast<const ChunkStorage*>(column.get());
@@ -198,7 +198,9 @@ PrefetchStatsColumn(OpContext* ctx,
             return;
         }
     }
-    column->PrefetchFrom(ctx, 0, nullptr);
+    auto options = ScanOptions::ForData(0, TargetType::None);
+    options.prefetch = true;
+    column->Scan(ctx, options);
 }
 
 }  // namespace

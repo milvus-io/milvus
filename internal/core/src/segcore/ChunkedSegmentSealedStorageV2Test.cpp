@@ -5307,9 +5307,12 @@ TEST(StorageV2Prefetch, WarmAndDemandChargeOneLogicalScan) {
         auto column = segment->GetDataScanResources(value).first;
         const int64_t first_row = 0;
         ASSERT_FALSE(column->CellsLoaded(&first_row, 1));
-        column->PrefetchFrom(&warm, 0, {});
+        auto warmup = ColumnInterface::ScanOptions::ForData(
+            0, ColumnInterface::TargetType::None);
+        warmup.prefetch = true;
+        column->Scan(&warm, warmup);
         ASSERT_TRUE(column->CellsLoaded(&first_row, 1));
-        column->PrefetchFrom(&warm, 0, {});
+        column->Scan(&warm, warmup);
         EXPECT_EQ(warm.storage_usage.scanned_cold_bytes.load(), 0);
         EXPECT_EQ(warm.storage_usage.scanned_total_bytes.load(), 0);
         auto result = RunWithStorageUsage(plan, segment.get(), rows, &warm);

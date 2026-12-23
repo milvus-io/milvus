@@ -1473,7 +1473,9 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
         const std::vector<int64_t> offsets{15, 0, 15, 8};
         group->ManualEvictCache();
         const ColumnInterface& logical = column;
-        logical.PrefetchFrom(nullptr, 0, nullptr);
+        auto warmup = ScanOptions::ForData(0, TargetType::None);
+        warmup.prefetch = true;
+        ASSERT_NE(logical.Scan(nullptr, warmup), nullptr);
         EXPECT_FALSE(column.CellsLoaded(offsets.data(), 1));
         ColumnGetter<int32_t> getter(nullptr, logical, GetterPinPolicy::Auto);
         EXPECT_EQ(getter.GetOwn(15), 150);
