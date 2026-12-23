@@ -795,8 +795,9 @@ FieldDataVectorImpl<Type, is_type_entire_row>::FillNullableFieldData(
     }
 
     std::lock_guard lck(this->tell_mutex_);
+    const auto stored_rows = this->StoredVectorRowsLocked();
     resize_field_data(this->length_ + total_element_count,
-                      this->valid_count_ + valid_count);
+                      stored_rows + valid_count);
 
     if (valid_data) {
         bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
@@ -812,17 +813,16 @@ FieldDataVectorImpl<Type, is_type_entire_row>::FillNullableFieldData(
 
     // update logical to physical offset mapping
     l2p_mapping_.build(this->valid_data_.data(),
-                       this->valid_count_,
+                       stored_rows,
                        this->length_,
                        total_element_count,
                        valid_count);
 
     if (valid_count > 0) {
         auto source_data = static_cast<const Type*>(field_data);
-        auto target_data = this->data_.data() + this->valid_count_ * this->dim_;
+        auto target_data = this->data_.data() + stored_rows * this->dim_;
         auto count = valid_count * this->dim_;
         copy_rows(source_data, count, target_data);
-        this->valid_count_ += valid_count;
     }
 
     this->null_count_ += total_element_count - valid_count;
