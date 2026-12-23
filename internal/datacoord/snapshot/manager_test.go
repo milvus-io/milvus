@@ -4875,11 +4875,33 @@ func TestSnapshotExportManager_StartWakesCleanupBeforeTicker(t *testing.T) {
 	jobs := newSnapshotExportCatalogFake()
 	m, _ := newSnapshotExportWorkerTestManager(t, jobs)
 	m.snapshotManager = &Manager{snapshotMeta: snapshots}
+	initialCheckDone := make(chan struct{})
+	checkOnce := sync.OnceFunc(func() { close(initialCheckDone) })
+	var origCheck func(*snapshotExportChecker)
+	defer mockey.Mock((*snapshotExportChecker).check).Origin(&origCheck).To(func(c *snapshotExportChecker) {
+		origCheck(c)
+		checkOnce()
+	}).Build().UnPatch()
+	initialCleanupDone := make(chan struct{})
+	cleanupOnce := sync.OnceFunc(func() { close(initialCleanupDone) })
+	var origCleanup func(*snapshotExportInspector)
+	defer mockey.Mock((*snapshotExportInspector).inspectCleanup).Origin(&origCleanup).To(func(i *snapshotExportInspector) {
+		origCleanup(i)
+		cleanupOnce()
+	}).Build().UnPatch()
 	m.Start()
 	defer m.Close()
 
-	// Let the initial checker and cleanup scans park on their 1s tickers.
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-initialCheckDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial checker scan did not finish")
+	}
+	select {
+	case <-initialCleanupDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial cleanup scan did not finish")
+	}
 
 	root := path.Join(t.TempDir(), "export")
 	target := storage.NewLocalChunkManager(objectstorage.RootPath(path.Dir(root)))
@@ -4952,14 +4974,55 @@ func TestSnapshotExportManager_DeleteOnlyGCWithoutSpace(t *testing.T) {
 		expireAt, present := m.snapshotManager.snapshotMeta.PinExpireAtMs(job.record.PinId)
 		require.True(t, present)
 
-		Params.Save(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key, "10")
+		Params.Save(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key, "300")
 		Params.Save(Params.DataCoordCfg.SnapshotExportJobTimeout.Key, "10")
+		require.Equal(t, 310*time.Second, snapshotExportPinTTL(10*time.Second))
 		require.True(t, m.failJob(1, "copy failed"))
 		failed, ok := m.meta.GetJob(1)
 		require.True(t, ok)
 		expectedCutoff := uint64(expireAt) + uint64(time.Minute.Milliseconds())
 		require.Equal(t, expectedCutoff, failed.record.GetCleanupTime())
 		require.Greater(t, failed.record.GetCleanupTime(), failed.record.GetEndTime()+uint64((370*time.Second).Milliseconds()))
+	})
+
+	t.Run("legacy job with expired pin preserves retention after expiry", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		const (
+			endTimeMs   = uint64(1000)
+			pinExpireMs = int64(20_000)
+			retentionMs = uint64(60_000)
+			cutoff      = uint64(pinExpireMs) + retentionMs
+		)
+		source := &datapb.SnapshotInfo{
+			Id: 1, CollectionId: 100, Name: "legacy-expired", State: datapb.SnapshotState_SnapshotStateCommitted,
+			PinIds: []int64{7001}, PinExpireAtMs: map[int64]int64{7001: pinExpireMs},
+		}
+		catalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+		snapshots, err := NewSnapshotMeta(context.Background(), catalog, nil)
+		require.NoError(t, err)
+		defer snapshots.Close()
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, PinId: 7001, EndTime: endTimeMs,
+			SnapshotMetadataUri: "s3://bucket/export/metadata.json",
+		}}
+		m, meta := newSnapshotExportTestManager(t, context.Background(), newSnapshotExportCatalogFake(job), &Manager{snapshotMeta: snapshots})
+		defer m.Close()
+		save := mockey.Mock((*snapshotPinTestCatalog).Update).Return(rpctypes.ErrNoSpace).Build()
+		defer save.UnPatch()
+
+		m.checker.recycleJob(job, cutoff-1)
+		require.Equal(t, 1, save.Times())
+		_, ok := meta.GetJob(1)
+		require.True(t, ok)
+		visible, err := m.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible.GetSnapshotMetadataUri())
+
+		m.checker.recycleJob(job, cutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
 	})
 
 	t.Run("expired pin cannot be removed", func(t *testing.T) {

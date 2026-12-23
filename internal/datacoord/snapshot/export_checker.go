@@ -184,8 +184,14 @@ func (c *snapshotExportChecker) recycleJob(job *snapshotExportJobView, now uint6
 		if job.record.GetEndTime() == 0 {
 			return
 		}
-		retention := Params.DataCoordCfg.SnapshotExportJobRetention.GetAsDuration(time.Second)
-		cleanupTime = job.record.GetEndTime() + uint64(retention.Milliseconds())
+		base := job.record.GetEndTime()
+		if pinID := job.record.GetPinId(); pinID > 0 && m.snapshotManager != nil && m.snapshotManager.snapshotMeta != nil {
+			if expireAt, present := m.snapshotManager.snapshotMeta.PinExpireAtMs(pinID); present && expireAt > 0 {
+				base = max(base, uint64(expireAt))
+			}
+		}
+		retention := max(0, Params.DataCoordCfg.SnapshotExportJobRetention.GetAsDuration(time.Second))
+		cleanupTime = base + uint64(retention.Milliseconds())
 	}
 	if now < cleanupTime {
 		return
