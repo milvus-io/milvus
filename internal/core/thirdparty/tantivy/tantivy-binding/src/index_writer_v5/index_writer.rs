@@ -21,6 +21,7 @@ use crate::util::{c_ptr_to_str, ptr_len_to_str};
 const BATCH_SIZE: usize = 4096;
 
 pub(crate) struct IndexWriterWrapperImpl {
+    pub(crate) analysis_errors: Option<crate::analyzer::AnalysisErrors>,
     pub(crate) field: Field,
     pub(crate) index_writer: Either<IndexWriter, SingleSegmentIndexWriter>,
     pub(crate) id_field: Option<Field>,
@@ -112,6 +113,7 @@ impl IndexWriterWrapperImpl {
             index_writer.set_merge_policy(Box::new(tantivy_5::merge_policy::NoMergePolicy));
         }
         Ok(IndexWriterWrapperImpl {
+            analysis_errors: None,
             field,
             index_writer: Either::Left(index_writer),
             id_field: Some(id_field),
@@ -134,6 +136,7 @@ impl IndexWriterWrapperImpl {
         let index = Index::create_in_dir(path.clone(), schema)?;
         let index_writer = SingleSegmentIndexWriter::new(index.clone(), 15 * 1024 * 1024)?;
         Ok(IndexWriterWrapperImpl {
+            analysis_errors: None,
             field,
             index_writer: Either::Right(index_writer),
             id_field: None,
@@ -143,6 +146,9 @@ impl IndexWriterWrapperImpl {
 
     #[inline]
     fn add_document(&mut self, mut document: TantivyDocument, offset: Option<i64>) -> Result<()> {
+        if let Some(errors) = &self.analysis_errors {
+            errors.check()?;
+        }
         if let Some(id_field) = self.id_field {
             document.add_i64(id_field, offset.unwrap());
         }
@@ -262,10 +268,12 @@ impl IndexWriterWrapperImpl {
         Ok(())
     }
 
-    pub fn finish(self) -> Result<()> {
+    pub fn finish(mut self) -> Result<()> {
+        if self.index_writer.is_left() {
+            self.commit()?;
+        }
         match self.index_writer {
-            Either::Left(mut index_writer) => {
-                index_writer.commit()?;
+            Either::Left(index_writer) => {
                 index_writer.garbage_collect_files().wait()?;
 
                 index_writer.wait_merging_threads()?;
@@ -275,16 +283,23 @@ impl IndexWriterWrapperImpl {
                 info!("tantivy index_writer finish, segments: {:?}", segment_ids);
             }
             Either::Right(single_segment_index_writer) => {
-                single_segment_index_writer
-                    .finalize()
-                    .expect("failed to build inverted index");
+                single_segment_index_writer.finalize()?;
             }
         }
         Ok(())
     }
 
     pub(crate) fn commit(&mut self) -> Result<()> {
-        self.index_writer.as_mut().left().unwrap().commit()?;
+        let writer = self.index_writer.as_mut().left().unwrap();
+        if let Some(errors) = &self.analysis_errors {
+            // Preparation drains the workers. On failure, leave the batch unpublished
+            // and the error latched until the caller rolls back or drops the writer.
+            let prepared = writer.prepare_commit()?;
+            errors.check()?;
+            prepared.commit()?;
+        } else {
+            writer.commit()?;
+        }
         Ok(())
     }
 
@@ -292,6 +307,9 @@ impl IndexWriterWrapperImpl {
         match self.index_writer.as_mut() {
             Either::Left(writer) => {
                 writer.rollback()?;
+                if let Some(errors) = &self.analysis_errors {
+                    errors.clear();
+                }
                 Ok(())
             }
             Either::Right(_) => Err(TantivyBindingError::InternalError(

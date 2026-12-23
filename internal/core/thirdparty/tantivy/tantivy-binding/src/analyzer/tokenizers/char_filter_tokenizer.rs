@@ -169,6 +169,47 @@ mod tests {
     }
 
     #[test]
+    fn nested_tokenizer_error_preserves_binding_code() {
+        use crate::analyzer::filter::DecimalDigitFilter;
+        use crate::analyzer::tokenizers::lang_ident_tokenizer::{
+            BoxIdentifier, LangIdentTokenizer,
+        };
+        use crate::analyzer::tokenizers::morphology::{MorphTokenizer, Morphology};
+        use crate::analyzer::try_token_stream;
+        use crate::error::{Result, TantivyBindingError};
+
+        #[derive(Clone)]
+        struct Reject;
+        impl Morphology for Reject {
+            fn analyze(&self, text: &str) -> Result<Vec<Token>> {
+                Err(TantivyBindingError::InvalidArgument(text.to_owned()))
+            }
+        }
+
+        let mut language = LangIdentTokenizer::new(BoxIdentifier::default());
+        language.add(
+            "default",
+            TextAnalyzer::builder(MorphTokenizer(Reject, Default::default())).build(),
+        );
+        let filters = build_char_filters(&json::json!([
+            {"type": "mapping", "mappings": ["&=>and"]}
+        ]))
+        .unwrap();
+        let tokenizer = CharFilterTokenizer::new(
+            filters,
+            TextAnalyzer::builder(language).build(),
+            OffsetMappingMode::SourceSpan,
+        );
+        let mut analyzer = TextAnalyzer::builder(tokenizer)
+            .filter(DecimalDigitFilter)
+            .build();
+        assert!(matches!(
+            try_token_stream(&mut analyzer, "a&b"),
+            Err(TantivyBindingError::InvalidArgument(text)) if text == "aandb"
+        ));
+    }
+
+    #[test]
     fn test_char_filter_tokenizer_keeps_inner_stream_lazy() {
         let params = json::json!([
             {

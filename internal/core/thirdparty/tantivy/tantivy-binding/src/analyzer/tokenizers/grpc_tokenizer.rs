@@ -1,11 +1,10 @@
 use crate::analyzer::options::FileResourcePathHelper;
 use std::vec::Vec;
 
-use log::warn;
-use once_cell::sync::Lazy;
+use once_cell::sync::OnceCell;
 use serde_json as json;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 use tonic::transport::Channel;
 #[cfg(feature = "analyzer-remote-tls")]
 use tonic::transport::{Certificate, ClientTlsConfig, Identity};
@@ -20,15 +19,26 @@ pub mod tokenizer {
     include!("../gen/milvus.proto.tokenizer.rs");
 }
 
-static TOKIO_RT: Lazy<Runtime> =
-    Lazy::new(|| Runtime::new().expect("Failed to create Tokio runtime"));
+// Tantivy can call from a Tokio worker or a synchronous native thread.
+// Do not panic on a runtime that cannot host a blocking tokenizer.
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> crate::error::Result<T> {
+    static TOKIO_RT: OnceCell<Runtime> = OnceCell::new();
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::CurrentThread) {
+        return Err(TantivyBindingError::InternalError(
+            "gRPC tokenizer cannot block a current-thread runtime".into(),
+        ));
+    }
+    let runtime = TOKIO_RT.get_or_try_init(Runtime::new).map_err(|_| {
+        TantivyBindingError::InternalError("gRPC tokenizer runtime initialization failed".into())
+    })?;
+    Ok(tokio::task::block_in_place(|| runtime.block_on(future)))
+}
 
 #[derive(Clone)]
 pub struct GrpcTokenizer {
-    endpoint: String,
     parameters: Vec<Parameter>,
     client: TokenizerClient<Channel>,
-    default_tokens: Vec<Token>,
+    errors: crate::analyzer::AnalysisErrors,
 }
 
 #[derive(Clone)]
@@ -41,7 +51,6 @@ const ENDPOINTKEY: &str = "endpoint";
 const PARAMTERSKEY: &str = "parameters";
 #[cfg(feature = "analyzer-remote-tls")]
 const TLSKEY: &str = "tls";
-const DEFAULTTOKENSKEY: &str = "default_tokens";
 
 impl TokenStream for GrpcTokenStream {
     fn advance(&mut self) -> bool {
@@ -94,35 +103,8 @@ impl GrpcTokenizer {
             ));
         }
 
-        let default_tokens = if let Some(val) = params.get(DEFAULTTOKENSKEY) {
-            if let Some(arr) = val.as_array() {
-                let mut offset = 0;
-                let mut position = 0;
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|text| {
-                        let start = offset;
-                        let end = start + text.len();
-                        offset = end + 1;
-                        let token = Token {
-                            offset_from: start,
-                            offset_to: end,
-                            position,
-                            text: text.to_string(),
-                            position_length: text.chars().count(),
-                        };
-                        position += 1;
-                        token
-                    })
-                    .collect()
-            } else {
-                warn!("grpc tokenizer default_tokens must be an array. ignoring.");
-                vec![]
-            }
-        } else {
-            vec![]
-        };
-
+        // Keep old definitions with default_tokens loadable. An RPC failure
+        // must not fabricate terms or turn a failed document into an empty one.
         let mut parameters = vec![];
         if let Some(val) = params.get(PARAMTERSKEY) {
             if !val.is_array() {
@@ -193,32 +175,17 @@ impl GrpcTokenizer {
         } else {
             channel_endpoint
         };
-        let channel = match TOKIO_RT.block_on(channel_endpoint.connect()) {
-            Ok(client) => client,
-            Err(e) => {
-                warn!(
-                    "failed to connect to gRPC server: {}, error: {}",
-                    endpoint, e
-                );
-                return Err(TantivyBindingError::InvalidArgument(format!(
-                    "failed to connect to gRPC server: {}, error: {}",
-                    endpoint, e
-                )));
-            }
-        };
-
-        // Create a new gRPC client using the channel
-        let client = TokenizerClient::new(channel);
-
+        let channel = block_on(channel_endpoint.connect())?.map_err(|_| {
+            TantivyBindingError::InternalError("gRPC tokenizer connection failed".into())
+        })?;
         Ok(GrpcTokenizer {
-            endpoint: endpoint.to_string(),
-            parameters: parameters,
-            client: client,
-            default_tokens: default_tokens,
+            parameters,
+            client: TokenizerClient::new(channel),
+            errors: helper.analysis_errors(),
         })
     }
 
-    fn tokenize(&self, text: &str) -> Vec<Token> {
+    fn tokenize(&self, text: &str) -> crate::error::Result<Vec<Token>> {
         let request = tonic::Request::new(TokenizationRequest {
             text: text.to_string(),
             parameters: self.parameters.clone(),
@@ -226,33 +193,26 @@ impl GrpcTokenizer {
 
         let mut client = self.client.clone();
 
-        // gRPC client works asynchronously using the Tokio runtime.
-        // It requires the Tokio runtime to create a gRPC client and send requests.
-        // Use the Tokio runtime to send gRPC requests asynchronously and wait for responses.
-        tokio::task::block_in_place(|| {
-            TOKIO_RT.block_on(async {
-                match client.tokenize(request).await {
-                    Ok(resp) => {
-                        let ori_tokens = resp.into_inner().tokens;
-                        let mut tokens = Vec::with_capacity(ori_tokens.len());
-                        for token in ori_tokens {
-                            tokens.push(Token {
-                                offset_from: token.offset_from as usize,
-                                offset_to: token.offset_to as usize,
-                                position: token.position as usize,
-                                text: token.text,
-                                position_length: token.position_length as usize,
-                            });
-                        }
-                        tokens
-                    }
-                    Err(e) => {
-                        warn!("gRPC tokenizer request error: {}", e);
-                        self.default_tokens.clone()
-                    }
-                }
+        // Only the canonical status code is safe to expose. A remote status
+        // message or its metadata can contain the input or private diagnostics.
+        let response = block_on(client.tokenize(request))?.map_err(|status| {
+            TantivyBindingError::InternalError(format!(
+                "gRPC tokenizer RPC failed: {:?}",
+                status.code()
+            ))
+        })?;
+        Ok(response
+            .into_inner()
+            .tokens
+            .into_iter()
+            .map(|token| Token {
+                offset_from: token.offset_from as usize,
+                offset_to: token.offset_to as usize,
+                position: token.position as usize,
+                text: token.text,
+                position_length: token.position_length as usize,
             })
-        })
+            .collect())
     }
 }
 
@@ -260,7 +220,10 @@ impl Tokenizer for GrpcTokenizer {
     type TokenStream<'a> = GrpcTokenStream;
 
     fn token_stream(&mut self, text: &str) -> GrpcTokenStream {
-        let tokens = self.tokenize(text);
+        let tokens = self.tokenize(text).unwrap_or_else(|err| {
+            self.errors.report(err);
+            Vec::new()
+        });
         GrpcTokenStream { tokens, index: 0 }
     }
 }
@@ -350,24 +313,30 @@ mod tests {
     }
 
     #[test]
-    fn test_grpc_tokenizer_from_json_success() {
-        let params = json!({
-            "endpoint": "http://localhost:50051",
-            "parameters": [
-                {
-                    "key": "lang",
-                    "values": ["en"]
-                }
-            ]
-        });
-
-        let map = params.as_object().unwrap();
-        let tokenizer = GrpcTokenizer::from_json(
-            map,
-            &FileResourcePathHelper::from_json(r#"{"check_file_access":true}"#, false).unwrap(),
+    fn grpc_connection_failure_is_a_runtime_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let params = json!({"endpoint":endpoint});
+        let helper = FileResourcePathHelper::from_json("", false).unwrap();
+        let result = GrpcTokenizer::from_json(params.as_object().unwrap(), &helper);
+        assert!(
+            matches!(result, Err(TantivyBindingError::InternalError(message))
+            if message == "gRPC tokenizer connection failed")
         );
+    }
 
-        assert!(tokenizer.is_err()); // This test is expected to fail because the endpoint is not valid for testing
+    #[test]
+    fn current_thread_runtime_returns_error_instead_of_panicking() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert!(matches!(
+                block_on(async {}),
+                Err(TantivyBindingError::InternalError(_))
+            ));
+        });
     }
 
     #[test]

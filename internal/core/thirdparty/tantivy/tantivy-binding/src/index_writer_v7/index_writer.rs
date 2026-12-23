@@ -84,6 +84,7 @@ impl TantivyValue<TantivyDocument> for bool {
 }
 
 pub struct IndexWriterWrapperImpl {
+    pub(crate) analysis_errors: Option<crate::analyzer::AnalysisErrors>,
     pub(crate) field: Field,
     pub(crate) index_writer: IndexWriter,
     pub(crate) index: Arc<Index>,
@@ -124,6 +125,7 @@ impl IndexWriterWrapperImpl {
             index_writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
         }
         Ok(IndexWriterWrapperImpl {
+            analysis_errors: None,
             field,
             index_writer,
             index: Arc::new(index),
@@ -138,6 +140,9 @@ impl IndexWriterWrapperImpl {
 
     #[inline]
     fn add_document(&mut self, mut document: TantivyDocument, offset: u32) -> Result<()> {
+        if let Some(errors) = &self.analysis_errors {
+            errors.check()?;
+        }
         if self.enable_user_specified_doc_id {
             self.index_writer
                 .add_document_with_doc_id(offset as u32, document)?;
@@ -234,7 +239,7 @@ impl IndexWriterWrapperImpl {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        self.index_writer.commit()?;
+        self.commit()?;
         block_on(self.index_writer.garbage_collect_files())?;
         self.index_writer.wait_merging_threads()?;
 
@@ -247,12 +252,23 @@ impl IndexWriterWrapperImpl {
     }
 
     pub(crate) fn commit(&mut self) -> Result<()> {
-        self.index_writer.commit()?;
+        if let Some(errors) = &self.analysis_errors {
+            // Preparation drains the workers. On failure, leave the batch unpublished
+            // and the error latched until the caller rolls back or drops the writer.
+            let prepared = self.index_writer.prepare_commit()?;
+            errors.check()?;
+            prepared.commit()?;
+        } else {
+            self.index_writer.commit()?;
+        }
         Ok(())
     }
 
     pub(crate) fn rollback(&mut self) -> Result<()> {
         self.index_writer.rollback()?;
+        if let Some(errors) = &self.analysis_errors {
+            errors.clear();
+        }
         Ok(())
     }
 }

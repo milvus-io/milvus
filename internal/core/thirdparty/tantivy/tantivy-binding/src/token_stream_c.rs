@@ -50,7 +50,8 @@ pub extern "C" fn tantivy_create_token_stream(
     let analyzer = tokenizer as *mut TextAnalyzer;
     unsafe {
         input_text(text, text_len)
-            .map(|text| create_binding((*analyzer).token_stream(text)))
+            .and_then(|text| crate::analyzer::try_token_stream(&mut *analyzer, text))
+            .map(create_binding)
             .into()
     }
 }

@@ -47,7 +47,8 @@ pub fn compute_phrase_match_slop(
     // We store (term, token_position)
     let mut query_terms: Vec<(String, usize)> = Vec::new();
     {
-        let mut stream = analyzer.token_stream(query_text);
+        let mut stream = crate::analyzer::try_token_stream(&mut analyzer, query_text)
+            .map_err(|e| e.to_string())?;
         while stream.advance() {
             let token = stream.token();
             query_terms.push((token.text.clone(), token.position));
@@ -68,7 +69,8 @@ pub fn compute_phrase_match_slop(
     // We map Term -> Vec<Position>
     let mut data_positions: HashMap<String, Vec<u32>> = HashMap::new();
     {
-        let mut stream = analyzer.token_stream(data_text);
+        let mut stream = crate::analyzer::try_token_stream(&mut analyzer, data_text)
+            .map_err(|e| e.to_string())?;
         while stream.advance() {
             let token = stream.token();
             data_positions

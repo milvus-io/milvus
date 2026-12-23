@@ -38,7 +38,7 @@ impl IndexWriterWrapperImpl {
             field_name, enable_background_merge
         );
 
-        let tokenizer = create_analyzer(tokenizer_params)?;
+        let (tokenizer, analysis_errors) = create_analyzer(tokenizer_params)?;
 
         let (schema, field, id_field) = build_text_schema(field_name, tokenizer_name);
         let index = if in_ram {
@@ -56,6 +56,7 @@ impl IndexWriterWrapperImpl {
         }
 
         Ok(IndexWriterWrapperImpl {
+            analysis_errors,
             field,
             index_writer: Either::Left(index_writer),
             id_field: Some(id_field),

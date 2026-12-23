@@ -38,6 +38,7 @@ impl IndexWriterWrapperImpl {
         // amplification.
         index_writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
         Ok(IndexWriterWrapperImpl {
+            analysis_errors: None,
             field,
             index_writer,
             index: Arc::new(index),

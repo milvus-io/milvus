@@ -4,6 +4,9 @@ use serde_json as json;
 use tantivy::tokenizer::*;
 use tantivy::tokenizer::{TextAnalyzer, TextAnalyzerBuilder};
 
+use super::kiwi_tokenizer::KiwiTokenizer;
+use super::morphology::MorphTokenizer;
+use super::sudachi_tokenizer::SudachiTokenizer;
 use super::{
     CharGroupTokenizer, IcuTokenizer, JiebaTokenizer, LangIdentTokenizer, LinderaTokenizer,
     StandardTokenizer, ThaiTokenizer,
@@ -161,6 +164,20 @@ pub fn get_builder_with_tokenizer(
         "whitespace" => Ok(whitespace_builder()),
         "jieba" => jieba_builder(params_map, helper),
         "lindera" => lindera_builder(params_map, helper),
+        "sudachi" => {
+            let tokenizer = SudachiTokenizer::from_json(params_map)?;
+            Ok(
+                TextAnalyzer::builder(MorphTokenizer(tokenizer, helper.analysis_errors()))
+                    .dynamic(),
+            )
+        }
+        "kiwi" => {
+            let tokenizer = KiwiTokenizer::from_json(params_map)?;
+            Ok(
+                TextAnalyzer::builder(MorphTokenizer(tokenizer, helper.analysis_errors()))
+                    .dynamic(),
+            )
+        }
         "char_group" => char_group_builder(params_map),
         "icu" => icu_builder(params_map),
         "thai" => thai_builder(params_map),

@@ -330,6 +330,14 @@ is also below `function.analyzer.local_resource_path`. Before upgrading a node
 that used the former default, pin this setting to `/var/lib/milvus/analyzer`
 or provision its `lindera/` directory under the new base, especially on offline nodes.
 
+Sudachi and Kiwi use versioned, operator-provisioned system assets under
+the same root. Install identical assets on every cluster before creating
+a field that uses them. The Kiwi shared library is a deployment setting.
+Neither backend accepts paths from the analyzer JSON. WAL replication
+carries the schema, while each deployment supplies its own local files.
+See [the tokenizer design](../../../design-docs/design_docs/20261223-sudachi-kiwi-analyzers.md)
+for pinned versions, install commands, and upgrade behavior.
+
 Create/Alter resolves new relative dictionary and TLS paths to absolute paths in
 the schema before validation and WAL publication. Old definitions remain unchanged,
 including legacy relative paths that use the process working directory. Recovery

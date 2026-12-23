@@ -1,5 +1,6 @@
 use core::result::Result::Err;
 use std::collections::HashSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::{borrow::Cow, sync::Arc};
 
 use lindera::dictionary::DictionaryKind;
@@ -159,6 +160,7 @@ impl<'a> TokenStream for LinderaTokenStream<'a> {
 }
 
 pub struct LinderaTokenizer {
+    errors: crate::analyzer::AnalysisErrors,
     segmenter: LinderaSegmenter,
     lindera_filters: Vec<LTokenFilter>,
     token: Token,
@@ -172,6 +174,7 @@ impl Clone for LinderaTokenizer {
         }
 
         Self {
+            errors: self.errors.clone(),
             segmenter: self.segmenter.clone(),
             lindera_filters: token_filters,
             token: self.token.clone(),
@@ -203,6 +206,7 @@ impl LinderaTokenizer {
 
         // append lindera filter
         tokenizer.append_token_filter(&kind, params)?;
+        tokenizer.errors = helper.analysis_errors();
         Ok(tokenizer)
     }
 
@@ -210,6 +214,7 @@ impl LinderaTokenizer {
     /// This function will create a new `LinderaTokenizer` with the specified `lindera::segmenter::Segmenter`.
     pub fn from_segmenter(segmenter: LinderaSegmenter) -> LinderaTokenizer {
         LinderaTokenizer {
+            errors: Default::default(),
             segmenter: segmenter,
             lindera_filters: vec![],
             token: Default::default(),
@@ -244,22 +249,47 @@ impl Tokenizer for LinderaTokenizer {
     type TokenStream<'a> = LinderaTokenStream<'a>;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> LinderaTokenStream<'a> {
-        self.token.reset();
-        // Segment a text.
-        let mut tokens = self
-            .segmenter
-            .segment(Cow::<'a, str>::Borrowed(text))
-            .unwrap();
+        LinderaTokenStream::open(
+            &mut self.token,
+            &self.errors,
+            || self.segmenter.segment(Cow::Borrowed(text)),
+            &self.lindera_filters,
+        )
+    }
+}
 
-        // Apply token filters to the tokens if they are not empty.
-        for token_filter in &self.lindera_filters {
-            token_filter.apply(&mut tokens).unwrap();
-        }
-
-        LinderaTokenStream {
-            tokens: tokens,
-            token: &mut self.token,
-        }
+impl<'a> LinderaTokenStream<'a> {
+    fn open(
+        token: &'a mut Token,
+        errors: &crate::analyzer::AnalysisErrors,
+        segment: impl FnOnce() -> Result<Vec<LToken<'a>>>,
+        filters: &[LTokenFilter],
+    ) -> Self {
+        token.reset();
+        // Finish segmentation and filtering before exposing any tokens. A
+        // failed stream must report to the synchronous caller or writer.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut tokens = segment()?;
+            for filter in filters {
+                filter.apply(&mut tokens).map_err(|err| {
+                    TantivyBindingError::InternalError(format!(
+                        "Lindera filter {} failed: {err}",
+                        filter.name()
+                    ))
+                })?;
+            }
+            Ok(tokens)
+        }))
+        .unwrap_or_else(|_| {
+            Err(TantivyBindingError::InternalError(
+                "Lindera analysis panicked".into(),
+            ))
+        });
+        let tokens = result.unwrap_or_else(|err| {
+            errors.report(err);
+            Vec::new()
+        });
+        Self { tokens, token }
     }
 }
 
@@ -575,6 +605,66 @@ mod tests {
         let mut helper = FileResourcePathHelper::new(Arc::new(ResourceInfo::new()));
         helper.test_root = Some(std::env::temp_dir());
         helper
+    }
+
+    #[test]
+    fn lindera_failures_reach_query_and_worker_slots() {
+        use super::{LToken, LinderaTokenStream, Token};
+        use crate::analyzer::{try_token_stream, AnalysisErrors};
+        use crate::error::TantivyBindingError::InternalError;
+        use lindera::{error::LinderaErrorKind, token_filter::TokenFilter};
+        use tantivy::tokenizer::TextAnalyzer;
+
+        #[derive(Clone)]
+        struct Reject;
+        impl TokenFilter for Reject {
+            fn name(&self) -> &'static str {
+                "reject"
+            }
+            fn apply(&self, _: &mut Vec<LToken<'_>>) -> lindera::LinderaResult<()> {
+                Err(LinderaErrorKind::Token.with_error(std::io::Error::other("injected failure")))
+            }
+        }
+
+        // Exercise the production stream opener without a dictionary download.
+        #[derive(Clone)]
+        struct Inject(AnalysisErrors, Token);
+        impl Tokenizer for Inject {
+            type TokenStream<'a> = LinderaTokenStream<'a>;
+            fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+                let segment = || match text {
+                    "segment" => Err(InternalError("segment failed".into())),
+                    "panic" => panic!("private payload"),
+                    _ => Ok(Vec::new()),
+                };
+                let filters = if text == "filter" {
+                    vec![Reject.into()]
+                } else {
+                    vec![]
+                };
+                LinderaTokenStream::open(&mut self.1, &self.0, segment, &filters)
+            }
+        }
+
+        let errors = AnalysisErrors::default();
+        let mut query = TextAnalyzer::builder(Inject(errors.clone(), Token::default())).build();
+        for (input, expected) in [
+            ("segment", "segment failed"),
+            ("filter", "Lindera filter reject failed"),
+            ("panic", "Lindera analysis panicked"),
+        ] {
+            assert!(matches!(try_token_stream(&mut query, input),
+                Err(InternalError(msg)) if msg.contains(expected) && !msg.contains("private payload")));
+            errors.check().unwrap();
+            assert!(!try_token_stream(&mut query, "").unwrap().advance());
+
+            let mut worker = query.clone();
+            std::thread::spawn(move || assert!(!worker.token_stream(input).advance()))
+                .join()
+                .unwrap();
+            assert!(errors.check().unwrap_err().to_string().contains(expected));
+            errors.clear();
+        }
     }
 
     #[test]

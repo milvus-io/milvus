@@ -205,15 +205,23 @@ pub fn create_analyzer_by_json(
 }
 
 pub fn create_analyzer(params: &str, extra_info: &str) -> Result<TextAnalyzer> {
-    if params.len() == 0 {
-        return Ok(standard_analyzer(vec![]));
+    create_index_analyzer(params, extra_info).map(|(analyzer, _)| analyzer)
+}
+
+pub(crate) fn create_index_analyzer(
+    params: &str,
+    extra_info: &str,
+) -> Result<(TextAnalyzer, Option<super::AnalysisErrors>)> {
+    if params.is_empty() {
+        return Ok((standard_analyzer(vec![]), None));
     }
 
     let json_params = &json::from_str::<json::Map<String, json::Value>>(&params)
         .map_err(|e| TantivyBindingError::JsonError(e))?;
 
     let mut helper = FileResourcePathHelper::from_json(extra_info, false)?;
-    create_analyzer_by_json(json_params, &mut helper)
+    let analyzer = create_analyzer_by_json(json_params, &mut helper)?;
+    Ok((analyzer, helper.analysis_errors.into_inner()))
 }
 
 pub fn validate_analyzer(params: &str, extra_info: &str) -> Result<Vec<i64>> {

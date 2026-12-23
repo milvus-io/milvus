@@ -4,6 +4,8 @@
 //! there are some read nodes that can only read tantivy index with version 5.
 
 mod analyzer;
+#[cfg(test)]
+pub(crate) use analyzer::adapt_analyzer;
 pub(crate) mod index_writer;
 pub(crate) mod index_writer_json_key_stats;
 pub(crate) mod index_writer_text;

@@ -55,6 +55,7 @@ impl IndexWriterWrapper {
         index_writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
 
         Ok(IndexWriterWrapper::V7(IndexWriterWrapperImpl {
+            analysis_errors: None,
             field,
             index_writer,
             index: Arc::new(index),
