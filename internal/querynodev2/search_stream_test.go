@@ -264,7 +264,7 @@ func TestLocalWorkerReduceStreamDirect(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 }
 
-func TestQueryReduceStreamWorkerClearsOnGRPCNotInMemory(t *testing.T) {
+func TestQueryReduceStreamWorkerDoesNotMutateSentChunks(t *testing.T) {
 	newVarCharResult := func() *internalpb.RetrieveResults {
 		return &internalpb.RetrieveResults{
 			Status: merr.Success(),
@@ -289,7 +289,7 @@ func TestQueryReduceStreamWorkerClearsOnGRPCNotInMemory(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	// Real gRPC transport: sent worker sub-slices are cleared after Send marshals them.
+	// Real gRPC transport: must NOT mutate Chunk backing slices after SendMsg returns.
 	listener := bufconn.Listen(1 << 16)
 	server := grpc.NewServer()
 	querypb.RegisterQueryNodeServer(server, node)
@@ -319,7 +319,7 @@ func TestQueryReduceStreamWorkerClearsOnGRPCNotInMemory(t *testing.T) {
 	}
 	require.NoError(t, stream.Close())
 	require.Equal(t, []string{"val-a", "val-b"}, gotVals)
-	require.Equal(t, []string{"", ""}, current.GetFieldsData()[0].GetScalars().GetStringData().GetData())
+	require.Equal(t, []string{"val-a", "val-b"}, current.GetFieldsData()[0].GetScalars().GetStringData().GetData())
 
 	// In-memory wrapper (Standalone): must NOT clear sent sub-slices because Send delivers raw pointers.
 	_, inMemStream, err := queryutil.OpenQueryReduceStream(ctx, wrappers.WrapQueryNodeServerAsClient(node), &querypb.QueryRequest{
