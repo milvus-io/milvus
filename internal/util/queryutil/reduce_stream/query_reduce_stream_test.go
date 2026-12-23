@@ -443,7 +443,8 @@ func TestOrderedReduceStreamElementFilter(t *testing.T) {
 		for _, chunk := range results {
 			ids = append(ids, queryTestIDs(chunk)...)
 		}
-		require.Equal(t, []int64{1, 2, 3, 4}, ids)
+		// PK 1 (3 elements) + PK 2 (2 elements) = 5 elements satisfies Limit=4.
+		require.Equal(t, []int64{1, 2}, ids)
 		got, err := queryutil.NewSortAndCheckPKPageOperator(0, nil, 3, 1).Run(context.Background(), nil, results)
 		require.NoError(t, err)
 		batch, err := queryutil.NewSortAndCheckPKPageOperator(0, nil, 3, 1).Run(context.Background(), nil, []*internalpb.RetrieveResults{left, right})
