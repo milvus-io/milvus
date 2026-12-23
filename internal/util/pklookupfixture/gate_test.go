@@ -95,6 +95,29 @@ func TestAttemptNotRearmed(t *testing.T) {
 	require.False(t, g.Hold(req.ClusterID, req.BuildID))
 }
 
+func TestNormalRedispatchAfterRelease(t *testing.T) {
+	target, path, req := setup(t)
+	target.SegmentID = 0 // Arm before the first flush, as in the integration suite.
+	require.NoError(t, target.Arm(path))
+	Bind(path, req, target.IndexID, target.WorkerID, nil)
+	require.NoError(t, target.Release())
+
+	// A duplicate observation, peer index or another segment is not a retry.
+	Bind(path, req, target.IndexID, target.WorkerID, nil)
+	req.IndexVersion++
+	Bind(path, req, -target.IndexID, target.WorkerID, nil)
+	peer := proto.Clone(req).(*workerpb.CreateJobRequest)
+	peer.SegmentID++
+	Bind(path, peer, target.IndexID, target.WorkerID, nil)
+	_, ok := target.Redispatch()
+	require.False(t, ok)
+
+	Bind(path, req, target.IndexID, target.WorkerID, nil)
+	retry, ok := target.Redispatch()
+	require.True(t, ok)
+	require.Equal(t, dispatch(req, target.WorkerID), retry)
+}
+
 func TestWorkerAndVersionMustMatch(t *testing.T) {
 	target, path, req := setup(t)
 	Bind(path, req, target.IndexID, target.WorkerID, nil)

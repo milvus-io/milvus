@@ -112,16 +112,15 @@ func Bind(value any, req *workerpb.CreateJobRequest, indexID, workerID int64, co
 			return
 		}
 	}
-	// Record successful routing to another attempt even after the gate is released.
-	if t.Fault != "" {
-		var first Dispatch
-		if read(filepath.Join(t.Dir, "claim", "dispatch.json"), &first) && first.ClusterID == req.GetClusterID() &&
-			first.BuildID == req.GetBuildID() && first.SegmentID == req.GetSegmentID() && first.IndexVersion < req.GetIndexVersion() {
-			if err := write(filepath.Join(t.Dir, "redispatch.json"), dispatch(req, workerID)); err != nil {
-				panic(err)
-			}
-			return
+	// Observe a new attempt even in ordinary cases that forbid redispatch.
+	// Release stops masking the result, but leaves the original claim intact.
+	var first Dispatch
+	if read(filepath.Join(t.Dir, "claim", "dispatch.json"), &first) && first.ClusterID == req.GetClusterID() &&
+		first.BuildID == req.GetBuildID() && first.SegmentID == req.GetSegmentID() && first.IndexVersion < req.GetIndexVersion() {
+		if err := write(filepath.Join(t.Dir, "redispatch.json"), dispatch(req, workerID)); err != nil {
+			panic(err)
 		}
+		return
 	}
 	if !t.activeUntil(t.BindDeadline) {
 		return
