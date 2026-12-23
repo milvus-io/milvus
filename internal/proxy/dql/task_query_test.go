@@ -19,20 +19,27 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/orchestration"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -2257,6 +2264,126 @@ func Test_queryTask_createPlan(t *testing.T) {
 			require.Error(t, task.createPlan(t.Context()))
 		})
 	}
+}
+
+func TestPredicateOptimizationRetrieveCallers(t *testing.T) {
+	params := paramtable.Get()
+	item := &params.ProxyCfg.EnablePredicateOptimization
+	previous := item.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(item.Key, previous)) })
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "tenant", DataType: schemapb.DataType_Int64, IsPartitionKey: true},
+	}})
+	for _, caller := range []string{"query", "internal", "count", "count helper", "direct", "prebuilt"} {
+		for _, input := range []string{"tenant in [2, 3] and pk > 7", "pk > {threshold}", "pk + 1 > 7", "", "   "} {
+			t.Run(caller+"/"+input, func(t *testing.T) {
+				values := map[string]*schemapb.TemplateValue{"threshold": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: 7}}}
+				var legacy *planpb.PlanNode
+				for _, mode := range []string{"off", "optimized", "failure"} {
+					t.Run(mode, func(t *testing.T) {
+						enabled := mode != "off"
+						require.NoError(t, params.Save(item.Key, strconv.FormatBool(enabled)))
+						calls := 0
+						var run func(*planpb.Expr, *typeutil.SchemaHelper, func(*planpb.Expr) error) (*planpb.Expr, error)
+						patch := mockey.Mock(orchestration.Optimize).Origin(&run).To(func(source *planpb.Expr, schema *typeutil.SchemaHelper, validate func(*planpb.Expr) error) (*planpb.Expr, error) {
+							calls++
+							before := proto.Clone(source)
+							if mode == "failure" {
+								return nil, merr.ErrServiceUnavailable
+							}
+							result, err := run(source, schema, validate)
+							require.True(t, proto.Equal(before, source))
+							require.NoError(t, err)
+							require.NotSame(t, source, result)
+							if input == "pk > {threshold}" {
+								require.Equal(t, "threshold", result.GetUnaryRangeExpr().GetTemplateVariableName())
+								require.Equal(t, int64(7), result.GetUnaryRangeExpr().GetValue().GetInt64Val())
+							}
+							return result, err
+						}).Build()
+						defer patch.UnPatch()
+						var plan *planpb.PlanNode
+						var err error
+						switch caller {
+						case "count helper":
+							plan, err = createCntPlan(input, schema.SchemaHelper, values)
+						case "direct":
+							plan, err = planparserv2.CreateRetrievePlan(schema.SchemaHelper, input, values)
+						default:
+							outputs := []string{"pk"}
+							if caller == "count" {
+								outputs = []string{"count(*)"}
+							}
+							task := &QueryTask{schema: schema, RetrieveRequest: &internalpb.RetrieveRequest{}, queryParams: &queryParams{}, internalTask: caller == "internal", request: &milvuspb.QueryRequest{Expr: input, ExprTemplateValues: values, OutputFields: outputs}}
+							if caller == "prebuilt" {
+								task.plan = &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Predicates: &planpb.Expr{Expr: &planpb.Expr_UnaryRangeExpr{UnaryRangeExpr: &planpb.UnaryRangeExpr{
+									ColumnInfo: &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64},
+									Op:         planpb.OpType_GreaterThan,
+									Value:      &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: 0}},
+								}}}}}}
+								task.request.Expr = "invalid syntax ("
+							}
+							err = task.createPlan(context.Background())
+							plan = task.plan
+						}
+						require.NoError(t, err)
+						expectedCalls := 0
+						if enabled && input != "" && input != "   " && caller != "prebuilt" {
+							expectedCalls = 1
+						}
+						require.Equal(t, expectedCalls, calls)
+						if !enabled {
+							legacy = proto.Clone(plan).(*planpb.PlanNode)
+						} else {
+							expected := proto.Clone(legacy).(*planpb.PlanNode)
+							// Export consumes IsTemplate; bound names and values must still match.
+							require.Empty(t, cmp.Diff(expected, plan, protocmp.Transform(), protocmp.IgnoreFields(&planpb.Expr{}, "is_template")), "these stable predicates must preserve the executable retrieve plan and template names")
+						}
+						bytes, _, err := MarshalPlanWithMembershipFilterSizeLimit(plan, 0)
+						require.NoError(t, err)
+						decoded := &planpb.PlanNode{}
+						require.NoError(t, proto.Unmarshal(bytes, decoded))
+						require.True(t, proto.Equal(plan, decoded))
+						predicate, err := exprutil.ParseExprFromPlan(plan)
+						require.NoError(t, err)
+						keys := exprutil.ParseKeys(predicate, exprutil.PartitionKey)
+						if input == "tenant in [2, 3] and pk > 7" && caller != "prebuilt" {
+							require.Len(t, keys, 2)
+							require.Equal(t, int64(2), keys[0].GetInt64Val())
+							require.Equal(t, int64(3), keys[1].GetInt64Val())
+						}
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestPredicateOptimizationRetrieveCancellation(t *testing.T) {
+	params := paramtable.Get()
+	item := &params.ProxyCfg.EnablePredicateOptimization
+	previous := item.GetValue()
+	require.NoError(t, params.Save(item.Key, "true"))
+	t.Cleanup(func() { require.NoError(t, params.Save(item.Key, previous)) })
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}})
+	requestCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var run func(*planpb.Expr, *typeutil.SchemaHelper, func(*planpb.Expr) error) (*planpb.Expr, error)
+	patch := mockey.Mock(orchestration.Optimize).Origin(&run).To(func(source *planpb.Expr, schema *typeutil.SchemaHelper, validate func(*planpb.Expr) error) (*planpb.Expr, error) {
+		cancel()
+		result, err := run(source, schema, validate)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		return result, err
+	}).Build()
+	defer patch.UnPatch()
+	task := &QueryTask{schema: schema, RetrieveRequest: &internalpb.RetrieveRequest{}, queryParams: &queryParams{}, request: &milvuspb.QueryRequest{Expr: "pk > 7", OutputFields: []string{"pk"}}}
+	require.NoError(t, task.createPlan(requestCtx))
+	require.NotNil(t, task.plan.GetQuery().GetPredicates())
+	// The request waiter still observes cancellation while translation finishes synchronously.
+	condition := NewTaskCondition(requestCtx)
+	require.ErrorIs(t, condition.WaitToFinish(), context.Canceled)
 }
 
 func TestQueryTask_IDs2Expr(t *testing.T) {

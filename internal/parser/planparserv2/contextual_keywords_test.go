@@ -90,13 +90,21 @@ func TestContextualKeywordsScalarFields(t *testing.T) {
 					require.Equal(t, int64(400), arith.GetValue().GetInt64Val())
 
 					for _, format := range []string{"5 < %s <= 400", "400 >= %s > 5"} {
-						rangeExpr := parse(format).GetBinaryRangeExpr()
-						require.NotNil(t, rangeExpr)
-						requireContextualKeywordColumn(t, rangeExpr.GetColumnInfo(), name)
-						require.Equal(t, int64(5), rangeExpr.GetLowerValue().GetInt64Val())
-						require.Equal(t, int64(400), rangeExpr.GetUpperValue().GetInt64Val())
-						require.False(t, rangeExpr.GetLowerInclusive())
-						require.True(t, rangeExpr.GetUpperInclusive())
+						// The predicate optimizer expands a numeric range into two
+						// comparisons; the contextual keyword still resolves in both.
+						and := parse(format).GetBinaryExpr()
+						require.NotNil(t, and)
+						require.Equal(t, planpb.BinaryExpr_LogicalAnd, and.GetOp())
+						lower := and.GetLeft().GetUnaryRangeExpr()
+						upper := and.GetRight().GetUnaryRangeExpr()
+						require.NotNil(t, lower)
+						require.NotNil(t, upper)
+						requireContextualKeywordColumn(t, lower.GetColumnInfo(), name)
+						requireContextualKeywordColumn(t, upper.GetColumnInfo(), name)
+						require.Equal(t, planpb.OpType_GreaterThan, lower.GetOp())
+						require.Equal(t, int64(5), lower.GetValue().GetInt64Val())
+						require.Equal(t, planpb.OpType_LessEqual, upper.GetOp())
+						require.Equal(t, int64(400), upper.GetValue().GetInt64Val())
 					}
 
 					for _, tc := range []struct {

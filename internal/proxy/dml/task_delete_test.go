@@ -6,12 +6,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -22,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/orchestration"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -540,7 +544,13 @@ func (s *DeleteRunnerSuite) TestInitFailure() {
 		s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(deleteCollectionInfo(s.schema), nil)
 
 		dr.metaCache = s.mockCache
-		s.Error(dr.Init(context.Background()))
+		err := dr.Init(context.Background())
+		s.ErrorIs(err, merr.ErrQueryPlan)
+		s.ErrorIs(err, merr.ErrParameterInvalid)
+		s.Equal(merr.InputError, merr.GetErrorType(err))
+		s.Equal(int32(1100), merr.Status(err).GetCode())
+		s.False(merr.Status(err).GetRetriable())
+		s.Nil(dr.result)
 	})
 	s.Run("delete with always true expression failed", func() {
 		alwaysTrueExpr := " "
@@ -888,6 +898,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 		}
 		err = dr.complexDelete(ctx)
 		require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+		require.Equal(t, merr.InputError, merr.GetErrorType(err))
+		require.Equal(t, int32(1102), merr.Status(err).GetCode())
+		require.False(t, merr.Status(err).GetRetriable())
 		require.NotEmpty(t, plan.GetOutputFieldIds(),
 			"output fields must be finalized before the one-time marshal")
 	})
@@ -1101,4 +1114,315 @@ func TestDeleteRunner_Run(t *testing.T) {
 		assert.NoError(t, dr.Run(ctx))
 		assert.Equal(t, int64(3), dr.result.DeleteCnt)
 	})
+}
+
+func (s *DeleteRunnerSuite) TestPredicateOptimizationPlanParity() {
+	params := paramtable.Get()
+	item := &params.ProxyCfg.EnablePredicateOptimization
+	previous := item.GetValue()
+	defer params.Save(item.Key, previous)
+	var legacy *planpb.PlanNode
+	var partitions []int64
+	for _, enabled := range []string{"false", "true"} {
+		s.Run(enabled, func() {
+			s.Require().NoError(params.Save(item.Key, enabled))
+			s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil)
+			s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil)
+			s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(deleteCollectionInfo(s.schema), nil)
+			s.mockCache.EXPECT().GetPartitionsIndex(mock.Anything, mock.Anything, mock.Anything).Return([]string{"part1", "part2"}, nil)
+			s.mockCache.EXPECT().GetPartitions(mock.Anything, mock.Anything, mock.Anything).Return(map[string]int64{"part1": 100, "part2": 101}, nil)
+			calls := 0
+			var run func(*planpb.Expr, *typeutil.SchemaHelper, func(*planpb.Expr) error) (*planpb.Expr, error)
+			patch := mockey.Mock(orchestration.Optimize).Origin(&run).To(func(source *planpb.Expr, schema *typeutil.SchemaHelper, validate func(*planpb.Expr) error) (*planpb.Expr, error) {
+				calls++
+				result, err := run(source, schema, validate)
+				s.Require().NoError(err, "bound templates are supported by the optimizer")
+				s.NotNil(result)
+				return result, err
+			}).Build()
+			defer patch.UnPatch()
+			dr := DeleteRunner{req: &milvuspb.DeleteRequest{CollectionName: s.collectionName, Expr: "pk in [1, 2] and non_pk == {tenant}", ExprTemplateValues: map[string]*schemapb.TemplateValue{"tenant": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: 7}}}}}
+			dr.metaCache = s.mockCache
+			s.Require().NoError(dr.Init(context.Background()))
+			if enabled == "false" {
+				s.Zero(calls)
+				// Compare the complete bound-template plan, including provenance.
+				legacy = proto.Clone(dr.plan).(*planpb.PlanNode)
+				partitions = append([]int64(nil), dr.partitionIDs...)
+				s.Require().Len(partitions, 1)
+			} else {
+				s.Equal(1, calls)
+				// Export consumes IsTemplate; compare every other field, including names.
+				s.Empty(cmp.Diff(legacy, dr.plan, protocmp.Transform(), protocmp.IgnoreFields(&planpb.Expr{}, "is_template")))
+				s.Equal(partitions, dr.partitionIDs)
+			}
+		})
+	}
+}
+
+func TestSimpleDeleteRepeatedPrimaryKeys(t *testing.T) {
+	previousWAL := streaming.WAL()
+	t.Cleanup(func() { streaming.SetWALForTest(previousWAL) })
+	queue, err := scheduler.NewTaskScheduler(t.Context(), &mockTsoAllocator{})
+	require.NoError(t, err)
+	require.NoError(t, queue.Start())
+	defer queue.Close()
+
+	for _, tc := range []struct {
+		kind schemapb.DataType
+		expr string
+	}{
+		{schemapb.DataType_Int64, "pk in [3, 1, 3]"},
+		{schemapb.DataType_VarChar, `pk in ["b", "a", "b"]`},
+	} {
+		for _, enabled := range []string{"false", "true"} {
+			t.Run(tc.kind.String()+"/optimize="+enabled, func(t *testing.T) {
+				flag := &paramtable.Get().ProxyCfg.EnablePredicateOptimization
+				old := flag.SwapTempValue(enabled)
+				t.Cleanup(func() { flag.SwapTempValue(old) })
+				schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+					Name: "delete_repeated_keys",
+					Fields: []*schemapb.FieldSchema{
+						{FieldID: 100, Name: "pk", DataType: tc.kind, IsPrimaryKey: true},
+					},
+				})
+				cache := NewMockCache(t)
+				cache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{}, nil)
+				cache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(int64(111), nil)
+				cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(deleteCollectionInfo(schema), nil)
+
+				// Capture the actual packed message at the WAL boundary. The runner
+				// waits for the scheduled task before publishing the delete count.
+				var packed message.MutableMessage
+				wal := mock_streaming.NewMockWALAccesser(t)
+				streaming.SetWALForTest(wal)
+				wal.EXPECT().AppendMessages(mock.Anything, mock.Anything).RunAndReturn(
+					func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+						packed = msgs[0]
+						responses := streamingtypes.NewAppendResponseN(1)
+						responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: 100}}, 0)
+						return responses
+					}).Once()
+				dr := &DeleteRunner{
+					req:       &milvuspb.DeleteRequest{CollectionName: schema.Name, Expr: tc.expr},
+					metaCache: cache, queue: queue.DmQueue, idAllocator: allocator.NewLocalAllocator(100, 200),
+				}
+				require.NoError(t, dr.Init(t.Context()))
+				require.True(t, isSimpleDeletePlan(dr.plan))
+				require.NoError(t, dr.Run(t.Context()))
+				require.Equal(t, int64(2), dr.Result().GetDeleteCnt())
+				require.NotNil(t, packed)
+				deletion := message.MustAsMutableDeleteMessageV1(packed)
+				body, err := deletion.Body(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, uint64(2), deletion.Header().Rows)
+				require.Equal(t, int64(2), body.GetNumRows())
+				if tc.kind == schemapb.DataType_Int64 {
+					require.ElementsMatch(t, []int64{1, 3}, body.GetPrimaryKeys().GetIntId().GetData())
+				} else {
+					require.ElementsMatch(t, []string{"a", "b"}, body.GetPrimaryKeys().GetStrId().GetData())
+				}
+			})
+		}
+	}
+}
+
+// Exercises Init's post-rewrite guards and Run's dispatch without issuing mutations.
+func TestPredicateOptimizationDeleteRoutingAndSafety(t *testing.T) {
+	params := paramtable.Get()
+	// Isolate this pipeline: the legacy rewriter can also fold the tautology.
+	previousLegacy := params.CommonCfg.EnabledOptimizeExpr.SwapTempValue("false")
+	t.Cleanup(func() { params.CommonCfg.EnabledOptimizeExpr.SwapTempValue(previousLegacy) })
+	item := &params.ProxyCfg.EnablePredicateOptimization
+	previous := item.GetValue()
+	defer params.Save(item.Key, previous)
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name: "delete_predicate_routes",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "non_pk", DataType: schemapb.DataType_Int64},
+		},
+	})
+	builder, err := sbbf.NewBuilder(3, 0.001)
+	require.NoError(t, err)
+	builder.AddInt64(1)
+	bloom := builder.Marshal()
+	roaring, err := roaringfilter.Build([]int64{1, 2, 3})
+	require.NoError(t, err)
+	// Delete binding normally rejects Bloom before Init sees a plan. Inject a
+	// materialized retrieve plan to exercise the runner's independent guard.
+	for _, tc := range []struct{ name, expr string }{
+		{"direct", "membership_match(pk, {filter}, type=bloom)"},
+		{"nested", "pk == 1 and membership_match(pk, {filter}, type=bloom)"},
+	} {
+		t.Run("materialized Bloom/"+tc.name, func(t *testing.T) {
+			bindings := map[string]*schemapb.TemplateValue{"filter": {Val: &schemapb.TemplateValue_BytesVal{BytesVal: bloom}}}
+			plan, err := planparserv2.CreateRetrievePlan(schema.SchemaHelper, tc.expr, bindings)
+			require.NoError(t, err)
+			predicate := plan.GetQuery().GetPredicates()
+			if tc.name == "nested" {
+				require.Equal(t, planpb.BinaryExpr_LogicalAnd, predicate.GetBinaryExpr().GetOp())
+				predicate = predicate.GetBinaryExpr().GetRight()
+			}
+			require.Equal(t, bloom, predicate.GetBloomFilterExpr().GetFilterBlob())
+
+			parse := mockey.Mock(planparserv2.CreateRetrievePlanArgs).Return(plan, nil).Build()
+			defer parse.UnPatch()
+			cache := NewMockCache(t)
+			cache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil)
+			cache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(int64(111), nil)
+			cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(deleteCollectionInfo(schema), nil)
+			dr := &DeleteRunner{metaCache: cache, req: &milvuspb.DeleteRequest{CollectionName: schema.Name, Expr: tc.expr, ExprTemplateValues: bindings}}
+			err = dr.Init(context.Background())
+			require.Same(t, plan, dr.plan, "rejection must occur after plan creation")
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "approximate bloom filter blob")
+			require.Nil(t, dr.result, "rejection must precede execution setup")
+		})
+	}
+	for _, tc := range []struct {
+		name, expr       string
+		blob             []byte
+		ids              []int64
+		reject           string
+		becomesTrue      bool
+		skipOptimization bool
+	}{
+		{name: "pk equality", expr: "pk == 1", ids: []int64{1}},
+		{name: "pk set", expr: "pk in [1, 2, 3]", ids: []int64{1, 2, 3}},
+		{name: "general predicate", expr: "non_pk > 7"},
+		{name: "opaque arithmetic", expr: "pk + 1 < 20"},
+		{name: "empty", expr: " ", reject: "empty or always true", skipOptimization: true},
+		{name: "literal true", expr: "true", reject: "empty or always true"},
+		{name: "tautology", expr: "not (pk == 1 and pk == 2)", becomesTrue: true},
+		{name: "approximate membership", expr: "membership_match(pk, {filter}, type=bloom)", blob: bloom, reject: "approximate bloom filter blob", skipOptimization: true},
+		{name: "nested approximate membership", expr: "pk == 1 and membership_match(pk, {filter}, type=bloom)", blob: bloom, reject: "approximate bloom filter blob", skipOptimization: true},
+		{name: "exact membership", expr: "membership_match(pk, {filter}, type=roaring)", blob: roaring},
+	} {
+		var original *planpb.Expr
+		for _, enabled := range []string{"false", "true"} {
+			t.Run(tc.name+"/"+enabled, func(t *testing.T) {
+				require.NoError(t, params.Save(item.Key, enabled))
+				cache := NewMockCache(t)
+				cache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil)
+				cache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(int64(111), nil)
+				cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(deleteCollectionInfo(schema), nil)
+				dr := &DeleteRunner{metaCache: cache, req: &milvuspb.DeleteRequest{CollectionName: schema.Name, Expr: tc.expr}}
+				if tc.blob != nil {
+					dr.req.ExprTemplateValues = map[string]*schemapb.TemplateValue{"filter": {Val: &schemapb.TemplateValue_BytesVal{BytesVal: tc.blob}}}
+				}
+				calls := 0
+				var run func(*planpb.Expr, *typeutil.SchemaHelper, func(*planpb.Expr) error) (*planpb.Expr, error)
+				observer := mockey.Mock(orchestration.Optimize).Origin(&run).To(func(source *planpb.Expr, helper *typeutil.SchemaHelper, validate func(*planpb.Expr) error) (*planpb.Expr, error) {
+					calls++
+					result, err := run(source, helper, validate)
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					if tc.becomesTrue {
+						require.Nil(t, source.GetAlwaysTrueExpr())
+						require.NotNil(t, result.GetAlwaysTrueExpr())
+					}
+					return result, err
+				}).Build()
+				defer observer.UnPatch()
+				err := dr.Init(context.Background())
+				// Empty filters bypass optimization; unsafe Bloom filters fail during binding.
+				if enabled == "true" && !tc.skipOptimization {
+					require.Equal(t, 1, calls)
+				} else {
+					require.Zero(t, calls)
+				}
+				rejection := tc.reject
+				if tc.becomesTrue && enabled == "true" {
+					rejection = "empty or always true"
+				}
+				if rejection != "" {
+					require.ErrorContains(t, err, rejection)
+					require.Nil(t, dr.result, "rejection must precede execution setup")
+					return
+				}
+				require.NoError(t, err)
+				if enabled == "false" {
+					original = proto.Clone(dr.plan.GetQuery().GetPredicates()).(*planpb.Expr)
+				}
+				route := ""
+				simple := mockey.Mock((*DeleteRunner).simpleDelete).To(func(got *DeleteRunner, _ context.Context, ids *schemapb.IDs, n int64) error {
+					route = "simple"
+					require.Same(t, dr, got)
+					require.Equal(t, tc.ids, ids.GetIntId().GetData())
+					require.Equal(t, int64(len(tc.ids)), n)
+					return nil
+				}).Build()
+				defer simple.UnPatch()
+				complex := mockey.Mock((*DeleteRunner).complexDelete).To(func(got *DeleteRunner, _ context.Context) error {
+					route = "query"
+					require.Same(t, dr, got)
+					require.True(t, proto.Equal(original, got.plan.GetQuery().GetPredicates()), "query-assisted routing must preserve this fixture predicate")
+					return nil
+				}).Build()
+				defer complex.UnPatch()
+				require.NoError(t, dr.Run(context.Background()))
+				if tc.ids != nil {
+					require.Equal(t, "simple", route)
+				} else {
+					require.Equal(t, "query", route)
+				}
+			})
+		}
+	}
+}
+
+func (s *DeleteRunnerSuite) TestPredicateOptimizationFailureRetention() {
+	params := paramtable.Get()
+	item := &params.ProxyCfg.EnablePredicateOptimization
+	previous := item.GetValue()
+	s.Require().NoError(params.Save(item.Key, "true"))
+	defer params.Save(item.Key, previous)
+	for _, source := range []string{"pk in [1, 2]", "non_pk > 7"} {
+		for _, fault := range []string{"error", "nil candidate"} {
+			s.Run(fault+"/"+source, func() {
+				r := s.Require()
+				schema := proto.Clone(s.schema.CollectionSchema).(*schemapb.CollectionSchema)
+				schema.Fields[1].IsPartitionKey = false
+				s.schema = mustNewSchemaInfo(schema)
+				s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil)
+				s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil)
+				s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(deleteCollectionInfo(s.schema), nil)
+				var original *planpb.Expr
+				attempts := 0
+				observer := mockey.Mock(orchestration.Optimize).To(func(source *planpb.Expr, _ *typeutil.SchemaHelper, _ func(*planpb.Expr) error) (*planpb.Expr, error) {
+					attempts++
+					original = source
+					if fault == "error" {
+						return nil, merr.ErrServiceUnavailable
+					}
+					return nil, nil
+				}).Build()
+				defer observer.UnPatch()
+				dr := &DeleteRunner{metaCache: s.mockCache, req: &milvuspb.DeleteRequest{CollectionName: s.collectionName, Expr: source}}
+				err := dr.Init(context.Background())
+				r.Equal(1, attempts)
+				r.NoError(err)
+				r.Same(original, dr.plan.GetQuery().GetPredicates())
+				calls := 0
+				simple := mockey.Mock((*DeleteRunner).simpleDelete).To(func(_ *DeleteRunner, _ context.Context, ids *schemapb.IDs, n int64) error {
+					calls++
+					r.Equal("pk in [1, 2]", source)
+					r.Equal([]int64{1, 2}, ids.GetIntId().GetData())
+					r.Equal(int64(2), n)
+					return nil
+				}).Build()
+				defer simple.UnPatch()
+				complex := mockey.Mock((*DeleteRunner).complexDelete).To(func(got *DeleteRunner, _ context.Context) error {
+					calls++
+					r.Equal("non_pk > 7", source)
+					r.Same(original, got.plan.GetQuery().GetPredicates())
+					return nil
+				}).Build()
+				defer complex.UnPatch()
+				r.NoError(dr.Run(context.Background()))
+				r.Equal(1, calls)
+			})
+		}
+	}
 }

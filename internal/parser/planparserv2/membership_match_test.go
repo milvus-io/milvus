@@ -354,3 +354,37 @@ func TestMembershipMatchPreflightChargesUnifiedOccurrences(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrParameterTooLarge)
 	require.ErrorContains(t, err, "before plan materialization")
 }
+
+func TestMembershipPreflightBeforeContradictionOptimization(t *testing.T) {
+	helper := newTestSchemaHelper(t)
+	template, _ := roaringBytesTemplate(t, 1, 2, 3)
+	values := map[string]*schemapb.TemplateValue{"rb": template}
+	const source = "Int64Field > 10 and Int64Field < 0 and membership_match(Int64Field, {rb}, type=roaring)"
+	params := paramtable.Get()
+	limit, serving := &params.ProxyCfg.MaxMembershipFilterPlanSize, &params.ProxyCfg.EnablePredicateOptimization
+	oldLimit, oldServing := limit.GetValue(), serving.GetValue()
+	t.Cleanup(func() {
+		require.NoError(t, params.Save(limit.Key, oldLimit))
+		require.NoError(t, params.Save(serving.Key, oldServing))
+	})
+	require.NoError(t, params.Save(serving.Key, "true"))
+	budget := NewMembershipPreflightBudget()
+	_, err := parseExprInner(helper, source, values, &ParserVisitorArgs{MembershipBudget: budget})
+	require.NoError(t, err)
+	require.Positive(t, budget.occurrenceBytes)
+	size := max(budget.occurrenceBytes, int64(budget.aggregateDecodedBytes))
+	for _, headroom := range []int64{1, 0, -1} {
+		t.Run(strconv.FormatInt(headroom, 10), func(t *testing.T) {
+			require.NoError(t, params.Save(limit.Key, strconv.FormatInt(size+headroom, 10)))
+			observed := false
+			_, err := parseExprInner(helper, source, values, &ParserVisitorArgs{OnParsedExpr: func(*planpb.Expr) { observed = true }})
+			if headroom >= 0 {
+				require.NoError(t, err)
+				require.True(t, observed)
+			} else {
+				require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+				require.False(t, observed)
+			}
+		})
+	}
+}

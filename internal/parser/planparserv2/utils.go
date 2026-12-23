@@ -13,7 +13,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/exprutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -1010,7 +1010,7 @@ func castRangeValue(dataType schemapb.DataType, value *planpb.GenericValue) (*pl
 }
 
 func validateBinaryRangeBounds(lower, upper *planpb.GenericValue, lowerInclusive, upperInclusive bool) error {
-	cmp, ok := rewriter.CompareRangeValues(lower, upper)
+	cmp, ok := exprutil.CompareRangeValues(lower, upper)
 	if !ok {
 		return merr.WrapErrQueryPlanMsg("invalid range: bounds are not comparable")
 	}

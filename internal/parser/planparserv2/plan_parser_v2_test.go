@@ -17,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	clientroaring "github.com/milvus-io/milvus/client/v3/membership/roaringfilter"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/normalization"
-	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -126,6 +125,57 @@ func assertValidExpr(t *testing.T, helper *typeutil.SchemaHelper, exprStr string
 func assertInvalidExpr(t *testing.T, helper *typeutil.SchemaHelper, exprStr string) {
 	_, err := ParseExpr(helper, exprStr, nil)
 	assert.Error(t, err, exprStr)
+}
+
+func TestNumericMembershipPreparation(t *testing.T) {
+	helper := newTestSchemaHelper(t)
+	bindings := map[string]*schemapb.TemplateValue{
+		"values": {Val: &schemapb.TemplateValue_ArrayVal{ArrayVal: &schemapb.TemplateArrayValue{
+			Data: &schemapb.TemplateArrayValue_LongData{LongData: &schemapb.LongArray{Data: []int64{3, 1, 3}}},
+		}}},
+	}
+	for _, enabled := range []string{"false", "true"} {
+		t.Run("optimize="+enabled, func(t *testing.T) {
+			flag := &paramtable.Get().ProxyCfg.EnablePredicateOptimization
+			old := flag.SwapTempValue(enabled)
+			t.Cleanup(func() { flag.SwapTempValue(old) })
+			for _, list := range []string{"[3, 1, 3]", "{values}"} {
+				for _, tc := range []struct {
+					query   string
+					kind    schemapb.DataType
+					element bool
+				}{
+					{"Int64Field in " + list, schemapb.DataType_Int64, false},
+					{"FloatField in " + list, schemapb.DataType_Float, false},
+					{"TimestamptzField in " + list, schemapb.DataType_Timestamptz, false},
+					{"match_any(struct_array, $[sub_int] in " + list + ")", schemapb.DataType_Int32, true},
+				} {
+					got, err := ParseExpr(helper, tc.query, bindings)
+					require.NoError(t, err, tc.query)
+					if tc.element {
+						got = got.GetMatchExpr().GetPredicate()
+					}
+					term := got.GetTermExpr()
+					column := term.GetColumnInfo()
+					require.Equal(t, tc.element, column.GetIsElementLevel(), tc.query)
+					if tc.element {
+						require.Equal(t, schemapb.DataType_Array, column.GetDataType(), tc.query)
+						require.Equal(t, tc.kind, column.GetElementType(), tc.query)
+					} else {
+						require.Equal(t, tc.kind, column.GetDataType(), tc.query)
+					}
+					want := []*planpb.GenericValue{NewInt(1), NewInt(3)}
+					if tc.kind == schemapb.DataType_Float {
+						want = []*planpb.GenericValue{NewFloat(1), NewFloat(3)}
+					}
+					require.Len(t, term.GetValues(), len(want), tc.query)
+					for i, value := range want {
+						require.True(t, proto.Equal(value, term.Values[i]), "%s: %v", tc.query, term)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestExpr_Term(t *testing.T) {
@@ -1593,14 +1643,22 @@ func TestExpr_JSONBinaryRangePreciseBoundValidation(t *testing.T) {
 			expr, err := ParseExpr(helper, exprStr, nil)
 			require.NoError(t, err)
 
-			binaryRange := expr.GetBinaryRangeExpr()
-			require.NotNil(t, binaryRange)
-			assert.IsType(t, &planpb.GenericValue_FloatVal{}, binaryRange.GetLowerValue().GetVal())
-			assert.Equal(t, float64(9007199254740992), binaryRange.GetLowerValue().GetFloatVal())
-			assert.IsType(t, &planpb.GenericValue_Int64Val{}, binaryRange.GetUpperValue().GetVal())
-			assert.Equal(t, int64(9007199254740993), binaryRange.GetUpperValue().GetInt64Val())
-			assert.True(t, binaryRange.GetLowerInclusive())
-			assert.False(t, binaryRange.GetUpperInclusive())
+			bounds := expr.GetBinaryExpr()
+			require.NotNil(t, bounds)
+			require.Equal(t, planpb.BinaryExpr_LogicalAnd, bounds.GetOp())
+			lower, upper := bounds.GetLeft().GetUnaryRangeExpr(), bounds.GetRight().GetUnaryRangeExpr()
+			require.NotNil(t, lower)
+			require.NotNil(t, upper)
+			assert.Equal(t, planpb.OpType_GreaterEqual, lower.GetOp())
+			assert.Equal(t, planpb.OpType_LessThan, upper.GetOp())
+			assert.IsType(t, &planpb.GenericValue_FloatVal{}, lower.GetValue().GetVal())
+			assert.Equal(t, float64(9007199254740992), lower.GetValue().GetFloatVal())
+			assert.IsType(t, &planpb.GenericValue_Int64Val{}, upper.GetValue().GetVal())
+			assert.Equal(t, int64(9007199254740993), upper.GetValue().GetInt64Val())
+			assert.Equal(t, int64(dynamicFieldID), lower.GetColumnInfo().GetFieldId())
+			assert.Equal(t, schemapb.DataType_JSON, lower.GetColumnInfo().GetDataType())
+			assert.Equal(t, []string{"A"}, lower.GetColumnInfo().GetNestedPath())
+			assert.True(t, proto.Equal(lower.GetColumnInfo(), upper.GetColumnInfo()))
 		})
 	}
 
@@ -3088,15 +3146,17 @@ func Test_EmptyArrayComparisonNormalization(t *testing.T) {
 		t.Run(testcase.expr, func(t *testing.T) {
 			expr, err := ParseExpr(helper, testcase.expr, nil)
 			require.NoError(t, err)
-			arrayLength := expr.GetBinaryArithOpEvalRangeExpr()
-			require.NotNil(t, arrayLength)
-			require.Equal(t, planpb.ArithOpType_ArrayLength, arrayLength.GetArithOp())
-			require.Equal(t, testcase.op, arrayLength.GetOp())
-			require.Equal(t, int64(0), arrayLength.GetValue().GetInt64Val())
-			require.Empty(t, arrayLength.GetColumnInfo().GetNestedPath())
-			require.False(t, arrayLength.GetColumnInfo().GetIsElementLevel())
+			comparison := expr.GetUnaryRangeExpr()
+			require.Equal(t, testcase.op, comparison.GetOp())
+			array := comparison.GetValue().GetArrayVal()
+			require.True(t, array.GetSameType())
+			require.Empty(t, array.GetArray())
+			column := comparison.GetColumnInfo()
+			require.Equal(t, column.GetElementType(), array.GetElementType())
+			require.Empty(t, column.GetNestedPath())
+			require.False(t, column.GetIsElementLevel())
 			if testcase.expr == `ArrayField == []` {
-				require.True(t, arrayLength.GetColumnInfo().GetNullable())
+				require.True(t, column.GetNullable())
 			}
 		})
 	}
@@ -4767,7 +4827,7 @@ func TestNormalizeNestedEmptyArrayMembership(t *testing.T) {
 		{"struct_array[nested] not in {v}", values, true},
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
-			// Capture the bound predicate before the legacy rewriter mutates it.
+			// Capture the bound predicate before in-place normalization.
 			var bound *planpb.Expr
 			_, err := CreateRetrievePlanArgs(helper, tc.expr, tc.params, &ParserVisitorArgs{
 				OnParsedExpr: func(expr *planpb.Expr) { bound = proto.Clone(expr).(*planpb.Expr) },
@@ -4963,12 +5023,13 @@ func TestExpr_ElementNullableStructSubFieldRowFilter(t *testing.T) {
 	assertValidExpr(t, helper, `struct_array[sub_int] == [1, 2]`)
 	assertValidExpr(t, helper, `struct_array[sub_int] != [1, 2]`)
 
-	// A whole-column == [] is normalized to array_length == 0.
+	// Whole-column equality retains the empty array literal.
 	expr = `struct_array[en] == []`
-	emptyLength := parseSearchPredicates(t, helper, expr).GetBinaryArithOpEvalRangeExpr()
-	require.NotNil(t, emptyLength)
-	assert.Equal(t, planpb.ArithOpType_ArrayLength, emptyLength.GetArithOp())
-	assertColumn(t, expr, emptyLength.GetColumnInfo(), nil)
+	empty := parseSearchPredicates(t, helper, expr).GetUnaryRangeExpr()
+	require.Equal(t, planpb.OpType_Equal, empty.GetOp())
+	require.True(t, empty.GetValue().GetArrayVal().GetSameType())
+	require.Empty(t, empty.GetValue().GetArrayVal().GetArray())
+	assertColumn(t, expr, empty.GetColumnInfo(), nil)
 
 	for _, expr := range []string{
 		`array_contains(struct_array[en], 1)`,
@@ -5145,6 +5206,12 @@ func TestExpr_ElementLevelNullExpr(t *testing.T) {
 	}
 }
 
+// Executable FALSE is NOT(AlwaysTrue), not a scalar Boolean literal.
+func isAlwaysFalseExpr(expr *planpb.Expr) bool {
+	not := expr.GetUnaryExpr()
+	return not.GetOp() == planpb.UnaryExpr_Not && isAlwaysTrueExpr(not.GetChild())
+}
+
 func TestExpr_ElementLevelNullExprCombinations(t *testing.T) {
 	helper := newElementNullExprSchema(t, false)
 	assertEnColumn := func(t *testing.T, expr string, columnInfo *planpb.ColumnInfo) {
@@ -5217,24 +5284,63 @@ func TestExpr_ElementLevelNullExprCombinations(t *testing.T) {
 			elemNullEnVecFieldID, schemapb.DataType_FloatVector, true)
 	})
 
-	t.Run("not", func(t *testing.T) {
-		// The rewriter does not visit MATCH predicates, so NOT stays.
-		for _, expr := range []string{
-			`MATCH_ANY(struct_array, !($[en] IS NULL))`,
-			`MATCH_ANY(struct_array, not $[en] is null)`,
-		} {
-			not := matchPredicate(t, expr).GetUnaryExpr()
-			require.NotNil(t, not, expr)
-			assert.Equal(t, planpb.UnaryExpr_Not, not.GetOp(), expr)
-			assertEnColumn(t, expr, requireNullExpr(t, expr, not.GetChild(), planpb.NullExpr_IsNull).GetColumnInfo())
+	for _, legacy := range []string{"false", "true"} {
+		for _, typed := range []string{"false", "true"} {
+			t.Run("not/legacy="+legacy+"/typed="+typed, func(t *testing.T) {
+				params := paramtable.Get()
+				oldLegacy := params.CommonCfg.EnabledOptimizeExpr.SwapTempValue(legacy)
+				defer params.CommonCfg.EnabledOptimizeExpr.SwapTempValue(oldLegacy)
+				oldTyped := params.ProxyCfg.EnablePredicateOptimization.SwapTempValue(typed)
+				defer params.ProxyCfg.EnablePredicateOptimization.SwapTempValue(oldTyped)
+
+				for _, wrapper := range []struct {
+					name  string
+					parse func(*testing.T, string) *planpb.Expr
+				}{
+					{"MATCH_ANY", matchPredicate},
+					{"element_filter", elementExpr},
+				} {
+					for _, tc := range []struct {
+						body             string
+						input, optimized planpb.NullExpr_NullOp
+					}{
+						{"$[en] IS NULL", planpb.NullExpr_IsNull, planpb.NullExpr_IsNull},
+						{"$[en] IS NOT NULL", planpb.NullExpr_IsNotNull, planpb.NullExpr_IsNotNull},
+						{"!($[en] IS NULL)", planpb.NullExpr_IsNull, planpb.NullExpr_IsNotNull},
+						{"not $[en] is null", planpb.NullExpr_IsNull, planpb.NullExpr_IsNotNull},
+						{"!($[en] IS NOT NULL)", planpb.NullExpr_IsNotNull, planpb.NullExpr_IsNull},
+					} {
+						expr := wrapper.name + "(struct_array, " + tc.body + ")"
+						body := wrapper.parse(t, expr)
+						op := tc.optimized
+						if typed == "false" && tc.input != tc.optimized {
+							not := body.GetUnaryExpr()
+							require.NotNil(t, not, expr)
+							require.Equal(t, planpb.UnaryExpr_Not, not.Op, expr)
+							body, op = not.Child, tc.input
+						}
+						assertEnColumn(t, expr, requireNullExpr(t, expr, body, op).GetColumnInfo())
+					}
+
+					// Unsupported element types retain the original negation in either mode.
+					for _, tc := range []struct {
+						field string
+						id    int64
+						kind  schemapb.DataType
+					}{
+						{"en_vec", elemNullEnVecFieldID, schemapb.DataType_FloatVector},
+						{"en_nested", elemNullEnNestedFieldID, schemapb.DataType_Array},
+					} {
+						expr := wrapper.name + "(struct_array, not ($[" + tc.field + "] IS NULL))"
+						not := wrapper.parse(t, expr).GetUnaryExpr()
+						require.NotNil(t, not, expr)
+						require.Equal(t, planpb.UnaryExpr_Not, not.Op, expr)
+						assertElementColumn(t, expr, requireNullExpr(t, expr, not.Child, planpb.NullExpr_IsNull).GetColumnInfo(), tc.id, tc.kind, true)
+					}
+				}
+			})
 		}
-		// Inside element_filter, NOT IS NULL is rewritten to IS NOT NULL.
-		expr := `element_filter(struct_array, not ($[en_vec] IS NULL))`
-		assertElementColumn(t, expr, requireNullExpr(t, expr, elementExpr(t, expr), planpb.NullExpr_IsNotNull).GetColumnInfo(),
-			elemNullEnVecFieldID, schemapb.DataType_FloatVector, true)
-		expr = `element_filter(struct_array, !($[en] IS NOT NULL))`
-		assertEnColumn(t, expr, requireNullExpr(t, expr, elementExpr(t, expr), planpb.NullExpr_IsNull).GetColumnInfo())
-	})
+	}
 
 	t.Run("nested array sub-field", func(t *testing.T) {
 		expr := `MATCH_ANY(struct_array, array_contains($[en_nested], "a") || $[en_nested] IS NULL)`
@@ -5291,24 +5397,19 @@ func TestExpr_ElementLevelNullExprCombinations(t *testing.T) {
 		assert.Equal(t, int64(7), equal.GetValue().GetInt64Val(), expr)
 	})
 
-	// An element of an element_nullable sub-field can be null, so the
-	// rewriter must not fold predicates on it to constants.
-	t.Run("element_nullable predicates are not folded", func(t *testing.T) {
+	// Only the complete filtering body may discard UNKNOWN outcomes.
+	t.Run("element_nullable filtering boundary", func(t *testing.T) {
 		expr := `element_filter(struct_array, $[en] in [1, 2] && $[en] in [3])`
-		and := requireBinaryExpr(t, expr, elementExpr(t, expr), planpb.BinaryExpr_LogicalAnd)
-		require.NotNil(t, and.GetLeft().GetUnaryRangeExpr(), expr)
-		assertEnOperandColumn(t, expr, and.GetLeft().GetUnaryRangeExpr().GetColumnInfo())
-		require.NotNil(t, and.GetRight().GetTermExpr(), expr)
-		assertEnOperandColumn(t, expr, and.GetRight().GetTermExpr().GetColumnInfo())
+		require.True(t, isAlwaysFalseExpr(elementExpr(t, expr)), expr)
 
 		expr = `element_filter(struct_array, not ($[en] in [1, 2] && $[en] in [3]))`
 		not := elementExpr(t, expr).GetUnaryExpr()
 		require.NotNil(t, not, expr)
 		requireBinaryExpr(t, expr, not.GetChild(), planpb.BinaryExpr_LogicalAnd)
 
-		// Elements of a sub-field that is not element_nullable are never null.
+		// Nonnullable elements reduce to FALSE because the sets have no common hit.
 		expr = `element_filter(struct_array, $[sub_int] in [1, 2] && $[sub_int] in [3])`
-		assert.True(t, rewriter.IsAlwaysFalseExpr(elementExpr(t, expr)), expr)
+		require.True(t, isAlwaysFalseExpr(elementExpr(t, expr)), expr)
 	})
 }
 
@@ -6511,7 +6612,7 @@ func TestElementConstantsOnFlattenedStruct(t *testing.T) {
 	expr, err = ParseExpr(helper, "MATCH_ANY(struct_array, TRUE)", nil)
 	require.NoError(t, err)
 	require.Equal(t, "struct_array", expr.GetMatchExpr().GetStructName())
-	require.True(t, rewriter.IsAlwaysTrueExpr(expr.GetMatchExpr().GetPredicate()))
+	require.True(t, isAlwaysTrueExpr(expr.GetMatchExpr().GetPredicate()))
 }
 
 func TestElementBooleanPredicates(t *testing.T) {
@@ -6542,12 +6643,12 @@ func TestElementBooleanPredicates(t *testing.T) {
 				require.NotNil(t, bitmap, dsl)
 				switch child {
 				case "TRUE":
-					require.True(t, rewriter.IsAlwaysTrueExpr(bitmap), dsl)
+					require.True(t, isAlwaysTrueExpr(bitmap), dsl)
 				case "FALSE", "1 == 2":
-					require.True(t, rewriter.IsAlwaysFalseExpr(bitmap), dsl)
+					require.True(t, isAlwaysFalseExpr(bitmap), dsl)
 				case "FALSE && " + comparison:
 					if optimize == "true" {
-						require.True(t, rewriter.IsAlwaysFalseExpr(bitmap), dsl)
+						require.True(t, isAlwaysFalseExpr(bitmap), dsl)
 					}
 				}
 			}
@@ -6576,6 +6677,9 @@ func TestElementPredicateRewrite(t *testing.T) {
 	cfg := &paramtable.Get().CommonCfg
 	savedOpt := cfg.EnabledOptimizeExpr.SwapTempValue("true")
 	defer cfg.EnabledOptimizeExpr.SwapTempValue(savedOpt)
+	builtin := &paramtable.Get().ProxyCfg.EnablePredicateOptimization
+	oldBuiltin := builtin.SwapTempValue("true")
+	defer builtin.SwapTempValue(oldBuiltin)
 	parse := func(filter string) *planpb.Expr {
 		t.Helper()
 		expr, err := ParseExpr(helper, filter, nil)
@@ -6588,34 +6692,56 @@ func TestElementPredicateRewrite(t *testing.T) {
 	contradiction := `$[sub_str] == "new" && $[sub_str] == "york"`
 	m := anyMatch(contradiction).GetMatchExpr()
 	require.NotNil(t, m)
-	require.True(t, rewriter.IsAlwaysFalseExpr(m.GetPredicate()), "%v", m)
+	require.True(t, isAlwaysFalseExpr(m.GetPredicate()))
 	require.Equal(t, "struct_array", m.GetStructName())
 	root := parse("NOT MATCH_EXACT(struct_array, " + contradiction + ", threshold=0)")
 	exact := root.GetUnaryExpr().GetChild().GetMatchExpr()
 	require.Equal(t, planpb.MatchType_MatchExact, exact.GetMatchType())
 	require.Zero(t, exact.GetCount())
-	require.True(t, rewriter.IsAlwaysFalseExpr(exact.GetPredicate()))
+	require.True(t, isAlwaysFalseExpr(exact.GetPredicate()))
 	term := anyMatch(`$[sub_str] == "new" || $[sub_str] == "york"`).GetMatchExpr().GetPredicate().GetTermExpr()
 	require.Len(t, term.GetValues(), 2)
 	require.Equal(t, sub.FieldID, term.GetColumnInfo().GetFieldId())
 	require.True(t, term.GetColumnInfo().GetIsElementLevel())
 	require.True(t, term.GetColumnInfo().GetNullable())
-	bounds := anyMatch(`$[sub_str] >= "a" && $[sub_str] < "z"`).GetMatchExpr().GetPredicate().GetBinaryRangeExpr()
-	require.Equal(t, sub.FieldID, bounds.GetColumnInfo().GetFieldId())
-	require.True(t, bounds.GetLowerInclusive())
-	require.False(t, bounds.GetUpperInclusive())
-	require.True(t, rewriter.IsAlwaysFalseExpr(anyMatch(`$[sub_str] >= "z" && $[sub_str] < "a"`).GetMatchExpr().GetPredicate()))
+	bounds := anyMatch(`$[sub_str] >= "a" && $[sub_str] < "z"`).GetMatchExpr().GetPredicate().GetBinaryExpr()
+	require.NotNil(t, bounds)
+	require.Equal(t, planpb.BinaryExpr_LogicalAnd, bounds.GetOp())
+	for i, bound := range []*planpb.UnaryRangeExpr{bounds.GetLeft().GetUnaryRangeExpr(), bounds.GetRight().GetUnaryRangeExpr()} {
+		require.NotNil(t, bound)
+		require.Equal(t, sub.FieldID, bound.GetColumnInfo().GetFieldId())
+		require.True(t, bound.GetColumnInfo().GetIsElementLevel())
+		require.True(t, bound.GetColumnInfo().GetNullable())
+		require.Equal(t, []planpb.OpType{planpb.OpType_GreaterEqual, planpb.OpType_LessThan}[i], bound.GetOp())
+		require.Equal(t, []string{"a", "z"}[i], bound.GetValue().GetStringVal())
+	}
+	require.True(t, isAlwaysFalseExpr(anyMatch(`$[sub_str] >= "z" && $[sub_str] < "a"`).GetMatchExpr().GetPredicate()))
 	innerNot := anyMatch("not (" + contradiction + ")").GetMatchExpr().GetPredicate().GetUnaryExpr()
 	require.NotNil(t, innerNot.GetChild().GetBinaryExpr())
-	require.NotNil(t, anyMatch(`$[sub_str] == "new" && $[sub_str] == "new"`).GetMatchExpr().GetPredicate().GetBinaryExpr())
+	duplicate := anyMatch(`$[sub_str] == "new" && $[sub_str] == "new"`).GetMatchExpr().GetPredicate().GetUnaryRangeExpr()
+	require.NotNil(t, duplicate)
+	require.Equal(t, sub.FieldID, duplicate.GetColumnInfo().GetFieldId())
+	require.True(t, duplicate.GetColumnInfo().GetIsElementLevel())
+	require.True(t, duplicate.GetColumnInfo().GetNullable())
+	require.Equal(t, planpb.OpType_Equal, duplicate.GetOp())
+	require.Equal(t, "new", duplicate.GetValue().GetStringVal())
 	bound, err := ParseExpr(helper, `MATCH_ANY(struct_array, $[sub_str] == {first} && $[sub_str] == {second})`, map[string]*schemapb.TemplateValue{
 		"first":  {Val: &schemapb.TemplateValue_StringVal{StringVal: "new"}},
 		"second": {Val: &schemapb.TemplateValue_StringVal{StringVal: "york"}},
 	})
 	require.NoError(t, err)
-	require.True(t, rewriter.IsAlwaysFalseExpr(bound.GetMatchExpr().GetPredicate()))
+	require.True(t, isAlwaysFalseExpr(bound.GetMatchExpr().GetPredicate()))
 	// Both literals round to the same FLOAT element value.
-	require.NotNil(t, parse(`MATCH_ANY(struct_array, $[weight] == 16777216.0 && $[weight] == 16777217.0)`).GetMatchExpr().GetPredicate().GetBinaryExpr())
+	requireWeightEquality := func(expr *planpb.Expr, want float64) {
+		t.Helper()
+		eq := expr.GetUnaryRangeExpr()
+		require.NotNil(t, eq, "%v", expr)
+		require.Equal(t, int64(954), eq.GetColumnInfo().GetFieldId())
+		require.True(t, eq.GetColumnInfo().GetIsElementLevel())
+		require.Equal(t, planpb.OpType_Equal, eq.GetOp())
+		require.Equal(t, want, eq.GetValue().GetFloatVal())
+	}
+	requireWeightEquality(anyMatch(`$[weight] == 16777216.0 && $[weight] == 16777217.0`).GetMatchExpr().GetPredicate(), 16777216)
 	// Equalities on different StructArray children can both match the same element.
 	require.NotNil(t, parse(`MATCH_ANY(struct_array, $[sub_str] == "new" && $[sub_int] == 1)`).GetMatchExpr().GetPredicate().GetBinaryExpr())
 	separate := parse(`MATCH_ANY(struct_array, $[sub_str] == "new") && MATCH_ANY(struct_array, $[sub_str] == "york")`).GetBinaryExpr()
@@ -6629,30 +6755,46 @@ func TestElementPredicateRewrite(t *testing.T) {
 	ef := elementFilter(conflict)
 	require.Equal(t, "struct_array", ef.GetStructName())
 	require.NotNil(t, ef.GetPredicate().GetUnaryRangeExpr())
-	require.True(t, rewriter.IsAlwaysFalseExpr(ef.GetElementExpr()))
-	require.True(t, rewriter.IsAlwaysFalseExpr(elementFilter(`$[sub_str] > "z" && $[sub_str] < "a"`).GetElementExpr()))
+	require.True(t, isAlwaysFalseExpr(ef.GetElementExpr()))
+	require.True(t, isAlwaysFalseExpr(elementFilter(`$[sub_str] > "z" && $[sub_str] < "a"`).GetElementExpr()))
 	require.NotNil(t, elementFilter("NOT ("+conflict+")").GetElementExpr().GetUnaryExpr().GetChild().GetBinaryExpr())
-	require.NotNil(t, elementFilter(`$[weight] == 16777216.0 && $[weight] == 16777217.0`).GetElementExpr().GetBinaryExpr())
-	require.NotNil(t, elementFilter(`$[weight] >= 16777217.0 && $[weight] <= 16777216.0`).GetElementExpr().GetBinaryExpr())
+	requireWeightEquality(elementFilter(`$[weight] == 16777216.0 && $[weight] == 16777217.0`).GetElementExpr(), 16777216)
+	requireWeightEquality(elementFilter(`$[weight] >= 16777217.0 && $[weight] <= 16777216.0`).GetElementExpr(), 16777216)
 	filterPlan, err := ParseExpr(helper, `ELEMENT_FILTER(struct_array, $[sub_str] == {x} || $[sub_str] == {y})`, map[string]*schemapb.TemplateValue{
 		"x": {Val: &schemapb.TemplateValue_StringVal{StringVal: "a"}},
 		"y": {Val: &schemapb.TemplateValue_StringVal{StringVal: "b"}},
 	})
 	require.NoError(t, err)
-	require.Len(t, filterPlan.GetElementFilterExpr().GetElementExpr().GetTermExpr().GetValues(), 2)
+	remaining := filterPlan.GetElementFilterExpr().GetElementExpr().GetTermExpr()
+	require.NotNil(t, remaining)
+	require.Equal(t, sub.FieldID, remaining.GetColumnInfo().GetFieldId())
+	require.True(t, remaining.GetColumnInfo().GetIsElementLevel())
+	require.True(t, remaining.GetColumnInfo().GetNullable())
+	require.Len(t, remaining.GetValues(), 2)
+	require.ElementsMatch(t, []string{"a", "b"}, []string{remaining.GetValues()[0].GetStringVal(), remaining.GetValues()[1].GetStringVal()})
+
+	requireWeightEquality(anyMatch(`$[weight] in [16777216.0, 16777217.0]`).GetMatchExpr().GetPredicate(), 16777216)
+	requireWeightEquality(elementFilter(`$[weight] in [16777216.0, 16777217.0]`).GetElementExpr(), 16777216)
+
 	// IN uses stored FLOAT values. 2^24 and 2^24+1 compare equal there.
 	for _, predicate := range []string{
 		`$[weight] in [16777217.0, 9.0] && $[weight] == 16777216.0`,
 		`$[weight] in [16777216.0, 9.0] && $[weight] == 16777217.0`,
 		`$[weight] in [16777217.0, 9.0] && $[weight] in [16777216.0, 10.0]`,
-		`$[weight] in [16777217.0, 9.0] && $[weight] != 16777216.0`,
 	} {
-		require.NotNil(t, elementFilter(predicate).GetElementExpr().GetBinaryExpr(), predicate)
+		requireWeightEquality(elementFilter(predicate).GetElementExpr(), 16777216)
 	}
+	requireWeightEquality(elementFilter(`$[weight] in [16777217.0, 9.0] && $[weight] != 16777216.0`).GetElementExpr(), 9)
 	cfg.EnabledOptimizeExpr.SwapTempValue("false")
-	require.NotNil(t, parse(`MATCH_ANY(struct_array, $[sub_str] == "new" && $[sub_str] == "york")`).GetMatchExpr().GetPredicate().GetBinaryExpr())
-	require.NotNil(t, parse(`MATCH_ANY(struct_array, $[sub_str] == "new" || $[sub_str] == "york")`).GetMatchExpr().GetPredicate().GetBinaryExpr())
-	require.NotNil(t, elementFilter(conflict).GetElementExpr().GetBinaryExpr())
-	require.True(t, rewriter.IsAlwaysTrueExpr(elementFilter("1 == 1").GetElementExpr()))
-	require.True(t, rewriter.IsAlwaysFalseExpr(elementFilter("1 == 2").GetElementExpr()))
+	require.True(t, isAlwaysFalseExpr(parse(`MATCH_ANY(struct_array, $[sub_str] == "new" && $[sub_str] == "york")`).GetMatchExpr().GetPredicate()))
+	merged := parse(`MATCH_ANY(struct_array, $[sub_str] == "new" || $[sub_str] == "york")`).GetMatchExpr().GetPredicate().GetTermExpr()
+	require.NotNil(t, merged)
+	require.Equal(t, sub.FieldID, merged.GetColumnInfo().GetFieldId())
+	require.True(t, merged.GetColumnInfo().GetIsElementLevel())
+	require.True(t, merged.GetColumnInfo().GetNullable())
+	require.Len(t, merged.GetValues(), 2)
+	require.ElementsMatch(t, []string{"new", "york"}, []string{merged.GetValues()[0].GetStringVal(), merged.GetValues()[1].GetStringVal()})
+	require.True(t, isAlwaysFalseExpr(elementFilter(conflict).GetElementExpr()))
+	require.True(t, isAlwaysTrueExpr(elementFilter("1 == 1").GetElementExpr()))
+	require.True(t, isAlwaysFalseExpr(elementFilter("1 == 2").GetElementExpr()))
 }

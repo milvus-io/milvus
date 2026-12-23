@@ -1,11 +1,11 @@
 # Predicate optimization in the Go expression pipeline
 
-This proposal changes the shared parser to produce an executable, normalized `planpb.Expr` before
+The shared parser produces an executable, normalized `planpb.Expr` before
 attempting typed rewrites. If optimization is disabled or fails, the parser
 returns that normalized predicate.
 
-**Proposed default at cutover: on.** Until cutover, the legacy rewriter remains in service.
-The following contract describes the proposed implementation, not a flag available on master.
+**Default: on.** Disabling the typed attempt retains normalization, not the legacy
+rewriter. Review the [safety gates](#safety-gates) before rollout.
 
 ## Parser contract
 
@@ -14,13 +14,13 @@ The following contract describes the proposed implementation, not a flag availab
    It parses, binds templates with membership preflight, checks for NaN and
    notifies the parsed-expression observer. The cache holds syntax, not an
    optimized plan. The observer sees the bound tree before in-place changes.
-2. Mandatory normalization
+2. [Mandatory normalization](../../../internal/parser/planparserv2/normalization/README.md)
    mutates the request's protobuf and may replace its root. It splits mixed JSON
    membership, expands array candidates, handles incompatible empty arrays,
    prepares ordered numeric scans and removes repeated primary keys where
    needed. These are executor or consumer requirements, not optional speedups.
    Placement validation follows. Errors through this point fail the parse.
-3. For enabled, nonblank input, the typed attempt
+3. For enabled, nonblank input, the [typed attempt](../../../internal/parser/planparserv2/predicate_opt/orchestration/roundtrip.go)
    infers contextual types during import, checks the graph, rewrites, exports
    and validates placement again. Export must establish the native execution
    invariants for every newly constructed node. For example, if domain merge
@@ -30,7 +30,8 @@ The following contract describes the proposed implementation, not a flag availab
    If the exporter cannot satisfy a required invariant, it must refuse the
    candidate. Only a complete candidate can replace the
    normalized source. On refusal, returned error or nil candidate,
-   the parser returns that source. Disabled and blank inputs skip the attempt.
+   [Apply](../../../internal/parser/planparserv2/predicate_opt/orchestration/integration.go)
+   returns that source. Disabled and blank inputs skip the attempt.
 4. Callers assemble plans and enforce their own request and size limits.
    These checks are not retried with a different predicate. Treat returned
    predicates as immutable: submessages may be shared. Clone before mutation.
@@ -51,7 +52,7 @@ rewriting siblings; unresolved types can instead refuse the whole attempt.
 Translation costs CPU and allocations but keeps these rules out of the native
 compatibility walk. Export uses existing protobuf nodes, not a new wire format.
 
-The nine passes
+The [nine passes](../../../internal/parser/planparserv2/predicate_opt/orchestration/README.md)
 run once each: term normalization, flattening, scoped contextual rewriting,
 Boolean cleanup, common factoring, scalar domain merge, another Boolean cleanup,
 array containment normalization and array containment grouping. Factoring can
@@ -93,14 +94,17 @@ rejection codes, counts and surviving IDs on disposable data, including ordinary
 and hybrid searches. For semantic parity check both P and NOT P, including nullable rows, scoped
 offsets, growing and sealed segments, scans and indexes. Require evidence of
 actual candidate acceptance, not just matching results after fallback.
+See the [integration tests](../../../tests/integration/predicateoptimization/README.md)
+for the current coverage and its limits.
+
 ## Configuration and rollout
 
-| Refreshable key | Proposed default | Effect on this implementation |
+| Refreshable key | Current default | Effect on this implementation |
 | --- | --- | --- |
 | `proxy.enablePredicateOptimization` | `true` | Selects the Go attempt per predicate. False keeps mandatory normalization and placement checks. |
 | `common.enabledOptimizeExpr` | `true` | Controls native expression optimization at compilation, not the Go attempt. Existing compiled expressions are not rebuilt. |
 
-The cutover will define defaults in [paramtable](../../../pkg/util/paramtable/component_param.go)
+Defaults are defined in [paramtable](../../../pkg/util/paramtable/component_param.go)
 and [milvus.yaml](../../../configs/milvus.yaml). Keep the native setting fixed
 when comparing Go modes. Verify effective values per process; a configuration
 store update alone does not prove native setter delivery.

@@ -169,6 +169,9 @@ func (s *FillExpressionValueSuite) TestEmptyTermRejectsUnsupportedTargetTypes() 
 func (s *FillExpressionValueSuite) TestEmptyArrayComparisonNormalization() {
 	schemaH := newTestSchemaHelper(s.T())
 	emptyArray := generateTemplateValue(schemapb.DataType_Array, &schemapb.TemplateArrayValue{})
+	jsonEmpty := generateTemplateValue(schemapb.DataType_Array, &schemapb.TemplateArrayValue{
+		Data: &schemapb.TemplateArrayValue_JsonData{JsonData: &schemapb.JSONArray{}},
+	})
 
 	testcases := []struct {
 		expr string
@@ -184,9 +187,18 @@ func (s *FillExpressionValueSuite) TestEmptyArrayComparisonNormalization() {
 			expr, err := ParseExpr(schemaH, testcase.expr, map[string]*schemapb.TemplateValue{
 				"empty": emptyArray,
 			})
-			s.NoError(err)
+			s.Require().NoError(err)
+			comparison := expr.GetUnaryRangeExpr()
+			s.Equal(testcase.op, comparison.GetOp())
+			array := comparison.GetValue().GetArrayVal()
+			s.True(array.GetSameType())
+			s.Empty(array.GetArray())
+			s.Equal(schemapb.DataType_None, array.GetElementType())
+
+			expr, err = ParseExpr(schemaH, testcase.expr, map[string]*schemapb.TemplateValue{"empty": jsonEmpty})
+			s.Require().NoError(err)
 			arrayLength := expr.GetBinaryArithOpEvalRangeExpr()
-			s.NotNil(arrayLength)
+			s.Require().NotNil(arrayLength)
 			s.Equal(planpb.ArithOpType_ArrayLength, arrayLength.GetArithOp())
 			s.Equal(testcase.op, arrayLength.GetOp())
 			s.Equal(int64(0), arrayLength.GetValue().GetInt64Val())
@@ -210,9 +222,9 @@ func (s *FillExpressionValueSuite) TestWholeArrayTemplateMembershipNormalization
 		expectedEqualities int
 	}{
 		{
-			name:            "empty arrays",
-			arrays:          []*schemapb.TemplateArrayValue{emptyArray(), emptyArray()},
-			expectedLengths: 2,
+			name:               "empty arrays",
+			arrays:             []*schemapb.TemplateArrayValue{emptyArray(), emptyArray()},
+			expectedEqualities: 2,
 		},
 		{
 			name: "non-empty arrays",
@@ -227,6 +239,14 @@ func (s *FillExpressionValueSuite) TestWholeArrayTemplateMembershipNormalization
 			arrays: []*schemapb.TemplateArrayValue{
 				emptyArray(),
 				intArray(1, 2),
+			},
+			expectedEqualities: 2,
+		},
+		{
+			name: "only the JSON-data empty needs a length check",
+			arrays: []*schemapb.TemplateArrayValue{
+				{Data: &schemapb.TemplateArrayValue_JsonData{JsonData: &schemapb.JSONArray{}}},
+				emptyArray(),
 			},
 			expectedLengths:    1,
 			expectedEqualities: 1,
@@ -968,12 +988,15 @@ func (s *FillExpressionValueSuite) TestBinaryRangeWithMixedNumericTypesForJSON()
 		s.NoError(err)
 		s.NotNil(expr)
 
-		bre := expr.GetBinaryRangeExpr()
-		s.NotNil(bre, "expected BinaryRangeExpr")
-		s.IsType(&planpb.GenericValue_Int64Val{}, bre.GetLowerValue().GetVal())
-		s.Equal(int64(9007199254740993), bre.GetLowerValue().GetInt64Val())
-		s.IsType(&planpb.GenericValue_FloatVal{}, bre.GetUpperValue().GetVal())
-		s.Equal(float64(9007199254740996), bre.GetUpperValue().GetFloatVal())
+		bounds := expr.GetBinaryExpr()
+		s.Require().NotNil(bounds, "expected exported bound conjunction")
+		s.Equal(planpb.BinaryExpr_LogicalAnd, bounds.Op)
+		s.Equal(planpb.OpType_GreaterThan, bounds.Left.GetUnaryRangeExpr().GetOp())
+		s.Equal(planpb.OpType_LessThan, bounds.Right.GetUnaryRangeExpr().GetOp())
+		s.IsType(&planpb.GenericValue_Int64Val{}, bounds.Left.GetUnaryRangeExpr().GetValue().GetVal())
+		s.Equal(int64(9007199254740993), bounds.Left.GetUnaryRangeExpr().GetValue().GetInt64Val())
+		s.IsType(&planpb.GenericValue_FloatVal{}, bounds.Right.GetUnaryRangeExpr().GetValue().GetVal())
+		s.Equal(float64(9007199254740996), bounds.Right.GetUnaryRangeExpr().GetValue().GetFloatVal())
 	})
 
 	s.Run("lower float upper int64 should preserve types", func() {
@@ -987,12 +1010,15 @@ func (s *FillExpressionValueSuite) TestBinaryRangeWithMixedNumericTypesForJSON()
 		s.NoError(err)
 		s.NotNil(expr)
 
-		bre := expr.GetBinaryRangeExpr()
-		s.NotNil(bre, "expected BinaryRangeExpr")
-		s.IsType(&planpb.GenericValue_FloatVal{}, bre.GetLowerValue().GetVal())
-		s.Equal(float64(9007199254740992), bre.GetLowerValue().GetFloatVal())
-		s.IsType(&planpb.GenericValue_Int64Val{}, bre.GetUpperValue().GetVal())
-		s.Equal(int64(9007199254740995), bre.GetUpperValue().GetInt64Val())
+		bounds := expr.GetBinaryExpr()
+		s.Require().NotNil(bounds, "expected exported bound conjunction")
+		s.Equal(planpb.BinaryExpr_LogicalAnd, bounds.Op)
+		s.Equal(planpb.OpType_GreaterThan, bounds.Left.GetUnaryRangeExpr().GetOp())
+		s.Equal(planpb.OpType_LessThan, bounds.Right.GetUnaryRangeExpr().GetOp())
+		s.IsType(&planpb.GenericValue_FloatVal{}, bounds.Left.GetUnaryRangeExpr().GetValue().GetVal())
+		s.Equal(float64(9007199254740992), bounds.Left.GetUnaryRangeExpr().GetValue().GetFloatVal())
+		s.IsType(&planpb.GenericValue_Int64Val{}, bounds.Right.GetUnaryRangeExpr().GetValue().GetVal())
+		s.Equal(int64(9007199254740995), bounds.Right.GetUnaryRangeExpr().GetValue().GetInt64Val())
 	})
 
 	s.Run("both int64 should remain int64", func() {
@@ -1007,10 +1033,13 @@ func (s *FillExpressionValueSuite) TestBinaryRangeWithMixedNumericTypesForJSON()
 		s.NotNil(expr)
 
 		// Verify both bounds remain int64 type
-		bre := expr.GetBinaryRangeExpr()
-		s.NotNil(bre, "expected BinaryRangeExpr")
-		s.Equal(int64(10), bre.GetLowerValue().GetInt64Val())
-		s.Equal(int64(100), bre.GetUpperValue().GetInt64Val())
+		bounds := expr.GetBinaryExpr()
+		s.Require().NotNil(bounds, "expected exported bound conjunction")
+		s.Equal(planpb.BinaryExpr_LogicalAnd, bounds.Op)
+		s.Equal(planpb.OpType_GreaterThan, bounds.Left.GetUnaryRangeExpr().GetOp())
+		s.Equal(planpb.OpType_LessThan, bounds.Right.GetUnaryRangeExpr().GetOp())
+		s.Equal(int64(10), bounds.Left.GetUnaryRangeExpr().GetValue().GetInt64Val())
+		s.Equal(int64(100), bounds.Right.GetUnaryRangeExpr().GetValue().GetInt64Val())
 	})
 
 	s.Run("both float should remain float", func() {
@@ -1025,10 +1054,13 @@ func (s *FillExpressionValueSuite) TestBinaryRangeWithMixedNumericTypesForJSON()
 		s.NotNil(expr)
 
 		// Verify both bounds remain float type
-		bre := expr.GetBinaryRangeExpr()
-		s.NotNil(bre, "expected BinaryRangeExpr")
-		s.Equal(float64(10.5), bre.GetLowerValue().GetFloatVal())
-		s.Equal(float64(100.5), bre.GetUpperValue().GetFloatVal())
+		bounds := expr.GetBinaryExpr()
+		s.Require().NotNil(bounds, "expected exported bound conjunction")
+		s.Equal(planpb.BinaryExpr_LogicalAnd, bounds.Op)
+		s.Equal(planpb.OpType_GreaterThan, bounds.Left.GetUnaryRangeExpr().GetOp())
+		s.Equal(planpb.OpType_LessThan, bounds.Right.GetUnaryRangeExpr().GetOp())
+		s.Equal(float64(10.5), bounds.Left.GetUnaryRangeExpr().GetValue().GetFloatVal())
+		s.Equal(float64(100.5), bounds.Right.GetUnaryRangeExpr().GetValue().GetFloatVal())
 	})
 
 	s.Run("adjacent mixed bounds above 2^53 should remain valid", func() {
@@ -1038,12 +1070,15 @@ func (s *FillExpressionValueSuite) TestBinaryRangeWithMixedNumericTypesForJSON()
 		})
 		s.Require().NoError(err)
 
-		bre := expr.GetBinaryRangeExpr()
-		s.Require().NotNil(bre)
-		s.IsType(&planpb.GenericValue_FloatVal{}, bre.GetLowerValue().GetVal())
-		s.Equal(float64(9007199254740992), bre.GetLowerValue().GetFloatVal())
-		s.IsType(&planpb.GenericValue_Int64Val{}, bre.GetUpperValue().GetVal())
-		s.Equal(int64(9007199254740993), bre.GetUpperValue().GetInt64Val())
+		bounds := expr.GetBinaryExpr()
+		s.Require().NotNil(bounds, "expected exported bound conjunction")
+		s.Equal(planpb.BinaryExpr_LogicalAnd, bounds.Op)
+		s.Equal(planpb.OpType_GreaterEqual, bounds.Left.GetUnaryRangeExpr().GetOp())
+		s.Equal(planpb.OpType_LessThan, bounds.Right.GetUnaryRangeExpr().GetOp())
+		s.IsType(&planpb.GenericValue_FloatVal{}, bounds.Left.GetUnaryRangeExpr().GetValue().GetVal())
+		s.Equal(float64(9007199254740992), bounds.Left.GetUnaryRangeExpr().GetValue().GetFloatVal())
+		s.IsType(&planpb.GenericValue_Int64Val{}, bounds.Right.GetUnaryRangeExpr().GetValue().GetVal())
+		s.Equal(int64(9007199254740993), bounds.Right.GetUnaryRangeExpr().GetValue().GetInt64Val())
 	})
 
 	s.Run("reverse adjacent mixed bounds above 2^53 should remain valid", func() {
@@ -1053,10 +1088,13 @@ func (s *FillExpressionValueSuite) TestBinaryRangeWithMixedNumericTypesForJSON()
 		})
 		s.Require().NoError(err)
 
-		bre := expr.GetBinaryRangeExpr()
-		s.Require().NotNil(bre)
-		s.IsType(&planpb.GenericValue_FloatVal{}, bre.GetLowerValue().GetVal())
-		s.IsType(&planpb.GenericValue_Int64Val{}, bre.GetUpperValue().GetVal())
+		bounds := expr.GetBinaryExpr()
+		s.Require().NotNil(bounds, "expected exported bound conjunction")
+		s.Equal(planpb.BinaryExpr_LogicalAnd, bounds.Op)
+		s.Equal(planpb.OpType_GreaterEqual, bounds.Left.GetUnaryRangeExpr().GetOp())
+		s.Equal(planpb.OpType_LessThan, bounds.Right.GetUnaryRangeExpr().GetOp())
+		s.IsType(&planpb.GenericValue_FloatVal{}, bounds.Left.GetUnaryRangeExpr().GetValue().GetVal())
+		s.IsType(&planpb.GenericValue_Int64Val{}, bounds.Right.GetUnaryRangeExpr().GetValue().GetVal())
 	})
 
 	s.Run("truly reversed mixed bounds should fail", func() {

@@ -59,27 +59,34 @@ func TestExpr_TupleTerm(t *testing.T) {
 		assert.Equal(t, planpb.BinaryExpr_LogicalAnd, and.GetOp())
 	})
 
-	t.Run("valid 2-column, 3-tuple: OR-folds left-to-right, not just pairwise", func(t *testing.T) {
+	t.Run("valid 2-column, 3-tuple: optimizer re-encodes the OR tree by an in-order midpoint split", func(t *testing.T) {
 		expr, err := ParseExpr(helper, `[Int64Field, VarCharField] in [[1, "a"], [2, "b"], [3, "c"]]`, nil)
 		require.NoError(t, err)
 
-		// foldOrOperands folds left-to-right over N>2 operands: it is NOT a
-		// flat N-way OR (this plan format has no such node) -- the tree is
-		// (tuple1 OR tuple2) OR tuple3. Only verified up to 2 tuples
-		// elsewhere in this file; this confirms the fold keeps working, and
-		// keeps the expected shape, past the pairwise case.
+		// Predicate optimization replaces the parser's left-folded OR tree
+		// ((t1 OR t2) OR t3) with its own N-ary re-encoding, which splits the
+		// operands in order at the midpoint: t1 OR (t2 OR t3). Both are the
+		// same disjunction of the three tuple ANDs, and every leaf must still
+		// be an AND of per-column equalities, not something flattened away.
 		outerOr := expr.GetBinaryExpr()
 		require.NotNil(t, outerOr)
 		assert.Equal(t, planpb.BinaryExpr_LogicalOr, outerOr.GetOp())
 
-		innerOr := outerOr.GetLeft().GetBinaryExpr()
-		require.NotNil(t, innerOr, "left child of the outer OR must itself be an OR of the first two tuples")
+		innerOr := outerOr.GetRight().GetBinaryExpr()
+		require.NotNil(t, innerOr, "right child of the outer OR must itself be an OR of the last two tuples")
 		assert.Equal(t, planpb.BinaryExpr_LogicalOr, innerOr.GetOp())
 
-		for _, leaf := range []*planpb.Expr{innerOr.GetLeft(), innerOr.GetRight(), outerOr.GetRight()} {
+		for _, leaf := range []*planpb.Expr{outerOr.GetLeft(), innerOr.GetLeft(), innerOr.GetRight()} {
 			and := leaf.GetBinaryExpr()
 			require.NotNil(t, and, "every fold leaf must still be an AND of equalities, not something flattened away")
 			assert.Equal(t, planpb.BinaryExpr_LogicalAnd, and.GetOp())
+
+			left := and.GetLeft().GetUnaryRangeExpr()
+			right := and.GetRight().GetUnaryRangeExpr()
+			require.NotNil(t, left)
+			require.NotNil(t, right)
+			assert.Equal(t, planpb.OpType_Equal, left.GetOp())
+			assert.Equal(t, planpb.OpType_Equal, right.GetOp())
 		}
 	})
 
@@ -196,21 +203,12 @@ func TestExpr_TupleTerm(t *testing.T) {
 	})
 
 	t.Run("not in with an empty list: double negation collapses to AlwaysTrueExpr", func(t *testing.T) {
-		// Chains two individually-tested pieces that were never tested
-		// together: the empty-list fold (-> NOT(AlwaysTrueExpr), i.e.
-		// alwaysFalseExpr()) and the `not in` wrap (-> another NOT on top).
-		// Naively that's NOT(NOT(AlwaysTrueExpr)) -- but the parser's
-		// existing post-visit rewriter (rewriter/entry.go) already
-		// recognizes exactly this "NOT of an always-false child" shape and
-		// collapses it straight to a bare AlwaysTrueExpr, with no leftover
-		// UnaryExpr at all. `[a,b] not in []` is semantically "matches
-		// everything" (nothing was excluded), and this confirms the plan
-		// says so directly and minimally, not via two redundant NOTs this
-		// code happened to build.
+		// Empty membership produces NOT(AlwaysTrue). The outer NOT from
+		// NOT IN must reduce the result to a bare AlwaysTrue.
 		expr, err := ParseExpr(helper, `[Int64Field, VarCharField] not in []`, nil)
 		require.NoError(t, err)
 		assert.NotNil(t, expr.GetAlwaysTrueExpr(),
-			"NOT(NOT(AlwaysTrueExpr)) must be optimized down to a bare AlwaysTrueExpr by the existing rewriter pass")
+			"NOT(NOT(AlwaysTrueExpr)) must be optimized down to a bare AlwaysTrueExpr")
 	})
 
 	t.Run("delete-safety: lowered tuple term is ordinary AND/OR, never membership-unsafe", func(t *testing.T) {
