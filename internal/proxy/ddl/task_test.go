@@ -3373,6 +3373,30 @@ func Test_truncateCollectionTask_PostExecute(t *testing.T) {
 	assert.NoError(t, tct.PostExecute(context.Background()))
 }
 
+func TestLoadCollectionDefaultPriority(t *testing.T) {
+	params := paramtable.Get()
+	key := params.QueryCoordCfg.DefaultLoadPriority.Key
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+
+	req := &milvuspb.LoadCollectionRequest{}
+	task := &LoadCollectionTask{LoadCollectionRequest: req}
+	assert.Equal(t, commonpb.LoadPriority_HIGH, task.GetLoadPriority())
+
+	req.LoadParams = map[string]string{LoadPriorityName: "low"}
+	assert.Equal(t, commonpb.LoadPriority_LOW, task.GetLoadPriority())
+
+	require.NoError(t, params.Save(key, "LOW"))
+	req.LoadParams = nil
+	assert.Equal(t, commonpb.LoadPriority_LOW, task.GetLoadPriority())
+
+	req.LoadParams = map[string]string{LoadPriorityName: "high"}
+	assert.Equal(t, commonpb.LoadPriority_HIGH, task.GetLoadPriority())
+
+	req.LoadParams = nil
+	req.Refresh = true
+	assert.Equal(t, commonpb.LoadPriority_LOW, task.GetLoadPriority())
+}
+
 func Test_loadCollectionTask_Execute(t *testing.T) {
 	metacache.MockPublishedSchemaForTest(t)
 	rc := NewMixCoordMock()

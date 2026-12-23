@@ -3287,12 +3287,14 @@ func (t *LoadCollectionTask) PreExecute(ctx context.Context) error {
 }
 
 func (t *LoadCollectionTask) GetLoadPriority() commonpb.LoadPriority {
-	loadPriority := commonpb.LoadPriority_HIGH
-	loadPriorityStr, ok := t.LoadParams[LoadPriorityName]
-	if ok && loadPriorityStr == "low" {
-		loadPriority = commonpb.LoadPriority_LOW
+	priority := t.LoadParams[LoadPriorityName]
+	if priority == "" {
+		priority = strings.ToLower(strings.TrimSpace(paramtable.Get().QueryCoordCfg.DefaultLoadPriority.GetValue()))
 	}
-	return loadPriority
+	if priority == "low" {
+		return commonpb.LoadPriority_LOW
+	}
+	return commonpb.LoadPriority_HIGH
 }
 
 // TODO: remove once LoadCollectionRequest.FieldIndexID is replaced by multi-index LoadConfig.

@@ -293,7 +293,7 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 	router.POST(CollectionCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.dropCollection))))
 	router.POST(CollectionCategory+TruncateAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.truncateCollection))))
 	router.POST(CollectionCategory+RenameAction, timeoutMiddleware(wrapperPost(func() any { return &RenameCollectionReq{} }, wrapperTraceLog(h.renameCollection))))
-	router.POST(CollectionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.loadCollection))))
+	router.POST(CollectionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &LoadCollectionReq{} }, wrapperTraceLog(h.loadCollection))))
 	router.POST(CollectionCategory+RefreshLoadAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.refreshLoadCollection))))
 	router.POST(CollectionCategory+ReleaseAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.releaseCollection))))
 	router.POST(CollectionCategory+AlterPropertiesAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionReqWithProperties{} }, wrapperTraceLog(h.alterCollectionProperties))))
@@ -1157,10 +1157,13 @@ func (h *HandlersV2) refreshLoadCollection(ctx context.Context, c *gin.Context, 
 }
 
 func (h *HandlersV2) loadCollection(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	getter, _ := anyReq.(requestutil.CollectionNameGetter)
+	httpReq := anyReq.(*LoadCollectionReq)
 	req := &milvuspb.LoadCollectionRequest{
 		DbName:         dbName,
-		CollectionName: getter.GetCollectionName(),
+		CollectionName: httpReq.CollectionName,
+	}
+	if httpReq.Priority != "" {
+		req.LoadParams = map[string]string{common.LoadPriorityKey: httpReq.Priority}
 	}
 	return h.loadCollectionInternal(ctx, c, req, dbName)
 }
