@@ -50,7 +50,8 @@ type queuePosition struct {
 
 type pendingQueue interface {
 	push(*stageRequest)
-	peek(gpuAvailable, allowNarrowYield bool) *stageTask
+	peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask
+	passedStartedWide(gpu bool, rank uint64) bool
 	remove(*stageTask) bool
 	visitMatches(*stageTask, int, func(*stageTask) bool) int
 	len() int
@@ -102,35 +103,51 @@ func (q *handlePendingQueue) push(r *stageRequest) {
 	q.add(r)
 }
 
-// Each class preserves submission order across eligible lanes. CPU wins a tie.
-func peekClass(cpu, gpu typeutil.IndexedHeap[*handleLane], gpuAvailable bool) *handleLane {
-	var lane *handleLane
-	if cpu.Len() > 0 {
-		lane = cpu.Peek()
+func firstLane(heap typeutil.IndexedHeap[*handleLane]) *handleLane {
+	if heap.Len() == 0 {
+		return nil
 	}
-	if gpuAvailable && gpu.Len() > 0 {
-		if next := gpu.Peek(); lane == nil || next.owner.rank < lane.owner.rank {
-			lane = next
-		}
-	}
-	return lane
+	return heap.Peek()
 }
 
-func (q *handlePendingQueue) peek(gpuAvailable, allowNarrowYield bool) *stageTask {
-	narrow := peekClass(q.narrowCPU, q.narrowGPU, gpuAvailable)
-	wide := peekClass(q.wideCPU, q.wideGPU, gpuAvailable)
-	switch {
-	case narrow == nil && wide == nil:
-		return nil
-	case narrow == nil:
-		return wide.head()
-	case wide == nil || narrow.owner.rank < wide.owner.rank:
-		return narrow.head()
-	case wide.owner.started && allowNarrowYield:
-		return narrow.head()
-	default:
-		return wide.head()
+// A later narrow handle can pass only a started wide head of this resource.
+func peekResource(narrow, wide *handleLane, allowYield bool) *handleLane {
+	if narrow == nil {
+		return wide
 	}
+	if wide == nil || narrow.owner.rank < wide.owner.rank || (allowYield && wide.owner.started) {
+		return narrow
+	}
+	return wide
+}
+
+// Compare the two resource candidates by submission rank. CPU wins a tie.
+func olderTask(cpu, gpu *handleLane) *stageTask {
+	if gpu != nil && (cpu == nil || gpu.owner.rank < cpu.owner.rank) {
+		return gpu.head()
+	}
+	if cpu != nil {
+		return cpu.head()
+	}
+	return nil
+}
+
+func (q *handlePendingQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask {
+	cpu := peekResource(firstLane(q.narrowCPU), firstLane(q.wideCPU), allowCPUNarrowYield)
+	var gpu *handleLane
+	if gpuAvailable {
+		gpu = peekResource(firstLane(q.narrowGPU), firstLane(q.wideGPU), allowGPUNarrowYield)
+	}
+	return olderTask(cpu, gpu)
+}
+
+func (q *handlePendingQueue) passedStartedWide(gpu bool, rank uint64) bool {
+	wide := q.wideCPU
+	if gpu {
+		wide = q.wideGPU
+	}
+	w := firstLane(wide)
+	return w != nil && w.owner.started && w.owner.rank < rank
 }
 
 func (q *handlePendingQueue) remove(task *stageTask) bool {

@@ -24,11 +24,11 @@ type SQScheduler struct {
 	changed       *sync.Cond
 	unwatchResize func()
 	sequence      uint64 // admission order under mu
-	narrowTurns   int    // remaining narrow dispatches allowed ahead of a started wide handle
 	queue         pendingQueue
 	handles       map[*SQHandle]struct{}
 	slots         executionSlots
 
+	cpuNarrowTurns, gpuNarrowTurns         int
 	narrowCPUAdmission, narrowGPUAdmission admissionQueue
 	wideCPUAdmission, wideGPUAdmission     admissionQueue
 
@@ -154,7 +154,7 @@ func (s *SQScheduler) dispatchLoop() {
 	for !s.closed {
 		var head *stageTask
 		if s.slots.available(false) {
-			head = s.queue.peek(s.slots.gpuAvailable(), s.narrowTurns > 0)
+			head = s.queue.peek(s.slots.gpuAvailable(), s.cpuNarrowTurns > 0, s.gpuNarrowTurns > 0)
 		}
 		if head == nil {
 			s.changed.Wait()
@@ -212,17 +212,22 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 		task.ctx, task.cancel = context.WithCancelCause(context.WithoutCancel(r.ctx))
 	}
 	s.slots.acquire(r.gpu)
+	// Account for the primary before removing a possible wide NQ follower.
+	// A FIFO narrow claim leaves this resource's yield available.
+	turns := &s.cpuNarrowTurns
+	if r.gpu {
+		turns = &s.gpuNarrowTurns
+	}
+	if !r.owner.narrow {
+		*turns = narrowYieldTurns
+	} else if *turns > 0 && s.queue.passedStartedWide(r.gpu, r.owner.rank) {
+		*turns--
+	}
 	for _, entry := range members {
 		s.queue.remove(entry)
 		task.claim(entry)
 		entry.request.owner.started = true
 		s.observeExit(entry.request, 1, "dispatched")
-	}
-	// Only the primary consumes or replenishes a turn for this physical task.
-	if !r.owner.narrow {
-		s.narrowTurns = narrowYieldTurns
-	} else if s.narrowTurns > 0 {
-		s.narrowTurns--
 	}
 	s.observeDepth()
 	return task

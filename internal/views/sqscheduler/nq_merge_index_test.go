@@ -400,7 +400,7 @@ func TestSQPollPrimaryKeepsSlotAfterMergedScan(t *testing.T) {
 			var mergedTurns int
 			patch := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) ([]error, error) {
 				s.mu.Lock()
-				mergedTurns = s.narrowTurns
+				mergedTurns = s.cpuNarrowTurns
 				s.mu.Unlock()
 				order = append(order, "merged")
 				merged <- members
@@ -442,7 +442,7 @@ func TestSQPollPrimaryKeepsSlotAfterMergedScan(t *testing.T) {
 				require.Equal(t, 4, q.dispatches)
 				require.Equal(t, []string{"query", "search", "search", "search_reduce"}, q.pushes)
 				// The follower must publish its successor first. It wins the
-				// global yield before the old claim retires, without a wait.
+				// CPU yield before the old claim retires, without a wait.
 				require.Equal(t, narrow.enqueued, b.run.waitingSince)
 			}
 			require.Equal(t, wait, b.run.observation.HandleQueueDuration)
@@ -623,7 +623,7 @@ func TestSQPollFollowerInlineBudget(t *testing.T) {
 			require.Same(t, follower, members[1].request)
 			s.mu.Lock()
 			before, deadline, initial := b.queueTimer, b.queueExpires, b.initialPending
-			turns := s.narrowTurns
+			turns := s.cpuNarrowTurns
 			started, admission := b.started, b.admission
 			if expired {
 				// Delay the timer notification until the worker checks the budget.

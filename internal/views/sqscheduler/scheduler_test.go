@@ -331,11 +331,15 @@ func closedGate() <-chan struct{} {
 // Substitute stage selection while retaining segment order inside each stage.
 type narrowFirstQueue struct{ *handlePendingQueue }
 
-func (q *narrowFirstQueue) peek(gpuAvailable, allowNarrowYield bool) *stageTask {
-	if lane := peekClass(q.narrowCPU, q.narrowGPU, gpuAvailable); lane != nil {
-		return lane.head()
+func (q *narrowFirstQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask {
+	var gpu *handleLane
+	if gpuAvailable {
+		gpu = firstLane(q.narrowGPU)
 	}
-	return q.handlePendingQueue.peek(gpuAvailable, allowNarrowYield)
+	if task := olderTask(firstLane(q.narrowCPU), gpu); task != nil {
+		return task
+	}
+	return q.handlePendingQueue.peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield)
 }
 
 func TestSQSchedulerReplaceQueuePolicy(t *testing.T) {

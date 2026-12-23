@@ -97,7 +97,7 @@ func (s *SQScheduler) commitPoll(task *physicalTask, start time.Time, err error,
 	}
 	// Without an inline successor, compete for queued work across all handles.
 	for local == nil && !s.closed && s.slots.available(false) {
-		head := s.queue.peek(s.slots.gpuAvailable(), s.narrowTurns > 0)
+		head := s.queue.peek(s.slots.gpuAvailable(), s.cpuNarrowTurns > 0, s.gpuNarrowTurns > 0)
 		if head == nil {
 			break
 		}

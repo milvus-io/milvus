@@ -21,8 +21,8 @@ type trackedQueue struct {
 	dispatches int
 }
 
-func (q *trackedQueue) peek(gpuAvailable, allowNarrowYield bool) *stageTask {
-	head := q.handlePendingQueue.peek(gpuAvailable, allowNarrowYield)
+func (q *trackedQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask {
+	head := q.handlePendingQueue.peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield)
 	if head != nil {
 		q.dispatches++
 	}
@@ -75,7 +75,7 @@ func TestSQPollKeepsPendingWork(t *testing.T) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			require.Equal(t, 2*width, q.dispatches)
-			require.Equal(t, narrowYieldTurns, s.narrowTurns)
+			require.Equal(t, narrowYieldTurns, s.cpuNarrowTurns)
 			require.Equal(t, []string{"search", "search"}, q.pushes)
 			require.Zero(t, q.wideCPU.Len())
 			require.Zero(t, q.len())

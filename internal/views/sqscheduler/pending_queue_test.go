@@ -17,7 +17,7 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 		return r
 	}
 
-	require.Nil(t, q.peek(true, true))
+	require.Nil(t, q.peek(true, true, true))
 	stage(1, 0, false)
 	b := stage(3, 1, false)
 	bulk := stage(1, 3000, true)
@@ -25,8 +25,8 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 	require.Equal(t, 3002, q.len())
 	require.Equal(t, 1, q.wideGPU.Len())
 	require.Equal(t, 2, q.wideCPU.Len())
-	require.Same(t, a.entries[0], q.peek(false, true))
-	head := q.peek(true, true)
+	require.Same(t, a.entries[0], q.peek(false, true, true))
+	head := q.peek(true, true, true)
 	require.Same(t, bulk.entries[0], head)
 	// Cancel a pending occurrence out of order, then drain the stage.
 	require.True(t, q.remove(bulk.entries[1]))
@@ -35,16 +35,16 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 		if i == 1 {
 			continue
 		}
-		require.Same(t, task, q.peek(true, true))
+		require.Same(t, task, q.peek(true, true, true))
 		require.True(t, q.remove(task))
 	}
-	require.Same(t, a.entries[0], q.peek(true, true))
+	require.Same(t, a.entries[0], q.peek(true, true, true))
 	q.remove(a.entries[0])
-	require.Same(t, b.entries[0], q.peek(true, true))
+	require.Same(t, b.entries[0], q.peek(true, true, true))
 	q.remove(b.entries[0])
 	require.Empty(t, q.nqMergeIndex)
 	require.Zero(t, q.len())
-	require.Nil(t, q.peek(true, true))
+	require.Nil(t, q.peek(true, true, true))
 }
 
 // Compare every dispatch to a flat queue of logical tasks. Its stable scan
@@ -63,13 +63,25 @@ func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 		}
 	}
 
-	// Find the FIFO head across all eligible tasks, then allow a single
-	// exception for the oldest narrow request when the policy permits it.
-	before := func(a, b *stageRequest) bool {
-		if a.owner == b.owner {
-			return !a.gpu && b.gpu
+	// Scan in FIFO order per resource, then apply its yield exception.
+	candidate := func(gpu, allowYield bool) (int, bool) {
+		best, narrow := -1, -1
+		for i, task := range flat {
+			r := task.request
+			if r.gpu != gpu {
+				continue
+			}
+			if best == -1 || r.owner.rank < flat[best].request.owner.rank {
+				best = i
+			}
+			if r.owner.narrow && (narrow == -1 || r.owner.rank < flat[narrow].request.owner.rank) {
+				narrow = i
+			}
 		}
-		return a.owner.rank < b.owner.rank
+		if allowYield && narrow >= 0 && best != narrow && flat[best].request.owner.started {
+			return narrow, true
+		}
+		return best, false
 	}
 	for step := 0; len(flat) > 0; step++ {
 		if len(flat) > 1 && step%4 == 0 {
@@ -78,30 +90,24 @@ func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 			flat = slices.Delete(flat, i, i+1)
 		}
 		gpuAvailable := step%3 == 0
-		best, narrow := -1, -1
-		for i, task := range flat {
-			r := task.request
-			if r.gpu && !gpuAvailable {
-				continue
+		allowCPU, allowGPU := step%2 == 0, step%5 < 2
+		best, yielded := candidate(false, allowCPU)
+		if gpuAvailable {
+			gpu, passed := candidate(true, allowGPU)
+			if gpu >= 0 && (best == -1 || flat[gpu].request.owner.rank < flat[best].request.owner.rank) {
+				best, yielded = gpu, passed
 			}
-			if best == -1 || before(r, flat[best].request) {
-				best = i
-			}
-			if r.owner.narrow && (narrow == -1 || before(r, flat[narrow].request)) {
-				narrow = i
-			}
-		}
-		allowYield := step%2 == 0
-		if narrow >= 0 && allowYield && flat[best].request.owner.started {
-			best = narrow
 		}
 		require.Equal(t, len(flat), q.len())
-		task := q.peek(gpuAvailable, allowYield)
+		task := q.peek(gpuAvailable, allowCPU, allowGPU)
 		if best == -1 {
 			require.Nil(t, task)
 			continue
 		}
 		require.Same(t, flat[best], task, "dispatch at step %d", step)
+		if r := task.request; r.owner.narrow {
+			require.Equal(t, yielded, q.passedStartedWide(r.gpu, r.owner.rank), "yield at step %d", step)
+		}
 		require.True(t, q.remove(task))
 		flat = slices.Delete(flat, best, best+1)
 		task.request.owner.started = true

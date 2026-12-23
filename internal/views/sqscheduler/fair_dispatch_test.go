@@ -3,6 +3,7 @@ package sqscheduler
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -108,7 +109,7 @@ func TestSQDispatchAfterInlineChain(t *testing.T) {
 	for _, want := range []string{"scan", "reduce", "fetch"} {
 		d.next(t, want)
 		s.mu.Lock()
-		turns := s.narrowTurns
+		turns := s.cpuNarrowTurns
 		s.mu.Unlock()
 		require.Zero(t, turns, "an inline successor cannot refresh the yield budget")
 	}
@@ -214,40 +215,121 @@ func TestSQDispatchWideFIFO(t *testing.T) {
 func TestSQDispatchGPUAfterCPUService(t *testing.T) {
 	setExecutionSlots(t, "2")
 	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxGpuReadConcurrency, "1")
-	for _, tc := range []struct {
-		name         string
-		consumeYield bool
-		want         []string
-	}{
-		{"wide CPU leaves a yield", false, []string{"new", "old", "old", "old"}},
-		{"narrow CPU spends the yield", true, []string{"old", "new", "old", "old"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := NewSQScheduler(753, metrics.QueryNodeSQScheduler)
-			t.Cleanup(s.Close)
-			d := newDispatchSteps(t)
-			old, fresh := newPollHandle(t, s), newPollHandle(t, s)
-			long := d.stage(old, "old", 4)
-			long.gpu = true
-			require.NoError(t, old.submit([]*stageRequest{long}))
-			require.Equal(t, "old", receive(t, d.started))
-			// CPU and GPU share a single allowance, even while the GPU is full.
-			require.NoError(t, s.enqueue(blockingRead(t.Context(), "query", 64, make(chan int, 64), closedGate())))
-			if tc.consumeYield {
-				require.NoError(t, s.enqueue(blockingRead(t.Context(), "query", 1, make(chan int, 1), closedGate())))
-			}
-			short := d.stage(fresh, "new", 1)
-			short.gpu = true
-			require.NoError(t, fresh.submit([]*stageRequest{short}))
-			for _, name := range tc.want {
-				d.next(t, name)
-			}
-			d.resume <- struct{}{}
-			for _, h := range []*SQHandle{old, fresh} {
-				receive(t, h.run.done)
-				require.NoError(t, h.run.err)
-			}
-		})
+	s := NewSQScheduler(753, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	gpu, cpu := newDispatchSteps(t), newDispatchSteps(t)
+	old, fresh := newPollHandle(t, s), newPollHandle(t, s)
+	long := gpu.stage(old, "old", 4)
+	long.gpu = true
+	require.NoError(t, old.submit([]*stageRequest{long}))
+	require.Equal(t, "old", receive(t, gpu.started))
+
+	short := gpu.stage(fresh, "new", 1)
+	short.gpu = true
+	require.NoError(t, fresh.submit([]*stageRequest{short}))
+
+	// Spend a CPU yield while the only GPU slot is busy.
+	wide, narrow := newPollHandle(t, s), newPollHandle(t, s)
+	entered, gate := make(chan int, 64), make(chan struct{})
+	require.NoError(t, wide.submit([]*stageRequest{blockingRead(wide.ctx, "query", 64, entered, gate)}))
+	receive(t, entered)
+	require.NoError(t, narrow.submit([]*stageRequest{cpu.stage(narrow, "narrow", 1)}))
+	gate <- struct{}{}
+	require.Equal(t, "narrow", receive(t, cpu.started))
+	gpu.next(t, "new")
+	close(gate)
+	cpu.resume <- struct{}{}
+	for _, h := range []*SQHandle{wide, narrow} {
+		receive(t, h.run.done)
+		require.NoError(t, h.run.err)
+	}
+	for range 3 {
+		gpu.next(t, "old")
+	}
+	gpu.resume <- struct{}{}
+	for _, h := range []*SQHandle{old, fresh} {
+		receive(t, h.run.done)
+		require.NoError(t, h.run.err)
+	}
+}
+
+func TestSQDispatchWideCPUDoesNotRefillGPUYield(t *testing.T) {
+	setExecutionSlots(t, "2")
+	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxGpuReadConcurrency, "1")
+	s := NewSQScheduler(757, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	gpu, cpu := newDispatchSteps(t), newDispatchSteps(t)
+	const rounds = 6
+	var handles []*SQHandle
+	submitGPU := func(label string, width int) {
+		h := newPollHandle(t, s)
+		r := gpu.stage(h, label, width)
+		r.gpu = true
+		require.NoError(t, h.submit([]*stageRequest{r}))
+		handles = append(handles, h)
+	}
+	submitGPU("wide", rounds+2)
+	require.Equal(t, "wide", receive(t, gpu.started))
+	for range rounds + 1 {
+		submitGPU("narrow", 1)
+	}
+	// The second slot runs a wide CPU claim between every GPU release.
+	// Keep both GPU queues backlogged throughout the measured rounds.
+	load := newPollHandle(t, s)
+	require.NoError(t, load.submit([]*stageRequest{cpu.stage(load, "cpu", 2*rounds+1)}))
+	require.Equal(t, "cpu", receive(t, cpu.started))
+	for range rounds {
+		gpu.next(t, "narrow")
+		cpu.next(t, "cpu")
+		gpu.next(t, "wide")
+		cpu.next(t, "cpu")
+	}
+	gpu.next(t, "narrow")
+	gpu.next(t, "wide")
+	gpu.resume <- struct{}{}
+	cpu.resume <- struct{}{}
+	for _, h := range append(handles, load) {
+		receive(t, h.run.done)
+		require.NoError(t, h.run.err)
+	}
+}
+
+func TestSQDispatchFIFONarrowPreservesYield(t *testing.T) {
+	setExecutionSlots(t, "1")
+	s := NewSQScheduler(758, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	// The wide handle is done. The next claim has no one to pass.
+	for _, width := range []int{2, 1} {
+		require.NoError(t, s.enqueue(blockingRead(t.Context(), "query", width, make(chan int, width), closedGate())))
+		s.mu.Lock()
+		turns := s.cpuNarrowTurns
+		s.mu.Unlock()
+		require.Equal(t, narrowYieldTurns, turns, "after width %d", width)
+	}
+}
+
+func TestSQDispatchExpiredNarrowPreservesYield(t *testing.T) {
+	setExecutionSlots(t, "1")
+	s := NewSQScheduler(759, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	d := newDispatchSteps(t)
+	wide, expired, next := newPollHandle(t, s), newPollHandle(t, s), newPollHandle(t, s)
+	require.NoError(t, wide.submit([]*stageRequest{d.stage(wide, "wide", 2)}))
+	require.Equal(t, "wide", receive(t, d.started))
+	require.NoError(t, expired.submit([]*stageRequest{d.stage(expired, "expired", 1)}))
+	require.NoError(t, next.submit([]*stageRequest{d.stage(next, "next", 1)}))
+	// The worker detects expiry after selecting the narrow head, before claim.
+	s.mu.Lock()
+	expired.queueExpires = time.Now()
+	s.mu.Unlock()
+	d.next(t, "next")
+	receive(t, expired.run.done)
+	require.ErrorIs(t, expired.run.err, merr.ErrServiceTooManyRequests)
+	d.next(t, "wide")
+	d.resume <- struct{}{}
+	for _, h := range []*SQHandle{wide, next} {
+		receive(t, h.run.done)
+		require.NoError(t, h.run.err)
 	}
 }
 
@@ -268,7 +350,7 @@ func TestSQDispatchCannotPreemptLongTask(t *testing.T) {
 	require.False(t, queued.started)
 	require.Empty(t, started)
 	s.mu.Lock()
-	turns, slots := s.narrowTurns, s.slots.active
+	turns, slots := s.cpuNarrowTurns, s.slots.active
 	s.mu.Unlock()
 	require.Zero(t, turns)
 	require.Equal(t, 1, slots)
