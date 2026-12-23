@@ -555,3 +555,26 @@ func TestRoutingErrorsAndPrecedence(t *testing.T) {
 	_, _, err = lb.New(f, nil).Select(t.Context(), f.route, admit)
 	require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
 }
+
+func TestHandoffAdmissionRetryRotatesOnce(t *testing.T) {
+	paramtable.Init()
+	f := newFixture(t)
+	f.publish(1, 1)
+	f.publish(1, 2)
+	f.publish(2, 1)
+	f.route.BypassHandoff = true
+	f.route.Exclusions = qviews.NewQueryRoutingExclusions(channel, &viewpb.QueryRoutingConstraints{ExcludedQueryNodeIds: []int64{42}})
+	router := lb.New(f, nil)
+	counts := make(map[int64]int)
+	for range 20 {
+		resp, _, err := router.Select(t.Context(), f.route, func(lease *snview.QueryViewLease) (*viewpb.GetQueryPlanResponse, error) {
+			if lease.Meta.ReplicaId == 1 && lease.Version.QueryVersion == 2 {
+				return nil, viewerror.NewAllCandidatesExcluded()
+			}
+			return admit(lease)
+		})
+		require.NoError(t, err)
+		counts[resp.Primary.Plan.ShardId.ReplicaId]++
+	}
+	require.Equal(t, map[int64]int{1: 10, 2: 10}, counts)
+}

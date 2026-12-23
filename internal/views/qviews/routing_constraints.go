@@ -62,13 +62,17 @@ func (e *QueryRoutingExclusions) ExcludesReplica(id int64) bool {
 }
 
 func (e *QueryRoutingExclusions) ExcludesPlan(plan *viewpb.QueryPlan) bool {
-	if e == nil {
+	if e == nil || plan == nil {
 		return false
 	}
-	if e.ExcludesReplica(plan.GetShardId().GetReplicaId()) || e.ExcludesView(QueryViewKey{ShardID: FromProtoShardID(plan.ShardId), QueryViewVersion: FromProtoQueryViewVersion(plan.Version)}) {
+	shard, version := plan.GetShardId(), plan.GetVersion()
+	if shard != nil && e.ExcludesReplica(shard.GetReplicaId()) {
 		return true
 	}
-	for _, node := range plan.WorkNodes {
+	if shard != nil && version != nil && e.ExcludesView(QueryViewKey{ShardID: FromProtoShardID(shard), QueryViewVersion: FromProtoQueryViewVersion(version)}) {
+		return true
+	}
+	for _, node := range plan.GetWorkNodes() {
 		if qn := node.GetQueryNode(); qn != nil && e.ExcludesNode(qn.NodeId) {
 			return true
 		}

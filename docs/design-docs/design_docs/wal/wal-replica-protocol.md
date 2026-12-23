@@ -57,12 +57,17 @@ WatchWALReplicaState is a bidirectional stream for one PChannel. The RO opens wi
 | mvcc_through, vchannel_mvcc | Atomic writer MVCC baseline. | Refresh with checkpoint changes. |
 | empty_after, empty_through | Latest confirmed [empty suffix](wal-replicas.md). | Coalesce changes. Zero empty_through supplies no proof. Only query waits use this interval. |
 
-The RO buffer keeps a monotonic `QueryThrough` for its lifetime. It starts
-at the recovered physical prefix and advances with scanner progress or a
-confirmed empty suffix whose lower bound the scanner has reached. For example,
-with physical coverage through 100, proof of (100, 500] releases a query at
-450 even after (550, 550] replaces that proof. `Through` and `WaitThrough`
-still require scanner coverage for cooperative writer handoff.
+The RW publishes empty suffixes only while Coord confirms membership. The RO
+cancels the stream when session discovery advertises a higher writer term.
+Each snapshot and change uses the term from the watch open request. Even a
+snapshot without an empty suffix resets `QueryThrough` to the physical prefix
+on a term increase. The RO ignores empty suffixes from lower terms.
+
+Within a term the scanner must reach the lower bound before a proof extends
+`QueryThrough`. With coverage through 100, proof of (100, 500] releases a query
+at 450 even after (550, 550] replaces that proof. A scanned RecoveryBarrier
+or a record contradicting the proof invalidates outstanding speculative coverage.
+`Through` and `WaitThrough` still require scanner coverage for writer handoff.
 
 After receiving the snapshot, the RO sends local QueryView state in `view_report` and the released buffer prefix in `buffer_floor`. The floor accounts for loading and recovery cursors. Floor reports can coalesce. A new connection reports again and supersedes late reports from the old one. The RW uses all members' floors to select tombstones and checks the PChannel revision in the actual GC transaction. [Tombstone collection](wal-replica-commit.md#recoverystorage-tombstone-collection)
 

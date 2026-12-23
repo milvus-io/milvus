@@ -539,3 +539,34 @@ func TestExecutionReplanWithoutWALExclusion(t *testing.T) {
 		})
 	}
 }
+
+func TestHedgeCancellationAndInputDoNotRecordLoss(t *testing.T) {
+	for _, callerCancel := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			controller := &hedgeController{config: testHedging}
+			key := hedgeKey{channel: "v", op: "search"}
+			var used bool
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			started := make(chan struct{})
+			result := raceHedge(ctx, controller.round(key, &used), func(ctx context.Context, hedge bool) attemptResult[int] {
+				if hedge {
+					if callerCancel {
+						cancel()
+					}
+					close(started)
+					return attemptResult[int]{err: context.Canceled}
+				}
+				<-started
+				return attemptResult[int]{err: merr.WrapErrParameterInvalidMsg("invalid input")}
+			})
+			require.True(t, used)
+			if callerCancel {
+				require.ErrorIs(t, result.err, context.Canceled)
+			} else {
+				require.True(t, isQueryInputError(result.err))
+			}
+			require.Nil(t, controller.bucket(key).keys[key])
+		})
+	}
+}

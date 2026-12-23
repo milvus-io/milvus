@@ -269,12 +269,12 @@ func (w *roWALAdaptorImpl) startFollowing() {
 		// TODO: While the writer watch is disconnected, read the durable checkpoint
 		// from the catalog to truncate the buffer. Test that a first Preparing
 		// after truncation recovers both inserted rows and deletes.
-		resource.Resource().ReplicaClient().Follow(ctx, w.Channel(), func(ctx context.Context, state *streamingpb.WALReplicaState, snapshot bool) error {
+		resource.Resource().ReplicaClient().Follow(ctx, w.Channel(), func(ctx context.Context, term int64, state *streamingpb.WALReplicaState, snapshot bool) error {
 			if snapshot || state.MvccThrough != 0 {
 				w.queryMVCC.SeedReplica(state.MvccThrough, state.VchannelMvcc)
 			}
-			if state.GetEmptyThrough() != 0 {
-				w.replicaBuffer.ObserveEmptyRange(state.GetEmptyAfter(), state.GetEmptyThrough())
+			if snapshot || state.GetEmptyThrough() != 0 {
+				w.replicaBuffer.ObserveEmptyRange(term, state.GetEmptyAfter(), state.GetEmptyThrough())
 			}
 			if cp := state.Checkpoint; cp != nil {
 				id, err := message.UnmarshalMessageID(cp.MessageId)

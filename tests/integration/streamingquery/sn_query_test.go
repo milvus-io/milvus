@@ -133,6 +133,7 @@ func TestStreamingQueryRPC(t *testing.T) {
 	// requirement set rather than inventing a version or mixing metadata from
 	// independently selected DataViews and load configurations.
 	var published *viewpb.QueryViewOfShard
+	var coordReplicas []int64
 	require.Eventually(t, func() bool {
 		kvs, err := etcd.Get(ctx, namespace+"/meta/coord/qv/", clientv3.WithPrefix())
 		require.NoError(t, err)
@@ -143,6 +144,7 @@ func TestStreamingQueryRPC(t *testing.T) {
 			if meta.GetCollectionId() != desc.GetCollectionID() || meta.GetVchannel() != vc || meta.GetState() != viewpb.QueryViewState_QueryViewStateUp {
 				continue
 			}
+			coordReplicas = append(coordReplicas, meta.GetReplicaId())
 			if published == nil || qviews.FromProtoQueryViewVersion(meta.GetVersion()).GT(qviews.FromProtoQueryViewVersion(published.GetMeta().GetVersion())) {
 				published = &candidate
 			}
@@ -210,8 +212,12 @@ func TestStreamingQueryRPC(t *testing.T) {
 	require.NoError(t, err)
 	plans := viewpb.NewQueryPlanServiceClient(sn)
 	queries := viewpb.NewViewQueryServiceClient(sn)
+	// The multi-version fixture also publishes the next replica and retains
+	// an additional copy of the old one until the lease checks finish.
+	oldOnly := &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: append([]int64{view.Meta.ReplicaId + 1, view.Meta.ReplicaId + 2}, coordReplicas...)}
 	getPlan := func() *viewpb.QueryPlan {
-		response := getQueryPlanWithPayloads(t, rpcctx, plans, &viewpb.GetQueryPlanRequest{CollectionId: desc.GetCollectionID(), Vchannel: vc, Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{CollectionID: desc.GetCollectionID(), SchemaVersion: view.GetMeta().GetSchemaVersion(), SerializedExprPlan: retrieveBytes, OutputFieldsId: []int64{pk.GetFieldID()}, Limit: 100}}})
+		response := getQueryPlanWithPayloads(t, rpcctx, plans, &viewpb.GetQueryPlanRequest{RoutingConstraints: oldOnly, CollectionId: desc.GetCollectionID(), Vchannel: vc, Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{CollectionID: desc.GetCollectionID(), SchemaVersion: view.GetMeta().GetSchemaVersion(), SerializedExprPlan: retrieveBytes, OutputFieldsId: []int64{pk.GetFieldID()}, Limit: 100}}})
+		require.Equal(t, view.Meta.ReplicaId, response.GetPrimary().GetPlan().GetShardId().GetReplicaId())
 		require.NotEmpty(t, response.GetPrimary().GetPlan().GetWorkNodes())
 		return response.GetPrimary().GetPlan()
 	}
@@ -276,8 +282,9 @@ func TestStreamingQueryRPC(t *testing.T) {
 	vectorField, err := schema.GetFieldFromName("vector")
 	require.NoError(t, err)
 	searchReq := &internalpb.SearchRequest{CollectionID: desc.GetCollectionID(), SchemaVersion: view.GetMeta().GetSchemaVersion(), FieldId: vectorField.GetFieldID(), SerializedExprPlan: searchBytes, PlaceholderGroup: placeholder, Nq: 1, Topk: 3, MetricType: metric}
-	optimized := getQueryPlanWithPayloads(t, rpcctx, plans, &viewpb.GetQueryPlanRequest{CollectionId: desc.GetCollectionID(), Vchannel: plan.GetShardId().GetVchannel(), Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: searchReq}})
+	optimized := getQueryPlanWithPayloads(t, rpcctx, plans, &viewpb.GetQueryPlanRequest{RoutingConstraints: oldOnly, CollectionId: desc.GetCollectionID(), Vchannel: plan.GetShardId().GetVchannel(), Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: searchReq}})
 	searchPlanRPC := optimized.GetPrimary().GetPlan()
+	require.Equal(t, view.Meta.ReplicaId, searchPlanRPC.GetShardId().GetReplicaId())
 	if bm25 {
 		var debugPlan planpb.PlanNode
 		var debugHolder commonpb.PlaceholderGroup
@@ -347,11 +354,12 @@ func TestStreamingQueryRPC(t *testing.T) {
 	}
 	var finishRetention func()
 	if os.Getenv("SN_QUERY_TEST_MULTIVERSION") == "1" {
-		finishRetention = verifyConcurrentSNViews(t, ctx, rpcctx, proxy, sn, etcd, namespace, name, view, getPlan(), searchPlanRPC.GetLegacySearchRequest())
+		finishRetention = verifyConcurrentSNViews(t, ctx, rpcctx, proxy, sn, etcd, namespace, name, coordReplicas, view, getPlan(), searchPlanRPC.GetLegacySearchRequest())
 	}
 	if bm25 && os.Getenv("SN_QUERY_TEST_MULTIVERSION") == "1" {
-		response := getQueryPlanWithPayloads(t, rpcctx, plans, &viewpb.GetQueryPlanRequest{CollectionId: desc.GetCollectionID(), Vchannel: plan.GetShardId().GetVchannel(), Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: searchReq}})
+		response := getQueryPlanWithPayloads(t, rpcctx, plans, &viewpb.GetQueryPlanRequest{RoutingConstraints: oldOnly, CollectionId: desc.GetCollectionID(), Vchannel: plan.GetShardId().GetVchannel(), Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}, Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: searchReq}})
 		require.True(t, proto.Equal(view.Meta.Version, response.GetPrimary().GetPlan().GetVersion()))
+		require.Equal(t, view.Meta.ReplicaId, response.GetPrimary().GetPlan().GetShardId().GetReplicaId())
 		require.NotEmpty(t, response.GetPrimary().GetPlan().GetWorkNodes())
 		t.Log("old Up view still builds BM25 plans while another replica retains the newer DataView")
 	}

@@ -288,6 +288,9 @@ func (r *shardRetryState) prepareRetry(err error, selected bool) error {
 	return nil
 }
 
+// Only a locally rejected plan needs an immediate retry with fresh constraints.
+var errStaleRouting = viewerror.NewAllCandidatesExcluded()
+
 // executeShard runs Phase 1 + Phase 2 for a single shard with retry.
 // GetQueryPlan selects a replica and its exact-schema View on the WAL owner.
 //
@@ -376,6 +379,10 @@ func (s *shardViewQueryClient) executeShard(
 			remainingWait := s.breaker.cfg.MaxRoutingWait - time.Since(r.exclusionStarted)
 			if remainingWait <= 0 {
 				return nil, err
+			}
+			if err == errStaleRouting {
+				r.attempts--
+				continue
 			}
 			waitCtx, waitCancel := context.WithTimeout(ctx, remainingWait)
 			waitErr := routing.wait(waitCtx)
@@ -585,7 +592,7 @@ func (s *shardViewQueryClient) planShard(ctx context.Context, planReq *viewpb.Ge
 		_, latest := s.breaker.begin(ctx, vchannel, routing.failedNodes, routing.failedViews, unavailable, changed)
 		exclusions = qviews.NewQueryRoutingExclusions(vchannel, latest.constraints)
 		if exclusions.ExcludesPlan(plan) {
-			return nil, viewerror.NewAllCandidatesExcluded()
+			return nil, errStaleRouting
 		}
 	}
 	mirror := response.GetMirror()

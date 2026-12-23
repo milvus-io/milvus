@@ -29,12 +29,14 @@ type QueryViewCircuitBreakerConfig struct {
 
 // QueryViewCircuitBreaker shares exact View and confirmed session exclusions.
 type QueryViewCircuitBreaker struct {
-	mu      sync.Mutex
-	cfg     QueryViewCircuitBreakerConfig
-	nodes   map[int64]time.Time
-	views   map[string]map[qviews.QueryViewKey]*list.Element
-	viewTTL list.List
-	changed chan struct{}
+	mu        sync.Mutex
+	cfg       QueryViewCircuitBreakerConfig
+	nodes     map[int64]time.Time
+	views     map[string]map[qviews.QueryViewKey]*list.Element
+	viewTTL   list.List
+	seq       uint64
+	nodeAdded uint64
+	viewAdded map[string]uint64
 }
 
 type excludedView struct {
@@ -52,10 +54,14 @@ type localNodeExclusion struct {
 }
 
 type routingAttempt struct {
-	constraints            *viewpb.QueryRoutingConstraints
-	changed, pickerChanged <-chan struct{}
-	failedNodes            map[int64]localNodeExclusion
-	failedViews            map[qviews.QueryViewKey]time.Time
+	constraints   *viewpb.QueryRoutingConstraints
+	pickerChanged <-chan struct{}
+	breaker       *QueryViewCircuitBreaker
+	vchannel      string
+	seq           uint64
+	nextExpiry    time.Time
+	failedNodes   map[int64]localNodeExclusion
+	failedViews   map[qviews.QueryViewKey]time.Time
 }
 
 func NewQueryViewCircuitBreaker(cfg QueryViewCircuitBreakerConfig) *QueryViewCircuitBreaker {
@@ -74,12 +80,13 @@ func NewQueryViewCircuitBreaker(cfg QueryViewCircuitBreakerConfig) *QueryViewCir
 	if cfg.MaxViews <= 0 {
 		cfg.MaxViews = 16384
 	}
-	return &QueryViewCircuitBreaker{cfg: cfg, nodes: make(map[int64]time.Time), views: make(map[string]map[qviews.QueryViewKey]*list.Element), changed: make(chan struct{})}
+	return &QueryViewCircuitBreaker{cfg: cfg, nodes: make(map[int64]time.Time), views: make(map[string]map[qviews.QueryViewKey]*list.Element), viewAdded: make(map[string]uint64)}
 }
 
-func (b *QueryViewCircuitBreaker) notifyLocked() {
-	close(b.changed)
-	b.changed = make(chan struct{})
+func (a *routingAttempt) includeExpiry(until time.Time) {
+	if !until.IsZero() && (a.nextExpiry.IsZero() || until.Before(a.nextExpiry)) {
+		a.nextExpiry = until
+	}
 }
 
 func (b *QueryViewCircuitBreaker) removeViewLocked(e *list.Element, reason string) {
@@ -87,6 +94,7 @@ func (b *QueryViewCircuitBreaker) removeViewLocked(e *list.Element, reason strin
 	delete(b.views[v.key.ShardID.VChannel], v.key)
 	if len(b.views[v.key.ShardID.VChannel]) == 0 {
 		delete(b.views, v.key.ShardID.VChannel)
+		delete(b.viewAdded, v.key.ShardID.VChannel)
 	}
 	b.viewTTL.Remove(e)
 	metrics.QueryViewCircuitBreakerEvents.WithLabelValues("view", reason).Inc()
@@ -110,7 +118,7 @@ func (b *QueryViewCircuitBreaker) begin(ctx context.Context, vchannel string, fa
 	defer b.mu.Unlock()
 	now := time.Now()
 	b.expireLocked(now)
-	a.changed = b.changed
+	a.breaker, a.vchannel, a.seq = b, vchannel, b.seq
 	nodes := make(map[int64]struct{})
 	for _, id := range unavailable {
 		nodes[id] = struct{}{}
@@ -127,22 +135,26 @@ func (b *QueryViewCircuitBreaker) begin(ctx context.Context, vchannel string, fa
 			continue
 		}
 		nodes[id] = struct{}{}
+		a.includeExpiry(record.until)
 		if a.pickerChanged == nil {
 			a.pickerChanged = record.changed
 		}
 	}
-	for id := range b.nodes {
+	for id, until := range b.nodes {
+		a.includeExpiry(until)
 		nodes[id] = struct{}{}
 	}
 	for id := range nodes {
 		a.constraints.ExcludedQueryNodeIds = append(a.constraints.ExcludedQueryNodeIds, id)
 	}
 	views := make(map[qviews.QueryViewKey]struct{})
-	for key := range b.views[vchannel] {
+	for key, e := range b.views[vchannel] {
+		a.includeExpiry(e.Value.(excludedView).expires)
 		views[key] = struct{}{}
 	}
 	for key, until := range failedViews {
 		if until.After(now) {
+			a.includeExpiry(until)
 			views[key] = struct{}{}
 		} else {
 			delete(failedViews, key)
@@ -175,7 +187,8 @@ func (b *QueryViewCircuitBreaker) excludeViewLocked(key qviews.QueryViewKey, now
 	e := b.viewTTL.PushBack(excludedView{key: key, expires: now.Add(b.cfg.ViewExclusionTTL)})
 	b.views[key.ShardID.VChannel][key] = e
 	metrics.QueryViewCircuitBreakerEvents.WithLabelValues("view", "excluded").Inc()
-	b.notifyLocked()
+	b.seq++
+	b.viewAdded[key.ShardID.VChannel] = b.seq
 }
 
 func (b *QueryViewCircuitBreaker) observe(ctx context.Context, qn qviews.QueryNode, key qviews.QueryViewKey, started time.Time, err error) {
@@ -227,17 +240,22 @@ func (b *QueryViewCircuitBreaker) observe(ctx context.Context, qn qviews.QueryNo
 	}
 	b.nodes[qn.ID] = until
 	metrics.QueryViewCircuitBreakerEvents.WithLabelValues("node", "session_gone").Inc()
-	b.notifyLocked()
+	b.seq++
+	b.nodeAdded = b.seq
 }
 
 // Periodic replanning also discovers newly published Views on the SN.
 func (a *routingAttempt) wait(ctx context.Context) error {
-	timer := time.NewTimer(time.Second)
+	delay := time.Second
+	if !a.nextExpiry.IsZero() {
+		// If an exclusion expired during the RPC, rebuild immediately.
+		delay = min(delay, time.Until(a.nextExpiry))
+	}
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-a.changed:
 	case <-a.pickerChanged:
 	case <-timer.C:
 	}
@@ -246,10 +264,12 @@ func (a *routingAttempt) wait(ctx context.Context) error {
 
 func (a *routingAttempt) stale() bool {
 	select {
-	case <-a.changed:
 	case <-a.pickerChanged:
+		return true
 	default:
-		return false
 	}
-	return true
+	b := a.breaker
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.nodeAdded > a.seq || b.viewAdded[a.vchannel] > a.seq
 }

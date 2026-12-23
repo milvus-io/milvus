@@ -86,6 +86,12 @@ func TestAlterWALStopsBeforeUnsafeProgress(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			mockey.PatchConvey("failure does not publish a new WAL boundary", t, func() {
 				impl := newTestTimeTickAppendInterceptor(t)
+				op := impl.operator
+				param := op.interceptorBuildParam
+				param.WriteAheadBuffer = wab.NewWriteAheadBuffer("test", mlog.With(), 1<<20, time.Minute, param.LastTimeTickMessage)
+				defer param.WriteAheadBuffer.Close()
+				param.MVCCManager.ApplyRecoveryBarrier("v", 1)
+				query := param.MVCCManager.QueryMVCC()
 				if failure == "timestamp" {
 					mockey.Mock((*ack.AckManager).AllocateForAppend).Return(nil, context.DeadlineExceeded).Build()
 				}
@@ -103,6 +109,26 @@ func TestAlterWALStopsBeforeUnsafeProgress(t *testing.T) {
 				require.Equal(t, failure == "append", called)
 				require.Equal(t, uint64(1), impl.operator.MVCCManager().GetConfirmedTimeTick())
 				require.Zero(t, impl.operator.lastPublishedTick)
+				prefix, frontiers := query.SnapshotAll()
+				require.EqualValues(t, 1, prefix)
+				require.EqualValues(t, 1, frontiers["v"].GetTransformingTimetick())
+				after, through := query.EmptyRange()
+				require.EqualValues(t, 1, after)
+				require.Equal(t, after, through)
+				id := walimplstest.NewTestMessageID(1)
+				idle := prefix + 1
+				if called {
+					idle = a.TimeTick() + 1
+				}
+				require.NoError(t, op.sendTsMsgToWAL(ctx, idle, id, false, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+					return id, nil
+				}))
+				after, through = query.EmptyRange()
+				require.EqualValues(t, 1, after)
+				require.Equal(t, idle, through)
+				pair, ready := query.Snapshot("v", idle)
+				require.True(t, ready)
+				require.EqualValues(t, 1, pair.TransformingTimetick)
 			})
 		})
 	}

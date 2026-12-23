@@ -733,7 +733,7 @@ func TestHasAlternativeWALReplica(t *testing.T) {
 	_, advanced := client.rounds.Load("p0")
 	require.False(t, advanced)
 	candidates := func(ctx context.Context) []types.PChannelInfoAssigned {
-		remaining, _ := client.candidates(ctx, "p0")
+		remaining, _, _ := client.candidates(ctx, "p0")
 		return remaining
 	}
 	excluding := contextutil.WithExcludedQueryWALReplica(ctx, &routes[0])
@@ -833,7 +833,7 @@ func (*queryRouteResolver) Watch(context.Context, func(discoverer.VersionedState
 }
 
 func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
-	for _, scenario := range []string{"move during RPC", "add RO during backoff", "RO excluded and writer unavailable", "backoff expires", "watcher closed"} {
+	for _, scenario := range []string{"move during RPC", "add RO during backoff", "RO excluded and writer unavailable", "backoff expires", "picker ready", "watcher closed"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var publish func(discoverer.VersionedState) error
@@ -868,7 +868,7 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 					if scenario == "RO excluded and writer unavailable" && len(ids) == 1 {
 						return nil, viewerror.NewAllCandidatesExcluded()
 					}
-					if id == 2 || (scenario == "backoff expires" && len(ids) == 2) {
+					if id == 2 || ((scenario == "backoff expires" || scenario == "picker ready") && len(ids) == 2) {
 						return &viewpb.GetQueryPlanResponse{}, nil
 					}
 					if scenario == "move during RPC" {
@@ -886,6 +886,18 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 					update(routes[0], routes[1])
 					ctx = contextutil.WithPreviousQueryWALReplica(ctx, &routes[0])
 					time.AfterFunc(time.Millisecond, func() { update(routes[1]) })
+				case "picker ready":
+					owner.availability = balancer.NewNodeAvailability()
+					changed := make(chan struct{})
+					defer mockey.Mock((*balancer.NodeAvailability).Snapshot).To(func(*balancer.NodeAvailability) ([]int64, <-chan struct{}) {
+						select {
+						case <-changed:
+							return nil, nil
+						default:
+							return []int64{1}, changed
+						}
+					}).Build().UnPatch()
+					time.AfterFunc(time.Millisecond, func() { close(changed) })
 				case "add RO during backoff":
 					time.AfterFunc(time.Millisecond, func() { update(routes[0], routes[1]) })
 				case "watcher closed":
@@ -900,6 +912,9 @@ func TestQueryPlanWakesOnRouteUpdate(t *testing.T) {
 				switch scenario {
 				case "RO excluded and writer unavailable":
 					require.Equal(t, []int64{2, 1, 2}, ids)
+					require.Equal(t, time.Millisecond, time.Since(start))
+				case "picker ready":
+					require.Equal(t, []int64{1, 1}, ids)
 					require.Equal(t, time.Millisecond, time.Since(start))
 				case "backoff expires":
 					require.Equal(t, []int64{1, 1}, ids)

@@ -890,14 +890,14 @@ func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
 	b.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 20, "v1", message.MessageTypeInsert, true)}, 20)
 	id := walimplstest.NewTestMessageID(12)
 	applied := make(chan error, 1)
-	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
+	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, int64, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
 		state := &streamingpb.WALReplicaState{Checkpoint: &streamingpb.WALCheckpoint{TimeTick: 15}}
-		if err := apply(ctx, state, false); err == nil {
+		if err := apply(ctx, 1, state, false); err == nil {
 			applied <- io.ErrUnexpectedEOF
 			return
 		}
 		state.Checkpoint.MessageId = id.IntoProto()
-		if err := apply(ctx, state, false); err != nil {
+		if err := apply(ctx, 1, state, false); err != nil {
 			applied <- err
 			return
 		}

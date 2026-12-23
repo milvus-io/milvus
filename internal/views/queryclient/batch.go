@@ -100,7 +100,7 @@ func batch[T any](s *shardViewQueryClient,
 	return func(ctx context.Context, primary *plannedShard, h *hedgeRound) (*ShardPlan, error) {
 		var result attemptResult[*batchResponses[T]]
 		if primary.mirror != nil {
-			result = raceMirror(ctx, primary, run)
+			result = raceMirror(ctx, s.ctx, primary, run)
 		} else {
 			result = raceAttempts(ctx, primary, h, func(ctx context.Context, a *plannedShard) attemptResult[*batchResponses[T]] {
 				responses := &batchResponses[T]{values: make([]*T, 0, len(a.plan.WorkNodes))}

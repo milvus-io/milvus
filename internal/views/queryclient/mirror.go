@@ -15,7 +15,7 @@ type (
 
 // raceMirror publishes the first successful branch. Only the optional target
 // may outlive the foreground request, bounded by the timeout supplied by SN.
-func raceMirror[T any](ctx context.Context, source *plannedShard,
+func raceMirror[T any](ctx, clientCtx context.Context, source *plannedShard,
 	run func(context.Context, *plannedShard, *batchResponses[T]) error,
 ) attemptResult[*batchResponses[T]] {
 	mirror := source.mirror
@@ -30,6 +30,22 @@ func raceMirror[T any](ctx context.Context, source *plannedShard,
 	primaryCtx, cancelPrimary := context.WithCancel(ctx)
 	defer cancelPrimary()
 	mirrorCtx, cancelMirror := context.WithCancel(context.WithoutCancel(ctx))
+	var stopClientCancel func() bool
+	if clientCtx != nil {
+		stopClientCancel = context.AfterFunc(clientCtx, cancelMirror)
+	}
+	cleanup := func() {
+		if stopClientCancel != nil {
+			stopClientCancel()
+		}
+		cancelMirror()
+	}
+	detached := false
+	defer func() {
+		if !detached {
+			cleanup()
+		}
+	}()
 	// A filter RPC can still be in flight when the source wins. Subsequent
 	// fanouts then run as background work without the old admission budget.
 	var foreground atomic.Pointer[time.Time]
@@ -57,11 +73,9 @@ func raceMirror[T any](ctx context.Context, source *plannedShard,
 	for remaining := 2; remaining > 0; remaining-- {
 		select {
 		case <-ctx.Done():
-			cancelMirror()
 			return attemptResult[*batchResponses[T]]{plan: source.plan, err: ctx.Err()}
 		case completed := <-done:
 			if err := ctx.Err(); err != nil {
-				cancelMirror()
 				completed.result.err = err
 				return completed.result
 			}
@@ -74,25 +88,22 @@ func raceMirror[T any](ctx context.Context, source *plannedShard,
 				continue
 			}
 			if completed.mirror {
-				cancelMirror()
 				return completed.result
 			}
 			buffer.discard()
 			if remaining == 2 && timeout > 0 {
+				detached = true
 				foreground.Store(nil)
 				deadline := time.AfterFunc(timeout, cancelMirror)
 				go func() {
 					<-done
 					deadline.Stop()
-					cancelMirror()
+					cleanup()
 				}()
-			} else {
-				cancelMirror()
 			}
 			return completed.result
 		}
 	}
-	cancelMirror()
 	if isOverloadErr(primary.err) && !isOverloadErr(mirrorRes.err) && retryableQueryError(mirrorRes.err) {
 		return mirrorRes
 	}

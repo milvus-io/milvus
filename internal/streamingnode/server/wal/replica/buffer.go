@@ -65,7 +65,8 @@ type Buffer struct {
 	disk                       diskSpillStore
 	l1From                     uint64
 	maxBytes, memoryBytes      int64
-	queryThrough               uint64 // Previously proven coverage survives replacement of the empty suffix.
+	queryThrough               uint64 // Same-term coverage survives replacement of the empty suffix.
+	emptyTerm                  int64
 	emptyAfter, emptyThrough   uint64
 	tail                       []message.ImmutableMessage
 	closed                     bool
@@ -114,11 +115,19 @@ func (b *Buffer) Through() uint64 {
 }
 
 // ObserveEmptyRange records a writer's proof that (after, through] is empty.
-// The scanner must still deliver every effect up to and including after.
-func (b *Buffer) ObserveEmptyRange(after, through uint64) {
+// Even a snapshot without a proof fences coverage from an older writer.
+func (b *Buffer) ObserveEmptyRange(term int64, after, through uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed || through == 0 || through < b.emptyThrough || (through == b.emptyThrough && after <= b.emptyAfter) {
+	if b.closed || term < b.emptyTerm {
+		return
+	}
+	if term > b.emptyTerm {
+		b.emptyTerm = term
+		b.emptyAfter, b.emptyThrough = 0, 0
+		b.queryThrough = b.through
+	}
+	if through == 0 || through < b.emptyThrough || (through == b.emptyThrough && after <= b.emptyAfter) {
 		return
 	}
 	b.emptyAfter, b.emptyThrough = after, through
@@ -155,7 +164,14 @@ func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 		batch = batch[1:]
 	}
 	for _, msg := range batch {
-		if msg.TimeTick() > b.through {
+		if tick := msg.TimeTick(); tick > b.through {
+			// A record can contradict either the latest suffix or an earlier
+			// proof retained while waiting to reach the next lower bound.
+			if (b.queryThrough > b.through && (msg.MessageType() == message.MessageTypeRecoveryBarrier || tick <= b.queryThrough)) ||
+				(tick > b.emptyAfter && tick <= b.emptyThrough) {
+				b.emptyAfter, b.emptyThrough = 0, 0
+				b.queryThrough = b.through
+			}
 			b.tail = append(b.tail, msg)
 			b.memoryBytes += messageBytes(msg)
 		}

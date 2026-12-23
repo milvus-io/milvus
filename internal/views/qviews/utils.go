@@ -53,8 +53,8 @@ func NewShardIDFromQVMeta(meta *viewpb.QueryViewMeta) ShardID {
 // FromProtoShardID converts a proto ShardID to a domain ShardID.
 func FromProtoShardID(pb *viewpb.ShardID) ShardID {
 	return ShardID{
-		ReplicaID: pb.ReplicaId,
-		VChannel:  pb.Vchannel,
+		ReplicaID: pb.GetReplicaId(),
+		VChannel:  pb.GetVchannel(),
 	}
 }
 
@@ -233,8 +233,8 @@ func (qv QueryViewVersion) GTE(other QueryViewVersion) bool {
 // FromProtoQueryViewVersion converts a QueryViewVersion proto to a QueryViewVersion.
 func FromProtoQueryViewVersion(qvv *viewpb.QueryViewVersion) QueryViewVersion {
 	return QueryViewVersion{
-		DataVersion:  FromProtoDataVersion(qvv.DataVersion),
-		QueryVersion: qvv.QueryVersion,
+		DataVersion:  FromProtoDataVersion(qvv.GetDataVersion()),
+		QueryVersion: qvv.GetQueryVersion(),
 	}
 }
 

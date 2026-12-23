@@ -47,7 +47,7 @@ type Candidates struct {
 }
 
 // Rotation lives as long as the VChannel's replica group. Only the round-robin
-// policy advances it. Explicit shard lookups have no rotation.
+// policy advances it. Explicit shard lookups and retries have no rotation.
 type Rotation struct {
 	next atomic.Uint64
 }

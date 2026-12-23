@@ -95,6 +95,7 @@ func (b *QueryViewLB) Acquire(ctx context.Context, req RouteRequest, skipped map
 	shard := req.shard()
 	waitCtx := ctx
 	var cancel context.CancelFunc
+	rotate := req.rejectedViews == nil
 	for {
 		if waitCtx.Err() != nil {
 			if err := ctx.Err(); err != nil {
@@ -109,7 +110,12 @@ func (b *QueryViewLB) Acquire(ctx context.Context, req RouteRequest, skipped map
 		var waits []reflect.SelectCase
 		var recovering, excluded, retired bool
 		var staleSchema error
+		// Admission, recovery and pin retries share one round-robin turn.
+		if !rotate {
+			candidates.Rotation = nil
+		}
 		ids := b.policy.Order(req, candidates)
+		rotate = false
 		if req.rejectedViews != nil {
 			if i := slices.Index(ids, req.rejectedShard); i > 0 {
 				copy(ids[1:i+1], ids[:i])

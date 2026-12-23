@@ -132,11 +132,12 @@ func TestReplicaQueryMVCCBaseline(t *testing.T) {
 	observe(220, "", message.MessageTypeRecoveryBarrier)
 	check(220, 220)
 	pair, ok := cm.ReplicaSnapshot("historical", 0)
-	require.True(t, ok)
-	require.EqualValues(t, 220, pair.GrowingTimetick)
-	require.EqualValues(t, 220, pair.TransformingTimetick)
+	require.False(t, ok)
+	require.Nil(t, pair)
 	observe(225, "v", message.MessageTypeDropCollection)
 	cm.SeedReplica(230, nil)
+	require.Empty(t, cm.replica.dropped)
+	observe(240, "", message.MessageTypeRecoveryBarrier)
 	check(0, 0)
 }
 
@@ -165,4 +166,29 @@ func TestReplicaQueryMVCCTransactions(t *testing.T) {
 		require.EqualValues(t, 70, pair.GrowingTimetick)
 		require.Equal(t, transform, pair.TransformingTimetick)
 	}
+}
+
+func TestReplicaMembershipAndSeedPruning(t *testing.T) {
+	cm := NewReplicaQueryMVCCManager(1)
+	observe := func(tick uint64, vc string, kind message.MessageType) {
+		cm.ObserveReplica([]message.ImmutableMessage{createQueryTestMessage(t, tick, vc, kind, false, true).IntoImmutableMessage(nil)}, tick)
+	}
+	observe(2, "p_vcchan", message.MessageTypeCreateCollection)
+	require.Empty(t, cm.replica.created)
+	observe(3, "p_vcchan", message.MessageTypeDropCollection)
+	require.Empty(t, cm.replica.dropped)
+	observe(4, "dead", message.MessageTypeDropCollection)
+	observe(5, "dead", message.MessageTypeInsert)
+	barrier := message.NewMVCCBarrierMessageBuilderV2().WithAllVChannel().WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{"dead", "p_vcchan"}}).WithBody(&message.MVCCBarrierMessageBody{}).MustBuildMutable().WithTimeTick(6)
+	cm.ObserveReplica([]message.ImmutableMessage{barrier.IntoImmutableMessage(nil)}, 6)
+	require.Empty(t, cm.frontiers)
+	observe(7, "historical", message.MessageTypeInsert)
+	observe(8, "old", message.MessageTypeCreateCollection)
+	observe(9, "new", message.MessageTypeRestoreSnapshot)
+	cm.SeedReplica(8, nil)
+	require.Len(t, cm.frontiers, 1)
+	require.Equal(t, map[string]uint64{"new": 9}, cm.replica.created)
+	pair, ok := cm.ReplicaSnapshot("new", 0)
+	require.True(t, ok)
+	require.EqualValues(t, 9, pair.GrowingTimetick)
 }

@@ -4,6 +4,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
 // Confirm records the successful confirmation of a published ACK prefix.
@@ -53,14 +54,14 @@ func (cm *QueryMVCCManager) SnapshotAll() (uint64, map[string]*viewpb.QueryPlanM
 type replicaBaseline struct {
 	seedThrough         uint64
 	seed                map[string]*viewpb.QueryPlanMVCC
-	created             map[string]bool
+	created             map[string]uint64
 	dropped             map[string]uint64
 	recovery, transform uint64
 }
 
 func NewReplicaQueryMVCCManager(checkpoint uint64) *QueryMVCCManager {
 	cm := NewQueryMVCCManager(checkpoint)
-	cm.replica = &replicaBaseline{seedThrough: checkpoint, created: make(map[string]bool), dropped: make(map[string]uint64)}
+	cm.replica = &replicaBaseline{seedThrough: checkpoint, created: make(map[string]uint64), dropped: make(map[string]uint64)}
 	return cm
 }
 
@@ -96,6 +97,14 @@ func (cm *QueryMVCCManager) SeedReplica(through uint64, seed map[string]*viewpb.
 		seed = make(map[string]*viewpb.QueryPlanMVCC)
 	}
 	r.seedThrough, r.seed = through, seed
+	// A complete seed supersedes local membership up to its prefix. Keep
+	// channels created later when the scanner is ahead of the writer snapshot.
+	for vc := range cm.frontiers {
+		if seed[vc] == nil && r.created[vc] <= through {
+			delete(cm.frontiers, vc)
+			delete(r.created, vc)
+		}
+	}
 	for vc, tick := range r.dropped {
 		if through >= tick && seed[vc] == nil {
 			delete(r.dropped, vc)
@@ -121,17 +130,25 @@ func (cm *QueryMVCCManager) ObserveReplica(batch []message.ImmutableMessage, thr
 			msg = message.AsImmutableTxnMessage(msg).Commit()
 		case message.MessageTypeMVCCBarrier:
 			for _, vc := range message.MustAsImmutableMVCCBarrierMessageV2(msg).Header().GetVchannels() {
-				cm.frontiers[vc] = QueryVChannelMVCC{GrowingTimetick: tick, TransformingTimetick: tick}
+				if vc != "" && !funcutil.IsControlChannel(vc) && r.dropped[vc] == 0 {
+					cm.frontiers[vc] = QueryVChannelMVCC{GrowingTimetick: tick, TransformingTimetick: tick}
+				}
 			}
 			continue
 		case message.MessageTypeRecoveryBarrier:
 			r.recovery = tick
-		case message.MessageTypeCreateCollection, message.MessageTypeRestoreSnapshot:
-			r.created[msg.VChannel()] = true
-			delete(r.dropped, msg.VChannel())
-		case message.MessageTypeDropCollection:
-			delete(r.created, msg.VChannel())
-			r.dropped[msg.VChannel()] = tick
+		case message.MessageTypeCreateCollection, message.MessageTypeRestoreSnapshot, message.MessageTypeDropCollection:
+			vc := msg.VChannel()
+			if vc == "" || msg.IsPChannelLevel() || funcutil.IsControlChannel(vc) {
+				continue
+			}
+			if msg.MessageType() == message.MessageTypeDropCollection {
+				delete(r.created, vc)
+				r.dropped[vc] = tick
+			} else {
+				r.created[vc] = tick
+				delete(r.dropped, vc)
+			}
 		}
 		// Global barriers also apply to historical channels not yet seen
 		// locally. The ordinary per-message classification is shared with RW.
@@ -151,8 +168,8 @@ func (cm *QueryMVCCManager) ReplicaSnapshot(vc string, barrier uint64) (*viewpb.
 	r := cm.replica
 	seed := r.seed[vc]
 	// A newer complete writer snapshot also confirms which channels were dropped.
-	recovered := r.recovery > 0 && (r.seed == nil || r.recovery > r.seedThrough)
-	if r.dropped[vc] != 0 || (!r.created[vc] && !recovered && seed == nil) {
+	recovered := r.recovery > 0 && r.seed == nil
+	if r.dropped[vc] != 0 || (r.created[vc] == 0 && !recovered && seed == nil) {
 		return nil, false
 	}
 	local := cm.frontiers[vc]

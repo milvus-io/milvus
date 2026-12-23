@@ -37,8 +37,7 @@ type QueryMVCCManager struct {
 	through         uint64
 	throughNotifier syncutil.WatermarkNotifier
 
-	// Publish precedes the confirmation append. Only completed confirmations
-	// can certify an empty suffix for a reader of the physical WAL.
+	// Only confirmations delivered to the WAB can certify an empty suffix.
 	persistedThrough uint64
 	confirmedThrough uint64
 	onEmptyRange     func(after, through uint64)
@@ -104,7 +103,7 @@ func (cm *QueryMVCCManager) Snapshot(channel string, minimum uint64) (QueryVChan
 
 // SnapshotAt returns execution frontiers equivalent to the fixed timestamp,
 // only after the complete published prefix covers it. Publication precedes
-// confirmation delivery; the caller acquires its View before sampling.
+// WAB delivery; the caller acquires its View before sampling.
 // If a frontier is below timestamp, the covered interval contains no relevant
 // events for that frontier. Otherwise timestamp excludes all later events.
 // A ready zero pair still denotes an absent channel, as with Snapshot.
@@ -139,10 +138,8 @@ func (cm *QueryMVCCManager) WaitSnapshot(ctx context.Context, channel string, mi
 	return snapshot, nil
 }
 
-// Publish consumes a complete successful ACK prefix before its confirmation is
-// appended to WAL/WAB. The data is already durable; execution still waits for
-// consumer visibility. Retained ACKs may be supplied again after an append-entry
-// cancellation, so messages covered by the previous prefix are not reapplied.
+// Publish consumes a complete ACK prefix after the confirmation append succeeds
+// and before WAB delivery. Execution still waits for consumer visibility.
 func (cm *QueryMVCCManager) Publish(messages iter.Seq2[message.ImmutableMessage, bool], through uint64, barrierChannels []string) {
 	cm.mu.Lock()
 	if messages != nil {
@@ -192,6 +189,9 @@ func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly
 	}
 	if kind == message.MessageTypeDropCollection {
 		delete(cm.frontiers, channel)
+		return
+	}
+	if cm.replica != nil && cm.replica.dropped[channel] != 0 {
 		return
 	}
 	current, live := cm.frontiers[channel]

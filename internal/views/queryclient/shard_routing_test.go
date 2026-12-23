@@ -312,3 +312,28 @@ func TestPickerChangesDuringPlanning(t *testing.T) {
 	require.Equal(t, 2, plans)
 	require.Equal(t, 1, dispatch.Times())
 }
+
+func TestShardRoutingStalePlanRetriesImmediately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newShardViewQueryClient(1, &fakeQueryPlanClient{}, &fakeViewQueryServiceClient{})
+		defer client.Close()
+		calls := 0
+		defer mockey.Mock((*fakeQueryPlanClient).GetQueryPlan).To(func(_ *fakeQueryPlanClient, _ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			calls++
+			id := qviews.ShardID{ReplicaID: int64(calls), VChannel: vc}
+			plan := newTestSearchQueryPlan(id, &viewpb.QueryPlanMVCC{})
+			if calls == 1 {
+				key := qviews.QueryViewKey{ShardID: id, QueryViewVersion: qviews.FromProtoQueryViewVersion(plan.Version)}
+				client.breaker.observe(t.Context(), qviews.NewQueryNode(11), key, time.Now(), viewerror.NewViewNotFound("retired"))
+			} else {
+				require.Len(t, req.GetRoutingConstraints().GetExcludedQueryViews(), 1)
+			}
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+		}).Build().UnPatch()
+		start := time.Now()
+		_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: &internalpb.SearchRequest{}, Reducer: fakeSearchResultReducer{}})
+		require.NoError(t, err)
+		require.Equal(t, 2, calls)
+		require.Zero(t, time.Since(start))
+	})
+}

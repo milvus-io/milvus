@@ -25,7 +25,7 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 		for _, scoped := range []bool{false, true} {
 			for _, stopped := range []bool{false, true} {
 				t.Run(fmt.Sprintf("persisted=%v/scoped=%v/stopped=%v", persisted, scoped, stopped), func(t *testing.T) {
-					mockey.PatchConvey("query targets precede WAL and WAB confirmation delivery", t, func() {
+					mockey.PatchConvey("query targets follow WAL success and precede WAB delivery", t, func() {
 						cm := mvcc.NewMVCCManager(100)
 						cm.ApplyRecoveryBarrier("v", 100)
 						id := walimplstest.NewTestMessageID(1)
@@ -65,7 +65,8 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 						ctx, cancel := context.WithCancel(t.Context())
 						defer cancel()
 						err := operator.sendTsMsgToWAL(ctx, 200, id, persisted, func(context.Context, message.MutableMessage) (message.MessageID, error) {
-							checkPublication()
+							_, published := cm.QueryMVCC().Snapshot("v", 200)
+							require.False(t, published)
 							after, through := cm.QueryMVCC().EmptyRange()
 							require.EqualValues(t, 100, after)
 							require.EqualValues(t, 100, through)
@@ -86,6 +87,30 @@ func TestQueryMVCCPublishesBeforeConfirmationDelivery(t *testing.T) {
 							require.Zero(t, appended.Times())
 							require.Zero(t, operator.lastPublishedTick, "scoped requests must not complete before delivery")
 							require.Equal(t, persisted, !operator.ackDetails.Empty())
+							prefix, frontiers := cm.QueryMVCC().SnapshotAll()
+							require.EqualValues(t, 100, prefix)
+							require.EqualValues(t, 100, frontiers["v"].GetGrowingTimetick())
+							require.EqualValues(t, 100, frontiers["v"].GetTransformingTimetick())
+							appended.UnPatch()
+							operator.queryBarriers = nil
+							// Retry retained data without the failed scoped barrier, then go idle.
+							appendOK := func(context.Context, message.MutableMessage) (message.MessageID, error) { return id, nil }
+							if persisted {
+								require.NoError(t, operator.sendTsMsgToWAL(t.Context(), 210, id, true, appendOK))
+							}
+							require.NoError(t, operator.sendTsMsgToWAL(t.Context(), 220, id, false, appendOK))
+							after, through = cm.QueryMVCC().EmptyRange()
+							require.EqualValues(t, 220, through)
+							got, ready := cm.QueryMVCC().Snapshot("v", 220)
+							require.True(t, ready)
+							require.EqualValues(t, 100, got.GrowingTimetick)
+							if persisted {
+								require.EqualValues(t, 210, after)
+								require.EqualValues(t, 150, got.TransformingTimetick)
+							} else {
+								require.EqualValues(t, 100, after)
+								require.EqualValues(t, 100, got.TransformingTimetick)
+							}
 						} else {
 							require.NoError(t, err)
 							require.EqualValues(t, 200, through)

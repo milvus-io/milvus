@@ -114,7 +114,7 @@ func TestROQueryPlanLiveTransformVisibility(t *testing.T) {
 	writer.Confirm(500, false)
 	idle, err := sub.Next(ctx)
 	require.NoError(t, err)
-	ro.replicaBuffer.ObserveEmptyRange(idle.EmptyAfter, idle.EmptyThrough)
+	ro.replicaBuffer.ObserveEmptyRange(1, idle.EmptyAfter, idle.EmptyThrough)
 	pair, err := ro.resolveQueryPlanMVCC(ctx, &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 400}}, replicaVC)
 	require.NoError(t, err)
 	require.EqualValues(t, 120, pair.GrowingTimetick)
@@ -139,8 +139,8 @@ func TestROQueryPlanIdleRange(t *testing.T) {
 	sub, snapshot, err := pub.Subscribe(42)
 	require.NoError(t, err)
 	defer sub.Close()
-	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, _ func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
-		if err := apply(ctx, snapshot, true); err != nil {
+	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, int64, *streamingpb.WALReplicaState, bool) error, _ func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
+		if err := apply(ctx, 1, snapshot, true); err != nil {
 			t.Error(err)
 			return
 		}
@@ -149,7 +149,7 @@ func TestROQueryPlanIdleRange(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		if err := apply(ctx, change, false); err != nil {
+		if err := apply(ctx, 1, change, false); err != nil {
 			t.Error(err)
 		}
 	}).Build().UnPatch()
@@ -466,20 +466,20 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	reader.readQueries = vchannel.NewReplicaQueries(reader.availableCtx, "p", reader.replicaBuffer, 100)
 	defer reader.readQueries.Close()
 	reader.follower = newFollower("p", reader.readViews, nil)
-	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
+	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, int64, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
 		state := &streamingpb.WALReplicaState{
 			Checkpoint:  &streamingpb.WALCheckpoint{MessageId: walimplstest.NewTestMessageID(100).IntoProto(), TimeTick: 100},
 			MvccThrough: 200, VchannelMvcc: map[string]*viewpb.QueryPlanMVCC{replicaVC: {GrowingTimetick: 95, TransformingTimetick: 80}},
 			EmptyAfter: 100, EmptyThrough: 200,
 		}
-		if err := apply(ctx, state, true); err != nil {
+		if err := apply(ctx, 1, state, true); err != nil {
 			t.Error(err)
 			return
 		}
-		// A reconnect to an older writer can refresh the seed without
+		// A same-term reconnect can refresh the seed without
 		// extending the previously confirmed interval.
 		legacy := &streamingpb.WALReplicaState{MvccThrough: 220, VchannelMvcc: state.VchannelMvcc}
-		if err := apply(ctx, legacy, true); err != nil {
+		if err := apply(ctx, 1, legacy, true); err != nil {
 			t.Error(err)
 			return
 		}
@@ -496,11 +496,11 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 			MvccThrough: 300, VchannelMvcc: map[string]*viewpb.QueryPlanMVCC{replicaVC: {GrowingTimetick: 250, TransformingTimetick: 250}},
 			EmptyAfter: 250, EmptyThrough: 300,
 		}
-		if err := apply(ctx, next, true); err != nil {
+		if err := apply(ctx, 2, next, true); err != nil {
 			t.Error(err)
 			return
 		}
-		if err := apply(ctx, &streamingpb.WALReplicaState{}, false); err != nil {
+		if err := apply(ctx, 2, &streamingpb.WALReplicaState{}, false); err != nil {
 			t.Error(err)
 			return
 		}
@@ -517,8 +517,8 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	require.True(t, ok)
 	require.EqualValues(t, 100, pair.GrowingTimetick)
 	require.EqualValues(t, 100, pair.TransformingTimetick)
-	// The prior proof still covers 200, even though the new barrier is unscanned.
-	require.EqualValues(t, 200, reader.replicaBuffer.QueryThrough())
+	// The higher term fences the old proof until the scanner reaches its barrier.
+	require.EqualValues(t, 100, reader.replicaBuffer.QueryThrough())
 	barrier := message.NewRecoveryBarrierMessageBuilderV2().
 		WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).
 		WithAllVChannel().MustBuildMutable().WithTimeTick(250).IntoImmutableMessage(walimplstest.NewTestMessageID(250))

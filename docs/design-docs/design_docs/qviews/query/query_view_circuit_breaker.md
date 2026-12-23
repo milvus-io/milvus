@@ -77,7 +77,10 @@ RPC observations beyond their exclusion lifetime are discarded.
 An all-excluded hedge leaves the primary running. An all-excluded overload
 failover returns the original overload. Ordinary all-excluded admission
 waits poll at most once per second to notice newly
-published Views, and wake early on picker or breaker changes. A five-second per-call total
+published Views, and wake early on picker changes or the earliest relevant exclusion expiry.
+Adding an exclusion never wakes an admission wait. New node exclusions and
+new View exclusions for this VChannel trigger a plan recheck. A locally
+rejected stale plan retries immediately. A five-second per-call total
 wait budget and the caller context bound these waits; they do not consume the
 normal execution-attempt budget. No load-info request is issued for this error.
 

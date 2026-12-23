@@ -27,10 +27,11 @@ type Publisher struct {
 
 	// Confirm runs under the WAL append locks and must never wait for a
 	// catalog commit under mu. Only mu -> emptyMu nesting is permitted.
-	emptyMu      sync.Mutex
-	emptyAfter   uint64
-	emptyThrough uint64
-	emptyChanged chan struct{} // nil without subscribers
+	emptyMu        sync.Mutex
+	emptyConfirmed bool
+	emptyAfter     uint64
+	emptyThrough   uint64
+	emptyChanged   chan struct{} // nil without subscribers
 
 	mu            sync.Mutex
 	viewRevision  uint64
@@ -67,7 +68,7 @@ func (p *Publisher) notifyLocked() { close(p.changed); p.changed = make(chan str
 func (p *Publisher) PublishEmptyRange(after, through uint64) {
 	p.emptyMu.Lock()
 	defer p.emptyMu.Unlock()
-	if p.emptyChanged == nil || (through <= p.emptyThrough && after <= p.emptyAfter) {
+	if !p.emptyConfirmed || p.emptyChanged == nil || (through <= p.emptyThrough && after <= p.emptyAfter) {
 		return
 	}
 	p.emptyAfter, p.emptyThrough = after, through
@@ -171,7 +172,7 @@ func (s *Subscription) diffLocked() (*streamingpb.WALReplicaState, <-chan struct
 	// Sample the revision with its interval to avoid losing a wakeup.
 	p.emptyMu.Lock()
 	emptyChanged := p.emptyChanged
-	if s.sentEmptyAfter != p.emptyAfter || s.sentEmptyThrough != p.emptyThrough {
+	if p.emptyConfirmed && p.emptyThrough != 0 && (s.sentEmptyAfter != p.emptyAfter || s.sentEmptyThrough != p.emptyThrough) {
 		change.EmptyAfter, change.EmptyThrough = p.emptyAfter, p.emptyThrough
 		s.sentEmptyAfter, s.sentEmptyThrough = p.emptyAfter, p.emptyThrough
 	}
@@ -351,6 +352,16 @@ func (p *Publisher) SetMembers(topology *streamingpb.WALReplicaTopology, confirm
 	}
 	if confirmed && (!p.confirmed || topology.GetRevision() != p.topology.GetRevision()) {
 		p.notifyCleanupLocked()
+	}
+	p.emptyMu.Lock()
+	p.emptyConfirmed = confirmed
+	if !confirmed {
+		p.emptyAfter, p.emptyThrough = 0, 0
+	}
+	p.emptyMu.Unlock()
+	if confirmed && !p.confirmed && len(p.subscriptions) > 0 && p.queryMVCC != nil {
+		// Confirm drops the manager lock before calling PublishEmptyRange.
+		p.PublishEmptyRange(p.queryMVCC.EmptyRange())
 	}
 	p.topology = topology
 	p.confirmed = confirmed

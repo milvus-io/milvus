@@ -57,7 +57,7 @@ the corresponding request is planned/executed against the selected resources.
 
 `QueryMVCCManager` owns one executable frontier map, the complete published
 prefix position, and pending freshness bounds. Successful append callbacks only
-raise the pending bounds. Before appending the confirmation to WAL and WAB, the
+raise the pending bounds. After the confirmation append succeeds and before WAB delivery, the
 serialized sync operator applies successful ACK messages in TimeTick order and
 atomically publishes both frontiers with the complete ACK-prefix position. A pair
 is never assembled from append-time maxima sampled at different stages.
@@ -101,7 +101,9 @@ The writer's initial watch frame and checkpoint updates carry one atomic
 `(mvcc_through, vchannel_mvcc)` snapshot. For each frontier F, the RO uses
 `max(min(seed.F, P), local.F)`. This covers history before the scanner's
 checkpoint and the local suffix, including when the writer is ahead. Local
-CreateCollection, RestoreSnapshot or RecoveryBarrier establishes a baseline.
+CreateCollection or RestoreSnapshot establishes a baseline. A RecoveryBarrier
+can establish membership only without a complete seed. A complete seed prunes
+absent channels except those created after its prefix.
 A later local DropCollection invalidates the channel even if an older seed arrives
 late. Without a proven baseline, including during rolling upgrades, the RO returns
 `NotPrimary` so Proxy can try the writer.

@@ -65,7 +65,8 @@ Session, Eventually, Customized, fixed barriers and explicit MVCC pairs, the
 handler rotates through the sorted healthy WAL replicas of each PChannel.
 With one RW and K ROs each receives 1/(K+1) of initial calls. Local picker
 readiness filters unavailable SNs when any are ready. During cold startup the
-handler can retry the full set under the normal assignment watch and backoff.
+handler can retry the full set. Assignment and picker revisions captured
+before dispatch can both interrupt the retry backoff.
 
 An unavailable connection, shutdown or lost ownership moves planning to the
 next physical WAL in the snapshot. Only permanent writer failures can trigger
@@ -133,7 +134,7 @@ A target win cancels the source. A source win clears the target's buffered
 responses and discards later results. The target can finish in the
 background for the `mirror.warmup_timeout_ms` supplied by
 SN from `mirroringLinear.timeout` (default 5s, measured from the win). A non-positive timeout cancels the target at once.
-Caller cancellation during the race cancels both. A failed branch waits for
+Client shutdown also cancels detached warmup. Caller cancellation during the race cancels both. A failed branch waits for
 its sibling, and existing shard retry rules apply when both fail. Retry
 planning sets `bypass_handoff`. Proxy executes only primary for unknown mirror modes or known missing target workers.
 
@@ -275,7 +276,7 @@ are TTL exclusions, without probes. Local picker absence alone does not confirm
 session deletion. Every retry carries a fresh bounded exclusion snapshot to SN;
 retained requery observes results but never substitutes a new plan.
 ALL_CANDIDATES_EXCLUDED does not trigger load-info/AutoLoad. Ordinary admission retries
-poll at most once per second, wake on picker or breaker transitions, and have a separate
+poll at most once per second, wake on picker changes or relevant TTL expiry, and have a separate
 five-second total wait budget in addition to the caller deadline.
 See [circuit breaker](query_view_circuit_breaker.md).
 

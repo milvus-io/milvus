@@ -212,9 +212,18 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 		})
 	}
 
-	// ACKed data already forms a complete durable prefix. Publish its query
-	// targets before the confirmation can reach any WAL/WAB consumer and
-	// expose a newer View. Queries still wait for runtime data visibility.
+	// Append it to wal.
+	msgID, err := appender(ctx, msg)
+	if err != nil {
+		return errors.Wrapf(err,
+			"append time tick msg to wal failed, timestamp: %d, previous message counter: %d",
+			impl.ackDetails.LastAllAcknowledgedTimestamp(),
+			impl.ackDetails.Len(),
+		)
+	}
+
+	// A failed confirmation leaves the ACKs pending for the next sync.
+	// Publish the complete prefix before delivering it through the WAB.
 	query := impl.MVCCManager().QueryMVCC()
 	query.Publish(func(yield func(message.ImmutableMessage, bool) bool) {
 		impl.ackDetails.Range(func(detail *ack.AckDetail) bool {
@@ -225,16 +234,6 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 			return yield(detail.Message, insertOnly)
 		})
 	}, ts, channels)
-
-	// Append it to wal.
-	msgID, err := appender(ctx, msg)
-	if err != nil {
-		return errors.Wrapf(err,
-			"append time tick msg to wal failed, timestamp: %d, previous message counter: %d",
-			impl.ackDetails.LastAllAcknowledgedTimestamp(),
-			impl.ackDetails.Len(),
-		)
-	}
 
 	// metrics updates
 	impl.metrics.CountTimeTickSync(ts, persist)

@@ -37,7 +37,7 @@ not duplicated View metadata or segment topology.
 
 `QueryViewLB` lists shard identities and a membership notification through
 `CandidateStore`. Its default `RoundRobinPolicy` rotates the starting replica
-within the VChannel for UnknownReplicaID requests. An explicit shard lookup
+within the VChannel once per UnknownReplicaID request. Internal retries do not advance rotation. An explicit shard lookup
 leaves the rotation unchanged. A recovering replica must not hide a
 servable replica. When a matching UpRecovering entry requires waiting, state
 notifications from every candidate are observed, including a preparing replica

@@ -282,6 +282,7 @@ func raceHedge[T any](ctx context.Context, h *hedgeRound, run func(context.Conte
 	if cancelHedge != nil {
 		cancelHedge()
 	}
-	h.controller.completed(h.key, 0, false, *h.extraUsed, false)
+	sent := *h.extraUsed && ctx.Err() == nil && !isQueryInputError(failed.err)
+	h.controller.completed(h.key, 0, false, sent, false)
 	return failed
 }

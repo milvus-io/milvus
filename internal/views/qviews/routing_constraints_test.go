@@ -70,3 +70,18 @@ func TestReplicaExclusionsAreRequestLocal(t *testing.T) {
 	require.True(t, exclusions.ExcludesPlan(&viewpb.QueryPlan{ShardId: &viewpb.ShardID{Vchannel: "a", ReplicaId: 1}}))
 	require.False(t, NewQueryRoutingExclusions("a", constraints).ExcludesReplica(1))
 }
+
+func TestRoutingExclusionsIncompletePlans(t *testing.T) {
+	e := NewQueryRoutingExclusions("a", &viewpb.QueryRoutingConstraints{
+		ExcludedQueryNodeIds: []int64{7},
+		ExcludedQueryViews:   []*viewpb.QueryViewIdentity{{ReplicaId: 1, Version: &viewpb.QueryViewVersion{}}},
+	})
+	require.False(t, e.ExcludesPlan(nil))
+	require.Zero(t, FromProtoShardID(nil))
+	require.Zero(t, FromProtoQueryViewVersion(nil))
+	for _, p := range []*viewpb.QueryPlan{{Version: &viewpb.QueryViewVersion{}}, {ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: "a"}}} {
+		require.False(t, e.ExcludesPlan(p))
+		p.WorkNodes = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 7}}}}
+		require.True(t, e.ExcludesPlan(p))
+	}
+}

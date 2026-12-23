@@ -403,3 +403,31 @@ func TestEmptyRangeWakesSubscriberAndCloseReleasesWaiters(t *testing.T) {
 		}
 	})
 }
+
+func TestPublisherIdleRequiresConfirmedMembership(t *testing.T) {
+	p := NewPublisher(nil)
+	defer p.Close()
+	query := mvcc.NewQueryMVCCManager(100)
+	p.SetQueryMVCC(query)
+	topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}, {WalReplicaId: 3}}}
+	p.SetMembers(topology, true)
+	sub, first, err := p.Subscribe(2)
+	require.NoError(t, err)
+	require.EqualValues(t, 100, first.EmptyThrough)
+	p.SetMembers(topology, false)
+	query.Confirm(200, false)
+	_, snapshot, err := p.Subscribe(3)
+	require.NoError(t, err)
+	require.Zero(t, snapshot.EmptyThrough)
+	p.PublishCheckpoint(&streamingpb.WALCheckpoint{TimeTick: 100})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	change, err := sub.Next(ctx)
+	require.NoError(t, err)
+	require.Zero(t, change.EmptyThrough)
+	p.SetMembers(topology, true)
+	change, err = sub.Next(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 100, change.EmptyAfter)
+	require.EqualValues(t, 200, change.EmptyThrough)
+}

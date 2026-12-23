@@ -79,7 +79,11 @@ func TestWatchReportsFloorAcrossWriterReconnect(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		client.Follow(ctx, types.PChannelInfo{Name: "p", WALReplicaID: 2}, func(ctx context.Context, s *streamingpb.WALReplicaState, snapshot bool) error {
+		client.Follow(ctx, types.PChannelInfo{Name: "p", WALReplicaID: 2}, func(ctx context.Context, term int64, s *streamingpb.WALReplicaState, snapshot bool) error {
+			if term == 5 {
+				cancel()
+				return ctx.Err()
+			}
 			events := deltas
 			if snapshot {
 				events = snapshots
@@ -124,4 +128,11 @@ func TestWatchReportsFloorAcrossWriterReconnect(t *testing.T) {
 	require.Zero(t, r, "replacement stream needs its own floor")
 	floors <- 135
 	require.Eventually(t, func() bool { return at(135) }, 5*time.Second, time.Millisecond)
+	// The original stream stays open. Only session discovery announces the new term.
+	raw, err = json.Marshal(&sessionutil.SessionRaw{Address: listener.Addr().String(), Version: "3.0.0", ServerID: 1, WALReplicas: []*streamingpb.WALAdvertisement{{Pchannel: "p", WalReplicaId: 1, WriterTerm: proto.Int64(5)}}})
+	require.NoError(t, err)
+	_, err = etcd.Put(ctx, prefix+"1", string(raw))
+	require.NoError(t, err)
+	<-done
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
 }

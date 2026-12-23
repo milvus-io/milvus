@@ -138,3 +138,47 @@ func BenchmarkQueryViewCircuitBreakerHealthy(b *testing.B) {
 		}
 	})
 }
+
+func TestCircuitBreakerScopedStalenessAndWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{ViewExclusionTTL: 200 * time.Millisecond, SessionGoneTTL: 100 * time.Millisecond})
+		node := qviews.NewQueryNode(1)
+		exclude := func(vc string, version int64) {
+			b.observe(t.Context(), node, breakerTestKey(vc, 1, 1, version), time.Now(), viewerror.NewViewNotFound("missing"))
+		}
+		_, initial := beginBreakerTest(t, b, "a")
+		exclude("b", 1)
+		require.False(t, initial.stale())
+		exclude("a", 1)
+		require.True(t, initial.stale())
+		_, attempt := beginBreakerTest(t, b, "a")
+		start := time.Now()
+		time.AfterFunc(time.Millisecond, func() { exclude("b", 2) })
+		require.NoError(t, attempt.wait(t.Context()))
+		require.Equal(t, 200*time.Millisecond, time.Since(start))
+		require.False(t, attempt.stale())
+		time.Sleep(time.Millisecond)
+		_, clean := beginBreakerTest(t, b, "a")
+		require.Empty(t, b.viewAdded)
+		require.Empty(t, b.views)
+		start = time.Now()
+		time.AfterFunc(time.Millisecond, func() { exclude("a", 2) })
+		require.NoError(t, clean.wait(t.Context()))
+		require.Equal(t, time.Second, time.Since(start))
+		require.True(t, clean.stale())
+		_, beforeNode := beginBreakerTest(t, b, "b")
+		b.observe(t.Context(), node, qviews.QueryViewKey{}, time.Now(), &viewerror.NodeSessionUnavailable{Cause: picker.ErrSubConnNotExist, Gone: true})
+		require.True(t, beforeNode.stale())
+		_, gone := beginBreakerTest(t, b, "b")
+		start = time.Now()
+		require.NoError(t, gone.wait(t.Context()))
+		require.Equal(t, 100*time.Millisecond, time.Since(start))
+		changed := make(chan struct{})
+		_, current := b.begin(t.Context(), "a", nil, nil, nil, changed)
+		close(changed)
+		require.True(t, current.stale())
+		start = time.Now()
+		require.NoError(t, current.wait(t.Context()))
+		require.Zero(t, time.Since(start))
+	})
+}

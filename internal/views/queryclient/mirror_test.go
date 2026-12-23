@@ -345,7 +345,7 @@ func TestDualPlanFailureAfterPrimaryOverload(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := mirroredTestPlan(qviews.ShardID{ReplicaID: 1, VChannel: "channel"}, &viewpb.GetQueryPlanRequest{})
-			result := raceMirror(t.Context(), mirrorTestShard(resp), func(_ context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+			result := raceMirror(t.Context(), nil, mirrorTestShard(resp), func(_ context.Context, branch *plannedShard, _ *batchResponses[int]) error {
 				if branch.plan.Version.QueryVersion == 1 {
 					return primaryErr
 				}
@@ -565,7 +565,7 @@ func TestMirrorBackgroundFanoutDropsForegroundBudget(t *testing.T) {
 		filterStarted, finishFilter := make(chan struct{}), make(chan struct{})
 		ann := make(chan time.Time, 1)
 		client := &shardViewQueryClient{}
-		result := raceMirror(ctx, mirrorTestShard(resp), func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+		result := raceMirror(ctx, nil, mirrorTestShard(resp), func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
 			if branch.plan.Version.QueryVersion == 2 {
 				close(filterStarted)
 				<-finishFilter
@@ -727,4 +727,29 @@ func TestMirrorAndHedgeCompeteForOneExtraAttempt(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestMirrorDetachedWarmupStopsOnClientClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientCtx, closeClient := context.WithCancel(t.Context())
+		defer closeClient()
+		resp := mirroredTestPlan(qviews.ShardID{ReplicaID: 1, VChannel: "channel"}, &viewpb.GetQueryPlanRequest{})
+		resp.Mirror.WarmupTimeoutMs = 10000
+		started, stopped := make(chan struct{}), make(chan struct{})
+		result := raceMirror(t.Context(), clientCtx, mirrorTestShard(resp), func(ctx context.Context, branch *plannedShard, _ *batchResponses[int]) error {
+			if branch.plan.Version.QueryVersion == 2 {
+				close(started)
+				<-ctx.Done()
+				close(stopped)
+				return ctx.Err()
+			}
+			<-started
+			return nil
+		})
+		require.NoError(t, result.err)
+		start := time.Now()
+		closeClient()
+		<-stopped
+		require.Zero(t, time.Since(start))
+	})
 }
