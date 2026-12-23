@@ -60,7 +60,7 @@ check the SDK and internal headers separately.
   [index contracts](tests/index_contract_test.cpp) check the application API
   and exercise mixed index ownership.
 - `avocet_internal_test` links the recording backend and registration code.
-  The [shared tests](tests/internal) cover component dispatch, validity
+  The [shared tests](tests/internal) cover Arrow slices, component dispatch, validity
   encoding and bounded writes. The [inverted tests](tests/inverted) cover
   Arrow input, the writer, validity, load metadata, backend selection and
   query dispatch.

@@ -10,13 +10,115 @@
 #include "avocet/component.h"
 #include "capture.h"
 #include "common/EasyAssert.h"
-#include "inverted/arrow_input.h"
+#include "arrow_input.h"
 #include "inverted/build_serializer.h"
 #include "inverted/index_file.h"
 #include "row_validity.h"
 #include "scalar_key.h"
 
 namespace avocet::inverted {
+namespace {
+
+// Arrow validation itself may read offsets and validity bits. Check buffer
+// metadata first, including the fields of List<Struct<term, position>>.
+void
+CheckInputTree(const arrow::ArrayData& data, unsigned depth = 0) {
+    if (depth > 2 || data.dictionary)
+        throw milvus::SegcoreError(milvus::InvalidParameter,
+                                   "Unsupported Avocet Arrow input shape");
+    internal::CheckCpuBuffers(data);
+    for (const auto& child : data.child_data) {
+        if (!child)
+            throw milvus::SegcoreError(milvus::InvalidParameter,
+                                       "Missing Avocet Arrow child array");
+        CheckInputTree(*child, depth + 1);
+    }
+}
+
+template <typename List>
+void
+ValidateListRows(const List& rows,
+                 arrow::Type::type key_type,
+                 bool positions,
+                 milvus::OpContext* context) {
+    const auto [values, first] = internal::ValidateArrowList(rows, context);
+    if (!positions) {
+        internal::ValidateArrowValues(*values, key_type, context);
+        return;
+    }
+
+    if (values->type_id() != arrow::Type::STRUCT)
+        throw milvus::SegcoreError(
+            milvus::InvalidParameter,
+            "Avocet positions require a list of term/position structs");
+    const auto& tokens = static_cast<const arrow::StructArray&>(*values);
+    const auto& type = static_cast<const arrow::StructType&>(*tokens.type());
+    if (type.num_fields() != 2 || type.field(0)->name() != "term" ||
+        type.field(1)->name() != "position" ||
+        !internal::MatchesArrowType(type.field(0)->type()->id(),
+                                    arrow::Type::STRING) ||
+        type.field(1)->type()->id() != arrow::Type::UINT32)
+        throw milvus::SegcoreError(
+            milvus::InvalidParameter,
+            "Avocet tokens require term: utf8 and position: uint32");
+
+    internal::ValidateNullCount(tokens, context);
+    // StructArray::ValidateFull() recurses into unsliced fields. field() returns
+    // the field for the selected range, including the struct's own offset.
+    const auto& terms = *tokens.field(0);
+    const auto& position_values = *tokens.field(1);
+    internal::ValidateArrowValues(terms, arrow::Type::STRING, context);
+    internal::ValidateArrowValues(
+        position_values, arrow::Type::UINT32, context);
+    internal::CheckCancelled(context);
+    if (!tokens.data()->MayHaveNulls() && !terms.data()->MayHaveNulls() &&
+        !position_values.data()->MayHaveNulls())
+        return;
+
+    for (int64_t row = 0; row < rows.length(); ++row) {
+        if ((row & 4095) == 0)
+            internal::CheckCancelled(context);
+        if (rows.IsNull(row))
+            continue;
+        const int64_t begin = rows.value_offset(row) - first;
+        const int64_t end = rows.value_offset(row + 1) - first;
+        for (auto i = begin; i < end; ++i) {
+            if ((i & 4095) == 0)
+                internal::CheckCancelled(context);
+            if (tokens.IsNull(i) || terms.IsNull(i) ||
+                position_values.IsNull(i))
+                throw milvus::SegcoreError(
+                    milvus::InvalidParameter,
+                    "Avocet positioned tokens must not contain nulls");
+        }
+    }
+}
+
+void
+ValidateRows(const arrow::Array& rows,
+             arrow::Type::type key_type,
+             bool positions,
+             milvus::OpContext* context) {
+    CheckInputTree(*rows.data());
+    if (rows.type_id() == arrow::Type::LIST)
+        ValidateListRows(static_cast<const arrow::ListArray&>(rows),
+                         key_type,
+                         positions,
+                         context);
+    else if (rows.type_id() == arrow::Type::LARGE_LIST)
+        ValidateListRows(static_cast<const arrow::LargeListArray&>(rows),
+                         key_type,
+                         positions,
+                         context);
+    else if (positions)
+        throw milvus::SegcoreError(
+            milvus::InvalidParameter,
+            "Avocet positions require a list of term/position structs");
+    else
+        internal::ValidateArrowValues(rows, key_type, context);
+}
+
+}  // namespace
 
 template <ScalarKey Key>
 Writer<Key>::Writer(const BuildConfig& config,
@@ -53,7 +155,8 @@ Writer<Key>::AddRows(const arrow::Array& rows,
             throw milvus::SegcoreError(
                 milvus::InvalidParameter,
                 "Avocet batch exceeds the declared document count");
-        ValidateRows(rows, ArrowKeyType<Key>(), with_positions_, context);
+        ValidateRows(
+            rows, internal::ArrowKeyType<Key>(), with_positions_, context);
         internal::CheckCancelled(context);
 
         // A backend may have appended only a prefix when it throws.

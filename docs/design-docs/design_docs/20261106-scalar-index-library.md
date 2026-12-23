@@ -271,8 +271,10 @@ Two examples illustrate the boundary.
 
 ## Failure boundaries
 
-The inverted writer [validates each Arrow batch](../../../internal/core/thirdparty/avocet/src/inverted/arrow_input.cpp)
-before dispatch. A validation failure leaves the writer usable. Once a backend
+The [inverted writer](../../../internal/core/thirdparty/avocet/src/inverted/writer.cpp)
+selects the accepted input shapes and validates token positions. It uses
+[shared Arrow checks](../../../internal/core/thirdparty/avocet/src/arrow_input.cpp)
+for buffer access, scalar values and list slices before dispatch. A validation failure leaves the writer usable. Once a backend
 starts appending, it can fail after accepting a prefix. Avocet invalidates
 the writer in that case so retrying a batch cannot duplicate rows.
 The host must replay all batches on a new writer.
