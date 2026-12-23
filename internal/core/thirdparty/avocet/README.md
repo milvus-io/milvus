@@ -12,8 +12,10 @@ decoding return `NotImplemented`.
 ## Using the library
 
 Link `avocet::avocet` and include [`avocet/inverted_index.h`](include/avocet/inverted_index.h).
-After `Finish`, use `WriteTo` to save the result or `IntoIndex` to query it
-immediately. To query a saved index, call `InvertedIndex<Key>::Open`.
+Create an `InvertedIndex<Key>::Writer`, append batches with `AddRows` and
+call `Finish` once. The writer keeps the finished build for `WriteTo`
+or transfers it to an index through `IntoIndex`.
+To query a saved index, call `InvertedIndex<Key>::Open`.
 Both paths give you an index that creates a searcher for each request.
 
 See [which headers to include](docs/api.md#which-headers-do-i-need) for

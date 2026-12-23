@@ -42,7 +42,7 @@ encryption. An `IIndexReaderBase` serves a query against a pinned version.
 | Milvus contract | Avocet state or operation | Lifetime |
 | --- | --- | --- |
 | [`IArtifactBuilder<Input>`](../../../src/index/contracts/build/IArtifactBuilder.h) | `InvertedIndexWriter<Utf8>` | One build |
-| [`storage::Artifact`](../../../src/storage/artifact/Artifact.h) | `BuildResult<Utf8>` | Through serialization and retries |
+| [`storage::Artifact`](../../../src/storage/artifact/Artifact.h) | Finished `InvertedIndexWriter<Utf8>` | Through serialization and retries |
 | [`IndexLoader`](../../../src/index/IndexLoader.h) | Index file and load config | One index construction |
 | [`IIndex`](../../../src/index/contracts/IIndex.h) | Cache slot for the shared Avocet index | One published version |
 | [`IIndexReaderBase`](../../../src/index/contracts/query/IIndexReaderBase.h) | Storage pin and `Searcher<Utf8>` on demand | One request |
@@ -93,7 +93,7 @@ following code shows the Avocet calls for the four rows in one batch.
 using Text = avocet::Utf8;
 using Inverted = avocet::InvertedIndex<Text>;
 
-avocet::Result<std::unique_ptr<avocet::BuildResult<Text>>>
+avocet::Result<std::unique_ptr<Inverted::Writer>>
 BuildTokens(const arrow::Array& tokens, avocet::Properties options,
             milvus::OpContext* ctx) {
     auto created = Inverted::Writer::Create(
@@ -107,13 +107,16 @@ BuildTokens(const arrow::Array& tokens, avocet::Properties options,
     auto added = writer->AddRows(tokens, ctx);
     if (!added)
         return folly::makeUnexpected(std::move(added).error());
-    return std::move(*writer).Finish(ctx);
+    auto finished = writer->Finish(ctx);
+    if (!finished)
+        return folly::makeUnexpected(std::move(finished).error());
+    return writer;
 }
 ```
 
 For multiple batches, create one writer with the total row count, call
 `AddRows` per batch and finish once. Move the returned
-`unique_ptr<BuildResult<Text>>` into the adapter that implements
+`unique_ptr<Inverted::Writer>` into the adapter that implements
 `storage::Artifact` and return the artifact to the session.
 It retains no borrowed field values. The adapter passes the build
 options through to Avocet. It does not assemble the dictionary, postings
@@ -126,7 +129,7 @@ even if the current build default changes.
 
 ## 2. Write one index file
 
-The Avocet artifact holds a `BuildResult<Text>`. At publication time the
+The Avocet artifact owns the finished writer. At publication time the
 Milvus adapter asks the collection service for a fresh file key. Only the
 resolved binary key reaches [WriteTo](api.md#writeto). The adapter keeps
 the wrapped key with the published version. This example follows a
@@ -148,7 +151,7 @@ struct Publication {
 };
 
 avocet::Result<Publication>
-WriteText(const avocet::BuildResultBase& built, milvus::OutputStream& raw,
+WriteText(const avocet::IndexWriterBase& writer, milvus::OutputStream& raw,
           const CPluginContext& collection, milvus::OpContext* ctx) {
     using namespace milvus::storage;
     auto plugin = PluginLoader::GetInstance().getCipherPlugin();
@@ -166,7 +169,7 @@ WriteText(const avocet::BuildResultBase& built, milvus::OutputStream& raw,
     auto reference = EncodeKeyMetadata(collection.ez_id,
                                        collection.collection_id,
                                        std::move(wrapped));
-    auto saved = built.WriteTo(raw, ctx, key->get());
+    auto saved = writer.WriteTo(raw, ctx, key->get());
     if (!saved)
         return folly::makeUnexpected(std::move(saved).error());
     return Publication{std::move(*saved), std::move(reference)};

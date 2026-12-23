@@ -13,28 +13,23 @@ Existing Milvus index selection and Tantivy readers are unchanged.
 
 ## Index families and backend selection
 
-The host chooses a family by calling its writer or `Open` function. Within
+The host chooses a family through its writer factory or `Open` function. Within
 the inverted family, `inverted_backend` selects a registered implementation
 for the key type. Avocet has no registry of index families.
 
 ```text
-Shared interface        Inverted family                   Backend supplies
-──────────────────      ─────────────────────────────     ───────────────────
-IndexWriter<Key>  ◄──── InvertedIndexWriter<Key> ◄─────── row encoder
-BuildResult<Key>  ◄──── inverted::BuildResult<Key> ◄───── encoded components
-Index<Key>        ◄──── InvertedIndex<Key> ◄───────────── immutable readers
-Searcher<Key>     ◄──── InvertedSearcher<Key> ◄────────── request executor
+Shared interface        Inverted family                 Implementation
+──────────────────      ───────────────────────────     ──────────────────
+IndexWriter<Key>  ◄──── InvertedIndexWriter<Key> ◄───── inverted::Writer<Key>
+Index<Key>        ◄──── InvertedIndex<Key> ◄─────────── backend index
+Searcher<Key>     ◄──── InvertedSearcher<Key> ◄──────── backend searcher
 ```
 
-Arrows point to base classes. Each row represents one object. For example,
-the request executor is an `InvertedSearcher<Key>` and can be used through
-`Searcher<Key>`. The index has no separate forwarding object.
-
-Application types live in `avocet`. Shared implementation helpers live in
-`avocet::internal`, and each index family keeps its implementation in its own
-namespace. Applications receive an `avocet::BuildResult<Key>` from `Finish`.
-The inverted family implements that interface in `avocet::inverted::BuildResult<Key>`
-and uses `avocet::internal::RowValidity` to track valid rows.
+Arrows point to base classes. The public API lives in `avocet`. Shared
+implementation helpers live in `avocet::internal`, and each index family
+keeps its implementation in its own namespace. The inverted writer owns
+the backend's row encoder until `Finish` and the encoded components
+afterwards. The writer tracks row validity with `internal::RowValidity`.
 
 The library handles [backend registration](#internal-inverted-backends).
 A caller selects an available implementation by ID. Within the inverted
@@ -51,17 +46,19 @@ selects a compatible combination of readers and writers.
 Arrow batches
       │ AddRows
       ▼
-IndexWriter<Key> ─── Finish ──► BuildResult<Key> ── IntoIndex ──┐
-                                       │                        │
-                               WriteTo(stream, ctx, key)        │
-                                       ▼                        ▼
-                          file + properties ── Open ──► shared Index<Key>
-                                                                │ CreateSearcher
-                                                                ▼
-                                                request-local Searcher<Key>
-                                                                │ Search
-                                                                ▼
-                                                   caller bitmap or hit count
+IndexWriter<Key>
+      │ Finish
+      ▼
+Finished writer ────────────── IntoIndex ──────┐
+      │ WriteTo                                │
+      ▼                                        ▼
+file + properties ──────────── Open ───► shared Index<Key>
+                                               │ CreateSearcher
+                                               ▼
+                                      request-local Searcher<Key>
+                                               │ Search
+                                               ▼
+                                      caller bitmap or hit count
 ```
 
 ### Who creates the writer?
@@ -73,13 +70,13 @@ as an `IndexWriter<int64_t>&`. The key type stays fixed through
 `Finish`, `IntoIndex` and `Search`.
 
 If the host receives a family name at runtime, it dispatches to the
-corresponding writer or `Open` function. For example, an n-gram adapter can pass
+corresponding writer factory or `Open` function. For example, an n-gram adapter can pass
 `index_type=NGRAM` through to an inverted writer. Only `inverted_backend`
 selects the backend within that family.
 
 ### How do I get a searchable index?
 
-- **After building**, `std::move(*built).IntoIndex(ctx)` transfers the
+- **After building**, `std::move(*writer).IntoIndex(ctx)` transfers the
   completed build to a shared `Index<Key>`. It needs no file round trip.
 - **From a saved file**, `InvertedIndex<Key>::Open(source, config, ctx)`
   returns a shared `InvertedIndex<Key>`. Use `OpenAsync` to await the read.
@@ -94,17 +91,16 @@ returned pointer directly to code that only needs the shared interface.
 In this revision the file codec used by `WriteTo` and `Open` returns
 `NotImplemented`.
 
-### Why keep a build result?
+### Who owns the completed build?
 
-A storage worker needs an index file and a load estimate. It can use
-`const BuildResultBase&` without knowing the key type. A caller that also
-needs immediate search can write the file, then consume the same
-`BuildResult<Key>` with `IntoIndex`. A caller that only needs search can
-skip serialization entirely.
+`writer->Finish(ctx)` returns `Result<void>`. On success the writer releases
+the backend encoder and keeps the finished payload. A storage worker can
+borrow `const IndexWriterBase&` and call `WriteTo` without knowing the key
+type. If a write fails, discard its output and retry on a fresh stream
+without analyzing or encoding the input rows again.
 
-The host publishes the file and its metadata together. If a write fails halfway
-through, the host discards the incomplete output and can write the same
-result again. Rebuilding from the input would repeat analysis and encoding.
+A caller can also consume the finished writer with `IntoIndex` for immediate
+search. If both operations are needed, complete the writes first.
 
 ### Why separate an index from a searcher?
 
@@ -129,25 +125,24 @@ hits with another filter or a visibility mask.
 ## Inheritance and ownership
 
 The [family header](../../../internal/core/thirdparty/avocet/include/avocet/inverted_index.h)
-associates four names with `InvertedIndex<Key>`.
+associates three names with `InvertedIndex<Key>`.
 
 | Name | Type | Lifetime |
 | --- | --- | --- |
-| `Writer` | `InvertedIndexWriter<Key>` | Exclusive, through `Finish` |
-| `BuildResult` | `avocet::BuildResult<Key>` | Exclusive, through writes and optional `IntoIndex` |
+| `Writer` | `InvertedIndexWriter<Key>` | Exclusive, through writes and optional `IntoIndex` |
 | `Searcher` | `InvertedSearcher<Key>` | Exclusive to a request, pins the index |
 | `Source` | `IndexFile` | Moved into open |
 
 The [C++20 contracts](../../../internal/core/thirdparty/avocet/include/avocet/index.h)
 are checked for each supported key. `IndexContract` checks public inheritance,
-the four names and the writer factory. `LoadableIndex` requires
+the three names and the writer factory. `LoadableIndex` requires
 `EstimateResources`, `Open` and `OpenAsync`. Both open methods accept the
 family's source and return the same concrete family type. Check both concepts
 when instantiating each supported key. The [application tests](../../../internal/core/thirdparty/avocet/tests/result_test.cpp)
 call both methods to catch missing definitions at link time.
 
-The shared methods `Finish`, `IntoIndex` and
-`CreateSearcher` return owning pointers to the common interfaces. This lets
+`IntoIndex` and `CreateSearcher` return owning pointers to the common
+interfaces. This lets
 one host pipeline use any family. `Caps()` describes what the open index
 supports, and `Supports(query)` evaluates the requirements of a particular
 query. A reader can report different capabilities for different artifacts,
@@ -182,13 +177,14 @@ The registry retains registered backends for the lifetime of the process.
 A backend must release request resources when the request finishes, since
 its destructor will not run at process exit.
 
-`CreateBuilder` and `Open` return the backend's concrete family objects.
-The family owns validation and the optional row bitmap. It moves the
-bitmap from writer to result to index and verifies the row count.
+`CreateBuilder` returns an internal row encoder. The [inverted writer](../../../internal/core/thirdparty/avocet/src/inverted/writer.h)
+validates batches and owns the optional row bitmap. It retains the bitmap
+across `Finish` and serialization retries, then checks the row count when
+transferring the bitmap to the index. `Open` accepts the same family formats.
 
 | Family class | Backend hooks |
 | --- | --- |
-| `InvertedIndexWriter` | `DoAddRows` appends validated rows. `DoFinish` produces the completed result. |
+| `inverted::Builder` | `AddRows` appends validated rows. `Finish` produces the encoded components. |
 | [`inverted::BuildResult`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h) | `PayloadBytes` reports memory use. `WritePayload` emits the components and `Describe` supplies their metadata. `OpenBuilt` transfers the payload to an index. |
 | `InvertedIndex` | `Count`, `TermCount` and `Caps` describe the artifact. `DoCreateSearcher` binds request state. |
 | `InvertedSearcher` | `DoSearch` runs a query. `DoCount` returns the number of matching rows. Override `DoSearchAsync` and `DoCountAsync` for reads that suspend. |
@@ -285,7 +281,7 @@ with a recording backend. The directory reader is still unavailable.
 Milvus                                              Avocet
   Arrow batches ───────────────────────────────────► AddRows → Finish
   Collection key service → file key + wrapped key        │
-  Unpublished output stream + file key ─────────────► BuildResult::WriteTo
+  Unpublished output stream + file key ─────────────► IndexWriterBase::WriteTo
   Stored size, encryption state, properties ◄────────────┘
   Commit the stream
   Publish file identity + properties + wrapped key

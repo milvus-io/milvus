@@ -8,7 +8,7 @@ public header. For usage and integration guidance, see the
 | --- | --- |
 | [Common types](#common-types) | [ScalarKey](#scalarkey), [Result](#result), [Status](#status), [Properties](#properties) |
 | [Configuration](#configuration) | [BuildConfig](#buildconfig), [LoadConfig](#loadconfig), [SearchConfig](#searchconfig) |
-| [Index construction](#index-construction) | [IndexWriter](#indexwriter), [BuildResultBase](#buildresultbase), [BuildResult](#buildresult), [failure recovery](#failure-recovery) |
+| [Index construction](#index-construction) | [IndexWriter](#indexwriter), [Finish](#finish), [WriteTo](#writeto), [IntoIndex](#intoindex), [failure recovery](#failure-recovery) |
 | [Index access](#index-access) | [Index](#index), [ValidityView](#validityview), [Searcher](#searcher), [Query](#query), [BitmapCollector](#bitmapcollector), [CountCollector](#countcollector) |
 | [Inverted index](#inverted-index) | [InvertedIndexWriter](#invertedindexwriter), [InvertedIndex](#invertedindex), [InvertedSearcher](#invertedsearcher), [GetIndexFamily](#getindexfamily), [EstimateResources](#estimateresources), [Open](#open) |
 | [Storage interfaces](#storage-interfaces) | [WriteTo](#writeto), [WrittenIndex](#writtenindex), [FileKey](#filekey), [IndexFile](#indexfile) |
@@ -28,7 +28,7 @@ smaller part of the API or request an additional operation.
 | Task | Include |
 | --- | --- |
 | Build or open an inverted index | [`avocet/inverted_index.h`](../include/avocet/inverted_index.h) |
-| Share a writer, result, index or searcher across families | [`avocet/index.h`](../include/avocet/index.h) |
+| Share a writer, index or searcher across families | [`avocet/index.h`](../include/avocet/index.h) |
 | Describe a query, bitmap or count | [`avocet/query.h`](../include/avocet/query.h) |
 | Supply build, load or search options | [`avocet/config.h`](../include/avocet/config.h) |
 | Supply a file, byte range or key | [`avocet/index_file.h`](../include/avocet/index_file.h) |
@@ -130,9 +130,20 @@ of both maps.
 
 [`avocet/index.h`](../include/avocet/index.h) · `IndexWriter<Key>`
 
-Sequential build interface. [InvertedIndexWriter](#invertedindexwriter)
-implements it. `bool IsUsable() const noexcept` reports whether the writer
-still owns its build state.
+Create a writer with [InvertedIndexWriter](#invertedindexwriter). It owns
+one batch build. Use one operation at a time. The writer inherits the
+key-independent operations from `IndexWriterBase` and adds `IntoIndex`
+for the selected key type.
+
+| Writer state | Available operations | `IsUsable()` |
+| --- | --- | --- |
+| Accepting input | `AddRows`, `Finish` | `true` |
+| Finished | `WriteTo` repeatedly, then optionally `IntoIndex` once | `true` |
+| Consumed or invalid | Discard the writer | `false` |
+
+Calling an operation in the wrong state returns `Unexpected` and leaves
+the state unchanged. `MemoryUsage()` reports bytes held by the finished
+build, including stored validity. It returns zero in the other states.
 
 #### AddRows
 
@@ -169,28 +180,18 @@ new writer.
 #### Finish
 
 ```cpp
-[[nodiscard]] virtual Result<std::unique_ptr<BuildResult<Key>>>
-Finish(milvus::OpContext* context) && noexcept = 0;
+[[nodiscard]] virtual Result<void>
+Finish(milvus::OpContext* context) & noexcept = 0;
 ```
 
-Call `std::move(*writer).Finish(context)` after appending exactly
-`row_count` rows. Returns exclusive ownership of a [BuildResult](#buildresult).
+Call `writer->Finish(context)` after appending exactly `row_count` rows.
+On success the writer releases the row encoder and keeps the completed
+build. Storage code can borrow `const IndexWriterBase&` to write it without
+knowing the key type or family.
 
-**Writer state.** Missing rows (`InvalidParameter`) and cancellation
-before dispatch leave the writer usable. Append any missing rows or
-retry with a live context. Dispatch consumes the writer even if
-finalization fails. Check `IsUsable()` after failure.
-
-### BuildResultBase
-
-[`avocet/index.h`](../include/avocet/index.h) · `BuildResultBase`
-
-Storage code can accept `const BuildResultBase&` for any family or key.
-
-| Member | Result |
-| --- | --- |
-| `bool IsUsable() const noexcept` | Whether the result still owns the completed build. |
-| `size_t MemoryUsage() const noexcept` | Memory held in bytes, including validity. Zero after consumption. |
+Missing rows (`InvalidParameter`) and cancellation before dispatch leave
+the writer open for input. Append any missing rows or retry with a live
+context. A backend failure during finalization invalidates the writer.
 
 #### WriteTo
 
@@ -209,12 +210,8 @@ resolution fails. Never retry with a null key.
 On success, commit the stream and publish the [returned metadata](#writtenindex)
 with the same immutable file. Avocet leaves closing and publication to the
 caller. If writing, metadata collection or closing fails, discard all output
-and retry on a fresh stream. The result remains usable. Serialize one
+and retry on a fresh stream. The writer stays finished. Serialize one
 attempt at a time and wait for it to return before calling [IntoIndex](#intoindex).
-
-### BuildResult
-
-[`avocet/index.h`](../include/avocet/index.h) · `BuildResult<Key>` derives from [BuildResultBase](#buildresultbase)
 
 #### IntoIndex
 
@@ -223,26 +220,25 @@ attempt at a time and wait for it to return before calling [IntoIndex](#intoinde
 IntoIndex(milvus::OpContext* context) && noexcept = 0;
 ```
 
-Call `std::move(*result).IntoIndex(context)` for immediate search without
+Call `std::move(*writer).IntoIndex(context)` for immediate search without
 serialization. Returns a shared [Index](#index). Cancellation before
-dispatch preserves the result. Dispatch consumes it even on failure.
+dispatch preserves the finished build. Dispatch consumes it even on failure.
 
 #### Failure recovery
 
-Check `IsUsable()` on the object that received the call. For example,
+Check `writer->IsUsable()` after failure. For example,
 `Cancelled` can occur before append or after a partial append.
 
 | Failed operation | Usable | Consumed or invalid |
 | --- | --- | --- |
 | `AddRows` | Correct and retry this batch. | Replay all batches on a new writer. |
 | `Finish` | Supply missing rows or a live context and retry. | Rebuild from the original rows. |
-| `WriteTo` | Discard partial output and retry with a fresh stream. | A write never consumes a usable result. |
+| `WriteTo` | Discard partial output and retry with a fresh stream. | A write never consumes the build. |
 | `IntoIndex` | Retry with a live context. | Rebuild or open a previously saved copy. |
 
-`std::move(*writer)` and `std::move(*result)` select the consuming overload
-on the object. The owning pointer stays valid. Use it to check `IsUsable()`
-on failure. Reusing a consumed object returns `Unexpected`. Moving the
-`unique_ptr` itself leaves the source pointer empty.
+`std::move(*writer)` selects the consuming `IntoIndex` overload. The
+owning pointer stays valid, so the caller can check `IsUsable()` on
+failure. Moving the `unique_ptr` itself leaves the source pointer empty.
 
 ## Index access
 
@@ -419,7 +415,7 @@ Create(const BuildConfig& config) noexcept;
 Borrows [BuildConfig](#buildconfig) for construction and returns an
 exclusively owned writer. Requesting positions for a key other than `Utf8`
 returns `InvalidParameter`. See [AddRows](#addrows) for the accepted
-input and [Finish](#finish) for ownership transfer.
+input and [Finish](#finish) for the transition to a finished build.
 
 ### InvertedSearcher
 
@@ -433,9 +429,8 @@ index through destruction of its request state.
 
 [`avocet/inverted_index.h`](../include/avocet/inverted_index.h) · `InvertedIndex<Key>` derives from [Index](#index)
 
-The associated types `Writer`, `BuildResult`, `Searcher` and `Source` name
+The associated types `Writer`, `Searcher` and `Source` name
 [InvertedIndexWriter](#invertedindexwriter),
-[BuildResult](#buildresult),
 [InvertedSearcher](#invertedsearcher) and [IndexFile](#indexfile).
 Each supported key is checked against
 [`IndexContract` and `LoadableIndex`](../include/avocet/index.h).

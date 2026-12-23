@@ -1,11 +1,11 @@
 # Build, save and query an integer index
 
 Which rows of `[7, 42, 7, 9]` satisfy `value IN (7, 9)`? We will build an
-inverted index, discard the writer and its result, then answer the question
+inverted index, discard the writer, then answer the question
 from the saved bytes. Rows 0, 2 and 3 should match.
 
 ```text
-Arrow rows → writer → BuildResult → WriteTo → one file + properties
+Arrow rows → AddRows → Finish → WriteTo → one file + properties
                                                      ↓
 hits or count ← Searcher ← Index ← Open ← admission
 ```
@@ -23,8 +23,8 @@ and propagate its status.
 ## 1. Build from Arrow rows
 
 The writer borrows each batch during `AddRows`. Set `row_count` to the
-total across all batches. A successful [`Finish`](api.md#finish) consumes
-the writer.
+total across all batches. After [`Finish`](api.md#finish) the same writer
+owns the completed build.
 
 ```cpp
 #include <arrow/api.h>
@@ -40,11 +40,12 @@ the writer.
 using Key = int64_t;
 using Index = avocet::InvertedIndex<Key>;
 
-std::unique_ptr<avocet::BuildResult<Key>> Build(const arrow::Array& rows) {
+std::unique_ptr<Index::Writer> Build(const arrow::Array& rows) {
     auto writer = Index::Writer::Create(
         {.row_count = static_cast<uint64_t>(rows.length())}).value();
     writer->AddRows(rows, nullptr).value();
-    return std::move(*writer).Finish(nullptr).value();
+    writer->Finish(nullptr).value();
+    return writer;
 }
 ```
 
@@ -57,10 +58,10 @@ properties with this version of the file.
 ```cpp
 using KeyHandle = std::shared_ptr<const avocet::FileKey>;
 
-avocet::WrittenIndex Save(const avocet::BuildResultBase& built,
+avocet::WrittenIndex Save(const avocet::IndexWriterBase& writer,
                           milvus::MemoryOutputStream& output,
                           const KeyHandle& key) {
-    auto saved = built.WriteTo(output, nullptr, key.get()).value();
+    auto saved = writer.WriteTo(output, nullptr, key.get()).value();
     output.Close();
     return saved;
 }
@@ -111,9 +112,9 @@ bool RoundTrip(KeyHandle key = {}) {
     auto rows = values.Finish().ValueOrDie();
 
     milvus::MemoryOutputStream output;
-    auto built = Build(*rows);
-    auto saved = Save(*built, output, key);
-    built.reset();
+    auto writer = Build(*rows);
+    auto saved = Save(*writer, output, key);
+    writer.reset();
     auto index = Load(saved, output, key);
     auto searcher = index->CreateSearcher(nullptr).value();
 
@@ -133,7 +134,7 @@ call `RoundTrip(avocet::FileKey::FromBytes(binary_key).value())` with a
 original buffer and stop on key errors. The [Milvus example](milvus.md#2-write-one-index-file)
 shows how the writer and loader obtain their handles independently.
 
-For immediate queries, call `std::move(*built).IntoIndex(nullptr).value()`
-after `Build`. This consumes the result and skips serialization. In both
+For immediate queries, call `std::move(*writer).IntoIndex(nullptr).value()`
+after `Build`. This consumes the finished writer and skips serialization. In both
 paths, `CreateSearcher` returns a pointer to the common search interface.
 The inverted searcher keeps the index alive for the request.
