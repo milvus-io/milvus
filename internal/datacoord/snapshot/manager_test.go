@@ -5028,6 +5028,91 @@ func TestSnapshotExportManager_DeleteOnlyGCWithoutSpace(t *testing.T) {
 		require.False(t, ok)
 	})
 
+	t.Run("legacy expired pin persists cleanup deadline before unpin and survives save failure", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		const (
+			endTimeMs   = uint64(1000)
+			pinExpireMs = int64(20_000)
+			retentionMs = uint64(60_000)
+			cutoff      = uint64(pinExpireMs) + retentionMs
+		)
+		newExpiredFixture := func(t *testing.T) (*SnapshotExportManager, *snapshotExportCatalogFake, *snapshotPinTestCatalog, *snapshotExportJobView) {
+			source := &datapb.SnapshotInfo{
+				Id: 1, CollectionId: 100, Name: "legacy-expired-unpin", State: datapb.SnapshotState_SnapshotStateCommitted,
+				PinIds: []int64{7001}, PinExpireAtMs: map[int64]int64{7001: pinExpireMs},
+			}
+			snapCatalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+			snapshots, err := NewSnapshotMeta(context.Background(), snapCatalog, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { snapshots.Close() })
+			job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+				JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, PinId: 7001, EndTime: endTimeMs,
+				SnapshotMetadataUri: "s3://bucket/export/metadata.json",
+			}}
+			jobCatalog := newSnapshotExportCatalogFake(job)
+			m, _ := newSnapshotExportTestManager(t, context.Background(), jobCatalog, &Manager{snapshotMeta: snapshots})
+			t.Cleanup(func() { m.Close() })
+			return m, jobCatalog, snapCatalog, job
+		}
+
+		// Case 1: pre-unpin save fails under NOSPACE -> skip unpin so PinExpireAtMs stays intact,
+		// retain before cutoff, and allow DELETE-only GC at cutoff.
+		m1, catalog1, _, job1 := newExpiredFixture(t)
+		catalog1.saveErr = rpctypes.ErrNoSpace
+		m1.checker.recycleJob(job1, cutoff-1)
+		expireAt, present := m1.snapshotManager.snapshotMeta.PinExpireAtMs(7001)
+		require.True(t, present)
+		require.Equal(t, pinExpireMs, expireAt)
+		_, ok := m1.meta.GetJob(1)
+		require.True(t, ok)
+		m1.checker.recycleJob(job1, cutoff)
+		_, ok = m1.meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog1.jobs)
+
+		// Case 2: pre-unpin save succeeds, UnpinSnapshot removes PinExpireAtMs, then post-unpin
+		// save fails with NOSPACE -> after restart, persisted CleanupTime preserves retention until cutoff.
+		m2, catalog2, snapCatalog2, job2 := newExpiredFixture(t)
+		var origUnpin func(*SnapshotMeta, context.Context, int64) (int64, string, int, error)
+		unpinHook := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Origin(&origUnpin).To(
+			func(sm *SnapshotMeta, ctx context.Context, id int64) (int64, string, int, error) {
+				collID, snapName, remaining, err := origUnpin(sm, ctx, id)
+				if err == nil && snapName != "" {
+					catalog2.saveErr = rpctypes.ErrNoSpace
+				}
+				return collID, snapName, remaining, err
+			}).Build()
+		m2.checker.recycleJob(job2, cutoff-1)
+		unpinHook.UnPatch()
+
+		_, present = m2.snapshotManager.snapshotMeta.PinExpireAtMs(7001)
+		require.False(t, present)
+
+		reloadedSnapshots, err := NewSnapshotMeta(context.Background(), snapCatalog2, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots.Close()
+		restarted, meta := newSnapshotExportTestManager(t, context.Background(), catalog2, &Manager{snapshotMeta: reloadedSnapshots})
+		defer restarted.Close()
+		stale, ok := meta.GetJob(1)
+		require.True(t, ok)
+		require.Equal(t, int64(7001), stale.record.GetPinId())
+		require.Equal(t, cutoff, stale.record.GetCleanupTime())
+
+		restarted.checker.recycleJob(stale, cutoff-1)
+		_, ok = meta.GetJob(1)
+		require.True(t, ok)
+		visible, err := restarted.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible.GetSnapshotMetadataUri())
+
+		restarted.checker.recycleJob(stale, cutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog2.jobs)
+	})
+
 	t.Run("legacy active pin persists cleanup deadline before unpin and survives repeated save failure", func(t *testing.T) {
 		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
 		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
