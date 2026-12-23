@@ -676,6 +676,137 @@
       }
     },
     {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Physical loads queued",
+      "description": "Submitted tasks awaiting worker entry on each QueryNode. Includes admission, retry delays and worker startup. Tasks that never start leave this count when cleanup begins.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$DS_PROMETHEUS"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 60,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (milvus_qv_stage_inflight{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"queued\"})",
+          "legendFormat": "{{instance}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Physical loads running",
+      "description": "Active tasks per QueryNode from worker entry through cleanup and reservation release. Excludes idle workers.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$DS_PROMETHEUS"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 60,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (milvus_qv_stage_inflight{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"worker\"}) or on (instance) (0 * sum by (instance) (milvus_qv_stage_inflight{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"queued\"}))",
+          "legendFormat": "{{instance}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "Retryable admission refusals / second",
+      "description": "Admission attempts that returned not_ready per QueryNode. Each retry can count again. Excludes cancellations, timeouts and other errors. The first refusal can precede the first scrape of its counter.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$DS_PROMETHEUS"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 60,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (rate(milvus_qv_stage_duration_seconds_count{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"admission\",result=\"not_ready\"}[$__rate_interval])) or on (instance) (0 * sum by (instance) (milvus_qv_stage_inflight{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"queued\"}))",
+          "legendFormat": "{{instance}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
       "id": 23,
       "type": "timeseries",
       "title": "Physical load scheduler P99",
@@ -686,7 +817,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 60,
+        "y": 68,
         "w": 12,
         "h": 8
       },
@@ -725,7 +856,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 60,
+        "y": 68,
         "w": 12,
         "h": 8
       },
@@ -764,7 +895,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 68,
+        "y": 76,
         "w": 12,
         "h": 8
       },
@@ -803,7 +934,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 68,
+        "y": 76,
         "w": 12,
         "h": 8
       },
@@ -842,7 +973,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 76,
+        "y": 84,
         "w": 12,
         "h": 8
       },
@@ -881,7 +1012,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 76,
+        "y": 84,
         "w": 12,
         "h": 8
       },
@@ -920,7 +1051,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 84,
+        "y": 92,
         "w": 12,
         "h": 8
       },
@@ -959,7 +1090,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 84,
+        "y": 92,
         "w": 12,
         "h": 8
       },
@@ -998,7 +1129,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 92,
+        "y": 100,
         "w": 12,
         "h": 8
       },
@@ -1037,7 +1168,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 92,
+        "y": 100,
         "w": 12,
         "h": 8
       },

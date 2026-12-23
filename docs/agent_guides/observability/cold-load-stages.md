@@ -10,6 +10,11 @@ queued cancellation. Admission retries share the same timer. QV catchup runs
 separately. Check **Physical load outcomes / second** alongside successful P99.
 Early failures can lower P99 by removing slow attempts from the success sample.
 
+When **Physical loads queued** rises, compare **Physical loads running** and
+**Retryable admission refusals / second** for the same QueryNode. Repeated
+refusals count once per attempt. If refusals stay low, check `pool_blocked`
+for time spent waiting for a worker slot.
+
 Use the following stages to locate delays.
 
 1. `load_info/fetch` covers the metadata request.
