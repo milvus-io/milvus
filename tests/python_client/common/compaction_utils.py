@@ -481,6 +481,25 @@ def pk_lookup_snapshot(collection_id, timeout):
     }
 
 
+def wait_for_import_pk_indexes(collection_id, segment_ids, timeout=660):
+    """Strict imports require a system lookup even when a sorted segment can already participate in Mix."""
+    if os.getenv("MILVUS_EXPECTED_PK_POLICY") != "pk_indexed":
+        return
+    assert segment_ids
+    deadline = time.monotonic() + timeout
+    policy = pk_ready_policy(min(10, timeout))
+    assert policy == "pk_indexed", f"expected pk_indexed, MixCoord reports {policy}"
+    ready = {}
+    while (remaining := deadline - time.monotonic()) > 0:
+        ready = pk_lookup_snapshot(collection_id, min(10, remaining))
+        malformed = [sid for sid in segment_ids if sid in ready and not isinstance(ready[sid], bool)]
+        assert not malformed, f"missing DataCoord PK readiness for {malformed}"
+        if time.monotonic() < deadline and all(ready.get(sid) is True for sid in segment_ids):
+            return
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise AssertionError(f"collection {collection_id} expected PK indexes on {segment_ids}, observed {ready}")
+
+
 def _pk_ready_segment_ids(collection_id, timeout):
     return {sid for sid, ready in pk_lookup_snapshot(collection_id, timeout).items() if ready is True}
 

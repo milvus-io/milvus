@@ -1,5 +1,6 @@
 """Server-independent regressions for compaction candidate index readiness."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -330,7 +331,9 @@ def test_snapshot_config_uses_authenticated_management_request(monkeypatch):
     assert get.call_args.kwargs["headers"]["X-Milvus-Admin-Request"] == "true"
 
 
-@pytest.mark.parametrize("bad", [None, "wrong_pk", "wrong_type", "wrong_vector", "pending", "coverage", "missing_gate"])
+@pytest.mark.parametrize(
+    "bad", [None, "wrong_pk", "wrong_type", "wrong_vector", "pending", "coverage", "failed", "total", "missing_gate"]
+)
 def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
     from common import snapshot_import_common as snapshot
 
@@ -354,6 +357,8 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
         "field_name": "vec",
         "index_type": "IVF_FLAT",
         "pending_index_rows": int(bad == "pending"),
+        "state": "Failed" if bad == "failed" else "Finished",
+        "total_rows": 8192 if bad == "total" else 4096,
         "indexed_rows": 4095 if bad == "coverage" else 4096,
     }
 
@@ -375,19 +380,23 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
     assert gate.call_count == 2
 
 
-@pytest.mark.parametrize("delay", ["small_pk", "stale", "missing_small", "stale_dc"])
+@pytest.mark.parametrize("delay", ["small_pk", "stale", "missing_small", "stale_dc", "foreign_small", "valid_small"])
 def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
     from common import snapshot_import_common as snapshot
 
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
     monkeypatch.setattr(snapshot, "pk_ready_policy", lambda timeout: "pk_indexed")
     monkeypatch.setattr(snapshot.time, "sleep", lambda _: None)
-    gate = Mock(side_effect=[{10: True, 11: delay != "small_pk"}, {10: True, 11: True}])
+    gate = Mock(
+        side_effect=[{10: True, 11: delay not in ("small_pk", "foreign_small", "valid_small")}, {10: True, 11: True}]
+    )
     monkeypatch.setattr(snapshot, "pk_lookup_snapshot", gate)
     client = Mock()
     client.describe_collection.return_value = {"collection_id": 1, "fields": [{"is_primary": True, "field_id": 100}]}
     large = SimpleNamespace(segment_id=10, num_rows=3900, index_id=-100, index_name="STL_SORT")
     small = SimpleNamespace(segment_id=11, num_rows=196, index_id=0)
+    if delay in ("foreign_small", "valid_small"):
+        small.index_id, small.index_name = (999, "source_hnsw") if delay == "foreign_small" else (7, "vec_index")
     old = SimpleNamespace(segment_id=9, num_rows=196)
     first = {"small_pk": [large, small], "stale": [large, small, old], "missing_small": [large, old]}
     client.list_loaded_segments.side_effect = [first.get(delay, [large, small]), [large, small]]
@@ -396,10 +405,16 @@ def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
         "field_name": "vec",
         "index_type": "IVF_FLAT",
         "pending_index_rows": 0,
+        "state": "Finished",
+        "total_rows": 4096,
         "indexed_rows": 4096,
     }
     evidence = {"segment_rows": {10: 3900, 11: 196}, "eligible_segments": [10], "index_id": 7}
-    snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
+    if delay == "foreign_small":
+        with pytest.raises(AssertionError, match="999"):
+            snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
+    else:
+        snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
     assert gate.call_count == 2
 
 
@@ -418,6 +433,8 @@ def test_snapshot_rejects_per_segment_row_corruption(monkeypatch, view, counts, 
         "field_name": "vec",
         "index_type": "IVF_FLAT",
         "pending_index_rows": 0,
+        "state": "Finished",
+        "total_rows": 4096,
         "indexed_rows": 4096,
     }
 
@@ -474,16 +491,101 @@ def test_pk_cursor_rejects_cross_page_regression(keys):
     ],
 )
 def test_query_window(monkeypatch, config, expected):
-    from milvus_client import test_milvus_client_pk_lookup as lookup
+    from common import pk_lookup_oracle as lookup
 
     monkeypatch.setattr(lookup, "management_get", lambda *args, **kwargs: config)
-    assert lookup._query_window() == expected
+    assert lookup.query_window() == expected
 
 
 @pytest.mark.parametrize("config", [{}, {"error": "access denied"}, []])
 def test_query_window_requires_proxy_config(monkeypatch, config):
-    from milvus_client import test_milvus_client_pk_lookup as lookup
+    from common import pk_lookup_oracle as lookup
 
     monkeypatch.setattr(lookup, "management_get", lambda *args, **kwargs: config)
     with pytest.raises(ValueError, match="Proxy configuration unavailable"):
-        lookup._query_window()
+        lookup.query_window()
+
+
+@pytest.mark.parametrize(
+    "bad", [{"indexed_rows": 0, "pending_index_rows": 4096}, {"total_rows": 8192}, {"state": "Failed"}]
+)
+def test_user_pk_index_requires_complete_coverage(bad):
+    from common.pk_lookup_oracle import assert_index_coverage
+
+    info = dict(
+        field_name="id",
+        index_type="STL_SORT",
+        state="Finished",
+        indexed_rows=4096,
+        total_rows=4096,
+        pending_index_rows=0,
+    )
+    assert_index_coverage(info, "id", "STL_SORT", 4096)
+    with pytest.raises(AssertionError):
+        assert_index_coverage(info | bad, "id", "STL_SORT", 4096)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_import_checks_exact_pk_ids_even_if_sorted(monkeypatch, strict):
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed" if strict else "either")
+    policy = Mock(return_value="pk_indexed")
+    gate = Mock(side_effect=[{1: True, 3: True}, {1: True, 2: False}, {1: True, 2: True}])
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", policy)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
+    monkeypatch.setattr(compaction_utils.time, "sleep", lambda _: None)
+    compaction_utils.wait_for_import_pk_indexes(42, {1, 2})
+    assert gate.call_count == (3 if strict else 0)
+    if strict:
+        policy.return_value = "either"
+        with pytest.raises(AssertionError, match="either"):
+            compaction_utils.wait_for_import_pk_indexes(42, {1, 2})
+
+
+@pytest.mark.parametrize("bad", [None, "duplicate_page", "missing_last_page"])
+def test_pk_visibility_uses_windowed_scan(monkeypatch, bad):
+    from common import pk_lookup_oracle as oracle
+
+    rows = [{"id": i, "vector": [0.0] * 4} for i in range(4096)]
+    client = Mock()
+    client.query.side_effect = lambda name, filter, output_fields, **kwargs: (
+        [{"count(*)": len(rows)}]
+        if output_fields == ["count(*)"]
+        else [rows[i] for i in json.loads(filter.removeprefix("id in "))]
+    )
+    client.get.side_effect = lambda name, ids, **kwargs: [rows[i] for i in ids]
+    monkeypatch.setattr(oracle, "query_window", lambda: 1024)
+    monkeypatch.setattr(oracle, "assert_filtered_search", lambda *args: None)
+    iterator = client.query_iterator.return_value
+    pages = [rows[i : i + 1024] for i in range(0, len(rows), 1024)]
+    if bad == "duplicate_page":
+        pages[-1] = pages[0]
+    elif bad == "missing_last_page":
+        pages.pop()
+    iterator.next.side_effect = pages + [[]]
+    if bad:
+        with pytest.raises(AssertionError):
+            oracle.assert_visible(client, "c", rows)
+    else:
+        oracle.assert_visible(client, "c", rows)
+        assert max(len(c.kwargs["ids"]) for c in client.get.call_args_list) <= 1024
+    assert client.query_iterator.call_args.kwargs["batch_size"] == 1024
+    iterator.close.assert_called_once()
+
+
+@pytest.mark.parametrize("bad", ["malformed", "late"])
+def test_import_rejects_invalid_or_late_readiness(monkeypatch, bad):
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "pk_indexed")
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(compaction_utils, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=Mock()))
+
+    def snapshot(collection, timeout):
+        assert collection == 42
+        if bad == "late":
+            clock.now += timeout
+            return {1: True}
+        return {1: 1}
+
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
+    with pytest.raises(AssertionError, match="missing DataCoord|expected PK indexes"):
+        compaction_utils.wait_for_import_pk_indexes(42, {1}, timeout=2)

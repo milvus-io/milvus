@@ -1709,3 +1709,38 @@ def test_unsorted_either_requires_actual_lookup_policy(monkeypatch, mode, compac
         with pytest.raises(AssertionError, match="MixCoord reports none"):
             integrity._active_pk_ready({10: {"is_sorted": False}}, 1, "either", 3)
         snapshot.assert_not_called()
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_checkpoint_requires_same_physical_rows_per_segment(monkeypatch, exact):
+    client = Mock()
+    client.list_segments.return_value = [
+        SegmentInfo(i, 1, "c", n, True, SegmentState.Flushed, 1, 3) for i, n in [(20, 3900), (21, 196)]
+    ]
+    client.list_loaded_segments.return_value = [
+        SegmentInfo(i, 1, "c", n, True, SegmentState.Sealed, 1, 3) for i, n in [(20, 3899), (21, 197)]
+    ]
+    client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
+    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: "pk_indexed")
+    monkeypatch.setattr(integrity, "pk_lookup_snapshot", lambda cid, timeout: {20: True, 21: True})
+    clock = [0]
+    monkeypatch.setattr(
+        integrity,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock[0],
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ),
+    )
+    with pytest.raises(AssertionError, match="did not reach"):
+        integrity._wait_for_compaction_integrity_checkpoint(
+            client,
+            "c",
+            expected_rows=4096 if exact else 4000,
+            before_checkpoint={},
+            transition_policy="stable",
+            require_exact_segment_rows=exact,
+            timeout=8,
+        )

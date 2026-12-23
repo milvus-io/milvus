@@ -5,6 +5,7 @@ import os
 
 import numpy as np
 from common import common_func as cf
+from common.compaction_utils import management_get
 from pymilvus import DataType
 
 
@@ -106,16 +107,51 @@ def assert_version(client, name, row, *, visible):
         assert_filtered_search(client, name, expr, expected, row["vector"])
 
 
+def query_window():
+    # This fixture creates a regular collection without large_topk. Read the
+    # Proxy's local overrides. The projected view omits unset ParamItem defaults.
+    config = management_get("/api/v1/_cluster/configs", {}, timeout=10)
+    key = "quotaandlimits.limits.maxqueryresultwindow"
+    if not isinstance(config, dict) or not config or "error" in config:
+        raise ValueError("Proxy configuration unavailable")
+    value = config.get(key.replace(".", ""), config.get(key, 16384))
+    window = int(str(value).split("[", 1)[0])
+    assert window > 0
+    return window
+
+
+def assert_index_coverage(index, field, kind, rows):
+    """Check synchronous index creation on a quiescent, flushed collection."""
+    assert index and (index["field_name"], index["index_type"]) == (field, kind), index
+    assert index["state"] == "Finished", index
+    assert index["total_rows"] == index["indexed_rows"] == rows and index["pending_index_rows"] == 0, index
+
+
 def assert_visible(client, name, rows, missing=(), *, affected=()):
     """Compare the full logical set and point reads, including negative probes."""
     expected = {r["id"]: r for r in rows}
     assert len(rows) == len(expected)
     assert expected.keys().isdisjoint(missing)
     assert client.query(name, filter="", output_fields=["count(*)"])[0]["count(*)"] == len(rows)
-    assert_rows(client.query(name, filter="", limit=len(rows) + 1, output_fields=["*"]), expected)
+    window = query_window()
+    batch_size = min(window, 2048)
+    if len(rows) < window:
+        assert_rows(client.query(name, filter="", limit=len(rows) + 1, output_fields=["*"]), expected)
+    else:
+        iterator = client.query_iterator(name, filter="", batch_size=batch_size, output_fields=["*"])
+        try:
+            remaining = expected.copy()
+            while page := iterator.next():
+                assert len(page) <= batch_size
+                keys = {row["id"] for row in page}
+                assert keys <= remaining.keys(), keys - remaining.keys()
+                assert_rows(page, {key: remaining.pop(key) for key in keys})
+            assert not remaining, f"missing {len(remaining)} rows"
+        finally:
+            iterator.close()
     probes = list(expected) + sorted(missing)
-    for start in range(0, len(probes), 2048):
-        batch = probes[start : start + 2048]
+    for start in range(0, len(probes), batch_size):
+        batch = probes[start : start + batch_size]
         subset = {key: expected[key] for key in batch if key in expected}
         assert_rows(client.get(name, ids=batch, output_fields=["*"]), subset)
         assert_rows(client.query(name, filter=f"id in {json.dumps(batch)}", output_fields=["*"]), subset)

@@ -2459,7 +2459,10 @@ def _wait_for_compaction_integrity_checkpoint(
             active_stable = budget > 0 and _active_pk_ready(
                 active_segments, segments[0].collection_id, pk_policy, min(5, budget)
             )
-        serving_matches_active = set(serving_segments) == set(active_segments)
+        # Physical counts must agree between views even if mutations leave
+        # more physical rows than the logical dataset.
+        serving_rows = {sid: segment["num_rows"] for sid, segment in serving_segments.items()}
+        serving_matches_active = serving_rows == {sid: segment["num_rows"] for sid, segment in active_segments.items()}
         serving_sealed = all(segment["state"] == "Sealed" for segment in serving_segments.values())
         active_rows = sum(segment["num_rows"] for segment in active_segments.values())
         row_count_matches = active_rows == expected_rows
@@ -2486,7 +2489,7 @@ def _wait_for_compaction_integrity_checkpoint(
         )
         signature = (
             tuple(sorted((segment_id, tuple(sorted(segment.items()))) for segment_id, segment in all_segments.items())),
-            tuple(sorted(serving_segments)),
+            tuple(sorted(serving_rows.items())),
             tuple(sorted((task_id, tuple(sorted(task.items()))) for task_id, task in tasks.items())),
         )
         if ready and signature == last_signature:

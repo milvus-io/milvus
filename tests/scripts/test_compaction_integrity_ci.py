@@ -180,6 +180,7 @@ def test_execution_guard_is_scoped_to_integrity_workloads(marked, opt_in, worker
                 "--tags",
                 "CompactionIntegrityUnit",
                 "--",
+                "common/compaction_index_readiness_helper_tests.py",
                 "milvus_client/compaction_integrity_helper_tests.py",
                 "milvus_client/test_milvus_client_data_integrity.py",
                 "milvus_client/test_milvus_client_continuous_data_integrity.py",
@@ -282,3 +283,36 @@ def test_sdk_helpers_are_isolated_and_all_oracle_units_are_selectable():
         assert any(
             ast.unparse(decorator) == "pytest.mark.tags('CompactionIntegrityUnit')" for decorator in node.decorator_list
         ), node.name
+
+
+@pytest.mark.parametrize(
+    "cluster,override,expected",
+    [
+        ("false", "", ""),
+        ("true", "", "http://mdp-12-n-milvus-mixcoord.milvus-ci:9091"),
+        ("true", "http://other:1234", "http://other:1234"),
+    ],
+)
+def test_helm_mixcoord_endpoint(cluster, override, expected):
+    env = dict(
+        os.environ,
+        MILVUS_CLUSTER_ENABLED=cluster,
+        MILVUS_HELM_RELEASE_NAME="mdp-12-n\n",
+        MILVUS_HELM_NAMESPACE="milvus-ci",
+        MILVUS_MIXCOORD_MANAGEMENT_URI=override,
+    )
+    result = subprocess.run(
+        [
+            "bash",
+            "-eu",
+            "-c",
+            'source "$1"; echo "$MILVUS_SERVICE_NAME"; echo "$MINIO_SERVICE_NAME"; printenv MILVUS_MIXCOORD_MANAGEMENT_URI',
+            "bash",
+            str(ROOT / "tests/scripts/ci-milvus-services.sh"),
+        ],
+        env=env,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    assert result.stdout.splitlines() == ["mdp-12-n-milvus.milvus-ci", "mdp-12-n-minio.milvus-ci", expected]

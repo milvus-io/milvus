@@ -30,6 +30,7 @@ from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.compaction_utils import management_get, pk_lookup_snapshot, pk_ready_policy
 from common.external_table_common import build_external_spec, get_minio_config, new_minio_client
+from common.pk_lookup_oracle import assert_index_coverage
 from fastavro import reader, schemaless_reader
 from minio.commonconfig import CopySource
 from minio.credentials import StaticProvider
@@ -1988,12 +1989,11 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
             continue
         if segment.index_id < 0:
             assert (segment.index_id, segment.index_name) == (-pk, "STL_SORT"), segment
-        elif segment.segment_id in eligible:
+        elif segment.index_id != 0 or segment.segment_id in eligible:
             assert segment.index_id == evidence["index_id"], segment
             assert segment.index_name in (index_name, index_type), segment
     vector = client.describe_index(name, index_name)
-    assert vector["field_name"] == "vec" and vector["index_type"] == index_type, vector
-    assert vector["pending_index_rows"] == 0 and vector["indexed_rows"] == num_rows, vector
+    assert_index_coverage(vector, "vec", index_type, num_rows)
 
 
 def assert_owned_index_search(results, queries, rows, required_hits):

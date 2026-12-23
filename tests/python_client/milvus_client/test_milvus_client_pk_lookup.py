@@ -6,15 +6,16 @@ import random
 import pytest
 from base.client_v2_base import TestMilvusClientV2Base
 from common.common_type import CaseLabel
-from common.compaction_utils import management_get
 from common.pk_lookup_oracle import (
     assert_filtered_search,
+    assert_index_coverage,
     assert_rows,
     assert_version,
     assert_visible,
     create_pk_collection,
     make_row,
     pk_value,
+    query_window,
     reload_collection,
 )
 from pymilvus import DataType, MilvusException
@@ -44,19 +45,6 @@ def _check_iterator(client, name, expected, batch_size, expr=""):
     finally:
         iterator.close()
     assert not pending, f"missing {len(pending)} keys"
-
-
-def _query_window():
-    # This fixture creates a regular collection without large_topk. Read the
-    # Proxy's local overrides. The projected view omits unset ParamItem defaults.
-    config = management_get("/api/v1/_cluster/configs", {}, timeout=10)
-    key = "quotaandlimits.limits.maxqueryresultwindow"
-    if not isinstance(config, dict) or not config or "error" in config:
-        raise ValueError("Proxy configuration unavailable")
-    value = config.get(key.replace(".", ""), config.get(key, 16384))
-    window = int(str(value).split("[", 1)[0])
-    assert window > 0
-    return window
 
 
 class TestMilvusClientPKLookup(TestMilvusClientV2Base):
@@ -171,7 +159,7 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
             assert set(client.list_indexes(name)) == expected
             if stage == "create":
                 index = client.describe_index(name, "user_pk")
-                assert (index["field_name"], index["index_type"], index["state"]) == ("id", kind, "Finished")
+                assert_index_coverage(index, "id", kind, len(rows))
             assert_visible(client, name, rows, [pk_value(dtype, 4096)])
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -217,7 +205,7 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
             expected.update({row["id"]: row["row_token"] for row in rows})
         client.flush(name)
         reload_collection(client, name)
-        window = _query_window()
+        window = query_window()
         keys = sorted(expected)
         # Exercise offset + limit without a large response even when W > 100k.
         result = client.query(name, filter="", offset=window - 1, limit=1, output_fields=["id"])
@@ -264,6 +252,10 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         assert_visible(client, name, rows)
         if distribution == "random":
             random.Random(56178).shuffle(rows)
+        else:
+            # VARCHAR keys are not zero-padded. Delete a prefix in PK order.
+            rows.sort(key=lambda row: row["id"])
+            assert max(row["id"] for row in rows[:2048]) < min(row["id"] for row in rows[2048:])
         ids = [r["id"] for r in rows]
         for start in (0, 2048):
             for offset in range(start, start + 2048, 512):
