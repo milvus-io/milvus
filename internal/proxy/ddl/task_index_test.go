@@ -36,7 +36,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -95,6 +95,10 @@ func TestGetIndexStateTask_Execute(t *testing.T) {
 	assert.Error(t, gist.Execute(ctx))
 }
 
+type dropIndexTestCache struct{ Cache }
+
+type dropIndexTestMixCoord struct{ types.MixCoordClient }
+
 func TestDropIndexTask_PreExecute(t *testing.T) {
 	collectionName := "collection1"
 	collectionID := UniqueID(1)
@@ -105,62 +109,57 @@ func TestDropIndexTask_PreExecute(t *testing.T) {
 	qc := NewMixCoordMock()
 	ctx := context.Background()
 
-	mockCache := NewMockCache(t)
-	mockCache.On("GetCollectionID",
-		mock.Anything, // context.Context
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-	).Return(collectionID, nil)
-	mockCache.On("GetCollectionSchema",
-		mock.Anything,
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-	).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{Name: collectionName}), nil)
-	dit := DropIndexTask{
-		baseTask: baseTask{MetaCache: mockCache},
-		ctx:      ctx,
-		DropIndexRequest: &milvuspb.DropIndexRequest{
-			Base: &commonpb.MsgBase{
-				MsgType:   0,
-				MsgID:     0,
-				Timestamp: 0,
-				SourceID:  0,
-				TargetID:  0,
+	newDropTask := func(cache Cache, mixCoord types.MixCoordClient) DropIndexTask {
+		return DropIndexTask{
+			baseTask: baseTask{MetaCache: cache},
+			ctx:      ctx,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				Base: &commonpb.MsgBase{
+					MsgType:   0,
+					MsgID:     0,
+					Timestamp: 0,
+					SourceID:  0,
+					TargetID:  0,
+				},
+				CollectionName: collectionName,
+				FieldName:      fieldName,
+				IndexName:      indexName,
 			},
-			CollectionName: collectionName,
-			FieldName:      fieldName,
-			IndexName:      indexName,
-		},
-		mixCoord:     qc,
-		result:       nil,
-		collectionID: collectionID,
+			mixCoord:     mixCoord,
+			result:       nil,
+			collectionID: collectionID,
+		}
 	}
 
 	t.Run("normal", func(t *testing.T) {
+		mID := mockey.Mock((*dropIndexTestCache).GetCollectionID).Return(collectionID, nil).Build()
+		defer mID.UnPatch()
+		mSchema := mockey.Mock((*dropIndexTestCache).GetCollectionSchema).Return(
+			mustNewSchemaInfo(&schemapb.CollectionSchema{Name: collectionName}), nil,
+		).Build()
+		defer mSchema.UnPatch()
+
+		dit := newDropTask(&dropIndexTestCache{}, qc)
 		err := dit.PreExecute(ctx)
 		assert.NoError(t, err)
 	})
 
 	t.Run("frozen no-raw-data collection rejected", func(t *testing.T) {
-		frozenCache := NewMockCache(t)
-		frozenCache.On("GetCollectionID",
-			mock.Anything,
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(collectionID, nil)
-		frozenCache.On("GetCollectionSchema",
-			mock.Anything,
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(mustNewSchemaInfo(&schemapb.CollectionSchema{
-			Name: collectionName,
-			Properties: []*commonpb.KeyValuePair{
-				{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
-				{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
-			},
-		}), nil)
-		frozenDrop := dit
-		frozenDrop.MetaCache = frozenCache
+		mID := mockey.Mock((*dropIndexTestCache).GetCollectionID).Return(collectionID, nil).Build()
+		defer mID.UnPatch()
+		mSchema := mockey.Mock((*dropIndexTestCache).GetCollectionSchema).Return(
+			mustNewSchemaInfo(&schemapb.CollectionSchema{
+				Name: collectionName,
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+					{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+				},
+			}), nil,
+		).Build()
+		defer mSchema.UnPatch()
+
+		frozenCache := &dropIndexTestCache{}
+		frozenDrop := newDropTask(frozenCache, qc)
 		err := frozenDrop.PreExecute(ctx)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.ErrorContains(t, err, "read-only")
@@ -181,28 +180,24 @@ func TestDropIndexTask_PreExecute(t *testing.T) {
 	})
 
 	t.Run("get collectionID error", func(t *testing.T) {
-		mockCache := NewMockCache(t)
-		mockCache.On("GetCollectionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(UniqueID(0), errors.New("error"))
-		dit.MetaCache = mockCache
+		mID := mockey.Mock((*dropIndexTestCache).GetCollectionID).Return(UniqueID(0), errors.New("error")).Build()
+		defer mID.UnPatch()
+
+		dit := newDropTask(&dropIndexTestCache{}, qc)
 		err := dit.PreExecute(ctx)
 		assert.Error(t, err)
 	})
 
-	dit.MetaCache = mockCache
-	mockCache.On("GetCollectionID",
-		mock.Anything, // context.Context
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-	).Return(collectionID, nil)
 	t.Run("coll has been loaded", func(t *testing.T) {
-		qc := getMockQueryCoord()
-		qc.ExpectedCalls = nil
-		qc.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil)
-		qc.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
+		mID := mockey.Mock((*dropIndexTestCache).GetCollectionID).Return(collectionID, nil).Build()
+		defer mID.UnPatch()
+		mSchema := mockey.Mock((*dropIndexTestCache).GetCollectionSchema).Return(
+			mustNewSchemaInfo(&schemapb.CollectionSchema{Name: collectionName}), nil,
+		).Build()
+		defer mSchema.UnPatch()
+		mLoad := mockey.Mock((*dropIndexTestMixCoord).LoadCollection).Return(merr.Success(), nil).Build()
+		defer mLoad.UnPatch()
+		mLeaders := mockey.Mock((*dropIndexTestMixCoord).GetShardLeaders).Return(&querypb.GetShardLeadersResponse{
 			Status: merr.Success(),
 			Shards: []*querypb.ShardLeadersList{
 				{
@@ -212,35 +207,18 @@ func TestDropIndexTask_PreExecute(t *testing.T) {
 					Serviceable: []bool{true, true, true},
 				},
 			},
-		}, nil)
-		qc.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
+		}, nil).Build()
+		defer mLeaders.UnPatch()
+		mShow := mockey.Mock((*dropIndexTestMixCoord).ShowLoadCollections).Return(&querypb.ShowCollectionsResponse{
 			Status:        merr.Success(),
 			CollectionIDs: []int64{collectionID},
-		}, nil)
-		dit.mixCoord = qc
+		}, nil).Build()
+		defer mShow.UnPatch()
 
+		dit := newDropTask(&dropIndexTestCache{}, &dropIndexTestMixCoord{})
 		err := dit.PreExecute(ctx)
 		assert.NoError(t, err)
 	})
-}
-
-func getMockQueryCoord() *mocks.MockMixCoordClient {
-	qc := &mocks.MockMixCoordClient{}
-	successStatus := &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
-	qc.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(successStatus, nil)
-	qc.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
-		Status: successStatus,
-		Shards: []*querypb.ShardLeadersList{
-			{
-				ChannelName: "channel-1",
-				NodeIds:     []int64{1, 2, 3},
-				NodeAddrs:   []string{"localhost:9000", "localhost:9001", "localhost:9002"},
-				Serviceable: []bool{true, true, true},
-			},
-		},
-	}, nil)
-	qc.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{}, nil).Maybe()
-	return qc
 }
 
 func TestCreateIndexTask_PreExecute(t *testing.T) {
