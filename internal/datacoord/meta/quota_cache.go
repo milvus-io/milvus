@@ -111,7 +111,9 @@ func computeCollectionQuota(segments map[int64]*datapb.SegmentInfo, generation u
 		result.PartitionBytes[segment.GetPartitionID()] += size
 		if isL0 {
 			result.HasL0 = true
-			result.L0Rows += segment.getDeltaCount()
+			stats := segment.EnsureStats()
+			result.L0DeleteRows += stats.GetDeleteNumRows()
+			result.L0UpdateRows += stats.GetUpdateNumRows()
 		}
 		index := -1
 		for i := range result.Display {
@@ -128,6 +130,7 @@ func computeCollectionQuota(segments map[int64]*datapb.SegmentInfo, generation u
 		result.Display[index].Rows += segment.GetNumOfRows()
 		result.Display[index].Files += int64(getBinlogFileCount(segment.SegmentInfo))
 	}
+	result.L0Rows = result.L0DeleteRows + result.L0UpdateRows
 	result.L0DeltalogFiles = deltalog.l0FileCount
 	result.DeltalogQuantiles = deltalog.quantiles()
 	return result

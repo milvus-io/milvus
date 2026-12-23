@@ -101,7 +101,7 @@ func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 			require.Len(t, (*batches)[2].Entries, 1)
 			require.Equal(t, uint64(130), (*batches)[2].Entries[0].GetTimeTick())
 			require.Len(t, *tasks, 3, "the small post-boundary tail must not be forced")
-			size, err := deleteBytes(context.Background(), walDelete(150))
+			size, _, err := mutationBytes(context.Background(), walDelete(150))
 			require.NoError(t, err)
 			require.Equal(t, size, m.pendingBytes)
 			m.RequestPersistThrough(150)
@@ -264,9 +264,9 @@ func TestWALMaterializerWholeTxnAndFinalPublicationGate(t *testing.T) {
 	require.Len(t, (*batches)[0].Entries, 1)
 	require.Len(t, (*batches)[0].Entries[0].GetDelete().GetBlocks(), 2)
 	require.Equal(t, uint64(300), (*batches)[0].Entries[0].GetTimeTick())
-	require.Len(t, (*batches)[0].DeletePositions, 1)
+	require.NotNil(t, (*batches)[0].PositionAt)
 	position := utility.NewMessagePosition(txn, "v1")
-	require.True(t, proto.Equal(position, (*batches)[0].DeletePositions[300]))
+	require.True(t, proto.Equal(position, (*batches)[0].PositionAt(300)))
 }
 
 func TestWALMaterializerInsertAndBarrierDoNotFlush(t *testing.T) {
@@ -290,9 +290,9 @@ func TestWALMaterializerSeparatesDeletePositionAndFlushBoundary(t *testing.T) {
 	require.NoError(t, (*tasks)[0].Execute(context.Background()))
 	require.Len(t, *batches, 1)
 	req := (*batches)[0]
-	require.True(t, proto.Equal(utility.NewMessagePosition(deleted, "v1"), req.DeletePositions[100]))
+	require.True(t, proto.Equal(utility.NewMessagePosition(deleted, "v1"), req.PositionAt(100)))
 	require.Equal(t, uint64(200), req.TargetTimeTick)
-	require.NotContains(t, req.DeletePositions, uint64(200), "Flush completion is not a Delete position")
+	require.Nil(t, req.PositionAt(200), "Flush completion is not a Delete position")
 	require.Equal(t, uint64(200), tracker.CompletedPoint().TimeTick)
 }
 

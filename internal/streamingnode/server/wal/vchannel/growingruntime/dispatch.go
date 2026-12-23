@@ -221,9 +221,6 @@ func (r *Runtime) applyLiveDeleteMessage(ctx context.Context, msg message.Immuta
 }
 
 func (r *Runtime) applyTransformLogEntry(ctx context.Context, entry *streamingpb.TransformLogEntry) error {
-	if entry == nil || entry.GetDelete() == nil {
-		return nil
-	}
 	for _, block := range entry.GetDelete().GetBlocks() {
 		if err := r.deleteFromSegments(ctx, block.GetPartitionId(), storage.ParseIDs2PrimaryKeysBatch(block.GetPrimaryKeys()), deleteTimestampsFromTransformLogBlock(entry.GetTimeTick(), block)); err != nil {
 			return err

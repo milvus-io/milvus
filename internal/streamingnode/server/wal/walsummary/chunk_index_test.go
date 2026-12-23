@@ -254,7 +254,7 @@ func TestChunkCacheUsesActualStoredEncoding(t *testing.T) {
 	m.ObserveMessage(ctx, newTestDeleteMessage(t, "a", 10, 1, 10))
 	sc := m.seal()
 	entry := sc.RecordsByVChannel["a"][0].entry
-	sections := map[string]*ChunkSections{"a": {Transform: []*streamingpb.VChannelSummaryTransformRecord{{TimeTick: 10, Delete: entry.GetDelete()}}}}
+	sections := map[string]*ChunkSections{"a": {Transform: []*streamingpb.TransformLogEntry{entry}}}
 	payload, _, err := marshalChunk(store.PChannel(), sc.Generation, store.Term(), sections, sc.Coverage)
 	require.NoError(t, err)
 	payload[11] ^= 0xff // equivalent content with a different reserved header byte

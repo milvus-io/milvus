@@ -38,6 +38,7 @@ type Serializer interface {
 // SyncPack is the struct contains buffer sync data.
 type SyncPack struct {
 	pluginContext *indexcgopb.StoragePluginContext
+	mutationDelta *storage.MutationDelta
 	metacache     metacache.MetaCache
 	metawriter    MetaWriter
 	// data
@@ -183,7 +184,13 @@ func (p *SyncPack) WithDataSource(source string) *SyncPack {
 	return p
 }
 
+func (p *SyncPack) WithMutationDelta(delta *storage.MutationDelta) *SyncPack {
+	p.mutationDelta = delta
+	return p
+}
+
 func (p *SyncPack) ReleaseData() {
+	p.mutationDelta = nil
 	p.insertData = nil
 	p.insertRecords = nil
 	p.deltaBatch = storage.OutputBatch{}

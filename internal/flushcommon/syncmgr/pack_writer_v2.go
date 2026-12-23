@@ -125,7 +125,12 @@ func (bw *BulkPackWriterV2) Write(ctx context.Context, pack *SyncPack) (
 		mlog.Error(ctx, "failed to process stats blob", mlog.Err(err))
 		return
 	}
-	if deltas, err = bw.writeDelta(ctx, pack); err != nil {
+	if pack.mutationDelta != nil {
+		deltas, err = bw.writeMutationDelta(ctx, pack)
+	} else {
+		deltas, err = bw.writeDelta(ctx, pack)
+	}
+	if err != nil {
 		mlog.Error(ctx, "failed to process delta blob", mlog.Err(err))
 		return
 	}
@@ -389,4 +394,23 @@ func (bw *BulkPackWriterV2) serializeBinlog(_ context.Context, pack *SyncPack) (
 		field2Col[field.FieldID] = c
 	}
 	return insertRecords{storage.NewSimpleArrowRecord(rec, field2Col)}, nil
+}
+
+func (bw *BulkPackWriterV2) writeMutationDelta(ctx context.Context, pack *SyncPack) (*datapb.FieldBinlog, error) {
+	id, err := bw.allocator.AllocOne()
+	if err != nil {
+		return nil, err
+	}
+	key := metautil.BuildDeltaLogPath(bw.chunkManager.RootPath(), pack.collectionID, pack.partitionID, pack.segmentID, id)
+	plugin, err := bw.getPluginContext(pack)
+	if err != nil {
+		return nil, err
+	}
+	log, err := storage.WriteMutationDeltaBinlog(ctx, key, *pack.mutationDelta, bw.storageConfig, plugin)
+	if err != nil {
+		return nil, err
+	}
+	bw.sizeWritten += log.LogSize
+	log.TimestampFrom, log.TimestampTo = pack.tsFrom, pack.tsTo
+	return &datapb.FieldBinlog{FieldID: 0, Binlogs: []*datapb.Binlog{log}}, nil
 }

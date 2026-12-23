@@ -205,16 +205,16 @@ func TestMixedSummaryDDLPreservesRequestHistory(t *testing.T) {
 func TestTransformSectionsRoundTripAndRetry(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
-	record := func(tt uint64, pk int64) *streamingpb.VChannelSummaryTransformRecord {
-		return &streamingpb.VChannelSummaryTransformRecord{TimeTick: tt, Delete: &streamingpb.TransformDeleteEntry{
+	record := func(tt uint64, pk int64) *streamingpb.TransformLogEntry {
+		return &streamingpb.TransformLogEntry{TimeTick: tt, Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{
 			Blocks: []*streamingpb.TransformDeleteBlock{{PartitionId: 10, PrimaryKeys: &schemapb.IDs{
 				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{pk}}},
 			}}},
-		}}
+		}}}
 	}
 	sections := writeSections(map[string][]uint64{"v1": {200}})
-	sections["v1"].Transform = []*streamingpb.VChannelSummaryTransformRecord{record(110, 2), record(100, 1)}
-	sections["delete-only"] = &ChunkSections{Transform: []*streamingpb.VChannelSummaryTransformRecord{record(90, 3)}}
+	sections["v1"].Transform = []*streamingpb.TransformLogEntry{record(110, 2), record(100, 1)}
+	sections["delete-only"] = &ChunkSections{Transform: []*streamingpb.TransformLogEntry{record(90, 3)}}
 	footer, _, err := store.WriteChunk(ctx, 0, sections, testRecordCoverage(sections))
 	require.NoError(t, err)
 	require.Equal(t, uint64(90), footer.GetStartTimeTick())
@@ -232,7 +232,7 @@ func TestTransformSectionsRoundTripAndRetry(t *testing.T) {
 }
 
 func TestTransformSectionRejectsCorruptRefs(t *testing.T) {
-	sections := &streamingpb.VChannelSummaryTransformSection{Records: []*streamingpb.VChannelSummaryTransformRecord{{TimeTick: 10}}}
+	sections := &streamingpb.VChannelSummaryTransformSection{Records: []*streamingpb.TransformLogEntry{{TimeTick: 10}}}
 	buf := bytes.NewBuffer(newChunkHeader())
 	ref, err := appendSection(buf, sections, 1)
 	require.NoError(t, err)

@@ -51,6 +51,15 @@ func testMaterializer(t *testing.T, initial uint64, writeErrors ...*error) (*L0M
 	batches := []MaterializeRequest{}
 	writer := &SyncMaterializer{}
 	patchWriter := mockey.Mock((*SyncMaterializer).Materialize).To(func(_ *SyncMaterializer, _ context.Context, req MaterializeRequest) error {
+		// Capture positions before the WAL task releases its handles.
+		if req.PositionAt != nil {
+			positions := make(map[uint64]*msgpb.MsgPosition)
+			for _, entry := range req.Entries {
+				positions[entry.GetTimeTick()] = req.PositionAt(entry.GetTimeTick())
+			}
+			positions[req.TargetTimeTick] = req.PositionAt(req.TargetTimeTick)
+			req.PositionAt = func(tt uint64) *msgpb.MsgPosition { return positions[tt] }
+		}
 		batches = append(batches, req)
 		if len(writeErrors) > 0 {
 			return *writeErrors[0]

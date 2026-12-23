@@ -105,6 +105,9 @@ func ManifestSchema() (avro.Schema, error) {
 				]}}}
 			]}]},
 			{"name": "stats", "type": ["null", "bytes"], "default": null},`, 1)
+		schema = strings.Replace(schema, `{"name": "entries_num", "type": "long"},`,
+			`{"name": "entries_num", "type": "long"},
+			{"name": "update_keys", "type": "long", "default": 0},`, 1)
 		manifestSchema, manifestSchemaErr = avro.Parse(schema)
 	})
 	return manifestSchema, manifestSchemaErr
@@ -298,6 +301,7 @@ type AvroFieldBinlog struct {
 // AvroBinlog represents datapb.Binlog in Avro-compatible format.
 type AvroBinlog struct {
 	EntriesNum    int64  `avro:"entries_num"`
+	UpdateKeys    int64  `avro:"update_keys"`
 	TimestampFrom int64  `avro:"timestamp_from"`
 	TimestampTo   int64  `avro:"timestamp_to"`
 	LogPath       string `avro:"log_path"`
@@ -587,7 +591,20 @@ func manifestEntryToSegment(record ManifestEntry) (*datapb.SegmentDescription, e
 	for _, binlogFile := range record.BinlogFiles {
 		segment.Binlogs = append(segment.Binlogs, AvroToFieldBinlog(binlogFile))
 	}
+	var deltaKeys int64
 	for _, deltalogFile := range record.DeltalogFiles {
+		for _, file := range deltalogFile.Binlogs {
+			keys := file.UpdateKeys
+			if keys == 0 {
+				keys = file.EntriesNum // Legacy DELETE files have one entry per key.
+			}
+			// Each UPDATE row must carry at least one key.
+			invalidUpdate := file.UpdateKeys > 0 && (file.EntriesNum == 0 || file.UpdateKeys < file.EntriesNum)
+			if invalidUpdate || keys < 0 || file.EntriesNum < 0 || keys > math.MaxInt64-deltaKeys {
+				return segment, merr.WrapErrDataIntegrityMsg("segment %d has invalid delta key count at log %d", record.SegmentID, file.LogID)
+			}
+			deltaKeys += keys
+		}
 		segment.Deltalogs = append(segment.Deltalogs, AvroToFieldBinlog(deltalogFile))
 	}
 	for _, statslogFile := range record.StatslogFiles {
@@ -622,9 +639,13 @@ func validateSegmentStatistics(stats *datapb.Statistics, segmentID, numOfRows in
 		statsSize < 0 ||
 		deltaSize < 0 ||
 		stats.GetDeleteNumRows() < 0 ||
+		stats.GetUpdateNumRows() < 0 ||
 		stats.GetInsertBinlogCount() < 0 ||
 		stats.GetDeltaBinlogCount() < 0 {
 		return merr.WrapErrDataIntegrityMsg("segment %d has negative statistics counters", segmentID)
+	}
+	if stats.GetUpdateNumRows() > math.MaxInt64-stats.GetDeleteNumRows() {
+		return merr.WrapErrDataIntegrityMsg("segment %d total delta key count overflows int64", segmentID)
 	}
 	if insertSize > math.MaxInt64-statsSize || insertSize+statsSize > math.MaxInt64-deltaSize {
 		return merr.WrapErrDataIntegrityMsg("segment %d total binlog size overflows int64", segmentID)
@@ -663,6 +684,7 @@ func FieldBinlogToAvro(fb *datapb.FieldBinlog) AvroFieldBinlog {
 	for i, binlog := range fb.GetBinlogs() {
 		avroFieldBinlog.Binlogs[i] = AvroBinlog{
 			EntriesNum:    binlog.GetEntriesNum(),
+			UpdateKeys:    binlog.GetUpdateKeys(),
 			TimestampFrom: int64(binlog.GetTimestampFrom()),
 			TimestampTo:   int64(binlog.GetTimestampTo()),
 			LogPath:       binlog.GetLogPath(),
@@ -685,6 +707,7 @@ func AvroToFieldBinlog(avroFB AvroFieldBinlog) *datapb.FieldBinlog {
 	for i, avroBinlog := range avroFB.Binlogs {
 		fieldBinlog.Binlogs[i] = &datapb.Binlog{
 			EntriesNum:    avroBinlog.EntriesNum,
+			UpdateKeys:    avroBinlog.UpdateKeys,
 			TimestampFrom: uint64(avroBinlog.TimestampFrom),
 			TimestampTo:   uint64(avroBinlog.TimestampTo),
 			LogPath:       avroBinlog.LogPath,
