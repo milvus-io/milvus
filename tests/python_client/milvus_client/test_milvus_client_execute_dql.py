@@ -115,18 +115,32 @@ async def recording_client(client_kind):
             await resolve(client.close())
 
 
+def assert_single_vector_request(entry, name, vector_type, vector):
+    req = entry.search
+    assert req.collection_name == name
+    assert req.nq == 1
+    params = {param.key: param.value for param in req.search_params}
+    assert params["anns_field"] == "v"
+    assert params["topk"] == "2"
+    (placeholder,) = common_pb2.PlaceholderGroup.FromString(req.placeholder_group).placeholders
+    assert placeholder.type == vector_type
+    assert list(placeholder.values) == [vector]
+
+
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.asyncio
 async def test_unsupported_request_types(recording_client):
     """S02/N04/N07. Reject invalid batches before dispatch.
-    1. Exercise unsupported request types and conflicting batch options.
-    2. Check the exception type and cause, then reuse the original valid request twice.
+    1. Reject invalid items and options before schema lookup or batch dispatch.
+    2. Reuse the valid request twice and check both encoded vectors, fields and limits.
     """
     api, calls, lookups = recording_client
     docs = "docs"
     valid = search(docs)
     ann = AnnSearchRequest(data=[[0.2, 0.0]], anns_field="v", param={}, limit=1)
     missing_input = pymilvus.SearchRequest(docs, anns_field="v")
+    # These bytes require a schema lookup unless validation catches the next item first.
+    cold = search(resource_name("execute_dql_cold"), data=[np.array([0.2, 0], dtype=np.float16).tobytes()])
     for bad, reason in (
         ([], "reqs.*empty"),
         ("text", "reqs.*str"),
@@ -134,6 +148,7 @@ async def test_unsupported_request_types(recording_client):
         ([valid, {}], r"reqs\[1\].*dict"),
         ([valid, ann], r"reqs\[1\].*AnnSearchRequest"),
         ([valid, missing_input, valid], "ids.*data"),
+        ([cold, missing_input], "ids.*data"),
     ):
         with pytest.raises(ParamError, match=reason):
             await execute(api, bad)
@@ -146,7 +161,12 @@ async def test_unsupported_request_types(recording_client):
     assert not calls and not lookups
     assert [ids(item) for item in await execute(api, [valid, valid])] == [[[1000, 1001]]] * 2
     (batch,) = calls
-    assert [item.search.collection_name for item in batch.requests] == [docs, docs]
+    assert not lookups
+    assert valid.data == [[0.2, 0.0]]
+    assert len(batch.requests) == 2
+    expected = np.array([0.2, 0.0], dtype=np.float32).tobytes()
+    for entry in batch.requests:
+        assert_single_vector_request(entry, docs, common_pb2.PlaceholderType.FloatVector, expected)
 
 
 @pytest.mark.tags(CaseLabel.L2)
@@ -165,10 +185,7 @@ async def test_explicit_schema_encoding(recording_client):
     assert not lookups
     (batch,) = calls
     (entry,) = batch.requests
-    assert entry.search.collection_name == name
-    (placeholder,) = common_pb2.PlaceholderGroup.FromString(entry.search.placeholder_group).placeholders
-    assert placeholder.type == common_pb2.PlaceholderType.Float16Vector
-    assert list(placeholder.values) == [vector]
+    assert_single_vector_request(entry, name, common_pb2.PlaceholderType.Float16Vector, vector)
 
 
 @pytest.mark.tags(CaseLabel.L2)
@@ -553,7 +570,8 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         2. Check each ID group, L2 scores, source and the extra growing row in mixed mode.
         """
         name, db, state = targets
-        vectors = [[0.2, 0.0], [7.3, 0.0]]
+        query_x = (0.2, 7.3)
+        vectors = [[x, 0.0] for x in query_x]
         first = search(name, data=vectors, output_fields=["source", "v"])
         batch = [
             first,
@@ -564,12 +582,13 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         if state == "mixed":
             batch.append(search(name, filter="id == 1300", limit=1))
         results = await execute(api, batch, max_concurrency=4)
+        assert vectors == [[x, 0.0] for x in query_x]
         assert len(results) == len(batch)
         assert all(isinstance(req, pymilvus.DQLRequest) for req in batch)
         assert all(isinstance(item, pymilvus.DQLResult) and item.ok for item in results)
         for item in (results[0], results[3]):
             assert ids(item) == [[1000, 1001], [1007, 1008]]
-            for hits, (x, _) in zip(item.result, vectors, strict=True):
+            for hits, x in zip(item.result, query_x, strict=True):
                 # The wire query is float32 and row 1000+i stores [i, 0].
                 q = float(np.float32(x))
                 distances = [(hit["id"] - 1000 - q) ** 2 for hit in hits]
@@ -680,14 +699,15 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         docs, _, state = targets
         # In mixed mode ID 1300 at x=300 must rank ahead of the last sealed rows at x=255,254,253.
         mixed = state == "mixed"
-        center = [[299.0 if mixed else 0.2, 0.0]]
+        query_x = (299.0 if mixed else 0.2, 7.3)
+        center = [[query_x[0], 0.0]]
         radius = 2000 if mixed else 4
         agg = pymilvus.SearchAggregation(
             fields=["tag"],
             size=2,
             sub_aggregation=pymilvus.SearchAggregation(fields=["id"], size=2, top_hits=pymilvus.TopHits(size=1)),
         )
-        vectors = [center[0], [7.3, 0.0]]
+        vectors = [[x, 0.0] for x in query_x]
         queries = [
             search(
                 docs, data=center, group_by_field="tag", group_size=2, strict_group_size=True, output_fields=["tag"]
@@ -703,6 +723,8 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
             search(docs),
         ]
         grouped, aggregated, ranged, empty, plain = await execute(api, queries)
+        assert center == [[query_x[0], 0.0]]
+        assert vectors == [[x, 0.0] for x in query_x]
         assert ids(grouped) == ([[1300, 1254, 1255, 1253]] if mixed else [[1000, 1002, 1001, 1003]])
         assert [hit["entity"]["tag"] for hit in grouped.result[0]] == [0, 0, 1, 1]
         assert [hit["distance"] for hit in grouped.result[0]] == pytest.approx(
@@ -715,8 +737,8 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         # Four nearest rows per query give two parity buckets, each with two distinct IDs.
         first_groups = ((1300, 1254), (1255, 1253)) if mixed else ((1000, 1002), (1001, 1003))
         expected_groups = [first_groups, ((1007, 1009), (1008, 1006))]
-        for vector, group, expected in zip(vectors, buckets, expected_groups, strict=True):
-            native = clients[0].search(docs, data=[vector], anns_field="v", limit=2, search_aggregation=agg)
+        for x, group, expected in zip(query_x, buckets, expected_groups, strict=True):
+            native = clients[0].search(docs, data=[[x, 0.0]], anns_field="v", limit=2, search_aggregation=agg)
             (reference,) = native.agg_buckets
             for bucket, baseline, keys in zip(group, reference, expected, strict=True):
                 assert bucket.key == baseline.key
@@ -731,7 +753,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
                     (child_key,) = child.key
                     assert (child_key["field_name"], child_key["value"]) == ("id", pk)
                     assert hit.pk == expected_hit.pk == pk
-                    distance = (pk - 1000 - float(np.float32(vector[0]))) ** 2
+                    distance = (pk - 1000 - float(np.float32(x))) ** 2
                     assert [hit.score, expected_hit.score] == pytest.approx([distance, distance])
         assert ids(ranged) == ([[1300, 1255]] if mixed else [[1001, 1002]])
         assert [hit["distance"] for hit in ranged.result[0]] == pytest.approx([1, 1936] if mixed else [0.64, 3.24])

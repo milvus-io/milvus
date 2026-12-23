@@ -259,6 +259,9 @@ class TestExecuteDQL:
                 results = run_batch(endpoint, token, queries, options=options, **{"DB-Name": header_db})
                 for item, (first_id, pk_field) in zip(results, expected, strict=True):
                     assert_two_vector_hits(item, first_id, pk_field=pk_field)
+        # An explicit default database in the body must also override a non-default header.
+        (body_default,) = run_batch(endpoint, token, [search_request(alias)], {"dbName": "default"}, **{"DB-Name": db})
+        assert_two_vector_hits(body_default, BASE_ID)
         explicit = run_batch(endpoint, token, [search_request(alias, dbName=db)], **{"DB-Name": f"{db}_missing"})
         assert_two_vector_hits(explicit[0], 41, pk_field="doc_id")
         default = run_batch(endpoint, token, [search_request(alias)])

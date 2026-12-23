@@ -33,15 +33,20 @@ import (
 	hp "github.com/milvus-io/milvus/tests/go_client/testcases/helper"
 )
 
-// ListRunningRequests can succeed with partial results when a proxy fails.
-func requireCompleteExecuteDQLList(t require.TestingT, list *milvuspb.ListRunningRequestsResponse, err error) []int64 {
+// ListRunningRequests and CancelRequests can both succeed with partial proxy responses.
+type executeDQLProxyResponse interface {
+	GetStatus() *commonpb.Status
+	GetNodeResults() []*milvuspb.RunningRequestNodeResult
+}
+
+func requireExecuteDQLProxyResponses(t require.TestingT, resp executeDQLProxyResponse, err error) []int64 {
 	require.NoError(t, err)
-	require.NotNil(t, list.GetStatus(), "missing ListRunningRequests status")
-	require.NoError(t, merr.Error(list.GetStatus()))
-	require.NotEmpty(t, list.GetNodeResults())
-	proxies := make([]int64, 0, len(list.GetNodeResults()))
-	for _, node := range list.GetNodeResults() {
-		require.False(t, node.GetUnimplemented(), "proxy %d does not support listing requests", node.GetNodeId())
+	require.NotNil(t, resp.GetStatus(), "missing request management status")
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.NotEmpty(t, resp.GetNodeResults())
+	proxies := make([]int64, 0, len(resp.GetNodeResults()))
+	for _, node := range resp.GetNodeResults() {
+		require.False(t, node.GetUnimplemented(), "proxy %d does not support request management", node.GetNodeId())
 		require.NotNil(t, node.GetStatus(), "missing status from proxy %d", node.GetNodeId())
 		require.NoError(t, merr.Error(node.GetStatus()), "proxy %d", node.GetNodeId())
 		proxies = append(proxies, node.GetNodeId())
@@ -173,7 +178,7 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 				default:
 				}
 				list, callErr := service.ListRunningRequests(ctx, listRequest)
-				proxies := requireCompleteExecuteDQLList(t, list, callErr)
+				proxies := requireExecuteDQLProxyResponses(t, list, callErr)
 				requests := selectBatch(list)
 				if len(requests) == 0 {
 					time.Sleep(20 * time.Millisecond)
@@ -191,7 +196,11 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 				require.True(t, candidate.GetCancellable())
 				// IDs are registered before dispatch. This proves that the parent
 				// and a child are tracked, not that a Search has completed.
-				if candidate.GetState() == "Running" && len(candidate.GetTaskIds()) >= 2 {
+				taskIDs := candidate.GetTaskIds()
+				if candidate.GetState() == "Running" && len(taskIDs) >= 2 {
+					require.Positive(t, taskIDs[0])
+					require.Positive(t, taskIDs[1])
+					require.NotEqual(t, taskIDs[0], taskIDs[1], "expected distinct parent and child task IDs")
 					batch = candidate
 					break
 				}
@@ -202,7 +211,7 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 			canceled, err := service.CancelRequests(ctx, &milvuspb.CancelRequestsRequest{
 				RequestIds: []string{batch.GetRequestId()}, Reason: reason,
 			})
-			require.NoError(t, merr.CheckRPCCall(canceled, err))
+			require.Contains(t, requireExecuteDQLProxyResponses(t, canceled, err), batch.GetProxyId())
 			require.Len(t, canceled.GetCanceled(), 1)
 			require.Equal(t, batch.GetRequestId(), canceled.Canceled[0].GetRequestId())
 			require.Empty(t, canceled.GetNotFound())
@@ -225,13 +234,15 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 			}
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				list, callErr := service.ListRunningRequests(ctx, &milvuspb.ListRunningRequestsRequest{User: listRequest.User})
-				proxies := requireCompleteExecuteDQLList(c, list, callErr)
+				proxies := requireExecuteDQLProxyResponses(c, list, callErr)
 				// An empty list is inconclusive if the proxy that owned the batch disappeared.
 				require.Contains(c, proxies, batch.GetProxyId(), "missing response from the serving proxy")
 				require.Empty(c, selectBatch(list))
 			}, 5*time.Second, 20*time.Millisecond)
 			again, err := service.CancelRequests(ctx, &milvuspb.CancelRequestsRequest{RequestIds: []string{batch.GetRequestId()}})
-			require.NoError(t, merr.CheckRPCCall(again, err))
+			require.Contains(t, requireExecuteDQLProxyResponses(t, again, err), batch.GetProxyId())
+			require.Empty(t, again.GetCanceled())
+			require.Empty(t, again.GetUndetermined())
 			require.Equal(t, []string{batch.GetRequestId()}, again.GetNotFound())
 			recoveryRequest := proto.CloneOf(ready)
 			recoveryRequest.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
@@ -338,10 +349,7 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 	require.Equal(t, []int64{2, 2}, response.Results[0].GetSearch().GetResults().GetTopks())
 	require.Equal(t, int64(101), response.Results[0].GetSearch().GetResults().GetIds().GetIntId().GetData()[0])
 	require.Equal(t, int64(1), response.Results[2].GetSearch().GetResults().GetIds().GetIntId().GetData()[0])
-	failure := response.Results[1]
-	require.NotNil(t, failure)
-	require.ErrorIs(t, merr.Error(failure.GetStatus()), merr.ErrCollectionNotFound)
-	require.Nil(t, failure.GetResult())
+	requireExecuteDQLMissingCollection(t, response.Results[1], missing.CollectionName)
 	require.Empty(t, response.Results[3].GetSearch().GetResults().GetIds().GetIntId().GetData())
 
 	t.Run("high concurrency preserves every result", func(t *testing.T) {
@@ -375,8 +383,7 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 			// A legacy error may have Code == 0. Select the checks from the known
 			// result so an unexpected failure cannot skip the success assertions.
 			if !merr.Ok(want.GetStatus()) {
-				require.ErrorIs(t, merr.Error(item.GetStatus()), merr.ErrCollectionNotFound, "item %d", i)
-				require.Nil(t, item.GetResult(), "item %d", i)
+				requireExecuteDQLMissingCollection(t, item, missing.CollectionName)
 				continue
 			}
 			data := requireExecuteDQLSearchData(t, item)
@@ -386,9 +393,7 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 			requireExecuteDQLTopOneScore(t, item, []int64{101}, []float32{float32(i+1) / 32})
 		}
 		tail := resp.Results[tailStart:]
-		require.ErrorIs(t, merr.Error(tail[0].GetStatus()), merr.ErrCollectionNotFound)
-		require.Contains(t, tail[0].GetStatus().GetReason(), tailMissing.CollectionName)
-		require.Nil(t, tail[0].GetResult())
+		requireExecuteDQLMissingCollection(t, tail[0], tailMissing.CollectionName)
 		requireExecuteDQLTopOne(t, tail[1], 2)
 		noHits := requireExecuteDQLSearchData(t, tail[2])
 		require.EqualValues(t, 1, noHits.GetNumQueries())
@@ -436,6 +441,14 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 func requireExecuteDQLTopOne(t *testing.T, item *milvuspb.DQLResult, ids ...int64) {
 	t.Helper()
 	requireExecuteDQLTopOneScore(t, item, ids, slices.Repeat([]float32{1}, len(ids)))
+}
+
+func requireExecuteDQLMissingCollection(t *testing.T, item *milvuspb.DQLResult, name string) {
+	t.Helper()
+	require.NotNil(t, item.GetStatus())
+	require.ErrorIs(t, merr.Error(item.GetStatus()), merr.ErrCollectionNotFound)
+	require.Contains(t, item.GetStatus().GetReason(), name)
+	require.Nil(t, item.GetResult())
 }
 
 func requireExecuteDQLSearchData(t *testing.T, item *milvuspb.DQLResult) *schemapb.SearchResultData {
