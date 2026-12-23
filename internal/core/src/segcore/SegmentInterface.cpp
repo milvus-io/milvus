@@ -143,11 +143,11 @@ SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
     milvus::OpContext local_ctx(
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
         op_ctx ? std::optional(op_ctx->sequence_id) : std::nullopt);
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    local_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     if (op_ctx != nullptr) {
         local_ctx.runtime_load_priority =
             op_ctx->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
+                milvus::LoadSchedulingPriority::High);
     }
     auto field_data = bulk_subscript(
         &local_ctx, pk_field_id, results.seg_offsets_.data(), size);

@@ -470,12 +470,12 @@ LookupSegmentPk(const SegmentInternalInterface& segment,
                       pk_field_id.get(),
                       "SearchIteratorV2TiePk");
     milvus::OpContext local_ctx;
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    local_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     if (op_context != nullptr) {
         local_ctx.cancellation_token = op_context->cancellation_token;
         local_ctx.runtime_load_priority =
             op_context->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
+                milvus::LoadSchedulingPriority::High);
     }
     auto field_data =
         segment.bulk_subscript(&local_ctx, pk_field_id, &offset, 1);

@@ -6420,11 +6420,11 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
                            : folly::CancellationToken{},
                     op_ctx ? std::optional(op_ctx->sequence_id) : std::nullopt);
                 local_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
+                    milvus::LoadSchedulingPriority::High;
                 if (op_ctx != nullptr) {
                     local_ctx.runtime_load_priority =
                         op_ctx->runtime_load_priority.value_or(
-                            milvus::proto::common::LoadPriority::HIGH);
+                            milvus::LoadSchedulingPriority::High);
                 }
                 // Intentionally bypass bulk_subscript's scalar-index raw-data
                 // routing here: the sealed VARCHAR PK fast path reads the

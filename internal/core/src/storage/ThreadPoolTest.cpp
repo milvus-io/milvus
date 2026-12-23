@@ -72,7 +72,7 @@ TEST_F(ThreadPoolTest, UrgentRoundsPreserveLoadProgress) {
     using namespace std::chrono_literals;
     using Priority = proto::common::LoadPriority;
     OpContext low, high, urgent;
-    low.runtime_load_priority = Priority::LOW;
+    low.runtime_load_priority = LoadSchedulingPriority::Low;
     urgent.runtime_load_priority = kUrgentRuntimeLoadPriority;
     EXPECT_EQ(ResolveLoadPriority(&urgent, Priority::LOW), Priority::HIGH);
     std::vector<int> order;
@@ -113,7 +113,7 @@ TEST_F(ThreadPoolTest, ExplicitWarmupPriorityOverridesInheritedUrgent) {
                        OpContext background(demand.cancellation_token,
                                             demand.sequence_id);
                        background.runtime_load_priority =
-                           proto::common::LoadPriority::LOW;
+                           LoadSchedulingPriority::Low;
                        storage::ScopedLoadSequence child(&background, &pool);
                        return storage::CurrentLoadSchedulingKey();
                    })
@@ -170,7 +170,7 @@ TEST_F(ThreadPoolTest, BudgetOrdersByPriorityThenSequence) {
     storage::TransientMemoryBudgetTestAccess test;
     auto& budget = test.budget;
     OpContext low, older, newer, urgent;
-    low.runtime_load_priority = proto::common::LoadPriority::LOW;
+    low.runtime_load_priority = LoadSchedulingPriority::Low;
     urgent.runtime_load_priority = kUrgentRuntimeLoadPriority;
     std::vector<int> order;
     budget.Acquire(2);
