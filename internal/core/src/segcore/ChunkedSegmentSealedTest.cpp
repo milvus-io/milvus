@@ -415,7 +415,7 @@ TEST(test_chunk_segment, TestSearchOnSealed) {
 TEST(test_chunk_segment, OutputFieldsInheritSequenceWithSeparateUsage) {
     folly::CancellationSource source;
     OpContext parent(source.getToken());
-    parent.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    parent.runtime_load_priority = LoadSchedulingPriority::Urgent;
     auto fields = segcore::FetchOutputFields(
         {FieldId(101), FieldId(102)},
         42,

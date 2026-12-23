@@ -73,7 +73,7 @@ TEST_F(ThreadPoolTest, UrgentRoundsPreserveLoadProgress) {
     using Priority = proto::common::LoadPriority;
     OpContext low, high, urgent;
     low.runtime_load_priority = LoadSchedulingPriority::Low;
-    urgent.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    urgent.runtime_load_priority = LoadSchedulingPriority::Urgent;
     EXPECT_EQ(ResolveLoadPriority(&urgent, Priority::LOW), Priority::HIGH);
     std::vector<int> order;
     std::promise<void> ready, release;
@@ -104,9 +104,34 @@ TEST_F(ThreadPoolTest, UrgentRoundsPreserveLoadProgress) {
     EXPECT_EQ(order, expected);
 }
 
+TEST_F(ThreadPoolTest, NestedLoadsRespectOverridesAndConfiguredPriority) {
+    using Priority = proto::common::LoadPriority;
+    OpContext demand;
+    demand.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    storage::ScopedLoadSequence parent(&demand);
+    OpContext child(demand.cancellation_token, demand.sequence_id);
+    auto check = [&](Priority configured, LoadSchedulingPriority expected) {
+        storage::ScopedLoadSequence nested(&child, nullptr, configured);
+        const auto key = storage::CurrentLoadSchedulingKey();
+        EXPECT_EQ(key.sequence, demand.sequence_id);
+        EXPECT_EQ(key.priority, expected);
+    };
+    check(Priority::LOW, LoadSchedulingPriority::Urgent);
+    child.runtime_load_priority = LoadSchedulingPriority::High;
+    check(Priority::LOW, LoadSchedulingPriority::High);
+    child.runtime_load_priority = LoadSchedulingPriority::Low;
+    check(Priority::HIGH, LoadSchedulingPriority::Low);
+
+    OpContext independent;
+    storage::ScopedLoadSequence other(&independent, nullptr, Priority::LOW);
+    const auto key = storage::CurrentLoadSchedulingKey();
+    EXPECT_EQ(key.sequence, independent.sequence_id);
+    EXPECT_EQ(key.priority, LoadSchedulingPriority::Low);
+}
+
 TEST_F(ThreadPoolTest, ExplicitWarmupPriorityOverridesInheritedUrgent) {
     OpContext demand;
-    demand.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    demand.runtime_load_priority = LoadSchedulingPriority::Urgent;
     storage::ScopedLoadSequence parent(&demand);
     ThreadPool pool(0.25, "prefetch", true);
     auto key = pool.Submit([&] {
@@ -119,16 +144,16 @@ TEST_F(ThreadPoolTest, ExplicitWarmupPriorityOverridesInheritedUrgent) {
                    })
                    .get();
     EXPECT_EQ(key.sequence, demand.sequence_id);
-    EXPECT_EQ(key.priority, storage::LoadSchedulingPriority::Low);
+    EXPECT_EQ(key.priority, LoadSchedulingPriority::Low);
     EXPECT_EQ(storage::CurrentLoadSchedulingKey().priority,
-              storage::LoadSchedulingPriority::Urgent);
+              LoadSchedulingPriority::Urgent);
 }
 
 TEST_F(ThreadPoolTest, UrgentBindingSurvivesCrossPoolSubmission) {
     ThreadPool read(0.25, "read", true);
     ThreadPool write(0.25, "write", true);
     OpContext ctx;
-    ctx.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    ctx.runtime_load_priority = LoadSchedulingPriority::Urgent;
     {
         storage::ScopedLoadSequence bind(&ctx, &read);
         auto key =
@@ -139,7 +164,7 @@ TEST_F(ThreadPoolTest, UrgentBindingSurvivesCrossPoolSubmission) {
                         .get();
                 })
                 .get();
-        EXPECT_EQ(key.priority, storage::LoadSchedulingPriority::Urgent);
+        EXPECT_EQ(key.priority, LoadSchedulingPriority::Urgent);
         EXPECT_EQ(key.sequence, ctx.sequence_id);
     }
     EXPECT_EQ(storage::CurrentLoadSchedulingKey().sequence, 0);
@@ -171,7 +196,7 @@ TEST_F(ThreadPoolTest, BudgetOrdersByPriorityThenSequence) {
     auto& budget = test.budget;
     OpContext low, older, newer, urgent;
     low.runtime_load_priority = LoadSchedulingPriority::Low;
-    urgent.runtime_load_priority = kUrgentRuntimeLoadPriority;
+    urgent.runtime_load_priority = LoadSchedulingPriority::Urgent;
     std::vector<int> order;
     budget.Acquire(2);
     std::vector<std::future<void>> tasks;

@@ -380,19 +380,13 @@ ScopedLoadSequence::ScopedLoadSequence(
     if (!inherit) {
         key.sequence = context ? context->sequence_id : OpContext{}.sequence_id;
     }
-    if (context &&
-        context->runtime_load_priority == kUrgentRuntimeLoadPriority) {
-        key.priority = LoadSchedulingPriority::Urgent;
-    } else if ((context && context->runtime_load_priority) ||
-               (configured && key.priority != LoadSchedulingPriority::Urgent)) {
-        key.priority =
-            ResolveLoadPriority(
-                context,
-                configured.value_or(proto::common::LoadPriority::HIGH)) ==
-                    proto::common::LoadPriority::LOW
-                ? LoadSchedulingPriority::Low
-                : LoadSchedulingPriority::High;
+    // A configured two-class priority cannot demote inherited Urgent work.
+    // An explicit override (for example, background warmup) still wins.
+    if (configured && key.priority != LoadSchedulingPriority::Urgent) {
+        key.priority = ToLoadSchedulingPriority(*configured);
     }
+    key.priority = cachinglayer::LoadAdmissionController::ResolvePriority(
+        context, key.priority);
     auto* pool = destination ? dynamic_cast<PriorityThreadPoolExecutor*>(
                                    destination->executor_.get())
                              : nullptr;

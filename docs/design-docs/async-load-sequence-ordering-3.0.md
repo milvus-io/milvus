@@ -5,6 +5,17 @@ with the synchronous readers and separate MIDDLE, HIGH and LOW pools in 3.0.
 
 ## Ordering pending work
 
+The CPU queues, transient memory budget and `OpContext` use the same
+`milvus::LoadSchedulingPriority` from `milvus-common`. An explicit runtime
+priority takes precedence over the configured priority. A nested submission
+with the same sequence keeps an inherited Urgent priority unless it has an
+explicit override. A different sequence starts with its own priority.
+
+Primary-key lookups and output-field reads use a child `storage::LoadContext`
+that inherits the operation's sequence, cancellation token and priority.
+These reads default to High when the parent has no override. Each child
+tracks its own storage usage.
+
 Search and query demand reads use the internal Urgent priority. They still
 route to HIGH for readers and index configurations that understand only
 HIGH and LOW. Load and Reopen allocate an operation sequence at submission.

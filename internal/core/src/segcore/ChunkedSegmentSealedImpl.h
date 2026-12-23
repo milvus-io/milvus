@@ -47,6 +47,7 @@
 #include "common/IndexMeta.h"
 #include "common/Json.h"
 #include "common/LoadInfo.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/OpContext.h"
 #include "common/QueryInfo.h"
 #include "common/QueryResult.h"
@@ -82,7 +83,6 @@
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/Types.h"
-#include "storage/LoadPriority.h"
 #include "storage/MmapChunkManager.h"
 #include "segcore/TextColumnCache.h"
 
@@ -878,7 +878,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::OpContext ctx(
             parent ? parent->cancellation_token : folly::CancellationToken{},
             parent ? std::optional(parent->sequence_id) : std::nullopt);
-        ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
         return pk_column->GetAllChunks(&ctx);
     }
 

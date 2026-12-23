@@ -218,3 +218,13 @@ TEST(LoadPriorityTest, RuntimeOverridesAreScopedToTheLoad) {
         EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured), configured);
     }
 }
+
+TEST(LoadPriorityTest, OnlyLowUsesTheLowWorkerPool) {
+    using milvus::LoadSchedulingPriority;
+    EXPECT_EQ(milvus::PriorityForLoad(LoadSchedulingPriority::High),
+              milvus::HIGH);
+    EXPECT_EQ(milvus::PriorityForLoad(LoadSchedulingPriority::Low),
+              milvus::LOW);
+    EXPECT_EQ(milvus::PriorityForLoad(LoadSchedulingPriority::Urgent),
+              milvus::HIGH);
+}
