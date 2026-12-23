@@ -35,6 +35,7 @@
 #include "segcore/CacheMetricAttribution.h"
 #include "segcore/Utils.h"
 #include "index/Utils.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadSequence.h"
 #include "storage/ThreadPools.h"
 
@@ -158,15 +159,14 @@ std::vector<std::pair<milvus::cachinglayer::cid_t,
 TextMatchIndexTranslator::get_cells(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
-    storage::ScopedLoadSequence load_sequence(
+    storage::LoadContext operation(
         ctx,
-        nullptr,
-        milvus::index::GetValueFromConfig<milvus::proto::common::LoadPriority>(
+        index::GetValueFromConfig<proto::common::LoadPriority>(
             config_, milvus::LOAD_PRIORITY));
+    ctx = &operation.ctx;
+    storage::ScopedLoadSequence load_sequence(ctx);
     auto config = config_;
-    if (ctx != nullptr && ctx->runtime_load_priority.has_value()) {
-        config[milvus::LOAD_PRIORITY] = milvus::ResolveLoadPriority(ctx);
-    }
+    config[milvus::LOAD_PRIORITY] = ResolveLoadPriority(ctx);
 
     // Check for cancellation before loading text match index
     CheckCancellation(

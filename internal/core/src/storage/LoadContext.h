@@ -18,22 +18,28 @@
 
 #include <optional>
 
-#include "cachinglayer/LoadAdmissionController.h"
-#include "common/OpContext.h"
+#include "storage/LoadPriority.h"
 
 namespace milvus::storage {
 
-// Child reads share the operation's scheduling and cancellation state while
-// accounting for their own bytes. A missing override defaults to High.
+// Bind the configured priority to this load only. Other translators may
+// share the parent but have different defaults.
 struct LoadContext {
-    explicit LoadContext(const OpContext* parent)
-        : ctx(parent ? parent->cancellation_token : folly::CancellationToken{},
-              parent ? std::optional(parent->sequence_id) : std::nullopt) {
-        ctx.runtime_load_priority =
-            cachinglayer::LoadAdmissionController::ResolvePriority(parent);
+    explicit LoadContext(const OpContext* parent,
+                         std::optional<proto::common::LoadPriority> configured =
+                             proto::common::LoadPriority::HIGH)
+        : LoadContext(parent,
+                      CurrentLoadSchedulingKey().ForLoad(parent, configured)) {
     }
 
     OpContext ctx;
+
+ private:
+    LoadContext(const OpContext* parent, LoadSchedulingKey key)
+        : ctx(parent ? parent->cancellation_token : folly::CancellationToken{},
+              key.sequence) {
+        ctx.runtime_load_priority = key.priority;
+    }
 };
 
 }  // namespace milvus::storage

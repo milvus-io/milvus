@@ -368,17 +368,14 @@ CurrentLoadSchedulingKey() {
     return data ? data->key : LoadSchedulingKey{};
 }
 
-ScopedLoadSequence::ScopedLoadSequence(
-    const OpContext* context,
-    const ThreadPool* destination,
-    std::optional<proto::common::LoadPriority> configured) {
-    const auto existing = CurrentLoadSchedulingKey();
-    const bool inherit =
-        existing.sequence &&
-        (!context || existing.sequence == context->sequence_id);
-    LoadSchedulingKey key = inherit ? existing : LoadSchedulingKey{};
-    if (!inherit) {
-        key.sequence = context ? context->sequence_id : OpContext{}.sequence_id;
+LoadSchedulingKey
+LoadSchedulingKey::ForLoad(
+    const OpContext* parent,
+    std::optional<proto::common::LoadPriority> configured) const {
+    auto key = *this;
+    if (!sequence || (parent && parent->sequence_id != sequence)) {
+        key = {.sequence =
+                   parent ? parent->sequence_id : OpContext{}.sequence_id};
     }
     // A configured two-class priority cannot demote inherited Urgent work.
     // An explicit override (for example, background warmup) still wins.
@@ -386,11 +383,20 @@ ScopedLoadSequence::ScopedLoadSequence(
         key.priority = ToLoadSchedulingPriority(*configured);
     }
     key.priority = cachinglayer::LoadAdmissionController::ResolvePriority(
-        context, key.priority);
+        parent, key.priority);
+    return key;
+}
+
+ScopedLoadSequence::ScopedLoadSequence(
+    const OpContext* context,
+    const ThreadPool* destination,
+    std::optional<proto::common::LoadPriority> configured) {
+    const auto existing = CurrentLoadSchedulingKey();
+    const auto key = existing.ForLoad(context, configured);
     auto* pool = destination ? dynamic_cast<PriorityThreadPoolExecutor*>(
                                    destination->executor_.get())
                              : nullptr;
-    if (inherit && key == existing && !pool) {
+    if (existing.sequence && key == existing && !pool) {
         return;
     }
     auto group = pool && key.sequence != 0 ? pool->GetGroup(key) : nullptr;

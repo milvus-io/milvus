@@ -29,6 +29,7 @@
 #include "gtest/gtest.h"
 #include "common/OpContext.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPool.h"
 #include "storage/LoadSequence.h"
@@ -74,7 +75,7 @@ TEST_F(ThreadPoolTest, UrgentRoundsPreserveLoadProgress) {
     OpContext low, high, urgent;
     low.runtime_load_priority = LoadSchedulingPriority::Low;
     urgent.runtime_load_priority = LoadSchedulingPriority::Urgent;
-    EXPECT_EQ(ResolveLoadPriority(&urgent, Priority::LOW), Priority::HIGH);
+    EXPECT_EQ(ResolveLoadPriority(&urgent), Priority::HIGH);
     std::vector<int> order;
     std::promise<void> ready, release;
     auto gate = release.get_future().share();
@@ -102,6 +103,58 @@ TEST_F(ThreadPoolTest, UrgentRoundsPreserveLoadProgress) {
     expected.insert(expected.end(), 8, 1);
     expected.insert(expected.end(), {2, 0, 1});
     EXPECT_EQ(order, expected);
+}
+
+TEST_F(ThreadPoolTest, LoadContextBindsConfigurationPerTranslator) {
+    using Priority = proto::common::LoadPriority;
+    folly::CancellationSource cancel;
+    OpContext parent(cancel.getToken());
+    storage::LoadContext low(&parent, Priority::LOW);
+    storage::LoadContext high(&parent, Priority::HIGH);
+    EXPECT_EQ(low.ctx.runtime_load_priority, LoadSchedulingPriority::Low);
+    EXPECT_EQ(high.ctx.runtime_load_priority, LoadSchedulingPriority::High);
+    EXPECT_EQ(low.ctx.sequence_id, parent.sequence_id);
+    EXPECT_EQ(high.ctx.sequence_id, parent.sequence_id);
+    EXPECT_FALSE(parent.runtime_load_priority.has_value());
+    EXPECT_EQ(ResolveLoadPriority(&low.ctx), Priority::LOW);
+    EXPECT_EQ(ResolveLoadPriority(&high.ctx), Priority::HIGH);
+
+    parent.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    storage::LoadContext demand(&parent, Priority::LOW);
+    EXPECT_EQ(demand.ctx.runtime_load_priority, LoadSchedulingPriority::Urgent);
+    EXPECT_EQ(ResolveLoadPriority(&demand.ctx), Priority::HIGH);
+    cancel.requestCancellation();
+    EXPECT_TRUE(low.ctx.cancellation_token.isCancellationRequested());
+    EXPECT_TRUE(demand.ctx.cancellation_token.isCancellationRequested());
+}
+
+TEST_F(ThreadPoolTest, LoadContextPreservesNestedScheduling) {
+    using Priority = proto::common::LoadPriority;
+    OpContext demand;
+    demand.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    storage::ScopedLoadSequence parent(&demand);
+    OpContext child(demand.cancellation_token, demand.sequence_id);
+    for (OpContext* ctx : {static_cast<OpContext*>(nullptr), &child}) {
+        storage::LoadContext operation(ctx, Priority::LOW);
+        storage::ScopedLoadSequence scope(&operation.ctx);
+        const auto key = storage::CurrentLoadSchedulingKey();
+        EXPECT_EQ(key.sequence, demand.sequence_id);
+        EXPECT_EQ(key.priority, LoadSchedulingPriority::Urgent);
+        EXPECT_EQ(ResolveLoadPriority(&operation.ctx), Priority::HIGH);
+    }
+    child.runtime_load_priority = LoadSchedulingPriority::Low;
+    storage::LoadContext warmup(&child, Priority::HIGH);
+    EXPECT_EQ(warmup.ctx.runtime_load_priority, LoadSchedulingPriority::Low);
+    OpContext independent;
+    storage::LoadContext other(&independent, Priority::LOW);
+    EXPECT_EQ(other.ctx.sequence_id, independent.sequence_id);
+    EXPECT_EQ(other.ctx.runtime_load_priority, LoadSchedulingPriority::Low);
+
+    OpContext unsequenced({}, 0);
+    storage::LoadContext read(&unsequenced, Priority::HIGH);
+    EXPECT_EQ(read.ctx.sequence_id, 0);
+    storage::ScopedLoadSequence scope(&read.ctx);
+    EXPECT_EQ(storage::CurrentLoadSchedulingKey().sequence, 0);
 }
 
 TEST_F(ThreadPoolTest, NestedLoadsRespectOverridesAndConfiguredPriority) {

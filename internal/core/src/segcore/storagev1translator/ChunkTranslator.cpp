@@ -23,6 +23,7 @@
 #include "common/Types.h"
 #include "common/SystemProperty.h"
 #include "segcore/Utils.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadSequence.h"
 #include "storage/ThreadPools.h"
 #include "mmap/Types.h"
@@ -159,8 +160,10 @@ std::vector<
 ChunkTranslator::get_cells(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
-    storage::ScopedLoadSequence load_sequence(ctx, nullptr, load_priority_);
-    const auto priority = ResolveLoadPriority(ctx, load_priority_);
+    storage::LoadContext operation(ctx, load_priority_);
+    ctx = &operation.ctx;
+    storage::ScopedLoadSequence load_sequence(ctx);
+    const auto priority = ResolveLoadPriority(ctx);
     std::vector<
         std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>
         cells;
