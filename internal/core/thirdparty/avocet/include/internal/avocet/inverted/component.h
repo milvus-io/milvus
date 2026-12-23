@@ -21,16 +21,16 @@ enum class ComponentKind : uint8_t {
 
 using ComponentSink = internal::ComponentSink<ComponentKind>;
 
-/** @brief The ranges available to an inverted backend. */
+/** @brief Component sources selected by the inverted file reader. */
 struct Components {
-    internal::FileRange index_directory;
-    internal::FileRange dictionary;
-    internal::FileRange postings;
+    internal::ComponentSource index_directory;
+    internal::ComponentSource dictionary;
+    internal::ComponentSource postings;
 
     // Required exactly when the directory declares positions, even if empty.
-    std::optional<internal::FileRange> positions;
+    std::optional<internal::ComponentSource> positions;
     // The inverted family handles validity before backend dispatch.
-    std::optional<internal::FileRange> validity = std::nullopt;
+    std::optional<internal::ComponentSource> validity = std::nullopt;
 };
 
 struct IndexInfo {

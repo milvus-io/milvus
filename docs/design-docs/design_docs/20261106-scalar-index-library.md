@@ -174,7 +174,7 @@ implementations through the public API.
 
 Each index family defines its component kinds and how they fit together.
 The [shared types](../../../internal/core/thirdparty/avocet/include/internal/avocet/component.h)
-describe byte ranges, format IDs and versions. A `ComponentSink<Kind>`
+describe component sources, format IDs and versions. A `ComponentSink<Kind>`
 uses the family's enum to select a stream and calls the producer synchronously.
 [WriteComponent](../../../internal/core/thirdparty/avocet/include/internal/avocet/component_sink.h)
 checks that the sink invoked the producer exactly once.
@@ -187,8 +187,12 @@ component kinds or index families.
 
 The [inverted layout](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/component.h)
 requires a directory, dictionary and postings. Positions and row validity
-are optional. On open, a `FileRange` describes the input stream, offset,
-length and checksum of a component. The file codec is still pending.
+are optional. Each present slot holds a `ComponentSource` with a plaintext
+[storage::FileRange](../../../internal/core/thirdparty/avocet/include/internal/avocet/storage/file_range.h)
+and the expected CRC32C over that entire component. The range retains the
+stream and records an offset and an exact byte length. A zero length
+denotes an empty range. The public `IndexFile` also supports an omitted
+length, which selects the rest of the stream. The file codec is still pending.
 
 The inverted family decides whether to emit validity and selects
 `ComponentKind::Validity`. The [validity encoder](../../../internal/core/thirdparty/avocet/src/validity.cpp)
@@ -197,7 +201,7 @@ can use its own component ID with the same encoder if it stores one
 Arrow validity bit per row, in row order. The encoder writes a version
 tag, a little-endian row count and the bitmap with zero padding.
 
-The family composes these ranges without a common `Component` base.
+The family composes these sources without a common `Component` base.
 A dictionary needs term lookup and postings need iteration. A backend
 can give each format its own reader while sharing the byte range and
 [write protocol](../../../internal/core/thirdparty/avocet/tests/internal/component_sink_test.cpp).

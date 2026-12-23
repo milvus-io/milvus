@@ -5,25 +5,21 @@
 
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <string>
 #include <type_traits>
 
+#include "avocet/storage/file_range.h"
+
 namespace milvus {
-class InputStream;
 class OutputStream;
 }  // namespace milvus
 
 namespace avocet::internal {
 
-/** @brief Immutable plaintext range supplied to a backend by the file reader.
- * The stream owns its backing storage. CRC32C covers exactly this range.
- */
-struct FileRange {
-    std::shared_ptr<milvus::InputStream> input;
-    uint64_t offset;
-    uint64_t length;
-    uint32_t crc32c;
+/** @brief One complete plaintext component and its expected CRC32C. */
+struct ComponentSource {
+    storage::FileRange range;
+    uint32_t crc32c = 0;
 };
 
 /** @brief Owned component format identifier. Versions start at one. */
