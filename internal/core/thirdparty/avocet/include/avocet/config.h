@@ -22,12 +22,12 @@ namespace avocet {
 // Do not put credentials or resource owners in this map.
 using Properties = std::unordered_map<std::string, std::string>;
 
-/** @brief Row domain, indexing requirements and host execution resources.
+/** @brief Inverted index requirements and host execution resources.
  * A backend must honor the requested semantics or reject them. Dictionary
  * formats, block sizes, spill strategies, concurrency and backend-specific
  * budgets belong in options. The writer forwards them unchanged.
  */
-struct BuildConfig {
+struct InvertedBuildConfig {
     // The inverted family accepts 0 through 2^32 rows (uint32_t row IDs).
     uint64_t row_count;
     // Require token positions even for an empty index.
@@ -37,6 +37,9 @@ struct BuildConfig {
     bool store_validity = false;
     Properties options;
 };
+
+// Retain the original spelling for existing inverted index callers.
+using BuildConfig = InvertedBuildConfig;
 
 using LoadingResourceUsage = milvus::cachinglayer::LoadingResourceUsage;
 

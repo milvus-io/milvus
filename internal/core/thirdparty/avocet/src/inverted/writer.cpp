@@ -121,7 +121,7 @@ ValidateRows(const arrow::Array& rows,
 }  // namespace
 
 template <ScalarKey Key>
-Writer<Key>::Writer(const BuildConfig& config,
+Writer<Key>::Writer(const InvertedBuildConfig& config,
                     std::unique_ptr<Builder<Key>> builder)
     : builder_(std::move(builder)),
       expected_rows_(config.row_count),

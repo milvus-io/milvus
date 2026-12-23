@@ -119,7 +119,7 @@ struct Fuzzy {
  * distinct increasing positions to repeated terms (ordered by query offset), with
  * adjusted position span <= slop. Different terms may occupy the same position.
  * Empty/single-term queries use IN without requiring stored positions. Multi-term
- * queries require BuildConfig.with_positions, even on an empty index/candidate set.
+ * queries require InvertedBuildConfig.with_positions, even on an empty index/candidate set.
  * No tokenization, normalization, scoring or phrase-frequency computation.
  */
 struct Phrase {

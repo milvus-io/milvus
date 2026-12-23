@@ -208,7 +208,7 @@ InvertedIndex<Key>::CreateSearcher(milvus::OpContext* context,
 
 template <ScalarKey Key>
 Result<std::unique_ptr<InvertedIndexWriter<Key>>>
-InvertedIndexWriter<Key>::Create(const BuildConfig& config) noexcept {
+InvertedIndexWriter<Key>::Create(const InvertedBuildConfig& config) noexcept {
     return avocet::internal::Capture([&] {
         if (config.row_count > (uint64_t{1} << 32))
             throw milvus::SegcoreError(milvus::InvalidParameter,

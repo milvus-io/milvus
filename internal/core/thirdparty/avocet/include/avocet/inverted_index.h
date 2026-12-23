@@ -218,8 +218,10 @@ class InvertedIndex : public Index,
 template <ScalarKey Key>
 class InvertedIndexWriter : public IndexWriter<InvertedIndex<Key>> {
  public:
+    using Config = InvertedBuildConfig;
+
     [[nodiscard]] static Result<std::unique_ptr<InvertedIndexWriter>>
-    Create(const BuildConfig& config) noexcept;
+    Create(const Config& config) noexcept;
 };
 
 }  // namespace avocet

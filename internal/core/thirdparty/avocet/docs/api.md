@@ -95,6 +95,10 @@ of both maps.
 
 ### BuildConfig
 
+Each family chooses its own `Writer::Config`. The inverted writer uses
+`InvertedBuildConfig`. The name `avocet::BuildConfig` remains an alias
+for this type. Other families can define different settings.
+
 [`avocet/config.h`](../include/avocet/config.h) · Used by [Create](#create)
 
 | Field | Contract |
@@ -350,7 +354,7 @@ pass through unchanged.
 
 ```cpp
 [[nodiscard]] static Result<std::unique_ptr<InvertedIndexWriter>>
-Create(const BuildConfig& config) noexcept;
+Create(const InvertedBuildConfig& config) noexcept;
 ```
 
 Borrows [BuildConfig](#buildconfig) for construction and returns an

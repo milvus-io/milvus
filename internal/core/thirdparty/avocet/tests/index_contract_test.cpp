@@ -55,7 +55,9 @@ static_assert(std::is_abstract_v<IndexWriter<Family>>);
 static_assert(std::is_abstract_v<Family::Searcher>);
 
 struct MissingFactory : Family {
-    struct Writer : IndexWriter<MissingFactory> {};
+    struct Writer : IndexWriter<MissingFactory> {
+        using Config = InvertedBuildConfig;
+    };
 };
 struct WrongOpen : Family {
     static Result<std::shared_ptr<avocet::Index>>
@@ -100,8 +102,12 @@ template <class Q>
 struct TextIndex : avocet::Index {
     using Query = Q;
     struct Writer : IndexWriter<TextIndex> {
+        struct Config {
+            uint64_t row_count;
+            std::string_view analyzer;
+        };
         static Result<std::unique_ptr<Writer>>
-        Create(const BuildConfig&) noexcept;
+        Create(const Config&) noexcept;
     };
     struct Searcher {
         Result<void>
@@ -128,6 +134,9 @@ concept AcceptsQuery =
 using Text = TextIndex<TextQuery>;
 using Terms = InvertedIndex<Utf8>;
 static_assert(IndexContract<Text> && !LoadableIndex<Text>);
+static_assert(std::same_as<Terms::Writer::Config, InvertedBuildConfig>);
+static_assert(std::same_as<Terms::Writer::Config, BuildConfig>);
+static_assert(!std::same_as<Text::Writer::Config, Terms::Writer::Config>);
 static_assert(IndexContract<Terms> && LoadableIndex<Terms>);
 static_assert(!IndexContract<TextIndex<Terms::Query>>);
 static_assert(!AcceptsQuery<Terms, TextQuery>);

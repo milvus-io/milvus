@@ -144,11 +144,15 @@ associates four names with `InvertedIndex<Key>`.
 
 The [C++20 contracts](../../../internal/core/thirdparty/avocet/include/avocet/index.h)
 are checked for every supported key. `IndexContract<I>` checks the
-writer and searcher factories and both search methods with `I::Query`
+writer factory with `I::Writer::Config`, the searcher factory and both
+search methods with `I::Query`
 and each collector. `LoadableIndex<I>` separately checks
 `EstimateResources`, `Open` and `OpenAsync`. Both open methods take
 the family's source and return a shared `I`. The [application tests](../../../internal/core/thirdparty/avocet/tests/index_contract_test.cpp)
 call both methods to catch missing definitions at link time.
+
+The inverted writer uses `InvertedBuildConfig`. A different family can
+supply its own configuration without accepting token position settings.
 
 ### Why does the family choose the query?
 

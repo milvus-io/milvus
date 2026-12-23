@@ -57,7 +57,7 @@ class Backend {
     virtual ~Backend() = default;
 
     [[nodiscard]] virtual std::unique_ptr<Builder<Key>>
-    CreateBuilder(const BuildConfig& config) const = 0;
+    CreateBuilder(const InvertedBuildConfig& config) const = 0;
 
     [[nodiscard]] virtual bool
     Supports(const IndexInfo& info) const noexcept = 0;

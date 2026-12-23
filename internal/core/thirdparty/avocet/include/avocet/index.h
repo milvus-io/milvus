@@ -92,7 +92,7 @@ class IndexWriterBase {
     [[nodiscard]] virtual Result<void>
     AddRows(const arrow::Array& rows, milvus::OpContext* context) noexcept = 0;
 
-    /** @brief Finalize exactly BuildConfig::row_count rows once.
+    /** @brief Finalize the declared number of rows once.
      * Missing rows or cancellation before dispatch leave the writer open.
      * A backend failure invalidates it. Success enables WriteTo and IntoIndex.
      */
@@ -128,14 +128,14 @@ class IndexWriter : public IndexWriterBase {
 };
 
 /** @brief Check the writer and request interface of one complete family.
- * Each family chooses its query type. Loading is checked separately.
+ * Each family chooses its writer configuration and query type. Loading is checked separately.
  */
 template <class I>
 concept IndexContract =
     std::derived_from<I, Index> &&
     std::derived_from<typename I::Writer, IndexWriter<I>> &&
     requires(const I& index,
-             const BuildConfig& build,
+             const typename I::Writer::Config& build,
              const SearchConfig& search,
              milvus::OpContext* context,
              typename I::Searcher& request,
@@ -143,8 +143,7 @@ concept IndexContract =
              BitmapCollector bitmap) {
         {
             I::Writer::Create(build)
-        } noexcept
-            -> std::same_as<Result<std::unique_ptr<typename I::Writer>>>;
+        } noexcept -> std::same_as<Result<std::unique_ptr<typename I::Writer>>>;
         {
             index.CreateSearcher(context, search)
         } noexcept

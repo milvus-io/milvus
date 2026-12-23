@@ -22,7 +22,8 @@ class BuildSerializer;
 template <ScalarKey Key>
 class Writer final : public InvertedIndexWriter<Key> {
  public:
-    Writer(const BuildConfig& config, std::unique_ptr<Builder<Key>> builder);
+    Writer(const InvertedBuildConfig& config,
+           std::unique_ptr<Builder<Key>> builder);
     ~Writer() override;
 
     bool
