@@ -2057,7 +2057,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  proto::common::LoadPriority::HIGH);
+                                  LoadSchedulingPriority::High);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());

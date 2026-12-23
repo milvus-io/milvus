@@ -14,7 +14,10 @@ Each async segment load or reopen allocates a process-local `sequence_id` from
 operation on the same segment receives a new number.
 
 Field readers, index loaders and JSON statistics use that context to bind the
-sequence to their executors. Child index contexts reuse it. Eager column-group
+sequence to their executors. Child field and index loads reuse the parent's
+sequence, including when a batch waits for admission. Parallel output-field
+reads and primary-key lookups share the parent's sequence, priority and
+cancellation token while accounting for bytes independently. Eager column-group
 warmup also receives the caller context. Background cache warmup captures the
 sequence by value at submission and constructs its own context with the cache
 slot's cancellation token. This allows warmup to outlive the submitting context.
@@ -86,10 +89,13 @@ with independent registries, heaps and `32:8:1` weighted rounds, while
 retaining their existing thread factories, metrics and resize/drain lifecycles.
 Sealed segment field, column-group, index and JSON-stats submissions to
 `MIDDLE` copy the operation's `sequence_id` and resolved priority (preserving
-`kUrgentRuntimeLoadPriority` for Search demand loads) via
+`LoadSchedulingPriority::Urgent` for Search demand loads) via
 `ThreadPools::GetMiddleLoadExecutor`. Growing segment field and column-group
 loads use the same binding, creating an operation context when callers have
-none. `RunLocalFileIOAsync` and `AsyncLoadPipeline` forward the bound priority
+none. Synchronous growing recovery uses the resolved admission priority
+to select batch workers. Low runs on the LOW pool, and High and Urgent run
+on the HIGH pool. The coordinating task stays on MIDDLE.
+`RunLocalFileIOAsync` and `AsyncLoadPipeline` forward the bound priority
 and sequence into `LocalFileIOPool`.
 
 ## Implementation ownership
@@ -101,9 +107,30 @@ setter updates existing pools and admission; lazy pool creation takes the latest
 weight snapshot without creating the default async pool.
 
 `storage/AsyncLoadExecutor.h/.cpp` only manages the default async pool's thread
-factory, worker count and lifetime. `storage/LoadPriority.h` defines the local
-three-class priority and the two-class reader projection without depending on
-executor implementation headers.
+factory, worker count and lifetime. The shared `OpContext::runtime_load_priority`
+holds an optional `milvus::LoadSchedulingPriority`. High (0) and Low (1) match the
+wire values. Urgent (2) is local to the schedulers. The CPU and admission queues
+still take weights in Urgent, High, Low order. `storage/LoadPriority.h` converts
+configured priorities and projects Urgent to High for two-class readers.
+
+An operation can span translators with different configured priorities.
+The root context can therefore leave its priority unset. When Milvus creates
+a child `storage::LoadContext`, it inherits the parent's runtime priority if
+present. Otherwise it converts the load's configured priority to
+`LoadSchedulingPriority`. This leaves the parent unchanged. The child also
+observes cancellation from the parent and the calling coroutine.
+
+The async reader and data pipeline resolve priority before scheduling work.
+CPU scheduling, admission and finalization use the same internal priority.
+Legacy batch readers still select a High or Low worker pool, while admission
+keeps all three priority classes and the operation sequence.
+
+Synchronous packed index readers bind the operation's priority, sequence and
+merged cancellation token once per load. Individual slices and coalesced reads
+of adjacent entries share this context. Only worker selection maps Urgent to
+High. Ordered streams use nonblocking refill while holding earlier slices and
+pass the sequence when they need to queue. Vector loaders pass the child
+context to Knowhere for the duration of native deserialization.
 
 Weight updates are serialized, but the separate queues do not switch atomically.
 The snapshot lock is released before taking any pool-owner lock; creation reads

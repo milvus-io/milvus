@@ -532,17 +532,17 @@ the CRT-backed S3 build path through `WITH_CRT`.
 
 ## Load Admission
 
-The pipeline uses the process-wide
-`storage::LoadAdmissionController::GetInstance()` instance. The controller is
-shared with legacy field-data batches and scalar-index V3 stream slices.
-Payload callers reserve one slot and their estimated transient
-bytes in a single request:
+The pipeline shares the process-wide `milvus-common` admission controller with
+legacy field-data batches and scalar-index V3 readers. Each window reserves
+one slot and its estimated transient bytes in a single request.
 
 ```cpp
+auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
 auto lease = co_await admission.AcquireAsync(
-    {.transient_bytes = window.budget_bytes, .slots = 1},
-    priority,
-    cancellation_token);
+    {windows[i].budget_bytes, 1},
+    load_priority,
+    window_cancellation_token,
+    storage::GetLoadSequence(work_executor.get()));
 ```
 
 The returned move-only RAII lease owns both reservations. It moves into the
@@ -557,8 +557,9 @@ Admission has the following semantics:
 - both resources are checked and reserved under the same mutex; waiting requests
   hold neither resource;
 - capacity `0` disables only that dimension's limit;
-- high-priority waiters precede low-priority waiters, with FIFO within each class;
-  sustained high-priority traffic can starve low priority;
+- Urgent, High and Low share admission in weighted rounds (default 32:8:1).
+  Each class serves numbered requests in sequence order, breaking ties by
+  arrival time, then serves unsequenced requests in arrival order.
 - a queue head that cannot fit blocks later requests in that priority class,
   even if smaller requests could fit;
 - a request exceeding the byte capacity can run when no other bytes are
@@ -1010,7 +1011,7 @@ sealed-segment tests, and `make verifiers`.
 | manifest translator integration | `internal/core/src/segcore/storagev2translator/ManifestGroupTranslator.{h,cpp}` |
 | per-process async configuration | `internal/core/src/storage/LoadConfig.{h,cpp}` |
 | cell metadata and size planning | `internal/core/src/segcore/storagev2translator/GroupCTMeta.h` |
-| bytes-and-slots load admission | `internal/core/src/storage/LoadAdmissionController.{h,cpp}` |
+| bytes-and-slots load admission | `milvus-common` in `include/cachinglayer/LoadAdmissionController.h` and `src/cachinglayer/LoadAdmissionController.cpp` |
 | mmap finalization executor | `internal/core/src/storage/LocalFileIOPool.{h,cpp}` |
 | synchronous local file writer and permits | `internal/core/src/storage/FileWriter.{h,cpp}` |
 | sealed segment translator construction | `internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp` |

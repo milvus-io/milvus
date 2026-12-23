@@ -53,11 +53,11 @@ TEST(SortedIndexCacheTest, OperationsSharePinUntilReaderDestruction) {
     const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
     auto dlist = std::make_shared<cachinglayer::internal::DList>(
         false, limit, limit, limit, cachinglayer::EvictionConfig{});
-    std::vector<int32_t> priorities;
+    std::vector<LoadSchedulingPriority> priorities;
     auto load = [&](OpContext* ctx)
         -> folly::coro::Task<
             std::unique_ptr<SortedIndexStorage<std::string_view>>> {
-        priorities.push_back(ctx->runtime_load_priority.value_or(-1));
+        priorities.push_back(ctx->runtime_load_priority.value());
         auto layout = SortedStringLayout::FromHeap({"apple"}, {{0}}, 2);
         auto offsets = std::make_shared<const std::vector<int32_t>>(
             std::initializer_list<int32_t>{0, -1});
@@ -109,9 +109,9 @@ TEST(SortedIndexCacheTest, OperationsSharePinUntilReaderDestruction) {
     };
     auto index = make_index();
     OpContext first_ctx;
-    first_ctx.runtime_load_priority = 0;
+    first_ctx.runtime_load_priority = LoadSchedulingPriority::High;
     OpContext second_ctx;
-    second_ctx.runtime_load_priority = 1;
+    second_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     auto first = index->CreateReader(&first_ctx);
     EXPECT_EQ(first->Count(), 2);
     EXPECT_TRUE(priorities.empty());
@@ -135,11 +135,15 @@ TEST(SortedIndexCacheTest, OperationsSharePinUntilReaderDestruction) {
             if (valid)
                 EXPECT_EQ(*value, "apple");
         });
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
+    EXPECT_EQ(
+        priorities,
+        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
     EXPECT_EQ(values->Lookup(0), "apple");
     EXPECT_FALSE(values->Lookup(1).has_value());
     EXPECT_EQ(values->Lookup(0), "apple");
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
+    EXPECT_EQ(
+        priorities,
+        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
     EXPECT_EQ(first_ctx.storage_usage.scanned_total_bytes.load(),
               scanned_bytes);
     index.reset();
@@ -151,7 +155,9 @@ TEST(SortedIndexCacheTest, OperationsSharePinUntilReaderDestruction) {
     const auto* nulls = dynamic_cast<const INullReader*>(second.get());
     ASSERT_NE(nulls, nullptr);
     EXPECT_EQ(nulls->IsNull().count(), 1);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0, 1}));
+    EXPECT_EQ(priorities,
+              (std::vector<LoadSchedulingPriority>{
+                  LoadSchedulingPriority::High, LoadSchedulingPriority::Low}));
     index.reset();
     second.reset();
     EXPECT_TRUE(slot_lifetime.expired());

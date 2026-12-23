@@ -92,8 +92,11 @@ internal index. `LoadUnifiedAsync` is a private implementation of `LoadUnified`.
 
 ![Packed scalar index architecture](../assets/graphs/async-packed-scalar-index/packed-architecture.svg)
 
-The synchronous path keeps `IndexEntryReader` and its HIGH/LOW scheduling. The
-async path uses `AsyncIndexEntryReader` for both directory and entry reads. Both
+The synchronous path keeps `IndexEntryReader` and its HIGH/LOW worker pools.
+Queued stream slices use the operation's Urgent, High or Low admission class
+and sequence ID. The reader copies these values and the merged cancellation
+token for each load and clears them before reuse. The async path uses
+`AsyncIndexEntryReader` for both directory and entry reads. Both
 readers reuse pure footer validation and directory parsing in `IndexEntryFormat`,
 which directly constructs `IndexEntryDirectory` during `Open`. Each `EntryMeta`
 describes a source entry, including absolute file offsets, plaintext sizes,
@@ -324,11 +327,12 @@ new admissions and keeps accounting for already active work until it drains.
 Each resource dimension uses one overhead group. Synchronous mode uses HIGH +
 LOW thread-pool workers as its concurrency limit; asynchronous mode uses
 admission slots and, for memory, the configured byte budget. Only the active
-mode's configuration updates the group. Async executor resizing does not affect
-these limits. Mode changes require quiescent loading and configuration updates,
-and rebuilding readers that captured the old mode before loading resumes. The
-policy changes without changing the group's identity; mixed-mode live rollout
-is unsupported.
+mode's configuration updates the group. During live synchronous pool resizing,
+both groups update their worker limits before expansion and after shrinking.
+Async executor resizing does not affect these limits. Mode changes require
+quiescent loading and configuration updates. Rebuild readers that captured the
+old mode before loading resumes. The group keeps its identity across policy
+changes. Mixed-mode live rollout is unsupported.
 
 The legacy Storage V2 field loader always uses synchronous workers and keeps
 request-local overhead in async mode. Synchronous ordered scalar prefetch retains
