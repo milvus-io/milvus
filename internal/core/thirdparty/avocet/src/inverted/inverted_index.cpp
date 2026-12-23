@@ -16,6 +16,7 @@
 #include "common/EasyAssert.h"
 
 #include "capture.h"
+#include "scalar_key.h"
 #include "properties_convert.h"
 #include "inverted/index_file.h"
 
@@ -89,28 +90,6 @@ Family(const Properties& metadata) {
     if (Required(metadata, "avocet.family") != "inverted")
         inverted::InvalidBackend("Unsupported Avocet index family");
     return IndexFamily::Inverted;
-}
-
-template <ScalarKey Key>
-constexpr const char*
-KeyName() {
-    if constexpr (std::same_as<Key, Utf8>)
-        return "utf8";
-    if constexpr (std::same_as<Key, Bytes>)
-        return "bytes";
-    if constexpr (std::same_as<Key, bool>)
-        return "bool";
-    if constexpr (std::same_as<Key, float>)
-        return "float";
-    if constexpr (std::same_as<Key, double>)
-        return "double";
-    if constexpr (std::same_as<Key, int8_t>)
-        return "int8";
-    if constexpr (std::same_as<Key, int16_t>)
-        return "int16";
-    if constexpr (std::same_as<Key, int32_t>)
-        return "int32";
-    return "int64";
 }
 
 inverted::ComponentStats
@@ -199,7 +178,7 @@ BuildSerializer<Key>::Metadata(bool encrypted) const {
         {"avocet.family", "inverted"},
         {"avocet.file", encrypted ? "encrypted.v1" : "plain.v1"},
         {"avocet.version", "1"},
-        {"avocet.key", KeyName<Key>()},
+        {"avocet.key", internal::KeyName<Key>()},
         {"avocet.rows", std::to_string(info.row_count)},
         {"avocet.validity", writer_.validity_ ? "true" : "false"},
         {"avocet.envelope_version", std::to_string(info.envelope_version)},
@@ -303,7 +282,7 @@ InvertedIndex<Key>::EstimateResources(const Properties& metadata,
     return avocet::internal::Capture([&] {
         const auto stats = ReadStats(metadata);
         if (Required(metadata, "avocet.key") !=
-            std::string_view(KeyName<Key>()))
+            std::string_view(internal::KeyName<Key>()))
             throw milvus::SegcoreError(milvus::ConfigInvalid,
                                        "Avocet load key type mismatch");
         const auto validity =
@@ -569,15 +548,7 @@ InvertedIndex<Key>::OpenAsync(Source input,
                   LoadableIndex<InvertedIndex<Key>>);  \
     template class inverted::BuildSerializer<Key>
 
-AVOCET_INSTANTIATE_INDEX(bool);
-AVOCET_INSTANTIATE_INDEX(int8_t);
-AVOCET_INSTANTIATE_INDEX(int16_t);
-AVOCET_INSTANTIATE_INDEX(int32_t);
-AVOCET_INSTANTIATE_INDEX(int64_t);
-AVOCET_INSTANTIATE_INDEX(float);
-AVOCET_INSTANTIATE_INDEX(double);
-AVOCET_INSTANTIATE_INDEX(Bytes);
-AVOCET_INSTANTIATE_INDEX(Utf8);
+AVOCET_FOR_EACH_SCALAR_KEY(AVOCET_INSTANTIATE_INDEX);
 
 #undef AVOCET_INSTANTIATE_INDEX
 

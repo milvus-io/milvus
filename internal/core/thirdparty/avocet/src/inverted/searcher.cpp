@@ -4,6 +4,7 @@
 #include "avocet/inverted_index.h"
 
 #include "capture.h"
+#include "scalar_key.h"
 #include "search.h"
 
 namespace avocet {
@@ -74,15 +75,7 @@ InvertedSearcher<Key>::SearchAsync(InvertedQuery<Key> query,
     template folly::coro::Task<Result<uint64_t>>             \
     InvertedSearcher<Key>::SearchAsync(InvertedQuery<Key>, CountCollector)&
 
-AVOCET_INSTANTIATE_SEARCHER(bool);
-AVOCET_INSTANTIATE_SEARCHER(int8_t);
-AVOCET_INSTANTIATE_SEARCHER(int16_t);
-AVOCET_INSTANTIATE_SEARCHER(int32_t);
-AVOCET_INSTANTIATE_SEARCHER(int64_t);
-AVOCET_INSTANTIATE_SEARCHER(float);
-AVOCET_INSTANTIATE_SEARCHER(double);
-AVOCET_INSTANTIATE_SEARCHER(Bytes);
-AVOCET_INSTANTIATE_SEARCHER(Utf8);
+AVOCET_FOR_EACH_SCALAR_KEY(AVOCET_INSTANTIATE_SEARCHER);
 
 #undef AVOCET_INSTANTIATE_SEARCHER
 

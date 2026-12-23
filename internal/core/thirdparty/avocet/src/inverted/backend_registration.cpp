@@ -4,6 +4,7 @@
 #include "inverted/backend_registry.h"
 
 #include "capture.h"
+#include "scalar_key.h"
 
 namespace avocet::inverted {
 
@@ -36,15 +37,7 @@ RegisterBackend(std::string id,
     template Result<void> RegisterBackend<Key>(            \
         std::string, std::shared_ptr<const Backend<Key>>) noexcept
 
-AVOCET_INSTANTIATE_REGISTRATION(bool);
-AVOCET_INSTANTIATE_REGISTRATION(int8_t);
-AVOCET_INSTANTIATE_REGISTRATION(int16_t);
-AVOCET_INSTANTIATE_REGISTRATION(int32_t);
-AVOCET_INSTANTIATE_REGISTRATION(int64_t);
-AVOCET_INSTANTIATE_REGISTRATION(float);
-AVOCET_INSTANTIATE_REGISTRATION(double);
-AVOCET_INSTANTIATE_REGISTRATION(Bytes);
-AVOCET_INSTANTIATE_REGISTRATION(Utf8);
+AVOCET_FOR_EACH_SCALAR_KEY(AVOCET_INSTANTIATE_REGISTRATION);
 
 #undef AVOCET_INSTANTIATE_REGISTRATION
 
