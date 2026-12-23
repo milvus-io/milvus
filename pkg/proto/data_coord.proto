@@ -901,6 +901,17 @@ message CompactionSegmentBinlogs {
   // meta and issues one directive per plan).
 }
 
+// CompactionCoverage is frozen before dispatch. A missing message selects
+// the legacy task protocol, including when a task is recovered.
+message CompactionCoverage {
+  map<int64, uint64> starts = 1;
+  uint64 through = 2;
+  repeated int64 l0_ids = 3;
+  bool allow_overlap = 4;
+  // Digest of the input revisions and the requested intervals.
+  bytes token = 5;
+}
+
 message CompactionPlan {
   int64 planID = 1;
   repeated CompactionSegmentBinlogs segmentBinlogs = 2;
@@ -944,6 +955,8 @@ message CompactionPlan {
   bool enable_manifest_delta = 32;
   // Streaming buffer basis before admission floors. max_size still controls segment rollover.
   int64 read_basis_bytes = 33;
+  CompactionCoverage coverage = 34;
+  repeated CompactionSegmentBinlogs delta_fact_refs = 35;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1045,6 +1058,8 @@ message CompactionPlanResult {
   // classifies the original error (merr.Status), so DataCoord can persist the
   // code/reason and decide retryability instead of seeing a bare `failed`.
   common.Status fail_status = 6;
+  // Present only after a coverage-aware worker completes the full plan.
+  bytes coverage_token = 7;
 }
 
 message CompactionStateResponse {
@@ -1982,6 +1997,7 @@ message CompactionTask{
   // Preserve the task outcome after state advances to cleaned. Older cleaned
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
+  CompactionCoverage coverage = 32;
 }
 
 message PartitionStatsInfo {
