@@ -412,8 +412,10 @@ opening a stream, resolving a key or reserving resources. Use the same
 artifact and configuration for [Open](#open) or `OpenAsync`. The estimate
 includes stored validity and file-format overhead. The required
 `avocet.file` property identifies the format (`plain.v1` or `encrypted.v1`)
-so the estimate includes any decryption buffers. Opening still checks
-the stored data.
+so the estimate can account for decryption buffers. This framework revision
+only implements file overhead for `plain.v1`. For `encrypted.v1` the file
+overhead calculation returns `NotImplemented`. Opening still checks the
+stored data when the codec is available.
 
 `LoadingResourceUsage` aliases `milvus::cachinglayer::LoadingResourceUsage`.
 Each field reports `memory_bytes` and `file_bytes`.

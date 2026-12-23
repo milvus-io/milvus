@@ -25,6 +25,7 @@ endif()
 add_executable(avocet_internal_test
     internal/arrow_input_test.cpp
     internal/component_sink_test.cpp
+    internal/loading_test.cpp
     internal/validity_test.cpp
     internal/write_bytes_test.cpp
     inverted/arrow_input_test.cpp

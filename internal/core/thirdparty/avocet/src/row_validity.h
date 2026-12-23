@@ -17,6 +17,11 @@ class RowValidity final {
         return rows / 8 + (rows % 8 != 0);
     }
 
+    static constexpr uint64_t
+    LoadedBytes(uint64_t rows) noexcept {
+        return sizeof(RowValidity) + BitmapBytes(rows);
+    }
+
     explicit RowValidity(uint64_t rows)
         : rows_(rows), bytes_(BitmapBytes(rows)) {
     }

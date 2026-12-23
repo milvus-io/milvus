@@ -14,6 +14,7 @@
 #include "common/EasyAssert.h"
 
 #include "capture.h"
+#include "loading.h"
 #include "metadata.h"
 #include "scalar_key.h"
 #include "properties_convert.h"
@@ -81,22 +82,6 @@ ReadStats(const Properties& m) {
     return stats;
 }
 
-void
-CheckUsage(const LoadingResourceUsage& usage) {
-    const auto check = [](int64_t resident, int64_t local, int64_t shared) {
-        if (resident < 0 || local < 0 || shared < 0 ||
-            local > INT64_MAX - resident ||
-            shared > INT64_MAX - resident - local)
-            internal::InvalidState("Invalid Avocet backend resource estimate");
-    };
-    check(usage.resident.memory_bytes,
-          usage.private_overhead.memory_bytes,
-          usage.shared_overhead.memory_bytes);
-    check(usage.resident.file_bytes,
-          usage.private_overhead.file_bytes,
-          usage.shared_overhead.file_bytes);
-}
-
 }  // namespace
 
 namespace inverted {
@@ -134,30 +119,14 @@ InvertedIndex<Key>::EstimateResources(const Properties& metadata,
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
         CheckFormats(*backend, stats.info);
         auto usage = backend->EstimateResources(stats, config);
-        CheckUsage(usage);
-        const auto extra =
-            inverted::FileOverhead(Required(metadata, "avocet.file"));
-        if (usage.resident.memory_bytes >
-            INT64_MAX - usage.private_overhead.memory_bytes -
-                usage.shared_overhead.memory_bytes -
-                extra.resident.memory_bytes -
-                extra.private_overhead.memory_bytes)
-            throw milvus::SegcoreError(milvus::InsufficientResource,
-                                       "Avocet file estimate overflows");
-        usage.resident.memory_bytes += extra.resident.memory_bytes;
-        usage.private_overhead.memory_bytes +=
-            extra.private_overhead.memory_bytes;
+        internal::CheckUsage(usage);
+        internal::AddOverhead(
+            usage, inverted::FileOverhead(Required(metadata, "avocet.file")));
         if (*validity) {
-            const auto bytes = sizeof(avocet::internal::RowValidity) +
-                               avocet::internal::RowValidity::BitmapBytes(
-                                   stats.info.row_count);
-            if (bytes >
-                static_cast<uint64_t>(INT64_MAX - usage.resident.memory_bytes -
-                                      usage.private_overhead.memory_bytes -
-                                      usage.shared_overhead.memory_bytes))
-                throw milvus::SegcoreError(milvus::InsufficientResource,
-                                           "Avocet load estimate overflows");
-            usage.resident.memory_bytes += bytes;
+            LoadingResourceUsage bitmap{};
+            bitmap.resident.memory_bytes =
+                internal::RowValidity::LoadedBytes(stats.info.row_count);
+            internal::AddOverhead(usage, bitmap);
         }
         return usage;
     });
