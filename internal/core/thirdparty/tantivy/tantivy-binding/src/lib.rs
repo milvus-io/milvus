@@ -6,6 +6,8 @@ pub use milvus_grep_core::ffi as grep_ffi;
 
 mod array;
 mod bitset_wrapper;
+mod boolean_query_executor;
+mod boolean_query_parser;
 mod data_type;
 mod demo_c;
 mod direct_bitset_collector;

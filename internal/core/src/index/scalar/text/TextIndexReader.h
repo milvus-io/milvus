@@ -201,6 +201,26 @@ class TextIndexReader final : public IIndexReaderBase,
     FuzzyMatchQuery(std::string_view query,
                     uint32_t max_edit_distance) const override;
 
+    // ---- Boolean text match (POC) --------------------------------
+    // One query holding words, AND, OR, NOT and parentheses. Unlike MatchQuery
+    // the result is already masked by validity: the complement taken for NOT
+    // would otherwise contain NULL rows.
+
+    // About one hit per 128-doc posting block.
+    static constexpr double kDefaultSparseRatio = 1.0 / 128;
+
+    // Evaluates term at a time, picking doc lists or bitmaps by density. Needs
+    // a version 7 index. reuse_terms decodes a repeated word only once.
+    TargetBitmap
+    BooleanMatchQuery(std::string_view query,
+                      double sparse_ratio = kDefaultSparseRatio,
+                      bool reuse_terms = true) const;
+
+    // Runs the tree as one tantivy BooleanQuery. Benchmark reference only; NOT
+    // is correct only while the index is a single tantivy segment.
+    TargetBitmap
+    BooleanMatchQueryNaive(std::string_view query) const;
+
     // ---- INullReader ---------------------------------------------
 
     TargetBitmap

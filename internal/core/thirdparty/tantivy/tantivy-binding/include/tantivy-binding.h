@@ -344,6 +344,21 @@ RustResult tantivy_fuzzy_match_query(void *ptr,
                                      uint32_t max_edit_distance,
                                      void *bitset);
 
+/// `words` must point to `ceil(num_bits / 64)` zeroed words. Bit `i` of the
+/// result is bit `i % 64` of word `i / 64`.
+RustResult tantivy_boolean_match_query(void *ptr,
+                                       const char *query,
+                                       uintptr_t query_len,
+                                       double sparse_ratio,
+                                       bool reuse_terms,
+                                       uint64_t *words,
+                                       uintptr_t num_bits);
+
+RustResult tantivy_boolean_match_query_naive(void *ptr,
+                                             const char *query,
+                                             uintptr_t query_len,
+                                             void *bitset);
+
 RustResult tantivy_register_tokenizer(void *ptr,
                                       const char *tokenizer_name,
                                       const char *analyzer_params,
