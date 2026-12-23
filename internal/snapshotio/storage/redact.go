@@ -23,6 +23,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -95,6 +96,8 @@ func newExternalErrorReplacer(externalSpec string) *strings.Replacer {
 		if value != "" {
 			secrets[value] = struct{}{}
 			secrets[url.QueryEscape(value)] = struct{}{}
+			quoted := strconv.Quote(value)
+			secrets[quoted[1:len(quoted)-1]] = struct{}{}
 		}
 	}
 	add(externalSpec)

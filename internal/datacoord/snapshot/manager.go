@@ -1504,7 +1504,7 @@ func (sm *Manager) restoreData(
 		if external {
 			return handleExternalError("failed to read external snapshot data", err)
 		}
-		mlog.Error(context.TODO(), "failed to read snapshot data", mlog.Err(err))
+		mlog.Error(ctx, "failed to read snapshot data", mlog.Err(err))
 		return 0, merr.Wrap(err, "failed to read snapshot data")
 	}
 	actualSnapshotFingerprint := ""
@@ -1543,7 +1543,7 @@ func (sm *Manager) restoreData(
 		if external {
 			return handleExternalError("partition mapping failed", err)
 		}
-		mlog.Error(context.TODO(), "failed to build partition mapping", mlog.Err(err))
+		mlog.Error(ctx, "failed to build partition mapping", mlog.Err(err))
 		return 0, merr.Wrap(err, "partition mapping failed")
 	}
 	mlog.Info(context.TODO(), "partition mapping built", mlog.Any("partitionMapping", partitionMapping))
@@ -1554,7 +1554,7 @@ func (sm *Manager) restoreData(
 		if external {
 			return handleExternalError("channel mapping failed", err)
 		}
-		mlog.Error(context.TODO(), "failed to build channel mapping", mlog.Err(err))
+		mlog.Error(ctx, "failed to build channel mapping", mlog.Err(err))
 		return 0, merr.Wrap(err, "channel mapping failed")
 	}
 
@@ -1577,7 +1577,7 @@ func (sm *Manager) restoreData(
 		if external {
 			return handleExternalError("restore job creation failed", err)
 		}
-		mlog.Error(context.TODO(), "failed to create restore job", mlog.Err(err))
+		mlog.Error(ctx, "failed to create restore job", mlog.Err(err))
 		return 0, merr.Wrap(err, "restore job creation failed")
 	}
 
@@ -1633,7 +1633,7 @@ func (sm *Manager) handleExternalRestoreSourceError(
 		mlog.FieldJobID(jobID),
 		mlog.Int64("collectionID", collectionID),
 		mlog.String("snapshotS3Location", snapshotstorage.RedactSnapshotObjectPath(snapshotS3Location)),
-		mlog.String("reason", sanitizedReason))
+		mlog.String("error", sanitizedReason))
 	return jobID, nil
 }
 

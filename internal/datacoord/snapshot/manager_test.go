@@ -9028,7 +9028,7 @@ func TestSnapshotManager_RestoreData_LegacyFingerprintPreservedForReload(t *test
 }
 
 func TestSnapshotManager_RestoreExternalData_PermanentReadErrorRedactsJobLogsAndPreservesCreatesCollection(t *testing.T) {
-	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug"})
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug", Format: "json"})
 
 	secretKey := "test-access-id"
 	secretVal := "test-access-value"
@@ -9096,6 +9096,8 @@ func TestSnapshotManager_RestoreExternalData_PermanentReadErrorRedactsJobLogsAnd
 	assert.NotContains(t, info.GetReason(), secretVal)
 
 	logs := sink.String()
+	assert.Contains(t, logs, `"error":"failed to read external snapshot data`)
+	assert.NotContains(t, logs, `"reason":`)
 	assert.NotContains(t, logs, secretKey)
 	assert.NotContains(t, logs, secretVal)
 }
@@ -9143,7 +9145,7 @@ func TestSnapshotManager_RestoreExternalData_TransientReadErrorRedactsChainAndLo
 	assert.True(t, merr.IsRetryableErr(err))
 
 	wrappedForAck := merr.Wrap(err, "ack callback failed")
-	mlog.Warn(context.Background(), "ack callback retry", mlog.Err(wrappedForAck))
+	mlog.Warn(t.Context(), "ack callback retry", mlog.Err(wrappedForAck))
 
 	status := merr.Status(wrappedForAck)
 	for _, surface := range []string{

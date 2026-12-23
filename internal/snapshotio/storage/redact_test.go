@@ -66,6 +66,9 @@ func TestRedactExternalErrorText_StorageMessages(t *testing.T) {
 	require.Equal(t, "read <redacted>", RedactExternalErrorText("read {", "{"))
 	require.Equal(t, "read \uFFFD", RedactExternalErrorText("read \xff", ""))
 	require.Empty(t, RedactExternalErrorText("", spec))
+	quotedSpec := `{"extfs":{"access_key_id":"acct\"blue","access_key_value":"sk\\quoted"}}`
+	require.Equal(t, `account "<redacted>" key "<redacted>"`,
+		RedactExternalErrorText(fmt.Sprintf("account %q key %q", `acct"blue`, `sk\quoted`), quotedSpec))
 }
 
 func TestRedactExternalError_InvalidUTF8WithoutSpec(t *testing.T) {
@@ -115,7 +118,7 @@ func TestRedactExternalError(t *testing.T) {
 		assert.Equal(t, merr.SystemError, merr.GetErrorType(redacted))
 
 		wrappedAgain := merr.Wrap(redacted, "ack callback failed")
-		mlog.Warn(context.Background(), "callback failed", mlog.Err(wrappedAgain))
+		mlog.Warn(t.Context(), "callback failed", mlog.Err(wrappedAgain))
 
 		for _, surface := range []string{
 			redacted.Error(),
@@ -191,4 +194,35 @@ func TestResolveForeignStorageRedactsClientInitErrors(t *testing.T) {
 	assert.NotContains(t, err.Error(), sk)
 	assert.NotContains(t, fmt.Sprintf("%+v", merr.Wrap(err, "outer")), sk)
 	assert.Contains(t, err.Error(), "<redacted>")
+}
+
+func TestResolveForeignStorageAzureAccountMismatchDoesNotLeakQuotedAccessKey(t *testing.T) {
+	const (
+		ak   = `acct"blue`
+		sk   = "azure-sk-secret"
+		spec = `{"extfs":{"cloud_provider":"azure","access_key_id":"acct\"blue","access_key_value":"azure-sk-secret"}}`
+	)
+
+	_, err := ResolveForeignStorage(
+		t.Context(),
+		&objectstorage.Config{
+			Address:       "core.windows.net",
+			BucketName:    "instance-container",
+			RootPath:      "by-dev",
+			CloudProvider: objectstorage.CloudProviderAzure,
+			AccessKeyID:   "instanceacct",
+			UseSSL:        true,
+		},
+		DirectionRestore,
+		"azure://uriacct.blob.core.windows.net/backup-container/root/snapshots/100/metadata/1.json",
+		spec,
+	)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, merr.ErrParameterInvalid))
+	assert.Contains(t, err.Error(), `does not match snapshot URI account "uriacct"`)
+	for _, surface := range []string{err.Error(), fmt.Sprintf("%+v", err)} {
+		assert.NotContains(t, surface, ak)
+		assert.NotContains(t, surface, `acct\"blue`)
+		assert.NotContains(t, surface, sk)
+	}
 }

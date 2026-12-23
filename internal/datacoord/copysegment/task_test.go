@@ -805,7 +805,7 @@ func (s *CopySegmentTaskSuite) TestCreateTaskOnWorkerRedactsExternalAssembleErro
 	s.Require().NoError(copyMeta.AddJob(context.Background(), job))
 
 	assembleErr := merr.WrapErrIoPermissionDenied("s3://bucket/snap", errors.New("403 ak="+ak+" sk="+sk))
-	assembleMock := mockey.Mock(loadCopySnapshot).Return(nil, assembleErr).Build()
+	assembleMock := mockey.Mock(loadCopySnapshotWithSegments).Return(nil, nil, nil, assembleErr).Build()
 	defer assembleMock.UnPatch()
 
 	task.CreateTaskOnWorker(10, &copySegmentClusterMock{}, task.GetTaskResource())
