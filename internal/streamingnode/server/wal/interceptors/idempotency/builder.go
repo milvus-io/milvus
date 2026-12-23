@@ -32,15 +32,24 @@ func (b *Builder) Prepare(channel types.PChannelInfo, onFatal func(error)) (*Pre
 // Restore receives committed facts in Summary order before the WAL accepts writes.
 func (p *PreparedWindow) Restore(vc string, r *idempotencyview.Record) error {
 	m := p.cache
-	now := m.config.Now()
-	if m.expired(r.SourceTimeTick, now) {
-		return nil
-	}
 	w := m.acquireWindow(vc)
 	defer w.release()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	w.forgetColdLocked(IdempotencyKey(r.IdempotencyKey))
+	key := IdempotencyKey(r.IdempotencyKey)
+	w.forgetColdLocked(key)
+	if m.storageErr != nil {
+		return m.storageErr
+	}
+	// A newer record can expire after Summary selected it. Retire the
+	// previous version even then so a TTL increase cannot revive it.
+	now := m.config.Now()
+	if m.expired(r.SourceTimeTick, now) {
+		if old := w.entries[key]; old != nil {
+			m.removeLocked(old)
+		}
+		return nil
+	}
 	m.admitLocked(w, r, now)
 	observeWindowEntries(vc, len(w.entries))
 	return m.storageErr

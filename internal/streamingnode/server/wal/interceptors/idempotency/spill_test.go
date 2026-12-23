@@ -191,6 +191,55 @@ func TestReplacedColdResultCannotReturnAfterTTLExtension(t *testing.T) {
 	require.Equal(t, BeginDecisionOwner, w.Begin("reused", nil).Decision)
 }
 
+func TestExpiredRestoreSupersedesEarlierResult(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name      string
+		maxSize   int
+		wantSpill bool
+	}{
+		{"hot", 1024, false},
+		{"spilled", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			ttl := time.Minute
+			m := newWindowManager(WindowConfig{
+				MaxSize: tc.maxSize,
+				TTL:     ttl,
+				Now:     func() time.Time { return now },
+				ttlNow:  func() time.Duration { return ttl },
+			})
+			var err error
+			m.spill, err = new(spill.Pool).Open(t.TempDir(), types.PChannelInfo{Name: "p"})
+			require.NoError(t, err)
+			prepared := &PreparedWindow{cache: m}
+			defer prepared.Close()
+
+			// A shorter historical TTL allowed reuse. Both versions pass the
+			// current cutoff when Summary starts streaming records.
+			first := &idempotencyview.Record{
+				IdempotencyKey: "k", SourceTimeTick: tsoutil.ComposeTSByTime(now.Add(-30 * time.Second)),
+			}
+			second := &idempotencyview.Record{
+				IdempotencyKey: "k", SourceTimeTick: tsoutil.ComposeTSByTime(now.Add(-10 * time.Second)),
+			}
+			require.NoError(t, prepared.Restore("vc", first))
+			require.Equal(t, tc.wantSpill, m.spill.MayContain("vc"))
+
+			// Recovery crosses the newer version's expiry before delivering it.
+			now = now.Add(time.Minute)
+			require.NoError(t, prepared.Restore("vc", second))
+			ttl = time.Hour
+			w := m.acquireWindow("vc")
+			defer w.release()
+			retry := w.Begin("k", nil)
+			require.NoError(t, retry.Err)
+			require.Equal(t, BeginDecisionOwner, retry.Decision)
+		})
+	}
+}
+
 func TestDenseRestoredResultFitsHotBudgetAndSurvivesSpill(t *testing.T) {
 	m := newWindowManager(WindowConfig{MaxCount: 1})
 	var err error
