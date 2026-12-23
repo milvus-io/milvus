@@ -154,8 +154,9 @@ type Scheduler struct {
 	closeOnce   sync.Once
 	poolBlocked *stage.Timer // Protected by mu; one interval per scheduler, not per task.
 
-	// Unclaimed releases while the single dispatcher is in Admit.
-	unclaimed InflightHint
+	// Releases while the single dispatcher is in Admit.
+	unclaimed    InflightHint
+	claimedBytes InflightHint // A promoted peer cannot run ahead of a new exclusive waiter.
 }
 
 // New starts a scheduler on the node load pool. TryPrepare samples
@@ -634,6 +635,7 @@ func (s *Scheduler) dispatch() bool {
 	t.state = admitting
 	inflightRetry := t.retry.inflight != nil
 	s.unclaimed = InflightHint{}
+	s.claimedBytes = InflightHint{}
 	s.mu.Unlock()
 	var admission Admission
 	var retry bool
@@ -803,6 +805,11 @@ func (s *Scheduler) retryAdmissionLocked(t *task, err error) {
 		s.enqueueReadyLocked(t)
 		return
 	}
+	if s.exclusive == t && t.retry.inflight.CanRetryAfter(s.claimedBytes) {
+		// The promoted peer still owns the hint if this attempt is canceled.
+		s.enqueueReadyLocked(t)
+		return
+	}
 	t.state = delayed
 	t.retry.at = time.Now().Add(delay + time.Duration(rand.IntN(25))*time.Millisecond)
 	heap.Push(&s.retry, t)
@@ -842,6 +849,9 @@ func (s *Scheduler) promoteInflightLocked(hint InflightHint) bool {
 
 func (s *Scheduler) retryInflightLocked(released InflightHint) {
 	if s.promoteInflightLocked(released) {
+		if released.CheckBytes && (!s.claimedBytes.CheckBytes || released.UsedBytes < s.claimedBytes.UsedBytes) {
+			s.claimedBytes = released
+		}
 		// With no ready tasks the dispatcher is not listening for pool capacity.
 		s.Notify()
 		return

@@ -1032,6 +1032,61 @@ func TestReleaseDuringByteRefusal(t *testing.T) {
 	require.NoError(t, receive(t, done))
 }
 
+func TestReleasePromotesPeerDuringByteRefusal(t *testing.T) {
+	busy := merr.ErrSegmentRequestResourceFailed
+	for _, tc := range []struct {
+		name     string
+		previous inflightRefusal
+		peer     inflightRefusal
+		used     uint64
+		want     state
+	}{
+		{"first refusal", nil, byteRefusal{busy}, 0, delayed},
+		{"exclusive fits", byteRefusal{busy}, byteRefusal{busy}, 0, waiting},
+		{"exclusive still blocked", byteRefusal{busy}, gpuRefusal{busy}, 4, delayed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := NewPool(1)
+			defer pool.Release()
+			s := &Scheduler{pool: pool, retry: taskHeap{delayed: true}}
+			peer := &task{state: delayed, priority: 10, ctx: t.Context()}
+			peer.retry.inflight = tc.peer
+			peer.retry.at = time.Now().Add(time.Hour)
+			heap.Push(&s.retry, peer)
+
+			refused, released := make(chan struct{}), make(chan struct{})
+			plan := &testPrepared{admit: func(context.Context) (Admission, bool, error) {
+				close(refused)
+				<-released
+				return nil, true, byteRefusal{busy}
+			}}
+			current := &task{ctx: t.Context(), prepared: plan}
+			current.retry.inflight = tc.previous
+			s.enqueueReadyLocked(current)
+			go func() {
+				<-refused
+				s.mu.Lock()
+				s.retryInflightLocked(InflightHint{CheckBytes: true, UsedBytes: tc.used, CheckGPU: true})
+				s.mu.Unlock()
+				close(released)
+			}()
+			require.True(t, s.dispatch())
+			require.Equal(t, waiting, peer.state)
+			require.Equal(t, tc.want, current.state)
+			if tc.want == waiting {
+				require.Same(t, current, s.exclusive)
+				require.Zero(t, current.retry.promotedBy, "only the peer may pass the release on")
+				plan.admit = func(context.Context) (Admission, bool, error) {
+					return nil, true, byteRefusal{busy}
+				}
+				require.True(t, s.dispatch())
+				require.Equal(t, delayed, current.state, "a new refusal must not reuse the previous release")
+				require.Equal(t, waiting, peer.state)
+			}
+		})
+	}
+}
+
 func TestInflightWaitersUseRemainingCapacityAfterAdmission(t *testing.T) {
 	s, _ := newTestScheduler(t, 4, 4)
 	// Four one-byte waiters have a four-byte budget. One byte remains in use.

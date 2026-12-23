@@ -430,6 +430,9 @@ Several small plans can use the space freed by one large load. If an early retry
 canceled or fails a physical check without taking a reservation, another
 waiter can use its turn. A new in-flight refusal discards the stale hint.
 An unclaimed release during admission can also wake the plan being refused.
+If a second byte refusal blocks other dispatches, the plan can retry immediately
+when a release during admission freed enough space, even if that release
+already woke another waiter. The other waiter stays ready behind it.
 Each plan still competes for a slot and repeats all checks, so a wakeup grants
 no byte allowance.
 Plans outside the scan keep their timer. The scheduler sees other releases
