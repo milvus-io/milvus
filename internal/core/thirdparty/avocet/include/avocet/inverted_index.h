@@ -120,7 +120,7 @@ class InvertedIndex : public Index<Key>,
  * discard the writer and replay all batches with a new one.
  */
 template <ScalarKey Key>
-class InvertedIndexWriter : public IndexWriter<Key> {
+class InvertedIndexWriter : public IndexWriter<InvertedIndex<Key>> {
  public:
     [[nodiscard]] static Result<std::unique_ptr<InvertedIndexWriter>>
     Create(const BuildConfig& config) noexcept;

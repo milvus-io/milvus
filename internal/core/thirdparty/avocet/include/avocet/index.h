@@ -242,14 +242,14 @@ class IndexWriterBase {
 };
 
 /** @brief A writer that can transfer a finished build to an immutable index. */
-template <ScalarKey Key>
+template <class I>
 class IndexWriter : public IndexWriterBase {
  public:
     /** @brief Transfer the finished build for immediate search.
      * Cancellation before dispatch preserves the build. Dispatch consumes it
      * even if opening the index fails.
      */
-    [[nodiscard]] virtual Result<std::shared_ptr<Index<Key>>>
+    [[nodiscard]] virtual Result<std::shared_ptr<I>>
     IntoIndex(milvus::OpContext* context) && noexcept = 0;
 };
 
@@ -260,7 +260,7 @@ class IndexWriter : public IndexWriterBase {
 template <class I, class Key>
 concept IndexContract =
     ScalarKey<Key> && std::derived_from<I, Index<Key>> &&
-    std::derived_from<typename I::Writer, IndexWriter<Key>> &&
+    std::derived_from<typename I::Writer, IndexWriter<I>> &&
     std::derived_from<typename I::Searcher, Searcher<Key>> &&
     requires(const BuildConfig& config) {
         typename I::Source;

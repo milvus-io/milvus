@@ -34,7 +34,7 @@ class Writer final : public InvertedIndexWriter<Key> {
     WriteTo(milvus::OutputStream& output,
             milvus::OpContext* context,
             const FileKey* key = nullptr) const noexcept override;
-    Result<std::shared_ptr<Index<Key>>>
+    Result<std::shared_ptr<InvertedIndex<Key>>>
     IntoIndex(milvus::OpContext* context) && noexcept override;
 
  private:

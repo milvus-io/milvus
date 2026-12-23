@@ -40,14 +40,14 @@ concept ExposesBuildResult = requires { typename I::BuildResult; };
 static_assert(!ExposesBuildResult<Family>);
 static_assert(!std::copy_constructible<FileKey>);
 static_assert(std::is_abstract_v<avocet::Index<int64_t>>);
-static_assert(std::is_abstract_v<IndexWriter<int64_t>>);
+static_assert(std::is_abstract_v<IndexWriter<Family>>);
 static_assert(std::is_abstract_v<Searcher<int64_t>>);
 
 struct WrongSearcher : Family {
     using Searcher = InvertedSearcher<int32_t>;
 };
 struct MissingFactory : Family {
-    struct Writer : IndexWriter<int64_t> {};
+    struct Writer : IndexWriter<MissingFactory> {};
 };
 struct WrongOpen : Family {
     static Result<std::shared_ptr<avocet::Index<int64_t>>>
@@ -298,7 +298,7 @@ MakeWriter(const BuildConfig& config, State& state) {
 TEST(AvocetWriter, FinishReleasesEncoderAndRetainsPayloadUntilTransfer) {
     State state;
     auto concrete = MakeWriter<int64_t>({.row_count = 0}, state);
-    IndexWriter<int64_t>& writer = concrete;
+    IndexWriter<Family>& writer = concrete;
     milvus::MemoryOutputStream output;
 
     EXPECT_EQ(state.live_builders, 1);
@@ -707,9 +707,8 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
 
     static_assert(
         std::same_as<decltype(writer->Finish(nullptr)), Result<void>>);
-    static_assert(
-        std::same_as<decltype(std::move(*writer).IntoIndex(nullptr)),
-                     Result<std::shared_ptr<avocet::Index<int64_t>>>>);
+    static_assert(std::same_as<decltype(std::move(*writer).IntoIndex(nullptr)),
+                               Result<std::shared_ptr<Family>>>);
     const IndexWriterBase& serializable = *writer;
     EXPECT_EQ(serializable.MemoryUsage(), 123);
     const inverted::ComponentWriter sink =
@@ -776,11 +775,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     EXPECT_FALSE(avocet::test::EmitComponents(*writer, sink, nullptr));
     EXPECT_FALSE(std::move(*writer).IntoIndex(nullptr));
     EXPECT_EQ(index->Count(), 2);
-    auto inverted_index =
-        std::dynamic_pointer_cast<InvertedIndex<int64_t>>(index);
-    ASSERT_TRUE(inverted_index);
-    EXPECT_EQ(inverted_index->TermCount(), 2);
-    inverted_index.reset();
+    EXPECT_EQ(index->TermCount(), 2);
 
     const SearchConfig search{.max_scratch_bytes = 4096,
                               .options = {{"private_search", "value"}}};
@@ -1078,7 +1073,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
                                                    .store_validity = validity,
                                                    .options = options})
                 .value();
-        IndexWriter<int64_t>& input = *concrete;
+        IndexWriter<Family>& input = *concrete;
         input.AddRows(*rows->Slice(0, 1), nullptr).value();
         const auto calls = state->calls;
         expect_code(input.AddRows(*rows, nullptr), milvus::InvalidParameter);

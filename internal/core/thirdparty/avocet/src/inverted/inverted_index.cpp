@@ -520,9 +520,9 @@ Writer<Key>::WriteTo(milvus::OutputStream& output,
 }
 
 template <ScalarKey Key>
-Result<std::shared_ptr<Index<Key>>>
+Result<std::shared_ptr<InvertedIndex<Key>>>
 Writer<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
-    return avocet::internal::Capture([&]() -> std::shared_ptr<Index<Key>> {
+    return avocet::internal::Capture([&] {
         CheckFinished();
         internal::CheckCancelled(context);
         if (writing_.test())
