@@ -39,6 +39,11 @@ def ids(item):
     return [[hit["id"] for hit in group] for group in item.unwrap()]
 
 
+def assert_same_hits(actual, expected):
+    """Iterate both groups so PyMilvus decodes lazy vector and JSON fields before comparison."""
+    assert list(actual) == list(expected)
+
+
 def assert_failed(item, code, *keywords):
     assert not item.ok and item.result is None
     assert isinstance(item.error, MilvusException)
@@ -785,7 +790,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         assert [dict(h["entity"]) for h in baseline] == [{"tag": 0}, {"tag": 1}]
         for result in (good.unwrap(), await resolve(api.search(req)), await resolve(api.search(docs, **q))):
             (group,) = result
-            assert group == baseline
+            assert_same_hits(group, baseline)
         first = 1300 if mixed else 1001
         rows = await resolve(api.query(docs, filter=f"id == {first}", output_fields=["id", "tag"]))
         assert rows == [{"id": first, "tag": first % 2}]
@@ -1134,7 +1139,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
             (native,) = client.search(docs, **query)
             assert [h["id"] for h in hits] == expected_ids
             assert [h["distance"] for h in hits] == pytest.approx(scores)
-            assert hits == native
+            assert_same_hits(hits, native)
         with pytest.raises(ParamError, match="function_chains.*ranker"):
             await execute(api, [search(docs), search(docs, ranker=ranker, function_chains=chain)])
 
@@ -1635,7 +1640,7 @@ class TestExecuteDQLIndependentSchemas(TestMilvusClientV2Base):
         if not embedding_list:
             assert hit["offset"] == 1
         (reference,) = native
-        assert group == reference
+        assert_same_hits(group, reference)
         assert ids(sibling) == [[1000, 1001]]
 
     @client_matrix(CaseLabel.L1)
