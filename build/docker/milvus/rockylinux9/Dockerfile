@@ -9,6 +9,11 @@
 # is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 # or implied. See the License for the specific language governing permissions and limitations under the License.
 
+# The distribution CLI disables fipsinstall. Use Jammy's CLI with the
+# bundled libraries only when configuring a bundled provider.
+FROM ubuntu:22.04 AS openssl-cli
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+
 FROM rockylinux/rockylinux:9
 
 ARG TARGETARCH
@@ -23,6 +28,7 @@ RUN dnf install -y dnf-plugins-core && \
     dnf config-manager --set-enabled crb && \
     dnf install -y wget libgomp libaio libatomic tzdata && \
     dnf upgrade -y openssl openssl-libs 'curl*' 'libcurl*' tar zlib glibc && \
+    dnf upgrade -y --security && \
     rm -rf /var/cache/dnf/*
 
 # Add Tini
@@ -50,7 +56,9 @@ ENV OPENSSL_MODULES=/milvus/lib/ossl-modules
 # Generate fipsmodule.cnf for FIPS module integrity self-test.
 # FIPS activation is handled programmatically at startup — no OPENSSL_CONF needed.
 USER milvus:milvus
-RUN openssl fipsinstall -out /milvus/configs/ssl/fipsmodule.cnf -module /milvus/lib/ossl-modules/fips.so
+RUN --mount=from=openssl-cli,source=/usr/bin/openssl,target=/milvus/bin/bundled-openssl \
+    /milvus/bin/bundled-openssl fipsinstall -out /milvus/configs/ssl/fipsmodule.cnf -module /milvus/lib/ossl-modules/fips.so && \
+    /milvus/bin/bundled-openssl fipsinstall -verify -in /milvus/configs/ssl/fipsmodule.cnf -module /milvus/lib/ossl-modules/fips.so
 
 # protobuf 5.x RepeatedField adds container annotations that trigger ASAN
 # container-overflow false positives during static initialization, disable it.
