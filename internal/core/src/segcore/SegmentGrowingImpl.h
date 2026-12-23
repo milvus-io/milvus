@@ -132,7 +132,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     load_field_data_internal(const LoadFieldDataInfo& load_info);
 
     void
-    load_column_group_data_internal(const LoadFieldDataInfo& load_info);
+    load_column_group_data_internal(const LoadFieldDataInfo& load_info,
+                                    milvus::OpContext* op_ctx);
 
     void
     load_field_data_common(FieldId field_id,

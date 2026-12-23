@@ -15,6 +15,7 @@
 // limitations under the License.
 #include <cxxabi.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <exception>
@@ -61,6 +62,20 @@ std::atomic<int64_t> FIELD_DATA_READ_WINDOW_BYTES(
 int64_t
 PositiveBytes(int64_t bytes, int64_t fallback) {
     return bytes > 0 ? bytes : fallback;
+}
+
+std::shared_ptr<milvus_storage::PreparedParquetFile>
+OpenParquetFile(const milvus_storage::ArrowFileSystemPtr& fs,
+                const std::string& file) {
+    auto result = milvus_storage::PreparedParquetFile::Open(
+        fs, file, storage::GetReaderProperties());
+    if (!result.ok()) {
+        ThrowInfo(storage::ArrowStatusToErrorCode(result.status()),
+                  "[StorageV2] Failed to prepare file {}: {}",
+                  file,
+                  result.status().ToString());
+    }
+    return std::move(result).ValueOrDie();
 }
 
 }  // namespace
@@ -198,6 +213,50 @@ ParallelDegreeSplitStrategy::split(
     return create_continuous_blocks(avg_block_size);
 }
 
+PreparedParquetFiles
+PrepareGrowingParquetFiles(const std::vector<std::string>& files,
+                           const milvus_storage::ArrowFileSystemPtr& fs,
+                           proto::common::LoadPriority priority,
+                           OpContext* ctx,
+                           int64_t segment_id,
+                           int64_t column_group_id) {
+    static const std::string operation = "PrepareGrowingParquetFiles";
+    auto check_cancel = [&] {
+        CheckCancellation(ctx, segment_id, column_group_id, operation);
+    };
+    PreparedParquetFiles prepared;
+    prepared.reserve(files.size());
+    auto open_file = [&](size_t index) {
+        check_cancel();
+        return OpenParquetFile(fs, files[index]);
+    };
+    if (files.size() == 1) {
+        prepared.push_back(open_file(0));
+    } else if (!files.empty()) {
+        constexpr size_t kMaxConcurrentFooterReads = 4;
+        priority = ResolveLoadPriority(ctx, priority);
+        auto& pool = ThreadPools::GetThreadPool(PriorityForLoad(priority));
+        storage::ScopedLoadSequence sequence(ctx, &pool, priority);
+        std::array<std::future<PreparedParquetFiles::value_type>,
+                   kMaxConcurrentFooterReads>
+            pending;
+        // Workers borrow the file list and context even after a partial submission.
+        auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
+        for (size_t first = 0; first < files.size(); first += pending.size()) {
+            const auto count = std::min(pending.size(), files.size() - first);
+            for (size_t i = 0; i < count; ++i) {
+                check_cancel();
+                pending[i] = pool.Submit(open_file, first + i);
+            }
+            for (size_t i = 0; i < count; ++i) {
+                prepared.push_back(pending[i].get());
+            }
+        }
+    }
+    check_cancel();
+    return prepared;
+}
+
 void
 LoadWithStrategy(const std::vector<std::string>& remote_files,
                  std::shared_ptr<ArrowReaderChannel> channel,
@@ -227,21 +286,8 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                 continue;
             }
 
-            std::shared_ptr<milvus_storage::PreparedParquetFile> prepared;
-            if (prepared_files.empty()) {
-                auto result = milvus_storage::PreparedParquetFile::Open(
-                    fs, file, milvus::storage::GetReaderProperties());
-                if (!result.ok()) {
-                    ThrowInfo(milvus::storage::ArrowStatusToErrorCode(
-                                  result.status()),
-                              "[StorageV2] Failed to prepare file {}: {}",
-                              file,
-                              result.status().ToString());
-                }
-                prepared = std::move(result).ValueOrDie();
-            } else {
-                prepared = prepared_files[file_idx];
-            }
+            auto prepared = prepared_files.empty() ? OpenParquetFile(fs, file)
+                                                   : prepared_files[file_idx];
             AssertInfo(prepared != nullptr,
                        "[StorageV2] Prepared file {} is null",
                        file);
