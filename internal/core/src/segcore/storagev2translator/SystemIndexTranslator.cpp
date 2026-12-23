@@ -286,11 +286,13 @@ PkIndexTranslator::get_cells(milvus::OpContext* ctx,
         offset2pk = std::make_unique<CompressedInt64PkArray>();
     }
 
-    if (!is_int64 && !pk2offset) {
-        // Sorted VARCHAR has no index payload, but still honors PK warmup.
-        column_->PrefetchFrom(ctx, 0, nullptr);
-    } else if (const auto rows = static_cast<int64_t>(column_->NumRows());
-               rows > 0) {
+    const auto rows = static_cast<int64_t>(column_->NumRows());
+    if (rows > 0 && !is_int64 && !pk2offset) {
+        // Sorted VARCHAR only needs the warmup performed when opening the cursor.
+        auto options = ScanOptions::ForData(0, TargetType::None);
+        options.prefetch = true;
+        column_->Scan(ctx, options);
+    } else if (rows > 0) {
         auto all_pks = is_int64
                            ? std::make_unique_for_overwrite<int64_t[]>(rows)
                            : nullptr;

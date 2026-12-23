@@ -8237,6 +8237,33 @@ TEST(PkIndexTranslatorTest, EmptyRawPrimaryKey) {
     }
 }
 
+TEST(PkIndexTranslatorTest, SortedVarcharWarmsRawCellsWithoutRetainingPins) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::VARCHAR);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateTwoChunkSealed(
+        schema, DataGen(schema, 2), DataGen(schema, 2, 43, 2));
+    const auto column = segment->GetColumn(pk);
+    ASSERT_NE(column, nullptr);
+    const int64_t offsets[] = {0, 2};
+    column->ManualEvictCache();
+    for (const auto row : offsets) {
+        ASSERT_FALSE(column->CellsLoaded(&row, 1));
+    }
+
+    storagev2translator::PkIndexTranslator translator(
+        1, column, DataType::VARCHAR, /*is_sorted_by_pk=*/true);
+    const auto cells = translator.get_cells(nullptr, {0});
+    ASSERT_EQ(cells.size(), 1u);
+    EXPECT_FALSE(cells.front().second->has_pk2offset());
+    EXPECT_TRUE(column->CellsLoaded(offsets, 2));
+
+    column->ManualEvictCache();
+    for (const auto row : offsets) {
+        EXPECT_FALSE(column->CellsLoaded(&row, 1));
+    }
+}
+
 TEST(SealedSegmentCowState, PublishPrimaryKeyWithoutChunkStorage) {
     for (const auto type : {DataType::INT64, DataType::VARCHAR}) {
         auto schema = std::make_shared<Schema>();

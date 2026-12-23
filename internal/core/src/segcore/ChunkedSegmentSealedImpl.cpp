@@ -4171,7 +4171,11 @@ ChunkedSegmentSealedImpl::prefetch_chunks_locked(milvus::OpContext* op_ctx,
     if (auto field = get_column(snapshot->runtime, field_id)) {
         const auto* column = dynamic_cast<const ChunkStorage*>(field.get());
         if (!column) {
-            field->PrefetchFrom(op_ctx, 0, nullptr);
+            if (field->NumRows() != 0) {
+                auto options = ScanOptions::ForData(0, TargetType::None);
+                options.prefetch = true;
+                field->Scan(op_ctx, options);
+            }
             return;
         }
         // num_chunks may synchronously open a cold manifest reader.
