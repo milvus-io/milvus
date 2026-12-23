@@ -12,7 +12,9 @@ foreach(source IN LISTS sources)
     file(STRINGS "${root}/${source}" includes REGEX "^[ \t]*#[ \t]*include[ \t]*[<\"]")
     foreach(line IN LISTS includes)
         string(REGEX REPLACE "^[^<\"]*[<\"]([^>\"]+)[>\"].*" "\\1" header "${line}")
-        if(header MATCHES "(^|/)inverted(/|_index[.]h$)" OR header MATCHES "(^|/)avocet/query[.]h$")
+        if(header MATCHES "(^|/)inverted(/|_index[.]h$)" OR
+           header MATCHES "(^|/)avocet/query[.]h$" OR
+           (source MATCHES "^include/avocet/" AND header MATCHES "^(\\./)?query[.]h$"))
             message(FATAL_ERROR "Shared code in ${source} includes ${header}")
         endif()
         if(source MATCHES "/storage/" AND header MATCHES "(^|/)component[.]h$")

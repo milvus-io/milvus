@@ -59,6 +59,13 @@ struct MissingFactory : Family {
         using Config = InvertedBuildConfig;
     };
 };
+struct WrongBuildConfig : Family {
+    struct Writer : IndexWriter<WrongBuildConfig> {
+        struct Config {};
+        static Result<std::unique_ptr<Writer>>
+        Create(const InvertedBuildConfig&) noexcept;
+    };
+};
 struct WrongOpen : Family {
     static Result<std::shared_ptr<avocet::Index>>
     Open(Source, const LoadConfig&, milvus::OpContext*) noexcept;
@@ -80,6 +87,7 @@ struct WrongAsync : SyncOnly {
 };
 struct MissingSource : avocet::Index {};
 static_assert(!IndexContract<MissingFactory>);
+static_assert(!IndexContract<WrongBuildConfig>);
 static_assert(!LoadableIndex<MissingSource>);
 static_assert(!LoadableIndex<WrongOpen>);
 static_assert(!LoadableIndex<SyncOnly>);
