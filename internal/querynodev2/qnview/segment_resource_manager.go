@@ -584,11 +584,24 @@ func (base *segmentBase) coversViewCursorLocked(required uint64) bool {
 	return start >= required || (base.caughtUp && base.registration != nil && base.registration.AppliedTimeTick() >= required)
 }
 
-func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) error {
-	info := snapshot.LoadInfo
-	if info == nil || snapshot.CollectionID != r.collectionID || snapshot.SegmentID != r.id || info.GetCollectionID() != r.collectionID || info.GetSegmentID() != r.id {
-		return merr.WrapErrServiceInternalMsg("segment %d received mismatched loading metadata", r.id)
+type segmentIdentityError struct{ error }
+
+func (e *segmentIdentityError) Unwrap() error { return e.error }
+
+// ValidateIdentity distinguishes a bad segment result from an error affecting the RPC batch.
+func (s SegmentLoadInfoSnapshot) ValidateIdentity(collectionID, segmentID int64) error {
+	if s.LoadInfo == nil || s.CollectionID != collectionID || s.SegmentID != segmentID ||
+		s.LoadInfo.GetCollectionID() != collectionID || s.LoadInfo.GetSegmentID() != segmentID {
+		return &segmentIdentityError{merr.WrapErrServiceInternalMsg("mismatched metadata snapshot for segment %d", segmentID)}
 	}
+	return nil
+}
+
+func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) error {
+	if err := snapshot.ValidateIdentity(r.collectionID, r.id); err != nil {
+		return err
+	}
+	info := snapshot.LoadInfo
 	_, version, err := packed.UnmarshalManifestPath(info.GetManifestPath())
 	legacyV2 := info.GetStorageVersion() == storage.StorageV2 && info.GetManifestPath() == ""
 	if !legacyV2 && (err != nil || version <= 0 || info.GetStorageVersion() != storage.StorageV3) {

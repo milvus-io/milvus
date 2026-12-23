@@ -51,9 +51,11 @@ type QueryViewCollectionRuntimeManager interface {
 	Acquire(ctx context.Context, view *qviews.QueryViewAtQueryNode) (guard CollectionRuntimeGuard, retryable bool, err error)
 }
 
-// CollectionRuntimeGuard releases a QueryView-scoped collection runtime pin.
+// CollectionRuntimeGuard pins the runtime until the view and any shared loads release it.
 type CollectionRuntimeGuard interface {
 	CollectionRuntime
+	// Retain adds a pin while the caller still owns one. It must not block.
+	Retain()
 	Release()
 }
 

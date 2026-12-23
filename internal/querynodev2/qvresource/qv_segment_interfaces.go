@@ -3,21 +3,12 @@ package qvresource
 import (
 	"context"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-type qvCollectionManager interface {
-	Get(collectionID int64) *segments.Collection
-	PutOrRef(collectionID int64, schema *schemapb.CollectionSchema, meta *segcorepb.CollectionIndexMeta, loadMeta *querypb.LoadMetaInfo) error
-	Ref(collectionID int64, count uint32) bool
-	Unref(collectionID int64, count uint32) bool
-}
 
 type qvSegmentManager interface {
 	Remove(ctx context.Context, segmentID int64, scope querypb.DataScope) (int, int)
