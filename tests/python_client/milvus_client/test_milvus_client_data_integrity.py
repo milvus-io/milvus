@@ -2349,6 +2349,16 @@ def _active_pk_ready(active, collection_id, policy, timeout):
     return all(snapshot.get(sid) is True for sid in required)
 
 
+def _physical_segments(segments):
+    # State names differ between DC and QN. These sealed properties must agree.
+    return tuple(
+        sorted(
+            (sid, segment["num_rows"], segment["partition_id"], segment["is_sorted"], segment["storage_version"])
+            for sid, segment in segments.items()
+        )
+    )
+
+
 def _wait_for_compaction_integrity_checkpoint(
     client,
     collection_name,
@@ -2461,8 +2471,8 @@ def _wait_for_compaction_integrity_checkpoint(
             )
         # Physical counts must agree between views even if mutations leave
         # more physical rows than the logical dataset.
-        serving_rows = {sid: segment["num_rows"] for sid, segment in serving_segments.items()}
-        serving_matches_active = serving_rows == {sid: segment["num_rows"] for sid, segment in active_segments.items()}
+        serving_physical = _physical_segments(serving_segments)
+        serving_matches_active = serving_physical == _physical_segments(active_segments)
         serving_sealed = all(segment["state"] == "Sealed" for segment in serving_segments.values())
         active_rows = sum(segment["num_rows"] for segment in active_segments.values())
         row_count_matches = active_rows == expected_rows
@@ -2489,7 +2499,7 @@ def _wait_for_compaction_integrity_checkpoint(
         )
         signature = (
             tuple(sorted((segment_id, tuple(sorted(segment.items()))) for segment_id, segment in all_segments.items())),
-            tuple(sorted(serving_rows.items())),
+            serving_physical,
             tuple(sorted((task_id, tuple(sorted(task.items()))) for task_id, task in tasks.items())),
         )
         if ready and signature == last_signature:
@@ -2697,6 +2707,8 @@ def _compaction_integrity_frontier_signature(checkpoint):
                     segment_id,
                     segment["state"],
                     segment["num_rows"],
+                    segment["is_sorted"],
+                    segment["storage_version"],
                     segment["partition_id"],
                     segment["insert_channel"],
                 )
@@ -3378,6 +3390,8 @@ def test_compaction_integrity_frontier_signature_ignores_history_and_tasks_but_d
         10: {
             "state": "Sealed",
             "num_rows": 100,
+            "is_sorted": True,
+            "storage_version": 3,
             "partition_id": 1,
             "insert_channel": "channel-1",
         }

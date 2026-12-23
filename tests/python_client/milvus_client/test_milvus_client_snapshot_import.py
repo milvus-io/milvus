@@ -2394,7 +2394,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         log.info(f"SI-FN-17 source registered LOB objects={source_lobs}")
         source_files = [
             key
-            for kind in ("metadata_files", "data_files", "lob_files", "index_files")
+            for kind in ("metadata_files", "data_files", "lob_files", "index_files", "pk_index_files")
             for key in source_evidence[kind]
         ]
         source_fingerprints = snapshot_file_fingerprints(store, bucket, source_files)
@@ -2452,21 +2452,39 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 target, snapshot + "_" + scenario, *target_indexes[scenario], minimum_rows=minimum
             )
             self._assert_owned_snapshot_search(client, target, rows, target_indexes[scenario], evidence)
+            if settings["require_pk_manifest"]:
+                # The initial snapshot may predate asynchronous system indexing.
+                # Re-capture the same segments once the strict DC gate has passed.
+                previous = evidence
+                target_uri, evidence = capture(
+                    target,
+                    snapshot + "_" + scenario + "_pk",
+                    *target_indexes[scenario],
+                    minimum_rows=minimum,
+                    require_pk_manifest=True,
+                )
+                for key in ("segment_rows", "index_id", "data_files", "lob_files", "index_files"):
+                    assert previous[key] == evidence[key], key
+            # The vector inventory is mandatory. Catalog-backed system indexes
+            # can legitimately have no files in a packed manifest.
+            evidence["index_fingerprints"] = snapshot_file_fingerprints(
+                store, bucket, evidence["index_files"] + evidence["pk_index_files"]
+            )
             target_evidence[target] = evidence
             if scenario == "preindexed":
                 source_index_files = {source_fingerprints[key] for key in source_evidence["index_files"]}
-                target_index_files = set(snapshot_file_fingerprints(store, bucket, evidence["index_files"]).values())
+                target_index_files = {evidence["index_fingerprints"][key] for key in evidence["index_files"]}
                 assert target_index_files - source_index_files, (
                     "Every target IVF_FLAT index file matches a source HNSW file"
                 )
             target_lobs = inspect_snapshot_lob_inventory(store, bucket, target_uri, fields)
             log.info(f"SI-FN-17 {scenario} registered LOB objects={target_lobs}")
             assert set(evidence["segment_ids"]).isdisjoint(source_evidence["segment_ids"])
-            for kind in ("data_files", "lob_files", "index_files"):
+            for kind in ("data_files", "lob_files", "index_files", "pk_index_files"):
                 assert set(evidence[kind]).isdisjoint(source_evidence[kind])
                 assert set(evidence[kind]).isdisjoint(bundle)
         first, second = target_evidence.values()
-        for kind in ("data_files", "lob_files", "index_files"):
+        for kind in ("data_files", "lob_files", "index_files", "pk_index_files"):
             assert set(first[kind]).isdisjoint(second[kind])
 
         # Step 4: Both Imports are terminal; delete ONLY the verified private export copy.
@@ -2483,6 +2501,11 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             assert self.get_load_state(client, target)[0]["state"].name == "Loaded"
             self._assert_owned_snapshot_rows(client, target, rows)
             self._assert_owned_snapshot_search(client, target, rows, target_indexes[scenario], target_evidence[target])
+            evidence = target_evidence[target]
+            assert (
+                snapshot_file_fingerprints(store, bucket, evidence["index_files"] + evidence["pk_index_files"])
+                == evidence["index_fingerprints"]
+            )
             assert self._definitions(client, target) == final_definitions[target]
             assert set(final_definitions[target]["indexes"]) == {target_indexes[scenario][0]}
             probes = [0, 2, 3, len(rows) - 1]
@@ -2907,7 +2930,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         owned_snapshots = []
         assert not list(store.list_objects(bucket, prefix=prefix, recursive=True))
 
-        def capture(name, snap, index_name, index_type, index_params, *, minimum_rows):
+        def capture(name, snap, index_name, index_type, index_params, *, minimum_rows, require_pk_manifest=False):
             deadline = time.monotonic() + 120
             owned_snapshots.append((name, snap))
             fields = {f["name"]: f for f in self.describe_collection(client, name)[0]["fields"]}
@@ -2926,6 +2949,8 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                         index_type,
                         index_params,
                         minimum_rows=minimum_rows,
+                        pk_field_id=fields["id"]["field_id"],
+                        require_pk_manifest=require_pk_manifest,
                     )
                     return uri, evidence
                 except IndexEvidencePending as exc:

@@ -353,3 +353,58 @@ def test_kind_nodeport_management_uris(tmp_path, override):
     )
     expected = "http://proxy:9091 http://mix:9091" if override else "http://10.0.0.2:31091 http://10.0.0.2:32091"
     assert f"31530 {expected} pk_indexed" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "image,policy,override,ready,expected",
+    [
+        ("3.0-20261223-abcdef12", "", "", 0, ["sorted", ""]),
+        ("master-20261223-abcdef12", "", "", 1, ["either", "http://10.0.0.1:9091"]),
+        ("master", "none", "", 0, ["none", ""]),
+        ("master", "sorted", "", 0, ["sorted", ""]),
+        ("3.0", "either", "", 1, ["either", "http://10.0.0.1:9091"]),
+        ("3.0", "pk_indexed", "http://coord:9091", 0, ["pk_indexed", "http://coord:9091"]),
+        ("master", "either", "", 0, None),
+        ("master", "pk_indexed", "", 2, None),
+    ],
+)
+def test_operator_pk_readiness(tmp_path, image, policy, override, ready, expected):
+    pytest_stub = tmp_path / "pytest"
+    pytest_stub.write_text(
+        f"#!{sys.executable}\nimport os, json\n"
+        "print(json.dumps([os.getenv('MILVUS_EXPECTED_PK_POLICY'), os.getenv('MILVUS_MIXCOORD_MANAGEMENT_URI')]))\n"
+    )
+    pytest_stub.chmod(0o755)
+    status = {"conditions": [{"type": "Ready", "status": "True"}], "podIP": "10.0.0.1"}
+    pods = [{"status": status}] * ready + [
+        {"metadata": {"deletionTimestamp": "now"}, "status": status},
+        {"status": dict(status, conditions=[])},
+    ]
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        "assert 'app.kubernetes.io/instance=foo,app.kubernetes.io/component=mixcoord' in sys.argv\n"
+        "assert sys.argv[sys.argv.index('-n')+1]=='qa'\n"
+        f"print({json.dumps({'items': pods})!r})\n"
+    )
+    kubectl.chmod(0o755)
+    env = dict(
+        os.environ,
+        PATH=f"{tmp_path}:{os.environ['PATH']}",
+        MILVUS_IMAGE=f"registry:5000/milvus:{image}",
+        MILVUS_VERSION="3.0.0",
+        MILVUS_NAMESPACE="qa",
+        MILVUS_EXPECTED_PK_POLICY=policy,
+        MILVUS_MIXCOORD_MANAGEMENT_URI=override,
+    )
+    result = subprocess.run(
+        ["bash", ROOT / "tests/scripts/ci_compaction_integrity.sh", "--host", "foo-milvus.qa.svc.cluster.local"],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    if expected is None:
+        assert result.returncode and "expected one ready MixCoord" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == expected

@@ -434,6 +434,36 @@ def management_get(path, params, timeout, endpoint=None):
     return response.json()
 
 
+def _mixcoord_settings(keys, timeout):
+    """Read requested configuration keys from the coordinator, including absent defaults."""
+    payload = management_get(
+        "/management/config/get", {"keys": ",".join(keys)}, timeout, os.environ.get("MILVUS_MIXCOORD_MANAGEMENT_URI")
+    )
+
+    return payload["configs"]
+
+
+def _setting(configs, key, default=None):
+    items = [item for item in configs if item["key"] == key]
+    if len(items) != 1:
+        raise ValueError(f"cannot verify {key}")
+    item = items[0]
+    # Only an explicitly absent setting permits the ParamItem default.
+    if item.get("error", "").endswith("key not found"):
+        return default
+    if item.get("error") or not item.get("value"):
+        raise ValueError(f"cannot verify {key}")
+    return item["value"]
+
+
+def writes_segment_indexes_to_manifest(timeout):
+    key = "dataCoord.index.writeSegmentIndexToManifest"
+    value = _setting(_mixcoord_settings([key], timeout), key, "true").lower()
+    if value not in {"true", "false"}:
+        raise ValueError(f"invalid setting for {key}")
+    return value == "true"
+
+
 def pk_ready_policy(timeout):
     """Resolve auto on MixCoord, including the deprecated sort switch fallback."""
     policy = "dataCoord.segmentPKReadyPolicy"
@@ -441,27 +471,12 @@ def pk_ready_policy(timeout):
     sort = "dataCoord.sortCompaction.enable"
     legacy = "dataCoord.statsTask.enable"
     keys = (policy, compact, sort, legacy)
-    payload = management_get(
-        "/management/config/get", {"keys": ",".join(keys)}, timeout, os.environ.get("MILVUS_MIXCOORD_MANAGEMENT_URI")
-    )
-
-    def read(key, default=None):
-        items = [item for item in payload["configs"] if item["key"] == key]
-        if len(items) != 1:
-            raise ValueError(f"cannot verify {key}")
-        item = items[0]
-        # Only an explicitly absent setting permits the ParamItem default.
-        if item.get("error", "").endswith("key not found"):
-            return default
-        if item.get("error") or not item.get("value"):
-            raise ValueError(f"cannot verify {key}")
-        return item["value"]
-
-    mode = read(policy, "auto")
+    configs = _mixcoord_settings(keys, timeout)
+    mode = _setting(configs, policy, "auto")
     if mode != "auto":
         return mode
-    enabled = read(compact, "true").lower()
-    sorting = (read(sort) or read(legacy, "true")).lower()
+    enabled = _setting(configs, compact, "true").lower()
+    sorting = (_setting(configs, sort) or _setting(configs, legacy, "true")).lower()
     if not {enabled, sorting} <= {"true", "false"}:
         raise ValueError("invalid compaction settings")
     return "either" if enabled == sorting == "true" else "none"

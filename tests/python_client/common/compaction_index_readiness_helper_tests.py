@@ -310,7 +310,8 @@ def test_pk_readiness_requires_visible_matching_segment(monkeypatch, uri, manage
     response.raise_for_status.assert_called_once()
 
 
-def test_snapshot_config_uses_authenticated_management_request(monkeypatch):
+@pytest.mark.parametrize("strict,manifest", [(False, False), (True, False), (True, True)])
+def test_snapshot_config_uses_authenticated_management_request(monkeypatch, strict, manifest):
     from common.common_func import param_info
     from common.snapshot_import_common import ownership_runtime_config
 
@@ -324,7 +325,13 @@ def test_snapshot_config_uses_authenticated_management_request(monkeypatch):
     }
     get = Mock(return_value=response)
     monkeypatch.setattr(compaction_utils.requests, "get", get)
-    assert ownership_runtime_config()["target_storage_version"] == 3
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed" if strict else "either")
+    check = Mock(return_value=manifest)
+    monkeypatch.setattr("common.snapshot_import_common.writes_segment_indexes_to_manifest", check)
+    settings = ownership_runtime_config()
+    assert settings["target_storage_version"] == 3
+    assert settings["require_pk_manifest"] is (strict and manifest)
+    assert check.call_count == int(strict)
     assert get.call_args.args == ("http://proxy:9091/api/v1/_cluster/configs",)
     assert get.call_args.kwargs["auth"] == ("tester", "test-only")
     assert get.call_args.kwargs["allow_redirects"] is False
@@ -629,3 +636,115 @@ def test_pk_lifecycle_needs_only_grpc(monkeypatch, size):
     oracle.assert_visible(client, "c", rows, missing=[99])
     client.query_iterator.assert_not_called()
     client.get.assert_called_once()
+
+
+@pytest.mark.parametrize("size", [1023, 1024, 4096])
+def test_pk_visibility_retries_small_proxy_window(monkeypatch, size):
+    from common import pk_lookup_oracle as oracle
+
+    rows = [{"id": i, "vector": [0.0] * 4} for i in range(size)]
+    client = Mock()
+    window_error = MilvusException(message="invalid max query result window")
+
+    def query(name, filter, output_fields, **kwargs):
+        if output_fields == ["count(*)"]:
+            return [{"count(*)": size}]
+        if kwargs.get("limit", 0) > 512:
+            raise window_error
+        return [rows[i] for i in json.loads(filter.removeprefix("id in ")) if i < size]
+
+    client.query.side_effect = query
+    client.get.side_effect = lambda name, ids, **kwargs: [rows[i] for i in ids if i < size]
+    monkeypatch.setattr(oracle, "management_get", Mock(side_effect=AssertionError("unexpected management call")))
+    monkeypatch.setattr(oracle, "assert_filtered_search", lambda *args: None)
+    partial, small = Mock(), Mock()
+    partial.next.side_effect = [rows[:512], window_error]
+    small.next.side_effect = [rows[i : i + 512] for i in range(0, size, 512)] + [[]]
+    client.query_iterator.side_effect = [partial, small] if size >= 1024 else [small]
+    oracle.assert_visible(client, "c", rows, [size])
+    if size >= 1024:
+        partial.close.assert_called_once()
+    small.close.assert_called_once()
+    assert client.query_iterator.call_args.kwargs["batch_size"] == 512
+    assert max(len(c.kwargs["ids"]) for c in client.get.call_args_list) <= 512
+    client.query_iterator.side_effect = MilvusException(message="other failure")
+    with pytest.raises(MilvusException, match="other failure"):
+        oracle.assert_visible(client, "c", rows)
+
+
+@pytest.mark.parametrize("value,expected", [("false", False), ("true", True), (None, True), ("invalid", None)])
+def test_snapshot_manifest_mode_from_mixcoord(monkeypatch, value, expected):
+    monkeypatch.setenv("MILVUS_MIXCOORD_MANAGEMENT_URI", "http://coord:9091")
+    key = "dataCoord.index.writeSegmentIndexToManifest"
+    item = {"error": "key not found"} if value is None else {"value": value}
+    read = Mock(return_value={"configs": [dict(item, key=key)]})
+    monkeypatch.setattr(compaction_utils, "management_get", read)
+    if expected is None:
+        with pytest.raises(ValueError):
+            compaction_utils.writes_segment_indexes_to_manifest(3)
+    else:
+        assert compaction_utils.writes_segment_indexes_to_manifest(3) is expected
+    read.assert_called_once_with("/management/config/get", {"keys": key}, 3, "http://coord:9091")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "duplicate",
+        "missing",
+        "index_id",
+        "field_id",
+        "index_type",
+        "num_rows",
+        "path",
+        "index_file_keys",
+        "serialized_size",
+        "empty",
+        "build_id",
+        "index_version",
+    ],
+)
+def test_snapshot_pk_manifest_ownership(fault):
+    from common.snapshot_import_common import IndexEvidencePending, _owned_pk_files
+
+    segment = {"segment_id": 5, "partition_id": 4, "num_of_rows": 3}
+    entry = dict(
+        index_id=-100,
+        field_id=100,
+        index_type="STL_SORT",
+        num_rows=3,
+        serialized_size=7,
+        index_file_keys=["a", "b"],
+        index_store_path_version=2,
+        build_id=17,
+        index_version=1,
+        path="17/1",
+    )
+    manifest = {"indexes": [entry]}
+    store = Mock()
+    store.stat_object.side_effect = [SimpleNamespace(size=n) for n in ([0, 7] if fault == "empty" else [3, 4])]
+    base = "root/insert_log/3/4/5"
+
+    def inspect(required=True):
+        return _owned_pk_files(store, "bucket", base, manifest, segment, 100, "root", 3, required)
+
+    if fault == "missing":
+        manifest["indexes"] = []
+        assert inspect(False) == []
+        with pytest.raises(IndexEvidencePending):
+            inspect()
+    elif fault is None:
+        assert inspect() == [base + "/_index/17/1/a", base + "/_index/17/1/b"]
+    else:
+        if fault == "duplicate":
+            manifest["indexes"].append(entry)
+        elif fault != "empty":
+            entry[fault] = {
+                "path": "../../6/_index/17/1",
+                "index_file_keys": [],
+                "index_type": "INVERTED",
+                "index_id": -101,
+            }.get(fault, 0)
+        with pytest.raises(AssertionError):
+            inspect()

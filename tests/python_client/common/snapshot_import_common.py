@@ -28,7 +28,7 @@ import requests
 import urllib3
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
-from common.compaction_utils import management_get, strict_pk_snapshot
+from common.compaction_utils import management_get, strict_pk_snapshot, writes_segment_indexes_to_manifest
 from common.external_table_common import build_external_spec, get_minio_config, new_minio_client
 from common.pk_lookup_oracle import assert_index_coverage
 from fastavro import reader, schemaless_reader
@@ -1685,7 +1685,7 @@ class IndexEvidencePending(Exception):
 
 
 def ownership_runtime_config():
-    """Read only three exported settings; never print or persist the full config response."""
+    """Read the required exported settings; never print or persist the full config response."""
     config = management_get("/api/v1/_cluster/configs", {}, timeout=30)
 
     def value(key):
@@ -1699,6 +1699,9 @@ def ownership_runtime_config():
     minimum = int(value("indexCoord.segment.minSegmentNumRowsToEnableIndex"))
     assert threshold > 0 and 0 <= minimum <= 4096, "FN-17 4096-row fixture cannot prove real indexing at this threshold"
     result = {"text_inline_threshold": threshold, "index_min_segment_rows": minimum, "target_storage_version": 3}
+    result["require_pk_manifest"] = os.getenv(
+        "MILVUS_EXPECTED_PK_POLICY"
+    ) == "pk_indexed" and writes_segment_indexes_to_manifest(10)
     log.info(f"SI-FN-17 runtime settings={result}")
     return result
 
@@ -1806,6 +1809,23 @@ def _index_objects(base, entry, segment, index_root, collection_id, direct_paths
     return files
 
 
+def _owned_pk_files(store, bucket, base, manifest, segment, pk, index_root, collection_id, required):
+    """Only a packed manifest entry can prove publication of a system build."""
+    entries = [item for item in manifest.get("indexes", []) if int(item["index_id"]) < 0]
+    if not entries:
+        if required and segment["num_of_rows"] > 0:
+            raise IndexEvidencePending(f"FN-17 missing system PK index for segment {segment['segment_id']}")
+        return []
+    assert len(entries) == 1, "duplicate system PK index"
+    entry = entries[0]
+    assert (int(entry["index_id"]), int(entry["field_id"]), entry["index_type"]) == (-pk, pk, "STL_SORT"), entry
+    assert int(entry["num_rows"]) == segment["num_of_rows"]
+    keys = _index_objects(base, entry, segment, index_root, collection_id)
+    sizes = [store.stat_object(bucket, key).size for key in keys]
+    assert all(size > 0 for size in sizes) and sum(sizes) == int(entry["serialized_size"]), entry
+    return keys
+
+
 def inspect_snapshot_ownership(
     store,
     bucket,
@@ -1818,6 +1838,8 @@ def inspect_snapshot_ownership(
     *,
     minimum_rows,
     layout="referenced",
+    pk_field_id=None,
+    require_pk_manifest=False,
 ):
     """Check V3 data/LOB ownership and nonempty index files for every eligible segment."""
     metadata, segments, deletes, captured = read_snapshot_partition_inventory(
@@ -1847,6 +1869,7 @@ def inspect_snapshot_ownership(
         "data_files": set(),
         "lob_files": set(),
         "index_files": set(),
+        "pk_index_files": set(),
     }
     eligible_segments = {segment["segment_id"] for segment in segments if segment["num_of_rows"] >= minimum_rows}
     segments_with_index = set()
@@ -1881,6 +1904,13 @@ def inspect_snapshot_ownership(
             path = path if path.startswith(lob_root) else lob_root + path
             assert path.startswith(lob_root), path
             found["lob_files"].add(path)
+        if pk_field_id is not None or require_pk_manifest:
+            assert pk_field_id is not None
+            files = _owned_pk_files(
+                store, bucket, base, manifest, segment, pk_field_id, index_root, collection_id, require_pk_manifest
+            )
+            assert found["pk_index_files"].isdisjoint(files)
+            found["pk_index_files"].update(files)
         # 9e0485da stores completed index files in the captured OCF segment record.
         # Newer runtimes can additionally publish them in the packed manifest.
         entries = [(entry, None) for entry in manifest.get("indexes", [])]
@@ -1917,6 +1947,8 @@ def inspect_snapshot_ownership(
         for key in found[kind]:
             assert store.stat_object(bucket, key).size > 0, key
         found[kind] = sorted(found[kind])
+    assert found["pk_index_files"].isdisjoint(found["index_files"])
+    found["pk_index_files"] = sorted(found["pk_index_files"])
     found["eligible_segments"] = sorted(eligible_segments)
     log.info(f"SI-FN-17 {layout} storage evidence={found}")
     return found

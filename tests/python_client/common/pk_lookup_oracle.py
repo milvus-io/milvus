@@ -6,7 +6,7 @@ import os
 import numpy as np
 from common import common_func as cf
 from common.compaction_utils import management_get
-from pymilvus import DataType
+from pymilvus import DataType, MilvusException
 
 
 def pk_value(dtype, i, prefix="k"):
@@ -136,8 +136,32 @@ def assert_visible(client, name, rows, missing=(), *, affected=()):
     # Ordinary lifecycle checks only need the public SDK. Reserve Proxy
     # configuration access for the explicit offset + limit boundary test.
     batch_size = 1024
-    if len(rows) < batch_size:
-        assert_rows(client.query(name, filter="", limit=len(rows) + 1, output_fields=["*"]), expected)
+    while True:
+        try:
+            _check_scan_and_probes(client, name, expected, missing, batch_size)
+            break
+        except MilvusException as exc:
+            if batch_size == 1 or "max query result window" not in str(exc).lower():
+                raise
+            # A custom Proxy window may reject the limit or iterator page.
+            # Restart with a fresh expected set, including after partial reads.
+            batch_size //= 2
+    probes = list(expected) + sorted(missing)
+    sample = list(dict.fromkeys(probes[:3] + sorted(missing)[:3] + list(affected)))
+    assert set(sample) <= expected.keys() | set(missing)
+    if sample:
+        assert_filtered_search(
+            client,
+            name,
+            f"id in {json.dumps(sample)}",
+            {k: expected[k] for k in sample if k in expected},
+            rows[0]["vector"] if rows else [0.0] * 4,
+        )
+
+
+def _check_scan_and_probes(client, name, expected, missing, batch_size):
+    if len(expected) < batch_size:
+        assert_rows(client.query(name, filter="", limit=len(expected) + 1, output_fields=["*"]), expected)
     else:
         iterator = client.query_iterator(name, filter="", batch_size=batch_size, output_fields=["*"])
         try:
@@ -156,13 +180,3 @@ def assert_visible(client, name, rows, missing=(), *, affected=()):
         subset = {key: expected[key] for key in batch if key in expected}
         assert_rows(client.get(name, ids=batch, output_fields=["*"]), subset)
         assert_rows(client.query(name, filter=f"id in {json.dumps(batch)}", output_fields=["*"]), subset)
-    sample = list(dict.fromkeys(probes[:3] + sorted(missing)[:3] + list(affected)))
-    assert set(sample) <= expected.keys() | set(missing)
-    if sample:
-        assert_filtered_search(
-            client,
-            name,
-            f"id in {json.dumps(sample)}",
-            {k: expected[k] for k in sample if k in expected},
-            rows[0]["vector"] if rows else [0.0] * 4,
-        )

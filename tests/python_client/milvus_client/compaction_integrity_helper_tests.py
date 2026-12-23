@@ -1712,14 +1712,31 @@ def test_unsorted_either_requires_actual_lookup_policy(monkeypatch, mode, compac
 
 
 @pytest.mark.parametrize("exact", [True, False])
-def test_checkpoint_requires_same_physical_rows_per_segment(monkeypatch, exact):
+@pytest.mark.parametrize("bad", ["rows", "sorted", "storage", "partition"])
+def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
     client = Mock()
     client.list_segments.return_value = [
         SegmentInfo(i, 1, "c", n, True, SegmentState.Flushed, 1, 3) for i, n in [(20, 3900), (21, 196)]
     ]
     client.list_loaded_segments.return_value = [
-        SegmentInfo(i, 1, "c", n, True, SegmentState.Sealed, 1, 3) for i, n in [(20, 3899), (21, 197)]
+        SegmentInfo(
+            i,
+            1,
+            "c",
+            n,
+            bad != "sorted",
+            SegmentState.Sealed,
+            1,
+            2 if bad == "storage" else 3,
+            partition_id=2 if bad == "partition" else 0,
+        )
+        for i, n in ([(20, 3899), (21, 197)] if bad == "rows" else [(20, 3900), (21, 196)])
     ]
+    active = integrity._snapshot_compaction_integrity_segments(client.list_segments.return_value)
+    serving = integrity._snapshot_compaction_integrity_segments(client.list_loaded_segments.return_value)
+    signature = integrity._compaction_integrity_frontier_signature
+    aligned = {i: dict(segment, state="Sealed") for i, segment in active.items()}
+    assert signature({"active": active, "serving": aligned}) != signature({"active": active, "serving": serving})
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
     monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: "pk_indexed")
