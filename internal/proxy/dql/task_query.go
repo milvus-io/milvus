@@ -1256,6 +1256,25 @@ func (t *QueryTask) readPercentileCandidates(ctx context.Context, scans []*planp
 	return reducer.ReduceForFinal(ctx, parts)
 }
 
+type completeShardReadKey struct{}
+
+// WithCompleteShardRead prevents an internal consumer from reordering a
+// truncated iterator prefix. A normal iterator can resume; this read cannot.
+func WithCompleteShardRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, completeShardReadKey{}, true)
+}
+
+func checkShardCoverage(ctx context.Context, results []*internalpb.RetrieveResults) error {
+	if ctx.Value(completeShardReadKey{}) == true {
+		for _, r := range results {
+			if r.GetHasMoreResult() {
+				return merr.WrapErrParameterInvalidMsg("incomplete shard result for bounded query")
+			}
+		}
+	}
+	return nil
+}
+
 func (t *QueryTask) PostExecute(ctx context.Context) error {
 	tr := timerecord.NewTimeRecorder("queryTask PostExecute")
 	defer func() {
@@ -1292,6 +1311,9 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 			collectResult(res)
 			return true
 		})
+	}
+	if err := checkShardCoverage(t.TraceCtx(), toReduceResults); err != nil {
+		return err
 	}
 	var readUsage *internalpb.QueryReadUsage
 	if t.GetCollectQueryReadUsage() {

@@ -2242,3 +2242,19 @@ func TestQueryTaskIteratorByPrimaryKey(t *testing.T) {
 	require.Equal(t, tsoutil.ComposeTSByTime(snapshot.Add(-time.Minute)), task.GetCollectionTtlTimestamps())
 	require.True(t, task.GetReduceStopForBest())
 }
+
+func TestContextNeighborsShardCoverage(t *testing.T) {
+	partial := []*internalpb.RetrieveResults{{}, {HasMoreResult: true}}
+	require.NoError(t, checkShardCoverage(t.Context(), partial))
+	ctx := WithCompleteShardRead(t.Context())
+	require.Error(t, checkShardCoverage(ctx, partial))
+	require.NoError(t, checkShardCoverage(ctx, partial[:1]))
+
+	task := &QueryTask{
+		ctx:             ctx,
+		RetrieveRequest: &internalpb.RetrieveRequest{},
+		resultBuf:       &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
+	}
+	task.resultBuf.Insert(partial[1])
+	require.ErrorContains(t, task.PostExecute(ctx), "incomplete shard result")
+}
