@@ -15,7 +15,7 @@ owns each reservation independently of the native plan lifetime.
 | --- | --- |
 | `queryNode.load.scheduler.maxPendingPlans` | Plans being prepared or waiting to start execution. Unlimited by default. |
 | `queryNode.load.poolSizeFactor` | Concurrent admissions and executions sharing Go LoadPool slots. It also sizes the C++ LoadCPUExecutor. |
-| `queryNode.load.scheduler.maxInflightRatio` | Estimated added bytes of provisional and admitted loads. Defaults to 20% of node memory capacity. |
+| `queryNode.load.scheduler.maxInflightRatio` | Optional limit on estimated added bytes of provisional and admitted loads. Disabled by default (`0`). |
 | Pacer's `reserved` | Memory and disk demand of admitted loads, including capped shared overhead. The pacer combines this with measured usage for resource checks. |
 
 ## Execution and ownership
@@ -308,14 +308,14 @@ measurements remain necessary to explain user-visible readiness.
 
 ## Shared added-byte admission
 
-`queryNode.load.scheduler.maxInflightRatio` limits estimated added loading volume across
-all callers of the shared pacer. The default ratio of `0.2` allows 20% of QueryNode memory
-capacity, using the smaller of host memory and the container memory limit.
-For example, a 40 GiB container allows 8 GiB of added loading volume.
-Ratios above 1 are allowed. For example, `2.0` allows 80 GiB on the same node.
-Zero disables throttling while preserving accounting. Negative, non-finite or
-invalid values fall back to `0.2`.
-The value is refreshable. Reducing it never cancels already admitted work.
+`queryNode.load.scheduler.maxInflightRatio` defaults to `0`. The shared pacer
+still tracks added bytes and checks memory, disk, cache and GPU capacity.
+It applies a byte limit only when the ratio is positive.
+
+The limit is the ratio times the smaller of host memory and the container
+memory limit. On a 40 GiB node, `0.2` allows 8 GiB of added loading volume
+and `2.0` allows 80 GiB. Negative, non-finite or invalid values fall back
+to `0`. Changing the ratio does not cancel already admitted work.
 
 Each immutable admission record holds its added-byte estimate separately from
 its resource peak. Added bytes include native memory and mmap disk volume,

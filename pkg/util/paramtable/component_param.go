@@ -6362,12 +6362,12 @@ user-task-polling:
 	p.LoadMaxInflightRatio = ParamItem{
 		Key:          "queryNode.load.scheduler.maxInflightRatio",
 		Version:      "3.1.0",
-		DefaultValue: "0.2",
+		DefaultValue: "0",
 		Export:       true,
-		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. Zero disables throttling while retaining accounting. An indivisible oversized request may run only when idle and still passes resource safety checks. Changes do not cancel executing tasks. Invalid values use 0.2.",
+		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. The default of 0 disables the byte limit while retaining accounting and resource checks. With a positive limit, an oversized request can run only when idle. Changes do not cancel executing tasks. Invalid values use 0.",
 		Formatter: func(value string) string {
 			if ratio, err := strconv.ParseFloat(value, 64); err != nil || ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
-				return "0.2"
+				return p.LoadMaxInflightRatio.DefaultValue
 			}
 			return value
 		},

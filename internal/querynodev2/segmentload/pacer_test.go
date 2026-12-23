@@ -773,15 +773,14 @@ func TestSegmentLoadPacerInflightRatioAboveOne(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), inflightLimit(1000, math.MaxFloat64))
 }
 
-func TestSegmentLoadPacerDisabledInflightAndOverflowRecovery(t *testing.T) {
+func TestSegmentLoadPacerDefaultInflightAndOverflowRecovery(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
-	setInflightRatio(t, "0")
 	first, err := admitInflight(context.Background(), loader, math.MaxUint64)
 	require.NoError(t, err)
 	second, err := admitInflight(context.Background(), loader, 10)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, loader.pacer.inflight.carry)
-	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.LoadMaxInflightRatio.Key, "1"))
+	setInflightRatio(t, "1")
 	_, err = admitInflight(context.Background(), loader, 0)
 	require.Error(t, err)
 	first.admission.Release()
