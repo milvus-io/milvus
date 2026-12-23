@@ -53,6 +53,7 @@
 #include "storage/EntryStreamUtils.h"
 #include "storage/KeyRetriever.h"
 #include "storage/StatusToErrorCode.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 #include "storage/Util.h"
@@ -340,7 +341,9 @@ GroupChunkTranslator::get_global_row_group_idx(size_t file_idx,
 std::vector<std::pair<cachinglayer::cid_t, std::unique_ptr<milvus::GroupChunk>>>
 GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
                                 const std::vector<cachinglayer::cid_t>& cids) {
-    const auto priority = ResolveLoadPriority(ctx, load_priority_);
+    storage::LoadContext operation(ctx, load_priority_);
+    ctx = &operation.ctx;
+    const auto priority = ResolveLoadPriority(ctx);
     // Check for cancellation before loading group chunks
     CheckCancellation(ctx, segment_id_, "GroupChunkTranslator::get_cells()");
 
@@ -410,7 +413,6 @@ GroupChunkTranslator::get_cells(milvus::OpContext* ctx,
         std::move(cell_specs),
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
-        priority,
         std::move(finalize_cell));
     SCOPE_FAIL {
         milvus::storage::DrainFutures(load_futures);

@@ -20,6 +20,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include "cachinglayer/LoadAdmissionController.h"
 #include "common/LoadSchedulingPriority.h"
 #include "common/OpContext.h"
@@ -37,12 +38,9 @@ ToLoadSchedulingPriority(int32_t configured_priority) noexcept {
 
 // Two-class readers service Urgent as High.
 inline proto::common::LoadPriority
-ResolveLoadPriority(const OpContext* ctx,
-                    proto::common::LoadPriority configured_priority =
-                        proto::common::LoadPriority::HIGH) noexcept {
+ResolveLoadPriority(const OpContext* ctx) noexcept {
     const auto priority =
-        cachinglayer::LoadAdmissionController::ResolvePriority(
-            ctx, ToLoadSchedulingPriority(configured_priority));
+        cachinglayer::LoadAdmissionController::ResolvePriority(ctx);
     return priority == LoadSchedulingPriority::Low
                ? proto::common::LoadPriority::LOW
                : proto::common::LoadPriority::HIGH;
@@ -55,6 +53,11 @@ namespace milvus::storage {
 struct LoadSchedulingKey {
     LoadSchedulingPriority priority{LoadSchedulingPriority::High};
     uint64_t sequence{0};
+
+    // Inherit a matching binding or start from the caller's own sequence.
+    LoadSchedulingKey
+    ForLoad(const OpContext* parent,
+            std::optional<proto::common::LoadPriority> configured) const;
 
     auto
     operator<=>(const LoadSchedulingKey&) const = default;
