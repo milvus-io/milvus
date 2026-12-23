@@ -54,8 +54,10 @@ func TestQueryTaskPreExecuteSnapshotFences(t *testing.T) {
 	for _, scenario := range []struct {
 		name                               string
 		guarantee, wantMvcc, wantGuarantee uint64
-		iterator, requery                  bool
+		iterator, requery, ordered         bool
 	}{
+		{name: "ordered_stale", ordered: true, guarantee: 150},
+		{name: "ordered_snapshot", ordered: true, guarantee: 400, wantMvcc: 400, wantGuarantee: 400},
 		{name: "strong_first_read", wantGuarantee: 300},
 		{name: "ordinary_customized", guarantee: 400, wantGuarantee: 400},
 		{name: "iterator_continuation", guarantee: 150, iterator: true, wantMvcc: 150, wantGuarantee: 150},
@@ -83,8 +85,17 @@ func TestQueryTaskPreExecuteSnapshotFences(t *testing.T) {
 			if scenario.guarantee > 0 {
 				task.request.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
 			}
+			if scenario.ordered {
+				task.ctx = WithOrderedSnapshot(ctx, scenario.guarantee)
+				task.request.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
+				task.request.QueryParams = []*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: "id:desc"}, {Key: LimitKey, Value: "1"}}
+			}
 			if scenario.iterator {
 				task.request.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
+			}
+			if scenario.ordered && scenario.guarantee < 300 {
+				require.ErrorContains(t, task.PreExecute(ctx), "invalid ordered read snapshot")
+				return
 			}
 			require.NoError(t, task.PreExecute(ctx))
 			require.Equal(t, scenario.wantMvcc, task.GetMvccTimestamp())

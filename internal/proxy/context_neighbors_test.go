@@ -171,3 +171,51 @@ func TestContextNeighborsEmptyScope(t *testing.T) {
 	require.Empty(t, got.Rows)
 	require.False(t, got.Slots[0].Found)
 }
+
+func TestContextNeighborsSeek(t *testing.T) {
+	p, _ := neighborFixture()
+	calls := 0
+	r := neighborReader{
+		resolve:   func(context.Context, neighborPlan) (int64, error) { return 101, nil },
+		authorize: func(ctx context.Context, _ any) (context.Context, error) { return ctx, nil },
+		query: func(ctx context.Context, q *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+			calls++
+			require.Contains(t, q.Expr, "visible == true")
+			require.Equal(t, p.partitions, q.PartitionNames)
+			require.Equal(t, "101", q.QueryParams[2].Value)
+			res := &milvuspb.QueryResults{Status: &commonpb.Status{}, PrimaryFieldName: "id"}
+			if calls > 1 {
+				require.Equal(t, uint64(567), q.GuaranteeTimestamp)
+			}
+			switch calls {
+			case 1:
+				require.Contains(t, q.Expr, "id in [1,99]")
+				res.SessionTs = 567
+				res.FieldsData = []*schemapb.FieldData{neighborInts("id", 1), neighborInts("topic", 2), neighborInts("ts", 3), neighborInts("priority", 4)}
+			case 2, 3:
+				require.Equal(t, []string{"id"}, q.OutputFields)
+				require.Equal(t, "1", q.QueryParams[1].Value)
+				require.Contains(t, q.Expr, "topic == 2")
+				if calls == 2 {
+					require.Equal(t, "ts:desc,priority:asc,id:desc", q.QueryParams[0].Value)
+					res.FieldsData = []*schemapb.FieldData{neighborInts("id", 5)}
+				} else {
+					require.Equal(t, "ts:asc,priority:desc,id:asc", q.QueryParams[0].Value)
+					res.FieldsData = []*schemapb.FieldData{neighborInts("id", 4)}
+				}
+			case 4:
+				require.Contains(t, q.Expr, "id in [1,4,5]")
+				res.FieldsData = []*schemapb.FieldData{neighborInts("id", 1, 4, 5), neighborInts("topic", 2, 2, 2), neighborInts("ts", 3, 3, 3), neighborInts("priority", 4, 1, 7), neighborStrings("text", "one", "four", "five")}
+			default:
+				t.Fatal("unexpected read")
+			}
+			return res, nil
+		}}
+	got, err := readNeighbors(t.Context(), r, p, []int64{1, 1, 99}, func(neighborBatch[int64]) (int, error) { return 120, nil })
+	require.NoError(t, err)
+	require.Equal(t, 4, calls)
+	require.Equal(t, []int64{5, 4}, got.Rows)
+	require.Equal(t, got.Slots[0], got.Slots[1])
+	require.False(t, got.Slots[2].Found)
+	require.Equal(t, []string{"five", "four"}, got.projection.FieldsData[0].GetScalars().GetStringData().Data)
+}

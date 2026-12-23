@@ -1085,6 +1085,16 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	// Extract physical time for entity-level TTL (issue #47413)
 	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
 	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
+	snapshot, pinned := t.TraceCtx().Value(orderedSnapshotKey{}).(uint64)
+	if pinned {
+		// Guarantee already includes the collection's schema fence. Never
+		// silently advance a range past the snapshot used for the anchors.
+		if snapshot == 0 || snapshot != guaranteeTs || snapshot != t.request.GetGuaranteeTimestamp() ||
+			queryParams.isIterator || len(queryParams.orderByFields) == 0 || consistencyLevel != commonpb.ConsistencyLevel_Strong {
+			return merr.WrapErrParameterInvalidMsg("invalid ordered read snapshot")
+		}
+		t.MvccTimestamp = snapshot
+	}
 	// need modify mvccTs and guaranteeTs for iterator specially
 	if t.queryParams.isIterator {
 		if t.request.GetGuaranteeTimestamp() > 0 {
@@ -1105,7 +1115,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	collectionTTL := metacache.GetCollectionTTL(t.schema.GetProperties())
 	if collectionTTL != 0 {
 		ttlTimestamp := t.GetBase().GetTimestamp()
-		if t.queryParams.isIterator && t.MvccTimestamp != 0 {
+		if (t.queryParams.isIterator || pinned) && t.MvccTimestamp != 0 {
 			ttlTimestamp = t.MvccTimestamp
 		}
 		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
@@ -1254,6 +1264,14 @@ func (t *QueryTask) readPercentileCandidates(ctx context.Context, scans []*planp
 		return nil, err
 	}
 	return reducer.ReduceForFinal(ctx, parts)
+}
+
+type orderedSnapshotKey struct{}
+
+// WithOrderedSnapshot pins an internal ordered read to the anchor barrier.
+// An ordinary Query guarantee is only a lower bound and cannot do this.
+func WithOrderedSnapshot(ctx context.Context, ts uint64) context.Context {
+	return context.WithValue(ctx, orderedSnapshotKey{}, ts)
 }
 
 type completeShardReadKey struct{}
