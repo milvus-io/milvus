@@ -979,7 +979,7 @@ func TestViewStreamPreservesSendErrorAndStopsSplitting(t *testing.T) {
 	})
 }
 
-func TestQueryOnViewStreamClearsSentPayloadPointers(t *testing.T) {
+func TestQueryOnViewStreamDoesNotMutateSentPayloadPointers(t *testing.T) {
 	ids := []string{"pk-0", "pk-1", "pk-2"}
 	vals := []string{"val-0", "val-1", "val-2"}
 	owned := &internalpb.RetrieveResults{
@@ -1017,6 +1017,6 @@ func TestQueryOnViewStreamClearsSentPayloadPointers(t *testing.T) {
 	require.NoError(t, stream.Close())
 	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, gotIDs)
 	require.Equal(t, []string{"val-0", "val-1", "val-2"}, gotVals)
-	require.Equal(t, []string{"", "", ""}, ids)
-	require.Equal(t, []string{"", "", ""}, vals)
+	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, ids)
+	require.Equal(t, []string{"val-0", "val-1", "val-2"}, vals)
 }

@@ -1206,7 +1206,7 @@ func TestGroupedAggregationStreamCancellation(t *testing.T) {
 	require.Equal(t, 1, child.closeCount())
 }
 
-func TestSplitRetrieveResultRangeSlicesAndClearsSentPointers(t *testing.T) {
+func TestSplitRetrieveResultRangeSlicesBounded(t *testing.T) {
 	ids := []string{"pk-0", "pk-1", "pk-2"}
 	strs := []string{"alpha", "beta", "gamma"}
 	jsons := [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`), []byte(`{"c":3}`)}
@@ -1249,17 +1249,6 @@ func TestSplitRetrieveResultRangeSlicesAndClearsSentPointers(t *testing.T) {
 		gotIDs = append(gotIDs, chunk.GetIds().GetStrId().GetData()...)
 		gotStrs = append(gotStrs, chunk.GetFieldsData()[0].GetScalars().GetStringData().GetData()...)
 		gotJSONs = append(gotJSONs, chunk.GetFieldsData()[1].GetScalars().GetJsonData().GetData()...)
-		queryutil.ClearRetrieveResultPayloadPointers(chunk)
-		// Sent row is cleared in place while later rows remain intact.
-		require.Empty(t, ids[chunkIndex])
-		require.Empty(t, strs[chunkIndex])
-		require.Nil(t, jsons[chunkIndex])
-		require.Nil(t, elems[chunkIndex])
-		if chunkIndex+1 < len(ids) {
-			require.NotEmpty(t, ids[chunkIndex+1])
-			require.NotEmpty(t, strs[chunkIndex+1])
-			require.NotNil(t, jsons[chunkIndex+1])
-		}
 		chunkIndex++
 		return nil
 	})
@@ -1268,6 +1257,10 @@ func TestSplitRetrieveResultRangeSlicesAndClearsSentPointers(t *testing.T) {
 	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, gotIDs)
 	require.Equal(t, []string{"alpha", "beta", "gamma"}, gotStrs)
 	require.Equal(t, [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`), []byte(`{"c":3}`)}, gotJSONs)
+	require.Equal(t, []string{"pk-0", "pk-1", "pk-2"}, ids)
+	require.Equal(t, []string{"alpha", "beta", "gamma"}, strs)
+	require.Equal(t, [][]byte{[]byte(`{"a":1}`), []byte(`{"b":2}`), []byte(`{"c":3}`)}, jsons)
+	require.Len(t, elems, 3)
 }
 
 func TestOrderedReduceStreamPlainQueryLimitAndDuplicatePKInvariance(t *testing.T) {
