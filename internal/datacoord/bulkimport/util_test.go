@@ -1986,6 +1986,7 @@ func TestValidateImportFilePaths(t *testing.T) {
 		// The node-local cache subtree is at the storage root under
 		// storageType=local, so it is denied there.
 		{"local cache dir", "/var/lib/milvus/data", "/var/lib/milvus/data/cache/1/local_chunk/x", nil, true, "local"},
+		{"local idempotency spill", "/var/lib/milvus/data", "/var/lib/milvus/data/idempotency_spill/1/db/000001.sst", nil, true, "local"},
 		{"pkindex compaction scratch", "/var/lib/milvus/data", "/var/lib/milvus/data/pk_index/_compaction/batch.csv", nil, true, "local"},
 		{"former pkindex scratch is caller-owned", "/var/lib/milvus/data", "/var/lib/milvus/data/pkindex_compaction/batch.csv", nil, false, "local"},
 
@@ -2007,6 +2008,7 @@ func TestValidateImportFilePaths(t *testing.T) {
 		// The cache entry itself is local-only: on a remote root Milvus does not
 		// write it, so a caller directory of that name must pass.
 		{"remote root, cache-named dir", "files", "files/cache/mine.json", nil, false, "remote"},
+		{"remote root, idempotency spill name", "files", "files/idempotency_spill/mine.json", nil, false, "remote"},
 
 		// Explore planning manifests are written at the local root, and at the
 		// bucket root outside minio.rootPath on remote storage -- so the segment

@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -102,15 +103,26 @@ func TestSweepSurvivesKeyReuseBetweenBatches(t *testing.T) {
 func TestRestartWithStaleSameTermSST(t *testing.T) {
 	root := t.TempDir()
 	ch := types.PChannelInfo{Name: "p", Term: 1}
-	// Leave a real compacted SST on the volume as a killed process would.
 	old, err := new(Pool).Open(root, ch)
 	require.NoError(t, err)
-	require.NoError(t, old.Put("v", Pack(record("stale", 12))))
-	require.NoError(t, old.db.Flush())
-	require.NoError(t, old.db.Close())
+	dir := old.db.dir
+	require.NoError(t, old.Close())
+	require.NoDirExists(t, dir)
+	// Leave a real SST on the volume as a killed process would.
+	abandoned, err := pebble.Open(dir, &pebble.Options{DisableWAL: true})
+	require.NoError(t, err)
+	require.NoError(t, abandoned.Set(old.key(meta, "v", "stale"), binary.BigEndian.AppendUint64(nil, 12), pebble.NoSync))
+	require.NoError(t, abandoned.Flush())
+	require.NoError(t, abandoned.Close())
+	ssts, err := filepath.Glob(filepath.Join(dir, "*.sst"))
+	require.NoError(t, err)
+	require.NotEmpty(t, ssts)
 	fresh, err := new(Pool).Open(root, ch)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, fresh.Close()) }()
+	for _, sst := range ssts {
+		require.NoFileExists(t, sst)
+	}
 	require.Equal(t, old.prefix, fresh.prefix)
 	require.NoError(t, fresh.Put("v", Pack(record("current", 20))))
 	got, err := fresh.Get("v", "stale", 0)
@@ -119,8 +131,37 @@ func TestRestartWithStaleSameTermSST(t *testing.T) {
 	// A second independent owner cannot clear ranges in a locked directory.
 	_, err = new(Pool).Open(root, ch)
 	require.Error(t, err)
-	_, err = new(Pool).Open(filepath.Join(root, "idempotency", "CURRENT"), ch)
+	_, err = new(Pool).Open(filepath.Join(dir, "CURRENT"), ch)
 	require.Error(t, err)
+}
+
+func TestNodeSpillDirectoryOwnership(t *testing.T) {
+	root := t.TempDir()
+	first, err := openDatabase(root, 101, &pebble.Options{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, first.close()) }()
+	require.Equal(t, filepath.Join(root, common.IdempotencySpillRootPath, "101", "db"), first.dir)
+	require.NoError(t, first.Set([]byte("live"), []byte("value"), pebble.NoSync))
+	require.NoError(t, first.Flush())
+
+	second, err := openDatabase(root, 102, &pebble.Options{})
+	require.NoError(t, err)
+	require.NotEqual(t, first.dir, second.dir)
+	require.NoError(t, second.close())
+	require.NoDirExists(t, second.dir)
+	// Simulate a leftover database belonging to a previous node ID.
+	stale, err := pebble.Open(second.dir, &pebble.Options{})
+	require.NoError(t, err)
+	require.NoError(t, stale.Close())
+	third, err := openDatabase(root, 103, &pebble.Options{})
+	require.NoError(t, err)
+	require.NoError(t, third.close())
+	require.NoDirExists(t, second.dir)
+	require.FileExists(t, filepath.Join(first.dir, "CURRENT"))
+	value, closer, err := first.Get([]byte("live"))
+	require.NoError(t, err)
+	require.Equal(t, "value", string(value))
+	require.NoError(t, closer.Close())
 }
 
 func TestCachedResultRoundTrip(t *testing.T) {

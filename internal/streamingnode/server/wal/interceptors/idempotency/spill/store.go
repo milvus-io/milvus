@@ -20,24 +20,23 @@ package spill
 import (
 	"bytes"
 	"encoding/binary"
-	"path/filepath"
 	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/bloom"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Pool belongs to one StreamingNode WAL opener. Each WAL lifetime has its own
 // key range, including overlapping opens of the same term.
 type Pool struct {
 	mu         sync.Mutex
-	db         *pebble.DB
+	db         *database
 	users      int
 	generation uint64
 }
@@ -46,16 +45,9 @@ func (p *Pool) Open(root string, ch types.PChannelInfo) (*Store, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.db == nil {
-		opts := &pebble.Options{DisableWAL: true, Levels: []pebble.LevelOptions{{FilterPolicy: bloom.FilterPolicy(10), FilterType: pebble.TableFilter}}}
-		db, err := pebble.Open(filepath.Join(root, "idempotency"), opts)
+		db, err := openDatabase(root, paramtable.GetNodeID(), &pebble.Options{})
 		if err != nil {
-			return nil, merr.Wrap(err, "open idempotency spill database")
-		}
-		// Pebble holds the exclusive directory lock. Rebuild from Summary/WAL even
-		// when a container restart preserved the volume and assignment term.
-		if err = db.DeleteRange([]byte{1}, []byte{2}, pebble.NoSync); err != nil {
-			_ = db.Close()
-			return nil, merr.Wrap(err, "clear stale idempotency spill ranges")
+			return nil, err
 		}
 		p.db = db
 	}
@@ -75,7 +67,7 @@ const (
 // The owning window manager serializes all operations, including sweep batches.
 type Store struct {
 	pool     *Pool
-	db       *pebble.DB
+	db       *database
 	prefix   []byte
 	channels map[string]struct{}
 	cursor   []byte
@@ -94,13 +86,12 @@ func (s *Store) Close() error {
 	p := s.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	err := s.db.DeleteRange(s.bound(meta), s.bound(result+1), pebble.NoSync)
 	p.users--
-	if p.users == 0 {
-		err = errors.Join(err, p.db.Close())
-		p.db = nil
+	if p.users > 0 {
+		return s.db.DeleteRange(s.bound(meta), s.bound(result+1), pebble.NoSync)
 	}
-	return err
+	p.db = nil
+	return s.db.close()
 }
 
 func (s *Store) Put(vc string, r Record) error {

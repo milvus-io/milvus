@@ -424,7 +424,11 @@ owns bundle layouts, credentials and relocation.
 
 ## StreamingNode idempotency spill
 
-The StreamingNode idempotency spill database uses
-`<localStorage.path>/idempotency`. Its Pebble directory is local to the node.
+StreamingNode opens Pebble under
+`<localStorage.path>/idempotency_spill/<nodeID>/db/`. The local-only root is
+reserved against ordinary imports. The node directory holds an exclusive
+`LOCK` throughout startup cleanup, operation and final removal of `db/`.
+Startup can reclaim another node ID's abandoned `db/` only after acquiring
+that node's lock. Keep the lock file and parent directory in place.
 PChannel, assignment term and open generation identify each WAL's key range.
 Summary and WAL rebuild this transient state after restart or migration.
