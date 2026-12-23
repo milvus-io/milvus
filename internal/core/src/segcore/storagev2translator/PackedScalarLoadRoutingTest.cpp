@@ -386,14 +386,14 @@ TEST_F(PackedScalarLoadRoutingTest,
                     EXPECT_EQ(state->finish_calls,
                               outcome == Outcome::ReadFailure ? 0 : 1);
                     const auto local_prefix =
-                        workers > 0 ? "MILVUS_LF_IO_" : "MILVUS_ASYNC";
+                        workers > 0 ? "SEGC_IO_" : "SEGC_ALOAD_";
                     EXPECT_TRUE(
                         state->planned_thread.starts_with(local_prefix));
                     EXPECT_TRUE(
                         state->cleanup_thread.starts_with(local_prefix));
                     if (outcome != Outcome::ReadFailure) {
                         EXPECT_TRUE(
-                            state->finish_thread.starts_with("MILVUS_ASYNC"));
+                            state->finish_thread.starts_with("SEGC_ALOAD_"));
                     }
                     if (file) {
                         ASSERT_NE(state->file, nullptr);

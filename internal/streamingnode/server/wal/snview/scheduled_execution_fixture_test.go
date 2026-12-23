@@ -98,10 +98,7 @@ func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
 	// Force both offset reads through the same slot. Mockey's Origin trampoline
 	// writes its function pointer on entry, so it also requires serialized calls.
-	ratio := &paramtable.Get().QueryNodeCfg.CGOPoolSizeRatio
-	oldRatio := ratio.SwapTempValue("1")
-	defer ratio.SwapTempValue(oldRatio)
-	slots := &paramtable.Get().QueryNodeCfg.MaxReadConcurrency
+	slots := &paramtable.Get().QueryNodeCfg.SearchPoolSize
 	oldSlots := slots.SwapTempValue("1")
 	defer slots.SwapTempValue(oldSlots)
 	paramtable.Init()
