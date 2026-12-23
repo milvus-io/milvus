@@ -421,30 +421,18 @@ GetIndexFamily(const Properties& metadata) noexcept {
 namespace inverted {
 
 template <ScalarKey Key>
-BuildResult<Key>::BuildResult() = default;
-
-template <ScalarKey Key>
-BuildResult<Key>::BuildResult(BuildResult&& other) noexcept
-    : validity_(std::move(other.validity_)),
-      expected_positions_(other.expected_positions_),
-      usable_(std::exchange(other.usable_, false)) {
-}
-
-template <ScalarKey Key>
-BuildResult<Key>::~BuildResult() = default;
-
-template <ScalarKey Key>
 void
-BuildResult<Key>::CheckUsable() const {
-    if (!usable_)
-        InvalidState("Avocet build result has already been consumed");
+Writer<Key>::CheckFinished() const {
+    if (!built_)
+        InvalidState("Avocet writer has no finished build");
 }
 
 template <ScalarKey Key>
 size_t
-BuildResult<Key>::MemoryUsage() const noexcept {
-    return usable_ ? PayloadBytes() + (validity_ ? validity_->MemoryUsage() : 0)
-                   : 0;
+Writer<Key>::MemoryUsage() const noexcept {
+    if (!built_)
+        return 0;
+    return built_->PayloadBytes() + (validity_ ? validity_->MemoryUsage() : 0);
 }
 
 template <ScalarKey Key>
@@ -456,14 +444,13 @@ BuildResult<Key>::Describe() const {
 template <ScalarKey Key>
 Properties
 BuildSerializer<Key>::Metadata(bool encrypted) const {
-    const auto stats = built_.Describe();
+    const auto stats = writer_.built_->Describe();
     const auto& info = stats.info;
     const bool positioned = info.position_format.has_value();
     if (!stats.Valid() || !AcceptsPositions<Key>(positioned) ||
-        (built_.expected_positions_ &&
-         *built_.expected_positions_ != positioned) ||
-        (built_.validity_ &&
-         built_.validity_->View().RowCount() != info.row_count))
+        writer_.with_positions_ != positioned ||
+        (writer_.validity_ &&
+         writer_.validity_->View().RowCount() != info.row_count))
         InvalidState("Invalid Avocet build metadata");
     Properties m{
         {"avocet.family", "inverted"},
@@ -471,7 +458,7 @@ BuildSerializer<Key>::Metadata(bool encrypted) const {
         {"avocet.version", "1"},
         {"avocet.key", KeyName<Key>()},
         {"avocet.rows", std::to_string(info.row_count)},
-        {"avocet.validity", built_.validity_ ? "true" : "false"},
+        {"avocet.validity", writer_.validity_ ? "true" : "false"},
         {"avocet.envelope_version", std::to_string(info.envelope_version)},
         {"avocet.directory_bytes", std::to_string(stats.directory_bytes)},
         {"avocet.dictionary", info.dictionary_format.id},
@@ -491,33 +478,33 @@ BuildSerializer<Key>::Metadata(bool encrypted) const {
 }
 
 template <ScalarKey Key>
-BuildSerializer<Key>::BuildSerializer(const BuildResult<Key>& built,
+BuildSerializer<Key>::BuildSerializer(const Writer<Key>& writer,
                                       milvus::OpContext* context)
-    : built_(built), context_(context) {
-    built_.CheckUsable();
+    : writer_(writer), context_(context) {
+    writer_.CheckFinished();
     internal::CheckCancelled(context);
-    if (built_.writing_.test_and_set())
+    if (writer_.writing_.test_and_set())
         InvalidState("Avocet serialization is already in progress");
 }
 
 template <ScalarKey Key>
 BuildSerializer<Key>::~BuildSerializer() {
-    built_.writing_.clear();
+    writer_.writing_.clear();
 }
 
 template <ScalarKey Key>
 void
 BuildSerializer<Key>::Write(const ComponentWriter& writer) const {
-    if (built_.validity_)
-        WriteValidity(writer, built_.validity_->View(), context_);
-    built_.WritePayload(writer, context_);
+    if (writer_.validity_)
+        WriteValidity(writer, writer_.validity_->View(), context_);
+    writer_.built_->WritePayload(writer, context_);
 }
 
 template <ScalarKey Key>
 Result<WrittenIndex>
-BuildResult<Key>::WriteTo(milvus::OutputStream& output,
-                          milvus::OpContext* context,
-                          const FileKey* key) const noexcept {
+Writer<Key>::WriteTo(milvus::OutputStream& output,
+                     milvus::OpContext* context,
+                     const FileKey* key) const noexcept {
     try {
         BuildSerializer<Key> serializer(*this, context);
         const auto bytes =
@@ -534,16 +521,16 @@ BuildResult<Key>::WriteTo(milvus::OutputStream& output,
 
 template <ScalarKey Key>
 Result<std::shared_ptr<Index<Key>>>
-BuildResult<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
+Writer<Key>::IntoIndex(milvus::OpContext* context) && noexcept {
     return avocet::internal::Capture([&]() -> std::shared_ptr<Index<Key>> {
-        CheckUsable();
+        CheckFinished();
         internal::CheckCancelled(context);
         if (writing_.test())
             InvalidState("Cannot consume an Avocet build during serialization");
-        usable_ = false;
+        auto built = std::move(built_);
         auto validity = std::move(validity_);
         return InvertedIndex<Key>::AttachValidity(
-            std::move(*this).OpenBuilt(context), std::move(validity));
+            std::move(*built).OpenBuilt(context), std::move(validity));
     });
 }
 
@@ -658,36 +645,38 @@ InvertedIndexWriter<Key>::Create(const BuildConfig& config) noexcept {
                                        "Avocet positions require Utf8 keys");
         auto backend =
             inverted::Registry<Key>().Find(SelectedBackend(config.options));
-        auto writer = backend->CreateBuilder(config);
-        if (!writer)
-            InvalidState("Avocet backend returned a null writer");
-        if (writer->remaining_rows_ != config.row_count ||
-            writer->with_positions_ != config.with_positions)
-            InvalidState("Avocet backend changed the requested row domain");
-        if (config.store_validity)
-            writer->validity_ =
-                std::make_unique<avocet::internal::RowValidity>(
-                    config.row_count);
-        return writer;
+        return std::make_unique<inverted::Writer<Key>>(
+            config, backend->CreateBuilder(config));
     });
 }
 
+namespace inverted {
+
 template <ScalarKey Key>
-InvertedIndexWriter<Key>::InvertedIndexWriter(uint64_t row_count,
-                                                bool with_positions)
-    : remaining_rows_(row_count), with_positions_(with_positions) {
+Writer<Key>::Writer(const BuildConfig& config,
+                    std::unique_ptr<Builder<Key>> builder)
+    : builder_(std::move(builder)),
+      remaining_rows_(config.row_count),
+      with_positions_(config.with_positions) {
+    if (!builder_)
+        InvalidState("Avocet backend returned a null builder");
+    if (builder_->row_count != remaining_rows_ ||
+        builder_->with_positions != with_positions_)
+        InvalidState("Avocet backend changed the requested row domain");
+    if (config.store_validity)
+        validity_ = std::make_unique<internal::RowValidity>(config.row_count);
 }
 
 template <ScalarKey Key>
-InvertedIndexWriter<Key>::~InvertedIndexWriter() = default;
+Writer<Key>::~Writer() = default;
 
 template <ScalarKey Key>
 Result<void>
-InvertedIndexWriter<Key>::AddRows(const arrow::Array& rows,
-                                   milvus::OpContext* context) noexcept {
+Writer<Key>::AddRows(const arrow::Array& rows,
+                     milvus::OpContext* context) noexcept {
     return avocet::internal::Capture([&] {
-        if (!usable_)
-            InvalidState("Avocet index writer has already been consumed");
+        if (!builder_)
+            InvalidState("Avocet writer is closed for input");
         internal::CheckCancelled(context);
         if (rows.length() < 0)
             throw milvus::SegcoreError(milvus::InvalidParameter,
@@ -702,12 +691,12 @@ InvertedIndexWriter<Key>::AddRows(const arrow::Array& rows,
 
         // A backend may have appended only a prefix when it throws.
         try {
-            DoAddRows(rows, context);
+            builder_->AddRows(rows, context);
             if (validity_)
                 validity_->Append(rows, remaining_rows_);
             remaining_rows_ -= rows.length();
         } catch (...) {
-            usable_ = false;
+            builder_.reset();
             validity_.reset();
             throw;
         }
@@ -715,27 +704,30 @@ InvertedIndexWriter<Key>::AddRows(const arrow::Array& rows,
 }
 
 template <ScalarKey Key>
-Result<std::unique_ptr<BuildResult<Key>>>
-InvertedIndexWriter<Key>::Finish(milvus::OpContext* context) && noexcept {
-    return avocet::internal::Capture([&]()
-                                         -> std::unique_ptr<BuildResult<Key>> {
-        if (!usable_)
-            InvalidState("Avocet index writer has already been consumed");
+Result<void>
+Writer<Key>::Finish(milvus::OpContext* context) & noexcept {
+    return avocet::internal::Capture([&] {
+        if (!builder_)
+            InvalidState("Avocet writer is closed for input");
         internal::CheckCancelled(context);
         if (remaining_rows_ != 0)
             throw milvus::SegcoreError(
                 milvus::InvalidParameter,
                 "Avocet build has not received the declared document count");
-        usable_ = false;
+
+        // Consume the encoder only after preflight. A failed backend finish
+        // releases the encoder and bitmap without publishing a partial build.
+        auto builder = std::move(builder_);
         auto validity = std::move(validity_);
-        auto built = std::move(*this).DoFinish(context);
+        auto built = std::move(*builder).Finish(context);
         if (!built)
             InvalidState("Avocet backend returned a null build result");
-        built->validity_ = std::move(validity);
-        built->expected_positions_ = with_positions_;
-        return built;
+        validity_ = std::move(validity);
+        built_ = std::move(built);
     });
 }
+
+}  // namespace inverted
 
 template <ScalarKey Key>
 Result<std::shared_ptr<InvertedIndex<Key>>>
@@ -782,7 +774,8 @@ InvertedIndex<Key>::OpenAsync(Source input,
 
 #define AVOCET_INSTANTIATE_INDEX(Key)                       \
     template class InvertedIndex<Key>;                      \
-    template class InvertedIndexWriter<Key>;               \
+    template class InvertedIndexWriter<Key>;                \
+    template class inverted::Writer<Key>;                   \
     template class inverted::Backend<Key>;                  \
     template class inverted::BuildResult<Key>;              \
     static_assert(IndexContract<InvertedIndex<Key>, Key> && \

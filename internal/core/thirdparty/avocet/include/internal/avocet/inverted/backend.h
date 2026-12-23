@@ -3,17 +3,47 @@
 
 #pragma once
 
-#include <atomic>
 #include <memory>
-#include <optional>
 #include <string>
 
 #include "avocet/inverted/component.h"
 #include "avocet/inverted_index.h"
 
 namespace avocet::inverted {
+
+/** @brief Encoded components owned by a finished writer. */
 template <ScalarKey Key>
-class BuildSerializer;
+class BuildResult {
+ public:
+    virtual ~BuildResult() = default;
+    virtual size_t
+    PayloadBytes() const noexcept = 0;
+    virtual ComponentStats
+    Describe() const;
+    virtual void
+    WritePayload(const ComponentWriter&, milvus::OpContext*) const = 0;
+    virtual std::shared_ptr<InvertedIndex<Key>>
+    OpenBuilt(milvus::OpContext*) && = 0;
+};
+
+/** @brief Backend row encoder. The writer releases it at finalization. */
+template <ScalarKey Key>
+class Builder {
+ public:
+    virtual ~Builder() = default;
+    virtual void
+    AddRows(const arrow::Array& rows, milvus::OpContext* context) = 0;
+    virtual std::unique_ptr<BuildResult<Key>>
+    Finish(milvus::OpContext* context) && = 0;
+
+    const uint64_t row_count;
+    const bool with_positions;
+
+ protected:
+    Builder(uint64_t rows, bool positions)
+        : row_count(rows), with_positions(positions) {
+    }
+};
 
 /** @brief An inverted-index component composition and its execution workflow.
  * Owns component compatibility, KV validation and build/open/query orchestration.
@@ -26,7 +56,7 @@ class Backend {
  public:
     virtual ~Backend() = default;
 
-    [[nodiscard]] virtual std::unique_ptr<InvertedIndexWriter<Key>>
+    [[nodiscard]] virtual std::unique_ptr<Builder<Key>>
     CreateBuilder(const BuildConfig& config) const = 0;
 
     [[nodiscard]] virtual bool
@@ -55,55 +85,5 @@ template <ScalarKey Key>
 [[nodiscard]] Result<void>
 RegisterBackend(std::string id,
                 std::shared_ptr<const Backend<Key>> backend) noexcept;
-
-/** @brief Completed inverted build with optional row validity.
- * Backends supply component bytes, statistics and the in-memory index.
- */
-template <ScalarKey Key>
-class BuildResult : public avocet::BuildResult<Key> {
- public:
-    ~BuildResult() override;
-    [[nodiscard]] bool
-    IsUsable() const noexcept final {
-        return usable_;
-    }
-    [[nodiscard]] size_t
-    MemoryUsage() const noexcept final;
-    [[nodiscard]] Result<WrittenIndex>
-    WriteTo(milvus::OutputStream& output,
-            milvus::OpContext* context,
-            const FileKey* key = nullptr) const noexcept final;
-    [[nodiscard]] Result<std::shared_ptr<Index<Key>>>
-    IntoIndex(milvus::OpContext* context) && noexcept final;
-
- protected:
-    BuildResult();
-    BuildResult(BuildResult&&) noexcept;
-
-    // Payload hooks exclude the row bitmap, which the family handles.
-    virtual size_t
-    PayloadBytes() const noexcept = 0;
-    // Override to supply the metadata returned by WriteTo.
-    virtual ComponentStats
-    Describe() const;
-    virtual void
-    WritePayload(const ComponentWriter&, milvus::OpContext*) const = 0;
-    // Transfer ownership to a fresh index. Dispatch consumes the result.
-    virtual std::shared_ptr<InvertedIndex<Key>>
-    OpenBuilt(milvus::OpContext*) && = 0;
-
- private:
-    friend class InvertedIndexWriter<Key>;
-    friend class BuildSerializer<Key>;
-
-    void
-    CheckUsable() const;
-
-    std::unique_ptr<internal::RowValidity> validity_;
-    // Finish records the requested mode independently of backend metadata.
-    std::optional<bool> expected_positions_;
-    bool usable_ = true;
-    mutable std::atomic_flag writing_{};
-};
 
 }  // namespace avocet::inverted

@@ -18,7 +18,7 @@ class RowValidity;
 
 namespace inverted {
 template <ScalarKey Key>
-class BuildResult;
+class Writer;
 }  // namespace inverted
 
 template <ScalarKey Key>
@@ -49,7 +49,6 @@ class InvertedIndex : public Index<Key>,
                       public std::enable_shared_from_this<InvertedIndex<Key>> {
  public:
     using Writer = InvertedIndexWriter<Key>;
-    using BuildResult = avocet::BuildResult<Key>;
     using Searcher = InvertedSearcher<Key>;
     using Source = IndexFile;
 
@@ -94,7 +93,7 @@ class InvertedIndex : public Index<Key>,
                      const SearchConfig& config) const = 0;
 
  private:
-    friend class inverted::BuildResult<Key>;
+    friend class inverted::Writer<Key>;
 
     static std::shared_ptr<InvertedIndex>
     AttachValidity(std::shared_ptr<InvertedIndex> index,
@@ -103,57 +102,28 @@ class InvertedIndex : public Index<Key>,
     std::unique_ptr<internal::RowValidity> validity_;
 };
 
-/** @brief Sequential row ingestion with shared validation and recovery rules. */
+/** @brief Build an inverted index from consecutive Arrow batches.
+ * Only Utf8 supports positions. Create borrows config for the call.
+ *
+ * Numeric keys require the matching Arrow primitive type. Bytes accepts
+ * Binary/LargeBinary and Utf8 accepts String/LargeString. List/LargeList
+ * wraps multiple keys per row. With positions, Utf8 requires
+ * List/LargeList<Struct<term: String/LargeString, position: UInt32>>.
+ * Null scalar rows, null lists and empty lists occupy a row without keys.
+ * Null scalar list elements are skipped. Positioned tokens and their fields
+ * must be non-null within valid rows. Preserve analyzer positions, including
+ * gaps and duplicates. Avocet does not tokenize or normalize input.
+ * Sliced arrays are accepted. Successful calls append consecutive row IDs.
+ * All buffers, including nested fields, must be CPU-accessible. The backend
+ * must retain or copy data it needs after this synchronous call.
+ * Preflight failures leave the writer usable. If backend append fails,
+ * discard the writer and replay all batches with a new one.
+ */
 template <ScalarKey Key>
 class InvertedIndexWriter : public IndexWriter<Key> {
  public:
-    /** @brief Borrow config during creation. Only Utf8 supports positions. */
     [[nodiscard]] static Result<std::unique_ptr<InvertedIndexWriter>>
     Create(const BuildConfig& config) noexcept;
-    ~InvertedIndexWriter() override;
-
-    [[nodiscard]] bool
-    IsUsable() const noexcept final {
-        return usable_;
-    }
-
-    /** @brief Append Arrow rows without changing their coordinates.
-     * Numeric keys require the matching Arrow primitive type. Bytes accepts
-     * Binary/LargeBinary and Utf8 accepts String/LargeString. List/LargeList
-     * wraps multiple keys per row. With positions, Utf8 requires
-     * List/LargeList<Struct<term: String/LargeString, position: UInt32>>.
-     * Null scalar rows, null lists and empty lists occupy a row without keys.
-     * Null scalar list elements are skipped. Positioned tokens and their fields
-     * must be non-null within valid rows. Preserve analyzer positions, including
-     * gaps and duplicates. Avocet does not tokenize or normalize input.
-     * Sliced arrays are accepted. Successful calls append consecutive row IDs.
-     * All buffers, including nested fields, must be CPU-accessible. The backend
-     * must retain or copy data it needs after this synchronous call.
-     * Preflight failures leave the writer usable. If backend append fails,
-     * discard the writer and replay all batches with a new one.
-     */
-    [[nodiscard]] Result<void>
-    AddRows(const arrow::Array& rows,
-            milvus::OpContext* context) noexcept final;
-
-    [[nodiscard]] Result<std::unique_ptr<BuildResult<Key>>>
-    Finish(milvus::OpContext* context) && noexcept final;
-
- protected:
-    // Forward the requested row count and position mode. Create verifies
-    // the row domain before dispatch and attaches optional validity.
-    InvertedIndexWriter(uint64_t row_count, bool with_positions);
-    // A throw from either hook invalidates the writer.
-    virtual void
-    DoAddRows(const arrow::Array& rows, milvus::OpContext* context) = 0;
-    virtual std::unique_ptr<inverted::BuildResult<Key>>
-    DoFinish(milvus::OpContext* context) && = 0;
-
- private:
-    std::unique_ptr<internal::RowValidity> validity_;
-    uint64_t remaining_rows_;
-    bool with_positions_;
-    bool usable_ = true;
 };
 
 }  // namespace avocet

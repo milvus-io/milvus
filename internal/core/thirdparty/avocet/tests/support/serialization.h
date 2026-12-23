@@ -11,22 +11,22 @@ namespace avocet::test {
 // Inspect individual components without packaging them into an index file.
 template <ScalarKey Key>
 Result<void>
-EmitComponents(const BuildResult<Key>& built,
+EmitComponents(const IndexWriter<Key>& source,
                const inverted::ComponentWriter& writer,
                milvus::OpContext* context) {
     return avocet::internal::Capture([&] {
         inverted::BuildSerializer<Key> serializer(
-            dynamic_cast<const inverted::BuildResult<Key>&>(built), context);
+            dynamic_cast<const inverted::Writer<Key>&>(source), context);
         serializer.Write(writer);
     });
 }
 
 template <ScalarKey Key>
 Result<Properties>
-DescribeBuild(const BuildResult<Key>& built) {
+DescribeBuild(const IndexWriter<Key>& source) {
     return avocet::internal::Capture([&] {
         inverted::BuildSerializer<Key> serializer(
-            dynamic_cast<const inverted::BuildResult<Key>&>(built), nullptr);
+            dynamic_cast<const inverted::Writer<Key>&>(source), nullptr);
         return serializer.Metadata(false);
     });
 }

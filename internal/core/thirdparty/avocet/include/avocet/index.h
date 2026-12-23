@@ -198,24 +198,42 @@ class Index {
                    const SearchConfig& config = {}) const noexcept = 0;
 };
 
-/** @brief Access a completed build independently of its key type and family. */
-class BuildResultBase {
+/** @brief Own a batch build from the first row through serialization.
+ * Use one operation at a time. After Finish, storage code can borrow the
+ * writer without knowing its key type or index family.
+ */
+class IndexWriterBase {
  public:
-    virtual ~BuildResultBase() = default;
+    virtual ~IndexWriterBase() = default;
 
-    /** @brief Whether the completed build is still available for use. */
+    /** @brief True while accepting rows or holding a finished build.
+     * Check after failure to decide whether the operation can be retried.
+     */
     [[nodiscard]] virtual bool
     IsUsable() const noexcept = 0;
 
-    /** @brief Memory held by the result in bytes, including stored validity.
-     * Returns zero after consumption.
+    /** @brief Borrow one batch in row order. Validation failures permit retry.
+     * A failed backend append requires replaying all rows on a new writer.
+     */
+    [[nodiscard]] virtual Result<void>
+    AddRows(const arrow::Array& rows, milvus::OpContext* context) noexcept = 0;
+
+    /** @brief Finalize exactly BuildConfig::row_count rows once.
+     * Missing rows or cancellation before dispatch leave the writer open.
+     * A backend failure invalidates it. Success enables WriteTo and IntoIndex.
+     */
+    [[nodiscard]] virtual Result<void>
+    Finish(milvus::OpContext* context) & noexcept = 0;
+
+    /** @brief Bytes in the finished build, including stored validity.
+     * Returns zero before Finish and after consumption.
      */
     [[nodiscard]] virtual size_t
     MemoryUsage() const noexcept = 0;
 
-    /** @brief Stream one index file without consuming the result.
+    /** @brief Stream the finished build without consuming it.
      * Pass the file key for encrypted output. The stream and key are borrowed.
-     * Discard partial output on error. Commit the stream before publication.
+     * On failure discard the output and retry on a fresh stream.
      */
     [[nodiscard]] virtual Result<WrittenIndex>
     WriteTo(milvus::OutputStream& output,
@@ -223,46 +241,16 @@ class BuildResultBase {
             const FileKey* key = nullptr) const noexcept = 0;
 };
 
-/** @brief A completed build. Store it through BuildResultBase or consume
- * it once for immediate search. The caller owns the result exclusively.
- */
+/** @brief A writer that can transfer a finished build to an immutable index. */
 template <ScalarKey Key>
-class BuildResult : public BuildResultBase {
+class IndexWriter : public IndexWriterBase {
  public:
-    /** @brief Transfer the build to a shared immutable index.
-     * Cancellation before dispatch preserves the result. Once dispatched,
-     * the transfer consumes it even if opening fails.
+    /** @brief Transfer the finished build for immediate search.
+     * Cancellation before dispatch preserves the build. Dispatch consumes it
+     * even if opening the index fails.
      */
     [[nodiscard]] virtual Result<std::shared_ptr<Index<Key>>>
     IntoIndex(milvus::OpContext* context) && noexcept = 0;
-};
-
-/** @brief Append batches in row order, then finish once.
- * Each top-level Arrow element occupies one row, including null and empty rows.
- */
-template <ScalarKey Key>
-class IndexWriter {
- public:
-    virtual ~IndexWriter() = default;
-
-    /** @brief Whether the writer still accepts rows or a finish attempt.
-     * Check after failure. Cancellation can occur before or after dispatch.
-     */
-    [[nodiscard]] virtual bool
-    IsUsable() const noexcept = 0;
-
-    /** @brief Borrow the array for this call. A rejected batch leaves the
-     * writer usable. If backend append fails, replay all batches on a new writer.
-     */
-    [[nodiscard]] virtual Result<void>
-    AddRows(const arrow::Array& rows, milvus::OpContext* context) noexcept = 0;
-
-    /** @brief Finalize exactly BuildConfig::row_count rows and return the build.
-     * Call on an rvalue. Missing rows or cancellation before dispatch leave
-     * the writer usable. Dispatch consumes it even if finalization fails.
-     */
-    [[nodiscard]] virtual Result<std::unique_ptr<BuildResult<Key>>>
-    Finish(milvus::OpContext* context) && noexcept = 0;
 };
 
 /** @brief Public types and factory of a scalar index family.
@@ -273,7 +261,6 @@ template <class I, class Key>
 concept IndexContract =
     ScalarKey<Key> && std::derived_from<I, Index<Key>> &&
     std::derived_from<typename I::Writer, IndexWriter<Key>> &&
-    std::derived_from<typename I::BuildResult, BuildResult<Key>> &&
     std::derived_from<typename I::Searcher, Searcher<Key>> &&
     requires(const BuildConfig& config) {
         typename I::Source;

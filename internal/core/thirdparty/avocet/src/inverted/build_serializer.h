@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "avocet/inverted/backend.h"
+#include "inverted/writer.h"
 
 namespace avocet::inverted {
 
@@ -12,7 +12,7 @@ namespace avocet::inverted {
 template <ScalarKey Key>
 class BuildSerializer {
  public:
-    BuildSerializer(const BuildResult<Key>& built, milvus::OpContext* context);
+    BuildSerializer(const Writer<Key>& writer, milvus::OpContext* context);
     ~BuildSerializer();
     BuildSerializer(const BuildSerializer&) = delete;
     BuildSerializer&
@@ -24,7 +24,7 @@ class BuildSerializer {
     Metadata(bool encrypted) const;
 
  private:
-    const BuildResult<Key>& built_;
+    const Writer<Key>& writer_;
     milvus::OpContext* context_;
 };
 
