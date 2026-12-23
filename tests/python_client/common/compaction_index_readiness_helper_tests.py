@@ -760,6 +760,9 @@ def test_snapshot_manifest_mode_from_mixcoord(monkeypatch, value, expected):
         "empty",
         "build_id",
         "index_version",
+        "zero_version_and_path",
+        "marker_false",
+        "marker_absent",
         "legacy_v1",
         "legacy_v0",
     ],
@@ -767,7 +770,7 @@ def test_snapshot_manifest_mode_from_mixcoord(monkeypatch, value, expected):
 def test_snapshot_pk_manifest_ownership(fault):
     from common.snapshot_import_common import IndexEvidencePending, _owned_pk_files
 
-    segment = {"segment_id": 5, "partition_id": 4, "num_of_rows": 3}
+    segment = {"segment_id": 5, "partition_id": 4, "num_of_rows": 3, "manifest_has_index": True}
     entry = dict(
         index_id=-100,
         field_id=100,
@@ -803,7 +806,13 @@ def test_snapshot_pk_manifest_ownership(fault):
     elif fault is None:
         assert inspect() == [base + "/_index/17/1/a", base + "/_index/17/1/b"]
     else:
-        if fault == "duplicate":
+        if fault == "marker_false":
+            segment["manifest_has_index"] = False
+        elif fault == "marker_absent":
+            del segment["manifest_has_index"]
+        elif fault == "zero_version_and_path":
+            entry.update(index_version=0, path="17/0")
+        elif fault == "duplicate":
             manifest["indexes"].append(entry)
         elif fault != "empty":
             entry[fault] = {
@@ -878,3 +887,83 @@ def test_cluster_never_reads_mixcoord_settings_from_proxy(monkeypatch):
     with pytest.raises(AssertionError, match="MILVUS_MIXCOORD_MANAGEMENT_URI"):
         compaction_utils.pk_ready_policy(1)
     get.assert_not_called()
+
+
+@pytest.mark.parametrize("server,ready", [("3.0.8", True), ("master-20261223-ba9b301", False)])
+def test_snapshot_omitted_queryview_version(monkeypatch, server, ready):
+    from common.snapshot_import_common import wait_for_owned_indexes
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "sorted")
+    client = Mock()
+    client.get_server_version.return_value = server
+    client.describe_collection.return_value = {"fields": [{"is_primary": True, "field_id": 100}]}
+    segment = _loaded_segment(21, 4096, index_id=7, index_name="vec_index")
+    client.list_segments.return_value = _persistent(segment)
+    segment.storage_version = 0
+    client.list_loaded_segments.return_value = [segment]
+    client.describe_index.return_value = dict(
+        field_name="vec",
+        index_type="IVF_FLAT",
+        state="Finished",
+        total_rows=4096,
+        indexed_rows=4096,
+        pending_index_rows=0,
+    )
+
+    def check():
+        wait_for_owned_indexes(client, "c", _evidence({21: 4096}, [21]), "vec_index", "IVF_FLAT", 4096)
+
+    if ready:
+        check()
+    else:
+        with pytest.raises(AssertionError, match="layout mismatch"):
+            check()
+    client.get_server_version.assert_called_once()
+
+
+def test_snapshot_queryview_exhausts_deadline(monkeypatch):
+    from common import snapshot_import_common as snapshot
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "sorted")
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(snapshot, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    client = Mock()
+    client.describe_collection.return_value = {"fields": [{"is_primary": True, "field_id": 100}]}
+    segment = _loaded_segment(21, 4096, index_id=7, index_name="vec_index")
+    client.list_segments.return_value = _persistent(segment)
+
+    def delayed_view(*args, **kwargs):
+        clock.now += 100
+        segment.storage_version = 0
+        return [segment]
+
+    client.list_loaded_segments.side_effect = delayed_view
+    with pytest.raises(AssertionError, match="FN-17 expected"):
+        snapshot.wait_for_owned_indexes(client, "c", _evidence({21: 4096}, [21]), "vec_index", "IVF_FLAT", 4096)
+    client.get_server_version.assert_not_called()
+    client.describe_index.assert_not_called()
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_pk_visibility_is_scoped_to_partition(swapped):
+    from common.pk_lookup_oracle import assert_visible, make_row
+
+    own, peer = [make_row(DataType.INT64, i) for i in (0, 1)]
+    client = Mock()
+    client.query.side_effect = [[{"count(*)": 1}], [peer if swapped else own], [own]]
+    client.get.return_value = [own]
+    client.search.return_value = [[{"id": 0, "entity": own, "distance": 0.0}]]
+
+    def check():
+        assert_visible(client, "c", [own], missing=[peer["id"]], partition="p0")
+
+    if swapped:
+        with pytest.raises(AssertionError):
+            check()
+        return
+    check()
+    for method in (client.query, client.get, client.search):
+        assert method.called
+        assert all(call.kwargs["partition_names"] == ["p0"] for call in method.call_args_list)
+    assert client.get.call_args.kwargs["ids"] == [0, 1]
+    assert client.search.call_args.kwargs["filter"] == "id in [0, 1]"

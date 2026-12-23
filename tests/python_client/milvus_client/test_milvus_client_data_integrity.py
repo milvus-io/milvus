@@ -15,7 +15,7 @@ from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel
-from common.compaction_utils import strict_pk_snapshot
+from common.compaction_utils import queryview_omits_storage_version, strict_pk_snapshot
 from pymilvus import BulkInsertState, DataType, DefaultConfig, FieldSchema, Function, FunctionType, MilvusException
 from pymilvus.bulk_writer import BulkFileType, RemoteBulkWriter
 from utils.etcd_config import MilvusEtcdConfigController
@@ -2342,14 +2342,15 @@ def _active_pk_ready(active, collection_id, policy, timeout):
     return all(snapshot.get(sid) is True for sid in required)
 
 
-def _physical_segments(segments):
+def _physical_segments(segments, *, legacy_version_source=None):
     # State names differ between DC and QN. These sealed properties must agree.
-    return tuple(
-        sorted(
-            (sid, segment["num_rows"], segment["partition_id"], segment["is_sorted"], segment["storage_version"])
-            for sid, segment in segments.items()
-        )
-    )
+    result = []
+    for sid, segment in segments.items():
+        version = segment["storage_version"]
+        if version == 0 and legacy_version_source is not None and sid in legacy_version_source:
+            version = legacy_version_source[sid]["storage_version"]
+        result.append((sid, segment["num_rows"], segment["partition_id"], segment["is_sorted"], version))
+    return tuple(sorted(result))
 
 
 def _wait_for_compaction_integrity_checkpoint(
@@ -2377,6 +2378,7 @@ def _wait_for_compaction_integrity_checkpoint(
     last_signature = None
     last_observation = {}
     reported_task_failures = set()
+    legacy_queryview = None
     while time.time() < deadline:
         poll_count += 1
         segments = client.list_segments(
@@ -2465,7 +2467,19 @@ def _wait_for_compaction_integrity_checkpoint(
         # Physical counts must agree between views even if mutations leave
         # more physical rows than the logical dataset.
         serving_physical = _physical_segments(serving_segments)
-        serving_matches_active = serving_physical == _physical_segments(active_segments)
+        if legacy_queryview is None and any(s["storage_version"] == 0 for s in serving_segments.values()):
+            budget = deadline - time.time()
+            if remaining_timeout is not None:
+                budget = min(budget, remaining_timeout())
+            if budget <= 0:
+                break
+            legacy_queryview = queryview_omits_storage_version(client, budget)
+        # Keep the raw version in the evidence and stability signature. Only
+        # the comparison may fill an omitted 3.0 value from the same DC segment.
+        comparable = serving_physical
+        if legacy_queryview:
+            comparable = _physical_segments(serving_segments, legacy_version_source=active_segments)
+        serving_matches_active = comparable == _physical_segments(active_segments)
         serving_sealed = all(segment["state"] == "Sealed" for segment in serving_segments.values())
         active_rows = sum(segment["num_rows"] for segment in active_segments.values())
         row_count_matches = active_rows == expected_rows

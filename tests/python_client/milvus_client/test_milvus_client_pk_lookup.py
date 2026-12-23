@@ -155,8 +155,9 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
                 else:
                     client.drop_index(name, "user_pk")
                 client.load_collection(name)
-            expected = {"vector", "user_pk"} if stage == "create" else {"vector"}
-            assert set(client.list_indexes(name)) == expected
+            pk_indexes = ["user_pk"] if stage == "create" else []
+            assert sorted(client.list_indexes(name)) == sorted(["vector", *pk_indexes])
+            assert client.list_indexes(name, field_name="id") == pk_indexes
             if stage == "create":
                 index = client.describe_index(name, "user_pk")
                 assert_index_coverage(index, "id", kind, len(rows))
@@ -242,14 +243,25 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         client = self._client()
         name = create_pk_collection(self, client, dtype)
         rows = [make_row(dtype, i) for i in range(4096)]
-        for part in range(2):
-            partition = f"p{part}"
+        partitions = {"p0": rows[::2], "p1": rows[1::2]}
+        for partition, batch in partitions.items():
             client.create_partition(name, partition)
-            client.insert(name, rows[part::2], partition_name=partition)
+            client.insert(name, batch, partition_name=partition)
+
+        def check_partitions(deleted):
+            # Keep the original assignment independent of deletion order.
+            assert_visible(client, name, [row for row in rows if row["id"] not in deleted], deleted)
+            for partition, batch in partitions.items():
+                surviving = [row for row in batch if row["id"] not in deleted]
+                owned = {row["id"] for row in batch}
+                foreign = [row["id"] for row in rows if row["id"] not in owned and row["id"] not in deleted][:3]
+                missing = (owned & deleted).union(foreign)
+                assert_visible(client, name, surviving, missing, partition=partition, affected=foreign)
+
         client.flush(name)
         reload_collection(client, name)
         client.delete(name, ids=[pk_value(dtype, 4096)])
-        assert_visible(client, name, rows)
+        check_partitions(set())
         if distribution == "random":
             random.Random(56178).shuffle(rows)
         else:
@@ -262,7 +274,7 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
                 client.delete(name, ids=ids[offset : offset + 512])
             client.flush(name)
             reload_collection(client, name)
-            assert_visible(client, name, rows[start + 2048 :], ids[: start + 2048])
+            check_partitions(set(ids[: start + 2048]))
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("dtype", PK_TYPES)

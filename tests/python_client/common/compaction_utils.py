@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -409,6 +410,14 @@ def _index_coverage(descriptions, names, required_rows, collection_name):
             "pending_index_rows": index.pending_index_rows,
         }
     return ready and progress.keys() == names, progress
+
+
+def queryview_omits_storage_version(client, timeout):
+    """3.0 QueryCoord omits storage_version. Identify the server independently of PK policy."""
+    version = client.get_server_version(timeout=min(5, timeout))
+    # Release tags and dated 3.0 branch builds only. Unknown and development
+    # versions (including master builds reporting 3.0.0-beta) stay strict.
+    return bool(re.fullmatch(r"v?3\.0(?:\.\d+|-\d{8}-[a-fA-F0-9]+)?", version))
 
 
 def management_get(path, params, timeout, endpoint=None):

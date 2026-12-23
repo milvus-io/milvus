@@ -12,6 +12,7 @@ from common import compaction_utils
 from milvus_client import test_milvus_client_data_integrity as integrity
 from pymilvus import CompactionTaskState, CompactionType, MilvusClient, MilvusException, SegmentState
 from pymilvus.client.types import Plan, SegmentInfo
+from pymilvus.grpc_gen import common_pb2
 
 # Requires the observability SDK; collected only by the explicit unit entry.
 pytestmark = pytest.mark.tags("CompactionIntegrityUnit")
@@ -1717,12 +1718,64 @@ def test_unsorted_either_requires_actual_lookup_policy(monkeypatch, mode, compac
         snapshot.assert_not_called()
 
 
+def _use_checkpoint_clock(monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(
+        integrity,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock[0],
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ),
+    )
+    # The inner PK readiness check consumes the same deadline as the outer waiter.
+    monkeypatch.setattr(compaction_utils, "time", integrity.time)
+
+
+@pytest.mark.parametrize(
+    "server,persistent,loaded,ready",
+    [
+        ("3.0-20261223-0514d775520", 3, 0, True),
+        ("v3.0.8", 2, 0, True),
+        ("3.0.8", 3, 2, False),
+        ("master-20261223-ba9b301", 3, 0, False),
+        ("3.0.0-beta", 3, 0, False),
+        ("3.1.0", 3, 0, False),
+    ],
+)
+def test_checkpoint_queryview_storage_version(monkeypatch, server, persistent, loaded, ready):
+    _use_checkpoint_clock(monkeypatch)
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "sorted")
+    client = Mock()
+    client.get_server_version.return_value = server
+    client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
+    level = common_pb2.SegmentLevel.L1
+    client.list_segments.return_value = [SegmentInfo(20, 1, "c", 4096, True, SegmentState.Flushed, level, persistent)]
+    client.list_loaded_segments.return_value = [SegmentInfo(20, 1, "c", 4096, True, SegmentState.Sealed, level, loaded)]
+
+    def checkpoint():
+        return integrity._wait_for_compaction_integrity_checkpoint(
+            client, "c", 4096, {}, transition_policy="stable", expected_storage_version=persistent, timeout=8
+        )
+
+    if ready:
+        observed = checkpoint()
+        assert observed["serving"][20]["storage_version"] == 0
+        assert observed["storage_versions"] == {persistent}
+    else:
+        with pytest.raises(AssertionError, match="did not reach"):
+            checkpoint()
+    assert client.get_server_version.call_count == int(loaded == 0)
+
+
 @pytest.mark.parametrize("exact", [True, False])
 @pytest.mark.parametrize("bad", [None, "rows", "sorted", "storage", "partition"])
 def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
     client = Mock()
     client.list_segments.return_value = [
-        SegmentInfo(i, 1, "c", n, True, SegmentState.Flushed, 1, 3) for i, n in [(20, 3900), (21, 196)]
+        SegmentInfo(i, 1, "c", n, True, SegmentState.Flushed, common_pb2.SegmentLevel.L1, 3)
+        for i, n in [(20, 3900), (21, 196)]
     ]
     client.list_loaded_segments.return_value = [
         SegmentInfo(
@@ -1732,7 +1785,7 @@ def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
             n,
             bad != "sorted",
             SegmentState.Sealed,
-            1,
+            common_pb2.SegmentLevel.L1,
             2 if bad == "storage" else 3,
             partition_id=2 if bad == "partition" else 0,
         )
@@ -1748,18 +1801,7 @@ def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
     monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "pk_indexed")
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", lambda cid, timeout: {20: True, 21: True})
-    clock = [0]
-    monkeypatch.setattr(
-        integrity,
-        "time",
-        SimpleNamespace(
-            time=lambda: clock[0],
-            monotonic=lambda: clock[0],
-            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
-        ),
-    )
-    # The inner PK readiness check consumes the same deadline as the outer waiter.
-    monkeypatch.setattr(compaction_utils, "time", integrity.time)
+    _use_checkpoint_clock(monkeypatch)
 
     def checkpoint():
         return integrity._wait_for_compaction_integrity_checkpoint(

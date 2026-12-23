@@ -28,7 +28,12 @@ import requests
 import urllib3
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
-from common.compaction_utils import management_get, strict_pk_snapshot, writes_segment_indexes_to_manifest
+from common.compaction_utils import (
+    management_get,
+    queryview_omits_storage_version,
+    strict_pk_snapshot,
+    writes_segment_indexes_to_manifest,
+)
 from common.external_table_common import build_external_spec, get_minio_config, new_minio_client
 from common.pk_lookup_oracle import assert_index_coverage
 from fastavro import reader, schemaless_reader
@@ -1824,6 +1829,10 @@ def _owned_pk_files(store, bucket, base, manifest, segment, pk, index_root, coll
     assert int(entry["num_rows"]) == segment["num_of_rows"]
     if required:
         # Only fresh V3 targets captured with manifest publication enabled require this layout.
+        assert segment.get("manifest_has_index") is True, (
+            f"FN-17 missing manifest_has_index for {segment['segment_id']}"
+        )
+        assert int(entry["index_version"]) > 0, f"FN-17 invalid system PK dispatch version: {entry}"
         assert int(entry["index_store_path_version"]) == 2, f"expected segment-rooted PK index: {entry}"
     keys = _index_objects(base, entry, segment, index_root, collection_id)
     sizes = [store.stat_object(bucket, key).size for key in keys]
@@ -1964,7 +1973,7 @@ def inspect_snapshot_ownership(
     return found
 
 
-def _snapshot_segment_rows(segments, expected, layout, view):
+def _snapshot_segment_rows(segments, expected, layout, view, *, legacy_queryview=False):
     """A nonempty sealed segment has immutable physical rows across handoff."""
     rows = {}
     for segment in segments:
@@ -1976,7 +1985,10 @@ def _snapshot_segment_rows(segments, expected, layout, view):
             assert segment.num_rows == expected[sid], (
                 f"FN-17 {view} row mismatch for segment {sid}: snapshot={expected[sid]}, observed={segment.num_rows}"
             )
-            observed = (segment.partition_id, segment.storage_version, segment.is_sorted)
+            version = segment.storage_version
+            if view == "QueryView" and legacy_queryview and version == 0:
+                version = layout[sid][1]
+            observed = (segment.partition_id, version, segment.is_sorted)
             assert observed == layout[sid], f"FN-17 {view} layout mismatch for {sid}: {observed} != {layout[sid]}"
             if view == "QueryView":
                 assert segment.state_name == "Sealed" and segment.node_ids, f"FN-17 unplaced or unsealed: {segment}"
@@ -2003,6 +2015,7 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
     started = time.monotonic()
     deadline = started + (660 if strict else 90)
     persisted, serving, readiness = {}, {}, {}
+    legacy_queryview = None
     while (remaining := deadline - time.monotonic()) > 0:
         segments = client.list_segments(name, states=[SegmentState.Flushed], timeout=min(30, remaining))
         persisted = _snapshot_segment_rows(segments, expected, layout, "DataCoord")
@@ -2010,7 +2023,12 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
         if remaining <= 0:
             continue
         observed = client.list_loaded_segments(name, timeout=min(30, remaining))
-        serving = _snapshot_segment_rows(observed, expected, layout, "QueryView")
+        if legacy_queryview is None and any(s.segment_id in expected and s.storage_version == 0 for s in observed):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            legacy_queryview = queryview_omits_storage_version(client, remaining)
+        serving = _snapshot_segment_rows(observed, expected, layout, "QueryView", legacy_queryview=legacy_queryview)
         if strict:
             readiness = strict_pk_snapshot(collection_id, expected, deadline)
         if time.monotonic() >= deadline:

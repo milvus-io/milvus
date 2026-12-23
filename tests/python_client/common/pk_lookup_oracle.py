@@ -68,13 +68,14 @@ def assert_rows(actual, expected):
                 assert r[field] == value, (r["id"], field, r[field], value)
 
 
-def assert_filtered_search(client, name, expr, expected, probe, *, top_k=None):
+def assert_filtered_search(client, name, expr, expected, probe, *, top_k=None, partition_names=None):
     results = client.search(
         name,
         data=[probe],
         filter=expr,
         limit=top_k if top_k is not None else len(expected) + 1,
         anns_field="vector",
+        partition_names=partition_names,
         search_params={"metric_type": "L2"},
         output_fields=["*"],
     )
@@ -130,18 +131,19 @@ def assert_index_coverage(index, field, kind, rows):
     assert index["total_rows"] == index["indexed_rows"] == rows and index["pending_index_rows"] == 0, index
 
 
-def assert_visible(client, name, rows, missing=(), *, affected=()):
+def assert_visible(client, name, rows, missing=(), *, affected=(), partition=None):
     """Compare the full logical set and point reads, including negative probes."""
     expected = {r["id"]: r for r in rows}
     assert len(rows) == len(expected)
     assert expected.keys().isdisjoint(missing)
-    assert client.query(name, filter="", output_fields=["count(*)"])[0]["count(*)"] == len(rows)
+    scope = {"partition_names": [partition]} if partition is not None else {}
+    assert client.query(name, filter="", output_fields=["count(*)"], **scope)[0]["count(*)"] == len(rows)
     # Ordinary lifecycle checks only need the public SDK. Reserve Proxy
     # configuration access for the explicit offset + limit boundary test.
     batch_size = 1024
     while True:
         try:
-            _check_scan_and_probes(client, name, expected, missing, batch_size)
+            _check_scan_and_probes(client, name, expected, missing, batch_size, scope)
             break
         except MilvusException as exc:
             if batch_size == 1 or "max query result window" not in str(exc).lower():
@@ -159,14 +161,15 @@ def assert_visible(client, name, rows, missing=(), *, affected=()):
             f"id in {json.dumps(sample)}",
             {k: expected[k] for k in sample if k in expected},
             rows[0]["vector"] if rows else [0.0] * 4,
+            **scope,
         )
 
 
-def _check_scan_and_probes(client, name, expected, missing, batch_size):
+def _check_scan_and_probes(client, name, expected, missing, batch_size, scope):
     if len(expected) < batch_size:
-        assert_rows(client.query(name, filter="", limit=len(expected) + 1, output_fields=["*"]), expected)
+        assert_rows(client.query(name, filter="", limit=len(expected) + 1, output_fields=["*"], **scope), expected)
     else:
-        iterator = client.query_iterator(name, filter="", batch_size=batch_size, output_fields=["*"])
+        iterator = client.query_iterator(name, filter="", batch_size=batch_size, output_fields=["*"], **scope)
         try:
             remaining = expected.copy()
             while page := iterator.next():
@@ -181,5 +184,5 @@ def _check_scan_and_probes(client, name, expected, missing, batch_size):
     for start in range(0, len(probes), batch_size):
         batch = probes[start : start + batch_size]
         subset = {key: expected[key] for key in batch if key in expected}
-        assert_rows(client.get(name, ids=batch, output_fields=["*"]), subset)
-        assert_rows(client.query(name, filter=f"id in {json.dumps(batch)}", output_fields=["*"]), subset)
+        assert_rows(client.get(name, ids=batch, output_fields=["*"], **scope), subset)
+        assert_rows(client.query(name, filter=f"id in {json.dumps(batch)}", output_fields=["*"], **scope), subset)
