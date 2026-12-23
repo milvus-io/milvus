@@ -1527,3 +1527,55 @@ func (s *CompactionPlanHandlerSuite) TestAdmitCompactionTask_UnknownType() {
 	s.Error(err)
 	s.True(errors.Is(err, merr.ErrIllegalCompactionPlan))
 }
+
+func (s *CompactionPlanHandlerSuite) TestScheduleReservedOverlap() {
+	cfg := &paramtable.Get().DataCoordCfg
+	s.Require().NoError(paramtable.Get().Save(cfg.SegmentChangeEnabled.Key, "true"))
+	defer paramtable.Get().Reset(cfg.SegmentChangeEnabled.Key)
+	s.Require().NoError(paramtable.Get().Save(cfg.NonExclusiveMode.Key, "enabled"))
+	defer paramtable.Get().Reset(cfg.NonExclusiveMode.Key)
+	for _, tc := range []struct {
+		name                                                string
+		reserveL0, reserveMix, runningL0, runningMix, allow bool
+	}{
+		{"same round", true, true, false, false, true},
+		{"L0 first", true, true, true, false, true},
+		{"Mix first", true, true, false, true, true},
+		{"unregistered L0", false, true, true, false, false},
+		{"unregistered Mix", true, false, false, true, false},
+	} {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			job := func(id int64, kind datapb.CompactionType, save bool) *datapb.CompactionTask {
+				p := &datapb.CompactionTask{PlanID: id, Channel: "ch-1", Type: kind, InputSegments: []int64{id}, Coverage: &datapb.CompactionCoverage{Starts: map[int64]uint64{9: 100}, L0Ids: []int64{1}, Through: 200, Token: []byte{byte(id)}, AllowOverlap: true}}
+				if save {
+					s.compactionTaskMeta.SaveCompactionTaskMemory(p)
+				}
+				return p
+			}
+			l0 := ctask.NewL0CompactionTask(job(1, datapb.CompactionType_Level0DeleteCompaction, tc.reserveL0), nil, s.mockMeta, s.compactionTaskMeta)
+			mix := ctask.NewMixCompactionTask(job(9, datapb.CompactionType_MixCompaction, tc.reserveMix), nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
+			if tc.runningL0 {
+				s.handler.executingTasks[1] = l0
+			} else {
+				s.NoError(s.handler.submitTask(l0))
+			}
+			if tc.runningMix {
+				s.handler.executingTasks[9] = mix
+			} else {
+				s.NoError(s.handler.submitTask(mix))
+			}
+			if tc.allow {
+				s.handler.scheduler.(*task.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Return().Times(s.handler.queueTasks.Len())
+			}
+			s.handler.schedule()
+			if tc.allow {
+				s.Len(s.handler.executingTasks, 2)
+				s.Equal(0, s.handler.queueTasks.Len())
+			} else {
+				s.Len(s.handler.executingTasks, 1)
+				s.Equal(1, s.handler.queueTasks.Len())
+			}
+		})
+	}
+}

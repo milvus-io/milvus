@@ -982,7 +982,7 @@ dataCoord:
   # Compaction merges small-size segments into a large segment, and clears the entities deleted beyond the rentention duration of Time Travel.
   enableCompaction: true
   compaction:
-    nonExclusiveMode: disabled # Use exclusive for watermark retirement with serialized L0 and Mix compaction. Requires segmentChange.enabled, drained legacy work and verified L0 history.
+    nonExclusiveMode: disabled # Use exclusive for watermark retirement or enabled to also overlap protected L0 and Mix compaction. Requires segmentChange.enabled, drained legacy work and verified L0 history.
     # Switch value to control if to enable automatic segment compaction during which data coord locates and merges compactable segments in the background.
     # This configuration takes effect only when dataCoord.enableCompaction is set as true.
     enableAutoCompaction: true

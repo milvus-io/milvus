@@ -224,8 +224,8 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		return selected
 	}
 
-	l0ChannelExcludes := typeutil.NewSet[string]()
-	mixChannelExcludes := typeutil.NewSet[string]()
+	plans := c.overlapPlans()
+	l0Claims, mixClaims := newChannelClaims(), newChannelClaims()
 	clusterChannelExcludes := typeutil.NewSet[string]()
 	mixLabelExcludes := typeutil.NewSet[string]()
 	clusterLabelExcludes := typeutil.NewSet[string]()
@@ -235,9 +235,9 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	for _, t := range c.executingTasks {
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
-			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			l0Claims.add(t.GetTaskProto(), plans)
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
-			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			mixClaims.add(t.GetTaskProto(), plans)
 			mixLabelExcludes.Insert(t.GetLabel())
 		case datapb.CompactionType_ClusteringCompaction:
 			clusterChannelExcludes.Insert(t.GetTaskProto().GetChannel())
@@ -265,7 +265,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 
 		switch t.GetTaskProto().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
-			if t.GetTaskProto().GetType() == datapb.CompactionType_Level0DeleteCompaction && stagedL0Excludes.Contain(t.GetTaskProto().GetChannel()) {
+			if t.GetTaskProto().GetType() == datapb.CompactionType_Level0DeleteCompaction && stagedL0Excludes.Contain(t.GetTaskProto().GetChannel()) && (!plans.allows(t.GetTaskProto()) || c.stagedL0Blocked(t.GetTaskProto(), plans)) {
 				// Never-dispatched L0 work can be replanned after publication.
 				// Remove it from the queue so it cannot consume the planning
 				// budget needed by the group's internal sort tasks.
@@ -284,26 +284,24 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Done).Inc()
 				continue
 			}
-			if mixChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
+			if mixClaims.blocks(t.GetTaskProto(), plans) ||
 				clusterChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
 				excluded = append(excluded, t)
 				continue
 			}
-			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			l0Claims.add(t.GetTaskProto(), plans)
 			selected = append(selected, t)
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
-			// BumpSchemaVersionCompaction shares the same exclusion rules as Mix/Sort:
-			// - Channel-level mutual exclusion with L0 (L0 may write delta logs to any segment on the channel)
-			// - Label-level exclusion registered for Clustering awareness
-			if l0ChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
+			// Only reserved Mix can overlap L0. Preserve label exclusion for clustering.
+			if l0Claims.blocks(t.GetTaskProto(), plans) {
 				excluded = append(excluded, t)
 				continue
 			}
-			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			mixClaims.add(t.GetTaskProto(), plans)
 			mixLabelExcludes.Insert(t.GetLabel())
 			selected = append(selected, t)
 		case datapb.CompactionType_ClusteringCompaction:
-			if l0ChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
+			if l0Claims.all.Contain(t.GetTaskProto().GetChannel()) ||
 				mixLabelExcludes.Contain(t.GetLabel()) ||
 				clusterLabelExcludes.Contain(t.GetLabel()) {
 				excluded = append(excluded, t)
@@ -657,7 +655,7 @@ func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.Compact
 	if group != nil {
 		return nil, merr.WrapErrCompactionPlanConflict("compaction plan already has a durable segment change group")
 	}
-	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && c.segmentChangeL0Exclusions().Contain(t.GetChannel()) {
+	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction && c.stagedL0Blocked(t, c.overlapPlans()) {
 		return nil, merr.WrapErrServiceUnavailableMsg("L0 compaction is deferred while segment change publication is pending")
 	}
 	if err := c.claimCompactionInputs(t); err != nil {
