@@ -1260,6 +1260,75 @@ TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRoundtrip) {
     }
 }
 
+TEST_F(IndexEntryEncryptedV3Test, EncryptedDirectorySliceBounds) {
+    const auto path = kV3FilePath + "_bounds";
+    const auto data = GeneratePattern(kStreamSliceAlignment + 1);
+    {
+        IndexEntryEncryptedLocalWriter writer(path,
+                                              fs_,
+                                              mock_cipher_,
+                                              1,
+                                              100,
+                                              GetRootPath(),
+                                              kStreamSliceAlignment);
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    // The first data slice starts at zero and the last meta slice ends
+    // exactly at the directory. Both endpoints are valid.
+    VerifyEncryptedEntry(path, "data", data.size());
+    auto input = CreateInputStream(path);
+    EXPECT_NO_THROW(ReadIndexEntryDirectory(input, input->Size(), {}));
+    std::vector<uint8_t> bytes(input->Size());
+    ASSERT_EQ(input->ReadAt(bytes.data(), 0, bytes.size()), bytes.size());
+    input.reset();
+
+    auto* footer = bytes.data() + bytes.size() - MILVUS_V3_FOOTER_SIZE;
+    uint32_t dir_size;
+    std::memcpy(&dir_size, footer + 28, sizeof(dir_size));
+    auto* dir = footer - dir_size;
+    const uint64_t region = dir - bytes.data() - MILVUS_V3_MAGIC_SIZE;
+    auto directory = nlohmann::json::parse(dir, footer);
+    auto& slices = directory.at("entries").at(0).at("slices");
+    ASSERT_EQ(slices.size(), 2);
+
+    // Mutate a non-meta slice. Open must reject it before any payload read.
+    const auto expect_broken = [](auto read) {
+        try {
+            read();
+            ADD_FAILURE() << "accepted an invalid encrypted slice";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::DataFormatBroken);
+        }
+    };
+    constexpr auto max = std::numeric_limits<uint64_t>::max();
+    for (const auto& slice : {SliceMeta{0, 0},
+                              SliceMeta{region, 1},
+                              SliceMeta{region - 1, 2},
+                              SliceMeta{region + 1, 1},
+                              SliceMeta{max, 2},
+                              SliceMeta{1, max}}) {
+        SCOPED_TRACE(::testing::Message() << slice.offset << "+" << slice.size);
+        slices.back() = {{"offset", slice.offset}, {"size", slice.size}};
+        const auto json = directory.dump();
+        dir_size = static_cast<uint32_t>(json.size());
+        std::memcpy(footer + 28, &dir_size, sizeof(dir_size));
+        auto output = CreateOutputStream(path);
+        output->Write(bytes.data(), dir - bytes.data());
+        output->Write(json.data(), json.size());
+        output->Write(footer, MILVUS_V3_FOOTER_SIZE);
+        output->Close();
+
+        const auto size = GetFileSize(path);
+        expect_broken([&] {
+            IndexEntryReader::Open(CreateInputStream(path), size, 100);
+        });
+        expect_broken([&] {
+            ReadIndexEntryDirectory(CreateInputStream(path), size, {});
+        });
+    }
+}
+
 TEST_F(IndexEntryEncryptedV3Test, EncryptedSmallEntryRoundtrip) {
     const std::string file_path = kV3FilePath + "_enc_small";
     const size_t entry_size = 1024;
