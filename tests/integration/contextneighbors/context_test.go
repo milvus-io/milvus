@@ -40,6 +40,7 @@ import (
 
 type contextSuite struct {
 	integration.MiniClusterSuite
+	large bool
 	check func(context.Context, *contextSuite, string, []int64)
 }
 
@@ -52,12 +53,18 @@ func TestContextNeighbors(t *testing.T) { suite.Run(t, new(contextSuite)) }
 
 func (s *contextSuite) TestOrderedRanges() {
 	c := s.Cluster
-	ctx, cancel := context.WithTimeout(c.GetContext(), 4*time.Minute)
+	timeout := 4 * time.Minute
+	n := 1500
+	if s.large {
+		timeout = 14 * time.Minute
+		n = scaleBatchSize
+	}
+	ctx, cancel := context.WithTimeout(c.GetContext(), timeout)
 	defer cancel()
 	q1 := c.DefaultQueryNode()
 	name := "neighbors" + funcutil.GenRandomStr()
 	const dim = 16
-	const n = 1500
+
 	const pk = integration.Int64Field
 	schema := integration.ConstructSchema(name, dim, false)
 	for _, field := range []string{"topic", "stamp", "priority"} {
@@ -76,15 +83,19 @@ func (s *contextSuite) TestOrderedRanges() {
 		stamp := integration.NewInt64FieldData("stamp", n)
 		priority := integration.NewInt64FieldData("priority", n)
 		for i, id := range ids.GetScalars().GetLongData().Data {
-			topic.GetScalars().GetLongData().Data[i] = id % 2
+			group := id % 2
+			if s.large {
+				group = scaleTopic(id)
+			}
+			topic.GetScalars().GetLongData().Data[i] = group
 			stamp.GetScalars().GetLongData().Data[i] = id % 11
 			priority.GetScalars().GetLongData().Data[i] = id % 3
-			if id%2 == 0 && id >= 100 {
+			if group == 0 && id >= 100 {
 				expected = append(expected, id)
 			}
 		}
 		s.Require().NoError(merr.CheckRPCCall(client.Insert(ctx, &milvuspb.InsertRequest{CollectionName: name,
-			FieldsData: []*schemapb.FieldData{ids, topic, stamp, priority, integration.NewFloatVectorFieldData(integration.FloatVecField, n, dim)}, HashKeys: integration.GenerateHashKeys(n), NumRows: n})))
+			FieldsData: []*schemapb.FieldData{ids, topic, stamp, priority, integration.NewFloatVectorFieldData(integration.FloatVecField, n, dim)}, HashKeys: integration.GenerateHashKeys(n), NumRows: uint32(n)})))
 		f, err := client.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{name}})
 		s.Require().NoError(merr.CheckRPCCall(f, err))
 		s.WaitForFlush(ctx, f.GetFlushCollSegIDs()[name].GetData(), f.GetCollFlushTs()[name], "", name)
@@ -127,15 +138,7 @@ func (s *contextSuite) TestOrderedRanges() {
 		}
 		return true
 	}, time.Minute, time.Second)
-	slices.SortFunc(expected, func(a, b int64) int {
-		if a%11 != b%11 {
-			return int(a%11 - b%11)
-		}
-		if a%3 != b%3 {
-			return int(b%3 - a%3)
-		}
-		return int(a - b)
-	})
+	slices.SortFunc(expected, compareEvents)
 	s.T().Logf("segment %d moved from QueryNode %d to %d, reference size %d", moved, q1.GetNodeID(), q2.GetNodeID(), len(expected))
 	for _, pos := range []int{0, 2, len(expected) / 3, len(expected) / 2, len(expected) - 3, len(expected) - 1} {
 		id := expected[pos]
@@ -158,4 +161,35 @@ func (s *contextSuite) TestOrderedRanges() {
 	if s.check != nil {
 		s.check(ctx, s, name, expected)
 	}
+}
+
+const scaleBatchSize = 200000
+
+// Repeat each group across all three insert batches.
+func scaleTopic(id int64) int64 {
+	offset := id % scaleBatchSize
+	switch {
+	case offset < 100:
+		return 4
+	case offset < 200:
+		return 0
+	case offset < 1000:
+		return 1
+	case offset < 3600:
+		return 2
+	case offset < 11600:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func compareEvents(a, b int64) int {
+	if a%11 != b%11 {
+		return int(a%11 - b%11)
+	}
+	if a%3 != b%3 {
+		return int(b%3 - a%3)
+	}
+	return int(a - b)
 }

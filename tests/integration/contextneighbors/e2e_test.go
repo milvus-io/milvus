@@ -62,7 +62,7 @@ func TestContextNeighborsE2E(t *testing.T) {
 		old := item.SwapTempValue(root)
 		defer item.SwapTempValue(old)
 	}
-	s := &contextSuite{check: checkReader}
+	s := &contextSuite{check: checkReader, large: os.Getenv("MILVUS_NEIGHBOR_SCALE") != ""}
 	s.WithClusterOptions(cluster.WithRootPath(root))
 	suite.Run(t, s)
 }
@@ -90,6 +90,10 @@ func checkReader(ctx context.Context, s *contextSuite, name string, expected []i
 	defer view.Close()
 	node.SetViewQueryClient(view)
 	require.NoError(t, node.Start())
+	if s.large {
+		runScale(ctx, s, node, name)
+		return
+	}
 	mid := len(expected) / 2
 	ids := []int64{expected[mid], expected[mid+1], expected[0], expected[len(expected)-1], expected[mid], 42, 999999}
 	var reference *neighbors.Result[int64]

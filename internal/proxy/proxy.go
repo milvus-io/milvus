@@ -122,6 +122,8 @@ type Proxy struct {
 	// delete rate limiter
 	enableComplexDeleteLimit bool
 
+	neighborGroups neighborGroupHistory
+
 	slowQueries *expirable.LRU[UniqueID, *metricsinfo.SlowQuery]
 
 	// requests holds the DQL requests this proxy is currently serving, for

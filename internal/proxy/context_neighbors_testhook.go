@@ -49,6 +49,10 @@ func (node *Proxy) ReadNeighborsForTest(ctx context.Context, collection, pk stri
 		r.rangesOnly = true
 	case "parallel":
 		r.rangesOnly = true
+	case "legacy":
+		r.groupThreshold = 4
+	case "group":
+		r.groupThreshold = 1
 	case "auto":
 	default:
 		return nil, nil, NeighborReadStats{}, neighbors.ErrInvalid

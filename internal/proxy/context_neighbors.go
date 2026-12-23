@@ -51,15 +51,17 @@ type neighborPlan struct {
 }
 
 type neighborReader struct {
-	parallelism int // zero selects the default cap
-	rangesOnly  bool
-	resolve     func(context.Context, neighborPlan) (int64, error)
-	authorize   PrivilegeFunc
-	query       func(context.Context, *milvuspb.QueryRequest) (*milvuspb.QueryResults, error)
+	groupThreshold int // nonzero forces a fixed crossover for comparison
+	groups         *neighborGroupHistory
+	parallelism    int // zero selects the default cap
+	rangesOnly     bool
+	resolve        func(context.Context, neighborPlan) (int64, error)
+	authorize      PrivilegeFunc
+	query          func(context.Context, *milvuspb.QueryRequest) (*milvuspb.QueryResults, error)
 }
 
 func (node *Proxy) neighborReader() neighborReader {
-	return neighborReader{resolve: node.neighborCollection, authorize: PrivilegeInterceptorWithMetaCache(node.GetMetaCache), query: node.Query}
+	return neighborReader{groups: &node.neighborGroups, resolve: node.neighborCollection, authorize: PrivilegeInterceptorWithMetaCache(node.GetMetaCache), query: node.Query}
 }
 
 type neighborBatch[ID int64 | string] struct {

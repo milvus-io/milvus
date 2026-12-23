@@ -173,11 +173,9 @@ type neighborRead func(context.Context, *milvuspb.QueryRequest) (*milvuspb.Query
 
 // Prefer one narrow read when several windows share a group. Keep wide
 // projections on the key-only path to avoid materializing unused payloads.
-func tryNeighborGroup(ctx context.Context, read neighborRead, base *milvuspb.QueryRequest, p neighborPlan, fields neighborAnchorFields, ts uint64) (*milvuspb.QueryResults, error) {
+func (r neighborReader) tryNeighborGroup(ctx context.Context, read neighborRead, base *milvuspb.QueryRequest, p neighborPlan, fields neighborAnchorFields, ts uint64, collectionID int64) (*milvuspb.QueryResults, error) {
 	groups := fields[p.group].keys
-	// Four same-group anchors already require eight ordered requests.
-	// This conservative crossover is a heuristic, not a correctness limit.
-	if len(groups) < 4 {
+	if len(groups) == 0 {
 		return nil, nil
 	}
 	for _, name := range base.OutputFields {
@@ -189,6 +187,14 @@ func tryNeighborGroup(ctx context.Context, read neighborRead, base *milvuspb.Que
 		if group.Value != groups[0].Value {
 			return nil, nil
 		}
+	}
+	key := neighborGroupKey(collectionID, p, groups[0].Value)
+	if r.groupThreshold != 0 {
+		if len(groups) < r.groupThreshold {
+			return nil, nil
+		}
+	} else if !r.groups.preferGroup(key, len(groups), p.before, p.after) {
+		return nil, nil
 	}
 	q := proto.Clone(base).(*milvuspb.QueryRequest)
 	q.GuaranteeTimestamp = ts
@@ -205,7 +211,11 @@ func tryNeighborGroup(ctx context.Context, read neighborRead, base *milvuspb.Que
 	if err != nil {
 		return nil, err
 	}
-	if truncated() || len(keys) > p.maxScan {
+	overflow := truncated() || len(keys) > p.maxScan
+	if r.groupThreshold == 0 && (overflow || len(keys) >= len(groups)) {
+		r.groups.observe(key, len(keys), overflow)
+	}
+	if overflow {
 		return nil, nil
 	}
 	if len(keys) < len(groups) {
@@ -273,7 +283,7 @@ func seekNeighbors[ID int64 | string](ctx context.Context, r neighborReader, bas
 		selected[id] = true
 	}
 	if !r.rangesOnly {
-		group, err := tryNeighborGroup(ctx, read, base, p, fields, ts)
+		group, err := r.tryNeighborGroup(ctx, read, base, p, fields, ts, collectionID)
 		if err != nil || group != nil {
 			return group, err
 		}
