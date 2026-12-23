@@ -1,331 +1,26 @@
 // Copyright 2026 Zilliz
 // SPDX-License-Identifier: Apache-2.0
 
-#include "../support/serialization.h"
-#include "recording_index.h"
-#include "avocet/config.h"
-#include "avocet/inverted/backend.h"
-#include "avocet/inverted_index.h"
-#include "common/EasyAssert.h"
+#include "arrow_helpers.h"
 #include "common/OpContext.h"
 #include "filemanager/impl/MemoryOutputStream.h"
+#include "serialization.h"
 
 #include <folly/coro/BlockingWait.h>
-#include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
-#include <exception>
-#include <optional>
-#include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
-#include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
 #include <unistd.h>
-#include <vector>
 
+#include "recording_backend.h"
+
+namespace avocet::test {
 namespace {
 
-using namespace avocet;
-
 using Family = InvertedIndex<int64_t>;
-using test::RecordingIndex;
-
-struct State : test::IndexState {
-    LoadingResourceUsage estimate{{256, 128}, {64, 8}, {32, 4}};
-    Properties build;
-    std::shared_ptr<arrow::ArrayData> last_rows;
-    std::optional<internal::ComponentFormat> position_format;
-    int live_builders = 0;
-    int live_payloads = 0;
-    std::exception_ptr append_failure;
-    bool null_builder = false;
-    bool wrong_rows = false;
-    bool fail_finish = false;
-    bool null_finish = false;
-    bool fail_into = false;
-    bool null_into = false;
-    bool fail_write = false;
-    bool supports = true;
-};
-
-template <ScalarKey Key>
-class Built final : public inverted::BuildResult<Key> {
- public:
-    explicit Built(State& state) : state_(state) {
-        ++state_.live_payloads;
-    }
-    ~Built() override {
-        --state_.live_payloads;
-    }
-
-    size_t
-    PayloadBytes() const noexcept override {
-        return 123;
-    }
-
-    inverted::ComponentStats
-    Describe() const override {
-        return {{state_.documents,
-                 {"test.dict", 1},
-                 {"test.post", 1},
-                 state_.position_format},
-                64,
-                128,
-                256};
-    }
-
-    void
-    WritePayload(const inverted::ComponentWriter&,
-                 milvus::OpContext*) const override {
-        state_.calls.push_back("write");
-        if (state_.fail_write)
-            throw milvus::SegcoreError(milvus::FollyCancel,
-                                       "injected write cancellation");
-    }
-
-    std::shared_ptr<InvertedIndex<Key>>
-        OpenBuilt(milvus::OpContext*) && override {
-        state_.calls.push_back("index");
-        if (state_.fail_into)
-            throw milvus::SegcoreError(milvus::FollyCancel,
-                                       "injected conversion cancellation");
-        if (state_.null_into)
-            return nullptr;
-        return std::make_shared<RecordingIndex<Key>>(state_);
-    }
-
- private:
-    State& state_;
-};
-
-template <ScalarKey Key>
-class Builder final : public inverted::Builder<Key> {
- public:
-    Builder(const BuildConfig& config, State& state)
-        : inverted::Builder<Key>(config.row_count, config.with_positions),
-          state_(state) {
-        ++state_.live_builders;
-    }
-    ~Builder() override {
-        --state_.live_builders;
-    }
-
-    void
-    AddRows(const arrow::Array& rows, milvus::OpContext*) override {
-        state_.calls.push_back("add");
-        state_.last_rows = rows.data();
-        if constexpr (std::same_as<Key, int64_t>) {
-            state_.keys.clear();
-            if (rows.type_id() == arrow::Type::INT64) {
-                const auto& numbers =
-                    static_cast<const arrow::Int64Array&>(rows);
-                for (int64_t i = 0; i < rows.length(); ++i)
-                    if (rows.IsValid(i)) {
-                        state_.keys.push_back(numbers.Value(i));
-                        if (state_.append_failure)
-                            std::rethrow_exception(state_.append_failure);
-                    }
-            }
-        }
-    }
-
-    std::unique_ptr<inverted::BuildResult<Key>>
-        Finish(milvus::OpContext*) && override {
-        state_.calls.push_back("finish");
-        if (state_.fail_finish)
-            throw std::runtime_error("injected build failure");
-        if (state_.null_finish)
-            return nullptr;
-        return std::make_unique<Built<Key>>(state_);
-    }
-
- private:
-    State& state_;
-};
-
-template <ScalarKey Key>
-inverted::Writer<Key>
-MakeWriter(const BuildConfig& config, State& state) {
-    return inverted::Writer<Key>(config,
-                                 std::make_unique<Builder<Key>>(config, state));
-}
-
-TEST(AvocetWriter, FinishReleasesEncoderAndRetainsPayloadUntilTransfer) {
-    State state;
-    auto concrete = MakeWriter<int64_t>({.row_count = 0}, state);
-    IndexWriter<Family>& writer = concrete;
-    milvus::MemoryOutputStream output;
-
-    EXPECT_EQ(state.live_builders, 1);
-    EXPECT_EQ(writer.MemoryUsage(), 0);
-    EXPECT_FALSE(writer.WriteTo(output, nullptr));
-    EXPECT_EQ(output.Tell(), 0);
-    EXPECT_FALSE(std::move(writer).IntoIndex(nullptr));
-    EXPECT_TRUE(state.calls.empty());
-    ASSERT_TRUE(writer.IsUsable());
-
-    ASSERT_TRUE(writer.Finish(nullptr));
-    EXPECT_EQ(state.live_builders, 0);
-    EXPECT_EQ(state.live_payloads, 1);
-    EXPECT_EQ(writer.MemoryUsage(), 123);
-    EXPECT_FALSE(writer.Finish(nullptr));
-    EXPECT_EQ(state.calls, (std::vector<std::string>{"finish"}));
-    ASSERT_TRUE(writer.IsUsable());
-
-    auto index = std::move(writer).IntoIndex(nullptr);
-    ASSERT_TRUE(index);
-    EXPECT_EQ(state.live_payloads, 0);
-    EXPECT_FALSE(writer.IsUsable());
-    EXPECT_EQ(writer.MemoryUsage(), 0);
-    EXPECT_FALSE(writer.WriteTo(output, nullptr));
-    EXPECT_FALSE(writer.Finish(nullptr));
-    EXPECT_FALSE(std::move(writer).IntoIndex(nullptr));
-    EXPECT_EQ(state.calls, (std::vector<std::string>{"finish", "index"}));
-}
-
-TEST(AvocetWriter, TerminalFailuresReleaseBuildResources) {
-    State state;
-    state.fail_finish = true;
-    auto first = MakeWriter<int64_t>({.row_count = 0}, state);
-    EXPECT_FALSE(first.Finish(nullptr));
-    EXPECT_FALSE(first.IsUsable());
-    EXPECT_EQ(state.live_builders, 0);
-    EXPECT_EQ(state.live_payloads, 0);
-
-    state.fail_finish = false;
-    state.fail_into = true;
-    auto second = MakeWriter<int64_t>({.row_count = 0}, state);
-    ASSERT_TRUE(second.Finish(nullptr));
-    EXPECT_FALSE(std::move(second).IntoIndex(nullptr));
-    EXPECT_FALSE(second.IsUsable());
-    EXPECT_EQ(state.live_builders, 0);
-    EXPECT_EQ(state.live_payloads, 0);
-}
-
-TEST(AvocetWriter, SerializationGuardsReleaseOnFailure) {
-    State state;
-    auto writer = MakeWriter<int64_t>({.row_count = 0}, state);
-    writer.Finish(nullptr).value();
-    milvus::MemoryOutputStream output;
-    {
-        inverted::BuildSerializer<int64_t> in_progress(writer, nullptr);
-        EXPECT_FALSE(writer.WriteTo(output, nullptr));
-        EXPECT_FALSE(std::move(writer).IntoIndex(nullptr));
-        EXPECT_TRUE(writer.IsUsable());
-        EXPECT_EQ(state.calls, (std::vector<std::string>{"finish"}));
-    }
-    state.fail_write = true;
-    const inverted::ComponentWriter sink =
-        [](inverted::ComponentKind, const internal::ComponentProducer&) {};
-    auto failed = avocet::test::EmitComponents(writer, sink, nullptr);
-    ASSERT_FALSE(failed);
-    EXPECT_EQ(failed.error().NativeCode(), milvus::FollyCancel);
-    state.fail_write = false;
-    EXPECT_TRUE(avocet::test::EmitComponents(writer, sink, nullptr));
-    EXPECT_TRUE(writer.IsUsable());
-}
-
-TEST(AvocetComponents, EmptyIndexPreservesRequestedPositionMode) {
-    for (bool positioned : {false, true}) {
-        State state;
-        auto writer = MakeWriter<Utf8>(
-            {.row_count = 0, .with_positions = positioned}, state);
-        writer.Finish(nullptr).value();
-        for (bool reported : {false, true}) {
-            state.position_format.reset();
-            if (reported)
-                state.position_format =
-                    internal::ComponentFormat{"test.positions", 1};
-            auto metadata = avocet::test::DescribeBuild(writer);
-            if (reported != positioned) {
-                ASSERT_FALSE(metadata);
-                EXPECT_EQ(metadata.error().NativeCode(),
-                          milvus::UnexpectedError);
-                EXPECT_TRUE(writer.IsUsable());
-            } else {
-                ASSERT_TRUE(metadata);
-                EXPECT_EQ(metadata->contains("avocet.position"), positioned);
-                EXPECT_EQ(metadata->at("avocet.position_bytes"), "0");
-            }
-        }
-    }
-}
-
-template <ScalarKey Key>
-class RecordingBackend final : public inverted::Backend<Key> {
- public:
-    explicit RecordingBackend(std::shared_ptr<State> state)
-        : state_(std::move(state)) {
-    }
-
-    std::unique_ptr<inverted::Builder<Key>>
-    CreateBuilder(const BuildConfig& config) const override {
-        state_->calls.push_back("builder");
-        state_->build = config.options;
-        state_->documents = config.row_count;
-        if (state_->null_builder)
-            return nullptr;
-        if (state_->wrong_rows)
-            return std::make_unique<Builder<Key>>(
-                BuildConfig{.row_count = config.row_count + 1}, *state_);
-        return std::make_unique<Builder<Key>>(config, *state_);
-    }
-
-    bool
-    Supports(const inverted::IndexInfo&) const noexcept override {
-        return state_->supports;
-    }
-
-    LoadingResourceUsage
-    EstimateResources(const inverted::ComponentStats& facts,
-                      const LoadConfig& config) const override {
-        EXPECT_EQ(config.options, state_->build);
-        EXPECT_EQ(facts.dictionary_bytes, 128);
-        EXPECT_EQ(facts.info.row_count, state_->documents);
-        return state_->estimate;
-    }
-
-    std::shared_ptr<InvertedIndex<Key>>
-    Open(inverted::Components,
-         const LoadConfig&,
-         milvus::OpContext*) const override {
-        throw std::logic_error("unexpected Open call");
-    }
-
-    folly::coro::Task<std::shared_ptr<InvertedIndex<Key>>>
-    OpenAsync(inverted::Components source,
-              LoadConfig config,
-              milvus::OpContext* context) const override {
-        co_return Open(std::move(source), config, context);
-    }
-
- private:
-    std::shared_ptr<State> state_;
-};
-
-// Test fixtures fail immediately if Arrow cannot construct the requested data.
-void
-CheckArrow(const arrow::Status& status) {
-    if (!status.ok())
-        throw std::runtime_error(status.ToString());
-}
-
-template <typename T>
-T
-Take(arrow::Result<T> result) {
-    CheckArrow(result.status());
-    return std::move(result).ValueOrDie();
-}
-
-template <typename Builder, typename Value>
-std::shared_ptr<arrow::Array>
-Array(std::initializer_list<Value> values) {
-    Builder builder;
-    for (const auto& value : values) CheckArrow(builder.Append(value));
-    return Take(builder.Finish());
-}
 
 std::shared_ptr<arrow::Array>
 PositionedRows(bool null_position = false, uint32_t last_position = 2) {
@@ -343,63 +38,6 @@ PositionedRows(bool null_position = false, uint32_t last_position = 2) {
     return Take(arrow::ListArray::FromArrays(*offsets, *tokens));
 }
 
-TEST(AvocetArrowInput, CancellableValidationKeepsUtf8Boundaries) {
-    folly::CancellationSource source;
-    milvus::OpContext context;
-    context.cancellation_token = source.getToken();
-
-    // A four-byte code point straddles the first validation boundary.
-    const std::string prefix((1 << 20) - 1, 'a');
-    const auto valid = prefix + "\xf0\x9f\x8c\x8d";
-    const auto make_rows =
-        [](const std::string& text,
-           bool positioned) -> std::shared_ptr<arrow::Array> {
-        auto terms = Array<arrow::LargeStringBuilder, std::string>({text});
-        if (!positioned)
-            return terms;
-        auto tokens = Take(arrow::StructArray::Make(
-            {terms, Array<arrow::UInt32Builder, uint32_t>({0})},
-            std::vector<std::string>{"term", "position"}));
-        return Take(arrow::ListArray::FromArrays(
-            *Array<arrow::Int32Builder, int32_t>({0, 1}), *tokens));
-    };
-    for (bool positioned : {false, true}) {
-        State state;
-        auto writer = MakeWriter<Utf8>(
-            {.row_count = 1, .with_positions = positioned}, state);
-        for (const auto& text : {prefix + "\xf0\x9f", valid + "\xff"}) {
-            auto bad = writer.AddRows(*make_rows(text, positioned), &context);
-            ASSERT_FALSE(bad);
-            EXPECT_EQ(bad.error().Code(), ErrorCode::InvalidParameter);
-        }
-        EXPECT_TRUE(state.calls.empty());
-        auto rows = make_rows(valid, positioned);
-        ASSERT_TRUE(writer.AddRows(*rows, &context));
-        EXPECT_EQ(state.last_rows, rows->data());
-    }
-}
-
-TEST(AvocetArrowInput, CancellableValidationChecksOffsetsAndNullCounts) {
-    folly::CancellationSource source;
-    milvus::OpContext context;
-    context.cancellation_token = source.getToken();
-    State state;
-    auto writer = MakeWriter<Bytes>({.row_count = 3}, state);
-    auto input = Array<arrow::BinaryBuilder, std::string>({"a", "b", "c"});
-    auto offsets = input->data()->Copy();
-    offsets->buffers[1] = arrow::Buffer::FromVector<int32_t>({0, 2, 1, 3});
-    auto bitmap = input->data()->Copy();
-    bitmap->buffers[0] = arrow::Buffer::FromVector<uint8_t>({0x07});
-    bitmap->null_count = 1;
-    for (const auto& data : {offsets, bitmap}) {
-        auto bad = writer.AddRows(*arrow::MakeArray(data), &context);
-        ASSERT_FALSE(bad);
-        EXPECT_EQ(bad.error().Code(), ErrorCode::InvalidParameter);
-    }
-    EXPECT_TRUE(state.calls.empty());
-    EXPECT_TRUE(writer.AddRows(*input, &context));
-}
-
 // Simulate Arrow memory that cannot be dereferenced on the CPU.
 class DeviceBuffer final : public arrow::Buffer {
  public:
@@ -409,7 +47,7 @@ class DeviceBuffer final : public arrow::Buffer {
 };
 
 void
-CheckDeviceBuffers(const Properties& options, State& state) {
+CheckDeviceBuffers(const Properties& options, RecordingState& state) {
     auto writer = InvertedIndexWriter<Utf8>::Create({.row_count = 2,
                                                      .with_positions = true,
                                                      .store_validity = true,
@@ -441,7 +79,7 @@ CheckDeviceBuffers(const Properties& options, State& state) {
 }
 
 void
-CheckAppendFailures(const Properties& options, State& state) {
+CheckAppendFailures(const Properties& options, RecordingState& state) {
     const auto rows = Array<arrow::Int64Builder, int64_t>({7, 9});
     for (bool validity : {false, true}) {
         for (bool cancel : {false, true}) {
@@ -514,7 +152,7 @@ CheckAppendFailures(const Properties& options, State& state) {
 
 // A single registry lifecycle keeps this test independent of test execution order.
 TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
-    auto state = std::make_shared<State>();
+    auto state = std::make_shared<RecordingState>();
     auto backend = std::make_shared<RecordingBackend<int64_t>>(state);
     inverted::RegisterBackend<int64_t>("contract-test", backend).value();
     // The last owner of a duplicate can reenter registration on destruction.
@@ -539,8 +177,8 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     for (bool validity : {false, true}) {
         auto too_many =
             Family::Writer::Create({.row_count = (uint64_t{1} << 32) + 1,
-                                     .store_validity = validity,
-                                     .options = options});
+                                    .store_validity = validity,
+                                    .options = options});
         ASSERT_FALSE(too_many);
         EXPECT_EQ(too_many.error().Code(), ErrorCode::InvalidParameter);
     }
@@ -926,8 +564,8 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     for (bool validity : {false, true}) {
         auto concrete =
             InvertedIndexWriter<int64_t>::Create({.row_count = 2,
-                                                   .store_validity = validity,
-                                                   .options = options})
+                                                  .store_validity = validity,
+                                                  .options = options})
                 .value();
         IndexWriter<Family>& input = *concrete;
         input.AddRows(*rows->Slice(0, 1), nullptr).value();
@@ -1067,7 +705,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     }
     EXPECT_EQ(state->indexes, 0);
 
-    auto text_state = std::make_shared<State>();
+    auto text_state = std::make_shared<RecordingState>();
     inverted::RegisterBackend<Utf8>(
         "contract-test", std::make_shared<RecordingBackend<Utf8>>(text_state))
         .value();
@@ -1078,8 +716,8 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
         const uint64_t count = positioned ? 11 : 3;
         auto source =
             InvertedIndexWriter<Utf8>::Create({.row_count = count,
-                                                .with_positions = positioned,
-                                                .options = options})
+                                               .with_positions = positioned,
+                                               .options = options})
                 .value();
         auto text = std::move(source);
         const auto before_text = text_state->calls;
@@ -1158,8 +796,8 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
     const auto check_slice = [&](const arrow::Array& input, bool positioned) {
         auto sliced =
             InvertedIndexWriter<Utf8>::Create({.row_count = 2,
-                                                .with_positions = positioned,
-                                                .options = options})
+                                               .with_positions = positioned,
+                                               .options = options})
                 .value();
         auto valid = input.Slice(1, 1);
         EXPECT_NO_THROW(sliced->AddRows(*valid, nullptr).value());
@@ -1183,7 +821,7 @@ TEST(AvocetFacadeContract, DispatchOwnershipAndFailure) {
 template <ScalarKey Key, typename ArrowBuilder, typename Value>
 void
 CheckScalarInput(Value value) {
-    auto state = std::make_shared<State>();
+    auto state = std::make_shared<RecordingState>();
     inverted::RegisterBackend<Key>(
         "default", std::make_shared<RecordingBackend<Key>>(state))
         .value();
@@ -1216,3 +854,4 @@ TEST(AvocetArrowInput, ScalarTypesAndDefaultBackend) {
 }
 
 }  // namespace
+}  // namespace avocet::test

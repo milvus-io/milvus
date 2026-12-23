@@ -3,8 +3,8 @@
 
 #pragma once
 
-#include "../../src/capture.h"
-#include "../../src/inverted/build_serializer.h"
+#include "capture.h"
+#include "inverted/build_serializer.h"
 
 namespace avocet::test {
 

@@ -6,7 +6,7 @@ and collect matching row IDs. Each family chooses its query type and
 defines how to evaluate it.
 
 **Scope.** This change defines the interfaces and the inverted backend
-registry. The [recording backend](../../../internal/core/thirdparty/avocet/tests/inverted/facade_contract_test.cpp)
+registry. The [recording backend](../../../internal/core/thirdparty/avocet/tests/inverted/recording_backend.h)
 exercises dispatch, ownership and failure recovery. The file codec, directory
 decoder, production backends and Milvus integration follow separately.
 Existing Milvus index selection and Tantivy readers are unchanged.
@@ -216,7 +216,7 @@ estimation and open.
 
 Implement `Describe` on the result to persist the index. To support admission
 from the returned metadata, implement `EstimateResources` on the backend. The
-[recording backend](../../../internal/core/thirdparty/avocet/tests/inverted/facade_contract_test.cpp)
+[recording backend](../../../internal/core/thirdparty/avocet/tests/inverted/recording_backend.h)
 shows all four types and exercises the error paths.
 
 ## Responsibility boundaries

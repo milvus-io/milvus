@@ -44,16 +44,19 @@ if(AVOCET_BUILD_TESTS)
     find_package(GTest CONFIG REQUIRED)
 
     # Only the recording backend needs registration in this framework build.
-    add_executable(avocet_facade_contract_test
+    add_executable(avocet_internal_test
         tests/component_writer_test.cpp
+        tests/inverted/arrow_input_test.cpp
         tests/inverted/facade_contract_test.cpp
+        tests/inverted/metadata_test.cpp
+        tests/inverted/writer_test.cpp
         src/inverted/backend_registration.cpp)
-    target_include_directories(avocet_facade_contract_test PRIVATE
+    target_include_directories(avocet_internal_test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include/internal")
-    target_link_libraries(avocet_facade_contract_test PRIVATE avocet::avocet GTest::gtest_main)
-    add_test(NAME avocet_facade_contract_test COMMAND avocet_facade_contract_test)
+    target_link_libraries(avocet_internal_test PRIVATE avocet::avocet GTest::gtest_main)
+    add_test(NAME avocet_internal_test COMMAND avocet_internal_test)
     # Bound the regression test for reentrant backend destruction.
-    set_tests_properties(avocet_facade_contract_test PROPERTIES TIMEOUT 60)
+    set_tests_properties(avocet_internal_test PROPERTIES TIMEOUT 60)
 
     # Compile application tests with the same headers and archive as SDK users.
     add_executable(avocet_sdk_test
