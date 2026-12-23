@@ -253,10 +253,28 @@ the typed handle returned by [IntoIndex](#intoindex) or [Open](#open)
 to call [CreateSearcher](#createsearcher). When retrieving a base pointer,
 check the expected family and key type first.
 
-Code shared across families can take `const I&` and `const typename I::Query&`
-with `template <avocet::IndexContract I>`. The contract checks the writer
-factory, the family's searcher factory and both search modes with each
-collector. [InvertedIndex](#invertedindex) also satisfies `LoadableIndex`.
+#### Do I need an IndexReader?
+
+The open index is the read handle. Call `CreateSearcher` on it for each
+request. The searcher holds the index alive, borrows the request context
+and can run several queries in sequence. A [Milvus reader](milvus.md#5-execute-a-query-through-a-milvus-reader)
+can own this searcher and a storage pin.
+
+For a single predicate, this helper binds the query to the index family
+at compile time. `IndexContract<I>` checks both factories and the synchronous
+and asynchronous search methods for both collectors.
+
+```cpp
+template <avocet::IndexContract I>
+avocet::Result<uint64_t>
+CountMatches(const I& index, const typename I::Query& query,
+             milvus::OpContext* context, const avocet::SearchConfig& config = {}) {
+    auto searcher = index.CreateSearcher(context, config);
+    if (!searcher)
+        return folly::makeUnexpected(std::move(searcher).error());
+    return (*searcher)->Search(query, avocet::CountCollector{});
+}
+```
 
 ### ValidityView
 
