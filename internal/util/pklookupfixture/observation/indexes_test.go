@@ -22,12 +22,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 )
 
 func TestPKIndexMetadata(t *testing.T) {
 	const pk = 100
-	system := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: -pk}
+	system := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: -pk, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}
 	user := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: 42}
 	vector := storagev2.ManifestIndexInfo{FieldID: 101, IndexID: 43}
 	systemSummary := &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: pk, IndexId: -pk}
@@ -119,12 +120,23 @@ func TestIndexResourceMetadata(t *testing.T) {
 			}
 			entry := storagev2.ManifestIndexInfo{
 				FieldID: tc.field, IndexID: tc.index,
-				MemSize: 64, CurrentIndexVersion: 4, CurrentScalarIndexVersion: 3,
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+				MemSize:               64, CurrentIndexVersion: 4, CurrentScalarIndexVersion: 3,
 			}
 			check := func(e storagev2.ManifestIndexInfo) error {
 				return CheckIndexes(seg, []storagev2.ManifestIndexInfo{e}, pk, ids)
 			}
 			require.NoError(t, check(entry))
+			if tc.index == -pk {
+				for _, version := range []indexpb.IndexStorePathVersion{
+					indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+					indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
+				} {
+					legacy := entry
+					legacy.IndexStorePathVersion = version
+					require.ErrorContains(t, check(legacy), "segment-rooted")
+				}
+			}
 			for _, field := range []string{"mem_size", "vector_engine_version", "scalar_engine_version"} {
 				t.Run(field, func(t *testing.T) {
 					bad := entry

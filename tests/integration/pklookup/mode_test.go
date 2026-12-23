@@ -109,6 +109,7 @@ func (s *dispatchSuite) switchMode(ctx context.Context, name string, r *readCase
 		s.Require().GreaterOrEqual(got.GetIndexVersion(), hit.IndexVersion)
 		published := s.verifyL1(ctx, r, pk, after, r.orderedIDs(), nil)
 		s.verifyPublication(initial, published, -pk)
+		s.Require().Equal(old.GetIndexStorePathVersion(), published.indexes[-pk].entry.IndexStorePathVersion)
 		verifyLive("ManifestSwitch")
 		s.verifyStaticReload(ctx, name, r, pk, after, r.orderedIDs(), published)
 		s.checkFilters(ctx, name, r)

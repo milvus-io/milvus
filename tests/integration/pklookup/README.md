@@ -94,7 +94,9 @@ For each L1 snapshot, the persisted `manifest_has_index` marker must agree with
 the presence of any entries in the manifest, including indexes on other
 fields. The manifest and segment summaries must each contain exactly the
 expected PK index IDs, without duplicates. A held task is excluded until
-publication.
+publication. New system PK entries must use the segment-rooted V2 layout.
+A coordinator write-mode switch must preserve the task's path version in
+the resulting manifest entry or catalog record.
 
 Each dispatch and read case resolves the persisted V3 manifest and checks the
 column group row ranges, data object digests, PK stats object digest, bounds
@@ -199,11 +201,14 @@ same-segment comparison.
   manifest entry, index digests and stats before adding BM25 in lookup-first mode.
   In function-first mode, finish the sparse index while the PK result is held.
   Decode the BM25 stats and check document and token counts. Verify that PK
-  publication preserves the sparse files, index and stats. After dropping the
-  function, check the rewritten segment for stale references to the output.
+  publication preserves the sparse files, index and stats. Verify the live
+  PK reader and filtered BM25 hits and misses before and after reload.
+  After dropping the function, check the rewritten segment for stale references
+  to the output and verify reader takeover before reloading.
 - `TestStatsCoexistence` delays text or JSON statistics while the peer job
-  publishes. It checks the stored build IDs, manifest references and objects.
-  `TestMixPublication` exercises explicit compaction with ordinary, staged
+  publishes. It checks the stored build IDs, manifest references and objects,
+  then verifies the PK reader and text or JSON predicates before and after reload.
+- `TestMixPublication` exercises explicit compaction with ordinary, staged
   and sorted input cases. The replacement must reference the original inputs.
   Ordinary and staged cases also delete and reinsert a key while the lookup
   is held. Check the live row set and filtered searches while waiting for

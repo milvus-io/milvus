@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 // CheckIndexes checks the segment-wide marker against the entire V3 manifest.
@@ -35,6 +36,11 @@ func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo
 	for _, entry := range entries {
 		if entry.FieldID != pk && (entry.IndexID < 0 || slices.Contains(expected, entry.IndexID)) {
 			return merr.WrapErrServiceInternalMsg("segment %d manifest PK index %d belongs to field %d", seg.GetID(), entry.IndexID, entry.FieldID)
+		}
+		// All manifest-backed system builds in this fixture are new V3 tasks.
+		// Catalog-only completions have no manifest entry, even after a switch.
+		if entry.IndexID == -pk && !metautil.IsSegmentRooted(entry.IndexStorePathVersion) {
+			return merr.WrapErrServiceInternalMsg("segment %d expected a segment-rooted PK index, got layout %v", seg.GetID(), entry.IndexStorePathVersion)
 		}
 		if entry.FieldID == pk {
 			manifest = append(manifest, entry.IndexID)

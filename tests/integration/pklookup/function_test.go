@@ -131,21 +131,28 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 			for file, digest := range initial.dataDigests {
 				s.Require().Equal(digest, data.dataDigests[file])
 			}
-			s.verifyStaticReload(ctx, table.name, r, table.pk, after, r.orderedIDs(), data)
-			for _, term := range []string{"green", "red"} {
-				req := integration.ConstructSearchRequestWithConsistencyLevel("", table.name, "pk == 4095", "sparse", schemapb.DataType_SparseFloatVector, []string{"token"}, "BM25", map[string]any{}, 1, 8, 5, -1, false, commonpb.ConsistencyLevel_Strong)
-				ph, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_VarChar, Values: [][]byte{[]byte(term)}}}})
-				s.Require().NoError(err)
-				req.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: ph}
-				result, err := c.Search(ctx, req)
-				s.Require().NoError(merr.CheckRPCCall(result, err))
-				keys := result.GetResults().GetIds().GetIntId().GetData()
-				if term == "green" {
-					s.Require().Equal([]int64{4095}, keys)
-				} else {
-					s.Require().Empty(keys)
+			checkBM25Search := func() {
+				for _, term := range []string{"green", "red"} {
+					req := integration.ConstructSearchRequestWithConsistencyLevel("", table.name, "pk == 4095", "sparse", schemapb.DataType_SparseFloatVector, []string{"token"}, "BM25", map[string]any{}, 1, 8, 5, -1, false, commonpb.ConsistencyLevel_Strong)
+					ph, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_VarChar, Values: [][]byte{[]byte(term)}}}})
+					s.Require().NoError(err)
+					req.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: ph}
+					result, err := c.Search(ctx, req)
+					s.Require().NoError(merr.CheckRPCCall(result, err))
+					keys := result.GetResults().GetIds().GetIntId().GetData()
+					if term == "green" {
+						s.Require().Equal([]int64{4095}, keys)
+					} else {
+						s.Require().Empty(keys)
+					}
 				}
 			}
+			// Reload can repair a stale binding. Check the published revision and the
+			// new sparse field on the existing loaded collection first.
+			s.verifyRead(ctx, table.name, r, after, "BM25Published", "system_reader")
+			checkBM25Search()
+			s.verifyStaticReload(ctx, table.name, r, table.pk, after, r.orderedIDs(), data)
+			checkBM25Search()
 			dropped, err := c.AlterCollectionSchema(ctx, &milvuspb.AlterCollectionSchemaRequest{
 				CollectionName: table.name, Action: &milvuspb.AlterCollectionSchemaRequest_Action{
 					Op: &milvuspb.AlterCollectionSchemaRequest_Action_DropRequest{DropRequest: &milvuspb.AlterCollectionSchemaRequest_DropRequest{
@@ -193,6 +200,7 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 				s.Require().NotContains(data.dataDigests, file)
 			}
 			r.growingID = replacement.GetID()
+			s.verifyRead(ctx, table.name, r, replacement, "BM25Dropped", "system_reader")
 			s.verifyStaticReload(ctx, table.name, r, table.pk, replacement, r.orderedIDs(), rewritten)
 		})
 	}

@@ -203,6 +203,8 @@ func (s *pipelineSuite) TestStatsCoexistence() {
 			published := s.verifyL1(ctx, table.reader, table.pk, after, table.reader.orderedIDs(), nil)
 			s.verifyStatsPublication(initial, published, table, hit.Field)
 			table.reader.growingID = hit.Segment
+			s.verifyRead(ctx, table.name, table.reader, after, "StatsPublished", "system_reader")
+			s.checkStatsQuery(ctx, table)
 			s.verifyStaticReload(ctx, table.name, table.reader, table.pk, after, table.reader.orderedIDs(), published)
 			s.checkStatsQuery(ctx, table)
 		})
