@@ -164,12 +164,11 @@ class IndexEntryReader {
     IndexEntryReader&
     operator=(const IndexEntryReader&) = delete;
 
-    // Read adjacent plain entries in bounded ranges. Returns false without
-    // I/O for encrypted or oversized plans and partial staging-file targets.
+    // Read adjacent plain entries using the same load context as individual
+    // slices. Returns false without I/O for encrypted or oversized plans and
+    // partial staging-file targets.
     folly::coro::Task<bool>
-    TryReadContiguousAsync(const std::vector<EntryLoadPlan>& entries,
-                           proto::common::LoadPriority priority,
-                           folly::CancellationToken token) const;
+    TryReadContiguousAsync(const std::vector<EntryLoadPlan>& entries) const;
 
  private:
     IndexEntryReader() = default;

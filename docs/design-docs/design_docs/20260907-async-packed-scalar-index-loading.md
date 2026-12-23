@@ -326,11 +326,12 @@ new admissions and keeps accounting for already active work until it drains.
 Each resource dimension uses one overhead group. Synchronous mode uses HIGH +
 LOW thread-pool workers as its concurrency limit; asynchronous mode uses
 admission slots and, for memory, the configured byte budget. Only the active
-mode's configuration updates the group. Async executor resizing does not affect
-these limits. Mode changes require quiescent loading and configuration updates,
-and rebuilding readers that captured the old mode before loading resumes. The
-policy changes without changing the group's identity; mixed-mode live rollout
-is unsupported.
+mode's configuration updates the group. During live synchronous pool resizing,
+both groups update their worker limits before expansion and after shrinking.
+Async executor resizing does not affect these limits. Mode changes require
+quiescent loading and configuration updates. Rebuild readers that captured the
+old mode before loading resumes. The group keeps its identity across policy
+changes. Mixed-mode live rollout is unsupported.
 
 The legacy Storage V2 field loader always uses synchronous workers and keeps
 request-local overhead in async mode. Synchronous ordered scalar prefetch retains

@@ -749,6 +749,37 @@ TEST(ScalarIndexV3AsyncTest, CancelledPayloadDrainsAndPreparedLoaderRetries) {
     CheckControlledPackedLoad(true);
 }
 
+TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
+    TestArtifactData artifact;
+    artifact.entries["first"] = {42};
+    artifact.entries["next"] = {43};
+    auto input = std::make_shared<storage::RemoteInputStream>(
+        std::make_shared<arrow::io::BufferReader>(
+            MakePackedArtifactBuffer(artifact)));
+    auto reader = storage::IndexEntryReader::Open(input, input->Size());
+    uint8_t first = 0;
+    uint8_t next = 0;
+    const std::vector<storage::EntryLoadPlan> entries{
+        {"first", storage::MemoryEntryTarget{nullptr, &first, 1}},
+        {"next", storage::MemoryEntryTarget{nullptr, &next, 1}}};
+    auto read = [&] {
+        return folly::coro::blockingWait(
+            reader->TryReadContiguousAsync(entries));
+    };
+    folly::CancellationSource cancel;
+    OpContext context(cancel.getToken());
+    reader->SetLoadContext(&context, context.cancellation_token);
+    cancel.requestCancellation();
+    ExpectPackedLoadError(FollyCancel, read);
+    EXPECT_EQ(first, 0);
+    EXPECT_EQ(next, 0);
+
+    reader->SetLoadContext(nullptr, {});
+    ASSERT_TRUE(read());
+    EXPECT_EQ(first, 42);
+    EXPECT_EQ(next, 43);
+}
+
 TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
     TestArtifactData artifact;
     artifact.entries["data"] = {42};

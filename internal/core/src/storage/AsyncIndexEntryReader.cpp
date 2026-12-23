@@ -508,14 +508,14 @@ NextRoundRobinSlice(const std::vector<std::shared_ptr<EntryState>>& states,
 // The packed directory is authoritative. Never widen a read across a gap,
 // an encrypted slice, or an entry that was pruned by the caller.
 folly::coro::Task<bool>
-TryReadContiguous(InputStream& input,
-                  const IndexEntryDirectory& directory,
-                  const std::vector<EntryLoadPlan>& entries,
-                  proto::common::LoadPriority priority,
-                  folly::CancellationToken token,
-                  bool async,
-                  LoadSchedulingPriority admission_priority,
-                  uint64_t sequence_id) {
+TryReadContiguous(
+    InputStream& input,
+    const IndexEntryDirectory& directory,
+    const std::vector<EntryLoadPlan>& entries,
+    LoadSchedulingPriority admission_priority,
+    uint64_t sequence_id,
+    folly::CancellationToken token,
+    std::optional<proto::common::LoadPriority> async_priority = std::nullopt) {
     struct Piece {
         uint64_t offset;
         const EntryMeta* source;
@@ -579,18 +579,17 @@ TryReadContiguous(InputStream& input,
             continue;
         }
         auto* dest = buffer.data() + first.destination;
-        if (async) {
+        if (async_priority) {
             co_await ReadInputStreamExactlyAsync(
                 input, first.offset, dest, length, token);
         } else {
+            auto& pool =
+                ThreadPools::GetExecutor(PriorityForLoad(admission_priority));
             auto read =
-                folly::via(&ThreadPools::GetExecutor(PriorityForLoad(priority)),
-                           [&] {
-                               ThrowIfCancelled(token,
-                                                "read adjacent index entries");
-                               return input.ReadAt(dest, first.offset, length);
-                           })
-                    .semi();
+                folly::via(&pool, [&] {
+                    ThrowIfCancelled(token, "read adjacent index entries");
+                    return input.ReadAt(dest, first.offset, length);
+                }).semi();
             const auto actual = co_await folly::coro::co_withCancellation(
                 folly::CancellationToken{}, std::move(read));
             if (actual != length) {
@@ -629,8 +628,8 @@ TryReadContiguous(InputStream& input,
                 }
             }
         };
-        if (async) {
-            co_await RunLocalFileIOAsync(write_files, priority);
+        if (async_priority) {
+            co_await RunLocalFileIOAsync(write_files, *async_priority);
         } else {
             write_files();
         }
@@ -642,19 +641,13 @@ TryReadContiguous(InputStream& input,
 
 folly::coro::Task<bool>
 IndexEntryReader::TryReadContiguousAsync(
-    const std::vector<EntryLoadPlan>& entries,
-    proto::common::LoadPriority priority,
-    folly::CancellationToken token) const {
-    // Synchronous reads have no bound load executor. Use the same snapshot
-    // as individual slices, including Urgent and the operation sequence.
+    const std::vector<EntryLoadPlan>& entries) const {
     return TryReadContiguous(*input_,
                              Directory(),
                              entries,
-                             priority,
-                             std::move(token),
-                             false,
                              admission_priority_,
-                             sequence_id_);
+                             sequence_id_,
+                             cancellation_token_);
 }
 
 folly::coro::Task<bool>
@@ -667,11 +660,10 @@ AsyncIndexEntryReader::TryReadContiguousAsync(
         *input_,
         Directory(),
         entries,
-        priority,
-        std::move(token),
-        true,
         ResolveLoadSchedulingPriority(executor, priority),
-        GetLoadSequence(executor));
+        GetLoadSequence(executor),
+        std::move(token),
+        priority);
 }
 
 // Keeps failure-cleanup ownership in the caller until every issued slice has

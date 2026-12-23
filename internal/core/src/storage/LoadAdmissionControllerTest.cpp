@@ -215,8 +215,12 @@ TEST_F(LoadAdmissionControllerAsyncTest, SharedOverheadFollowsActiveMode) {
     budget_.SetCapacitySlots(8);
     budget_.SetCapacityBytes(600);
     check(sync, {200, 100});  // Inactive admission settings do not affect sync.
+    // Worker resizing can overlap active loads, unlike a mode change.
+    auto lease = folly::coro::blockingWait(
+        budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::High));
     ThreadPools::ResizeThreadPool(HIGH, 3.0f / CPU_NUM);
     check(sync, {400, 200});
+    lease.Release();
     milvus::storage::SetLoadAsyncReadEnabled(true);
     EXPECT_EQ(
         memory.GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots()),
@@ -231,8 +235,11 @@ TEST_F(LoadAdmissionControllerAsyncTest, SharedOverheadFollowsActiveMode) {
     check(sync, {800, 400});
     milvus::storage::SetLoadAsyncReadEnabled(false);
     check(sync, {500, 250});  // Picks up the latest worker count.
+    lease = folly::coro::blockingWait(
+        budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::High));
     ThreadPools::ResizeThreadPool(HIGH, 1.0f / CPU_NUM);
     check(sync, {300, 150});
+    lease.Release();
     budget_.SetCapacitySlots(0);
     check(sync, {300, 150});
     milvus::storage::SetLoadAsyncReadEnabled(true);

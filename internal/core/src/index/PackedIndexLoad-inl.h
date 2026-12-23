@@ -80,8 +80,8 @@ RunPackedIndexLoad(PackedIndexSource& source,
             file->Prepare(storage::io::GetPriorityFromLoadPriority(priority));
         }
         const bool combined =
-            plan.coalesce && co_await entry_reader.TryReadContiguousAsync(
-                                 plan.entries, priority, token);
+            plan.coalesce &&
+            co_await entry_reader.TryReadContiguousAsync(plan.entries);
         const auto remaining =
             combined ? std::span<const storage::EntryLoadPlan>{}
                      : std::span<const storage::EntryLoadPlan>(plan.entries);

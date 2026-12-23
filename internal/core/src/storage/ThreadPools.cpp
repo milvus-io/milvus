@@ -27,7 +27,7 @@
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "monitor/Monitor.h"
-#include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/LoadConfig.h"
 
 namespace milvus {
@@ -169,8 +169,23 @@ UpdateLoadOverheadControllers(int64_t executor_workers) {
     if (milvus::storage::LoadAsyncReadEnabled()) {
         return true;
     }
-    return cachinglayer::LoadAdmissionController::GetInstance()
-        .ConfigureOverhead(false, executor_workers);
+    // Live resizes only update the worker bound. Switching the source of
+    // the limits requires quiescent loading.
+    const auto memory_updated =
+        cachinglayer::LoadMemoryOverheadController::GetInstance()
+            .UpdateConcurrencyLimit(executor_workers);
+    const auto file_updated =
+        cachinglayer::LoadFileOverheadController::GetInstance()
+            .UpdateConcurrencyLimit(executor_workers);
+    if (memory_updated != file_updated) {
+        LOG_ERROR(
+            "Load overhead controllers were updated partially, "
+            "memory_updated:{}, file_updated:{}, executor_workers:{}",
+            memory_updated,
+            file_updated,
+            executor_workers);
+    }
+    return memory_updated && file_updated;
 }
 
 }  // namespace
