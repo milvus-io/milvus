@@ -257,7 +257,7 @@ type OrderedReduceStream struct {
 	hasRows, elementLevel bool                                              // Check row and element modes across Chunk boundaries.
 	pending               queryReduceUnit                                   // A resolved oversized row must start its own Chunk.
 	lastPK                any                                               // Detect duplicate or regressing final input across Recv calls.
-	remaining             int64                                             // Positive shard candidate window, measured in rows or elements.
+	remaining             int64                                             // Positive candidate window for plain Query (shard and Proxy), measured in rows or elements.
 	outputBytes           int64                                             // Shard field bytes: selected rows, or current ORDER BY winners.
 	maxOutputBytes        int64                                             // Captured output quota.
 	orderBy               []*planpb.OrderByField                            // Plain ORDER BY keys, in request order.
@@ -452,7 +452,7 @@ func (s *OrderedReduceStream) produceNextUnit() (queryReduceUnit, error) {
 	if err != nil {
 		return queryReduceUnit{}, err
 	}
-	if s.shard && s.remaining > 0 {
+	if s.seenPKs == nil && s.remaining > 0 {
 		n := int64(1)
 		if s.elementLevel {
 			n = int64(len(src.GetElementIndices()[row].GetIndices()))

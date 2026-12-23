@@ -847,20 +847,66 @@ func TestOrderedReduceStreamDetectsDuplicatePKOnLimitBoundary(t *testing.T) {
 		}
 	}
 	// PK=2 appears at the head of shard 1 while shard 0 emits PK=2 as the 2nd row.
-	// With chunkBytes=16 (one 16-byte row per Chunk), Recv for row 2 must still
-	// detect the duplicate before returning Chunk 1 to a LIMIT=2 caller.
-	stream := NewOrderedReduceStream(&internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{
-		&testQueryChunks{chunks: []*internalpb.RetrieveResults{mk(1, 2)}},
+	// Across both small (one 16-byte row per Chunk) and large chunkBytes, Recv must
+	// detect the duplicate on the LIMIT=2 boundary.
+	for _, chunkBytes := range []int64{16, 1 << 20} {
+		stream := NewOrderedReduceStream(&internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{
+			&testQueryChunks{chunks: []*internalpb.RetrieveResults{mk(1, 2)}},
+			&testQueryChunks{chunks: []*internalpb.RetrieveResults{mk(2, 3)}},
+		}, false, chunkBytes)
+		var gotErr error
+		for {
+			_, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				gotErr = err
+				break
+			}
+		}
+		require.ErrorIs(t, gotErr, merr.ErrDataIntegrity, "chunkBytes=%d", chunkBytes)
+		require.NoError(t, stream.Close())
+	}
+
+	// Duplicate PK=3 beyond LIMIT=2 must produce identical results regardless of
+	// chunkBytes (stopping cleanly after LIMIT=2 without pulling past LIMIT).
+	for _, chunkBytes := range []int64{16, 1 << 20} {
+		stream := NewOrderedReduceStream(&internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{
+			&testQueryChunks{chunks: []*internalpb.RetrieveResults{mk(1, 3)}},
+			&testQueryChunks{chunks: []*internalpb.RetrieveResults{mk(2, 3)}},
+		}, false, chunkBytes)
+		var got []int64
+		for {
+			chunk, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			require.NoError(t, err, "chunkBytes=%d", chunkBytes)
+			got = append(got, chunk.GetIds().GetIntId().GetData()...)
+		}
+		require.Equal(t, []int64{1, 2}, got, "chunkBytes=%d", chunkBytes)
+		require.NoError(t, stream.Close())
+	}
+
+	// Unlimited plain Query still scans past row 2 and catches duplicate PK=3.
+	unlimited := NewOrderedReduceStream(&internalpb.RetrieveRequest{Limit: typeutil.Unlimited}, nil, []ReduceStream{
+		&testQueryChunks{chunks: []*internalpb.RetrieveResults{mk(1, 3)}},
 		&testQueryChunks{chunks: []*internalpb.RetrieveResults{mk(2, 3)}},
 	}, false, 16)
-	defer stream.Close()
-
-	chunk0, err := stream.Recv()
-	require.NoError(t, err)
-	require.Equal(t, []int64{1}, chunk0.GetIds().GetIntId().GetData())
-
-	_, err = stream.Recv()
-	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	var unlimitedErr error
+	for {
+		_, err := unlimited.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			unlimitedErr = err
+			break
+		}
+	}
+	require.ErrorIs(t, unlimitedErr, merr.ErrDataIntegrity)
+	require.NoError(t, unlimited.Close())
 }
 
 func TestGroupByOrderByKeySafeTopKMaxGroups(t *testing.T) {
