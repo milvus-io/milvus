@@ -7007,6 +7007,7 @@ type dataCoordConfig struct {
 	BrokerTimeout                  ParamItem `refreshable:"false"`
 
 	// segment change staging
+	NonExclusiveMode             ParamItem `refreshable:"false"`
 	SegmentChangeEnabled         ParamItem `refreshable:"true"`
 	SegmentChangeCheckInterval   ParamItem `refreshable:"false"`
 	SegmentChangeStagingTimeout  ParamItem `refreshable:"true"`
@@ -8490,6 +8491,12 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       true,
 	}
 	p.MinSegmentNumRowsToEnableIndex.Init(base.mgr)
+
+	p.NonExclusiveMode = ParamItem{
+		Key: "dataCoord.compaction.nonExclusiveMode", Version: "3.0.4", DefaultValue: "disabled",
+		Doc: "Use exclusive for watermark retirement with serialized L0 and Mix compaction. Requires segmentChange.enabled, drained legacy work and verified L0 history.", Export: true,
+	}
+	p.NonExclusiveMode.Init(base.mgr)
 
 	p.SegmentChangeEnabled = ParamItem{
 		Key:          "dataCoord.segmentChange.enabled",
