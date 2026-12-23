@@ -518,8 +518,14 @@ lifecycle changes must not reset a frontier already refreshed from Coord.
 
 Each GC round pulls `GetDataViewRetention` with the PChannel name. Coord selects
 each Collection's oldest retained DataVersion, including temporary tombstones
-until durable deletion, and returns `VChannel -> F=min(W,A)` for matching shards.
-It must not aggregate unrelated channels into a single PChannel minimum.
+until durable deletion, and returns `VChannel -> F` for matching shards.
+Coord must not aggregate unrelated channels into a single PChannel minimum.
+The baseline uses `F = min(W, A)`. The
+[non-exclusive compaction proposal](../20261223-nonexclusive-compaction.md#l0-retirement-and-replay-retention)
+uses `F = min(W, A, R)` from that same oldest retained version, including
+its frozen rewrite constraint. The latest Delta watermark G controls L0
+retirement separately and must never replace this retention result.
+
 The response encodes this mapping as three packed parallel arrays:
 `collection_ids`, `vchannel_indices`, and `transform_start_after_timeticks`.
 Entry i uses the request's PChannel to reconstruct its VChannel; the arrays must
