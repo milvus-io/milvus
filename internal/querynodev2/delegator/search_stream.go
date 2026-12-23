@@ -20,10 +20,13 @@ import (
 	"context"
 	"io"
 	"math"
+	"sync/atomic"
 
+	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -109,13 +112,14 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 				cancel(err)
 				return err
 			}
+			scope, targetID := task.req.GetScope(), task.req.GetReq().GetBase().GetTargetID()
 			stream, err := task.worker.SearchSegmentsStream(workerReadContext(ctx), task.req, streamChunkBytes)
 			if err != nil {
-				sd.handleWorkerReadError(ctx, task.req.GetScope(), task.req.GetReq().GetBase().GetTargetID(), err)
+				err = sd.handleWorkerStreamError(ctx, scope, targetID, err)
 				cancel(err)
 				return err
 			}
-			streams[i] = stream
+			streams[i] = wrapWorkerReduceStream(sd, ctx, scope, targetID, stream)
 			return nil
 		})
 	}
@@ -163,4 +167,71 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 			return nil, err
 		}
 	}
+}
+
+// workerReduceStream wraps a delegator-to-worker ReduceStream to retain worker
+// identity for mid-stream health probing and cross-hop error classification.
+type workerReduceStream[T any] struct {
+	reduce.ReduceStream[T]
+	sd       *shardDelegator
+	ctx      context.Context
+	scope    querypb.DataScope
+	targetID int64
+	closed   atomic.Bool
+}
+
+func wrapWorkerReduceStream[T any](sd *shardDelegator, ctx context.Context, scope querypb.DataScope, targetID int64, stream reduce.ReduceStream[T]) reduce.ReduceStream[T] {
+	return &workerReduceStream[T]{
+		ReduceStream: stream,
+		sd:           sd,
+		ctx:          ctx,
+		scope:        scope,
+		targetID:     targetID,
+	}
+}
+
+func (s *workerReduceStream[T]) TryRecv() (T, bool, error) {
+	type tryRecv interface {
+		TryRecv() (T, bool, error)
+	}
+	ready, ok := s.ReduceStream.(tryRecv)
+	if !ok {
+		var zero T
+		return zero, false, nil
+	}
+	chunk, got, err := ready.TryRecv()
+	if got && err != nil && !s.closed.Load() {
+		err = s.sd.handleWorkerStreamError(s.ctx, s.scope, s.targetID, err)
+	}
+	return chunk, got, err
+}
+
+func (s *workerReduceStream[T]) Recv() (T, error) {
+	chunk, err := s.ReduceStream.Recv()
+	if err != nil && !s.closed.Load() {
+		err = s.sd.handleWorkerStreamError(s.ctx, s.scope, s.targetID, err)
+	}
+	return chunk, err
+}
+
+func (s *workerReduceStream[T]) Close() error {
+	s.closed.Store(true)
+	return s.ReduceStream.Close()
+}
+
+// handleWorkerStreamError updates delegator worker health on transport or
+// ServerID mismatch failures and classifies raw transport errors as retriable
+// ErrServiceUnavailable so retryability survives the leader Status boundary.
+func (sd *shardDelegator) handleWorkerStreamError(ctx context.Context, scope querypb.DataScope, targetID int64, err error) error {
+	if err == nil || errors.Is(err, io.EOF) {
+		return err
+	}
+	sd.handleWorkerReadError(ctx, scope, targetID, err)
+	if ctx.Err() != nil || merr.IsMilvusError(err) {
+		return err
+	}
+	if grpcclient.IsServerIDMismatchErr(err) || shouldProbeWorkerOffline(ctx, err) {
+		return merr.WrapErrServiceUnavailableErr(err, "worker %d stream failed", targetID)
+	}
+	return err
 }

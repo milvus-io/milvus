@@ -28,7 +28,9 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
@@ -465,4 +467,365 @@ func TestDelegatorStreamUnavailableSegmentError(t *testing.T) {
 			require.Equal(t, tc.retryable, merr.IsRetryableErr(err))
 		})
 	}
+}
+
+type fixedChunkStream[T any] struct {
+	chunks []T
+	err    error
+}
+
+func (s *fixedChunkStream[T]) Recv() (T, error) {
+	if len(s.chunks) > 0 {
+		chunk := s.chunks[0]
+		s.chunks = s.chunks[1:]
+		return chunk, nil
+	}
+	var zero T
+	if s.err != nil {
+		return zero, s.err
+	}
+	return zero, io.EOF
+}
+
+func (s *fixedChunkStream[T]) Close() error { return nil }
+
+func (s *fixedChunkStream[T]) Interrupt() (T, error) {
+	var zero T
+	return zero, merr.ErrServiceUnimplemented
+}
+
+type disconnectingWorkerServer struct {
+	querypb.UnimplementedQueryNodeServer
+	release <-chan struct{}
+	err     error
+}
+
+func (s *disconnectingWorkerServer) SearchSegmentsStream(stream querypb.QueryNode_SearchSegmentsStreamServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	if err := stream.Send(&internalpb.SearchResults{
+		Status:     merr.Success(),
+		MetricType: "IP",
+		NumQueries: 1,
+		TopK:       10,
+		ResultData: &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       10,
+			Topks:      []int64{2},
+			Scores:     []float32{1.5, 0.5},
+			Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{20, 22}}}},
+		},
+	}); err != nil {
+		return err
+	}
+	select {
+	case <-s.release:
+		return s.err
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	}
+}
+
+func (s *disconnectingWorkerServer) QueryReduceStream(stream querypb.QueryNode_QueryReduceStreamServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	ids := &schemapb.LongArray{Data: []int64{20, 22}}
+	if err := stream.Send(&internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: ids}},
+		FieldsData: []*schemapb.FieldData{{
+			FieldId: 100,
+			Type:    schemapb.DataType_Int64,
+			Field:   &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: ids}}},
+		}},
+	}); err != nil {
+		return err
+	}
+	select {
+	case <-s.release:
+		return s.err
+	case <-stream.Context().Done():
+		return stream.Context().Err()
+	}
+}
+
+type leaderStatusStreamServer struct {
+	querypb.UnimplementedQueryNodeServer
+	delegator ShardDelegator
+}
+
+func (s *leaderStatusStreamServer) SearchStream(stream querypb.QueryNode_SearchStreamServer) error {
+	open, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if err := s.delegator.SearchReduceStream(stream.Context(), open.GetRequest(), open.GetChunkBytes(), stream.Send); err != nil {
+		return stream.Send(&internalpb.SearchResults{Status: merr.Status(err)})
+	}
+	return nil
+}
+
+func (s *leaderStatusStreamServer) QueryReduceStream(stream querypb.QueryNode_QueryReduceStreamServer) error {
+	open, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if err := s.delegator.QueryReduceStream(stream.Context(), open.GetRequest(), open.GetChunkBytes(), stream.Send); err != nil {
+		return stream.Send(&internalpb.RetrieveResults{Status: merr.Status(err)})
+	}
+	return nil
+}
+
+// Two-hop regression test: disconnect a remote Historical worker after the
+// leader has emitted Chunk 1 across Hop 1. The delegator must probe the dead
+// worker offline and preserve retryable ErrServiceUnavailable across Status.
+func (s *DelegatorSuite) TestOrderedReduceStreamMidStreamWorkerDisconnect() {
+	s.delegator.Start()
+	prevNodeID := paramtable.GetNodeID()
+	paramtable.SetNodeID(1)
+	defer paramtable.SetNodeID(prevNodeID)
+	sd := s.delegator.(*shardDelegator)
+	origMgr := sd.workerManager
+	defer func() { sd.workerManager = origMgr }()
+
+	s.initSegments()
+	for i, op := range []string{"search", "query"} {
+		s.Run(op, func() {
+			t := s.T()
+			if i > 0 {
+				s.delegator.SyncDistribution(context.Background(),
+					SegmentEntry{NodeID: 2, SegmentID: 1002, PartitionID: 500, Version: 2002},
+					SegmentEntry{NodeID: 2, SegmentID: 1003, PartitionID: 501, Version: 2002},
+				)
+			}
+			require.True(t, sd.distribution.Serviceable())
+
+			releaseWorkerFail := make(chan struct{})
+			workerListener := bufconn.Listen(1 << 16)
+			workerServer := grpc.NewServer()
+			querypb.RegisterQueryNodeServer(workerServer, &disconnectingWorkerServer{
+				release: releaseWorkerFail,
+				err:     status.Error(codes.Unavailable, "worker 2 disconnected mid-stream"),
+			})
+			go workerServer.Serve(workerListener)
+			defer workerServer.Stop()
+
+			workerConn, err := grpc.NewClient("passthrough:///worker",
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return workerListener.DialContext(ctx) }))
+			require.NoError(t, err)
+			defer workerConn.Close()
+			workerClient := querypb.NewQueryNodeClient(workerConn)
+
+			localWorker := cluster.NewMockWorker(t)
+			localWorker.EXPECT().IsHealthy().Return(true).Maybe()
+			localWorker.EXPECT().Stop().Maybe()
+			remoteWorker := cluster.NewMockWorker(t)
+			remoteWorker.EXPECT().IsHealthy().Return(true).Maybe()
+			var remoteStopped atomic.Bool
+			remoteWorker.EXPECT().Stop().Run(func() { remoteStopped.Store(true) }).Once()
+
+			if op == "search" {
+				localWorker.EXPECT().SearchSegmentsStream(mock.Anything, mock.Anything, int32(1)).RunAndReturn(
+					func(_ context.Context, req *querypb.SearchRequest, _ int32) (searchreducestream.ReduceStream, error) {
+						if req.GetScope() == querypb.DataScope_Streaming {
+							return &fixedChunkStream[*internalpb.SearchResults]{chunks: []*internalpb.SearchResults{{
+								Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 10,
+								ResultData: &schemapb.SearchResultData{NumQueries: 1, TopK: 10, Topks: []int64{0}},
+							}}}, nil
+						}
+						return &fixedChunkStream[*internalpb.SearchResults]{chunks: []*internalpb.SearchResults{{
+							Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 10,
+							ResultData: &schemapb.SearchResultData{
+								NumQueries: 1, TopK: 10, Topks: []int64{2}, Scores: []float32{2.0, 0.2},
+								Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 12}}}},
+							},
+						}}}, nil
+					})
+				remoteWorker.EXPECT().SearchSegmentsStream(mock.Anything, mock.Anything, int32(1)).RunAndReturn(
+					func(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32) (searchreducestream.ReduceStream, error) {
+						return searchreducestream.OpenWorkerSearchStream(ctx, workerClient, req, chunkBytes)
+					}).Once()
+			} else {
+				localWorker.EXPECT().QuerySegmentsReduceStream(mock.Anything, mock.Anything, int32(1)).RunAndReturn(
+					func(_ context.Context, req *querypb.QueryRequest, _ int32) (queryutil.ReduceStream, error) {
+						if req.GetScope() == querypb.DataScope_Streaming {
+							return &fixedChunkStream[*internalpb.RetrieveResults]{chunks: []*internalpb.RetrieveResults{{Status: merr.Success()}}}, nil
+						}
+						ids := &schemapb.LongArray{Data: []int64{10, 12}}
+						return &fixedChunkStream[*internalpb.RetrieveResults]{chunks: []*internalpb.RetrieveResults{{
+							Status: merr.Success(),
+							Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: ids}},
+							FieldsData: []*schemapb.FieldData{{
+								FieldId: 100, Type: schemapb.DataType_Int64,
+								Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: ids}}},
+							}},
+						}}}, nil
+					})
+				remoteWorker.EXPECT().QuerySegmentsReduceStream(mock.Anything, mock.Anything, int32(1)).RunAndReturn(
+					func(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32) (queryutil.ReduceStream, error) {
+						first, stream, err := queryutil.OpenQueryReduceStream(ctx, workerClient, req, chunkBytes, true)
+						return stream, merr.CheckRPCCall(first, err)
+					}).Once()
+			}
+
+			probeCtx, cancelProbe := context.WithCancel(t.Context())
+			defer cancelProbe()
+			var probedNode atomic.Int64
+			sd.workerManager = cluster.NewWorkerManager(
+				func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+					if nodeID == 1 {
+						return localWorker, nil
+					}
+					return remoteWorker, nil
+				},
+				cluster.WithLocalNodeID(1),
+				cluster.WithSessionChecker(probeCtx, func(_ context.Context, nodeID int64) (bool, error) {
+					probedNode.Store(nodeID)
+					return false, nil
+				}, time.Millisecond, time.Second),
+			)
+
+			leaderListener := bufconn.Listen(1 << 16)
+			leaderServer := grpc.NewServer()
+			querypb.RegisterQueryNodeServer(leaderServer, &leaderStatusStreamServer{delegator: sd})
+			go leaderServer.Serve(leaderListener)
+			defer leaderServer.Stop()
+
+			leaderConn, err := grpc.NewClient("passthrough:///leader",
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return leaderListener.DialContext(ctx) }))
+			require.NoError(t, err)
+			defer leaderConn.Close()
+			leaderClient := querypb.NewQueryNodeClient(leaderConn)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			channels := []string{s.vchannelName}
+
+			var wireErr error
+			if op == "search" {
+				rpc, err := leaderClient.SearchStream(ctx)
+				require.NoError(t, err)
+				require.NoError(t, rpc.Send(&querypb.SearchStreamRequest{
+					Request: &querypb.SearchRequest{
+						Req:         &internalpb.SearchRequest{Base: commonpbutil.NewMsgBase(), FieldId: 101, Nq: 1, Topk: 10, MetricType: "IP"},
+						DmlChannels: channels,
+					},
+					ChunkBytes: 1,
+				}))
+				require.NoError(t, rpc.CloseSend())
+				first, err := rpc.Recv()
+				require.NoError(t, err)
+				require.True(t, merr.Ok(first.GetStatus()))
+				require.Equal(t, []int64{10}, first.GetResultData().GetIds().GetIntId().GetData())
+
+				// Leader has emitted Chunk 1 across Hop 1; now disconnect Worker 2.
+				close(releaseWorkerFail)
+				for {
+					frame, recvErr := rpc.Recv()
+					require.NoError(t, recvErr)
+					if !merr.Ok(frame.GetStatus()) {
+						wireErr = merr.Error(frame.GetStatus())
+						break
+					}
+				}
+			} else {
+				first, stream, err := queryutil.OpenQueryReduceStream(ctx, leaderClient, &querypb.QueryRequest{
+					Req:         &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase(), Limit: 10},
+					DmlChannels: channels,
+				}, 1, false)
+				require.NoError(t, err)
+				defer stream.Close()
+				require.True(t, merr.Ok(first.GetStatus()))
+				require.Equal(t, []int64{10}, first.GetIds().GetIntId().GetData())
+
+				// Leader has emitted Chunk 1 across Hop 1; now disconnect Worker 2.
+				close(releaseWorkerFail)
+				for {
+					frame, recvErr := stream.Recv()
+					require.NoError(t, recvErr)
+					if !merr.Ok(frame.GetStatus()) {
+						wireErr = merr.Error(frame.GetStatus())
+						break
+					}
+				}
+			}
+
+			require.ErrorIs(t, wireErr, merr.ErrServiceUnavailable)
+			require.True(t, merr.IsRetryableErr(wireErr))
+			require.Eventually(t, func() bool {
+				return probedNode.Load() == 2 && remoteStopped.Load() && !sd.distribution.Serviceable()
+			}, 2*time.Second, 5*time.Millisecond)
+			sd.distribution.mut.RLock()
+			require.True(t, sd.distribution.sealedSegments[1002].Offline)
+			require.True(t, sd.distribution.sealedSegments[1003].Offline)
+			require.False(t, sd.distribution.sealedSegments[1000].Offline)
+			sd.distribution.mut.RUnlock()
+		})
+	}
+}
+
+func TestDelegatorHandleWorkerStreamErrorClassification(t *testing.T) {
+	paramtable.Init()
+	prevNodeID := paramtable.GetNodeID()
+	paramtable.SetNodeID(75)
+	defer paramtable.SetNodeID(prevNodeID)
+
+	probeCtx, cancelProbe := context.WithCancel(t.Context())
+	defer cancelProbe()
+	var probeCount atomic.Int32
+	mgr := cluster.NewWorkerManager(
+		func(_ context.Context, _ int64) (cluster.Worker, error) { return nil, nil },
+		cluster.WithLocalNodeID(75),
+		cluster.WithSessionChecker(probeCtx, func(_ context.Context, _ int64) (bool, error) {
+			probeCount.Add(1)
+			return false, nil
+		}, time.Millisecond, time.Second),
+	)
+	dist := NewDistribution("ch-err-class", NewChannelQueryView(nil, map[int64]int64{1: 100}, []int64{10}, 100))
+	dist.AddDistributions(SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1})
+	sd := &shardDelegator{vchannelName: "ch-err-class", distribution: dist, workerManager: mgr}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Caller cancellation, InputError, and overload must not probe or become
+	// retryable ServiceUnavailable across the leader Status boundary.
+	cancelErr := sd.handleWorkerStreamError(canceledCtx, querypb.DataScope_Historical, 84, context.Canceled)
+	require.False(t, merr.IsRetryableErr(merr.Error(merr.Status(cancelErr))))
+
+	inputErr := sd.handleWorkerStreamError(context.Background(), querypb.DataScope_Historical, 84, merr.WrapErrParameterInvalidMsg("bad expr"))
+	wireInput := merr.Error(merr.Status(inputErr))
+	require.False(t, merr.IsRetryableErr(wireInput))
+	require.Equal(t, merr.InputError, merr.GetErrorType(wireInput))
+
+	overloadErr := sd.handleWorkerStreamError(context.Background(), querypb.DataScope_Historical, 84, merr.WrapErrTooManyRequests(200))
+	require.ErrorIs(t, merr.Error(merr.Status(overloadErr)), merr.ErrServiceTooManyRequests)
+
+	// Closing a workerReduceStream locally must suppress error probing when an
+	// unblocked sibling Recv fails during teardown.
+	closedStream := wrapWorkerReduceStream(sd, context.Background(), querypb.DataScope_Historical, 84,
+		&fixedChunkStream[*internalpb.SearchResults]{err: status.Error(codes.Unavailable, "closed locally")})
+	require.NoError(t, closedStream.Close())
+	_, err := closedStream.Recv()
+	require.Error(t, err)
+	require.Equal(t, int32(0), probeCount.Load())
+
+	// An active mid-stream transport disconnect probes offline and round-trips
+	// as retriable ServiceUnavailable through merr.Status -> merr.Error.
+	liveStream := wrapWorkerReduceStream(sd, context.Background(), querypb.DataScope_Historical, 84,
+		&fixedChunkStream[*internalpb.SearchResults]{err: status.Error(codes.Unavailable, "connection reset by peer")})
+	_, err = liveStream.Recv()
+	wireUnavailable := merr.Error(merr.Status(merr.Wrapf(err, "child stream 0 Recv failed")))
+	require.ErrorIs(t, wireUnavailable, merr.ErrServiceUnavailable)
+	require.True(t, merr.IsRetryableErr(wireUnavailable))
+	require.Eventually(t, func() bool {
+		dist.mut.RLock()
+		offline := dist.sealedSegments[1].Offline
+		dist.mut.RUnlock()
+		return probeCount.Load() == 1 && offline
+	}, 2*time.Second, 5*time.Millisecond)
 }

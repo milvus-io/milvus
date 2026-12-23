@@ -62,13 +62,14 @@ func (sd *shardDelegator) reduceQueryStreams(ctx context.Context, req *querypb.Q
 				cancel(err)
 				return err
 			}
+			scope, targetID := task.req.GetScope(), task.req.GetReq().GetBase().GetTargetID()
 			stream, err := task.worker.QuerySegmentsReduceStream(workerReadContext(ctx), task.req, streamChunkBytes)
 			if err != nil {
-				sd.handleWorkerReadError(ctx, task.req.GetScope(), task.req.GetReq().GetBase().GetTargetID(), err)
+				err = sd.handleWorkerStreamError(ctx, scope, targetID, err)
 				cancel(err)
 				return err
 			}
-			streams[i] = stream
+			streams[i] = wrapWorkerReduceStream(sd, ctx, scope, targetID, stream)
 			return nil
 		})
 	}
