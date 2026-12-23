@@ -18,7 +18,9 @@
 #include "index/test_utils/IndexCacheTestUtils.h"
 #include "index/test_utils/TestArtifactIO.h"
 #include "index/vector/VectorLoadExecution.h"
-#include "folly/system/ThreadName.h"
+#include "futures/Executor.h"
+#include "storage/PrefetchThreadPool.h"
+#include "storage/ThreadPools.h"
 
 #include <gtest/gtest.h>
 #include <array>
@@ -1730,9 +1732,9 @@ TEST(VectorLoadExecutionTest, SkipOperationCancelledWhileQueued) {
     EXPECT_FALSE(called);
 }
 
-TEST(VectorLoadExecutionTest, SyncWarmupReusesCallerAndLazyPinUsesMiddle) {
+TEST(VectorLoadExecutionTest, WarmupAndLazyPinReuseWaitingCaller) {
     TestArtifactData data;
-    for (bool warmup : {true, false}) {
+    auto check = [&](bool warmup) {
         auto cache = TestIndexCacheConfig();
         if (!warmup) {
             cache.meta.cache_warmup_policy =
@@ -1740,16 +1742,15 @@ TEST(VectorLoadExecutionTest, SyncWarmupReusesCallerAndLazyPinUsesMiddle) {
         }
         const auto caller = std::this_thread::get_id();
         std::thread::id worker;
-        std::string name;
         auto load = [&](storage::FileSource&,
                         const storage::LoadOptions&,
                         bool async,
                         folly::Executor* executor)
             -> folly::coro::Task<std::unique_ptr<KnowhereEngine>> {
             EXPECT_TRUE(async);
+            EXPECT_NE(std::this_thread::get_id(), caller);
             auto deserialize = [&] {
                 worker = std::this_thread::get_id();
-                name = folly::getCurrentThreadName().value_or("");
                 throw std::runtime_error("deserialize failed");
             };
             co_await RunVectorEngineTask(executor, deserialize);
@@ -1762,15 +1763,16 @@ TEST(VectorLoadExecutionTest, SyncWarmupReusesCallerAndLazyPinUsesMiddle) {
                 cache,
                 nullptr,
                 load);
-            slot->PinAllCells(nullptr).get();
+            cachinglayer::SemiInlineGet(slot->PinCells(nullptr, {0}));
         };
         EXPECT_THROW(attempt(), std::runtime_error);
-        if (warmup) {
-            EXPECT_EQ(worker, caller);
-        } else {
-            EXPECT_TRUE(name.starts_with("MIDD_SEGC_POOL")) << name;
-        }
-    }
+        EXPECT_EQ(worker, caller);
+    };
+    auto* middle = &ThreadPools::GetExecutor(MIDDLE);
+    folly::via(middle, [&] { check(true); }).get();
+    folly::via(futures::getSearchCPUExecutor(), [&] { check(false); }).get();
+    folly::via(middle, [&] { check(false); }).get();
+    folly::via(GetPrefetchThreadPool().get(), [&] { check(false); }).get();
 }
 
 TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
