@@ -85,6 +85,7 @@ struct State {
     std::vector<std::string> calls;
     Properties build;
     SearchConfig search;
+    InvertedCapabilities caps{.in = true};
     std::shared_ptr<arrow::ArrayData> last_rows;
     std::vector<int64_t> keys;
     uint64_t documents = 0;
@@ -151,7 +152,7 @@ class RecordingIndex final : public InvertedIndex<Key> {
 
     InvertedCapabilities
     Caps() const noexcept override {
-        return {.in = true};
+        return state_.caps;
     }
     uint64_t
     TermCount() const noexcept override {
@@ -173,6 +174,94 @@ class RecordingIndex final : public InvertedIndex<Key> {
     State& state_;
     std::shared_ptr<int> lifetime_ = std::make_shared<int>();
 };
+
+// This test family accepts raw text. Only signatures are needed to check
+// interoperability with the typed API, so it has no backend or file format.
+struct TextQuery {
+    std::string_view text;
+    std::string_view analyzer;
+};
+
+template <class Q>
+struct TextIndex : avocet::Index {
+    using Query = Q;
+    struct Writer : IndexWriter<TextIndex> {
+        static Result<std::unique_ptr<Writer>>
+        Create(const BuildConfig&) noexcept;
+    };
+    struct Searcher {
+        Result<void>
+        Search(const TextQuery&, BitmapCollector) noexcept;
+        Result<uint64_t>
+        Search(const TextQuery&, CountCollector) noexcept;
+        folly::coro::Task<Result<void>>
+        SearchAsync(TextQuery, BitmapCollector) &;
+        folly::coro::Task<Result<uint64_t>>
+        SearchAsync(TextQuery, CountCollector) &;
+    };
+    Result<std::unique_ptr<Searcher>>
+    CreateSearcher(milvus::OpContext*, const SearchConfig& = {}) const noexcept;
+};
+
+template <class I, class Q>
+concept AcceptsQuery =
+    requires(typename I::Searcher& s, const Q& q, BitmapCollector out) {
+        s.Search(q, out);
+    } || requires(typename I::Searcher& s, const Q& q, BitmapCollector out) {
+        s.SearchAsync(q, out);
+    };
+
+using Text = TextIndex<TextQuery>;
+using Terms = InvertedIndex<Utf8>;
+static_assert(IndexContract<Text> && !LoadableIndex<Text>);
+static_assert(IndexContract<Terms> && LoadableIndex<Terms>);
+static_assert(!IndexContract<TextIndex<Terms::Query>>);
+static_assert(!AcceptsQuery<Terms, TextQuery>);
+static_assert(!AcceptsQuery<Text, Terms::Query>);
+static_assert(!AcceptsQuery<avocet::Index, TextQuery>);
+
+TEST(AvocetIndex, ShareOwnershipAcrossFamiliesAndKeepQueriesTyped) {
+    State state;
+    state.caps = {.match = true};
+    auto terms = std::make_shared<RecordingIndex<Utf8>>(state);
+    auto text = std::make_shared<Text>();
+    std::weak_ptr<Text> weak_text = text;
+    std::vector<std::shared_ptr<avocet::Index>> indexes{terms, text};
+    terms.reset();
+    text.reset();
+    EXPECT_EQ(state.indexes, 1);
+    EXPECT_FALSE(weak_text.expired());
+
+    EXPECT_FALSE(std::dynamic_pointer_cast<Terms>(indexes.back()));
+    auto selected = std::dynamic_pointer_cast<Terms>(indexes.front());
+    ASSERT_TRUE(selected);
+    auto request = selected->CreateSearcher(nullptr).value();
+    selected.reset();
+    indexes.clear();
+    EXPECT_TRUE(weak_text.expired());
+    EXPECT_EQ(state.indexes, 1);
+    const Terms::Query query = Match{};
+    EXPECT_TRUE(request->Search(query, BitmapCollector{{{}, 0}}));
+    request.reset();
+    EXPECT_EQ(state.indexes, 0);
+}
+
+TEST(AvocetIndex, PhraseSupportDependsOnTheInvertedIndex) {
+    const std::array<std::string_view, 2> terms{"red", "fox"};
+    const std::array<uint32_t, 2> offsets{0, 1};
+    const Terms::Query phrase = Phrase{terms, offsets};
+    State state;
+    state.caps = {.phrase = true};
+    RecordingIndex<Utf8> unpositioned(state);
+    EXPECT_TRUE(
+        unpositioned.Supports(Phrase{{terms.data(), 1}, {offsets.data(), 1}}));
+    EXPECT_FALSE(unpositioned.Supports(phrase));
+    State with_positions;
+    with_positions.caps = {.phrase = true, .positions = true};
+    RecordingIndex<Utf8> positioned(with_positions);
+    EXPECT_TRUE(positioned.Supports(phrase));
+    EXPECT_FALSE(positioned.Supports(Match{terms}));
+}
 
 template <ScalarKey Key>
 class Built final : public inverted::BuildResult<Key> {
