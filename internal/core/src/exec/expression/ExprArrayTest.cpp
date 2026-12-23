@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <memory>
@@ -4653,6 +4654,190 @@ TEST(Expr, TestArrayLengthExprAcrossChunks) {
             for (size_t k = 0; k < offset_input.size(); ++k) {
                 ASSERT_EQ(obits[k], expected(offset_input[k]))
                     << label << ", offset row " << offset_input[k];
+            }
+        }
+    }
+}
+
+// array_length(field) <op> literal on a nullable and a non-nullable ARRAY
+// field of a sealed segment, for every operator and for int64 and double
+// literals: a valid row is `length <op> literal`, a NULL row is FALSE with
+// its validity cleared. Chunks of 2347 and 4109 rows and batches of 777, 3000
+// and 8192 rows start and end the per-chunk ranges at rows that are not
+// multiples of 64, put the chunk bound inside a batch, and give ranges longer
+// than one 1024-row length copy. Offset input jumps across the chunk bound.
+TEST(Expr, TestArrayLengthExprOperatorsAndLiterals) {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField(
+        "fakevec", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto i64_fid = schema->AddDebugField("id", DataType::INT64);
+    auto nullable_fid = schema->AddDebugField(
+        "nullable_array", DataType::ARRAY, DataType::INT64, true);
+    auto plain_fid = schema->AddDebugField(
+        "plain_array", DataType::ARRAY, DataType::INT64, false);
+    schema->set_primary_field_id(i64_fid);
+
+    constexpr int64_t kFirst = 2347;
+    constexpr int64_t kSecond = 4109;
+    constexpr int64_t N = kFirst + kSecond;
+    // Lengths 0 to 12; length 0 is an empty array.
+    auto length_of = [](int64_t row) { return row * 7 % 13; };
+    // Scattered NULL rows, and a run of NULL rows over several 64-row words.
+    auto is_null = [](int64_t row) {
+        return row % 5 == 3 || (row >= 1500 && row < 1700);
+    };
+    auto make_data = [&](int64_t begin, int64_t count, int seed) {
+        auto data = DataGen(schema, count, seed, begin, 1, 2);
+        std::vector<std::optional<std::vector<int64_t>>> nullable_rows(count);
+        std::vector<std::vector<int64_t>> plain_rows(count);
+        for (int64_t i = 0; i < count; ++i) {
+            const auto row = begin + i;
+            plain_rows[i].assign(length_of(row), row);
+            if (!is_null(row)) {
+                nullable_rows[i] = plain_rows[i];
+            }
+        }
+        SetNullableInt64ArrayFieldData(data, nullable_fid, nullable_rows);
+        SetInt64ArrayFieldData(data, plain_fid, plain_rows);
+        return data;
+    };
+    auto first = make_data(0, kFirst, 42);
+    auto second = make_data(kFirst, kSecond, 43);
+    auto sealed = CreateTwoChunkSealed(schema, first, second);
+    ASSERT_EQ(sealed->num_chunk_data(nullable_fid), 2);
+    ASSERT_EQ(sealed->num_chunk_data(plain_fid), 2);
+
+    milvus::exec::OffsetVector offset_input{kFirst - 1,
+                                            kFirst,
+                                            3,
+                                            N - 1,
+                                            kFirst + 1,
+                                            0,
+                                            kFirst - 2,
+                                            kFirst,
+                                            64,
+                                            63};
+    for (int64_t row = kFirst - 700; row < kFirst + 700; ++row) {
+        offset_input.push_back(row);
+    }
+    offset_input.push_back(8);
+
+    std::vector<proto::plan::GenericValue> literals;
+    for (int64_t value : {int64_t{-1},
+                          int64_t{0},
+                          int64_t{5},
+                          int64_t{12},
+                          int64_t{13},
+                          int64_t{4294967295},
+                          int64_t{4294967296},
+                          std::numeric_limits<int64_t>::min(),
+                          std::numeric_limits<int64_t>::max()}) {
+        literals.push_back(Int64Value(value));
+    }
+    for (double value : {5.0,
+                         5.5,
+                         -0.5,
+                         -0.0,
+                         12.5,
+                         13.0,
+                         4294967296.5,
+                         1e300,
+                         -1e300,
+                         std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()}) {
+        literals.emplace_back().set_float_val(value);
+    }
+    auto compare = [](proto::plan::OpType op,
+                      int64_t length,
+                      const proto::plan::GenericValue& literal) {
+        if (literal.has_int64_val()) {
+            return CompareArrayLength(op, length, literal.int64_val());
+        }
+        const auto value = literal.float_val();
+        switch (op) {
+            case proto::plan::OpType::Equal:
+                return length == value;
+            case proto::plan::OpType::NotEqual:
+                return length != value;
+            case proto::plan::OpType::GreaterThan:
+                return length > value;
+            case proto::plan::OpType::GreaterEqual:
+                return length >= value;
+            case proto::plan::OpType::LessThan:
+                return length < value;
+            case proto::plan::OpType::LessEqual:
+                return length <= value;
+            default:
+                return false;
+        }
+    };
+
+    for (const auto& field :
+         {std::pair{nullable_fid, true}, std::pair{plain_fid, false}}) {
+        const auto fid = field.first;
+        const bool nullable = field.second;
+        auto valid_row = [&](int64_t row) {
+            return !nullable || !is_null(row);
+        };
+        for (auto op : kArrayLengthOps) {
+            for (const auto& literal : literals) {
+                auto expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+                    expr::ColumnInfo(
+                        fid, DataType::ARRAY, DataType::INT64, {}, nullable),
+                    op,
+                    proto::plan::ArithOpType::ArrayLength,
+                    literal,
+                    Int64Value(0));
+                auto plan = std::make_shared<plan::FilterBitsNode>(
+                    DEFAULT_PLANNODE_ID, expr);
+                auto expected = [&](int64_t row) {
+                    return valid_row(row) &&
+                           compare(op, length_of(row), literal);
+                };
+                const auto label = fmt::format("nullable {} op {} literal {}",
+                                               nullable,
+                                               static_cast<int>(op),
+                                               literal.ShortDebugString());
+
+                for (int64_t batch_size : {777, 3000, 8192}) {
+                    milvus::test::ExprBatchSizeGuard guard(batch_size);
+                    auto batched =
+                        milvus::test::EvalExprInBatches(expr, sealed.get(), N);
+                    ASSERT_EQ(batched.batch_sizes.front(),
+                              std::min(batch_size, N))
+                        << label;
+                    BitsetTypeView bits(batched.result->GetRawData(), N);
+                    BitsetTypeView valid(batched.result->GetValidRawData(), N);
+                    for (int64_t i = 0; i < N; ++i) {
+                        ASSERT_EQ(bits[i], expected(i))
+                            << label << ", batch " << batch_size << ", row "
+                            << i;
+                        ASSERT_EQ(valid[i], valid_row(i))
+                            << label << ", batch " << batch_size << ", row "
+                            << i;
+                    }
+                }
+
+                auto final =
+                    ExecuteQueryExpr(plan, sealed.get(), N, MAX_TIMESTAMP);
+                ASSERT_EQ(static_cast<int64_t>(final.size()), N) << label;
+                for (int64_t i = 0; i < N; ++i) {
+                    ASSERT_EQ(final[i], expected(i)) << label << ", row " << i;
+                }
+
+                auto col_vec = milvus::test::gen_filter_res(
+                    plan.get(), sealed.get(), N, MAX_TIMESTAMP, &offset_input);
+                ASSERT_EQ(col_vec->size(), offset_input.size()) << label;
+                BitsetTypeView bits(col_vec->GetRawData(), col_vec->size());
+                BitsetTypeView valid(col_vec->GetValidRawData(),
+                                     col_vec->size());
+                for (size_t k = 0; k < offset_input.size(); ++k) {
+                    ASSERT_EQ(bits[k], expected(offset_input[k]))
+                        << label << ", offset row " << offset_input[k];
+                    ASSERT_EQ(valid[k], valid_row(offset_input[k]))
+                        << label << ", offset row " << offset_input[k];
+                }
             }
         }
     }
