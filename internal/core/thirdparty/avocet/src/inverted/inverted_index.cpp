@@ -16,6 +16,7 @@
 
 #include "avocet/cancellation.h"
 #include "avocet/component_sink.h"
+#include "avocet/storage/write_bytes.h"
 #include "common/EasyAssert.h"
 
 #include "capture.h"
@@ -38,8 +39,8 @@ WriteValidity(const inverted::ComponentSink& sink,
         sink,
         inverted::ComponentKind::Validity,
         [&](milvus::OutputStream& out) {
-            internal::WriteBytes(out, header, context);
-            internal::WriteBytes(out, validity.DenseBitmap(), context);
+            internal::storage::WriteBytes(out, header, context);
+            internal::storage::WriteBytes(out, validity.DenseBitmap(), context);
         },
         context);
 }

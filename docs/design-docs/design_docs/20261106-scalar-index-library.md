@@ -180,6 +180,10 @@ uses the family's enum to select a stream and calls the producer synchronously.
 checks that the sink invoked the producer exactly once.
 The producer only sees the borrowed stream. It must finish writing before
 it returns and leave the stream open.
+[storage::WriteBytes](../../../internal/core/thirdparty/avocet/include/internal/avocet/storage/write_bytes.h)
+writes up to 64 KiB at a time, retries positive short writes and checks
+cancellation between writes and at completion. It has no dependency on
+component kinds or index families.
 
 The [inverted layout](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/component.h)
 requires a directory, dictionary and postings. Positions and row validity

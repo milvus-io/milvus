@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "avocet/storage/write_bytes.h"
 #include "common/OpContext.h"
 #include "filemanager/impl/MemoryOutputStream.h"
 
@@ -30,7 +31,7 @@ TEST(ComponentSink, AcceptsAnIndexSpecificKind) {
     WriteComponent(
         sink,
         Part::Data,
-        [&](auto& out) { WriteBytes(out, data, nullptr); },
+        [&](auto& out) { storage::WriteBytes(out, data, nullptr); },
         nullptr);
     EXPECT_TRUE(std::ranges::equal(data, output.GetData()));
 }
