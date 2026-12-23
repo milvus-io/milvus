@@ -117,11 +117,23 @@ func (s *dispatchSuite) verifyManifest(ctx context.Context, seg *datapb.SegmentI
 }
 
 func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg *datapb.SegmentInfo, ids []int64, hit *pklookupfixture.Receipt, userIDs ...int64) physicalData {
+	s.Require().False(seg.GetIsSorted())
+	var expected []int64
+	for _, id := range append([]int64{-pk}, userIDs...) {
+		if id != 0 && (hit == nil || hit.IndexID != id) {
+			expected = append(expected, id)
+		}
+	}
+	return s.verifyPhysicalL1(ctx, r, pk, seg, ids, hit, expected)
+}
+
+// A sorted replacement can serve the PK directly without a system artifact.
+// Check the same physical data, stats and index inventory for both layouts.
+func (s *dispatchSuite) verifyPhysicalL1(ctx context.Context, r *readCase, pk int64, seg *datapb.SegmentInfo, ids []int64, hit *pklookupfixture.Receipt, expected []int64) physicalData {
 	s.Require().NotNil(seg)
 	s.Require().Equal(commonpb.SegmentState_Flushed, seg.GetState())
 	s.Require().Equal(datapb.SegmentLevel_L1, seg.GetLevel())
 	s.Require().Equal(storage.StorageV3, seg.GetStorageVersion())
-	s.Require().False(seg.GetIsSorted())
 	s.Require().EqualValues(len(ids), seg.GetNumOfRows())
 	s.verifyManifest(ctx, seg)
 	cfg := compaction.CreateStorageConfig()
@@ -177,12 +189,6 @@ func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg
 	s.T().Logf("L1 segment=%d rows=%d manifest=%s groups=%d stats=%s min=%v max=%v bloom=%s", seg.GetID(), seg.GetNumOfRows(), manifest, len(groups), paths[0], stat.MinPk.GetValue(), stat.MaxPk.GetValue(), stat.BF.Type())
 	entries, err := packed.GetManifestIndexInfos(manifest, cfg)
 	s.Require().NoError(err)
-	var expected []int64
-	for _, id := range append([]int64{-pk}, userIDs...) {
-		if id != 0 && (hit == nil || hit.IndexID != id) {
-			expected = append(expected, id)
-		}
-	}
 	s.Require().NoError(observation.CheckIndexes(seg, entries, pk, expected))
 	if hit != nil {
 		s.verifyLookup(ctx, seg, pk, hit.IndexID, entries, hit)

@@ -187,18 +187,32 @@ func (s *dispatchSuite) verifyTerminalFailure(ctx context.Context, name string, 
 		return false
 	}, remaining(ctx, 90*time.Second), 300*time.Millisecond, "failed index did not allow sort replacement")
 	s.Require().Equal([]int64{hit.SegmentID}, replacement.GetCompactionFrom())
-	s.Require().EqualValues(r.rows, replacement.GetNumOfRows())
-	s.Require().False(summary(replacement, -pk).GetHasArtifact())
-	s.verifyManifest(ctx, replacement)
+	physical := s.verifyPhysicalL1(ctx, r, pk, replacement, r.orderedIDs(), nil, nil)
 	c := s.Cluster.MilvusClient
+	// Verify online takeover before ReleaseCollection can repair a stale view.
+	s.Require().Eventually(func() bool {
+		view, err := c.GetQuerySegmentInfo(ctx, &milvuspb.GetQuerySegmentInfoRequest{CollectionName: name})
+		if merr.CheckRPCCall(view, err) != nil || len(view.GetInfos()) != 1 {
+			return false
+		}
+		seg := view.GetInfos()[0]
+		return seg.GetSegmentID() == replacement.GetID() && seg.GetIsSorted() &&
+			seg.GetNumRows() == replacement.GetNumOfRows() && seg.GetState() == commonpb.SegmentState_Sealed
+	}, remaining(ctx, 45*time.Second), 250*time.Millisecond, "QueryView did not replace %d with %d", hit.SegmentID, replacement.GetID())
+	want := []observation.Read{{
+		Node: s.Cluster.GetAllQueryNodes()[0].GetNodeID(), Segment: replacement.GetID(), Manifest: manifestVersion(replacement),
+		Path: "sorted", Returned: int64(r.rows),
+	}}
+	s.verifyProbe(ctx, name, r, "SortPublished", want, fullReadLimit)
+	s.checkFilters(ctx, name, r)
 	status, err := c.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{CollectionName: name})
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	s.load(ctx, name)
-	s.verifyProbe(ctx, name, r, "Reload", []observation.Read{{
-		Node: s.Cluster.GetAllQueryNodes()[0].GetNodeID(), Segment: replacement.GetID(), Manifest: manifestVersion(replacement),
-		Path: "sorted", Returned: int64(r.rows),
-	}}, fullReadLimit)
+	s.verifyProbe(ctx, name, r, "Reload", want, fullReadLimit)
 	s.checkFilters(ctx, name, r)
+	current := s.segment(name, replacement.GetID())
+	s.Require().True(current.GetIsSorted())
+	s.Require().Equal(physical, s.verifyPhysicalL1(ctx, r, pk, current, r.orderedIDs(), nil, nil))
 }
 
 func (s *readSuite) TestLoadFailure() {

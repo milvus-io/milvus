@@ -19,6 +19,7 @@
 import json
 import runpy
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,8 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/run_p
         ("internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp", "related"),
         ("internal/core/src/segcore/InsertRecord.h", "related"),
         ("internal/datacoord/server.go", "related"),
+        ("internal/datanode/services.go", "related"),
+        ("tests/integration/failpoint/fixture.go", "related"),
         ("tests/integration/pklookup/mode_test.go", "related"),
         ("pkg/util/indexparams/pk_lookup.go", "related"),
         ("internal/datacoord/meta/index_artifact_reader.go", "related"),
@@ -48,7 +51,7 @@ def test_auto_tier(monkeypatch, changes, tier):
     monkeypatch.setenv("PULL_BASE_SHA", "abcdef")
 
     def diff(cmd, **kwargs):
-        assert "abcdef...HEAD" in cmd
+        assert "abcdef...HEAD" in cmd and "--no-renames" in cmd
         return changes + "\0"
 
     monkeypatch.setattr(subprocess, "check_output", diff)
@@ -80,3 +83,61 @@ def test_inventory(tier, count):
     for bad in [events[:-1], events + events[:1], events + [json.dumps({"Action": "skip", "Test": selected[0]})]]:
         with pytest.raises(ValueError):
             check(bad, names, tier)
+
+
+@pytest.mark.parametrize("action", ["delete", "rename", "move", "unrelated"])
+def test_ciloop_merge_base(tmp_path, monkeypatch, action):
+    def git(*args):
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                *args,
+            ],
+            cwd=tmp_path,
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    path = tmp_path / "internal/core/src/segcore/InsertRecord.h"
+    path.parent.mkdir(parents=True)
+    path.write_text("int value;")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    if action == "delete":
+        path.unlink()
+    elif action == "unrelated":
+        (tmp_path / "README.md").write_text("docs")
+    else:
+        path.rename(path.with_name("OffsetMap.h") if action == "rename" else tmp_path / "moved.h")
+    git("add", "-A")
+    git("commit", "-qm", action)
+    monkeypatch.setitem(runner["auto_tier"].__globals__, "ROOT", tmp_path)
+    monkeypatch.delenv("PULL_BASE_SHA", raising=False)
+    monkeypatch.setenv("MCI_RUNNER_SOURCE", "jenkins-shared-library")
+    assert runner["auto_tier"]() == "related"
+    marker = tmp_path / ".ciloop_base_commit"
+    marker.write_text("invalid")
+    assert runner["auto_tier"]() == "related"
+    marker.write_text(base + "\n")
+    assert runner["auto_tier"]() == ("basic" if action == "unrelated" else "related")
+
+
+@pytest.mark.parametrize("tier", ["basic", "related", "full"])
+def test_direct_runner_plan(tier):
+    output = subprocess.check_output([sys.executable, runner["__file__"], "--plan", tier], text=True)
+    plan = json.loads(output)
+    assert plan["tier"] == tier
+    suites = {name.split("/")[0] for name in runner["INVENTORY"].read_text().splitlines()}
+    assert set(plan["excluded"]) == suites - set(plan["cases"])
+    assert len(plan["excluded"]) == {"basic": 4, "related": 1, "full": 0}[tier]
+    events = [json.dumps({"Test": n, "Action": a}) for n in plan["cases"] for a in ("run", "pass")]
+    runner["check_events"](events, runner["INVENTORY"].read_text().splitlines(), tier)

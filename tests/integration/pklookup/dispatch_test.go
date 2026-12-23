@@ -19,14 +19,12 @@ package pklookup
 import (
 	"context"
 	"fmt"
+	"google.golang.org/protobuf/proto"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
-
-	"github.com/stretchr/testify/suite"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -41,10 +39,7 @@ import (
 	"github.com/milvus-io/milvus/tests/integration"
 	"github.com/milvus-io/milvus/tests/integration/cluster"
 	"github.com/milvus-io/milvus/tests/integration/cluster/process"
-	fixture "github.com/milvus-io/milvus/tests/integration/failpoint"
 )
-
-func TestMain(m *testing.M) { os.Exit(fixture.Run(m)) }
 
 type dispatchSuite struct {
 	integration.MiniClusterSuite
@@ -64,15 +59,15 @@ type (
 	restartSuite  struct{ dispatchSuite }
 )
 
-func TestPKLookupBasic(t *testing.T) { suite.Run(t, new(basicSuite)) }
+func TestPKLookupBasic(t *testing.T) { runSuite(t, new(basicSuite)) }
 
-func TestPKLookupRead(t *testing.T) { suite.Run(t, new(readSuite)) }
+func TestPKLookupRead(t *testing.T) { runSuite(t, new(readSuite)) }
 
-func TestPKLookupRecovery(t *testing.T) { suite.Run(t, new(recoverySuite)) }
+func TestPKLookupRecovery(t *testing.T) { runSuite(t, new(recoverySuite)) }
 
-func TestPKLookupPipeline(t *testing.T) { suite.Run(t, new(pipelineSuite)) }
+func TestPKLookupPipeline(t *testing.T) { runSuite(t, new(pipelineSuite)) }
 
-func TestPKLookupRestart(t *testing.T) { suite.Run(t, new(restartSuite)) }
+func TestPKLookupRestart(t *testing.T) { runSuite(t, new(restartSuite)) }
 
 func (s *dispatchSuite) SetupSuite() {
 	s.root = s.T().TempDir()

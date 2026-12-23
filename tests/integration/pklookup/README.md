@@ -163,7 +163,11 @@ same-segment comparison.
   an empty result and a rejected manifest commit. Redispatch must advance the
   version on the same build. A retrieved result should survive worker loss.
   `TestTerminalFailure` distinguishes sort replacement under `either` from
-  fallback on the original unsorted segment under `pk_indexed`.
+  fallback on the original unsorted segment under `pk_indexed`. Under `either`,
+  require the sorted replacement to take over the live QueryView before reload.
+  Check its native reader, full rows, predicates and filtered search on both
+  sides of reload. Verify column ranges, data objects, PK stats, Bloom filter
+  and the manifest index inventory on the replacement as well.
 - `TestVersionReplay` deletes two keys and reinserts one, then verifies
   visibility across QueryNode and StreamingNode restarts. After killing the
   old StreamingNode, verify a new write on the same shard, a native growing
@@ -221,7 +225,17 @@ worker, loading or fixture paths select `related`, including worker recovery.
 This also covers post-flush scheduling, the growing offset map, the V3
 manifest writer, segment index summary, manifest storage API and packed
 index bindings.
+The selector checks both sides of a rename, including moves out of these paths.
 An unavailable base also selects `related`. Other changes select `basic`.
+
+Jenkins CILoop runs Go packages directly. When `MCI_RUNNER_SOURCE` is
+`jenkins-shared-library`, the package uses the same Python selector and
+inventory. It uses the PR merge base from `.ciloop_base_commit` when
+`PULL_BASE_SHA` is unset. Each shard verifies the successful completion of
+all selected methods and subtests in its top-level Go test group. Excluded
+suites report a top-level skip. Test discovery and fully excluded groups
+do not build a failpoint binary.
+
 The upstream nightly workflow selects `full` at 18:17 UTC. To reproduce a
 specific tier, pass it explicitly.
 

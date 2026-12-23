@@ -18,6 +18,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,8 @@ RELATED = (
     "internal/datanode/compactor/compactor_common",
     "internal/datanode/index/",
     "internal/datanode/index_services",
+    "internal/datanode/services.go",
+    "tests/integration/failpoint/",
     "internal/querynodev2/qnview/",
     "internal/querynodev2/segments/segment_loader",
     "tests/integration/pklookup/",
@@ -80,24 +83,31 @@ def select_tier(paths):
 
 def auto_tier():
     # No fetch in builders. Use the whole PR when a base ref is available.
-    base = os.getenv("PULL_BASE_SHA") or "origin/" + os.getenv(
-        "GITHUB_BASE_REF", "master"
-    )
+    base = os.getenv("PULL_BASE_SHA")
+    if not base and os.getenv("MCI_RUNNER_SOURCE") == "jenkins-shared-library":
+        # CILoop removes its temporary target ref after persisting the merge base.
+        try:
+            base = (ROOT / ".ciloop_base_commit").read_text().strip()
+        except (OSError, UnicodeError):
+            return "related"
+        if not re.fullmatch("[a-fA-F0-9]{40}", base):
+            return "related"
+    base = base or "origin/" + os.getenv("GITHUB_BASE_REF", "master")
     try:
         diff = subprocess.check_output(
-            ["git", "diff", "--name-only", "-z", f"{base}...HEAD", "--"],
+            ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD", "--"],
             cwd=ROOT,
             text=True,
             stderr=subprocess.PIPE,
         )
     except (OSError, subprocess.CalledProcessError):
         # A PR-only ref or source archive cannot prove a change is unrelated.
-        print("PK lookup: base diff unavailable, selecting related")
+        print("PK lookup: base diff unavailable, selecting related", file=sys.stderr)
         return "related"
     return select_tier(diff.split("\0"))
 
 
-def check_events(lines, names, tier):
+def required_cases(names, tier):
     suites = tuple("TestPKLookup" + name + "/" for name in TIERS[tier])
     required = [name for name in names if not suites or name.startswith(suites)]
     if not required or len(set(required)) != len(required):
@@ -106,6 +116,11 @@ def check_events(lines, names, tier):
     for name in required:
         parts = name.split("/")
         expected.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    return required, expected
+
+
+def check_events(lines, names, tier):
+    required, expected = required_cases(names, tier)
     events = {"run": Counter(), "pass": Counter()}
     for line in lines:
         event = json.loads(line)
@@ -130,6 +145,13 @@ def check_events(lines, names, tier):
 def main(gotestsum, tier):
     if tier == "auto":
         tier = auto_tier()
+    if gotestsum == "--plan":
+        # Direct package runners do not expose the gotestsum JSON file.
+        names = INVENTORY.read_text().splitlines()
+        _, expected = required_cases(names, tier)
+        excluded = {name.split("/")[0] for name in names} - expected
+        print(json.dumps({"tier": tier, "cases": sorted(expected), "excluded": sorted(excluded)}))
+        return
     print(f"PK lookup integration tier: {tier}", flush=True)
     suites = TIERS[tier]
     pattern = "^TestPKLookup(" + "|".join(suites) + ")$" if suites else "."
