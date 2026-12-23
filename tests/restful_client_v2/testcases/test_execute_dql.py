@@ -76,11 +76,13 @@ def int64_value(value):
     return value
 
 
-def assert_hits(result, first_id, offsets, topks, scores, *, as_json=None):
+def assert_hits(result, first_id, offsets, topks, scores, *, pk_field="id", as_json=None):
     """Check group sizes, row identities, projection source and IP scores in wire order."""
     assert result["topks"] == topks
     hits = result["data"]
-    for field, start in (("id", first_id), ("marker", FIRST_MARKER[first_id])):
+    for hit in hits:
+        assert set(hit) == {pk_field, "marker", "distance"}, hit
+    for field, start in ((pk_field, first_id), ("marker", FIRST_MARKER[first_id])):
         expected = [start + i for i in offsets]
         if as_json is not None:
             values = [hit[field] for hit in hits]
@@ -91,9 +93,9 @@ def assert_hits(result, first_id, offsets, topks, scores, *, as_json=None):
     assert [hit["distance"] for hit in hits] == pytest.approx(scores)
 
 
-def assert_two_vector_hits(item, first_id):
+def assert_two_vector_hits(item, first_id, *, pk_field="id"):
     # The two orthogonal queries must rank the two rows in opposite order.
-    assert_hits(item["search"], first_id, [0, 1, 1, 0], [2, 2], [1, 0, 1, 0])
+    assert_hits(item["search"], first_id, [0, 1, 1, 0], [2, 2], [1, 0, 1, 0], pk_field=pk_field)
 
 
 def assert_empty_search(result, nq):
@@ -115,7 +117,7 @@ def register_collection_cleanup(request, client, name, db_name="default"):
     request.addfinalizer(drop_if_created)
 
 
-def create_search_target(request, endpoint, token, db_name, collection, pk):
+def create_search_target(request, endpoint, token, db_name, collection, pk, *, pk_field="id"):
     collections = CollectionClient(endpoint, token)
     vectors = VectorClient(endpoint, token)
     register_collection_cleanup(request, collections, collection, db_name)
@@ -125,7 +127,7 @@ def create_search_target(request, endpoint, token, db_name, collection, pk):
             "schema": {
                 "autoId": False,
                 "fields": [
-                    {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
+                    {"fieldName": pk_field, "dataType": "Int64", "isPrimary": True},
                     {"fieldName": "marker", "dataType": "Int64"},
                     {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "2"}},
                 ],
@@ -139,8 +141,8 @@ def create_search_target(request, endpoint, token, db_name, collection, pk):
         {
             "collectionName": collection,
             "data": [
-                {"id": pk, "marker": FIRST_MARKER[pk], "vector": [1.0, 0.0]},
-                {"id": pk + 1, "marker": FIRST_MARKER[pk] + 1, "vector": [0.0, 1.0]},
+                {pk_field: pk, "marker": FIRST_MARKER[pk], "vector": [1.0, 0.0]},
+                {pk_field: pk + 1, "marker": FIRST_MARKER[pk] + 1, "vector": [0.0, 1.0]},
             ],
         },
         db_name=db_name,
@@ -177,7 +179,7 @@ def search_targets(endpoint, token, request, default_targets):
         assert result["code"] == 0, result
 
     request.addfinalizer(drop_database)
-    create_search_target(request, endpoint, token, db, shared, 41)
+    create_search_target(request, endpoint, token, db, shared, 41, pk_field="doc_id")
     for db_name in ("default", db):
         rsp = aliases.create_alias({"dbName": db_name, "collectionName": shared, "aliasName": alias})
         assert rsp["code"] == 0, rsp
@@ -245,16 +247,17 @@ class TestExecuteDQL:
     def test_database_precedence(self, endpoint, token, search_targets):
         """Resolve each search against the correct database.
         1. Mix explicit, empty and omitted dbName values with conflicting body and header defaults.
-        2. Check the precedence of item, batch, header and default database using distinct hits.
+        2. Verify item, batch, header and default database precedence by primary key name and hit values.
         """
         db, shared, _, alias = search_targets
         queries = [search_request(alias), search_request(shared, dbName="default"), search_request(alias, dbName="")]
         for options, header_db in (({}, db), ({"dbName": db}, "default")):
             results = run_batch(endpoint, token, queries, options=options, **{"DB-Name": header_db})
-            for item, first_id in zip(results, [41, BASE_ID, 41], strict=True):
-                assert_two_vector_hits(item, first_id)
+            expected = [(41, "doc_id"), (BASE_ID, "id"), (41, "doc_id")]
+            for item, (first_id, pk_field) in zip(results, expected, strict=True):
+                assert_two_vector_hits(item, first_id, pk_field=pk_field)
         explicit = run_batch(endpoint, token, [search_request(alias, dbName=db)], **{"DB-Name": f"{db}_missing"})
-        assert_two_vector_hits(explicit[0], 41)
+        assert_two_vector_hits(explicit[0], 41, pk_field="doc_id")
         default = run_batch(endpoint, token, [search_request(alias)])
         assert_two_vector_hits(default[0], BASE_ID)
 
@@ -789,12 +792,15 @@ class TestExecuteDQLRBAC:
             assert_two_vector_hits(results[0], BASE_ID)
             assert_hits(results[1]["search"], BASE_ID, [0, 1], [1, 1], [1, 1])
 
-        for denied, first_id in ((search_request(other), 21), (search_request(shared, dbName=db), 41)):
+        for denied, first_id, pk_field in (
+            (search_request(other), 21, "id"),
+            (search_request(shared, dbName=db), 41, "doc_id"),
+        ):
             # The same credentials must still be denied after a privileged caller warms the target.
             for position in (1, 0, 2):
                 if position == 0:
                     warm = run_batch(endpoint, token, [denied])
-                    assert_two_vector_hits(warm[0], first_id)
+                    assert_two_vector_hits(warm[0], first_id, pk_field=pk_field)
                 check_denied_item(denied, position)
 
             # Dimension validation needs the collection schema. Check privileges first.

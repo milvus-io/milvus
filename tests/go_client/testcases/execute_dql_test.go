@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -31,6 +32,17 @@ import (
 	"github.com/milvus-io/milvus/tests/go_client/common"
 	hp "github.com/milvus-io/milvus/tests/go_client/testcases/helper"
 )
+
+// ListRunningRequests can succeed with partial results when a proxy fails.
+func requireCompleteExecuteDQLList(t require.TestingT, list *milvuspb.ListRunningRequestsResponse, err error) {
+	require.NoError(t, merr.CheckRPCCall(list, err))
+	require.NotEmpty(t, list.GetNodeResults())
+	for _, node := range list.GetNodeResults() {
+		require.False(t, node.GetUnimplemented(), "proxy %d does not support listing requests", node.GetNodeId())
+		require.NotNil(t, node.GetStatus(), "missing status from proxy %d", node.GetNodeId())
+		require.NoError(t, merr.Error(node.GetStatus()), "proxy %d", node.GetNodeId())
+	}
+}
 
 // TestExecuteDQLListAndCancel uses a WAL barrier for gRPC and a collection's
 // rate limit for REST, so neither case depends on a search happening to be slow.
@@ -156,11 +168,7 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 				default:
 				}
 				list, callErr := service.ListRunningRequests(ctx, listRequest)
-				require.NoError(t, merr.CheckRPCCall(list, callErr))
-				for _, node := range list.GetNodeResults() {
-					require.NoError(t, merr.Error(node.GetStatus()))
-					require.False(t, node.GetUnimplemented())
-				}
+				requireCompleteExecuteDQLList(t, list, callErr)
 				requests := selectBatch(list)
 				if len(requests) == 0 {
 					time.Sleep(20 * time.Millisecond)
@@ -209,9 +217,10 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the canceled batch did not return")
 			}
-			require.Eventually(t, func() bool {
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				list, callErr := service.ListRunningRequests(ctx, &milvuspb.ListRunningRequestsRequest{User: listRequest.User})
-				return merr.CheckRPCCall(list, callErr) == nil && len(selectBatch(list)) == 0
+				requireCompleteExecuteDQLList(c, list, callErr)
+				require.Empty(c, selectBatch(list))
 			}, 5*time.Second, 20*time.Millisecond)
 			again, err := service.CancelRequests(ctx, &milvuspb.CancelRequestsRequest{RequestIds: []string{batch.GetRequestId()}})
 			require.NoError(t, merr.CheckRPCCall(again, err))
