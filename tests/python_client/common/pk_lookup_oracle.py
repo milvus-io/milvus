@@ -96,11 +96,13 @@ def assert_filtered_search(client, name, expr, expected, probe, *, top_k=None):
     # Compare ordered scores independently of the returned IDs. Any subset
     # tied at the cutoff is valid, but repeated keys and farther hits are not.
     assert [distances[row["id"]] for row in actual] == nearest
+    scores = [hit["distance"] for hit in hits]
+    assert scores == sorted(scores), scores
     assert_rows(actual, {row["id"]: expected[row["id"]] for row in actual})
 
 
-def assert_version(client, name, row, *, visible):
-    for field in ("row_token", "color"):
+def assert_version(client, name, row, *, visible, fields=("row_token", "color")):
+    for field in fields:
         expr = f"id == {json.dumps(row['id'])} and {field} == {json.dumps(row[field])}"
         expected = {row["id"]: row} if visible else {}
         assert_rows(client.query(name, filter=expr, output_fields=["*"]), expected)

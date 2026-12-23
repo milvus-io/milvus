@@ -39,7 +39,7 @@ class RetryableRpcError(grpc.RpcError):
         return "transient unavailable"
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 class TestWaitForCompactionCompleted:
     def test_noop_id_completes_without_rpc(self):
         rpc_called = False
@@ -186,7 +186,7 @@ class TestWaitForCompactionCompleted:
             )
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 class TestGetCompactionStateInfo:
     def test_maps_all_counts_and_propagates_context(self):
         response = milvus_types.GetCompactionStateResponse(
@@ -441,7 +441,7 @@ class TestGetCompactionStateInfo:
             get_compaction_state_info(SimpleNamespace(_stub=Stub()), compact_id=42, timeout=0.1)
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 class TestWaitForCompactionEligibleSegments:
     def test_bounds_rpc_and_rejects_late_stable_snapshot(self, monkeypatch):
         clock = FakeClock()
@@ -643,7 +643,7 @@ class TestWaitForCompactionEligibleSegments:
             assert client.reconnect_timeouts == []
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 @pytest.mark.parametrize("helper", ["segments", "query"])
 @pytest.mark.parametrize("handshake", ["recovers", "exhausts-deadline", "permanent-error"])
 def test_helpers_handle_real_sdk_reconnect_handshake(monkeypatch, helper, handshake):
@@ -821,7 +821,7 @@ class LoadedTopologyClient:
         return [0, 1]
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 class TestReloadCompactionOutputs:
     def test_waits_for_exact_loaded_outputs_before_reading_pks(self, monkeypatch):
         clock = FakeClock()
@@ -936,7 +936,7 @@ class TestReloadCompactionOutputs:
         assert not client.queried
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 @pytest.mark.parametrize("progress", [50, 100])
 def test_reload_real_sdk_load_does_not_restart_deadline(monkeypatch, progress):
     clock = FakeClock()
@@ -969,7 +969,7 @@ def test_reload_real_sdk_load_does_not_restart_deadline(monkeypatch, progress):
     assert not client.queried
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 def test_reload_real_sdk_progress_polls_use_remaining_budget(monkeypatch):
     clock = FakeClock()
     client = LoadedTopologyClient([[(3, [10])]])
@@ -995,7 +995,7 @@ def test_reload_real_sdk_progress_polls_use_remaining_budget(monkeypatch):
     ]
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 @pytest.mark.parametrize("operation", ["ReleaseCollection", "LoadCollection", "GetLoadingProgress"])
 def test_reload_transient_rpc_is_single_attempt(monkeypatch, operation):
     client = LoadedTopologyClient([[(3, [10])]])
@@ -1012,7 +1012,7 @@ def test_reload_transient_rpc_is_single_attempt(monkeypatch, operation):
     assert not client.queried
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 class TestCompactionWorkload:
     @pytest.mark.parametrize("observe_executing", [True, False])
     def test_completion_after_valid_overlap_is_not_a_failure(self, observe_executing):
@@ -1150,7 +1150,7 @@ class TestCompactionWorkload:
         assert finished.is_set()
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 def test_orm_waits_for_stable_pk_ready_inputs_with_call_context(monkeypatch):
     from base.collection_wrapper import ApiCollectionWrapper
 
@@ -1158,6 +1158,8 @@ def test_orm_waits_for_stable_pk_ready_inputs_with_call_context(monkeypatch):
     calls = []
     # A pending unsorted source is replaced by a sorted one. Observe the
     # replacement twice before returning the new topology.
+    monkeypatch.setattr(compaction_utils, "management_get", lambda *a, **kw: pytest.fail("unexpected HTTP request"))
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "either")
     monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", lambda collection_id, timeout: set())
     snapshots = iter([[(1, True), (2, False)], [(1, True), (3, True)], [(1, True), (3, True)]])
 
@@ -1191,7 +1193,7 @@ def test_orm_waits_for_stable_pk_ready_inputs_with_call_context(monkeypatch):
     assert calls == [10, 9, 8]
 
 
-@pytest.mark.tags(CaseLabel.L0)
+@pytest.mark.tags(CaseLabel.L0, "CompactionIntegrityUnit")
 @pytest.mark.parametrize(
     "topology",
     [

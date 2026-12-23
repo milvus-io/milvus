@@ -2463,7 +2463,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                     minimum_rows=minimum,
                     require_pk_manifest=True,
                 )
-                for key in ("segment_rows", "index_id", "data_files", "lob_files", "index_files"):
+                for key in ("segment_rows", "segment_layout", "index_id", "data_files", "lob_files", "index_files"):
                     assert previous[key] == evidence[key], key
             # The vector inventory is mandatory. Catalog-backed system indexes
             # can legitimately have no files in a packed manifest.

@@ -1820,6 +1820,9 @@ def _owned_pk_files(store, bucket, base, manifest, segment, pk, index_root, coll
     entry = entries[0]
     assert (int(entry["index_id"]), int(entry["field_id"]), entry["index_type"]) == (-pk, pk, "STL_SORT"), entry
     assert int(entry["num_rows"]) == segment["num_of_rows"]
+    if required:
+        # Only fresh V3 targets captured with manifest publication enabled require this layout.
+        assert int(entry["index_store_path_version"]) == 2, f"expected segment-rooted PK index: {entry}"
     keys = _index_objects(base, entry, segment, index_root, collection_id)
     sizes = [store.stat_object(bucket, key).size for key in keys]
     assert all(size > 0 for size in sizes) and sum(sizes) == int(entry["serialized_size"]), entry
@@ -1865,6 +1868,11 @@ def inspect_snapshot_ownership(
         "index_id": int(definition["indexID"]),
         "segment_ids": [],
         "segment_rows": {s["segment_id"]: s["num_of_rows"] for s in segments if s["num_of_rows"] > 0},
+        "segment_layout": {
+            s["segment_id"]: (s["partition_id"], s["storage_version"], s["is_sorted"])
+            for s in segments
+            if s["num_of_rows"] > 0
+        },
         "metadata_files": set(captured),
         "data_files": set(),
         "lob_files": set(),
@@ -1954,7 +1962,7 @@ def inspect_snapshot_ownership(
     return found
 
 
-def _snapshot_segment_rows(segments, expected, view):
+def _snapshot_segment_rows(segments, expected, layout, view):
     """A nonempty sealed segment has immutable physical rows across handoff."""
     rows = {}
     for segment in segments:
@@ -1966,6 +1974,12 @@ def _snapshot_segment_rows(segments, expected, view):
             assert segment.num_rows == expected[sid], (
                 f"FN-17 {view} row mismatch for segment {sid}: snapshot={expected[sid]}, observed={segment.num_rows}"
             )
+            observed = (segment.partition_id, segment.storage_version, segment.is_sorted)
+            assert observed == layout[sid], f"FN-17 {view} layout mismatch for {sid}: {observed} != {layout[sid]}"
+            if view == "QueryView":
+                assert segment.state_name == "Sealed" and segment.node_ids, f"FN-17 unplaced or unsealed: {segment}"
+            else:
+                assert segment.state_name == "Flushed", segment
         rows[sid] = segment.num_rows
     return rows
 
@@ -1974,6 +1988,8 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
     """Correlate a captured target manifest with the serving segments."""
     eligible = set(evidence["eligible_segments"])
     expected = evidence["segment_rows"]
+    layout = evidence["segment_layout"]
+    assert layout.keys() == expected.keys() and all(version == 3 for _, version, _ in layout.values()), layout
     assert eligible and eligible <= expected.keys()
     assert sum(expected.values()) == num_rows, expected
     # Import can finish with a sorted L1 before its system index is scheduled.
@@ -1987,12 +2003,12 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
     persisted, serving, readiness = {}, {}, {}
     while (remaining := deadline - time.monotonic()) > 0:
         segments = client.list_segments(name, states=[SegmentState.Flushed], timeout=min(30, remaining))
-        persisted = _snapshot_segment_rows(segments, expected, "DataCoord")
+        persisted = _snapshot_segment_rows(segments, expected, layout, "DataCoord")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             continue
         observed = client.list_loaded_segments(name, timeout=min(30, remaining))
-        serving = _snapshot_segment_rows(observed, expected, "QueryView")
+        serving = _snapshot_segment_rows(observed, expected, layout, "QueryView")
         if strict:
             readiness = strict_pk_snapshot(collection_id, expected, deadline)
         if time.monotonic() >= deadline:

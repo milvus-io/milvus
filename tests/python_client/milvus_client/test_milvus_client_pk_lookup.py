@@ -280,9 +280,16 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         client.insert(name, [fresh])
         client.upsert(name, [changed])
         expected = [dict(rows[0], extra=7), changed, dict(rows[2], extra=7), fresh]
-        assert_visible(client, name, expected, affected=[fresh["id"], changed["id"]])
-        assert_version(client, name, rows[1], visible=False)
+
+        def check_replacement():
+            assert_visible(client, name, expected, affected=[fresh["id"], changed["id"]])
+            assert_version(client, name, rows[1], visible=False)
+            for row in expected:
+                assert_version(client, name, row, visible=True, fields=("extra",))
+            for old in rows:
+                assert_version(client, name, old, visible=False, fields=("extra",))
+
+        check_replacement()
         client.flush(name)
         reload_collection(client, name)
-        assert_visible(client, name, expected, affected=[fresh["id"], changed["id"]])
-        assert_version(client, name, rows[1], visible=False)
+        check_replacement()

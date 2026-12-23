@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from common import compaction_utils
 from milvus_client import test_milvus_client_data_integrity as integrity
 from pymilvus import CompactionTaskState, CompactionType, MilvusClient, MilvusException, SegmentState
 from pymilvus.client.types import Plan, SegmentInfo
@@ -1571,9 +1572,9 @@ def test_v2_ddl_workload_validates_each_stage_and_restores_bump_config(monkeypat
     ],
 )
 def test_active_pk_policy(monkeypatch, policy, ordered, ready, expected):
-    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: policy)
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: policy)
     snapshot = Mock(return_value={20: ready, 21: True})
-    monkeypatch.setattr(integrity, "pk_lookup_snapshot", snapshot)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
     if ready is None and (policy == "pk_indexed" or (policy == "either" and not ordered)):
         with pytest.raises(AssertionError, match="BLOCKED"):
             integrity._active_pk_ready({20: {"is_sorted": ordered}}, 1, policy, 3)
@@ -1584,7 +1585,7 @@ def test_active_pk_policy(monkeypatch, policy, ordered, ready, expected):
 
 
 def test_pk_checkpoint_restarts_on_regression_and_replacement(monkeypatch):
-    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: "either")
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "either")
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "either")
     monkeypatch.setattr(integrity.time, "sleep", lambda _: None)
     client = Mock()
@@ -1596,7 +1597,7 @@ def test_pk_checkpoint_restarts_on_regression_and_replacement(monkeypatch):
         method.side_effect = [[SegmentInfo(sid, 1, "c", 10, False, state, 1, 3)] for sid in ids]
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     snapshot = Mock(side_effect=[{20: True}, {20: True}, {20: False}, {20: True}] + [{21: True}] * 3)
-    monkeypatch.setattr(integrity, "pk_lookup_snapshot", snapshot)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
     checkpoint = integrity._wait_for_compaction_integrity_checkpoint(client, "c", 10, {}, transition_policy="stable")
     assert snapshot.call_count == len(ids)
     assert checkpoint["active"][21]["pk_lookup_ready"] is True
@@ -1615,7 +1616,7 @@ def test_pk_indexed_rejects_weaker_gate(monkeypatch, actual):
     }
     get = Mock(return_value=response)
     monkeypatch.setattr(integrity.requests, "get", get)
-    monkeypatch.setattr(integrity, "pk_lookup_snapshot", Mock(return_value={20: True}))
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", Mock(return_value={20: True}))
     with pytest.raises(AssertionError, match="MixCoord"):
         integrity._active_pk_ready({20: {"is_sorted": True}}, 1, "pk_indexed", 3)
     assert get.call_args.args == ("http://coord:9091/management/config/get",)
@@ -1630,14 +1631,14 @@ def test_pk_indexed_rejects_weaker_gate(monkeypatch, actual):
     ],
 )
 def test_pk_policy_unavailable(monkeypatch, error):
-    monkeypatch.setattr(integrity, "pk_ready_policy", Mock(side_effect=error))
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", Mock(side_effect=error))
     with pytest.raises(pytest.fail.Exception, match="BLOCKED"):
         integrity._active_pk_ready({20: {"is_sorted": True}}, 1, "pk_indexed", 3)
 
 
 def test_pk_policy_waits_for_new_segment(monkeypatch):
-    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: "pk_indexed")
-    monkeypatch.setattr(integrity, "pk_lookup_snapshot", Mock(return_value={21: True}))
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "pk_indexed")
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", Mock(return_value={21: True}))
     assert not integrity._active_pk_ready({20: {"is_sorted": True}}, 1, "pk_indexed", 3)
 
 
@@ -1701,7 +1702,7 @@ def test_unsorted_either_requires_actual_lookup_policy(monkeypatch, mode, compac
 
     monkeypatch.setattr(integrity.requests, "get", read_config)
     snapshot = Mock(return_value={10: True})
-    monkeypatch.setattr(integrity, "pk_lookup_snapshot", snapshot)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
     if ready:
         assert integrity._active_pk_ready({10: {"is_sorted": False}}, 1, "either", 3)
         snapshot.assert_called_once()
@@ -1739,8 +1740,8 @@ def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
     assert signature({"active": active, "serving": aligned}) != signature({"active": active, "serving": serving})
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
-    monkeypatch.setattr(integrity, "pk_ready_policy", lambda timeout: "pk_indexed")
-    monkeypatch.setattr(integrity, "pk_lookup_snapshot", lambda cid, timeout: {20: True, 21: True})
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "pk_indexed")
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", lambda cid, timeout: {20: True, 21: True})
     clock = [0]
     monkeypatch.setattr(
         integrity,
@@ -1761,3 +1762,34 @@ def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
             require_exact_segment_rows=exact,
             timeout=8,
         )
+
+
+@pytest.mark.parametrize("policy", ["either", "pk_indexed"])
+@pytest.mark.parametrize("change", ["weakened", "late_gate", "late_policy"])
+def test_active_pk_rejects_stale_positive_sample(monkeypatch, policy, change):
+    now = [0.0]
+    monkeypatch.setattr(compaction_utils.time, "monotonic", lambda: now[0])
+
+    def read_policy(timeout):
+        if now[0] == 0:
+            now[0] += 1
+            return policy
+        assert timeout == 2
+        if change == "late_policy":
+            now[0] += timeout
+        return "none" if change == "weakened" else policy
+
+    def snapshot(collection_id, timeout):
+        assert timeout == 4
+        now[0] += timeout if change == "late_gate" else 2
+        return {20: True}
+
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", read_policy)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
+    active = {20: {"is_sorted": policy == "pk_indexed"}}
+    if change == "weakened":
+        with pytest.raises(AssertionError, match="MixCoord reports none"):
+            integrity._active_pk_ready(active, 1, policy, 5)
+    else:
+        assert not integrity._active_pk_ready(active, 1, policy, 5)
+    assert active[20].get("pk_lookup_ready") is not True

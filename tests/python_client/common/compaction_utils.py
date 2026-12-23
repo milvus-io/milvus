@@ -93,6 +93,8 @@ def imported_mix_outputs(before, groups, plans):
         for plan in pending:
             sources, targets = set(plan.sources), set(plan.targets)
             assert sources and targets, plan
+            assert len(sources) == len(plan.sources), f"duplicate Mix source: {plan}"
+            assert len(targets) == len(plan.targets), f"duplicate Mix target: {plan}"
             if not sources <= active.keys():
                 deferred.append(plan)
                 continue
@@ -496,7 +498,7 @@ def pk_lookup_snapshot(collection_id, timeout):
     }
 
 
-def strict_pk_snapshot(collection_id, segment_ids, deadline):
+def strict_pk_snapshot(collection_id, segment_ids, deadline, expected_policy="pk_indexed"):
     """Bracket a positive DataCoord sample with the refreshable MixCoord policy."""
 
     def check_policy():
@@ -504,7 +506,7 @@ def strict_pk_snapshot(collection_id, segment_ids, deadline):
         if remaining <= 0:
             return False
         policy = pk_ready_policy(min(10, remaining))
-        assert policy == "pk_indexed", f"expected pk_indexed, MixCoord reports {policy}"
+        assert policy == expected_policy, f"expected {expected_policy}, MixCoord reports {policy}"
         return time.monotonic() < deadline
 
     if not check_policy():
@@ -513,8 +515,10 @@ def strict_pk_snapshot(collection_id, segment_ids, deadline):
     if remaining <= 0:
         return {}
     ready = pk_lookup_snapshot(collection_id, min(10, remaining))
+    if time.monotonic() >= deadline:
+        return {}
     malformed = [sid for sid in segment_ids if sid in ready and not isinstance(ready[sid], bool)]
-    assert not malformed, f"missing DataCoord PK readiness for {malformed}"
+    assert not malformed, f"BLOCKED missing DataCoord PK readiness for {malformed}"
     if all(ready.get(sid) is True for sid in segment_ids) and not check_policy():
         return {}
     return ready
@@ -632,7 +636,15 @@ def _wait_for_segments(
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
-                    pending_pk -= _pk_ready_segment_ids(latest_segments[0].collection_id, remaining)
+                    ready = _pk_ready_segment_ids(latest_segments[0].collection_id, remaining)
+                    if pending_pk <= ready:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        if pk_ready_policy(remaining) == policy:
+                            pending_pk.clear()
+                    else:
+                        pending_pk -= ready
                 all_segments_eligible = not pending_pk
             if all_segments_eligible and required_indexes:
                 remaining = deadline - time.monotonic()

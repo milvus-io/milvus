@@ -241,7 +241,7 @@ def test_mix_rechecks_policy_and_shares_deadline(compaction_index_wait, monkeypa
     candidates = _compaction_candidate_response()
     candidates.infos[1].is_sorted = False
     stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: candidates
-    modes = iter(["either", "none", "pk_indexed", "pk_indexed"])
+    modes = iter(["either", "none", "pk_indexed", "pk_indexed", "pk_indexed", "pk_indexed"])
 
     def policy(timeout):
         clock.now += 0.25
@@ -251,7 +251,7 @@ def test_mix_rechecks_policy_and_shares_deadline(compaction_index_wait, monkeypa
     monkeypatch.setattr(compaction_utils, "pk_ready_policy", policy)
     monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
     assert len(wait()) == 3
-    assert [call.args for call in ready.call_args_list] == [(1, 4.75), (1, 2.25), (1, 1.0)]
+    assert [call.args for call in ready.call_args_list] == [(1, 4.75), (1, 3.25), (1, 1.75)]
 
 
 def test_pending_pk_does_not_block_backup(compaction_index_wait, monkeypatch):
@@ -338,6 +338,56 @@ def test_snapshot_config_uses_authenticated_management_request(monkeypatch, stri
     assert get.call_args.kwargs["headers"]["X-Milvus-Admin-Request"] == "true"
 
 
+def _loaded_segment(segment_id, num_rows, **kwargs):
+    return SimpleNamespace(
+        segment_id=segment_id,
+        num_rows=num_rows,
+        partition_id=4,
+        storage_version=3,
+        is_sorted=True,
+        state_name="Sealed",
+        node_ids=[9],
+        **kwargs,
+    )
+
+
+def _persistent(*segments):
+    return [SimpleNamespace(**{**vars(s), "state_name": "Flushed"}) for s in segments]
+
+
+def _evidence(rows, eligible):
+    return {
+        "segment_rows": rows,
+        "segment_layout": {sid: (4, 3, True) for sid in rows},
+        "eligible_segments": eligible,
+        "index_id": 7,
+    }
+
+
+@pytest.mark.parametrize("view", ["DataCoord", "QueryView"])
+@pytest.mark.parametrize(
+    "field,bad", [("partition_id", 7), ("storage_version", 2), ("is_sorted", False), ("state_name", "Growing")]
+)
+def test_snapshot_rejects_inconsistent_physical_segments(view, field, bad):
+    from common.snapshot_import_common import _snapshot_segment_rows
+
+    segment = _loaded_segment(21, 4096)
+    if view == "DataCoord":
+        segment = _persistent(segment)[0]
+    setattr(segment, field, bad)
+    with pytest.raises(AssertionError):
+        _snapshot_segment_rows([segment], {21: 4096}, {21: (4, 3, True)}, view)
+
+
+def test_snapshot_rejects_missing_serving_node():
+    from common.snapshot_import_common import _snapshot_segment_rows
+
+    segment = _loaded_segment(21, 4096)
+    segment.node_ids = []
+    with pytest.raises(AssertionError, match="unplaced"):
+        _snapshot_segment_rows([segment], {21: 4096}, {21: (4, 3, True)}, "QueryView")
+
+
 @pytest.mark.parametrize(
     "bad", [None, "wrong_pk", "wrong_type", "wrong_vector", "pending", "coverage", "failed", "total", "missing_gate"]
 )
@@ -351,14 +401,14 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
     client = Mock()
     client.describe_collection.return_value = {"collection_id": 11, "fields": [{"is_primary": True, "field_id": 102}]}
-    segment = SimpleNamespace(segment_id=21, num_rows=4096, index_id=-102, index_name="STL_SORT")
+    segment = _loaded_segment(21, 4096, index_id=-102, index_name="STL_SORT")
     if bad == "wrong_pk":
         segment.index_id = -100
     if bad == "wrong_type":
         segment.index_name = "INVERTED"
     if bad == "wrong_vector":
         segment.index_id, segment.index_name = 6, "IVF_FLAT"
-    client.list_segments.return_value = [segment]
+    client.list_segments.return_value = _persistent(segment)
     client.list_loaded_segments.side_effect = [[SimpleNamespace(segment_id=20, num_rows=4096)], [segment]]
     client.describe_index.return_value = {
         "field_name": "vec",
@@ -373,7 +423,7 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
         snapshot.wait_for_owned_indexes(
             client,
             "test",
-            {"eligible_segments": [21], "segment_rows": {21: 4096}, "index_id": 7},
+            _evidence({21: 4096}, [21]),
             "vec_index",
             "IVF_FLAT",
             4096,
@@ -400,14 +450,17 @@ def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
     client = Mock()
     client.describe_collection.return_value = {"collection_id": 1, "fields": [{"is_primary": True, "field_id": 100}]}
-    large = SimpleNamespace(segment_id=10, num_rows=3900, index_id=-100, index_name="STL_SORT")
-    small = SimpleNamespace(segment_id=11, num_rows=196, index_id=0)
+    large = _loaded_segment(10, 3900, index_id=-100, index_name="STL_SORT")
+    small = _loaded_segment(11, 196, index_id=0)
     if delay in ("foreign_small", "valid_small"):
         small.index_id, small.index_name = (999, "source_hnsw") if delay == "foreign_small" else (7, "vec_index")
     old = SimpleNamespace(segment_id=9, num_rows=196)
     first = {"small_pk": [large, small], "stale": [large, small, old], "missing_small": [large, old]}
     client.list_loaded_segments.side_effect = [first.get(delay, [large, small]), [large, small]]
-    client.list_segments.side_effect = [[large, old] if delay == "stale_dc" else [large, small], [large, small]]
+    client.list_segments.side_effect = [
+        _persistent(large, old if delay == "stale_dc" else small),
+        _persistent(large, small),
+    ]
     client.describe_index.return_value = {
         "field_name": "vec",
         "index_type": "IVF_FLAT",
@@ -416,7 +469,7 @@ def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
         "total_rows": 4096,
         "indexed_rows": 4096,
     }
-    evidence = {"segment_rows": {10: 3900, 11: 196}, "eligible_segments": [10], "index_id": 7}
+    evidence = _evidence({10: 3900, 11: 196}, [10])
     if delay == "foreign_small":
         with pytest.raises(AssertionError, match="999"):
             snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
@@ -447,13 +500,13 @@ def test_snapshot_rejects_per_segment_row_corruption(monkeypatch, view, counts, 
 
     def segments(rows):
         return [
-            SimpleNamespace(segment_id=10, num_rows=rows[0], index_id=-100, index_name="STL_SORT"),
-            SimpleNamespace(segment_id=11, num_rows=rows[1], index_id=0),
+            _loaded_segment(10, rows[0], index_id=-100, index_name="STL_SORT"),
+            _loaded_segment(11, rows[1], index_id=0),
         ]
 
-    client.list_segments.return_value = segments(counts if view == "DataCoord" else (3900, 196))
+    client.list_segments.return_value = _persistent(*segments(counts if view == "DataCoord" else (3900, 196)))
     client.list_loaded_segments.return_value = segments(counts if view == "QueryView" else (3900, 196))
-    evidence = {"segment_rows": {10: 3900, 11: 196}, "eligible_segments": [10], "index_id": 7}
+    evidence = _evidence({10: 3900, 11: 196}, [10])
     with pytest.raises(AssertionError, match=f"{view} row mismatch"):
         snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
 
@@ -467,6 +520,9 @@ def test_imported_mix_frontier():
     inputs, groups = {1, 2, 3}, [{1}, {2}]
     outputs = compaction_utils.imported_mix_outputs(inputs, groups, [plan([4], [6, 7]), plan([1, 2], [4, 5])])
     assert outputs == ({3, 5, 6, 7}, {1, 2, 4})
+    for duplicate in [plan([1, 1, 2], [4]), plan([1, 2], [4, 4])]:
+        with pytest.raises(AssertionError, match="duplicate Mix"):
+            compaction_utils.imported_mix_outputs(inputs, groups, [duplicate])
     for wrong in [
         plan([1, 2], [4], CompactionType.Level0DeleteCompaction),
         plan([1, 2], [4], state=CompactionTaskState.Failed),
@@ -611,9 +667,10 @@ def test_strict_import_rejects_policy_change(monkeypatch, kind, transition):
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
     client = Mock()
     client.describe_collection.return_value = {"collection_id": 11}
-    segment = SimpleNamespace(segment_id=21, num_rows=4096)
-    client.list_segments.return_value = client.list_loaded_segments.return_value = [segment]
-    evidence = {"eligible_segments": [21], "segment_rows": {21: 4096}, "index_id": 7}
+    segment = _loaded_segment(21, 4096)
+    client.list_segments.return_value = _persistent(segment)
+    client.list_loaded_segments.return_value = [segment]
+    evidence = _evidence({21: 4096}, [21])
     with pytest.raises(AssertionError, match="MixCoord reports none"):
         if kind == "import":
             compaction_utils.wait_for_import_pk_indexes(11, {21})
@@ -703,6 +760,8 @@ def test_snapshot_manifest_mode_from_mixcoord(monkeypatch, value, expected):
         "empty",
         "build_id",
         "index_version",
+        "legacy_v1",
+        "legacy_v0",
     ],
 )
 def test_snapshot_pk_manifest_ownership(fault):
@@ -734,6 +793,13 @@ def test_snapshot_pk_manifest_ownership(fault):
         assert inspect(False) == []
         with pytest.raises(IndexEvidencePending):
             inspect()
+    elif fault in ("legacy_v1", "legacy_v0"):
+        version = int(fault[-1])
+        suffix = "index_v1/3/4/5/17/1" if version else "index_files/17/1/4/5"
+        entry.update(index_store_path_version=version, path="../../../../../" + suffix)
+        with pytest.raises(AssertionError, match="segment-rooted"):
+            inspect()
+        assert inspect(False) == [f"root/{suffix}/a", f"root/{suffix}/b"]
     elif fault is None:
         assert inspect() == [base + "/_index/17/1/a", base + "/_index/17/1/b"]
     else:
@@ -748,3 +814,15 @@ def test_snapshot_pk_manifest_ownership(fault):
             }.get(fault, 0)
         with pytest.raises(AssertionError):
             inspect()
+
+
+def test_pk_search_rejects_reversed_scores_for_equidistant_rows():
+    from common.pk_lookup_oracle import assert_filtered_search
+
+    client = Mock()
+    rows = {i: {"id": i, "vector": [float(i)]} for i in (1, -1)}
+    client.search.return_value = [[{"id": i, "entity": row, "distance": 1.0 + i * 1e-6} for i, row in rows.items()]]
+    with pytest.raises(AssertionError):
+        assert_filtered_search(client, "c", "", rows, [0.0])
+    client.search.return_value[0].reverse()
+    assert_filtered_search(client, "c", "", rows, [0.0])
