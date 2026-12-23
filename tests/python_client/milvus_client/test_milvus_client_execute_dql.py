@@ -242,7 +242,7 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         queries = [
             search(
                 name,
-                data=[[0.23 if i else 0.2, 0.0]],
+                data=[[0.23 if i else 0.8, 0.0]],
                 filter="tag == {parity}",
                 filter_params={"parity": i},
                 output_fields=[field],
@@ -255,7 +255,8 @@ class TestExecuteDQLSealedAndGrowing(TestMilvusClientV2Base):
         a, b = await execute(api, tuple(queries))
         assert ids(a) == [[1000]]
         assert ids(b) == [[1003, 1005]]
-        assert a.result[0][0]["distance"] == 0.0
+        # Without the even filter 0.8 would select 1001. Rounding 0.64 to zero places would give 1.
+        assert a.result[0][0]["distance"] == pytest.approx(0.6)
         # Squared distances 7.6729 and 22.7529 must both round to two decimal places.
         assert [hit["distance"] for hit in b.result[0]] == pytest.approx([7.67, 22.75])
         assert dict(a.result[0][0]["entity"]) == {"tag": 0}
@@ -464,7 +465,7 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         agg = pymilvus.SearchAggregation(
             fields=["tag"],
             size=2,
-            sub_aggregation=pymilvus.SearchAggregation(fields=["id"], size=1, top_hits=pymilvus.TopHits(size=1)),
+            sub_aggregation=pymilvus.SearchAggregation(fields=["id"], size=2, top_hits=pymilvus.TopHits(size=1)),
         )
         vectors = [[0.2, 0.0], [7.3, 0.0]]
         queries = [
@@ -480,26 +481,26 @@ class TestExecuteDQLSealedOnly(TestMilvusClientV2Base):
         assert [hit["distance"] for hit in grouped.result[0]] == pytest.approx([0.04, 3.24, 0.64, 7.84])
 
         buckets = aggregated.unwrap().agg_buckets
-        for vector, group, expected_ids in zip(vectors, buckets, ([1000, 1001], [1007, 1008]), strict=True):
+        # Four nearest rows per query give two parity buckets, each with two distinct IDs.
+        expected_groups = [((1000, 1002), (1001, 1003)), ((1007, 1009), (1008, 1006))]
+        for vector, group, expected in zip(vectors, buckets, expected_groups, strict=True):
             native = clients[0].search(docs, data=[vector], anns_field="v", limit=2, search_aggregation=agg)
             (reference,) = native.agg_buckets
-            for bucket, baseline, pk in zip(group, reference, expected_ids, strict=True):
+            for bucket, baseline, keys in zip(group, reference, expected, strict=True):
                 assert bucket.key == baseline.key
                 (key,) = bucket.key
-                assert (key["field_name"], key["value"]) == ("tag", pk % 2)
-                # Each query retrieves two rows, one of each parity.
-                assert bucket.count == baseline.count == 1
-                (child,) = bucket.sub_groups
-                (expected_child,) = baseline.sub_groups
-                assert child.key == expected_child.key
-                assert child.count == expected_child.count == 1
-                (hit,) = child.hits
-                (expected_hit,) = expected_child.hits
-                (child_key,) = child.key
-                assert (child_key["field_name"], child_key["value"]) == ("id", pk)
-                assert hit.pk == expected_hit.pk == pk
-                distance = (pk - 1000 - float(np.float32(vector[0]))) ** 2
-                assert [hit.score, expected_hit.score] == pytest.approx([distance, distance])
+                assert (key["field_name"], key["value"]) == ("tag", keys[0] % 2)
+                assert bucket.count == baseline.count == 2
+                for child, expected_child, pk in zip(bucket.sub_groups, baseline.sub_groups, keys, strict=True):
+                    assert child.key == expected_child.key
+                    assert child.count == expected_child.count == 1
+                    (hit,) = child.hits
+                    (expected_hit,) = expected_child.hits
+                    (child_key,) = child.key
+                    assert (child_key["field_name"], child_key["value"]) == ("id", pk)
+                    assert hit.pk == expected_hit.pk == pk
+                    distance = (pk - 1000 - float(np.float32(vector[0]))) ** 2
+                    assert [hit.score, expected_hit.score] == pytest.approx([distance, distance])
         assert ids(ranged) == [[1001, 1002]]
         assert [hit["distance"] for hit in ranged.result[0]] == pytest.approx([0.64, 3.24])
         # PyMilvus exposes NQ on the hits even when there are no serialized buckets.

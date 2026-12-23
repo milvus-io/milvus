@@ -1,11 +1,15 @@
 import gzip
 import json
+import time
+from contextlib import closing
+from http.client import HTTPConnection, HTTPSConnection
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 import pytest
 import requests
 from api.milvus import AliasClient, CollectionClient, DatabaseClient, RoleClient, UserClient, VectorClient
 from utils.constant import CaseLabel
-from utils.utils import gen_unique_str
 
 BASE_ID = 2**53 + 1
 # Each collection has two rows. Keep projected INT64 values distinct from every PK
@@ -13,6 +17,11 @@ BASE_ID = 2**53 + 1
 FIRST_MARKER = {BASE_ID: BASE_ID + 100, 21: BASE_ID + 200, 41: BASE_ID + 300}
 TIMEOUT_CODE = 10001
 PRIVILEGE_NOT_PERMITTED = 1401
+
+
+def resource_name(prefix):
+    # Randomized pytest runs can seed every xdist worker's random module identically.
+    return f"{prefix}_{uuid4().hex[:16]}"
 
 
 def search_request(collection, **fields):
@@ -142,8 +151,8 @@ def create_search_target(request, endpoint, token, db_name, collection, pk):
 
 @pytest.fixture(scope="class")
 def default_targets(endpoint, token, request):
-    shared = gen_unique_str("execute_dql_shared")
-    other = gen_unique_str("execute_dql_other")
+    shared = resource_name("execute_dql_shared")
+    other = resource_name("execute_dql_other")
     create_search_target(request, endpoint, token, "default", shared, BASE_ID)
     create_search_target(request, endpoint, token, "default", other, 21)
     return shared, other
@@ -152,8 +161,8 @@ def default_targets(endpoint, token, request):
 @pytest.fixture(scope="class")
 def search_targets(endpoint, token, request, default_targets):
     shared, other = default_targets
-    db = gen_unique_str("execute_dql_db")
-    alias = gen_unique_str("execute_dql_alias")
+    db = resource_name("execute_dql_db")
+    alias = resource_name("execute_dql_alias")
     database = DatabaseClient(endpoint, token)
     aliases = AliasClient(endpoint, token)
     rsp = database.database_create({"dbName": db})
@@ -434,47 +443,76 @@ class TestExecuteDQLValidation:
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_invalid_concurrency_and_connection_reuse(self, endpoint, token, default_targets):
-        """R04. Recover from malformed requests on the same HTTP session.
+        """R04. Recover from malformed requests and an HTTP timeout on one connection.
         1. Check concurrency boundaries, then alternate malformed and valid POSTs under each encoding.
-        2. Verify wire encoding and decoded responses, including ordered ExecuteDQL IDs and IP scores.
+        2. Verify wire encoding, ordered results and reuse of the original socket after a timeout.
         """
-
-        def post_encoded(session, url, encoding, **kwargs):
-            accept = "gzip, identity;q=0" if encoding == "gzip" else "identity"
-            headers = {"Accept-Encoding": accept, "Content-Type": "application/json"}
-            with session.post(url, headers=headers, stream=True, timeout=30, **kwargs) as response:
-                assert response.status_code == 200, response.status_code
-                assert response.headers.get("Content-Encoding") == encoding, response.headers
-                body = response.raw.read(decode_content=False)
-                return json.loads(gzip.decompress(body) if encoding else body)
-
         _, other = default_targets
         body = {"requests": [{"search": search_request(other)}]}
         for value in (0, 2**32 - 1):
             items = run_batch(endpoint, token, [search_request(other)], {"maxConcurrency": value})
             assert_two_vector_hits(items[0], 21)
-        # Check that malformed POSTs do not break the next call on the same HTTP session.
-        with requests.Session() as session:
-            if token:
-                session.headers["Authorization"] = f"Bearer {token}"
-            url = f"{endpoint}/v2/vectordb/entities/execute_dql"
+
+        # ExecuteDQL rejects an expired header before reading the body and closes the HTTP/1 connection.
+        expired = post_search(endpoint, token, "execute_dql", body, **{"Request-Timeout": "0"})
+        assert expired.status_code == 408, expired.text
+        error = expired.json()
+        assert_error(error, TIMEOUT_CODE, "timeout")
+        assert "data" not in error, error
+
+        # Use a direct connection so a pool cannot silently replace a closed socket.
+        target = urlsplit(endpoint)
+        connection_type = HTTPSConnection if target.scheme == "https" else HTTPConnection
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        with closing(connection_type(target.hostname, target.port, timeout=30)) as conn:
+            conn.connect()
+            original = conn.sock
+
+            def post(operation, payload, encoding=None, *, expire=False):
+                accept = "gzip, identity;q=0" if encoding == "gzip" else "identity"
+                options = {**headers, "Accept-Encoding": accept}
+                if expire:
+                    options["Request-Timeout"] = "0"
+                path = f"{target.path.rstrip('/')}/v2/vectordb/{operation}"
+                data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                conn.request("POST", path, data, options)
+                with conn.getresponse() as response:
+                    raw = response.read()
+                    assert conn.sock is original, operation
+                    assert response.getheader("Content-Encoding") == encoding, operation
+                    result = json.loads(gzip.decompress(raw) if encoding else raw)
+                    if expire and response.status == 408:
+                        assert_error(result, TIMEOUT_CODE, "timeout")
+                    else:
+                        assert response.status == 200, (operation, response.status, result)
+                        if expire:
+                            # The handler can return the context deadline before the middleware timer fires.
+                            assert_error(result, TIMEOUT_CODE, "deadline")
+                    return result
+
             for value in (-1, 0.5, "1", True, 2**32):
-                rsp = session.post(url, json={**body, "maxConcurrency": value}, timeout=30)
-                assert rsp.status_code == 200, rsp.text
-                batch = rsp.json()
+                batch = post("entities/execute_dql", {**body, "maxConcurrency": value})
                 assert_error(batch, 1801, "maxConcurrency")
                 assert "data" not in batch, (value, batch)
+
+            # The HTTP middleware deadline is independent of ExecuteDQL's per-batch timeoutMs.
+            expired = post("collections/list", {}, expire=True)
+            assert "data" not in expired, expired
+            recovered = post("collections/list", {})
+            assert recovered["code"] == 0 and other in recovered["data"], recovered
+
             for operation, payload in [
                 ("entities/execute_dql", body),
                 ("entities/search", search_request(other)),
                 ("entities/query", {"collectionName": other, "filter": "id == 21", "consistencyLevel": "Strong"}),
                 ("collections/describe", {"collectionName": other}),
             ]:
-                url = f"{endpoint}/v2/vectordb/{operation}"
                 for encoding in ("gzip", None):
-                    error = post_encoded(session, url, encoding, data=b"{")
+                    error = post(operation, b"{", encoding)
                     assert_error(error, 1801, "json")
-                    result = post_encoded(session, url, encoding, json=payload)
+                    result = post(operation, payload, encoding)
                     assert result["code"] == 0, result
                     if operation == "entities/execute_dql":
                         (item,) = result["data"]
@@ -524,10 +562,10 @@ class TestExecuteDQLValidation:
     @pytest.mark.tags(CaseLabel.L2)
     def test_write_and_projection_round_trip(self, endpoint, token, request):
         """R02/R04. Preserve nulls, vectors and dynamic values after an invalid insert.
-        1. Insert two rows, vary projection in a batch and read them via Search, Get and Query.
+        1. Flush two rows, wait for sealed hits, then vary projections in a batch and read via Search, Get and Query.
         2. Compare scalar, vector and struct fields across ordinary and fused searches. Check title-only projection.
         """
-        name = gen_unique_str("dql_projection")
+        name = resource_name("dql_projection")
         collections = CollectionClient(endpoint, token)
         register_collection_cleanup(request, collections, name)
         created = collections.collection_create(
@@ -590,10 +628,21 @@ class TestExecuteDQLValidation:
                 assert int64_value(value["id"]) == row["id"]
                 assert {key: value[key] for key in fields} == {key: row[key] for key in fields}
 
-        query = search_request(name, limit=1, outputFields=fields)
+        flushed = collections.flush(name)
+        assert flushed["code"] == 0, flushed
+        # Flush can finish before handoff. Require sealed rows for both ordinary and batched searches.
+        query = search_request(name, limit=1, outputFields=fields, searchParams={"ignoreGrowing": True})
+        deadline = time.monotonic() + 60
+        while True:
+            native = post_search(endpoint, token, "search", query).json()
+            assert native["code"] == 0, native
+            if [int64_value(hit["id"]) for hit in native["data"]] == [7, 8]:
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail(f"{name}: expected sealed hits [7, 8], got {native}")
+            time.sleep(0.5)
+
         full, limited = run_batch(endpoint, token, [query, {**query, "outputFields": ["title"]}])
-        native = post_search(endpoint, token, "search", query).json()
-        assert native["code"] == 0, native
         hits = full["search"]["data"]
         assert hits == native["data"]
         assert full["search"]["topks"] == limited["search"]["topks"] == [1, 1]
@@ -639,7 +688,7 @@ class TestExecuteDQLRBAC:
 
     def test_cached_targets_still_require_search_privilege(self, endpoint, token, search_targets, request):
         db, shared, other, _ = search_targets
-        user, role, password = gen_unique_str("searcher"), gen_unique_str("search_role"), "searcher123"
+        user, role, password = resource_name("searcher"), resource_name("search_role"), "searcher123"
         users, roles = UserClient(endpoint, token), RoleClient(endpoint, token)
 
         def register_cleanup(action, payload):
