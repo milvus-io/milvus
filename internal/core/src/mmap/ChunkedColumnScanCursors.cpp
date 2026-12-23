@@ -497,8 +497,9 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
                 .first->second;
         }
         if (filter_cell_id_ != cell_id) {
+            const bool skipped = filter_->CanSkipPhysicalCell(cell_id);
+            filter_cell_skipped_ = skipped;
             filter_cell_id_ = cell_id;
-            filter_cell_skipped_ = filter_->CanSkipPhysicalCell(cell_id);
         }
         return filter_cell_skipped_;
     }

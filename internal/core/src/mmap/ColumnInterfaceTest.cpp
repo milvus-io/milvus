@@ -1420,6 +1420,85 @@ TYPED_TEST(ColumnInterfaceTest,
 }
 
 TYPED_TEST(ColumnInterfaceTest,
+           SingleCellSkipCacheDoesNotReusePriorDecisionAfterFailure) {
+    ColumnSpec spec{{2, 2}, {}, /*nullable=*/false, DataType::INT32};
+    for (const bool cell0_skipped : {true, false}) {
+        SCOPED_TRACE(cell0_skipped);
+        auto fx = TypeParam::Create(spec);
+        int cell0_calls = 0;
+        int cell1_calls = 0;
+        auto filter = std::make_shared<const detail::ColumnFilter>(
+            detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+            [&](int64_t id) {
+                if (id == 0) {
+                    ++cell0_calls;
+                    return cell0_skipped;
+                }
+                ++cell1_calls;
+                if (cell1_calls <= 2) {
+                    throw SegcoreError(ErrorCode::FileReadFailed,
+                                       "injected filter stats failure");
+                }
+                return false;
+            });
+
+        auto options = ColumnInterface::ScanOptions::ForData(
+            0,
+            ColumnInterface::TargetType::Int32,
+            ColumnInterface::ScanPinPolicy::CursorOwned,
+            /*prefetch=*/false);
+        options.prefetch_group = 0;
+        options.filter = filter;
+
+        auto cursor = fx.column->Scan(nullptr, options);
+        ASSERT_NE(cursor, nullptr);
+        EXPECT_EQ(cell0_calls, 0);
+        EXPECT_EQ(cell1_calls, 0);
+
+        ColumnInterface::ScanBatch batch;
+        ASSERT_TRUE(cursor->Next(
+            2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        EXPECT_EQ(batch.data_skipped, cell0_skipped);
+        EXPECT_EQ(batch.row_id_start, 0);
+        EXPECT_EQ(batch.size, 2);
+        if (!cell0_skipped) {
+            EXPECT_EQ(batch.values.data_as<int32_t>()[0], 0);
+            EXPECT_EQ(batch.values.data_as<int32_t>()[1], 1);
+        }
+        EXPECT_EQ(cell0_calls, 1);
+        EXPECT_EQ(cell1_calls, 0);
+        EXPECT_EQ(cursor->Position(), 2);
+
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            try {
+                cursor->Next(
+                    2, ColumnInterface::ScanReadMode::DataAndValidity, &batch);
+                FAIL() << "demand scan should report FileReadFailed";
+            } catch (const SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), ErrorCode::FileReadFailed);
+            }
+            EXPECT_EQ(cell1_calls, attempt);
+            EXPECT_EQ(cursor->Position(), 2);
+        }
+
+        ASSERT_TRUE(cursor->Next(
+            2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        EXPECT_FALSE(batch.data_skipped);
+        EXPECT_EQ(batch.row_id_start, 2);
+        EXPECT_EQ(batch.size, 2);
+        EXPECT_EQ(batch.values.data_as<int32_t>()[0], 2);
+        EXPECT_EQ(batch.values.data_as<int32_t>()[1], 3);
+        EXPECT_EQ(cell1_calls, 3);
+        EXPECT_FALSE(cursor->Next(
+            2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        EXPECT_EQ(
+            *fx.pin_requests,
+            (cell0_skipped ? std::vector<std::vector<int64_t>>{{1}}
+                           : std::vector<std::vector<int64_t>>{{0}, {1}}));
+    }
+}
+
+TYPED_TEST(ColumnInterfaceTest,
            PrefetchRetainsFilterDecisionsAndWarmsNullableSkippedCells) {
     auto make_filter = [](const std::shared_ptr<std::vector<int>>& decisions) {
         return std::make_shared<const detail::ColumnFilter>(
