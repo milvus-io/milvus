@@ -14,6 +14,7 @@
 #include "common/EasyAssert.h"
 
 #include "capture.h"
+#include "metadata.h"
 #include "scalar_key.h"
 #include "properties_convert.h"
 #include "inverted/index_file.h"
@@ -48,40 +49,15 @@ CheckFormats(const inverted::Backend<Key>& backend,
             "Inverted backend selection disagrees with persisted formats");
 }
 
-[[noreturn]] void
-InvalidMetadata() {
-    throw milvus::SegcoreError(milvus::DataFormatBroken,
-                               "Invalid Avocet load metadata");
-}
-
-const std::string&
-Required(const Properties& metadata, const char* name) {
-    const auto it = metadata.find(name);
-    if (it == metadata.end() || it->second.empty())
-        InvalidMetadata();
-    return it->second;
-}
-
-template <typename T = uint64_t>
-T
-Number(const Properties& metadata, const char* name) {
-    const auto value =
-        avocet::internal::ParseInteger<T>(Required(metadata, name));
-    if (!value)
-        InvalidMetadata();
-    return *value;
-}
-
-IndexFamily
-Family(const Properties& metadata) {
-    if (Required(metadata, "avocet.family") != "inverted")
-        inverted::InvalidBackend("Unsupported Avocet index family");
-    return IndexFamily::Inverted;
-}
+using internal::InvalidMetadata;
+using internal::Number;
+using internal::Required;
 
 inverted::ComponentStats
 ReadStats(const Properties& m) {
-    Family(m);
+    if (internal::ReadFamily(m) != IndexFamily::Inverted)
+        throw milvus::SegcoreError(milvus::ConfigInvalid,
+                                   "Avocet load family mismatch");
     if (Required(m, "avocet.version") != "1")
         inverted::InvalidBackend("Unsupported Avocet metadata version");
     inverted::ComponentStats stats{
@@ -122,11 +98,6 @@ CheckUsage(const LoadingResourceUsage& usage) {
 }
 
 }  // namespace
-
-Result<IndexFamily>
-GetIndexFamily(const Properties& metadata) noexcept {
-    return avocet::internal::Capture([&] { return Family(metadata); });
-}
 
 namespace inverted {
 

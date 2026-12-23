@@ -16,6 +16,7 @@ add_library(avocet STATIC
     src/arrow_input.cpp
     src/component.cpp
     src/file_key.cpp
+    src/metadata.cpp
     src/inverted/index_file.cpp
     src/status.cpp
     src/inverted/searcher.cpp

@@ -6,6 +6,7 @@ find_package(GTest CONFIG REQUIRED)
 # SDK tests see the same headers and archive as applications.
 add_executable(avocet_sdk_test
     index_contract_test.cpp
+    metadata_test.cpp
     result_test.cpp
     inverted/searcher_test.cpp)
 target_link_libraries(avocet_sdk_test PRIVATE avocet::avocet GTest::gtest_main)
