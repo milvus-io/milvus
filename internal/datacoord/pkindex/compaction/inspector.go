@@ -307,10 +307,12 @@ func (i *Inspector) onTerminal(t *Task) {
 	state := t.GetTaskState()
 	i.mu.Lock()
 	i.table.remove(t.taskID)
-	if state == taskcommon.Failed {
-		i.cooldown[t.target] = time.Now().Add(failureCooldown)
+	if i.summaries[t.target] != nil {
+		if state == taskcommon.Failed {
+			i.cooldown[t.target] = time.Now().Add(failureCooldown)
+		}
+		i.dirty[t.target] = struct{}{}
 	}
-	i.dirty[t.target] = struct{}{}
 	i.mu.Unlock()
 
 	result := "finished"

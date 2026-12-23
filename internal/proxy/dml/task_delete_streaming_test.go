@@ -554,11 +554,15 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		assert.Zero(t, task.sessionTS)
 	})
 
-	t.Run("wave 0 all ignored followed by wave 1 rate limit preserves retryable error", func(t *testing.T) {
+	t.Run("wave 0 all ignored followed by wave 1 rate limit maps to ErrServiceWriteOutcomeUnknown", func(t *testing.T) {
 		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
 		wal := mock_streaming.NewMockWALAccesser(t)
 		streaming.SetWALForTest(wal)
 
+		// Even when wave 0 returns IgnoreOperation on every vchannel (for example,
+		// after wave 0 persisted, lost its response, and producer retried), wave 1
+		// failing with a retryable error must project to ErrServiceWriteOutcomeUnknown
+		// so SDK interceptors do not silently replay wave 0 over reinserted keys.
 		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
 			Responses: []streaming.AppendResponse{
 				{Error: status.NewIgnoreOperation("no matching pks")},
@@ -575,8 +579,8 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
 		err := task.Execute(t.Context())
 		require.Error(t, err)
-		assert.ErrorIs(t, err, merr.ErrServiceRateLimit)
-		assert.True(t, merr.IsRetryableErr(err))
+		assert.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		assert.False(t, merr.IsRetryableErr(err))
 		assert.Zero(t, task.count)
 		assert.Zero(t, task.sessionTS)
 	})

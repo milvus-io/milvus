@@ -159,6 +159,22 @@ func TestIndexMetaSkipsPKIndexInSegmentBuild(t *testing.T) {
 	assert.Empty(t, mOnlyPK.GetUnIndexedSegmentIDsForIndexTask(3, []int64{1000, 1001}))
 	assert.False(t, mOnlyPK.HasIndex(3))
 
+	// GetSegmentIndexedFields skips KV so metrics do not report IsIndexed=false
+	// or a BuildID=-1 placeholder alongside built segment-level indexes.
+	m.updateSegmentIndex(&model.SegmentIndex{
+		SegmentID:           1000,
+		CollectionID:        1,
+		IndexID:             11,
+		BuildID:             5001,
+		IndexState:          commonpb.IndexState_Finished,
+		IndexSerializedSize: 4096,
+	})
+	isIndexed, indexedFields := m.GetSegmentIndexedFields(1, 1000)
+	assert.True(t, isIndexed)
+	require.Len(t, indexedFields, 1)
+	assert.Equal(t, int64(11), indexedFields[0].IndexID)
+	assert.Equal(t, int64(5001), indexedFields[0].BuildID)
+
 	// GetSegmentIndexState reports persisted state for KV.
 	st := m.GetSegmentIndexState(1, 1000, 10)
 	assert.Equal(t, commonpb.IndexState_Finished, st.State)

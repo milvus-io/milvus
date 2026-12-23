@@ -1953,7 +1953,7 @@ func (m *IndexMeta) GetSegmentIndexedFields(collectionID UniqueID, segmentID Uni
 	isIndexed := true
 	var SegmentIndexes []*metricsinfo.IndexedField
 	for _, index := range fieldIndexes {
-		if summary := summaries[index.IndexID]; !index.IsDeleted {
+		if summary := summaries[index.IndexID]; !index.IsDeleted && IsSegmentLevelIndex(index) {
 			buildID := int64(-1)
 			serializedSize := int64(0)
 			if summary == nil {

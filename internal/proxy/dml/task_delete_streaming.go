@@ -76,10 +76,12 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		hasIgnored, err := unwrapStreamingDeleteError(resp, wave)
 		if err != nil {
 			mlog.Warn(ctx, "append messages to wal failed", mlog.Int("wave", i), mlog.Err(err))
-			if maxTS > 0 && merr.IsRetryableErr(err) {
-				// Earlier waves are already persisted; project retryable errors to
-				// non-retriable ErrServiceWriteOutcomeUnknown so SDK interceptors do
-				// not silently replay the entire Delete request.
+			if i > 0 && merr.IsRetryableErr(err) {
+				// Earlier waves already completed (an ignored wave may itself be a
+				// producer retry of a wave that persisted before its response was
+				// lost); project retryable errors to non-retriable
+				// ErrServiceWriteOutcomeUnknown so SDK interceptors do not silently
+				// replay the entire Delete request.
 				return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "delete wave=%d failed after earlier waves committed", i)
 			}
 			return err

@@ -598,4 +598,15 @@ func TestInspectorManifestDropped(t *testing.T) {
 	require.NotContains(t, insp.summaries, target)
 	require.NotContains(t, insp.dirty, target)
 	require.NotContains(t, insp.cooldown, target)
+
+	// An in-flight compaction task reaching terminal state after ManifestDropped
+	// must not re-populate dirty or cooldown for the dropped target.
+	droppedTask := &Task{
+		plan:   plan{target: target, rule: ruleL0},
+		taskID: 99,
+		state:  taskcommon.Failed,
+	}
+	insp.onTerminal(droppedTask)
+	require.NotContains(t, insp.dirty, target)
+	require.NotContains(t, insp.cooldown, target)
 }
