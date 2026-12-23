@@ -92,26 +92,26 @@ FetchOutputFields(const std::vector<FieldId>& field_ids,
         return fetched_fields;
     }
 
-    auto fetch_one = [segment_id, op_ctx, fetch_field](
-                         FieldId field_id) mutable {
-        storage::LoadContext read(op_ctx);
-        auto& field_ctx = read.ctx;
-        if (op_ctx != nullptr) {
-            field_ctx.coload_fields = op_ctx->coload_fields;
-            field_ctx.pinned_segment_state = op_ctx->pinned_segment_state;
-            field_ctx.pinned_state_owner = op_ctx->pinned_state_owner;
-            field_ctx.trace_context = op_ctx->trace_context;
-            field_ctx.trace_span = op_ctx->trace_span;
-        }
-        CheckCancellation(
-            &field_ctx, segment_id, field_id.get(), "FillTargetEntry");
-        auto field_data = fetch_field(field_id, &field_ctx);
-        return FetchedOutputField{
-            field_id,
-            std::move(field_data),
-            field_ctx.storage_usage.scanned_cold_bytes.load(),
-            field_ctx.storage_usage.scanned_total_bytes.load()};
-    };
+    auto fetch_one =
+        [segment_id, op_ctx, fetch_field](FieldId field_id) mutable {
+            storage::LoadContext read(op_ctx);
+            auto& field_ctx = read.ctx;
+            if (op_ctx != nullptr) {
+                field_ctx.coload_fields = op_ctx->coload_fields;
+                field_ctx.pinned_segment_state = op_ctx->pinned_segment_state;
+                field_ctx.pinned_state_owner = op_ctx->pinned_state_owner;
+                field_ctx.trace_context = op_ctx->trace_context;
+                field_ctx.trace_span = op_ctx->trace_span;
+            }
+            CheckCancellation(
+                &field_ctx, segment_id, field_id.get(), "FillTargetEntry");
+            auto field_data = fetch_field(field_id, &field_ctx);
+            return FetchedOutputField{
+                field_id,
+                std::move(field_data),
+                field_ctx.storage_usage.scanned_cold_bytes.load(),
+                field_ctx.storage_usage.scanned_total_bytes.load()};
+        };
     if (field_ids.size() == 1) {
         fetched_fields.emplace_back(fetch_one(field_ids.front()));
         return fetched_fields;

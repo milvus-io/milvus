@@ -28,8 +28,12 @@ struct LoadContext {
     explicit LoadContext(const OpContext* parent,
                          std::optional<proto::common::LoadPriority> configured =
                              proto::common::LoadPriority::HIGH)
-        : LoadContext(parent,
-                      CurrentLoadSchedulingKey().ForLoad(parent, configured)) {
+        : LoadContext(
+              parent,
+              parent && parent->runtime_load_priority
+                  ? LoadSchedulingKey{*parent->runtime_load_priority,
+                                      parent->sequence_id}
+                  : CurrentLoadSchedulingKey().ForLoad(parent, configured)) {
     }
 
     OpContext ctx;

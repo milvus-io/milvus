@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <chrono>
+#include <concepts>
 #include <future>
 #include <gtest/gtest.h>
 #include <memory>
@@ -202,6 +203,8 @@ TEST(ThreadPool, LoadExecutorWorkerCountUsesCacheAfterInitialization) {
 TEST(LoadPriorityTest, RuntimeOverridesAreScopedToTheLoad) {
     using milvus::LoadSchedulingPriority;
     using milvus::proto::common::LoadPriority;
+    static_assert(!std::invocable<decltype(milvus::ToLoadSchedulingPriority),
+                                  milvus::ThreadPoolPriority>);
     static_assert(static_cast<int32_t>(LoadSchedulingPriority::Low) ==
                   LoadPriority::LOW);
     milvus::OpContext parent;
