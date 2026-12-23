@@ -787,6 +787,50 @@ func (fakeUnsafeKeyCipher) GetUnsafeKey(ezID, collectionID int64) []byte {
 	return []byte("unsafe-key")
 }
 
+func TestPackedReadersRejectEmptyCollectionKey(t *testing.T) {
+	cipher := &unavailableKeyCipher{}
+	t.Cleanup(hookutil.SetTestCipher(cipher))
+	schema := &schemapb.CollectionSchema{
+		Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64}},
+		Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "7"}},
+	}
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	check := func(err error) {
+		t.Helper()
+		if assert.ErrorIs(t, err, merr.ErrServiceUnavailable) {
+			assert.ErrorContains(t, err, "ezID=7")
+			assert.ErrorContains(t, err, "collectionID=23")
+		}
+	}
+
+	// A known field set skips the footer probe and opens the data lazily.
+	options := []RwOption{WithVersion(StorageV2), WithCollectionID(23), WithStorageConfig(cfg)}
+	binlogs := []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "backup/0/1"}}}}
+	reader, err := NewBinlogRecordReader(t.Context(), binlogs, schema,
+		append(options, WithPresentFields(map[int64]struct{}{100: {}}))...)
+	check(err)
+	assert.Nil(t, reader)
+
+	footer := mockey.Mock(packed.GetPackedFileFieldIDs).Return(nil, merr.ErrIoKeyNotFound).Build()
+	defer footer.UnPatch()
+	_, err = PackedBinlogPresentFields(t.Context(), binlogs, schema, options...)
+	check(err)
+	assert.Zero(t, footer.Times())
+
+	fields := mockey.Mock(packed.GetManifestFieldIDs).Return(nil, merr.ErrIoKeyNotFound).Build()
+	defer fields.UnPatch()
+	reader, err = NewManifestRecordReader(t.Context(), "manifest", schema,
+		WithVersion(StorageV3), WithCollectionID(23), WithStorageConfig(cfg))
+	check(err)
+	assert.Nil(t, reader)
+
+	_, err = ComputeManifestSegmentStats(t.Context(), ManifestStatsInput{
+		ManifestPath: "manifest", Schema: schema, CollectionID: 23, StorageConfig: cfg, InsertFileCount: 1,
+	})
+	check(err)
+	assert.Zero(t, fields.Times())
+}
+
 // The packed reader must use the resolved source context, including explicit
 // plaintext, instead of the target's key.
 func TestPackedBinlogReadersUseSourceContext(t *testing.T) {
