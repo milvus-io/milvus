@@ -51,7 +51,10 @@ ctest --test-dir build --output-on-failure
 
 Building Avocet alone leaves Milvus index selection unchanged.
 
-The [test targets](tests/CMakeLists.txt) keep the SDK and internal headers separate.
+Use the include paths supplied by `avocet::avocet`. CMake copies the public
+headers from `include/avocet` into the build tree so applications cannot
+reach `include/internal` through that target. The [test targets](tests/CMakeLists.txt)
+check the SDK and internal headers separately.
 
 - `avocet_sdk_test` compiles against the public library. Its
   [index contracts](tests/index_contract_test.cpp) check the application API

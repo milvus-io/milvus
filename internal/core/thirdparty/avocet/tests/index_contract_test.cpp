@@ -15,15 +15,20 @@
 #include "common/OpContext.h"
 #include "inverted/recording_index.h"
 
-#if __has_include("avocet/component.h") || \
-                  __has_include("avocet/storage/file_range.h")
-#error "Component and storage contracts are internal to Avocet"
+#if __has_include("avocet/component.h") ||                            \
+                  __has_include(                                      \
+                      "avocet/storage/file_range.h") ||               \
+                      __has_include("avocet/inverted/component.h") || \
+                                    __has_include("avocet/inverted/backend.h")
+#error "SDK consumers must not inherit the internal include directory"
 #endif
-#if __has_include("avocet/inverted/backend.h")
-#error "Backend registration is internal to Avocet"
-#endif
-#if __has_include("avocet/inverted/component.h")
-#error "Inverted components are private"
+#if __has_include("internal/avocet/component.h") ||                  \
+                  __has_include(                                     \
+                      "internal/avocet/storage/file_range.h") ||     \
+                      __has_include(                                 \
+                          "internal/avocet/inverted/component.h") || \
+                          __has_include("internal/avocet/inverted/backend.h")
+#error "SDK consumers must not inherit the source include root"
 #endif
 
 namespace {

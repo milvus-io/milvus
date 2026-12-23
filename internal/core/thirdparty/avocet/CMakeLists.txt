@@ -25,7 +25,21 @@ add_library(avocet::avocet ALIAS avocet)
 
 target_link_libraries(avocet PRIVATE OpenSSL::Crypto)
 target_compile_features(avocet PUBLIC cxx_std_20)
-target_include_directories(avocet PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+
+# Export only the SDK. The source include root also contains internal/avocet.
+set(avocet_sdk "${CMAKE_CURRENT_BINARY_DIR}/sdk")
+file(GLOB public_headers CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/avocet/*.h")
+foreach(header IN LISTS public_headers)
+    configure_file("include/${header}" "${avocet_sdk}/${header}" COPYONLY)
+endforeach()
+file(GLOB staged_headers RELATIVE "${avocet_sdk}" "${avocet_sdk}/avocet/*.h")
+foreach(header IN LISTS staged_headers)
+    if(NOT header IN_LIST public_headers)
+        file(REMOVE "${avocet_sdk}/${header}")
+    endif()
+endforeach()
+target_include_directories(avocet PUBLIC "${avocet_sdk}"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/include/internal")
 target_link_libraries(avocet PUBLIC milvus-common::milvus-common Arrow::arrow_static)
 
