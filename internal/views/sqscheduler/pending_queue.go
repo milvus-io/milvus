@@ -51,32 +51,46 @@ type queuePosition struct {
 type pendingQueue interface {
 	push(*stageRequest)
 	peek(gpuAvailable bool) *stageTask
+	peekBackground(gpuAvailable bool) *stageTask
 	remove(*stageTask) bool
 	visitMatches(*stageTask, int, func(*stageTask) bool) int
 	len() int
 }
 
-type handlePendingQueue struct {
+type classLanes struct {
 	cpu, gpu typeutil.IndexedHeap[*handleLane]
+}
+
+type handlePendingQueue struct {
+	classLanes // foreground
+	background classLanes
 	nqMergeIndex
 	depth int
 }
 
-func newHandlePendingQueue() *handlePendingQueue {
+func newClassLanes() classLanes {
 	less := func(a, b *handleLane) bool { return a.owner.rank < b.owner.rank }
 	setIndex := func(l *handleLane, i int) { l.index = i }
+	return classLanes{cpu: typeutil.NewIndexedHeap(less, setIndex), gpu: typeutil.NewIndexedHeap(less, setIndex)}
+}
+
+func newHandlePendingQueue() *handlePendingQueue {
 	return &handlePendingQueue{
-		cpu:          typeutil.NewIndexedHeap(less, setIndex),
-		gpu:          typeutil.NewIndexedHeap(less, setIndex),
+		classLanes:   newClassLanes(),
+		background:   newClassLanes(),
 		nqMergeIndex: make(nqMergeIndex),
 	}
 }
 
 func (q *handlePendingQueue) lane(r *stageRequest) (*handleLane, typeutil.IndexedHeap[*handleLane]) {
-	if r.gpu {
-		return &r.owner.gpu, q.gpu
+	lanes := &q.classLanes
+	if r.owner.background {
+		lanes = &q.background
 	}
-	return &r.owner.cpu, q.cpu
+	if r.gpu {
+		return &r.owner.gpu, lanes.gpu
+	}
+	return &r.owner.cpu, lanes.cpu
 }
 
 func (q *handlePendingQueue) len() int { return q.depth }
@@ -96,6 +110,17 @@ func (q *handlePendingQueue) push(r *stageRequest) {
 }
 
 func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
+	if head := q.classLanes.peek(gpuAvailable); head != nil {
+		return head
+	}
+	return q.peekBackground(gpuAvailable)
+}
+
+func (q *handlePendingQueue) peekBackground(gpuAvailable bool) *stageTask {
+	return q.background.peek(gpuAvailable)
+}
+
+func (q *classLanes) peek(gpuAvailable bool) *stageTask {
 	var lane *handleLane
 	if q.cpu.Len() > 0 {
 		lane = q.cpu.Peek()

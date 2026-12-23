@@ -26,7 +26,7 @@ func (idx nqMergeIndex) add(r *stageRequest) {
 	b := idx[s.compat.hash]
 	for ; b != nil; b = b.collision {
 		first := b.first.search
-		if first.compat.equal(s.compat) {
+		if b.first.owner.background == r.owner.background && first.compat.equal(s.compat) {
 			break
 		}
 	}
