@@ -41,6 +41,7 @@
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "fmt/core.h"
+#include "folly/CancellationToken.h"
 #include "folly/ScopeGuard.h"
 #include "glog/logging.h"
 #include "index/ArrayIndexElements.h"
@@ -48,6 +49,7 @@
 #include "index/ScalarIndexSort.h"
 #include "index/SortedMembership.h"
 #include "index/SortedPositionScan.h"
+#include "index/SortedRowPositions.h"
 #include "index/Utils.h"
 #include "knowhere/binaryset.h"
 #include "log/Log.h"
@@ -55,6 +57,7 @@
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
 #include "storage/DiskFileManagerImpl.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/FileWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryWriter.h"
@@ -80,62 +83,6 @@ IsScalarArrayField(const storage::FileManagerContext& file_manager_context) {
     return file_manager_context.Valid() &&
            file_manager_context.fieldDataMeta.field_schema.data_type() ==
                proto::schema::DataType::Array;
-}
-
-// Sets offsets[row] to the sorted position of the entry for `row`, and -1 for
-// rows without an entry; marks rows with an entry in `validity` when given.
-// An entry for a row outside [0, rows) throws `error`: UnexpectedError when
-// the entries come from this process's build, DataFormatBroken when they come
-// from a persisted file.
-template <typename T>
-void
-FillRowPositions(const IndexStructure<T>* entries,
-                 size_t count,
-                 size_t rows,
-                 int32_t* offsets,
-                 TargetBitmap* validity,
-                 ErrorCode error) {
-    std::fill_n(offsets, rows, -1);
-    for (size_t i = 0; i < count; ++i) {
-        const auto row = entries[i].idx_;
-        if (row < 0 || static_cast<size_t>(row) >= rows) {
-            ThrowInfo(error,
-                      "sorted index entry {} holds row {}, outside {} rows",
-                      i,
-                      row,
-                      rows);
-        }
-        offsets[row] = static_cast<int32_t>(i);
-        if (validity != nullptr) {
-            validity->set(row);
-        }
-    }
-}
-
-// Valid rows whose position lies outside [0, index_length). One sequential
-// pass over the map and the validity words; writes nothing.
-size_t
-CountMisplacedValidRows(const int32_t* offsets,
-                        const TargetBitmap& validity,
-                        size_t index_length) {
-    using Word = TargetBitmap::data_type;
-    constexpr size_t kWordBits = sizeof(Word) * 8;
-    const auto rows = validity.size();
-    const auto* words = validity.data();
-    // A negative position converts to a value above any index_length.
-    const auto limit = static_cast<uint32_t>(index_length);
-    size_t misplaced = 0;
-    for (size_t begin = 0; begin < rows; begin += kWordBits) {
-        const auto word = words[begin / kWordBits];
-        const auto bits = std::min(kWordBits, rows - begin);
-        for (size_t bit = 0; bit < bits; ++bit) {
-            const size_t valid = (word >> bit) & 1;
-            const size_t outside =
-                static_cast<uint32_t>(offsets[begin + bit]) >= limit;
-            misplaced += valid & outside;
-        }
-    }
-    return misplaced;
 }
 
 }  // namespace
@@ -197,12 +144,13 @@ ScalarIndexSort<T>::Build(size_t n, const T* values, const bool* valid_data) {
     }
 
     std::sort(data_.begin(), data_.end());
-    FillRowPositions(data_.data(),
-                     data_.size(),
-                     n,
-                     idx_to_offsets_.data(),
-                     nullptr,
-                     ErrorCode::UnexpectedError);
+    detail::FillRowPositions(data_.data(),
+                             data_.size(),
+                             n,
+                             idx_to_offsets_.data(),
+                             nullptr,
+                             ErrorCode::UnexpectedError,
+                             folly::CancellationToken());
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
@@ -250,12 +198,13 @@ ScalarIndexSort<T>::BuildWithFieldData(
     }
     std::sort(data_.begin(), data_.end());
     idx_to_offsets_.resize(total_num_rows_);
-    FillRowPositions(data_.data(),
-                     data_.size(),
-                     total_num_rows_,
-                     idx_to_offsets_.data(),
-                     nullptr,
-                     ErrorCode::UnexpectedError);
+    detail::FillRowPositions(data_.data(),
+                             data_.size(),
+                             total_num_rows_,
+                             idx_to_offsets_.data(),
+                             nullptr,
+                             ErrorCode::UnexpectedError,
+                             folly::CancellationToken());
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
@@ -284,12 +233,13 @@ ScalarIndexSort<T>::BuildWithArrayDataNested(
     });
     std::sort(data_.begin(), data_.end());
     idx_to_offsets_.resize(total_num_rows_);
-    FillRowPositions(data_.data(),
-                     data_.size(),
-                     total_num_rows_,
-                     idx_to_offsets_.data(),
-                     nullptr,
-                     ErrorCode::UnexpectedError);
+    detail::FillRowPositions(data_.data(),
+                             data_.size(),
+                             total_num_rows_,
+                             idx_to_offsets_.data(),
+                             nullptr,
+                             ErrorCode::UnexpectedError,
+                             folly::CancellationToken());
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
@@ -465,12 +415,15 @@ ScalarIndexSort<T>::LoadWithoutAssemble(const BinarySet& index_binary,
 
     idx_to_offsets_.resize(total_num_rows_);
     valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
-    FillRowPositions(begin(),
-                     size_,
-                     total_num_rows_,
-                     idx_to_offsets_.data(),
-                     valid_bitset_.get(),
-                     ErrorCode::DataFormatBroken);
+    // The binary set loads take no op context, so this pass has no load
+    // token to check.
+    detail::FillRowPositions(begin(),
+                             size_,
+                             total_num_rows_,
+                             idx_to_offsets_.data(),
+                             valid_bitset_.get(),
+                             ErrorCode::DataFormatBroken,
+                             folly::CancellationToken());
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
@@ -971,19 +924,20 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
         // Backward compat: recompute from index_data
         idx_to_offsets_.resize(total_num_rows_);
         valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
-        FillRowPositions(begin(),
-                         size_,
-                         total_num_rows_,
-                         idx_to_offsets_.data(),
-                         valid_bitset_.get(),
-                         ErrorCode::DataFormatBroken);
+        detail::FillRowPositions(begin(),
+                                 size_,
+                                 total_num_rows_,
+                                 idx_to_offsets_.data(),
+                                 valid_bitset_.get(),
+                                 ErrorCode::DataFormatBroken,
+                                 reader.GetCancellationToken());
         idx_to_offsets_ptr_ = idx_to_offsets_.data();
         idx_to_offsets_size_ = idx_to_offsets_.size();
     }
 
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     if (persisted) {
-        RepairPersistedRowPositions();
+        RepairPersistedRowPositions(reader.GetCancellationToken());
     }
     is_built_ = true;
     ComputeByteSize();
@@ -1031,12 +985,13 @@ ScalarIndexSort<T>::MapOffsetsFile() {
 // so a map whose rows are all valid or all null is not read here.
 template <typename T>
 void
-ScalarIndexSort<T>::RepairPersistedRowPositions() {
+ScalarIndexSort<T>::RepairPersistedRowPositions(
+    const folly::CancellationToken& token) {
     if (validity_kind_ != ValidityKind::Mixed) {
         return;
     }
-    const auto misplaced =
-        CountMisplacedValidRows(idx_to_offsets_ptr_, *valid_bitset_, size_);
+    const auto misplaced = detail::CountMisplacedValidRows(
+        idx_to_offsets_ptr_, *valid_bitset_, size_, token);
     if (misplaced == 0) {
         return;
     }
@@ -1048,32 +1003,38 @@ ScalarIndexSort<T>::RepairPersistedRowPositions() {
         misplaced,
         total_num_rows_,
         size_);
+    // Before the map, or its file, is opened for writing.
+    storage::ThrowIfCancelled(token, "rebuild sorted row positions");
     if (mmap_meta_data_ != nullptr) {
-        RebuildOffsetsFile();
+        RebuildOffsetsFile(token);
     } else {
-        RebuildRowPositions(idx_to_offsets_.data());
+        RebuildRowPositions(idx_to_offsets_.data(), token);
     }
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
 }
 
 template <typename T>
 void
-ScalarIndexSort<T>::RebuildRowPositions(int32_t* offsets) {
+ScalarIndexSort<T>::RebuildRowPositions(int32_t* offsets,
+                                        const folly::CancellationToken& token) {
     valid_bitset_->reset();
-    FillRowPositions(begin(),
-                     size_,
-                     total_num_rows_,
-                     offsets,
-                     valid_bitset_.get(),
-                     ErrorCode::DataFormatBroken);
+    detail::FillRowPositions(begin(),
+                             size_,
+                             total_num_rows_,
+                             offsets,
+                             valid_bitset_.get(),
+                             ErrorCode::DataFormatBroken,
+                             token);
 }
 
 // Whether a private mapping sees later writes to its file is unspecified, so
 // the checked mapping is removed before the rewrite and the published mapping
-// is created after it. The map stays file-backed.
+// is created after it. The map stays file-backed. A rewrite that stops early,
+// cancelled or failed, removes the file, and its load fails; every load
+// stages its own copy of the persisted map.
 template <typename T>
 void
-ScalarIndexSort<T>::RebuildOffsetsFile() {
+ScalarIndexSort<T>::RebuildOffsetsFile(const folly::CancellationToken& token) {
     ::munmap(mmap_meta_data_, mmap_meta_size_);
     mmap_meta_data_ = nullptr;
     idx_to_offsets_ptr_ = nullptr;
@@ -1102,7 +1063,7 @@ ScalarIndexSort<T>::RebuildOffsetsFile() {
     {
         auto unmap =
             folly::makeGuard([&] { ::munmap(mapped, mmap_meta_size_); });
-        RebuildRowPositions(static_cast<int32_t*>(mapped));
+        RebuildRowPositions(static_cast<int32_t*>(mapped), token);
     }
     remove_file.dismiss();
     MapOffsetsFile();

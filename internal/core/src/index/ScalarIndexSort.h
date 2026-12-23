@@ -32,6 +32,7 @@
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
+#include "folly/CancellationToken.h"
 #include "index/IndexStats.h"
 #include "index/IndexStructure.h"
 #include "index/ScalarIndex.h"
@@ -261,17 +262,20 @@ class ScalarIndexSort : public ScalarIndex<T> {
     MapOffsetsFile();
 
     // Check a persisted row -> position map in one pass and rebuild it and
-    // valid_bitset_ from the entries if a valid row is misplaced.
+    // valid_bitset_ from the entries if a valid row is misplaced. `token` is
+    // the load's; the check, the rebuild, and the step between them that
+    // opens the map for writing check it.
     void
-    RepairPersistedRowPositions();
+    RepairPersistedRowPositions(const folly::CancellationToken& token);
 
     // Rebuild the map in `offsets` and valid_bitset_ from the entries.
     void
-    RebuildRowPositions(int32_t* offsets);
+    RebuildRowPositions(int32_t* offsets,
+                        const folly::CancellationToken& token);
 
     // Rebuild the mapped map in its local file and map it read-only again.
     void
-    RebuildOffsetsFile();
+    RebuildOffsetsFile(const folly::CancellationToken& token);
 
     void
     setup_data_pointers() const {

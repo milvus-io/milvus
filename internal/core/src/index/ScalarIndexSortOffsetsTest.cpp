@@ -28,6 +28,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -37,6 +38,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -46,8 +48,12 @@
 #include "common/FieldData.h"
 #include "common/Json.h"
 #include "common/JsonCastType.h"
+#include "common/OpContext.h"
 #include "common/Types.h"
 #include "fmt/core.h"
+#include "folly/CancellationToken.h"
+#include "folly/ScopeGuard.h"
+#include "glog/logging.h"
 #include "index/HybridScalarIndex.h"
 #include "index/IndexFactory.h"
 #include "index/IndexInfo.h"
@@ -55,6 +61,7 @@
 #include "index/ScalarIndex.h"
 #include "index/ScalarIndexSort.h"
 #include "index/SortedPositionScan.h"
+#include "index/SortedRowPositions.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
@@ -1327,6 +1334,187 @@ TEST(ScalarIndexSortOffsetsTest, EntryOutsideRowsIsDataFormatBroken) {
                     [&] { loaded.Load(binary_set, LoadConfig({}, mmap)); });
             }
         }
+    }
+}
+
+// Expect `run` to fail with the cancellation error raised at `operation`.
+template <typename Run>
+void
+ExpectCancelledAt(std::string_view operation, Run&& run) {
+    try {
+        run();
+        ADD_FAILURE() << "not cancelled at " << operation;
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel)
+            << error.what();
+        EXPECT_NE(std::string_view(error.what()).find(operation),
+                  std::string_view::npos)
+            << error.what();
+    }
+}
+
+// The passes over the map check their token once per chunk of rows, before
+// they read or write the chunk, and give the result of one pass over every
+// row across chunk boundaries.
+TEST(ScalarIndexSortOffsetsTest, RowPositionPassesCheckCancellation) {
+    constexpr size_t kChunk = detail::kRowsPerCancellationCheck;
+    constexpr size_t kRows = 2 * kChunk + 77;
+    std::vector<IndexStructure<int64_t>> entries;
+    TargetBitmap validity(kRows, false);
+    for (size_t row = 0; row < kRows; ++row) {
+        if (row % 3 != 1) {
+            entries.emplace_back(static_cast<int64_t>(row * 389 % 1000), row);
+            validity.set(row);
+        }
+    }
+    std::sort(entries.begin(), entries.end());
+    const auto index_length = entries.size();
+
+    std::vector<int32_t> offsets(kRows, 7);
+    TargetBitmap filled(kRows, false);
+    detail::FillRowPositions(entries.data(),
+                             entries.size(),
+                             kRows,
+                             offsets.data(),
+                             &filled,
+                             ErrorCode::UnexpectedError,
+                             folly::CancellationToken());
+    ExpectOffsets(offsets, CurrentOffsets(entries, kRows));
+    size_t differ = 0;
+    for (size_t row = 0; row < kRows; ++row) {
+        differ += bool(filled[row]) != bool(validity[row]) ? 1 : 0;
+    }
+    EXPECT_EQ(differ, 0);
+    EXPECT_EQ(detail::CountMisplacedValidRows(
+                  offsets.data(), validity, index_length, {}),
+              0);
+
+    // Rows on both sides of each chunk boundary, and the last row, hold
+    // positions outside the entries; only the valid ones count.
+    auto misplaced = offsets;
+    size_t expected = 0;
+    size_t written = 0;
+    for (size_t row : {size_t{0},
+                       kChunk - 2,
+                       kChunk - 1,
+                       kChunk,
+                       kChunk + 1,
+                       2 * kChunk - 1,
+                       2 * kChunk,
+                       2 * kChunk + 1,
+                       kRows - 1}) {
+        const int32_t outside[] = {-1,
+                                   static_cast<int32_t>(index_length),
+                                   std::numeric_limits<int32_t>::max()};
+        misplaced[row] = outside[written++ % 3];
+        expected += validity[row] ? 1 : 0;
+    }
+    ASSERT_GT(expected, 0);
+    ASSERT_LT(expected, written);
+    EXPECT_EQ(detail::CountMisplacedValidRows(
+                  misplaced.data(), validity, index_length, {}),
+              expected);
+
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    ExpectCancelledAt("check sorted row positions", [&] {
+        detail::CountMisplacedValidRows(
+            misplaced.data(), validity, index_length, cancel.getToken());
+    });
+    std::vector<int32_t> untouched(kRows, 7);
+    TargetBitmap unmarked(kRows, false);
+    ExpectCancelledAt("fill sorted row positions", [&] {
+        detail::FillRowPositions(entries.data(),
+                                 entries.size(),
+                                 kRows,
+                                 untouched.data(),
+                                 &unmarked,
+                                 ErrorCode::DataFormatBroken,
+                                 cancel.getToken());
+    });
+    EXPECT_TRUE(std::all_of(
+        untouched.begin(), untouched.end(), [](int32_t v) { return v == 7; }));
+    EXPECT_EQ(unmarked.count(), 0);
+}
+
+// Requests cancellation when the sorted index logs that it rebuilds a map,
+// after the map was checked and before it is written.
+class CancelOnRowPositionsRebuild final : public google::LogSink {
+ public:
+    explicit CancelOnRowPositionsRebuild(folly::CancellationSource cancel)
+        : cancel_(std::move(cancel)) {
+    }
+
+    void
+    send(google::LogSeverity,
+         const char*,
+         const char*,
+         int,
+         const std::tm*,
+         const char* message,
+         size_t length) override {
+        if (std::string_view(message, length)
+                .find("rebuilding row positions") != std::string_view::npos) {
+            cancel_.requestCancellation();
+        }
+    }
+
+ private:
+    folly::CancellationSource cancel_;
+};
+
+// The token of the load's op context reaches the check of a persisted map. A
+// load cancelled once the check found misplaced valid rows fails before the
+// map is written: a mapped map is never opened for writing, and the failed
+// load leaves no file or mapping behind.
+TEST(ScalarIndexSortOffsetsTest, LoadCancelledAtRebuildWritesNoMap) {
+    constexpr int64_t build_id = 5729140;
+    SortOffsetsStorage storage("sort_offsets_cancelled_rebuild");
+    const auto ctx = storage.Context(proto::schema::Int64, true, build_id);
+    const auto data = MakePersistedData(false);
+    const auto rows = data.valid.size();
+    const auto valid_rows = CountValid(data.valid);
+    auto built = BuildPersisted(ctx, data);
+    const auto built_map = CaptureHeapMap<int64_t>(*built, rows, valid_rows);
+    const auto persisted = ShapeMap(CurrentOffsets(built_map.entries, rows),
+                                    data.valid,
+                                    PersistedMap::Overrun);
+    const auto files = UploadRewritten<int64_t>(
+        *built, ctx, {{"idx_to_offsets", Bytes(persisted)}});
+
+    for (bool mmap : {false, true}) {
+        SCOPED_TRACE(mmap ? "mapped" : "heap");
+        folly::CancellationSource cancel;
+        OpContext op_ctx(cancel.getToken());
+        CancelOnRowPositionsRebuild sink(cancel);
+        google::AddLogSink(&sink);
+        auto remove_sink =
+            folly::makeGuard([&] { google::RemoveLogSink(&sink); });
+        auto loaded = std::make_unique<ScalarIndexSort<int64_t>>(ctx);
+#ifdef __linux__
+        std::optional<FileAccessLog> log;
+        if (mmap) {
+            const auto dir = PreviousLocalIndexDir(ctx);
+            std::filesystem::create_directories(dir);
+            log.emplace(dir, kMappedOffsets);
+        }
+#endif
+        ExpectCancelledAt("rebuild sorted row positions", [&] {
+            loaded->LoadUnified(LoadConfig(files, mmap), &op_ctx);
+        });
+        EXPECT_TRUE(cancel.isCancellationRequested());
+        loaded.reset();
+        EXPECT_TRUE(MappedIndexDirs(build_id).empty());
+#ifdef __linux__
+        if (mmap) {
+            EXPECT_EQ(CountMappings(build_id), 0);
+            // Staged, mapped read-only for the check, and released when the
+            // failed index is destroyed.
+            EXPECT_EQ(log->Events(),
+                      (std::vector<std::string>{
+                          "open", "close_write", "open", "close_nowrite"}));
+        }
+#endif
     }
 }
 
