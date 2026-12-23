@@ -359,49 +359,95 @@ func BenchmarkNQSignature(b *testing.B) {
 }
 
 func TestSQPollPrimaryKeepsSlotAfterMergedScan(t *testing.T) {
-	setExecutionSlots(t, "1")
-	q := &trackedQueue{handlePendingQueue: newHandlePendingQueue()}
-	s := newSQScheduler(746, q, metrics.QueryNodeSQScheduler)
-	t.Cleanup(s.Close)
-	a, b := newPollHandle(t, s), newPollHandle(t, s)
-	first, resume := make(chan struct{}), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(resume) })
-	defer unblock()
-	var order []string
-	primary, follower := indexedSearch(t, 1, 2, 3), indexedSearch(t, 2)
-	primary.ctx, follower.ctx = a.ctx, b.ctx
-	primary.visit = func(_ context.Context, i int) error {
-		if i == 0 {
-			close(first)
-			<-resume
-		}
-		order = append(order, "scan")
-		return nil
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lateArrival=%t", late), func(t *testing.T) {
+			setExecutionSlots(t, "1")
+			cfg := &paramtable.Get().QueryNodeCfg
+			temporaryConfig(t, &cfg.MaxQueueWaitRatio, "1")
+			temporaryConfig(t, &cfg.MaxQueueWait, "1h")
+			q := &trackedQueue{handlePendingQueue: newHandlePendingQueue()}
+			s := newSQScheduler(746, q, metrics.QueryNodeSQScheduler)
+			t.Cleanup(s.Close)
+			a, b := newPollHandle(t, s), newPollHandle(t, s)
+			first, resume := make(chan int, 1), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			defer unblock()
+			var order []string
+			wide, narrow := indexedSearch(t, 2, 3), indexedSearch(t, 2)
+			if late {
+				wide = indexedSearch(t, 1, 2, 3)
+			} else {
+				// Queue both before A starts so its first claim wins by rank.
+				busy := newPollHandle(t, s)
+				require.NoError(t, busy.submit([]*stageRequest{blockingRead(busy.ctx, "query", 1, first, resume)}))
+				receive(t, first)
+			}
+			wide.ctx, narrow.ctx = a.ctx, b.ctx
+			wide.visit = func(_ context.Context, i int) error {
+				if late && i == 0 {
+					first <- i
+					<-resume
+				}
+				order = append(order, "scan")
+				return nil
+			}
+			narrow.successor = newStageRequest(b.ctx, "search_reduce", 1)
+			narrow.successor.visit = func(context.Context, int) error {
+				order = append(order, "reduce")
+				return nil
+			}
+			merged := make(chan []*stageTask, 1)
+			var mergedTurns int
+			patch := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) ([]error, error) {
+				s.mu.Lock()
+				mergedTurns = s.narrowTurns
+				s.mu.Unlock()
+				order = append(order, "merged")
+				merged <- members
+				return nil, nil
+			}).Build()
+			defer patch.UnPatch()
+			require.NoError(t, a.submit([]*stageRequest{wide}))
+			if late {
+				receive(t, first)
+			}
+			require.NoError(t, b.submit([]*stageRequest{narrow}))
+			s.mu.Lock()
+			timer, pending := b.queueTimer, b.initialPending
+			s.mu.Unlock()
+			require.NotNil(t, timer)
+			require.Equal(t, 1, pending)
+			unblock()
+			members := receive(t, merged)
+			receive(t, a.run.done)
+			receive(t, b.run.done)
+			require.NoError(t, a.run.err)
+			require.NoError(t, b.run.err)
+			require.Len(t, members, 2)
+			require.Nil(t, b.queueTimer)
+			require.Zero(t, b.initialPending)
+			wait := narrow.entries[0].started.Sub(narrow.enqueued)
+			if late {
+				require.Same(t, b, members[0].request.owner)
+				require.Same(t, a, members[1].request.owner)
+				require.Zero(t, mergedTurns, "a wide follower cannot replenish a narrow primary's turn")
+				require.Equal(t, []string{"scan", "merged", "reduce", "scan"}, order)
+				require.Equal(t, 3, q.dispatches)
+				require.Equal(t, []string{"search", "search"}, q.pushes)
+			} else {
+				require.Same(t, a, members[0].request.owner)
+				require.Same(t, b, members[1].request.owner)
+				require.Equal(t, narrowYieldTurns, mergedTurns, "a narrow follower cannot consume the wide primary's yield")
+				require.Equal(t, []string{"merged", "reduce", "scan"}, order)
+				require.Equal(t, 4, q.dispatches)
+				require.Equal(t, []string{"query", "search", "search", "search_reduce"}, q.pushes)
+				// The follower must publish its successor first. It wins the
+				// global yield before the old claim retires, without a wait.
+				require.Equal(t, narrow.enqueued, b.run.waitingSince)
+			}
+			require.Equal(t, wait, b.run.observation.HandleQueueDuration)
+		})
 	}
-	follower.successor = newStageRequest(b.ctx, "search_reduce", 1)
-	follower.successor.visit = func(context.Context, int) error {
-		order = append(order, "reduce")
-		return nil
-	}
-	patch := mockey.Mock(scanMergedSegment).To(func(context.Context, []*stageTask) ([]error, error) {
-		order = append(order, "merged")
-		return nil, nil
-	}).Build()
-	defer patch.UnPatch()
-	require.NoError(t, a.submit([]*stageRequest{primary}))
-	receive(t, first)
-	require.NoError(t, b.submit([]*stageRequest{follower}))
-	unblock()
-	receive(t, a.run.done)
-	receive(t, b.run.done)
-	require.NoError(t, a.run.err)
-	require.NoError(t, b.run.err)
-	require.Equal(t, []string{"scan", "merged", "scan", "reduce"}, order)
-	require.Equal(t, 2, q.dispatches)
-	require.Equal(t, []string{"search", "search", "search_reduce"}, q.pushes)
-	wait := follower.entries[0].started.Sub(follower.enqueued)
-	wait += follower.successor.entries[0].started.Sub(b.run.waitingSince)
-	require.Equal(t, wait, b.run.observation.HandleQueueDuration)
 }
 
 func TestSQPollMergedSuccessors(t *testing.T) {
@@ -550,6 +596,7 @@ func TestSQPollFollowerInlineBudget(t *testing.T) {
 			primary.visit = blockingRead(a.ctx, "search", 1, entered, slow).visit
 			require.NoError(t, a.submit([]*stageRequest{primary}))
 			require.Equal(t, 0, receive(t, entered))
+			// Both handles fit in two slots. A leads the merge by FIFO rank.
 			follower, other := indexedSearch(t, 2), indexedSearch(t, 1)
 			follower.ctx, other.ctx = b.ctx, b.ctx
 			other.visit = func(context.Context, int) error { return nil }
@@ -557,21 +604,41 @@ func TestSQPollFollowerInlineBudget(t *testing.T) {
 			release := sync.OnceFunc(func() { close(drain) })
 			defer release()
 			follower.successor = blockingRead(b.ctx, "search_reduce", 1, reducing, drain)
-			merged := make(chan int, 1)
+			merged := make(chan []*stageTask, 1)
+			resume := make(chan struct{})
+			finish := sync.OnceFunc(func() { close(resume) })
 			patch := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) ([]error, error) {
-				s.mu.Lock()
-				if expired {
-					// Delay the timer notification until after the worker checks the budget.
-					b.queueExpires = time.Now()
-				}
-				s.mu.Unlock()
-				merged <- len(members)
+				merged <- members
+				<-resume
 				return nil, nil
 			}).Build()
 			defer patch.UnPatch()
+			defer finish()
 			require.NoError(t, b.submit([]*stageRequest{follower, other}))
 			unblock()
-			require.Equal(t, 2, receive(t, merged))
+			members := receive(t, merged)
+			require.Len(t, members, 2)
+			require.Same(t, a, members[0].request.owner)
+			require.Same(t, b, members[1].request.owner)
+			require.Same(t, follower, members[1].request)
+			s.mu.Lock()
+			before, deadline, initial := b.queueTimer, b.queueExpires, b.initialPending
+			turns := s.narrowTurns
+			started, admission := b.started, b.admission
+			if expired {
+				// Delay the timer notification until the worker checks the budget.
+				b.queueExpires = time.Now()
+			}
+			s.mu.Unlock()
+			require.NotNil(t, before)
+			require.False(t, deadline.IsZero())
+			require.Equal(t, 1, initial)
+			require.True(t, started)
+			require.Nil(t, admission)
+			require.True(t, a.narrow)
+			require.True(t, b.narrow)
+			require.Zero(t, turns)
+			finish()
 			if expired {
 				select {
 				case <-reducing:

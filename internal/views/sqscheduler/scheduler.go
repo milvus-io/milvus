@@ -15,6 +15,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+const narrowYieldTurns = 1
+
 // SQScheduler dispatches ready Search and Query tasks on one worker. Scans,
 // reductions and other stages share its execution slots.
 type SQScheduler struct {
@@ -22,6 +24,7 @@ type SQScheduler struct {
 	changed       *sync.Cond
 	unwatchResize func()
 	sequence      uint64 // admission order under mu
+	narrowTurns   int    // remaining narrow dispatches allowed ahead of a started wide handle
 	queue         pendingQueue
 	handles       map[*SQHandle]struct{}
 	slots         executionSlots
@@ -149,7 +152,7 @@ func (s *SQScheduler) dispatchLoop() {
 	for !s.closed {
 		var head *stageTask
 		if s.slots.available(false) {
-			head = s.queue.peek(s.slots.gpuAvailable())
+			head = s.queue.peek(s.slots.gpuAvailable(), s.narrowTurns > 0)
 		}
 		if head == nil {
 			s.changed.Wait()
@@ -210,7 +213,14 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 	for _, entry := range members {
 		s.queue.remove(entry)
 		task.claim(entry)
+		entry.request.owner.started = true
 		s.observeExit(entry.request, 1, "dispatched")
+	}
+	// Only the primary consumes or replenishes a turn for this physical task.
+	if !r.owner.narrow {
+		s.narrowTurns = narrowYieldTurns
+	} else if s.narrowTurns > 0 {
+		s.narrowTurns--
 	}
 	s.observeDepth()
 	return task

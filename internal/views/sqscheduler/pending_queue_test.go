@@ -1,6 +1,7 @@
 package sqscheduler
 
 import (
+	"math/rand"
 	"slices"
 	"testing"
 
@@ -16,16 +17,16 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 		return r
 	}
 
-	require.Nil(t, q.peek(true))
+	require.Nil(t, q.peek(true, true))
 	stage(1, 0, false)
 	b := stage(3, 1, false)
 	bulk := stage(1, 3000, true)
 	a := stage(2, 1, false)
 	require.Equal(t, 3002, q.len())
-	require.Equal(t, 1, q.gpu.Len())
-	require.Equal(t, 2, q.cpu.Len())
-	require.Same(t, a.entries[0], q.peek(false))
-	head := q.peek(true)
+	require.Equal(t, 1, q.wideGPU.Len())
+	require.Equal(t, 2, q.wideCPU.Len())
+	require.Same(t, a.entries[0], q.peek(false, true))
+	head := q.peek(true, true)
 	require.Same(t, bulk.entries[0], head)
 	// Cancel a pending occurrence out of order, then drain the stage.
 	require.True(t, q.remove(bulk.entries[1]))
@@ -34,55 +35,68 @@ func TestSQSchedulerGroupedPendingQueue(t *testing.T) {
 		if i == 1 {
 			continue
 		}
-		require.Same(t, task, q.peek(true))
+		require.Same(t, task, q.peek(true, true))
 		require.True(t, q.remove(task))
 	}
-	require.Same(t, a.entries[0], q.peek(true))
+	require.Same(t, a.entries[0], q.peek(true, true))
 	q.remove(a.entries[0])
-	require.Same(t, b.entries[0], q.peek(true))
+	require.Same(t, b.entries[0], q.peek(true, true))
 	q.remove(b.entries[0])
 	require.Empty(t, q.nqMergeIndex)
 	require.Zero(t, q.len())
-	require.Nil(t, q.peek(true))
+	require.Nil(t, q.peek(true, true))
 }
 
 // Compare every dispatch to a flat queue of logical tasks. Its stable scan
 // uses only handle priority and eligibility, independently of heap positions.
 func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 	q := newHandlePendingQueue()
-	owners := map[uint64]*SQHandle{}
+	rng := rand.New(rand.NewSource(57356))
 	var flat []*stageTask
-	var stages []*stageRequest
-	for i, rank := range []uint64{3, 1, 2, 1, 4, 3, 2, 1} {
-		r := newStageRequest(t.Context(), "stage", 1+i)
-		if owners[rank] == nil {
-			owners[rank] = &SQHandle{rank: rank}
+	for _, rank := range rng.Perm(24) {
+		h := &SQHandle{rank: uint64(rank), narrow: rank%2 == 0}
+		for _, gpu := range []bool{true, false, true, false} {
+			r := newStageRequest(t.Context(), "stage", 1+rng.Intn(10))
+			r.gpu, r.owner = gpu, h
+			q.push(r)
+			flat = append(flat, r.entries...)
 		}
-		r.gpu, r.owner = i%2 == 0, owners[rank]
-		q.push(r)
-		stages = append(stages, r)
-		flat = append(flat, r.entries...)
 	}
 
+	// Find the FIFO head across all eligible tasks, then allow a single
+	// exception for the oldest narrow request when the policy permits it.
+	before := func(a, b *stageRequest) bool {
+		if a.owner == b.owner {
+			return !a.gpu && b.gpu
+		}
+		return a.owner.rank < b.owner.rank
+	}
 	for step := 0; len(flat) > 0; step++ {
-		if step == 3 { // Remove a pending segment out of order.
-			task := stages[4].entries[3]
-			require.True(t, q.remove(task))
-			flat = slices.DeleteFunc(flat, func(x *stageTask) bool { return x == task })
+		if len(flat) > 1 && step%4 == 0 {
+			i := 1 + rng.Intn(len(flat)-1)
+			require.True(t, q.remove(flat[i]))
+			flat = slices.Delete(flat, i, i+1)
 		}
 		gpuAvailable := step%3 == 0
-		best := -1
+		best, narrow := -1, -1
 		for i, task := range flat {
 			r := task.request
 			if r.gpu && !gpuAvailable {
 				continue
 			}
-			if best == -1 || r.owner.rank < flat[best].request.owner.rank || (r.owner == flat[best].request.owner && !r.gpu && flat[best].request.gpu) {
+			if best == -1 || before(r, flat[best].request) {
 				best = i
 			}
+			if r.owner.narrow && (narrow == -1 || before(r, flat[narrow].request)) {
+				narrow = i
+			}
+		}
+		allowYield := step%2 == 0
+		if narrow >= 0 && allowYield && flat[best].request.owner.started {
+			best = narrow
 		}
 		require.Equal(t, len(flat), q.len())
-		task := q.peek(gpuAvailable)
+		task := q.peek(gpuAvailable, allowYield)
 		if best == -1 {
 			require.Nil(t, task)
 			continue
@@ -90,6 +104,11 @@ func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 		require.Same(t, flat[best], task, "dispatch at step %d", step)
 		require.True(t, q.remove(task))
 		flat = slices.Delete(flat, best, best+1)
+		task.request.owner.started = true
 	}
 	require.Zero(t, q.len())
+	require.Zero(t, q.wideCPU.Len())
+	require.Zero(t, q.wideGPU.Len())
+	require.Zero(t, q.narrowCPU.Len())
+	require.Zero(t, q.narrowGPU.Len())
 }
