@@ -4,7 +4,10 @@ import asyncio
 import inspect
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
+import grpc
 import ml_dtypes
 import numpy as np
 import pymilvus
@@ -15,6 +18,7 @@ from common import common_func as cf
 from common.common_type import CaseLabel
 from pymilvus import AnnSearchRequest, AsyncMilvusClient, DataType, MilvusClient
 from pymilvus.exceptions import MilvusException, ParamError
+from pymilvus.grpc_gen import common_pb2, milvus_pb2, milvus_pb2_grpc, schema_pb2
 from utils.util_log import test_log as log
 
 pytestmark = pytest.mark.xdist_group("ExecuteDQL")
@@ -59,6 +63,19 @@ def test_invalid_search_descriptors():
             search(docs, timeout=timeout)
 
 
+@contextmanager
+def loopback_server(service):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        server = grpc.server(pool)
+        milvus_pb2_grpc.add_MilvusServiceServicer_to_server(service, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.stop(None).wait()
+
+
 @pytest.mark.tags(CaseLabel.L2)
 @pytest.mark.asyncio
 async def test_execute_dql_item_metadata(client_kind):
@@ -66,10 +83,6 @@ async def test_execute_dql_item_metadata(client_kind):
     1. Return distinct costs and timestamps around a failed item over local gRPC.
     2. Check nested Search status precedence and the fallback to the item status.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
-    import grpc
-    from pymilvus.grpc_gen import common_pb2, milvus_pb2, milvus_pb2_grpc, schema_pb2
 
     class Service(milvus_pb2_grpc.MilvusServiceServicer):
         def Connect(self, request, context):
@@ -95,25 +108,79 @@ async def test_execute_dql_item_metadata(client_kind):
             failure = milvus_pb2.DQLResult(status=common_pb2.Status(code=100, reason="missing"))
             return milvus_pb2.ExecuteDQLResponse(results=[success(7, 101, 99, 3), failure, success(8, 202, 5)])
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        server = grpc.server(pool)
-        milvus_pb2_grpc.add_MilvusServiceServicer_to_server(Service(), server)
-        port = server.add_insecure_port("127.0.0.1:0")
-        server.start()
+    with loopback_server(Service()) as uri:
+        client_type = MilvusClient if client_kind == "sync" else AsyncMilvusClient
+        client = client_type(uri=uri, dedicated=True)
         try:
-            client_type = MilvusClient if client_kind == "sync" else AsyncMilvusClient
-            client = client_type(uri=f"http://127.0.0.1:{port}", dedicated=True)
-            try:
-                first, bad, last = await execute(client, [search(name, limit=1) for name in ("a", "missing", "b")])
-                assert_failed(bad, 100, "missing")
-                for item, pk, cost, ts in ((first, 7, 3, 101), (last, 8, 5, 202)):
-                    assert ids(item) == [[pk]]
-                    assert item.result.extra["cost"] == cost
-                    assert item.result.get_session_ts() == ts
-            finally:
-                await resolve(client.close())
+            first, bad, last = await execute(client, [search(name, limit=1) for name in ("a", "missing", "b")])
+            assert_failed(bad, 100, "missing")
+            for item, pk, cost, ts in ((first, 7, 3, 101), (last, 8, 5, 202)):
+                assert ids(item) == [[pk]]
+                assert item.result.extra["cost"] == cost
+                assert item.result.get_session_ts() == ts
         finally:
-            server.stop(None).wait()
+            await resolve(client.close())
+
+
+@pytest.mark.tags(CaseLabel.L2)
+@pytest.mark.asyncio
+async def test_execute_dql_wire_options(client_kind):
+    """F09/S06. Check consistency, session timestamps and batch options on the wire.
+    1. Record distinct mutation timestamps for the same collection in two databases.
+    2. Inspect the outgoing searches and distinguish absent, zero and rounded timeout budgets.
+    """
+    calls = []
+
+    class Service(milvus_pb2_grpc.MilvusServiceServicer):
+        def Connect(self, request, context):
+            return milvus_pb2.ConnectResponse(identifier=1)
+
+        def Delete(self, request, context):
+            db = dict(context.invocation_metadata())["dbname"]
+            return milvus_pb2.MutationResult(timestamp={"default": 101, "archive": 202}[db], delete_cnt=1)
+
+        def ExecuteDQL(self, request, context):
+            calls.append(request)
+            data = schema_pb2.SearchResultData(num_queries=1, topks=[0])
+            item = milvus_pb2.DQLResult(search=milvus_pb2.SearchResults(results=data))
+            return milvus_pb2.ExecuteDQLResponse(results=[item] * len(request.requests))
+
+    client_type = MilvusClient if client_kind == "sync" else AsyncMilvusClient
+    with loopback_server(Service()) as uri:
+        client = client_type(uri=uri, db_name="default", dedicated=True)
+        try:
+            await resolve(client.delete("docs", filter="id == 1"))
+            other = client_type(uri=uri, db_name="archive", dedicated=True)
+            try:
+                await resolve(other.delete("docs", filter="id == 2"))
+            finally:
+                await resolve(other.close())
+
+            # Live results may all be up to date even if every item falls back to Strong.
+            cases = [
+                ("archive", "Session", 202),
+                ("default", "Strong", 0),
+                ("archive", "Bounded", 2),
+                ("default", "Eventually", 1),
+                ("default", "Session", 101),
+            ]
+            queries = [search("docs", db_name=db, consistency_level=level) for db, level, _ in cases]
+            for concurrency, timeout, ms in [(0, None, None), (1, 0, 0), (2**32 - 1, 0.0001, 1), (3, 1.25, 1250)]:
+                await execute(client, queries, max_concurrency=concurrency, timeout=timeout)
+                (batch,) = calls
+                calls.clear()
+                assert batch.max_concurrency == concurrency
+                assert batch.HasField("timeout_ms") == (ms is not None)
+                if ms is not None:
+                    assert batch.timeout_ms == ms
+                for item, (db, level, ts) in zip(batch.requests, cases, strict=True):
+                    req = item.search
+                    assert req.db_name == db
+                    assert not req.use_default_consistency
+                    assert req.consistency_level == common_pb2.ConsistencyLevel.Value(level)
+                    assert req.guarantee_timestamp == ts, (db, level, req)
+        finally:
+            await resolve(client.close())
 
 
 @pytest.mark.tags(CaseLabel.L2)
@@ -123,9 +190,6 @@ async def test_cancel_inflight_execute_dql():
     1. Hold both calls at a local gRPC service until the 64-item call is canceled.
     2. Require server-side cancellation before releasing the sibling's successful response.
     """
-    import grpc
-    from pymilvus.grpc_gen import milvus_pb2, milvus_pb2_grpc, schema_pb2
-
     # A real collection can finish before the client cancels. Keep this transport check
     # separate from the live test for early cancellation, Search and client reuse.
     batch_started = asyncio.Event()

@@ -250,12 +250,14 @@ class TestExecuteDQL:
         2. Verify item, batch, header and default database precedence by primary key name and hit values.
         """
         db, shared, _, alias = search_targets
-        queries = [search_request(alias), search_request(shared, dbName="default"), search_request(alias, dbName="")]
-        for options, header_db in (({}, db), ({"dbName": db}, "default")):
-            results = run_batch(endpoint, token, queries, options=options, **{"DB-Name": header_db})
-            expected = [(41, "doc_id"), (BASE_ID, "id"), (41, "doc_id")]
-            for item, (first_id, pk_field) in zip(results, expected, strict=True):
-                assert_two_vector_hits(item, first_id, pk_field=pk_field)
+        # Alongside mixed names, repeat the same alias or collection to expose caches keyed only by name.
+        expected = [(41, "doc_id"), (BASE_ID, "id"), (41, "doc_id")]
+        for name, middle in ((alias, shared), (alias, alias), (shared, shared)):
+            queries = [search_request(name), search_request(middle, dbName="default"), search_request(name, dbName="")]
+            for options, header_db in (({}, db), ({"dbName": db}, "default")):
+                results = run_batch(endpoint, token, queries, options=options, **{"DB-Name": header_db})
+                for item, (first_id, pk_field) in zip(results, expected, strict=True):
+                    assert_two_vector_hits(item, first_id, pk_field=pk_field)
         explicit = run_batch(endpoint, token, [search_request(alias, dbName=db)], **{"DB-Name": f"{db}_missing"})
         assert_two_vector_hits(explicit[0], 41, pk_field="doc_id")
         default = run_batch(endpoint, token, [search_request(alias)])
@@ -656,13 +658,15 @@ class TestExecuteDQLValidation:
                 assert int64_value(value["id"]) == row["id"]
                 assert {key: value[key] for key in fields} == {key: row[key] for key in fields}
 
-        query = search_request(name, limit=1, outputFields=fields, searchParams={"ignoreGrowing": True})
-        # The sealed-only option must change the answer before flush and stay local to its item.
-        visible = {**query, "searchParams": {"ignoreGrowing": False}}
-        growing, excluded = run_batch(endpoint, token, [visible, query])
-        check_rows(growing["search"]["data"], rows)
-        assert growing["search"]["topks"] == [1, 1]
-        assert [hit["distance"] for hit in growing["search"]["data"]] == pytest.approx([1, 1])
+        default = search_request(name, limit=1, outputFields=fields)
+        query = {**default, "searchParams": {"ignoreGrowing": True}}
+        # Omitting the option after True must restore growing visibility in the same batch.
+        visible = {**default, "searchParams": {"ignoreGrowing": False}}
+        growing, excluded, following = run_batch(endpoint, token, [visible, query, default])
+        for item in (growing, following):
+            check_rows(item["search"]["data"], rows)
+            assert item["search"]["topks"] == [1, 1]
+            assert [hit["distance"] for hit in item["search"]["data"]] == pytest.approx([1, 1])
         assert_empty_search(excluded["search"], 2)
 
         flushed = collections.flush(name)

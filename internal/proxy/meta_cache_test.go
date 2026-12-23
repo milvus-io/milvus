@@ -2025,6 +2025,8 @@ func TestMetaCache_AllocID(t *testing.T) {
 			}).Once()
 			cache, err := NewMetaCache(coord)
 			require.NoError(t, err)
+			// Unregister the global config watchers before leaving the synctest bubble.
+			defer cache.Close()
 			type allocation struct {
 				id  int64
 				err error

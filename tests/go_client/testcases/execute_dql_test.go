@@ -34,14 +34,19 @@ import (
 )
 
 // ListRunningRequests can succeed with partial results when a proxy fails.
-func requireCompleteExecuteDQLList(t require.TestingT, list *milvuspb.ListRunningRequestsResponse, err error) {
-	require.NoError(t, merr.CheckRPCCall(list, err))
+func requireCompleteExecuteDQLList(t require.TestingT, list *milvuspb.ListRunningRequestsResponse, err error) []int64 {
+	require.NoError(t, err)
+	require.NotNil(t, list.GetStatus(), "missing ListRunningRequests status")
+	require.NoError(t, merr.Error(list.GetStatus()))
 	require.NotEmpty(t, list.GetNodeResults())
+	proxies := make([]int64, 0, len(list.GetNodeResults()))
 	for _, node := range list.GetNodeResults() {
 		require.False(t, node.GetUnimplemented(), "proxy %d does not support listing requests", node.GetNodeId())
 		require.NotNil(t, node.GetStatus(), "missing status from proxy %d", node.GetNodeId())
 		require.NoError(t, merr.Error(node.GetStatus()), "proxy %d", node.GetNodeId())
+		proxies = append(proxies, node.GetNodeId())
 	}
+	return proxies
 }
 
 // TestExecuteDQLListAndCancel uses a WAL barrier for gRPC and a collection's
@@ -168,7 +173,7 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 				default:
 				}
 				list, callErr := service.ListRunningRequests(ctx, listRequest)
-				requireCompleteExecuteDQLList(t, list, callErr)
+				proxies := requireCompleteExecuteDQLList(t, list, callErr)
 				requests := selectBatch(list)
 				if len(requests) == 0 {
 					time.Sleep(20 * time.Millisecond)
@@ -176,6 +181,7 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 				}
 				require.Len(t, requests, 1, "a batch must not expose independent child Search requests")
 				candidate := requests[0]
+				require.Contains(t, proxies, candidate.GetProxyId(), "missing response from the serving proxy")
 				require.Equal(t, "ExecuteDQL", candidate.GetType())
 				if transport == "rest" {
 					require.Contains(t, []string{user, ""}, candidate.GetUser())
@@ -219,7 +225,9 @@ func TestExecuteDQLListAndCancel(t *testing.T) {
 			}
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				list, callErr := service.ListRunningRequests(ctx, &milvuspb.ListRunningRequestsRequest{User: listRequest.User})
-				requireCompleteExecuteDQLList(c, list, callErr)
+				proxies := requireCompleteExecuteDQLList(c, list, callErr)
+				// An empty list is inconclusive if the proxy that owned the batch disappeared.
+				require.Contains(c, proxies, batch.GetProxyId(), "missing response from the serving proxy")
 				require.Empty(c, selectBatch(list))
 			}, 5*time.Second, 20*time.Millisecond)
 			again, err := service.CancelRequests(ctx, &milvuspb.CancelRequestsRequest{RequestIds: []string{batch.GetRequestId()}})
