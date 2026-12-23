@@ -96,7 +96,7 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		}
 		reader = wrapReaderWithTimestampOverwrite(reader, s.GetCommitTimestamp())
 		segmentReaders[i] = reader
-		delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, s,
+		delta, err := compaction.ComposeMixDeletes(ctx, pkField.DataType, plan, s,
 			storage.WithBufferSize(mergeBudget),
 			storage.WithDownloader(t.binlogIO.Download),
 			storage.WithStorageConfig(compactionParams.StorageConfig))

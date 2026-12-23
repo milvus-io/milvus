@@ -565,6 +565,21 @@ func (t *MixCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, er
 		segments = append(segments, segInfo)
 	}
 
+	if c := taskProto.GetCoverage(); c != nil {
+		plan.Coverage = c
+		for _, s := range segments {
+			if start := c.GetStarts()[s.GetID()]; start == 0 || start > s.GetTransformStartAfterTimetick() {
+				return nil, merr.WrapErrDataIntegrityMsg("missing rewrite input coverage for %d", s.GetID())
+			}
+		}
+		for _, id := range c.GetL0Ids() {
+			f := t.Meta.GetHealthySegment(t.Meta.CompactionContext(), id)
+			if f == nil || f.GetLevel() != datapb.SegmentLevel_L0 || f.GetIsImporting() || f.GetCollectionID() != taskProto.GetCollectionID() || f.GetInsertChannel() != taskProto.GetChannel() || (f.GetManifestPath() == "" && len(f.GetDeltalogs()) == 0) {
+				return nil, merr.WrapErrDataIntegrityMsg("reserved L0 %d is unavailable", id)
+			}
+			plan.DeltaFactRefs = append(plan.DeltaFactRefs, &datapb.CompactionSegmentBinlogs{SegmentID: id, CollectionID: f.GetCollectionID(), PartitionID: f.GetPartitionID(), Level: f.GetLevel(), InsertChannel: f.GetInsertChannel(), Deltalogs: f.GetDeltalogs(), Manifest: f.GetManifestPath(), StorageVersion: f.GetStorageVersion()})
+		}
+	}
 	input := taskresource.CompactionInputSize(segments, taskSchema)
 	if taskProto.GetType() == datapb.CompactionType_SortCompaction && input > 0 {
 		plan.ReadBasisBytes = input

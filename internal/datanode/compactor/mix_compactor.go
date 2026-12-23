@@ -310,7 +310,7 @@ func (input *mixSegmentInput) close() {
 func (t *mixCompactionTask) prepareMixSegment(ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs, pkField *schemapb.FieldSchema, readBufferSize int64,
 ) (*mixSegmentInput, error) {
-	delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, seg,
+	delta, err := compaction.ComposeMixDeletes(ctx, pkField.DataType, t.plan, seg,
 		storage.WithBufferSize(readBufferSize),
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
@@ -520,6 +520,11 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	defer cancelAll()
 
 	mlog.Info(context.TODO(), "compact start")
+	if len(t.plan.GetDeltaFactRefs()) > 0 {
+		if err := binlog.DecompressCompactionBinlogsWithRootPath(t.compactionParams.StorageConfig.GetRootPath(), t.plan.GetDeltaFactRefs()); err != nil {
+			return nil, err
+		}
+	}
 	// Decompress compaction binlogs first
 	if err := binlog.DecompressCompactionBinlogsWithRootPath(t.compactionParams.StorageConfig.GetRootPath(), t.plan.SegmentBinlogs); err != nil {
 		mlog.Warn(context.TODO(), "compact wrong, fail to decompress compaction binlogs", mlog.Err(err))
@@ -582,11 +587,12 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	mlog.Info(context.TODO(), "compact create text index done", mlog.Duration("createTextIndexCost", createTextIndexCost))
 
 	planResult := &datapb.CompactionPlanResult{
-		State:    datapb.CompactionTaskState_completed,
-		PlanID:   t.GetPlanID(),
-		Channel:  t.GetChannelName(),
-		Segments: res,
-		Type:     t.plan.GetType(),
+		CoverageToken: t.plan.GetCoverage().GetToken(),
+		State:         datapb.CompactionTaskState_completed,
+		PlanID:        t.GetPlanID(),
+		Channel:       t.GetChannelName(),
+		Segments:      res,
+		Type:          t.plan.GetType(),
 	}
 	return planResult, nil
 }
