@@ -39,6 +39,9 @@ import (
 
 // SearchReduceStream sends ordinary ANN Chunks inside the normal shard read.
 func (sd *shardDelegator) SearchReduceStream(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) error {
+	if chunkBytes <= 0 || send == nil {
+		return merr.WrapErrServiceInternalMsg("Search stream requires a positive Chunk size and send callback")
+	}
 	results, err := sd.searchWithSnapshot(ctx, req, chunkBytes, send)
 	return sendRemainingSearchResults(ctx, req, chunkBytes, results, err, send)
 }
@@ -49,7 +52,10 @@ func sendRemainingSearchResults(ctx context.Context, req *querypb.SearchRequest,
 	}
 	// An empty BM25 corpus can skip dispatch entirely. Preserve Batch's
 	// successful empty response rather than returning EOF without metadata.
-	info := reduce.NewReduceSearchResultInfo(req.GetReq().GetNq(), req.GetReq().GetTopk()).WithMetricType(req.GetReq().GetMetricType())
+	info := reduce.NewReduceSearchResultInfo(req.GetReq().GetNq(), req.GetReq().GetTopk()).
+		WithMetricType(req.GetReq().GetMetricType()).
+		WithGroupSize(req.GetReq().GetGroupSize()).
+		WithGroupByFieldIdsFromProto(req.GetReq().GetGroupByFieldId(), req.GetReq().GetGroupByFieldIds())
 	result, err := segments.ReduceSearchOnQueryNode(ctx, results, info)
 	if err != nil {
 		return err

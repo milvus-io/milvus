@@ -66,7 +66,7 @@ func TestReduceStreamBothHops(t *testing.T) {
 	s.WithMilvusConfig("trace.otlp.secure", "false")
 	s.WithMilvusConfig("proxy.reduceStream.chunkBytes", "1")
 	s.WithMilvusConfig("indexCoord.segment.minSegmentNumRowsToEnableIndex", "1")
-	s.WithMilvusConfig("queryNode.partialResultRequiredDataRatio", "1")
+	s.WithMilvusConfig("proxy.partialResultRequiredDataRatio", "1")
 	s.WithMilvusConfig("queryCoord.autoBalance", "false")
 	s.WithMilvusConfig("queryCoord.autoBalanceChannel", "false")
 	suite.Run(t, s)

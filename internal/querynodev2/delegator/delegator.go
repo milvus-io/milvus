@@ -548,8 +548,7 @@ func (sd *shardDelegator) executeSearchSubTasks(
 		mlog.Warn(ctx, "Search organizeSubTask failed", mlog.Err(err))
 		return nil, err
 	}
-	if chunkBytes > 0 && !req.GetFilterOnly() &&
-		paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat() >= 1 {
+	if chunkBytes > 0 && !req.GetFilterOnly() {
 		return sd.reduceSearchStreams(ctx, req, chunkBytes, tasks, send)
 	}
 
@@ -699,9 +698,13 @@ func (sd *shardDelegator) searchWithSnapshot(ctx context.Context, req *querypb.S
 		req.Req.GetIsIterator(),
 	)
 
-	partialResultRequiredDataRatio := paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
-	if partialResultRequiredDataRatio < 1 {
-		chunkBytes = 0
+	// Streaming entry (QueryNode.searchStream) already checked
+	// PartialResultRequiredDataRatio >= 1; keep the committed full-data mode
+	// across snapshot pinning, Hybrid cancellation, and worker dispatch even
+	// if the refreshable parameter changes mid-request.
+	partialResultRequiredDataRatio := 1.0
+	if send == nil {
+		partialResultRequiredDataRatio = paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
 	}
 	// wait tsafe
 	waitTr := timerecord.NewTimeRecorder("wait tSafe")
@@ -737,7 +740,7 @@ func (sd *shardDelegator) searchWithSnapshot(ctx context.Context, req *querypb.S
 
 	if req.GetReq().GetIsAdvanced() {
 		var cancel context.CancelCauseFunc
-		if chunkBytes > 0 {
+		if send != nil {
 			// The vchannel fails as a unit. Join sibling sub-searches before
 			// releasing their shared pinned snapshot.
 			ctx, cancel = context.WithCancelCause(ctx)

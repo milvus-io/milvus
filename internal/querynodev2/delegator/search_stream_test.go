@@ -829,3 +829,190 @@ func TestDelegatorHandleWorkerStreamErrorClassification(t *testing.T) {
 		return probeCount.Load() == 1 && offline
 	}, 2*time.Second, 5*time.Millisecond)
 }
+
+func TestSendRemainingSearchResultsPreservesGroupBy(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	req := &querypb.SearchRequest{
+		Req: &internalpb.SearchRequest{
+			Nq:             1,
+			Topk:           2,
+			MetricType:     "IP",
+			GroupByFieldId: 101,
+			GroupSize:      2,
+		},
+	}
+	makeGrouped := func(ids []int64, scores []float32, groups []int64) *internalpb.SearchResults {
+		b, err := typeutil.NewFieldDataBuilder(schemapb.DataType_Int64, false, len(groups))
+		require.NoError(t, err)
+		for _, g := range groups {
+			b.Add(g)
+		}
+		return &internalpb.SearchResults{
+			Status:     merr.Success(),
+			MetricType: "IP",
+			NumQueries: 1,
+			TopK:       2,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries:        1,
+				TopK:              2,
+				Topks:             []int64{int64(len(ids))},
+				Scores:            scores,
+				Ids:               &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+				GroupByFieldValue: b.Build(),
+			},
+		}
+	}
+	results := []*internalpb.SearchResults{
+		makeGrouped([]int64{1, 3}, []float32{1.0, 0.5}, []int64{7, 7}),
+		makeGrouped([]int64{2, 4}, []float32{0.9, 0.4}, []int64{8, 7}),
+	}
+	wantInfo := reduce.NewReduceSearchResultInfo(1, 2).
+		WithMetricType("IP").
+		WithGroupSize(2).
+		WithGroupByFieldIdsFromProto(101, nil)
+	want, err := segments.ReduceSearchOnQueryNode(ctx, []*internalpb.SearchResults{
+		proto.CloneOf(results[0]), proto.CloneOf(results[1]),
+	}, wantInfo)
+	require.NoError(t, err)
+	wantDecoded, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{want})
+	require.NoError(t, err)
+	require.Len(t, wantDecoded, 1)
+
+	var merged *internalpb.SearchResults
+	err = sendRemainingSearchResults(ctx, req, 1, results, nil, func(chunk *internalpb.SearchResults) error {
+		if merged == nil {
+			merged = chunk
+		} else {
+			merged.ResultData = searchreducestream.AppendSearchData(merged.GetResultData(), chunk.GetResultData())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotNil(t, merged)
+	require.True(t, proto.Equal(wantDecoded[0], merged.GetResultData()), "want %v; got %v", wantDecoded[0], merged.GetResultData())
+	require.True(t, merged.GetResultData().GetGroupByFieldValue() != nil || len(merged.GetResultData().GetGroupByFieldValues()) > 0)
+}
+
+func (s *DelegatorSuite) TestSearchReduceStreamIgnoresPartialRatioRefresh() {
+	s.delegator.Start()
+	prevNodeID := paramtable.GetNodeID()
+	paramtable.SetNodeID(1)
+	defer paramtable.SetNodeID(prevNodeID)
+	s.initSegments()
+	sd := s.delegator.(*shardDelegator)
+
+	// Simulate proxy.partialResultRequiredDataRatio refreshing < 1 after leader
+	// stream entry already committed to streaming mode.
+	key := paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.Key
+	require.NoError(s.T(), paramtable.Get().Save(key, "0.5"))
+	defer paramtable.Get().Reset(key)
+
+	s.Run("grouped_search_stays_streaming", func() {
+		t := s.T()
+		s.workerManager.ExpectedCalls = nil
+		w := cluster.NewMockWorker(t)
+		s.workerManager.EXPECT().GetWorker(mock.Anything, mock.Anything).Return(w, nil)
+		var nextID atomic.Int64
+		w.EXPECT().SearchSegmentsStream(mock.Anything, mock.Anything, int32(1)).RunAndReturn(
+			func(_ context.Context, _ *querypb.SearchRequest, _ int32) (searchreducestream.ReduceStream, error) {
+				id := nextID.Add(1)
+				ids := &schemapb.LongArray{Data: []int64{id}}
+				return &fixedChunkStream[*internalpb.SearchResults]{chunks: []*internalpb.SearchResults{{
+					Status:     merr.Success(),
+					MetricType: "IP",
+					NumQueries: 1,
+					TopK:       2,
+					ResultData: &schemapb.SearchResultData{
+						NumQueries: 1,
+						TopK:       2,
+						Topks:      []int64{1},
+						Scores:     []float32{float32(10 - id)},
+						Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: ids}},
+						GroupByFieldValue: &schemapb.FieldData{
+							Type:  schemapb.DataType_Int64,
+							Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: ids}}},
+						},
+					},
+				}}}, nil
+			})
+
+		req := &querypb.SearchRequest{
+			Req: &internalpb.SearchRequest{
+				Base:           commonpbutil.NewMsgBase(),
+				FieldId:        101,
+				Nq:             1,
+				Topk:           2,
+				MetricType:     "IP",
+				GroupByFieldId: 100,
+				GroupSize:      1,
+			},
+			DmlChannels: []string{s.vchannelName},
+		}
+		var chunks []*internalpb.SearchResults
+		err := sd.SearchReduceStream(t.Context(), req, 1, func(chunk *internalpb.SearchResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, chunks)
+		for _, chunk := range chunks {
+			require.Len(t, chunk.GetResultData().GetGroupByFieldValues(), 1)
+		}
+	})
+
+	s.Run("hybrid_cancels_siblings_before_unpin", func() {
+		t := s.T()
+		s.workerManager.ExpectedCalls = nil
+		snap := sd.distribution.current.Load()
+		refs := snap.inUse.Load()
+
+		w := cluster.NewMockWorker(t)
+		s.workerManager.EXPECT().GetWorker(mock.Anything, mock.Anything).Return(w, nil)
+
+		slowStarted := make(chan struct{})
+		var startClosed atomic.Bool
+		var slowDone atomic.Int32
+		var unpinnedEarly atomic.Bool
+		w.EXPECT().SearchSegmentsStream(mock.Anything, mock.Anything, int32(1)).RunAndReturn(
+			func(ctx context.Context, req *querypb.SearchRequest, _ int32) (searchreducestream.ReduceStream, error) {
+				if req.GetReq().GetDsl() == "slow" {
+					if startClosed.CompareAndSwap(false, true) {
+						close(slowStarted)
+					}
+					<-ctx.Done()
+					if snap.inUse.Load() <= refs {
+						unpinnedEarly.Store(true)
+					}
+					slowDone.Add(1)
+					return nil, ctx.Err()
+				}
+				select {
+				case <-slowStarted:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return nil, merr.ErrCollectionNotLoaded
+			})
+
+		req := &querypb.SearchRequest{
+			Req: &internalpb.SearchRequest{
+				Base:       commonpbutil.NewMsgBase(),
+				IsAdvanced: true,
+				Nq:         1,
+				SubReqs: []*internalpb.SubSearchRequest{
+					{FieldId: 101, Nq: 1, Topk: 2, MetricType: "IP", Dsl: "fail"},
+					{FieldId: 101, Nq: 1, Topk: 2, MetricType: "IP", Dsl: "slow"},
+				},
+			},
+			DmlChannels: []string{s.vchannelName},
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		err := sd.SearchReduceStream(ctx, req, 1, func(*internalpb.SearchResults) error { return nil })
+		require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
+		require.Greater(t, slowDone.Load(), int32(0))
+		require.False(t, unpinnedEarly.Load())
+		require.Equal(t, refs, snap.inUse.Load())
+	})
+}
