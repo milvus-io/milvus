@@ -35,6 +35,7 @@
 #include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/IndexMeta.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/OpContext.h"
 #include "common/QueryResult.h"
 #include "common/Schema.h"
@@ -584,7 +585,7 @@ CheckHybridMetadataScheduling(const SchemaPtr& schema, LoadIndexInfo info) {
     ASSERT_FALSE(slot.Peek());
 
     OpContext background;
-    background.runtime_load_priority = proto::common::LoadPriority::LOW;
+    background.runtime_load_priority = LoadSchedulingPriority::Low;
     storage::ScopedLoadSequence outer(&background);
     const auto previous = storage::CurrentLoadSchedulingKey();
     OpContext search;

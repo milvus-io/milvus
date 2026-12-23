@@ -195,17 +195,21 @@ TEST(ThreadPool, LoadExecutorWorkerCountUsesCacheAfterInitialization) {
 }
 
 TEST(LoadPriorityTest, RuntimeOverridesAreScopedToTheLoad) {
+    using milvus::LoadSchedulingPriority;
     using milvus::proto::common::LoadPriority;
-    // CacheSlot uses the LOW wire value without importing milvus-proto.
-    static_assert(static_cast<int32_t>(LoadPriority::LOW) == 1);
+    static_assert(static_cast<int32_t>(LoadSchedulingPriority::Low) ==
+                  LoadPriority::LOW);
     milvus::OpContext ctx;
     for (const auto configured : {LoadPriority::HIGH, LoadPriority::LOW}) {
         EXPECT_EQ(milvus::ResolveLoadPriority(nullptr, configured), configured);
         EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured), configured);
-        ctx.runtime_load_priority = LoadPriority::HIGH;
+        ctx.runtime_load_priority = LoadSchedulingPriority::High;
         EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured),
                   LoadPriority::HIGH);
-        ctx.runtime_load_priority = LoadPriority::LOW;
+        ctx.runtime_load_priority = LoadSchedulingPriority::Urgent;
+        EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured),
+                  LoadPriority::HIGH);
+        ctx.runtime_load_priority = LoadSchedulingPriority::Low;
         const auto priority = milvus::ResolveLoadPriority(&ctx, configured);
         EXPECT_EQ(priority, LoadPriority::LOW);
         EXPECT_EQ(milvus::PriorityForLoad(priority),

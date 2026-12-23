@@ -20,13 +20,15 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include "common/LoadSchedulingPriority.h"
 #include "common/OpContext.h"
 #include "pb/common.pb.h"
 
 namespace milvus {
 
 // Internal OpContext value for Search demand loads. Never send it as a proto priority.
-inline constexpr int32_t kUrgentRuntimeLoadPriority = 2;
+inline constexpr auto kUrgentRuntimeLoadPriority =
+    LoadSchedulingPriority::Urgent;
 
 // Two-class readers service Urgent as High.
 inline milvus::proto::common::LoadPriority
@@ -36,11 +38,9 @@ ResolveLoadPriority(const milvus::OpContext* ctx,
     if (ctx == nullptr || !ctx->runtime_load_priority) {
         return configured_priority;
     }
-    const auto priority = *ctx->runtime_load_priority;
-    return priority == milvus::proto::common::LoadPriority::HIGH ||
-                   priority == kUrgentRuntimeLoadPriority
-               ? milvus::proto::common::LoadPriority::HIGH
-               : milvus::proto::common::LoadPriority::LOW;
+    return *ctx->runtime_load_priority == LoadSchedulingPriority::Low
+               ? milvus::proto::common::LoadPriority::LOW
+               : milvus::proto::common::LoadPriority::HIGH;
 }
 
 }  // namespace milvus
