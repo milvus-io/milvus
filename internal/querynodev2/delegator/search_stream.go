@@ -125,7 +125,7 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 				cancel(err)
 				return err
 			}
-			streams[i] = wrapWorkerReduceStream(sd, ctx, scope, targetID, stream)
+			streams[i] = wrapWorkerReduceStream(ctx, sd, scope, targetID, stream)
 			return nil
 		})
 	}
@@ -186,7 +186,7 @@ type workerReduceStream[T any] struct {
 	closed   atomic.Bool
 }
 
-func wrapWorkerReduceStream[T any](sd *shardDelegator, ctx context.Context, scope querypb.DataScope, targetID int64, stream reduce.ReduceStream[T]) reduce.ReduceStream[T] {
+func wrapWorkerReduceStream[T any](ctx context.Context, sd *shardDelegator, scope querypb.DataScope, targetID int64, stream reduce.ReduceStream[T]) reduce.ReduceStream[T] {
 	return &workerReduceStream[T]{
 		ReduceStream: stream,
 		sd:           sd,

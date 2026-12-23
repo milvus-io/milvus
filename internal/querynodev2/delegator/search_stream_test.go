@@ -807,7 +807,7 @@ func TestDelegatorHandleWorkerStreamErrorClassification(t *testing.T) {
 
 	// Closing a workerReduceStream locally must suppress error probing when an
 	// unblocked sibling Recv fails during teardown.
-	closedStream := wrapWorkerReduceStream(sd, context.Background(), querypb.DataScope_Historical, 84,
+	closedStream := wrapWorkerReduceStream(context.Background(), sd, querypb.DataScope_Historical, 84,
 		&fixedChunkStream[*internalpb.SearchResults]{err: status.Error(codes.Unavailable, "closed locally")})
 	require.NoError(t, closedStream.Close())
 	_, err := closedStream.Recv()
@@ -816,7 +816,7 @@ func TestDelegatorHandleWorkerStreamErrorClassification(t *testing.T) {
 
 	// An active mid-stream transport disconnect probes offline and round-trips
 	// as retriable ServiceUnavailable through merr.Status -> merr.Error.
-	liveStream := wrapWorkerReduceStream(sd, context.Background(), querypb.DataScope_Historical, 84,
+	liveStream := wrapWorkerReduceStream(context.Background(), sd, querypb.DataScope_Historical, 84,
 		&fixedChunkStream[*internalpb.SearchResults]{err: status.Error(codes.Unavailable, "connection reset by peer")})
 	_, err = liveStream.Recv()
 	wireUnavailable := merr.Error(merr.Status(merr.Wrapf(err, "child stream 0 Recv failed")))

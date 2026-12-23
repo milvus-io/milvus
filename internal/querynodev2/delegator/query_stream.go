@@ -69,7 +69,7 @@ func (sd *shardDelegator) reduceQueryStreams(ctx context.Context, req *querypb.Q
 				cancel(err)
 				return err
 			}
-			streams[i] = wrapWorkerReduceStream(sd, ctx, scope, targetID, stream)
+			streams[i] = wrapWorkerReduceStream(ctx, sd, scope, targetID, stream)
 			return nil
 		})
 	}
