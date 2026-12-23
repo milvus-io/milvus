@@ -800,6 +800,65 @@ func (suite *TaskSuite) TestReleaseSegmentTask() {
 	}
 }
 
+// A late balance load can finish after the destination has left the replica.
+// The serving delegator may still route reads there while it is stopping (#57319).
+func (suite *TaskSuite) TestDirtySegmentReleaseWithLiveRoute() {
+	suite.checkDirtySegmentRelease(true)
+}
+
+func (suite *TaskSuite) TestDirtySegmentReleaseAfterReroute() {
+	suite.checkDirtySegmentRelease(false)
+}
+
+func (suite *TaskSuite) checkDirtySegmentRelease(stillRouted bool) {
+	const leader, source, worker, segment = int64(1), int64(2), int64(4), int64(42)
+	const channel = "dirty-segment"
+	cid := suite.collection
+	suite.meta.PutCollection(suite.ctx, utils.CreateTestCollectionWithStatus(cid, 1, querypb.LoadStatus_Loaded))
+	suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: worker}))
+	suite.scheduler.AddExecutor(worker)
+	suite.nodeMgr.Stopping(worker)
+	suite.Require().Nil(suite.meta.GetByCollectionAndNode(suite.ctx, cid, worker))
+
+	// Both copies exist. Only the leader's read destination differs between cases.
+	for _, node := range []int64{source, worker} {
+		suite.dist.SegmentDistManager.Update(node, utils.CreateTestSegment(cid, 1, segment, node, 1, channel))
+	}
+	destination := source
+	if stillRouted {
+		destination = worker
+	}
+	ch := utils.CreateTestChannel(cid, leader, 1, channel)
+	ch.View = utils.CreateTestLeaderView(leader, cid, channel, map[int64]int64{segment: destination}, nil)
+	ch.View.Status = &querypb.LeaderViewStatus{Serviceable: true}
+	suite.dist.ChannelDistManager.Update(leader, ch)
+	suite.nodeMgr.Stopping(leader)
+	current := suite.dist.ChannelDistManager.GetShardLeader(channel, suite.replica)
+	suite.Require().NotNil(current)
+	suite.Require().True(current.IsServiceable())
+	suite.Require().Equal(destination, current.View.Segments[segment].GetNodeID())
+
+	// SegmentChecker uses NilReplica for a historical copy on an unassigned node.
+	action := NewSegmentActionWithScope(worker, ActionTypeReduce, channel, segment, querypb.DataScope_Historical, 100)
+	cleanup, err := NewSegmentTask(suite.ctx, time.Minute, WrapIDSource(0), cid, meta.NilReplica, commonpb.LoadPriority_LOW, action)
+	suite.Require().NoError(err)
+	defer cleanup.Cancel(nil)
+
+	suite.cluster.EXPECT().ReleaseSegments(mock.Anything, mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
+	suite.Require().NoError(suite.scheduler.Add(cleanup))
+	suite.dispatchAndWait(worker)
+
+	direct := mock.MatchedBy(func(req *querypb.ReleaseSegmentsRequest) bool {
+		return req.GetCollectionID() == cid && !req.GetNeedTransfer() &&
+			len(req.GetSegmentIDs()) == 1 && req.GetSegmentIDs()[0] == segment
+	})
+	if stillRouted {
+		suite.cluster.AssertNotCalled(suite.T(), "ReleaseSegments", mock.Anything, worker, direct)
+	} else {
+		suite.cluster.AssertCalled(suite.T(), "ReleaseSegments", mock.Anything, worker, direct)
+	}
+}
+
 func (suite *TaskSuite) TestReleaseGrowingSegmentTask() {
 	ctx := context.Background()
 	timeout := 10 * time.Second
