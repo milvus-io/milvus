@@ -54,7 +54,6 @@ func (s *BloomSizingReadbackSuite) SetupSuite() {
 	s.WithMilvusConfig(p.QuotaConfig.FlushLimitEnabled.Key, "false")
 	s.WithMilvusConfig(p.CommonCfg.BloomFilterType.Key, bloomfilter.BlockBFName)
 	s.WithMilvusConfig(p.CommonCfg.MaxBloomFalsePositive.Key, "0.001")
-	s.WithMilvusConfig(p.DataNodeCfg.EnableDeferredBloomFilter.Key, "true")
 	s.WithMilvusConfig(p.DataNodeCfg.UseMergeSort.Key, "true")
 	s.WithMilvusConfig(p.DataCoordCfg.EnableAutoCompaction.Key, "true")
 	s.WithMilvusConfig(p.DataCoordCfg.MixCompactionTriggerInterval.Key, "3600")
@@ -68,6 +67,7 @@ func (s *BloomSizingReadbackSuite) SetupSuite() {
 	s.WithMilvusConfig(p.DataCoordCfg.SegmentSealProportion.Key, "1")
 	s.WithMilvusConfig(p.RootCoordCfg.DmlChannelNum.Key, "1")
 	s.MiniClusterSuite.SetupSuite()
+	s.Require().True(p.DataNodeCfg.EnableDeferredBloomFilter.GetAsBool())
 }
 
 // Exercise both PK encodings through real target-size compaction and reload.

@@ -233,6 +233,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		storage.WithUseLoonFFI(t.useLoonFFI),
 		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
 	}
+	writerOpts = withDeferredBloomFilter(writerOpts, t.compactionParams.EnableDeferredBloomFilter, numRows)
 	if t.lobContext != nil && t.lobContext.ShouldRewriteAnyField() {
 		lobBasePath := storage.SegmentPartitionBasePath(
 			t.compactionParams.StorageConfig.GetRootPath(), t.collectionID, t.partitionID)

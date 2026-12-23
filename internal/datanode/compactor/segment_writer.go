@@ -98,6 +98,15 @@ func (alloc *compactionAlloactor) markSegmentIDBudgetExhausted() {
 	alloc.segmentIDBudgetExhausted = true
 }
 
+func withDeferredBloomFilter(opts []storage.RwOption, enabled bool, rows int64) []storage.RwOption {
+	if !enabled {
+		return opts
+	}
+	config := storage.DefaultPkStatsConfig(rows)
+	config.UseDeferredBloomFilter = true
+	return append(opts, storage.WithPkStatsConfig(config))
+}
+
 func NewMultiSegmentWriter(ctx context.Context, binlogIO io.BinlogIO, allocator *compactionAlloactor, segmentSize int64,
 	schema *schemapb.CollectionSchema, params compaction.Params,
 	maxRows int64, partitionID, collectionID int64, channel string, batchSize int, rwOption ...storage.RwOption,
