@@ -340,7 +340,7 @@ type Collection struct {
 	// if resource group is not updated, the reference count of collection manager works failed.
 	metricType atomic.String // deprecated
 	schema     atomic.Pointer[collectionSchemaSnapshot]
-	isGpuIndex bool
+	isGpuIndex atomic.Bool
 	loadFields typeutil.Set[int64]
 	// indexInfoVersion is the version of the index list applied to ccollection,
 	// protected by mu. See LoadMetaInfo.index_info_version.
@@ -451,7 +451,7 @@ func (c *Collection) updateIndexMeta(meta *segcorepb.CollectionIndexMeta, versio
 		if err := c.ccollection.UpdateIndexMeta(meta); err != nil {
 			return err
 		}
-		c.isGpuIndex = collectionRequiresGPU(meta)
+		c.isGpuIndex.Store(collectionRequiresGPU(meta))
 	}
 	c.indexInfoVersion = version
 	return nil
@@ -588,11 +588,11 @@ func (c *Collection) SchemaVersion() uint64 {
 	return version
 }
 
-// IsGpuIndex returns a boolean value indicating whether the collection is using a GPU index.
+// IsGpuIndex reports whether the last published index list requires a GPU.
+// The shared read dispatcher calls this before submitting work to a pool.
+// Taking mu here would stall all collections behind a pending writer.
 func (c *Collection) IsGpuIndex() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.isGpuIndex
+	return c.isGpuIndex.Load()
 }
 
 // getPartitionIDs return partitionIDs of collection
@@ -690,11 +690,11 @@ func NewCollection(collectionID int64, schema *schemapb.CollectionSchema, indexM
 		dbProperties:  loadMetaInfo.GetDbProperties(),
 		resourceGroup: loadMetaInfo.GetResourceGroup(),
 		refCount:      atomic.NewUint32(0),
-		isGpuIndex:    collectionRequiresGPU(req.IndexMeta),
 		loadFields:    loadFieldIDs,
 
 		indexInfoVersion: indexInfoVersion,
 	}
+	coll.isGpuIndex.Store(collectionRequiresGPU(req.IndexMeta))
 	for _, partitionID := range loadMetaInfo.GetPartitionIDs() {
 		coll.partitions.Insert(partitionID)
 	}
