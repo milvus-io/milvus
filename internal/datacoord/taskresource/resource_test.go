@@ -336,6 +336,18 @@ func TestTaskCPURequestsAreIndependent(t *testing.T) {
 	assert.EqualValues(t, 11, ImportV3(testGiB, testGiB).CPU)
 }
 
+func TestReshardFragmentFloor(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().DataCoordCfg
+	assert.Equal(t, 256*testMiB, Reshard(testMiB, testGiB).Memory)
+	assert.Equal(t, 600*testMiB, Reshard(300*testMiB, testGiB).Memory)
+	assert.Equal(t, 2*testGiB, Reshard(0, testGiB).Memory)
+
+	defer cfg.ImportFragmentSizeInMB.SwapTempValue(cfg.ImportFragmentSizeInMB.SwapTempValue("256"))
+	assert.Equal(t, 512*testMiB, Reshard(testMiB, testGiB).Memory)
+	assert.Equal(t, 128*testMiB, ImportV3(testMiB, testGiB).Memory)
+}
+
 func TestImportMemoryFactor(t *testing.T) {
 	paramtable.Init()
 	cfg := &paramtable.Get().DataCoordCfg
