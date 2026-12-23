@@ -15,7 +15,7 @@
 #include <variant>
 
 #include "avocet/cancellation.h"
-#include "avocet/component_writer.h"
+#include "avocet/component_sink.h"
 #include "common/EasyAssert.h"
 
 #include "capture.h"
@@ -27,7 +27,7 @@ namespace avocet {
 namespace {
 
 void
-WriteValidity(const inverted::ComponentWriter& writer,
+WriteValidity(const inverted::ComponentSink& sink,
               ValidityView validity,
               milvus::OpContext* context) {
     // The inverted validity component starts with a version tag and LE row count.
@@ -35,7 +35,7 @@ WriteValidity(const inverted::ComponentWriter& writer,
     for (size_t i = 0; i < sizeof(uint64_t); ++i)
         header[8 + i] = static_cast<uint8_t>(validity.RowCount() >> (8 * i));
     internal::WriteComponent(
-        writer,
+        sink,
         inverted::ComponentKind::Validity,
         [&](milvus::OutputStream& out) {
             internal::WriteBytes(out, header, context);
@@ -495,10 +495,10 @@ BuildSerializer<Key>::~BuildSerializer() {
 
 template <ScalarKey Key>
 void
-BuildSerializer<Key>::Write(const ComponentWriter& writer) const {
+BuildSerializer<Key>::Write(const ComponentSink& sink) const {
     if (writer_.validity_)
-        WriteValidity(writer, writer_.validity_->View(), context_);
-    writer_.built_->WritePayload(writer, context_);
+        WriteValidity(sink, writer_.validity_->View(), context_);
+    writer_.built_->WritePayload(sink, context_);
 }
 
 template <ScalarKey Key>
@@ -509,8 +509,8 @@ Writer<Key>::WriteTo(milvus::OutputStream& output,
     try {
         BuildSerializer<Key> serializer(*this, context);
         const auto bytes =
-            WriteFile(output, context, key, [&](const ComponentWriter& writer) {
-                serializer.Write(writer);
+            WriteFile(output, context, key, [&](const ComponentSink& sink) {
+                serializer.Write(sink);
             });
         // Numeric encoders only know their final sizes after serialization.
         auto metadata = serializer.Metadata(key != nullptr);

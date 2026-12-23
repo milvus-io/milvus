@@ -19,7 +19,7 @@ class BuildSerializer {
     operator=(const BuildSerializer&) = delete;
 
     void
-    Write(const ComponentWriter& writer) const;
+    Write(const ComponentSink& sink) const;
     Properties
     Metadata(bool encrypted) const;
 

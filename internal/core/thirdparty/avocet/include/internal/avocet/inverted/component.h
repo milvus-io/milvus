@@ -19,7 +19,7 @@ enum class ComponentKind : uint8_t {
     Validity = 4
 };
 
-using ComponentWriter = internal::ComponentWriter<ComponentKind>;
+using ComponentSink = internal::ComponentSink<ComponentKind>;
 
 /** @brief The ranges available to an inverted backend. */
 struct Components {

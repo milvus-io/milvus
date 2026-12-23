@@ -21,7 +21,7 @@ class BuildResult {
     virtual ComponentStats
     Describe() const;
     virtual void
-    WritePayload(const ComponentWriter&, milvus::OpContext*) const = 0;
+    WritePayload(const ComponentSink&, milvus::OpContext*) const = 0;
     virtual std::shared_ptr<InvertedIndex<Key>>
     OpenBuilt(milvus::OpContext*) && = 0;
 };

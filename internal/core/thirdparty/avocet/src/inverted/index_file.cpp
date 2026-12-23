@@ -26,7 +26,7 @@ uint64_t
 WriteFile(milvus::OutputStream&,
           milvus::OpContext* context,
           const FileKey*,
-          folly::FunctionRef<void(const ComponentWriter&)>) {
+          folly::FunctionRef<void(const ComponentSink&)>) {
     MissingStorage(context);
 }
 

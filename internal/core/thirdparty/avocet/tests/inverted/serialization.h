@@ -12,12 +12,12 @@ namespace avocet::test {
 template <ScalarKey Key>
 Result<void>
 EmitComponents(const IndexWriter<InvertedIndex<Key>>& source,
-               const inverted::ComponentWriter& writer,
+               const inverted::ComponentSink& sink,
                milvus::OpContext* context) {
     return avocet::internal::Capture([&] {
         inverted::BuildSerializer<Key> serializer(
             dynamic_cast<const inverted::Writer<Key>&>(source), context);
-        serializer.Write(writer);
+        serializer.Write(sink);
     });
 }
 

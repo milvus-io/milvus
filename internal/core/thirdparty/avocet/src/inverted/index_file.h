@@ -22,7 +22,7 @@ uint64_t
 WriteFile(milvus::OutputStream& output,
           milvus::OpContext* context,
           const FileKey* key,
-          folly::FunctionRef<void(const ComponentWriter&)> write);
+          folly::FunctionRef<void(const ComponentSink&)> write);
 
 Components
 ReadFile(IndexFile file, milvus::OpContext* context);

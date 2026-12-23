@@ -15,18 +15,18 @@ namespace avocet::internal {
 
 template <typename Kind>
 void
-WriteComponent(const ComponentWriter<Kind>& writer,
+WriteComponent(const ComponentSink<Kind>& sink,
                Kind kind,
                const ComponentProducer& produce,
                milvus::OpContext* context) {
     CheckCancelled(context);
-    if (!writer)
+    if (!sink)
         throw milvus::SegcoreError(milvus::UnexpectedError,
-                                   "Avocet component writer is missing");
+                                   "Avocet component sink is missing");
 
     size_t calls = 0;
     std::exception_ptr failure;
-    writer(kind, [&](milvus::OutputStream& output) {
+    sink(kind, [&](milvus::OutputStream& output) {
         if (++calls != 1)
             throw milvus::SegcoreError(
                 milvus::UnexpectedError,
@@ -40,7 +40,7 @@ WriteComponent(const ComponentWriter<Kind>& writer,
         }
     });
 
-    // A writer must not turn failed serialization into a completed component.
+    // A sink must not turn failed serialization into a completed component.
     if (failure)
         std::rethrow_exception(failure);
     if (calls != 1)

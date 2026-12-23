@@ -62,7 +62,7 @@ class RecordingBuild final : public inverted::BuildResult<Key> {
     }
 
     void
-    WritePayload(const inverted::ComponentWriter&,
+    WritePayload(const inverted::ComponentSink&,
                  milvus::OpContext*) const override {
         state_.calls.push_back("write");
         if (state_.fail_write)

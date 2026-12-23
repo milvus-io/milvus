@@ -33,7 +33,7 @@ TEST(InvertedIndex, BuildWriteTransferAndSearch) {
                                Result<std::shared_ptr<Family>>>);
     const IndexWriterBase& serializable = *writer;
     EXPECT_EQ(serializable.MemoryUsage(), 123);
-    const inverted::ComponentWriter sink =
+    const inverted::ComponentSink sink =
         [](inverted::ComponentKind, const internal::ComponentProducer&) {};
     for (int attempt = 0; attempt < 2; ++attempt)
         EmitComponents(*writer, sink, nullptr).value();

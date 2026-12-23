@@ -77,7 +77,7 @@ TEST(InvertedWriter, SerializationGuardsReleaseOnFailure) {
         EXPECT_EQ(state.calls, (std::vector<std::string>{"finish"}));
     }
     state.fail_write = true;
-    const inverted::ComponentWriter sink =
+    const inverted::ComponentSink sink =
         [](inverted::ComponentKind, const internal::ComponentProducer&) {};
     auto failed = EmitComponents(writer, sink, nullptr);
     ASSERT_FALSE(failed);
@@ -121,7 +121,7 @@ TEST(InvertedWriter, PartialAppendInvalidatesTheWriter) {
 TEST(InvertedWriter, CancellationAndFailedWritesPreserveTheBuild) {
     auto state = StartRecording<int64_t>();
     const auto rows = Array<arrow::Int64Builder, int64_t>({7, 9});
-    const inverted::ComponentWriter sink =
+    const inverted::ComponentSink sink =
         [](inverted::ComponentKind, const internal::ComponentProducer&) {};
     auto validated = InvertedIndexWriter<int64_t>::Create(
                          {.row_count = 2, .options = kOptions})
@@ -182,7 +182,7 @@ TEST(InvertedWriter, FailedFinishClosesTheWriter) {
 
 TEST(InvertedWriter, FailedTransferConsumesTheBuild) {
     auto state = StartRecording<int64_t>();
-    const inverted::ComponentWriter sink =
+    const inverted::ComponentSink sink =
         [](inverted::ComponentKind, const internal::ComponentProducer&) {};
     for (bool return_null : {false, true}) {
         auto next = InvertedIndexWriter<int64_t>::Create(

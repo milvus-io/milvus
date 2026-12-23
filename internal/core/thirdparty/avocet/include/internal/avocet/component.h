@@ -40,14 +40,14 @@ struct ComponentFormat {
     operator==(const ComponentFormat&) const = default;
 };
 
-/** @brief Backend hook for emitting one component into the index file.
- * The encoder calls the producer synchronously once with a component-relative
- * stream. The backend must not close or retain the stream.
- */
+/** @brief Write one component. Do not close or retain the borrowed stream. */
 using ComponentProducer = std::function<void(milvus::OutputStream&)>;
 
+/** @brief Select the output for a family-specific kind. Invoke the producer
+ * exactly once, synchronously, without retaining it.
+ */
 template <typename Kind>
     requires std::is_enum_v<Kind>
-using ComponentWriter = std::function<void(Kind, const ComponentProducer&)>;
+using ComponentSink = std::function<void(Kind, const ComponentProducer&)>;
 
 }  // namespace avocet::internal
