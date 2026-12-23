@@ -89,9 +89,18 @@ class ColumnInterface {
     }
 
     using ArrayLengthRows = std::variant<RowRange, OffsetView>;
-    // Synchronous, input-ordered batches: -1 denotes a NULL row, not an
-    // empty array. NULL elements count towards their containing array's length.
-    using ArrayLengthConsumer = std::function<void(std::span<const int64_t>)>;
+    // Lengths of the input rows [out_pos, out_pos + size). NULL elements count
+    // towards their containing array's length. An empty validity means every
+    // row is valid; the length of a NULL row is unspecified. The column owns
+    // both buffers, which are valid only during the consumer call.
+    struct ArrayLengthBatch {
+        int64_t out_pos;
+        int64_t size;
+        const int64_t* lengths;
+        ValidityView validity;
+    };
+    // Synchronous, input-ordered, bounded batches that cover the input once.
+    using ArrayLengthConsumer = std::function<void(const ArrayLengthBatch&)>;
     virtual void
     ReadArrayLengths(OpContext*,
                      const ArrayLengthRows&,
