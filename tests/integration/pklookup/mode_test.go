@@ -114,16 +114,12 @@ func (s *dispatchSuite) switchMode(ctx context.Context, name string, r *readCase
 		s.checkFilters(ctx, name, r)
 		return
 	}
-	s.Require().Equal(hit.BuildID, persisted.GetBuildID())
+	s.verifyTaskIdentity(persisted, before, hit)
 	s.Require().Equal(old.GetIndexStorePathVersion(), persisted.GetIndexStorePathVersion())
 	s.Require().GreaterOrEqual(persisted.GetIndexVersion(), hit.IndexVersion)
 	s.Require().NotEmpty(persisted.GetIndexFileKeys())
 	files := metautil.NewIndexPathBuilder(root, persisted.GetIndexStorePathVersion(), hit.CollectionID, before.GetPartitionID(), hit.SegmentID, hit.BuildID, persisted.GetIndexVersion()).BuildFilePaths(persisted.GetIndexFileKeys())
-	var size int64
-	for _, file := range files {
-		size += s.objectSize(ctx, file)
-	}
-	s.Require().EqualValues(persisted.GetSerializeSize(), size)
+	digests := s.verifyIndexFiles(ctx, files, persisted.GetSerializeSize())
 	s.Require().Equal(before.GetManifestPath(), after.GetManifestPath())
 	s.Require().Nil(summary(after, -pk))
 	s.Require().Equal(initial, s.verifyPhysicalL1(ctx, r, pk, after, r.orderedIDs(), nil, nil))
@@ -134,6 +130,7 @@ func (s *dispatchSuite) switchMode(ctx context.Context, name string, r *readCase
 	s.verifyRead(ctx, name, r, after, "Reload", "system_reader")
 	s.checkFilters(ctx, name, r)
 	s.Require().True(proto.Equal(persisted, readTask()))
+	s.Require().Equal(digests, s.verifyIndexFiles(ctx, files, persisted.GetSerializeSize()))
 	s.Require().Equal(initial, s.verifyPhysicalL1(ctx, r, pk, s.segment(name, hit.SegmentID), r.orderedIDs(), nil, nil))
 }
 

@@ -140,6 +140,15 @@ func (s *dispatchSuite) replaceField(ctx context.Context, name string, r *readCa
 
 func (s *dispatchSuite) checkReplacement(ctx context.Context, name string, r *readCase) {
 	s.checkExtra(ctx, name, r, true)
+	// The old nullable field was NULL. Both predicates must bind to the replacement field ID.
+	for _, test := range []struct {
+		filter string
+		want   int64
+	}{{"extra == 77", 1}, {"extra is null", 0}} {
+		expr := r.predicate(10) + " and " + test.filter
+		s.checkCount(ctx, name, expr, test.want)
+		s.checkFilteredSearch(ctx, name, r, 10, "red", expr, test.want)
+	}
 	s.queryRows(ctx, name, r, fullReadLimit)
 }
 

@@ -215,6 +215,17 @@ func (s *dispatchSuite) verifyPhysicalL1(ctx context.Context, r *readCase, pk in
 	return physicalData{indexes: indexes, stats: refs, groups: groups, statsPath: paths[0], statsDigest: sha256.Sum256(blob), dataDigests: dataDigests}
 }
 
+func (s *dispatchSuite) verifyTaskIdentity(task *indexpb.SegmentIndex, seg *datapb.SegmentInfo, hit pklookupfixture.Receipt) {
+	s.T().Helper()
+	s.Require().Equal(common.PKIndexTypeSTLSort, task.GetIndexType())
+	s.Require().Equal(hit.CollectionID, task.GetCollectionID())
+	s.Require().Equal(seg.GetPartitionID(), task.GetPartitionID())
+	s.Require().Equal(hit.SegmentID, task.GetSegmentID())
+	s.Require().Equal(hit.IndexID, task.GetIndexID())
+	s.Require().Equal(hit.BuildID, task.GetBuildID())
+	s.Require().Equal(seg.GetNumOfRows(), task.GetNumRows())
+}
+
 func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInfo, pk, indexID int64, entries []packed.ManifestIndexInfo, hit *pklookupfixture.Receipt) indexSnapshot {
 	root := s.Cluster.RootPath()
 	var matches []packed.ManifestIndexInfo
@@ -238,16 +249,10 @@ func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInf
 		s.Require().Len(result.Kvs, 1, key)
 		var task indexpb.SegmentIndex
 		s.Require().NoError(proto.Unmarshal(result.Kvs[0].Value, &task))
-		s.Require().Equal(common.PKIndexTypeSTLSort, task.GetIndexType())
+		s.verifyTaskIdentity(&task, seg, *hit)
 		s.Require().Equal(commonpb.IndexState_InProgress, task.GetState())
 		s.Require().Equal(hit.WorkerID, task.GetNodeID())
-		s.Require().Equal(hit.CollectionID, task.GetCollectionID())
-		s.Require().Equal(seg.GetPartitionID(), task.GetPartitionID())
-		s.Require().Equal(hit.SegmentID, task.GetSegmentID())
-		s.Require().Equal(hit.IndexID, task.GetIndexID())
-		s.Require().Equal(hit.BuildID, task.GetBuildID())
 		s.Require().Equal(hit.IndexVersion, task.GetIndexVersion())
-		s.Require().Equal(seg.GetNumOfRows(), task.GetNumRows())
 		s.Require().Empty(task.GetIndexFileKeys())
 		s.T().Logf("held task=%s state=%s version=%d", key, task.GetState(), task.GetIndexVersion())
 		return indexSnapshot{}
@@ -268,10 +273,17 @@ func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInf
 	s.EqualValues(idx.GetSerializedSize(), entry.SerializedSize)
 	files, ok := packed.ManifestIndexFilePathInfoForSegment(root, seg.GetManifestPath(), seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID(), entry)
 	s.Require().True(ok)
-	s.Require().NotEmpty(files.GetIndexFilePaths())
+	seen := s.verifyIndexFiles(ctx, files.GetIndexFilePaths(), uint64(entry.SerializedSize))
+	s.T().Logf("published segment=%d index=%d build=%d version=%d files=%d serialized=%d", seg.GetID(), entry.IndexID, build, entry.IndexVersion, len(seen), entry.SerializedSize)
+	return indexSnapshot{entry: entry, files: seen}
+}
+
+func (s *dispatchSuite) verifyIndexFiles(ctx context.Context, paths []string, expectedSize uint64) map[string][32]byte {
+	s.T().Helper()
+	s.Require().NotEmpty(paths)
 	seen := map[string][32]byte{}
 	var size int64
-	for _, key := range files.GetIndexFilePaths() {
+	for _, key := range paths {
 		s.Require().NotContains(seen, key)
 		fileSize := s.objectSize(ctx, key)
 		data, err := s.Cluster.ChunkManager.Read(ctx, key)
@@ -280,9 +292,8 @@ func (s *dispatchSuite) verifyLookup(ctx context.Context, seg *datapb.SegmentInf
 		seen[key] = sha256.Sum256(data)
 		size += fileSize
 	}
-	s.Equal(entry.SerializedSize, size, "serialized size mismatch for index %d", indexID)
-	s.T().Logf("published segment=%d index=%d build=%d version=%d files=%d bytes=%d serialized=%d", seg.GetID(), entry.IndexID, build, entry.IndexVersion, len(seen), size, entry.SerializedSize)
-	return indexSnapshot{entry: entry, files: seen}
+	s.Require().EqualValues(expectedSize, size, "serialized size mismatch for %v", paths)
+	return seen
 }
 
 func (s *dispatchSuite) verifyMutationStorage(ctx context.Context, name string, r *readCase, pk int64, old, next *datapb.SegmentInfo, want map[any]uint64) mutationSnapshot {

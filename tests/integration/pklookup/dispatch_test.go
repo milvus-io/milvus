@@ -367,7 +367,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	if tc.fault != "" {
 		s.exerciseFault(heldCtx, name, pk, reader, before, initial, target, hit)
 		if tc.fault == pklookupfixture.Failed {
-			s.verifyTerminalFailure(heldCtx, name, pk, reader, before, hit)
+			s.verifyTerminalFailure(heldCtx, name, pk, reader, before, initial, hit)
 			return
 		}
 	}

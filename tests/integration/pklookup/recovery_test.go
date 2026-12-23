@@ -152,7 +152,7 @@ func (s *recoverySuite) TestTerminalFailure() {
 	}
 }
 
-func (s *dispatchSuite) verifyTerminalFailure(ctx context.Context, name string, pk int64, r *readCase, before *datapb.SegmentInfo, hit pklookupfixture.Receipt) {
+func (s *dispatchSuite) verifyTerminalFailure(ctx context.Context, name string, pk int64, r *readCase, before *datapb.SegmentInfo, initial physicalData, hit pklookupfixture.Receipt) {
 	key := path.Join(s.Cluster.RootPath(), "meta", catalog.BuildSegmentIndexKey(hit.CollectionID, before.GetPartitionID(), hit.SegmentID, hit.BuildID))
 	var task indexpb.SegmentIndex
 	s.Require().Eventually(func() bool {
@@ -160,7 +160,7 @@ func (s *dispatchSuite) verifyTerminalFailure(ctx context.Context, name string, 
 		return err == nil && len(result.Kvs) == 1 && proto.Unmarshal(result.Kvs[0].Value, &task) == nil && task.GetState() == commonpb.IndexState_Failed
 	}, remaining(ctx, 20*time.Second), 100*time.Millisecond, "terminal status missing for build %d", hit.BuildID)
 	s.Require().Equal(hit.IndexVersion, task.GetIndexVersion())
-	s.Require().Equal(hit.IndexID, task.GetIndexID())
+	s.verifyTaskIdentity(&task, before, hit)
 	s.Require().Contains(task.GetFailReason(), "injected")
 	s.Require().Empty(task.GetIndexFileKeys())
 	if s.config["dataCoord.segmentPKReadyPolicy"] == "pk_indexed" {
@@ -168,8 +168,9 @@ func (s *dispatchSuite) verifyTerminalFailure(ctx context.Context, name string, 
 		current := s.segment(name, hit.SegmentID)
 		s.Require().Equal(before.GetManifestPath(), current.GetManifestPath())
 		s.Require().False(current.GetIsSorted())
-		s.Require().False(summary(current, -pk).GetHasArtifact())
-		s.verifyManifest(ctx, current)
+		s.Require().Nil(summary(current, -pk))
+		s.Require().Equal(initial, s.verifyPhysicalL1(ctx, r, pk, current, r.orderedIDs(), nil, nil))
+		s.checkFilters(ctx, name, r)
 		return
 	}
 	var replacement *datapb.SegmentInfo

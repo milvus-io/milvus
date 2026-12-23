@@ -163,8 +163,11 @@ same-segment comparison.
   an empty result and a rejected manifest commit. Redispatch must advance the
   version on the same build. A retrieved result should survive worker loss.
   `TestTerminalFailure` distinguishes sort replacement under `either` from
-  fallback on the original unsorted segment under `pk_indexed`. Under `either`,
-  require the sorted replacement to take over the live QueryView before reload.
+  fallback on the original unsorted segment under `pk_indexed`. For the
+  latter, compare the original data, PK stats, Bloom membership and manifest
+  inventory with the pre-failure snapshot and reject any system index summary.
+  Under `either`, require the sorted replacement to take over the live
+  QueryView before reload.
   Check its native reader, full rows, predicates and filtered search on both
   sides of reload. Verify column ranges, data objects, PK stats, Bloom filter
   and the manifest index inventory on the replacement as well.
@@ -178,7 +181,9 @@ same-segment comparison.
   publication must switch the live reader. An etcd-only completion leaves
   the V3 manifest unchanged, so a live binding may retain `pk2offset` or
   use the exact system reader. Reject regressions. Both directions require
-  the system reader after reload.
+  the system reader after reload. Check the completed catalog task against
+  the original dispatch and segment, reject duplicate file paths and compare
+  per-file SHA-256 digests across reload.
 - `TestCommittedBeforeNotify` pauses the selected commit after the catalog
   and in-memory update, outside the manifest locks and before DataView
   notification. Confirm the persisted revision, retired task and old native
@@ -186,7 +191,10 @@ same-segment comparison.
   before starting the replacement. Check the recovered live reader
   before reload, unchanged index files and no second dispatch for the segment.
 - `TestReplaceFieldDuringBuild` drops and re-adds a scalar field under the
-  same name with a new ID. `TestFunctionMaterialization` orders BM25
+  same name with a new ID. Check the new default and the original NULL
+  with PK-filtered counts and searches during the build, after publication
+  and after reload.
+- `TestFunctionMaterialization` orders BM25
   materialization before and after lookup publication. Capture the published
   manifest entry, index digests and stats before adding BM25 in lookup-first mode.
   In function-first mode, finish the sparse index while the PK result is held.

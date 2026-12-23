@@ -75,12 +75,8 @@ func (r *readCase) key(id int64) any {
 func (r *readCase) predicate(id int64) string { return fmt.Sprintf("pk in [%#v]", r.key(id)) }
 
 func (s *dispatchSuite) checkFilters(ctx context.Context, name string, r *readCase) {
-	c := s.Cluster.MilvusClient
 	count := func(expr string, want int64) {
-		res, err := c.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, ConsistencyLevel: commonpb.ConsistencyLevel_Strong, Expr: expr, OutputFields: []string{"count(*)"}})
-		s.Require().NoError(merr.CheckRPCCall(res, err), expr)
-		s.Require().Len(res.GetFieldsData(), 1)
-		s.Require().Equal([]int64{want}, res.GetFieldsData()[0].GetScalars().GetLongData().GetData(), expr)
+		s.checkCount(ctx, name, expr, want)
 	}
 	s.T().Logf("checking Strong counts and filtered Search stage=%d collection=%s", r.stage, name)
 	total, old, blue, neighbor := int64(r.rows), int64(1), int64(0), int64(1)
@@ -97,47 +93,60 @@ func (s *dispatchSuite) checkFilters(ctx context.Context, name string, r *readCa
 	count(r.predicate(20), neighbor)
 	search := func(id int64, color string, want int64) {
 		expr := r.predicate(id) + fmt.Sprintf(" and color == %q", color)
-		req := integration.ConstructSearchRequestWithConsistencyLevel("", name, expr, integration.FloatVecField, schemapb.DataType_FloatVector, []string{"token", "revision", "color"}, "L2", map[string]any{}, 1, 8, 5, -1, false, commonpb.ConsistencyLevel_Strong)
-		// Query the exact expected vector, including the upserted version.
-		vectorID := id
-		if color == "blue" {
-			vectorID = 110
-		}
-		payload, err := proto.Marshal(funcutil.Float32VectorsToPlaceholderGroup([][]float32{vector(vectorID)}))
-		s.Require().NoError(err)
-		req.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: payload}
-		res, err := c.Search(ctx, req)
-		s.Require().NoError(merr.CheckRPCCall(res, err), expr)
-		out := res.GetResults()
-		s.Require().NotNil(out)
-		s.Require().Equal([]int64{want}, out.GetTopks(), expr)
-		s.Require().Len(out.GetScores(), int(want), expr)
-		ints, strs := out.GetIds().GetIntId().GetData(), out.GetIds().GetStrId().GetData()
-		s.Require().EqualValues(want, len(ints)+len(strs), expr)
-		if want == 0 {
-			return
-		}
-		s.Require().InDelta(0, out.GetScores()[0], 1e-5, expr)
-		if r.pk == schemapb.DataType_Int64 {
-			s.Require().Equal([]int64{id}, ints)
-		} else {
-			s.Require().Equal([]string{strconv.FormatInt(id, 10)}, strs)
-		}
-		fields := map[string]*schemapb.FieldData{}
-		for _, f := range out.GetFieldsData() {
-			fields[f.GetFieldName()] = f
-		}
-		token, rev := id*101, int64(1)
-		if color == "blue" {
-			token, rev = 1011, 2
-		}
-		s.Require().Equal([]int64{token}, fields["token"].GetScalars().GetLongData().GetData())
-		s.Require().Equal([]int64{rev}, fields["revision"].GetScalars().GetLongData().GetData())
-		s.Require().Equal([]string{color}, fields["color"].GetScalars().GetStringData().GetData())
+		s.checkFilteredSearch(ctx, name, r, id, color, expr, want)
 	}
 	search(10, "red", old)
 	search(10, "blue", blue)
 	search(20, "red", neighbor)
+}
+
+func (s *dispatchSuite) checkCount(ctx context.Context, name, expr string, want int64) {
+	s.T().Helper()
+	res, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, ConsistencyLevel: commonpb.ConsistencyLevel_Strong, Expr: expr, OutputFields: []string{"count(*)"}})
+	s.Require().NoError(merr.CheckRPCCall(res, err), expr)
+	s.Require().Len(res.GetFieldsData(), 1)
+	s.Require().Equal([]int64{want}, res.GetFieldsData()[0].GetScalars().GetLongData().GetData(), expr)
+}
+
+func (s *dispatchSuite) checkFilteredSearch(ctx context.Context, name string, r *readCase, id int64, color, expr string, want int64) {
+	s.T().Helper()
+	req := integration.ConstructSearchRequestWithConsistencyLevel("", name, expr, integration.FloatVecField, schemapb.DataType_FloatVector, []string{"token", "revision", "color"}, "L2", map[string]any{}, 1, 8, 5, -1, false, commonpb.ConsistencyLevel_Strong)
+	// Query the exact expected vector, including the upserted version.
+	vectorID := id
+	if color == "blue" {
+		vectorID = 110
+	}
+	payload, err := proto.Marshal(funcutil.Float32VectorsToPlaceholderGroup([][]float32{vector(vectorID)}))
+	s.Require().NoError(err)
+	req.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: payload}
+	res, err := s.Cluster.MilvusClient.Search(ctx, req)
+	s.Require().NoError(merr.CheckRPCCall(res, err), expr)
+	out := res.GetResults()
+	s.Require().NotNil(out)
+	s.Require().Equal([]int64{want}, out.GetTopks(), expr)
+	s.Require().Len(out.GetScores(), int(want), expr)
+	ints, strs := out.GetIds().GetIntId().GetData(), out.GetIds().GetStrId().GetData()
+	s.Require().EqualValues(want, len(ints)+len(strs), expr)
+	if want == 0 {
+		return
+	}
+	s.Require().InDelta(0, out.GetScores()[0], 1e-5, expr)
+	if r.pk == schemapb.DataType_Int64 {
+		s.Require().Equal([]int64{id}, ints)
+	} else {
+		s.Require().Equal([]string{strconv.FormatInt(id, 10)}, strs)
+	}
+	fields := map[string]*schemapb.FieldData{}
+	for _, f := range out.GetFieldsData() {
+		fields[f.GetFieldName()] = f
+	}
+	token, rev := id*101, int64(1)
+	if color == "blue" {
+		token, rev = 1011, 2
+	}
+	s.Require().Equal([]int64{token}, fields["token"].GetScalars().GetLongData().GetData())
+	s.Require().Equal([]int64{rev}, fields["revision"].GetScalars().GetLongData().GetData())
+	s.Require().Equal([]string{color}, fields["color"].GetScalars().GetStringData().GetData())
 }
 
 func (r *readCase) updatedFields() []*schemapb.FieldData {
