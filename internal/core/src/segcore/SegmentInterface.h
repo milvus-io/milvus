@@ -110,6 +110,12 @@ class SegmentReadSnapshot {
     GetFieldMeta(FieldId field_id) const = 0;
 
     virtual bool
+    IsPrimaryField(FieldId field_id) const = 0;
+
+    virtual bool
+    HasPkIndex() const = 0;
+
+    virtual bool
     HasFieldData(FieldId field_id) const = 0;
 
     virtual FieldIndexCapability
@@ -749,11 +755,20 @@ class SegmentInternalInterface : public SegmentInterface {
     // requested; row-wise value lookups read the raw column directly instead of
     // waking cold slots.
     bool
-    PreferRawColumnForValueLookup(FieldId field_id, DataType data_type) const {
-        return type() == SegmentType::Sealed &&
-               (is_sorted_by_pk() || HasPkIndex()) &&
-               data_type == DataType::INT64 && is_primary_field(field_id) &&
-               HasFieldData(field_id);
+    PreferRawColumnForValueLookup(
+        FieldId field_id,
+        DataType data_type,
+        const SegmentReadSnapshot* snapshot = nullptr) const {
+        if (type() != SegmentType::Sealed || data_type != DataType::INT64) {
+            return false;
+        }
+        if (snapshot) {
+            return snapshot->IsPrimaryField(field_id) &&
+                   (is_sorted_by_pk() || snapshot->HasPkIndex()) &&
+                   snapshot->HasFieldData(field_id);
+        }
+        return is_primary_field(field_id) &&
+               (is_sorted_by_pk() || HasPkIndex()) && HasFieldData(field_id);
     }
 
     // Returns whether the segment's loaded manifest contains the storage

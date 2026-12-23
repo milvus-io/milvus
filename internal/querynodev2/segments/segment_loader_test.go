@@ -703,7 +703,7 @@ func TestLoaderSingleAdmissionManifestPK(t *testing.T) {
 	reserve := mockey.Mock(tryReserveLoadingResource).Return(true).Build()
 	defer reserve.UnPatch()
 	defer mockey.Mock(releaseLoadingResource).Return().Build().UnPatch()
-	a, err := loader.admitNativePlan(ctx, schema, info, &segcore.SegmentLoadPlan{}, eagerPK, 0)
+	a, err := loader.admitNativePlan(ctx, schema, info, &segcore.SegmentLoadPlan{}, eagerPK)
 	require.NoError(t, err)
 	require.NotNil(t, a)
 	defer a.Release()
@@ -1569,7 +1569,7 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 	suite.Run("l0_segment_deltalog", func() {
 		plan := &segcore.SegmentLoadPlan{DeltaDataExpansionFactor: 50}
 
-		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK, 0)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK)
 		suite.Require().NoError(err)
 		defer resource.Release()
 		suite.EqualValues(1100000, suite.loader.pacer.ledger.reserved().MemorySize)
@@ -1593,7 +1593,7 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 			DiskSize:   20,
 		})
 
-		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK, 0)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK)
 		suite.Require().NoError(err)
 		defer resource.Release()
 		suite.EqualValues(44010, suite.loader.pacer.ledger.reserved().MemorySize)

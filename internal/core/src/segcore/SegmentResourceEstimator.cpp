@@ -63,6 +63,7 @@
 #include "storage/LocalFileIOPool.h"
 #include "storage/MmapManager.h"
 #include "tantivy-wrapper.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::segcore {
@@ -1299,7 +1300,7 @@ ReadWorkers(bool async_load, uint64_t sync_workers, uint64_t slots) {
 
 RuntimeLimits
 GetRuntimeLimits(int64_t storage_version) {
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const bool async_load = storage::LoadAsyncReadEnabled();
     const auto slots = admission.CapacitySlots();
     // V2 still finalizes on synchronous load workers.
@@ -1329,7 +1330,7 @@ GetRuntimeLimits(int64_t storage_version) {
 
 CLoadResourceUsage
 SharedLoadOverheadLimit() {
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const bool async_load = storage::LoadAsyncReadEnabled();
     const auto sync_workers =
         async_load

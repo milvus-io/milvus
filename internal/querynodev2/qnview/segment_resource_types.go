@@ -34,6 +34,9 @@ type TransformLogGuard interface {
 // TransformRegistration is a live segment registration in the TransformLogBuffer.
 type TransformRegistration interface {
 	WaitCatchup(ctx context.Context) error
+	// AppliedTimeTick returns the applied watermark (exclusive replay start),
+	// or zero after terminal failure. It must be safe under the resource lock.
+	AppliedTimeTick() uint64
 	// OnFailure installs the owner's terminal-failure callback, including an
 	// already recorded failure. The callback must only schedule reconciliation;
 	// it must not wait for application or unregister the resource inline.

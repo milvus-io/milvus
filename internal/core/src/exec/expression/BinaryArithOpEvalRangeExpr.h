@@ -743,7 +743,8 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
         const segcore::SegmentInternalInterface* segment,
         int64_t active_count,
         int64_t batch_size,
-        int32_t consistency_level)
+        int32_t consistency_level,
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -753,7 +754,11 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
                       DataType::NONE,
                       active_count,
                       batch_size,
-                      consistency_level),
+                      consistency_level,
+                      false,
+                      false,
+                      {},
+                      snapshot),
           expr_(expr) {
         // DetermineExecPath();
     }
@@ -775,7 +780,8 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
             return;
         }
 
-        if (segment_->PreferRawColumnForValueLookup(field_id_, data_type)) {
+        if (segment_->PreferRawColumnForValueLookup(
+                field_id_, data_type, snapshot_)) {
             exec_path_ = ExprExecPath::RawData;
             return;
         }

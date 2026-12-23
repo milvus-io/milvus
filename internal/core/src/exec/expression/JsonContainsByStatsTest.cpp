@@ -3181,6 +3181,16 @@ class JsonStatsReadSnapshot : public segcore::SegmentReadSnapshot {
           field_(field),
           column_(std::move(column)) {
     }
+    bool
+    HasPkIndex() const override {
+        return source_->HasPkIndex();
+    }
+
+    bool
+    IsPrimaryField(FieldId field_id) const override {
+        return source_->IsPrimaryField(field_id);
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return source_->GetFieldMeta(field_id);

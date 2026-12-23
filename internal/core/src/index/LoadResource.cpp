@@ -39,7 +39,7 @@
 #include "log/Log.h"
 #include "nlohmann/json.hpp"
 #include "storage/EntryStreamUtils.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
 #include "storage/LoadScheduling.h"
@@ -52,7 +52,7 @@
 #include "index/IndexTypeAdapter.h"
 #include "storage/LoadConfig.h"
 #include "storage/AsyncIndexEntryReader.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/FileWriter.h"
 #include "roaring/roaring.hh"
 
@@ -118,8 +118,9 @@ ScalarIndexStreamMemoryOverhead(
         // ciphertext task bound. When the runtime budget is disabled, keep
         // the conservative whole-stream fallback instead of applying the
         // executor bound.
-        if (encrypted && milvus::storage::LoadAdmissionController::GetInstance()
-                                 .CapacityBytes() == 0) {
+        if (encrypted &&
+            milvus::cachinglayer::LoadAdmissionController::GetInstance()
+                    .CapacityBytes() == 0) {
             return total_transient_bytes;
         }
     }
@@ -267,7 +268,6 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         return {};
     }
     try {
-        const auto priority = milvus::ResolveLoadPriority(op_ctx);
         auto read_type = [&]() -> folly::coro::Task<std::vector<uint8_t>> {
             storage::LoadOptions options;
             options.op_ctx = op_ctx;
@@ -282,8 +282,7 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         };
         const auto type =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, op_ctx, priority),
-                read_type()));
+                storage::ResolveLoadExecutor({}, op_ctx), read_type()));
         storage::ThrowIfCancelled(token, "inspect legacy hybrid metadata");
         if (type.size() != sizeof(uint8_t)) {
             LOG_WARN(
@@ -999,8 +998,10 @@ PackedScalarIndexLoadResource(
     std::optional<cachinglayer::LoadingOverheadConfig> overhead;
     // Shared reservations require the selected route to lease all scratch.
     if (can_share) {
-        auto& controller = storage::LoadMemoryOverheadController::GetInstance();
-        auto memory_group = controller.GetOrCreate();
+        auto& controller =
+            cachinglayer::LoadMemoryOverheadController::GetInstance();
+        auto memory_group = controller.GetOrCreate(
+            milvus::storage::InitialLoadOverheadExecutorSlots());
         AssertInfo(
             reads.largest_task <=
                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),

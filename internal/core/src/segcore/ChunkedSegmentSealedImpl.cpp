@@ -157,6 +157,7 @@
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
 #include "storage/LoadConfig.h"
+#include "storage/LoadContext.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "segcore/TextColumnCache.h"
 #include "storage/FileManager.h"
@@ -849,6 +850,19 @@ is_pk_lookup_registration(const IndexRegistration& entry) {
 }
 
 static bool
+has_pk_lookup_index(const IndexInventory& indexes, FieldId field_id) {
+    // The pk_indexed fact is the DataCoord-declared PK lookup index, not any
+    // user scalar index on the PK field: a user INVERTED/Trie index must never
+    // substitute for pk2offset (design 20261119, review #56179).
+    for (const auto& registration : indexes.Entries(field_id)) {
+        if (is_pk_lookup_registration(registration)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
 is_scalar_or_ngram_registration(const IndexRegistration& entry) {
     return entry.kind == IndexKind::Scalar || entry.kind == IndexKind::Ngram;
 }
@@ -1107,16 +1121,7 @@ ChunkedSegmentSealedImpl::HasPkIndex(
     if (runtime == nullptr) {
         return false;
     }
-    // The pk_indexed fact is the DataCoord-declared PK lookup index, not any
-    // user scalar index on the PK field: a user INVERTED/Trie index must never
-    // substitute for pk2offset (design 20261119, review #56179).
-    for (const auto& registration :
-         runtime->indexes.Entries(primary_key_field_id_)) {
-        if (is_pk_lookup_registration(registration)) {
-            return true;
-        }
-    }
-    return false;
+    return has_pk_lookup_index(runtime->indexes, primary_key_field_id_);
 }
 
 index::IIndexReaderBasePtr
@@ -1875,6 +1880,17 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
                        state_->runtime != nullptr,
                    "sealed read snapshot must hold a published state with a "
                    "non-null field layout and runtime");
+    }
+
+    bool
+    HasPkIndex() const override {
+        const auto pk = state_->fields->get_primary_field_id();
+        return pk && has_pk_lookup_index(state_->runtime->indexes, *pk);
+    }
+
+    bool
+    IsPrimaryField(FieldId field_id) const override {
+        return state_->fields->get_primary_field_id() == field_id;
     }
 
     const FieldMeta&
@@ -7552,15 +7568,8 @@ ChunkedSegmentSealedImpl::FillPrimaryKeys(const query::Plan* plan,
 
                 segcore::CheckCancellation(
                     op_ctx, get_segment_id(), "FillPrimaryKeys");
-                milvus::OpContext local_ctx;
-                local_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
-                if (op_ctx != nullptr) {
-                    local_ctx.cancellation_token = op_ctx->cancellation_token;
-                    local_ctx.runtime_load_priority =
-                        op_ctx->runtime_load_priority.value_or(
-                            milvus::proto::common::LoadPriority::HIGH);
-                }
+                storage::LoadContext read(op_ctx);
+                auto& local_ctx = read.ctx;
                 // Intentionally bypass bulk_subscript's scalar-index raw-data
                 // routing here: the sealed VARCHAR PK fast path reads the
                 // loaded column directly to avoid DataArray materialization

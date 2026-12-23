@@ -3471,7 +3471,7 @@ TEST_P(GrowingSearchOutputFieldsTest, FieldReadsOverlap) {
     milvus::OpContext* contexts[2]{};
     segment_->before_read = [&](FieldId field, milvus::OpContext* ctx) {
         EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "SRCH_FAN_POOL"));
+            "SEGC_SQ_FAN_"));
         contexts[field.get() == first_.get() ? 0 : 1] = ctx;
         if (field.get() == first_.get()) {
             overlapped = last_ready.wait_for(std::chrono::seconds(5)) ==

@@ -20,7 +20,7 @@
 #include "common/init_c.h"
 #include "common/PrometheusClient.h"
 #include "monitor_c.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 
 char*
 GetCoreMetrics() {
@@ -33,7 +33,8 @@ GetCoreMetrics() {
         // collection and return mixed or stale admission gauges.
         static std::mutex scrape_mutex;
         std::lock_guard lock(scrape_mutex);
-        milvus::storage::LoadAdmissionController::GetInstance().UpdateMetrics();
+        milvus::cachinglayer::LoadAdmissionController::GetInstance()
+            .UpdateMetrics();
         UpdateArrowIOThreadPoolMetrics();
         static_cast<void>(milvus::cachinglayer::monitor::
                               collect_cache_shard_disk_usage_stats());
