@@ -17,7 +17,6 @@
 package spill
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,10 +26,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/bloom"
-	"github.com/cockroachdb/pebble/vfs"
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -52,41 +49,6 @@ type database struct {
 type writeRequest struct {
 	batch *pebble.Batch
 	done  chan error
-}
-
-func ensureDirectory(path string) error {
-	if err := os.MkdirAll(path, 0o750); err != nil {
-		return merr.Wrap(err, "create idempotency spill directory")
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return merr.Wrap(err, "inspect idempotency spill directory")
-	}
-	if !info.IsDir() {
-		return merr.WrapErrServiceInternalMsg("invalid idempotency spill directory %q", path)
-	}
-	return nil
-}
-
-func lockNodeDirectory(node string) (*pebble.Lock, error) {
-	if err := ensureDirectory(node); err != nil {
-		return nil, err
-	}
-	// This local-only root may have contained caller files before the upgrade.
-	// Never create the ownership marker over an unrecognized database.
-	info, err := os.Lstat(filepath.Join(node, "LOCK"))
-	if errors.Is(err, os.ErrNotExist) {
-		if _, err := os.Lstat(filepath.Join(node, "db")); err == nil {
-			return nil, merr.WrapErrServiceInternalMsg("refusing to clear unowned spill database under %q", node)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, merr.Wrap(err, "inspect idempotency spill database")
-		}
-	} else if err != nil {
-		return nil, merr.Wrap(err, "inspect idempotency spill lock")
-	} else if !info.Mode().IsRegular() {
-		return nil, merr.WrapErrServiceInternalMsg("invalid idempotency spill lock in %q", node)
-	}
-	return pebble.LockDirectory(node, vfs.Default)
 }
 
 func openDatabase(root string, nodeID int64, opts *pebble.Options) (*database, error) {
@@ -199,37 +161,4 @@ func (d *database) Close() error {
 		}
 	}
 	return errors.Join(d.failure(), err)
-}
-
-// Only reclaim known spill directories for which we can acquire the same
-// exclusive lock as the owner. Keep the lock file itself stable across opens.
-func cleanIdleDatabases(base, current string) {
-	entries, err := os.ReadDir(base)
-	if err != nil {
-		mlog.Warn(context.TODO(), "list stale idempotency databases", mlog.Err(err))
-		return
-	}
-	for _, entry := range entries {
-		node := filepath.Join(base, entry.Name())
-		if !entry.IsDir() || node == current {
-			continue
-		}
-		if _, err := strconv.ParseInt(entry.Name(), 10, 64); err != nil {
-			continue
-		}
-		dir := filepath.Join(node, "db")
-		if stat, err := os.Lstat(dir); err != nil || !stat.IsDir() {
-			continue
-		}
-		if stat, err := os.Lstat(filepath.Join(node, "LOCK")); err != nil || !stat.Mode().IsRegular() {
-			continue
-		}
-		lock, err := pebble.LockDirectory(node, vfs.Default)
-		if err != nil {
-			continue
-		}
-		if err := errors.Join(os.RemoveAll(dir), lock.Close()); err != nil {
-			mlog.RatedWarn(context.TODO(), 1, "clean stale idempotency database", mlog.String("path", dir), mlog.Err(err))
-		}
-	}
 }

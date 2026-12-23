@@ -426,9 +426,12 @@ owns bundle layouts, credentials and relocation.
 
 StreamingNode opens Pebble under
 `<localStorage.path>/idempotency_spill/<nodeID>/db/`. The local-only root is
-reserved against ordinary imports. The node directory holds an exclusive
-`LOCK` throughout startup cleanup, operation and final removal of `db/`.
-Startup can reclaim another node ID's abandoned `db/` only after acquiring
-that node's lock. Keep the lock file and parent directory in place.
+reserved against ordinary imports. A node claims an empty directory with a
+`.milvus-idempotency-spill-v1` marker. Leave unmarked nonempty directories
+untouched, including any existing `LOCK` file. Verify the marker before
+locking and again under the lock. Keep the exclusive `LOCK` throughout
+startup cleanup, operation and final removal of `db/`. Startup can reclaim
+another node ID's abandoned `db/` only under the same ownership checks and
+lock. Keep the marker, lock file and parent directory in place.
 PChannel, assignment term and open generation identify each WAL's key range.
 Summary and WAL rebuild this transient state after restart or migration.
