@@ -275,9 +275,7 @@ impl IndexWriterWrapperImpl {
                 info!("tantivy index_writer finish, segments: {:?}", segment_ids);
             }
             Either::Right(single_segment_index_writer) => {
-                single_segment_index_writer
-                    .finalize()
-                    .expect("failed to build inverted index");
+                single_segment_index_writer.finalize()?;
             }
         }
         Ok(())
