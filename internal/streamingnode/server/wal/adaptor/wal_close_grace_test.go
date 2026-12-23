@@ -10,6 +10,7 @@ import (
 
 func TestForceCancelAfterGracefulTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	w := &roWALAdaptorImpl{
 		availableCtx:    ctx,
 		availableCancel: cancel,
@@ -32,6 +33,7 @@ func TestForceCancelAfterGracefulTimeout(t *testing.T) {
 
 	// When the caller does not cancel early, the grace timer cancels availableCtx.
 	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
 	w2 := &roWALAdaptorImpl{
 		availableCtx:    ctx2,
 		availableCancel: cancel2,
