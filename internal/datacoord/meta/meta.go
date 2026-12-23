@@ -2836,6 +2836,10 @@ func (m *Meta) completeMixCompactionMutation(
 		return nil, merr.WrapErrIllegalCompactionPlan("mix compaction task schema is nil")
 	}
 	outputSchemaVersion := t.GetSchema().GetVersion()
+	outputCursor, cursorErr := mixOutputCursor(t, result, compactFromSegInfos)
+	if cursorErr != nil {
+		return nil, cursorErr
+	}
 
 	fallbackStart, fallbackDml := getCompactionFallbackPositions(compactFromSegInfos)
 
@@ -2857,7 +2861,7 @@ func (m *Meta) completeMixCompactionMutation(
 			TextStatsLogs:               compactToSegment.GetTextStatsLogs(),
 			CreatedByCompaction:         true,
 			CompactionFrom:              compactFromSegIDs,
-			TransformStartAfterTimetick: MinSegmentTransformStart(compactFromSegInfos),
+			TransformStartAfterTimetick: outputCursor,
 			LastExpireTime:              tsoutil.ComposeTSByTime(time.Unix(t.GetStartTime(), 0)),
 			CreateTs:                    compactionTaskCreateTS(t),
 			Level:                       datapb.SegmentLevel_L1,
