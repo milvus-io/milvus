@@ -481,19 +481,39 @@ def pk_lookup_snapshot(collection_id, timeout):
     }
 
 
+def strict_pk_snapshot(collection_id, segment_ids, deadline):
+    """Bracket a positive DataCoord sample with the refreshable MixCoord policy."""
+
+    def check_policy():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        policy = pk_ready_policy(min(10, remaining))
+        assert policy == "pk_indexed", f"expected pk_indexed, MixCoord reports {policy}"
+        return time.monotonic() < deadline
+
+    if not check_policy():
+        return {}
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {}
+    ready = pk_lookup_snapshot(collection_id, min(10, remaining))
+    malformed = [sid for sid in segment_ids if sid in ready and not isinstance(ready[sid], bool)]
+    assert not malformed, f"missing DataCoord PK readiness for {malformed}"
+    if all(ready.get(sid) is True for sid in segment_ids) and not check_policy():
+        return {}
+    return ready
+
+
 def wait_for_import_pk_indexes(collection_id, segment_ids, timeout=660):
     """Strict imports require a system lookup even when a sorted segment can already participate in Mix."""
     if os.getenv("MILVUS_EXPECTED_PK_POLICY") != "pk_indexed":
         return
     assert segment_ids
     deadline = time.monotonic() + timeout
-    policy = pk_ready_policy(min(10, timeout))
-    assert policy == "pk_indexed", f"expected pk_indexed, MixCoord reports {policy}"
     ready = {}
-    while (remaining := deadline - time.monotonic()) > 0:
-        ready = pk_lookup_snapshot(collection_id, min(10, remaining))
-        malformed = [sid for sid in segment_ids if sid in ready and not isinstance(ready[sid], bool)]
-        assert not malformed, f"missing DataCoord PK readiness for {malformed}"
+    while time.monotonic() < deadline:
+        ready = strict_pk_snapshot(collection_id, segment_ids, deadline)
         if time.monotonic() < deadline and all(ready.get(sid) is True for sid in segment_ids):
             return
         time.sleep(min(2, max(0, deadline - time.monotonic())))

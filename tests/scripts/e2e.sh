@@ -52,6 +52,24 @@ if [[ "${TEST_ENV:-}" =~ ^kind*  ]]; then
   elif [[ "${SERVICE_TYPE}" == "NodePort" ]]; then
     MILVUS_SERVICE_IP=$(kubectl get nodes --namespace "${MILVUS_HELM_NAMESPACE}" -o jsonpath='{.items[0].status.addresses[0].address}')
     MILVUS_SERVICE_PORT=$(kubectl get service --namespace "${MILVUS_HELM_NAMESPACE}" -l "${MILVUS_LABELS}" -o jsonpath='{.items[0].spec.ports[0].nodePort}')
+    # The management port is mapped independently of gRPC. MixCoord is
+    # often ClusterIP-only, so allow an explicitly forwarded address.
+    node_management_uri() {
+      local port
+      port=$(kubectl get service --namespace "${MILVUS_HELM_NAMESPACE}" -l "$1" \
+        -o jsonpath='{.items[0].spec.ports[?(@.port==9091)].nodePort}' 2>/dev/null) || return 0
+      if [[ -n "${port}" ]]; then
+        printf 'http://%s:%s' "${MILVUS_SERVICE_IP}" "${port}"
+      fi
+    }
+    if [[ -z "${MILVUS_MANAGEMENT_URI:-}" ]]; then
+      MILVUS_MANAGEMENT_URI=$(node_management_uri "${MILVUS_LABELS}")
+      export MILVUS_MANAGEMENT_URI
+    fi
+    if [[ "${MILVUS_CLUSTER_ENABLED}" == "true" && -z "${MILVUS_MIXCOORD_MANAGEMENT_URI:-}" ]]; then
+      MILVUS_MIXCOORD_MANAGEMENT_URI=$(node_management_uri "app.kubernetes.io/instance=${MILVUS_HELM_RELEASE_NAME},component=mixcoord")
+      export MILVUS_MIXCOORD_MANAGEMENT_URI
+    fi
   else
     #[remove-kind] use service ip when disable kind to run ci test
     if [[ -n "${DISABLE_KIND:-}" ]]; then

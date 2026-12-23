@@ -133,9 +133,10 @@ def assert_visible(client, name, rows, missing=(), *, affected=()):
     assert len(rows) == len(expected)
     assert expected.keys().isdisjoint(missing)
     assert client.query(name, filter="", output_fields=["count(*)"])[0]["count(*)"] == len(rows)
-    window = query_window()
-    batch_size = min(window, 2048)
-    if len(rows) < window:
+    # Ordinary lifecycle checks only need the public SDK. Reserve Proxy
+    # configuration access for the explicit offset + limit boundary test.
+    batch_size = 1024
+    if len(rows) < batch_size:
         assert_rows(client.query(name, filter="", limit=len(rows) + 1, output_fields=["*"]), expected)
     else:
         iterator = client.query_iterator(name, filter="", batch_size=batch_size, output_fields=["*"])

@@ -28,7 +28,7 @@ import requests
 import urllib3
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
-from common.compaction_utils import management_get, pk_lookup_snapshot, pk_ready_policy
+from common.compaction_utils import management_get, strict_pk_snapshot
 from common.external_table_common import build_external_spec, get_minio_config, new_minio_client
 from common.pk_lookup_oracle import assert_index_coverage
 from fastavro import reader, schemaless_reader
@@ -1949,7 +1949,6 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
     strict = os.getenv("MILVUS_EXPECTED_PK_POLICY") == "pk_indexed"
     schema = client.describe_collection(name)
     if strict:
-        assert pk_ready_policy(10) == "pk_indexed"
         collection_id = schema["collection_id"]
     started = time.monotonic()
     deadline = started + (660 if strict else 90)
@@ -1963,12 +1962,7 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
         observed = client.list_loaded_segments(name, timeout=min(30, remaining))
         serving = _snapshot_segment_rows(observed, expected, "QueryView")
         if strict:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                continue
-            readiness = pk_lookup_snapshot(collection_id, min(10, remaining))
-            absent = [sid for sid in expected if sid in readiness and not isinstance(readiness[sid], bool)]
-            assert not absent, f"FN-17 missing DataCoord readiness for {absent}"
+            readiness = strict_pk_snapshot(collection_id, expected, deadline)
         if time.monotonic() >= deadline:
             continue
         if persisted == serving == expected and (not strict or all(readiness.get(sid) is True for sid in expected)):
