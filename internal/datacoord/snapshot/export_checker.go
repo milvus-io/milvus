@@ -137,6 +137,25 @@ func (c *snapshotExportChecker) recycleJob(job *snapshotExportJobView, now uint6
 		return
 	}
 	if pinID := job.record.GetPinId(); pinID != 0 {
+		if job.record.GetCleanupTime() == 0 && m.hasActivePin(pinID) {
+			ctx, cancel := context.WithTimeout(m.ctx, snapshotPinCleanupTimeout)
+			updated, _, err := m.meta.UpdateJob(ctx, job.record.GetJobId(), func(latest *snapshotExportJobView) (bool, error) {
+				if latest.record.GetCleanupTime() != 0 || latest.record.GetPinId() == 0 {
+					return true, nil
+				}
+				latest.record.CleanupTime = m.cleanupTime(uint64(time.Now().UnixMilli()), latest.record.GetPinId())
+				return false, nil
+			})
+			cancel()
+			if err != nil {
+				mlog.RatedWarn(m.ctx, 1, "failed to persist legacy snapshot export cleanup deadline before unpin",
+					mlog.FieldJobID(job.record.GetJobId()),
+					mlog.Int64("pinID", pinID),
+					mlog.Err(err))
+				return
+			}
+			job = updated
+		}
 		ctx, cancel := context.WithTimeout(m.ctx, snapshotPinCleanupTimeout)
 		collID, snapshotName, remaining, err := m.snapshotManager.snapshotMeta.UnpinSnapshot(ctx, pinID)
 		cancel()
