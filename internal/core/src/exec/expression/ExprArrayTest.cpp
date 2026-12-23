@@ -602,6 +602,22 @@ class ArrayEqualityCountingSnapshot : public SegmentReadSnapshot {
           field_(field),
           column_(std::move(column)) {
     }
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return snapshot_->GetFieldMeta(field_id);
+    }
+
+    bool
+    HasFieldData(FieldId field_id) const override {
+        return snapshot_->HasFieldData(field_id);
+    }
+
+    std::vector<cachinglayer::PinWrapper<const index::IndexBase*>>
+    PinIndex(OpContext* op_ctx,
+             FieldId field_id,
+             bool include_ngram) const override {
+        return snapshot_->PinIndex(op_ctx, field_id, include_ngram);
+    }
     mutable int64_t data_resource_reads = 0;
     int64_t
     chunk_size(FieldId f, int64_t c, OpContext* ctx = nullptr) const override {

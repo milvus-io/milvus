@@ -77,7 +77,9 @@ MultiFieldDataGetter::MultiFieldDataGetter(
     getters_.reserve(field_ids.size());
 
     for (const auto& field_id : field_ids) {
-        auto data_type = segment.GetFieldDataType(field_id);
+        const auto data_type =
+            snapshot ? snapshot->GetFieldMeta(field_id).get_data_type()
+                     : segment.GetFieldDataType(field_id);
         std::function<GroupByValueType(int64_t)> getter;
 
         switch (data_type) {
