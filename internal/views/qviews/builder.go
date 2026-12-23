@@ -100,7 +100,7 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 		dataVersion:                 FromProtoDataVersion(dataView.DataVersion),
 		minimumHandoffDataVersion:   FromProtoDataVersion(dataView.GetMinimumHandoffDataVersion()),
 		requiredStreamingVersion:    shardView.GetRequiredStreamingVersion(),
-		transformStartAfterTimetick: min(shardView.GetGrowingTransformStartAfterTimetick(), shardView.GetCompactedTransformStartAfterTimetick()),
+		transformStartAfterTimetick: shardView.ReplayStart(),
 		queryVersion:                1,
 		assignments:                 make(map[int64]map[int64][]int64),
 		segmentManifestVersions:     manifests,

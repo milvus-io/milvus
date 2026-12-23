@@ -32,10 +32,14 @@ func (m *dataViewManager) captureFrontiers(ctx context.Context, collectionID int
 	return m.frontierProjector(ctx, collectionID)
 }
 
-// advanceTransformFrontiers derives A from the selected bases and F from W/A.
+// advanceTransformFrontiers derives A from the selected bases and F from W/A and any frozen rewrite bound.
 // Bounds are WAL certificates, not recovery checkpoint observations. A may fall
 // after a late Flush; the resulting shared-buffer frontier must never regress.
 func advanceTransformFrontiers(view *viewpb.DataViewOfCollection, bounds map[string]uint64) error {
+	return advanceWithRewrites(view, bounds, nil)
+}
+
+func advanceWithRewrites(view *viewpb.DataViewOfCollection, bounds, rewrites map[string]uint64) error {
 	for _, shard := range view.GetShards() {
 		old := transformStart(shard)
 		w := max(shard.GetGrowingTransformStartAfterTimetick(), bounds[shard.GetVchannel()])
@@ -62,10 +66,19 @@ func advanceTransformFrontiers(view *viewpb.DataViewOfCollection, bounds map[str
 				hasMembers = true
 			}
 		}
-		candidate := min(w, a)
+		r := shard.GetRewriteTransformStartAfterTimetick()
+		if rewrites != nil {
+			var reserved bool
+			r, reserved = rewrites[shard.GetVchannel()]
+			if reserved && r == 0 {
+				return merr.WrapErrServiceNotReadyMsg("unknown rewrite coverage for %s", shard.GetVchannel())
+			}
+		}
+		candidate := viewpb.ReplayStart(w, a, r)
 		if candidate < old {
 			return merr.WrapErrDataIntegrityMsg("Transform frontier cannot regress: collection=%d vchannel=%s old=%d candidate=%d", view.GetCollectionId(), shard.GetVchannel(), old, candidate)
 		}
+		shard.RewriteTransformStartAfterTimetick = r
 		shard.GrowingTransformStartAfterTimetick = w
 		shard.CompactedTransformStartAfterTimetick = a
 	}
@@ -95,7 +108,18 @@ func (m *dataViewManager) advanceTransformFrontiers(ctx context.Context, view *v
 			certificates[channel] = min(certificate, bound)
 		}
 	}
-	if err := advanceTransformFrontiers(view, certificates); err != nil {
+	var rewrites map[string]uint64
+	if m.rewriteProjector != nil {
+		var err error
+		rewrites, err = m.rewriteProjector(ctx, view)
+		if err != nil {
+			return err
+		}
+		if rewrites == nil {
+			return merr.WrapErrServiceNotReadyMsg("rewrite coverage unavailable")
+		}
+	}
+	if err := advanceWithRewrites(view, certificates, rewrites); err != nil {
 		return err
 	}
 	for _, shard := range view.GetShards() {
@@ -198,8 +222,7 @@ func transformFrontiersReady(view *viewpb.DataViewOfCollection) bool {
 	return true
 }
 
-// transformStart is the exclusive shared-buffer cursor. DataView persists only
-// the two inputs; QueryView receives their minimum at publication time.
+// transformStart is the exclusive shared-buffer cursor for this version.
 func transformStart(shard *viewpb.DataViewOfShard) uint64 {
-	return min(shard.GetGrowingTransformStartAfterTimetick(), shard.GetCompactedTransformStartAfterTimetick())
+	return shard.ReplayStart()
 }
