@@ -41,12 +41,6 @@ type Admission interface {
 	Release() InflightHint
 }
 
-// StaleEstimateError asks the owner to reprepare using its existing segment metadata.
-type StaleEstimateError struct{}
-
-func (*StaleEstimateError) Error() string { return "local load estimate is stale" }
-func (*StaleEstimateError) Unwrap() error { return merr.ErrServiceNotReady }
-
 // InflightHint identifies which waiters may retry. Admission rechecks live limits.
 type InflightHint struct {
 	UsedBytes  uint64
@@ -83,7 +77,6 @@ const (
 	finished
 )
 
-// Physical resource pressure and ongoing scratch updates share the retry budget.
 // Inflight throttling is normal queueing and can outlast a single load.
 const maxPhysicalRefusals = 5
 

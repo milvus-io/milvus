@@ -31,7 +31,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/cgo"
-	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -54,12 +53,6 @@ type SegmentLoadEstimate struct {
 	NativeLoading loadresource.SegmentResourceUsage
 	// DeltaDataExpansionFactor is captured with the native estimate for the same admission.
 	DeltaDataExpansionFactor float64
-	scratchGeneration        uint64
-}
-
-// ScratchEstimateStale reports whether the private buffer estimate may have changed.
-func (e SegmentLoadEstimate) ScratchEstimateStale() bool {
-	return initcore.LoadScratchChangedSince(e.scratchGeneration)
 }
 
 // PrepareSegmentLoadPlan uses the layout captured by NewSegment for initial load.
@@ -123,8 +116,6 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 	plan := &SegmentLoadPlan{handle: C.CSegmentLoadPlan(ptr)}
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
 	plan.DeltaDataExpansionFactor = options.DeltaDataExpansionFactor
-	// Snapshot before estimating so a concurrent limit change invalidates the result.
-	generation := initcore.LoadScratchGeneration()
 	var estimate C.CSegmentLoadEstimate
 	status := C.EstimatePreparedSegmentLoad(plan.handle, C.CSegmentLoadEstimateOptions{
 		external_raw_data_factor:  C.double(options.ExternalRawDataFactor),
@@ -139,12 +130,6 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 	plan.HasIndexLoads = bool(estimate.has_index_loads)
 	if !options.TieredEvictionEnabled {
 		plan.SharedOverhead = nativeLoadResource(estimate.profile.shared_overhead)
-		if estimate.profile.private_overhead.memory_bytes != 0 {
-			plan.scratchGeneration = generation
-		}
-	} else if estimate.mmap_field_count != 0 && estimate.non_evictable.memory_bytes != 0 {
-		// Eager mmap defaults still need a writer buffer under tiered eviction.
-		plan.scratchGeneration = generation
 	}
 	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(
 		nativeLoadResource(estimate.profile.added_usage), nativeLoadResource(estimate.profile.private_overhead),

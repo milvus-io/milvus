@@ -172,29 +172,12 @@ to 2 workers per CPU. To keep 4 workers on a 64-CPU node, replace the old
 `queryNode.segcore.load.executorPoolSizeFactor=0.0625`. With only the old
 setting, QueryNode warns at startup and requests 128 workers on that node.
 
-More workers can increase a plan's private scratch estimate for offsets and,
-when the local I/O pool is disabled, mmap
-writers. Go execution slots and the shared read budget stay unchanged.
-The loader checks scratch limits before and after reservation. It checks
-private buffers against the configuration at preparation time. For shared
-buffers it checks for changes during admission, including read-window updates.
-A plan with only shared buffers can retry with a fresh cap without rebuilding.
-The checks cover changes to async executor size, local I/O workers,
-writer buffers and the HIGH and LOW pools. The read mode, transient budget
-and admission slots share one update, even if a later setter fails. Reapplying
-settings without effective limit feedback can also trigger a fresh estimate.
-Tiered plans with mmap fields and non-evictable memory check too, since eager
-defaults can need a writer buffer.
-If a limit changes during admission, the loader releases a successful reservation
-or discards a capacity refusal based on the stale estimate. Cancellation and
-sampling errors still take precedence. During a native update, the scheduler
-backs off using the existing retry budget so other tasks can run while the
-old I/O pool drains. If this budget runs out or the private estimate becomes
-stale, the manager prepares a new plan from the same metadata without failure
-backoff. A long drain can trigger more
-than one preparation. Work that already passed admission keeps its reservation.
-For a new L0 base, raising the executor size during delta replay can let
-more mmap writers run than the estimate covered when the local I/O pool is off.
+The loader estimates private buffers once during preparation and samples
+the shared read limit when it checks capacity. Configuration changes do
+not invalidate prepared plans or existing reservations. Changing worker
+counts or writer buffer sizes while a plan waits or runs can make its
+estimate too low or too high. For example, with the local I/O pool disabled,
+increasing the async executor size can let more mmap writers run concurrently.
 
 Resizing the Go LoadPool or releasing a slot wakes the dispatcher. Shrinking
 the pool preserves admitted and admitting tasks and blocks new reservations
@@ -371,8 +354,6 @@ On failure, release any acquired cache quota and roll back provisional bytes
 If another load finishes during a provisional cache reservation that later
 rolls back, the scheduler rechecks waiters using the remaining in-flight bytes.
 Rolling back a provisional charge alone does not trigger another retry.
-A successful reservation returned because its estimate became stale signals
-available capacity just like any other admission release.
 
 On Linux the pacer measures process memory as `RSS - Shared`. It reads the
 latest periodic disk sample, which reports zero until the first scan finishes.
@@ -405,7 +386,6 @@ keeps its preparation permit. The refusal reason determines how long it waits.
 | Refusal | Scheduler action |
 | --- | --- |
 | Temporary physical resource pressure, including cache refusal | Retry after 100, 200, 400 and 800 ms. The fifth physical refusal ends this attempt. |
-| A native scratch limit is being updated | Share the five-attempt budget above. A stale private estimate or exhausted budget sends the plan back for fresh preparation using the same metadata. |
 | Added bytes would exceed the limit alongside other loads, but the task fits alone | Retry after 1 second or earlier on a qualifying release. After two consecutive byte refusals, pause new dispatches until the task has room. There is no five-refusal cutoff. |
 | Another GPU load holds the GPU slot | Retry after 1 second or earlier when the slot and sufficient bytes are available. This wait does not count as a physical refusal. |
 | The task alone exceeds the byte limit and another reservation exists | Retry after 100 ms. On the second consecutive oversized refusal, pause new dispatches to let existing reservations drain. A GPU task that passes the placement check counts toward this rule even while the GPU slot is busy. |

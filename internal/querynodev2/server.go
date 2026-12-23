@@ -211,7 +211,6 @@ func ResizeHighPriorityPool(evt *config.Event) {
 	if evt.HasUpdated {
 		pt := paramtable.Get()
 		newRatio := pt.CommonCfg.HighPriorityThreadCoreCoefficient.GetAsFloat()
-		defer initcore.BeginLoadScratchUpdate()()
 		C.ResizeTheadPool(C.int64_t(0), C.float(newRatio))
 	}
 }
@@ -228,7 +227,6 @@ func ResizeLowPriorityPool(evt *config.Event) {
 	if evt.HasUpdated {
 		pt := paramtable.Get()
 		newRatio := pt.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsFloat()
-		defer initcore.BeginLoadScratchUpdate()()
 		C.ResizeTheadPool(C.int64_t(2), C.float(newRatio))
 	}
 }

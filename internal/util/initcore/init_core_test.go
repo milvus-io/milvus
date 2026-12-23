@@ -627,7 +627,7 @@ func TestDiskFileWriterConfigLocksBeforeReading(t *testing.T) {
 	diskFileWriterConfigMu.Unlock()
 }
 
-func TestDiskWriterScratchChanges(t *testing.T) {
+func TestDiskWriterConfigRefresh(t *testing.T) {
 	params := &paramtable.ComponentParam{}
 	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
 	cfg := &params.QueryNodeCfg
@@ -638,16 +638,11 @@ func TestDiskWriterScratchChanges(t *testing.T) {
 	})
 	cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0")
 	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
-	before := LoadScratchGeneration()
 	cfg.DiskWriteBufferSizeKb.SwapTempValue("128")
 	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
-	require.Greater(t, LoadScratchGeneration(), before)
-	before = LoadScratchGeneration()
 	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
-	require.Equal(t, before, LoadScratchGeneration())
 	cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0.001")
 	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
-	require.Greater(t, LoadScratchGeneration(), before)
 }
 
 func TestInitLoonReaderConfig(t *testing.T) {
@@ -781,10 +776,8 @@ func TestUpdateLoadFieldDataReadWindowSizeBytes(t *testing.T) {
 
 	updateLoadFieldDataReadWindowSizeBytes(0)
 	assert.EqualValues(t, paramtable.DefaultLoadFieldDataReadWindowSizeBytes, getLoadFieldDataReadWindowSizeBytes())
-	before := LoadScratchGeneration()
 	updateLoadFieldDataReadWindowSizeBytes(16 * 1024 * 1024)
 	assert.EqualValues(t, 16*1024*1024, getLoadFieldDataReadWindowSizeBytes())
-	assert.Greater(t, LoadScratchGeneration(), before)
 }
 
 func TestInitStorageV2FileSystemUsesProvidedLocalConfig(t *testing.T) {

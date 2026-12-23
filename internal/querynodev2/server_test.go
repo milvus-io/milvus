@@ -410,7 +410,6 @@ func (suite *QueryNodeSuite) TestStopKeepsMigratingOnLookupFailure() {
 
 func TestResizeThreadPools(t *testing.T) {
 	paramtable.Init()
-	before := initcore.LoadScratchGeneration()
 
 	// not updated event should be no-op
 	evt := &config.Event{HasUpdated: false}
@@ -418,20 +417,13 @@ func TestResizeThreadPools(t *testing.T) {
 	assert.NotPanics(t, func() { ResizeMiddlePriorityPool(evt) })
 	assert.NotPanics(t, func() { ResizeLowPriorityPool(evt) })
 	assert.NotPanics(t, func() { ResizeAllPools(evt) })
-	assert.Equal(t, before, initcore.LoadScratchGeneration())
 
 	// updated event should resize without panic
 	evt = &config.Event{HasUpdated: true}
 	assert.NotPanics(t, func() { ResizeHighPriorityPool(evt) })
-	assert.Greater(t, initcore.LoadScratchGeneration(), before)
-	before = initcore.LoadScratchGeneration()
 	assert.NotPanics(t, func() { ResizeMiddlePriorityPool(evt) })
-	assert.Equal(t, before, initcore.LoadScratchGeneration())
 	assert.NotPanics(t, func() { ResizeLowPriorityPool(evt) })
-	assert.Greater(t, initcore.LoadScratchGeneration(), before)
-	before = initcore.LoadScratchGeneration()
 	assert.NotPanics(t, func() { ResizeAllPools(evt) })
-	assert.Greater(t, initcore.LoadScratchGeneration(), before)
 }
 
 func TestRegisterSegcoreConfigWatcher(t *testing.T) {

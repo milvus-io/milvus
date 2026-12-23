@@ -339,47 +339,9 @@ func updateLoadAsyncReadEnabled(enabled bool) error {
 	return HandleCStatus(&status, "configure async load mode failed")
 }
 
-var (
-	loadScratchChanges atomic.Uint64
-	loadScratchUpdates atomic.Int64
-)
-
-// LoadScratchGeneration tracks native worker and buffer limits. Zero is
-// reserved for estimates independent of those limits.
-func LoadScratchGeneration() uint64 {
-	return loadScratchChanges.Load() + 1
-}
-
-// LoadScratchChangedSince covers changes still being applied and completed updates.
-func LoadScratchChangedSince(generation uint64) bool {
-	return generation != 0 && (LoadScratchUpdating() || generation != LoadScratchGeneration())
-}
-
-// BeginLoadScratchUpdate covers native setters that can publish a new limit
-// before returning, e.g. while draining the old file I/O pool. Defer the result.
-func BeginLoadScratchUpdate() func() {
-	loadScratchUpdates.Add(1)
-	return func() {
-		loadScratchChanges.Add(1)
-		loadScratchUpdates.Add(-1)
-	}
-}
-
-// LoadScratchUpdating lets admission back off without waiting on native updates.
-func LoadScratchUpdating() bool {
-	return loadScratchUpdates.Load() != 0
-}
-
 // updateLoadExecutorThreads publishes the positive worker limit.
 func updateLoadExecutorThreads(threads int) error {
-	previous := getLoadExecutorThreads()
-	loadScratchUpdates.Add(1)
-	defer loadScratchUpdates.Add(-1)
 	status := C.SetLoadExecutorThreads(C.int(threads))
-	// A failed resize can still change the count if native rollback fails.
-	if getLoadExecutorThreads() != previous {
-		loadScratchChanges.Add(1)
-	}
 	return HandleCStatus(&status, "configure async load executor failed")
 }
 
@@ -432,9 +394,6 @@ func registerConfigWatcherWithCatchUp(register func(syncConfig func()), syncConf
 }
 
 func applyQueryNodeLoadConfig(enabled bool, budgetBytes, slots int64) error {
-	// A plan estimated between setters can combine new limits with the old read mode.
-	defer BeginLoadScratchUpdate()()
-
 	// Stop new translators from selecting async before relaxing its defaults;
 	// install the limits before allowing new translators to select async.
 	if !enabled {
@@ -530,7 +489,6 @@ func registerLoadFieldDataReadWindowConfig(pt *paramtable.ComponentParam) {
 
 // updateLoadFieldDataReadWindowSizeBytes publishes the threshold to C++.
 func updateLoadFieldDataReadWindowSizeBytes(bytes int64) {
-	defer BeginLoadScratchUpdate()()
 	C.SetLoadFieldDataReadWindowSizeBytes(C.int64_t(bytes))
 }
 

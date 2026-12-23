@@ -25,9 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -341,123 +339,24 @@ func TestPreparedInitialL0AdmitsPKWithRead(t *testing.T) {
 	require.Zero(t, loader.pacer.ledger)
 }
 
-func TestPreparedPhysicalAdmissionReplansAfterExecutorGrowth(t *testing.T) {
+func TestPreparedAdmissionResamplesSharedLimitOnRetry(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
-	prepared := &Plan{native: newTestNativeLoad(t), loader: loader, usage: &loadEstimate{MemorySize: 1}}
-	defer mockey.Mock(segcore.SegmentLoadEstimate.ScratchEstimateStale).Return(true).Build().UnPatch()
-	first := initcore.BeginLoadScratchUpdate()
-	second := initcore.BeginLoadScratchUpdate()
-	first()
-	admission, retry, err := prepared.Admit(t.Context())
-	second()
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	require.True(t, retry, "back off while another config update is draining workers")
-	require.Nil(t, admission)
-	admission, retry, err = prepared.Admit(t.Context())
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	var stale *scheduler.StaleEstimateError
-	require.ErrorAs(t, err, &stale)
-	require.Equal(t, merr.SystemError, merr.GetErrorType(err))
-	require.False(t, retry, "the manager must prepare a new plan")
-	require.Nil(t, admission)
-	require.Zero(t, loader.pacer.ledger)
-	require.Zero(t, loader.pacer.inflight.bytes)
-}
-
-func TestSharedLimitChangeRetriesSamePlan(t *testing.T) {
-	for name, old := range map[string]uint64{"rollback": 20, "discard refusal": 1000} {
-		t.Run(name, func(t *testing.T) {
-			loader := newResourceTestLoader(t, false)
-			p := &Plan{native: newTestNativeLoad(t), loader: loader, usage: profileUsage(10, 1000)}
-			p.usage.InflightBytes = 10
-			samples := 0
-			defer mockey.Mock(loadresource.GetSharedLoadOverheadLimit).To(func() (LoadResource, error) {
-				samples++
-				if samples == 1 {
-					initcore.BeginLoadScratchUpdate()()
-					return LoadResource{MemorySize: old}, nil
-				}
-				return LoadResource{MemorySize: 80}, nil
-			}).Build().UnPatch()
-
-			endUpdate := initcore.BeginLoadScratchUpdate()
-			admission, retry, err := p.Admit(t.Context())
-			endUpdate()
-			require.Nil(t, admission)
-			require.True(t, retry)
-			require.ErrorIs(t, err, merr.ErrServiceNotReady)
-			require.Zero(t, samples)
-
-			admission, retry, err = p.Admit(t.Context())
-			require.Nil(t, admission)
-			require.True(t, retry)
-			require.ErrorIs(t, err, merr.ErrServiceNotReady)
-			require.Zero(t, loader.pacer.ledger)
-			require.Zero(t, loader.pacer.inflight)
-
-			admission, _, err = p.Admit(t.Context())
-			require.NoError(t, err)
-			require.EqualValues(t, 90, loader.pacer.ledger.reserved().MemorySize)
-			admission.Release()
-		})
-	}
-}
-
-func TestPreparedPhysicalAdmissionReleasesStaleReservation(t *testing.T) {
-	loader := newResourceTestLoader(t, false)
-	prepared := &Plan{native: newTestNativeLoad(t), loader: loader, usage: &loadEstimate{MemorySize: 1, InflightBytes: 1}}
-	defer mockey.Mock(segcore.SegmentLoadEstimate.ScratchEstimateStale).To(func(segcore.SegmentLoadEstimate) bool {
-		return loader.pacer.ledger.reserved().MemorySize != 0
-	}).Build().UnPatch()
-	admission, retry, err := prepared.Admit(t.Context())
-	var stale *scheduler.StaleEstimateError
-	require.ErrorAs(t, err, &stale)
-	var rollback *admissionRollback
-	require.ErrorAs(t, err, &rollback)
-	require.True(t, rollback.InflightAfterRollback().CheckBytes)
-	require.Zero(t, rollback.InflightAfterRollback().UsedBytes)
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	require.False(t, retry)
+	limit := mockSharedLimit(t, 850)
+	plan := &Plan{native: newTestNativeLoad(t), loader: loader, usage: profileUsage(10, 1000)}
+	admission, retry, err := plan.Admit(t.Context())
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	require.True(t, retry)
 	require.Nil(t, admission)
 	require.Zero(t, loader.pacer.ledger)
 	require.Zero(t, loader.pacer.inflight)
-}
 
-func TestScratchChangeDuringRefusal(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		cause error
-		stale bool
-	}{
-		{"standalone", merr.WrapErrSegmentRequestResourceFailed("Memory"), true},
-		{"memory", merr.ErrServiceMemoryLimitExceeded, true},
-		{"disk", merr.ErrServiceDiskLimitExceeded, true},
-		{"canceled", context.Canceled, false},
-		{"sampling failure", merr.ErrServiceInternal, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := &Plan{native: newTestNativeLoad(t), loader: newResourceTestLoader(t, false), usage: &loadEstimate{MemorySize: 1}}
-			hint := scheduler.InflightHint{CheckBytes: true, UsedBytes: 7}
-			checks := 0
-			defer mockey.Mock(segcore.SegmentLoadEstimate.ScratchEstimateStale).To(func(segcore.SegmentLoadEstimate) bool {
-				checks++
-				return checks > 1
-			}).Build().UnPatch()
-			defer mockey.Mock((*Loader).admitUsage).Return(nil, false, withRollback(tc.cause, hint)).Build().UnPatch()
-			admission, retry, err := p.Admit(t.Context())
-			require.Nil(t, admission)
-			require.False(t, retry)
-			var rollback *admissionRollback
-			require.ErrorAs(t, err, &rollback)
-			require.Equal(t, hint, rollback.InflightAfterRollback())
-			if tc.stale {
-				var stale *scheduler.StaleEstimateError
-				require.ErrorAs(t, err, &stale)
-			} else {
-				require.ErrorIs(t, err, tc.cause)
-			}
-		})
-	}
+	limit.MemorySize = 80
+	admission, _, err = plan.Admit(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 90, loader.pacer.ledger.reserved().MemorySize)
+	admission.Release()
+	require.Zero(t, loader.pacer.ledger)
+	require.Zero(t, loader.pacer.inflight)
 }
 
 func TestPreparedPhysicalAdmissionCapacityRetryPreservesPlan(t *testing.T) {

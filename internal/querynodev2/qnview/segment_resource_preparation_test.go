@@ -774,28 +774,6 @@ func (*asyncPriorityTask) Admit(context.Context) (scheduler.Admission, bool, err
 func (p *asyncPriorityTask) Execute(context.Context) error { p.order <- "other"; return nil }
 func (*asyncPriorityTask) Close()                          {}
 
-func TestAsyncResourceReplansWithoutMetadataRefresh(t *testing.T) {
-	mockey.PatchConvey("a local resize only invalidates the resource estimate", t, func() {
-		p := &asyncResourcePreparer{}
-		var calls atomic.Int32
-		mockey.Mock((*asyncResourcePlan).Admit).To(func(_ *asyncResourcePlan, _ context.Context) (scheduler.Admission, bool, error) {
-			if calls.Add(1) == 1 {
-				return nil, false, merr.Wrap(&scheduler.StaleEstimateError{}, "executor grew")
-			}
-			return asyncResourceAdmission{&p.releases}, false, nil
-		}).Build()
-		backoff := mockey.Mock((*segmentBinding).backoffLocked).Return().Build()
-		f, _ := setupAsyncResourceTest(t, p, 1)
-		req := f.acquire(1, 1, 1)
-		f.await(t, 1)
-		f.drop(t, req)
-		require.EqualValues(t, 2, p.bases.Load())
-		require.EqualValues(t, 2, p.closes.Load())
-		require.EqualValues(t, 1, f.gets.Load())
-		require.Zero(t, backoff.Times())
-	})
-}
-
 func TestAsyncResourceExecutionFailureRefreshesMetadata(t *testing.T) {
 	mockey.PatchConvey("execution failure follows the existing metadata retry path", t, func() {
 		var calls atomic.Int32

@@ -23,7 +23,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -55,53 +54,22 @@ func (p *Plan) Admit(ctx context.Context) (scheduler.Admission, bool, error) {
 	if p.usage == nil {
 		return nil, false, nil
 	}
-	estimate := p.native.Estimate()
-	// Private buffers are sized at preparation. The shared cap is sampled per admission.
-	var sharedGeneration uint64
-	if !p.usage.SharedOverhead.IsZero() {
-		sharedGeneration = initcore.LoadScratchGeneration()
+	// Preserve the first attempt's capacity checks. Only skip sampling on GPU retries.
+	if p.gpuWait != nil {
+		if p.gpuWait.ratio == inflightRatio() && p.loader.pacer.gpuBusy() {
+			return nil, true, p.gpuWait
+		}
+		p.gpuWait = nil
 	}
-	privateStale := estimate.ScratchEstimateStale()
-	var released scheduler.InflightHint
-	if !privateStale && !initcore.LoadScratchChangedSince(sharedGeneration) {
-		// Preserve the first attempt's capacity checks. Only skip sampling on GPU retries.
-		if p.gpuWait != nil {
-			if p.gpuWait.ratio == inflightRatio() && p.loader.pacer.gpuBusy() {
-				return nil, true, p.gpuWait
-			}
-			p.gpuWait = nil
-		}
-		admission, retry, err := p.loader.admitUsage(ctx, p.info, p.usage)
-		if retry && len(p.usage.FieldGpuMemorySize) != 0 {
-			var refused *inflightLoadError
-			// Cache slot contention alone. Oversized plans must recheck placement.
-			if errors.As(err, &refused) && refused.error == errGPULoadBusy {
-				p.gpuWait = refused
-			}
-		}
-		privateStale = estimate.ScratchEstimateStale()
-		if !privateStale && !initcore.LoadScratchChangedSince(sharedGeneration) {
-			return admission, retry, err
-		}
-		// A change to scratch limits can also invalidate a capacity refusal.
-		if err == nil {
-			released = admission.Release()
-		} else {
-			if !errors.IsAny(err, merr.ErrSegmentRequestResourceFailed, merr.ErrServiceMemoryLimitExceeded, merr.ErrServiceDiskLimitExceeded) {
-				return nil, retry, err
-			}
-			var rollback *admissionRollback
-			if errors.As(err, &rollback) {
-				released = rollback.InflightAfterRollback()
-			}
+	admission, retry, err := p.loader.admitUsage(ctx, p.info, p.usage)
+	if retry && len(p.usage.FieldGpuMemorySize) != 0 {
+		var refused *inflightLoadError
+		// Cache slot contention alone. Oversized plans must recheck placement.
+		if errors.As(err, &refused) && refused.error == errGPULoadBusy {
+			p.gpuWait = refused
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, withRollback(err, released)
-	}
-	err := merr.Wrap(&scheduler.StaleEstimateError{}, "load scratch limits changed after planning")
-	// A shared-only change needs a fresh cap, which the same plan can obtain.
-	return nil, !privateStale || initcore.LoadScratchUpdating(), withRollback(err, released)
+	return admission, retry, err
 }
 
 func (p *Plan) TakeReadState(ctx context.Context) (segments.ReadState, error) {

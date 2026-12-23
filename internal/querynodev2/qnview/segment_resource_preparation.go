@@ -261,9 +261,6 @@ func (a *segmentPreparation) completeOnce(err error) {
 	var catchup *segmentBase
 	var invalidIndexes *invalidManifestIndexesError
 	terminal := err != nil && (merr.GetErrorType(err) == merr.InputError || errors.As(err, &invalidIndexes))
-	// Local scratch limits can change without invalidating the metadata snapshot.
-	var stale *scheduler.StaleEstimateError
-	replan := err != nil && errors.As(err, &stale)
 	m.mu.Lock()
 	replay, a.replay = a.replay, nil
 	keep := r.preparing == a && !r.closing && a.permit.Context().Err() == nil
@@ -300,7 +297,7 @@ func (a *segmentPreparation) completeOnce(err error) {
 				r.publishReadyLocked()
 			}
 		}
-	} else if keep && !replan {
+	} else if keep {
 		// A newer revision can remove files referenced by a failed load.
 		// TODO: Distinguish local admission refusals from artifact failures
 		// to avoid a metadata fetch per segment under sustained node pressure.
@@ -330,7 +327,7 @@ func (a *segmentPreparation) completeOnce(err error) {
 		for _, b := range consumers {
 			m.failView(b.view, err)
 		}
-	} else if err != nil && keep && !replan {
+	} else if err != nil && keep {
 		mlog.RatedWarn(r.ctx, 0.2, "asynchronous segment preparation will retry", mlog.FieldSegmentID(r.id), mlog.Err(err))
 	}
 }

@@ -156,34 +156,6 @@ func TestQueryNodeAsyncLoadThreadPoolConfig(t *testing.T) {
 	assert.Equal(t, wantDefault, getLoadExecutorThreads())
 }
 
-func TestAsyncLoadExecutorResizeInvalidatesScratch(t *testing.T) {
-	previous := getLoadExecutorThreads()
-	t.Cleanup(func() { require.NoError(t, updateLoadExecutorThreads(previous)) })
-	require.NoError(t, updateLoadExecutorThreads(2))
-	before := LoadScratchGeneration()
-	require.Positive(t, before)
-	require.NoError(t, updateLoadExecutorThreads(2))
-	require.Error(t, updateLoadExecutorThreads(0))
-	require.Equal(t, before, LoadScratchGeneration())
-	require.NoError(t, updateLoadExecutorThreads(1))
-	require.Greater(t, LoadScratchGeneration(), before)
-	before = LoadScratchGeneration()
-	require.NoError(t, updateLoadExecutorThreads(2))
-	require.Greater(t, LoadScratchGeneration(), before)
-}
-
-func TestFailedExecutorResizeChecksEffectiveWorkers(t *testing.T) {
-	// Simulate a native resize whose rollback also failed, leaving more workers.
-	workers := 1
-	defer mockey.Mock(getLoadExecutorThreads).To(func() int {
-		workers++
-		return workers
-	}).Build().UnPatch()
-	before := LoadScratchGeneration()
-	require.Error(t, updateLoadExecutorThreads(0))
-	require.Greater(t, LoadScratchGeneration(), before)
-}
-
 func TestQueryNodeAsyncLoadThreadPoolConfigReportsInitialFailure(t *testing.T) {
 	pt := &paramtable.ComponentParam{}
 	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
@@ -311,31 +283,23 @@ func TestQueryNodeLoadConfigSerializesUpdatesAcrossKeys(t *testing.T) {
 func TestApplyQueryNodeLoadConfigOrdersRolloutAndLimits(t *testing.T) {
 	var calls []string
 	enabled := mockey.Mock(updateLoadAsyncReadEnabled).To(func(value bool) error {
-		assert.True(t, LoadScratchUpdating())
 		calls = append(calls, "enabled="+strconv.FormatBool(value))
 		return nil
 	}).Build()
 	defer enabled.UnPatch()
 	memory := mockey.Mock(updateLoadTransientBudgetBytes).To(func(value int64) {
-		assert.True(t, LoadScratchUpdating())
 		calls = append(calls, "bytes="+strconv.FormatInt(value, 10))
 	}).Build()
 	defer memory.UnPatch()
 	slots := mockey.Mock(updateLoadAdmissionSlots).To(func(value int64) {
-		assert.True(t, LoadScratchUpdating())
 		calls = append(calls, "slots="+strconv.FormatInt(value, 10))
 	}).Build()
 	defer slots.UnPatch()
 
-	before := LoadScratchGeneration()
 	require.NoError(t, applyQueryNodeLoadConfig(true, 4096, 3))
-	require.False(t, LoadScratchUpdating())
-	require.Equal(t, before+1, LoadScratchGeneration())
 	assert.Equal(t, []string{"bytes=4096", "slots=3", "enabled=true"}, calls)
 	calls = nil
 	require.NoError(t, applyQueryNodeLoadConfig(false, 0, 0))
-	require.False(t, LoadScratchUpdating())
-	require.Equal(t, before+2, LoadScratchGeneration())
 	assert.Equal(t, []string{"enabled=false", "bytes=0", "slots=0"}, calls)
 }
 
@@ -350,13 +314,9 @@ func TestApplyQueryNodeLoadConfigModeFailure(t *testing.T) {
 	defer slots.UnPatch()
 	require.ErrorIs(t, applyQueryNodeLoadConfig(false, 0, 0), failure)
 	assert.False(t, changed)
-	require.False(t, LoadScratchUpdating())
 
-	before := LoadScratchGeneration()
 	require.ErrorIs(t, applyQueryNodeLoadConfig(true, 4096, 3), failure)
 	require.True(t, changed)
-	require.False(t, LoadScratchUpdating())
-	require.Equal(t, before+1, LoadScratchGeneration())
 }
 
 func TestQueryNodeLoadConfigReportsStartupFailureAndAllowsRefresh(t *testing.T) {
