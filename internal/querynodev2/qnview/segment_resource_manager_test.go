@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -304,6 +305,272 @@ func resourceSnapshot(collectionID, segmentID, manifest int64) SegmentLoadInfoSn
 		CollectionID: collectionID, SegmentID: segmentID, PartitionID: 10, NumOfRows: 10,
 		ManifestPath: packed.MarshalManifestPath("test", manifest), StorageVersion: storage.StorageV3, TransformStartAfterTimetick: 50,
 	}}
+}
+
+func TestSegmentResourceBaseReuseCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		viewCursor, cursor, applied        uint64
+		pending, poisoned, external, reuse bool
+	}{
+		{name: "equal cursor during catchup", viewCursor: 50, cursor: 50, pending: true, reuse: true},
+		{name: "gap during catchup", viewCursor: 80, cursor: 80, pending: true, applied: 90},
+		{name: "gap after catchup", viewCursor: 80, cursor: 80, applied: 79},
+		{name: "covered through cursor", viewCursor: 80, cursor: 80, applied: 80, reuse: true},
+		{name: "covered beyond cursor", viewCursor: 80, cursor: 80, applied: 90, reuse: true},
+		{name: "base ahead of frontier during catchup", viewCursor: 40, cursor: 80, pending: true, reuse: true},
+		{name: "base at frontier during catchup", viewCursor: 50, cursor: 80, pending: true, reuse: true},
+		{name: "applied through frontier", viewCursor: 65, cursor: 80, applied: 65, reuse: true},
+		{name: "behind frontier", viewCursor: 65, cursor: 80, applied: 64},
+		{name: "frontier gap during catchup", viewCursor: 65, cursor: 80, pending: true, applied: 90},
+		{name: "missing frontier falls back to cursor", viewCursor: 0, cursor: 80, applied: 79},
+		{name: "external refresh", viewCursor: 80, cursor: 80, applied: 90, external: true},
+		{name: "poisoned at equal cursor", viewCursor: 50, cursor: 50, applied: 90, poisoned: true},
+		{name: "earlier cursor", viewCursor: 40, cursor: 40, applied: 90},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey("a replacement View keeps only a compatible base", t, func() {
+				f := setupResourceTest(t, nil)
+				defer f.manager.Close()
+				f.getMock.UnPatch()
+				mockey.Mock((*resourceTestMetadata).GetQueryViewSegmentLoadInfo).To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+					snapshot := resourceSnapshot(collectionID, segmentID, f.manifest.Load())
+					snapshot.LoadInfo.Level = datapb.SegmentLevel_L1
+					if snapshotManifestVersion(snapshot) == 2 {
+						snapshot.LoadInfo.TransformStartAfterTimetick = tc.cursor
+					}
+					return snapshot, nil
+				}).Build()
+				if tc.external {
+					f.dependencyMock.UnPatch()
+					schema := &schemapb.CollectionSchema{
+						ExternalSpec: `{"format":"milvus-table"}`,
+						Fields:       []*schemapb.FieldSchema{{FieldID: 100, ExternalField: "id"}},
+					}
+					mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).Return(&fakeCollectionRuntimeGuard{schema: schema}, false, nil).Build()
+				}
+				// Count initial loads separately from reopen calls in the test loader.
+				load := mockey.Mock((*resourceTestLoader).LoadBase).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, segments.ReadState, error) {
+					return &fakeTransformSegment{id: info.SegmentID}, &resourceTestRead{}, nil
+				}).Build()
+				first := newFakeTransformRegistration()
+				first.appliedTimeTick.Store(tc.applied)
+				if !tc.pending {
+					close(first.waitCh)
+				}
+				f.registerMock.UnPatch()
+				var registrations atomic.Int32
+				mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ TransformSegment) (TransformRegistration, error) {
+					if registrations.Add(1) == 1 {
+						return first, nil
+					}
+					return instantTransformRegistration{}, nil
+				}).Build()
+				old := f.acquire(1, 1, 1)
+				if tc.pending {
+					require.Eventually(t, func() bool { return registrations.Load() == 1 }, time.Second, time.Millisecond)
+				} else {
+					f.await(t, 1)
+				}
+				if tc.poisoned {
+					first.onFailure(merr.ErrServiceInternal)
+				}
+
+				f.manifest.Store(2)
+				next := f.request(2, 2, 1)
+				next.Meta.TransformStartAfterTimetick = tc.viewCursor
+				next.View.Partitions[0].SegmentManifestVersions[0] = 2
+				f.manager.Acquire(next)
+				if tc.pending && tc.reuse {
+					require.Eventually(t, func() bool { return f.prepares.Load() == 1 }, time.Second, time.Millisecond)
+					require.Empty(t, f.ready)
+					f.drop(t, old)
+					close(first.waitCh)
+					f.await(t, 2)
+				} else {
+					// A fresh base can become Ready even while the old one is blocked.
+					f.await(t, 2)
+					f.drop(t, old)
+					if tc.pending {
+						close(first.waitCh)
+					}
+				}
+				wantLoads, wantCursor := 2, tc.cursor
+				if tc.reuse {
+					wantLoads, wantCursor = 1, 50
+				}
+				require.Equal(t, wantLoads, load.Times())
+				require.EqualValues(t, 2-wantLoads, f.prepares.Load())
+				handles, err := f.manager.AcquireSealedSegmentHandles(t.Context(), next.Key, next.View, 0)
+				require.NoError(t, err)
+				gotCursor := handles[0].Segment().TransformStartAfterTimeTick()
+				handles[0].Release()
+				require.Equal(t, wantCursor, gotCursor)
+				f.drop(t, next)
+				require.True(t, first.unregistered)
+				require.EqualValues(t, wantLoads, f.releases.Load())
+			})
+		})
+	}
+}
+
+func TestSegmentResourceReadReuseRequiresViewCursor(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pending bool
+		applied uint64
+		reuse   bool
+	}{
+		{name: "catchup pending", pending: true, applied: 80},
+		{name: "application behind", applied: 79},
+		{name: "covered", applied: 80, reuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey("a no-match compaction advances F without changing the manifest", t, func() {
+				f := setupResourceTest(t, nil)
+				defer f.manager.Close()
+				f.getMock.To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+					snapshot := resourceSnapshot(collectionID, segmentID, 1)
+					if f.gets.Add(1) > 1 {
+						snapshot.LoadInfo.TransformStartAfterTimetick = 80
+					}
+					return snapshot, nil
+				})
+				first := newFakeTransformRegistration()
+				first.appliedTimeTick.Store(tc.applied)
+				registered := make(chan struct{})
+				f.registerMock.To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+					if segment.TransformStartAfterTimeTick() == 50 {
+						close(registered)
+						return first, nil
+					}
+					return instantTransformRegistration{}, nil
+				})
+				old := f.request(1, 1, 1)
+				old.Meta.TransformStartAfterTimetick = 50
+				if tc.pending {
+					// The new read could also satisfy the older binding.
+					old.OnReady = nil
+				} else {
+					close(first.waitCh)
+				}
+				f.manager.Acquire(old)
+				awaitShutdown(t, registered)
+				if !tc.pending {
+					f.await(t, 1)
+				}
+				next := f.request(2, 1, 1)
+				next.Meta.TransformStartAfterTimetick = 80
+				f.manager.Acquire(next)
+				f.await(t, 1)
+				f.manager.mu.Lock()
+				read := f.manager.views[next.Key].bindings[1000].prepared
+				original := f.manager.views[old.Key].bindings[1000].prepared
+				f.manager.mu.Unlock()
+				if tc.reuse {
+					require.Same(t, original, read)
+					require.EqualValues(t, 1, f.gets.Load())
+					require.EqualValues(t, 1, f.loads.Load())
+					require.EqualValues(t, 1, f.prepares.Load())
+				} else {
+					require.EqualValues(t, 2, f.gets.Load())
+					require.EqualValues(t, 2, f.loads.Load())
+					require.EqualValues(t, 80, read.base.segment.TransformStartAfterTimeTick())
+				}
+			})
+		})
+	}
+}
+
+func TestSegmentResourceRefreshesBehindViewCursor(t *testing.T) {
+	mockey.PatchConvey("a new schema refreshes a matching manifest before registering above the retention floor", t, func() {
+		f := setupResourceTest(t, nil)
+		defer f.manager.Close()
+		refresh, dropped := make(chan struct{}), make(chan struct{})
+		var retentionStart atomic.Uint64
+		var registered atomic.Uint64
+		first := newFakeTransformRegistration()
+		first.appliedTimeTick.Store(50)
+		close(first.waitCh)
+		f.registerMock.To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+			start := segment.TransformStartAfterTimeTick()
+			if start < retentionStart.Load() {
+				return nil, merr.ErrServiceInternal
+			}
+			if registered.Swap(start) == 0 {
+				return first, nil
+			}
+			return instantTransformRegistration{}, nil
+		})
+		var staleAt, retryAt time.Time
+		f.getMock.To(func(_ *resourceTestMetadata, ctx context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			snapshot := resourceSnapshot(collectionID, segmentID, 1)
+			switch f.gets.Add(1) {
+			case 2:
+				close(refresh)
+				select {
+				case <-dropped:
+				case <-ctx.Done():
+					return SegmentLoadInfoSnapshot{}, ctx.Err()
+				}
+				staleAt = time.Now()
+				snapshot.LoadInfo.TransformStartAfterTimetick = 79
+			case 3:
+				retryAt = time.Now()
+				snapshot.LoadInfo.TransformStartAfterTimetick = 80
+			}
+			return snapshot, nil
+		})
+		old := f.acquire(1, 1, 1)
+		f.await(t, 1)
+		next := f.request(2, 2, 1)
+		next.Meta.TransformStartAfterTimetick = 80
+		f.manager.Acquire(next)
+		awaitShutdown(t, refresh)
+		f.drop(t, old)
+		retentionStart.Store(80)
+		close(dropped)
+		f.await(t, 2)
+		require.EqualValues(t, 3, f.gets.Load())
+		require.GreaterOrEqual(t, retryAt.Sub(staleAt), 160*time.Millisecond)
+		require.EqualValues(t, 2, f.loads.Load())
+		require.EqualValues(t, 80, registered.Load())
+	})
+}
+
+func TestSegmentResourceRejectsStaleBindingSnapshot(t *testing.T) {
+	runResourceSchedulingTest(t, "zero-manifest retries preserve the shared snapshot", func(t *testing.T, f *resourceSchedulingFixture) {
+		b := f.r.bindings[0]
+		b.view.req.Meta.TransformStartAfterTimetick = 80
+		cached := f.snapshot(2)
+		cached.LoadInfo.TransformStartAfterTimetick = 90
+		f.r.snapshot = &cached
+		for _, tc := range []struct {
+			version uint64
+			cursor  uint64
+		}{
+			{3, 79}, // Newer manifest, still behind the View.
+			{2, 85}, // Same manifest, behind cached coverage.
+			{1, 95}, // Older manifest despite a later cursor.
+		} {
+			stale := f.snapshot(tc.version)
+			stale.LoadInfo.TransformStartAfterTimetick = tc.cursor
+			f.getMock.Return(stale, nil)
+			f.wake()
+			f.runNext()
+			require.Same(t, &cached, f.r.snapshot)
+			require.Nil(t, b.snapshot)
+			require.Zero(t, f.prepares)
+			require.True(t, b.retryAfter.After(time.Now()))
+			time.Sleep(time.Until(b.retryAfter))
+		}
+		f.getMock.Return(cached, nil)
+		f.wake()
+		f.runNext()
+		require.True(t, b.reported)
+		require.Same(t, f.r.snapshot, b.snapshot)
+		require.Equal(t, 1, f.prepares)
+	})
 }
 
 func TestSegmentResourceReleaseWhileDependenciesPending(t *testing.T) {
