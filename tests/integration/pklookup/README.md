@@ -179,6 +179,10 @@ same-segment comparison.
   same name with a new ID. `TestFunctionMaterialization` orders BM25
   materialization before and after lookup publication. Capture the published
   manifest entry, index digests and stats before adding BM25 in lookup-first mode.
+  In function-first mode, finish the sparse index while the PK result is held.
+  Decode the BM25 stats and check document and token counts. Verify that PK
+  publication preserves the sparse files, index and stats. After dropping the
+  function, check the rewritten segment for stale references to the output.
 - `TestStatsCoexistence` delays text or JSON statistics while the peer job
   publishes. It checks the stored build IDs, manifest references and objects.
   `TestMixPublication` exercises explicit compaction with ordinary, staged
@@ -214,8 +218,9 @@ test discovery. Update it when the intended suite changes.
 The default `auto` tier uses the merge base with `PULL_BASE_SHA` or
 `origin/${GITHUB_BASE_REF:-master}`. Changes in the PK reader, scheduler,
 worker, loading or fixture paths select `related`, including worker recovery.
-This also covers the V3 manifest writer, segment index summary, manifest
-storage API and packed index bindings.
+This also covers post-flush scheduling, the growing offset map, the V3
+manifest writer, segment index summary, manifest storage API and packed
+index bindings.
 An unavailable base also selects `related`. Other changes select `basic`.
 The upstream nightly workflow selects `full` at 18:17 UTC. To reproduce a
 specific tier, pass it explicitly.

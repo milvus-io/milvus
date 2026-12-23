@@ -18,6 +18,7 @@ package pklookup
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -94,19 +96,32 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 				now := s.segment(table.name, hit.SegmentID)
 				return now.GetSchemaVersion() >= desc.GetSchema().GetVersion() && manifestVersion(now) > manifestVersion(original)
 			}, remaining(ctx, time.Minute), 250*time.Millisecond)
+			// Finish the peer index before releasing PK publication so any
+			// subsequent manifest change can be attributed to the held task.
+			s.WaitForIndexBuilt(ctx, table.name, "sparse")
+			indexes, err := c.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: table.name, IndexName: "sparse"})
+			s.Require().NoError(merr.CheckRPCCall(indexes, err))
+			s.Require().Len(indexes.GetIndexDescriptions(), 1)
+			index := indexes.GetIndexDescriptions()[0]
+			s.Require().Equal("sparse", index.GetFieldName())
+			sparseID := index.GetIndexID()
+			s.Require().Positive(sparseID)
+			var materialized physicalData
 			if order == "function_first" {
 				current := s.segment(table.name, hit.SegmentID)
 				s.Require().Nil(summary(current, -table.pk))
-				materialized := s.verifyL1(ctx, r, table.pk, current, r.orderedIDs(), &hit)
-				s.Require().True(hasColumn(materialized, sparse))
+				materialized = s.verifyL1(ctx, r, table.pk, current, r.orderedIDs(), &hit)
+				s.verifyBM25(ctx, materialized, sparse, sparseID, r.rows)
 				s.Require().NoError(target.Release())
 			}
-			s.WaitForIndexBuilt(ctx, table.name, "sparse")
 			s.Require().Eventually(func() bool { return table.indexesReady(s.segment(table.name, hit.SegmentID)) }, remaining(ctx, time.Minute), 250*time.Millisecond)
 			after := s.segment(table.name, hit.SegmentID)
 			s.Require().Equal(hit.BuildID, summary(after, -table.pk).GetBuildId())
 			data := s.verifyL1(ctx, r, table.pk, after, r.orderedIDs(), nil)
-			s.Require().True(hasColumn(data, sparse))
+			s.verifyBM25(ctx, data, sparse, sparseID, r.rows)
+			if order == "function_first" {
+				s.verifyPublication(materialized, data, -table.pk)
+			}
 			for id, snapshot := range initial.indexes {
 				s.Require().Equal(snapshot, data.indexes[id], "materialization changed index %d", id)
 			}
@@ -167,6 +182,12 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 			s.Require().NotEqual(hit.BuildID, summary(replacement, -table.pk).GetBuildId())
 			rewritten := s.verifyL1(ctx, r, table.pk, replacement, r.orderedIDs(), nil)
 			s.Require().False(hasColumn(rewritten, sparse))
+			s.Require().NotContains(rewritten.stats, fmt.Sprintf("bm25.%d", sparse))
+			s.Require().NotContains(rewritten.indexes, sparseID)
+			for _, idx := range replacement.GetIndexSummaries() {
+				s.Require().NotEqual(sparse, idx.GetFieldId())
+				s.Require().NotEqual(sparseID, idx.GetIndexId())
+			}
 			s.Require().Equal(current.GetSchema().GetVersion(), replacement.GetSchemaVersion())
 			for file := range rewritten.dataDigests {
 				s.Require().NotContains(data.dataDigests, file)
@@ -175,6 +196,32 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 			s.verifyStaticReload(ctx, table.name, r, table.pk, replacement, r.orderedIDs(), rewritten)
 		})
 	}
+}
+
+func (s *pipelineSuite) verifyBM25(ctx context.Context, data physicalData, field, index int64, rows int) {
+	s.T().Helper()
+	s.Require().True(hasColumn(data, field))
+	s.Require().Contains(data.indexes, index)
+	artifact := data.indexes[index]
+	s.Require().Equal(field, artifact.entry.FieldID)
+	s.Require().Equal("SPARSE_INVERTED_INDEX", artifact.entry.IndexType)
+	s.Require().NotEmpty(artifact.files)
+	key := fmt.Sprintf("bm25.%d", field)
+	s.Require().Contains(data.stats, key)
+	stat := data.stats[key]
+	s.Require().NotEmpty(stat.files)
+	var documents, tokens int64
+	for file := range stat.files {
+		blob, err := s.Cluster.ChunkManager.Read(ctx, file)
+		s.Require().NoError(err, file)
+		stats := storage.NewBM25Stats()
+		s.Require().NoError(stats.Deserialize(blob), file)
+		documents += stats.NumRow()
+		tokens += stats.NumToken()
+	}
+	// Each color is exactly one token, either "red" or "green".
+	s.Require().EqualValues(rows, documents)
+	s.Require().EqualValues(rows, tokens)
 }
 
 func hasColumn(data physicalData, id int64) bool {

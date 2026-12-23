@@ -32,6 +32,8 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/run_p
         ("internal/proxy/other.go", "basic"),
         ("other.go\0internal/datacoord/index/task.go", "related"),
         ("internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp", "related"),
+        ("internal/core/src/segcore/InsertRecord.h", "related"),
+        ("internal/datacoord/server.go", "related"),
         ("tests/integration/pklookup/mode_test.go", "related"),
         ("pkg/util/indexparams/pk_lookup.go", "related"),
         ("internal/datacoord/meta/index_artifact_reader.go", "related"),
