@@ -16,7 +16,8 @@
 
 // The row -> sorted position map of ScalarIndexSort (issue #57291): what the
 // builders publish when field data marks rows null, and what a load publishes
-// for maps written by builds before the fix.
+// for maps written by builds before the fix, whose files lack
+// IDX_TO_OFFSETS_EXACT.
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -46,6 +47,7 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldData.h"
+#include "common/FieldMeta.h"
 #include "common/Json.h"
 #include "common/JsonCastType.h"
 #include "common/OpContext.h"
@@ -63,6 +65,7 @@
 #include "index/SortedPositionScan.h"
 #include "index/SortedRowPositions.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "nlohmann/json.hpp"
 #include "pb/common.pb.h"
 #include "pb/schema.pb.h"
 #include "simdjson/padded_string.h"
@@ -110,6 +113,12 @@ class SortOffsetsStorage {
         schema.set_fieldid(kFieldId);
         schema.set_data_type(type);
         schema.set_nullable(nullable);
+        return Context(schema, build_id);
+    }
+
+    // `schema` is the schema of field kFieldId.
+    storage::FileManagerContext
+    Context(const proto::schema::FieldSchema& schema, int64_t build_id) {
         storage::FieldDataMeta field_meta{1, 2, kSegmentId, kFieldId, schema};
         storage::IndexMeta index_meta{
             kSegmentId, kFieldId, build_id, kIndexVersion};
@@ -158,6 +167,11 @@ class CapturingWriter : public storage::IndexEntryWriter {
         return total_;
     }
 
+    const nlohmann::json&
+    Meta() const {
+        return meta_json_;
+    }
+
     std::map<std::string, std::vector<uint8_t>> entries;
 
  private:
@@ -166,14 +180,18 @@ class CapturingWriter : public storage::IndexEntryWriter {
 
 // Forwards an index's entries to `inner`, with the bytes of the entries named
 // in `replace` replaced, or the entry dropped when the replacement is empty.
+// Its metadata is forwarded without IDX_TO_OFFSETS_EXACT unless `marked`.
 class RewritingWriter : public storage::IndexEntryWriter {
  public:
     using Replacements =
         std::map<std::string, std::optional<std::vector<uint8_t>>>;
 
     RewritingWriter(std::unique_ptr<storage::IndexEntryWriter> inner,
-                    Replacements replace)
-        : inner_(std::move(inner)), replace_(std::move(replace)) {
+                    Replacements replace,
+                    bool marked)
+        : inner_(std::move(inner)),
+          replace_(std::move(replace)),
+          marked_(marked) {
     }
 
     void
@@ -196,7 +214,9 @@ class RewritingWriter : public storage::IndexEntryWriter {
     void
     Finish() override {
         for (auto it = meta_json_.begin(); it != meta_json_.end(); ++it) {
-            inner_->PutMeta(it.key(), it.value());
+            if (marked_ || it.key() != IDX_TO_OFFSETS_EXACT) {
+                inner_->PutMeta(it.key(), it.value());
+            }
         }
         inner_->Finish();
     }
@@ -214,6 +234,7 @@ class RewritingWriter : public storage::IndexEntryWriter {
  private:
     std::unique_ptr<storage::IndexEntryWriter> inner_;
     Replacements replace_;
+    bool marked_;
 };
 
 template <typename T>
@@ -240,18 +261,22 @@ ReadFileBytes(const std::filesystem::path& path) {
 }
 
 // Upload `index` as V3, then write its file again with `replace` applied.
+// Unless `marked`, the file lacks IDX_TO_OFFSETS_EXACT, as the files of builds
+// before the key do.
 template <typename T>
 std::vector<std::string>
 UploadRewritten(ScalarIndex<T>& index,
                 const storage::FileManagerContext& ctx,
-                RewritingWriter::Replacements replace) {
+                RewritingWriter::Replacements replace,
+                bool marked = false) {
     const auto files = index.UploadUnified({})->GetIndexFiles();
     EXPECT_EQ(files.size(), 1);
     storage::MemFileManagerImpl manager(ctx);
     RewritingWriter writer(
         manager.CreateIndexEntryWriterUnified(
             std::filesystem::path(files.front()).filename().string()),
-        std::move(replace));
+        std::move(replace),
+        marked);
     index.WriteEntries(&writer);
     writer.Finish();
     return files;
@@ -276,6 +301,22 @@ CaptureHeapMap(ScalarIndex<T>& index, size_t rows, size_t valid_rows) {
     EXPECT_EQ(offsets.size(), rows * sizeof(int32_t));
     return {Decode<IndexStructure<T>>(entries, valid_rows),
             Decode<int32_t>(offsets, rows)};
+}
+
+// Whether the file `index` writes carries IDX_TO_OFFSETS_EXACT. The key, when
+// written, holds true.
+template <typename T>
+bool
+IsMarked(ScalarIndex<T>& index) {
+    CapturingWriter writer;
+    index.WriteEntries(&writer);
+    const auto& meta = writer.Meta();
+    if (!meta.contains(IDX_TO_OFFSETS_EXACT)) {
+        return false;
+    }
+    const auto& mark = meta.at(IDX_TO_OFFSETS_EXACT);
+    EXPECT_TRUE(mark.is_boolean() && mark.get<bool>()) << mark.dump();
+    return true;
 }
 
 // The local directory of an index of `build_id` is this prefix followed by a
@@ -649,8 +690,31 @@ ExpectSortedIndex(IndexBase& base,
     ExpectReverseLookups(*index, *sorted, values, valid);
 }
 
-// Build-time checks, then the same checks after a V3 round trip with the map
-// on the heap and mapped. `create` makes an empty index of the same kind.
+// The file of `built` carries IDX_TO_OFFSETS_EXACT, and loads of it with the
+// map on the heap and mapped pass the checks of ExpectSortedIndex. A load
+// publishes the map of a marked file unread, so the checks of the map read
+// the map the builder wrote. `create` makes an empty index of the same kind.
+template <typename T>
+void
+ExpectMarkedLoads(IndexBase& built,
+                  const std::function<IndexBasePtr()>& create,
+                  const std::vector<T>& values,
+                  const std::vector<bool>& valid,
+                  int64_t build_id) {
+    auto* index = dynamic_cast<ScalarIndex<T>*>(&built);
+    ASSERT_NE(index, nullptr);
+    ASSERT_TRUE(IsMarked(*index));
+    const auto files = built.UploadUnified({})->GetIndexFiles();
+    for (bool mmap : {false, true}) {
+        SCOPED_TRACE(mmap ? "mapped load" : "heap load");
+        auto loaded = create();
+        loaded->LoadUnified(LoadConfig(files, mmap));
+        ExpectSortedIndex(*loaded, values, valid, mmap, build_id);
+    }
+    EXPECT_TRUE(MappedIndexDirs(build_id).empty());
+}
+
+// Build-time checks, then ExpectMarkedLoads.
 template <typename T>
 void
 ExpectRoundTrips(IndexBase& built,
@@ -662,14 +726,7 @@ ExpectRoundTrips(IndexBase& built,
         SCOPED_TRACE("built");
         ExpectSortedIndex(built, values, valid, false, build_id);
     }
-    const auto files = built.UploadUnified({})->GetIndexFiles();
-    for (bool mmap : {false, true}) {
-        SCOPED_TRACE(mmap ? "mapped load" : "heap load");
-        auto loaded = create();
-        loaded->LoadUnified(LoadConfig(files, mmap));
-        ExpectSortedIndex(*loaded, values, valid, mmap, build_id);
-    }
-    EXPECT_TRUE(MappedIndexDirs(build_id).empty());
+    ExpectMarkedLoads<T>(built, create, values, valid, build_id);
 }
 
 // `rows` JSON documents of which a quarter hold a number at /a; the others
@@ -877,6 +934,83 @@ TEST(ScalarIndexSortOffsetsTest, NullableFieldBatchesMatchBruteForce) {
     ExpectRoundTrips<int64_t>(*built, create, values, valid, build_id);
 }
 
+// A nested index of a nullable ARRAY field whose elements can be null: each
+// element is a row of the index, and a null row has no elements. Two batches.
+TEST(ScalarIndexSortOffsetsTest, NestedElementsMatchBruteForce) {
+    constexpr int64_t build_id = 5729104;
+    SortOffsetsStorage storage("sort_offsets_nested");
+    proto::schema::FieldSchema schema;
+    schema.set_fieldid(kFieldId);
+    schema.set_name("items[scores]");
+    schema.set_data_type(proto::schema::DataType::Array);
+    schema.set_element_type(proto::schema::DataType::Int64);
+    schema.set_nullable(true);
+    schema.set_element_nullable(true);
+    const auto ctx = storage.Context(schema, build_id);
+    const auto meta = FieldMeta::ParseFrom(schema);
+
+    std::vector<int64_t> values;
+    std::vector<bool> valid;
+    std::vector<FieldDataPtr> chunks;
+    size_t row = 0;
+    for (size_t batch_rows : {200, 312}) {
+        auto child = std::make_shared<arrow::Int64Builder>();
+        arrow::ListBuilder list(
+            arrow::default_memory_pool(), child, GetArrowDataType(meta));
+        for (size_t i = 0; i < batch_rows; ++i, ++row) {
+            if (row % 11 == 5) {
+                ASSERT_TRUE(list.AppendNull().ok());
+                continue;
+            }
+            ASSERT_TRUE(list.Append().ok());
+            for (size_t j = 0; j < row % 5; ++j) {
+                const auto element = values.size();
+                if (element % 4 == 2) {
+                    ASSERT_TRUE(child->AppendNull().ok());
+                    values.push_back(0);
+                    valid.push_back(false);
+                } else {
+                    const auto value =
+                        static_cast<int64_t>(element * 389 % 1000 % 37);
+                    ASSERT_TRUE(child->Append(value).ok());
+                    values.push_back(value);
+                    valid.push_back(true);
+                }
+            }
+        }
+        std::shared_ptr<arrow::Array> array;
+        ASSERT_TRUE(list.Finish(&array).ok());
+        auto chunk = storage::CreateFieldData(DataType::ARRAY,
+                                              DataType::NONE,
+                                              true,
+                                              1,
+                                              0,
+                                              meta.get_array_type_schema());
+        chunk->FillFieldData(array);
+        chunks.push_back(chunk);
+    }
+
+    const auto create = [&]() -> IndexBasePtr {
+        return std::make_unique<ScalarIndexSort<int64_t>>(ctx, true);
+    };
+    auto built = create();
+    auto& sorted = dynamic_cast<ScalarIndexSort<int64_t>&>(*built);
+    sorted.BuildWithFieldData(chunks);
+    ASSERT_TRUE(sorted.IsNestedIndex());
+    {
+        SCOPED_TRACE("built");
+        // A nested build reserves an entry for every element, so its byte
+        // size is not checked.
+        ExpectCurrentMap(
+            CaptureHeapMap<int64_t>(sorted, valid.size(), CountValid(valid)),
+            values,
+            valid);
+        ExpectQueriesMatchBruteForce<int64_t>(sorted, values, valid);
+        ExpectReverseLookups<int64_t>(sorted, sorted, values, valid);
+    }
+    ExpectMarkedLoads<int64_t>(*built, create, values, valid, build_id);
+}
+
 #ifdef __linux__
 // Mappings of this process of files in the local directories of `build_id`,
 // whose name contains `name`.
@@ -1052,9 +1186,9 @@ BuildPersisted(const storage::FileManagerContext& ctx,
     return index;
 }
 
-// Load an artifact whose persisted map has `kind`'s shape on the heap and
-// mapped, and check what the load publishes, its accounting, its local files
-// and every query.
+// Load an artifact without IDX_TO_OFFSETS_EXACT whose persisted map has
+// `kind`'s shape on the heap and mapped, and check what the load publishes,
+// its accounting, its local files and every query.
 void
 ExpectPersistedMapLoad(PersistedMap kind, bool majority_null) {
     const int64_t build_id =
@@ -1245,6 +1379,108 @@ TEST(ScalarIndexSortOffsetsTest, AllValidMapIsPublishedUnread) {
         ExpectOffsets(published.offsets, persisted);
         ExpectValidity(loaded->IsNotNull(), data.valid, false, "IsNotNull");
     }
+}
+
+// The map of a file that carries IDX_TO_OFFSETS_EXACT is published without
+// being read. The map below places valid rows past the entries, which no
+// builder writes. Without the key the load finds them and rebuilds the map;
+// with the key it publishes the map as persisted, which shows the load did not
+// read it.
+TEST(ScalarIndexSortOffsetsTest, MarkedMapIsPublishedUnread) {
+    constexpr int64_t build_id = 5729121;
+    SortOffsetsStorage storage("sort_offsets_marked");
+    const auto ctx = storage.Context(proto::schema::Int64, true, build_id);
+    const auto data = MakePersistedData(false);
+    const auto rows = data.valid.size();
+    const auto valid_rows = CountValid(data.valid);
+    auto built = BuildPersisted(ctx, data);
+    const auto built_map = CaptureHeapMap<int64_t>(*built, rows, valid_rows);
+    const auto current = CurrentOffsets(built_map.entries, rows);
+    const auto persisted = ShapeMap(current, data.valid, PersistedMap::Overrun);
+    for (bool marked : {false, true}) {
+        SCOPED_TRACE(marked ? "marked" : "unmarked");
+        const auto files = UploadRewritten<int64_t>(
+            *built, ctx, {{"idx_to_offsets", Bytes(persisted)}}, marked);
+        for (bool mmap : {false, true}) {
+            SCOPED_TRACE(mmap ? "mapped" : "heap");
+            auto loaded = std::make_unique<ScalarIndexSort<int64_t>>(ctx);
+#ifdef __linux__
+            std::optional<FileAccessLog> log;
+            if (mmap && marked) {
+                const auto dir = PreviousLocalIndexDir(ctx);
+                std::filesystem::create_directories(dir);
+                log.emplace(dir, kMappedOffsets);
+            }
+#endif
+            loaded->LoadUnified(LoadConfig(files, mmap));
+#ifdef __linux__
+            if (log) {
+                // Staged, then mapped read-only; never opened for writing.
+                EXPECT_EQ(
+                    log->Events(),
+                    (std::vector<std::string>{"open", "close_write", "open"}));
+            }
+#endif
+            PublishedMap<int64_t> published;
+            if (mmap) {
+                const auto dirs = MappedIndexDirs(build_id);
+                ASSERT_EQ(dirs.size(), 1);
+                published =
+                    ReadMappedMap<int64_t>(dirs.front(), rows, valid_rows);
+            } else {
+                published = CaptureHeapMap<int64_t>(*loaded, rows, valid_rows);
+            }
+            ExpectOffsets(published.offsets, marked ? persisted : current);
+            ExpectValidity(loaded->IsNotNull(), data.valid, false, "IsNotNull");
+        }
+    }
+}
+
+// An index writes IDX_TO_OFFSETS_EXACT only for a map it filled from its
+// entries, and only when its entries are on the heap. A map loaded as
+// persisted is written without it, even when its file carried it.
+TEST(ScalarIndexSortOffsetsTest, OnlyMapsFilledFromEntriesAreMarked) {
+    constexpr int64_t build_id = 5729122;
+    SortOffsetsStorage storage("sort_offsets_marks");
+    const auto ctx = storage.Context(proto::schema::Int64, true, build_id);
+    const auto data = MakePersistedData(false);
+    const auto rows = data.valid.size();
+    auto built = BuildPersisted(ctx, data);
+    EXPECT_TRUE(IsMarked(*built));
+    const auto current = CurrentOffsets(
+        CaptureHeapMap<int64_t>(*built, rows, CountValid(data.valid)).entries,
+        rows);
+    const auto marks_after_load = [&](const std::vector<std::string>& files) {
+        ScalarIndexSort<int64_t> loaded(ctx);
+        loaded.LoadUnified(LoadConfig(files, false));
+        return IsMarked(loaded);
+    };
+
+    for (bool mmap : {false, true}) {
+        SCOPED_TRACE(mmap ? "mapped legacy binary set"
+                          : "legacy binary set on the heap");
+        // The map is computed on the heap either way. A mapped index writes
+        // no entries, so its file must not claim positions in them.
+        ScalarIndexSort<int64_t> loaded(ctx);
+        loaded.Load(built->Serialize({}), LoadConfig({}, mmap));
+        EXPECT_EQ(IsMarked(loaded), !mmap);
+    }
+    EXPECT_TRUE(marks_after_load(UploadRewritten<int64_t>(
+        *built,
+        ctx,
+        {{"idx_to_offsets", std::nullopt}, {"valid_bitset", std::nullopt}})))
+        << "computed from the entries";
+    EXPECT_TRUE(marks_after_load(UploadRewritten<int64_t>(
+        *built,
+        ctx,
+        {{"idx_to_offsets",
+          Bytes(ShapeMap(current, data.valid, PersistedMap::Overrun))}})))
+        << "rebuilt from the entries";
+    EXPECT_FALSE(marks_after_load(UploadRewritten<int64_t>(*built, ctx, {})))
+        << "checked and kept as persisted";
+    EXPECT_FALSE(
+        marks_after_load(UploadRewritten<int64_t>(*built, ctx, {}, true)))
+        << "published unread";
 }
 
 template <typename Load>

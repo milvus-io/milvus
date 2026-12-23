@@ -302,6 +302,13 @@ class ScalarIndexSort : public ScalarIndex<T> {
     const int32_t* idx_to_offsets_ptr_ =
         nullptr;  // read accessor (vec or mmap)
     size_t idx_to_offsets_size_ = 0;
+    // Whether idx_to_offsets_ holds -1 for every null row and a position in
+    // the entries for every valid row, as IDX_TO_OFFSETS_EXACT states: true
+    // once this index filled it from its entries, by a build, a load that
+    // computes it, or a rebuild on the heap; false for a map loaded as
+    // persisted. WriteEntries writes the key only when this holds and the
+    // entries it writes, data_, are those entries.
+    bool offsets_exact_ = false;
 
     std::shared_ptr<storage::DiskFileManagerImpl> disk_file_manager_;
     size_t total_num_rows_{0};

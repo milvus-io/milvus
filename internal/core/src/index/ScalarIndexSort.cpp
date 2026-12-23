@@ -153,6 +153,7 @@ ScalarIndexSort<T>::Build(size_t n, const T* values, const bool* valid_data) {
                              folly::CancellationToken());
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
+    offsets_exact_ = true;
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
 
@@ -207,6 +208,7 @@ ScalarIndexSort<T>::BuildWithFieldData(
                              folly::CancellationToken());
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
+    offsets_exact_ = true;
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
 
@@ -242,6 +244,7 @@ ScalarIndexSort<T>::BuildWithArrayDataNested(
                              folly::CancellationToken());
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
+    offsets_exact_ = true;
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
 
@@ -426,6 +429,7 @@ ScalarIndexSort<T>::LoadWithoutAssemble(const BinarySet& index_binary,
                              folly::CancellationToken());
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
+    offsets_exact_ = true;
 
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
@@ -761,6 +765,11 @@ ScalarIndexSort<T>::WriteEntries(storage::IndexEntryWriter* writer) {
     writer->PutMeta("index_length", data_.size());
     writer->PutMeta("num_rows", total_num_rows_);
     writer->PutMeta("is_nested", is_nested_index_);
+    // An index whose entries are mapped has data_ empty, so the file it
+    // writes holds no entries for the positions of its map.
+    if (offsets_exact_ && !is_mmap_) {
+        writer->PutMeta(IDX_TO_OFFSETS_EXACT, true);
+    }
 
     writer->WriteEntry(
         "index_data", data_.data(), data_.size() * sizeof(IndexStructure<T>));
@@ -934,9 +943,15 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
         idx_to_offsets_ptr_ = idx_to_offsets_.data();
         idx_to_offsets_size_ = idx_to_offsets_.size();
     }
+    // idx_to_offsets_ holds a map filled from the entries only without a
+    // persisted map, or once the check below rebuilds one on the heap.
+    offsets_exact_ = !persisted;
 
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
-    if (persisted) {
+    // A file whose map holds the invariant of IDX_TO_OFFSETS_EXACT says so,
+    // and its map is published without being read. Builds before the key
+    // did not write it.
+    if (persisted && !reader.GetMeta<bool>(IDX_TO_OFFSETS_EXACT, false)) {
         RepairPersistedRowPositions(reader.GetCancellationToken());
     }
     is_built_ = true;
@@ -982,7 +997,9 @@ ScalarIndexSort<T>::MapOffsetsFile() {
 // when FieldData under-reported its null count, their offset loop ran past
 // the sorted entries and overwrote rows with positions at or past the index
 // length; a valid row hit this way lost its position. Both need a null row,
-// so a map whose rows are all valid or all null is not read here.
+// so a map whose rows are all valid or all null is not read here. Nor is a
+// map whose file carries IDX_TO_OFFSETS_EXACT, which those builds never
+// wrote; LoadEntries skips this check for it.
 template <typename T>
 void
 ScalarIndexSort<T>::RepairPersistedRowPositions(
@@ -1009,6 +1026,7 @@ ScalarIndexSort<T>::RepairPersistedRowPositions(
         RebuildOffsetsFile(token);
     } else {
         RebuildRowPositions(idx_to_offsets_.data(), token);
+        offsets_exact_ = true;
     }
     validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
 }
