@@ -64,7 +64,7 @@ class TextLoadFileSystem : public arrow::fs::SubTreeFileSystem {
     OpenInputFileAsync(const std::string& path) override {
         ++async_opens;
         const auto thread = folly::getCurrentThreadName().value_or("");
-        EXPECT_TRUE(thread.starts_with("MILVUS_ASYNC"));
+        EXPECT_TRUE(thread.starts_with("SEGC_ALOAD_"));
         if (auto found = controlled.find(path); found != controlled.end()) {
             return arrow::Future<std::shared_ptr<arrow::io::RandomAccessFile>>::
                 MakeFinished(

@@ -136,8 +136,9 @@ executor.
 | Write Bitmap's derived frozen file and release file-backed staging resources | `LocalFileIOPool` |
 
 The shared executor lives in `storage/AsyncLoadExecutor`, alongside admission and
-local file I/O. Its existing thread-count setting is
-`queryNode.segcore.load.executorThreads`. HIGH and LOW are priority
+local file I/O. A positive `queryNode.segcore.load.executorPoolSizeFactor`
+sets workers per CPU, rounded up. Requests above 1,024 workers fall back to
+the default of 2 workers per CPU, capped at 1,024. HIGH and LOW are priority
 views of that executor on the async path; both use Linux workers with nice 19,
 including workers added during resizing. CPU contention can therefore slow
 foreground loads as well as warmup. There is no second async executor or

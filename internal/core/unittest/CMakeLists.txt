@@ -189,6 +189,12 @@ if (LINUX)
     add_link_options("LINKER:--allow-multiple-definition")
 endif()
 
+add_executable(storage_trace_test EXCLUDE_FROM_ALL
+        ${CMAKE_HOME_DIRECTORY}/src/common/StorageTrace.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/common/StorageTraceTest.cpp)
+target_link_libraries(storage_trace_test PRIVATE
+        GTest::gtest_main milvus_conan_deps milvus-storage)
+
 add_executable(all_tests
         ${MILVUS_TEST_FILES}
         )

@@ -78,6 +78,7 @@ func (s *Server) queryViewCollectionSegmentInfo(ctx context.Context, collectionI
 		if err != nil {
 			return nil, err
 		}
+		requiredIndexIDs := requiredIndexIDSet(cfg.RequiredFields)
 		infos := make([]*querypb.SegmentInfo, 0, len(metadata))
 		for _, result := range metadata {
 			if err := merr.Error(result.GetStatus()); err != nil {
@@ -89,7 +90,14 @@ func (s *Server) queryViewCollectionSegmentInfo(ctx context.Context, collectionI
 			info.Level = meta.GetLevel()
 			info.IsSorted = meta.GetIsSorted()
 			info.StorageVersion = meta.GetStorageVersion()
-			info.IndexInfos = meta.GetIndexInfos()
+			info.IndexInfos = filterFieldIndexes(meta.GetIndexInfos(), func(index *querypb.FieldIndexInfo) bool {
+				// Never expose internal indexes such as the negative-ID PK lookup index.
+				id := index.GetIndexID()
+				return id > 0 && requiredIndexIDs.Contain(id)
+			})
+			slices.SortFunc(info.IndexInfos, func(a, b *querypb.FieldIndexInfo) int {
+				return cmp.Compare(a.GetIndexID(), b.GetIndexID())
+			})
 			if len(info.IndexInfos) > 0 {
 				info.IndexName = info.IndexInfos[0].GetIndexName()
 				info.IndexID = info.IndexInfos[0].GetIndexID()

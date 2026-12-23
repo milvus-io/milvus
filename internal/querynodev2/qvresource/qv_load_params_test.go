@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
@@ -60,6 +61,24 @@ func TestQueryViewLoadPreparesPrivateInfoBeforeConstruction(t *testing.T) {
 	for _, loadedInfo := range loader.infos {
 		require.True(t, proto.Equal(constructed, loadedInfo), "constructor and physical loads must use the same prepared metadata")
 	}
+}
+
+func TestQueryViewLoadsHistoricalDeletesOncePerBase(t *testing.T) {
+	mockey.PatchConvey("only the initial sealed load applies historical deletes", t, func() {
+		paramtable.Init()
+		info := diskANNLoadInfo()
+		info.Level = datapb.SegmentLevel_L1
+		info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 3}}}}
+		loader := &fakeQVLoader{segment: &fakeQVSegment{id: 10}}
+		physical := newQueryViewPhysicalSegmentLoader(nil, loader)
+		delta := mockey.Mock((*fakeQVLoader).LoadDeltaLogs).Return(nil).Build()
+		base, read, err := physical.LoadBase(t.Context(), info, fakeQVCollectionRuntime{})
+		require.NoError(t, err)
+		require.Equal(t, 1, delta.Times())
+		_, err = physical.PrepareReadState(t.Context(), base, read, fakeQVCollectionRuntime{}, qnview.SegmentLoadInfoSnapshot{LoadInfo: info})
+		require.NoError(t, err)
+		require.Equal(t, 1, delta.Times())
+	})
 }
 
 func TestQueryViewLoadPreparationFailurePreservesSnapshot(t *testing.T) {
@@ -115,6 +134,7 @@ func TestQueryViewReadPreparationOwnsMetadata(t *testing.T) {
 		physical := newQueryViewPhysicalSegmentLoader(nil, loader)
 		base := newQueryViewTransformSegment(&qvLocalSegment{segment: &segments.LocalSegment{}}, "v1", 50)
 		wrapper := &testTransformSegmentWrapper{TransformSegment: base}
+		delta := mockey.Mock((*fakeQVLoader).LoadDeltaLogs).Return(nil).Build()
 		var calls int
 		mockey.Mock((*fakeQVLoader).PrepareReadState).To(func(_ *fakeQVLoader, _ context.Context, _ qvLoadedSegment, _ segments.ReadState, prepared *querypb.SegmentLoadInfo, _ *segments.Collection, loadPK func(bool) error) (segments.ReadState, error) {
 			calls++
@@ -127,6 +147,7 @@ func TestQueryViewReadPreparationOwnsMetadata(t *testing.T) {
 		_, err := physical.PrepareReadState(t.Context(), wrapper, nil, fakeQVCollectionRuntime{}, qnview.SegmentLoadInfoSnapshot{LoadInfo: info})
 		require.NoError(t, err)
 		require.Equal(t, 1, calls)
+		require.Zero(t, delta.Times())
 		require.True(t, proto.Equal(original, info))
 	})
 }

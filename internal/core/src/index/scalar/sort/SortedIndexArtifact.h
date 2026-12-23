@@ -42,8 +42,20 @@ struct SortedStringPackedPlan {
 SortedStringPackedPlan
 PlanSortedStringPayload(const SortedStringLayout& layout);
 
+struct BlockPolicy {
+    bool by_rows;
+    size_t limit;
+};
+
+class SortedArtifact : public storage::Artifact {
+ public:
+    virtual void
+    SerializeBlocks(storage::IndexEntryWriter& writer,
+                    BlockPolicy policy) const = 0;
+};
+
 template <typename T>
-class SortedIndexArtifact final : public storage::Artifact {
+class SortedIndexArtifact final : public SortedArtifact {
  public:
     SortedIndexArtifact(std::vector<IndexStructure<T>> data,
                         TargetBitmap valid_bitset,
@@ -52,6 +64,10 @@ class SortedIndexArtifact final : public storage::Artifact {
                         bool nested);
 
     ~SortedIndexArtifact() override;
+
+    void
+    SerializeBlocks(storage::IndexEntryWriter& writer,
+                    BlockPolicy policy) const override;
 
     void
     Serialize(storage::FileSink& sink) const override;
@@ -71,7 +87,7 @@ class SortedIndexArtifact final : public storage::Artifact {
     bool nested_{false};
 };
 
-class SortedStringIndexArtifact final : public storage::Artifact {
+class SortedStringIndexArtifact final : public SortedArtifact {
  public:
     SortedStringIndexArtifact(
         std::vector<std::string> unique_values,
@@ -82,6 +98,10 @@ class SortedStringIndexArtifact final : public storage::Artifact {
         bool nested);
 
     ~SortedStringIndexArtifact() override;
+
+    void
+    SerializeBlocks(storage::IndexEntryWriter& writer,
+                    BlockPolicy policy) const override;
 
     void
     Serialize(storage::FileSink& sink) const override;

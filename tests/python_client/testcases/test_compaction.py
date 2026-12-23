@@ -408,6 +408,7 @@ class TestCompactionParams(TestcaseBase):
             assert collection_w.num_entities == tmp_nb * (i + 1)
 
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=ct.compact_segment_num_threshold)
         collection_w.compact()
         sleep(10)  # modified by nico, debug compaction time from 60s to 10s
 
@@ -542,6 +543,7 @@ class TestCompactionOperation(TestcaseBase):
         collection_w.load()
         log.debug(self.utility_wrap.get_query_segment_info(collection_w.name))
 
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=4)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
         c_plans = collection_w.get_compaction_plans()[0]
@@ -881,6 +883,7 @@ class TestCompactionOperation(TestcaseBase):
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
         log.debug(collection_w.index())
 
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=num_of_segment)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
         collection_w.get_compaction_plans(check_task=CheckTasks.check_merge_compact)
@@ -921,6 +924,7 @@ class TestCompactionOperation(TestcaseBase):
         assert collection_w.num_entities == tmp_nb
 
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=1)
         collection_w.load()
 
         seg_before, _ = self.utility_wrap.get_query_segment_info(collection_w.name)
@@ -1000,6 +1004,7 @@ class TestCompactionOperation(TestcaseBase):
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
         log.debug(collection_w.index())
 
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=num_of_segment)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
 
@@ -1170,6 +1175,7 @@ class TestCompactionOperation(TestcaseBase):
         log.debug(collection_w.index())
 
         # compact
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=2)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
         c_plans = collection_w.get_compaction_plans()[0]
@@ -1234,6 +1240,7 @@ class TestCompactionOperation(TestcaseBase):
         log.debug(collection_w.index())
 
         # compact
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=2)
         collection_w.compact()
         collection_w.wait_for_compaction_completed()
         c_plans = collection_w.get_compaction_plans()[0]
@@ -1427,6 +1434,7 @@ class TestCompactionOperation(TestcaseBase):
         )
         collection_w.create_index(ct.default_float_vec_field_name, ct.default_index)
         collection_w.load()
+        collection_w.wait_for_compaction_eligible_segments(minimum_segment_count=num_of_segment)
         vectors = cf.gen_vectors(1, ct.default_dim)
         expected_ids = set(range(num_of_segment * 100))
 

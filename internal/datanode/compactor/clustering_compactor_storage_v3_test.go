@@ -601,9 +601,10 @@ func (s *MixCompactionTaskStorageV3Suite) compactReusedText(sorted bool, batchSi
 }
 
 func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualOutputs() {
-	// No group-size estimates. Actual bytes force rotation between writes.
+	// Both rows arrive in one merge batch, which the one-byte segment size
+	// splits between two outputs.
 	s.task.plan.MaxSize = 1
-	s.checkMergeSortTextOutputs(1)
+	s.checkMergeSortTextOutputs(64 << 20)
 }
 
 func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextWithinBatch() {

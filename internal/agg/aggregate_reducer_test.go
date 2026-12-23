@@ -811,3 +811,26 @@ func TestGroupMergeCapacityDoesNotCreateGroups(t *testing.T) {
 	require.Len(t, out.fieldDatas[1].ValidData, len(counts))
 	require.True(t, out.fieldDatas[1].ValidData[mergeBatchSize])
 }
+
+func TestGroupMergeAcrossDisjointPartials(t *testing.T) {
+	const size = mergeBatchSize + 1
+	r := NewGroupAggReducer([]int64{100}, []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}}, -1, buildTestSchema())
+	buffer := r.NewBuffer()
+	require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{{}}))
+	for i := 0; i < 3; i++ {
+		part := buildAggResult(int64(i*size), size)
+		require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{part}))
+	}
+	// Revisit previously accumulated keys after growing across partials.
+	require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{buildAggResult(0, size)}))
+	out, err := buffer.Drain()
+	require.NoError(t, err)
+	counts := out.fieldDatas[1].GetScalars().GetLongData().Data
+	require.Len(t, counts, 3*size)
+	require.Equal(t, int64(2), counts[0])
+	require.Equal(t, int64(2), counts[size-1])
+	require.Equal(t, int64(1), counts[size])
+	require.Equal(t, int64(1), counts[len(counts)-1])
+	require.Len(t, out.fieldDatas[1].ValidData, len(counts))
+	require.NotContains(t, out.fieldDatas[1].ValidData, false)
+}

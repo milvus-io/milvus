@@ -1034,7 +1034,9 @@ func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
 	fencedCounter := metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, "commit", "fenced")
 	beforeFenced := testutil.ToFloat64(fencedCounter)
 
-	mgr.GetForTest(pchannel).RequestFlush(vchannel, ins10Res.TimeTick)
+	ch := mgr.GetForTest(pchannel)
+	require.NotNil(t, ch)
+	ch.RequestFlush(vchannel, ins10Res.TimeTick)
 	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{11}, []int64{110}))
 	require.NoError(t, err)
 
@@ -1042,9 +1044,14 @@ func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
 		return testutil.ToFloat64(fencedCounter) >= beforeFenced+1
 	}, 10*time.Second, 20*time.Millisecond, "handover must observe ErrFenced after term advances")
 
-	// Source writer must remain writable until Seal and keep LastAcked pinned
-	// (no manifest committed).
-	assert.Equal(t, uint64(0), mgr.GetForTest(pchannel).LastAcked())
+	// Recovery may have read LastAcked while the index was clean. It cannot
+	// move backwards, but it must stay below the first uncommitted insert.
+	assert.Less(t, ch.LastAcked(), ins10Res.TimeTick)
+	idx := ch.IndexForTest(vchannel)
+	require.NotNil(t, idx)
+	assert.Zero(t, idx.LastCommittedTimeTick(), "the fenced handover must not commit the index")
+
+	// The source writer must remain writable until Seal.
 	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{200}))
 	require.NoError(t, err, "fenced PKIndex handover must not mark the WAL unavailable")
 	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{99}, []int64{999}))
