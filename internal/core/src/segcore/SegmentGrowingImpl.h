@@ -129,10 +129,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
                     milvus::OpContext* op_ctx = nullptr) override;
 
     void
-    load_field_data_internal(const LoadFieldDataInfo& load_info);
+    load_field_data_internal(const LoadFieldDataInfo& load_info,
+                             milvus::OpContext* op_ctx = nullptr);
 
     void
-    load_column_group_data_internal(const LoadFieldDataInfo& load_info);
+    load_column_group_data_internal(const LoadFieldDataInfo& load_info,
+                                    milvus::OpContext* op_ctx = nullptr);
 
     void
     load_field_data_common(FieldId field_id,
@@ -901,9 +903,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * and loads each column group into the growing segment.
      *
      * @param manifest_path JSON string containing base_path and version fields
+     * @param op_ctx Optional operation context for cooperative cancellation
      */
     void
-    LoadColumnsGroups(std::string manifest_path);
+    LoadColumnsGroups(std::string manifest_path,
+                      milvus::OpContext* op_ctx = nullptr);
 
     /**
      * @brief Load a single column group and return field data
@@ -914,6 +918,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * @param column_groups Metadata about all available column groups
      * @param properties Storage properties for accessing the data
      * @param index Index of the column group to load
+     * @param op_ctx Optional operation context for cooperative cancellation
      * @return Map of field IDs to their corresponding field data vectors
      */
     std::unordered_map<FieldId, std::vector<FieldDataPtr>>
@@ -922,7 +927,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
         const std::shared_ptr<const milvus_storage::api::Properties>&
             properties,
         int64_t index,
-        int64_t row_limit);
+        int64_t row_limit,
+        milvus::OpContext* op_ctx = nullptr);
 
     void
     InitializeStructElementOffsets();
