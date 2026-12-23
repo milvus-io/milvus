@@ -1511,26 +1511,11 @@ func createSortCompactionTask(ctx context.Context,
 	t *Task,
 	originSegment *meta.SegmentInfo,
 	targetSegmentID int64,
-	mt *meta.Meta,
+	collection *meta.CollectionInfo,
 	indexMeta *index.IndexMeta,
-	handler meta.Handler,
 	alloc allocator.Allocator,
 ) (*datapb.CompactionTask, error) {
 	log := mlog.With(WrapTaskLog(t)...)
-	if originSegment.GetNumOfRows() == 0 {
-		operator := meta.UpdateStatusOperator(originSegment.GetID(), commonpb.SegmentState_Dropped)
-		err := mt.UpdateSegmentsInfo(ctx, operator)
-		if err != nil {
-			log.Warn(ctx, "import zero num row segment, but mark it dropped failed", mlog.Err(err))
-			return nil, err
-		}
-		return nil, nil
-	}
-	collection, err := handler.GetCollection(ctx, originSegment.GetCollectionID())
-	if err != nil {
-		log.Warn(ctx, "Failed to create sort compaction task because get collection fail", mlog.Err(err))
-		return nil, err
-	}
 
 	collectionTTL, err := common.GetCollectionTTL(collection.Properties)
 	if err != nil {
