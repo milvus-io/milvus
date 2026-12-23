@@ -117,8 +117,8 @@ func (t *mixCompactionTask) preCompact() error {
 		return merr.WrapErrServiceInternalMsg("compaction plan is illegal, there's no segments in compaction plan, planID = %d", t.GetPlanID())
 	}
 
-	if t.plan.GetMaxSize() == 0 {
-		return merr.WrapErrServiceInternalMsg("compaction plan is illegal, empty maxSize, planID = %d", t.GetPlanID())
+	if t.plan.GetMaxSize() <= 0 {
+		return merr.WrapErrServiceInternalMsg("compaction plan is illegal, nonpositive maxSize, planID = %d", t.GetPlanID())
 	}
 
 	t.collectionID = t.plan.GetSegmentBinlogs()[0].GetCollectionID()
