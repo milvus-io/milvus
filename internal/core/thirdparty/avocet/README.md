@@ -50,3 +50,17 @@ ctest --test-dir build --output-on-failure
 ```
 
 Building Avocet alone leaves Milvus index selection unchanged.
+
+The [test targets](tests/CMakeLists.txt) keep the SDK and internal headers separate.
+
+- `avocet_sdk_test` compiles against the public library. Its
+  [index contracts](tests/index_contract_test.cpp) check the application API
+  and exercise mixed index ownership.
+- `avocet_internal_test` links the recording backend and registration code.
+  The [inverted tests](tests/inverted) cover Arrow input, the writer,
+  validity, load metadata, backend selection and query dispatch.
+- `avocet_registration_boundary` checks that the application archive omits
+  backend registration on platforms with `nm`.
+
+To run one group directly after a single-configuration build, use
+`build/tests/avocet_internal_test --gtest_filter='InvertedWriter.*'`.

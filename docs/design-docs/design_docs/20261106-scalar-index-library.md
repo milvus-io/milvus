@@ -147,7 +147,7 @@ are checked for every supported key. `IndexContract<I>` checks the
 writer and searcher factories and both search methods with `I::Query`
 and each collector. `LoadableIndex<I>` separately checks
 `EstimateResources`, `Open` and `OpenAsync`. Both open methods take
-the family's source and return a shared `I`. The [application tests](../../../internal/core/thirdparty/avocet/tests/index_test.cpp)
+the family's source and return a shared `I`. The [application tests](../../../internal/core/thirdparty/avocet/tests/index_contract_test.cpp)
 call both methods to catch missing definitions at link time.
 
 ### Why does the family choose the query?
@@ -155,7 +155,7 @@ call both methods to catch missing definitions at link time.
 An inverted index over UTF-8 accepts analyzed terms and positions.
 A text index over the same strings could accept raw text and an analyzer
 name. Keeping the query on the family lets a compiler reject a raw text
-query passed to an inverted searcher. The [contract tests](../../../internal/core/thirdparty/avocet/tests/index_test.cpp)
+query passed to an inverted searcher. The [contract tests](../../../internal/core/thirdparty/avocet/tests/index_contract_test.cpp)
 use a second family with these signatures only. Tokenization still
 belongs to the host in this revision.
 
@@ -180,8 +180,18 @@ uses the family's enum so a writer accepts only that family's component kinds.
 
 The [inverted layout](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/component.h)
 requires a directory, dictionary and postings. Positions and row validity
-are optional. The encoder supplies a stream for each component. The decoder
-resolves offsets and supplies bounded plaintext ranges.
+are optional. The file encoder supplies a stream to each component producer.
+On open, a `FileRange` describes the input stream, offset, length and
+checksum of a component. The file codec is still pending.
+
+The family composes these ranges without a common `Component` base.
+A dictionary needs term lookup and postings need iteration. A backend
+can give each format its own reader while sharing the byte range and
+[write protocol](../../../internal/core/thirdparty/avocet/tests/internal/component_writer_test.cpp).
+Adding a component means assigning a stable kind, specifying when its
+range is present and defining how readers handle files that omit it.
+For example, the positions format distinguishes an empty positions
+component from an index built without positions.
 
 In-tree implementations provide an [`inverted::Backend<Key>`](../../../internal/core/thirdparty/avocet/include/internal/avocet/inverted/backend.h).
 The application archive contains backend lookup. Only in-tree backends and
@@ -217,7 +227,8 @@ estimation and open.
 Implement `Describe` on the result to persist the index. To support admission
 from the returned metadata, implement `EstimateResources` on the backend. The
 [recording backend](../../../internal/core/thirdparty/avocet/tests/inverted/recording_backend.h)
-shows all four types and exercises the error paths.
+implements these hooks. Its [writer tests](../../../internal/core/thirdparty/avocet/tests/inverted/writer_test.cpp)
+inject failures at append, finish, serialization and transfer.
 
 ## Responsibility boundaries
 

@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "common/OpContext.h"
 #include "filemanager/impl/MemoryOutputStream.h"
 
 namespace avocet::internal {
@@ -32,6 +33,36 @@ TEST(ComponentWriter, AcceptsAnIndexSpecificKind) {
         [&](auto& out) { WriteBytes(out, data, nullptr); },
         nullptr);
     EXPECT_TRUE(std::ranges::equal(data, output.GetData()));
+}
+
+TEST(ComponentWriter, RequiresExactlyOneProducerInvocation) {
+    milvus::MemoryOutputStream output;
+    for (int attempts : {0, 2}) {
+        int writes = 0;
+        const ComponentWriter<Part> writer = [&](Part, const auto& produce) {
+            for (int i = 0; i < attempts; ++i) produce(output);
+        };
+        EXPECT_THROW(WriteComponent(
+                         writer, Part::Data, [&](auto&) { ++writes; }, nullptr),
+                     milvus::SegcoreError);
+        EXPECT_EQ(writes, attempts == 0 ? 0 : 1);
+    }
+}
+
+TEST(ComponentWriter, CancellationPreventsDispatch) {
+    folly::CancellationSource source;
+    milvus::OpContext context;
+    context.cancellation_token = source.getToken();
+    source.requestCancellation();
+    const ComponentWriter<Part> writer = [](Part, const auto&) {
+        FAIL() << "dispatched a cancelled component";
+    };
+    try {
+        WriteComponent(writer, Part::Data, [](auto&) {}, &context);
+        FAIL() << "expected cancellation";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::FollyCancel);
+    }
 }
 
 TEST(ComponentWriter, RethrowsProducerFailureCaughtByWriter) {
