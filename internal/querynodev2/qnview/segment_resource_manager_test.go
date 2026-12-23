@@ -2,7 +2,6 @@ package qnview
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -494,6 +494,42 @@ func TestSegmentResourceReadReuseRequiresViewCursor(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestSegmentResourceCursorAdvancesDuringSelection(t *testing.T) {
+	runResourceSchedulingTest(t, "a newly reusable read cannot strand a binding", func(t *testing.T, f *resourceSchedulingFixture) {
+		b := f.r.bindings[0]
+		b.manifest = 1
+		b.view.req.Meta.TransformStartAfterTimetick = 80
+		reg := newFakeTransformRegistration()
+		reg.appliedTimeTick.Store(79)
+		base := &segmentBase{segment: &fakeTransformSegment{startAfter: 50}, registration: reg, caughtUp: true}
+		read := &preparedSegmentRead{schema: 1, load: 1, manifest: 1, base: base, read: &resourceTestRead{}}
+		f.r.reads = []*preparedSegmentRead{read}
+		snapshot := f.snapshot(1)
+		snapshot.LoadInfo.TransformStartAfterTimetick = 80
+		f.getMock.Return(snapshot, nil)
+		f.wake()
+		mockey.Mock((*fakeTransformRegistration).AppliedTimeTick).To(func() uint64 {
+			return reg.appliedTimeTick.Swap(80)
+		}).Build()
+		f.runNext()
+		require.True(t, b.reported)
+		require.Same(t, read, b.prepared)
+		require.Zero(t, f.prepares)
+	})
+}
+
+func TestSegmentResourceRotationStillPublishesLaterReads(t *testing.T) {
+	runResourceSchedulingTest(t, "a rotating turn publishes reads beyond the selected binding", func(t *testing.T, f *resourceSchedulingFixture) {
+		ready := f.addBinding(2)
+		ready.manifest = 1
+		f.r.reads = []*preparedSegmentRead{{schema: 2, load: 1, manifest: 1, base: &segmentBase{caughtUp: true}}}
+		f.r.prioritySelections = 8
+		selected, _ := f.r.nextBindingLocked()
+		require.Same(t, f.r.bindings[0], selected)
+		require.True(t, ready.reported)
+	})
 }
 
 func TestSegmentResourceRefreshesBehindViewCursor(t *testing.T) {

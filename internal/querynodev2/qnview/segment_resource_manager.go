@@ -680,44 +680,54 @@ func (r *segmentResource) publishReadyLocked() {
 	if r.closing {
 		return
 	}
-	m := r.manager
 	for _, b := range r.bindings {
-		if b.view.collection == nil || b.view.buffer == nil || b.view.failed {
-			continue
-		}
-		if b.prepared != nil && b.prepared.base.catchupErr != nil {
-			go m.failView(b.view, b.prepared.base.catchupErr)
-			continue
+		r.reconcileBindingLocked(b)
+	}
+}
+
+// Decide whether to load from the same read scan that publishes readiness.
+// AppliedTimeTick can advance even while the manager lock is held.
+func (r *segmentResource) reconcileBindingLocked(b *segmentBinding) (needsLoad bool) {
+	if b.view.collection == nil || b.view.buffer == nil || b.view.failed {
+		return false
+	}
+	if b.prepared != nil && b.prepared.base.catchupErr != nil {
+		go r.manager.failView(b.view, b.prepared.base.catchupErr)
+		return false
+	}
+	if b.prepared == nil {
+		var catchupErr error
+		matched := false
+		for _, read := range r.reads {
+			if !readMatchesBinding(read, b) {
+				continue
+			}
+			matched = true
+			if read.base.catchupErr != nil {
+				catchupErr = read.base.catchupErr
+				continue
+			}
+			if read.base.caughtUp {
+				b.prepared = read
+				b.snapshot = nil // Only a pending unversioned binding needs an exact match.
+				b.resetRetryLocked()
+				break
+			}
 		}
 		if b.prepared == nil {
-			var catchupErr error
-			for _, read := range r.reads {
-				if !readMatchesBinding(read, b) {
-					continue
-				}
-				if read.base.catchupErr != nil {
-					catchupErr = read.base.catchupErr
-					continue
-				}
-				if read.base.caughtUp {
-					b.prepared = read
-					b.snapshot = nil // Only a pending unversioned binding needs an exact match.
-					b.resetRetryLocked()
-					break
-				}
+			if catchupErr != nil {
+				go r.manager.failView(b.view, catchupErr)
 			}
-			if b.prepared == nil && catchupErr != nil {
-				go m.failView(b.view, catchupErr)
-			}
-		}
-		if b.prepared != nil && !b.reported {
-			b.reported = true
-			cb, partition, id := b.view.req.OnReady, b.partitionID, r.id
-			if cb != nil {
-				go cb(map[int64][]int64{partition: {id}})
-			}
+			return !matched
 		}
 	}
+	if !b.reported {
+		b.reported = true
+		if cb := b.view.req.OnReady; cb != nil {
+			go cb(map[int64][]int64{b.partitionID: {r.id}})
+		}
+	}
+	return false
 }
 
 func (r *segmentResource) matchingReadLocked(b *segmentBinding) *preparedSegmentRead {
@@ -729,20 +739,18 @@ func (r *segmentResource) matchingReadLocked(b *segmentBinding) *preparedSegment
 	return nil
 }
 
-// Complete compatible reads are published before selecting another operation.
-// Choose the highest-priority eligible binding; periodically use the rotating
-// cursor to preserve progress for lower priorities. Blocked bindings do not compete.
+// Publish all compatible reads even when the rotating cursor gets the first eligible binding.
 func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
-	r.publishReadyLocked()
 	var retryAt time.Time
 	selected := -1
+	rotate := r.prioritySelections >= 8
 	for n := 0; n < len(r.bindings); n++ {
 		i := (r.cursor + n) % len(r.bindings)
 		b := r.bindings[i]
-		if b.view.collection == nil || b.view.buffer == nil || b.view.failed || b.prepared != nil {
+		if !r.reconcileBindingLocked(b) {
 			continue
 		}
-		if r.matchingReadLocked(b) != nil {
+		if rotate && selected >= 0 {
 			continue
 		}
 		if time.Now().Before(b.retryAfter) {
@@ -761,14 +769,11 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 		if selected < 0 || b.view.req.Meta.GetControl().GetPreparationPriority() > r.bindings[selected].view.req.Meta.GetControl().GetPreparationPriority() {
 			selected = i
 		}
-		if r.prioritySelections >= 8 {
-			break
-		}
 	}
 	if selected < 0 {
 		return nil, retryAt
 	}
-	if r.prioritySelections >= 8 {
+	if rotate {
 		r.prioritySelections = 0
 	} else {
 		r.prioritySelections++
