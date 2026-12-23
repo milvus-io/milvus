@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	stdjson "encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -240,6 +241,29 @@ func findScalarAutoIndexDrift(candidates []*model.Index, req *indexpb.CreateInde
 	return nil
 }
 
+func isDefaultDisabledMRLParam(k string, v any) bool {
+	switch k {
+	case common.MRLDimKey:
+		switch val := v.(type) {
+		case string:
+			dim, err := strconv.ParseInt(val, 10, 64)
+			return err == nil && dim == -1
+		case stdjson.Number:
+			dim, err := val.Int64()
+			return err == nil && dim == -1
+		}
+	case common.WithMRLRefineKey:
+		switch val := v.(type) {
+		case bool:
+			return !val
+		case string:
+			b, err := strconv.ParseBool(val)
+			return err == nil && !b
+		}
+	}
+	return false
+}
+
 func checkParams(ctx context.Context, fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool {
 	metaTypeParams := DeleteParams(fieldIndex.TypeParams, []string{common.MmapEnabledKey, common.WarmupKey})
 	reqTypeParams := DeleteParams(req.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey})
@@ -249,11 +273,11 @@ func checkParams(ctx context.Context, fieldIndex *model.Index, req *indexpb.Crea
 
 	idxType, _ := GetIndexParam(fieldIndex.UserIndexParams, common.IndexTypeKey)
 	useAutoIndex := fieldIndex.IsAutoIndex || idxType == common.AutoIndexName
-	ignoreConfigurable := func(k string, _ any) bool {
-		return indexparams.IsConfigableIndexParam(k)
+	ignoreNonSemantic := func(k string, v any) bool {
+		return indexparams.IsConfigableIndexParam(k) || isDefaultDisabledMRLParam(k, v)
 	}
-	metaUserParams := filterIndexParams(fieldIndex.UserIndexParams, ignoreConfigurable)
-	reqUserParams := filterIndexParams(req.GetUserIndexParams(), ignoreConfigurable)
+	metaUserParams := filterIndexParams(fieldIndex.UserIndexParams, ignoreNonSemantic)
+	reqUserParams := filterIndexParams(req.GetUserIndexParams(), ignoreNonSemantic)
 	if len(metaUserParams) != len(reqUserParams) {
 		return false
 	}

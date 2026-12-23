@@ -192,10 +192,26 @@ func ResolveAutoIndexParams(userParams, autoIndexConfig map[string]string) (map[
 	}
 
 	resolvedUserParams := WrapUserIndexParams(metricType)
-	for _, key := range []string{common.MRLDimKey, common.WithMRLRefineKey} {
-		if value, ok := userParams[key]; ok {
-			resolvedAutoIndexParams[key] = value
-			resolvedUserParams = append(resolvedUserParams, &commonpb.KeyValuePair{Key: key, Value: value})
+	_, hasMRLDim := userParams[common.MRLDimKey]
+	_, hasWithRefine := userParams[common.WithMRLRefineKey]
+	if hasMRLDim || hasWithRefine {
+		mrlDim, withRefine, enabled, err := parseMRLParams(userParams)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if !enabled {
+			delete(resolvedAutoIndexParams, common.MRLDimKey)
+			delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
+		} else {
+			dimStr := strconv.FormatInt(mrlDim, 10)
+			resolvedAutoIndexParams[common.MRLDimKey] = dimStr
+			resolvedUserParams = append(resolvedUserParams, &commonpb.KeyValuePair{Key: common.MRLDimKey, Value: dimStr})
+			if withRefine {
+				resolvedAutoIndexParams[common.WithMRLRefineKey] = "true"
+				resolvedUserParams = append(resolvedUserParams, &commonpb.KeyValuePair{Key: common.WithMRLRefineKey, Value: "true"})
+			} else if hasWithRefine {
+				delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
+			}
 		}
 	}
 
@@ -552,6 +568,36 @@ func ValidateFieldIndexParams(field *schemapb.FieldSchema, indexParamsMap map[st
 	return checker.CheckTrain(effectiveDataType, effectiveElementType, trainParams)
 }
 
+func parseMRLParams(params map[string]string) (int64, bool, bool, error) {
+	withRefine := false
+	if value, ok := params[common.WithMRLRefineKey]; ok {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return -1, false, false, merr.WrapErrParameterInvalidMsg("%s must be a boolean", common.WithMRLRefineKey)
+		}
+		withRefine = parsed
+	}
+
+	mrlValue, exists := params[common.MRLDimKey]
+	if !exists {
+		if withRefine {
+			return -1, false, false, merr.WrapErrParameterInvalidMsg("%s requires a valid %s", common.WithMRLRefineKey, common.MRLDimKey)
+		}
+		return -1, false, false, nil
+	}
+	mrlDim, err := strconv.ParseInt(mrlValue, 10, 64)
+	if err != nil {
+		return -1, false, false, merr.WrapErrParameterInvalidMsg("%s must be an integer", common.MRLDimKey)
+	}
+	if mrlDim == -1 {
+		if withRefine {
+			return -1, false, false, merr.WrapErrParameterInvalidMsg("%s requires a valid %s", common.WithMRLRefineKey, common.MRLDimKey)
+		}
+		return -1, false, false, nil
+	}
+	return mrlDim, withRefine, true, nil
+}
+
 func prepareMRLTrainParams(field *schemapb.FieldSchema, indexParams map[string]string) (map[string]string, error) {
 	_, hasMRLDim := indexParams[common.MRLDimKey]
 	_, hasWithRefine := indexParams[common.WithMRLRefineKey]
@@ -559,39 +605,14 @@ func prepareMRLTrainParams(field *schemapb.FieldSchema, indexParams map[string]s
 		return indexParams, nil
 	}
 
-	trainParams := make(map[string]string, len(indexParams))
-	for key, value := range indexParams {
-		trainParams[key] = value
-	}
-	delete(trainParams, common.MRLDimKey)
-	delete(trainParams, common.WithMRLRefineKey)
-
-	withRefine := false
-	if value, ok := indexParams[common.WithMRLRefineKey]; ok {
-		parsed, err := strconv.ParseBool(value)
-		if err != nil {
-			return nil, merr.WrapErrParameterInvalidMsg("%s must be a boolean", common.WithMRLRefineKey)
-		}
-		withRefine = parsed
-		indexParams[common.WithMRLRefineKey] = strconv.FormatBool(parsed)
-	}
-
-	mrlValue, exists := indexParams[common.MRLDimKey]
-	if !exists {
-		if withRefine {
-			return nil, merr.WrapErrParameterInvalidMsg("%s requires a valid %s", common.WithMRLRefineKey, common.MRLDimKey)
-		}
-		return trainParams, nil
-	}
-	mrlDim, err := strconv.ParseInt(mrlValue, 10, 64)
+	mrlDim, withRefine, enabled, err := parseMRLParams(indexParams)
 	if err != nil {
-		return nil, merr.WrapErrParameterInvalidMsg("%s must be an integer", common.MRLDimKey)
+		return nil, err
 	}
-	if mrlDim == -1 {
-		if withRefine {
-			return nil, merr.WrapErrParameterInvalidMsg("%s requires a valid %s", common.WithMRLRefineKey, common.MRLDimKey)
-		}
-		return trainParams, nil
+	if !enabled {
+		delete(indexParams, common.MRLDimKey)
+		delete(indexParams, common.WithMRLRefineKey)
+		return indexParams, nil
 	}
 
 	if !typeutil.IsDenseFloatVectorType(field.GetDataType()) || typeutil.IsArrayOfVectorType(field.GetDataType()) {
@@ -608,7 +629,22 @@ func prepareMRLTrainParams(field *schemapb.FieldSchema, indexParams map[string]s
 	if mrlDim <= 0 || mrlDim >= sourceDim {
 		return nil, merr.WrapErrParameterInvalidMsg("%s must satisfy 0 < %s < dim", common.MRLDimKey, common.MRLDimKey)
 	}
-	trainParams[common.DimKey] = strconv.FormatInt(mrlDim, 10)
+
+	dimStr := strconv.FormatInt(mrlDim, 10)
+	indexParams[common.MRLDimKey] = dimStr
+	if withRefine {
+		indexParams[common.WithMRLRefineKey] = "true"
+	} else {
+		delete(indexParams, common.WithMRLRefineKey)
+	}
+
+	trainParams := make(map[string]string, len(indexParams))
+	for key, value := range indexParams {
+		trainParams[key] = value
+	}
+	delete(trainParams, common.MRLDimKey)
+	delete(trainParams, common.WithMRLRefineKey)
+	trainParams[common.DimKey] = dimStr
 	return trainParams, nil
 }
 

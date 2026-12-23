@@ -339,6 +339,78 @@ func TestResolveAutoIndexParams(t *testing.T) {
 		}, resolvedUserParams)
 	})
 
+	t.Run("normalize disabled and default mrl params", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			params map[string]string
+		}{
+			{
+				name: "mrl_dim=-1",
+				params: map[string]string{
+					common.IndexTypeKey:  common.AutoIndexName,
+					common.MetricTypeKey: "L2",
+					common.MRLDimKey:     "-1",
+				},
+			},
+			{
+				name: "with_mrl_refine=false",
+				params: map[string]string{
+					common.IndexTypeKey:     common.AutoIndexName,
+					common.MetricTypeKey:    "L2",
+					common.WithMRLRefineKey: "False",
+				},
+			},
+			{
+				name: "mrl_dim=-1 and with_mrl_refine=false",
+				params: map[string]string{
+					common.IndexTypeKey:     common.AutoIndexName,
+					common.MetricTypeKey:    "L2",
+					common.MRLDimKey:        "-1",
+					common.WithMRLRefineKey: "false",
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				resolvedAutoIndexParams, resolvedUserParams, metricSpecified, err :=
+					ResolveAutoIndexParams(tc.params, autoIndexConfig)
+				assert.NoError(t, err)
+				assert.True(t, metricSpecified)
+				assert.NotContains(t, resolvedAutoIndexParams, common.MRLDimKey)
+				assert.NotContains(t, resolvedAutoIndexParams, common.WithMRLRefineKey)
+				assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+					{Key: common.MetricTypeKey, Value: "L2"},
+				}, resolvedUserParams)
+			})
+		}
+
+		// Enabled MRL with explicit default with_mrl_refine=false normalizes to
+		// the same params as omitting with_mrl_refine.
+		resolvedAutoIndexParams, resolvedUserParams, _, err := ResolveAutoIndexParams(map[string]string{
+			common.IndexTypeKey:     common.AutoIndexName,
+			common.MetricTypeKey:    "L2",
+			common.MRLDimKey:        "+64",
+			common.WithMRLRefineKey: "false",
+		}, autoIndexConfig)
+		assert.NoError(t, err)
+		assert.Equal(t, "64", resolvedAutoIndexParams[common.MRLDimKey])
+		assert.NotContains(t, resolvedAutoIndexParams, common.WithMRLRefineKey)
+		assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+			{Key: common.MetricTypeKey, Value: "L2"},
+			{Key: common.MRLDimKey, Value: "64"},
+		}, resolvedUserParams)
+
+		// Invalid refine without valid mrl_dim is rejected.
+		_, _, _, err = ResolveAutoIndexParams(map[string]string{
+			common.IndexTypeKey:     common.AutoIndexName,
+			common.MRLDimKey:        "-1",
+			common.WithMRLRefineKey: "true",
+		}, autoIndexConfig)
+		assert.Error(t, err)
+	})
+
 	t.Run("reject unsupported user param", func(t *testing.T) {
 		_, _, _, err := ResolveAutoIndexParams(map[string]string{"nlist": "1024"}, autoIndexConfig)
 		assert.ErrorContains(t, err, "only metric type can be passed when use AutoIndex")
@@ -472,6 +544,18 @@ func TestValidateFieldIndexParams(t *testing.T) {
 		}
 		assert.NoError(t, ValidateFieldIndexParams(denseField, params))
 		assert.Equal(t, "128", params[common.DimKey])
+	})
+
+	t.Run("mrl disabled keys are stripped during validation", func(t *testing.T) {
+		params := map[string]string{
+			common.IndexTypeKey:     "FLAT",
+			common.MetricTypeKey:    metric.L2,
+			common.MRLDimKey:        "-1",
+			common.WithMRLRefineKey: "false",
+		}
+		assert.NoError(t, ValidateFieldIndexParams(denseField, params))
+		assert.NotContains(t, params, common.MRLDimKey)
+		assert.NotContains(t, params, common.WithMRLRefineKey)
 	})
 
 	t.Run("mrl refine flag is normalized", func(t *testing.T) {

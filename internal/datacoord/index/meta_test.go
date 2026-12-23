@@ -604,6 +604,171 @@ func TestMeta_PlanCreateIndex(t *testing.T) {
 	})
 }
 
+func TestMeta_PlanCreateIndex_MRLIdempotencyAndConflict(t *testing.T) {
+	ctx := context.Background()
+	collID := UniqueID(1)
+	fieldID := UniqueID(100)
+	indexID := UniqueID(1000)
+	indexName := "_default_idx_100"
+	typeParams := []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}
+	baseIndexParams := []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "HNSW"},
+		{Key: common.MetricTypeKey, Value: "L2"},
+	}
+
+	newMetaWithAutoIndex := func(userParams []*commonpb.KeyValuePair) *IndexMeta {
+		return &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				collID: {
+					indexID: {
+						CollectionID:    collID,
+						FieldID:         fieldID,
+						IndexID:         indexID,
+						IndexName:       indexName,
+						TypeParams:      typeParams,
+						IndexParams:     baseIndexParams,
+						IsAutoIndex:     true,
+						UserIndexParams: userParams,
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("ordinary AUTOINDEX retry with explicitly disabled MRL is idempotent", func(t *testing.T) {
+		m := newMetaWithAutoIndex([]*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+			{Key: common.MetricTypeKey, Value: "L2"},
+		})
+		disabledVariants := [][]*commonpb.KeyValuePair{
+			{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "-1"},
+			},
+			{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.WithMRLRefineKey, Value: "false"},
+			},
+			{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "-1"},
+				{Key: common.WithMRLRefineKey, Value: "False"},
+			},
+			{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.ParamsKey, Value: `{"mrl_dim":-1,"with_mrl_refine":false}`},
+			},
+		}
+		for _, userParams := range disabledVariants {
+			gotID, gotName, err := m.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
+				CollectionID:                     collID,
+				FieldID:                          fieldID,
+				IndexName:                        indexName,
+				TypeParams:                       typeParams,
+				IndexParams:                      baseIndexParams,
+				IsAutoIndex:                      true,
+				UserIndexParams:                  userParams,
+				UserAutoindexMetricTypeSpecified: true,
+			}, "vec", true, false)
+			assert.ErrorIs(t, err, ErrIndexOperationIgnored)
+			assert.Equal(t, indexID, gotID)
+			assert.Equal(t, indexName, gotName)
+		}
+	})
+
+	t.Run("ordinary AUTOINDEX retry with enabled MRL conflicts", func(t *testing.T) {
+		m := newMetaWithAutoIndex([]*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+			{Key: common.MetricTypeKey, Value: "L2"},
+		})
+		_, _, err := m.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexName:    indexName,
+			TypeParams:   typeParams,
+			IndexParams:  baseIndexParams,
+			IsAutoIndex:  true,
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "64"},
+			},
+			UserAutoindexMetricTypeSpecified: true,
+		}, "vec", true, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorContains(t, err, "creating multiple indexes on a vector field is not supported")
+	})
+
+	t.Run("enabled MRL retry with different mrl_dim or refine conflicts while default refine=false is idempotent", func(t *testing.T) {
+		m := newMetaWithAutoIndex([]*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+			{Key: common.MetricTypeKey, Value: "L2"},
+			{Key: common.MRLDimKey, Value: "64"},
+		})
+
+		// Equivalent retry with explicit with_mrl_refine=false is idempotent.
+		gotID, gotName, err := m.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexName:    indexName,
+			TypeParams:   typeParams,
+			IndexParams:  baseIndexParams,
+			IsAutoIndex:  true,
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "64"},
+				{Key: common.WithMRLRefineKey, Value: "false"},
+			},
+			UserAutoindexMetricTypeSpecified: true,
+		}, "vec", true, false)
+		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, indexID, gotID)
+		assert.Equal(t, indexName, gotName)
+
+		// Different enabled dimension still conflicts.
+		_, _, err = m.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexName:    indexName,
+			TypeParams:   typeParams,
+			IndexParams:  baseIndexParams,
+			IsAutoIndex:  true,
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "32"},
+			},
+			UserAutoindexMetricTypeSpecified: true,
+		}, "vec", true, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorContains(t, err, "creating multiple indexes on a vector field is not supported")
+
+		// Enabling refine on an unrefined MRL index still conflicts.
+		_, _, err = m.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexName:    indexName,
+			TypeParams:   typeParams,
+			IndexParams:  baseIndexParams,
+			IsAutoIndex:  true,
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "64"},
+				{Key: common.WithMRLRefineKey, Value: "true"},
+			},
+			UserAutoindexMetricTypeSpecified: true,
+		}, "vec", true, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorContains(t, err, "creating multiple indexes on a vector field is not supported")
+	})
+}
+
 func TestMeta_PlanCreateIndex_NameUniqueness(t *testing.T) {
 	paramtable.Init()
 	origGate := paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("true")
