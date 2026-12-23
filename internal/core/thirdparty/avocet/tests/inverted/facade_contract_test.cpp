@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../support/serialization.h"
+#include "recording_index.h"
 #include "avocet/config.h"
 #include "avocet/inverted/backend.h"
 #include "avocet/inverted_index.h"
@@ -28,76 +29,19 @@ namespace {
 
 using namespace avocet;
 
-static_assert(ScalarKey<int64_t> && ScalarKey<Utf8>);
-static_assert(!ScalarKey<std::vector<int64_t>>);
 using Family = InvertedIndex<int64_t>;
-static_assert(IndexContract<Family> && LoadableIndex<Family>);
-static_assert(std::same_as<Family::Query, InvertedQuery<int64_t>>);
-static_assert(std::same_as<Family::Searcher, InvertedSearcher<int64_t>>);
-static_assert(std::same_as<Family::Source, IndexFile>);
-static_assert(std::same_as<Family::Writer, InvertedIndexWriter<int64_t>>);
-template <class I>
-concept ExposesBuildResult = requires { typename I::BuildResult; };
-static_assert(!ExposesBuildResult<Family>);
-static_assert(!std::copy_constructible<FileKey>);
-static_assert(std::has_virtual_destructor_v<avocet::Index> &&
-              !std::copy_constructible<avocet::Index>);
-static_assert(std::is_abstract_v<IndexWriter<Family>>);
-static_assert(std::is_abstract_v<Family::Searcher>);
+using test::RecordingIndex;
 
-struct MissingFactory : Family {
-    struct Writer : IndexWriter<MissingFactory> {};
-};
-struct WrongOpen : Family {
-    static Result<std::shared_ptr<avocet::Index>>
-    Open(Source, const LoadConfig&, milvus::OpContext*) noexcept;
-    static folly::coro::Task<Result<std::shared_ptr<WrongOpen>>>
-    OpenAsync(Source, LoadConfig, milvus::OpContext*);
-};
-struct SyncOnly {
-    using Source = IndexFile;
-    static Result<LoadingResourceUsage>
-    EstimateResources(const Properties&, const LoadConfig&) noexcept;
-    static Result<std::shared_ptr<SyncOnly>>
-    Open(Source, const LoadConfig&, milvus::OpContext*) noexcept;
-};
-struct WrongAsync : SyncOnly {
-    static Result<std::shared_ptr<WrongAsync>>
-    Open(Source, const LoadConfig&, milvus::OpContext*) noexcept;
-    static folly::coro::Task<Result<std::shared_ptr<SyncOnly>>>
-    OpenAsync(Source, LoadConfig, milvus::OpContext*);
-};
-struct MissingSource : avocet::Index {};
-static_assert(!IndexContract<MissingFactory>);
-static_assert(!LoadableIndex<MissingSource>);
-static_assert(!LoadableIndex<WrongOpen>);
-static_assert(!LoadableIndex<SyncOnly>);
-static_assert(!LoadableIndex<WrongAsync>);
-
-template <class S>
-concept AsyncOnTemporary = requires(S&& s, BitmapCollector out) {
-    std::move(s).SearchAsync(In<int64_t>{}, out);
-};
-static_assert(!AsyncOnTemporary<Family::Searcher>);
-
-struct State {
+struct State : test::IndexState {
     LoadingResourceUsage estimate{{256, 128}, {64, 8}, {32, 4}};
-    std::vector<std::string> calls;
     Properties build;
-    SearchConfig search;
-    InvertedCapabilities caps{.in = true};
     std::shared_ptr<arrow::ArrayData> last_rows;
-    std::vector<int64_t> keys;
-    uint64_t documents = 0;
     std::optional<internal::ComponentFormat> position_format;
-    int indexes = 0;
-    int destroyed_searchers = 0;
     int live_builders = 0;
     int live_payloads = 0;
     std::exception_ptr append_failure;
     bool null_builder = false;
     bool wrong_rows = false;
-    bool null_searcher = false;
     bool fail_finish = false;
     bool null_finish = false;
     bool fail_into = false;
@@ -105,163 +49,6 @@ struct State {
     bool fail_write = false;
     bool supports = true;
 };
-
-template <ScalarKey Key>
-class RequestState final : public avocet::InvertedSearcher<Key> {
- public:
-    RequestState(const InvertedIndex<Key>& index,
-                 milvus::OpContext* context,
-                 State& state,
-                 std::weak_ptr<int> owner_lifetime)
-        : InvertedSearcher<Key>(index, context),
-          state_(state),
-          owner_lifetime_(std::move(owner_lifetime)) {
-    }
-
-    ~RequestState() override {
-        EXPECT_FALSE(owner_lifetime_.expired());
-        ++state_.destroyed_searchers;
-    }
-
-    void
-    DoSearch(const InvertedQuery<Key>&, BitmapCollector) override {
-        EXPECT_EQ(state_.indexes, 1);
-        state_.calls.push_back("search");
-    }
-
- private:
-    State& state_;
-    std::weak_ptr<int> owner_lifetime_;
-};
-
-template <ScalarKey Key>
-class RecordingIndex final : public InvertedIndex<Key> {
- public:
-    explicit RecordingIndex(State& state) : state_(state) {
-        ++state_.indexes;
-    }
-
-    ~RecordingIndex() override {
-        --state_.indexes;
-    }
-
-    int64_t
-    Count() const noexcept override {
-        return state_.documents;
-    }
-
-    InvertedCapabilities
-    Caps() const noexcept override {
-        return state_.caps;
-    }
-    uint64_t
-    TermCount() const noexcept override {
-        return state_.keys.size();
-    }
-
-    std::unique_ptr<avocet::InvertedSearcher<Key>>
-    DoCreateSearcher(milvus::OpContext* context,
-                     const SearchConfig& config) const override {
-        state_.search = config;
-        state_.calls.push_back("searcher");
-        if (state_.null_searcher)
-            return nullptr;
-        return std::make_unique<RequestState<Key>>(
-            *this, context, state_, lifetime_);
-    }
-
- private:
-    State& state_;
-    std::shared_ptr<int> lifetime_ = std::make_shared<int>();
-};
-
-// This test family accepts raw text. Only signatures are needed to check
-// interoperability with the typed API, so it has no backend or file format.
-struct TextQuery {
-    std::string_view text;
-    std::string_view analyzer;
-};
-
-template <class Q>
-struct TextIndex : avocet::Index {
-    using Query = Q;
-    struct Writer : IndexWriter<TextIndex> {
-        static Result<std::unique_ptr<Writer>>
-        Create(const BuildConfig&) noexcept;
-    };
-    struct Searcher {
-        Result<void>
-        Search(const TextQuery&, BitmapCollector) noexcept;
-        Result<uint64_t>
-        Search(const TextQuery&, CountCollector) noexcept;
-        folly::coro::Task<Result<void>>
-        SearchAsync(TextQuery, BitmapCollector) &;
-        folly::coro::Task<Result<uint64_t>>
-        SearchAsync(TextQuery, CountCollector) &;
-    };
-    Result<std::unique_ptr<Searcher>>
-    CreateSearcher(milvus::OpContext*, const SearchConfig& = {}) const noexcept;
-};
-
-template <class I, class Q>
-concept AcceptsQuery =
-    requires(typename I::Searcher& s, const Q& q, BitmapCollector out) {
-        s.Search(q, out);
-    } || requires(typename I::Searcher& s, const Q& q, BitmapCollector out) {
-        s.SearchAsync(q, out);
-    };
-
-using Text = TextIndex<TextQuery>;
-using Terms = InvertedIndex<Utf8>;
-static_assert(IndexContract<Text> && !LoadableIndex<Text>);
-static_assert(IndexContract<Terms> && LoadableIndex<Terms>);
-static_assert(!IndexContract<TextIndex<Terms::Query>>);
-static_assert(!AcceptsQuery<Terms, TextQuery>);
-static_assert(!AcceptsQuery<Text, Terms::Query>);
-static_assert(!AcceptsQuery<avocet::Index, TextQuery>);
-
-TEST(AvocetIndex, ShareOwnershipAcrossFamiliesAndKeepQueriesTyped) {
-    State state;
-    state.caps = {.match = true};
-    auto terms = std::make_shared<RecordingIndex<Utf8>>(state);
-    auto text = std::make_shared<Text>();
-    std::weak_ptr<Text> weak_text = text;
-    std::vector<std::shared_ptr<avocet::Index>> indexes{terms, text};
-    terms.reset();
-    text.reset();
-    EXPECT_EQ(state.indexes, 1);
-    EXPECT_FALSE(weak_text.expired());
-
-    EXPECT_FALSE(std::dynamic_pointer_cast<Terms>(indexes.back()));
-    auto selected = std::dynamic_pointer_cast<Terms>(indexes.front());
-    ASSERT_TRUE(selected);
-    auto request = selected->CreateSearcher(nullptr).value();
-    selected.reset();
-    indexes.clear();
-    EXPECT_TRUE(weak_text.expired());
-    EXPECT_EQ(state.indexes, 1);
-    const Terms::Query query = Match{};
-    EXPECT_TRUE(request->Search(query, BitmapCollector{{{}, 0}}));
-    request.reset();
-    EXPECT_EQ(state.indexes, 0);
-}
-
-TEST(AvocetIndex, PhraseSupportDependsOnTheInvertedIndex) {
-    const std::array<std::string_view, 2> terms{"red", "fox"};
-    const std::array<uint32_t, 2> offsets{0, 1};
-    const Terms::Query phrase = Phrase{terms, offsets};
-    State state;
-    state.caps = {.phrase = true};
-    RecordingIndex<Utf8> unpositioned(state);
-    EXPECT_TRUE(
-        unpositioned.Supports(Phrase{{terms.data(), 1}, {offsets.data(), 1}}));
-    EXPECT_FALSE(unpositioned.Supports(phrase));
-    State with_positions;
-    with_positions.caps = {.phrase = true, .positions = true};
-    RecordingIndex<Utf8> positioned(with_positions);
-    EXPECT_TRUE(positioned.Supports(phrase));
-    EXPECT_FALSE(positioned.Supports(Match{terms}));
-}
 
 template <ScalarKey Key>
 class Built final : public inverted::BuildResult<Key> {
@@ -312,19 +99,6 @@ class Built final : public inverted::BuildResult<Key> {
  private:
     State& state_;
 };
-
-TEST(AvocetValidity, RequiresStorageForEveryRow) {
-    const std::array<uint8_t, 1> bitmap{0x80};
-    auto view = ValidityView::Create(bitmap, 8).value();
-    EXPECT_TRUE(view.IsValid(7).value());
-    EXPECT_FALSE(view.IsValid(8));
-    EXPECT_TRUE(ValidityView::Create(bitmap, 0).value().DenseBitmap().empty());
-    for (auto rows : {uint64_t{9}, UINT64_MAX}) {
-        auto short_view = ValidityView::Create(bitmap, rows);
-        ASSERT_FALSE(short_view);
-        EXPECT_EQ(short_view.error().Code(), ErrorCode::InvalidParameter);
-    }
-}
 
 template <ScalarKey Key>
 class Builder final : public inverted::Builder<Key> {

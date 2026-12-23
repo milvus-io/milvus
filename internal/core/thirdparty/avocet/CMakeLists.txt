@@ -55,7 +55,11 @@ if(AVOCET_BUILD_TESTS)
     # Bound the regression test for reentrant backend destruction.
     set_tests_properties(avocet_facade_contract_test PROPERTIES TIMEOUT 60)
 
-    add_executable(avocet_result_test tests/result_test.cpp)
-    target_link_libraries(avocet_result_test PRIVATE avocet GTest::gtest_main)
-    add_test(NAME avocet_result_test COMMAND avocet_result_test)
+    # Compile application tests with the same headers and archive as SDK users.
+    add_executable(avocet_sdk_test
+        tests/index_test.cpp
+        tests/result_test.cpp
+        tests/inverted/searcher_test.cpp)
+    target_link_libraries(avocet_sdk_test PRIVATE avocet::avocet GTest::gtest_main)
+    add_test(NAME avocet_sdk_test COMMAND avocet_sdk_test)
 endif()

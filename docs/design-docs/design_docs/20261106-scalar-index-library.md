@@ -147,7 +147,7 @@ are checked for every supported key. `IndexContract<I>` checks the
 writer and searcher factories and both search methods with `I::Query`
 and each collector. `LoadableIndex<I>` separately checks
 `EstimateResources`, `Open` and `OpenAsync`. Both open methods take
-the family's source and return a shared `I`. The [application tests](../../../internal/core/thirdparty/avocet/tests/result_test.cpp)
+the family's source and return a shared `I`. The [application tests](../../../internal/core/thirdparty/avocet/tests/index_test.cpp)
 call both methods to catch missing definitions at link time.
 
 ### Why does the family choose the query?
@@ -155,7 +155,7 @@ call both methods to catch missing definitions at link time.
 An inverted index over UTF-8 accepts analyzed terms and positions.
 A text index over the same strings could accept raw text and an analyzer
 name. Keeping the query on the family lets a compiler reject a raw text
-query passed to an inverted searcher. The [contract tests](../../../internal/core/thirdparty/avocet/tests/inverted/facade_contract_test.cpp)
+query passed to an inverted searcher. The [contract tests](../../../internal/core/thirdparty/avocet/tests/index_test.cpp)
 use a second family with these signatures only. Tokenization still
 belongs to the host in this revision.
 
