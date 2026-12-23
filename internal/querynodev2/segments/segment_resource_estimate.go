@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -57,7 +58,7 @@ func prepareFinalEstimateInput(ctx context.Context, collection *Collection, info
 	// Its memory_size describes the selected compound file (or all individual
 	// files), not Statistics.StatsBinlogSize, which can also include BM25.
 	prepared.Statslogs = nil
-	if newBasePKMode(schema) != skipPK {
+	if paramtable.Get().CommonCfg.BloomFilterEnabled.GetAsBool() {
 		pk, err := typeutil.GetPrimaryFieldSchema(schema)
 		if err != nil {
 			return nil, err

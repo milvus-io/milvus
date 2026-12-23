@@ -48,9 +48,6 @@ type SegmentLoadPlan struct {
 type SegmentLoadEstimate struct {
 	// HasIndexLoads includes new and replacement indexes, not retained indexes.
 	HasIndexLoads bool
-	// AddedUsage is the unfiltered size of new native allocations before retiring old
-	// resources. Timestamp and interim index estimates are accounted separately.
-	AddedUsage loadresource.LoadResource
 	// SharedOverhead is uncapped demand, excluded from NativeLoading.
 	SharedOverhead loadresource.LoadResource
 	// NativeLoading contains private native costs after applying tiered policy.
@@ -139,7 +136,6 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 		plan.Close()
 		return nil, err
 	}
-	plan.AddedUsage = nativeLoadResource(estimate.profile.added_usage)
 	plan.HasIndexLoads = bool(estimate.has_index_loads)
 	if !options.TieredEvictionEnabled {
 		plan.SharedOverhead = nativeLoadResource(estimate.profile.shared_overhead)
@@ -151,7 +147,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 		plan.scratchGeneration = generation
 	}
 	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(
-		plan.AddedUsage, nativeLoadResource(estimate.profile.private_overhead),
+		nativeLoadResource(estimate.profile.added_usage), nativeLoadResource(estimate.profile.private_overhead),
 		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
 		nativeLoadResource(estimate.non_evictable), int(estimate.mmap_field_count), options)
 	return plan, nil

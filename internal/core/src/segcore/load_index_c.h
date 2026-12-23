@@ -49,10 +49,6 @@ EstimateLoadIndexResourceFromSerializedInfo(
 CStatus
 TryReserveLoadingResource(CResourceUsage size, bool* reserved);
 
-bool
-TryReserveLoadingResourceWithTimeout(CResourceUsage size,
-                                     int64_t millisecond_timeout);
-
 void
 ReleaseLoadingResource(CResourceUsage size);
 
