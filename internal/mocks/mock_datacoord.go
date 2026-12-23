@@ -560,65 +560,6 @@ func (_c *MockDataCoord_CommitImport_Call) RunAndReturn(run func(context.Context
 	return _c
 }
 
-// CreateAllSnapshots provides a mock function with given fields: _a0, _a1
-func (_m *MockDataCoord) CreateAllSnapshots(_a0 context.Context, _a1 *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error) {
-	ret := _m.Called(_a0, _a1)
-
-	if len(ret) == 0 {
-		panic("no return value specified for CreateAllSnapshots")
-	}
-
-	var r0 *datapb.CreateAllSnapshotsResponse
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error)); ok {
-		return rf(_a0, _a1)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, *datapb.CreateAllSnapshotsRequest) *datapb.CreateAllSnapshotsResponse); ok {
-		r0 = rf(_a0, _a1)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(*datapb.CreateAllSnapshotsResponse)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, *datapb.CreateAllSnapshotsRequest) error); ok {
-		r1 = rf(_a0, _a1)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockDataCoord_CreateAllSnapshots_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreateAllSnapshots'
-type MockDataCoord_CreateAllSnapshots_Call struct {
-	*mock.Call
-}
-
-// CreateAllSnapshots is a helper method to define mock.On call
-//   - _a0 context.Context
-//   - _a1 *datapb.CreateAllSnapshotsRequest
-func (_e *MockDataCoord_Expecter) CreateAllSnapshots(_a0 interface{}, _a1 interface{}) *MockDataCoord_CreateAllSnapshots_Call {
-	return &MockDataCoord_CreateAllSnapshots_Call{Call: _e.mock.On("CreateAllSnapshots", _a0, _a1)}
-}
-
-func (_c *MockDataCoord_CreateAllSnapshots_Call) Run(run func(_a0 context.Context, _a1 *datapb.CreateAllSnapshotsRequest)) *MockDataCoord_CreateAllSnapshots_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*datapb.CreateAllSnapshotsRequest))
-	})
-	return _c
-}
-
-func (_c *MockDataCoord_CreateAllSnapshots_Call) Return(_a0 *datapb.CreateAllSnapshotsResponse, _a1 error) *MockDataCoord_CreateAllSnapshots_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockDataCoord_CreateAllSnapshots_Call) RunAndReturn(run func(context.Context, *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error)) *MockDataCoord_CreateAllSnapshots_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // CreateIndex provides a mock function with given fields: _a0, _a1
 func (_m *MockDataCoord) CreateIndex(_a0 context.Context, _a1 *indexpb.CreateIndexRequest) (*commonpb.Status, error) {
 	ret := _m.Called(_a0, _a1)
@@ -1559,65 +1500,6 @@ func (_c *MockDataCoord_GetCompactionStateWithPlans_Call) Return(_a0 *milvuspb.G
 }
 
 func (_c *MockDataCoord_GetCompactionStateWithPlans_Call) RunAndReturn(run func(context.Context, *milvuspb.GetCompactionPlansRequest) (*milvuspb.GetCompactionPlansResponse, error)) *MockDataCoord_GetCompactionStateWithPlans_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// GetCreateAllSnapshotsState provides a mock function with given fields: _a0, _a1
-func (_m *MockDataCoord) GetCreateAllSnapshotsState(_a0 context.Context, _a1 *datapb.GetCreateAllSnapshotsStateRequest) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
-	ret := _m.Called(_a0, _a1)
-
-	if len(ret) == 0 {
-		panic("no return value specified for GetCreateAllSnapshotsState")
-	}
-
-	var r0 *datapb.GetCreateAllSnapshotsStateResponse
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *datapb.GetCreateAllSnapshotsStateRequest) (*datapb.GetCreateAllSnapshotsStateResponse, error)); ok {
-		return rf(_a0, _a1)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, *datapb.GetCreateAllSnapshotsStateRequest) *datapb.GetCreateAllSnapshotsStateResponse); ok {
-		r0 = rf(_a0, _a1)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(*datapb.GetCreateAllSnapshotsStateResponse)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, *datapb.GetCreateAllSnapshotsStateRequest) error); ok {
-		r1 = rf(_a0, _a1)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockDataCoord_GetCreateAllSnapshotsState_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetCreateAllSnapshotsState'
-type MockDataCoord_GetCreateAllSnapshotsState_Call struct {
-	*mock.Call
-}
-
-// GetCreateAllSnapshotsState is a helper method to define mock.On call
-//   - _a0 context.Context
-//   - _a1 *datapb.GetCreateAllSnapshotsStateRequest
-func (_e *MockDataCoord_Expecter) GetCreateAllSnapshotsState(_a0 interface{}, _a1 interface{}) *MockDataCoord_GetCreateAllSnapshotsState_Call {
-	return &MockDataCoord_GetCreateAllSnapshotsState_Call{Call: _e.mock.On("GetCreateAllSnapshotsState", _a0, _a1)}
-}
-
-func (_c *MockDataCoord_GetCreateAllSnapshotsState_Call) Run(run func(_a0 context.Context, _a1 *datapb.GetCreateAllSnapshotsStateRequest)) *MockDataCoord_GetCreateAllSnapshotsState_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*datapb.GetCreateAllSnapshotsStateRequest))
-	})
-	return _c
-}
-
-func (_c *MockDataCoord_GetCreateAllSnapshotsState_Call) Return(_a0 *datapb.GetCreateAllSnapshotsStateResponse, _a1 error) *MockDataCoord_GetCreateAllSnapshotsState_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockDataCoord_GetCreateAllSnapshotsState_Call) RunAndReturn(run func(context.Context, *datapb.GetCreateAllSnapshotsStateRequest) (*datapb.GetCreateAllSnapshotsStateResponse, error)) *MockDataCoord_GetCreateAllSnapshotsState_Call {
 	_c.Call.Return(run)
 	return _c
 }
