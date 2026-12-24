@@ -50,6 +50,8 @@ type importChecker struct {
 	ci         CompactionInspector
 	handler    Handler
 
+	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
+
 	closeOnce sync.Once
 	closeChan chan struct{}
 }
@@ -61,6 +63,7 @@ func NewImportChecker(ctx context.Context,
 	importMeta ImportMeta,
 	ci CompactionInspector,
 	handler Handler,
+	getImportLoadDemandRecorder func(context.Context, int64) func([]int64),
 ) ImportChecker {
 	return &importChecker{
 		ctx:        ctx,
@@ -71,6 +74,8 @@ func NewImportChecker(ctx context.Context,
 		ci:         ci,
 		handler:    handler,
 		closeChan:  make(chan struct{}),
+
+		getImportLoadDemandRecorder: getImportLoadDemandRecorder,
 	}
 }
 
@@ -428,11 +433,16 @@ func (c *importChecker) checkIndexBuildingJob(job ImportJob) {
 	if c.unsetSegmentImporting(originSegmentIDs, statsSegmentIDs) {
 		return
 	}
-	// all finished, update import job state to `Completed`.
+	// UpdateJob skips its actions for missing and terminal jobs.
+	completed := false
 	completeTime := time.Now().Format("2006-01-02T15:04:05Z07:00")
-	err := c.importMeta.UpdateJob(c.ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Completed), UpdateJobCompleteTime(completeTime))
+	err := c.importMeta.UpdateJob(c.ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Completed),
+		UpdateJobCompleteTime(completeTime), func(ImportJob) { completed = true })
 	if err != nil {
 		log.Warn("failed to update job state to Completed", zap.Error(err))
+		return
+	}
+	if !completed {
 		return
 	}
 	totalDuration := job.GetTR().ElapseSpan()
@@ -440,6 +450,13 @@ func (c *importChecker) checkIndexBuildingJob(job ImportJob) {
 
 	LogResultSegmentsInfo(job.GetJobID(), c.meta, targetSegmentIDs)
 	log.Info("import job all completed", zap.Duration("jobTimeCost/total", totalDuration))
+	if c.getImportLoadDemandRecorder == nil || importutilv2.IsL0Import(job.GetOptions()) {
+		return
+	}
+	record := c.getImportLoadDemandRecorder(c.ctx, job.GetCollectionID())
+	if record != nil && len(originSegmentIDs)+len(statsSegmentIDs) > 0 {
+		record(append(originSegmentIDs, statsSegmentIDs...))
+	}
 }
 
 // unsetSegmentImporting unsets the isImporting flag for segments.

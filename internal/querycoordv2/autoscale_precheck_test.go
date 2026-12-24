@@ -372,6 +372,109 @@ func newAutoscalePrecheckTestRequest() *job.AlterLoadConfigRequest {
 	}
 }
 
+func TestRecordImportLoadDemandUsesRecoveryAndLoadedPartitions(t *testing.T) {
+	enableAutoscalePrecheckForTest(t)
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.QueryNodeCfg.MmapScalarField.Key, "false"))
+	t.Cleanup(func() { params.Reset(params.QueryNodeCfg.MmapScalarField.Key) })
+
+	const (
+		collectionID = autoscalePrecheckTestCollectionID
+		loadedID     = autoscalePrecheckTestPartitionID
+		loadingID    = loadedID + 1
+		originalID   = int64(40)
+		sortedID     = int64(41)
+		historyID    = int64(42)
+		unloadedID   = int64(43)
+		rgA          = "import-demand-a"
+		rgB          = "import-demand-b"
+	)
+	for _, rg := range []string{rgA, rgB} {
+		t.Cleanup(func() { metrics.DeleteQueryCoordLoadDemand(rg) })
+	}
+
+	ctx := context.Background()
+	catalog := metastoremocks.NewQueryCoordCatalog(t)
+	manager := meta.NewMeta(nil, catalog, session.NewNodeManager())
+	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Twice()
+	for _, rg := range []string{rgA, rgB} {
+		_, err := manager.AddResourceGroup(ctx, rg, meta.NewResourceGroupConfig(0, 0))
+		require.NoError(t, err)
+	}
+	req := newAutoscalePrecheckTestRequest()
+	req.CollectionInfo.Schema.Fields = append(req.CollectionInfo.Schema.Fields,
+		&schemapb.FieldSchema{FieldID: 101, Name: "field_101", DataType: schemapb.DataType_Int64})
+	require.NoError(t, manager.PutCollectionWithoutSave(ctx, &meta.Collection{
+		CollectionLoadInfo: &querypb.CollectionLoadInfo{CollectionID: collectionID, LoadFields: []int64{100}},
+		Schema:             req.CollectionInfo.Schema,
+	}))
+	require.NoError(t, manager.PutPartitionWithoutSave(ctx,
+		&meta.Partition{PartitionLoadInfo: &querypb.PartitionLoadInfo{CollectionID: collectionID, PartitionID: loadedID, Status: querypb.LoadStatus_Loaded}},
+		&meta.Partition{PartitionLoadInfo: &querypb.PartitionLoadInfo{CollectionID: collectionID, PartitionID: loadingID, Status: querypb.LoadStatus_Loading}},
+	))
+	catalog.EXPECT().SaveReplica(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	require.NoError(t, manager.Put(ctx,
+		meta.NewReplica(&querypb.Replica{ID: 1, CollectionID: collectionID, ResourceGroup: rgA}),
+		meta.NewReplica(&querypb.Replica{ID: 2, CollectionID: collectionID, ResourceGroup: rgA}),
+		meta.NewReplica(&querypb.Replica{ID: 3, CollectionID: collectionID, ResourceGroup: rgB}),
+	))
+
+	broker := meta.NewMockBroker(t)
+	broker.EXPECT().GetRecoveryInfoV2(mock.Anything, collectionID, loadedID).Return(nil, []*datapb.SegmentInfo{
+		{ID: sortedID, PartitionID: loadedID},
+		{ID: historyID, PartitionID: loadedID},
+	}, nil).Once()
+	broker.EXPECT().GetSegmentInfo(mock.Anything, sortedID).Return([]*datapb.SegmentInfo{{
+		ID: sortedID, PartitionID: loadedID, NumOfRows: 1,
+		StorageVersion: storage.StorageV2, ManifestPath: "files/manifest",
+		Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 1024}}},
+			{FieldID: 101, Binlogs: []*datapb.Binlog{{MemorySize: 4096}}},
+		},
+	}}, nil).Once()
+	broker.EXPECT().GetIndexInfo(mock.Anything, collectionID, sortedID).Return(nil, nil).Once()
+	broker.EXPECT().DescribeCollection(mock.Anything, collectionID).Return(req.CollectionInfo, nil).Once()
+
+	server := &Server{ctx: ctx, meta: manager, broker: broker}
+	require.Nil(t, server.GetImportLoadDemandRecorder(ctx, collectionID))
+	server.UpdateStateCode(commonpb.StateCode_Healthy)
+	require.Nil(t, server.GetImportLoadDemandRecorder(ctx, collectionID+1))
+	require.NoError(t, params.Save(params.QueryCoordCfg.AutoscalePrecheckEnabled.Key, "false"))
+	require.Nil(t, server.GetImportLoadDemandRecorder(ctx, collectionID))
+	require.NoError(t, params.Save(params.QueryCoordCfg.AutoscalePrecheckEnabled.Key, "true"))
+	record := server.GetImportLoadDemandRecorder(ctx, collectionID)
+	require.NotNil(t, record)
+	record([]int64{originalID, sortedID, sortedID, unloadedID})
+
+	assert.Equal(t, float64(2048), testutil.ToFloat64(metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgA, metrics.LoadDemandSourceImport)))
+	assert.Equal(t, float64(1024), testutil.ToFloat64(metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgB, metrics.LoadDemandSourceImport)))
+	assert.Zero(t, testutil.ToFloat64(metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgA, metrics.LoadDemandSourceLoad)))
+
+	// A task whose outputs are absent from recovery must not fetch their metadata.
+	broker.EXPECT().GetRecoveryInfoV2(mock.Anything, collectionID, loadedID).Return(nil, []*datapb.SegmentInfo{
+		{ID: historyID, PartitionID: loadedID},
+	}, nil).Once()
+	record([]int64{originalID, sortedID})
+
+	broker.EXPECT().GetRecoveryInfoV2(mock.Anything, collectionID, loadedID).Return(nil, nil, context.DeadlineExceeded).Once()
+	record([]int64{sortedID})
+	assert.Equal(t, float64(2048), testutil.ToFloat64(metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgA, metrics.LoadDemandSourceImport)))
+}
+
+func TestImportLoadDemandAppliesCollectionMmap(t *testing.T) {
+	enableAutoscalePrecheckForTest(t)
+	broker := newAutoscalePrecheckTestBroker(t, nil, nil, nil)
+	server := &Server{broker: broker}
+	collection := newAutoscalePrecheckTestRequest().CollectionInfo
+	collection.Properties = []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}}
+	broker.EXPECT().DescribeCollection(mock.Anything, collection.CollectionID).Return(collection, nil).Once()
+
+	usage, err := server.estimateImportLoadResource(context.Background(), collection.CollectionID,
+		[]int64{autoscalePrecheckTestPartitionID}, []int64{autoscalePrecheckTestSegmentID}, nil)
+	require.NoError(t, err)
+	require.Equal(t, autoscaleResourceUsage{diskBytes: 1024}, usage)
+}
+
 func TestRequiredLoadResourceAppliesCollectionMmap(t *testing.T) {
 	params := paramtable.Get()
 	require.NoError(t, params.Save(params.QueryNodeCfg.TieredEvictionEnabled.Key, "false"))
@@ -796,8 +899,8 @@ func TestCheckLoadResourceSkipsEstimateError(t *testing.T) {
 	req := newAutoscalePrecheckTestRequest()
 	req.CollectionInfo.Schema = nil
 	server := &Server{broker: newAutoscalePrecheckTestBroker(t, nil, nil, nil)}
-	memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName)
-	diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName)
+	memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
+	diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
 	memoryBefore := testutil.ToFloat64(memoryCounter)
 	diskBefore := testutil.ToFloat64(diskCounter)
 
@@ -823,13 +926,13 @@ func TestCheckLoadResourceDisabledSkipsPrecheck(t *testing.T) {
 
 func TestRecordLoadResourceDemand(t *testing.T) {
 	const rgName = "load-demand-metric-test"
-	metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName)
-	metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName)
-	memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName)
-	diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName)
+	metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName, metrics.LoadDemandSourceLoad)
+	metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName, metrics.LoadDemandSourceLoad)
+	memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName, metrics.LoadDemandSourceLoad)
+	diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName, metrics.LoadDemandSourceLoad)
 	t.Cleanup(func() {
-		metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName)
-		metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName)
+		metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName, metrics.LoadDemandSourceLoad)
+		metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName, metrics.LoadDemandSourceLoad)
 	})
 
 	recordLoadResourceDemand(map[string]autoscaleResourceUsage{
@@ -1051,8 +1154,8 @@ func TestCheckLoadResourceReturnsAcceptedDemandWithoutRecording(t *testing.T) {
 		Once()
 	server := newAutoscalePrecheckTestServer(t, cluster)
 	server.broker = newAutoscalePrecheckTestBroker(t, nil, nil, nil)
-	memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName)
-	diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName)
+	memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
+	diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
 	memoryBefore := testutil.ToFloat64(memoryCounter)
 	diskBefore := testutil.ToFloat64(diskCounter)
 
@@ -1081,8 +1184,8 @@ func TestCheckLoadResourcePreservesResourceInsufficientDecision(t *testing.T) {
 		Once()
 	server := newAutoscalePrecheckTestServer(t, cluster)
 	server.broker = newAutoscalePrecheckTestBroker(t, nil, nil, nil)
-	memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName)
-	diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName)
+	memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
+	diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
 	memoryBefore := testutil.ToFloat64(memoryCounter)
 	diskBefore := testutil.ToFloat64(diskCounter)
 

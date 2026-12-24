@@ -127,10 +127,11 @@ type Server struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	flushCh                 chan UniqueID
-	notifyIndexChan         chan UniqueID
-	indexDefinitionsChanged func(int64)
-	factory                 dependency.Factory
+	flushCh                     chan UniqueID
+	notifyIndexChan             chan UniqueID
+	indexDefinitionsChanged     func(int64)
+	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
+	factory                     dependency.Factory
 
 	session          sessionutil.SessionInterface
 	sessionOwned     bool
@@ -170,6 +171,11 @@ type Option func(svr *Server)
 
 func WithIndexDefinitionsChanged(notify func(int64)) Option {
 	return func(s *Server) { s.indexDefinitionsChanged = notify }
+}
+
+// WithImportLoadDemandRecorder lets QueryCoord record demand after import completion.
+func WithImportLoadDemandRecorder(get func(context.Context, int64) func([]int64)) Option {
+	return func(s *Server) { s.getImportLoadDemandRecorder = get }
 }
 
 func WithMixCoordCreator(creator mixCoordCreatorFunc) Option {
@@ -326,7 +332,7 @@ func (s *Server) initDataCoord() error {
 
 	s.importInspector = NewImportInspector(s.ctx, s.meta, s.importMeta, s.globalScheduler)
 
-	s.importChecker = NewImportChecker(s.ctx, s.meta, s.broker, s.allocator, s.importMeta, s.compactionInspector, s.handler)
+	s.importChecker = NewImportChecker(s.ctx, s.meta, s.broker, s.allocator, s.importMeta, s.compactionInspector, s.handler, s.getImportLoadDemandRecorder)
 
 	s.serverLoopCtx, s.serverLoopCancel = context.WithCancel(s.ctx)
 
