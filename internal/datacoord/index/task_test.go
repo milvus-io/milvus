@@ -940,6 +940,280 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 	s.NotSame(childField, req.GetField())
 }
 
+func (s *indexTaskSuite) TestPrepareJobRequestSynthesizesArrayOfVectorInsertLogsForCommittedV3() {
+	const (
+		dim        = 128
+		numRows    = int64(10000)
+		readBytes  = int64(256 << 20)
+		fieldBytes = int64(512 << 20)
+	)
+	base := fmt.Sprintf("/local/v3/insert_log/%d/%d/%d", s.collID, s.partID, s.segID)
+	committedManifest := packed.MarshalManifestPath(base, 1)
+	uncommittedManifest := packed.MarshalManifestPath(base, packed.ManifestEarliest)
+
+	logicalSizeStats := func(payload uint64, loadResourceBytes int64) *datapb.Statistics {
+		stats := &datapb.Statistics{
+			FieldLogicalSizes: &datapb.FieldLogicalSizes{
+				Version:  storage.FieldLogicalSizeVersion,
+				RowCount: numRows,
+				Fields: map[int64]*datapb.FieldLogicalSize{
+					s.fieldID: {PayloadBytes: payload},
+				},
+			},
+		}
+		if loadResourceBytes > 0 {
+			stats.LoadResource = &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: s.fieldID, FieldIds: []int64{s.fieldID}, MemorySize: loadResourceBytes},
+				},
+			}
+		}
+		return stats
+	}
+
+	existingBinlogs := []*datapb.FieldBinlog{{
+		FieldID: s.fieldID,
+		Binlogs: []*datapb.Binlog{{LogID: 42, MemorySize: 12345}},
+	}}
+
+	tests := []struct {
+		name               string
+		dataType           schemapb.DataType
+		segment            *datapb.SegmentInfo
+		expectedReadBasis  int64
+		expectedFieldSize  int64
+		expectedInsertLogs []*datapb.FieldBinlog
+	}{
+		{
+			name:     "committed V3 ArrayOfVector empty binlogs prefers readBasis over fieldSize",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Stats:                     logicalSizeStats(uint64(readBytes), fieldBytes),
+			},
+			expectedReadBasis: readBytes,
+			expectedFieldSize: fieldBytes,
+			expectedInsertLogs: []*datapb.FieldBinlog{{
+				FieldID: s.fieldID,
+				Binlogs: []*datapb.Binlog{{MemorySize: readBytes}},
+			}},
+		},
+		{
+			name:     "committed V3 ArrayOfVector empty binlogs falls back to fieldSize when readBasis is zero",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Stats:                     logicalSizeStats(0, fieldBytes),
+			},
+			expectedReadBasis: 0,
+			expectedFieldSize: fieldBytes,
+			expectedInsertLogs: []*datapb.FieldBinlog{{
+				FieldID: s.fieldID,
+				Binlogs: []*datapb.Binlog{{MemorySize: fieldBytes}},
+			}},
+		},
+		{
+			name:     "uncommitted V3 manifest does not synthesize insertLogs",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:             s.segID,
+				CollectionID:   s.collID,
+				PartitionID:    s.partID,
+				NumOfRows:      numRows,
+				Level:          datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   uncommittedManifest,
+				Stats: &datapb.Statistics{
+					LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{
+							{GroupId: s.fieldID, FieldIds: []int64{s.fieldID}, MemorySize: fieldBytes},
+						},
+					},
+				},
+			},
+			expectedReadBasis:  fieldBytes,
+			expectedFieldSize:  fieldBytes,
+			expectedInsertLogs: nil,
+		},
+		{
+			name:     "V3 empty manifest does not synthesize insertLogs",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:             s.segID,
+				CollectionID:   s.collID,
+				PartitionID:    s.partID,
+				NumOfRows:      numRows,
+				Level:          datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "",
+				Stats: &datapb.Statistics{
+					LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{
+							{GroupId: s.fieldID, FieldIds: []int64{s.fieldID}, MemorySize: fieldBytes},
+						},
+					},
+				},
+			},
+			expectedReadBasis:  fieldBytes,
+			expectedFieldSize:  fieldBytes,
+			expectedInsertLogs: nil,
+		},
+		{
+			name:     "non-V3 segment with manifest does not synthesize insertLogs",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:             s.segID,
+				CollectionID:   s.collID,
+				PartitionID:    s.partID,
+				NumOfRows:      numRows,
+				Level:          datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV2,
+				ManifestPath:   committedManifest,
+				Stats: &datapb.Statistics{
+					LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{
+							{GroupId: s.fieldID, FieldIds: []int64{s.fieldID}, MemorySize: fieldBytes},
+						},
+					},
+				},
+			},
+			expectedReadBasis:  fieldBytes,
+			expectedFieldSize:  fieldBytes,
+			expectedInsertLogs: nil,
+		},
+		{
+			name:     "non-ArrayOfVector field does not synthesize insertLogs",
+			dataType: schemapb.DataType_FloatVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Stats:                     logicalSizeStats(uint64(readBytes), fieldBytes),
+			},
+			expectedReadBasis:  readBytes,
+			expectedFieldSize:  fieldBytes,
+			expectedInsertLogs: nil,
+		},
+		{
+			name:     "non-empty insertLogs keeps original binlogs unchanged",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Binlogs:                   existingBinlogs,
+				Stats:                     logicalSizeStats(uint64(readBytes), fieldBytes),
+			},
+			expectedReadBasis:  readBytes,
+			expectedFieldSize:  12345,
+			expectedInsertLogs: existingBinlogs,
+		},
+		{
+			name:     "zero readBasis and zero fieldSize does not synthesize zero-size binlog",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Stats:                     logicalSizeStats(0, 0),
+			},
+			expectedReadBasis:  0,
+			expectedFieldSize:  0,
+			expectedInsertLogs: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			catalog := catalogmocks.NewGenericCatalog(s.T())
+			mt := &meta.Meta{MetaStore: metacache.NewMetaStore(nil)}
+			im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
+			mt.IndexCatalog = im
+			segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
+			s.Require().True(ok)
+			segIndex.NumRows = numRows
+
+			field := &schemapb.FieldSchema{
+				Name:       "vec",
+				FieldID:    s.fieldID,
+				DataType:   tc.dataType,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: fmt.Sprintf("%d", dim)}},
+			}
+			if tc.dataType == schemapb.DataType_ArrayOfVector {
+				field.ElementType = schemapb.DataType_FloatVector
+			}
+
+			handler := meta.NewNMockHandler(s.T())
+			handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
+				ID:         s.collID,
+				Schema:     &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}},
+				Partitions: []int64{s.partID},
+			}, nil)
+			cm := mocks.NewChunkManager(s.T())
+			cm.EXPECT().RootPath().Return("root")
+
+			it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+			req, err := it.prepareJobRequest(
+				context.Background(),
+				meta.NewSegmentInfo(tc.segment),
+				segIndex,
+				[]*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "DISKANN"},
+					{Key: common.MetricTypeKey, Value: "MAX_SIM_COSINE"},
+				},
+				"DISKANN",
+			)
+			s.Require().NoError(err)
+			s.Equal(tc.expectedReadBasis, req.GetReadBasisBytes())
+			s.Equal(tc.expectedFieldSize, req.GetFieldSize())
+			if tc.expectedInsertLogs == nil {
+				s.Empty(req.GetInsertLogs())
+			} else {
+				s.Require().Len(req.GetInsertLogs(), len(tc.expectedInsertLogs))
+				for i, want := range tc.expectedInsertLogs {
+					got := req.GetInsertLogs()[i]
+					s.Equal(want.GetFieldID(), got.GetFieldID())
+					s.Require().Len(got.GetBinlogs(), len(want.GetBinlogs()))
+					for j, wantBinlog := range want.GetBinlogs() {
+						s.Equal(wantBinlog.GetMemorySize(), got.GetBinlogs()[j].GetMemorySize())
+						s.Equal(wantBinlog.GetLogPath(), got.GetBinlogs()[j].GetLogPath())
+						s.Equal(wantBinlog.GetLogID(), got.GetBinlogs()[j].GetLogID())
+					}
+				}
+			}
+		})
+	}
+}
+
 func (s *indexTaskSuite) TestQueryTaskOnWorker() {
 	t := &model.SegmentIndex{
 		CollectionID: s.collID,

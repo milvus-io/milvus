@@ -18,6 +18,8 @@ package index
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -40,11 +42,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -531,6 +535,145 @@ func (suite *IndexBuildTaskSuite) TestMaxConnectionsReachesCreateIndex() {
 				suite.Equal(incomingMode, req.GetStorageConfig().GetTalonMode())
 				suite.Equal(tc.mask, req.GetStorageConfig().GetTalonEnabledStages())
 			}
+		})
+	}
+}
+
+func (suite *IndexBuildTaskSuite) TestArrayOfVectorDiskANNFieldDataSizeFallback() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	params := suite.newIndexBuildParams()
+	defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
+
+	var captured *indexcgopb.BuildIndexInfo
+	patch := mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+		func(_ context.Context, info *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+			captured = info
+			return &emptyIndex{}, nil
+		}).Build()
+	defer patch.UnPatch()
+
+	const (
+		fieldID             = int64(102)
+		pqRatioStr          = "0.125"
+		searchCacheRatioStr = "0.1"
+		pqRatio             = 0.125
+		searchCacheRatio    = 0.1
+	)
+	expectedBudget := func(size int64, ratio float64) string {
+		return fmt.Sprintf("%f", float32(size)*float32(ratio)/(1<<30))
+	}
+	getParam := func(kvs []*commonpb.KeyValuePair, key string) string {
+		for _, kv := range kvs {
+			if kv.GetKey() == key {
+				return kv.GetValue()
+			}
+		}
+		return ""
+	}
+
+	tests := []struct {
+		name           string
+		insertLogs     []*datapb.FieldBinlog
+		readBasisBytes int64
+		fieldSize      int64
+		expectedSize   int64
+	}{
+		{
+			name:           "empty insertLogs prefers ReadBasisBytes over FieldSize",
+			readBasisBytes: 256 << 20,
+			fieldSize:      1 << 30,
+			expectedSize:   256 << 20,
+		},
+		{
+			name:           "empty insertLogs falls back to FieldSize when ReadBasisBytes is zero",
+			readBasisBytes: 0,
+			fieldSize:      512 << 20,
+			expectedSize:   512 << 20,
+		},
+		{
+			name:           "empty insertLogs falls back to FieldSize when ReadBasisBytes is negative",
+			readBasisBytes: -128,
+			fieldSize:      512 << 20,
+			expectedSize:   512 << 20,
+		},
+		{
+			name: "non-empty insertLogs keeps getFieldDataSizeFromBinlogs",
+			insertLogs: []*datapb.FieldBinlog{{
+				FieldID: fieldID,
+				Binlogs: []*datapb.Binlog{
+					{MemorySize: 128 << 20},
+					{MemorySize: 64 << 20},
+				},
+			}},
+			readBasisBytes: 256 << 20,
+			fieldSize:      1 << 30,
+			expectedSize:   192 << 20,
+		},
+		{
+			name:           "empty insertLogs with zero ReadBasisBytes and FieldSize stays zero",
+			readBasisBytes: 0,
+			fieldSize:      0,
+			expectedSize:   0,
+		},
+		{
+			name:           "empty insertLogs with negative ReadBasisBytes and FieldSize stays zero",
+			readBasisBytes: -1,
+			fieldSize:      -1,
+			expectedSize:   0,
+		},
+	}
+
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			captured = nil
+			req := &workerpb.CreateJobRequest{
+				BuildID:        1,
+				CollectionID:   suite.collectionID,
+				PartitionID:    suite.partitionID,
+				SegmentID:      suite.segmentID,
+				NumRows:        int64(suite.numRows),
+				Dim:            int64(suite.dim),
+				ReadBasisBytes: tc.readBasisBytes,
+				FieldSize:      tc.fieldSize,
+				InsertLogs:     tc.insertLogs,
+				StorageVersion: storage.StorageV3,
+				Manifest:       `{"ver":1,"base_path":"/data/segments/1002"}`,
+				Field: &schemapb.FieldSchema{
+					FieldID:     fieldID,
+					Name:        "array_vec",
+					DataType:    schemapb.DataType_ArrayOfVector,
+					ElementType: schemapb.DataType_FloatVector,
+				},
+				StorageConfig: &indexpb.StorageConfig{StorageType: "minio"},
+			}
+
+			task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
+			task.newIndexParams = map[string]string{
+				common.IndexTypeKey:                   "DISKANN",
+				common.MetricTypeKey:                  "MAX_SIM_COSINE",
+				indexparams.PQCodeBudgetRatioKey:      pqRatioStr,
+				indexparams.NumBuildThreadRatioKey:    "1.0",
+				indexparams.SearchCacheBudgetRatioKey: searchCacheRatioStr,
+			}
+			task.newTypeParams = map[string]string{common.DimKey: strconv.Itoa(suite.dim)}
+			task.tr = timerecord.NewTimeRecorder("test-array-of-vector-diskann-size")
+
+			suite.Require().NoError(task.createBuilder(ctx))
+			suite.Require().NotNil(captured)
+
+			pqBudgetStr := getParam(captured.GetIndexParams(), indexparams.PQCodeBudgetKey)
+			suite.Equal(expectedBudget(tc.expectedSize, pqRatio), pqBudgetStr)
+			pqBudgetVal, err := strconv.ParseFloat(pqBudgetStr, 64)
+			suite.Require().NoError(err)
+			if tc.expectedSize > 0 {
+				suite.Greater(pqBudgetVal, 0.0)
+			} else {
+				suite.Equal(0.0, pqBudgetVal)
+			}
+
+			searchCacheStr := getParam(captured.GetIndexParams(), indexparams.SearchCacheBudgetKey)
+			suite.Equal(expectedBudget(tc.expectedSize, searchCacheRatio), searchCacheStr)
 		})
 	}
 }

@@ -311,6 +311,13 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		fieldDataSize = dim * numRows * 2
 	case schemapb.DataType_ArrayOfVector:
 		fieldDataSize = getFieldDataSizeFromBinlogs(it.req.GetInsertLogs(), it.req.GetField().GetFieldID())
+		if fieldDataSize == 0 {
+			if basis := it.req.GetReadBasisBytes(); basis > 0 {
+				fieldDataSize = uint64(basis)
+			} else if fieldSize := it.req.GetFieldSize(); fieldSize > 0 {
+				fieldDataSize = uint64(fieldSize)
+			}
+		}
 	}
 	if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
 		if err := indexparams.SetDiskIndexBuildParams(it.newIndexParams, int64(fieldDataSize)); err != nil {
