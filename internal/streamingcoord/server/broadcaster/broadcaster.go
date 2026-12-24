@@ -52,6 +52,9 @@ type Broadcaster interface {
 	// Ack acknowledges the message at the specified vchannel.
 	Ack(ctx context.Context, msg message.ImmutableMessage) error
 
+	// Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
+	Observe(ctx context.Context, msgs ...message.ImmutableMessage) error
+
 	// HasPendingBroadcast reports whether a collection has an unfinished broadcast
 	// of any requested type. Omitting the types matches all collection broadcasts.
 	HasPendingBroadcast(collectionID int64, msgTypes ...message.MessageType) bool

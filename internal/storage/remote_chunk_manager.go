@@ -223,17 +223,37 @@ func (mcm *RemoteChunkManager) Read(ctx context.Context, filePath string) ([]byt
 		}
 		defer object.Close()
 
-		// Prefetch object data
+		// Prefetch object data. For a 0-byte object, minio-go returns bare io.EOF on
+		// this first read after populating objectInfo. Match bare io.EOF strictly so
+		// wrapped transport errors (such as *url.Error{Err: io.EOF}) still fail as
+		// read errors instead of falling through to Size().
 		var empty []byte
 		_, err = object.Read(empty)
-		err = objectstorage.ToMilvusIoError(filePath, err)
-		if err != nil {
+		prefetchEOF := err == io.EOF
+		if err != nil && !prefetchEOF {
+			err = objectstorage.ToMilvusIoError(filePath, err)
 			mlog.Warn(ctx, "failed to read object", mlog.String("path", filePath), mlog.Err(err))
 			return err
 		}
 		size, err := object.Size()
 		if err != nil {
+			err = objectstorage.ToMilvusIoError(filePath, err)
 			mlog.Warn(ctx, "failed to stat object", mlog.String("bucket", mcm.bucketName), mlog.String("path", filePath), mlog.Err(err))
+			return err
+		}
+		if size < 0 {
+			err = merr.WrapErrIoFailedMsg("object %s has invalid size %d", filePath, size)
+			mlog.Warn(ctx, "failed to stat object", mlog.String("bucket", mcm.bucketName), mlog.String("path", filePath), mlog.Int64("size", size), mlog.Err(err))
+			return err
+		}
+		if size == 0 {
+			data = []byte{}
+			metrics.PersistentDataKvSize.WithLabelValues(metrics.DataGetLabel).Observe(0)
+			return nil
+		}
+		if prefetchEOF {
+			err = objectstorage.ToMilvusIoError(filePath, io.ErrUnexpectedEOF)
+			mlog.Warn(ctx, "failed to read object", mlog.String("path", filePath), mlog.Int64("size", size), mlog.Err(err))
 			return err
 		}
 		data, err = read(object, size)

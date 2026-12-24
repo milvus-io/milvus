@@ -766,7 +766,11 @@ TEST(ColumnInterfaceTest, RowPrefixRequiresCoverageFromSegmentZero) {
         EXPECT_TRUE(column.CoversRowPrefix(nullptr, 0));
         EXPECT_EQ(column.CoversRowPrefix(nullptr, 3), first == 0);
         EXPECT_FALSE(column.CoversRowPrefix(nullptr, 6));
-        column.PrefetchFrom(nullptr, 1, nullptr);
+        EXPECT_FALSE(column.CellsLoaded(&first, 1));
+        auto options = ScanOptions::ForData(1, TargetType::None);
+        options.prefetch = true;
+        auto cursor = column.Scan(nullptr, options);
+        EXPECT_EQ(cursor != nullptr, first == 0);
         EXPECT_TRUE(column.CellsLoaded(&first, 1));
     }
 }
@@ -1200,13 +1204,26 @@ TYPED_TEST(ColumnInterfaceTest, LogicalPrefetchRespectsStartAndValidity) {
                         DataType::INT32,
                         /*dense_nullable_payload=*/true};
         auto fx = TypeParam::Create(spec);
-        auto filter = std::make_shared<Filter>(
+        std::vector<int64_t> checked;
+        auto options = ScanOptions::ForData(7, TargetType::None);
+        options.prefetch = true;
+        options.filter = std::make_shared<Filter>(
             Filter::MetricsSource::PreloadedStatistics,
-            [](int64_t id) { return id == 1; },
+            [&checked](int64_t id) {
+                checked.push_back(id);
+                return id == 1;
+            },
             need_validity);
-        fx.column->PrefetchFrom(nullptr, 7, filter);
+        ASSERT_NE(fx.column->Scan(nullptr, options), nullptr);
         EXPECT_TRUE(fx.fetched->empty());
-        fx.column->PrefetchFrom(nullptr, 3, filter);
+
+        // Opening and discarding a cursor warms the suffix without reading a batch.
+        options.start_offset = 3;
+        ASSERT_NE(fx.column->Scan(nullptr, options), nullptr);
+        EXPECT_TRUE(fx.pin_requests->empty());
+        EXPECT_EQ(checked,
+                  (need_validity ? std::vector<int64_t>{}
+                                 : std::vector<int64_t>{1, 2}));
         EXPECT_EQ(*fx.fetched,
                   (need_validity ? std::set<cachinglayer::cid_t>{1, 2}
                                  : std::set<cachinglayer::cid_t>{2}));

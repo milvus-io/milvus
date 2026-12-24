@@ -114,13 +114,6 @@ class ColumnInterface {
     Prepare(milvus::OpContext* op_ctx) const {
     }
 
-    // Optional eager warmup, from this segment row to the end of the column.
-    virtual void
-    PrefetchFrom(OpContext*,
-                 int64_t start,
-                 const detail::ColumnFilterPtr&) const {
-    }
-
     // True means preloaded statistics rule out all matches. Callers that
     // distinguish NULL from FALSE still need row validity.
     // Missing statistics or an empty column are not proof of exclusion.
@@ -159,6 +152,11 @@ class ColumnInterface {
     // Get total number of rows in the column
     virtual size_t
     NumRows() const = 0;
+
+    // Bytes attributed to this field for sealed load accounting. Backends
+    // without a chargeable sealed representation explicitly return zero.
+    virtual size_t
+    DataByteSize() const = 0;
 
     // A partially indexed field can retain only a suffix in raw storage.
     virtual bool

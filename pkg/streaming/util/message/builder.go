@@ -72,6 +72,9 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 	m.properties.Delete(messageTimeTick)
 	m.properties.Delete(messageLastConfirmed)
 	m.properties.Delete(messageWALTerm)
+	// A primary-cluster TSO barrier is meaningless in a secondary cluster's
+	// independent TSO allocator and must never leak across replication.
+	m.properties.Delete(messageBarrierTimeTick)
 	m.WithReplicateHeader(&ReplicateHeader{
 		ClusterID:              clustrID,
 		MessageID:              msg.MessageID(),
@@ -110,6 +113,10 @@ func newMutableMessageBuilder[H proto.Message, B proto.Message]() *mutableMesasg
 	properties := make(propertiesImpl)
 	properties.Set(messageTypeKey, messageType.MessageType.marshal())
 	properties.Set(messageVersion, messageType.Version.String())
+	if messageType.MessageType == MessageTypeRetireSplitSource {
+		// Each cluster retires the source after its own readers drain.
+		properties.Set(messageUnreplicable, "")
+	}
 	return &mutableMesasgeBuilder[H, B]{
 		properties: properties,
 	}
@@ -330,6 +337,19 @@ func (b *mutableMesasgeBuilder[H, B]) WithProperties(kvs map[string]string) *mut
 func (b *mutableMesasgeBuilder[H, B]) WithIdempotencyKey(key IdempotencyKey) *mutableMesasgeBuilder[H, B] {
 	if key != "" {
 		b.properties.Set(messageIdempotencyKey, string(key))
+	}
+	return b
+}
+
+// WithSplitTarget attaches a split target routing header in the WAL envelope
+// property `_st`. Ordinary writes omit this property.
+func (b *mutableMesasgeBuilder[H, B]) WithSplitTarget(target *SplitTarget) *mutableMesasgeBuilder[H, B] {
+	if target != nil {
+		encoded, err := EncodeProto(target)
+		if err != nil {
+			panic("should not happen on split target header proto")
+		}
+		b.properties.Set(messageSplitTarget, encoded)
 	}
 	return b
 }

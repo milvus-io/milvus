@@ -700,6 +700,8 @@ TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
     auto io_executor = pool.GetExecutor();
     ASSERT_TRUE(io_executor);
 
+    // A multi-threaded source can enqueue task 21 before task 20.
+    folly::CPUThreadPoolExecutor source_pool(1);
     std::promise<void> release, started;
     auto gate = release.get_future().share();
     auto blocker = folly::via(io_executor.get(), [&] {
@@ -722,7 +724,8 @@ TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
                       uint64_t seq,
                       proto::common::LoadPriority fallback,
                       int id) {
-        auto source = ResolveLoadExecutor({}, priority, seq);
+        auto source = ResolveLoadExecutor(
+            folly::getKeepAliveToken(&source_pool), priority, seq);
         work.push_back(folly::coro::co_withExecutor(
                            source.copy(), run_io(&order, id, fallback))
                            .start());

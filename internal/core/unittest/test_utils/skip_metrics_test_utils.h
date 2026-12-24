@@ -106,13 +106,6 @@ class TestMetricsColumn : public ChunkStorage {
         return column_->PrefetchChunks(op_ctx, chunk_ids);
     }
 
-    void
-    PrefetchFrom(OpContext* ctx,
-                 int64_t start,
-                 const detail::ColumnFilterPtr& filter) const override {
-        column_->PrefetchFrom(ctx, start, filter);
-    }
-
     bool
     CellsLoaded(const int64_t* offsets, int64_t count) const override {
         return column_->CellsLoaded(offsets, count);
@@ -268,12 +261,12 @@ class PrefetchWorkerRecordingColumn : public TestMetricsColumn {
         TestMetricsColumn::PrefetchChunks(op_ctx, chunk_ids);
     }
 
-    void
-    PrefetchFrom(OpContext* ctx,
-                 int64_t start,
-                 const detail::ColumnFilterPtr& filter) const override {
-        Record({});
-        TestMetricsColumn::PrefetchFrom(ctx, start, filter);
+    ScanResult
+    Scan(OpContext* ctx, const ScanOptions& options) const override {
+        if (options.prefetch) {
+            Record({});
+        }
+        return TestMetricsColumn::Scan(ctx, options);
     }
 
     int64_t
@@ -313,7 +306,7 @@ InstallTestSkipMetrics(segcore::SegmentSealed* segment,
     auto* sealed = dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment);
     ASSERT_NE(sealed, nullptr);
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
-    auto column = runtime->fields.at(field_id);
+    auto column = runtime->GetChunkColumn(field_id);
     if (metrics.empty()) {
         metrics.resize(column->num_chunks(),
                        std::make_shared<index::NoneFieldChunkMetrics>());

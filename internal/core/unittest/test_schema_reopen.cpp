@@ -26,9 +26,13 @@
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "knowhere/comp/index_param.h"
+#include "query/PlanImpl.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "test_utils/DataGen.h"
+#include "test_utils/GenExprProto.h"
+#include "test_utils/ManifestTestUtil.h"
 #include "test_utils/SegcoreConfigUtils.h"
+#include "test_utils/TmpPath.h"
 #include "test_utils/storage_test_utils.h"
 
 using namespace milvus;
@@ -377,6 +381,229 @@ AppendGeometryFieldData(InsertRecordProto* insert_record,
 
 }  // namespace
 
+// #57177: Reopen may rewrite the same raw range if staging a new index fails.
+TEST_F(SchemaReopenTest, ReopenRetryCountsBackfilledVarcharBytesOnce) {
+    constexpr int64_t rows = 4;
+    auto segment = CreateGrowingSegment(schema_v1_, empty_index_meta);
+    auto insert_old = [&] {
+        auto data =
+            DataGen(schema_v1_, rows, /*seed=*/17, segment->get_row_count());
+        segment->Insert(segment->PreInsert(rows),
+                        rows,
+                        data.row_ids_.data(),
+                        data.timestamps_.data(),
+                        data.SharedRaw());
+    };
+    insert_old();
+    const auto batch_bytes = segment->GetMemoryUsageInBytes();
+
+    auto make_schema = [&](std::map<std::string, std::string> params) {
+        auto schema = std::make_shared<Schema>(*schema_v1_);
+        schema->set_schema_version(2);
+        DefaultValueType value;
+        value.set_string_data(std::string(10, 'a'));
+        schema->AddDebugVarcharField(FieldName("description"),
+                                     DataType::VARCHAR,
+                                     256,
+                                     /*nullable=*/true,
+                                     /*enable_match=*/true,
+                                     /*enable_analyzer=*/true,
+                                     params,
+                                     value);
+        schema->AddDebugField("note", DataType::VARCHAR, /*nullable=*/true);
+        return schema;
+    };
+    auto schema = make_schema({});
+    const auto description = schema->get_field_id(FieldName("description"));
+    const auto note = schema->get_field_id(FieldName("note"));
+
+    // The invalid analyzer fails after the raw column has been filled.
+    auto bad_schema = make_schema({{"analyzer_params", "{not valid json"}});
+    ASSERT_ANY_THROW(segment->Reopen(bad_schema));
+    ASSERT_EQ(segment->get_schema_snapshot()->get_schema_version(), 1);
+    auto* impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(impl, nullptr);
+    ASSERT_FALSE(impl->get_insert_record().get_data_base(description)->empty());
+
+    // The retry must account for the new suffix without counting the prefix twice.
+    insert_old();
+    const auto history = 2 * rows;
+    segment->Reopen(schema);
+    EXPECT_EQ(segment->GetMemoryUsageInBytes(), 2 * batch_bytes + history * 10);
+    EXPECT_EQ(segment->get_field_avg_size(description), 10);
+    EXPECT_EQ(segment->get_field_avg_size(note), 0);
+
+    // Historical NULLs contribute zero bytes but count in the denominator.
+    auto post =
+        DataGen(schema_v1_, history, /*seed=*/42, /*ts_offset=*/history);
+    for (const auto field : {description, note}) {
+        AppendStringFieldData(
+            post.raw_,
+            field,
+            (*schema)[field].get_name().get(),
+            DataType::VARCHAR,
+            std::vector<std::string>(history, std::string(30, 'b')),
+            std::vector<bool>(history, true));
+    }
+    segment->Insert(segment->PreInsert(history),
+                    history,
+                    post.row_ids_.data(),
+                    post.timestamps_.data(),
+                    post.SharedRaw());
+    EXPECT_EQ(segment->get_field_avg_size(description), 20);
+    EXPECT_EQ(segment->get_field_avg_size(note), 15);
+}
+
+TEST_F(SchemaReopenTest, BackfilledAverageIsIndependentOfInsertBatchSize) {
+    constexpr int64_t rows = 32;
+    auto schema = std::make_shared<Schema>(*schema_v1_);
+    schema->set_schema_version(2);
+    const auto note =
+        schema->AddDebugField("note", DataType::VARCHAR, /*nullable=*/true);
+
+    // Each 30-byte insert alone rounds to zero against the 32 historical
+    // NULLs. Reading that rounded average must not lose the accumulated bytes.
+    for (const auto batch : {int64_t{1}, rows}) {
+        auto segment = CreateGrowingSegment(schema_v1_, empty_index_meta);
+        auto old = DataGen(schema_v1_, rows);
+        segment->Insert(segment->PreInsert(rows),
+                        rows,
+                        old.row_ids_.data(),
+                        old.timestamps_.data(),
+                        old.SharedRaw());
+        segment->Reopen(schema);
+        EXPECT_EQ(segment->get_field_avg_size(note), 0);
+        const auto* impl =
+            dynamic_cast<const SegmentGrowingImpl*>(segment.get());
+        ASSERT_NE(impl, nullptr);
+        // Compare the same segment with and without the new field. Count
+        // both memory and file bytes so this also covers growing mmap.
+        auto note_charge = [&] {
+            const auto base = impl->EstimateSegmentResourceUsage(*schema_v1_);
+            const auto full = impl->EstimateSegmentResourceUsage();
+            return (full.memory_bytes + full.file_bytes) -
+                   (base.memory_bytes + base.file_bytes);
+        };
+
+        for (int64_t n = 0; n < rows; n += batch) {
+            auto data = DataGen(schema_v1_, batch, /*seed=*/42, rows + n);
+            AppendStringFieldData(
+                data.raw_,
+                note,
+                "note",
+                DataType::VARCHAR,
+                std::vector<std::string>(batch, std::string(30, 'b')),
+                std::vector<bool>(batch, true));
+            segment->Insert(segment->PreInsert(batch),
+                            batch,
+                            data.row_ids_.data(),
+                            data.timestamps_.data(),
+                            data.SharedRaw());
+            const auto inserted = n + batch;
+            EXPECT_EQ(segment->get_field_avg_size(note),
+                      inserted * 30 / (rows + inserted));
+            // Even the first 30 bytes must be charged when the average
+            // truncates to zero. The estimator applies a 1.2 safety margin.
+            EXPECT_EQ(note_charge(), inserted * 36);
+        }
+
+        // Simulate a batch recorded in the counters but not yet published.
+        // Half of the 960 bytes are attributable to the visible rows.
+        segment->set_field_avg_size(note, 2 * rows, 0);
+        EXPECT_EQ(note_charge(), rows * 36 / 2);
+    }
+}
+
+TEST_F(SchemaReopenTest,
+       FilteredVarcharChecksMaterializedSizeAfterNullBackfill) {
+    constexpr int64_t rows = 32;
+    auto segment = CreateGrowingSegment(schema_v1_, empty_index_meta);
+    auto old = DataGen(schema_v1_, rows);
+    segment->Insert(segment->PreInsert(rows),
+                    rows,
+                    old.row_ids_.data(),
+                    old.timestamps_.data(),
+                    old.SharedRaw());
+    auto schema = std::make_shared<Schema>(*schema_v1_);
+    schema->set_schema_version(2);
+    const auto note =
+        schema->AddDebugField("note", DataType::VARCHAR, /*nullable=*/true);
+    segment->Reopen(schema);
+
+    const std::string value(4096, 'x');
+    auto data = DataGen(schema_v1_, 1, /*seed=*/42, /*ts_offset=*/rows);
+    AppendStringFieldData(
+        data.raw_, note, "note", DataType::VARCHAR, {value}, {true});
+    segment->Insert(segment->PreInsert(1),
+                    1,
+                    data.row_ids_.data(),
+                    data.timestamps_.data(),
+                    data.SharedRaw());
+
+    query::RetrievePlan plan(schema);
+    plan.plan_node_ = std::make_unique<query::RetrievePlanNode>();
+    plan.plan_node_->plannodes_ =
+        milvus::test::CreateRetrievePlanByExpr(std::make_shared<expr::NullExpr>(
+            expr::ColumnInfo(note, DataType::VARCHAR, {}, true),
+            proto::plan::NullExpr_NullOp_IsNotNull));
+    plan.field_ids_ = {note};
+    const SegmentInterface& reader = *segment;
+    auto result = reader.Retrieve(nullptr, &plan, MAX_TIMESTAMP, 8192, false);
+    ASSERT_EQ(result->offset_size(), 1);
+    ASSERT_EQ(result->fields_data_size(), 1);
+    EXPECT_EQ(result->fields_data(0).scalars().string_data().data(0), value);
+
+    // The single selected value exceeds the budget even though the segment
+    // average passes the preflight check.
+    ASSERT_EQ(segment->get_field_avg_size(note), 4096 / (rows + 1));
+    try {
+        reader.Retrieve(nullptr, &plan, MAX_TIMESTAMP, 1024, false);
+        FAIL() << "expected the decoded result to exceed the byte budget";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), RetrieveError);
+    }
+}
+
+TEST_F(SchemaReopenTest, ManifestLoadAccountsForAbsentVarchar) {
+    schema_v1_->AddField(
+        FieldName("RowID"), RowFieldID, DataType::INT64, false, std::nullopt);
+    schema_v1_->AddField(FieldName("Timestamp"),
+                         TimestampFieldID,
+                         DataType::INT64,
+                         false,
+                         std::nullopt);
+    milvus::test::TmpPath path;
+    milvus::test::V3SegmentTestData data(
+        schema_v1_, 1, 4, 128, TestLocalPath, path.get().string());
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(3);
+    info.set_storageversion(STORAGE_V3);
+    info.set_num_of_rows(data.TotalRows());
+    info.set_manifest_path(data.ManifestPathJson());
+
+    auto schema_v2 = std::make_shared<Schema>(*schema_v1_);
+    schema_v2->set_schema_version(2);
+    DefaultValueType value;
+    value.set_string_data("sample");
+    const auto field = schema_v2->AddDebugFieldWithDefaultValue(
+        "description", DataType::VARCHAR, value);
+
+    auto load = [&](const SchemaPtr& schema) {
+        auto segment =
+            CreateGrowingSegment(schema, empty_index_meta, info.segmentid());
+        segment->SetLoadInfo(info);
+        milvus::tracer::TraceContext trace_ctx;
+        segment->Load(trace_ctx, nullptr);
+        return segment;
+    };
+    const auto before = load(schema_v1_)->GetMemoryUsageInBytes();
+    auto segment = load(schema_v2);
+    ASSERT_EQ(segment->get_row_count(), data.TotalRows());
+    EXPECT_EQ(segment->get_field_avg_size(field), value.string_data().size());
+    EXPECT_EQ(segment->GetMemoryUsageInBytes(),
+              before + data.TotalRows() * value.string_data().size());
+}
+
 // #56915: Growing segment reload from binlogs written before AddField adds a
 // nullable enable_match VARCHAR with default_value must backfill the growing
 // text index for historical rows (and publish them immediately via FlushAll)
@@ -410,6 +637,8 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextIndexWithDefaultValue) {
     auto dataset = DataGen(schema_v1_, N, /*seed=*/21);
     LoadGeneratedDataIntoSegment(dataset, seg_impl);
     ASSERT_EQ(segment->get_row_count(), N);
+    EXPECT_EQ(segment->get_field_avg_size(text_fid),
+              default_value.string_data().size());
 
     milvus::OpContext op_ctx;
     auto pw = seg_impl->PinGrowingIndex(&op_ctx, text_fid);
@@ -754,6 +983,8 @@ TEST_F(SchemaReopenTest, LoadGrowingBackfillsTextTypeFieldEnableMatch) {
     LoadGeneratedDataIntoSegment(dataset, seg_impl);
     ASSERT_EQ(segment->get_row_count(), N);
 
+    EXPECT_EQ(segment->get_field_avg_size(text_default_fid),
+              default_text.string_data().size());
     seg_impl->FillAbsentFields();
 
     milvus::OpContext op_ctx;

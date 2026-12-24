@@ -149,11 +149,6 @@ std::pair<std::vector<milvus::cachinglayer::cid_t>,
 // Shared Raw read implementation, not part of the backend-neutral Column API.
 class RawColumnBase : public ChunkStorage {
  public:
-    void
-    PrefetchFrom(OpContext* ctx,
-                 int64_t start,
-                 const detail::ColumnFilterPtr& filter) const override;
-
     ScanResult
     Scan(milvus::OpContext* op_ctx, const ScanOptions& options) const override;
 

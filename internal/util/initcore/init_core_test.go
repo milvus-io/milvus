@@ -627,6 +627,24 @@ func TestDiskFileWriterConfigLocksBeforeReading(t *testing.T) {
 	diskFileWriterConfigMu.Unlock()
 }
 
+func TestDiskWriterConfigRefresh(t *testing.T) {
+	params := &paramtable.ComponentParam{}
+	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	cfg := &params.QueryNodeCfg
+	t.Cleanup(func() {
+		cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0")
+		cfg.DiskWriteBufferSizeKb.SwapTempValue("")
+		require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+	})
+	cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0")
+	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+	cfg.DiskWriteBufferSizeKb.SwapTempValue("128")
+	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+	cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0.001")
+	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+}
+
 func TestInitLoonReaderConfig(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
@@ -736,17 +754,17 @@ func TestRegisterLoonReaderConfigWatchers(t *testing.T) {
 
 func TestUpdateLoadTransientBudgetBytes(t *testing.T) {
 	assert.NotPanics(t, func() {
-		UpdateLoadTransientBudgetBytes(0)
-		UpdateLoadTransientBudgetBytes(128 * 1024 * 1024)
+		updateLoadTransientBudgetBytes(0)
+		updateLoadTransientBudgetBytes(128 * 1024 * 1024)
 	})
 }
 
 func TestUpdateLoadAdmissionSlots(t *testing.T) {
-	defer UpdateLoadAdmissionSlots(0)
+	defer updateLoadAdmissionSlots(0)
 	assert.NotPanics(t, func() {
-		UpdateLoadAdmissionSlots(0)
-		UpdateLoadAdmissionSlots(16)
-		UpdateLoadAdmissionSlots(-1)
+		updateLoadAdmissionSlots(0)
+		updateLoadAdmissionSlots(16)
+		updateLoadAdmissionSlots(-1)
 	})
 }
 

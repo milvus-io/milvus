@@ -9,11 +9,13 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -28,23 +30,46 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-type resourceTestLoader struct{ PhysicalSegmentLoader }
+type resourceTestLoader struct{}
+
+type resourceTestPlan struct {
+	ctx     context.Context
+	execute func() error
+}
+
+func (*resourceTestPlan) Admit(context.Context) (scheduler.Admission, bool, error) {
+	return nil, false, nil
+}
+func (p *resourceTestPlan) Execute(context.Context) error { return p.execute() }
+func (*resourceTestPlan) Close()                          {}
 
 func (*resourceTestLoader) AdoptReadState(TransformSegment, segments.ReadState) error {
 	panic("unpatched")
 }
 
-func (l *resourceTestLoader) LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, c CollectionRuntime) (TransformSegment, segments.ReadState, error) {
-	s, err := l.Load(ctx, info, c)
-	if err != nil {
-		return nil, nil, err
-	}
-	read, err := l.PrepareReadState(ctx, s, nil, c, SegmentLoadInfoSnapshot{LoadInfo: info})
-	if err != nil {
-		_ = s.Release(ctx)
-		return nil, nil, err
-	}
-	return s, read, nil
+func (l *resourceTestLoader) PrepareLoad(ctx context.Context, req LoadRequest, result *LoadResult) (scheduler.Prepared, error) {
+	return &resourceTestPlan{ctx: ctx, execute: func() error {
+		base := req.Base
+		var err error
+		if base == nil {
+			base, err = l.Load(ctx, req.LoadInfo, req.Collection)
+			if err != nil {
+				return err
+			}
+		}
+		read, err := l.PrepareReadState(ctx, base, req.Reuse, req.Collection, SegmentLoadInfoSnapshot{LoadInfo: req.LoadInfo})
+		if err != nil {
+			if req.Base == nil {
+				_ = base.Release(ctx)
+			}
+			return err
+		}
+		if req.Base == nil {
+			result.Base = base
+		}
+		result.Read = read
+		return nil
+	}}, nil
 }
 
 func (*resourceTestLoader) Load(context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) (TransformSegment, error) {
@@ -84,6 +109,12 @@ type resourceTestFixture struct {
 }
 
 func setupResourceTest(t *testing.T, prepare func(CollectionRuntime) error) *resourceTestFixture {
+	pool := scheduler.NewPool(2)
+	t.Cleanup(pool.Release)
+	return setupResourceManager(t, prepare, &resourceTestLoader{}, scheduler.New(pool, func() int { return -1 }))
+}
+
+func setupResourceManager(t *testing.T, prepare func(CollectionRuntime) error, loader PhysicalSegmentLoader, physical *scheduler.Scheduler) *resourceTestFixture {
 	mockey.Mock((*resourceTestLoader).AdoptReadState).Return(nil).Build()
 	f := &resourceTestFixture{ready: make(chan int32, 20)}
 	f.manifest.Store(1)
@@ -114,7 +145,8 @@ func setupResourceTest(t *testing.T, prepare func(CollectionRuntime) error) *res
 	f.registerMock = mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(instantTransformRegistration{}, nil).Build()
 	scheduler := nodescheduler.New(2)
 	t.Cleanup(scheduler.Close)
-	f.manager = NewSegmentResourceManager(t.Context(), scheduler, &resourceTestLoader{}, &resourceTestMetadata{}, &fakeTransformLogBuffer{}, &fakeQueryViewCollectionRuntimeManager{}, nil)
+	f.manager = NewSegmentResourceManager(t.Context(), scheduler, physical, loader, &resourceTestMetadata{}, &fakeTransformLogBuffer{}, &fakeQueryViewCollectionRuntimeManager{}, nil)
+	t.Cleanup(physical.Close)
 	return f
 }
 
@@ -230,20 +262,15 @@ func TestSegmentResourceFetchesAfterDependencies(t *testing.T) {
 
 func TestSegmentResourceReleaseSerializesReconstruction(t *testing.T) {
 	mockey.PatchConvey("a late load cannot publish into its same-ID replacement", t, func() {
-		f := setupResourceTest(t, nil)
 		entered, resume := make(chan struct{}), make(chan struct{})
 		var attempts atomic.Int32
-		// Delay read preparation after the base exists. Release must cancel and
-		// drain this owner before the replacement fetches metadata or loads.
-		f.manager.loader = &blockedResourceTestLoader{base: f.manager.loader}
-		mockey.Mock((*blockedResourceTestLoader).LoadBase).To(func(l *blockedResourceTestLoader, ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, segments.ReadState, error) {
-			s, read, err := l.base.LoadBase(ctx, info, collection)
+		f := setupResourceTest(t, func(CollectionRuntime) error {
 			if attempts.Add(1) == 1 {
 				close(entered)
 				<-resume
 			}
-			return s, read, err
-		}).Build()
+			return nil
+		})
 		first := f.acquire(1, 1, 1)
 		<-entered
 		dropped := make(chan struct{})
@@ -262,15 +289,6 @@ func TestSegmentResourceReleaseSerializesReconstruction(t *testing.T) {
 		f.drop(t, next)
 		require.EqualValues(t, 2, f.releases.Load())
 	})
-}
-
-type blockedResourceTestLoader struct {
-	PhysicalSegmentLoader
-	base PhysicalSegmentLoader
-}
-
-func (*blockedResourceTestLoader) LoadBase(context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) (TransformSegment, segments.ReadState, error) {
-	panic("unpatched")
 }
 
 func TestSegmentResourceSameSchemaDifferentScopeAndManifest(t *testing.T) {
@@ -349,10 +367,6 @@ func TestSegmentResourceBaseReuseCoverage(t *testing.T) {
 					}
 					mockey.Mock((*fakeQueryViewCollectionRuntimeManager).Acquire).Return(&fakeCollectionRuntimeGuard{schema: schema}, false, nil).Build()
 				}
-				// Count initial loads separately from reopen calls in the test loader.
-				load := mockey.Mock((*resourceTestLoader).LoadBase).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, segments.ReadState, error) {
-					return &fakeTransformSegment{id: info.SegmentID}, &resourceTestRead{}, nil
-				}).Build()
 				first := newFakeTransformRegistration()
 				first.appliedTimeTick.Store(tc.applied)
 				if !tc.pending {
@@ -382,7 +396,7 @@ func TestSegmentResourceBaseReuseCoverage(t *testing.T) {
 				next.View.Partitions[0].SegmentManifestVersions[0] = 2
 				f.manager.Acquire(next)
 				if tc.pending && tc.reuse {
-					require.Eventually(t, func() bool { return f.prepares.Load() == 1 }, time.Second, time.Millisecond)
+					require.Eventually(t, func() bool { return f.prepares.Load() == 2 }, time.Second, time.Millisecond)
 					require.Empty(t, f.ready)
 					f.drop(t, old)
 					close(first.waitCh)
@@ -399,8 +413,8 @@ func TestSegmentResourceBaseReuseCoverage(t *testing.T) {
 				if tc.reuse {
 					wantLoads, wantCursor = 1, 50
 				}
-				require.Equal(t, wantLoads, load.Times())
-				require.EqualValues(t, 2-wantLoads, f.prepares.Load())
+				require.EqualValues(t, wantLoads, f.loads.Load())
+				require.EqualValues(t, 2, f.prepares.Load())
 				handles, err := f.manager.AcquireSealedSegmentHandles(t.Context(), next.Key, next.View, 0)
 				require.NoError(t, err)
 				gotCursor := handles[0].Segment().TransformStartAfterTimeTick()
@@ -480,6 +494,42 @@ func TestSegmentResourceReadReuseRequiresViewCursor(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestSegmentResourceCursorAdvancesDuringSelection(t *testing.T) {
+	runResourceSchedulingTest(t, "a newly reusable read cannot strand a binding", func(t *testing.T, f *resourceSchedulingFixture) {
+		b := f.r.bindings[0]
+		b.manifest = 1
+		b.view.req.Meta.TransformStartAfterTimetick = 80
+		reg := newFakeTransformRegistration()
+		reg.appliedTimeTick.Store(79)
+		base := &segmentBase{segment: &fakeTransformSegment{startAfter: 50}, registration: reg, caughtUp: true}
+		read := &preparedSegmentRead{schema: 1, load: 1, manifest: 1, base: base, read: &resourceTestRead{}}
+		f.r.reads = []*preparedSegmentRead{read}
+		snapshot := f.snapshot(1)
+		snapshot.LoadInfo.TransformStartAfterTimetick = 80
+		f.getMock.Return(snapshot, nil)
+		f.wake()
+		mockey.Mock((*fakeTransformRegistration).AppliedTimeTick).To(func() uint64 {
+			return reg.appliedTimeTick.Swap(80)
+		}).Build()
+		f.runNext()
+		require.True(t, b.reported)
+		require.Same(t, read, b.prepared)
+		require.Zero(t, f.prepares)
+	})
+}
+
+func TestSegmentResourceRotationStillPublishesLaterReads(t *testing.T) {
+	runResourceSchedulingTest(t, "a rotating turn publishes reads beyond the selected binding", func(t *testing.T, f *resourceSchedulingFixture) {
+		ready := f.addBinding(2)
+		ready.manifest = 1
+		f.r.reads = []*preparedSegmentRead{{schema: 2, load: 1, manifest: 1, base: &segmentBase{caughtUp: true}}}
+		f.r.prioritySelections = 8
+		selected, _ := f.r.nextBindingLocked()
+		require.Same(t, f.r.bindings[0], selected)
+		require.True(t, ready.reported)
+	})
 }
 
 func TestSegmentResourceRefreshesBehindViewCursor(t *testing.T) {
@@ -568,9 +618,117 @@ func TestSegmentResourceRejectsStaleBindingSnapshot(t *testing.T) {
 		f.wake()
 		f.runNext()
 		require.True(t, b.reported)
-		require.Same(t, f.r.snapshot, b.snapshot)
+		require.Nil(t, b.snapshot)
+		require.Same(t, f.r.snapshot, b.prepared.snapshot)
 		require.Equal(t, 1, f.prepares)
 	})
+}
+
+func TestSegmentResourceSharesLaggingSnapshotByManifest(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		external       bool
+		requested      int64
+		requiredCursor uint64
+		wantManifest   int64
+	}{
+		{"external view keeps its exact revision", true, 8, 300, 7},
+		{"ordinary view can use a newer revision", false, 8, 300, 8},
+		{"only the view missing its revision fails", true, 7, 200, 7},
+		{"an unavailable revision cannot catch up by retrying", true, 7, 300, 7},
+	} {
+		runResourceSchedulingTest(t, tc.name, func(t *testing.T, f *resourceSchedulingFixture) {
+			older, newer, future := f.r.bindings[0], f.addBinding(2), f.addBinding(3)
+			older.manifest, newer.manifest, future.manifest = 7, tc.requested, 9
+			older.view.req.Meta.TransformStartAfterTimetick = 100
+			newer.view.req.Meta.TransformStartAfterTimetick = tc.requiredCursor
+			newer.view.req.Meta.Control = &viewpb.QueryViewControl{PreparationPriority: 10}
+			if tc.external {
+				for _, b := range f.r.bindings {
+					b.view.collection.Schema().Fields = []*schemapb.FieldSchema{{ExternalField: "external_id"}}
+				}
+			}
+			cached, response := f.snapshot(7), f.snapshot(8)
+			cached.LoadInfo.TransformStartAfterTimetick = 100
+			response.LoadInfo.TransformStartAfterTimetick = 200
+			f.r.snapshot = &cached
+			f.getMock.Return(response, nil)
+
+			f.wake()
+			f.runNext()
+			require.True(t, future.retryAfter.After(time.Now()))
+			if tc.requested == 7 {
+				require.True(t, newer.view.failed)
+			} else {
+				require.Equal(t, future.retryAfter, newer.retryAfter)
+			}
+			require.Equal(t, tc.wantManifest, snapshotManifestVersion(*f.r.snapshot))
+			f.runNext()
+			require.True(t, older.reported)
+			require.Equal(t, tc.wantManifest, older.prepared.manifest)
+			require.Equal(t, 1, f.getMock.Times())
+		})
+	}
+}
+
+func TestMetadataFetchDoesNotFailCaughtUpExternalRead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		publish bool
+		err     error
+	}{
+		{"cursor advanced", false, nil},
+		{"read already published", true, nil},
+		{"missing segment after publication", true, merr.WrapErrSegmentNotFound(1000)},
+		{"missing segment after cursor advance", false, merr.WrapErrSegmentNotFound(1000)},
+		{"batch failure after publication", true, merr.WrapErrServiceInternalMsg("unexpected result")},
+	} {
+		runResourceSchedulingTest(t, tc.name, func(t *testing.T, f *resourceSchedulingFixture) {
+			b := f.r.bindings[0]
+			b.manifest = 7
+			b.view.collection.Schema().Fields = []*schemapb.FieldSchema{{ExternalField: "external_id"}}
+			b.view.req.Meta.TransformStartAfterTimetick = 200
+			future := f.addBinding(2)
+			future.manifest = 9 // Keep the shared RPC live when the first read becomes ready.
+			cached := f.snapshot(7)
+			cached.LoadInfo.TransformStartAfterTimetick = 100
+			f.r.snapshot = &cached
+			reg := newFakeTransformRegistration()
+			base := &segmentBase{segment: &fakeTransformSegment{startAfter: 100}, registration: reg, caughtUp: !tc.publish}
+			read := &preparedSegmentRead{schema: 1, load: 1, manifest: 7, snapshot: &cached, base: base, read: &resourceTestRead{}}
+			f.r.reads = []*preparedSegmentRead{read}
+			f.getMock.To(func(*resourceTestMetadata, context.Context, int64, int64) (SegmentLoadInfoSnapshot, error) {
+				reg.appliedTimeTick.Store(200)
+				if tc.publish {
+					f.r.manager.mu.Lock()
+					base.caughtUp = true
+					f.r.publishReadyLocked()
+					f.r.wakeLocked()
+					f.r.manager.mu.Unlock()
+				}
+				return f.snapshot(8), tc.err
+			})
+
+			f.wake()
+			f.runNext()
+			require.False(t, b.view.failed)
+			require.True(t, b.reported)
+			require.Same(t, read, b.prepared)
+			require.Nil(t, b.retryBackoff)
+			if tc.err == nil {
+				require.True(t, future.retryAfter.After(time.Now()))
+			} else {
+				require.Equal(t, errors.Is(tc.err, merr.ErrSegmentNotFound), future.view.failed)
+			}
+			require.Zero(t, f.prepares)
+			close(reg.waitCh)
+			mockey.Mock((*resourceTestRead).RetainReadState).Return(func() {}).Build()
+			handles, err := f.r.manager.AcquireSealedSegmentHandles(t.Context(), b.view.req.Key, b.view.req.View, 200)
+			require.NoError(t, err)
+			require.Len(t, handles, 1)
+			handles[0].Release()
+		})
+	}
 }
 
 func TestSegmentResourceReleaseWhileDependenciesPending(t *testing.T) {
@@ -648,6 +806,12 @@ func TestSegmentResourceSharedPreparationSurvivesInitiatorRelease(t *testing.T) 
 		first := f.acquire(1, 1, 1)
 		<-entered
 		next := f.acquire(2, 1, 1)
+		// Acquire starts dependency preparation asynchronously. Only a ready
+		// consumer can keep the shared attempt alive after the initiator leaves.
+		f.manager.mu.Lock()
+		dependenciesDone := f.manager.views[next.Key].dependenciesDone
+		f.manager.mu.Unlock()
+		awaitShutdown(t, dependenciesDone)
 		dropped := f.beginDrop(first)
 		requireDropPending(t, dropped)
 		require.Zero(t, retiredCollections.Load(), "native preparation still borrows the released View's schema")
@@ -659,10 +823,6 @@ func TestSegmentResourceSharedPreparationSurvivesInitiatorRelease(t *testing.T) 
 		require.EqualValues(t, 1, f.loads.Load())
 		f.drop(t, next)
 	})
-}
-
-func (l *blockedResourceTestLoader) AdoptReadState(s TransformSegment, r segments.ReadState) error {
-	return l.base.AdoptReadState(s, r)
 }
 
 func TestPrunedResourceSlicesReleaseBackingReferences(t *testing.T) {
@@ -698,6 +858,15 @@ func TestSegmentResourceManagerListsQueryViewCollections(t *testing.T) {
 		f.drop(t, second)
 		require.Empty(t, f.manager.CollectionIDs())
 	})
+}
+
+func (f *resourceTestFixture) awaitPreparationCleanup(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		f.manager.mu.Lock()
+		defer f.manager.mu.Unlock()
+		return f.manager.resources[1000].preparing == nil
+	}, 5*time.Second, time.Millisecond)
 }
 
 func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
@@ -796,6 +965,7 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 		one.View.Partitions[0].SegmentManifestVersions = []int64{firstVersion}
 		f.manager.Acquire(one)
 		f.await(t, 1)
+		f.awaitPreparationCleanup(t)
 		require.Len(t, opened, 1)
 		require.Len(t, prepared, 1)
 		require.EqualValues(t, 30, prepared[0].GetIndexInfos()[0].GetBuildID())
@@ -806,6 +976,7 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 		two.View.Partitions[0].SegmentManifestVersions = []int64{firstVersion}
 		f.manager.Acquire(two)
 		f.await(t, 2)
+		f.awaitPreparationCleanup(t)
 		require.Len(t, opened, 2)
 		require.Len(t, prepared, 2)
 		require.EqualValues(t, 30, prepared[1].GetIndexInfos()[0].GetBuildID())
@@ -830,6 +1001,7 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 
 		close(retryOpen)
 		f.await(t, 3)
+		f.awaitPreparationCleanup(t)
 		require.Len(t, opened, 3)
 		require.Len(t, prepared, 3)
 		require.EqualValues(t, 31, prepared[2].GetIndexInfos()[0].GetBuildID())
@@ -924,6 +1096,7 @@ func TestSegmentResourceLoadsStorageV3WithoutIndexSummaries(t *testing.T) {
 		req.View.Partitions[0].SegmentManifestVersions = []int64{version}
 		f.manager.Acquire(req)
 		f.await(t, 1)
+		f.awaitPreparationCleanup(t)
 		require.Equal(t, 1, openCount)
 		require.NotNil(t, opened)
 		require.Same(t, opened, loadManifest)
@@ -949,33 +1122,36 @@ func TestSegmentResourceClosesManifestOnRejectedReservation(t *testing.T) {
 		_, version, err := packed.UnmarshalManifestPath(path)
 		require.NoError(t, err)
 
+		f := setupResourceTest(t, nil)
 		var opened []*packed.LoadManifest
-		manager := &SegmentResourceManager{
-			loader: &resourceTestLoader{},
-			openManifest: func(ctx context.Context, path string, _ *indexpb.StorageConfig) (*packed.LoadManifest, error) {
-				manifest, err := packed.OpenLoadManifest(ctx, path, config)
-				opened = append(opened, manifest)
-				return manifest, err
-			},
+		f.manager.openManifest = func(ctx context.Context, path string, _ *indexpb.StorageConfig) (*packed.LoadManifest, error) {
+			manifest, err := packed.OpenLoadManifest(ctx, path, config)
+			opened = append(opened, manifest)
+			return manifest, err
 		}
-		var admissionManifest *packed.LoadManifest
-		mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, ctx context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
-			admissionManifest = packed.LoadManifestFromContext(ctx, info.GetManifestPath())
-			return nil, merr.ErrServiceUnavailable
+		f.getMock.To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			snapshot := resourceSnapshot(collectionID, segmentID, version)
+			snapshot.LoadInfo.ManifestPath = path
+			snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
+			return snapshot, nil
+		})
+		var admitted []*packed.LoadManifest
+		mockey.Mock((*resourceTestPlan).Admit).To(func(a *resourceTestPlan, _ context.Context) (scheduler.Admission, bool, error) {
+			admitted = append(admitted, packed.LoadManifestFromContext(a.ctx, path))
+			if len(admitted) == 1 {
+				return nil, false, merr.ErrServiceUnavailable
+			}
+			return nil, false, nil
 		}).Build()
-
-		resource := &segmentResource{manager: manager, id: 1000, collectionID: testCollectionID}
-		snapshot := resourceSnapshot(testCollectionID, resource.id, version)
-		snapshot.LoadInfo.ManifestPath = path
-		snapshot.ManifestIndexes = &querypb.QueryViewManifestIndexes{}
-		collection := &fakeCollectionRuntimeGuard{schema: &schemapb.CollectionSchema{}}
-		for attempt := 1; attempt <= 2; attempt++ {
-			read, err := resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
-			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-			require.Nil(t, read)
-			require.Len(t, opened, attempt)
-			require.Same(t, opened[attempt-1], admissionManifest)
-			require.Nil(t, admissionManifest.Native())
+		req := f.acquire(1, 1, 1)
+		f.await(t, 1)
+		f.awaitPreparationCleanup(t)
+		f.drop(t, req)
+		require.Len(t, opened, 2)
+		require.Len(t, admitted, 2)
+		for i, manifest := range opened {
+			require.Same(t, manifest, admitted[i])
+			require.Nil(t, manifest.Native())
 		}
 	})
 }
@@ -1003,11 +1179,6 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 				return packed.OpenLoadManifest(ctx, path, config)
 			},
 		}
-		var indexes []*querypb.FieldIndexInfo
-		mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
-			indexes = info.GetIndexInfos()
-			return nil, merr.ErrServiceUnavailable
-		}).Build()
 		resource := &segmentResource{manager: manager, id: 3, collectionID: 1}
 		snapshot := resourceSnapshot(1, 3, 1)
 		snapshot.LoadInfo.PartitionID = 2
@@ -1028,8 +1199,10 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 		}
 		collection.schema.Fields = []*schemapb.FieldSchema{{FieldID: 104, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}
 		snapshot.LiveIndexIDs = typeutil.NewUniqueSet(6, 7)
-		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		info, manifest, err := resource.resolveLoadInfo(t.Context(), collection, snapshot)
+		require.NoError(t, err)
+		manifest.Close()
+		indexes := info.GetIndexInfos()
 		require.Len(t, indexes, 1)
 		require.EqualValues(t, 6, indexes[0].GetIndexID())
 		require.Equal(t, []string{"live.bin"}, indexes[0].GetIndexFilePaths())
@@ -1037,16 +1210,26 @@ func TestSegmentResourceLocalIndexesRequireLiveDefinitions(t *testing.T) {
 
 		// A live system index loads without a user index selection.
 		snapshot.LiveIndexIDs = typeutil.NewUniqueSet(-104)
-		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		info, manifest, err = resource.resolveLoadInfo(t.Context(), collection, snapshot)
+		require.NoError(t, err)
+		manifest.Close()
+		indexes = info.GetIndexInfos()
 		require.Len(t, indexes, 1)
 		require.EqualValues(t, -104, indexes[0].GetIndexID())
 		require.Contains(t, indexes[0].GetIndexParams(), &commonpb.KeyValuePair{Key: "pk_index_type", Value: "STL_SORT"})
 
 		snapshot.LiveIndexIDs = typeutil.NewUniqueSet()
-		_, err = resource.prepare(t.Context(), &segmentBinding{}, collection, snapshot)
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-		require.Empty(t, indexes)
+		info, manifest, err = resource.resolveLoadInfo(t.Context(), collection, snapshot)
+		require.NoError(t, err)
+		manifest.Close()
+		require.Empty(t, info.GetIndexInfos())
+
+		snapshot.LiveIndexIDs = typeutil.NewUniqueSet(6)
+		snapshot.ManifestIndexes.FinishedTasks[0].BuildID = 0
+		_, _, err = resource.resolveLoadInfo(t.Context(), collection, snapshot)
+		var invalid *invalidManifestIndexesError
+		require.ErrorAs(t, err, &invalid)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	})
 }
 
@@ -1238,5 +1421,33 @@ func TestMergedSearchBorrowOutlivesViewAndOwner(t *testing.T) {
 		awaitShutdown(t, dropped)
 		newer[0].Release()
 		f.drop(t, next)
+	})
+}
+
+func TestSearchHitReacquireOriginalManifest(t *testing.T) {
+	mockey.PatchConvey("retained QN view after another manifest becomes ready", t, func() {
+		f := setupResourceTest(t, nil)
+		a := f.acquire(1, 1, 99)
+		f.await(t, 1)
+		get := func(r AcquireSegments) SegmentReadIdentity {
+			hs, err := f.manager.AcquireSealedSegmentHandles(t.Context(), r.Key, r.View, 0)
+			require.NoError(t, err)
+			require.Len(t, hs, 1)
+			id := SearchReadIdentity(hs[0])
+			hs[0].Release()
+			return id
+		}
+		first := get(a)
+		f.manifest.Store(2)
+		b := f.request(2, 1, 2)
+		b.View.Partitions[0].SegmentManifestVersions = []int64{2}
+		f.manager.Acquire(b)
+		f.await(t, 1)
+		require.Same(t, first.read, get(a).read)
+		require.NotSame(t, first.read, get(b).read)
+		f.drop(t, a)
+		_, err := f.manager.AcquireSealedSegmentHandles(t.Context(), a.Key, a.View, 0)
+		require.Error(t, err)
+		f.drop(t, b)
 	})
 }
