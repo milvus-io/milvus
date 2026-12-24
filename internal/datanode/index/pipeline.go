@@ -44,7 +44,7 @@ func (sched *TaskScheduler) pipelineLoop() {
 		defer close(planned)
 		for exec := range sched.downloadTasks {
 			d := download{exec: exec}
-			d.err = sched.runStep(exec.task, exec.task.PreExecute)
+			d.err = sched.runStep(exec, exec.task.PreExecute)
 			planned <- d
 		}
 	}(ready)
@@ -105,7 +105,7 @@ func (sched *TaskScheduler) pipelineLoop() {
 			go func() {
 				err := sched.executeTask(exec)
 				if err == nil {
-					err = sched.runStep(t, t.PostExecute)
+					err = sched.runStep(exec, t.PostExecute)
 				}
 				sched.finishTask(exec, err)
 				completed <- completion{kind: taskFinished}
@@ -120,7 +120,7 @@ func (sched *TaskScheduler) pipelineLoop() {
 			}
 			running++
 			go func() {
-				err := sched.runStep(t, func(ctx context.Context) error {
+				err := sched.runStep(d.exec, func(ctx context.Context) error {
 					return t.(PreparedTask).LoadData(ctx)
 				})
 				completed <- completion{kind: downloadFinished, download: &d, err: err}

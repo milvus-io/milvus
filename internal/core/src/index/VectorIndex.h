@@ -164,7 +164,12 @@ class VectorIndex : public IndexBase {
     }
 
     virtual void
-    Prepare(const Config& config) = 0;
+    Prepare(const Config& config, milvus::OpContext* op_context = nullptr) = 0;
+
+    virtual void
+    BuildWithContext(const Config& config, milvus::OpContext* op_context) {
+        Build(config);
+    }
 
     virtual bool
     TryReserveBuild(const Config& config) = 0;

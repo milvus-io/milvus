@@ -547,6 +547,20 @@ template <typename T>
 void
 VectorMemIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
                                     const Config& config) {
+    BuildWithDataset(dataset, config, nullptr);
+}
+
+template <typename T>
+void
+VectorMemIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
+                                    const Config& config,
+                                    milvus::OpContext* op_context) {
+    if (op_context != nullptr &&
+        op_context->cancellation_token.isCancellationRequested()) {
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "memory index build cancelled, build_id={}",
+                  op_context->build_id);
+    }
     knowhere::Json index_config;
     index_config.update(config);
 
@@ -559,8 +573,18 @@ VectorMemIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
     knowhere::TimeRecorder rc("BuildWithoutIds", 1);
     LOG_INFO("start build memory index with KNOWHERE, build_id: {}",
              config.value("build_id", "unknown"));
-    auto stat = index_.Build(
-        dataset, index_config, use_knowhere_build_pool_, build_options_);
+    auto stat = index_.Build(dataset,
+                             index_config,
+                             use_knowhere_build_pool_,
+                             build_options_,
+                             op_context);
+    if (stat == knowhere::Status::cancelled ||
+        (stat != knowhere::Status::success && op_context != nullptr &&
+         op_context->cancellation_token.isCancellationRequested())) {
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "memory index build cancelled, build_id={}",
+                  op_context != nullptr ? op_context->build_id : 0);
+    }
     if (stat != knowhere::Status::success)
         ThrowInfo(ErrorCode::IndexBuildError,
                   "failed to build index, {}",
@@ -581,7 +605,17 @@ VectorMemIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
 
 template <typename T>
 void
-VectorMemIndex<T>::Prepare(const Config& config) {
+VectorMemIndex<T>::Prepare(const Config& config,
+                           milvus::OpContext* op_context) {
+    auto check_cancel = [&]() {
+        if (op_context != nullptr &&
+            op_context->cancellation_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel,
+                      "memory index build cancelled, build_id={}",
+                      op_context->build_id);
+        }
+    };
+    check_cancel();
     LOG_INFO("start build memory index, build_id: {}",
              config.value("build_id", "unknown"));
     build_input_ = std::make_unique<PreparedVectorInput>();
@@ -607,10 +641,17 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             dim);
         knowhere::DataSet::TensorPtr tensor;
         auto read = storage::ReadFieldDataFromManifestInto(
-            *manifest, build_context_, rows, [&] {
+            *manifest,
+            build_context_,
+            rows,
+            [&] {
+                check_cancel();
                 tensor = knowhere::DataSet::AllocateTensor(rows * bytes);
                 return tensor.get();
-            });
+            },
+            op_context != nullptr ? op_context->cancellation_token
+                                  : folly::CancellationToken{});
+        check_cancel();
         if (read) {
             build_input_->dataset =
                 knowhere::GenDataSet(*read, dim, std::move(tensor));
@@ -657,6 +698,7 @@ VectorMemIndex<T>::Prepare(const Config& config) {
         offsets.push_back(0);
     }
     file_manager_->IterateRawData(config, [&](FieldDataPtr data) {
+        check_cancel();
         const auto count = data->get_num_rows();
         AssertInfo(count <= INT64_MAX - total_num_rows &&
                        data->get_valid_rows() <= count,
@@ -896,12 +938,19 @@ VectorMemIndex<T>::TryReserveBuild(const Config& config) {
 template <typename T>
 void
 VectorMemIndex<T>::Build(const Config& config) {
+    BuildWithContext(config, nullptr);
+}
+
+template <typename T>
+void
+VectorMemIndex<T>::BuildWithContext(const Config& config,
+                                    milvus::OpContext* op_context) {
     if (!build_input_) {
-        Prepare(config);
+        Prepare(config, op_context);
     }
     auto prepared = std::move(build_input_);
     if (prepared->dataset) {
-        BuildWithDataset(prepared->dataset, prepared->config);
+        BuildWithDataset(prepared->dataset, prepared->config, op_context);
     }
 }
 

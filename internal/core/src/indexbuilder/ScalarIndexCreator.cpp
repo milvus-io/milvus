@@ -109,6 +109,7 @@ ScalarIndexCreator::ScalarIndexCreator(
     Config& config,
     const storage::FileManagerContext& file_manager_context)
     : config_(config), dtype_(dtype) {
+    op_context_.build_id = file_manager_context.indexMeta.build_id;
     milvus::index::CreateIndexInfo index_info;
     if (config.contains(milvus::index::INDEX_TYPE)) {
         index_type_ = config.at(milvus::index::INDEX_TYPE).get<std::string>();
@@ -210,8 +211,10 @@ ScalarIndexCreator::Build(const milvus::DatasetPtr& dataset,
 
 void
 ScalarIndexCreator::Build() {
+    CheckCancellation();
     try {
         index_->Build(config_);
+        CheckCancellation();
     } catch (const SegcoreError& e) {
         if (e.get_error_code() == DataIsEmpty) {
             skip_empty_ = true;

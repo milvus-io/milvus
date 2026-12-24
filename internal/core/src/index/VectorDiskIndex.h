@@ -77,7 +77,12 @@ class VectorDiskAnnIndex : public VectorIndex {
     Build(const Config& config = {}) override;
 
     void
-    Prepare(const Config& config) override;
+    BuildWithContext(const Config& config,
+                     milvus::OpContext* op_context) override;
+
+    void
+    Prepare(const Config& config,
+            milvus::OpContext* op_context = nullptr) override;
 
     bool
     TryReserveBuild(const Config& config) override;

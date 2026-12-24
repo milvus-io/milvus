@@ -415,7 +415,17 @@ VectorDiskAnnIndex<T>::Upload(const Config& config) {
 
 template <typename T>
 void
-VectorDiskAnnIndex<T>::Prepare(const Config& config) {
+VectorDiskAnnIndex<T>::Prepare(const Config& config,
+                               milvus::OpContext* op_context) {
+    auto check_cancel = [&]() {
+        if (op_context != nullptr &&
+            op_context->cancellation_token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel,
+                      "disk index build cancelled, build_id={}",
+                      op_context->build_id);
+        }
+    };
+    check_cancel();
     LOG_INFO("start build disk index, build_id: {}",
              config.value("build_id", "unknown"));
 
@@ -477,10 +487,17 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
             dim);
         knowhere::DataSet::TensorPtr tensor;
         auto read = storage::ReadFieldDataFromManifestInto(
-            *manifest, build_context_, rows, [&] {
+            *manifest,
+            build_context_,
+            rows,
+            [&] {
+                check_cancel();
                 tensor = knowhere::DataSet::AllocateTensor(rows * bytes);
                 return tensor.get();
-            });
+            },
+            op_context != nullptr ? op_context->cancellation_token
+                                  : folly::CancellationToken{});
+        check_cancel();
         if (read) {
             build_input_->dataset =
                 knowhere::GenDataSet(*read, dim, std::move(tensor));
@@ -502,6 +519,7 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
     }
     auto cached_data =
         file_manager_->CacheRawDataToDisk<T>(config_with_emb_list);
+    check_cancel();
     if (config.contains(MIN_EFFECTIVE_ROWS_KEY) && cached_data.path.empty()) {
         below_min_effective_rows_ = true;
         file_manager_->RemoveRawDataFiles();
@@ -673,19 +691,47 @@ VectorDiskAnnIndex<T>::TryReserveBuild(const Config& config) {
 template <typename T>
 void
 VectorDiskAnnIndex<T>::Build(const Config& config) {
+    BuildWithContext(config, nullptr);
+}
+
+template <typename T>
+void
+VectorDiskAnnIndex<T>::BuildWithContext(const Config& config,
+                                        milvus::OpContext* op_context) {
     if (!build_input_) {
-        Prepare(config);
+        Prepare(config, op_context);
+    }
+    if (op_context != nullptr &&
+        op_context->cancellation_token.isCancellationRequested()) {
+        build_input_.reset();
+        CleanLocalData();
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "disk index build cancelled, build_id={}",
+                  op_context->build_id);
     }
     auto prepared = std::move(build_input_);
     if (!prepared->requires_build) {
         return;
     }
-    auto stat = index_.Build(
-        prepared->dataset, prepared->config, true, prepared->options);
-    if (stat != knowhere::Status::success)
+    auto stat = index_.Build(prepared->dataset,
+                             prepared->config,
+                             true,
+                             prepared->options,
+                             op_context);
+    if (stat == knowhere::Status::cancelled ||
+        (stat != knowhere::Status::success && op_context != nullptr &&
+         op_context->cancellation_token.isCancellationRequested())) {
+        CleanLocalData();
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "disk index build cancelled, build_id={}",
+                  op_context != nullptr ? op_context->build_id : 0);
+    }
+    if (stat != knowhere::Status::success) {
+        CleanLocalData();
         ThrowInfo(ErrorCode::IndexBuildError,
                   "failed to build disk index, {}",
                   KnowhereStatusString(stat));
+    }
 
     auto local_chunk_manager =
         storage::LocalChunkManagerSingleton::GetInstance().GetChunkManager();

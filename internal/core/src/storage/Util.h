@@ -375,10 +375,12 @@ GetFieldDatasFromStorageV2(
     MissingFieldPolicy missing_policy = MissingFieldPolicy::ReturnEmpty);
 
 std::optional<size_t>
-ReadFieldDataFromManifestInto(const std::string& manifest_path,
-                              const FileManagerContext& context,
-                              size_t expected_rows,
-                              const std::function<uint8_t*()>& allocate);
+ReadFieldDataFromManifestInto(
+    const std::string& manifest_path,
+    const FileManagerContext& context,
+    size_t expected_rows,
+    const std::function<uint8_t*()>& allocate,
+    const folly::CancellationToken& cancel_token = {});
 
 // Decode one batch while the caller fetches the next. Deliver in source
 // order on the caller thread and join pending work before returning.

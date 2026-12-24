@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <folly/futures/Future.h>
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/QueryResult.h"
@@ -37,6 +38,7 @@ VecIndexCreator::VecIndexCreator(
     Config& config,
     const storage::FileManagerContext& file_manager_context)
     : config_(config), data_type_(data_type) {
+    op_context_.build_id = file_manager_context.indexMeta.build_id;
     if (data_type == DataType::VECTOR_ARRAY) {
         // TODO(SpadeA): record dim in config as there's the dim cannot be inferred in
         // parquet due to the serialize method of vector array.
@@ -80,17 +82,44 @@ VecIndexCreator::Build(const milvus::DatasetPtr& dataset,
 
 void
 VecIndexCreator::Build() {
-    index_->Build(config_);
+    CheckCancellation();
+    try {
+        dynamic_cast<index::VectorIndex&>(*index_).BuildWithContext(
+            config_, GetOpContext());
+        CheckCancellation();
+    } catch (const folly::FutureCancellation&) {
+        CleanLocalData();
+        ThrowInfo(FollyCancel,
+                  "index build cancelled, build_id={}",
+                  op_context_.build_id);
+    } catch (...) {
+        CleanLocalData();
+        throw;
+    }
 }
 
 void
 VecIndexCreator::LoadData() {
-    dynamic_cast<index::VectorIndex&>(*index_).Prepare(config_);
+    CheckCancellation();
+    try {
+        dynamic_cast<index::VectorIndex&>(*index_).Prepare(config_,
+                                                           GetOpContext());
+        CheckCancellation();
+    } catch (const folly::FutureCancellation&) {
+        CleanLocalData();
+        ThrowInfo(FollyCancel,
+                  "index build cancelled, build_id={}",
+                  op_context_.build_id);
+    } catch (...) {
+        CleanLocalData();
+        throw;
+    }
     input_prepared_ = true;
 }
 
 bool
 VecIndexCreator::TryReserveBuild() {
+    CheckCancellation();
     return dynamic_cast<index::VectorIndex&>(*index_).TryReserveBuild(config_);
 }
 
