@@ -39,11 +39,13 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -314,7 +316,8 @@ func validateMaterializationOutputField(functionSchema *schemapb.FunctionSchema,
 }
 
 func (t *bumpSchemaVersionCompactionTask) openRecordReader(segment *datapb.CompactionSegmentBinlogs, schema *schemapb.CollectionSchema) (storage.RecordReader, map[int64]struct{}, error) {
-	reader, existingFields, err := newCompactionSegmentRecordReader(t.ctx, segment, schema, t.compactionParams.StorageConfig,
+	readCtx := withSpecialClusterGroupID(t.ctx, t.plan.GetSpecialClusterGroupId())
+	reader, existingFields, err := newCompactionSegmentRecordReader(readCtx, segment, schema, t.compactionParams.StorageConfig,
 		storage.WithBufferSize(taskcost.NewBudget(compactionReadBasis(t.plan)).ReadBatchBytes(1)),
 		storage.WithCollectionID(segment.GetCollectionID()),
 		storage.WithVersion(segment.GetStorageVersion()),
@@ -624,16 +627,19 @@ func (t *bumpSchemaVersionCompactionTask) runSchemaVersionBumpOnly() *datapb.Com
 		State:  datapb.CompactionTaskState_completed,
 		Segments: []*datapb.CompactionSegment{
 			{
-				SegmentID:           segment.GetSegmentID(),
-				NumOfRows:           t.plan.GetTotalRows(),
-				InsertLogs:          segment.GetFieldBinlogs(),
-				Field2StatslogPaths: segment.GetField2StatslogPaths(),
-				Deltalogs:           segment.GetDeltalogs(),
-				Channel:             segment.GetInsertChannel(),
-				StorageVersion:      segment.GetStorageVersion(),
-				Manifest:            segment.GetManifest(),
-				BaseManifest:        segment.GetManifest(),
-				ExpirQuantiles:      segment.GetExpirQuantiles(),
+				SegmentID:              segment.GetSegmentID(),
+				ClusterGroupId:         segment.GetClusterGroupId(),
+				VectorClusterLogs:      segment.GetVectorClusterLogs(),
+				ClusterSnapshotVersion: segment.GetClusterSnapshotVersion(),
+				NumOfRows:              t.plan.GetTotalRows(),
+				InsertLogs:             segment.GetFieldBinlogs(),
+				Field2StatslogPaths:    segment.GetField2StatslogPaths(),
+				Deltalogs:              segment.GetDeltalogs(),
+				Channel:                segment.GetInsertChannel(),
+				StorageVersion:         segment.GetStorageVersion(),
+				Manifest:               segment.GetManifest(),
+				BaseManifest:           segment.GetManifest(),
+				ExpirQuantiles:         segment.GetExpirQuantiles(),
 				// Schema-version-bump-only path doesn't rewrite data —
 				// the receiver Clones oldSegment and only updates
 				// SchemaVersion/Binlogs/StorageVersion/ManifestPath, so
@@ -679,14 +685,29 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	if err := t.initLOBCompactionContext(t.ctx); err != nil {
 		return nil, err
 	}
+	if clusterutil.HasClusterOwnership(segment) && clustering.ResolveExistingClusteringKeyField(t.plan.GetSchema()) == nil {
+		cloned := proto.Clone(segment).(*datapb.CompactionSegmentBinlogs)
+		cloned.ClusterGroupId = 0
+		cloned.VectorClusterLogs = nil
+		cloned.ClusterSnapshotVersion = 0
+		segment = cloned
+	}
+	var deltaTracker *compactionL2DeleteDeltaTracker
+	if preMaterializeFilter && clusterutil.HasClusterOwnership(segment) {
+		deltaTracker, err = newCompactionL2DeleteDeltaTracker(t.plan, collectionID, segment.GetPartitionID())
+		if err != nil {
+			return nil, err
+		}
+	}
 	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(segment.GetManifest())
 	if err != nil {
 		return nil, err
 	}
+	readCtx := withSpecialClusterGroupID(t.ctx, t.plan.GetSpecialClusterGroupId())
 	var reader storage.RecordReader
 	if len(textDecodeConfigs) > 0 {
 		reader, err = storage.NewTextDecodedManifestRecordReader(
-			t.ctx,
+			readCtx,
 			segment.GetManifest(),
 			compactionReadSchema(t.plan.GetSchema(), existingFields),
 			textDecodeConfigs,
@@ -696,8 +717,9 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 			storage.WithVersion(segment.GetStorageVersion()),
 			storage.WithStorageConfig(t.compactionParams.StorageConfig),
 		)
+		reader, err = attachCompactionClusterRows(readCtx, segment, t.plan.GetSchema(), reader, err, []storage.RwOption{storage.WithDownloader(t.chunkManager.MultiRead), storage.WithStorageConfig(t.compactionParams.StorageConfig)})
 	} else {
-		reader, _, err = newCompactionSegmentRecordReaderWithFields(t.ctx, segment, t.plan.GetSchema(), t.compactionParams.StorageConfig, existingFields,
+		reader, _, err = newCompactionSegmentRecordReaderWithFields(readCtx, segment, t.plan.GetSchema(), t.compactionParams.StorageConfig, existingFields,
 			storage.WithBufferSize(readBytes),
 			storage.WithCollectionID(collectionID),
 			storage.WithVersion(segment.GetStorageVersion()),
@@ -748,6 +770,9 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		// tell the writer to write them via the physical binary schema unchanged.
 		writerOpts = append(writerOpts, storage.WithTextRefsAsBinary())
 	}
+	if hasNormalVectorClusterOwnership(t.plan.GetSchema(), segment, t.plan.GetSpecialClusterGroupId()) {
+		writerOpts = append(writerOpts, storage.WithVectorClusterRows())
+	}
 	writer, err := storage.NewBinlogRecordWriter(t.ctx,
 		collectionID,
 		segment.GetPartitionID(),
@@ -785,6 +810,22 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 			selection, err = selectFullRewriteRecord(record, pkField, entityFilter, ttlFieldID, sourceHasTTLField)
 			if err != nil {
 				return nil, err
+			}
+			if deltaTracker != nil && selection != nil {
+				cursor := 0
+				for _, rng := range selection.ranges {
+					for ; cursor < rng.start; cursor++ {
+						if err := deltaTracker.RecordFilteredRow(segment, record, cursor); err != nil {
+							return nil, err
+						}
+					}
+					cursor = rng.end
+				}
+				for ; cursor < record.Len(); cursor++ {
+					if err := deltaTracker.RecordFilteredRow(segment, record, cursor); err != nil {
+						return nil, err
+					}
+				}
 			}
 			if selection != nil && selection.Len() == 0 {
 				continue
@@ -866,15 +907,27 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		return nil, err
 	}
 
+	clusterStats := storage.GetWriterVectorClusterLogs(writer)
+	clusterGroupID := clusterStats.GetGroupID()
+	var clusterSnapVer int64
+	if clusterStats != nil {
+		clusterSnapVer = segment.GetClusterSnapshotVersion()
+	} else if clusterutil.HasClusterOwnership(segment) {
+		clusterGroupID = segment.GetClusterGroupId()
+		clusterSnapVer = segment.GetClusterSnapshotVersion()
+	}
 	resultSegment := &datapb.CompactionSegment{
-		SegmentID:      newSegmentID,
-		NumOfRows:      writtenRows,
-		InsertLogs:     sortedInsertLogs,
-		Channel:        segment.GetInsertChannel(),
-		StorageVersion: segment.GetStorageVersion(),
-		Manifest:       manifestPath,
-		ExpirQuantiles: expirQuantiles,
-		IsSorted:       segment.GetIsSorted(),
+		ClusterGroupId:         clusterGroupID,
+		VectorClusterLogs:      clusterStats.GetStatsLogs(),
+		ClusterSnapshotVersion: clusterSnapVer,
+		SegmentID:              newSegmentID,
+		NumOfRows:              writtenRows,
+		InsertLogs:             sortedInsertLogs,
+		Channel:                segment.GetInsertChannel(),
+		StorageVersion:         segment.GetStorageVersion(),
+		Manifest:               manifestPath,
+		ExpirQuantiles:         expirQuantiles,
+		IsSorted:               segment.GetIsSorted(),
 		// Stats: insert aggregates from the freshly emitted insert logs,
 		// stats footprint from the writer's tracked counter. V3 writers
 		// leave statsLog/bm25StatsLogs nil because stats live in the
@@ -897,12 +950,24 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}
 	}
 
-	return &datapb.CompactionPlanResult{
+	planResult := &datapb.CompactionPlanResult{
 		PlanID:   t.plan.GetPlanID(),
 		State:    datapb.CompactionTaskState_completed,
 		Segments: []*datapb.CompactionSegment{resultSegment},
 		Type:     t.plan.GetType(),
-	}, nil
+	}
+	if deltaTracker != nil {
+		if err := deltaTracker.FinalizeWithChunkManager(
+			t.ctx,
+			t.chunkManager,
+			alloc,
+			t.compactionParams.StorageConfig.GetRootPath(),
+			planResult,
+		); err != nil {
+			return nil, err
+		}
+	}
+	return planResult, nil
 }
 
 // initLOBCompactionContext prepares LOB handling for the full-rewrite path. A
@@ -1450,12 +1515,22 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		}
 	}
 
+	var clusterGroupID, clusterSnapVer int64
+	var clusterStatsLogs []*datapb.FieldBinlog
+	if clusterutil.HasClusterOwnership(segment) && clustering.ResolveExistingClusteringKeyField(t.plan.GetSchema()) != nil {
+		clusterGroupID = segment.GetClusterGroupId()
+		clusterStatsLogs = segment.GetVectorClusterLogs()
+		clusterSnapVer = segment.GetClusterSnapshotVersion()
+	}
 	ret := &datapb.CompactionPlanResult{
 		PlanID: t.plan.GetPlanID(),
 		State:  datapb.CompactionTaskState_completed,
 		Segments: []*datapb.CompactionSegment{
 			{
 				SegmentID:                 segmentID,
+				ClusterGroupId:            clusterGroupID,
+				VectorClusterLogs:         clusterStatsLogs,
+				ClusterSnapshotVersion:    clusterSnapVer,
 				NumOfRows:                 totalRows,
 				InsertLogs:                newInsertLogs,
 				Channel:                   segment.GetInsertChannel(),

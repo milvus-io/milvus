@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -341,6 +342,18 @@ func (t *clusteringCompactionTask) init() error {
 	t.clusteringKeyField = clusteringKeyField
 	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
 	t.isVectorClusteringKey = typeutil.IsVectorType(t.clusteringKeyField.DataType)
+	switch t.clusteringKeyField.GetDataType() {
+	case schemapb.DataType_Bool, schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
+		return merr.WrapErrIllegalCompactionPlanMsg("clustering key type %s in plan %d must use ClusterShuffleCompaction", t.clusteringKeyField.GetDataType(), t.plan.GetPlanID())
+	}
+	if (t.isVectorClusteringKey && t.clusteringKeyField.GetNullable()) || t.plan.GetRouteSnapshot() != nil || t.plan.GetSpecialClusterGroupId() > 0 {
+		return merr.WrapErrIllegalCompactionPlanMsg("cluster index plan %d must use ClusterShuffleCompaction", t.plan.GetPlanID())
+	}
+	for _, seg := range t.plan.GetSegmentBinlogs() {
+		if clusterutil.HasClusterOwnership(seg) {
+			return merr.WrapErrIllegalCompactionPlanMsg("cluster-owned L2 segment %d in plan %d must use ClusterShuffleCompaction", seg.GetSegmentID(), t.plan.GetPlanID())
+		}
+	}
 	t.currentTime = time.Now()
 	t.readBasis = compactionReadBasis(t.plan)
 
