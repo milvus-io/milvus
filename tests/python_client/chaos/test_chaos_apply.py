@@ -138,7 +138,7 @@ class TestChaosApply:
         if connections.has_connection("default") is False:
             raise Exception("no connections")
 
-    def teardown(self):
+    def teardown_method(self):
         for chaos_config in getattr(self, "chaos_configs", [getattr(self, "chaos_config", {})]):
             if not chaos_config:
                 continue
@@ -148,8 +148,9 @@ class TestChaosApply:
                 version=constants.CHAOS_VERSION,
                 namespace=constants.CHAOS_NAMESPACE,
             )
-            meta_name = chaos_config.get("metadata", None).get("name", None)
-            chaos_res.delete(meta_name, raise_ex=False)
+            meta_name = chaos_config.get("metadata", {}).get("name", None)
+            if meta_name:
+                chaos_res.delete(meta_name, raise_ex=False)
         sleep(2)
 
     def test_chaos_apply(
