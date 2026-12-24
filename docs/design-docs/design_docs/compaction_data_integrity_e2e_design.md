@@ -362,9 +362,10 @@ Internally, DataCoord exposes a more detailed import state machine, while the le
 `ImportCompleted` does not expose segment IDs, lineage, or QueryCoord serving adoption, so it is necessary but insufficient and must be combined with the common segment and serving checkpoint.
 
 The Bulk Import workload requires sorting. Before requesting manual Mix,
-each round must expose new input segments and a sorted active frontier.
-An imported segment may first appear already sorted. When its source is
-visible but retired, follow `compaction_from` to a sorted active descendant.
+each round must expose new inputs. An imported segment may first appear
+already sorted. When a source is visible but retired, follow `compaction_from`
+to its active descendants. All active outputs of this round's imports must
+be sorted. Unrelated outputs of earlier Mix jobs use the common PK policy.
 The later round check still requires an attributable compaction transition.
 A ready PK index alone cannot satisfy the import sorting check.
 
