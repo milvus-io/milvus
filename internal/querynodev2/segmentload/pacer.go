@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -219,7 +220,6 @@ func (p *segmentLoadPacer) checkInflight(candidate inflightLoads, weight, totalM
 	if w.mode == "observe" && !*shadowRefused && candidate.gpuLoads <= 1 && candidate.carry == 0 &&
 		candidate.bytes > w.target && candidate.bytes <= limit {
 		*shadowRefused = true
-		w.interval.wouldBlock++
 		w.interval.refused = true
 	}
 	// A busy GPU must not reset an oversized plan's consecutive drain requests.
@@ -409,6 +409,12 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	}
 	committed := false
 	shadowRefused := false
+	// Report once after unlocking, even if the sampler resets the window.
+	defer func() {
+		if shadowRefused {
+			metrics.QueryNodeLoadInflightEvents.WithLabelValues(paramtable.GetStringNodeID(), "would_block").Inc()
+		}
+	}()
 	if tieredEvictionEnabled {
 		// Only the cache request needs a provisional charge. Non-tiered loads
 		// sample capacity and commit both counters in one critical section.

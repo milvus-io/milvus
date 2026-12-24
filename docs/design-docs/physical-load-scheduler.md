@@ -318,8 +318,8 @@ per QueryNode, both labeled by `node_id`.
 * `milvus_querynode_load_inflight_events_total` counts adjustments
   (`event="increase"` or `decrease`), unavailable or slow samples (`missed`)
   and additional byte refusals predicted in `observe` (`would_block`).
-  The two checks of one tiered attempt count at most once. Retries are
-  separate attempts.
+  Each admission attempt reports at most one prediction when it returns,
+  even if tiered eviction requires two checks. Retries are separate attempts.
 
 ## Shared added-byte admission
 
@@ -391,7 +391,11 @@ with queue length.
 
 #### Adjusting the limit
 
-The controller waits at least five seconds between adjustments.
+The controller waits at least five seconds between adjustments. Both ways
+of increasing W require unmet byte demand. An actual byte refusal or a
+predicted extra refusal in `observe` signals demand. While dispatch pauses
+for an oversized load, its size check keeps demand visible if the load fits
+M but exceeds W. This check does not increment the refusal counter.
 
 * **Decrease** after three consecutive samples with utilization at least 85%,
   queue age at least 150 ms and at least two positive charges overlapping
@@ -399,15 +403,12 @@ The controller waits at least five seconds between adjustments.
   Set W to 75% of `min(W, P)`, rounded down in bytes, with a floor of
   `min(M, 32 MiB)`. Using P lets a small workload respond even when M is large.
 * **Increase** after at least 20 consecutive samples with utilization below
-  70% and queue age below 5 ms, if a byte refusal occurred and usage peaked
-  at 80% of W or higher. Add `max(16 MiB, M / 64)`, capped at M. Predicted
-  extra byte refusals count in `observe`.
+  70% and queue age below 5 ms, if demand went unmet and usage peaked
+  at 80% of W or higher. Add `max(16 MiB, M / 64)`, capped at M.
 * **Probe** when two loads cannot fit together and usage stays below 80%.
   Six consecutive, non-overlapping healthy windows with unmet byte demand
   allow the same increase after about 30 seconds. A window without demand
-  resets this count. While dispatch pauses for an oversized load, its size
-  check keeps demand visible if the load fits M but exceeds W. This check
-  does not increment the refusal counter.
+  resets this count.
 
 A failed snapshot, unavailable capacity or sample taking over 250 ms resets
 the consecutive sample counts. A gap over 375 ms also discards the interval.

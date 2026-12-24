@@ -74,7 +74,9 @@ func TestDynamicInflightAdmission(t *testing.T) {
 				if mode == "observe" {
 					require.NoError(t, err)
 					next.admission.Release()
-					p.sampleInflight(mode, inflightRatio(), p.window.ceiling)
+					// A mode change before the next sample must not lose this attempt.
+					require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.LoadDynamicInflightMode.Key, "disabled"))
+					p.currentLimit(1000, inflightRatio())
 					require.Equal(t, before+1, testutil.ToFloat64(counter))
 					require.Zero(t, hint.LimitBytes)
 				} else {
@@ -159,10 +161,12 @@ func TestInflightShrinkDuringCacheReservation(t *testing.T) {
 			}).Build().UnPatch()
 			first, err := admitInflight(t.Context(), l, 32<<20)
 			require.NoError(t, err)
+			counter := metrics.QueryNodeLoadInflightEvents.WithLabelValues(paramtable.GetStringNodeID(), "would_block")
+			before := testutil.ToFloat64(counter)
 			second, err := admitInflight(t.Context(), l, 32<<20)
 			if mode == "observe" {
 				require.NoError(t, err)
-				require.Equal(t, 1, p.window.interval.wouldBlock)
+				require.Equal(t, before+1, testutil.ToFloat64(counter))
 				second.admission.Release()
 			} else {
 				require.ErrorIs(t, err, errInflightLimit)

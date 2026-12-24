@@ -31,7 +31,6 @@ type inflightInterval struct {
 	peak       uint64
 	overlapped bool // At least two positive charges at the same time.
 	refused    bool // Byte pressure only.
-	wouldBlock int  // Additional refusals under the observation window.
 }
 
 type inflightWindow struct {

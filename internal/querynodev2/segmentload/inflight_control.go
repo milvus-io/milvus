@@ -147,9 +147,6 @@ func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCe
 	case target > before:
 		metrics.QueryNodeLoadInflightEvents.WithLabelValues(id, "increase").Inc()
 	}
-	if activity.wouldBlock > 0 {
-		metrics.QueryNodeLoadInflightEvents.WithLabelValues(id, "would_block").Add(float64(activity.wouldBlock))
-	}
 	if mode == "enforce" && previous != 0 && limit > previous {
 		return scheduler.InflightHint{CheckBytes: true, CheckGPU: gpuFree, LimitBytes: limit, UsedBytes: used}
 	}
