@@ -73,7 +73,7 @@ def test_no_base_does_not_reduce_coverage(monkeypatch):
     assert runner["auto_tier"]() == "related"
 
 
-@pytest.mark.parametrize("tier,count", [("basic", 17), ("related", 52), ("full", 56)])
+@pytest.mark.parametrize("tier,count", [("basic", 17), ("related", 53), ("full", 57)])
 def test_inventory(tier, count):
     names = runner["INVENTORY"].read_text().splitlines()
     suites = {"Basic"}

@@ -3,7 +3,7 @@
 `TestPKLookupBasic` checks the publication boundary for an unsorted Storage V3
 segment. It uses a subprocess MiniCluster with one shard and a
 fresh collection for each case. The dispatch cases use unique INT64 keys. The
-read cases also cover VARCHAR. The package has 56 leaf cases. Worker crash cases start a second
+read cases also cover VARCHAR. The package has 57 leaf cases. Worker crash cases start a second
 DataNode so the cluster can dispatch a replacement build.
 
 | Case | Rows | Result held at the DataNode | Expected while held |
@@ -203,7 +203,10 @@ same-segment comparison.
   materialization before and after lookup publication. Capture the published
   manifest entry, index digests and stats before adding BM25 in lookup-first mode.
   In function-first mode, finish the sparse index while the PK result is held.
-  Decode the BM25 stats and check document and token counts. Verify that PK
+  Decode BM25 stats and check document and token counts as well as
+  per-term IDF. The one-token corpus makes BM25 scores equal to IDF.
+  Check scores and returned tokens for rare and common terms.
+  `TestBM25StatsIntegrity` rejects header-only stats and swapped frequencies. Verify that PK
   publication preserves the sparse files, index and stats. Verify the live
   PK reader and filtered BM25 hits and misses before and after reload.
   After dropping the function, check the rewritten segment for stale references
@@ -245,7 +248,7 @@ for reader and field transitions, `TestPKLookupRecovery` for worker faults,
 `TestPKLookupPipeline` for compaction, stats and BM25, and
 `TestPKLookupRestart` for restart and replay cases.
 
-`testdata/required_cases.v1.txt` lists the 56 required leaf tests by full Go
+`testdata/required_cases.v1.txt` lists the 57 required leaf tests by full Go
 name. The Make targets check gotestsum JSON run and pass events against the
 selected leaves and their parents. The check rejects
 missing, skipped, duplicate or unexpected cases. The list is independent of
@@ -285,9 +288,9 @@ fixture.
 make integration-test-failpoint
 # Basic, 17 leaves
 make integration-test-pklookup MILVUS_PK_LOOKUP_SUITE=basic
-# Related, 52 leaves including recovery
+# Related, 53 leaves including recovery
 make integration-test-pklookup MILVUS_PK_LOOKUP_SUITE=related
-# Full regression including recovery and process restarts, 56 leaves
+# Full regression including recovery and process restarts, 57 leaves
 make integration-test-pklookup MILVUS_PK_LOOKUP_SUITE=full
 # Direct local debugging, all suites without the CI inventory check
 bash scripts/run_intergration_test.sh --package ./pklookup

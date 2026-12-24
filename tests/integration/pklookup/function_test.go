@@ -19,6 +19,7 @@ package pklookup
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
@@ -133,19 +135,38 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 				s.Require().Equal(digest, data.dataDigests[file])
 			}
 			checkBM25Search := func() {
-				for _, term := range []string{"green", "red"} {
-					req := integration.ConstructSearchRequestWithConsistencyLevel("", table.name, "pk == 4095", "sparse", schemapb.DataType_SparseFloatVector, []string{"token"}, "BM25", map[string]any{}, 1, 8, 5, -1, false, commonpb.ConsistencyLevel_Strong)
-					ph, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_VarChar, Values: [][]byte{[]byte(term)}}}})
+				for _, probe := range []struct {
+					term   string
+					id, df int64
+				}{
+					{"green", 4095, 1},
+					{"red", 4095, 0}, // no match
+					{"red", 4094, int64(r.rows) - 1},
+				} {
+					req := integration.ConstructSearchRequestWithConsistencyLevel("", table.name, r.predicate(probe.id), "sparse", schemapb.DataType_SparseFloatVector, []string{"token"}, "BM25", map[string]any{}, 1, 8, 5, -1, false, commonpb.ConsistencyLevel_Strong)
+					ph, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_VarChar, Values: [][]byte{[]byte(probe.term)}}}})
 					s.Require().NoError(err)
 					req.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: ph}
 					result, err := c.Search(ctx, req)
 					s.Require().NoError(merr.CheckRPCCall(result, err))
-					keys := result.GetResults().GetIds().GetIntId().GetData()
-					if term == "green" {
-						s.Require().Equal([]int64{4095}, keys)
-					} else {
+					out := result.GetResults()
+					s.Require().NotNil(out)
+					keys := out.GetIds().GetIntId().GetData()
+					if probe.df == 0 {
+						s.Require().Equal([]int64{0}, out.GetTopks())
 						s.Require().Empty(keys)
+						s.Require().Empty(out.GetScores())
+						continue
 					}
+					s.Require().Equal([]int64{1}, out.GetTopks())
+					s.Require().Equal([]int64{probe.id}, keys)
+					s.Require().Len(out.GetFieldsData(), 1)
+					token := out.GetFieldsData()[0]
+					s.Require().Equal("token", token.GetFieldName())
+					s.Require().Equal([]int64{probe.id * 101}, token.GetScalars().GetLongData().GetData())
+					// One token per document and query, so TF=1 and DL=avgDL.
+					s.Require().Len(out.GetScores(), 1)
+					s.Require().InDelta(colorIDF(int64(r.rows), probe.df), out.GetScores()[0], 1e-6, probe.term)
 				}
 			}
 			// Reload can repair a stale binding. Check the published revision and the
@@ -219,18 +240,53 @@ func (s *pipelineSuite) verifyBM25(ctx context.Context, data physicalData, field
 	s.Require().Contains(data.stats, key)
 	stat := data.stats[key]
 	s.Require().NotEmpty(stat.files)
-	var documents, tokens int64
+	stats := storage.NewBM25Stats()
 	for file := range stat.files {
 		blob, err := s.Cluster.ChunkManager.Read(ctx, file)
 		s.Require().NoError(err, file)
-		stats := storage.NewBM25Stats()
+		// Deserialize accumulates counts across the segment's files.
 		s.Require().NoError(stats.Deserialize(blob), file)
-		documents += stats.NumRow()
-		tokens += stats.NumToken()
 	}
-	// Each color is exactly one token, either "red" or "green".
-	s.Require().EqualValues(rows, documents)
-	s.Require().EqualValues(rows, tokens)
+	s.Require().NoError(checkColorStats(stats, int64(rows)))
+}
+
+func colorIDF(rows, df int64) float64 {
+	return math.Log1p((float64(rows-df) + 0.5) / (float64(df) + 0.5))
+}
+
+// The reversed fixture contains one green row and all remaining rows are red.
+// Check the per-term document frequencies independently of the aggregate header.
+func checkColorStats(stats *storage.BM25Stats, rows int64) error {
+	if stats.NumRow() != rows || stats.NumToken() != rows {
+		return fmt.Errorf("expected %d color documents and tokens, got %d and %d", rows, stats.NumRow(), stats.NumToken())
+	}
+	for term, df := range map[string]int64{"green": 1, "red": rows - 1} {
+		tf := make([]byte, 8)
+		typeutil.SparseFloatRowSetAt(tf, 0, typeutil.HashString2LessUint32(term), 1)
+		got := typeutil.SparseFloatRowValueAt(stats.BuildIDF(tf), 0)
+		want := colorIDF(rows, df)
+		if math.IsNaN(float64(got)) || math.Abs(float64(got)-want) > 1e-6 {
+			return fmt.Errorf("BM25 %s DF=%d expected IDF=%g, got %g", term, df, want, got)
+		}
+	}
+	return nil
+}
+
+func (s *pipelineSuite) TestBM25StatsIntegrity() {
+	red := map[uint32]float32{typeutil.HashString2LessUint32("red"): 1}
+	green := map[uint32]float32{typeutil.HashString2LessUint32("green"): 1}
+	original := storage.NewBM25Stats()
+	original.Append(red, red, green)
+	s.Require().NoError(checkColorStats(original, 3))
+	blob, err := original.Serialize()
+	s.Require().NoError(err)
+	// Keep the version and both int64 counts but remove the entire DF table.
+	header, err := storage.NewBM25StatsWithBytes(blob[:4+8+8])
+	s.Require().NoError(err)
+	s.Require().ErrorContains(checkColorStats(header, 3), "DF=")
+	swapped := storage.NewBM25Stats()
+	swapped.Append(red, green, green)
+	s.Require().ErrorContains(checkColorStats(swapped, 3), "DF=")
 }
 
 func hasColumn(data physicalData, id int64) bool {
