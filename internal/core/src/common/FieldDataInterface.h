@@ -31,6 +31,7 @@
 #include "arrow/api.h"
 #include "arrow/array/array_binary.h"
 #include "arrow/chunked_array.h"
+#include "bitset/detail/element_wise.h"
 #include "common/FieldMeta.h"
 #include "common/Utils.h"
 #include "common/VectorTrait.h"
@@ -383,7 +384,17 @@ class FieldDataImpl : public FieldDataBase {
         valid_data_ = std::move(valid_data);
         Assert(data_.size() % dim == 0);
         num_rows_ = data_.size() / dim;
+        AssertInfo(valid_data_.size() >= static_cast<size_t>(num_rows_ + 7) / 8,
+                   "valid_data holds {} bytes, {} rows need {}",
+                   valid_data_.size(),
+                   num_rows_,
+                   (num_rows_ + 7) / 8);
         length_ = num_rows_;
+        null_count_ =
+            num_rows_ -
+            static_cast<int64_t>(
+                bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_count(
+                    valid_data_.data(), 0, num_rows_));
     }
 
     void
@@ -552,17 +563,76 @@ class FieldDataImpl : public FieldDataBase {
     }
 
  protected:
+    // Writes the validity of rows [length_, length_ + element_count), read
+    // from bits [offset, offset + element_count) of `valid_data`, and counts
+    // their nulls. A null `valid_data` marks every row valid. Callers hold
+    // tell_mutex_, have sized valid_data_, and advance length_ afterwards.
+    void
+    AppendValidity(const uint8_t* valid_data,
+                   ssize_t offset,
+                   ssize_t element_count) {
+        AssertInfo(nullable_, "validity is only kept for nullable field data");
+        using Policy = bitset::detail::ElementWiseBitsetPolicy<uint8_t>;
+        if (valid_data == nullptr) {
+            Policy::op_fill(valid_data_.data(), length_, element_count, true);
+            return;
+        }
+        Policy::op_copy(
+            valid_data, offset, valid_data_.data(), length_, element_count);
+        null_count_ +=
+            element_count - static_cast<int64_t>(Policy::op_count(
+                                valid_data_.data(), length_, element_count));
+    }
+
+    // Records the nulls of `array`, whose rows are appended at [length_,
+    // length_ + array.length()): nullable data stores its validity, and
+    // non-nullable data only counts them. Callers hold tell_mutex_, have
+    // sized the field, and advance length_ afterwards.
+    void
+    AppendArrowValidity(const arrow::Array& array) {
+        if (nullable_) {
+            AppendValidity(
+                array.null_bitmap_data(), array.offset(), array.length());
+        } else {
+            null_count_ += array.null_count();
+        }
+    }
+
+    // Rows that vector field data holds in data_: nullable vector data
+    // stores only its valid rows, non-nullable vector data stores every row.
+    // For nullable data this is also where the next valid row is written.
+    // Callers hold tell_mutex_, shared or exclusive.
+    int64_t
+    StoredVectorRowsLocked() const {
+        return nullable_ ? static_cast<int64_t>(length_) - null_count_
+                         : static_cast<int64_t>(length_);
+    }
+
     FixedVector<Type> data_{};
     FixedVector<uint8_t> valid_data_{};
     // number of elements data_ can hold
     int64_t num_rows_;
-    size_t valid_count_{0};
     mutable std::shared_mutex num_rows_mutex_;
+    // Guarded by tell_mutex_. Nullable data: the unset validity bits in [0,
+    // length_); scalar fills add to it only in AppendValidity, and vector
+    // fills in the same step as they advance length_. Nullable vector data
+    // stores only its valid rows, so length_ - null_count_ is their count
+    // and the offset in data_ of the next one (StoredVectorRowsLocked).
+    // Non-nullable data keeps no validity: the sum of null_count() over the
+    // Arrow arrays it was filled from, the only trace of nulls in input that
+    // cannot hold them (the FM index build rejects such input). Fills from
+    // raw pointers add nothing.
     int64_t null_count_{0};
     // number of actual elements in data_
     size_t length_{};
     mutable std::shared_mutex tell_mutex_;
     const ssize_t dim_;
+
+ private:
+    // Appends the rows of a non-empty `array`. Nullable branches pass its
+    // validity to the 4-argument FillFieldData.
+    void
+    AppendArrowValues(const std::shared_ptr<arrow::Array>& array);
 };
 
 class FieldDataStringImpl : public FieldDataImpl<std::string, true> {
@@ -632,7 +702,6 @@ class FieldDataStringImpl : public FieldDataImpl<std::string, true> {
         }
 
         std::lock_guard lck(tell_mutex_);
-        null_count_ += array->null_count();
         if (length_ + n > get_num_rows()) {
             resize_field_data(length_ + n);
         }
@@ -640,17 +709,7 @@ class FieldDataStringImpl : public FieldDataImpl<std::string, true> {
         for (int64_t i = 0; i < n; ++i) {
             data_[length_ + i] = std::string(array->GetView(i));
         }
-        if (IsNullable()) {
-            auto valid_data = array->null_bitmap_data();
-            if (valid_data != nullptr) {
-                bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
-                    valid_data,
-                    array->offset(),
-                    valid_data_.data(),
-                    length_,
-                    n);
-            }
-        }
+        AppendArrowValidity(*array);
         length_ += n;
     }
 
@@ -662,7 +721,6 @@ class FieldDataStringImpl : public FieldDataImpl<std::string, true> {
         }
 
         std::lock_guard lck(tell_mutex_);
-        null_count_ += array->null_count();
         if (length_ + n > get_num_rows()) {
             resize_field_data(length_ + n);
         }
@@ -670,17 +728,7 @@ class FieldDataStringImpl : public FieldDataImpl<std::string, true> {
         for (int64_t i = 0; i < n; ++i) {
             data_[length_ + i] = std::string(array->GetView(i));
         }
-        if (IsNullable()) {
-            auto valid_data = array->null_bitmap_data();
-            if (valid_data != nullptr) {
-                bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
-                    valid_data,
-                    array->offset(),
-                    valid_data_.data(),
-                    length_,
-                    n);
-            }
-        }
+        AppendArrowValidity(*array);
         length_ += n;
     }
 };
@@ -737,7 +785,6 @@ class FieldDataGeometryImpl : public FieldDataImpl<std::string, true> {
         if (n == 0) {
             return;
         }
-        null_count_ = array->null_count();
 
         std::lock_guard lck(tell_mutex_);
         if (length_ + n > get_num_rows()) {
@@ -752,17 +799,7 @@ class FieldDataGeometryImpl : public FieldDataImpl<std::string, true> {
             data_[length_ + i] = geometry.value();
             i++;
         }
-        if (IsNullable()) {
-            auto valid_data = array->null_bitmap_data();
-            if (valid_data != nullptr) {
-                bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
-                    valid_data,
-                    array->offset(),
-                    valid_data_.data(),
-                    length_,
-                    n);
-            }
-        }
+        AppendArrowValidity(*array);
         length_ += n;
     }
 };
@@ -837,7 +874,6 @@ class FieldDataJsonImpl : public FieldDataImpl<Json, true> {
         if (n == 0) {
             return;
         }
-        null_count_ = array->null_count();
 
         std::lock_guard lck(tell_mutex_);
         if (length_ + n > get_num_rows()) {
@@ -852,17 +888,7 @@ class FieldDataJsonImpl : public FieldDataImpl<Json, true> {
             }
             data_[length_ + i++] = Json(simdjson::padded_string(json.value()));
         }
-        if (IsNullable()) {
-            auto valid_data = array->null_bitmap_data();
-            if (valid_data != nullptr) {
-                bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
-                    valid_data,
-                    array->offset(),
-                    valid_data_.data(),
-                    length_,
-                    n);
-            }
-        }
+        AppendArrowValidity(*array);
         length_ += n;
     }
 
@@ -876,6 +902,9 @@ class FieldDataJsonImpl : public FieldDataImpl<Json, true> {
 
         for (size_t i = 0; i < json.size(); ++i) {
             data_[length_ + i] = json[i];
+        }
+        if (IsNullable()) {
+            AppendValidity(nullptr, 0, json.size());
         }
         length_ += json.size();
     }
@@ -957,8 +986,9 @@ class FieldDataVectorArrayImpl : public FieldDataImpl<VectorArray, true> {
         }
 
         std::lock_guard lck(this->tell_mutex_);
+        const auto stored_rows = this->StoredVectorRowsLocked();
         resize_nullable_field_data(this->length_ + total_element_count,
-                                   this->valid_count_ + valid_count);
+                                   stored_rows + valid_count);
         if (valid_data != nullptr) {
             bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
                 valid_data,
@@ -970,8 +1000,7 @@ class FieldDataVectorArrayImpl : public FieldDataImpl<VectorArray, true> {
         if (valid_count > 0) {
             std::copy_n(static_cast<const VectorArray*>(field_data),
                         valid_count,
-                        this->data_.data() + this->valid_count_);
-            this->valid_count_ += valid_count;
+                        this->data_.data() + stored_rows);
         }
         this->null_count_ += total_element_count - valid_count;
         this->length_ += total_element_count;
@@ -980,9 +1009,9 @@ class FieldDataVectorArrayImpl : public FieldDataImpl<VectorArray, true> {
     int64_t
     DataSize() const override {
         std::shared_lock lck(this->tell_mutex_);
-        auto count = this->nullable_ ? this->valid_count_ : this->length_;
+        const auto count = this->StoredVectorRowsLocked();
         int64_t data_size = 0;
-        for (size_t offset = 0; offset < count; ++offset) {
+        for (int64_t offset = 0; offset < count; ++offset) {
             data_size += data_[offset].byte_size();
         }
         return data_size;
@@ -1000,10 +1029,7 @@ class FieldDataVectorArrayImpl : public FieldDataImpl<VectorArray, true> {
     int64_t
     get_valid_rows() const override {
         std::shared_lock lck(this->tell_mutex_);
-        if (this->nullable_) {
-            return this->valid_count_;
-        }
-        return this->length_;
+        return this->StoredVectorRowsLocked();
     }
 
     bool
@@ -1020,6 +1046,7 @@ class FieldDataVectorArrayImpl : public FieldDataImpl<VectorArray, true> {
     }
 
  private:
+    // Callers hold tell_mutex_.
     void
     resize_nullable_field_data(int64_t num_rows, int64_t valid_count) {
         std::lock_guard lck(this->num_rows_mutex_);
@@ -1027,7 +1054,7 @@ class FieldDataVectorArrayImpl : public FieldDataImpl<VectorArray, true> {
             this->num_rows_ = num_rows;
             this->valid_data_.resize((num_rows + 7) / 8, 0xFF);
         }
-        if (valid_count > this->valid_count_) {
+        if (valid_count > this->StoredVectorRowsLocked()) {
             this->data_.resize(valid_count);
         }
     }

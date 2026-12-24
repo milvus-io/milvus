@@ -77,6 +77,13 @@ class IndexEntryReader {
         return stream_load_info_;
     }
 
+    // The token of the load that opened this reader. Indexes check it in
+    // their own passes over the entries they read.
+    const folly::CancellationToken&
+    GetCancellationToken() const {
+        return cancellation_token_;
+    }
+
     std::vector<std::string>
     GetEntryNames() const;
 
