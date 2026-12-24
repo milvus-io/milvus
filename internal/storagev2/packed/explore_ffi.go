@@ -496,7 +496,8 @@ func ExploreFilesReturnManifestPath(
 	cExploreDir := C.CString(normalizedExploreDir)
 	defer C.free(unsafe.Pointer(cExploreDir))
 
-	var exploreResult C.LoonExploreResult
+	var numFiles C.uint64_t
+	var cManifestPath *C.char
 
 	var cColumnsPtr **C.char
 	if len(cColumns) > 0 {
@@ -509,17 +510,17 @@ func ExploreFilesReturnManifestPath(
 	result := C.loon_exttable_explore(
 		cColumnsPtr, C.size_t(len(columns)),
 		cFormat, cBaseDir, cExploreDir, cProperties,
-		&exploreResult,
+		&numFiles, &cManifestPath,
 	)
 	releaseManifestFFI()
 	if err := HandleLoonFFIResult(result); err != nil {
 		return nil, "", merr.WrapErrStorage(err, "loon_exttable_explore failed")
 	}
-	if exploreResult.column_groups_file_path == nil {
+	if cManifestPath == nil {
 		return nil, "", merr.WrapErrServiceInternalMsg("loon_exttable_explore returned nil column groups path")
 	}
-	manifestPath := C.GoString(exploreResult.column_groups_file_path)
-	C.loon_free_cstr(exploreResult.column_groups_file_path)
+	manifestPath := C.GoString(cManifestPath)
+	C.loon_free_cstr(cManifestPath)
 
 	// Read manifest to get file infos
 	fileInfos, err := ReadFileInfosFromManifestPath(manifestPath, storageConfig)

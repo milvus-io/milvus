@@ -6664,8 +6664,9 @@ user-task-polling:
 		Key:          "queryNode.segcore.load.fieldData.readWindowSizeBytes",
 		Version:      "3.1.0",
 		DefaultValue: strconv.Itoa(DefaultLoadFieldDataReadWindowSizeBytes),
-		Doc: `Target estimated loaded-byte threshold for one Storage V3 field-data async read window. ` +
-			`Each window contains at least one cell, so an oversized cell may exceed the threshold. ` +
+		Doc: `Target size of a Storage V3 field-data async read window. ` +
+			`Raw groups whole cells by estimated loaded bytes, so a single cell may exceed the target. ` +
+			`Vortex splits contiguous ranges of compressed bytes at the target size. ` +
 			`The value must be positive. Default 16 MiB.`,
 		Export: false,
 		Formatter: func(v string) string {

@@ -49,7 +49,7 @@
 #include "mmap/ChunkedColumnFilter.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
-#include "milvus-storage/format/vortex/vortex_translater.h"
+#include "milvus-storage/format/vortex/vortex_translator.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/Util.h"
 #include "common/TypesArrow.h"

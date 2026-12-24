@@ -781,6 +781,7 @@ struct EstimateOptions {
     bool external_mmap{false};
     bool defer_external_payload{false};
     CLoadResourceUsage external_vortex_floor{};
+    bool external_vortex_unsized{false};
     uint64_t projection_rows{0};
     std::unordered_map<FieldId, bool> retained_source_mmap{};
 };
@@ -1131,7 +1132,12 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 SaturatingAdd(result.max_memory_bytes, resident);
         }
         if (vortex) {
-            // LoadVortexColumnGroup bypasses Arrow decoding and chunk writers.
+            // Parallel reads retain compressed buffers even for mmap. No
+            // Arrow decoding, offsets or chunk-writer scratch is involved.
+            if (limits.async_load) {
+                result.read_scratch =
+                    SaturatingAdd(result.read_scratch, persistent_bytes);
+            }
             continue;
         }
         if (i >= reader_count) {
@@ -1251,6 +1257,19 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     // The sample covers the entire external payload. Only add the gap
     // for each backing, without offsetting it against indexes or defaults.
     const auto& floor = options.external_vortex_floor;
+    if (limits.async_load) {
+        auto bytes = SaturatingAdd(floor.memory_bytes, floor.disk_bytes);
+        if (options.external_vortex_unsized) {
+            // Even a one-row slice can warm the entire physical file.
+            const auto limit = SharedLoadOverheadLimit().memory_bytes;
+            // With both limits disabled, only the segment sample is available.
+            bytes = std::max(bytes, external_bytes);
+            if (limit != std::numeric_limits<uint64_t>::max()) {
+                bytes = std::max(bytes, limit);
+            }
+        }
+        result.read_scratch = SaturatingAdd(result.read_scratch, bytes);
+    }
     auto apply_floor =
         [](uint64_t known, uint64_t sampled, uint64_t& added, uint64_t& peak) {
             if (known > sampled) {
@@ -1570,6 +1589,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             const auto files = EstimateVortexFiles(
                 target, diff, action, proxy_bytes, coverage_scratch);
             if (files && !action.defer_payload) {
+                estimate_options.external_vortex_unsized |=
+                    files->unsized_rows != 0 || files->bytes == 0;
                 auto& floor = estimate_options.external_vortex_floor;
                 auto& bytes = action.policy.fields.enable_mmap
                                   ? floor.disk_bytes
@@ -2016,9 +2037,10 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     LoadDiffResourceEstimate profile;
     auto& result = profile.resources;
     // The diff already selected raw projections, including raw-capable indexes.
+    const auto limits = GetRuntimeLimits(input.storage_version());
     result = EstimateSegment(input,
                              estimate_options,
-                             GetRuntimeLimits(input.storage_version()),
+                             limits,
                              &profile,
                              &projection_sources,
                              defaults,
@@ -2030,6 +2052,10 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             auto& added = profile.profile.added_usage;
             auto& bytes = source.mmap ? added.disk_bytes : added.memory_bytes;
             bytes = SaturatingAdd(bytes, source.file_bytes);
+            if (limits.async_load) {
+                auto& scratch = profile.profile.shared_overhead.memory_bytes;
+                scratch = SaturatingAdd(scratch, source.file_bytes);
+            }
         }
     };
     for (const auto& [name, build] : diff.struct_offsets_to_build) {

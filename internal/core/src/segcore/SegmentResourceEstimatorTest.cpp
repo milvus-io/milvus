@@ -596,9 +596,13 @@ TEST_F(SegmentResourceEstimatorTest, TextBuildSharesGroupPayloadOnly) {
                   tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
         vortex.struct_offsets_to_build["items"].retained_vortex =
             RetainedVortexSource{FieldId(101), 749, true};
-        EXPECT_EQ(EstimateFixtureDiff(request, target, vortex, layout)
-                      .profile.added_usage.disk_bytes,
+        storage::SetLoadAsyncReadEnabled(true);
+        const auto shared =
+            EstimateFixtureDiff(request, target, vortex, layout).profile;
+        storage::SetLoadAsyncReadEnabled(false);
+        EXPECT_EQ(shared.added_usage.disk_bytes,
                   scanned.profile.added_usage.disk_bytes);
+        EXPECT_EQ(shared.shared_overhead.memory_bytes, 749);
         diff.fields_to_fill_default.push_back(FieldId(102));
         LoadDiff defaults_only;
         defaults_only.fields_to_fill_default = diff.fields_to_fill_default;
@@ -1626,6 +1630,13 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
               physical.added_usage.memory_bytes + 256);
     EXPECT_EQ(mapped.shared_overhead.memory_bytes, 0);
     EXPECT_GT(mapped.private_overhead.memory_bytes, 0);
+    storage::SetLoadAsyncReadEnabled(true);
+    const auto async_mapped =
+        EstimateLoadDiffResources(cached, vortex, layout).profile;
+    storage::SetLoadAsyncReadEnabled(false);
+    EXPECT_EQ(async_mapped.shared_overhead.memory_bytes, 12345);
+    EXPECT_EQ(async_mapped.private_overhead.memory_bytes,
+              mapped.private_overhead.memory_bytes);
     file.end_index = 500;
     file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 40000);
     auto& unsized = vortex_group->files.emplace_back();
@@ -2480,6 +2491,7 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
     diff.load_external_manifest = true;
     diff.column_group_formats = {VortexColumnGroupLocalFormat::Vortex};
     diff.column_groups_to_lazyload.push_back({0, {id}, {}, true});
+    storage::SetLoadAsyncReadEnabled(true);
     const auto cold = EstimateLoadDiffResources(target, diff, layout);
     EXPECT_GT(cold.non_evictable.memory_bytes, 8192);
     const auto sweep = cold.profile.private_overhead.memory_bytes;
@@ -2487,13 +2499,26 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
     EXPECT_EQ(cold.profile.added_usage.memory_bytes + sweep,
               cold.non_evictable.memory_bytes);
     EXPECT_EQ(cold.profile.shared_overhead.memory_bytes, 0);
+    auto& action = diff.column_groups_to_lazyload.front();
+    action.defer_payload = false;
+    // With no physical size, the segment sample does not bound file warmup.
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
+    admission.SetCapacityBytes(16384);
+    EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
+                  .profile.shared_overhead.memory_bytes,
+              16384);
+    admission.SetCapacityBytes(0);
+    admission.SetCapacitySlots(0);
+    EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
+                  .profile.shared_overhead.memory_bytes,
+              1000);
+    action.defer_payload = true;
     file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
     file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 32768);
     EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
                   .non_evictable.memory_bytes,
               cold.non_evictable.memory_bytes + 32768 - 8192);
     file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 8192);
-    auto& action = diff.column_groups_to_lazyload.front();
     action.policy.fields.enable_mmap = true;
     EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
                   .profile.added_usage.disk_bytes,
@@ -2501,10 +2526,12 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
     action.defer_payload = false;
     const auto mapped = EstimateLoadDiffResources(target, diff, layout);
     EXPECT_EQ(mapped.profile.added_usage.disk_bytes, 32768);
+    EXPECT_EQ(mapped.profile.shared_overhead.memory_bytes, 32768);
     EXPECT_EQ(mapped.profile.added_usage.memory_bytes,
               cold.profile.added_usage.memory_bytes);
     action.policy.fields.enable_mmap = false;
     const auto eager = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(eager.profile.shared_overhead.memory_bytes, 32768);
     EXPECT_EQ(eager.non_evictable.memory_bytes,
               cold.non_evictable.memory_bytes);
     EXPECT_EQ(eager.profile.added_usage.memory_bytes,
@@ -2512,6 +2539,7 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
     action.policy.reuse_vortex = RetainedVortexSource{id, 32768, false, 1, 1};
     action.defer_payload = true;
     const auto reused = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(reused.profile.shared_overhead.memory_bytes, 0);
     EXPECT_GT(reused.non_evictable.memory_bytes, 0);
     EXPECT_EQ(reused.profile.private_overhead.memory_bytes, 0);
     EXPECT_LT(reused.non_evictable.memory_bytes,
@@ -2544,6 +2572,7 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
     tail.start_index = 5;
     tail.end_index = 10;
     const auto sliced = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(sliced.profile.shared_overhead.memory_bytes, 32768);
     EXPECT_EQ(sliced.profile.added_usage.disk_bytes,
               mapped.profile.added_usage.disk_bytes);
     EXPECT_EQ(sliced.profile.private_overhead.memory_bytes,

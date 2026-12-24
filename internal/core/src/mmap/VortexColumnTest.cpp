@@ -49,7 +49,7 @@
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/column_group_writer.h"
-#include "milvus-storage/format/vortex/vortex_translater.h"
+#include "milvus-storage/format/vortex/vortex_translator.h"
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
@@ -1440,8 +1440,10 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
     std::filesystem::create_directories(dir);
     auto file_info = WriteVortexFile(
         (dir / "source.vx").string(), MakeSchema(), *properties);
-    {
+    for (const int64_t window : {0, 16}) {
+        SCOPED_TRACE(window);
         VortexColumnGroup::Options options;
+        options.async_read_window_bytes = window;
         options.sparse_file_backing = SparseVortexFileBacking::Mmap;
         options.mmap_dir_path = cache_dir.string();
         options.segment_id = 123;
@@ -1458,6 +1460,13 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
             CacheWarmupPolicy::CacheWarmupPolicy_Disable, options));
         EXPECT_FALSE(group->CanReproject(
             CacheWarmupPolicy::CacheWarmupPolicy_Sync, options));
+        ++options.async_read_window_bytes;
+        EXPECT_FALSE(group->CanReproject(
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable, options));
+        --options.async_read_window_bytes;
+        options.load_priority = LoadSchedulingPriority::Low;
+        EXPECT_FALSE(group->CanReproject(
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable, options));
         auto moved = group->Reproject(1);
         ASSERT_NE(moved, nullptr);
         EXPECT_EQ(moved->files().front().slot, group->files().front().slot);

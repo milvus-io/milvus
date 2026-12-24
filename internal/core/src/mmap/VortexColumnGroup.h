@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/LoadSchedulingPriority.h"
 #include "common/Types_fwd.h"
 #include "mmap/SparseVortexFileSystem.h"
 #include "milvus-storage/column_groups.h"
@@ -65,6 +66,9 @@ class VortexColumnGroup {
         // Process-global stateless retriever (storage::MakeManifestKeyRetriever)
         // or empty for plaintext; CanReproject compares presence only.
         std::function<std::string(const std::string&)> key_retriever;
+        // Zero keeps the original synchronous Cell loader.
+        int64_t async_read_window_bytes = 0;
+        LoadSchedulingPriority load_priority = LoadSchedulingPriority::High;
     };
 
     struct Slice {

@@ -160,6 +160,7 @@
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
 #include "storage/LoadConfig.h"
 #include "storage/LoadContext.h"
+#include "storage/LoadPriority.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "segcore/TextColumnCache.h"
 #include "storage/FileManager.h"
@@ -10173,8 +10174,16 @@ static VortexColumnGroup::Options
 VortexOptions(int64_t segment_id,
               int64_t index,
               const FieldLoadPolicy& policy,
-              bool needs_key_retriever) {
+              bool needs_key_retriever,
+              const SegmentLoadInfo& load_info,
+              bool enable_async_load) {
     VortexColumnGroup::Options vortex_options;
+    if (enable_async_load) {
+        vortex_options.async_read_window_bytes =
+            storage::LoadFieldDataReadWindowSizeBytes();
+        vortex_options.load_priority =
+            ToLoadSchedulingPriority(load_info.GetPriority());
+    }
     vortex_options.segment_id = segment_id;
     vortex_options.column_group_index = index;
     vortex_options.key_retriever =
@@ -10256,11 +10265,12 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
             if (!old.CanReproject(
                     getCacheWarmupPolicy(
                         policy.warmup_policy, false, false, eager),
-                    VortexOptions(
-                        id_,
-                        group,
-                        policy,
-                        schema_snapshot->NeedsManifestKeyRetriever()))) {
+                    VortexOptions(id_,
+                                  group,
+                                  policy,
+                                  schema_snapshot->NeedsManifestKeyRetriever(),
+                                  segment_load_info,
+                                  storage::LoadAsyncReadEnabled()))) {
                 return std::nullopt;
             }
             // Only native files are immutable across manifest revisions.
@@ -11694,7 +11704,8 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
     const SealedFieldLayoutPtr& schema_snapshot,
     milvus::OpContext* op_ctx,
     bool is_replace,
-    StagedStateCommitter& committer) {
+    StagedStateCommitter& committer,
+    bool enable_async_load) {
     const auto index = task.action.group_id;
     const auto& milvus_field_ids = task.action.field_ids;
     const auto& field_metas = task.field_metas;
@@ -11743,7 +11754,9 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
             VortexOptions(get_segment_id(),
                           index,
                           policy,
-                          schema_snapshot->NeedsManifestKeyRetriever()));
+                          schema_snapshot->NeedsManifestKeyRetriever(),
+                          segment_load_info,
+                          enable_async_load));
     }
 
     const auto expected_num_rows = segment_load_info.GetNumOfRows();
@@ -11836,7 +11849,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
                               schema_snapshot,
                               op_ctx,
                               is_replace,
-                              committer);
+                              committer,
+                              enable_async_load);
         return;
     }
 

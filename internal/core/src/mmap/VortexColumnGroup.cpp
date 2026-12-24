@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -39,7 +40,7 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
-#include "milvus-storage/format/vortex/vortex_translater.h"
+#include "milvus-storage/format/vortex/vortex_translator.h"
 #include "storage/StatusToErrorCode.h"
 
 namespace milvus {
@@ -69,10 +70,8 @@ ThrowVortexStatus(const arrow::Status& status,
                   ErrorCode fallback_code,
                   std::string_view action) {
     auto code = fallback_code;
-    // TODO(local-format): Preserve structured milvus-storage errors after the
-    // storage translator stops stringifying Cell-load failures. This requires
-    // the cross-repository construction-site audit; a local IOError mapping
-    // would also misclassify Vortex decode failures.
+    // TODO(local-format): Audit structured errors for footer and decode calls
+    // separately from the translator's Cell I/O.
     // The Vortex bridge also uses IOError for decode failures, so the caller
     // owns the fallback classification instead of mapping IOError globally.
     if (milvus_storage::ExtendStatusDetail::UnwrapStatus(status)) {
@@ -144,6 +143,16 @@ VortexColumnGroup::VortexColumnGroup(
         std::map<uint64_t, int64_t> row_deltas{};
     };
     std::unordered_map<std::string_view, Source> sources;
+    using AsyncLoad =
+        milvus_storage::vortex::VortexTranslator::AsyncLoadOptions;
+    std::optional<AsyncLoad> async_load;
+    if (options.async_read_window_bytes > 0) {
+        async_load =
+            AsyncLoad{.read_window_bytes = options.async_read_window_bytes,
+                      .priority = options.load_priority,
+                      .use_local_io_pool = options.sparse_file_backing !=
+                                           SparseVortexFileBacking::Memory};
+    }
 
     for (size_t file_index = 0; file_index < files.size(); ++file_index) {
         const auto& file = files[file_index];
@@ -253,9 +262,7 @@ VortexColumnGroup::VortexColumnGroup(
                 file_size,
                 file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0),
                 options.key_retriever);
-        // TODO(local-format): Thread OpContext into footer and later remote
-        // range reads after milvus-storage exposes context-aware APIs. The
-        // current API only permits cancellation checks around, not during, IO.
+        // TODO(local-format): Footer I/O still lacks in-flight cancellation.
         check_cancelled(true);
         auto open_status = state.footer_reader->Open(source_fs);
         if (!open_status.ok()) {
@@ -374,16 +381,17 @@ VortexColumnGroup::VortexColumnGroup(
 
         // TODO(local-format): Pass backing to storage when its translator can
         // account mmap Cells as disk usage; it currently reports memory only.
-        auto translater_result = milvus_storage::vortex::VortexTranslater::Make(
+        auto translator_result = milvus_storage::vortex::VortexTranslator::Make(
             std::move(cell_metas),
             source_fs,
             resolved_path,
             state.sparse_fs,
             state.sparse_path,
-            cache_warmup_policy);
-        if (!translater_result.ok()) {
+            cache_warmup_policy,
+            async_load);
+        if (!translator_result.ok()) {
             ThrowVortexStatus(
-                translater_result.status(),
+                translator_result.status(),
                 ErrorCode::FileOpenFailed,
                 fmt::format(
                     "failed to create vortex group translator for file {}",
@@ -391,9 +399,9 @@ VortexColumnGroup::VortexColumnGroup(
         }
         std::unique_ptr<
             cachinglayer::Translator<milvus_storage::vortex::VortexCellGuard>>
-            translater = std::move(translater_result).ValueOrDie();
+            translator = std::move(translator_result).ValueOrDie();
         state.slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
-            std::move(translater), op_ctx);
+            std::move(translator), op_ctx);
         physical_->files.emplace_back(std::move(state));
     }
     // Charge each file once, but estimate output only for its logical rows.
@@ -498,6 +506,8 @@ VortexColumnGroup::CanReproject(CacheWarmupPolicy warmup,
     // The group index names a newly created file; a reorder does not move it.
     const auto& current = physical_->options;
     return physical_->warmup == warmup &&
+           current.async_read_window_bytes == options.async_read_window_bytes &&
+           current.load_priority == options.load_priority &&
            current.sparse_file_backing == options.sparse_file_backing &&
            current.mmap_populate == options.mmap_populate &&
            current.mmap_dir_path == options.mmap_dir_path &&
