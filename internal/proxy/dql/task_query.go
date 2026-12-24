@@ -11,8 +11,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -35,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -1085,15 +1082,11 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	// Extract physical time for entity-level TTL (issue #47413)
 	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
 	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
-	// need modify mvccTs and guaranteeTs for iterator specially
-	if t.queryParams.isIterator {
-		if t.request.GetGuaranteeTimestamp() > 0 {
-			t.MvccTimestamp = t.request.GetGuaranteeTimestamp()
-		} else {
-			// Choose one snapshot before any shard executes, including the
-			// first page. Every retry and subsequent page retains this value.
-			t.MvccTimestamp = t.BeginTs()
-		}
+	collectionTTL := metacache.GetCollectionTTL(t.schema.GetProperties())
+	// Retained PK reads inherit the iterator snapshot but are not pages.
+	useIteratorSnapshot := t.queryParams.isIterator || (t.reQuery && ctx.Value(iteratorSnapshotKey{}) != nil)
+	if useIteratorSnapshot {
+		t.MvccTimestamp, collectionTTL = iteratorTimestamps(ctx, t.request.GetGuaranteeTimestamp(), t.BeginTs(), collectionTTL)
 		if t.MvccTimestamp != 0 {
 			t.GuaranteeTimestamp = t.MvccTimestamp
 			physicalTimeMs, _ = tsoutil.ParseHybridTs(t.MvccTimestamp)
@@ -1102,10 +1095,9 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	}
 	t.IsIterator = queryParams.isIterator
 
-	collectionTTL := metacache.GetCollectionTTL(t.schema.GetProperties())
 	if collectionTTL != 0 {
 		ttlTimestamp := t.GetBase().GetTimestamp()
-		if t.queryParams.isIterator && t.MvccTimestamp != 0 {
+		if useIteratorSnapshot && t.MvccTimestamp != 0 {
 			ttlTimestamp = t.MvccTimestamp
 		}
 		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
@@ -1158,24 +1150,10 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 		BarrierMVCC: t.MvccTimestamp, AllowStreaming: enableReduceStream,
 		ReduceStreamChunkBytes: reduceStreamChunkBytes,
 	}
-	// Batch retries within each shard before returning. Streaming may fail after
-	// a shard emits a Chunk, so Proxy bounds whole-request retries here.
-	maxAttempts := 1
-	if enableReduceStream {
-		maxAttempts = max(1, legacy.MaxRetries())
-	}
-
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	ctx = queryclient.EnsureQueryRetryContext(ctx)
+	for {
 		result, err := legacy.Query(ctx, request)
 		if err != nil {
-			if enableReduceStream && ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if enableReduceStream && !queryclient.IsAllCandidatesExcluded(err) && viewerror.AsViewError(err).IsRetryable() {
-				lastErr = err
-				continue
-			}
 			return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), err)
 		}
 		if result == nil {
@@ -1190,20 +1168,16 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 			}
 		} else {
 			reducedResult, recvErr := t.consumeQueryResultStream(result.Stream)
-			retryable := recvErr != nil && !queryclient.IsAllCandidatesExcluded(recvErr) && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
 			closeErr := result.Stream.Close()
 			if recvErr != nil {
 				if closeErr != nil {
 					mlog.Warn(ctx, "failed to close Query result stream", mlog.Err(closeErr))
 				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if retryable {
-					// Shard-local recovery is exhausted or has emitted output; discard the whole attempt.
-					request.RetryErrors = append(request.RetryErrors, recvErr)
-					lastErr = recvErr
+				if t.queryViewPlans == nil && retryStreamReceive(ctx, t.GetCollectionID(), recvErr) {
 					continue
+				}
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
 				}
 				return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), recvErr)
 			}
@@ -1225,11 +1199,11 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 		}
 		return nil
 	}
-	return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), lastErr)
 }
 
 func (t *QueryTask) readPercentileCandidates(ctx context.Context, scans []*planpb.Aggregate, readUsage *internalpb.QueryReadUsage) (*agg.FinalAggregationResult, error) {
 	request := &internalpb.RetrieveRequest{
+		CollectionID:          t.GetCollectionID(),
 		GroupByFieldIds:       t.GroupByFieldIds,
 		Aggregates:            scans,
 		CollectQueryReadUsage: readUsage != nil,

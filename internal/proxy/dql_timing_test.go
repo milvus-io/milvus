@@ -98,12 +98,12 @@ func TestDQLRetryRecordsCoordPathAndReadiness(t *testing.T) {
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 	ctx, timer := startDQL(context.Background(), "Search")
 	calls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) error {
 		calls++
 		if calls == 1 {
-			return false, merr.ErrCollectionNotLoaded
+			return merr.ErrCollectionNotLoaded
 		}
-		return false, nil
+		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, 2, calls)
@@ -130,14 +130,14 @@ func TestDQLAutoLoadRetryAccumulatesAttemptTiming(t *testing.T) {
 	ctx, timing := startDQL(context.Background(), "Query")
 	defer timing.End(merr.Success(), nil)
 	executeCalls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) error {
 		executeCalls++
 		if executeCalls == 1 {
 			time.Sleep(20 * time.Millisecond)
-			return false, merr.ErrCollectionNotLoaded
+			return merr.ErrCollectionNotLoaded
 		}
 		time.Sleep(30 * time.Millisecond)
-		return false, nil
+		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, 1, readinessCalls)

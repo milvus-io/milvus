@@ -567,7 +567,7 @@ func TestROQueryScopeSurvivesWriterSeal(t *testing.T) {
 	_, err = legacy.OpenScope(t.Context(), scope)
 	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 	_, err = reader.OpenScope(t.Context(), viewquery.ReadScope{})
-	require.True(t, viewerror.AsViewError(err).IsViewNotFound())
+	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 }
 
 func TestROQueryPlanFollowWriterBaseline(t *testing.T) {

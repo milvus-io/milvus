@@ -172,7 +172,33 @@ func TestPercentileReadUsageIncludesRescan(t *testing.T) {
 	require.Equal(t, 2, legacy.queryCalled)
 	require.EqualValues(t, 80, task.ReadUsage().GetDataBytes())
 	require.True(t, legacy.lastQuery.Req.GetCollectQueryReadUsage())
+	require.True(t, legacy.lastQuery.PercentileCandidates)
+	require.Equal(t, task.GetCollectionID(), legacy.lastQuery.Req.GetCollectionID())
 	require.EqualValues(t, 8, task.ReadUsage().GetValidityBits()[101])
 	require.Equal(t, []float64{4}, task.result.GetFieldsData()[0].GetScalars().GetDoubleData().GetData())
 	require.Equal(t, querymeter.ReadBytes{Queried: 81, Returned: 8}, task.UsageBytes())
+}
+
+func TestPercentileCandidateFailureEscapesParent(t *testing.T) {
+	legacy := &fakeLegacyQueryClient{err: merr.ErrServiceUnavailable}
+	task := newQueryViewQueryTask(t, legacy, 1)
+	task.queryViewPlans = []queryclient.ShardPlan{{}}
+	_, err := task.readPercentileCandidates(t.Context(), nil, nil)
+	require.ErrorIs(t, err, legacy.err)
+	require.Equal(t, 1, legacy.queryCalled)
+	require.True(t, legacy.lastQuery.PercentileCandidates)
+	require.Equal(t, task.GetCollectionID(), legacy.lastQuery.Req.GetCollectionID())
+	require.Equal(t, task.queryViewPlans, legacy.lastQuery.Plans)
+}
+
+func TestPercentileCandidateMissingUsageIsTerminal(t *testing.T) {
+	legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{
+		Results: []*internalpb.RetrieveResults{{Status: merr.Success()}},
+	}}
+	task := newQueryViewQueryTask(t, legacy, 1)
+	task.queryViewPlans = []queryclient.ShardPlan{{}}
+	_, err := task.readPercentileCandidates(t.Context(), nil, &internalpb.QueryReadUsage{})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.True(t, legacy.lastQuery.Req.GetCollectQueryReadUsage())
+	require.Equal(t, 1, legacy.queryCalled)
 }

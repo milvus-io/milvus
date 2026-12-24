@@ -10,7 +10,9 @@ import (
 	grpcresolver "google.golang.org/grpc/resolver"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/attributes"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 )
 
 type sessionTestResolver struct{ resolver.Resolver }
@@ -20,19 +22,33 @@ func (*sessionTestResolver) Watch(context.Context, func(resolver.VersionedState)
 }
 
 func TestSessionGoneRequiresObservedRemoval(t *testing.T) {
-	s := &sessionChanges{members: make(map[int64]struct{}), gone: make(map[int64]time.Time)}
+	s := &sessionChanges{members: make(map[int64]struct{}), gone: make(map[int64]sessionRemoval)}
 	empty := resolver.VersionedState{}
 	s.update(empty)
-	require.False(t, s.Gone(11), "initial absence is not confirmed deletion")
+	require.Nil(t, s.removal(11), "initial absence is not confirmed deletion")
 	present := resolver.VersionedState{State: grpcresolver.State{Addresses: []grpcresolver.Address{{Attributes: attributes.WithServerID(new(attributes.Attributes), 11)}}}}
 	s.update(present)
-	require.False(t, s.Gone(11))
+	require.Nil(t, s.removal(11))
 	s.update(empty)
-	require.True(t, s.Gone(11))
+	client := &queryViewClient{owner: &clientImpl{sessionChanges: s}}
+	var missing *viewerror.NodeSessionUnavailable
+	revision := make(chan struct{})
+	require.ErrorAs(t, client.wrapNodeSessionUnavailable(picker.ErrSubConnNotExist, 11, revision), &missing)
+	require.True(t, missing.Gone)
+	require.Equal(t, (<-chan struct{})(revision), missing.Changed)
+	first := missing.Removal
+	require.NotNil(t, first)
+	require.Same(t, s.removal(11), first)
+	require.NoError(t, first.Err())
 	s.update(present)
-	require.False(t, s.Gone(11), "a contradictory fresh membership must not keep an old tombstone")
-	s.gone[12] = time.Now().Add(-time.Second)
-	require.False(t, s.Gone(12))
+	require.Nil(t, s.removal(11), "a contradictory fresh membership must not keep an old tombstone")
+	require.ErrorIs(t, first.Err(), context.Canceled)
+	s.update(empty)
+	require.NoError(t, s.removal(11).Err())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.gone[12] = sessionRemoval{time.Now().Add(-time.Second), ctx, cancel}
+	require.Nil(t, s.removal(12))
 	s.update(present)
 	require.Empty(t, s.gone)
 }

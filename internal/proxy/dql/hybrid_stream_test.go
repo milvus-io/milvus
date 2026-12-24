@@ -10,8 +10,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -25,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -59,13 +58,14 @@ func TestSearchTaskConsumesHybridStreamsWithIndependentWindows(t *testing.T) {
 }
 
 func TestHybridStreamingRetriesWholeAttemptOnUnavailable(t *testing.T) {
+	mockWorkerFailure(t)
 	for _, afterChunk := range []bool{false, true} {
 		t.Run(fmt.Sprintf("after_chunk_%t", afterChunk), func(t *testing.T) {
 			failed := &fakeLegacySearchStream{}
 			if afterChunk {
 				failed.recv = append(failed.recv, fakeLegacySearchRecv{chunk: newFinalSearchChunk([]int64{10}, []float32{.9}, "failed")})
 			}
-			failed.recv = append(failed.recv, fakeLegacySearchRecv{err: status.Error(codes.Unavailable, "worker unavailable")})
+			failed.recv = append(failed.recv, fakeLegacySearchRecv{err: merr.ErrServiceUnavailable})
 			sibling := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{20}, []float32{.8}, "failed")}}}
 			first := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{30, 31}, []float32{.9, .8}, "replacement")}}}
 			second := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{40, 41}, []float32{.9, .8}, "replacement")}}}
@@ -85,8 +85,6 @@ func TestHybridStreamingRetriesWholeAttemptOnUnavailable(t *testing.T) {
 			}
 			require.NoError(t, task.Execute(t.Context()))
 			require.Equal(t, 2, legacy.searchCalled)
-			require.Len(t, legacy.lastSearchRequest.RetryErrors, 1)
-			require.Equal(t, codes.Unavailable, status.Code(legacy.lastSearchRequest.RetryErrors[0]))
 			require.Equal(t, 1, failed.closeCalls)
 			require.Equal(t, 1, sibling.closeCalls)
 			require.Equal(t, 1, first.closeCalls)

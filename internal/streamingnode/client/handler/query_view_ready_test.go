@@ -65,7 +65,9 @@ func TestQueryViewRPCWaitForReady(t *testing.T) {
 			plan := &fakeQueryPlanServiceClient{}
 			query := &fakeViewQueryServiceClient{}
 			client := newTestHandlerClient(plan, query, nil)
-			client.watcher = &analyzerWatcher{}
+			client.watcher = &analyzerWatcher{Watcher: fakeAssignmentWatcher{replicas: []types.PChannelInfoAssigned{
+				{Channel: types.PChannelInfo{Name: "p0", Term: 1, AccessMode: types.AccessModeRW}, Node: types.StreamingNodeInfo{ServerID: 101}},
+			}}}
 			client.rebalanceTrigger = &analyzerTrigger{}
 			reports := mockey.Mock((*analyzerTrigger).ReportAssignmentError).Return(nil).Build()
 			switch method {
@@ -93,7 +95,7 @@ func TestQueryViewRPCWaitForReady(t *testing.T) {
 					return &viewpb.SearchOnViewResponse{}, viewerror.ConvertViewError("test", attempt(ctx))
 				}).Build()
 				_, err := client.QueryViewClient().SearchOnView(t.Context(), types.PChannelInfo{Name: "p0", Term: 1}, req)
-				require.NoError(t, err)
+				require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 			case "query":
 				req := &viewpb.QueryOnViewRequest{ShardId: shard.IntoProto(), Version: &viewpb.QueryViewVersion{QueryVersion: 7}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 200}}
 				before := proto.Clone(req)
@@ -103,7 +105,13 @@ func TestQueryViewRPCWaitForReady(t *testing.T) {
 					return &viewpb.QueryOnViewResponse{}, viewerror.ConvertViewError("test", attempt(ctx))
 				}).Build()
 				_, err := client.QueryViewClient().QueryOnView(t.Context(), types.PChannelInfo{Name: "p0", Term: 1}, req)
-				require.NoError(t, err)
+				require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+			}
+			if method == "search" || method == "query" {
+				require.Equal(t, 1, calls)
+				require.Zero(t, waits)
+				require.Zero(t, reports.Times())
+				return
 			}
 			require.Equal(t, 5, calls)
 			require.Equal(t, 4, waits)
@@ -225,23 +233,15 @@ func TestQueryViewRPCUsesWALWaitForReady(t *testing.T) {
 
 func TestQueryViewRPCPreservesTransportContextAfterMigration(t *testing.T) {
 	mockey.PatchConvey("a migrated WAL reports the node that rejected the query", t, func() {
-		term := int64(1)
 		calls := 0
 		client := newTestHandlerClient(nil, &fakeViewQueryServiceClient{}, nil)
-		client.watcher = &analyzerWatcher{}
-		mockey.Mock((*analyzerWatcher).Get).To(func(*analyzerWatcher, context.Context, string) *types.PChannelInfoAssigned {
-			return &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p0", Term: term, AccessMode: types.AccessModeRW}, Node: types.StreamingNodeInfo{ServerID: 100 + term}}
-		}).Build()
-		mockey.Mock((*analyzerWatcher).Watch).To(func(*analyzerWatcher, context.Context, string, *types.PChannelInfoAssigned) error {
-			term = 2
-			return nil
-		}).Build()
+		client.watcher = fakeAssignmentWatcher{replicas: queryTestRoutes()}
 		mockey.Mock((*fakeViewQueryServiceClient).SearchOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, _ *viewpb.SearchOnViewRequest, _ ...grpc.CallOption) (*viewpb.SearchOnViewResponse, error) {
 			calls++
 			target, ok := contextutil.GetPickServerID(ctx)
 			require.True(t, ok)
-			require.Equal(t, 100+term, target)
-			if term == 1 {
+			require.EqualValues(t, calls, target)
+			if calls == 1 {
 				return nil, grpcstatus.Error(codes.Unavailable, "moved")
 			}
 			return nil, viewerror.AttachRPCContext(

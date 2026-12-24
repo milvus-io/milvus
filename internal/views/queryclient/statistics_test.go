@@ -106,7 +106,7 @@ func TestStatisticsCollectionAggregatesAndPropagatesFailure(t *testing.T) {
 			return 5, nil
 		}).Build()
 		resolver := &legacyResolver{vchannels: []string{"a", "b"}}
-		client := &legacyClient{shardClient: &shardViewQueryClient{}, shardResolver: resolver}
+		client := &legacyClient{shardClient: newShardViewQueryClient(1, nil, nil), shardResolver: resolver}
 		req := &viewpb.StatisticsRequest{}
 		rows, err := client.Statistics(t.Context(), 1, req, 99)
 		require.NoError(t, err)

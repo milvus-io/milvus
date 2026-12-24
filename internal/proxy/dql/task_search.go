@@ -15,8 +15,6 @@ import (
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -40,7 +38,6 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -550,14 +547,9 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
 	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
 	t.ConsistencyLevel = consistencyLevel
+	collectionTTL := collectionInfo.CollectionTTL
 	if t.isIterator {
-		if t.request.GetGuaranteeTimestamp() > 0 {
-			t.MvccTimestamp = t.request.GetGuaranteeTimestamp()
-		} else {
-			// Choose one snapshot before any shard executes, including the
-			// first page. Every retry and subsequent page retains this value.
-			t.MvccTimestamp = t.BeginTs()
-		}
+		t.MvccTimestamp, collectionTTL = iteratorTimestamps(ctx, t.request.GetGuaranteeTimestamp(), t.BeginTs(), collectionTTL)
 		if t.MvccTimestamp != 0 {
 			t.GuaranteeTimestamp = t.MvccTimestamp
 			physicalTimeMs, _ = tsoutil.ParseHybridTs(t.MvccTimestamp)
@@ -575,17 +567,17 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		t.Username = username
 	}
 
-	if collectionInfo.CollectionTTL != 0 {
+	if collectionTTL != 0 {
 		ttlTimestamp := t.GetBase().GetTimestamp()
 		if t.isIterator && t.MvccTimestamp != 0 {
 			ttlTimestamp = t.MvccTimestamp
 		}
 		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
-		expireTime := physicalTime.Add(-time.Duration(collectionInfo.CollectionTTL))
+		expireTime := physicalTime.Add(-time.Duration(collectionTTL))
 		t.CollectionTtlTimestamps = tsoutil.ComposeTSByTime(expireTime)
 		// preventing overflow, abort
 		if t.CollectionTtlTimestamps > ttlTimestamp {
-			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", t.GetBase().GetTimestamp(), collectionInfo.CollectionTTL)
+			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", ttlTimestamp, collectionTTL)
 		}
 	}
 
@@ -1653,31 +1645,15 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		searchRequest = proto.Clone(searchRequest).(*internalpb.SearchRequest)
 		searchRequest.Offset = 0
 	}
-	// Batch retries within each shard before returning. Streaming may fail after
-	// a shard emits a Chunk, so Proxy bounds whole-request retries here.
-	maxAttempts := 1
-	if enableReduceStream {
-		maxAttempts = max(1, legacy.MaxRetries())
-	}
-
-	var lastErr error
-	var retryErrors []error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	ctx = queryclient.EnsureQueryRetryContext(ctx)
+	for {
 		result, err := legacy.Search(ctx, &queryclient.LegacySearchRequest{
 			Req:                    searchRequest,
 			BarrierMVCC:            t.MvccTimestamp,
 			AllowStreaming:         enableReduceStream,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
-			RetryErrors:            retryErrors,
 		})
 		if err != nil {
-			if enableReduceStream && ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if enableReduceStream && !queryclient.IsAllCandidatesExcluded(err) && viewerror.AsViewError(err).IsRetryable() {
-				lastErr = err
-				continue
-			}
 			return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), err)
 		}
 		if result == nil {
@@ -1721,19 +1697,15 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, collectMetadata)
 			closeErr = result.Stream.Close()
 		}
-		retryable := recvErr != nil && !queryclient.IsAllCandidatesExcluded(recvErr) && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
 		if recvErr != nil {
 			if closeErr != nil {
 				mlog.Warn(ctx, "failed to close Search result stream", mlog.Err(closeErr))
 			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if retryable {
-				// Emitted output, exhausted shard retries, or shared Hybrid plans require a whole-attempt retry.
-				retryErrors = append(retryErrors, recvErr)
-				lastErr = recvErr
+			if retryStreamReceive(ctx, t.GetCollectionID(), recvErr) {
 				continue
+			}
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
 			}
 			return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), recvErr)
 		}
@@ -1761,7 +1733,6 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		t.queryViewPlans = append([]queryclient.ShardPlan{}, plans...)
 		return nil
 	}
-	return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), lastErr)
 }
 
 // find the last bound based on reduced results and metric type

@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/featureusage"
@@ -80,24 +79,21 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 		return merr.WrapErrServiceInternalMsg("hybrid optimization inputs do not match subrequests")
 	}
 	stage.stages = make([]twoStageSearch, len(requests))
-	group, groupCtx := errgroup.WithContext(ctx)
-	for i, sub := range requests {
+	if err := fanOut(ctx, len(requests), func(groupCtx context.Context, i int) error {
 		if req.SubReqs[i].GetSkip() {
-			continue
+			return nil
 		}
-		group.Go(func() error {
-			var subInfo *viewpb.SearchOptimizationInfo
-			if len(infos) != 0 {
-				subInfo = infos[i]
-			}
-			optimized, err := s.optimizeSearch(groupCtx, plan, shardID, channelNum, sub, subInfo, i, &stage.stages[i])
-			if err == nil {
-				requests[i] = optimized
-			}
-			return err
-		})
-	}
-	if err := group.Wait(); err != nil {
+		sub := requests[i]
+		var subInfo *viewpb.SearchOptimizationInfo
+		if len(infos) != 0 {
+			subInfo = infos[i]
+		}
+		optimized, err := s.optimizeSearch(groupCtx, plan, shardID, channelNum, sub, subInfo, i, &stage.stages[i])
+		if err == nil {
+			requests[i] = optimized
+		}
+		return err
+	}); err != nil {
 		return err
 	}
 	if streams != nil {
@@ -225,9 +221,6 @@ func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *viewpb.Qu
 		result := response.GetLegacyResults()
 		if result == nil {
 			return merr.WrapErrServiceInternalMsg("filter-only search returned no result")
-		}
-		if err := merr.Error(result.GetStatus()); err != nil {
-			return err
 		}
 		mu.Lock()
 		stage.filters[node.(qviews.QueryNode).ID] = result

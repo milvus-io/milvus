@@ -31,7 +31,6 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -56,10 +55,8 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 						require.True(t, req.BypassHandoff)
 						switch {
 						case scenario == "setup_then_receive" && len(selected) == 1:
-							require.Equal(t, planTestWAL(1), contextutil.ExcludedQueryWALReplica(ctx))
 							require.Empty(t, req.GetRoutingConstraints().GetExcludedReplicaIds())
 						case scenario == "setup_then_receive":
-							require.Nil(t, contextutil.ExcludedQueryWALReplica(ctx))
 							require.Equal(t, []int64{2}, req.GetRoutingConstraints().GetExcludedReplicaIds())
 							shard.ReplicaID = 1
 						default:
@@ -73,12 +70,8 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					if scenario == "view_error_phase1" && len(selected) == 2 {
 						return nil, viewerror.NewViewInvalidated("alternate view changed")
 					}
-					if scenario == "setup_then_receive" && len(selected) == 1 {
-						contextutil.RecordQueryWALReplicaAttempt(ctx, planTestWAL(1))
-						return nil, failure
-					}
 					plan := legacySearchPlan(shard, qviews.NewQueryNode(shard.ReplicaID))
-					if scenario == "same_replica_new_version" || scenario == "view_error_phase2" {
+					if scenario == "same_replica_new_version" || scenario == "view_error_phase2" || scenario == "setup_then_receive" {
 						plan.Version.QueryVersion = int64(len(selected))
 					}
 					if query {
@@ -93,6 +86,9 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 				service := &legacyServiceClient{
 					queryOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
 						dispatched = append(dispatched, node.(qviews.QueryNode).ID)
+						if scenario == "setup_then_receive" && len(selected) == 1 {
+							return nil, viewerror.NewViewInvalidated("first stream failed during setup")
+						}
 						if scenario == "view_error_phase2" && len(selected) == 2 {
 							return nil, viewerror.NewViewInvalidated("alternate view changed")
 						}
@@ -107,6 +103,9 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					},
 					searchOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 						dispatched = append(dispatched, node.(qviews.QueryNode).ID)
+						if scenario == "setup_then_receive" && len(selected) == 1 {
+							return nil, viewerror.NewViewInvalidated("first stream failed during setup")
+						}
 						if scenario == "view_error_phase2" && len(selected) == 2 {
 							return nil, viewerror.NewViewInvalidated("alternate view changed")
 						}
@@ -120,14 +119,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 						return worker, nil
 					},
 				}
-				client := newShardViewQueryClient(1, source, service)
-				if scenario == "setup_then_receive" {
-					client.queryPlanClient = &walPlanClient{legacyPlanClient: source, alternative: true}
-				}
-				retryRound := scenario == "view_error_phase1" || scenario == "view_error_phase2"
-				if retryRound {
-					client.maxRetries = 4
-				}
+				client := newShardViewQueryClient(3, source, service)
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				var recvErr error
@@ -157,7 +149,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					require.Equal(t, []int64{1}, dispatched)
 				case "setup_then_receive":
 					require.Equal(t, []int64{1, 2, 1}, selected)
-					require.Equal(t, []int64{2, 1}, dispatched)
+					require.Equal(t, []int64{1, 2, 1}, dispatched)
 				default:
 					require.Equal(t, []int64{1, 2}, selected)
 				}

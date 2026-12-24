@@ -8,9 +8,12 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestCircuitBreakingRPCObservesOnlyQueryNodes(t *testing.T) {
@@ -58,15 +61,15 @@ func TestCircuitBreakingRPCObservesOnlyQueryNodes(t *testing.T) {
 						require.Equal(t, 1, patch.Times())
 					}
 					require.ErrorIs(t, err, scenario.err)
-					if node.NodeType() == qviews.NodeTypeQueryNode && viewUnavailable(scenario.err) {
+					if node.NodeType() == qviews.NodeTypeQueryNode && classifyQueryError(scenario.err) == queryViewFailure {
 						require.Contains(t, b.views[key.ShardID.VChannel], key)
-						require.Contains(t, attempt.failedViews, key)
+						require.Contains(t, attempt.retry.failedViews, key)
 						require.Empty(t, b.nodes)
 					} else {
 						require.Empty(t, b.nodes)
 						require.Empty(t, b.views)
-						require.Empty(t, attempt.failedNodes)
-						require.Empty(t, attempt.failedViews)
+						require.Empty(t, attempt.retry.failedNodes)
+						require.Empty(t, attempt.retry.failedViews)
 					}
 				})
 			}
@@ -84,4 +87,31 @@ func TestRetainedStreamingNodeRPCDoesNotCreateViewExclusion(t *testing.T) {
 	_, next := beginBreakerTest(t, b, key.ShardID.VChannel)
 	require.Empty(t, next.constraints.ExcludedQueryViews)
 	require.Empty(t, next.constraints.ExcludedQueryNodeIds)
+}
+
+func TestStreamingWorkerAttributionPrefersActualServer(t *testing.T) {
+	key := breakerTestKey("p_1v0", 3, 5, 8)
+	b := NewQueryViewCircuitBreaker(QueryViewCircuitBreakerConfig{})
+	client := &circuitBreakingViewClient{owner: &shardViewQueryClient{breaker: b}}
+	sn := qviews.NewStreamingNodeFromVChannel(key.ShardID.VChannel)
+	for _, server := range []int64{11, 12} {
+		ctx, attempt := beginBreakerTest(t, b, key.ShardID.VChannel)
+		ctx = contextutil.WithQueryWALReplica(ctx, &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: 11}})
+		_, err := observeViewRPC(ctx, client, sn, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), func() (int, error) {
+			if server == 11 {
+				return 0, merr.ErrServiceUnavailable
+			}
+			info := &viewpb.RPCRequestContext{Method: viewpb.ViewQueryService_QueryOnView_FullMethodName, Target: &viewpb.RPCRequestContext_StreamingNode{StreamingNode: &viewpb.StreamingNodeRequestContext{NodeId: server}}}
+			return 0, viewerror.AttachRPCContext(viewerror.NewGRPCStatusFromError(merr.ErrServiceUnavailable).Err(), info)
+		})
+		var failure *workNodeFailure
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, server, failure.nodeID)
+		require.Equal(t, key.ShardID, failure.shardID)
+		require.Equal(t, key.QueryViewVersion, failure.version)
+		require.Equal(t, queryTransient, classifyQueryError(err))
+		require.True(t, attempt.retry.WorkerAttributedFailure())
+		require.Empty(t, attempt.retry.failedNodes)
+		require.Empty(t, attempt.retry.shards, "a WAL worker must not create a QN avoidance")
+	}
 }

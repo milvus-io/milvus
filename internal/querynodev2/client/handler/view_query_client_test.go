@@ -161,7 +161,9 @@ func TestQueryViewServiceAcquisitionFailure(t *testing.T) {
 		service: fakeLazyService[viewpb.ViewQueryServiceClient]{err: failure},
 	}
 	_, err := client.QueryOnView(t.Context(), 11, &viewpb.QueryOnViewRequest{})
-	require.Same(t, failure, err)
+	var local *viewerror.LocalClientError
+	require.ErrorAs(t, err, &local)
+	require.Same(t, failure, local.Cause)
 	var unavailable *viewerror.NodeSessionUnavailable
 	require.NotErrorAs(t, err, &unavailable, "service acquisition failure does not prove a missing QN session")
 }
@@ -215,7 +217,10 @@ func TestQueryNodeReplacementIsSessionUnavailable(t *testing.T) {
 	}{
 		{"node replaced", viewerror.NewNotPrimaryError("node not match"), true},
 		{"missing session", picker.ErrSubConnNotExist, true},
-		{"temporary connection", picker.ErrSubConnNotReady, false},
+		{"temporary connection", picker.ErrSubConnNotReady, true},
+		{"remote shutdown", viewerror.NewOnShutdownError("stopping"), true},
+		{"connection lost", status.Error(codes.Unavailable, "lost"), true},
+		{"clean EOF", io.EOF, false},
 		{"view retired", viewerror.NewViewInvalidated("retired"), false},
 		{"success", nil, false},
 	} {
@@ -233,6 +238,7 @@ func TestQueryNodeReplacementIsSessionUnavailable(t *testing.T) {
 				var unavailable *viewerror.NodeSessionUnavailable
 				require.ErrorAs(t, err, &unavailable)
 				require.Same(t, tc.failure, unavailable.Cause)
+				require.EqualValues(t, 11, unavailable.NodeID)
 				require.Equal(t, changed, unavailable.Changed)
 			} else {
 				require.Equal(t, tc.failure, err)
@@ -258,6 +264,8 @@ func TestClientAdmissionFailureHasNoRPCContext(t *testing.T) {
 		require.Nil(t, viewerror.RPCContextFromDetails(status.Convert(err).Details()))
 		if stopped {
 			require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+			var local *viewerror.LocalClientError
+			require.ErrorAs(t, err, &local)
 		} else {
 			require.Same(t, context.Canceled, err)
 		}
@@ -443,7 +451,7 @@ func TestViewStreamSessionFailure(t *testing.T) {
 				// Discovery can change between dispatch and the first response.
 				owner.availability = balancer.NewNodeAvailability()
 				if gone {
-					owner.sessionChanges.gone = map[int64]time.Time{11: time.Now().Add(time.Minute)}
+					owner.sessionChanges.gone = map[int64]sessionRemoval{11: {until: time.Now().Add(time.Minute), ctx: t.Context()}}
 				}
 				_, searchErr := search.Recv()
 				_, queryErr := query.Recv()
@@ -459,6 +467,30 @@ func TestViewStreamSessionFailure(t *testing.T) {
 				require.Equal(t, 1, searchRPC.closeCalls)
 				require.Equal(t, 1, queryRPC.closeCalls)
 			}
+		})
+	}
+}
+
+func TestViewStreamDuringLocalShutdown(t *testing.T) {
+	for _, failure := range []error{status.Error(codes.Unavailable, "connection closed"), io.EOF} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			patch := mockey.Mock((*fakeSearchOnViewClientStream).Recv).Return(nil, failure).Build()
+			defer patch.UnPatch()
+			owner := &clientImpl{lifetime: typeutil.NewLifetime(), availability: balancer.NewNodeAvailability()}
+			service := &fakeViewQueryServiceClient{searchOnViewStream: func(context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error) {
+				return &fakeSearchOnViewClientStream{}, nil
+			}}
+			client := &queryViewClient{owner: owner, service: fakeLazyService[viewpb.ViewQueryServiceClient]{service: service}}
+			stream, err := client.SearchOnViewStream(t.Context(), 11, &viewpb.SearchOnViewRequest{})
+			require.NoError(t, err)
+			owner.lifetime.SetState(typeutil.LifetimeStateStopped)
+			_, err = stream.Recv()
+			var local *viewerror.LocalClientError
+			require.Equal(t, failure != io.EOF, errors.As(err, &local))
+			require.ErrorIs(t, err, failure)
+			var missing *viewerror.NodeSessionUnavailable
+			require.NotErrorAs(t, err, &missing)
+			require.NoError(t, stream.Close())
 		})
 	}
 }

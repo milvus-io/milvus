@@ -2,6 +2,11 @@ package handler
 
 import (
 	"context"
+	"io"
+
+	"github.com/cockroachdb/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
@@ -78,7 +83,7 @@ func executeViewQueryRPC[T any](
 ) (T, error) {
 	if !qvc.owner.lifetime.Add(typeutil.LifetimeStateWorking) {
 		var zero T
-		return zero, viewerror.NewOnShutdownError("querynode client is closing")
+		return zero, &viewerror.LocalClientError{Cause: viewerror.NewOnShutdownError("querynode client is closing")}
 	}
 	defer qvc.owner.lifetime.Done()
 	if err := ctx.Err(); err != nil {
@@ -89,7 +94,7 @@ func executeViewQueryRPC[T any](
 	client, err := qvc.service.GetService(ctx)
 	if err != nil {
 		var zero T
-		return zero, err
+		return zero, &viewerror.LocalClientError{Cause: err}
 	}
 	_, changed := qvc.UnavailableNodes()
 	resp, err := call(contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, nodeID)), client, changed)
@@ -105,19 +110,35 @@ type sessionStream[T any] struct {
 
 func (s *sessionStream[T]) Recv() (T, error) {
 	chunk, err := s.ReduceStream.Recv()
+	// The client lifetime protects setup only. Close can tear down the
+	// connection while Recv is blocked.
+	if err != nil && !errors.Is(err, io.EOF) {
+		if !s.client.owner.lifetime.Add(typeutil.LifetimeStateWorking) {
+			return chunk, &viewerror.LocalClientError{Cause: err}
+		}
+		s.client.owner.lifetime.Done()
+	}
 	return chunk, s.client.wrapNodeSessionUnavailable(err, s.nodeID, s.changed)
 }
 
 func (qvc *queryViewClient) wrapNodeSessionUnavailable(err error, nodeID int64, changed <-chan struct{}) error {
-	// A replacement process can reuse the old session's address before the
-	// resolver observes its removal. Retrying that NodeID cannot reach the old
-	// incarnation; replan as for a missing session and retain the revision
-	// captured before dispatch so a racing resolver update is not lost.
-	if err != nil && (picker.IsErrSubConnNoExist(err) || viewerror.AsViewError(err).IsNotPrimary()) {
-		gone := qvc.owner.sessionChanges != nil && qvc.owner.sessionChanges.Gone(nodeID)
-		err = &viewerror.NodeSessionUnavailable{Cause: err, Changed: changed, Gone: gone}
+	if err == nil || errors.Is(err, io.EOF) {
+		return err
 	}
-	return err
+	ve := viewerror.AsViewError(err)
+	// A process can reuse an address before discovery sees the old session
+	// disappear. Only a confirmed removal justifies a shared exclusion.
+	missing := picker.IsErrSubConnNoExist(err) || ve.IsNotPrimary()
+	if !missing && !ve.IsOnShutdown() && status.Code(err) != codes.Unavailable {
+		return err
+	}
+	var removal context.Context
+	if missing && qvc.owner.sessionChanges != nil {
+		removal = qvc.owner.sessionChanges.removal(nodeID)
+	}
+	return &viewerror.NodeSessionUnavailable{
+		NodeID: nodeID, Cause: err, Changed: changed, Gone: removal != nil, Removal: removal,
+	}
 }
 
 func (qvc *queryViewClient) UnavailableNodes() ([]int64, <-chan struct{}) {

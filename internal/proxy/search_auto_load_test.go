@@ -749,17 +749,17 @@ func TestDQLAutoLoadEnsuresAtStartOfRetry(t *testing.T) {
 		ctx := context.WithValue(t.Context(), accesslog.AccessKey{}, accessInfo)
 		started := time.Now()
 		calls := 0
-		err := node.retryDQL(ctx, "", "collection_alias", nil, func(context.Context) (bool, error) {
+		err := node.retryDQL(ctx, "", "collection_alias", nil, func(context.Context) error {
 			calls++
 			if calls == 1 {
 				require.Equal(t, "false", accessInfo.IsColdSearch())
-				return false, merr.WrapErrCollectionNotLoaded(100)
+				return merr.WrapErrCollectionNotLoaded(100)
 			}
 			coord.AssertNumberOfCalls(t, "EnsureCollectionReady", 1)
 			require.True(t, readyAt.After(started), "Ensure starts after the retry backoff")
 			require.Equal(t, readyAt, time.Now(), "execute immediately after Ensure succeeds")
 			require.Equal(t, "true", accessInfo.IsColdSearch())
-			return false, nil
+			return nil
 		})
 		require.NoError(t, err)
 		require.Equal(t, 2, calls)
@@ -769,21 +769,21 @@ func TestDQLAutoLoadEnsuresAtStartOfRetry(t *testing.T) {
 func TestDQLAutoLoadRetriesIteratorAfterRepeatedRelease(t *testing.T) {
 	enableAutoLoad(t)
 	coord := mocks.NewMockMixCoordClient(t)
-	coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).Return(merr.Success(), nil).Times(3)
+	coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).Return(merr.Success(), nil).Times(2)
 	node := &Proxy{metaCache: mockSearchCollectionMeta(t, 100, []string{"v0"}), mixCoord: coord}
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 
 	params := []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
 	attempts := 0
-	err := node.retryDQL(t.Context(), "db", "collection", params, func(context.Context) (bool, error) {
+	err := node.retryDQL(t.Context(), "db", "collection", params, func(context.Context) error {
 		attempts++
-		if attempts <= 3 {
-			return false, merr.WrapErrCollectionNotLoaded(100)
+		if attempts <= 2 {
+			return merr.WrapErrCollectionNotLoaded(100)
 		}
-		return false, nil
+		return nil
 	})
 	require.NoError(t, err)
-	require.Equal(t, 4, attempts)
+	require.Equal(t, 3, attempts)
 }
 
 func TestDQLAutoLoadRetryStopsOnPermanentErrorsAndCancellation(t *testing.T) {
@@ -797,19 +797,19 @@ func TestDQLAutoLoadRetryStopsOnPermanentErrorsAndCancellation(t *testing.T) {
 		merr.WrapErrServiceUnavailableMsg("shutdown"),
 	} {
 		calls := 0
-		err := node.retryDQL(context.Background(), "db", "collection", nil, func(context.Context) (bool, error) {
+		err := node.retryDQL(context.Background(), "db", "collection", nil, func(context.Context) error {
 			calls++
-			return false, want
+			return want
 		})
 		require.ErrorIs(t, err, want)
 		require.Equal(t, 1, calls)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) error {
 		calls++
 		cancel()
-		return false, merr.ErrCollectionNotLoaded
+		return merr.ErrCollectionNotLoaded
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, calls)
@@ -824,19 +824,19 @@ func TestDQLAutoLoadUsesConfigAtRequestStart(t *testing.T) {
 			require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
 			return merr.Success(), nil
 		}).Once()
-	coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).Return(merr.Success(), nil).Twice()
+	coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
 	node := &Proxy{metaCache: mockSearchCollectionMeta(t, 100, []string{"v0"}), mixCoord: coord}
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 	attempts := 0
-	execute := func(context.Context) (bool, error) {
+	execute := func(context.Context) error {
 		attempts++
-		if attempts <= 3 {
-			return false, merr.WrapErrCollectionNotLoaded(100)
+		if attempts <= 2 {
+			return merr.WrapErrCollectionNotLoaded(100)
 		}
-		return false, nil
+		return nil
 	}
 	require.NoError(t, node.retryDQL(t.Context(), "db", "collection", nil, execute))
-	require.Equal(t, 4, attempts)
+	require.Equal(t, 3, attempts)
 
 	attempts = 0
 	require.ErrorIs(t, node.retryDQL(t.Context(), "db", "collection", nil, execute), merr.ErrCollectionNotLoaded)
@@ -888,10 +888,10 @@ func TestDQLAutoLoadRetryHonorsDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	calls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(ctx context.Context) (bool, error) {
+	err := node.retryDQL(ctx, "db", "collection", nil, func(ctx context.Context) error {
 		calls++
 		<-ctx.Done()
-		return false, merr.ErrCollectionNotLoaded
+		return merr.ErrCollectionNotLoaded
 	})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, 1, calls)
@@ -916,9 +916,9 @@ func TestDQLAutoLoadRetryPreservesLatestReadinessTimeout(t *testing.T) {
 
 	parentCtx := context.Background()
 	executeCalls := 0
-	err := node.retryDQL(parentCtx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := node.retryDQL(parentCtx, "db", "collection", nil, func(context.Context) error {
 		executeCalls++
-		return false, merr.WrapErrCollectionNotLoaded(100)
+		return merr.WrapErrCollectionNotLoaded(100)
 	})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NoError(t, parentCtx.Err())
@@ -1015,4 +1015,85 @@ func TestDQLQueryRetryCountsRequestOnce(t *testing.T) {
 	rate, err := rateCol.Rate(internalpb.RateType_DQLQuery.String(), ratelimitutil.DefaultWindow)
 	require.NoError(t, err)
 	require.InDelta(t, 1/float64(ratelimitutil.DefaultWindow/ratelimitutil.DefaultGranularity), rate, 1e-9)
+}
+
+func TestDQLSearchFallbackSharesWholeBudget(t *testing.T) {
+	key := Params.AutoIndexConfig.EnableResultLimitCheck.Key
+	old := Params.AutoIndexConfig.EnableResultLimitCheck.GetValue()
+	require.NoError(t, Params.Save(key, "true"))
+	t.Cleanup(func() { require.NoError(t, Params.Save(key, old)) })
+	for _, method := range []string{"Search", "HybridSearch"} {
+		t.Run(method, func(t *testing.T) {
+			node := &Proxy{}
+			r := queryclient.NewQueryRetryContext()
+			ctx := queryclient.WithQueryRetryContext(t.Context(), r)
+			require.True(t, r.TryBeginWholeRetry(0, nil))
+			var optimized []bool
+			search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, _ requestUsage, opt, recall, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+				require.False(t, recall, "no budget for ground truth")
+				optimized = append(optimized, opt)
+				return &milvuspb.SearchResults{Status: merr.Success()}, true, true, true, nil
+			}).Build()
+			defer search.UnPatch()
+			hybridSearch := mockey.Mock((*Proxy).hybridSearch).To(func(_ *Proxy, _ context.Context, _ *milvuspb.HybridSearchRequest, _ requestUsage, opt, _ bool) (*milvuspb.SearchResults, bool, bool, error) {
+				optimized = append(optimized, opt)
+				return &milvuspb.SearchResults{Status: merr.Success()}, true, true, nil
+			}).Build()
+			defer hybridSearch.UnPatch()
+			if method == "HybridSearch" {
+				_, err := node.HybridSearch(ctx, &milvuspb.HybridSearchRequest{})
+				require.NoError(t, err)
+			} else {
+				_, err := node.Search(ctx, &milvuspb.SearchRequest{})
+				require.NoError(t, err)
+			}
+			require.Equal(t, []bool{true, false}, optimized)
+			require.False(t, r.CanRetryWhole(nil))
+		})
+	}
+}
+
+// A real worker stream emits a chunk and then loses its connection. The shard
+// cannot replay it. Proxy must close it and obtain a new plan on another node.
+func TestDQLStreamRetryCarriesExclusions(t *testing.T) {
+	node, client := newDQLRetryProxy(t, "hot")
+	for _, cfg := range []struct{ key, value, old string }{
+		{Params.ProxyCfg.EnableReduceStream.Key, "true", Params.ProxyCfg.EnableReduceStream.GetValue()},
+		{Params.ProxyCfg.ReduceStreamChunkBytes.Key, "1", Params.ProxyCfg.ReduceStreamChunkBytes.GetValue()},
+	} {
+		require.NoError(t, Params.Save(cfg.key, cfg.value))
+		t.Cleanup(func() { require.NoError(t, Params.Save(cfg.key, cfg.old)) })
+	}
+	var excluded [][]int64
+	mockDQLRetryPlans(t, client, false, &excluded)
+	worker := mockey.Mock((*dqlRetryServer).QueryOnViewStream).To(func(_ *dqlRetryServer, stream viewpb.ViewQueryService_QueryOnViewStreamServer) error {
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+		// Leave a following PK so the shard reducer can finalize the first row.
+		ids := []int64{1, 2, 3}
+		chunk := &internalpb.RetrieveResults{
+			Status:     merr.Success(),
+			FieldsData: []*schemapb.FieldData{testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Int64, "id", 100, ids)},
+			Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+		}
+		if err := stream.Send(&viewpb.QueryOnViewStreamResponse{Payload: &viewpb.QueryOnViewStreamResponse_Chunk{Chunk: chunk}}); err != nil {
+			return err
+		}
+		return grpcstatus.Error(codes.Unavailable, "worker disconnected")
+	}).Build()
+	defer worker.UnPatch()
+	schema, err := node.metaCache.GetCollectionSchema(node.ctx, "db", "collection")
+	require.NoError(t, err)
+	r := queryclient.NewQueryRetryContext()
+	ctx := queryclient.WithQueryRetryContext(t.Context(), r)
+	require.True(t, r.TryBeginWholeRetry(100, nil))
+	task := NewQueryTask(ctx, node, &milvuspb.QueryRequest{}, nil, &internalpb.RetrieveRequest{
+		Base: &commonpb.MsgBase{}, CollectionID: 100, Limit: typeutil.Unlimited,
+	}, node.metaCache, false)
+	dql.SetQueryReadSchemaForTest(task, schema)
+	require.ErrorIs(t, task.Execute(ctx), merr.ErrServiceUnavailable)
+	require.Equal(t, [][]int64{nil, {11}}, excluded)
+	require.Equal(t, 2, r.ShardAttempts(100, "v0"))
+	require.False(t, r.CanRetryWhole(nil))
 }

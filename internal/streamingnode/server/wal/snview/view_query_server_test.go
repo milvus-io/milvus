@@ -146,5 +146,5 @@ func TestQueryScopePinsReplicaAcrossRoleChanges(t *testing.T) {
 	}
 	raw.channel.WALReplicaID++
 	_, err := provider.OpenScope(newIncomingViewSyncContext(route), scope)
-	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
 }

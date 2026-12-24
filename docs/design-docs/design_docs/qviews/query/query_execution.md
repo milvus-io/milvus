@@ -75,10 +75,33 @@ RPC.
 ## Error and validation boundary
 
 View lifecycle errors retain their ViewCode and retry semantics. The query RPC
-adapters attach common.Status details for business errors, preserving their
-Milvus code/classification. The ViewError detail also retains the cause rendered
-by the current client error formatter. Caller cancellation and deadlines retain
-their existing meaning.
+adapters already attach `common.Status` details via `viewerror/rpc_error.go`
+(`NewGRPCStatusFromError`) for non-`ViewError` business errors, and
+`ViewClientStatus.Unwrap()` restores the original Milvus code, input/system
+classification, and retryability without changing wire projection. The query
+client's shared internal classifier consumes these preserved details to identify
+Q4 single-node retryable system errors (`merr.GetErrorType == SystemError &&
+merr.IsRetryableErr`, strictly excluding rate-limit codes such as
+`ErrServiceRateLimit`/`ErrIoTooManyRequests`, unattributed errors, and bare
+`VIEW_CODE_UNKNOWN` without details). The ViewError detail also retains the
+cause rendered by the current client error formatter. Caller cancellation and
+deadlines retain their existing meaning.
+
+On an RO WAL replica, Phase 2 `roWALAdaptorImpl.OpenScope` (covering Strong,
+non-Strong, and retained-plan requery) bounds local View readiness,
+`WaitThrough(max(G, T))`, and `WaitMVCCVisible(G, T)` under one short
+`roScopeWaitBudget` (default 30–50 ms, bounded by `ctx`, and never leaking into
+`Pin` or native execution). RW entry (`walAdaptorImpl.OpenScope`) passes
+`waitBudget = 0` when delegating to `w.readSide`, preserving full caller `ctx`
+bounds. If an RO lacks the exact Up View or the budget expires while the caller
+is live, RO returns `VIEW_CODE_NOT_PRIMARY` (never `VIEW_CODE_VIEW_INVALIDATED`),
+allowing Layer 1-A `WALReplicaExecutor` to jump directly to `sourceWAL` without
+canceling sibling QueryNode workers. Reader shutdown preserves
+`VIEW_CODE_ON_SHUTDOWN`, and schema mismatches use `VIEW_CODE_STALE_QUERY_SCHEMA`.
+
+Server-side `SQScheduler` load shedding (`enterRPC`, `admit`, `checkExpiredLocked`)
+remains autonomous and returns `merr.ErrServiceTooManyRequests` without any
+client-side bypass flag.
 
 The [plan contract](query_plan.md) describes View-based schema identity,
 fixed snapshots, Strong snapshots for CAS and payload reuse. Component tests
@@ -562,12 +585,21 @@ execution. The task refs keep selected segment resources alive until
 
 ## 11. Requery
 
-Requery sends `QueryOnView` requests for the reduced PKs to the original plan's
-work nodes, retaining its QueryView version, exact Schema and MVCC. Requery may
-add output/render fields supported by that View and its LoadScope without declaring
-them during Phase 1. Field errors fail the operation without replanning only the
-refill, which would mix snapshots. There is no separate requery
-RPC or node-side stub. Existing local PK pruning and Query reduction apply.
+Requery sends `QueryOnView` requests for the reduced PKs (Search/HybridSearch
+refill) or percentile candidate scans to the original plan's QN work nodes
+(Layer 1-B, carrying `workNodeFailure` and request routing observation) and
+routes its `StreamingWorkNode` through Layer 1-A `WALReplicaExecutor` (with
+direct fallback to `sourceWAL`), retaining its QueryView version, exact Schema
+and MVCC. Requery may add output/render fields supported by that View and its
+LoadScope without declaring them during Phase 1. Field errors fail the operation
+without retrying. If a retained QN work node fails with a node or View
+availability error (`ErrServiceUnavailable` / `ErrQueryViewNotReady`) or the
+retained SN WAL group is exhausted, Proxy records the failing node/View into
+`QueryRetryContext.failedNodes` / `QueryViewCircuitBreaker` and triggers a
+Layer 3 whole-request retry of the parent operation (Search for Search refill;
+Query for percentile) rather than replanning only the refill (which would mix
+snapshots). There is no separate requery RPC or node-side stub. Existing local
+PK pruning and Query reduction apply.
 
 ## 12. Error Semantics
 

@@ -240,12 +240,16 @@ for retained-plan requery and preserves its original MVCC.
 `MVCC`. SN actively establishes ordered WAL coverage through that timestamp,
 using Inspector-driven `MVCCBarrier` and scoped VChannel progress. Its common
 `_vc` remains empty; Header lists affected VChannels and the message TimeTick
-is the confirmed frontier. It uses the regular sync persistence policy. Both returned executor
-frontiers equal the requested timestamp; subsequent WAL progress never changes
-the query's snapshot. Query/Search Iterator chooses this timestamp before its
-first execution, returns it as SessionTs and reuses it on subsequent requests.
-Complex Delete uses its allocated query timestamp. TTL uses the same fixed time.
-`Plans` continues to take precedence for requery.
+is the confirmed frontier. It uses the regular sync persistence policy. On a
+covered prefix, execution frontiers may be clipped below B when no intervening
+events occurred (retaining logical equivalence to B); the slow path that
+establishes a new scoped barrier retains the conservative `(B, B)` pair.
+Subsequent WAL progress never changes the query's snapshot. Query/Search
+Iterator chooses this logical `B` and TTL baseline before its first execution,
+preserves both across any permitted Layer 3 rebuilds, returns `B` as SessionTs,
+and reuses it on subsequent pages. Complex Delete uses its allocated query
+timestamp. TTL uses the same fixed time. `Plans` continues to take precedence
+for requery.
 
 These entries do not pin physical Views across pages or extend historical-data
 retention. Compaction/GC history guarantees remain a separate TODO.
@@ -324,11 +328,20 @@ schema to obtain it. Field removal follows the read-Schema publication boundary
 in [schema evolution](../schema_evolution.md#62-dropped-field-validity); it does
 not apply a separate WAL ALTER TimeTick rejection to the retained View.
 
-SearchPipeline binds internal requery to the parent's schema and `ShardPlan`s.
-`Legacy().Query` with non-nil `Plans` dispatches directly to those exact work
-nodes, View versions and MVCCs without Phase 1. It then performs the same
-shard-local Query reduction. Failure aborts the parent operation; this path
-cannot silently switch to a newer schema or snapshot.
+SearchPipeline binds internal requery (and percentile second-round candidate
+scans) to the parent's schema and `ShardPlan`s.
+`Legacy().Query` with non-nil `Plans` dispatches QN work directly to those exact
+QN work nodes (Layer 1-B, with `workNodeFailure` and routing observation) and
+routes `StreamingWorkNode` through Layer 1-A `WALReplicaExecutor` (jumping
+directly to `sourceWAL` on RO miss), preserving View versions and MVCCs without
+Phase 1. It then performs the same shard-local Query reduction. On a retained
+QN/View availability failure or retained SN WAL-group exhaustion
+(`ErrServiceUnavailable` or `ErrQueryViewNotReady`), Proxy records the failed
+QN/View into the shared `QueryRetryContext.failedNodes` /
+`QueryViewCircuitBreaker` and triggers a Layer 3 whole-request retry of the
+parent operation (Search for Search/HybridSearch refill; Query for percentile)
+under `QueryRetryBudget` rather than replanning only the refill (which would mix
+snapshots). Terminal/field errors abort immediately without retrying.
 
 ## 10. Error Handling
 
@@ -342,8 +355,12 @@ For every `SearchOnViewResponse` or `QueryOnViewResponse`:
    into Milvus business errors; internal error dialects do not escape to Proxy.
 2. Missing legacy result is treated as an internal QueryView execution error.
 3. Non-success legacy result status is converted with `merr.Error(status)`.
-4. Retryable QueryView errors continue to be handled by the existing
-   shard-level retry logic.
+4. Retryable QueryView errors are handled by the three-layer retry-only
+   architecture (`WALReplicaExecutor` → Shard Layer 2 → unified Proxy Layer 3
+   with shared `QueryRetryContext`). Layer 3 inspects public `merr` sentinels
+   and budget state rather than `viewerror.AsViewError`, retrying whole requests
+   only for schema mismatch, AutoLoad, retained-plan requery unavailability, and
+   post-output streaming disconnects.
 
 The Proxy task sees the final error exactly at the old `Execute` boundary.
 `PostExecute` is only called after successful raw execution, same as the

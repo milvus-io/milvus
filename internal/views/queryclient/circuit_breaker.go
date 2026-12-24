@@ -7,14 +7,11 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // QueryViewCircuitBreakerConfig bounds both routing memory and failure recovery.
@@ -31,7 +28,7 @@ type QueryViewCircuitBreakerConfig struct {
 type QueryViewCircuitBreaker struct {
 	mu        sync.Mutex
 	cfg       QueryViewCircuitBreakerConfig
-	nodes     map[int64]time.Time
+	nodes     map[int64]localNodeExclusion
 	views     map[string]map[qviews.QueryViewKey]*list.Element
 	viewTTL   list.List
 	seq       uint64
@@ -54,14 +51,16 @@ type localNodeExclusion struct {
 }
 
 type routingAttempt struct {
-	constraints   *viewpb.QueryRoutingConstraints
-	pickerChanged <-chan struct{}
-	breaker       *QueryViewCircuitBreaker
-	vchannel      string
-	seq           uint64
-	nextExpiry    time.Time
-	failedNodes   map[int64]localNodeExclusion
-	failedViews   map[qviews.QueryViewKey]time.Time
+	constraints    *viewpb.QueryRoutingConstraints
+	pickerChanged  <-chan struct{}
+	breaker        *QueryViewCircuitBreaker
+	vchannel       string
+	collectionID   int64
+	hasAlternative bool
+	seq            uint64
+	nextExpiry     time.Time
+	retry          *QueryRetryContext
+	version        uint64
 }
 
 func NewQueryViewCircuitBreaker(cfg QueryViewCircuitBreakerConfig) *QueryViewCircuitBreaker {
@@ -72,7 +71,7 @@ func NewQueryViewCircuitBreaker(cfg QueryViewCircuitBreakerConfig) *QueryViewCir
 		cfg.SessionGoneTTL = 5 * time.Minute
 	}
 	if cfg.MaxRoutingWait <= 0 {
-		cfg.MaxRoutingWait = 5 * time.Second
+		cfg.MaxRoutingWait = defaultRoutingWait
 	}
 	if cfg.MaxNodes <= 0 {
 		cfg.MaxNodes = 1024
@@ -80,7 +79,7 @@ func NewQueryViewCircuitBreaker(cfg QueryViewCircuitBreakerConfig) *QueryViewCir
 	if cfg.MaxViews <= 0 {
 		cfg.MaxViews = 16384
 	}
-	return &QueryViewCircuitBreaker{cfg: cfg, nodes: make(map[int64]time.Time), views: make(map[string]map[qviews.QueryViewKey]*list.Element), viewAdded: make(map[string]uint64)}
+	return &QueryViewCircuitBreaker{cfg: cfg, nodes: make(map[int64]localNodeExclusion), views: make(map[string]map[qviews.QueryViewKey]*list.Element), viewAdded: make(map[string]uint64)}
 }
 
 func (a *routingAttempt) includeExpiry(until time.Time) {
@@ -104,34 +103,53 @@ func (b *QueryViewCircuitBreaker) expireLocked(now time.Time) {
 	for e := b.viewTTL.Front(); e != nil && !e.Value.(excludedView).expires.After(now); e = b.viewTTL.Front() {
 		b.removeViewLocked(e, "expired")
 	}
-	for id, until := range b.nodes {
-		if !until.After(now) {
+	for id, record := range b.nodes {
+		if record.expired(now) {
 			delete(b.nodes, id)
 			metrics.QueryViewCircuitBreakerEvents.WithLabelValues("node", "expired").Inc()
 		}
 	}
 }
 
-func (b *QueryViewCircuitBreaker) begin(ctx context.Context, vchannel string, failedNodes map[int64]localNodeExclusion, failedViews map[qviews.QueryViewKey]time.Time, unavailable []int64, pickerChanged <-chan struct{}) (context.Context, *routingAttempt) {
-	a := &routingAttempt{constraints: &viewpb.QueryRoutingConstraints{}, failedNodes: failedNodes, failedViews: failedViews, pickerChanged: pickerChanged}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	now := time.Now()
-	b.expireLocked(now)
-	a.breaker, a.vchannel, a.seq = b, vchannel, b.seq
+func (e localNodeExclusion) expired(now time.Time) bool {
+	select {
+	case <-e.changed:
+		return true
+	default:
+		return !e.until.IsZero() && !e.until.After(now)
+	}
+}
+
+func (b *QueryViewCircuitBreaker) begin(ctx context.Context, vchannel string, unavailable []int64, pickerChanged <-chan struct{}) (context.Context, *routingAttempt) {
+	a := &routingAttempt{
+		breaker: b, vchannel: vchannel, constraints: &viewpb.QueryRoutingConstraints{},
+		pickerChanged: pickerChanged, retry: QueryRetryContextFromContext(ctx),
+	}
 	nodes := make(map[int64]struct{})
+	views := make(map[qviews.QueryViewKey]struct{})
 	for _, id := range unavailable {
 		nodes[id] = struct{}{}
 	}
-	for id, record := range failedNodes {
-		select {
-		case <-record.changed:
-			delete(failedNodes, id)
-			continue
-		default:
-		}
-		if !record.until.IsZero() && !now.Before(record.until) {
-			delete(failedNodes, id)
+	b.mu.Lock()
+	now := time.Now()
+	b.expireLocked(now)
+	a.seq = b.seq
+	for id, record := range b.nodes {
+		a.includeExpiry(record.until)
+		nodes[id] = struct{}{}
+	}
+	for key, e := range b.views[vchannel] {
+		a.includeExpiry(e.Value.(excludedView).expires)
+		views[key] = struct{}{}
+	}
+	b.mu.Unlock()
+
+	r := a.retry
+	r.mu.Lock()
+	for id, record := range r.failedNodes {
+		if record.expired(now) {
+			delete(r.failedNodes, id)
+			r.version++
 			continue
 		}
 		nodes[id] = struct{}{}
@@ -140,35 +158,23 @@ func (b *QueryViewCircuitBreaker) begin(ctx context.Context, vchannel string, fa
 			a.pickerChanged = record.changed
 		}
 	}
-	for id, until := range b.nodes {
-		a.includeExpiry(until)
-		nodes[id] = struct{}{}
-	}
-	for id := range nodes {
-		a.constraints.ExcludedQueryNodeIds = append(a.constraints.ExcludedQueryNodeIds, id)
-	}
-	views := make(map[qviews.QueryViewKey]struct{})
-	for key, e := range b.views[vchannel] {
-		a.includeExpiry(e.Value.(excludedView).expires)
-		views[key] = struct{}{}
-	}
-	for key, until := range failedViews {
-		if until.After(now) {
+	for key, until := range r.failedViews {
+		if !until.After(now) {
+			delete(r.failedViews, key)
+		} else if key.ShardID.VChannel == vchannel {
 			a.includeExpiry(until)
 			views[key] = struct{}{}
-		} else {
-			delete(failedViews, key)
 		}
+	}
+	a.version = r.version
+	r.mu.Unlock()
+	for id := range nodes {
+		a.constraints.ExcludedQueryNodeIds = append(a.constraints.ExcludedQueryNodeIds, id)
 	}
 	for key := range views {
 		a.constraints.ExcludedQueryViews = append(a.constraints.ExcludedQueryViews, &viewpb.QueryViewIdentity{ReplicaId: key.ShardID.ReplicaID, Version: key.QueryViewVersion.IntoProto()})
 	}
 	return context.WithValue(ctx, routingAttemptKey{}, a), a
-}
-
-func viewUnavailable(err error) bool {
-	ve := viewerror.AsViewError(err)
-	return ve != nil && (ve.IsViewNotFound() || ve.IsViewInvalidated())
 }
 
 func (b *QueryViewCircuitBreaker) excludeViewLocked(key qviews.QueryViewKey, now time.Time) {
@@ -191,57 +197,111 @@ func (b *QueryViewCircuitBreaker) excludeViewLocked(key qviews.QueryViewKey, now
 	b.viewAdded[key.ShardID.VChannel] = b.seq
 }
 
-func (b *QueryViewCircuitBreaker) observe(ctx context.Context, qn qviews.QueryNode, key qviews.QueryViewKey, started time.Time, err error) {
-	if err == nil || errors.IsAny(err, context.Canceled, context.DeadlineExceeded) || status.Code(err) == codes.Canceled || status.Code(err) == codes.DeadlineExceeded || merr.GetErrorType(err) == merr.InputError {
+// observe accepts independent worker outcomes even if a sibling has already
+// canceled the fanout. Only the error itself establishes failure evidence.
+func (b *QueryViewCircuitBreaker) observe(ctx context.Context, node qviews.WorkNode, key qviews.QueryViewKey, started time.Time, err error) {
+	class := classifyQueryError(err)
+	if class == queryOK || class == queryCanceled || class == queryLocalClient {
 		return
 	}
-	var missing *viewerror.NodeSessionUnavailable
-	isViewFailure := viewUnavailable(err)
-	// The structured overload status takes precedence over wrapper evidence.
-	if (!isViewFailure && !errors.As(err, &missing)) || isOverloadErr(err) {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	now := time.Now()
+	qn, isQN := node.(qviews.QueryNode)
+	r := QueryRetryContextFromContext(ctx)
 	a, _ := ctx.Value(routingAttemptKey{}).(*routingAttempt)
-	if isViewFailure {
+	if r != nil {
+		r.mu.Lock()
+		r.workerAttributedFailure = true
+		if class == queryTransient && isQN && a != nil {
+			r.recordTransientLocked(logicalShard{a.collectionID, key.ShardID.VChannel}, qn.ID, a)
+		}
+		r.mu.Unlock()
+	}
+	if !isQN {
+		// WAL ownership changes do not invalidate a QN View.
+		return
+	}
+	now := time.Now()
+	switch class {
+	case queryViewFailure:
 		if now.Sub(started) >= b.cfg.ViewExclusionTTL {
 			return
 		}
-		b.excludeViewLocked(key, now)
-		if a != nil {
-			if _, recorded := a.failedViews[key]; !recorded {
-				a.failedViews[key] = now.Add(b.cfg.ViewExclusionTTL)
+		b.mu.Lock()
+		b.excludeViewLocked(key, time.Now())
+		until := b.views[key.ShardID.VChannel][key].Value.(excludedView).expires
+		b.mu.Unlock()
+		if r != nil {
+			r.mu.Lock()
+			r.failedViews[key] = until
+			r.mu.Unlock()
+		}
+	case queryNodeFailure:
+		var missing *viewerror.NodeSessionUnavailable
+		var record localNodeExclusion
+		if errors.As(err, &missing) {
+			record.changed = missing.Changed
+		}
+		if missing != nil && missing.Gone {
+			if now.Sub(started) >= b.cfg.SessionGoneTTL {
+				return
 			}
+			record = localNodeExclusion{until: now.Add(b.cfg.SessionGoneTTL)}
+			if missing.Removal != nil {
+				record.changed = missing.Removal.Done()
+			}
+			b.excludeGone(missing.Removal, qn.ID, record)
+		} else if a != nil && record.changed == nil {
+			record.changed = a.pickerChanged
 		}
-		return
-	}
-	if !missing.Gone {
-		if a != nil && ctx.Err() == nil {
-			a.failedNodes[qn.ID] = localNodeExclusion{changed: missing.Changed}
+		if r != nil {
+			r.excludeNode(qn.ID, record)
 		}
+	}
+}
+
+func (r *QueryRetryContext) excludeNode(id int64, record localNodeExclusion) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if record.expired(now) {
 		return
 	}
-	if now.Sub(started) >= b.cfg.SessionGoneTTL {
-		return
+	if existing, ok := r.failedNodes[id]; ok && !existing.expired(now) {
+		// A picker miss cannot weaken a confirmed removal or renew its TTL.
+		if !existing.until.IsZero() || existing == record {
+			return
+		}
 	}
-	until := now.Add(b.cfg.SessionGoneTTL)
-	if a != nil {
-		a.failedNodes[qn.ID] = localNodeExclusion{until: until}
-	}
-	if b.nodes[qn.ID].After(now) {
-		return
-	}
+	r.failedNodes[id] = record
+	r.version++
+}
+
+func (b *QueryViewCircuitBreaker) excludeGone(removal context.Context, id int64, record localNodeExclusion) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
 	b.expireLocked(now)
+	if _, exists := b.nodes[id]; exists || record.expired(now) {
+		return
+	}
 	if len(b.nodes) >= b.cfg.MaxNodes {
 		metrics.QueryViewCircuitBreakerEvents.WithLabelValues("node", "capacity").Inc()
 		return
 	}
-	b.nodes[qn.ID] = until
+	b.nodes[id] = record
 	metrics.QueryViewCircuitBreakerEvents.WithLabelValues("node", "session_gone").Inc()
 	b.seq++
 	b.nodeAdded = b.seq
+	if removal != nil {
+		// One callback per shared tombstone. The generation check protects
+		// against remove -> reappear -> remove racing with this callback.
+		context.AfterFunc(removal, func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.nodes[id] == record {
+				delete(b.nodes, id)
+			}
+		})
+	}
 }
 
 // Periodic replanning also discovers newly published Views on the SN.
@@ -251,13 +311,25 @@ func (a *routingAttempt) wait(ctx context.Context) error {
 		// If an exclusion expired during the RPC, rebuild immediately.
 		delay = min(delay, time.Until(a.nextExpiry))
 	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
+	return waitForRetry(ctx, delay, a.pickerChanged)
+}
+
+func (a *routingAttempt) waitForAdmission(ctx context.Context, failure error, stalls int) error {
+	budget := a.retry.beginWait()
+	waitCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	if stalls > 1 && a.stale() {
+		// Repeated already-closed revisions must not create a busy loop.
+		_ = waitForRetry(waitCtx, retryJitter(), nil)
+	} else {
+		_ = a.wait(waitCtx)
+	}
+	exhausted := a.retry.endWait()
+	if ctx.Err() != nil {
 		return ctx.Err()
-	case <-a.pickerChanged:
-	case <-timer.C:
+	}
+	if exhausted {
+		return failure
 	}
 	return nil
 }
@@ -267,6 +339,13 @@ func (a *routingAttempt) stale() bool {
 	case <-a.pickerChanged:
 		return true
 	default:
+	}
+	r := a.retry
+	r.mu.Lock()
+	changed := a.version != r.version
+	r.mu.Unlock()
+	if changed {
+		return true
 	}
 	b := a.breaker
 	b.mu.Lock()

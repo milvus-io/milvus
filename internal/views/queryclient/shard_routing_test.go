@@ -159,8 +159,8 @@ func TestPlanningFailuresDoNotCreateExclusions(t *testing.T) {
 			require.Nil(t, plan)
 			require.Empty(t, client.breaker.nodes)
 			require.Empty(t, client.breaker.views)
-			require.Empty(t, permit.failedNodes)
-			require.Empty(t, permit.failedViews)
+			require.Empty(t, permit.retry.failedNodes)
+			require.Empty(t, permit.retry.failedViews)
 		})
 	}
 }

@@ -466,10 +466,13 @@ For detailed per-node state machine analysis (entry conditions, automatic behavi
 The query client requests a plan by VChannel with request-local routing constraints. The selected
 WAL replica performs [replica selection](query/replica_discovery.md) and returns
 the actual ShardID and View version.
-Strong sampling and `GetMVCCTimestamp` use the advertised writer and its term.
-Non-Strong planning rotates evenly among healthy RW and RO replicas of the PChannel.
-The selected endpoint must cover the guarantee timestamp. Growing-segment execution and requery
-stay on the WAL replica that supplied the plan's MVCC. The next shard plan can select a new endpoint after handoff.
+Strong Phase 1 planning and `GetMVCCTimestamp` use the advertised writer and its term.
+Non-Strong Phase 1 planning rotates evenly among healthy RW and RO replicas of the PChannel.
+Once Phase 1 locks `(ShardID, Version, QueryPlanMVCC)`, Phase 2 growing-segment execution
+and retained-plan requery for both Strong and non-Strong plans rotate across healthy
+RW and RO replicas via Layer 1-A `WALReplicaExecutor` with the planning WAL (`sourceWAL`)
+as authoritative fallback. On RO, bounded `OpenScope` waits return `NotPrimary` on lag or
+missing View so failover stays inside the SN branch without canceling sibling QN work.
 
 Explicit executor MVCC and scalar BarrierMVCC have distinct contracts; see
 [Query plan](query/query_plan.md). CAS uses the ordinary Strong snapshot with

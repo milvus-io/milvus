@@ -2,9 +2,11 @@ package handler
 
 import (
 	"context"
+	"io"
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
@@ -43,7 +45,8 @@ type QueryViewClient interface {
 }
 
 type queryViewClient struct {
-	rounds           sync.Map // PChannel -> *atomic.Uint64
+	rounds           sync.Map // Phase 1 PChannel -> *atomic.Uint64
+	phase2Rounds     sync.Map // Phase 2 PChannel -> *atomic.Uint64
 	owner            *handlerClientImpl
 	queryPlanService lazygrpc.Service[viewpb.QueryPlanServiceClient]
 	viewQueryService lazygrpc.Service[viewpb.ViewQueryServiceClient]
@@ -101,31 +104,27 @@ func (qvc *queryViewClient) GetMVCCTimestamp(ctx context.Context, shardID qviews
 }
 
 func (qvc *queryViewClient) SearchOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_SearchOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (*viewpb.SearchOnViewResponse, error) {
+	return executeWALReplicaRPC(ctx, qvc, pchannel, func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (*viewpb.SearchOnViewResponse, error) {
 		return client.SearchOnView(ctx, req, opts...)
 	})
-	return result, err
 }
 
 func (qvc *queryViewClient) SearchOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.SearchOnViewStream", func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (searchreducestream.ReduceStream, error) {
-		return reduce.NewSearchGRPCReduceStream(ctx, client, req, opts...)
+	return executeWALReplicaRPC(ctx, qvc, pchannel, func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (searchreducestream.ReduceStream, error) {
+		return firstWALChunk(reduce.NewSearchGRPCReduceStream(ctx, client, req, opts...))
 	})
-	return result, err
 }
 
 func (qvc *queryViewClient) QueryOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_QueryOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (*viewpb.QueryOnViewResponse, error) {
+	return executeWALReplicaRPC(ctx, qvc, pchannel, func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (*viewpb.QueryOnViewResponse, error) {
 		return client.QueryOnView(ctx, req, opts...)
 	})
-	return result, err
 }
 
 func (qvc *queryViewClient) QueryOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, "ViewQueryService.QueryOnViewStream", func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (queryreducestream.ReduceStream, error) {
-		return reduce.NewQueryGRPCReduceStream(ctx, client, req, opts...)
+	return executeWALReplicaRPC(ctx, qvc, pchannel, func(ctx context.Context, client viewpb.ViewQueryServiceClient, opts ...grpc.CallOption) (queryreducestream.ReduceStream, error) {
+		return firstWALChunk(reduce.NewQueryGRPCReduceStream(ctx, client, req, opts...))
 	})
-	return result, err
 }
 
 func executeQueryPlanRPC[T any](
@@ -149,43 +148,53 @@ func executeQueryPlanRPC[T any](
 	})
 }
 
-func executeViewQueryRPC[T any](
-	ctx context.Context,
-	qvc *queryViewClient,
-	pchannel types.PChannelInfo,
-	method string,
-	call func(context.Context, viewpb.ViewQueryServiceClient, ...grpc.CallOption) (T, error),
-) (T, error) {
-	logger := mlog.With(mlog.FieldPChannel(pchannel.Name), mlog.String("handler", method))
-	if source := contextutil.QueryWALReplica(ctx); source != nil {
-		var zero T
-		if source.Channel.Name != pchannel.Name {
-			return zero, viewerror.NewViewInvalidated("plan belongs to another WAL channel")
-		}
-		if !qvc.owner.lifetime.Add(typeutil.LifetimeStateWorking) {
-			return zero, ErrClientClosed
-		}
-		defer qvc.owner.lifetime.Done()
-		if !qvc.owner.watcher.HasReplica(ctx, pchannel.Name, source.Node.ServerID, source.Channel.WALReplicaID) {
-			return zero, viewerror.NewViewInvalidated("WAL replica removed after query planning")
-		}
-		ctx = contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, source.Node.ServerID))
-		ctx = worknodehandler.EncodeQueryViewPChannelToOutgoingContext(ctx, readChannel(source.Channel))
-		client, err := qvc.viewQueryService.GetService(ctx)
-		if err != nil {
-			return zero, err
-		}
-		return call(ctx, client, grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0))
+// The gRPC reduce constructors send the request and defer Send EOF to Recv
+// for its authoritative status. Drain that first response before committing.
+func firstWALChunk[T any](stream reduce.ReduceStream[*T], err error) (reduce.ReduceStream[*T], error) {
+	if err != nil {
+		return nil, err
 	}
-	resp, _, err := executeViewRPC(ctx, qvc, logger, pchannel.Name, false, method, func(ctx context.Context, _ *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
-		client, err := qvc.viewQueryService.GetService(ctx)
-		if err != nil {
-			return viewRPCResult[T]{}, err
-		}
-		resp, err := call(ctx, client)
-		return viewRPCResult[T]{resp: resp, err: err}, nil
-	})
-	return resp, err
+	first, err := stream.Recv()
+	if errors.Is(err, io.EOF) {
+		// grpcReduceStream remembers clean EOF.
+		return stream, nil
+	}
+	if err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	return &walWorkerStream[T]{ReduceStream: stream, first: first}, nil
+}
+
+type walWorkerStream[T any] struct {
+	reduce.ReduceStream[*T]
+	mu     sync.Mutex
+	closed bool
+	first  *T
+}
+
+func (s *walWorkerStream[T]) Recv() (*T, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, io.ErrClosedPipe
+	}
+	if s.first != nil {
+		chunk := s.first
+		s.first = nil
+		s.mu.Unlock()
+		return chunk, nil
+	}
+	s.mu.Unlock()
+	return s.ReduceStream.Recv()
+}
+
+func (s *walWorkerStream[T]) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.first = nil
+	s.mu.Unlock()
+	return s.ReduceStream.Close()
 }
 
 func executeViewRPC[T any](

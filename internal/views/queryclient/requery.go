@@ -13,6 +13,7 @@ import (
 // in Requery stages that dispatch QueryOnView using the same view version and MVCC.
 type ShardPlan struct {
 	walReplica       *types.PChannelInfoAssigned
+	hasAlternative   bool                        // Snapshot of the routing hint for a later refill failure.
 	plannedRetrieve  *internalpb.RetrieveRequest // effective first-pass request for percentile
 	Selections       []*viewpb.QueryPlanWorkNode
 	ExecutionSummary *viewpb.ExecutionSummary

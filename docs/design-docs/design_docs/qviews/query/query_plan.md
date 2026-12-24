@@ -2,14 +2,19 @@
 
 ## Phase 1 binding
 
-Strong planning and `GetMVCCTimestamp` require the advertised RW, a positive
-matching writer term and writer admission. For other MVCC inputs, Proxy can
-select any healthy WAL replica of the PChannel. The server checks its local
-WALReplicaID. Both roles use the same `QueryViewLB` and plan builder, including
-replica exclusions, alternative hints, handoff bypass and exact View filters.
+Strong Phase 1 planning and `GetMVCCTimestamp` require the advertised RW, a
+positive matching writer term and writer admission. For non-Strong Phase 1 MVCC
+inputs, Proxy rotates across healthy WAL replicas of the PChannel via Layer 1-A
+`WALReplicaExecutor`. Once Phase 1 locks `(ShardID, Version, QueryPlanMVCC)`,
+Phase 2 `StreamingWorkNode` execution (and retained-plan requery) for **both
+Strong and non-Strong** plans may execute on any healthy WAL replica in the
+PChannel with `sourceWAL` as fallback. Both roles use the same `QueryViewLB`
+and plan builder, including replica exclusions, alternative hints, handoff
+bypass and exact View filters.
 SN includes `QueryRoutingHints` in `GetQueryPlanResponse.routing_hints`
 only when `has_alternative_replica` is true. This advisory signal covers
-QueryView selection. Proxy determines physical WAL availability separately.
+QueryView replica selection (used to gate single-attempt QN overload failover).
+Proxy determines physical WAL availability separately inside Layer 1-A.
 
 The WAL adaptor applies the [handoff policy](replica_discovery.md) to Up QueryViews whose SchemaVersion exactly
 matches the legacy request. Version zero is an exact schema identity too.
@@ -142,10 +147,59 @@ previous window so the new writer counts only accesses in its own term.
 
 All plans still require the selected View's `ReadRuntime` to expose the pair
 via `WaitMVCCVisible`.
-On RO this wait has its own one-second budget. Expiry with a live caller
-returns `NotPrimary` so Proxy can try another WAL. Caller cancellation,
+On RO, Phase 1 visibility waits have a one-second budget; expiry with a live
+caller returns `NotPrimary` so Proxy can try another WAL. Caller cancellation,
 caller deadlines and WAL shutdown retain their existing errors. Optimization
 and RW visibility waits retain the caller's deadline.
+
+### RO Phase 2 execution (`OpenScope`) for Strong and non-Strong plans
+
+Because Phase 1 already locked `(ShardID, Version, QueryPlanMVCC=(G, T))`,
+Phase 2 `StreamingWorkNode` execution (`SearchOnView`, `QueryOnView`, and
+retained requery) may land on any healthy RO replica even when Phase 1 ran on
+the RW under `Strong` consistency:
+
+1. **Role-scoped wait budget (zero proto change)**: Because replica-mode RW's
+   `walAdaptorImpl.OpenScope` delegates to `w.readSide` (concrete type
+   `*roWALAdaptorImpl`), the short wait budget MUST be passed explicitly by the
+   role entrypoint rather than inferred from the reader Go type:
+   - `walAdaptorImpl.OpenScope` (RW entry) passes `waitBudget = 0` (full caller
+     `ctx`), so `sourceWAL` RW fallback is never truncated.
+   - `roWALAdaptorImpl.OpenScope` (RO entry) passes `waitBudget = roScopeWaitBudget`
+     (default 30–50 ms, bounded by caller `ctx`), covering local `(ShardID, Version)`
+     `UpRecovering` wait, physical WAL coverage `WaitThrough(max(G, T))`, and
+     runtime visibility `WaitMVCCVisible(G, T)`. The derived short-timeout `ctx`
+     applies **strictly to `OpenScope`** and is never passed into `Pin` or native
+     execution.
+   - If the RO already served Phase 1 (`sourceWAL == RO`) or an RW demoted in
+     place after Phase 1, `(G, T)` is already visible locally and `OpenScope`
+     returns in 0 ms without waiting.
+2. **No periodic heartbeat gate**: Phase 2 on RO does **not** compare
+   `max(G, T)` against the periodic `writerPersistedTimeTick` heartbeat (which
+   ticks every `gracefulTime / 2` and may trail a just-committed Strong write
+   even when the RO scanner has already read or is milliseconds behind the WAL).
+3. **Data equivalence invariants**: RO Phase 2 requires exact match on
+   `(VChannel, ReplicaID, QueryViewVersion, SchemaVersion)` plus that View's
+   `LoadInfo`, partition scope, `DataVersion`, prepared `ReadRuntime`, and
+   synchronized sealed-segment assignments (`syncAssignments` /
+   `queryableAtLocked`), ensuring growing vs sealed ownership across Flush
+   boundaries matches RW with zero missing or duplicate rows. Phase 1's omission
+   of a `StreamingWorkNode` (`SkipGrowing` fast path) is preserved; RO never adds
+   an omitted worker, and a missing runtime/history/unloaded partition is never
+   treated as an empty result. PK-based retained requery is replica-migratable,
+   whereas row-offset materialization remains bound to its physical segment.
+4. **Phase 2 error contract (`NotPrimary` vs `ViewInvalidated`)**:
+   - On a non-source RO, local View absence/not-Up, physical instance removal,
+     or `roScopeWaitBudget` expiry while the caller is live returns
+     `VIEW_CODE_NOT_PRIMARY` — **never** `VIEW_CODE_VIEW_INVALIDATED` — so
+     Layer 1-A (`WALReplicaExecutor`) jumps directly to `sourceWAL` (at most one
+     RO wait, never `K × 50ms`) without canceling sibling QueryNode work.
+   - Reader closure or `WaitThrough` EOF preserves `VIEW_CODE_ON_SHUTDOWN`;
+     contract errors (`VIEW_CODE_STALE_QUERY_SCHEMA`, input errors, caller
+     cancellation) propagate immediately without rotating across WAL replicas.
+   - Only `sourceWAL` can authoritatively declare the plan's View invalidated and
+     trigger a Layer 2 shard replan. Phase 2 never triggers writer assignment
+     error reports.
 
 ### Writer publication
 

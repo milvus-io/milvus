@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"sync"
-	"time"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -30,6 +29,7 @@ func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *p
 	workerCtxs := make([]context.Context, count)
 	cancels := make([]context.CancelFunc, count)
 	children := make([][]reduce.ReduceStream[T], count)
+	failures := make([]workerFailures, count)
 	hybrid := a.response.Plan.GetLegacySearchRequest().GetIsAdvanced()
 	for i := range count {
 		if hybrid {
@@ -38,6 +38,7 @@ func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *p
 			// The ordinary stream's parent already follows client shutdown.
 			workerCtxs[i], cancels[i] = context.WithCancel(ctx) //nolint:gosec // G118: workerGroup owns cancellation on success, cancelAll on failure.
 		}
+		workerCtxs[i] = context.WithValue(workerCtxs[i], workerFailuresKey{}, &failures[i])
 		if register != nil {
 			register(cancels[i])
 		}
@@ -62,16 +63,11 @@ func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *p
 		}
 	}()
 	var mu sync.Mutex
-	var first sync.Once
-	var firstErr error
 	err = s.fanOutToWorkNodes(ctx, a.plan.WorkNodes, a.response.Plan, a.plan.ShardID, func(_ context.Context, node qviews.WorkNode, _ *viewpb.QueryPlan, id qviews.ShardID) error {
 		for i := range count {
 			child, err := open(workerCtxs[i], node, i)
 			if err != nil {
-				first.Do(func() {
-					firstErr = &workNodeFailure{node: node, shardID: id, err: err}
-					cancelAll()
-				})
+				cancelAll()
 				return err
 			}
 			if child != nil { // Skipped hybrid sub-searches have no worker stream.
@@ -83,13 +79,14 @@ func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *p
 		return nil
 	})
 	if err != nil {
-		return nil, firstErr
+		return nil, err
 	}
 	for i := range count {
-		stream, combineErr := combine(i, children[i])
+		childStream, combineErr := combine(i, children[i])
 		if combineErr != nil {
 			return streams, combineErr
 		}
+		stream := &arbitratedStream[T]{ReduceStream: childStream, failures: &failures[i], ctx: workerCtxs[i]}
 		children[i] = nil
 		if hybrid {
 			streams = append(streams, &shardReduceStream[T]{stream: stream, ctx: workerCtxs[i], cancel: cancels[i], plan: a.plan})
@@ -98,6 +95,26 @@ func openWorkerStreams[T any](ctx context.Context, s *shardViewQueryClient, a *p
 		}
 	}
 	return streams, nil
+}
+
+// Shard reducers join the other children on failure. Arbitrate their raw
+// errors before deciding whether this stream may restart.
+type arbitratedStream[T any] struct {
+	reduce.ReduceStream[T]
+	ctx      context.Context
+	failures *workerFailures
+}
+
+func (s *arbitratedStream[T]) Recv() (T, error) {
+	chunk, err := s.ReduceStream.Recv()
+	if err == nil || errors.Is(err, io.EOF) {
+		return chunk, err
+	}
+	errs := []error{err}
+	for _, failure := range s.failures.take() {
+		errs = append(errs, failure)
+	}
+	return chunk, selectFailure(s.ctx, errs)
 }
 
 type workerGroup[T any] struct {
@@ -135,12 +152,9 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 		if err != nil {
 			return nil, nil, err
 		}
-		// The shared plan can still hedge before any sub-search opens.
-		// Once open, sub-searches cannot hedge or restart independently.
-		params.hedgeOp = ""
+		// All sub-searches commit to the same plan at successful setup.
+		params.hybrid = true
 		register = req.registerCancel
-	} else {
-		params.hedgeOp = "search_stream"
 	}
 	return streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, func(planCtx, streamCtx context.Context, a *plannedShard) (streams []searchreducestream.ReduceStream, err error) {
 		timer := clientFanout.Begin()
@@ -187,7 +201,7 @@ func (s *shardViewQueryClient) SearchStreams(ctx context.Context, req *ShardSear
 			if stream == nil {
 				return nil, merr.WrapErrServiceInternalMsg("SearchOnViewStream returned a nil stream for work node %s", node.String())
 			}
-			child := &workerReduceStream[*internalpb.SearchResults]{ReduceStream: stream, node: node, shardID: a.plan.ShardID}
+			child := &workerReduceStream[*internalpb.SearchResults]{ReduceStream: stream}
 			if subStage.filters != nil || subStage.isTopkReduce || subStage.isRecallEvaluation {
 				// Include tuning flags even when no filter round ran.
 				child.onFirstChunk = func(chunk *internalpb.SearchResults) error {
@@ -215,7 +229,6 @@ func (s *shardViewQueryClient) QueryStream(ctx context.Context, req *ShardQueryR
 	request := *req
 	request.setupCtx, request.registerCancel = nil, nil
 	params := request.params()
-	params.hedgeOp = "query_stream"
 	streams, plan, err := streamShard(ctx, req.setupCtx, req.registerCancel, s, req.VChannel, params, func(_ context.Context, ctx context.Context, a *plannedShard) (streams []queryreducestream.ReduceStream, err error) {
 		timer := clientFanout.Begin()
 		defer timer.EndError(&err)
@@ -231,7 +244,7 @@ func (s *shardViewQueryClient) QueryStream(ctx context.Context, req *ShardQueryR
 			if stream == nil {
 				return nil, merr.WrapErrServiceInternalMsg("QueryOnViewStream returned a nil stream for work node %s", node.String())
 			}
-			return &workerReduceStream[*internalpb.RetrieveResults]{ReduceStream: stream, node: node, shardID: a.plan.ShardID}, nil
+			return stream, nil
 		}, func(_ int, children []queryreducestream.ReduceStream) (queryreducestream.ReduceStream, error) {
 			return queryreducestream.NewShardReduceStream(ctx, request.Req, request.Schema, children, chunkBytes)
 		})
@@ -248,12 +261,15 @@ type streamOpener[T any] func(planCtx, streamCtx context.Context, a *plannedShar
 func streamShard[T any](ctx, setupCtx context.Context, register func(context.CancelFunc), s *shardViewQueryClient,
 	channel string, params *shardExecParams, open streamOpener[T],
 ) ([]reduce.ReduceStream[T], *ShardPlan, error) {
+	ctx = s.withRetryContext(ctx)
 	if setupCtx == nil {
 		setupCtx = ctx
+	} else {
+		setupCtx = WithQueryRetryContext(setupCtx, QueryRetryContextFromContext(ctx))
 	}
-	if params.hedgeOp == "" {
+	if params.hybrid {
 		var streams []reduce.ReduceStream[T]
-		params.execute = func(attemptCtx context.Context, a *plannedShard, _ *hedgeRound) (*ShardPlan, error) {
+		params.execute = func(attemptCtx context.Context, a *plannedShard) (*ShardPlan, error) {
 			var err error
 			streams, err = open(attemptCtx, ctx, a)
 			return a.plan, err
@@ -261,7 +277,7 @@ func streamShard[T any](ctx, setupCtx context.Context, register func(context.Can
 		plan, err := s.executeShard(setupCtx, channel, params)
 		return streams, plan, err
 	}
-	// The shard owns a longer-lived context than the setup errgroup. Close
+	// The shard owns a longer-lived context than the setup fanout. Close
 	// cancels opening, the first receive, and any replan before waiting.
 	ctx, cancel := commonctx.MergeContext(ctx, s.ctx)
 	if register != nil {
@@ -272,24 +288,15 @@ func streamShard[T any](ctx, setupCtx context.Context, register func(context.Can
 	published := &ShardPlan{}
 	var stream reduce.ReduceStream[T]
 	var stop context.CancelFunc
-	params.execute = func(execCtx context.Context, a *plannedShard, h *hedgeRound) (*ShardPlan, error) {
+	params.execute = func(execCtx context.Context, a *plannedShard) (*ShardPlan, error) {
 		var attemptCtx context.Context
 		attemptCtx, stop = context.WithCancel(ctx)
-		if h != nil {
-			pending, err := startStreamRace(attemptCtx, a, h, open, published)
-			if err != nil {
-				stop()
-				return a.plan, err
-			}
-			stream = pending
-		} else {
-			streams, err := open(execCtx, attemptCtx, a)
-			if err != nil {
-				stop()
-				return a.plan, err
-			}
-			stream = streams[0]
+		streams, err := open(execCtx, attemptCtx, a)
+		if err != nil {
+			stop()
+			return a.plan, err
 		}
+		stream = streams[0]
 		return a.plan, nil
 	}
 	plan, err := s.executeShard(setupCtx, channel, params)
@@ -301,7 +308,7 @@ func streamShard[T any](ctx, setupCtx context.Context, register func(context.Can
 	shard := &shardReduceStream[T]{
 		stream: stream, ctx: ctx, cancel: cancel, workerCancel: stop, plan: published,
 		restart: func(err error) (reduce.ReduceStream[T], context.CancelFunc, *ShardPlan, error) {
-			if err := retry.prepareRetry(err, true); err != nil {
+			if err := retry.prepareRetry(ctx, err); err != nil {
 				return nil, nil, nil, err
 			}
 			next, err := s.executeShard(ctx, channel, params)
@@ -311,121 +318,17 @@ func streamShard[T any](ctx, setupCtx context.Context, register func(context.Can
 	return []reduce.ReduceStream[T]{shard}, published, nil
 }
 
-type firstResult[T any] struct {
-	stream   reduce.ReduceStream[T]
-	chunk    T
-	eof      bool
-	closeErr error
+// publicStream is the collection-level boundary. Worker evidence has been
+// recorded and shard-local recovery has finished before this conversion.
+type publicStream[T any] struct {
+	reduce.ReduceStream[T]
+	retry *QueryRetryContext
 }
 
-// Stream setup returns as soon as one reducer is open, even if the other
-// attempt is still planning. Neither reducer consumes a chunk before demand.
-type hedgedStream[T any] struct {
-	demand    chan struct{}
-	done      chan attemptResult[firstResult[T]]
-	winner    reduce.ReduceStream[T]
-	closeErr  error
-	published *ShardPlan
-}
-
-func startStreamRace[T any](ctx context.Context, primary *plannedShard, h *hedgeRound, open streamOpener[T], published *ShardPlan) (*hedgedStream[T], error) {
-	pending := &hedgedStream[T]{
-		demand: make(chan struct{}), done: make(chan attemptResult[firstResult[T]], 1), published: published,
+func (s *publicStream[T]) Recv() (T, error) {
+	chunk, err := s.ReduceStream.Recv()
+	if err == nil || errors.IsAny(err, io.EOF, io.ErrClosedPipe) {
+		return chunk, err
 	}
-	opened := make(chan struct{}, 2)
-	done := pending.done
-	go func() {
-		done <- raceAttempts(ctx, primary, h, func(ctx context.Context, a *plannedShard) attemptResult[firstResult[T]] {
-			result := attemptResult[firstResult[T]]{plan: a.plan}
-			streams, err := open(ctx, ctx, a)
-			if err != nil {
-				result.err = err
-				return result
-			}
-			stream := streams[0]
-			// Other vchannels may still be opening. Stop before publishing
-			// readiness, and never rearm a timer that already fired.
-			openedAt := time.Now()
-			remaining := h.deadline.Sub(openedAt)
-			paused := a == primary && remaining > 0 && h.timer.Stop()
-			opened <- struct{}{}
-			select {
-			case <-ctx.Done():
-				err = ctx.Err()
-			case <-pending.demand:
-				result.idle = time.Since(openedAt)
-				if paused {
-					h.timer.Reset(remaining)
-				}
-				// Close must also wake children whose Recv waits for Close.
-				closed := make(chan struct{})
-				stop := context.AfterFunc(ctx, func() {
-					closeStream(ctx, stream)
-					close(closed)
-				})
-				result.value.chunk, err = stream.Recv()
-				if !stop() {
-					<-closed
-					result.err = ctx.Err()
-					return result
-				}
-			}
-			if err != nil && !errors.Is(err, io.EOF) {
-				result.value.closeErr = stream.Close()
-				result.err = err
-				return result
-			}
-			result.value.stream = stream
-			result.value.eof = errors.Is(err, io.EOF)
-			result.discard = func() { closeStream(ctx, stream) }
-			return result
-		})
-	}()
-	select {
-	case <-opened:
-		return pending, nil
-	case result := <-pending.done:
-		return nil, result.err
-	}
-}
-
-func (s *hedgedStream[T]) Recv() (T, error) {
-	if s.winner != nil {
-		return s.winner.Recv()
-	}
-	close(s.demand)
-	result := <-s.done
-	s.done = nil
-	var zero T
-	if result.err != nil {
-		s.closeErr = result.value.closeErr
-		return zero, result.err
-	}
-	*s.published = *result.plan
-	s.winner = result.value.stream
-	if result.value.eof {
-		return zero, io.EOF
-	}
-	return result.value.chunk, nil
-}
-
-func (s *hedgedStream[T]) Close() error {
-	// The owning shard cancels both attempts before joining us.
-	if s.done != nil {
-		result := <-s.done
-		s.done = nil
-		s.winner = result.value.stream
-	}
-	if s.winner != nil {
-		return s.winner.Close()
-	}
-	return s.closeErr
-}
-
-func (s *hedgedStream[T]) Interrupt() (T, error) {
-	if s.winner != nil {
-		return s.winner.Interrupt()
-	}
-	var zero T
-	return zero, merr.Wrap(merr.ErrServiceUnimplemented, "shard stream Interrupt before first output")
+	return chunk, s.retry.publicError(err)
 }

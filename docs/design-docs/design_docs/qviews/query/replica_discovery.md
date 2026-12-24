@@ -75,9 +75,12 @@ For target-only requests, only an eligible target on another replica counts.
 For other requests, an eligible active source also counts. SN sets
 `GetQueryPlanResponse.routing_hints.has_alternative_replica` on success
 when an alternative exists and omits `QueryRoutingHints` otherwise.
-A false or absent hint suppresses hedges and overload replans for that
-replica. A true hint still requires fresh worker admission on the next
-optimized plan.
+A false or absent hint suppresses single-attempt QN overload replans (and
+determines whether Q4 transient QN errors switch replicas immediately or use
+short jittered backoff). A true hint still requires fresh worker admission on
+the next optimized plan. Physical WAL replica rotation for Phase 1 non-Strong
+and Phase 2 `StreamingWorkNode` execution is handled separately in Layer 1-A
+`WALReplicaExecutor` and is independent of `has_alternative_replica`.
 
 ## Retry and load intent
 

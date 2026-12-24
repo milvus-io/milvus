@@ -19,7 +19,6 @@ package grpcproxy
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -131,7 +130,6 @@ func TestDefaultProxyViewQueryClientHookInitFailure(t *testing.T) {
 		mockey.Mock(querynodehandler.NewClient).Return(&startupQueryNodeClient{viewClient: &startupQueryViewClient{}}).Build()
 		mockey.Mock(queryclient.NewLegacyViewQueryClient).To(func(cfg queryclient.ViewQueryClientConfig, _ queryclient.QueryPlanClient, service queryclient.ViewQueryServiceClient, _ resolver.ShardResolver) queryclient.Client {
 			require.Nil(t, cfg.QueryHook)
-			require.NotNil(t, cfg.HedgingConfig)
 			nodes, _ := service.UnavailableQueryNodes()
 			require.Equal(t, []int64{11}, nodes)
 			return &fakeViewQueryClient{}
@@ -150,17 +148,25 @@ func TestDefaultProxyViewQueryClientHookInitFailure(t *testing.T) {
 	})
 }
 
-func TestProxyHedgingConfigRefresh(t *testing.T) {
+func TestDefaultProxyViewQueryClientRequiresEnabledHooks(t *testing.T) {
 	params := paramtable.Get()
-	enabled, delay := &params.ProxyCfg.HedgingEnabled, &params.ProxyCfg.HedgingMinDelay
-	oldEnabled, oldDelay := enabled.GetValue(), delay.GetValue()
+	index, filter := &params.AutoIndexConfig.Enable, &params.AutoIndexConfig.AutoFilterStrategyEnable
+	oldIndex, oldFilter := index.GetValue(), filter.GetValue()
 	t.Cleanup(func() {
-		require.NoError(t, params.Save(enabled.Key, oldEnabled))
-		require.NoError(t, params.Save(delay.Key, oldDelay))
+		params.Save(index.Key, oldIndex)
+		params.Save(filter.Key, oldFilter)
 	})
-	require.NoError(t, params.Save(enabled.Key, "true"))
-	require.NoError(t, params.Save(delay.Key, "17ms"))
-	require.Equal(t, queryclient.HedgingConfig{Enabled: true, MinDelay: 17 * time.Millisecond}, proxyHedgingConfig())
-	require.NoError(t, params.Save(enabled.Key, "false"))
-	require.False(t, proxyHedgingConfig().Enabled)
+	require.NoError(t, params.Save(index.Key, "false"))
+	require.NoError(t, params.Save(filter.Key, "true"))
+	mockey.PatchConvey("an enabled tuning hook must load before starting query clients", t, func() {
+		mockey.Mock(optimizers.LoadQueryHook).Return(nil, merr.ErrServiceUnavailable).Build()
+		_, _, err := newDefaultProxyViewQueryClient(nil, fakeViewQueryClientProxy{}, nil)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	})
+	mockey.PatchConvey("the filter policy requires a filter-capable hook", t, func() {
+		mockey.Mock(optimizers.LoadQueryHook).Return(nil, nil).Build()
+		mockey.Mock(optimizers.ActiveInFilterHook).Return(nil).Build()
+		_, _, err := newDefaultProxyViewQueryClient(nil, fakeViewQueryClientProxy{}, nil)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	})
 }

@@ -3,14 +3,12 @@ package queryclient
 import (
 	"context"
 	"io"
+	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/errors"
-	"golang.org/x/sync/errgroup"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -40,7 +38,6 @@ import (
 // Search and Query use the existing batch executeShard path. SearchStreams
 // opens one request-scoped per-vchannel ReduceStream per Search sub-request.
 type shardViewQueryClient struct {
-	hedging            hedgeController
 	queryHook          optimizers.QueryHook
 	maxRetries         int
 	loadChecks         *collectionLoadChecks
@@ -51,19 +48,14 @@ type shardViewQueryClient struct {
 	queryServiceClient ViewQueryServiceClient
 }
 
-// workerReduceStream retains worker identity for shard or Proxy replica reselection.
+// workerReduceStream merges attempt-local search metadata once.
 type workerReduceStream[T any] struct {
 	reduce.ReduceStream[T]
-	node         qviews.WorkNode
-	shardID      qviews.ShardID
 	onFirstChunk func(T) error // Adds attempt-local Search metadata exactly once.
 }
 
 func (s *workerReduceStream[T]) Recv() (T, error) {
 	chunk, err := s.ReduceStream.Recv()
-	if err != nil && !errors.Is(err, io.EOF) {
-		return chunk, &workNodeFailure{node: s.node, shardID: s.shardID, err: err}
-	}
 	if err == nil && s.onFirstChunk != nil {
 		err = s.onFirstChunk(chunk)
 		s.onFirstChunk = nil
@@ -106,7 +98,7 @@ func (s *shardReduceStream[T]) Recv() (T, error) {
 			s.restart = nil // Release the request and retry state on the ownership boundary.
 			return chunk, nil
 		}
-		if errors.Is(err, io.EOF) || s.emitted || s.restart == nil || (!retryableQueryError(err) && !isOverloadErr(err)) {
+		if s.emitted || s.restart == nil || !canRestartStream(err) {
 			s.terminal = err
 			break
 		}
@@ -181,7 +173,7 @@ type ShardSearchRequest struct {
 	MVCC            *viewpb.QueryPlanMVCC
 	BarrierMVCC     uint64
 	Reducer         reducer.SearchResultReducer
-	retryErrors     []error
+	wholeRetry      bool
 	setupCtx        context.Context          // Cancels initial shard setup if another vchannel fails.
 	registerCancel  func(context.CancelFunc) // Registers worker cancellation during initial setup only.
 }
@@ -194,7 +186,7 @@ type ShardQueryRequest struct {
 	MVCC           *viewpb.QueryPlanMVCC
 	BarrierMVCC    uint64
 	Reducer        reducer.RetrieveResultReducer
-	retryErrors    []error
+	wholeRetry     bool
 	setupCtx       context.Context          // Cancels initial shard setup if another vchannel fails.
 	registerCancel func(context.CancelFunc) // Registers worker cancellation during initial setup only.
 }
@@ -210,14 +202,13 @@ type shardExecParams struct {
 	consistencyLevel commonpb.ConsistencyLevel // Consistency requested when MVCC is not supplied.
 	mvcc             *viewpb.QueryPlanMVCC     // Optional executor snapshot retained by the caller.
 	barrierMVCC      uint64                    // Optional consistency barrier, exclusive with mvcc.
-	retryErrors      []error                   // Worker failures from previous whole-Proxy attempts.
+	wholeRetry       bool                      // Legacy whole-Proxy retries bypass handoff.
 	retryState       *shardRetryState          // Streaming keeps setup and receive retries in one budget.
 
-	allowMirror  bool   // Only batch Search and Query can race a warmup plan.
-	planHedgeOp  string // Shared by batch and stream planning. Empty for statistics.
-	hedgeOp      string // Empty for statistics and hybrid streams.
+	allowMirror  bool // Only batch Search and Query can race a warmup plan.
+	hybrid       bool // Hybrid sub-searches share setup and cannot restart independently.
 	buildPlanReq func(string) *viewpb.GetQueryPlanRequest
-	execute      func(context.Context, *plannedShard, *hedgeRound) (*ShardPlan, error)
+	execute      func(context.Context, *plannedShard) (*ShardPlan, error)
 }
 
 // Each Phase 1 result owns its worker plan, routing observations and WAL binding.
@@ -233,182 +224,158 @@ func (p *plannedShard) executionContext(ctx context.Context) context.Context {
 	return context.WithValue(contextutil.WithQueryWALReplica(ctx, p.plan.walReplica), routingAttemptKey{}, p.routing)
 }
 
+// This state follows one shard across stream setup and pre-output restarts.
+// Hard exclusions and all counters live in the shared request context.
 type shardRetryState struct {
-	// Physical WAL and logical QueryView replicas have independent budgets.
-	lastWAL           *types.PChannelInfoAssigned
-	planLoserWAL      *types.PChannelInfoAssigned // Only for immediate execution failover.
-	refusedWAL        *types.PChannelInfoAssigned
-	planOverload      error
-	planExtraUsed     bool
-	hasAlternativeWAL bool
-
-	exclusionStarted time.Time
-	attempts         int
-	lastErr          error
-	overload         error
-	refusedReplica   int64
-	lastReplica      int64
-	hasAlternative   bool
-	extraUsed        bool
-	mirrorUsed       bool
-	failedNodes      map[int64]localNodeExclusion
-	failedViews      map[qviews.QueryViewKey]time.Time
+	retry          *QueryRetryContext
+	key            logicalShard
+	lastReplica    int64
+	hasAlternative bool
+	overload       error
+	replanning     bool
 }
 
-func isOverloadErr(err error) bool {
-	return errors.Is(ToMilvusError(err), merr.ErrServiceTooManyRequests)
-}
-
-// An overload shares its phase's extra slot with hedging. A retryable
-// failure on the alternative must not enter admission or load waits.
-func (r *shardRetryState) prepareRetry(err error, selected bool) error {
-	if isOverloadErr(err) {
-		if selected {
-			if r.extraUsed || !r.hasAlternative {
-				return err
-			}
-			r.extraUsed = true
-			r.overload = err
-			r.refusedReplica = r.lastReplica
-		} else {
-			if r.planExtraUsed || !r.hasAlternativeWAL {
-				return err
-			}
-			r.planExtraUsed = true
-			r.planOverload = err
-			r.refusedWAL = r.lastWAL
-		}
-	} else if !selected && r.planOverload != nil && retryableQueryError(err) {
-		// Includes ALL_CANDIDATES_EXCLUDED, before the ordinary admission wait.
-		return r.planOverload
-	} else if r.overload != nil && retryableQueryError(err) {
-		return r.overload
+func waitForRetry(ctx context.Context, delay time.Duration, changed <-chan struct{}) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-changed:
+	case <-timer.C:
 	}
-	r.lastErr = err
+	return nil
+}
+
+func retryJitter() time.Duration {
+	return 30*time.Millisecond + rand.N(50*time.Millisecond)
+}
+
+func (r *shardRetryState) prepareRetry(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return selectFailure(ctx, []error{err})
+	}
+	class := classifyQueryError(err)
+	if r.overload != nil {
+		// The single switch is fail-fast, including alternate admission
+		// failures. A terminal or schema error still takes precedence.
+		if class == queryQNOverload || retryableQueryError(err) {
+			return r.overload
+		}
+		return err
+	}
+	switch class {
+	case queryQNOverload:
+		if !r.hasAlternative || !r.retry.consumeShard(r.key, true) {
+			return err
+		}
+		r.overload = err
+	case queryViewFailure, queryNodeFailure, queryTransient:
+		if class != queryTransient && !r.hasAlternative {
+			// An independent Q4 on a sibling must not delay the selected
+			// Q2 retry. With no alternative there is no soft node to avoid.
+			r.retry.takeTransient(r.key)
+		}
+		if r.retry.ShardAttempts(r.key.collectionID, r.key.vchannel) >= r.retry.maxShardAttempts {
+			return err
+		}
+	default:
+		return err
+	}
 	return nil
 }
 
 // Only a locally rejected plan needs an immediate retry with fresh constraints.
 var errStaleRouting = viewerror.NewAllCandidatesExcluded()
 
-// executeShard runs Phase 1 + Phase 2 for a single shard with retry.
-// GetQueryPlan selects a replica and its exact-schema View on the WAL owner.
-//
-// Shard-level retry handles ViewErrors (view invalidated, not found, etc.).
-// Transport unavailability also asks the WAL owner to replan the shard.
-func (s *shardViewQueryClient) executeShard(
-	ctx context.Context, vchannel string, params *shardExecParams,
-) (*ShardPlan, error) {
+// executeShard charges submitted executions, including a single overload
+// switch. Waiting for routing constraints or load intent does not spend them.
+func (s *shardViewQueryClient) executeShard(ctx context.Context, vchannel string, params *shardExecParams) (*ShardPlan, error) {
 	if err := s.ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx, cancel := commonctx.MergeContext(ctx, s.ctx)
+	ctx, cancel := commonctx.MergeContext(s.withRetryContext(ctx), s.ctx)
 	defer cancel()
-	var loadCheck *collectionLoadCheck
-	defer func() {
-		if loadCheck != nil {
-			loadCheck.release()
-		}
-	}()
 	r := params.retryState
 	if r == nil {
 		r = &shardRetryState{}
 	}
-	if r.failedNodes == nil {
-		r.failedNodes = make(map[int64]localNodeExclusion)
-		// A whole-request stream retry retains picker misses until that
-		// revision changes. Confirmed losses and View failures use the breaker.
-		for _, prior := range params.retryErrors {
-			var worker *workNodeFailure
-			var missing *viewerror.NodeSessionUnavailable
-			if errors.As(prior, &worker) && worker.shardID.VChannel == vchannel && errors.As(worker.err, &missing) && !missing.Gone && missing.Changed != nil {
-				if qn, ok := worker.node.(qviews.QueryNode); ok {
-					r.failedNodes[qn.ID] = localNodeExclusion{changed: missing.Changed}
-				}
-			}
-		}
-		r.failedViews = make(map[qviews.QueryViewKey]time.Time)
+	r.retry, r.key = QueryRetryContextFromContext(ctx), logicalShard{params.collectionID, vchannel}
+	if r.overload == nil && r.retry.ShardAttempts(params.collectionID, vchannel) >= r.retry.maxShardAttempts {
+		return nil, merr.WrapErrServiceUnavailableMsg("query shard attempt budget exhausted for %s", vchannel)
 	}
-	lastErr := r.lastErr
-	immediate := isOverloadErr(lastErr)
-	for ; ; r.attempts++ {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+	var loadCheck *collectionLoadCheck
+	stalls := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if !immediate && s.maxRetries > 0 && r.attempts >= s.maxRetries {
-			return nil, lastErr
-		}
-		if !immediate && lastErr != nil && !viewerror.AsViewError(lastErr).IsAllCandidatesExcluded() {
-			var pickerChanged <-chan struct{}
-			var missing *viewerror.NodeSessionUnavailable
-			if errors.As(lastErr, &missing) && !missing.Gone {
-				pickerChanged = missing.Changed
-			}
-			timer := time.NewTimer(shardRetryInterval)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			case <-pickerChanged:
-				timer.Stop()
-			case <-timer.C:
+		transient := r.retry.takeTransient(r.key)
+		if transient != nil && len(transient.avoid) == 0 {
+			// A sole QN must stay eligible. A picker change may wake this
+			// short backoff even if it occurred before the RPC returned.
+			if err := waitForRetry(ctx, retryJitter(), transient.changed); err != nil {
+				return nil, err
 			}
 		}
 		unavailable, changed := s.queryServiceClient.UnavailableQueryNodes()
-		attemptCtx, routing := s.breaker.begin(ctx, vchannel, r.failedNodes, r.failedViews, unavailable, changed)
-		immediate = false
+		attemptCtx, routing := s.breaker.begin(ctx, vchannel, unavailable, changed)
+		soft := false
+		if transient != nil {
+			for _, node := range transient.avoid {
+				if !slices.Contains(routing.constraints.ExcludedQueryNodeIds, node) {
+					routing.constraints.ExcludedQueryNodeIds = append(routing.constraints.ExcludedQueryNodeIds, node)
+					soft = true
+				}
+			}
+		}
 		metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
 		plan, err := s.executeRoutingAttempt(attemptCtx, vchannel, params, routing, r)
 		if err == nil {
-			r.attempts++
 			return plan, nil
 		}
-		if err := r.prepareRetry(err, plan != nil); err != nil {
-			return nil, err
-		}
-		lastErr = err
-		if isOverloadErr(err) {
-			immediate = true
-			continue
-		}
-		ve := viewerror.AsViewError(err)
-		if ve.IsAllCandidatesExcluded() {
-			if r.exclusionStarted.IsZero() {
-				r.exclusionStarted = time.Now()
-			}
-			remainingWait := s.breaker.cfg.MaxRoutingWait - time.Since(r.exclusionStarted)
-			if remainingWait <= 0 {
+		if plan != nil || r.overload != nil {
+			if err := r.prepareRetry(ctx, err); err != nil {
 				return nil, err
 			}
-			if err == errStaleRouting {
-				r.attempts--
+			stalls = 0
+			continue
+		}
+		// Phase 1 has no worker attribution. In particular, an exhausted
+		// WAL group never authorizes switching a QueryView replica.
+		switch classifyQueryError(err) {
+		case queryExcluded:
+			stalls++
+			if soft {
+				// The hint may be stale. Drop the one-shot avoidance without
+				// entering the hard exclusion wait for a sole healthy replica.
+				if err := waitForRetry(ctx, retryJitter(), changed); err != nil {
+					return nil, err
+				}
 				continue
 			}
-			waitCtx, waitCancel := context.WithTimeout(ctx, remainingWait)
-			waitErr := routing.wait(waitCtx)
-			waitCancel()
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+			if err == errStaleRouting && stalls == 1 {
+				continue
 			}
-			if waitErr != nil {
+			if waitErr := routing.waitForAdmission(ctx, err, stalls); waitErr != nil {
+				return nil, waitErr
+			}
+		case queryViewFailure, queryNodeFailure:
+			if viewerror.AsViewError(err).IsViewNotFound() {
+				if loadCheck == nil {
+					loadCheck = s.loadChecks.acquire(params.collectionID)
+					defer loadCheck.release()
+				}
+				if _, loadErr := loadCheck.check(ctx); loadErr != nil {
+					return nil, loadErr
+				}
+			} else if !r.retry.consumeShard(r.key, false) || r.retry.ShardAttempts(params.collectionID, vchannel) >= r.retry.maxShardAttempts {
 				return nil, err
 			}
-			r.attempts-- // Admission waits are separate from failed execution attempts.
-			continue
-		}
-		// Only Phase 1 absence checks load intent. Phase 2 failures are
-		// attributed to the executed View and replan with its exclusion.
-		if ve.IsViewNotFound() && plan == nil {
-			if loadCheck == nil {
-				loadCheck = s.loadChecks.acquire(params.collectionID)
+			if err := waitForRetry(ctx, shardRetryInterval, changed); err != nil {
+				return nil, err
 			}
-			if _, loadErr := loadCheck.check(ctx); loadErr != nil {
-				return nil, loadErr
-			}
-			r.attempts--
-			continue
-		}
-		if !retryableQueryError(err) {
+		default:
 			return nil, err
 		}
 	}
@@ -434,135 +401,29 @@ func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, work
 // A non-nil result on failure distinguishes an executed View from a Phase 1
 // failure. Successful streams retain their workers until Close.
 func (s *shardViewQueryClient) executeRoutingAttempt(ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt, retry *shardRetryState) (*ShardPlan, error) {
-	// Consume the previous plan's loser once, even if replanning fails.
-	loser := retry.planLoserWAL
-	retry.planLoserWAL = nil
-	var planCtx context.Context
-	if retry.refusedReplica != qviews.UnknownReplicaID && retry.refusedWAL == nil && loser != nil {
-		planCtx = contextutil.WithExcludedQueryWALReplica(ctx, loser)
-	} else {
-		planCtx = contextutil.WithPreviousQueryWALReplica(ctx, retry.lastWAL)
-		planCtx = contextutil.WithExcludedQueryWALReplica(planCtx, retry.refusedWAL)
+	var exclude int64
+	if retry.overload != nil {
+		ctx = contextutil.WithFailFastQueryPlan(ctx)
+		exclude = retry.lastReplica
 	}
-	if retry.refusedReplica != qviews.UnknownReplicaID || retry.planOverload != nil {
-		planCtx = contextutil.WithFailFastQueryPlan(planCtx)
+	bypass := retry.replanning || params.wholeRetry || routing.retry.bypassHandoff(retry.key)
+	retry.replanning = true
+	primary, err := s.planShard(ctx, params.buildPlanReq(vchannel), params, routing, bypass, exclude)
+	if err != nil {
+		return nil, err
 	}
-	bypass := retry.planOverload != nil || retry.attempts > 0 || len(params.retryErrors) > 0
-	planExtraUsed := &retry.planExtraUsed
-	result := s.planShardWithHedge(planCtx, vchannel, params, routing, bypass, retry.refusedReplica, planExtraUsed)
-	retry.hasAlternativeWAL = result.hasAlternativeWAL
-	if result.err != nil {
-		if result.attemptedWAL != nil {
-			retry.lastWAL = result.attemptedWAL
-		}
-		return nil, result.err
+	// The overload switch reserved its execution slot before replanning.
+	if retry.overload == nil && !routing.retry.consumeShard(retry.key, false) {
+		return nil, merr.WrapErrServiceUnavailableMsg("query shard attempt budget exhausted for %s", vchannel)
 	}
-	primary, planLoserWAL := result.plan, result.loserWAL
-	retry.lastWAL = primary.plan.walReplica
-	retry.planLoserWAL = planLoserWAL
-	retry.refusedWAL, retry.planOverload = nil, nil
 	retry.lastReplica = primary.plan.ShardID.ReplicaID
+	routing.collectionID, routing.hasAlternative = params.collectionID, primary.hasAlternative
+	plan, err := params.execute(ctx, primary)
+	if err == nil {
+		plan.hasAlternative = primary.hasAlternative
+	}
 	retry.hasAlternative = primary.hasAlternative
-	// A mirror occupies the speculative execution slot. It leaves sequential
-	// overload failover available after both branches have finished.
-	if primary.mirror != nil {
-		retry.mirrorUsed = true
-	}
-	var hedge *hedgeRound
-	if retry.hasAlternative && !retry.mirrorUsed {
-		key := hedgeKey{channel: vchannel, op: params.hedgeOp, consistency: params.consistencyLevel}
-		hedge = s.hedging.round(key, &retry.extraUsed)
-	}
-	if hedge != nil {
-		// Only the replan can spend the remaining planning slot during
-		// execution. raceAttempts joins it before the next retry round.
-		hedge.replan = func(ctx context.Context) planResult {
-			ctx, secondary := s.hedgeRouting(ctx, vchannel, primary.routing)
-			ctx = contextutil.WithFailFastQueryPlan(ctx)
-			if planLoserWAL != nil {
-				ctx = contextutil.WithExcludedQueryWALReplica(ctx, planLoserWAL)
-			} else {
-				ctx = contextutil.WithPreviousQueryWALReplica(ctx, primary.plan.walReplica)
-			}
-			return s.planShardWithHedge(ctx, vchannel, params, secondary, true, primary.plan.ShardID.ReplicaID, planExtraUsed)
-		}
-	}
-	return params.execute(ctx, primary, hedge)
-}
-
-func (s *shardViewQueryClient) hedgeRouting(ctx context.Context, vchannel string, routing *routingAttempt) (context.Context, *routingAttempt) {
-	unavailable, changed := s.queryServiceClient.UnavailableQueryNodes()
-	metrics.QueryStageItems.WithLabelValues("proxy", "shard_query", "attempt", "attempts").Inc()
-	return s.breaker.begin(ctx, vchannel, routing.failedNodes, routing.failedViews, unavailable, changed)
-}
-
-// Planners without a physical WAL directory cannot promise a different target.
-type walReplicaAvailability interface {
-	HasAlternativeWALReplica(context.Context, string) bool
-}
-
-func isStrongPlanRequest(params *shardExecParams) bool {
-	return params.mvcc == nil && params.barrierMVCC == 0 && params.consistencyLevel == commonpb.ConsistencyLevel_Strong
-}
-
-type planResult struct {
-	plan              *plannedShard
-	err               error
-	notDispatched     bool
-	hasAlternativeWAL bool
-	attemptedWAL      *types.PChannelInfoAssigned // Source of the selected error on failure.
-	loserWAL          *types.PChannelInfoAssigned // Competing WAL on success, if dispatched.
-}
-
-func (s *shardViewQueryClient) planShardWithHedge(
-	ctx context.Context, vchannel string, params *shardExecParams, routing *routingAttempt,
-	bypass bool, excludeReplica int64, extraUsed *bool,
-) planResult {
-	availability, ok := s.queryPlanClient.(walReplicaAvailability)
-	hasAlternative := ok && !*extraUsed && !isStrongPlanRequest(params) && availability.HasAlternativeWALReplica(ctx, vchannel)
-	var hedge *hedgeRound
-	if hasAlternative {
-		key := hedgeKey{channel: vchannel, op: params.planHedgeOp, consistency: params.consistencyLevel}
-		hedge = s.hedging.round(key, extraUsed)
-	}
-
-	var primaryWAL, hedgeWAL atomic.Pointer[types.PChannelInfoAssigned]
-	result := raceHedge(ctx, hedge, func(ctx context.Context, speculative bool) attemptResult[*plannedShard] {
-		sink, route := &primaryWAL, routing
-		req := params.buildPlanReq(vchannel)
-		if speculative {
-			excluded := primaryWAL.Load()
-			// A cold connection can delay the first pick past the timer.
-			// Without a target we cannot guarantee a distinct WAL.
-			if excluded == nil {
-				return attemptResult[*plannedShard]{err: viewerror.NewAllCandidatesExcluded(), notDispatched: true}
-			}
-			sink = &hedgeWAL
-			ctx = contextutil.WithExcludedQueryWALReplica(ctx, excluded)
-			ctx, route = s.hedgeRouting(ctx, vchannel, routing)
-			// The builder borrows the caller's immutable legacy request. Give
-			// the concurrent RPC its own payload as well as a fresh envelope.
-			req = proto.Clone(req).(*viewpb.GetQueryPlanRequest)
-		}
-		ctx = contextutil.WithQueryWALReplicaAttemptSink(ctx, sink)
-		plan, err := s.planShard(ctx, req, params, route, bypass || speculative, excludeReplica)
-		// The WAL handler records every RPC, even one rejected remotely with
-		// ALL_CANDIDATES_EXCLUDED. A local miss leaves the sink empty.
-		return attemptResult[*plannedShard]{value: plan, err: err, notDispatched: ok && err != nil && sink.Load() == nil}
-	})
-	selected, other := primaryWAL.Load(), hedgeWAL.Load()
-	if result.hedge {
-		selected, other = other, selected
-	}
-	if result.err != nil {
-		return planResult{err: result.err, attemptedWAL: selected, hasAlternativeWAL: hasAlternative, notDispatched: result.notDispatched && other == nil}
-	}
-	// Transport failover can move the primary onto the hedge's WAL.
-	if other != nil && selected != nil && other.Node.ServerID == selected.Node.ServerID &&
-		other.Channel.WALReplicaID == selected.Channel.WALReplicaID {
-		other = nil
-	}
-	return planResult{plan: result.value, loserWAL: other, hasAlternativeWAL: hasAlternative}
+	return plan, err
 }
 
 func (s *shardViewQueryClient) planShard(ctx context.Context, planReq *viewpb.GetQueryPlanRequest, params *shardExecParams, routing *routingAttempt, bypass bool, exclude int64) (*plannedShard, error) {
@@ -589,7 +450,7 @@ func (s *shardViewQueryClient) planShard(ctx context.Context, planReq *viewpb.Ge
 	// Only rebuild if observations changed while the SN was planning.
 	if routing.stale() {
 		unavailable, changed := s.queryServiceClient.UnavailableQueryNodes()
-		_, latest := s.breaker.begin(ctx, vchannel, routing.failedNodes, routing.failedViews, unavailable, changed)
+		_, latest := s.breaker.begin(ctx, vchannel, unavailable, changed)
 		exclusions = qviews.NewQueryRoutingExclusions(vchannel, latest.constraints)
 		if exclusions.ExcludesPlan(plan) {
 			return nil, errStaleRouting
@@ -639,10 +500,6 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 }
 
 // fanOutToWorkNodes dispatches Phase 2 to all work nodes concurrently.
-// Uses errgroup.WithContext for fast-fail: if any node fails, gCtx is canceled
-// and in-flight RPCs on other nodes are aborted. The caller (executeShard) then
-// retries the entire shard.
-//
 // QN connection failures return promptly for replica reselection. SN assignment
 // readiness remains owned by its WAL handler.
 func (s *shardViewQueryClient) fanOutToWorkNodes(
@@ -657,20 +514,12 @@ func (s *shardViewQueryClient) fanOutToWorkNodes(
 			ctx = contextutil.WithQueryQueueDeadline(ctx, *deadline)
 		}
 	}
-	g, gCtx := errgroup.WithContext(ctx)
-	for _, node := range workNodes {
-		node := node
-		g.Go(func() error {
-			nodeTimer := clientDispatch.Begin()
-			err := dispatchNode(gCtx, node, plan, shardID)
-			nodeTimer.End(err)
-			if err != nil {
-				return &workNodeFailure{node: node, shardID: shardID, err: err}
-			}
-			return nil
-		})
-	}
-	return g.Wait()
+	return fanOut(ctx, len(workNodes), func(ctx context.Context, i int) error {
+		nodeTimer := clientDispatch.Begin()
+		err := dispatchNode(ctx, workNodes[i], plan, shardID)
+		nodeTimer.End(err)
+		return err
+	})
 }
 
 func legacySearchRequestForNode(plan *viewpb.QueryPlan, node qviews.WorkNode) *internalpb.SearchRequest {
@@ -721,29 +570,6 @@ func workNodesFromPlan(plan *viewpb.QueryPlan) []qviews.WorkNode {
 		}
 	}
 	return nodes
-}
-
-// workNodeFailure retains the worker identity without masking its error code.
-type workNodeFailure struct {
-	node    qviews.WorkNode
-	shardID qviews.ShardID
-	err     error
-}
-
-func (e *workNodeFailure) Error() string { return e.err.Error() }
-func (e *workNodeFailure) Unwrap() error { return e.err }
-func isQueryInputError(err error) bool {
-	return merr.GetErrorType(err) == merr.InputError || merr.GetErrorType(ToMilvusError(err)) == merr.InputError
-}
-
-func retryableQueryError(err error) bool {
-	if err == nil || isQueryInputError(err) {
-		return false
-	}
-	if ve := viewerror.AsViewError(err); ve != nil && ve.IsRetryable() {
-		return true
-	}
-	return status.Code(err) == codes.Unavailable
 }
 
 var (

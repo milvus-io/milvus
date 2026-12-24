@@ -4,8 +4,6 @@ import (
 	"context"
 	"sync/atomic"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -15,21 +13,18 @@ import (
 // Counts are current physical statistics, not MVCC/TTL-filtered query results.
 // barrierMVCC reuses Phase 1 barrier coverage; zero uses ordinary Strong sampling.
 func (c *legacyClient) Statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (count int64, err error) {
-	defer func() { err = ToMilvusError(err) }()
+	ctx = c.shardClient.withRetryContext(ctx)
+	defer func() { err = QueryRetryContextFromContext(ctx).publicError(err) }()
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, collectionID)
 	if err != nil {
 		return 0, err
 	}
 	counts := make([]int64, len(vchannels))
-	group, groupCtx := errgroup.WithContext(ctx)
-	for i, channel := range vchannels {
-		group.Go(func() error {
-			rows, err := c.shardClient.statistics(groupCtx, channel, collectionID, req, barrierMVCC)
-			counts[i] = rows
-			return err
-		})
-	}
-	if err := group.Wait(); err != nil {
+	if err := fanOut(ctx, len(vchannels), func(groupCtx context.Context, i int) error {
+		rows, err := c.shardClient.statistics(groupCtx, vchannels[i], collectionID, req, barrierMVCC)
+		counts[i] = rows
+		return err
+	}); err != nil {
 		return 0, err
 	}
 	var rows int64
@@ -50,7 +45,7 @@ func (s *shardViewQueryClient) statistics(ctx context.Context, channel string, c
 				Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: req},
 			}
 		},
-		execute: func(ctx context.Context, a *plannedShard, _ *hedgeRound) (result *ShardPlan, err error) {
+		execute: func(ctx context.Context, a *plannedShard) (result *ShardPlan, err error) {
 			timer := clientFanout.Begin()
 			defer timer.EndError(&err)
 			plan := a.response.GetPlan()

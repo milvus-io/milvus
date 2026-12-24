@@ -1322,25 +1322,32 @@ func TestSearchTask_PreExecute(t *testing.T) {
 		collName := "search_with_timeout" + funcutil.GenRandomStr()
 		registerColl(collName, createColl(t, collName, nil))
 
-		st := getSearchTask(t, collName)
-		st.request.SearchParams = getValidSearchParams()
-		st.request.SearchParams = append(st.request.SearchParams, &commonpb.KeyValuePair{
-			Key:   IteratorField,
-			Value: "True",
-		})
-		st.request.DslType = commonpb.DslType_BoolExprV1
+		ctx := WithIteratorSnapshot(ctx)
+		firstPage := tsoutil.ComposeTSByTime(time.Now())
+		for _, enqueueTs := range []uint64{firstPage, tsoutil.ComposeTSByTime(time.Now().Add(time.Hour))} {
+			st := getSearchTask(t, collName)
+			st.request.SearchParams = getValidSearchParams()
+			st.request.SearchParams = append(st.request.SearchParams, &commonpb.KeyValuePair{
+				Key:   IteratorField,
+				Value: "True",
+			})
+			st.request.DslType = commonpb.DslType_BoolExprV1
 
-		_, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		require.Equal(t, typeutil.ZeroTimestamp, st.TimeoutTimestamp)
-		enqueueTs := tsoutil.ComposeTSByTime(time.Now())
-		st.SetTs(enqueueTs)
-		assert.NoError(t, st.PreExecute(ctx))
-		assert.True(t, st.isIterator)
-		assert.Equal(t, enqueueTs, st.GetMvccTimestamp())
-		st.resultBuf.Insert(&internalpb.SearchResults{})
-		require.NoError(t, st.PostExecute(context.TODO()))
-		assert.Equal(t, enqueueTs, st.result.GetSessionTs())
+			_, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			require.Equal(t, typeutil.ZeroTimestamp, st.TimeoutTimestamp)
+
+			st.SetTs(enqueueTs)
+			assert.NoError(t, st.PreExecute(ctx))
+			assert.True(t, st.isIterator)
+			require.Equal(t, firstPage, st.GetMvccTimestamp())
+			require.Equal(t, firstPage, st.GetGuaranteeTimestamp())
+			require.Equal(t, uint64(tsoutil.PhysicalTime(firstPage).UnixMilli()*1000), st.GetEntityTtlPhysicalTime())
+			require.Zero(t, st.request.GetGuaranteeTimestamp())
+			st.resultBuf.Insert(&internalpb.SearchResults{})
+			require.NoError(t, st.PostExecute(context.TODO()))
+			assert.Equal(t, firstPage, st.result.GetSessionTs())
+		}
 	})
 
 	t.Run("search inconsistent collection_id", func(t *testing.T) {

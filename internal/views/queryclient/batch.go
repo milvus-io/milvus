@@ -6,7 +6,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func (req *ShardSearchRequest) params() *shardExecParams {
@@ -14,10 +13,8 @@ func (req *ShardSearchRequest) params() *shardExecParams {
 		collectionID:     req.Req.CollectionID,
 		consistencyLevel: req.Req.ConsistencyLevel,
 		mvcc:             req.MVCC,
-		retryErrors:      req.retryErrors,
+		wholeRetry:       req.wholeRetry,
 		barrierMVCC:      req.BarrierMVCC,
-		planHedgeOp:      "plan_search",
-		hedgeOp:          "search",
 		buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
 				CollectionId: req.Req.CollectionID, Vchannel: vchannel, PartitionIds: req.Req.PartitionIDs,
@@ -32,10 +29,8 @@ func (req *ShardQueryRequest) params() *shardExecParams {
 		collectionID:     req.Req.CollectionID,
 		consistencyLevel: req.Req.ConsistencyLevel,
 		mvcc:             req.MVCC,
-		retryErrors:      req.retryErrors,
+		wholeRetry:       req.wholeRetry,
 		barrierMVCC:      req.BarrierMVCC,
-		planHedgeOp:      "plan_query",
-		hedgeOp:          "query",
 		buildPlanReq: func(vchannel string) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
 				CollectionId: req.Req.CollectionID, Vchannel: vchannel, PartitionIds: req.Req.PartitionIDs,
@@ -73,11 +68,53 @@ func (b *batchResponses[T]) discard() {
 	b.values = nil
 }
 
+type attemptResult[T any] struct {
+	plan  *ShardPlan
+	value T
+	err   error
+}
+
+// raceMirror owns first-success publication and warmup lifetime. The target
+// runs without foreground routing state from the outset. Only observations
+// available at foreground completion can affect this request.
+func runMirror[T any](ctx context.Context, s *shardViewQueryClient, primary *plannedShard,
+	run func(context.Context, *plannedShard, *batchResponses[T]) error,
+) attemptResult[*batchResponses[T]] {
+	// Either loser may finish an RPC after the winner returns. Buffer both
+	// branches and publish only the evidence available at that boundary.
+	failures := &workerFailures{deferred: true}
+	var branches [2]error
+	result := raceMirror(ctx, s.ctx, primary, func(ctx context.Context, a *plannedShard, responses *batchResponses[T]) error {
+		index := 0
+		if a != primary {
+			index = 1
+			a.routing = nil
+			ctx = WithQueryRetryContext(ctx, nil)
+		}
+		err := run(context.WithValue(ctx, workerFailuresKey{}, failures), a, responses)
+		branches[index] = err
+		return err
+	})
+	for _, failure := range failures.take() {
+		failure.observe(ctx, s.breaker)
+	}
+	if result.err != nil && ctx.Err() == nil {
+		// Both branches have joined. A mixed failure must not unlock the
+		// one permitted overload switch.
+		result.err = selectFailure(ctx, branches[:])
+		if classifyQueryError(result.err) == queryQNOverload &&
+			(classifyQueryError(branches[0]) != queryQNOverload || classifyQueryError(branches[1]) != queryQNOverload) {
+			primary.hasAlternative = false
+		}
+	}
+	return result
+}
+
 func batch[T any](s *shardViewQueryClient,
 	prepare func(context.Context, *plannedShard, *searchOptimization) error,
 	dispatch func(context.Context, qviews.WorkNode, *viewpb.QueryPlan, qviews.ShardID, *searchOptimization) (*T, error),
 	reducer batchReducer[T],
-) func(context.Context, *plannedShard, *hedgeRound) (*ShardPlan, error) {
+) func(context.Context, *plannedShard) (*ShardPlan, error) {
 	// Keep the reducer and the caller's request out of background callbacks.
 	run := func(ctx context.Context, a *plannedShard, responses *batchResponses[T]) (err error) {
 		timer := clientFanout.Begin()
@@ -97,15 +134,14 @@ func batch[T any](s *shardViewQueryClient,
 			return err
 		})
 	}
-	return func(ctx context.Context, primary *plannedShard, h *hedgeRound) (*ShardPlan, error) {
+	return func(ctx context.Context, primary *plannedShard) (*ShardPlan, error) {
 		var result attemptResult[*batchResponses[T]]
 		if primary.mirror != nil {
-			result = raceMirror(ctx, s.ctx, primary, run)
+			result = runMirror(ctx, s, primary, run)
 		} else {
-			result = raceAttempts(ctx, primary, h, func(ctx context.Context, a *plannedShard) attemptResult[*batchResponses[T]] {
-				responses := &batchResponses[T]{values: make([]*T, 0, len(a.plan.WorkNodes))}
-				return attemptResult[*batchResponses[T]]{value: responses, plan: a.plan, err: run(ctx, a, responses)}
-			})
+			result.plan = primary.plan
+			result.value = &batchResponses[T]{values: make([]*T, 0, len(primary.plan.WorkNodes))}
+			result.err = run(ctx, primary, result.value)
 		}
 		if result.err != nil {
 			return result.plan, result.err
@@ -138,9 +174,6 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 		if err != nil {
 			return nil, err
 		}
-		if err := merr.Error(resp.GetLegacyResults().GetStatus()); err != nil {
-			return nil, err
-		}
 		if err := stage.merge(node, resp, collectUsage); err != nil {
 			return nil, err
 		}
@@ -160,9 +193,6 @@ func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest
 			ShardId:          id.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
 		})
 		if err != nil {
-			return nil, err
-		}
-		if err := merr.Error(resp.GetLegacyResults().GetStatus()); err != nil {
 			return nil, err
 		}
 		if !collectUsage && isEmptySuccessfulQueryResponse(resp) {

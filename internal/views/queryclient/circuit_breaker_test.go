@@ -22,7 +22,7 @@ func breakerTestKey(channel string, replica, data, version int64) qviews.QueryVi
 
 func beginBreakerTest(t *testing.T, b *QueryViewCircuitBreaker, channel string) (context.Context, *routingAttempt) {
 	t.Helper()
-	return b.begin(t.Context(), channel, make(map[int64]localNodeExclusion), make(map[qviews.QueryViewKey]time.Time), nil, nil)
+	return b.begin(WithQueryRetryContext(t.Context(), NewQueryRetryContext()), channel, nil, nil)
 }
 
 func TestViewExclusionIsExactScopedAndExpiresWithoutProbe(t *testing.T) {
@@ -89,7 +89,7 @@ func TestCircuitBreakerIgnoresNonAttributedFailuresAndBoundsMemory(t *testing.T)
 	key := breakerTestKey("a", 1, 1, 1)
 	ctx, _ := beginBreakerTest(t, b, "a")
 	node := qviews.NewQueryNode(11)
-	for _, err := range []error{context.Canceled, context.DeadlineExceeded, status.Error(codes.DeadlineExceeded, "timeout"), status.Error(codes.Canceled, "cancel"), merr.WrapErrParameterInvalidMsg("input"), viewerror.NewOnShutdownError("local client closing"), merr.WrapErrServiceInternalMsg("shared failure")} {
+	for _, err := range []error{context.Canceled, context.DeadlineExceeded, status.Error(codes.DeadlineExceeded, "timeout"), status.Error(codes.Canceled, "cancel"), merr.WrapErrParameterInvalidMsg("input"), &viewerror.LocalClientError{Cause: viewerror.NewOnShutdownError("local client closing")}, merr.WrapErrServiceInternalMsg("shared failure")} {
 		b.observe(ctx, node, key, time.Now(), err)
 	}
 	require.Empty(t, b.nodes)
@@ -113,8 +113,8 @@ func TestOverloadDoesNotExcludeNodeOrView(t *testing.T) {
 	for _, err := range []error{merr.ErrServiceTooManyRequests, overload, &viewerror.NodeSessionUnavailable{Cause: overload, Gone: true}} {
 		b.observe(ctx, qviews.NewQueryNode(11), breakerTestKey("a", 1, 1, 1), time.Now(), err)
 	}
-	require.Empty(t, a.failedNodes)
-	require.Empty(t, a.failedViews)
+	require.Empty(t, a.retry.failedNodes)
+	require.Empty(t, a.retry.failedViews)
 	_, next := beginBreakerTest(t, b, "a")
 	require.Empty(t, next.constraints.GetExcludedQueryNodeIds())
 	require.Empty(t, next.constraints.GetExcludedQueryViews())
@@ -134,7 +134,7 @@ func BenchmarkQueryViewCircuitBreakerHealthy(b *testing.B) {
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			breaker.begin(b.Context(), "healthy", make(map[int64]localNodeExclusion), make(map[qviews.QueryViewKey]time.Time), nil, nil)
+			breaker.begin(WithQueryRetryContext(b.Context(), NewQueryRetryContext()), "healthy", nil, nil)
 		}
 	})
 }
@@ -174,7 +174,7 @@ func TestCircuitBreakerScopedStalenessAndWait(t *testing.T) {
 		require.NoError(t, gone.wait(t.Context()))
 		require.Equal(t, 100*time.Millisecond, time.Since(start))
 		changed := make(chan struct{})
-		_, current := b.begin(t.Context(), "a", nil, nil, nil, changed)
+		_, current := b.begin(WithQueryRetryContext(t.Context(), NewQueryRetryContext()), "a", nil, changed)
 		close(changed)
 		require.True(t, current.stale())
 		start = time.Now()

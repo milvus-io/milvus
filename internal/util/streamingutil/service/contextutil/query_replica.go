@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync/atomic"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
 
@@ -21,7 +23,7 @@ func FailFastQueryPlan(ctx context.Context) bool {
 
 type queryReplicaKey struct{}
 
-// WithQueryWALReplica routes the growing part of a shard plan to its MVCC source.
+// WithQueryWALReplica identifies the authoritative MVCC source for execution fallback.
 func WithQueryWALReplica(ctx context.Context, replica *types.PChannelInfoAssigned) context.Context {
 	return context.WithValue(ctx, queryReplicaKey{}, replica)
 }
@@ -88,4 +90,19 @@ func WithPreviousQueryWALReplica(ctx context.Context, replica *types.PChannelInf
 func PreviousQueryWALReplica(ctx context.Context) *types.PChannelInfoAssigned {
 	replica, _ := ctx.Value(previousQueryReplicaKey{}).(*types.PChannelInfoAssigned)
 	return replica
+}
+
+type walGroupOverload struct{ error }
+
+func (e *walGroupOverload) Unwrap() error { return e.error }
+
+// MarkWALGroupOverload preserves the worker status while identifying backpressure
+// shared by every QueryView replica on the same PChannel.
+func MarkWALGroupOverload(err error) error {
+	return &walGroupOverload{err}
+}
+
+func IsWALGroupOverload(err error) bool {
+	var overload *walGroupOverload
+	return errors.As(err, &overload)
 }

@@ -156,7 +156,8 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 				defer client.Close()
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
-				var retryErrors []error
+				retry := NewQueryRetryContext()
+				ctx = WithQueryRetryContext(ctx, retry)
 				attempts := 1
 				if afterChunk {
 					attempts = 2
@@ -168,7 +169,7 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 					var totalCount int64
 					if query {
 						result, err := client.Legacy().Query(ctx, &LegacyQueryRequest{
-							Req: &internalpb.RetrieveRequest{Limit: 6}, AllowStreaming: true, ReduceStreamChunkBytes: chunkBytes, RetryErrors: retryErrors,
+							Req: &internalpb.RetrieveRequest{Limit: 6}, AllowStreaming: true, ReduceStreamChunkBytes: chunkBytes,
 						})
 						require.NoError(t, err)
 						if stage != "setup" {
@@ -189,7 +190,7 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 						request := newTestSearchRequest(6)
 						request.IsIterator = false
 						result, err := client.Legacy().Search(ctx, &LegacySearchRequest{
-							Req: request, AllowStreaming: true, ReduceStreamChunkBytes: chunkBytes, RetryErrors: retryErrors,
+							Req: request, AllowStreaming: true, ReduceStreamChunkBytes: chunkBytes,
 						})
 						require.NoError(t, err)
 						if stage != "setup" {
@@ -244,15 +245,15 @@ func TestStreamingReceiveFailureRetryBoundary(t *testing.T) {
 							require.Len(t, selected[channels[1]], 1)
 						}
 					} else if attempt == 0 {
-						require.Equal(t, codes.Unavailable, status.Code(recvErr))
+						require.ErrorIs(t, recvErr, merr.ErrServiceUnavailable)
 						var failed *workNodeFailure
-						require.True(t, errors.As(recvErr, &failed))
-						require.Equal(t, qviews.NewQueryNode(100), failed.node)
-						require.Equal(t, qviews.ShardID{ReplicaID: 1, VChannel: channels[0]}, failed.shardID)
+						require.NotErrorAs(t, recvErr, &failed)
+						require.True(t, retry.WorkerAttributedFailure())
+						require.Contains(t, retry.failedNodes, int64(100))
 						require.NotEmpty(t, ids, "disconnect must occur after the final stream emits a Chunk")
 						require.Len(t, selected[channels[0]], 1, "output forbids local retry")
 						require.Len(t, selected[channels[1]], 1)
-						retryErrors = append(retryErrors, recvErr)
+						require.True(t, retry.TryBeginWholeRetry(0, channels))
 					} else {
 						require.ErrorIs(t, recvErr, io.EOF)
 						require.Equal(t, []int64{200, 201, 202, 203, 204, 205}, ids)
@@ -284,7 +285,10 @@ func TestStreamingShardRetryBudget(t *testing.T) {
 					attempt := plans.Add(1)
 					require.True(t, req.GetPrimaryOnly())
 					require.Equal(t, attempt > 1, req.GetBypassHandoff())
-					plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
+					if attempt == 2 {
+						require.Contains(t, req.GetRoutingConstraints().GetExcludedQueryNodeIds(), int64(11))
+					}
+					plan := legacySearchPlan(shard, qviews.NewQueryNode(int64(10+attempt)))
 					if query {
 						plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
 					} else {
@@ -460,21 +464,26 @@ func TestStreamingProxyRetryUsesStreamingNodePlan(t *testing.T) {
 						return &fakeSearchStream{}, nil
 					},
 				}
-				failure := &workNodeFailure{node: qviews.NewQueryNode(11), shardID: qviews.ShardID{ReplicaID: 1, VChannel: "p_1v0"}, err: status.Error(codes.Unavailable, "worker unavailable")}
-				if alternative {
-					failure.err = &viewerror.NodeSessionUnavailable{Cause: failure.err, Changed: make(chan struct{})}
-				}
 				client := newShardViewQueryClient(1, source, service)
-				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer client.Close()
+				retry := NewQueryRetryContext()
+				ctx, cancel := context.WithTimeout(WithQueryRetryContext(t.Context(), retry), 5*time.Second)
 				defer cancel()
+				changed := make(chan struct{})
+				client.breaker.observe(ctx, qviews.NewQueryNode(11), qviews.QueryViewKey{}, time.Now(),
+					&viewerror.NodeSessionUnavailable{Cause: status.Error(codes.Unavailable, "worker unavailable"), Changed: changed})
+				if !alternative {
+					close(changed)
+				}
+				require.True(t, retry.TryBeginWholeRetry(0, []string{"p_1v0"}))
 				var plan *ShardPlan
 				if query {
-					stream, got, err := client.QueryStream(ctx, &ShardQueryRequest{VChannel: "p_1v0", Req: &internalpb.RetrieveRequest{Limit: 1}, retryErrors: []error{failure}}, 128)
+					stream, got, err := client.QueryStream(ctx, &ShardQueryRequest{VChannel: "p_1v0", Req: &internalpb.RetrieveRequest{Limit: 1}}, 128)
 					require.NoError(t, err)
 					plan = got
 					require.NoError(t, stream.Close())
 				} else {
-					streams, got, err := client.SearchStreams(ctx, &ShardSearchRequest{VChannel: "p_1v0", Req: newTestSearchRequest(1), retryErrors: []error{failure}}, 128)
+					streams, got, err := client.SearchStreams(ctx, &ShardSearchRequest{VChannel: "p_1v0", Req: newTestSearchRequest(1)}, 128)
 					require.NoError(t, err)
 					plan = got
 					require.NoError(t, streams[0].Close())
@@ -563,7 +572,6 @@ func TestHybridReceiveFailureDoesNotReplanShard(t *testing.T) {
 	}}
 	client := newShardViewQueryClient(3, source, service)
 	// Independent receive races could mix snapshots across sub-searches.
-	client.hedging.config = func() HedgingConfig { return HedgingConfig{Enabled: true} }
 	streams, _, err := client.SearchStreams(t.Context(), &ShardSearchRequest{VChannel: "p_1v0", Req: request}, 128)
 	require.NoError(t, err)
 	_, err = streams[0].Recv()

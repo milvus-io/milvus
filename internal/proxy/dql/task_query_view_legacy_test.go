@@ -24,8 +24,6 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -372,7 +370,7 @@ func TestConsumeQueryStreamComputedValidationAndQuota(t *testing.T) {
 }
 
 func streamViewError(code viewpb.ViewCode, format string, args ...interface{}) error {
-	return viewerror.NewGRPCStatusFromViewError(viewerror.New(code, format, args...)).Err()
+	return queryclient.ToMilvusError(viewerror.NewGRPCStatusFromViewError(viewerror.New(code, format, args...)).Err())
 }
 
 func TestQueryTaskExecuteUsesQueryViewLegacyClient(t *testing.T) {
@@ -456,7 +454,16 @@ func TestSearchTaskExecuteConsumesReduceStream(t *testing.T) {
 	require.Equal(t, map[string]uint64{"replacement": 1}, task.queryChannelsTs)
 }
 
+// Fake streams replace the public client boundary, which would normally
+// set this flag when returning a worker failure.
+func mockWorkerFailure(t *testing.T) {
+	t.Helper()
+	patch := mockey.Mock((*queryclient.QueryRetryContext).WorkerAttributedFailure).Return(true).Build()
+	t.Cleanup(func() { patch.UnPatch() })
+}
+
 func TestSearchTaskRetriesCompleteStreamAttempt(t *testing.T) {
+	mockWorkerFailure(t)
 	for _, code := range []viewpb.ViewCode{
 		viewpb.ViewCode_VIEW_CODE_VIEW_INVALIDATED,
 		viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND,
@@ -491,13 +498,14 @@ func TestSearchTaskRetriesCompleteStreamAttempt(t *testing.T) {
 }
 
 func TestSearchTaskRetriesUnavailableStream(t *testing.T) {
+	mockWorkerFailure(t)
 	for _, afterChunk := range []bool{false, true} {
 		t.Run(fmt.Sprintf("after_chunk_%t", afterChunk), func(t *testing.T) {
 			failed := &fakeLegacySearchStream{}
 			if afterChunk {
 				failed.recv = append(failed.recv, fakeLegacySearchRecv{chunk: newFinalSearchChunk([]int64{1}, []float32{1}, "failed")})
 			}
-			failed.recv = append(failed.recv, fakeLegacySearchRecv{err: status.Error(codes.Unavailable, "worker unavailable")})
+			failed.recv = append(failed.recv, fakeLegacySearchRecv{err: merr.ErrServiceUnavailable})
 			replacement := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: newFinalSearchChunk([]int64{2, 3}, []float32{0.9, 0.8}, "replacement")}}}
 			legacy := &fakeLegacyQueryClient{maxRetries: 2}
 			legacy.search = func(attempt int) (*queryclient.LegacySearchResult, error) {
@@ -509,8 +517,6 @@ func TestSearchTaskRetriesUnavailableStream(t *testing.T) {
 			task := newQueryViewSearchTask(t, legacy, 2)
 			require.NoError(t, task.Execute(t.Context()))
 			require.Equal(t, 2, legacy.searchCalled)
-			require.Len(t, legacy.lastSearchRequest.RetryErrors, 1)
-			require.Equal(t, codes.Unavailable, status.Code(legacy.lastSearchRequest.RetryErrors[0]))
 			require.Equal(t, 1, failed.closeCalls)
 			require.Equal(t, 1, replacement.closeCalls)
 			require.Equal(t, []int64{2, 3}, task.reducedResult.GetResults().GetIds().GetIntId().GetData())
@@ -519,25 +525,25 @@ func TestSearchTaskRetriesUnavailableStream(t *testing.T) {
 	}
 }
 
-func TestSearchTaskRetriesStreamCreation(t *testing.T) {
-	replacement := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{
-		chunk: newFinalSearchChunk([]int64{2}, []float32{0.9}, "replacement"),
-	}}}
-	legacy := &fakeLegacyQueryClient{maxRetries: 2}
-	legacy.search = func(attempt int) (*queryclient.LegacySearchResult, error) {
-		if attempt == 1 {
-			return nil, streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND, "re-plan")
-		}
-		return &queryclient.LegacySearchResult{Stream: replacement}, nil
-	}
-	task := newQueryViewSearchTask(t, legacy, 1)
-
-	require.NoError(t, task.Execute(context.Background()))
-	require.Equal(t, 2, legacy.searchCalled)
-	require.Equal(t, []int64{2}, task.reducedResult.GetResults().GetIds().GetIntId().GetData())
+func TestTasksDoNotRetryStreamSetup(t *testing.T) {
+	mockey.PatchConvey("setup recovery belongs to the shard", t, func() {
+		mockey.Mock((*namespaceRequeryMockNode).MixCoord).Return(&mocks.MockMixCoordClient{}).Build()
+		mockey.Mock((*mocks.MockMixCoordClient).GetQueryViewLoadInfo).Return(&querypb.GetQueryViewLoadInfoResponse{Status: merr.Success()}, nil).Build()
+		mockWorkerFailure(t)
+		legacy := &fakeLegacyQueryClient{err: merr.ErrQueryViewNotReady}
+		search := newQueryViewSearchTask(t, legacy, 1)
+		search.node = &namespaceRequeryMockNode{}
+		require.ErrorIs(t, search.Execute(t.Context()), legacy.err)
+		query := newQueryViewQueryTask(t, legacy, 1)
+		query.node = search.node
+		require.ErrorIs(t, query.Execute(t.Context()), legacy.err)
+		require.Equal(t, 1, legacy.queryCalled)
+		require.Equal(t, 1, legacy.searchCalled)
+	})
 }
 
 func TestSearchTaskRetriesRecvErrorBeforeFirstChunk(t *testing.T) {
+	mockWorkerFailure(t)
 	failed := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{
 		err: streamViewError(viewpb.ViewCode_VIEW_CODE_VIEW_INVALIDATED, "retry before first Chunk"),
 	}}}
@@ -592,6 +598,7 @@ func TestSearchTaskDoesNotRetryNonRetryableStreamError(t *testing.T) {
 }
 
 func TestSearchTaskRetryExhaustionReturnsLastFailure(t *testing.T) {
+	mockWorkerFailure(t)
 	mixCoord := mockey.Mock((*namespaceRequeryMockNode).MixCoord).Return(&mocks.MockMixCoordClient{}).Build()
 	defer mixCoord.UnPatch()
 	lookup := mockey.Mock((*mocks.MockMixCoordClient).GetQueryViewLoadInfo).Return(
@@ -647,6 +654,7 @@ func TestQueryViewBatchCancellationErrorPrecedence(t *testing.T) {
 }
 
 func TestQueryViewUnavailableRetryBudget(t *testing.T) {
+	mockWorkerFailure(t)
 	for _, query := range []bool{false, true} {
 		for _, canceled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("query_%t/canceled_%t", query, canceled), func(t *testing.T) {
@@ -657,7 +665,7 @@ func TestQueryViewUnavailableRetryBudget(t *testing.T) {
 				defer lookup.UnPatch()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				failure := status.Error(codes.Unavailable, "worker disconnected")
+				failure := merr.ErrServiceUnavailable
 				legacy := &fakeLegacyQueryClient{maxRetries: 2}
 				var queryStreams []*fakeLegacyQueryStream
 				var searchStreams []*fakeLegacySearchStream
@@ -689,7 +697,7 @@ func TestQueryViewUnavailableRetryBudget(t *testing.T) {
 					err = task.Execute(ctx)
 					require.Nil(t, task.reducedResult)
 				}
-				wantAttempts := 2
+				wantAttempts := 3
 				if canceled {
 					wantAttempts = 1
 					require.ErrorIs(t, err, context.Canceled)
@@ -1245,6 +1253,7 @@ func TestQueryTaskConsumesElementChunks(t *testing.T) {
 }
 
 func TestQueryTaskRetriesCompleteStreamAttempt(t *testing.T) {
+	mockWorkerFailure(t)
 	for _, code := range []viewpb.ViewCode{
 		viewpb.ViewCode_VIEW_CODE_VIEW_INVALIDATED,
 		viewpb.ViewCode_VIEW_CODE_VIEW_NOT_FOUND,
@@ -1282,13 +1291,14 @@ func TestQueryTaskRetriesCompleteStreamAttempt(t *testing.T) {
 }
 
 func TestQueryTaskRetriesUnavailableStream(t *testing.T) {
+	mockWorkerFailure(t)
 	for _, afterChunk := range []bool{false, true} {
 		t.Run(fmt.Sprintf("after_chunk_%t", afterChunk), func(t *testing.T) {
 			failed := &fakeLegacyQueryStream{}
 			if afterChunk {
 				failed.recv = append(failed.recv, fakeLegacyQueryRecv{chunk: newFinalQueryChunk([]int64{1}, 1)})
 			}
-			failed.recv = append(failed.recv, fakeLegacyQueryRecv{err: status.Error(codes.Unavailable, "worker unavailable")})
+			failed.recv = append(failed.recv, fakeLegacyQueryRecv{err: merr.ErrServiceUnavailable})
 			replacement := &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: newFinalQueryChunk([]int64{2, 3}, 2)}, {err: io.EOF}}}
 			legacy := &fakeLegacyQueryClient{maxRetries: 2}
 			legacy.query = func(attempt int) (*queryclient.LegacyQueryResult, error) {
@@ -1300,8 +1310,6 @@ func TestQueryTaskRetriesUnavailableStream(t *testing.T) {
 			task := newQueryViewQueryTask(t, legacy, 2)
 			require.NoError(t, task.Execute(t.Context()))
 			require.Equal(t, 2, legacy.queryCalled)
-			require.Len(t, legacy.lastQueryRequest.RetryErrors, 1)
-			require.Equal(t, codes.Unavailable, status.Code(legacy.lastQueryRequest.RetryErrors[0]))
 			require.Equal(t, 1, failed.closeCalls)
 			require.Equal(t, 1, replacement.closeCalls)
 			require.Len(t, task.resultBuf.Collect(), 1)

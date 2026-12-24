@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -60,13 +61,7 @@ func (qvc *queryViewClient) candidates(ctx context.Context, channel string) ([]t
 	if excluded != nil {
 		routes = slices.DeleteFunc(routes, func(r types.PChannelInfoAssigned) bool { return sameWALReplica(r, *excluded) })
 	}
-	if len(routes) < 2 {
-		return routes, revision, changed
-	}
-	// Rotate only the remaining ready subset so a missing node cannot bias its successor.
-	counter, _ := qvc.rounds.LoadOrStore(channel, new(atomic.Uint64))
-	start := int((counter.(*atomic.Uint64).Add(1) - 1) % uint64(len(routes)))
-	routes = append(routes[start:], routes[:start]...)
+	routes = rotateReadyRoutes(&qvc.rounds, channel, routes)
 	if prev := contextutil.PreviousQueryWALReplica(ctx); prev != nil {
 		for i, r := range routes {
 			if sameWALReplica(r, *prev) {
@@ -103,7 +98,7 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 	delay.MaxElapsedTime = 0
 	delay.Reset()
 	for {
-		var lastErr error
+		var lastErr, overload error
 		shouldWait := len(routes) == 0
 		for _, route := range routes {
 			if err := ctx.Err(); err != nil {
@@ -119,9 +114,12 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 				contextutil.RecordQueryWALReplica(ctx, &target)
 				return resp, nil
 			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if merr.Code(err) == merr.Code(merr.ErrServiceTooManyRequests) {
-				// The shard client owns the single extra planning attempt.
-				return nil, err
+				overload = err
+				continue
 			}
 			lastErr = err
 			// A follower can lag the writer and lack an eligible, unexcluded View.
@@ -143,6 +141,12 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 			if !queryViewRPCNeedsWaitForReady(err) {
 				return nil, err
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if overload != nil {
+			return nil, contextutil.MarkWALGroupOverload(overload)
 		}
 		if failFast || !shouldWait {
 			return nil, lastErr
@@ -169,4 +173,126 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 		}
 		routes, revision, availabilityChanged = qvc.candidates(ctx, channel)
 	}
+}
+
+// Phase 1 and Phase 2 use independent counters so interleaved planning and
+// execution cannot bias the first choice toward a subset of ready replicas.
+func rotateReadyRoutes(rounds *sync.Map, channel string, routes []types.PChannelInfoAssigned) []types.PChannelInfoAssigned {
+	if len(routes) < 2 {
+		return routes
+	}
+	counter, _ := rounds.LoadOrStore(channel, new(atomic.Uint64))
+	start := int((counter.(*atomic.Uint64).Add(1) - 1) % uint64(len(routes)))
+	return append(routes[start:], routes[:start]...)
+}
+
+func (qvc *queryViewClient) phase2Candidates(ctx context.Context, channel string, source *types.PChannelInfoAssigned) []types.PChannelInfoAssigned {
+	routes, _ := qvc.readyRoutes(qvc.owner.watcher.GetAllReplicas(ctx, channel), false)
+	routes = rotateReadyRoutes(&qvc.phase2Rounds, channel, routes)
+	if source == nil {
+		return routes
+	}
+	// Keep the first choice and the relative order of all other replicas.
+	for i := 2; i < len(routes); i++ {
+		if sameWALReplica(routes[i], *source) {
+			fallback := routes[i]
+			copy(routes[2:i+1], routes[1:i])
+			routes[1] = fallback
+			break
+		}
+	}
+	return routes
+}
+
+// walReplicaExecutor keeps failure state for one Phase 2 worker across one
+// ready snapshot. The planning replica alone can invalidate the view early.
+type walReplicaExecutor struct {
+	source    *types.PChannelInfoAssigned
+	sourceErr error
+	lastErr   error
+	overload  error
+}
+
+func (e *walReplicaExecutor) retry(route types.PChannelInfoAssigned, err error) bool {
+	isSource := e.source != nil && sameWALReplica(route, *e.source)
+	ve := viewerror.AsViewError(err)
+	switch {
+	case merr.GetErrorType(err) == merr.InputError || ve.IsSchemaMismatch() || (isSource && ve.IsViewInvalidated()):
+		return false
+	case merr.Code(err) == merr.Code(merr.ErrServiceTooManyRequests):
+		e.overload = err
+	case ve.IsViewNotFound() || ve.IsViewInvalidated() || queryViewRPCNeedsWaitForReady(err):
+		// Both picker failures are codes.Unavailable.
+	default:
+		return false
+	}
+	if isSource {
+		e.sourceErr = err
+	}
+	e.lastErr = err
+	return true
+}
+
+func (e *walReplicaExecutor) exhausted(ctx context.Context, qvc *queryViewClient, channel string) error {
+	if e.overload != nil {
+		return contextutil.MarkWALGroupOverload(e.overload)
+	}
+	if s := e.source; s != nil && !qvc.owner.watcher.HasReplica(ctx, channel, s.Node.ServerID, s.Channel.WALReplicaID) {
+		return viewerror.NewViewInvalidated("WAL replica removed after query planning")
+	}
+	if e.sourceErr != nil {
+		return e.sourceErr
+	}
+	if e.lastErr == nil {
+		return viewerror.NewOnShutdownError("no ready WAL replica for %s", channel)
+	}
+	return e.lastErr
+}
+
+// All attempts share the caller deadline without waiting for reassignment.
+func executeWALReplicaRPC[T any](
+	ctx context.Context,
+	qvc *queryViewClient,
+	pchannel types.PChannelInfo,
+	call func(context.Context, viewpb.ViewQueryServiceClient, ...grpc.CallOption) (T, error),
+) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	source := contextutil.QueryWALReplica(ctx)
+	if source != nil && source.Channel.Name != pchannel.Name {
+		return zero, viewerror.NewViewInvalidated("plan belongs to another WAL channel")
+	}
+	if !qvc.owner.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return zero, ErrClientClosed
+	}
+	defer qvc.owner.lifetime.Done()
+	routes := qvc.phase2Candidates(ctx, pchannel.Name, source)
+	executor := walReplicaExecutor{source: source}
+	if len(routes) == 0 {
+		return zero, executor.exhausted(ctx, qvc, pchannel.Name)
+	}
+	client, err := qvc.viewQueryService.GetService(ctx)
+	if err != nil {
+		return zero, err
+	}
+	for _, route := range routes {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		rpcCtx := contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, route.Node.ServerID))
+		rpcCtx = worknodehandler.EncodeQueryViewPChannelToOutgoingContext(rpcCtx, readChannel(route.Channel))
+		resp, err := call(rpcCtx, client, grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0))
+		if err == nil {
+			return resp, nil
+		}
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		if !executor.retry(route, err) {
+			return zero, err
+		}
+	}
+	return zero, executor.exhausted(ctx, qvc, pchannel.Name)
 }

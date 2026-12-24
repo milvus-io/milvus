@@ -3,8 +3,6 @@ package queryclient
 import (
 	"context"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/views/queryclient/reducer"
 	"github.com/milvus-io/milvus/internal/views/queryclient/renderer"
@@ -14,17 +12,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
-const defaultMaxRetries = 3
-
 // ViewQueryClientConfig holds configuration for the ViewQueryClient.
 type ViewQueryClientConfig struct {
-	// HedgingConfig reads live settings. A nil callback disables hedging.
-	HedgingConfig func() HedgingConfig
 	// QueryHook is initialized and owned by the hosting process.
 	QueryHook optimizers.QueryHook
 	// LoadInfoClient confirms current load intent when no usable View exists.
 	LoadInfoClient LoadInfoClient
-	MaxRetries     int // Maximum per-shard execution attempts; zero defaults to 3.
+	MaxRetries     int // Maximum per-shard execution attempts; zero defaults to 4.
 	// CircuitBreaker can be shared by multiple clients in the same Proxy.
 	CircuitBreaker *QueryViewCircuitBreaker
 }
@@ -82,7 +76,8 @@ func (c *viewQueryClientImpl) Legacy() LegacyClient {
 
 // Search implements ViewQueryClient.Search.
 func (c *viewQueryClientImpl) Search(ctx context.Context, req *SearchRequest) (result *SearchResult, err error) {
-	defer func() { err = ToMilvusError(err) }()
+	ctx = c.shardClient.withRetryContext(ctx)
+	defer func() { err = QueryRetryContextFromContext(ctx).publicError(err) }()
 	// === Stage: Plan ===
 
 	// Resolve vchannels first — the provider reports the collection's shard layout;
@@ -182,7 +177,8 @@ func (c *viewQueryClientImpl) Search(ctx context.Context, req *SearchRequest) (r
 
 // Query implements ViewQueryClient.Query.
 func (c *viewQueryClientImpl) Query(ctx context.Context, req *QueryRequest) (result *QueryResult, err error) {
-	defer func() { err = ToMilvusError(err) }()
+	ctx = c.shardClient.withRetryContext(ctx)
+	defer func() { err = QueryRetryContextFromContext(ctx).publicError(err) }()
 	// === Stage: Plan ===
 
 	// Resolve vchannels first — the provider reports the collection's shard layout;
@@ -254,26 +250,21 @@ func (c *viewQueryClientImpl) searchAllShards(
 	searchReducer reducer.SearchResultReducer,
 ) ([]ShardPlan, error) {
 	shardPlans := make([]ShardPlan, len(vchannels))
-	g, gCtx := errgroup.WithContext(ctx)
-	for i := range vchannels {
-		i := i
-		g.Go(func() error {
-			plan, err := c.shardClient.Search(gCtx, &ShardSearchRequest{
-				TotalChannelNum: int32(len(vchannels)),
-				VChannel:        vchannels[i],
-				Req:             req,
-				MVCC:            mvcc,
-				BarrierMVCC:     barrierMVCC,
-				Reducer:         searchReducer,
-			})
-			if err != nil {
-				return err
-			}
-			shardPlans[i] = *plan
-			return nil
+	if err := fanOut(ctx, len(vchannels), func(gCtx context.Context, i int) error {
+		plan, err := c.shardClient.Search(gCtx, &ShardSearchRequest{
+			TotalChannelNum: int32(len(vchannels)),
+			VChannel:        vchannels[i],
+			Req:             req,
+			MVCC:            mvcc,
+			BarrierMVCC:     barrierMVCC,
+			Reducer:         searchReducer,
 		})
-	}
-	if err := g.Wait(); err != nil {
+		if err != nil {
+			return err
+		}
+		shardPlans[i] = *plan
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return shardPlans, nil
@@ -289,25 +280,20 @@ func (c *viewQueryClientImpl) queryAllShards(
 	retrieveReducer reducer.RetrieveResultReducer,
 ) ([]ShardPlan, error) {
 	shardPlans := make([]ShardPlan, len(vchannels))
-	g, gCtx := errgroup.WithContext(ctx)
-	for i := range vchannels {
-		i := i
-		g.Go(func() error {
-			plan, err := c.shardClient.Query(gCtx, &ShardQueryRequest{
-				VChannel:    vchannels[i],
-				Req:         req,
-				MVCC:        mvcc,
-				BarrierMVCC: barrierMVCC,
-				Reducer:     retrieveReducer,
-			})
-			if err != nil {
-				return err
-			}
-			shardPlans[i] = *plan
-			return nil
+	if err := fanOut(ctx, len(vchannels), func(gCtx context.Context, i int) error {
+		plan, err := c.shardClient.Query(gCtx, &ShardQueryRequest{
+			VChannel:    vchannels[i],
+			Req:         req,
+			MVCC:        mvcc,
+			BarrierMVCC: barrierMVCC,
+			Reducer:     retrieveReducer,
 		})
-	}
-	if err := g.Wait(); err != nil {
+		if err != nil {
+			return err
+		}
+		shardPlans[i] = *plan
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return shardPlans, nil

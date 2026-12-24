@@ -1030,7 +1030,7 @@ func TestLegacyRequeryUsesRetainedViewWithoutReplanning(t *testing.T) {
 		selection := &viewpb.SegmentSelection{SegmentIds: []int64{777}, Mode: viewpb.SegmentSelection_Include}
 		plan.Selections = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 9}}, SegmentSelection: selection}}
 		service := &fakeViewQueryServiceClient{}
-		client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: service}}
+		client := &legacyClient{shardClient: newShardViewQueryClient(1, nil, service)}
 		var failure error
 		calls := 0
 		mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, selected qviews.WorkNode, request *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
@@ -1082,7 +1082,7 @@ func TestPercentileRetainedPlanUsesEffectiveRequest(t *testing.T) {
 			seen = req
 			return nil, viewerror.NewViewInvalidated("retired")
 		}).Build()
-		client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: &fakeViewQueryServiceClient{}}}
+		client := &legacyClient{shardClient: newShardViewQueryClient(1, nil, &fakeViewQueryServiceClient{})}
 		result, err := client.Query(t.Context(), &LegacyQueryRequest{Plans: []ShardPlan{plan}, Req: &internalpb.RetrieveRequest{Aggregates: scans}, PercentileCandidates: true})
 		require.Nil(t, result)
 		require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
@@ -1116,7 +1116,7 @@ func TestPercentileRetainedPlanWithNoWorkersReturnsEmptyCandidateState(t *testin
 		Percentile: &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{{Edges: []int64{1, 10}, CollectAfter: []bool{true}}}},
 	}}
 	service := &legacyServiceClient{}
-	client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: service}}
+	client := &legacyClient{shardClient: newShardViewQueryClient(1, nil, service)}
 
 	result, err := client.Query(t.Context(), &LegacyQueryRequest{
 		Req:                  &internalpb.RetrieveRequest{Aggregates: scans},

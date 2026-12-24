@@ -2,6 +2,8 @@ package adaptor
 
 import (
 	"context"
+	"io"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -17,7 +19,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+const defaultROPhase2ScopeWaitBudget = 50 * time.Millisecond
+
 var (
+	roPhase2ScopeWaitBudget = defaultROPhase2ScopeWaitBudget
+	errROPhase2WaitTimeout  = errors.New("ro wal phase2 scope wait timed out")
+
 	_ viewquery.SegmentHandleProvider = (*roWALAdaptorImpl)(nil)
 	_ snview.QueryViewHandlerProvider = (*walAdaptorImpl)(nil)
 	_ viewquery.SegmentHandleProvider = (*walAdaptorImpl)(nil)
@@ -45,7 +52,7 @@ func (w *walAdaptorImpl) queryViewTaskHandler(shardID qviews.ShardID) (*snview.S
 
 func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
 	if w.readSide != nil {
-		return w.readSide.OpenScope(ctx, scope)
+		return w.readSide.openScope(ctx, scope, 0)
 	}
 	h, err := w.queryViewTaskHandler(scope.ShardID)
 	if err != nil {
@@ -55,23 +62,56 @@ func (w *walAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScop
 	if w.writerCtx != nil {
 		available = w.writerCtx
 	}
-	return w.openScope(ctx, available, scope, h)
+	return w.withReadLifetime(ctx, available, func(ctx context.Context) (*viewquery.OpenedReadScope, error) {
+		return h.OpenScope(ctx, scope)
+	})
 }
 
 func (w *roWALAdaptorImpl) OpenScope(ctx context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {
-	if w.readViews == nil || funcutil.ToPhysicalChannel(scope.ShardID.VChannel) != w.Channel().Name {
-		return nil, viewerror.NewViewNotFound("query view shard %s is unavailable", scope.ShardID.String())
-	}
-	return w.openScope(ctx, w.availableCtx, scope, w.readViews)
+	return w.openScope(ctx, scope, roPhase2ScopeWaitBudget)
 }
 
-func (w *roWALAdaptorImpl) openScope(ctx, available context.Context, scope viewquery.ReadScope, h *snview.SNQueryViewHandler) (*viewquery.OpenedReadScope, error) {
+// The physical reader is shared across role changes. Only the RO entry bounds
+// acquisition. Pin and execution retain the caller's original deadline.
+func (w *roWALAdaptorImpl) openScope(ctx context.Context, scope viewquery.ReadScope, waitBudget time.Duration) (*viewquery.OpenedReadScope, error) {
+	return w.withReadLifetime(ctx, w.availableCtx, func(scopeCtx context.Context) (*viewquery.OpenedReadScope, error) {
+		h := w.readViews
+		if h == nil || funcutil.ToPhysicalChannel(scope.ShardID.VChannel) != w.Channel().Name {
+			if waitBudget > 0 {
+				return nil, viewerror.NewNotPrimaryError("query view shard %s is unavailable", scope.ShardID.String())
+			}
+			return nil, viewerror.NewViewNotFound("query view shard %s is unavailable", scope.ShardID.String())
+		}
+		if waitBudget == 0 {
+			return h.OpenScope(scopeCtx, scope)
+		}
+		scopeCtx, cancel := context.WithTimeoutCause(scopeCtx, waitBudget, errROPhase2WaitTimeout)
+		defer cancel()
+		opened, err := w.openROScope(scopeCtx, scope, h)
+		if err == nil {
+			return opened, nil
+		}
+		ve := viewerror.AsViewError(err)
+		switch {
+		case ctx.Err() != nil:
+			return nil, context.Cause(ctx)
+		case w.availableCtx.Err() != nil || errors.Is(err, io.EOF):
+			return nil, viewerror.NewOnShutdownError("query replica WAL is unavailable")
+		case ve.IsViewNotFound() || ve.IsViewInvalidated():
+			return nil, viewerror.NewNotPrimaryError("ro wal lacks serving view for %s", scope.ShardID.String())
+		case errors.Is(context.Cause(scopeCtx), errROPhase2WaitTimeout) && errors.IsAny(err, context.DeadlineExceeded, errROPhase2WaitTimeout):
+			return nil, viewerror.NewNotPrimaryError("ro wal phase2 scope wait timed out")
+		default:
+			return nil, err
+		}
+	})
+}
+
+func (w *roWALAdaptorImpl) withReadLifetime(ctx, available context.Context, open func(context.Context) (*viewquery.OpenedReadScope, error)) (*viewquery.OpenedReadScope, error) {
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
 	}
-	opened, err := whileWALAvailable(ctx, available, func(ctx context.Context) (*viewquery.OpenedReadScope, error) {
-		return h.OpenScope(ctx, scope)
-	})
+	opened, err := whileWALAvailable(ctx, available, open)
 	if err != nil {
 		w.lifetime.Done()
 		return nil, err
@@ -87,6 +127,16 @@ func (w *roWALAdaptorImpl) openScope(ctx, available context.Context, scope viewq
 		})
 	}
 	return opened, nil
+}
+
+func (w *roWALAdaptorImpl) openROScope(ctx context.Context, scope viewquery.ReadScope, h *snview.SNQueryViewHandler) (*viewquery.OpenedReadScope, error) {
+	// A just-committed Strong plan may be ahead of the writer heartbeat.
+	if floor := max(scope.MVCC.GetGrowingTimetick(), scope.MVCC.GetTransformingTimetick()); !scope.SkipGrowing && floor > 0 {
+		if err := w.replicaBuffer.WaitThrough(ctx, floor); err != nil {
+			return nil, err
+		}
+	}
+	return h.OpenScope(ctx, scope)
 }
 
 // Both opening a scope and pinning its segments may wait for the retiring WAL.

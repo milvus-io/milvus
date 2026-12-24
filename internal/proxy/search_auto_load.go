@@ -25,7 +25,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -33,13 +35,15 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
-// retryDQL replans the entire request when its read view has
-// retired, including schema lookup and all shard results. This also applies to
-// explicitly loaded collections. Iterators retain their original read binding.
-func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, params []*commonpb.KeyValuePair, execute func(context.Context) (bool, error)) error {
+// retryDQL owns task rebuilds. Shard execution and stream restarts charge
+// the same request budget before returning here.
+func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, params []*commonpb.KeyValuePair, execute func(context.Context) error) error {
 	iteratorValue, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, params)
 	isIterator, _ := strconv.ParseBool(iteratorValue)
-	viewRetries := 0
+	ctx = queryclient.EnsureQueryRetryContext(ctx)
+	if isIterator {
+		ctx = dql.WithIteratorSnapshot(ctx)
+	}
 	autoLoad := Params.ProxyCfg.EnableAutoLoad.GetAsBool()
 	timing := getDQLTiming(ctx)
 	defer timing.Stop()
@@ -67,15 +71,8 @@ func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, 
 		}
 
 		timing.Ready()
-		again, err = execute(ctx)
-		if autoLoad && ctx.Err() == nil && errors.Is(err, merr.ErrCollectionNotLoaded) {
-			timing.RetryWait()
-			return true, err
-		}
-		if !isIterator && node.retryViewError(ctx, dbName, collectionName, err, viewRetries) {
-			viewRetries++
-			again = true
-		}
+		err = execute(ctx)
+		again = node.retryReadFailure(ctx, dbName, collectionName, err, isIterator, autoLoad)
 		if again {
 			timing.RetryWait()
 		}
@@ -98,34 +95,43 @@ func (node *Proxy) shouldLoadCollection(lastReadErr error) bool {
 	return errors.Is(lastReadErr, merr.ErrCollectionNotLoaded)
 }
 
-func (node *Proxy) retryViewError(ctx context.Context, dbName, collectionName string, err error, retries int) bool {
-	if err == nil || retries >= 3 || ctx.Err() != nil || merr.IsCanceledOrTimeout(err) || merr.GetErrorType(err) == merr.InputError {
-		return false
-	}
-	if errors.Is(err, merr.ErrQueryViewSchemaMismatch) {
-		node.GetMetaCache().RemoveCollection(ctx, dbName, collectionName)
-		return true
-	}
-	// A retired retained plan needs a fresh request with the same schema.
-	return errors.Is(err, merr.ErrQueryViewNotReady)
+// The task owns collection resolution. Check all attempted shards here,
+// including when a schema eviction has already removed the cached mapping.
+func beginDQLRetry(ctx context.Context) bool {
+	return ctx.Err() == nil && queryclient.QueryRetryContextFromContext(ctx).TryBeginWholeRetry(0, nil)
 }
 
-// RetryRead implements taskmodel.QueryRunner.
+func (node *Proxy) retryReadFailure(ctx context.Context, dbName, collectionName string, err error, iterator, autoLoad bool) bool {
+	if err == nil || ctx.Err() != nil || merr.IsCanceledOrTimeout(err) || merr.GetErrorType(err) == merr.InputError {
+		return false
+	}
+	switch {
+	case errors.Is(err, merr.ErrQueryViewSchemaMismatch):
+		node.GetMetaCache().RemoveCollection(ctx, dbName, collectionName)
+		return !iterator && beginDQLRetry(ctx)
+	case errors.Is(err, merr.ErrCollectionNotLoaded):
+		return autoLoad && beginDQLRetry(ctx)
+	case errors.Is(err, merr.ErrInconsistentRequery):
+		return beginDQLRetry(ctx)
+	case errors.IsAny(err, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable):
+		// Ordinary batch failures already exhausted shard-local recovery.
+		r := queryclient.QueryRetryContextFromContext(ctx)
+		return r.RetainedFailure() && r.WorkerAttributedFailure() && !queryclient.IsAllCandidatesExcluded(err) && beginDQLRetry(ctx)
+	default:
+		return false
+	}
+}
+
+// RetryRead implements taskmodel.QueryRunner. A CAS conflict starts a new
+// read stage with its own budget. Only the read callback may be repeated.
 func (node *Proxy) RetryRead(ctx context.Context, dbName, collectionName string, read func(context.Context) error) error {
+	ctx = queryclient.WithQueryRetryContext(ctx, queryclient.NewQueryRetryContext())
 	return taskmodel.RunDMLReadRetry(ctx, func(ctx context.Context, read func(context.Context) error) error {
-		viewRetries := 0
-		return node.retryDMLRead(ctx, dbName, collectionName, func(ctx context.Context) (bool, error) {
-			err := read(ctx)
-			if node.retryViewError(ctx, dbName, collectionName, err, viewRetries) {
-				viewRetries++
-				return true, err
-			}
-			return false, err
-		})
+		return node.retryDMLRead(ctx, dbName, collectionName, read)
 	}, read)
 }
 
-func (node *Proxy) retryDMLRead(ctx context.Context, dbName, collectionName string, read func(context.Context) (bool, error)) error {
+func (node *Proxy) retryDMLRead(ctx context.Context, dbName, collectionName string, read func(context.Context) error) error {
 	accesslog.SetColdSearch(ctx, false)
 	var lastReadErr error
 	var terminalErr error
@@ -138,7 +144,7 @@ func (node *Proxy) retryDMLRead(ctx context.Context, dbName, collectionName stri
 			if node.shouldLoadCollection(lastReadErr) {
 				accesslog.SetColdSearch(ctx, true)
 				if err := node.ensureCollectionReady(ctx, dbName, collectionName); err != nil {
-					if node.shouldRetryDMLLoad(err) {
+					if node.shouldRetryDMLLoad(err) && beginDQLRetry(ctx) {
 						return true, err
 					}
 					terminalErr = err
@@ -149,9 +155,9 @@ func (node *Proxy) retryDMLRead(ctx context.Context, dbName, collectionName stri
 			terminalErr = err
 			return false, err
 		}
-		again, err := read(ctx)
+		err := read(ctx)
 		lastReadErr = err
-		if again || (errors.Is(err, merr.ErrCollectionNotLoaded) && node.shouldRetryDMLLoad(err)) {
+		if node.retryReadFailure(ctx, dbName, collectionName, err, false, Params.ProxyCfg.EnableAutoLoad.GetAsBool()) {
 			return true, err
 		}
 		terminalErr = err
