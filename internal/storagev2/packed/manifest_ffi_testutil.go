@@ -35,43 +35,8 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
-
-// EnsureTestBucket creates the configured S3-compatible bucket when it does
-// not yet exist so tests calling Loon FFI directly do not depend on an earlier
-// ChunkManager test having created the default bucket.
-func EnsureTestBucket(t *testing.T, cfg *indexpb.StorageConfig) {
-	t.Helper()
-	if cfg == nil || cfg.GetStorageType() == "local" || cfg.GetBucketName() == "" {
-		return
-	}
-	switch cfg.GetCloudProvider() {
-	case objectstorage.CloudProviderAzure, objectstorage.CloudProviderGCPNative:
-		return
-	}
-	_, err := objectstorage.NewMinioClient(t.Context(), &objectstorage.Config{
-		Address:           cfg.GetAddress(),
-		BucketName:        cfg.GetBucketName(),
-		AccessKeyID:       cfg.GetAccessKeyID(),
-		SecretAccessKeyID: cfg.GetSecretAccessKey(),
-		UseSSL:            cfg.GetUseSSL(),
-		SslCACert:         cfg.GetSslCACert(),
-		SslTLSMinVersion:  cfg.GetSslTlsMinVersion(),
-		CreateBucket:      true,
-		RootPath:          cfg.GetRootPath(),
-		UseIAM:            cfg.GetUseIAM(),
-		CloudProvider:     cfg.GetCloudProvider(),
-		IAMEndpoint:       cfg.GetIAMEndpoint(),
-		UseVirtualHost:    cfg.GetUseVirtualHost(),
-		Region:            cfg.GetRegion(),
-		RequestTimeoutMs:  cfg.GetRequestTimeoutMs(),
-		GcpCredentialJSON: cfg.GetGcpCredentialJSON(),
-	})
-	require.NoError(t, err)
-}
 
 // HoldManifestFFIForTest occupies all manifest slots until cleanup and reports
 // the number of subsequent admission attempts. Run only in a nonparallel test.
