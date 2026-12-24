@@ -157,7 +157,9 @@ func (q *QuotaCenter) updateQuotaDB(db, bytes int64, sign int) {
 	}
 }
 
-func (q *QuotaCenter) collectLocalQuotaData(ctx context.Context, oldNodes typeutil.Set[int64], numEntitiesTotalByDB map[string]int64, aggregate bool) error {
+func (q *QuotaCenter) collectLocalQuotaData(ctx context.Context, oldNodes typeutil.Set[int64],
+	aggregate bool, totalByDB map[string]int64, indexedByKey map[indexedEntitiesKey]int64,
+) error {
 	source := q.mixCoord.(localQuotaSource)
 	local := q.localQuota
 	snapshot, err := source.ReadQuotaSnapshot(ctx, !local.initialized)
@@ -234,7 +236,7 @@ func (q *QuotaCenter) collectLocalQuotaData(ctx context.Context, oldNodes typeut
 		}
 		q.writableCollections[coll.DBID][id] = parts
 	}
-	q.publishTotalEntities(ctx, local.rows, aggregate, numEntitiesTotalByDB)
+	q.publishEntities(ctx, local.rows, snapshot.IndexInfo, aggregate, totalByDB, indexedByKey)
 	return nil
 }
 

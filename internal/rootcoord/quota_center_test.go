@@ -19,8 +19,10 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -1368,6 +1370,7 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 								NumEntitiesIndexed: 80,
 								IndexName:          "vector-index",
 								FieldID:            100,
+								IsVectorIndex:      true,
 							}},
 						},
 						2: {
@@ -1376,6 +1379,7 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 								NumEntitiesIndexed: 160,
 								IndexName:          "vector-index",
 								FieldID:            100,
+								IsVectorIndex:      true,
 							}},
 						},
 					},
@@ -1398,7 +1402,7 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 	meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, collectionID int64) (*model.Collection, error) {
 			return collections[collectionID], nil
-		}).Times(6)
+		}).Times(4)
 	meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{{
 		ID:   10,
 		Name: databaseName,
@@ -1479,13 +1483,14 @@ func TestQuotaCenterReportsTotalEntityMetricsWithoutDataNodes(t *testing.T) {
 	}
 }
 
-// totalEntitySeries returns the exported total entity gauges by collection label.
-func totalEntitySeries(t *testing.T) map[string]float64 {
+// gaugeSeriesForTest returns the exported series of a gauge, keyed by the given
+// labels joined with ",". Series that do not carry all of match are left out.
+func gaugeSeriesForTest(t *testing.T, gauge prometheus.Collector, match map[string]string, keys ...string) map[string]float64 {
 	t.Helper()
 	ch := make(chan prometheus.Metric, 64)
 	go func() {
 		defer close(ch)
-		metrics.RootCoordNumEntities.Collect(ch)
+		gauge.Collect(ch)
 	}()
 	series := make(map[string]float64)
 	for metric := range ch {
@@ -1495,11 +1500,35 @@ func totalEntitySeries(t *testing.T) map[string]float64 {
 		for _, label := range value.GetLabel() {
 			labels[label.GetName()] = label.GetValue()
 		}
-		if labels["status"] == metrics.TotalLabel {
-			series[labels["collection_name"]] = value.GetGauge().GetValue()
+		if lo.EveryBy(lo.Entries(match), func(e lo.Entry[string, string]) bool { return labels[e.Key] == e.Value }) {
+			key := strings.Join(lo.Map(keys, func(key string, _ int) string { return labels[key] }), ",")
+			series[key] = value.GetGauge().GetValue()
 		}
 	}
 	return series
+}
+
+// totalEntitySeries returns the exported total entity gauges by collection.
+func totalEntitySeries(t *testing.T) map[string]float64 {
+	t.Helper()
+	return gaugeSeriesForTest(t, metrics.RootCoordNumEntities, map[string]string{"status": metrics.TotalLabel}, "collection_name")
+}
+
+// indexedEntitySeries returns the exported indexed entity gauges by collection,
+// index and whether it is a vector index.
+func indexedEntitySeries(t *testing.T) map[string]float64 {
+	t.Helper()
+	return gaugeSeriesForTest(t, metrics.RootCoordIndexedNumEntities, nil, "collection_name", "index_name", "is_vector_index")
+}
+
+func resetEntityMetricsForTest(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		metrics.RootCoordNumEntities.Reset()
+		metrics.RootCoordIndexedNumEntities.Reset()
+	}
+	reset()
+	t.Cleanup(reset)
 }
 
 // quotaMetaWithNamesForTest names the collections of quotaMetaForTest c100, c101...
@@ -1512,85 +1541,109 @@ func quotaMetaWithNamesForTest(collections int) *MetaTable {
 	return meta
 }
 
-func TestQuotaCenterRemovesStaleTotalEntityMetrics(t *testing.T) {
+func TestQuotaCenterRemovesStaleEntityMetrics(t *testing.T) {
+	type entities map[int64]*metricsinfo.DataCoordCollectionInfo
+	vectorIndex := func(rows int64) *metricsinfo.DataCoordIndexInfo {
+		return &metricsinfo.DataCoordIndexInfo{IndexName: "vec", IsVectorIndex: true, NumEntitiesIndexed: rows}
+	}
+	scalarIndex := func(rows int64) *metricsinfo.DataCoordIndexInfo {
+		return &metricsinfo.DataCoordIndexInfo{IndexName: "id", NumEntitiesIndexed: rows}
+	}
 	for _, tc := range []struct {
-		name     string
-		change   func(meta *MetaTable, rows map[int64]int64)
-		err      error
-		expected map[string]float64
+		name            string
+		change          func(meta *MetaTable, reported entities)
+		err             error
+		expected        map[string]float64
+		expectedIndexed map[string]float64
 	}{
 		{
 			name: "dropped collection",
-			change: func(meta *MetaTable, rows map[int64]int64) {
+			change: func(meta *MetaTable, reported entities) {
 				delete(meta.collID2Meta, 100)
-				delete(rows, 100)
+				delete(reported, 100)
 			},
-			expected: map[string]float64{"c101": 2000},
+			expected:        map[string]float64{"c101": 2000},
+			expectedIndexed: map[string]float64{"c101,vec,true": 1500},
 		},
 		{
 			name: "dropped collection still counted by DataCoord",
-			change: func(meta *MetaTable, _ map[int64]int64) {
+			change: func(meta *MetaTable, _ entities) {
 				delete(meta.collID2Meta, 100)
 			},
-			expected: map[string]float64{"c101": 2000},
+			expected:        map[string]float64{"c101": 2000},
+			expectedIndexed: map[string]float64{"c101,vec,true": 1500},
 		},
 		{
 			name: "renamed collection",
-			change: func(meta *MetaTable, _ map[int64]int64) {
+			change: func(meta *MetaTable, _ entities) {
 				renamed := meta.collID2Meta[100].Clone()
 				renamed.Name = "renamed"
 				meta.collID2Meta[100] = renamed
 			},
-			expected: map[string]float64{"renamed": 1000, "c101": 2000},
+			expected:        map[string]float64{"renamed": 1000, "c101": 2000},
+			expectedIndexed: map[string]float64{"renamed,vec,true": 800, "renamed,id,false": 0, "c101,vec,true": 1500},
 		},
 		{
 			name: "collection without segments left",
-			change: func(_ *MetaTable, rows map[int64]int64) {
-				delete(rows, 100)
+			change: func(_ *MetaTable, reported entities) {
+				delete(reported, 100)
 			},
-			expected: map[string]float64{"c101": 2000},
+			expected:        map[string]float64{"c101": 2000},
+			expectedIndexed: map[string]float64{"c101,vec,true": 1500},
 		},
 		{
 			name: "collection recreated with the same name",
-			change: func(meta *MetaTable, rows map[int64]int64) {
+			change: func(meta *MetaTable, reported entities) {
 				recreated := meta.collID2Meta[100].Clone()
 				recreated.CollectionID = 200
 				delete(meta.collID2Meta, 100)
 				meta.collID2Meta[200] = recreated
-				delete(rows, 100)
-				rows[200] = 5
+				delete(reported, 100)
+				reported[200] = &metricsinfo.DataCoordCollectionInfo{
+					NumEntitiesTotal: 5, IndexInfo: []*metricsinfo.DataCoordIndexInfo{vectorIndex(3)},
+				}
 			},
-			expected: map[string]float64{"c100": 5, "c101": 2000},
+			expected:        map[string]float64{"c100": 5, "c101": 2000},
+			expectedIndexed: map[string]float64{"c100,vec,true": 3, "c101,vec,true": 1500},
+		},
+		{
+			name: "dropped index",
+			change: func(_ *MetaTable, reported entities) {
+				reported[100] = &metricsinfo.DataCoordCollectionInfo{
+					NumEntitiesTotal: 1000, IndexInfo: []*metricsinfo.DataCoordIndexInfo{scalarIndex(1000)},
+				}
+			},
+			expected:        map[string]float64{"c100": 1000, "c101": 2000},
+			expectedIndexed: map[string]float64{"c100,id,false": 1000, "c101,vec,true": 1500},
 		},
 		{
 			name: "failed refresh keeps the last values",
-			change: func(_ *MetaTable, rows map[int64]int64) {
-				delete(rows, 100)
+			change: func(_ *MetaTable, reported entities) {
+				delete(reported, 100)
 			},
-			err:      merr.ErrServiceNotReady,
-			expected: map[string]float64{"c100": 1000, "c101": 2000},
+			err:             merr.ErrServiceNotReady,
+			expected:        map[string]float64{"c100": 1000, "c101": 2000},
+			expectedIndexed: map[string]float64{"c100,vec,true": 800, "c100,id,false": 0, "c101,vec,true": 1500},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			metrics.RootCoordNumEntities.Reset()
-			t.Cleanup(metrics.RootCoordNumEntities.Reset)
+			resetEntityMetricsForTest(t)
 
 			meta := quotaMetaWithNamesForTest(2)
-			rows := map[int64]int64{100: 1000, 101: 2000}
+			reported := entities{
+				100: {NumEntitiesTotal: 1000, IndexInfo: []*metricsinfo.DataCoordIndexInfo{vectorIndex(800), scalarIndex(0)}},
+				101: {NumEntitiesTotal: 2000, IndexInfo: []*metricsinfo.DataCoordIndexInfo{vectorIndex(1500)}},
+			}
 			var topologyErr error
 			mixCoord := mocks.NewMixCoord(t)
 			mixCoord.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).
 				Return(&metricsinfo.QueryCoordTopology{}, nil)
 			mixCoord.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).
 				RunAndReturn(func(context.Context, *milvuspb.GetMetricsRequest) (*metricsinfo.DataCoordTopology, error) {
-					collections := make(map[int64]*metricsinfo.DataCoordCollectionInfo, len(rows))
-					for id, count := range rows {
-						collections[id] = &metricsinfo.DataCoordCollectionInfo{NumEntitiesTotal: count}
-					}
 					return &metricsinfo.DataCoordTopology{
 						Cluster: metricsinfo.DataClusterTopology{
 							Self: metricsinfo.DataCoordInfos{
-								CollectionMetrics: &metricsinfo.DataCoordCollectionMetrics{Collections: collections},
+								CollectionMetrics: &metricsinfo.DataCoordCollectionMetrics{Collections: maps.Clone(reported)},
 							},
 						},
 					}, topologyErr
@@ -1600,11 +1653,13 @@ func TestQuotaCenterRemovesStaleTotalEntityMetrics(t *testing.T) {
 
 			require.NoError(t, quotaCenter.collectMetrics())
 			require.Equal(t, map[string]float64{"c100": 1000, "c101": 2000}, totalEntitySeries(t))
+			require.Equal(t, map[string]float64{"c100,vec,true": 800, "c100,id,false": 0, "c101,vec,true": 1500}, indexedEntitySeries(t))
 
-			tc.change(meta, rows)
+			tc.change(meta, reported)
 			topologyErr = tc.err
 			require.ErrorIs(t, quotaCenter.collectMetrics(), tc.err)
 			require.Equal(t, tc.expected, totalEntitySeries(t))
+			require.Equal(t, tc.expectedIndexed, indexedEntitySeries(t))
 		})
 	}
 }

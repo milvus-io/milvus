@@ -154,6 +154,8 @@ type Server struct {
 	importJobLock     *lock.KeyLock[int64]
 	pkindexCompaction *pkcompaction.Inspector
 
+	indexInfo indexInfoCache
+
 	domainMetas
 
 	copySegmentMeta          copysegment.CopySegmentMeta
