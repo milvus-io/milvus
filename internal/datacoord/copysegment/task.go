@@ -447,9 +447,13 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 	}
 	req, err := AssembleCopySegmentRequest(t, job)
 	if err != nil {
+		permanent := IsPermanentSnapshotError(err)
+		if job != nil && job.GetExternal() {
+			err = snapshotstorage.RedactExternalError(err, job.GetExternalSpec())
+		}
 		mlog.Warn(ctx, "failed to assemble copy segment request",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
-		if IsPermanentSnapshotError(err) {
+		if permanent {
 			t.markTaskAndJobFailed(merr.Wrap(err, "failed to assemble copy segment request").Error())
 		}
 		return
@@ -633,7 +637,11 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 	// Handle task execution failure (resp is guaranteed non-nil here)
 	if resp.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
 		t.cleanupAdmissionPending.Store(false)
-		t.markTaskAndJobFailed(resp.GetReason())
+		reason := resp.GetReason()
+		if job := t.CopyMeta.GetJob(t.Ctx, t.GetJobId()); job != nil && job.GetExternal() {
+			reason = snapshotstorage.RedactExternalErrorText(reason, job.GetExternalSpec())
+		}
+		t.markTaskAndJobFailed(reason)
 		return
 	}
 
@@ -902,8 +910,6 @@ func AssembleCopySegmentRequest(task CopySegmentTask, job CopySegmentJob) (*data
 
 	snapshotData, inlineSegments, foreignConfig, err := loadCopySnapshotWithSegments(ctx, job, t.SnapshotMeta, t.Meta.ReadManifestIndexesWithIO, t.Meta.ReadManifestSnapshotMetaWithIO)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to read snapshot data for copy segment task",
-			append(WrapCopySegmentTaskLog(task), mlog.Err(err))...)
 		return nil, err
 	}
 	storageConfig := meta.CreateStorageConfig()
