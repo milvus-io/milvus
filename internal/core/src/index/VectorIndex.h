@@ -103,6 +103,16 @@ class VectorIndex : public IndexBase {
     virtual bool
     IsIndexRefineEnabled() const = 0;
 
+    virtual bool
+    SupportsFilterStrategy(knowhere::FilterStrategy strategy) const {
+        return strategy == knowhere::FilterStrategy::Pre;
+    }
+
+    virtual bool
+    IsDiskIndex() const {
+        return false;
+    }
+
     virtual void
     SetGrowingMapping() {
         ThrowInfo(Unsupported,

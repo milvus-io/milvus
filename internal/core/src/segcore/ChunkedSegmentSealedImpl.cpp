@@ -4162,7 +4162,13 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
     } else if (get_bit(snapshot->index_ready_bitset, field_id)) {
         if (search_info.global_refine_enable_ &&
             IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
-            search_info.topk_ = GetEffectiveSearchTopk(search_info);
+            search_info.topk_ =
+                bitset.is_bitmap()
+                    ? GetEffectiveSearchTopk(search_info)
+                    : std::max<int64_t>(search_info.topk_,
+                                        static_cast<int64_t>(std::ceil(
+                                            search_info.search_topk_ratio_ *
+                                            search_info.topk_)));
         }
         auto vector_entry = GetVectorIndexing(runtime, field_id);
         AssertInfo(vector_entry != nullptr,
@@ -7203,6 +7209,39 @@ ChunkedSegmentSealedImpl::IsIndexRefineEnabled(milvus::OpContext* op_ctx,
     std::shared_lock vector_state_lck(mutex_);
     return IsIndexRefineEnabledLocked(
         op_ctx, field_id, CaptureRuntimeResourceState());
+}
+
+bool
+ChunkedSegmentSealedImpl::SupportsFilterStrategy(
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    knowhere::FilterStrategy strategy,
+    bool* out_is_disk_index) const {
+    if (strategy == knowhere::FilterStrategy::Pre) {
+        return true;
+    }
+    std::shared_lock vector_state_lck(mutex_);
+    auto snapshot = CapturePublishedState();
+    if (!snapshot->system_field_ready ||
+        get_bit(snapshot->binlog_index_bitset, field_id) ||
+        !get_bit(snapshot->index_ready_bitset, field_id)) {
+        return false;
+    }
+    auto vector_entry = GetVectorIndexing(snapshot->runtime, field_id);
+    if (vector_entry == nullptr || vector_entry->indexing_ == nullptr) {
+        return false;
+    }
+    auto accessor = cachinglayer::SemiInlineGet(
+        vector_entry->indexing_->PinCells(op_ctx, {0}));
+    const auto* vec_index =
+        dynamic_cast<const index::VectorIndex*>(accessor->get_cell_of(0));
+    if (vec_index == nullptr || !vec_index->SupportsFilterStrategy(strategy)) {
+        return false;
+    }
+    if (out_is_disk_index != nullptr) {
+        *out_is_disk_index = vec_index->IsDiskIndex();
+    }
+    return true;
 }
 
 DataType
