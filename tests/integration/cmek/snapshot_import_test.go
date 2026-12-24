@@ -138,14 +138,20 @@ func TestSnapshotImportV3(t *testing.T) {
 					DbName: s.dbName, TargetCollectionName: target, SnapshotMetadataUri: cmek.uri,
 				})
 				s.Require().NoError(err)
-				s.Require().ErrorIs(merr.Error(resp.GetStatus()), merr.ErrOperationNotSupported)
-				s.Require().Zero(resp.GetJobId())
-				has, err := s.Cluster.MilvusClient.HasCollection(ctx, &milvuspb.HasCollectionRequest{DbName: s.dbName, CollectionName: target})
-				s.Require().NoError(merr.CheckRPCCall(has, err))
-				s.Require().False(has.GetValue())
+				s.assertSnapshotRestoreRejected(ctx, target, resp.GetStatus(), resp.GetJobId())
 			})
 		}
 	})
+}
+
+func (s *rawDataSuite) assertSnapshotRestoreRejected(ctx context.Context, target string, status *commonpb.Status, jobID int64) {
+	s.T().Helper()
+	s.Require().ErrorIs(merr.Error(status), merr.ErrOperationNotSupported)
+	s.Require().Contains(status.GetReason(), "source_type=snapshot")
+	s.Require().Zero(jobID)
+	has, err := s.Cluster.MilvusClient.HasCollection(ctx, &milvuspb.HasCollectionRequest{DbName: s.dbName, CollectionName: target})
+	s.Require().NoError(merr.CheckRPCCall(has, err))
+	s.Require().False(has.GetValue())
 }
 
 func (s *rawDataSuite) backupSnapshotEZK(ctx context.Context) string {
@@ -233,6 +239,19 @@ func (s *rawDataSuite) exportImportSource(ctx context.Context, encrypted bool) s
 	s.Require().Equal(bucket, gotBucket)
 	s.Require().True(strings.HasPrefix(key, prefix+"/"), "unexpected exported metadata location %s", key)
 	s.checkSnapshotBundle(ctx, result, prefix)
+	if encrypted {
+		// Exercise the named snapshot before dropping it. The same export
+		// must still import successfully into this database.
+		s.Run("negative/restore_snapshot/same_db", func() {
+			target := "rejected_" + funcutil.GenRandomStr()
+			resp, err := client.RestoreSnapshot(ctx, &milvuspb.RestoreSnapshotRequest{
+				DbName: s.dbName, CollectionName: collection, Name: name,
+				TargetDbName: s.dbName, TargetCollectionName: target,
+			})
+			s.Require().NoError(err)
+			s.assertSnapshotRestoreRejected(ctx, target, resp.GetStatus(), resp.GetJobId())
+		})
+	}
 	drop()
 	return result
 }

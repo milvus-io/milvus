@@ -704,104 +704,20 @@ func (sm *Manager) ListSnapshots(ctx context.Context, collectionID, partitionID,
 // Restore Main Flow
 // ============================================================================
 
-// validateCMEKCompatibility validates that snapshots can only be restored
-// to databases with matching encryption configuration.
-//
-// Validation rules:
-//   - Non-encrypted snapshots can only be restored to non-encrypted databases
-//   - Encrypted snapshots can only be restored to databases with matching ezID
-//
-// Returns nil if validation passes, error with descriptive message otherwise.
-func (sm *Manager) validateCMEKCompatibility(
-	ctx context.Context,
-	snapshotData *snapshotstorage.SnapshotData,
-	targetDbName string,
-) error {
-	// Defensive nil check - return error for corrupted/invalid snapshot data
-	if snapshotData == nil || snapshotData.Collection == nil || snapshotData.Collection.Schema == nil {
-		return merr.WrapErrParameterInvalidMsg("invalid snapshot data: missing collection or schema information")
-	}
-
-	// Extract source EZ ID from snapshot collection's SCHEMA properties
-	// Note: cipher.ezID is the canonical indicator of CMEK encryption for collections.
-	// cipher.enabled is a database-level flag and is not stored in collection properties.
-	// If ezID exists, the collection was encrypted and we must validate target DB compatibility.
-	sourceEzID, hasSourceEz := hookutil.ParseEzIDFromProperties(snapshotData.Collection.Schema.Properties)
-
-	// Get target database properties first (needed for both encrypted and non-encrypted snapshots)
-	db, err := metacache.GetDatabaseOrNotFound(sm.meta.MetaStore, targetDbName)
-	if err != nil {
-		return merr.Wrapf(err, "failed to describe target database %s", targetDbName)
-	}
-	targetIsEncrypted := hookutil.IsDBEncrypted(db.Properties)
-
-	// Case 1: Non-encrypted snapshot
-	if !hasSourceEz {
-		if targetIsEncrypted {
-			return merr.WrapErrParameterInvalidMsg(
-				"cannot restore non-encrypted collection to CMEK-encrypted database %s", targetDbName)
-		}
-		return nil // Non-encrypted → Non-encrypted: OK
-	}
-
-	// Case 2: Encrypted snapshot → target must be encrypted with same ezID
-	if !targetIsEncrypted {
-		return merr.WrapErrParameterInvalidMsg(
-			"cannot restore CMEK-encrypted collection to non-encrypted database %s", targetDbName)
-	}
-
-	// Extract target EZ ID and validate match
-	targetEzID, hasTargetEz := hookutil.ParseEzIDFromProperties(db.Properties)
-	if !hasTargetEz {
-		return merr.WrapErrParameterInvalidMsg(
-			"target database %s is marked as encrypted but has no encryption zone ID", targetDbName)
-	}
-
-	if sourceEzID != targetEzID {
-		return merr.WrapErrParameterInvalidMsg(
-			"cannot restore CMEK-encrypted collection to database %s with different encryption zone (source ezID=%d, target ezID=%d)",
-			targetDbName, sourceEzID, targetEzID)
-	}
-
-	return nil
-}
-
-// External snapshots may come from another cluster where the same numeric
-// ezID identifies a different key. Only bulk import can decrypt and rewrite them.
-func (sm *Manager) validateExternalCMEKCompatibility(data *snapshotstorage.SnapshotData, targetDB string) error {
+// Physical restore copies files without rewriting them for the new collection,
+// even when the source and target share an encryption zone.
+func (sm *Manager) validateCMEKCompatibility(data *snapshotstorage.SnapshotData, targetDB string) error {
 	if data == nil || data.Collection == nil || data.Collection.Schema == nil {
 		return merr.WrapErrParameterInvalidMsg("invalid snapshot data: missing collection or schema information")
 	}
 
-	// A collection may mirror its ezID in both property lists. Each list must
-	// be unambiguous, and DB-only cipher settings must never imply plaintext.
-	var sourceID uint64
-	for _, props := range [][]*commonpb.KeyValuePair{data.Collection.Schema.Properties, data.Collection.Properties} {
-		var seen bool
-		for _, prop := range props {
-			if !strings.HasPrefix(prop.GetKey(), "cipher.") {
-				continue
-			}
-			if prop.GetKey() != common.EncryptionEzIDKey {
-				return merr.WrapErrParameterInvalidMsg("unexpected cipher property on external snapshot collection")
-			}
-			if seen {
-				return merr.WrapErrParameterInvalidMsg("duplicate %s in external snapshot", common.EncryptionEzIDKey)
-			}
-			seen = true
-			id, err := strconv.ParseUint(prop.GetValue(), 10, 63)
-			if err != nil || id == 0 {
-				return merr.WrapErrParameterInvalidMsg("invalid %s in external snapshot", common.EncryptionEzIDKey)
-			}
-			if sourceID != 0 && sourceID != id {
-				return merr.WrapErrParameterInvalidMsg("conflicting %s in external snapshot", common.EncryptionEzIDKey)
-			}
-			sourceID = id
-		}
+	encrypted, err := hookutil.IsSnapshotEncrypted(data.Collection.Schema.Properties, data.Collection.Properties)
+	if err != nil {
+		return err
 	}
-	if sourceID != 0 {
+	if encrypted {
 		return merr.WrapErrOperationNotSupportedMsg(
-			"physical restore of CMEK-encrypted external snapshots is not supported, use bulk import with source_type=snapshot")
+			"physical restore of CMEK-encrypted snapshots is not supported, use bulk import with source_type=snapshot")
 	}
 
 	db, err := metacache.GetDatabaseOrNotFound(sm.meta.MetaStore, targetDB)
@@ -917,9 +833,8 @@ func (sm *Manager) RestoreSnapshot(
 		mlog.Int("indexCount", len(snapshotData.Indexes)))
 
 	// Phase 1.5: Validate CMEK compatibility
-	// CMEK-encrypted collections can only be restored to databases with matching encryption zone
-	if err := sm.validateCMEKCompatibility(ctx, snapshotData, targetDbName); err != nil {
-		mlog.Warn(context.TODO(), "CMEK compatibility validation failed", mlog.Err(err))
+	if err := sm.validateCMEKCompatibility(snapshotData, targetDbName); err != nil {
+		mlog.Warn(ctx, "CMEK compatibility validation failed", mlog.Err(err))
 		return 0, err
 	}
 
@@ -1030,7 +945,7 @@ func (sm *Manager) RestoreExternalSnapshot(
 		mlog.Int("segmentCount", len(snapshotData.Segments)),
 		mlog.Int("indexCount", len(snapshotData.Indexes)))
 
-	if err := sm.validateExternalCMEKCompatibility(snapshotData, targetDbName); err != nil {
+	if err := sm.validateCMEKCompatibility(snapshotData, targetDbName); err != nil {
 		logger.Warn(ctx, "CMEK compatibility validation failed", mlog.Err(err))
 		return 0, err
 	}
