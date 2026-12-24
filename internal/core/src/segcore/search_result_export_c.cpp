@@ -35,6 +35,7 @@
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/Json.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/Utils.h"
 #include "log/Log.h"
 #include "common/QueryResult.h"
@@ -52,7 +53,6 @@
 #include "segcore/Utils.h"
 #include "segcore/arrow_field_utils.h"
 #include "segcore/reduce/Reduce.h"
-#include "storage/LoadPriority.h"
 #include "storage/Util.h"
 
 using SearchResult = milvus::SearchResult;
@@ -641,7 +641,7 @@ BuildSearchResultFullBatch(CSearchResult c_search_result,
         search_result->get_total_result_count() > 0) {
         auto size = search_result->seg_offsets_.size();
         milvus::OpContext op_ctx(cancel_token);
-        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
         for (int64_t i = 0; i < num_extra_fields; i++) {
             milvus::futures::throwIfCancelled(cancel_token);
             auto field_id = milvus::FieldId(extra_field_ids[i]);
@@ -1071,7 +1071,7 @@ MaterializeOrderedFields(
             materialized.search_result->segment_);
         AssertInfo(segment != nullptr, "search result has no segment");
         milvus::OpContext op_ctx(cancel_token, sequence);
-        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
         materialize_segment_fields(segment, materialized, &op_ctx);
     };
 
@@ -1584,7 +1584,7 @@ PrepareSearchResultsForExportImpl(
         }
 
         milvus::OpContext op_ctx(cancel_token);
-        op_ctx.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
         milvus::segcore::ReduceHelper helper(search_results,
                                              plan,
                                              placeholder_group,

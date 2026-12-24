@@ -26,6 +26,7 @@
 #include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/SystemProperty.h"
 #include "common/Types.h"
 #include "common/Utils.h"
@@ -38,7 +39,6 @@
 #include "segcore/SegmentReadLease.h"
 #include "segcore/Utils.h"
 #include "segcore/arrow_field_utils.h"
-#include "storage/LoadPriority.h"
 
 using milvus::DataArray;
 using milvus::FieldId;
@@ -264,7 +264,7 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                                                materialized) {
                 milvus::OpContext op_ctx(cancel_token, sequence);
                 op_ctx.runtime_load_priority =
-                    milvus::kUrgentRuntimeLoadPriority;
+                    milvus::LoadSchedulingPriority::Urgent;
                 auto read_lease =
                     AcquireSegmentReadLease(materialized.segment, cancel_token);
                 // Capture the request-scoped read snapshot once per segment so

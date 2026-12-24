@@ -66,6 +66,7 @@
 #include "common/Consts.h"
 #include "common/JsonCastType.h"
 #include "common/LoadInfo.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/Schema.h"
 #include "common/Span.h"
 #include "common/SystemProperty.h"
@@ -108,7 +109,6 @@
 #include "storage/ThreadPool.h"
 #include "storage/Types.h"
 #include "storage/loon_ffi/property_singleton.h"
-#include "storage/LoadPriority.h"
 #include "storage/loon_ffi/util.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
@@ -1604,7 +1604,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  milvus::kUrgentRuntimeLoadPriority);
+                                  milvus::LoadSchedulingPriority::Urgent);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());

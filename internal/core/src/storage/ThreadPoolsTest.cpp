@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <chrono>
+#include <concepts>
 #include <future>
 #include <gtest/gtest.h>
 #include <memory>
@@ -19,6 +20,7 @@
 #include "folly/ScopeGuard.h"
 #include "segcore/memory_planner.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPool.h"
 #include "storage/ThreadPools.h"
@@ -103,7 +105,11 @@ TEST(ThreadPoolSubmission, RejectedCellBatchReturnsBudgetBeforeConsumption) {
         folly::makeGuard([&] { budget.SetCapacityBytes(old_capacity); });
     budget.SetCapacityBytes(1);
 
-    for (const auto priority : {milvus::HIGH, milvus::LOW}) {
+    using Priority = milvus::LoadSchedulingPriority;
+    for (const auto runtime :
+         {Priority::High, Priority::Low, Priority::Urgent}) {
+        const auto priority =
+            runtime == Priority::Low ? milvus::LOW : milvus::HIGH;
         auto previous = milvus::ThreadPoolsTestAccess::ExtractPool(priority);
         auto restore_pool = folly::makeGuard([&] {
             milvus::ThreadPoolsTestAccess::RestorePool(priority,
@@ -114,8 +120,10 @@ TEST(ThreadPoolSubmission, RejectedCellBatchReturnsBudgetBeforeConsumption) {
             milvus::ThreadPoolsTestAccess::MakePool(
                 std::make_unique<RejectingLoadExecutor>()));
         int reader_calls = 0;
+        milvus::OpContext ctx;
+        ctx.runtime_load_priority = runtime;
         auto futures = LoadCellBatchAsync(
-            nullptr,
+            &ctx,
             {{0, 0, 0, 1, 1}},
             [&reader_calls](size_t, int64_t, int64_t, int64_t)
                 -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
@@ -123,8 +131,6 @@ TEST(ThreadPoolSubmission, RejectedCellBatchReturnsBudgetBeforeConsumption) {
                 return std::vector<std::shared_ptr<arrow::Table>>{};
             },
             1,
-            priority == milvus::HIGH ? milvus::proto::common::LoadPriority::HIGH
-                                     : milvus::proto::common::LoadPriority::LOW,
             [](const std::vector<std::shared_ptr<arrow::Table>>&, int64_t) {
                 return std::make_unique<milvus::GroupChunk>();
             });
@@ -195,22 +201,37 @@ TEST(ThreadPool, LoadExecutorWorkerCountUsesCacheAfterInitialization) {
 }
 
 TEST(LoadPriorityTest, RuntimeOverridesAreScopedToTheLoad) {
+    using milvus::LoadSchedulingPriority;
     using milvus::proto::common::LoadPriority;
-    // CacheSlot uses the LOW wire value without importing milvus-proto.
-    static_assert(static_cast<int32_t>(LoadPriority::LOW) == 1);
-    milvus::OpContext ctx;
+    static_assert(!std::invocable<decltype(milvus::ToLoadSchedulingPriority),
+                                  milvus::ThreadPoolPriority>);
+    static_assert(static_cast<int32_t>(LoadSchedulingPriority::Low) ==
+                  LoadPriority::LOW);
+    milvus::OpContext parent;
     for (const auto configured : {LoadPriority::HIGH, LoadPriority::LOW}) {
-        EXPECT_EQ(milvus::ResolveLoadPriority(nullptr, configured), configured);
-        EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured), configured);
-        ctx.runtime_load_priority = LoadPriority::HIGH;
-        EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured),
-                  LoadPriority::HIGH);
-        ctx.runtime_load_priority = LoadPriority::LOW;
-        const auto priority = milvus::ResolveLoadPriority(&ctx, configured);
-        EXPECT_EQ(priority, LoadPriority::LOW);
-        EXPECT_EQ(milvus::PriorityForLoad(priority),
-                  milvus::ThreadPoolPriority::LOW);
-        ctx.runtime_load_priority.reset();
-        EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured), configured);
+        milvus::storage::LoadContext root(nullptr, configured);
+        EXPECT_EQ(milvus::ResolveLoadPriority(&root.ctx), configured);
+        for (const auto runtime : {LoadSchedulingPriority::High,
+                                   LoadSchedulingPriority::Low,
+                                   LoadSchedulingPriority::Urgent}) {
+            parent.runtime_load_priority = runtime;
+            milvus::storage::LoadContext operation(&parent, configured);
+            EXPECT_EQ(operation.ctx.runtime_load_priority, runtime);
+            EXPECT_EQ(milvus::ResolveLoadPriority(&operation.ctx),
+                      runtime == LoadSchedulingPriority::Low
+                          ? LoadPriority::LOW
+                          : LoadPriority::HIGH);
+            EXPECT_EQ(parent.runtime_load_priority, runtime);
+        }
     }
+}
+
+TEST(LoadPriorityTest, OnlyLowUsesTheLowWorkerPool) {
+    using milvus::LoadSchedulingPriority;
+    EXPECT_EQ(milvus::PriorityForLoad(LoadSchedulingPriority::High),
+              milvus::HIGH);
+    EXPECT_EQ(milvus::PriorityForLoad(LoadSchedulingPriority::Low),
+              milvus::LOW);
+    EXPECT_EQ(milvus::PriorityForLoad(LoadSchedulingPriority::Urgent),
+              milvus::HIGH);
 }

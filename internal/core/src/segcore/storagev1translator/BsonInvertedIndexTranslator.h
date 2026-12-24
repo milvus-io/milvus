@@ -19,6 +19,7 @@
 #include "common/Types.h"
 #include "common/LoadInfo.h"
 #include "index/json_stats/bson_inverted.h"
+#include "pb/common.pb.h"
 #include "storage/FileManager.h"
 
 namespace milvus::segcore::storagev1translator {
@@ -29,7 +30,8 @@ struct BsonInvertedIndexLoadInfo {
     int64_t field_id;
     int64_t index_size;
     std::vector<std::string> index_files;
-    uint32_t load_priority;
+    proto::common::LoadPriority load_priority{
+        proto::common::LoadPriority::HIGH};
     std::string
         warmup_policy;  // "disable", "sync", or "async"; empty means use global config
     std::string shard;

@@ -172,13 +172,13 @@ using CellFinalizeFunc = std::function<std::unique_ptr<milvus::GroupChunk>(
  * submitting work to the load pool. After finalize_cell returns, the batch task
  * releases transient Arrow tables before storing the result in the future.
  *
- * @param op_ctx operation context for cancellation
+ * @param op_ctx operation context with the resolved priority, sequence and
+ * cancellation token. The caller keeps it alive until all futures complete.
  * @param cell_specs cell specifications (sorted internally)
  * @param reader_factory factory that reads all row groups for a batch
  * @param memory_limit split target for per-batch loading overhead and
  * per-reader upper bound for final loaded memory. A global transient memory
  * budget gates concurrent batch loading across calls.
- * @param priority load priority
  * @param finalize_cell converts loaded Arrow tables into the final GroupChunk
  * before the cell is stored in the batch result
  * @return futures containing finalized cells for each batch
@@ -188,7 +188,6 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    std::vector<CellSpec> cell_specs,
                    BatchReaderFactory reader_factory,
                    int64_t memory_limit,
-                   milvus::proto::common::LoadPriority priority,
                    CellFinalizeFunc finalize_cell);
 
 // Return cells in request order. The caller guards outstanding futures

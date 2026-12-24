@@ -20,6 +20,7 @@
 #include "segcore/Types.h"
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadSequence.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadOverheadController.h"
@@ -183,15 +184,14 @@ std::vector<std::pair<milvus::cachinglayer::cid_t,
                       std::unique_ptr<milvus::index::IndexBase>>>
 SealedIndexTranslator::get_cells(milvus::OpContext* ctx,
                                  const std::vector<cid_t>& cids) {
-    storage::ScopedLoadSequence load_sequence(
+    storage::LoadContext operation(
         ctx,
-        nullptr,
-        milvus::index::GetValueFromConfig<milvus::proto::common::LoadPriority>(
+        index::GetValueFromConfig<proto::common::LoadPriority>(
             config_, milvus::LOAD_PRIORITY));
+    ctx = &operation.ctx;
+    storage::ScopedLoadSequence load_sequence(ctx);
     auto config = config_;
-    if (ctx != nullptr && ctx->runtime_load_priority.has_value()) {
-        config[milvus::LOAD_PRIORITY] = milvus::ResolveLoadPriority(ctx);
-    }
+    config[milvus::LOAD_PRIORITY] = ResolveLoadPriority(ctx);
 
     int64_t segment_id = std::stoll(index_load_info_.segment_id);
 

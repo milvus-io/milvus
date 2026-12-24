@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "arrow/api.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "common/Channel.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
@@ -348,7 +349,6 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    std::vector<CellSpec> cell_specs,
                    BatchReaderFactory reader_factory,
                    int64_t memory_limit,
-                   milvus::proto::common::LoadPriority priority,
                    CellFinalizeFunc finalize_cell) {
     if (cell_specs.empty()) {
         return {};
@@ -443,8 +443,10 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
             20,
         FieldDataReadWindowBytes() >> 20);
 
+    const auto priority =
+        cachinglayer::LoadAdmissionController::ResolvePriority(op_ctx);
     auto& pool = ThreadPools::GetThreadPool(milvus::PriorityForLoad(priority));
-    storage::ScopedLoadSequence load_sequence(op_ctx, &pool, priority);
+    storage::ScopedLoadSequence load_sequence(op_ctx, &pool);
     auto shared_factory =
         std::make_shared<BatchReaderFactory>(std::move(reader_factory));
     auto shared_finalizer =

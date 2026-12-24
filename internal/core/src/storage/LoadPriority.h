@@ -20,39 +20,45 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include "cachinglayer/LoadAdmissionController.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/OpContext.h"
 #include "pb/common.pb.h"
 
 namespace milvus {
 
-// Internal OpContext value for Search demand loads. Never send it as a proto priority.
-inline constexpr int32_t kUrgentRuntimeLoadPriority = 2;
+// Only High and Low can come from a configured or wire priority.
+inline constexpr LoadSchedulingPriority
+ToLoadSchedulingPriority(
+    proto::common::LoadPriority configured_priority) noexcept {
+    return configured_priority == proto::common::LoadPriority::HIGH
+               ? LoadSchedulingPriority::High
+               : LoadSchedulingPriority::Low;
+}
 
 // Two-class readers service Urgent as High.
-inline milvus::proto::common::LoadPriority
-ResolveLoadPriority(const milvus::OpContext* ctx,
-                    milvus::proto::common::LoadPriority configured_priority =
-                        milvus::proto::common::LoadPriority::HIGH) {
-    if (ctx == nullptr || !ctx->runtime_load_priority) {
-        return configured_priority;
-    }
-    const auto priority = *ctx->runtime_load_priority;
-    return priority == milvus::proto::common::LoadPriority::HIGH ||
-                   priority == kUrgentRuntimeLoadPriority
-               ? milvus::proto::common::LoadPriority::HIGH
-               : milvus::proto::common::LoadPriority::LOW;
+inline proto::common::LoadPriority
+ResolveLoadPriority(const OpContext* ctx) noexcept {
+    const auto priority =
+        cachinglayer::LoadAdmissionController::ResolvePriority(ctx);
+    return priority == LoadSchedulingPriority::Low
+               ? proto::common::LoadPriority::LOW
+               : proto::common::LoadPriority::HIGH;
 }
 
 }  // namespace milvus
 
 namespace milvus::storage {
 
-// Local CPU and admission classes, distinct from the two-class wire priority.
-enum class LoadSchedulingPriority { Urgent, High, Low };
-
 struct LoadSchedulingKey {
     LoadSchedulingPriority priority{LoadSchedulingPriority::High};
     uint64_t sequence{0};
+
+    // Inherit a matching binding or start from the caller's own sequence.
+    LoadSchedulingKey
+    ForLoad(const OpContext* parent,
+            std::optional<proto::common::LoadPriority> configured) const;
 
     auto
     operator<=>(const LoadSchedulingKey&) const = default;
@@ -89,9 +95,13 @@ class LoadPriorityRound {
     }
 
  private:
-    static constexpr std::array<size_t, 3> weights{32, 8, 1};
-    size_t next_{0};
-    size_t left_{weights[0]};
+    // Index by the shared enum, starting each round at Urgent.
+    static_assert(static_cast<size_t>(LoadSchedulingPriority::High) == 0);
+    static_assert(static_cast<size_t>(LoadSchedulingPriority::Low) == 1);
+    static_assert(static_cast<size_t>(LoadSchedulingPriority::Urgent) == 2);
+    static constexpr std::array<size_t, 3> weights{8, 1, 32};
+    size_t next_{static_cast<size_t>(LoadSchedulingPriority::Urgent)};
+    size_t left_{weights[next_]};
 };
 
 }  // namespace milvus::storage

@@ -368,35 +368,35 @@ CurrentLoadSchedulingKey() {
     return data ? data->key : LoadSchedulingKey{};
 }
 
+LoadSchedulingKey
+LoadSchedulingKey::ForLoad(
+    const OpContext* parent,
+    std::optional<proto::common::LoadPriority> configured) const {
+    auto key = *this;
+    if (!sequence || (parent && parent->sequence_id != sequence)) {
+        key = {.sequence =
+                   parent ? parent->sequence_id : OpContext{}.sequence_id};
+    }
+    // A configured two-class priority cannot demote inherited Urgent work.
+    // An explicit override (for example, background warmup) still wins.
+    if (configured && key.priority != LoadSchedulingPriority::Urgent) {
+        key.priority = ToLoadSchedulingPriority(*configured);
+    }
+    key.priority = cachinglayer::LoadAdmissionController::ResolvePriority(
+        parent, key.priority);
+    return key;
+}
+
 ScopedLoadSequence::ScopedLoadSequence(
     const OpContext* context,
     const ThreadPool* destination,
     std::optional<proto::common::LoadPriority> configured) {
     const auto existing = CurrentLoadSchedulingKey();
-    const bool inherit =
-        existing.sequence &&
-        (!context || existing.sequence == context->sequence_id);
-    LoadSchedulingKey key = inherit ? existing : LoadSchedulingKey{};
-    if (!inherit) {
-        key.sequence = context ? context->sequence_id : OpContext{}.sequence_id;
-    }
-    if (context &&
-        context->runtime_load_priority == kUrgentRuntimeLoadPriority) {
-        key.priority = LoadSchedulingPriority::Urgent;
-    } else if ((context && context->runtime_load_priority) ||
-               (configured && key.priority != LoadSchedulingPriority::Urgent)) {
-        key.priority =
-            ResolveLoadPriority(
-                context,
-                configured.value_or(proto::common::LoadPriority::HIGH)) ==
-                    proto::common::LoadPriority::LOW
-                ? LoadSchedulingPriority::Low
-                : LoadSchedulingPriority::High;
-    }
+    const auto key = existing.ForLoad(context, configured);
     auto* pool = destination ? dynamic_cast<PriorityThreadPoolExecutor*>(
                                    destination->executor_.get())
                              : nullptr;
-    if (inherit && key == existing && !pool) {
+    if (existing.sequence && key == existing && !pool) {
         return;
     }
     auto group = pool && key.sequence != 0 ? pool->GetGroup(key) : nullptr;
