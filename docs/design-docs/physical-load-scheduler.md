@@ -16,6 +16,7 @@ owns each reservation independently of the native plan lifetime.
 | `queryNode.load.scheduler.maxPendingPlans` | Plans being prepared or waiting to start execution. Unlimited by default. |
 | `queryNode.load.poolSizeFactor` | Concurrent admissions and executions sharing Go LoadPool slots. It also sizes the C++ LoadCPUExecutor. |
 | `queryNode.load.scheduler.maxInflightRatio` | Optional limit on estimated added bytes of provisional and admitted loads. Disabled by default (`0`). |
+| `queryNode.load.scheduler.dynamicInflightMode` | Optionally observe or enforce a lower limit under sustained native queue pressure. Defaults to `disabled`. See [Dynamic inflight bytes](dynamic-inflight.md). |
 | Pacer's `reserved` | Memory and disk demand of admitted loads, including capped shared overhead. The pacer combines this with measured usage for resource checks. |
 
 ## Execution and ownership
@@ -312,7 +313,7 @@ measurements remain necessary to explain user-visible readiness.
 still tracks added bytes and checks memory, disk, cache and GPU capacity.
 It applies a byte limit only when the ratio is positive.
 
-The limit is the ratio times the smaller of host memory and the container
+The static ceiling is the ratio times the smaller of host memory and the container
 memory limit. On a 40 GiB node, `0.2` allows 8 GiB of added loading volume
 and `2.0` allows 80 GiB. Negative, non-finite or invalid values fall back
 to `0`. Changing the ratio does not cancel already admitted work.
@@ -391,7 +392,7 @@ keeps its preparation permit. The refusal reason determines how long it waits.
 | Refusal | Scheduler action |
 | --- | --- |
 | Temporary physical resource pressure, including cache refusal | Retry after 100, 200, 400 and 800 ms. The fifth physical refusal ends this attempt. |
-| Added bytes would exceed the limit alongside other loads, but the task fits alone | Retry after 1 second or earlier on a qualifying release. After two consecutive byte refusals, pause new dispatches until the task has room. There is no five-refusal cutoff. |
+| Added bytes would exceed the limit alongside other loads, but the task fits alone | Retry after 1 second or earlier if a release or dynamic limit increase makes room. After two consecutive byte refusals, pause new dispatches until the task has room. There is no five-refusal cutoff. |
 | Another GPU load holds the GPU slot | Retry after 1 second or earlier when the slot and sufficient bytes are available. This wait does not count as a physical refusal. |
 | The task alone exceeds the byte limit and another reservation exists | Retry after 100 ms. On the second consecutive oversized refusal, pause new dispatches to let existing reservations drain. A GPU task that passes the placement check counts toward this rule even while the GPU slot is busy. |
 | Non-retryable for the current prepared plan, such as a non-tiered standalone peak above a threshold | Clean up immediately and return the error to the manager. |
@@ -415,9 +416,10 @@ A request larger than the byte limit may proceed only when no other reservation
 exists, including zero-byte and provisional records. It still must satisfy all
 applicable memory, disk, cache and GPU checks. During the pause, the scheduler
 waits for the pacer to report no pending or active admissions. It holds no
-execution slot. Each second it rechecks whether a limit change allows the request
-to run alongside other loads. Cancellation clears the preference. The selected
-request gets one attempt ahead of other work, including higher priorities.
+execution slot. It rechecks whether the request can run alongside other loads
+every second and when the enforced dynamic limit increases. Cancellation
+clears the preference. The selected request gets one attempt ahead of
+other work, including higher priorities.
 A refusal resumes ordinary scheduling.
 
 Release subtracts immutable demand and added bytes in constant time. A tiered
