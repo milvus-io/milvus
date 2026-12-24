@@ -103,6 +103,7 @@ message BroadcastTask {
     BroadcastTaskState state = 2;    // state of the task.
     bytes acked_vchannel_bitmap = 3 [deprecated = true]; // deprecated, use acked_checkpoints instead.
     repeated AckedCheckpoint acked_checkpoints = 4; // given vchannels that have been acked, the size of bitmap is same with message.BroadcastHeader().VChannels.
+    repeated AckedCheckpoint observed_checkpoints = 5; // VChannels present in WAL before ForcePromote, awaiting consuming ACK.
 }
 
 // AckedResult is the result of the ack.
@@ -141,6 +142,9 @@ service StreamingCoordBroadcastService {
 
     // Ack acknowledge broadcast message is consumed.
     rpc Ack(BroadcastAckRequest) returns (BroadcastAckResponse) {}
+
+    // Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
+    rpc Observe(BroadcastObserveRequest) returns (BroadcastObserveResponse) {}
 }
 
 // BroadcastRequest is the request of the Broadcast RPC.
@@ -161,6 +165,13 @@ message BroadcastAckRequest {
 }
 
 message BroadcastAckResponse {
+}
+
+message BroadcastObserveRequest {
+    repeated common.ImmutableMessage messages = 1;
+}
+
+message BroadcastObserveResponse {
 }
 
 //
@@ -347,6 +358,8 @@ enum StreamingCode {
     STREAMING_CODE_PARTIAL_UPDATE_RETRYABLE = 17; // Proxy must re-query, merge, and retry.
     STREAMING_CODE_TRANSACTION_NOT_FOUND = 18; // Transaction history is unavailable; does not authorize replay.
     STREAMING_CODE_HANDOFF_FORCED = 19; // Phase completed after cancelling outstanding writer operations.
+    STREAMING_CODE_ROUTING_STALE = 20; // Rebuild write batches from refreshed routing.
+    STREAMING_CODE_SHARD_FENCED = 21; // Await published targets and replan at the proxy.
     STREAMING_CODE_UNKNOWN                   = 999;  // unknown error
 }
 
@@ -871,6 +884,18 @@ message VChannelMeta {
     uint64 create_collection_time_tick = 7;
     // Recovery format of this VChannel and its schema history. Absent on legacy records.
     int64 recovery_version = 8;
+    VChannelSplitState split = 9;
+}
+
+// Local WAL split metadata paired with VChannelMeta.state.
+// switch_time_tick strictly records the source shard's Stage 1 cutover
+// TimeTick (T_switch), written on the source in Stage 1 and propagated to
+// targets in Stage 2.
+message VChannelSplitState {
+    int64 split_task_id = 1;
+    string source_vchannel = 2;
+    repeated string target_vchannels = 3; // Local names in ordinal order.
+    uint64 switch_time_tick = 4; // Source cutover TimeTick (T_switch) only.
 }
 
 // CollectionInfoOfVChannel is the collection info in vchannel.
@@ -900,7 +925,10 @@ enum VChannelState {
     VCHANNEL_STATE_NORMAL  = 1;  // vchannel is normal.
     VCHANNEL_STATE_DROPPED = 2;  // vchannel is dropped.
     VCHANNEL_STATE_TOMBSTONED = 3; // vchannel data has caught up and this retained meta is a replay filter.
-    // VCHANNEL_STATE_SPLITTED = 4; // TODO: vchannel is splitted to other vchannels, used to support shard-splitting.
+    VCHANNEL_STATE_SPLITTED = 4; // vchannel is a retired split source; retained as a compact replay/admission fence.
+    VCHANNEL_STATE_SPLIT_SOURCE_PREPARING = 5; // split source routing DML to targets via WAL _st header.
+    VCHANNEL_STATE_SPLIT_TARGET_PREPARING = 6; // standby split target created by PrepareShardSplit; rejects direct DML until SwitchShardSplit.
+    VCHANNEL_STATE_SPLIT_FENCED = 7; // split source fenced by Stage 1 SwitchShardSplit; rejects new DML while draining residual tail.
 }
 
 // PartitionState is the state of partition
@@ -940,6 +968,7 @@ message SegmentAssignmentMeta {
     int32 schema_version = 11; // The schema version the segment was created with, propagated to AllocSegment.
     // Recovery format of this assignment and its durable data prefix. Absent on legacy records.
     int64 recovery_version = 12;
+    string split_target_vchannel = 13; // Rebuild the local per-target segment allocator after restart.
 }
 
 message L1SegmentPersistedStorage {

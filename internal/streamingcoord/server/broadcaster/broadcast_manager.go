@@ -174,7 +174,7 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 			if newPending := newPendingBroadcastTask(task); newPending != nil {
 				// if there's some pending messages that is not appended, it should be continued to be appended.
 				pendingTasks = append(pendingTasks, newPending)
-			} else {
+			} else if task.isControlChannelAcked() || isAllDone(task.task) {
 				// if there's no pending messages, it should be added to the pending ack callback tasks
 				// to call the ack callback function.
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
@@ -236,6 +236,11 @@ func (bm *broadcastTaskManager) WithResourceKeys(ctx context.Context, resourceKe
 // WithUnreplicableResourceKeys acquires the resource keys for a broadcast that stays in this cluster.
 // The message never leaves this cluster, so the replicate role is not checked.
 func (bm *broadcastTaskManager) WithUnreplicableResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (BroadcastAPI, error) {
+	// A Flush retry can reach the old coordinator while gRPC is draining.
+	// Its previous task may still hold the collection lock until recovery.
+	if bm.ctx.Err() != nil {
+		return nil, broadcastShutdownError(ctx)
+	}
 	return bm.withResourceKeys(ctx, func(ctx context.Context) error { return ctx.Err() }, true, resourceKeys...)
 }
 
@@ -370,11 +375,9 @@ func (bm *broadcastTaskManager) broadcast(
 ) (*types.BroadcastAppendResult, error) {
 	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
 		guards.Unlock()
-		return nil, errors.Mark(status.NewOnShutdownError("broadcaster is closing"), ErrBroadcastTaskNotCreated)
+		return nil, errors.Mark(broadcastShutdownError(ctx), ErrBroadcastTaskNotCreated)
 	}
 	defer bm.lifetime.Done()
-	ctx, cancel := contextutil.MergeContext(ctx, bm.ctx)
-	defer cancel()
 
 	// Validation is now done before calling broadcast (in DataCoord for import operations)
 	// CheckCallback mechanism has been removed as part of the import refactoring
@@ -398,7 +401,7 @@ func (bm *broadcastTaskManager) broadcast(
 		// bounded by the request context, which answers with the caller's own timeout
 		// instead of an ID that nothing backs. An owner already tombstoned returns
 		// immediately.
-		result, err := task.BlockUntilDone(ctx)
+		result, err := task.BlockUntilDone(ctx, bm.ctx.Done())
 		if err != nil {
 			return nil, err
 		}
@@ -408,6 +411,14 @@ func (bm *broadcastTaskManager) broadcast(
 
 	// Add it into broadcast scheduler to broadcast the message into all vchannels.
 	return bm.broadcastScheduler.AddTask(ctx, newPendingBroadcastTask(task))
+}
+
+// Prefer the caller's cancellation or deadline if it races with shutdown.
+func broadcastShutdownError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return status.NewOnShutdownError("broadcaster is closing")
 }
 
 // LegacyAck is the legacy ack function for the broadcast task.
@@ -427,7 +438,7 @@ func (bm *broadcastTaskManager) LegacyAck(ctx context.Context, broadcastID uint6
 	return bm.Ack(ctx, msg)
 }
 
-// Ack acknowledges the message at the specified vchannel.
+// Ack acknowledges consumption of one broadcast copy.
 func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMessage) error {
 	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return status.NewOnShutdownError("broadcaster is closing")
@@ -445,6 +456,40 @@ func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMe
 		return nil
 	}
 	return t.Ack(ctx, msg)
+}
+
+// Observe persists each task once, in the order its first copy appeared in the WAL.
+func (bm *broadcastTaskManager) Observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
+	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return status.NewOnShutdownError("broadcaster is closing")
+	}
+	defer bm.lifetime.Done()
+	ctx, cancel := contextutil.MergeContext(ctx, bm.ctx)
+	defer cancel()
+
+	groups := make(map[uint64][]message.ImmutableMessage)
+	var order []uint64
+	for _, msg := range msgs {
+		if msg.ReplicateHeader() == nil {
+			continue
+		}
+		id := msg.BroadcastHeader().BroadcastID
+		if _, ok := groups[id]; !ok {
+			order = append(order, id)
+		}
+		groups[id] = append(groups[id], msg)
+	}
+	for _, id := range order {
+		taskMsgs := groups[id]
+		t, ok := bm.getOrCreateBroadcastTask(taskMsgs[0])
+		if !ok {
+			continue
+		}
+		if err := t.observe(ctx, taskMsgs...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DropTombstones drops the tombstones of the broadcast tasks with one catalog
@@ -607,15 +652,17 @@ func (bm *broadcastTaskManager) removeBroadcastTask(broadcastIDs ...uint64) {
 	}
 }
 
-// getIncompleteBroadcastTasks returns all incomplete broadcast tasks that have pending messages.
-// Tasks in PENDING or REPLICATED state with pending messages are considered incomplete.
+// Include fully observed tasks so promotion waits for durable completion even when
+// there is nothing to append. Never wait on the promotion doing the repair.
 func (bm *broadcastTaskManager) getIncompleteBroadcastTasks() []*broadcastTask {
 	var result []*broadcastTask
 	for _, task := range bm.snapshotBroadcastTasks() {
-		if !task.HasPendingMessagesInIncompleteState() {
-			continue
+		switch task.State() {
+		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
+			if !task.IsForcePromoteMessage() {
+				result = append(result, task)
+			}
 		}
-		result = append(result, task)
 	}
 	return result
 }

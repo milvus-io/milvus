@@ -20,20 +20,22 @@ import (
 	"context"
 	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // listSnapshotExportFiles inventories V3 data from the pinned manifest and
-// takes vector/scalar indexes exclusively from Avro, as Restore does.
-// For summary-mode snapshots (IndexFilesFromManifest), it reuses the single
-// pinned manifest read to resolve deferred indexes and returns the BuildIDs
-// accounted for by these segments.
+// uses Avro-backed inventories verbatim. For summary-mode snapshots
+// (IndexFilesFromManifest), it reuses the single pinned manifest read to
+// resolve deferred indexes; inline segments select live native entries.
 func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
-	sourceRoot, targetRoot, sourceBucket string, permits chan struct{}, readManifest ManifestReader,
+	sourceRoot, targetRoot, sourceBucket string, permits chan struct{},
+	readManifest ManifestReader, readManifestWithStats ManifestReader,
 ) ([]SnapshotFileRef, []int64, []int64, error) {
 	if permits != nil && cap(permits) == 0 {
 		return nil, nil, nil, merr.WrapErrServiceInternalMsg("export manifest permits must be buffered")
@@ -68,6 +70,12 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 			}
 		}
 	}
+	inlineSegments := format.InlineV3Segments(snapshot.StorageManifests)
+	var liveIndexes map[int64]*indexpb.IndexInfo
+	sourceStorageType := "local"
+	if strings.TrimSpace(sourceBucket) != "" {
+		sourceStorageType = "remote"
+	}
 	inventory := func(segment *datapb.SegmentDescription) error {
 		if permits != nil {
 			select {
@@ -80,7 +88,13 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		segInventory, err := EnumerateSegmentFiles(ctx, segment, readManifest)
+		isInline := inlineSegments[segment.GetSegmentId()] != nil
+		needStats := isInline && (len(segment.GetTextIndexFiles()) > 0 || len(segment.GetJsonKeyIndexFiles()) > 0)
+		reader := readManifest
+		if needStats && readManifestWithStats != nil {
+			reader = readManifestWithStats
+		}
+		segInventory, err := EnumerateSegmentFiles(ctx, segment, reader)
 		if err != nil {
 			return err
 		}
@@ -103,6 +117,7 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 				Segments:               one.Segments,
 				IndexFilesFromManifest: one.IndexFilesFromManifest,
 				RootPath:               sourceRoot,
+				StorageType:            sourceStorageType,
 				Concurrency:            1,
 				RequireComplete:        false,
 			}, readIndexes)
@@ -113,9 +128,43 @@ func listSnapshotExportFiles(ctx context.Context, snapshot *snapshotData,
 				return err
 			}
 		}
+		if needStats && segInventory.Manifest != nil {
+			if err := format.PopulateInlineSegmentManifestStats(segment, segInventory.Manifest.TextIndexStats, segInventory.Manifest.JSONKeyStats); err != nil {
+				return err
+			}
+		}
 		filtered, retired := withoutJSONFlatIndexFiles(&one)
 		recordRetiredBuildIDs(retired)
-		if snapshot.IndexFilesFromManifest || len(retired) > 0 {
+		// Inline segments materialize standard V6 Avro manifests on export, so
+		// populate live native index records and include their files when not
+		// already resolved via IndexFilesFromManifest.
+		populatedInlineIndexes := false
+		if isInline && !snapshot.IndexFilesFromManifest && segment.GetManifestHasIndex() && len(filtered.Segments[0].GetIndexFiles()) == 0 && segInventory.Manifest != nil {
+			revision, err := storagev2.ParseManifestPath(segment.GetManifestPath())
+			if err != nil {
+				return merr.WrapErrDataIntegrity(err, "invalid pinned snapshot manifest path")
+			}
+			readManifestPath := storagev2.CommittedManifestPath(
+				format.NormalizeSnapshotObjectPath(revision.BasePath),
+				revision.ManifestVersion,
+				revision.Size,
+				sourceStorageType,
+			)
+			if liveIndexes == nil {
+				liveIndexes = format.LiveSnapshotIndexes(snapshot.Collection.GetSchema(), snapshot.Indexes)
+			}
+			files, err := format.SelectManifestIndexFiles(sourceRoot, readManifestPath, snapshot.SnapshotInfo.GetCollectionId(),
+				segment, segInventory.Manifest.Indexes, liveIndexes, nil)
+			if err != nil {
+				return err
+			}
+			populatedInlineIndexes = len(files) > 0
+			if populatedInlineIndexes {
+				segment.IndexFiles = files
+				filtered.Segments[0] = segment
+			}
+		}
+		if snapshot.IndexFilesFromManifest || len(retired) > 0 || populatedInlineIndexes {
 			kept := make([]SnapshotFileRef, 0, len(segInventory.Files))
 			for _, ref := range segInventory.Files {
 				if ref.Type != SnapshotFileTypeIndexFile {

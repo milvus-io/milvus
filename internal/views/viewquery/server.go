@@ -22,6 +22,7 @@ import (
 // Framework serves unary and streaming Phase 2 RPCs for either role.
 type Framework struct {
 	viewpb.UnimplementedViewQueryServiceServer
+	provider   SegmentHandleProvider
 	execution  nodeExecution
 	activeRPCs rpcAdmission
 	// Background reads can be long-lived. Bound them independently so they

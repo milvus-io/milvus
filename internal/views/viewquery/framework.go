@@ -24,7 +24,7 @@ type coordinator struct {
 }
 
 func NewFramework(provider SegmentHandleProvider, optimizer optimizer.LocalOptimizer, scheduler *sq.SQScheduler) *Framework {
-	f := &Framework{execution: &coordinator{provider, optimizer, scheduler}}
+	f := &Framework{provider: provider, execution: &coordinator{provider, optimizer, scheduler}}
 	if scheduler != nil {
 		f.onFull = scheduler.CleanupQueued
 	}
@@ -157,6 +157,10 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		if err != nil {
 			reads.Release()
 			return nil, err
+		}
+		// A cache-only subquery override must preserve the proxy's request-wide opt-in.
+		if (req.ExecutionOptions.GetReturnHitLocations() || options.GetReturnHitLocations()) && !options.GetFilterOnly() {
+			prepared.CollectHitLocations()
 		}
 		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
 		indices = append(indices, i)

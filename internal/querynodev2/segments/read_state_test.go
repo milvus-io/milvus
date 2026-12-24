@@ -33,9 +33,19 @@ func prepareReadStateForTest(ctx context.Context, local *LocalSegment, reuse Rea
 	if err != nil {
 		return nil, err
 	}
-	return local.prepareReadState(ctx, reuse, prepared, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
-		return native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
-	})
+	read, err := local.pinReadState(reuse)
+	if err != nil {
+		return nil, err
+	}
+	err = read.native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
+	if err == nil {
+		err = read.validateLoad(ctx, prepared, collection)
+	}
+	if err != nil {
+		read.ReleaseReadState()
+		return nil, err
+	}
+	return read, nil
 }
 
 // Exercise a private reopen with the full collection scope.

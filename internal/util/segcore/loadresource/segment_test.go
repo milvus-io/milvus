@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -369,11 +370,11 @@ func TestEstimateDeltaUnsizedPendingLogs(t *testing.T) {
 		{TimestampTo: 20, LogSize: 10, EntriesNum: 100},
 		pending,
 	}}}}
-	require.EqualValues(t, 320_003_200, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.EqualValues(t, 320_003_200, EstimateDeltaResources(schema, info, 3, 20).MemoryBytes)
 	pk.DataType = schemapb.DataType_VarChar
-	require.EqualValues(t, 480_004_800, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.EqualValues(t, 480_004_800, EstimateDeltaResources(schema, info, 3, 20).MemoryBytes)
 	pending.EntriesNum = math.MaxInt64
-	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaResources(schema, info, 3, 20).MemoryBytes)
 }
 
 func TestEstimateDeltaMixedSizeFloor(t *testing.T) {
@@ -381,8 +382,9 @@ func TestEstimateDeltaMixedSizeFloor(t *testing.T) {
 		{LogSize: 8_000_000, EntriesNum: 1_000_000},
 		{LogSize: 10, MemorySize: 500, EntriesNum: 2},
 	}}}}
-	require.EqualValues(t, 32_001_000, EstimateDeltaLoadingBytes(nil, info, 1))
-	require.EqualValues(t, 16_000_500, estimateDeltaBytes(nil, info, 1, 1, 0))
+	usage := EstimateDeltaResources(nil, info, 1, 0)
+	require.EqualValues(t, 32_001_000, usage.MemoryBytes)
+	require.EqualValues(t, 16_000_500, usage.InflightBytes)
 }
 
 func TestEstimateDeltaManifestRowFloor(t *testing.T) {
@@ -392,18 +394,18 @@ func TestEstimateDeltaManifestRowFloor(t *testing.T) {
 		StorageVersion: 3, ManifestPath: "manifest",
 		Stats: &datapb.Statistics{DeleteNumRows: 10_000_000},
 	}
-	require.EqualValues(t, 320_000_000, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
-	require.EqualValues(t, 160_000_000, estimateDeltaBytes(schema, info, 3, 1, 0))
+	require.EqualValues(t, 320_000_000, EstimateDeltaResources(schema, info, 3, 20).MemoryBytes)
+	require.EqualValues(t, 160_000_000, EstimateDeltaResources(schema, info, 3, 0).InflightBytes)
 	pk.DataType = schemapb.DataType_VarChar
 	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 100}}}}
 	info.Stats.DeltaBinlogSize = 50
-	require.EqualValues(t, 480_000_000, EstimateDeltaLoadingBytes(schema, info, 3))
+	require.EqualValues(t, 480_000_000, EstimateDeltaResources(schema, info, 3, 0).MemoryBytes)
 	info.Stats.DeltaBinlogSize = 250_000_000
-	require.EqualValues(t, 500_000_000, EstimateDeltaLoadingBytes(schema, info, 3))
+	require.EqualValues(t, 500_000_000, EstimateDeltaResources(schema, info, 3, 0).MemoryBytes)
 	info.Stats.DeleteNumRows = math.MaxInt64
-	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaLoadingBytes(schema, info, 3))
+	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaResources(schema, info, 3, 0).MemoryBytes)
 	info.ManifestPath = ""
-	require.EqualValues(t, 4800, EstimateDeltaLoadingBytes(schema, info, 3))
+	require.EqualValues(t, 4800, EstimateDeltaResources(schema, info, 3, 0).MemoryBytes)
 }
 
 func TestEstimateDeltaWatermark(t *testing.T) {
@@ -413,11 +415,11 @@ func TestEstimateDeltaWatermark(t *testing.T) {
 		{TimestampTo: 21, LogSize: 5},
 		{MemorySize: 7},
 	}}}}
-	require.EqualValues(t, 49, EstimateDeltaLoadingBytesSince(nil, info, 3, 20))
-	require.EqualValues(t, 2049, EstimateDeltaLoadingBytes(nil, info, 3))
+	require.EqualValues(t, 49, EstimateDeltaResources(nil, info, 3, 20).MemoryBytes)
+	require.EqualValues(t, 2049, EstimateDeltaResources(nil, info, 3, 0).MemoryBytes)
 	info.StorageVersion, info.ManifestPath = 3, "manifest"
 	info.Stats = &datapb.Statistics{DeltaBinlogSize: 5000}
-	require.EqualValues(t, 10000, EstimateDeltaLoadingBytesSince(nil, info, 3, 20))
+	require.EqualValues(t, 10000, EstimateDeltaResources(nil, info, 3, 20).MemoryBytes)
 }
 
 func TestEstimateFinalMixedManifestDeltas(t *testing.T) {
@@ -426,11 +428,14 @@ func TestEstimateFinalMixedManifestDeltas(t *testing.T) {
 		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 10}, {LogSize: 20}}}},
 		Stats:     &datapb.Statistics{DeltaBinlogSize: 10},
 	}
-	for _, tc := range []struct{ aggregate, want int64 }{{10, 70}, {100, 100}} {
+	for _, tc := range []struct{ aggregate, want, peak int64 }{{10, 70, 80}, {100, 100, 200}} {
 		info.Stats.DeltaBinlogSize = tc.aggregate
 		usage, err := EstimateSegmentFinalResource(t.Context(), &schemapb.CollectionSchema{}, info, SegmentFinalEstimateOptions{DeltaDataExpansionFactor: 3}, nil)
 		require.NoError(t, err)
 		require.EqualValues(t, tc.want, usage.MemoryBytes)
+		loading := EstimateDeltaResources(&schemapb.CollectionSchema{}, info, 3, 0)
+		require.EqualValues(t, tc.peak, loading.MemoryBytes)
+		require.EqualValues(t, tc.want, loading.InflightBytes)
 	}
 }
 
@@ -794,6 +799,19 @@ func TestAncillaryPKStatsFallback(t *testing.T) {
 	peak = 80
 	require.EqualValues(t, 83, EstimateAncillaryLoadingResource(schema, info, &peak, 2).MemoryBytes)
 	require.EqualValues(t, 3, EstimateAncillaryLoadingResource(schema, info, nil, 2).MemoryBytes)
+	info.Statslogs[0].Binlogs = []*datapb.Binlog{{MemorySize: 64, LogSize: 8}, {LogSize: 16}}
+	peak = 128
+	mixed := EstimateAncillaryLoadingResource(schema, info, &peak, 2)
+	require.EqualValues(t, 131, mixed.MemoryBytes)
+	require.EqualValues(t, 80, mixed.InflightBytes)
+}
+
+func TestTryReserveRejectsUnrepresentableSize(t *testing.T) {
+	for _, usage := range []LoadResource{{MemorySize: math.MaxInt64 + 1}, {DiskSize: math.MaxInt64 + 1}} {
+		reserved, err := TryReserve(t.Context(), usage)
+		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+		require.False(t, reserved)
+	}
 }
 
 func TestSkipRawDataBinlogsAndStorageV3Rule(t *testing.T) {

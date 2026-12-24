@@ -253,11 +253,13 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
                                      int64_t load_field_count,
                                      const void* manifest);
 
-// Return a read-only sealed facade. Retain c_segment until deleting the facade.
+// Publish the read state on the base without taking ownership of read_segment.
 CStatus
 AdoptSealedSegmentReadState(CSegmentInterface c_segment,
                             CSegmentInterface read_segment);
 
+// If c_segment is a previous read state, retain it through this call.
+// Keep the original base alive until DeleteSegment releases *read_segment.
 CStatus
 PinSealedSegmentReadState(CSegmentInterface c_segment,
                           CSegmentInterface* read_segment);

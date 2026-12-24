@@ -166,15 +166,43 @@ func (m *Meta) ReadManifestIndexesWithIO(ctx context.Context, io *packed.Manifes
 	return packed.GetManifestIndexInfosAsync(ctx, io, manifestPath, config)
 }
 
-// submitManifestIndexRead shares the read budget with runtime reads. Completion
+// ReadManifestSnapshotMetaWithIO shares the read budget with ReadManifestIndexesWithIO
+// while extracting both index and inline stats metadata in a single manifest read.
+func (m *Meta) ReadManifestSnapshotMetaWithIO(ctx context.Context, io *packed.ManifestIOContext, manifestPath string, config *indexpb.StorageConfig) (packed.ManifestSnapshotMeta, error) {
+	m.manifestReadOnce.Do(func() { m.manifestReadSlots = semaphore.NewWeighted(int64(SegmentIndexManifestReadConcurrency())) })
+	if err := m.manifestReadSlots.Acquire(ctx, 1); err != nil {
+		return packed.ManifestSnapshotMeta{}, err
+	}
+	defer m.manifestReadSlots.Release(1)
+	if err := ctx.Err(); err != nil {
+		return packed.ManifestSnapshotMeta{}, err
+	}
+	if io == nil {
+		io = packed.NewManifestIOContext(1)
+		defer io.Close()
+	}
+	return packed.GetManifestSnapshotMetaAsync(ctx, io, manifestPath, config)
+}
+
+// SubmitManifestIndexRead shares the read budget with runtime reads. Completion
 // releases admission on the executor, so a submitting coordinator never needs
 // another goroutine to consume completions just to unblock admission.
 func (m *Meta) SubmitManifestIndexRead(ctx context.Context, io *packed.ManifestIOContext, manifestPath string, config *indexpb.StorageConfig, complete func([]packed.ManifestIndexInfo, error)) error {
+	return submitManifestRead(ctx, m, io, manifestPath, config, packed.SubmitManifestIndexInfos, complete)
+}
+
+func (m *Meta) SubmitManifestSnapshotMetaRead(ctx context.Context, io *packed.ManifestIOContext, manifestPath string, config *indexpb.StorageConfig, complete func(packed.ManifestSnapshotMeta, error)) error {
+	return submitManifestRead(ctx, m, io, manifestPath, config, packed.SubmitManifestSnapshotMeta, complete)
+}
+
+func submitManifestRead[T any](ctx context.Context, m *Meta, io *packed.ManifestIOContext, manifestPath string, config *indexpb.StorageConfig,
+	submit func(context.Context, *packed.ManifestIOContext, string, *indexpb.StorageConfig, func(T, error)) error, complete func(T, error),
+) error {
 	m.manifestReadOnce.Do(func() { m.manifestReadSlots = semaphore.NewWeighted(int64(SegmentIndexManifestReadConcurrency())) })
 	if err := m.manifestReadSlots.Acquire(ctx, 1); err != nil {
 		return err
 	}
-	err := packed.SubmitManifestIndexInfos(ctx, io, manifestPath, config, func(entries []packed.ManifestIndexInfo, err error) {
+	err := submit(ctx, io, manifestPath, config, func(entries T, err error) {
 		defer m.manifestReadSlots.Release(1)
 		complete(entries, err)
 	})

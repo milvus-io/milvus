@@ -58,6 +58,7 @@ Representing this as typed operations gives Milvus:
   - `decay`
   - `num_combine`
   - `round_decimal`
+  - `boost_score` (L0 only)
   - `rerank_model`
 - Preserve compatibility with existing search and legacy rerank behavior.
 
@@ -175,7 +176,7 @@ client.search(..., function_chains=[chain])
 
 SDK and server validation reject ambiguous or unsupported combinations:
 
-- `function_chains` with SDK `ranker` / proto `function_score`;
+- `function_chains` with SDK `ranker` / proto `function_score` on the same Search or ANN request;
 - stages other than L0, L1, and L2 for ordinary Search;
 - top-level hybrid chains outside L2, or without exactly one leading `merge`;
 - Function rerank with Search Iterator or `order_by`;
@@ -467,6 +468,23 @@ does not guarantee a non-null final score when all inputs are null.
 
 Rounds one Float32 score column to a fixed number of decimal places in `[0, 6]`.
 
+#### `boost_score`
+
+This L0 map accepts a finite Float32 `weight`, an optional `filter` (default
+true) and optional `random_score` parameters. The random scorer accepts an
+Int64 field and an Int64 seed. The seed defaults to zero. Omitting the field
+makes scores depend on the segment ID and row offset.
+
+L0 `boost_score` filters use literal values and the resolved request timezone.
+Expression templates and `membership_match` filters remain available in the
+main search predicate and legacy `function_score` Boost filters.
+
+A filter miss produces NULL. To match the legacy L0 calculation, combine
+multiple Boost outputs with `num_combine` using `function_mode`, then combine
+that result with `$score` using `boost_mode`. Both steps use `null_policy="skip"`
+and support sum and multiply. If every filter misses, the original score survives.
+The public chain follows the distance sign rules for writes to `$score`.
+
 #### `rerank_model`
 
 Calls an external rerank model provider for a text column. It is only runnable at L2 rerank stage in the first release.
@@ -630,9 +648,15 @@ JSON and dynamic-field paths additionally support the four projected types descr
 
 ### QueryNode L0/L1 preparation
 
-Proxy serializes both L0 and L1 chains into the physical plan. Worker QueryNode parses the `planpb.PlanNode` once, converts public chains to `ChainRepr`, validates each chain according to its stage, and compiles separate L0 and L1 `DataFrameInputPlan` values. Legacy `function_score` is also normalized during this preparation pass into an L0 prepared configuration containing its scorers and resolved score-combine modes. The protobuf plan is not retained by L0 or L1 execution; segment-specific boost-score runners are bound only when L0 executes.
+Proxy sets `PlanOption.resolved_timezone` only on physical plans carrying public L0 or L1 chains. Each hybrid sub-search follows this rule independently. QueryNode converts them to `ChainRepr`, validates the operator structure and compiles a separate `DataFrameInputPlan` for each stage. It then prepares each function. Public `boost_score` runs only at L0. QueryNode compiles its filter with the timezone from `PlanOption.resolved_timezone` (UTC when absent).
 
-Only public L0 input fields are exported with each segment search result before reduction. A prepared legacy boost score needs only the existing segment offsets and does not add collection fields to this export. L1 input fields are materialized after cross-segment reduction for the surviving worker candidates.
+The FunctionChain package excludes storage system columns such as `RowID` and `Timestamp` by field ID before resolving inputs for L0, L1, L2 and QueryScan. L0 and L1 share a single schema helper for input planning and function preparation. With dynamic fields enabled, Boost filters can resolve those names as JSON keys. DataFrame inputs require an explicit path such as `$meta["RowID"]` and a type hint. The `random_score.field` parameter requires a declared Int64 user field. Runtime inputs such as `$score` and internal segment offsets are bound separately.
+
+For legacy Boost, Proxy binds any filter templates and compiles the scorers. QueryNode adapts those scorers into an L0 `ChainRepr` with explicit score-combination maps. Both paths reuse immutable scorer configuration across segments. Each execution chain binds its own segment.
+
+When QueryView selects no segments, it returns an empty result before worker preparation. Otherwise, QueryNode constructs each public chain without segment bindings before ANN and runs the validation checks implemented by its operators and functions.
+
+Only public L0 input fields are exported with each segment search result before reduction. Both public and legacy boost expressions read the existing segment offsets internally; their filter fields are read by the native scorer and do not add Arrow input fields to this export. L1 input fields are materialized after cross-segment reduction for the surviving worker candidates.
 
 L0 retains its segment-local behavior and accepts only `map`; ordinary temporary and collection columns may be written within its segment-local DataFrame. L1 accepts `map`, `sort`, and `limit`; ordinary temporary and collection columns may also be written within the L1 chain. Among public system columns, only `$score` is writable in either stage; `$id` and other `$xxx` system columns are read-only. Both stages use the ordinary scalar and explicitly typed JSON/dynamic-path inputs described above.
 
@@ -695,7 +719,7 @@ The following invariants must hold before late materialization:
 
 #### `function_score` conflict
 
-`function_score` and `function_chains` are mutually exclusive:
+Within an individual Search or ANN sub-request, `function_score` and `function_chains` are mutually exclusive.
 
 ```text
 function_score and function_chains cannot be used together
@@ -703,11 +727,11 @@ function_score and function_chains cannot be used together
 
 Both APIs define rerank score behavior. Combining them would make ordering ambiguous.
 
-SDK `ranker` maps to legacy rerank/function-score behavior, so SDK rejects `ranker` plus `function_chains` before RPC.
+For ordinary Search, the SDK rejects a ranker and a chain on the same request. In Hybrid Search, a legacy RRF or weighted ranker may merge ANN results from sub-requests with their own chains.
 
 #### Stage uniqueness
 
-The same `FunctionChainStage` may appear at most once in one request. One L0, one L1, and one L2 chain may coexist, and their execution order is fixed by stage rather than request-list order.
+Stage uniqueness applies independently to each Search or ANN sub-request. One L0, one L1, and one L2 chain may coexist, and their execution order is fixed by stage rather than request-list order.
 
 Users who need multiple steps at one stage should put multiple ordered ops in that stage's chain instead of sending duplicate chains.
 
@@ -727,9 +751,9 @@ These validations occur before execution so an unsupported combination does not 
 
 The server implements the extension described in [Hybrid Search Function Chain Integration](20260818-hybrid-search-function-chain.md).
 
-Hybrid search accepts L0/L1 chains on individual sub-searches and exactly one top-level L2 chain. The L2 chain must begin with its only `merge` operator; merge parameters are validated against the sub-search count. Ordinary Search rejects `merge`.
+Each ANN sub-request accepts L0/L1 chains or legacy Boost. A top-level chain must use L2 and begin with its only `merge` operator. Proxy validates merge parameters against the number of sub-searches. Ordinary Search rejects `merge`.
 
-The top-level chain cannot be combined with `function_score` or explicit legacy rank strategy/params. A `function_score` also conflicts with sub-search chains. With no top-level chain, existing legacy rerank selection is preserved. Scalar and typed JSON/dynamic inputs use the shared input planner in both ordinary and hybrid search.
+See the [Hybrid Search compatibility table](20260818-hybrid-search-function-chain.md#boost-compatibility) for top-level and per-ANN combinations. Scalar and typed JSON/dynamic inputs use the shared input planner in both ordinary and hybrid search.
 
 ### Requery and field availability
 
@@ -896,7 +920,7 @@ Useful follow-up metrics:
 
 ### Proxy and chain planning tests
 
-1. `function_score` plus `function_chains` is rejected.
+1. Reject `function_score` and `function_chains` on the same ANN request. Allow different ANN requests to choose independently under an L2 merge.
 2. Duplicate chains at each stage are rejected.
 3. L0, L1, and L2 route to the correct execution component and may coexist.
 4. Unsupported stages and invalid hybrid merge placement/count are rejected.
