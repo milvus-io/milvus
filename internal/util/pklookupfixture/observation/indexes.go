@@ -39,6 +39,9 @@ func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo
 		}
 		// All manifest-backed system builds in this fixture are new V3 tasks.
 		// Catalog-only completions have no manifest entry, even after a switch.
+		if entry.IndexID == -pk && entry.IndexVersion <= 0 {
+			return merr.WrapErrServiceInternalMsg("segment %d system PK index_version must be positive, got %d", seg.GetID(), entry.IndexVersion)
+		}
 		if entry.IndexID == -pk && !metautil.IsSegmentRooted(entry.IndexStorePathVersion) {
 			return merr.WrapErrServiceInternalMsg("segment %d expected a segment-rooted PK index, got layout %v", seg.GetID(), entry.IndexStorePathVersion)
 		}
@@ -86,6 +89,9 @@ func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo
 		}
 		if meta.GetScalarEngineVersion() != entry.CurrentScalarIndexVersion {
 			return merr.WrapErrServiceInternalMsg("segment %d index %d scalar_engine_version: summary=%d manifest=%d", seg.GetID(), entry.IndexID, meta.GetScalarEngineVersion(), entry.CurrentScalarIndexVersion)
+		}
+		if state := entry.EncryptionState(); meta.GetEncryptionState() != state {
+			return merr.WrapErrServiceInternalMsg("segment %d index %d encryption_state: summary=%s manifest=%s", seg.GetID(), entry.IndexID, meta.GetEncryptionState(), state)
 		}
 		delete(byID, entry.IndexID)
 	}

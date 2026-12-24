@@ -28,10 +28,10 @@ import (
 
 func TestPKIndexMetadata(t *testing.T) {
 	const pk = 100
-	system := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: -pk, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}
+	system := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: -pk, IndexVersion: 1, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}
 	user := storagev2.ManifestIndexInfo{FieldID: pk, IndexID: 42}
 	vector := storagev2.ManifestIndexInfo{FieldID: 101, IndexID: 43}
-	systemSummary := &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: pk, IndexId: -pk}
+	systemSummary := &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: pk, IndexId: -pk, IndexVersion: 1}
 	userSummary := &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: pk, IndexId: 42}
 	vectorSummary := &datapb.SegmentIndexSummary{HasArtifact: true, FieldId: 101, IndexId: 43}
 	seg := &datapb.SegmentInfo{ID: 7}
@@ -111,6 +111,7 @@ func TestIndexResourceMetadata(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			summary := &datapb.SegmentIndexSummary{
 				FieldId: tc.field, IndexId: tc.index, HasArtifact: true,
+				IndexVersion: 1, EncryptionState: indexpb.IndexEncryptionState_INDEX_ENCRYPTION_PLAIN,
 				MemSize: 64, VectorEngineVersion: 4, ScalarEngineVersion: 3,
 			}
 			seg := &datapb.SegmentInfo{ID: 7, ManifestHasIndex: true, IndexSummaries: []*datapb.SegmentIndexSummary{summary}}
@@ -119,7 +120,8 @@ func TestIndexResourceMetadata(t *testing.T) {
 				ids = []int64{tc.index}
 			}
 			entry := storagev2.ManifestIndexInfo{
-				FieldID: tc.field, IndexID: tc.index,
+				FieldID: tc.field, IndexID: tc.index, IndexVersion: 1,
+				Properties:            storagev2.IndexEncryptionProperties(summary.GetEncryptionState()),
 				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
 				MemSize:               64, CurrentIndexVersion: 4, CurrentScalarIndexVersion: 3,
 			}
@@ -128,6 +130,13 @@ func TestIndexResourceMetadata(t *testing.T) {
 			}
 			require.NoError(t, check(entry))
 			if tc.index == -pk {
+				// Matching invalid versions in both records must still fail.
+				for _, v := range []int64{0, -1} {
+					bad := entry
+					bad.IndexVersion, summary.IndexVersion = v, v
+					require.ErrorContains(t, check(bad), "index_version")
+				}
+				summary.IndexVersion = entry.IndexVersion
 				for _, version := range []indexpb.IndexStorePathVersion{
 					indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
 					indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
@@ -137,10 +146,12 @@ func TestIndexResourceMetadata(t *testing.T) {
 					require.ErrorContains(t, check(legacy), "segment-rooted")
 				}
 			}
-			for _, field := range []string{"mem_size", "vector_engine_version", "scalar_engine_version"} {
+			for _, field := range []string{"mem_size", "vector_engine_version", "scalar_engine_version", "encryption_state"} {
 				t.Run(field, func(t *testing.T) {
 					bad := entry
 					switch field {
+					case "encryption_state":
+						bad.Properties = storagev2.IndexEncryptionProperties(indexpb.IndexEncryptionState_INDEX_ENCRYPTION_ENCRYPTED)
 					case "mem_size":
 						bad.MemSize++
 					case "vector_engine_version":

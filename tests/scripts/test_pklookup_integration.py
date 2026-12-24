@@ -33,6 +33,8 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/run_p
         ("internal/proxy/other.go", "basic"),
         ("other.go\0internal/datacoord/index/task.go", "related"),
         ("internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp", "related"),
+        ("internal/core/src/segcore/storagev2translator/SystemIndexTranslator.cpp", "related"),
+        ("internal/core/src/segcore/storagev2translator/SystemIndexTranslator.h", "related"),
         ("internal/core/src/segcore/InsertRecord.h", "related"),
         ("internal/datacoord/server.go", "related"),
         ("internal/datanode/services.go", "related"),

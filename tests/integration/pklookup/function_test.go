@@ -63,6 +63,7 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 				s.Require().NoError(target.Release())
 				s.Require().Eventually(func() bool { return table.indexesReady(s.segment(table.name, hit.SegmentID)) }, remaining(ctx, time.Minute), 250*time.Millisecond)
 				original = s.segment(table.name, hit.SegmentID)
+				s.verifyPipelineDispatch(original, -table.pk, hit)
 				published := s.verifyL1(ctx, r, table.pk, original, r.orderedIDs(), nil)
 				s.verifyPublication(initial, published, -table.pk)
 				initial = published
@@ -116,7 +117,7 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 			}
 			s.Require().Eventually(func() bool { return table.indexesReady(s.segment(table.name, hit.SegmentID)) }, remaining(ctx, time.Minute), 250*time.Millisecond)
 			after := s.segment(table.name, hit.SegmentID)
-			s.Require().Equal(hit.BuildID, summary(after, -table.pk).GetBuildId())
+			s.verifyPipelineDispatch(after, -table.pk, hit)
 			data := s.verifyL1(ctx, r, table.pk, after, r.orderedIDs(), nil)
 			s.verifyBM25(ctx, data, sparse, sparseID, r.rows)
 			if order == "function_first" {

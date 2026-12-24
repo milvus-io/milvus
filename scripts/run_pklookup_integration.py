@@ -46,6 +46,7 @@ RELATED = (
     "internal/core/src/segcore/ChunkedSegmentSealedImpl",
     "internal/core/src/segcore/SegmentGrowingImpl",
     "internal/core/src/segcore/InsertRecord.h",
+    "internal/core/src/segcore/storagev2translator/SystemIndexTranslator",
     "internal/core/src/segcore/indexing/FieldIndexCapability",
     "internal/core/src/query/ExecPlanNodeVisitor",
     "internal/datacoord/server.go",

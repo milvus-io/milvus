@@ -211,6 +211,16 @@ func (s *pipelineSuite) TestStatsCoexistence() {
 	}
 }
 
+// Releasing a held pipeline result must publish the exact attempt we observed.
+func (s *dispatchSuite) verifyPipelineDispatch(seg *datapb.SegmentInfo, indexID int64, hit pklookupfixture.Receipt) {
+	s.T().Helper()
+	s.Require().Equal(hit.SegmentID, seg.GetID())
+	s.Require().Equal(hit.IndexID, indexID)
+	idx := summary(seg, indexID)
+	s.Require().Equal(hit.BuildID, idx.GetBuildId())
+	s.Require().Equal(hit.IndexVersion, idx.GetIndexVersion())
+}
+
 func (t pipelineTable) indexesReady(seg *datapb.SegmentInfo) bool {
 	return summary(seg, -t.pk).GetHasArtifact() && summary(seg, t.scalar).GetHasArtifact() && summary(seg, t.vector).GetHasArtifact()
 }
@@ -359,7 +369,7 @@ func (s *pipelineSuite) TestMixPublication() {
 				}
 				return true
 			})
-			s.Require().Equal(hit.BuildID, summary(after, -table.pk).GetBuildId())
+			s.verifyPipelineDispatch(after, -table.pk, hit)
 			published := s.verifyL1(ctx, table.reader, table.pk, after, table.reader.orderedIDs(), nil)
 			s.verifyPublication(initial, published, -table.pk)
 			table.reader.growingID = hit.SegmentID
@@ -451,7 +461,7 @@ func (s *pipelineSuite) TestForceMergeWhileHeld() {
 	s.Require().NoError(target.Release())
 	s.Require().Eventually(func() bool { return blocked.indexesReady(s.segment(blocked.name, hit.SegmentID)) }, remaining(ctx, time.Minute), 200*time.Millisecond)
 	after := s.segment(blocked.name, hit.SegmentID)
-	s.Require().Equal(hit.BuildID, summary(after, -blocked.pk).GetBuildId())
+	s.verifyPipelineDispatch(after, -blocked.pk, hit)
 	s.verifyPublication(initial, s.verifyL1(ctx, blocked.reader, blocked.pk, after, blocked.reader.orderedIDs(), nil), -blocked.pk)
 	s.verifyRead(ctx, blocked.name, blocked.reader, after, "I", "system_reader")
 }
@@ -626,7 +636,7 @@ func (s *pipelineSuite) TestMixPrerequisites() {
 				return merr.CheckRPCCall(state, err) == nil && state.GetState() == commonpb.CompactionState_Completed
 			}, remaining(ctx, 90*time.Second), 300*time.Millisecond, "no complete view after release")
 			if kind == "" {
-				s.Require().Equal(hit.BuildID, summary(after, table.scalar).GetBuildId())
+				s.verifyPipelineDispatch(after, table.scalar, hit)
 			}
 			s.Require().Greater(manifestVersion(after), manifestVersion(before))
 			s.checkStats(ctx, table, after, stats, true)

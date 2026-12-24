@@ -94,7 +94,9 @@ For each L1 snapshot, the persisted `manifest_has_index` marker must agree with
 the presence of any entries in the manifest, including indexes on other
 fields. The manifest and segment summaries must each contain exactly the
 expected PK index IDs, without duplicates. A held task is excluded until
-publication. New system PK entries must use the segment-rooted V2 layout.
+publication. New system PK entries must use the segment-rooted V2 layout
+and have a positive dispatch version. For held pipeline builds, compare the
+published build ID and version with the original worker receipt.
 A coordinator write-mode switch must preserve the task's path version in
 the resulting manifest entry or catalog record.
 
@@ -104,12 +106,13 @@ and Bloom membership for every inserted key. The expected physical rows are
 independent of the visible query result. Releasing the gate must preserve these
 objects. For every artifact, including vector and scalar indexes, compare
 the signed index ID, field, build, version, type, row count, serialized size,
-memory size and both engine versions with the segment summary. Check the
-serialized size against actual file sizes. When a user index is present these
-checks apply to both indexes. The previously published peer must retain its
-build ID, version, file paths and SHA-256 digests across publication. Retain
-all stats metadata, paths and object digests, permitting only the selected
-addition. A metadata-only completion may have no physical files.
+memory size, both engine versions and encryption state with the segment
+summary. Check the serialized size against actual file sizes. When a user
+index is present these checks apply to both indexes. The previously published
+peer must retain its build ID, version, file paths and SHA-256 digests across
+publication. Retain all stats metadata, paths and object digests, permitting
+only the selected addition. A metadata-only completion may have no physical
+files.
 
 ## Upsert and delete during publication
 
@@ -241,9 +244,9 @@ test discovery. Update it when the intended suite changes.
 The default `auto` tier uses the merge base with `PULL_BASE_SHA` or
 `origin/${GITHUB_BASE_REF:-master}`. Changes in the PK reader, scheduler,
 worker, loading or fixture paths select `related`, including worker recovery.
-This also covers post-flush scheduling, the growing offset map, the V3
-manifest writer, segment index summary, manifest storage API and packed
-index bindings.
+This also covers post-flush scheduling, the growing offset map, the sealed
+offset map built by `SystemIndexTranslator`, the V3 manifest writer, segment
+index summary, manifest storage API and packed index bindings.
 The selector checks both sides of a rename, including moves out of these paths.
 An unavailable base also selects `related`. Other changes select `basic`.
 
