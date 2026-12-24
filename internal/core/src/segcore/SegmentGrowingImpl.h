@@ -507,7 +507,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const override;
+               milvus::OpContext* op_ctx = nullptr,
+               const SegmentReadSnapshot* = nullptr) const override;
 
     bool
     HasIndex(FieldId field_id) const override {
@@ -630,7 +631,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const override {
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* = nullptr) const override {
         insert_record_.search_pk_range(pk, op, bitset);
     }
 
@@ -720,18 +722,22 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         TargetBitmapView valid_result) const override;
 
     void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
     void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
  protected:
     int64_t

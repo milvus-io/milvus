@@ -1347,15 +1347,14 @@ PhyBinaryArithOpEvalRangeExpr::UseArrayChunkLengths() const {
         return *use_array_chunk_lengths_;
     }
     const auto& column = expr_->column_;
-    bool use =
-        expr_->arith_op_type_ == proto::plan::ArithOpType::ArrayLength &&
-        column.data_type_ == DataType::ARRAY &&
-        column.element_type_ != DataType::ARRAY && !column.element_level_ &&
-        column.nested_path_.empty() &&
-        segment_->type() == SegmentType::Sealed &&
-        // Native-list ARRAY columns are ColumnarArrayChunk, which has
-        // no per-row (offset, length) table; they keep the view path.
-        !(*segment_->get_schema_snapshot())[field_id_].is_native_list_array();
+    bool use = expr_->arith_op_type_ == proto::plan::ArithOpType::ArrayLength &&
+               column.data_type_ == DataType::ARRAY &&
+               column.element_type_ != DataType::ARRAY &&
+               !column.element_level_ && column.nested_path_.empty() &&
+               segment_->type() == SegmentType::Sealed &&
+               // Native-list ARRAY columns are ColumnarArrayChunk, which has
+               // no per-row (offset, length) table; they keep the view path.
+               !is_native_list_array_;
     if (use) {
         // Plain and struct-member ARRAY columns on sealed segments are made
         // of ArrayChunk (see ChunkedArrayColumn / ProxyChunkColumn
@@ -2968,7 +2967,7 @@ PhyBinaryArithOpEvalRangeExpr::PrefetchRawData() {
         std::conditional_t<std::is_integral_v<T> && !std::is_same_v<bool, T>,
                            int64_t,
                            T>;
-    auto skip_index = segment_->GetSkipIndex();
+    auto skip_index = GetSkipIndex();
     auto value = GetValueWithCastNumber<H>(expr_->value_);
     auto right_value = GetValueWithCastNumber<H>(expr_->right_operand_);
 
@@ -2985,7 +2984,7 @@ PhyBinaryArithOpEvalRangeExpr::PrefetchRawData() {
             chunks_may_hit.push_back(i);
         }
     }
-    segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+    PrefetchChunks(field_id_, chunks_may_hit);
 }
 
 template VectorPtr

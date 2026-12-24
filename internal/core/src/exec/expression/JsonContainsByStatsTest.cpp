@@ -3057,6 +3057,26 @@ class JsonStatsReadSnapshot : public segcore::SegmentReadSnapshot {
           field_(field),
           column_(std::move(column)) {
     }
+    bool
+    HasIndex(FieldId field_id) const override {
+        return source_->HasIndex(field_id);
+    }
+
+    std::shared_ptr<const SkipIndex>
+    GetSkipIndex() const override {
+        return source_->GetSkipIndex();
+    }
+
+    bool
+    HasJsonIndex(FieldId field_id) const override {
+        return source_->HasJsonIndex(field_id);
+    }
+
+    cachinglayer::PinWrapper<index::TextMatchIndex*>
+    GetTextIndex(OpContext* op_ctx, FieldId field_id) const override {
+        return source_->GetTextIndex(op_ctx, field_id);
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return source_->GetFieldMeta(field_id);
