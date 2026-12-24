@@ -1097,6 +1097,15 @@ func TestSplitSearchResultSlicesHitLocations(t *testing.T) {
 	result.HitLocations.SegmentOffsets = nil
 	err = SplitSearchResult(result, 1, func(*internalpb.SearchResults) error { return nil })
 	require.Error(t, err)
+
+	// Small SlicedBlob carrying HitLocations must still validate HitLocations counts.
+	blob, marshalErr := proto.Marshal(result.ResultData)
+	require.NoError(t, marshalErr)
+	blobResult := proto.Clone(result).(*internalpb.SearchResults)
+	blobResult.ResultData = nil
+	blobResult.SlicedBlob = blob
+	err = SplitSearchResult(blobResult, 1<<20, func(*internalpb.SearchResults) error { return nil })
+	require.Error(t, err)
 }
 
 func TestSplitSearchResultAcceptsUnitThatCrossesThreshold(t *testing.T) {

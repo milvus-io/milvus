@@ -294,7 +294,7 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int, send fu
 		return merr.WrapErrServiceInternalMsg("SplitSearchResult requires a send callback")
 	}
 
-	if blob := result.GetSlicedBlob(); result.GetResultData() == nil && len(blob) > 0 && len(blob) <= chunkBytes/8 {
+	if blob := result.GetSlicedBlob(); result.GetResultData() == nil && result.GetHitLocations() == nil && len(blob) > 0 && len(blob) <= chunkBytes/8 {
 		forward, err := canForwardSmallSearchBlob(blob, result.GetNumQueries(), result.GetTopK())
 		if err != nil {
 			return err
