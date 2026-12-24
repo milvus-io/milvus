@@ -72,6 +72,12 @@ class MmapManager {
         return mcm_;
     }
 
+    // Standalone chunk writers can run before the manager is initialized.
+    bool
+    IsWritebackEnabled() const {
+        return init_flag_.load() && mmap_config_.mmap_writeback;
+    }
+
     MmapConfig&
     GetMmapConfig() {
         AssertInfo(init_flag_ == true, "Mmap manager has not been init.");
