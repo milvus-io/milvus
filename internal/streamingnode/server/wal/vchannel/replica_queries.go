@@ -399,17 +399,7 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 		return err
 	}
 	if scope == captureGrowing {
-		targetStream := base.summary.NewStream(ctx, tail, q.through)
-		if splitParentSummary != nil && splitParentSummary.summary != nil {
-			view.TransformLogStream = newChainedTransformLogStream(
-				splitParentSummary.parentVC,
-				splitParentSummary.switchTick,
-				splitParentSummary.summary.NewStream(ctx, nil, splitParentSummary.through),
-				targetStream,
-			)
-		} else {
-			view.TransformLogStream = targetStream
-		}
+		view.TransformLogStream = splitParentSummary.wrapStream(ctx, base.summary.NewStream(ctx, tail, q.through))
 	}
 	return q.installReplicaViewLocked(ctx, meta, scope, view, install)
 }
@@ -766,14 +756,15 @@ func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChan
 		if !partitions.Contain(s.PartitionId) {
 			continue
 		}
+		fromSplitSource := s.GetSplitTargetVchannel() != ""
 		if s.SealedAtDataVersion != nil && !qviews.FromProtoDataVersion(s.SealedAtDataVersion).GT(version) {
-			snapshot.FlushedSegments = append(snapshot.FlushedSegments, walview.FlushedSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, FlushTimeTick: s.CheckpointTimeTick, SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion)})
+			snapshot.FlushedSegments = append(snapshot.FlushedSegments, walview.FlushedSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, FlushTimeTick: s.CheckpointTimeTick, SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion), FromSplitSource: fromSplitSource})
 			continue
 		}
 		if s.State == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED && s.SealedAtDataVersion == nil {
 			continue
 		}
-		snapshot.Segments = append(snapshot.Segments, walview.VisibleSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, Schema: vc.restoreSegmentSchema(s.PartitionId, s.GetStat().GetCreateSegmentTimeTick(), s.SchemaVersion), Assignment: s, SealedAtDataVersion: s.SealedAtDataVersion, Data: walview.SegmentSnapshotData{PersistedStorage: s.PersistedStorage, InsertMessages: inserts[s.SegmentId]}})
+		snapshot.Segments = append(snapshot.Segments, walview.VisibleSegment{SegmentID: s.SegmentId, PartitionID: s.PartitionId, Schema: vc.restoreSegmentSchema(s.PartitionId, s.GetStat().GetCreateSegmentTimeTick(), s.SchemaVersion), Assignment: s, SealedAtDataVersion: s.SealedAtDataVersion, FromSplitSource: fromSplitSource, Data: walview.SegmentSnapshotData{PersistedStorage: s.PersistedStorage, InsertMessages: inserts[s.SegmentId]}})
 	}
 	after := max(deleteReplayStartAfter(snapshot), meta.TransformStartAfterTimetick)
 	if len(snapshot.Segments) == 0 {

@@ -145,6 +145,14 @@ func (s *Snapshot) QuerySnapshots(store *Store, vchannels []string) map[string]*
 	return views
 }
 
+// EndTimeTick returns the durable WAL TimeTick covered by this snapshot.
+func (s *QuerySnapshot) EndTimeTick() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.coverage.GetEndTimeTick()
+}
+
 // NewStream gives each capture its own manifest, cache and pending records.
 // Coverage bounds every durable section, including chunks omitted above.
 func (s *QuerySnapshot) NewStream(ctx context.Context, suffix []message.ImmutableMessage, through uint64) *Stream {

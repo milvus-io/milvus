@@ -38,6 +38,7 @@ type growingSegment struct {
 	flushTimeTick          uint64
 	sealedAtDataVersion    qviews.DataVersion
 	hasSealedAtDataVersion bool
+	fromSplitSource        bool
 	released               bool
 	refs                   int
 }
@@ -53,6 +54,7 @@ func newGrowingSegment(collection *segcore.CCollection, segmentID int64, partiti
 
 func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment) (*growingSegment, error) {
 	segment := newGrowingSegment(collection, visible.SegmentID, visible.PartitionID)
+	segment.fromSplitSource = visible.FromSplitSource
 	if visible.Schema != nil {
 		segment.encodingSchema = visible.Schema
 	}
@@ -78,9 +80,22 @@ func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CColl
 
 func newGrowingSegmentFromFlushed(collection *segcore.CCollection, flushed walview.FlushedSegment) *growingSegment {
 	segment := newGrowingSegment(collection, flushed.SegmentID, flushed.PartitionID)
+	segment.fromSplitSource = flushed.FromSplitSource
 	segment.markFlushed(flushed.FlushTimeTick)
 	segment.markSealed(flushed.SealedAtDataVersion)
 	return segment
+}
+
+func (s *growingSegment) isFromSplitSource() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fromSplitSource
+}
+
+func (s *growingSegment) markFromSplitSource() {
+	s.mu.Lock()
+	s.fromSplitSource = true
+	s.mu.Unlock()
 }
 
 func (s *growingSegment) id() int64 {

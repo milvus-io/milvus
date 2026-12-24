@@ -81,13 +81,33 @@ type splitScannerHandler struct {
 }
 
 func (h *splitScannerHandler) Handle(param message.HandleParam) message.HandleResult {
-	if h.done {
+	if param.Message != nil {
+		if param.Ctx != nil {
+			if err := param.Ctx.Err(); err != nil {
+				return message.HandleResult{Error: err}
+			}
+		}
+		if !h.done && !h.handle(param.Message) {
+			h.done = true
+		}
 		return message.HandleResult{MessageHandled: true}
 	}
-	if param.Message != nil && !h.handle(param.Message) {
-		h.done = true
+	var doneCh <-chan struct{}
+	if param.Ctx != nil {
+		doneCh = param.Ctx.Done()
 	}
-	return message.HandleResult{MessageHandled: true}
+	select {
+	case <-doneCh:
+		return message.HandleResult{Error: param.Ctx.Err()}
+	case msg, ok := <-param.Upstream:
+		if !ok {
+			if param.Ctx != nil && param.Ctx.Err() != nil {
+				return message.HandleResult{Error: param.Ctx.Err()}
+			}
+			return message.HandleResult{Error: context.Canceled}
+		}
+		return message.HandleResult{Incoming: msg}
+	}
 }
 
 func (h *splitScannerHandler) Close() {}
@@ -107,14 +127,15 @@ type splitSourceFollower struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu              sync.Mutex
-	switchTick      uint64
-	reached         uint64
-	trackedSegments map[int64]struct{}
-	doneCh          chan struct{}
-	done            bool
-	err             error
-	scanner         splitSourceCloser
+	mu               sync.Mutex
+	switchTick       uint64
+	reached          uint64
+	pendingFlushTick uint64
+	trackedSegments  map[int64]struct{}
+	doneCh           chan struct{}
+	done             bool
+	err              error
+	scanner          splitSourceCloser
 }
 
 func newSplitSourceFollower(
@@ -235,39 +256,75 @@ func (f *splitSourceFollower) handleMessage(msg message.ImmutableMessage) bool {
 		if ts > f.reached {
 			f.reached = ts
 		}
+		f.pendingFlushTick = 0
 		f.done = true
 		close(f.doneCh)
 		toClose := f.scanner
 		f.scanner = nil
 		f.cancel()
 		f.mu.Unlock()
+		if f.observe != nil {
+			f.observe(f.ctx, walview.VChannelResourceEvent{
+				QueryBarrier:    &walview.QueryBarrierEvent{TimeTick: switchTick},
+				FromSplitSource: true,
+			})
+		}
 		if toClose != nil {
 			go toClose.Close()
 		}
 		return false
 	}
 	forward := f.shouldForwardLocked(msg)
+	emitFlushBarrier := false
+	if forward {
+		if msg.MessageType() == message.MessageTypeFlush && ts > f.pendingFlushTick {
+			f.pendingFlushTick = ts
+		} else if f.pendingFlushTick > 0 && ts > f.pendingFlushTick {
+			f.pendingFlushTick = 0
+		}
+	} else if f.pendingFlushTick > 0 && ts > f.pendingFlushTick {
+		f.pendingFlushTick = 0
+		emitFlushBarrier = true
+	}
 	f.mu.Unlock()
 
-	if forward && f.observe != nil {
-		f.observe(f.ctx, walview.VChannelResourceEvent{Message: msg})
+	if f.observe != nil {
+		if forward {
+			f.observe(f.ctx, walview.VChannelResourceEvent{Message: msg, FromSplitSource: true})
+		} else if emitFlushBarrier {
+			f.observe(f.ctx, walview.VChannelResourceEvent{
+				QueryBarrier:    &walview.QueryBarrierEvent{TimeTick: ts},
+				FromSplitSource: true,
+			})
+		}
 	}
 
 	var toClose splitSourceCloser
 	stop := false
+	var finalBarrierTick uint64
 	f.mu.Lock()
 	if ts > f.reached {
 		f.reached = ts
 	}
 	if f.switchTick > 0 && f.reached >= f.switchTick && !f.done {
+		f.pendingFlushTick = 0
 		f.done = true
 		close(f.doneCh)
 		toClose = f.scanner
 		f.scanner = nil
 		f.cancel()
 		stop = true
+		if !forward && !emitFlushBarrier {
+			finalBarrierTick = f.reached
+		}
 	}
 	f.mu.Unlock()
+	if finalBarrierTick > 0 && f.observe != nil {
+		f.observe(f.ctx, walview.VChannelResourceEvent{
+			QueryBarrier:    &walview.QueryBarrierEvent{TimeTick: finalBarrierTick},
+			FromSplitSource: true,
+		})
+	}
 	if toClose != nil {
 		go toClose.Close()
 	}
@@ -436,43 +493,58 @@ func (q *ReplicaQueries) syncSplitSourceSeals(
 		ch.splitMu.Unlock()
 	}
 
-	if parentVC == "" && len(sealedByView) == 0 {
+	if required <= after || (parentVC == "" && len(sealedByView) == 0) {
 		return nil
 	}
-	emitted := make(map[int64]struct{})
+	inParentCatalog := make(map[int64]struct{})
+	if parentVC != "" {
+		parentPC := funcutil.ToPhysicalChannel(parentVC)
+		assignments, err := resource.Resource().StreamingNodeCatalog().ListSegmentAssignment(ctx, parentPC)
+		if err != nil {
+			return err
+		}
+		for _, s := range assignments {
+			if s.Vchannel != parentVC || s.GetSplitTargetVchannel() != vc {
+				continue
+			}
+			inParentCatalog[s.SegmentId] = struct{}{}
+			if s.SealedAtDataVersion == nil {
+				if _, listed := sealedByView[s.SegmentId]; listed {
+					return merr.WrapErrServiceNotReadyMsg("split source segment %d sealed version is not yet persisted", s.SegmentId)
+				}
+				continue
+			}
+			actualDV := qviews.FromProtoDataVersion(s.SealedAtDataVersion)
+			if ch != nil {
+				ch.splitMu.Lock()
+				if ch.sealedBySplitView != nil {
+					ch.sealedBySplitView[s.SegmentId] = actualDV
+				}
+				ch.splitMu.Unlock()
+			}
+			if actualDV.StreamingVersion > after && actualDV.StreamingVersion <= required {
+				if !enqueue(walview.VChannelResourceEvent{
+					SegmentSealed: &walview.SegmentSealedEvent{
+						SegmentID:           s.SegmentId,
+						VChannel:            vc,
+						SealedAtDataVersion: actualDV,
+					},
+				}) {
+					return context.Canceled
+				}
+			}
+		}
+	}
 	for segID, dv := range sealedByView {
-		if dv.StreamingVersion > after && (required == 0 || dv.StreamingVersion <= required) {
+		if _, ok := inParentCatalog[segID]; ok {
+			continue
+		}
+		if dv.StreamingVersion > after && dv.StreamingVersion <= required {
 			if !enqueue(walview.VChannelResourceEvent{
 				SegmentSealed: &walview.SegmentSealedEvent{
 					SegmentID:           segID,
 					VChannel:            vc,
 					SealedAtDataVersion: dv,
-				},
-			}) {
-				return context.Canceled
-			}
-			emitted[segID] = struct{}{}
-		}
-	}
-	if parentVC == "" || required <= after {
-		return nil
-	}
-	parentPC := funcutil.ToPhysicalChannel(parentVC)
-	assignments, err := resource.Resource().StreamingNodeCatalog().ListSegmentAssignment(ctx, parentPC)
-	if err != nil {
-		return err
-	}
-	for _, s := range assignments {
-		version := s.GetSealedAtDataVersion().GetStreamingVersion()
-		if s.Vchannel == parentVC && s.GetSplitTargetVchannel() == vc && version > after && version <= required {
-			if _, ok := emitted[s.SegmentId]; ok {
-				continue
-			}
-			if !enqueue(walview.VChannelResourceEvent{
-				SegmentSealed: &walview.SegmentSealedEvent{
-					SegmentID:           s.SegmentId,
-					VChannel:            vc,
-					SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion),
 				},
 			}) {
 				return context.Canceled
@@ -483,10 +555,22 @@ func (q *ReplicaQueries) syncSplitSourceSeals(
 }
 
 type splitParentCapture struct {
-	parentVC   string
-	switchTick uint64
-	through    uint64
-	summary    *walsummary.QuerySnapshot
+	parentVC         string
+	parentStartAfter uint64
+	parentEnd        uint64
+	switchTick       uint64
+	summary          *walsummary.QuerySnapshot
+}
+
+func (p *splitParentCapture) wrapStream(ctx context.Context, target wal.TransformLogStream) wal.TransformLogStream {
+	if p == nil {
+		return target
+	}
+	var parentStream wal.TransformLogStream
+	if p.summary != nil && p.parentEnd > p.parentStartAfter {
+		parentStream = p.summary.NewStream(ctx, nil, p.parentEnd)
+	}
+	return newChainedTransformLogStream(p.parentVC, p.parentStartAfter, p.parentEnd, p.switchTick, parentStream, target)
 }
 
 // captureSplitParent merges residual target-pure segments from parent source S
@@ -521,6 +605,7 @@ func (q *ReplicaQueries) captureSplitParent(
 
 	version := qviews.FromProtoDataVersion(meta.GetVersion().GetDataVersion())
 	hasUnsealedParent := false
+	minParentStartAfter := uint64(math.MaxUint64)
 	for _, s := range assignments {
 		if s.Vchannel != parentVC || s.GetSplitTargetVchannel() != meta.GetVchannel() {
 			continue
@@ -530,12 +615,28 @@ func (q *ReplicaQueries) captureSplitParent(
 		}
 		cloned := proto.CloneOf(s)
 		cloned.Vchannel = meta.GetVchannel()
-		if dv, ok := sealedByView[s.SegmentId]; ok && !dv.GT(version) && cloned.SealedAtDataVersion == nil {
-			cloned.SealedAtDataVersion = dv.IntoProto()
+		if cloned.SealedAtDataVersion != nil {
+			if ch != nil {
+				actualDV := qviews.FromProtoDataVersion(cloned.SealedAtDataVersion)
+				ch.splitMu.Lock()
+				if ch.sealedBySplitView != nil {
+					ch.sealedBySplitView[cloned.SegmentId] = actualDV
+				}
+				ch.splitMu.Unlock()
+			}
+		} else if dv, ok := sealedByView[s.SegmentId]; ok && !dv.GT(version) {
+			return nil, merr.WrapErrServiceNotReadyMsg("split source segment %d sealed version is not yet persisted", s.SegmentId)
 		}
 		if cloned.SealedAtDataVersion == nil || qviews.FromProtoDataVersion(cloned.SealedAtDataVersion).GT(version) {
 			if cloned.State != streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED {
 				hasUnsealedParent = true
+				startAfter := cloned.GetStat().GetCreateSegmentTimeTick()
+				if startAfter > 0 {
+					startAfter--
+				}
+				if startAfter < minParentStartAfter {
+					minParentStartAfter = startAfter
+				}
 			}
 		}
 		segments[cloned.SegmentId] = cloned
@@ -544,74 +645,82 @@ func (q *ReplicaQueries) captureSplitParent(
 	if scope != captureGrowing || !hasUnsealedParent {
 		return nil, nil
 	}
-	cm := resource.Resource().ChunkManager()
-	if cm == nil {
-		return nil, nil
+	if minParentStartAfter == math.MaxUint64 {
+		minParentStartAfter = 0
 	}
-	store := walsummary.NewStore(cm, parentPC, 0)
-	snap, err := walsummary.ReadSnapshot(ctx, store, math.MaxInt64)
-	if err != nil {
-		return nil, err
-	}
-	summaries := snap.QuerySnapshots(store, []string{parentVC})
-	through := ss.GetSwitchTimetick()
-	if through == 0 {
-		through = math.MaxUint64
+	parentStartAfter := max(minParentStartAfter, ss.GetGrowingStartAfterTimetick(), meta.GetTransformStartAfterTimetick())
+	switchTick := ss.GetSwitchTimetick()
+	var parentSummary *walsummary.QuerySnapshot
+	var parentEnd uint64
+	if cm := resource.Resource().ChunkManager(); cm != nil {
+		store := walsummary.NewStore(cm, parentPC, 0)
+		snap, err := walsummary.ReadSnapshot(ctx, store, math.MaxInt64)
+		if err != nil {
+			return nil, err
+		}
+		parentSummary = snap.QuerySnapshots(store, []string{parentVC})[parentVC]
+		parentEnd = parentSummary.EndTimeTick()
+		if switchTick > 0 && switchTick < parentEnd {
+			parentEnd = switchTick
+		}
 	}
 	return &splitParentCapture{
-		parentVC:   parentVC,
-		switchTick: ss.GetSwitchTimetick(),
-		through:    through,
-		summary:    summaries[parentVC],
+		parentVC:         parentVC,
+		parentStartAfter: parentStartAfter,
+		parentEnd:        parentEnd,
+		switchTick:       switchTick,
+		summary:          parentSummary,
 	}, nil
 }
 
-// chainedTransformLogStream replays parent S's TransformLog up to switchTick
-// before chaining into target T_i's TransformLog for delete replay during
-// mid-draining snapshot capture.
+// chainedTransformLogStream keeps parent S's TransformLog replay strictly in
+// P_source's TimeTick space (parentStartAfter, parentEnd] before chaining into
+// target T_i's TransformLog in P_target's post-switch TimeTick space
+// (switchTick, opt.EndTimeTick].
 type chainedTransformLogStream struct {
-	parentVC   string
-	switchTick uint64
-	parent     wal.TransformLogStream
-	target     wal.TransformLogStream
-	done       chan struct{}
-	closeOnce  sync.Once
+	parentVC         string
+	parentStartAfter uint64
+	parentEnd        uint64
+	switchTick       uint64
+	parent           wal.TransformLogStream
+	target           wal.TransformLogStream
+	done             chan struct{}
+	closeOnce        sync.Once
 }
 
-func newChainedTransformLogStream(parentVC string, switchTick uint64, parent, target wal.TransformLogStream) wal.TransformLogStream {
-	if parent == nil {
-		return target
-	}
-	if target == nil {
-		return parent
+func newChainedTransformLogStream(
+	parentVC string,
+	parentStartAfter, parentEnd, switchTick uint64,
+	parent, target wal.TransformLogStream,
+) wal.TransformLogStream {
+	if target == nil && parent == nil {
+		return nil
 	}
 	return &chainedTransformLogStream{
-		parentVC:   parentVC,
-		switchTick: switchTick,
-		parent:     parent,
-		target:     target,
-		done:       make(chan struct{}),
+		parentVC:         parentVC,
+		parentStartAfter: parentStartAfter,
+		parentEnd:        parentEnd,
+		switchTick:       switchTick,
+		parent:           parent,
+		target:           target,
+		done:             make(chan struct{}),
 	}
 }
 
 func (c *chainedTransformLogStream) Subscribe(ctx context.Context, opt wal.TransformLogSubscriptionOption) (wal.TransformLogSubscription, error) {
-	// Stage 1: synchronously drain parent S entries <= switchTick when needed.
-	if c.switchTick == 0 || opt.StartAfterTimeTick < c.switchTick {
-		parentEnd := opt.EndTimeTick
-		if c.switchTick > 0 && (parentEnd == 0 || c.switchTick < parentEnd) {
-			parentEnd = c.switchTick
-		}
+	// Stage 1: synchronously drain parent S entries in P_source's TimeTick space.
+	if c.parent != nil && c.parentEnd > c.parentStartAfter {
 		synced := make(chan struct{})
 		var syncOnce sync.Once
 		parentHandler := &chainedParentHandler{
 			delegate: opt.Handler,
-			endTick:  parentEnd,
+			endTick:  c.parentEnd,
 			onDone:   func() { syncOnce.Do(func() { close(synced) }) },
 		}
 		sub, err := c.parent.Subscribe(ctx, wal.TransformLogSubscriptionOption{
 			VChannel:           c.parentVC,
-			StartAfterTimeTick: opt.StartAfterTimeTick,
-			EndTimeTick:        parentEnd,
+			StartAfterTimeTick: c.parentStartAfter,
+			EndTimeTick:        c.parentEnd,
 			Handler:            parentHandler,
 		})
 		if err != nil {
@@ -629,24 +738,54 @@ func (c *chainedTransformLogStream) Subscribe(ctx context.Context, opt wal.Trans
 			return nil, err
 		}
 	}
-	// Stage 2: subscribe to target T_i after switchTick.
-	targetOpt := opt
-	if c.switchTick > 0 && targetOpt.StartAfterTimeTick < c.switchTick {
-		targetOpt.StartAfterTimeTick = c.switchTick
+	// Stage 2: subscribe to target T_i in P_target's post-switch TimeTick space.
+	// During Prewarming (switchTick == 0) or before P_target observes switchTick,
+	// T_i has zero post-switch transforms to replay.
+	if c.target == nil || c.switchTick == 0 || (opt.EndTimeTick > 0 && opt.EndTimeTick <= c.switchTick) {
+		if opt.Handler != nil {
+			go opt.Handler.Handle(wal.TransformLogStreamEvent{
+				SyncUp: &wal.TransformLogSyncUp{TimeTick: opt.EndTimeTick},
+			})
+		}
+		return noopTransformLogSubscription{vc: opt.VChannel}, nil
 	}
+	targetOpt := opt
+	targetOpt.StartAfterTimeTick = c.switchTick
 	return c.target.Subscribe(ctx, targetOpt)
 }
 
-func (c *chainedTransformLogStream) Done() <-chan struct{} { return c.target.Done() }
-func (c *chainedTransformLogStream) Error() error          { return c.target.Error() }
+func (c *chainedTransformLogStream) Done() <-chan struct{} {
+	if c.target != nil {
+		return c.target.Done()
+	}
+	return c.done
+}
+
+func (c *chainedTransformLogStream) Error() error {
+	if c.target != nil {
+		return c.target.Error()
+	}
+	return nil
+}
+
 func (c *chainedTransformLogStream) Close() error {
 	c.closeOnce.Do(func() {
-		_ = c.parent.Close()
-		_ = c.target.Close()
+		if c.parent != nil {
+			_ = c.parent.Close()
+		}
+		if c.target != nil {
+			_ = c.target.Close()
+		}
 		close(c.done)
 	})
 	return nil
 }
+
+type noopTransformLogSubscription struct{ vc string }
+
+func (s noopTransformLogSubscription) ID() int64        { return 0 }
+func (s noopTransformLogSubscription) VChannel() string { return s.vc }
+func (s noopTransformLogSubscription) Close() error     { return nil }
 
 type chainedParentHandler struct {
 	delegate wal.TransformLogEventHandler

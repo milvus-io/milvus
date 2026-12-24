@@ -38,7 +38,11 @@ func (r *Runtime) attachSegmentLocked(segment *growingSegment) {
 	if r.hasTruncateDataVersion {
 		// An attached marker may already be releasable or still waiting for
 		// replay. Either one needs collection on the next growing advance.
-		ready, pending := segment.releaseAt(r.truncateDataVersion, r.growingWatermark.Current())
+		frontier := r.growingWatermark.Current()
+		if segment.isFromSplitSource() {
+			frontier = r.splitSourceGrowingTimeTick.Load()
+		}
+		ready, pending := segment.releaseAt(r.truncateDataVersion, frontier)
 		if ready || pending {
 			r.hasPendingRelease.Store(true)
 		}
@@ -83,6 +87,10 @@ func (r *Runtime) segmentsSnapshot() []*growingSegment {
 }
 
 func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMessage, applyGrowing, applyTransform bool) error {
+	return r.dispatchMessageWithSource(ctx, msg, applyGrowing, applyTransform, false)
+}
+
+func (r *Runtime) dispatchMessageWithSource(ctx context.Context, msg message.ImmutableMessage, applyGrowing, applyTransform, fromSplitSource bool) error {
 	if r == nil || msg == nil {
 		return nil
 	}
@@ -116,15 +124,18 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 		if segment == nil {
 			return nil
 		}
+		if fromSplitSource {
+			segment.markFromSplitSource()
+		}
 		return segment.ensureCSegment(msg.TimeTick())
 	case message.MessageTypeInsert:
 		if !applyGrowing {
 			return nil
 		}
-		return r.applyInsertMessage(ctx, msg)
+		return r.applyInsertMessageWithSource(ctx, msg, fromSplitSource)
 	case message.MessageTypeUpsert, message.MessageTypeTxn:
 		if applyGrowing {
-			if err := r.applyInsertMessage(ctx, msg); err != nil {
+			if err := r.applyInsertMessageWithSource(ctx, msg, fromSplitSource); err != nil {
 				return err
 			}
 		}
@@ -145,6 +156,9 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 		segment := r.getOrCreateSegment(flushed.Header().GetSegmentId(), flushed.Header().GetPartitionId())
 		if segment == nil {
 			return nil
+		}
+		if fromSplitSource {
+			segment.markFromSplitSource()
 		}
 		segment.markFlushed(msg.TimeTick())
 		return nil
@@ -171,6 +185,10 @@ func (r *Runtime) matchesInsertAssignment(assignment *messagespb.PartitionSegmen
 }
 
 func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableMessage) error {
+	return r.applyInsertMessageWithSource(ctx, raw, false)
+}
+
+func (r *Runtime) applyInsertMessageWithSource(ctx context.Context, raw message.ImmutableMessage, fromSplitSource bool) error {
 	return walview.ForEachInsertMessageMatching(ctx, raw, r.matchesInsertAssignment, func(insert walview.SegmentInsertMessage) error {
 		assignment := insert.Assignment
 		if assignment == nil || assignment.GetSegmentAssignment() == nil {
@@ -180,6 +198,9 @@ func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableM
 		segment := r.getOrCreateSegment(segmentID, assignment.GetPartitionId())
 		if segment == nil {
 			return nil
+		}
+		if fromSplitSource {
+			segment.markFromSplitSource()
 		}
 		return segment.applyInsert(ctx, insert)
 	})
