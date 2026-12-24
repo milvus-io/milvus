@@ -2,6 +2,7 @@ package metacache
 
 import (
 	"context"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -12,6 +13,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+var (
+	SplitRefusalRetryBaseDelay          = 50 * time.Millisecond
+	SplitRefusalRetryMaxDelay           = 500 * time.Millisecond
+	SplitRefusalRetryMaxStalledAttempts = 60
+	SplitRefusalRetryMaxTotalAttempts   = 120
+)
+
 // IsSplitRefusalError reports whether StreamingNode rejected a shard-targeted
 // request because the addressed shard was fenced or retired by shard split.
 func IsSplitRefusalError(err error) bool {
@@ -20,6 +28,107 @@ func IsSplitRefusalError(err error) bool {
 	}
 	st := streamingstatus.AsStreamingError(err)
 	return st.IsShardFenced() || st.IsRoutingStale()
+}
+
+// SplitRefusalRetry bounds metadata refresh retries when StreamingNode rejects
+// a shard-targeted operation with SHARD_FENCED or ROUTING_STALE during the
+// SwitchShardSplit Stage 1 -> RootCoord callback window.
+type SplitRefusalRetry struct {
+	knownUpdateTS   uint64
+	attempts        int
+	stalledAttempts int
+	hasLastTS       bool
+	lastUpdateTS    uint64
+	immediateFirst  bool
+}
+
+func NewSplitRefusalRetry(knownUpdateTS uint64) SplitRefusalRetry {
+	return SplitRefusalRetry{knownUpdateTS: knownUpdateTS}
+}
+
+func NewImmediateSplitRefusalRetry(knownUpdateTS uint64) SplitRefusalRetry {
+	return SplitRefusalRetry{knownUpdateTS: knownUpdateTS, immediateFirst: true}
+}
+
+func (r *SplitRefusalRetry) KnownUpdateTS() uint64 {
+	return r.knownUpdateTS
+}
+
+func (r *SplitRefusalRetry) Wait(ctx context.Context, collectionName string, collectionID int64) error {
+	if r.attempts >= SplitRefusalRetryMaxStalledAttempts {
+		if collectionID != 0 {
+			return merr.WrapErrServiceNotReadyMsg("collection %d shard split metadata refresh did not converge after %d retries", collectionID, r.attempts)
+		}
+		return merr.WrapErrServiceNotReadyMsg("collection %q shard split metadata refresh did not converge after %d retries", collectionName, r.attempts)
+	}
+	if err := WaitSplitRefusalBackoff(ctx, r.attempts); err != nil {
+		return err
+	}
+	r.attempts++
+	return nil
+}
+
+func (r *SplitRefusalRetry) RefreshCollection(ctx context.Context, cache Cache, dbName string, collectionID int64) (*CollectionInfo, error) {
+	if r.immediateFirst {
+		r.immediateFirst = false
+		info, err := RefreshCollectionOnce(ctx, cache, dbName, collectionID, r.knownUpdateTS)
+		if err != nil {
+			return nil, err
+		}
+		r.knownUpdateTS = info.UpdateTimestamp
+		r.hasLastTS = true
+		r.lastUpdateTS = info.UpdateTimestamp
+		return info, nil
+	}
+	if r.attempts >= SplitRefusalRetryMaxTotalAttempts {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d shard split routing retry limit (%d) exceeded", collectionID, r.attempts)
+	}
+	if err := WaitSplitRefusalBackoff(ctx, r.attempts); err != nil {
+		return nil, err
+	}
+	info, err := RefreshCollectionOnce(ctx, cache, dbName, collectionID, r.knownUpdateTS)
+	if err != nil {
+		return nil, err
+	}
+	r.attempts++
+	r.knownUpdateTS = info.UpdateTimestamp
+	if r.hasLastTS && info.UpdateTimestamp == r.lastUpdateTS {
+		r.stalledAttempts++
+		if r.stalledAttempts >= SplitRefusalRetryMaxStalledAttempts {
+			return nil, merr.WrapErrServiceNotReadyMsg("collection %d shard split routing did not advance after %d retries", collectionID, r.stalledAttempts)
+		}
+	} else {
+		r.hasLastTS = true
+		r.lastUpdateTS = info.UpdateTimestamp
+		r.stalledAttempts = 0
+	}
+	return info, nil
+}
+
+func WaitSplitRefusalBackoff(ctx context.Context, attempt int) error {
+	delay := min(SplitRefusalRetryMaxDelay, SplitRefusalRetryBaseDelay<<min(attempt, 4))
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func RefreshCollectionOnce(ctx context.Context, cache Cache, dbName string, collectionID int64, knownTS uint64) (*CollectionInfo, error) {
+	if knownTS != 0 {
+		cached, err := cache.GetCollectionInfo(ctx, dbName, "", collectionID)
+		if err != nil {
+			return nil, err
+		}
+		if cached.UpdateTimestamp > knownTS {
+			return cached, nil
+		}
+	}
+	cache.RemoveCollectionsByID(ctx, collectionID)
+	return cache.GetCollectionInfo(ctx, dbName, "", collectionID)
 }
 
 // GetWriteSchema returns the cached current write schema, refreshing from SN on a miss. Unlike

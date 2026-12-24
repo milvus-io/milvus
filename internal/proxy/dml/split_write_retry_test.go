@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -397,16 +398,75 @@ func TestResolveWriteSchemaRefreshesAfterRetiredShard(t *testing.T) {
 	require.Equal(t, []string{"s", "a"}, channels)
 }
 
-func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
-	origBase, origMax := splitWriteRetryBaseDelay, splitWriteRetryMaxDelay
-	origStalled, origTotal := splitWriteRetryMaxStalledAttempts, splitWriteRetryMaxTotalAttempts
-	splitWriteRetryBaseDelay = time.Microsecond
-	splitWriteRetryMaxDelay = time.Microsecond
-	splitWriteRetryMaxStalledAttempts = 3
-	splitWriteRetryMaxTotalAttempts = 5
+func TestResolveWriteSchemaRetriesAcrossSwitchWindow(t *testing.T) {
+	origBase, origMax := metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay
+	origStalled := metacache.SplitRefusalRetryMaxStalledAttempts
+	metacache.SplitRefusalRetryBaseDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxStalledAttempts = 3
 	t.Cleanup(func() {
-		splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = origBase, origMax
-		splitWriteRetryMaxStalledAttempts, splitWriteRetryMaxTotalAttempts = origStalled, origTotal
+		metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = origBase, origMax
+		metacache.SplitRefusalRetryMaxStalledAttempts = origStalled
+	})
+
+	active, err := routing.Compile([]string{"a", "b"}, []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}, {Residues: []uint32{1}}}, 2)
+	require.NoError(t, err)
+	route := routing.NewWriteRoute(active)
+	stale := &collectionInfo{CollID: 15, UpdateTimestamp: 10, VChannels: []string{"s"}}
+	fresh := &collectionInfo{CollID: 15, UpdateTimestamp: 20, VChannels: []string{"a", "b"}, WriteRoute: route, ReadShardEpoch: 2}
+	wantSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name:   "c",
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	})
+
+	patch := mockey.Mock((*collectionInfo).GetWriteSchema).To(func(info *collectionInfo, _ context.Context) (*schemaInfo, error) {
+		if info.VChannels[0] == "s" {
+			return nil, status.NewShardFenced("fenced source during switch window")
+		}
+		return wantSchema, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	t.Run("converges after multiple pre-callback fetches", func(t *testing.T) {
+		cache := NewMockCache(t)
+		var removed int
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(15)).RunAndReturn(func(context.Context, int64) []string {
+			removed++
+			return nil
+		}).Times(3)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "default", "", int64(15)).RunAndReturn(func(context.Context, string, string, int64) (*collectionInfo, error) {
+			if removed >= 3 {
+				return fresh, nil
+			}
+			return stale, nil
+		}).Times(6)
+
+		gotInfo, gotSchema, err := resolveWriteSchemaWithSplitRefresh(t.Context(), cache, "default", 15, stale)
+		require.NoError(t, err)
+		require.Same(t, fresh, gotInfo)
+		require.Same(t, wantSchema, gotSchema)
+	})
+
+	t.Run("returns retriable ErrServiceNotReady when switch stalls", func(t *testing.T) {
+		cache := NewMockCache(t)
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(15)).Return(nil).Times(4)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "default", "", int64(15)).Return(stale, nil).Times(8)
+
+		_, _, err := resolveWriteSchemaWithSplitRefresh(t.Context(), cache, "default", 15, stale)
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	})
+}
+
+func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
+	origBase, origMax := metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay
+	origStalled, origTotal := metacache.SplitRefusalRetryMaxStalledAttempts, metacache.SplitRefusalRetryMaxTotalAttempts
+	metacache.SplitRefusalRetryBaseDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxStalledAttempts = 3
+	metacache.SplitRefusalRetryMaxTotalAttempts = 5
+	t.Cleanup(func() {
+		metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = origBase, origMax
+		metacache.SplitRefusalRetryMaxStalledAttempts, metacache.SplitRefusalRetryMaxTotalAttempts = origStalled, origTotal
 	})
 
 	t.Run("stops after stalled update timestamp cap", func(t *testing.T) {
@@ -499,9 +559,9 @@ func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
 }
 
 func TestSplitRouteRefreshSkipsEvictionWhenCacheAlreadyAdvanced(t *testing.T) {
-	origBase, origMax := splitWriteRetryBaseDelay, splitWriteRetryMaxDelay
-	splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = time.Microsecond, time.Microsecond
-	t.Cleanup(func() { splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = origBase, origMax })
+	origBase, origMax := metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay
+	metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = time.Microsecond, time.Microsecond
+	t.Cleanup(func() { metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = origBase, origMax })
 
 	t.Run("refreshSplitRoute reuses already-advanced cache without RemoveCollectionsByID", func(t *testing.T) {
 		cache := NewMockCache(t)
@@ -512,7 +572,7 @@ func TestSplitRouteRefreshSkipsEvictionWhenCacheAlreadyAdvanced(t *testing.T) {
 		got, err := retry.refresh(t.Context(), cache, 77)
 		require.NoError(t, err)
 		require.Same(t, advanced, got)
-		require.Equal(t, uint64(200), retry.knownUpdateTS)
+		require.Equal(t, uint64(200), retry.inner.KnownUpdateTS())
 	})
 
 	t.Run("resolveWriteSchemaWithSplitRefresh reuses already-advanced cache without RemoveCollectionsByID", func(t *testing.T) {
@@ -541,9 +601,9 @@ func TestSplitRouteRefreshSkipsEvictionWhenCacheAlreadyAdvanced(t *testing.T) {
 }
 
 func TestDeleteWaveMidSplitFenceRetriesRemainingOffsets(t *testing.T) {
-	origBase, origMax := splitWriteRetryBaseDelay, splitWriteRetryMaxDelay
-	splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = time.Microsecond, time.Microsecond
-	t.Cleanup(func() { splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = origBase, origMax })
+	origBase, origMax := metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay
+	metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = time.Microsecond, time.Microsecond
+	t.Cleanup(func() { metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = origBase, origMax })
 
 	names := []string{"s", "u", "a", "b"}
 	table, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
