@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -20,10 +21,12 @@ var (
 	SplitRefusalRetryMaxTotalAttempts   = 120
 )
 
-// IsSplitRefusalError reports whether StreamingNode rejected a shard-targeted
-// request because the addressed shard was fenced or retired by shard split.
+// IsSplitRefusalError reports whether StreamingNode definitively rejected a
+// shard-targeted request before persistence because the addressed shard was
+// fenced or retired by shard split. An error marked AppendOutcomeUnknown is
+// never a safe split refusal, even when its final cause is SHARD_FENCED.
 func IsSplitRefusalError(err error) bool {
-	if err == nil || merr.IsMilvusError(err) {
+	if err == nil || merr.IsMilvusError(err) || streamingstatus.IsAppendOutcomeUnknown(err) {
 		return false
 	}
 	st := streamingstatus.AsStreamingError(err)
@@ -56,6 +59,10 @@ func (r *SplitRefusalRetry) KnownUpdateTS() uint64 {
 
 func (r *SplitRefusalRetry) Wait(ctx context.Context, collectionName string, collectionID int64) error {
 	if r.attempts >= SplitRefusalRetryMaxStalledAttempts {
+		mlog.Warn(ctx, "shard split metadata refresh did not converge within retry cap",
+			mlog.FieldCollectionName(collectionName),
+			mlog.FieldCollectionID(collectionID),
+			mlog.Int("attempts", r.attempts))
 		if collectionID != 0 {
 			return merr.WrapErrServiceNotReadyMsg("collection %d shard split metadata refresh did not converge after %d retries", collectionID, r.attempts)
 		}
@@ -81,6 +88,12 @@ func (r *SplitRefusalRetry) RefreshCollection(ctx context.Context, cache Cache, 
 		return info, nil
 	}
 	if r.attempts >= SplitRefusalRetryMaxTotalAttempts {
+		mlog.Warn(ctx, "shard split routing refresh exceeded total retry cap",
+			mlog.FieldDbName(dbName),
+			mlog.FieldCollectionID(collectionID),
+			mlog.Uint64("knownUpdateTS", r.knownUpdateTS),
+			mlog.Int("attempts", r.attempts),
+			mlog.Int("stalledAttempts", r.stalledAttempts))
 		return nil, merr.WrapErrServiceNotReadyMsg("collection %d shard split routing retry limit (%d) exceeded", collectionID, r.attempts)
 	}
 	if err := WaitSplitRefusalBackoff(ctx, r.attempts); err != nil {
@@ -95,6 +108,12 @@ func (r *SplitRefusalRetry) RefreshCollection(ctx context.Context, cache Cache, 
 	if r.hasLastTS && info.UpdateTimestamp == r.lastUpdateTS {
 		r.stalledAttempts++
 		if r.stalledAttempts >= SplitRefusalRetryMaxStalledAttempts {
+			mlog.Warn(ctx, "shard split routing refresh stalled at unchanged catalog timestamp",
+				mlog.FieldDbName(dbName),
+				mlog.FieldCollectionID(collectionID),
+				mlog.Uint64("knownUpdateTS", r.knownUpdateTS),
+				mlog.Int("attempts", r.attempts),
+				mlog.Int("stalledAttempts", r.stalledAttempts))
 			return nil, merr.WrapErrServiceNotReadyMsg("collection %d shard split routing did not advance after %d retries", collectionID, r.stalledAttempts)
 		}
 	} else {
@@ -106,6 +125,9 @@ func (r *SplitRefusalRetry) RefreshCollection(ctx context.Context, cache Cache, 
 }
 
 func WaitSplitRefusalBackoff(ctx context.Context, attempt int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	delay := min(SplitRefusalRetryMaxDelay, SplitRefusalRetryBaseDelay<<min(attempt, 4))
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -113,11 +135,18 @@ func WaitSplitRefusalBackoff(ctx context.Context, attempt int) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return nil
+		return ctx.Err()
 	}
 }
 
+type inPlaceCollectionRefresher interface {
+	RefreshCollectionByID(ctx context.Context, database string, collectionID int64, knownTS uint64) (*CollectionInfo, error)
+}
+
 func RefreshCollectionOnce(ctx context.Context, cache Cache, dbName string, collectionID int64, knownTS uint64) (*CollectionInfo, error) {
+	if refresher, ok := cache.(inPlaceCollectionRefresher); ok {
+		return refresher.RefreshCollectionByID(ctx, dbName, collectionID, knownTS)
+	}
 	if knownTS != 0 {
 		cached, err := cache.GetCollectionInfo(ctx, dbName, "", collectionID)
 		if err != nil {
@@ -131,24 +160,97 @@ func RefreshCollectionOnce(ctx context.Context, cache Cache, dbName string, coll
 	return cache.GetCollectionInfo(ctx, dbName, "", collectionID)
 }
 
+// PreferredVChannels returns VChannels ordered with ShardNormal (non-splitting)
+// shards first so schema and analyzer RPCs avoid shards currently preparing a
+// split when sibling shards are available.
+func (info *CollectionInfo) PreferredVChannels() []string {
+	if info == nil {
+		return nil
+	}
+	if len(info.VChannels) <= 1 || info.WriteRoute == nil {
+		return info.VChannels
+	}
+	ordered := make([]string, 0, len(info.VChannels))
+	for _, vc := range info.VChannels {
+		t := info.WriteRoute.Target(vc)
+		if t.LogicalVChannel == vc && !t.Preparing() {
+			ordered = append(ordered, vc)
+		}
+	}
+	if len(ordered) == 0 || len(ordered) == len(info.VChannels) {
+		return info.VChannels
+	}
+	for _, vc := range info.VChannels {
+		t := info.WriteRoute.Target(vc)
+		if t.LogicalVChannel != vc || t.Preparing() {
+			ordered = append(ordered, vc)
+		}
+	}
+	return ordered
+}
+
+func orderedCollectionVChannels(vchannels []string, shardInfos []*schemapb.CollectionShardInfo) []string {
+	if len(vchannels) <= 1 || len(shardInfos) == 0 {
+		return vchannels
+	}
+	states := make(map[string]schemapb.ShardState, len(shardInfos))
+	for _, si := range shardInfos {
+		if si != nil {
+			states[si.GetVchannelName()] = si.GetState()
+		}
+	}
+	ordered := make([]string, 0, len(vchannels))
+	for _, vc := range vchannels {
+		if states[vc] == schemapb.ShardState_ShardNormal {
+			ordered = append(ordered, vc)
+		}
+	}
+	if len(ordered) == 0 || len(ordered) == len(vchannels) {
+		return vchannels
+	}
+	for _, vc := range vchannels {
+		if states[vc] != schemapb.ShardState_ShardNormal {
+			ordered = append(ordered, vc)
+		}
+	}
+	return ordered
+}
+
 // GetWriteSchema returns the cached current write schema, refreshing from SN on a miss. Unlike
 // the published read schema in CollectionInfo, this schema includes system fields.
 func (info *CollectionInfo) GetWriteSchema(ctx context.Context) (*SchemaInfo, error) {
-	if len(info.VChannels) == 0 {
+	candidates := info.PreferredVChannels()
+	if len(candidates) == 0 {
 		return nil, merr.WrapErrServiceNotReadyMsg("collection %d has no schema channel", info.CollID)
 	}
-	return streaming.WAL().SchemaClient().GetCurrentWriteSchema(ctx, streaming.GetCurrentWriteSchemaRequest{VChannel: info.VChannels[0]})
+	var lastErr error
+	for _, vc := range candidates {
+		schema, err := streaming.WAL().SchemaClient().GetCurrentWriteSchema(ctx, streaming.GetCurrentWriteSchemaRequest{VChannel: vc})
+		if !IsSplitRefusalError(err) {
+			return schema, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // loadCollectionSchema refreshes the published version on every MetaCache miss,
 // including metadata-only changes that do not advance the schema version.
 func loadCollectionSchema(ctx context.Context, collection *milvuspb.DescribeCollectionResponse) (*SchemaInfo, error) {
-	if len(collection.GetVirtualChannelNames()) == 0 {
+	candidates := orderedCollectionVChannels(collection.GetVirtualChannelNames(), collection.GetShardInfos())
+	if len(candidates) == 0 {
 		return nil, merr.WrapErrServiceNotReadyMsg("collection %d has no schema channel", collection.GetCollectionID())
 	}
-	full, err := streaming.WAL().SchemaClient().GetSchemaVersion(ctx, streaming.GetSchemaVersionRequest{
-		VChannel: collection.GetVirtualChannelNames()[0], Version: collection.GetSchema().GetVersion(), BypassCache: true,
-	})
+	var full *SchemaInfo
+	var err error
+	for _, vc := range candidates {
+		full, err = streaming.WAL().SchemaClient().GetSchemaVersion(ctx, streaming.GetSchemaVersionRequest{
+			VChannel: vc, Version: collection.GetSchema().GetVersion(), BypassCache: true,
+		})
+		if !IsSplitRefusalError(err) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

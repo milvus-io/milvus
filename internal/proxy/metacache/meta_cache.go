@@ -19,6 +19,7 @@ package metacache
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -435,11 +437,26 @@ func (m *MetaCache) validateAndTouchShard(collectionID typeutil.UniqueID, normal
 }
 
 func (m *MetaCache) update(ctx context.Context, database, collectionName string, collectionID typeutil.UniqueID) (*CollectionInfo, error) {
+	return m.updateInternal(ctx, database, collectionName, collectionID, false, 0)
+}
+
+func (m *MetaCache) updateInternal(
+	ctx context.Context,
+	database, collectionName string,
+	collectionID typeutil.UniqueID,
+	forceRefresh bool,
+	knownTS uint64,
+) (*CollectionInfo, error) {
 	if collInfo, ok := m.getCollection(database, collectionName, collectionID); ok {
-		return collInfo, nil
+		if !forceRefresh || (knownTS != 0 && collInfo.UpdateTimestamp > knownTS) {
+			return collInfo, nil
+		}
+		if database == "" && collInfo.DBName != "" {
+			database = collInfo.DBName
+		}
 	}
 
-	collection, image, err := m.describeCollection(ctx, database, collectionName, collectionID)
+	collection, err := m.describeCollection(ctx, database, collectionName, collectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -447,12 +464,12 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	if IsSplitRefusalError(err) {
 		prevTS := collection.GetUpdateTimestamp()
 		prevChannels := collection.GetVirtualChannelNames()
-		reCollection, reImage, descErr := m.describeCollection(ctx, database, collectionName, collectionID)
+		reCollection, descErr := m.describeCollection(ctx, database, collectionName, collectionID)
 		if descErr != nil {
 			return nil, descErr
 		}
 		if reCollection.GetUpdateTimestamp() != prevTS || !slices.Equal(reCollection.GetVirtualChannelNames(), prevChannels) {
-			collection, image = reCollection, reImage
+			collection = reCollection
 			schemaInfo, err = loadCollectionSchema(ctx, collection)
 		}
 	}
@@ -473,23 +490,18 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	queryMode := common.GetQueryMode(collection.Properties...)
 
 	info := newCollectionInfo(collection, schemaInfo, isolation, queryMode)
-	if image != nil {
-		route, err := routing.Compile(image.GetVirtualChannelNames(), image.GetShardInfos(), image.GetShardModulus())
+	if collection.GetRoutingModulus() > 0 {
+		writeRoute, readVChannels, readEpoch, err := decodeSplitRouting(collection)
 		if err != nil {
 			return nil, err
 		}
-		readVChannels := routing.PublishedReadVChannels(image.GetVirtualChannelNames(), image.GetShardInfos())
-		// Prepare preserves the initial published read generation (epoch zero).
-		if len(readVChannels) == 0 {
-			return nil, merr.WrapErrDataIntegrityMsg("collection %d is missing its published shard topology", collection.GetCollectionID())
-		}
-		info.WriteRoute = routing.NewWriteRoute(route)
-		info.ReadShardEpoch = routing.PublishedReadShardEpoch(image.GetShardInfos())
+		info.WriteRoute = writeRoute
+		info.ReadShardEpoch = readEpoch
 		info.ReadVChannels = readVChannels
 	}
 	bucketDB := collection.GetDbName()
 	if bucketDB == "" {
-		if collectionID != 0 {
+		if collectionID != 0 && (!forceRefresh || database == "") {
 			// Old-rootcoord id-only describe: the response omits the db, so the
 			// entry's database is unknown and NO database DDL could ever
 			// reach it (no database event could ever name its db). Serve
@@ -498,7 +510,7 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 			// re-describe until the rootcoords are upgraded.
 			return info, nil
 		}
-		// By-name lookup: the request database is authoritative.
+		// By-name lookup (or refresh with known database): the request database is authoritative.
 		bucketDB = normalizeDBName(database)
 	} else {
 		bucketDB = normalizeDBName(bucketDB)
@@ -645,6 +657,63 @@ func newCollectionInfo(collection *milvuspb.DescribeCollectionResponse, schemaIn
 	}
 }
 
+func decodeSplitRouting(collection *milvuspb.DescribeCollectionResponse) (*routing.WriteRoute, []string, uint64, error) {
+	rawModulus := collection.GetRoutingModulus()
+	if rawModulus > math.MaxUint32 {
+		return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d routing modulus %d overflows uint32", collection.GetCollectionID(), rawModulus)
+	}
+	shardInfos := collection.GetShardInfos()
+	if len(shardInfos) == 0 {
+		return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d has routing modulus %d without shard infos", collection.GetCollectionID(), rawModulus)
+	}
+	vchannels := make([]string, len(shardInfos))
+	infos := make([]*etcdpb.CollectionShardInfo, len(shardInfos))
+	for i, si := range shardInfos {
+		if si == nil || si.GetVchannelName() == "" {
+			return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d has empty shard routing entry at %d", collection.GetCollectionID(), i)
+		}
+		vchannels[i] = si.GetVchannelName()
+		var state etcdpb.ShardState
+		switch si.GetState() {
+		case schemapb.ShardState_ShardNormal:
+			state = etcdpb.ShardState_ShardNormal
+		case schemapb.ShardState_ShardSplitting:
+			state = etcdpb.ShardState_ShardSplitSourcePreparing
+		case schemapb.ShardState_ShardCreating:
+			state = etcdpb.ShardState_ShardSplitTargetPreparing
+		case schemapb.ShardState_ShardDropped:
+			state = etcdpb.ShardState_ShardFenced
+		default:
+			return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d shard %s has unknown state %v", collection.GetCollectionID(), si.GetVchannelName(), si.GetState())
+		}
+		var residues []uint32
+		if hr := si.GetHashRouting(); hr != nil && len(hr.GetBuckets()) > 0 {
+			residues = make([]uint32, len(hr.GetBuckets()))
+			for j, b := range hr.GetBuckets() {
+				if b > math.MaxUint32 {
+					return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d shard %s bucket %d overflows uint32", collection.GetCollectionID(), si.GetVchannelName(), b)
+				}
+				residues[j] = uint32(b)
+			}
+		}
+		infos[i] = &etcdpb.CollectionShardInfo{
+			State:                state,
+			Residues:             residues,
+			LastTruncateTimeTick: si.GetLastTruncateTimeTick(),
+		}
+	}
+	table, err := routing.Compile(vchannels, infos, uint32(rawModulus))
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	readVChannels := routing.PublishedReadVChannels(vchannels, infos)
+	// Prepare preserves the initial published read generation (epoch zero).
+	if len(readVChannels) == 0 {
+		return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d is missing its published shard topology", collection.GetCollectionID())
+	}
+	return routing.NewWriteRoute(table), readVChannels, routing.PublishedReadShardEpoch(infos), nil
+}
+
 func buildSfKeyByName(database, collectionName string) string {
 	return database + "-" + collectionName
 }
@@ -773,6 +842,52 @@ func (m *MetaCache) UpdateByID(ctx context.Context, database string, collectionI
 		"",
 		collectionID,
 	)
+}
+
+// RefreshCollectionByID refreshes collection metadata in-place under fillMu.RLock()
+// + singleflight when the cached entry has not advanced past knownTS (or unconditionally
+// when knownTS == 0), avoiding RemoveCollectionsByID's global fillMu.Lock() and
+// preserving partitionCache[collectionID].
+func (m *MetaCache) RefreshCollectionByID(ctx context.Context, database string, collectionID typeutil.UniqueID, knownTS uint64) (*CollectionInfo, error) {
+	if cached, ok := m.getCollection(database, "", collectionID); ok {
+		if knownTS != 0 && cached.UpdateTimestamp > knownTS {
+			return cached, nil
+		}
+		if database == "" && cached.DBName != "" {
+			database = cached.DBName
+		}
+	}
+	if m.mixCoord == nil {
+		if knownTS != 0 {
+			cached, err := m.GetCollectionInfo(ctx, database, "", collectionID)
+			if err != nil {
+				return nil, err
+			}
+			if cached.UpdateTimestamp > knownTS {
+				return cached, nil
+			}
+		}
+		m.RemoveCollectionsByID(ctx, collectionID)
+		return m.GetCollectionInfo(ctx, database, "", collectionID)
+	}
+	key := "refresh--" + strconv.FormatInt(collectionID, 10)
+	var retry SplitRefusalRetry
+	for {
+		m.fillMu.RLock()
+		collection, err, _ := m.sfGlobal.Do(key, func() (*CollectionInfo, error) {
+			fillCtx, cancel := newFillContext(ctx)
+			defer cancel()
+			info, err := m.updateInternal(fillCtx, database, "", collectionID, true, knownTS)
+			return info, fillError(fillCtx, err)
+		})
+		m.fillMu.RUnlock()
+		if !IsSplitRefusalError(err) {
+			return collection, err
+		}
+		if waitErr := retry.Wait(ctx, "", collectionID); waitErr != nil {
+			return nil, waitErr
+		}
+	}
 }
 
 // GetCollectionID returns the corresponding collection id for provided collection name
@@ -1150,7 +1265,7 @@ func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionN
 }
 
 // Get the collection information from rootcoord.
-func (m *MetaCache) describeCollection(ctx context.Context, database, collectionName string, collectionID int64) (*milvuspb.DescribeCollectionResponse, *etcdpb.ShardRoutingImage, error) {
+func (m *MetaCache) describeCollection(ctx context.Context, database, collectionName string, collectionID int64) (*milvuspb.DescribeCollectionResponse, error) {
 	req := &milvuspb.DescribeCollectionRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(commonpb.MsgType_DescribeCollection),
@@ -1161,29 +1276,12 @@ func (m *MetaCache) describeCollection(ctx context.Context, database, collection
 	}
 	coll, err := m.mixCoord.DescribeCollection(ctx, req)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	err = merr.Error(coll.GetStatus())
-	if err != nil {
-		return nil, nil, err
+	if err = merr.Error(coll.GetStatus()); err != nil {
+		return nil, err
 	}
-	if coll.GetRoutingModulus() == 0 {
-		return coll, nil, nil
-	}
-	// Only split collections require the private preparation image. Throw away
-	// the probe response; catalog updates can race the second RPC.
-	snapshot, err := m.mixCoord.DescribeCollectionForRouting(ctx, req)
-	if err != nil {
-		return nil, nil, err
-	}
-	desc := snapshot.GetCollection()
-	if err := merr.Error(desc.GetStatus()); err != nil {
-		return nil, nil, err
-	}
-	if desc.GetRoutingModulus() > 0 && snapshot.GetRouting().GetShardModulus() != uint32(desc.GetRoutingModulus()) {
-		return nil, nil, merr.WrapErrDataIntegrityMsg("incomplete shard routing snapshot for collection %d", desc.GetCollectionID())
-	}
-	return desc, snapshot.GetRouting(), nil
+	return coll, nil
 }
 
 func (m *MetaCache) showPartitions(ctx context.Context, DBName string, collectionName string, collectionID typeutil.UniqueID) (*milvuspb.ShowPartitionsResponse, error) {

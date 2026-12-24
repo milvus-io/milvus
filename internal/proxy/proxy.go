@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -519,8 +520,18 @@ func (node *Proxy) GetCollectionVChannels(ctx context.Context, collectionID int6
 }
 
 func (node *Proxy) RefreshCollectionVChannels(ctx context.Context, collectionID int64) ([]string, error) {
-	node.getMetaCache().RemoveCollectionsByID(ctx, collectionID)
-	return node.GetCollectionVChannels(ctx, collectionID)
+	metaCache := node.getMetaCache()
+	if metaCache == nil {
+		return nil, merr.WrapErrServiceInternalMsg("meta cache is not initialized")
+	}
+	collInfo, err := metacache.RefreshCollectionOnce(ctx, metaCache, "", collectionID, 0)
+	if err != nil {
+		return nil, err
+	}
+	if collInfo.ReadVChannels != nil {
+		return append([]string(nil), collInfo.ReadVChannels...), nil
+	}
+	return append([]string(nil), collInfo.VChannels...), nil
 }
 
 // GetRateLimiter returns the rateLimiter in Proxy.

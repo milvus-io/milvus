@@ -6665,19 +6665,37 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 	var cache Cache
 	var collectionID int64
 	var routeUpdateTS uint64
+	var candidateChannels []string
 	bindFieldAnalyzer := func(info *collectionInfo) error {
 		fieldID, exists := info.Schema.MapFieldID(req.GetFieldName())
 		if !exists {
 			return merr.WrapErrAsInputError(merr.WrapErrFieldNotFound(req.GetFieldName()))
 		}
-		if len(info.VChannels) == 0 {
+		candidates := info.PreferredVChannels()
+		if len(candidates) == 0 {
 			return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
 		}
+		candidateChannels = candidates
 		routeUpdateTS = info.UpdateTimestamp
 		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
-			CollectionId: collectionID, Vchannel: info.VChannels[0], FieldId: fieldID, AnalyzerNames: req.GetAnalyzerNames(),
+			CollectionId: collectionID, Vchannel: candidates[0], FieldId: fieldID, AnalyzerNames: req.GetAnalyzerNames(),
 		}}
 		return nil
+	}
+	runAnalyzerWithSiblingFailover := func() (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
+		if len(candidateChannels) == 0 {
+			return streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+		}
+		var resp *streamingpb.StreamingNodeRunAnalyzerResponse
+		var runErr error
+		for _, vc := range candidateChannels {
+			request.GetFieldAnalyzer().Vchannel = vc
+			resp, runErr = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+			if !metacache.IsSplitRefusalError(runErr) {
+				return resp, runErr
+			}
+		}
+		return nil, runErr
 	}
 
 	if req.GetCollectionName() == "" {
@@ -6704,7 +6722,7 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 		}
 	}
 
-	response, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+	response, err := runAnalyzerWithSiblingFailover()
 	if cache != nil && metacache.IsSplitRefusalError(err) {
 		splitRetry := metacache.NewImmediateSplitRefusalRetry(routeUpdateTS)
 		for metacache.IsSplitRefusalError(err) {
@@ -6715,7 +6733,7 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 			if refreshErr := bindFieldAnalyzer(info); refreshErr != nil {
 				return &milvuspb.RunAnalyzerResponse{Status: merr.Status(refreshErr)}, nil
 			}
-			response, err = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+			response, err = runAnalyzerWithSiblingFailover()
 		}
 	}
 	if err != nil {
