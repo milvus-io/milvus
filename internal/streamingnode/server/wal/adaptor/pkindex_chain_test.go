@@ -798,6 +798,14 @@ func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
 		for k, v := range snap.VChannels {
 			savedVChannels[k] = proto.Clone(v).(*streamingpb.VChannelMeta)
 		}
+		for k, v := range snap.VChannelBaseMetas {
+			base := proto.Clone(v).(*streamingpb.VChannelMeta)
+			if prev := savedVChannels[k]; prev != nil && prev.GetCollectionInfo() != nil &&
+				base.GetCollectionInfo() != nil && len(base.GetCollectionInfo().GetSchemas()) == 0 {
+				base.CollectionInfo.Schemas = prev.GetCollectionInfo().GetSchemas()
+			}
+			savedVChannels[k] = base
+		}
 		for k, v := range snap.SegmentAssignments {
 			savedSegments[k] = proto.Clone(v).(*streamingpb.SegmentAssignmentMeta)
 		}
@@ -894,7 +902,9 @@ func TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta(t *testing.T) {
 		}
 		catalogMu.Lock()
 		defer catalogMu.Unlock()
-		return len(savedVChannels) == 1 && savedCheckpoint != nil
+		return len(savedVChannels) == 1 &&
+			savedVChannels[vchannel].GetCollectionInfo().GetPkIndex() != nil &&
+			savedCheckpoint != nil
 	}, 10*time.Second, 20*time.Millisecond, "observe must apply pk=10 and persist VChannelMeta")
 
 	// Request a PKIndex handover covering pk=10 and append pk=11 so the next
