@@ -1,0 +1,150 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package segmentload
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestInflightWindowReplay(t *testing.T) {
+	const mib = 1 << 20
+	ceiling := inflightLimit(8<<30, 0.2)
+	for _, tc := range []struct {
+		name   string
+		peak   uint64
+		demand bool
+		ticks  int
+		grow   bool
+	}{
+		{"busy enough for regular growth", 40 * mib, true, 20, true},
+		{"next job does not fit", 32 * mib, true, 120, true},
+		{"idle", 0, false, 200, false},
+		{"no refused bytes", 48 * mib, false, 200, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			var w inflightWindow
+			w.refresh(now, "enforce", ceiling)
+			for _, peak := range []uint64{64, 48, 50} {
+				now = now.Add(inflightSamplePeriod)
+				w.sample(now, 0.85, 150*time.Millisecond, inflightInterval{peak: peak * mib, overlapped: true})
+			}
+			require.Equal(t, uint64(48*mib), w.target)
+			for i := 0; i < tc.ticks; i++ {
+				require.Equal(t, uint64(48*mib), w.target)
+				now = now.Add(inflightSamplePeriod)
+				w.sample(now, 0.3, 0, inflightInterval{peak: tc.peak, refused: tc.demand})
+			}
+			want := uint64(48 * mib)
+			if tc.grow {
+				want += ceiling / 64
+			}
+			require.Equal(t, want, w.target)
+		})
+	}
+}
+
+func TestInflightWindowPressureRequiresConsecutiveSamples(t *testing.T) {
+	const ceiling = uint64(128 << 20)
+	now := time.Now()
+	var w inflightWindow
+	w.refresh(now, "observe", ceiling)
+	tick := func(used float64, wait time.Duration, overlap bool) {
+		now = now.Add(inflightSamplePeriod)
+		w.sample(now, used, wait, inflightInterval{peak: 48 << 20, overlapped: overlap})
+	}
+	busy := func() { tick(1, time.Second, true) }
+	for _, interrupt := range []func(){
+		func() { tick(1, 0, true) },
+		func() { tick(1, time.Second, false) },
+		func() { tick(0.84, time.Second, true) },
+		func() { tick(1, 149*time.Millisecond, true) },
+		func() { now = now.Add(inflightSamplePeriod); busy() },
+	} {
+		busy()
+		busy()
+		interrupt()
+		require.Equal(t, ceiling, w.target)
+	}
+	busy()
+	busy()
+	require.Equal(t, ceiling, w.target)
+	busy()
+	require.Equal(t, uint64(36<<20), w.target)
+	require.Equal(t, ceiling, w.refresh(now, "observe", ceiling))
+	for range recoverySamples - 1 {
+		busy()
+	}
+	require.Equal(t, uint64(36<<20), w.target)
+	busy()
+	require.Equal(t, uint64(32<<20), w.target)
+}
+
+func TestInflightWindowDiscardsDemandAcrossSampleGap(t *testing.T) {
+	now := time.Now()
+	w := inflightWindow{ceiling: 128 << 20, target: 64 << 20, sampledAt: now}
+	now = now.Add(time.Second)
+	w.sample(now, 0, 0, inflightInterval{peak: w.target, refused: true})
+	for range recoverySamples {
+		now = now.Add(inflightSamplePeriod)
+		w.sample(now, 0, 0, inflightInterval{})
+	}
+	require.Equal(t, uint64(64<<20), w.target)
+}
+
+func TestInflightWindowResetAndBounds(t *testing.T) {
+	now := time.Now()
+	const ceiling = uint64(256 << 20)
+	const target = uint64(64 << 20)
+	window := inflightWindow{mode: "enforce", ceiling: ceiling, target: target, sampledAt: now}
+	w := window
+	require.Equal(t, target, w.refresh(now, "enforce", ceiling/2))
+	require.Equal(t, target/2, w.refresh(now, "enforce", target/2))
+	require.Equal(t, ceiling, w.refresh(now, "enforce", ceiling))
+	w = window
+	require.Equal(t, ceiling, w.refresh(now.Add(inflightStaleAfter+1), "enforce", ceiling))
+	require.Equal(t, ceiling, w.target)
+	for _, mode := range []string{"observe", "off", "unknown"} {
+		w = window
+		require.Equal(t, ceiling, w.refresh(now, mode, ceiling))
+		require.Equal(t, ceiling, w.refresh(now, "enforce", ceiling))
+	}
+	w = window
+	require.Zero(t, w.refresh(now, "enforce", 0))
+	require.Zero(t, w)
+	for _, limit := range []uint64{16 << 20, math.MaxUint64} {
+		w.refresh(now, "enforce", limit)
+		for range 3 {
+			now = now.Add(inflightSamplePeriod)
+			w.sample(now, 1, time.Second, inflightInterval{peak: limit, overlapped: true})
+		}
+		if limit == math.MaxUint64 {
+			require.Equal(t, uint64(math.MaxUint64*3/4), w.target)
+		} else {
+			require.Equal(t, limit, w.target)
+		}
+		for range 20 * recoverySamples {
+			now = now.Add(inflightSamplePeriod)
+			w.sample(now, 0, 0, inflightInterval{peak: limit, refused: true})
+		}
+		require.Equal(t, limit, w.target)
+	}
+}
