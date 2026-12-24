@@ -65,6 +65,8 @@
 #include "tantivy-wrapper.h"
 #include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
+#include "milvus-storage/column_loader.h"
+#include "milvus-storage/common/extend_status.h"
 
 namespace milvus::segcore {
 namespace {
@@ -2023,6 +2025,26 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                              &projection_sources,
                              defaults,
                              builds_text ? &planned_raw_heap : nullptr);
+    if (diff.column_loader) {
+        // These columns were removed from the legacy group actions. Their
+        // metadata and private scratch have no evictable payload in this mode.
+        const auto usage = diff.column_loader->estimate(diff.needed_columns);
+        if (!usage.ok()) {
+            throw milvus_storage::ToSegcoreError(usage.status());
+        }
+        const auto add = [](CLoadResourceUsage& dst,
+                            const cachinglayer::ResourceUsage& src) {
+            dst.memory_bytes =
+                SaturatingAdd(dst.memory_bytes, Nonnegative(src.memory_bytes));
+            dst.disk_bytes =
+                SaturatingAdd(dst.disk_bytes, Nonnegative(src.file_bytes));
+        };
+        add(profile.profile.added_usage, usage->resident);
+        add(profile.profile.private_overhead, usage->private_overhead);
+        add(profile.profile.shared_overhead, usage->shared_overhead);
+        add(profile.non_evictable, usage->resident);
+        add(profile.non_evictable, usage->private_overhead);
+    }
     // Offset and text builds may scan siblings in the same sparse file.
     std::unordered_set<FieldId> charged_vortex_groups;
     auto charge_vortex = [&](const RetainedVortexSource& source) {
