@@ -75,10 +75,12 @@ func CheckDelegatorDataReady(nodeMgr *session.NodeManager, targetMgr meta.Target
 		}
 
 		// Check whether segment's worker node is online
-		info := nodeMgr.Get(version.GetNodeID())
+		workerNodeID := version.GetNodeID()
+		info := nodeMgr.Get(workerNodeID)
 		if info == nil {
-			err := merr.WrapErrNodeOffline(leader.ID)
+			err := merr.WrapErrNodeOffline(workerNodeID)
 			log.RatedInfo(10, "leader is not available due to QueryNode unavailable",
+				zap.Int64("workerNodeID", workerNodeID),
 				zap.Int64("segmentID", segmentID),
 				zap.Error(err))
 			return err

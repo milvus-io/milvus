@@ -30,6 +30,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -713,4 +714,154 @@ func TestIsConnectionClosingErr(t *testing.T) {
 	// Negative — non-grpc error
 	err = errors.New("random error")
 	assert.False(t, IsConnectionClosingErr(err))
+}
+
+func TestClientBase_OnConnectErrorFiresWhenCallerCanceledEarly(t *testing.T) {
+	// Open a TCP listener that accepts connections without completing HTTP/2
+	// handshake so grpc dial blocks until DialTimeout, simulating a blackhole IP
+	// where Proxy hedging cancels the caller before dial finishes.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	stopAccept := make(chan struct{})
+	defer close(stopAccept)
+	go func() {
+		var conns []net.Conn
+		defer func() {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+		}()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns = append(conns, conn)
+			select {
+			case <-stopAccept:
+				return
+			default:
+			}
+		}
+	}()
+
+	t.Run("fires_when_open_client_dial_fails_after_caller_cancel", func(t *testing.T) {
+		base := &ClientBase[*mockClient]{
+			DialTimeout:      150 * time.Millisecond,
+			KeepAliveTime:    10 * time.Second,
+			KeepAliveTimeout: 2 * time.Second,
+			MaxAttempts:      2,
+			isNode:           true,
+		}
+		base.SetRole("querynode-84")
+		base.SetNodeID(84)
+
+		dialEntered := make(chan struct{}, 1)
+		releaseDial := make(chan struct{})
+		base.SetGetAddrFunc(func() (string, error) {
+			select {
+			case dialEntered <- struct{}{}:
+			default:
+			}
+			<-releaseDial
+			return ln.Addr().String(), nil
+		})
+		base.SetNewGrpcClientFunc(func(cc *grpc.ClientConn) *mockClient { return &mockClient{} })
+
+		connectErrCh := make(chan error, 1)
+		base.SetOnConnectError(func(err error) {
+			select {
+			case connectErrCh <- err:
+			default:
+			}
+		})
+
+		callCtx, cancelCall := context.WithCancel(context.Background())
+		defer cancelCall()
+
+		callErrCh := make(chan error, 1)
+		go func() {
+			_, callErr := base.ReCall(WithFailFastOnConnectionError(callCtx), func(client *mockClient) (any, error) {
+				return struct{}{}, nil
+			})
+			callErrCh <- callErr
+		}()
+
+		select {
+		case <-dialEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected background dial to start")
+		}
+
+		cancelCall()
+		select {
+		case callErr := <-callErrCh:
+			assert.ErrorIs(t, callErr, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected ReCall to return context.Canceled immediately")
+		}
+
+		// Dial is still gated by releaseDial, proving the caller returned before
+		// the background dial failed or fired onConnectError.
+		select {
+		case bgErr := <-connectErrCh:
+			t.Fatalf("unexpected early onConnectError: %v", bgErr)
+		default:
+		}
+
+		close(releaseDial)
+		select {
+		case bgErr := <-connectErrCh:
+			assert.ErrorIs(t, bgErr, ErrConnect)
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected onConnectError callback to fire after background dial timeout")
+		}
+		_ = base.Close()
+	})
+
+	t.Run("suppressed_when_client_closed_during_dial", func(t *testing.T) {
+		base := &ClientBase[*mockClient]{
+			DialTimeout:      2 * time.Second,
+			KeepAliveTime:    10 * time.Second,
+			KeepAliveTimeout: 2 * time.Second,
+			MaxAttempts:      1,
+			isNode:           true,
+		}
+		base.SetRole("querynode-85")
+		base.SetNodeID(85)
+		base.SetGetAddrFunc(func() (string, error) { return ln.Addr().String(), nil })
+		base.SetNewGrpcClientFunc(func(cc *grpc.ClientConn) *mockClient { return &mockClient{} })
+
+		var called atomic.Bool
+		base.SetOnConnectError(func(error) {
+			called.Store(true)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = base.GetGrpcClient(ctx)
+		}()
+
+		var pending *connectionAttempt[*mockClient]
+		require.Eventually(t, func() bool {
+			base.grpcClientMtx.RLock()
+			defer base.grpcClientMtx.RUnlock()
+			pending = base.connecting
+			return pending != nil
+		}, 2*time.Second, 2*time.Millisecond)
+
+		assert.NoError(t, base.Close())
+		<-done
+		select {
+		case <-pending.finished:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected finishConnectionAttempt goroutine to exit after Close")
+		}
+		assert.False(t, called.Load())
+	})
 }

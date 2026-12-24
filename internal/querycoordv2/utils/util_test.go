@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 )
 
 type UtilTestSuite struct {
@@ -76,6 +77,7 @@ func (suite *UtilTestSuite) TestCheckLeaderAvaliable() {
 
 func (suite *UtilTestSuite) TestCheckLeaderAvaliableFailed() {
 	suite.Run("leader not available", func() {
+		suite.nodeMgr = session.NewNodeManager()
 		leadview := &meta.LeaderView{
 			ID:            1,
 			Channel:       "test",
@@ -93,10 +95,13 @@ func (suite *UtilTestSuite) TestCheckLeaderAvaliableFailed() {
 		// leader nodeID=1 not available
 		suite.setNodeAvailable(2)
 		err := CheckDelegatorDataReady(suite.nodeMgr, mockTargetManager, leadview, meta.CurrentTarget)
-		suite.Error(err)
+		suite.ErrorIs(err, merr.ErrNodeOffline)
+		suite.Contains(err.Error(), "node=1")
+		suite.Contains(err.Error(), "leader not available")
 	})
 
 	suite.Run("shard worker not available", func() {
+		suite.nodeMgr = session.NewNodeManager()
 		leadview := &meta.LeaderView{
 			ID:            11111,
 			Channel:       "test",
@@ -112,10 +117,38 @@ func (suite *UtilTestSuite) TestCheckLeaderAvaliableFailed() {
 			},
 		}).Maybe()
 		mockTargetManager.EXPECT().GetCollectionTargetVersion(mock.Anything, mock.Anything, mock.Anything).Return(1011).Maybe()
-		// leader nodeID=2 not available
-		suite.setNodeAvailable(1)
+		// leader nodeID=11111 is online; worker nodeID=2 is offline
+		suite.setNodeAvailable(11111)
 		err := CheckDelegatorDataReady(suite.nodeMgr, mockTargetManager, leadview, meta.CurrentTarget)
-		suite.Error(err)
+		suite.ErrorIs(err, merr.ErrNodeOffline)
+		suite.Contains(err.Error(), "node=2")
+		suite.NotContains(err.Error(), "node=11111")
+		suite.NotContains(err.Error(), "leader not available")
+	})
+
+	suite.Run("segment marked offline on delegator", func() {
+		suite.nodeMgr = session.NewNodeManager()
+		leadview := &meta.LeaderView{
+			ID:            11111,
+			Channel:       "test",
+			Segments:      map[int64]*querypb.SegmentDist{2: {NodeID: -1}},
+			TargetVersion: 1011,
+		}
+
+		mockTargetManager := meta.NewMockTargetManager(suite.T())
+		mockTargetManager.EXPECT().GetSealedSegmentsByChannel(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(map[int64]*datapb.SegmentInfo{
+			2: {
+				ID:            2,
+				InsertChannel: "test",
+			},
+		}).Maybe()
+		mockTargetManager.EXPECT().GetCollectionTargetVersion(mock.Anything, mock.Anything, mock.Anything).Return(1011).Maybe()
+		// leader nodeID=11111 is online; segment is marked offline (NodeID=-1)
+		suite.setNodeAvailable(11111)
+		err := CheckDelegatorDataReady(suite.nodeMgr, mockTargetManager, leadview, meta.CurrentTarget)
+		suite.ErrorIs(err, merr.ErrNodeOffline)
+		suite.Contains(err.Error(), "node=-1")
+		suite.NotContains(err.Error(), "node=11111")
 	})
 
 	suite.Run("segment lacks", func() {
