@@ -6668,12 +6668,8 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 	}
 	var cache Cache
 	var collectionID int64
-	bindFieldAnalyzer := func() error {
-		// Resolve by ID so drop/recreate cannot redirect this request to a new collection.
-		info, err := cache.GetCollectionInfo(ctx, req.GetDbName(), "", collectionID)
-		if err != nil {
-			return err
-		}
+	var routeUpdateTS uint64
+	bindFieldAnalyzer := func(info *collectionInfo) error {
 		fieldID, exists := info.Schema.MapFieldID(req.GetFieldName())
 		if !exists {
 			return merr.WrapErrAsInputError(merr.WrapErrFieldNotFound(req.GetFieldName()))
@@ -6681,6 +6677,7 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 		if len(info.VChannels) == 0 {
 			return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
 		}
+		routeUpdateTS = info.UpdateTimestamp
 		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
 			CollectionId: collectionID, Vchannel: info.VChannels[0], FieldId: fieldID, AnalyzerNames: req.GetAnalyzerNames(),
 		}}
@@ -6701,18 +6698,29 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 		if err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
-		if err := bindFieldAnalyzer(); err != nil {
+		// Resolve by ID so drop/recreate cannot redirect this request to a new collection.
+		info, err := cache.GetCollectionInfo(ctx, req.GetDbName(), "", collectionID)
+		if err != nil {
+			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
+		}
+		if err := bindFieldAnalyzer(info); err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
 	}
 
 	response, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
 	if cache != nil && metacache.IsSplitRefusalError(err) {
-		cache.RemoveCollectionsByID(ctx, collectionID)
-		if refreshErr := bindFieldAnalyzer(); refreshErr != nil {
-			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(refreshErr)}, nil
+		splitRetry := metacache.NewImmediateSplitRefusalRetry(routeUpdateTS)
+		for metacache.IsSplitRefusalError(err) {
+			info, refreshErr := splitRetry.RefreshCollection(ctx, cache, req.GetDbName(), collectionID)
+			if refreshErr != nil {
+				return &milvuspb.RunAnalyzerResponse{Status: merr.Status(refreshErr)}, nil
+			}
+			if refreshErr := bindFieldAnalyzer(info); refreshErr != nil {
+				return &milvuspb.RunAnalyzerResponse{Status: merr.Status(refreshErr)}, nil
+			}
+			response, err = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
 		}
-		response, err = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
 	}
 	if err != nil {
 		err = analyzerTransportError(err)

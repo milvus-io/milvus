@@ -445,11 +445,16 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	}
 	schemaInfo, err := loadCollectionSchema(ctx, collection)
 	if IsSplitRefusalError(err) {
-		collection, image, err = m.describeCollection(ctx, database, collectionName, collectionID)
-		if err != nil {
-			return nil, err
+		prevTS := collection.GetUpdateTimestamp()
+		prevChannels := collection.GetVirtualChannelNames()
+		reCollection, reImage, descErr := m.describeCollection(ctx, database, collectionName, collectionID)
+		if descErr != nil {
+			return nil, descErr
 		}
-		schemaInfo, err = loadCollectionSchema(ctx, collection)
+		if reCollection.GetUpdateTimestamp() != prevTS || !slices.Equal(reCollection.GetVirtualChannelNames(), prevChannels) {
+			collection, image = reCollection, reImage
+			schemaInfo, err = loadCollectionSchema(ctx, collection)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -688,6 +693,27 @@ func fillError(ctx context.Context, err error) error {
 }
 
 func (m *MetaCache) updateWithSingleflight(
+	ctx context.Context,
+	key string,
+	database string,
+	collectionName string,
+	collectionID typeutil.UniqueID,
+) (*CollectionInfo, error) {
+	var retry SplitRefusalRetry
+	for {
+		collection, err := m.fillOnceWithSingleflight(ctx, key, database, collectionName, collectionID)
+		if !IsSplitRefusalError(err) {
+			return collection, err
+		}
+		// Back off outside fillMu.RLock so RootCoord's SwitchShardSplit cache
+		// invalidation and unrelated collections' cache fills are never blocked.
+		if waitErr := retry.Wait(ctx, collectionName, collectionID); waitErr != nil {
+			return nil, waitErr
+		}
+	}
+}
+
+func (m *MetaCache) fillOnceWithSingleflight(
 	ctx context.Context,
 	key string,
 	database string,
