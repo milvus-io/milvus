@@ -202,8 +202,7 @@ func applySnapshotExternalSpecToConfig(
 	if uriIdentity.azureAccount != "" && accessKeyID != "" &&
 		!strings.EqualFold(uriIdentity.azureAccount, accessKeyID) {
 		return false, "", merr.WrapErrParameterInvalidMsg(
-			"external_spec Azure account %q does not match snapshot URI account %q",
-			accessKeyID,
+			"external_spec Azure account does not match snapshot URI account %q",
 			uriIdentity.azureAccount,
 		)
 	}
