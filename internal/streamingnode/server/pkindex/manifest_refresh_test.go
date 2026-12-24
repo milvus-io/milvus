@@ -796,7 +796,7 @@ func (s *failNthDownloadStore) DownloadFile(ctx context.Context, key, path strin
 	s.mu.Unlock()
 	if shouldFail {
 		if writeBeforeFail {
-			if err := os.WriteFile(path, []byte("unsynced"), 0o644); err != nil {
+			if err := os.WriteFile(path, []byte("unsynced"), 0o600); err != nil {
 				return err
 			}
 		}
