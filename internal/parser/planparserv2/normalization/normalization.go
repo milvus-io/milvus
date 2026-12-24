@@ -113,7 +113,8 @@ func normalizeTermExpr(original *planpb.Expr, term *planpb.TermExpr) *planpb.Exp
 		buckets[kind] = append(buckets[kind], value)
 	}
 
-	var parts []*planpb.Expr
+	// One equality per array and at most one term per other kind.
+	parts := make([]*planpb.Expr, 0, len(buckets[kindArray])+int(kindCount)-1)
 	for kind := range kindCount {
 		values := buckets[kind]
 		if len(values) == 0 {
@@ -185,14 +186,16 @@ func sortAndDeduplicateNumericValues[K int64 | float64](values []*planpb.Generic
 	if len(values) < 2 {
 		return values
 	}
+	numbers := values
+	firstMissing := slices.IndexFunc(values, func(v *planpb.GenericValue) bool { return v.GetVal() == nil })
 	var missing *planpb.GenericValue
-	numbers := values[:0]
-	hasMissing := false
-	for _, v := range values {
-		if v.GetVal() != nil {
-			numbers = append(numbers, v)
-		} else if !hasMissing {
-			missing, hasMissing = v, true
+	if firstMissing >= 0 {
+		missing = values[firstMissing]
+		numbers = values[:firstMissing]
+		for _, v := range values[firstMissing+1:] {
+			if v.GetVal() != nil {
+				numbers = append(numbers, v)
+			}
 		}
 	}
 	sort.Slice(numbers, func(i, j int) bool {
@@ -202,7 +205,7 @@ func sortAndDeduplicateNumericValues[K int64 | float64](values []*planpb.Generic
 	numbers = slices.CompactFunc(numbers, func(a, b *planpb.GenericValue) bool {
 		return key(a) == key(b)
 	})
-	if hasMissing {
+	if firstMissing >= 0 {
 		numbers = append(numbers, missing)
 	}
 	return numbers

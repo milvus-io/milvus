@@ -134,6 +134,12 @@ func TestNormalizeNilDistinctFromZero(t *testing.T) {
 	require.True(t, proto.Equal(term(col, integer(0), integer(5), nil), got), "got %v", got)
 	require.Len(t, got.GetTermExpr().GetValues(), 3)
 	require.Nil(t, got.GetTermExpr().Values[2])
+
+	// Keep the first missing representation even when a later entry is nil.
+	missing := &planpb.GenericValue{}
+	got = Normalize(term(col, missing, integer(5), nil, integer(0), integer(5)))
+	require.True(t, proto.Equal(term(col, integer(0), integer(5), missing), got), "got %v", got)
+	require.Same(t, missing, got.GetTermExpr().Values[2])
 }
 
 func TestNormalizeNonMergeableMembership(t *testing.T) {
