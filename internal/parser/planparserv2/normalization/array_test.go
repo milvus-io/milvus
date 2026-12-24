@@ -46,6 +46,24 @@ func TestNormalizeArrayComparison(t *testing.T) {
 	}
 }
 
+func TestNormalizeEmptyArrayComparisonGuards(t *testing.T) {
+	col := &planpb.ColumnInfo{DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64}
+	empty := arrayLiteral(schemapb.DataType_JSON)
+	empty.GetArrayVal().SameType = false
+	for _, tc := range []struct {
+		name  string
+		input *planpb.Expr
+	}{
+		{"nil unary range", &planpb.Expr{Expr: &planpb.Expr_UnaryRangeExpr{}}},
+		{"missing column", comparison(nil, planpb.OpType_Equal, empty)},
+		{"ordering comparison", comparison(col, planpb.OpType_GreaterThan, empty)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireNormalized(t, tc.input, tc.input)
+		})
+	}
+}
+
 func TestNormalizeWholeArrayMembership(t *testing.T) {
 	col := &planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, Nullable: true}
 	empty := arrayLiteral(col.ElementType)

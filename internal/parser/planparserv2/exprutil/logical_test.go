@@ -27,6 +27,35 @@ func treeDepth(e *planpb.Expr) int {
 	return 1
 }
 
+func TestBalanceLogicalExprPreservesNonLogicalRoots(t *testing.T) {
+	leaf := &planpb.Expr{Expr: &planpb.Expr_AlwaysTrueExpr{AlwaysTrueExpr: &planpb.AlwaysTrueExpr{}}}
+	invalid := &planpb.Expr{Expr: &planpb.Expr_BinaryExpr{BinaryExpr: &planpb.BinaryExpr{
+		Op: planpb.BinaryExpr_Invalid, Left: leaf, Right: leaf,
+	}}}
+	require.Nil(t, BalanceLogicalExpr(nil))
+	require.Same(t, leaf, BalanceLogicalExpr(leaf))
+	require.Same(t, invalid, BalanceLogicalExpr(invalid))
+}
+
+func TestFlattenLogicalExprSkipsNilOperands(t *testing.T) {
+	op := planpb.BinaryExpr_LogicalAnd
+	first, last := &planpb.Expr{}, &planpb.Expr{IsTemplate: true}
+	root := &planpb.BinaryExpr{
+		Op:    op,
+		Left:  BuildBalancedBinary(op, []*planpb.Expr{nil, first}),
+		Right: BuildBalancedBinary(op, []*planpb.Expr{last, nil}),
+	}
+	parts := FlattenLogicalExpr(root)
+	require.Len(t, parts, 2)
+	require.Same(t, first, parts[0])
+	require.Same(t, last, parts[1])
+}
+
+func TestBuildBalancedBinaryEmpty(t *testing.T) {
+	require.Nil(t, BuildBalancedBinary(planpb.BinaryExpr_LogicalAnd, nil))
+	require.Nil(t, BuildBalancedBinary(planpb.BinaryExpr_LogicalOr, []*planpb.Expr{}))
+}
+
 func TestBuildBalancedBinaryDepthAndOrder(t *testing.T) {
 	for _, op := range []planpb.BinaryExpr_BinaryOp{planpb.BinaryExpr_LogicalOr, planpb.BinaryExpr_LogicalAnd} {
 		for _, n := range []int{1, 2, 3, 17, 6000} {

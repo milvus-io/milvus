@@ -171,3 +171,30 @@ func TestNormalizeNaNComparisons(t *testing.T) {
 		requireNormalized(t, input, input)
 	}
 }
+
+func TestNormalizeTermGuards(t *testing.T) {
+	col := &planpb.ColumnInfo{DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64}
+	array := arrayLiteral(col.ElementType, integer(1))
+	placeholder := term(col)
+	placeholder.IsTemplate = true
+	placeholder.GetTermExpr().TemplateVariableName = "ids"
+
+	for _, tc := range []struct {
+		name  string
+		input *planpb.Expr
+	}{
+		{"nil term", &planpb.Expr{Expr: &planpb.Expr_TermExpr{}}},
+		{"missing column", term(nil, integer(2), integer(1))},
+		{"empty list", term(col)},
+		{"unbound placeholder", placeholder},
+		{"scalar after array", term(col, array, integer(2))},
+		{"missing before array", term(col, nil, array)},
+		{"missing after array", term(col, array, nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := proto.Clone(tc.input)
+			require.Same(t, tc.input, Normalize(tc.input))
+			require.True(t, proto.Equal(before, tc.input), "changed %v to %v", before, tc.input)
+		})
+	}
+}

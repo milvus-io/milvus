@@ -4,8 +4,50 @@ import (
 	"testing"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/exprutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 )
+
+func TestNormalizeJSONMembershipKindSequences(t *testing.T) {
+	for _, path := range [][]string{nil, {"k"}} {
+		col := &planpb.ColumnInfo{DataType: schemapb.DataType_JSON, NestedPath: path, Nullable: true}
+		// Enumerate every sequence of one to five kinds. Position-specific
+		// values expose reordering when a kind recurs after another kind.
+		var input [5]*planpb.GenericValue
+		var scalars [4][]*planpb.GenericValue
+		var arrays []*planpb.Expr
+		var visit func(int)
+		visit = func(pos int) {
+			if pos > 0 {
+				var parts []*planpb.Expr
+				for _, group := range scalars {
+					if len(group) > 0 {
+						parts = append(parts, term(col, group...))
+					}
+				}
+				want := exprutil.BuildBalancedBinary(planpb.BinaryExpr_LogicalOr, append(parts, arrays...))
+				requireNormalized(t, term(col, input[:pos]...), want)
+			}
+			if pos == len(input) {
+				return
+			}
+
+			for i, value := range []*planpb.GenericValue{
+				boolean(pos%2 == 0), integer(int64(pos)), floating(float64(pos)), text(string(rune('a' + pos))),
+			} {
+				input[pos] = value
+				scalars[i] = append(scalars[i], value)
+				visit(pos + 1)
+				scalars[i] = scalars[i][:len(scalars[i])-1]
+			}
+			input[pos] = arrayLiteral(schemapb.DataType_Int64, integer(int64(pos)))
+			arrays = append(arrays, comparison(col, planpb.OpType_Equal, input[pos]))
+			visit(pos + 1)
+			arrays = arrays[:len(arrays)-1]
+		}
+		visit(0)
+	}
+}
 
 func TestNormalizeJSONMembership(t *testing.T) {
 	col := &planpb.ColumnInfo{FieldId: 102, DataType: schemapb.DataType_JSON, NestedPath: []string{"v"}}
