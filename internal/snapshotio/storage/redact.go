@@ -32,6 +32,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+const redactedPlaceholder = "<redacted>"
+
 // RedactExternalErrorText prepares a storage error for logs and protobuf strings.
 func RedactExternalErrorText(text, externalSpec string) string {
 	if text == "" {
@@ -92,6 +94,7 @@ func newExternalErrorReplacer(externalSpec string) *strings.Replacer {
 		return nil
 	}
 	secrets := make(map[string]struct{})
+	secrets[redactedPlaceholder] = struct{}{}
 	add := func(value string) {
 		if value != "" {
 			secrets[value] = struct{}{}
@@ -121,11 +124,12 @@ func newExternalErrorReplacer(externalSpec string) *strings.Replacer {
 		}
 	}
 
-	// Replace overlapping credentials longest first, without rescanning placeholders.
+	// Preserve existing placeholders and replace overlapping credentials longest
+	// first, without rescanning placeholders.
 	values := slices.SortedFunc(maps.Keys(secrets), func(a, b string) int { return len(b) - len(a) })
 	pairs := make([]string, 0, len(values)*2)
 	for _, value := range values {
-		pairs = append(pairs, value, "<redacted>")
+		pairs = append(pairs, value, redactedPlaceholder)
 	}
 	return strings.NewReplacer(pairs...)
 }

@@ -52,10 +52,25 @@ func TestRedactExternalErrorText(t *testing.T) {
 		assert.Equal(t, "auth failed: <redacted> / <redacted>", redacted)
 	})
 
-	t.Run("single pass does not re-redact placeholder text", func(t *testing.T) {
+	t.Run("single pass and repeated passes do not re-redact placeholder text", func(t *testing.T) {
 		spec := `{"extfs":{"access_key_id":"ed","access_key_value":"SUPER_SECRET_TOKEN"}}`
 		redacted := RedactExternalErrorText("auth fail: SUPER_SECRET_TOKEN / ed", spec)
 		assert.Equal(t, "auth fail: <redacted> / <redacted>", redacted)
+		assert.Equal(t, "auth fail: <redacted> / <redacted>", RedactExternalErrorText(redacted, spec))
+
+		first := RedactExternalError(
+			merr.WrapErrIoPermissionDenied("s3://bucket/snap", errors.New("auth fail: SUPER_SECRET_TOKEN / ed")),
+			spec,
+		)
+		assert.Equal(t, first, RedactExternalError(first, spec))
+		assert.Equal(t, first.Error(), RedactExternalError(first, spec).Error())
+		second := RedactExternalError(merr.Wrap(first, "failed to resolve external snapshot storage"), spec)
+		assert.Contains(t, second.Error(), "auth fail: <redacted> / <redacted>")
+		assert.NotContains(t, second.Error(), "<r<redacted>")
+
+		longerSpec := `{"extfs":{"access_key_id":"ed","access_key_value":"<redacted>SECRET"}}`
+		assert.Equal(t, "fail: <redacted> / <redacted> / <redacted>",
+			RedactExternalErrorText("fail: <redacted> / <redacted>SECRET / ed", longerSpec))
 	})
 }
 
