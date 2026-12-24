@@ -63,9 +63,10 @@ func ScanMergedViewSegment(ctx context.Context, segment segments.Segment, member
 	if err := merged.combinePlaceHolderGroups(); err != nil {
 		return nil, err
 	}
+	mergedHints := merged.combinedSegmentClusterHints(segment.ID())
 	var raw *segments.SearchResult
 	var sharedColdRead uint64
-	err := members[0].Input.request.WithPlaceholderGroup(merged.placeholderGroup, func(req *segcore.SearchRequest) error {
+	err := members[0].Input.request.WithPlaceholderGroupAndClusterHints(merged.placeholderGroup, mergedHints, func(req *segcore.SearchRequest) error {
 		results, err := segments.SearchSelectedSegments(ctx, req, []segments.Segment{segment})
 		if err != nil {
 			return err

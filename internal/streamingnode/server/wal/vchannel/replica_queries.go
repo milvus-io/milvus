@@ -132,6 +132,7 @@ func (q *ReplicaQueries) Acquire(req snview.AcquireResource) {
 				queryresource.NewGrowingRuntimeModuleBuilder(nil),
 				queryresource.NewReadSchemaModuleBuilder(),
 				idf.NewFutureProvider(r.MixCoordClient(), idf.WithChunkManager(r.ChunkManager())),
+				queryresource.NewFutureClusterResourceModuleBuilder(r.MixCoordClient(), r.ChunkManager()),
 			},
 		}
 		ch = &queryChannel{

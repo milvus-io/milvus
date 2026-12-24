@@ -158,6 +158,7 @@ StrictGroupSearchInfo(const SearchInfo& original, int64_t remaining_topk) {
     info.strict_group_size_ = false;
     info.iterative_filter_execution = false;
     info.iterator_v2_info_.reset();
+    info.cluster_search_hints = nullptr;
     // Group-by consumes unrounded iterator distances; preserve that here.
     info.round_decimal_ = -1;
     info.search_params_[knowhere::meta::TOPK] = remaining_topk;

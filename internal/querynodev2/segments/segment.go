@@ -30,6 +30,7 @@ import "C"
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -47,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -218,6 +220,7 @@ func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo, schema 
 		UseTakeForOutput:     loadInfo.GetUseTakeForOutput(),
 		CommitTimestamp:      loadInfo.GetCommitTimestamp(),
 		EstimatedBytesPerRow: loadresource.EstimateBytesPerRow(schema, loadInfo),
+		ClusterGroupId:       loadInfo.GetClusterGroupId(),
 	}
 }
 
@@ -681,7 +684,23 @@ func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore
 	log.Debug(ctx, "search segment...")
 
 	tr := timerecord.NewTimeRecorder("cgoSearch")
-	result, err := native.Search(ctx, searchReq)
+	var groupID, rows int64
+	if info := s.LoadInfo(); info != nil {
+		groupID = info.GetClusterGroupId()
+		rows = info.GetNumOfRows()
+	}
+	if groupID > 0 {
+		for _, idx := range s.GetIndex(searchReq.SearchFieldID()) {
+			if idx != nil {
+				idxType := strings.TrimSpace(common.GetIndexType(idx.IndexInfo.GetIndexParams()))
+				if !clusterquery.IsClusterSupportedVectorIndexType(idxType) {
+					groupID = 0
+					break
+				}
+			}
+		}
+	}
+	result, err := native.Search(ctx, searchReq.ForClusterScope(s.ID(), groupID, rows))
 	if err != nil {
 		log.Warn(ctx, "Search failed")
 		return nil, err

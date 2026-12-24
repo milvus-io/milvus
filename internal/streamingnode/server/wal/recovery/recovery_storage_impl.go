@@ -410,6 +410,7 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 			queryresource.NewGrowingRuntimeModuleBuilder(nil),
 			queryresource.NewReadSchemaModuleBuilder(),
 			idf.NewFutureProvider(resource.Resource().MixCoordClient(), idf.WithChunkManager(resource.Resource().ChunkManager())),
+			queryresource.NewFutureClusterResourceModuleBuilder(resource.Resource().MixCoordClient(), resource.Resource().ChunkManager()),
 		}
 		config.QueryScheduler = r.taskScheduler
 		config.QueryStatsChunkManager = resource.Resource().ChunkManager()
