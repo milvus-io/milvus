@@ -41,9 +41,10 @@ const (
 	manifestRefreshPriority int32 = -10
 )
 
-// manifestRefreshTimeout bounds one periodic manifest refresh pass so a stalled
-// GetCachedManifests (waitForReady: true) or remote read cannot hold a shared
-// nodescheduler worker indefinitely. Var so tests can override it.
+// manifestRefreshTimeout bounds each metadata RPC (GetCachedManifests batch
+// and ReadManifest) in a periodic manifest refresh pass so an unreachable
+// MixCoord cannot hold a shared nodescheduler worker indefinitely without
+// cutting off large multi-SST downloads. Var so tests can override it.
 var manifestRefreshTimeout = 30 * time.Second
 
 // jitterRefreshInterval spreads periodic manifest refresh timers across
@@ -177,9 +178,6 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 	stop := context.AfterFunc(taskCtx, parentCancel)
 	defer stop()
 
-	ctx, cancel := context.WithTimeout(parentCtx, manifestRefreshTimeout)
-	defer cancel()
-
 	committer := c.m.cfg.Committer
 	if committer == nil {
 		return
@@ -201,18 +199,15 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 		if parentCtx.Err() != nil {
 			return
 		}
-		if ctx.Err() != nil {
-			metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
-			c.logger.Warn(parentCtx, "periodic primary key index manifest refresh timed out, will retry next interval", mlog.Err(ctx.Err()))
-			return
-		}
 		end := min(offset+MaxRecoveryManifests, len(candidates))
 		batch := candidates[offset:end]
 		refs := make([]VChannelRef, len(batch))
 		for i, cand := range batch {
 			refs[i] = cand.ref
 		}
-		answers, err := committer.GetCachedManifests(ctx, refs)
+		rpcCtx, rpcCancel := context.WithTimeout(parentCtx, manifestRefreshTimeout)
+		answers, err := committer.GetCachedManifests(rpcCtx, refs)
+		rpcCancel()
 		if err != nil {
 			if parentCtx.Err() != nil {
 				return
@@ -231,11 +226,6 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 			if parentCtx.Err() != nil {
 				return
 			}
-			if ctx.Err() != nil {
-				metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
-				c.logger.Warn(parentCtx, "periodic primary key index manifest refresh timed out, will retry next interval", mlog.Err(ctx.Err()))
-				return
-			}
 			cand := batch[i]
 			if ans.Err != nil {
 				metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
@@ -245,7 +235,7 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 			if !ans.Found || ans.Version <= cand.installedVersion {
 				continue
 			}
-			c.refreshIndex(parentCtx, ctx, cand.idx, ans, nodeID)
+			c.refreshIndex(parentCtx, cand.idx, ans, nodeID)
 		}
 	}
 }
@@ -253,7 +243,7 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 // refreshIndex installs a newer manifest version on idx under the per-Index
 // singleflight guard (shared with handover). Any failure is logged and never
 // triggers OnFatal.
-func (c *PChannelIndexManager) refreshIndex(parentCtx, ctx context.Context, idx *Index, ans RecoveryManifest, nodeID string) {
+func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Index, ans RecoveryManifest, nodeID string) {
 	if !idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh) {
 		return
 	}
@@ -272,7 +262,7 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx, ctx context.Context, idx 
 	defer idx.lifetime.Done()
 	idxCtx, cancel := context.WithCancel(idx.ctx)
 	defer cancel()
-	stop := context.AfterFunc(ctx, cancel)
+	stop := context.AfterFunc(parentCtx, cancel)
 	defer stop()
 
 	if idx.schedule.stopped.Load() || idx.hasPending() {
@@ -288,9 +278,11 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx, ctx context.Context, idx 
 		return
 	}
 
-	m, err := c.m.cfg.Committer.ReadManifest(idxCtx, ans.BodyKey)
+	readCtx, readCancel := context.WithTimeout(idxCtx, manifestRefreshTimeout)
+	m, err := c.m.cfg.Committer.ReadManifest(readCtx, ans.BodyKey)
+	readCancel()
 	if err != nil {
-		if idx.ctx.Err() != nil || parentCtx.Err() != nil {
+		if idxCtx.Err() != nil {
 			return
 		}
 		// A missing body (ErrCorrupted) can happen when rapid compactions + GC
@@ -324,7 +316,7 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx, ctx context.Context, idx 
 		epoch:      epoch,
 		resetTT:    &idx.resetTT,
 	}); err != nil {
-		if idx.ctx.Err() != nil || parentCtx.Err() != nil || errors.Is(err, errResetDuringCommit) {
+		if idxCtx.Err() != nil || errors.Is(err, errResetDuringCommit) {
 			return
 		}
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()

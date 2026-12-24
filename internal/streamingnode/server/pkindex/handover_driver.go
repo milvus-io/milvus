@@ -131,6 +131,12 @@ func (c *PChannelIndexManager) step(now time.Time) time.Time {
 	defer c.lifetime.Done()
 	c.steps.Add(1)
 	picks, next := c.pickHandovers(now)
+	c.submitHandoverPicks(picks)
+	refreshNext := c.maybeScheduleRefresh(now)
+	return earliestTime(next, refreshNext)
+}
+
+func (c *PChannelIndexManager) submitHandoverPicks(picks []flushPick) {
 	stalled := false
 	for _, p := range picks {
 		if c.submitHandover(p) && p.trigger == flushTriggerStall {
@@ -142,8 +148,6 @@ func (c *PChannelIndexManager) step(now time.Time) time.Time {
 		// TimeTick while this handover runs
 		c.stallSince.Store(0)
 	}
-	refreshNext := c.maybeScheduleRefresh(now)
-	return earliestTime(next, refreshNext)
 }
 
 // pickHandovers returns the indexes that hand over now (each labeled with its

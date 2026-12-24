@@ -215,14 +215,18 @@ func TestSSTStoreRemovesCompactedLocalLinksOnLostAckRetry(t *testing.T) {
 
 	// Both old v1 SST and p.local SST must be removed; only 902.sst remains.
 	assert.Equal(t, []string{"902.sst"}, listSSTFiles(t, idx.sstStore.dir))
+	// Clear idx.pending so the next prepare actually stages a fresh handover
+	// with a brand new local SST file on disk.
+	idx.pending.Store(nil)
 
-	// Now test the !newer branch (retireCovered): prepare handover 3, but
-	// installIfNewer receives m.Version <= installedVersion (version 3).
+	// Now test the !newer branch (retireCovered): prepare handover 3, verify its
+	// new local SST exists on disk, then pass m.Version <= installedVersion (v3).
 	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(30, 3), TimeTick: 3}))
 	ch.ObserveTimeTick(3, WALTailSnapshot{})
 	p3, err := idx.prepare(ctx)
 	require.NoError(t, err)
 	require.Len(t, p3.local, 1)
+	require.Len(t, listSSTFiles(t, idx.sstStore.dir), 2, "p3.local SST must exist on disk before exercising !newer")
 
 	require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, v3, p3.local, installGuard{checkEpoch: true, epoch: p3.epoch}, p3.gens...))
 	assert.Equal(t, []string{"902.sst"}, listSSTFiles(t, idx.sstStore.dir), "!newer path must also clean obsolete local links")
@@ -667,6 +671,56 @@ func TestManifestRefreshPriorityAndTimeout(t *testing.T) {
 		assert.Equal(t, beforeErr+1, afterErr, "timeout must increment refresh error metric rather than being swallowed")
 		assert.Empty(t, env.fatalList())
 	})
+
+	t.Run("SST downloads are not cut off by metadata RPC timeout", func(t *testing.T) {
+		origTimeout := manifestRefreshTimeout
+		manifestRefreshTimeout = 30 * time.Millisecond
+		t.Cleanup(func() { manifestRefreshTimeout = origTimeout })
+
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.step(farFuture)
+		v1 := env.client.manifest("v0")
+
+		compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 955, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		env.client.SetManifest("v0", &FakeManifest{
+			View: ManifestView{
+				Version:            2,
+				SSTBasePath:        v1.SSTBasePath,
+				CheckpointTimeTick: v1.CheckpointTimeTick,
+				SSTs:               []sst.Info{compactedInfo},
+			},
+			LastFlushTerm: 1,
+		})
+
+		// Slow SST download (60ms > 30ms manifestRefreshTimeout) must still complete.
+		idx.sstStore.remote = &slowDownloadStore{Store: env.store, delay: 60 * time.Millisecond}
+
+		ch.refreshManifests(ctx)
+		assert.EqualValues(t, 2, idx.sstStore.version(), "SST download exceeding RPC timeout must still finish")
+		assert.Equal(t, []string{"955.sst"}, listSSTFiles(t, idx.sstStore.dir))
+	})
+}
+
+type slowDownloadStore struct {
+	pkroot.Store
+	delay time.Duration
+}
+
+func (s *slowDownloadStore) DownloadFile(ctx context.Context, key, path string) error {
+	select {
+	case <-time.After(s.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.Store.DownloadFile(ctx, key, path)
 }
 
 func TestManifestRefreshRejectsMismatchedBodyVersion(t *testing.T) {
@@ -812,6 +866,61 @@ func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T)
 		require.Error(t, err)
 		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir), "unsynced file left by failed DownloadFile must be removed")
 	})
+
+	t.Run("handover keeps completed downloads across retries", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		// Prepare a real handover first (v1).
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.step(farFuture)
+		require.EqualValues(t, 1, idx.sstStore.version())
+
+		// Upload two compacted remote SSTs that DataCoord returns on the next CommitFlush.
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 930, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 931, []struct {
+			pk  int64
+			seg int64
+		}{{2, 20}})
+		key1 := pkroot.SSTKey(basePath, 930)
+		key2 := pkroot.SSTKey(basePath, 931)
+
+		// Inject a compacted manifest (same checkpoint 1, newer version 2) with
+		// two remote SSTs that DataCoord returns alongside the new SST on CommitFlush.
+		env.client.SetManifest("v0", &FakeManifest{
+			View: ManifestView{
+				Version:            2,
+				SSTBasePath:        basePath,
+				CheckpointTimeTick: 1,
+				SSTs:               []sst.Info{sst1, sst2},
+			},
+			LastFlushTerm: 1,
+		})
+		flaky := &failNthDownloadStore{Store: env.store, failKey: key2, failOnce: true}
+		idx.sstStore.remote = flaky
+
+		// Trigger handover 2: CommitFlush returns v3 (including sst1, sst2, and new local SST);
+		// downloading sst2 fails on the first attempt, so sst1 must stay on disk for reuse.
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 2), TimeTick: 2}))
+		ch.ObserveTimeTick(2, WALTailSnapshot{})
+		committed, err := idx.Handover(ctx)
+		require.Error(t, err)
+		assert.False(t, committed)
+		assert.Contains(t, listSSTFiles(t, idx.sstStore.dir), "930.sst", "handover must keep already-downloaded SST for retry")
+
+		// Retry handover 2: sst1 must be reused from disk without re-downloading.
+		committed, err = idx.Handover(ctx)
+		require.NoError(t, err)
+		assert.True(t, committed)
+		assert.Equal(t, 1, flaky.downloads[key1], "handover retry must reuse already-downloaded SST")
+		assert.Equal(t, 2, flaky.downloads[key2])
+	})
 }
 
 func TestStepDoesNotClearStallSinceWhenSubmitHandoverLosesCAS(t *testing.T) {
@@ -834,10 +943,19 @@ func TestStepDoesNotClearStallSinceWhenSubmitHandoverLosesCAS(t *testing.T) {
 	ch.ObserveTimeTick(t2, WALTailSnapshot{CompletedTimeTick: t2})
 	require.Equal(t, t1, ch.stallSince.Load())
 
-	// Simulate refreshIndex winning the CAS into scheduleRefresh right before step submits handover.
-	require.True(t, idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh))
-	defer idx.schedule.running.Store(scheduleIdle)
+	// First pick the stall handover while idx is idle.
+	picks, _ := ch.pickHandovers(time.Now())
+	require.Len(t, picks, 1)
+	require.Equal(t, flushTriggerStall, picks[0].trigger)
 
-	ch.step(time.Now())
+	// Simulate refreshIndex winning the CAS into scheduleRefresh AFTER pickHandovers
+	// and BEFORE submitHandover runs.
+	require.True(t, idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh))
+	ch.submitHandoverPicks(picks)
 	assert.Equal(t, t1, ch.stallSince.Load(), "stallSince must remain set when submitHandover loses CAS")
+
+	// Once refresh finishes and releases the slot, submitting the stall pick succeeds and clears stallSince.
+	idx.schedule.running.Store(scheduleIdle)
+	ch.submitHandoverPicks(picks)
+	assert.Zero(t, ch.stallSince.Load(), "stallSince must clear once stall handover is actually submitted")
 }
