@@ -214,6 +214,39 @@ func TestInflightRecoveryRechecksOversizedAndByteWaiters(t *testing.T) {
 	require.EqualValues(t, 125<<20, p.window.target)
 }
 
+func TestInflightRecoveryWhileDraining(t *testing.T) {
+	for name, size := range map[string]uint64{"fits static limit": 64 << 20, "exceeds static limit": 128 << 20} {
+		t.Run(name, func(t *testing.T) {
+			l := newControlledLoader(t, false, "enforce")
+			p := &l.pacer
+			defer mockey.Mock(loadresource.LoadAdmissionPressure).Return(0.0, time.Duration(0), true).Build().UnPatch()
+			active, err := admitInflight(t.Context(), l, 16<<20)
+			require.NoError(t, err)
+			defer active.admission.Release()
+			p.window.target = 48 << 20
+			var drain *oversizedLoadError
+			for range 2 {
+				_, err = admitInflight(t.Context(), l, size)
+				require.ErrorAs(t, err, &drain)
+			}
+			// Only the scheduler's size check runs while the first load drains.
+			for range probeWindows {
+				require.True(t, drain.StillOversized())
+				for range recoverySamples {
+					p.sampleInflight("enforce", inflightRatio(), p.window.ceiling)
+				}
+			}
+			if size <= p.window.ceiling {
+				require.False(t, drain.StillOversized())
+				require.EqualValues(t, 64<<20, p.window.target)
+			} else {
+				require.True(t, drain.StillOversized())
+				require.EqualValues(t, 48<<20, p.window.target)
+			}
+		})
+	}
+}
+
 func TestInflightSampleRejectsOldAndMissingCapacity(t *testing.T) {
 	paramtable.Init()
 	setInflightRatio(t, "1")

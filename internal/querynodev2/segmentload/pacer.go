@@ -176,7 +176,16 @@ func (e *oversizedLoadError) StillOversized() bool {
 	}
 	e.pacer.mu.Lock()
 	defer e.pacer.mu.Unlock()
-	return e.weight > e.pacer.currentLimit(capacity, ratio)
+	if e.weight <= e.pacer.currentLimit(capacity, ratio) {
+		return false
+	}
+	// No new admissions run during a drain. Keep recovery demand visible
+	// only when a larger window could let this plan stop draining.
+	w := &e.pacer.window
+	if w.mode == "enforce" && e.weight <= w.ceiling && e.pacer.inflight.count != 0 {
+		w.interval.refused = true
+	}
+	return true
 }
 
 func inflightRatio() float64 {

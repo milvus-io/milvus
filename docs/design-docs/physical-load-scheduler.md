@@ -403,10 +403,11 @@ The controller waits at least five seconds between adjustments.
   at 80% of W or higher. Add `max(16 MiB, M / 64)`, capped at M. Predicted
   extra byte refusals count in `observe`.
 * **Probe** when two loads cannot fit together and usage stays below 80%.
-  Six consecutive, non-overlapping healthy windows, each with a byte refusal,
-  allow the same increase after about 30 seconds. A window without a refusal
-  resets this count. Rechecking an oversized load while other tasks drain
-  does not count as another refusal.
+  Six consecutive, non-overlapping healthy windows with unmet byte demand
+  allow the same increase after about 30 seconds. A window without demand
+  resets this count. While dispatch pauses for an oversized load, its size
+  check keeps demand visible if the load fits M but exceeds W. This check
+  does not increment the refusal counter.
 
 A failed snapshot, unavailable capacity or sample taking over 250 ms resets
 the consecutive sample counts. A gap over 375 ms also discards the interval.
