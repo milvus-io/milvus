@@ -3838,6 +3838,7 @@ TEST(JsonStatsEmptyStringTest, NegatedExistsTracksPolarity) {
 TEST(JsonStatsEmptyStringTest, LegacyExistsStopsRecheckingAfterCancellation) {
     DisableExprCache disable_cache;
     constexpr int64_t batch = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
+    milvus::test::ExprBatchSizeGuard batch_size_guard(batch);
     // Keep enough nonempty strings to create a legacy shredded string column.
     // The unresolved suffix requires one full raw batch and a tail.
     constexpr int64_t rows = 5 * batch + 1;
