@@ -119,6 +119,17 @@ def assert_version(client, name, row, *, visible, fields=("row_token", "color"))
         assert_filtered_search(client, name, expr, expected, row["vector"])
 
 
+def check_within_query_window(check, batch_size=1024):
+    """Restart the complete SDK check with smaller pages only for result-window errors."""
+    while True:
+        try:
+            return check(batch_size)
+        except MilvusException as exc:
+            if batch_size == 1 or "max query result window" not in str(exc).lower():
+                raise
+            batch_size //= 2
+
+
 def query_window():
     # This fixture creates a regular collection without large_topk. Read the
     # Proxy's local overrides. The projected view omits unset ParamItem defaults.
@@ -202,19 +213,7 @@ def assert_visible(client, name, rows, missing=(), *, affected=(), partition=Non
     assert expected.keys().isdisjoint(missing)
     scope = {"partition_names": [partition]} if partition is not None else {}
     assert client.query(name, filter="", output_fields=["count(*)"], **scope)[0]["count(*)"] == len(rows)
-    # Ordinary lifecycle checks only need the public SDK. Reserve Proxy
-    # configuration access for the explicit offset + limit boundary test.
-    batch_size = 1024
-    while True:
-        try:
-            _check_scan_and_probes(client, name, expected, missing, batch_size, scope)
-            break
-        except MilvusException as exc:
-            if batch_size == 1 or "max query result window" not in str(exc).lower():
-                raise
-            # A custom Proxy window may reject the limit or iterator page.
-            # Restart with a fresh expected set, including after partial reads.
-            batch_size //= 2
+    check_within_query_window(lambda size: _check_scan_and_probes(client, name, expected, missing, size, scope))
     probes = list(expected) + sorted(missing)
     sample = list(dict.fromkeys(probes[:3] + sorted(missing)[:3] + list(affected)))
     assert set(sample) <= expected.keys() | set(missing)

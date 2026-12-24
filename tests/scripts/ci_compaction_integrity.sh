@@ -50,7 +50,8 @@ configure_mixcoord_uri() {
   suffix="-milvus.${MILVUS_NAMESPACE}.svc.cluster.local"
   release="${host%"${suffix}"}"
   [[ "$release" != "$host" && "$release" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 0
-  endpoint="$(kubectl --request-timeout=10s -n "${MILVUS_NAMESPACE}" get pods \
+  # The 4am runner loses its in-cluster configuration with --request-timeout.
+  endpoint="$(timeout 10s kubectl -n "${MILVUS_NAMESPACE}" get pods \
     -l "app.kubernetes.io/instance=${release},app.kubernetes.io/component=mixcoord" -o json |
     jq -er '[.items[] | select(.metadata.deletionTimestamp == null and
       any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .status.podIP | select(. != null and . != "")]

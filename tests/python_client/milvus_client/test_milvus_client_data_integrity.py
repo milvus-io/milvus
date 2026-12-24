@@ -2224,6 +2224,18 @@ def _compaction_integrity_participating_roots(after_checkpoint, new_roots, round
     }
 
 
+def _assert_sorted_import(before, ingress):
+    # Check before manual Mix can hide an unsorted import behind its own output.
+    roots = _compaction_integrity_new_roots(before, ingress)
+    assert roots, "import produced no new input segment"
+    unsorted = [sid for sid, segment in ingress["active"].items() if not segment["is_sorted"]]
+    assert not unsorted, f"unsorted import segments: {unsorted}"
+    # An already sorted root can be served directly. For retired roots, require
+    # a compaction path to the active segments visible at the import checkpoint.
+    if roots.difference(ingress["active"]):
+        _assert_compaction_integrity_graph_transition(before, ingress)
+
+
 def _assert_compaction_integrity_graph_transition(
     before_checkpoint,
     after_checkpoint,
@@ -3365,6 +3377,27 @@ def test_compaction_integrity_round_requires_an_attributable_new_root_to_partici
 
 
 @pytest.mark.tags("CompactionIntegrityUnit")
+def test_import_requires_sorted_output_from_this_round():
+    old = {"num_rows": 3, "is_sorted": True, "compaction_from": (), "state": "Flushed"}
+    before = {"all": {1: old}, "active": {1: old}}
+    with pytest.raises(AssertionError, match="no new input"):
+        _assert_sorted_import(before, before)
+    new = dict(old, is_sorted=False)
+    after = {"all": {1: old, 2: new}, "active": {1: old, 2: new}}
+    with pytest.raises(AssertionError, match="unsorted"):
+        _assert_sorted_import(before, after)
+    # Some servers expose only the already sorted import output.
+    new["is_sorted"] = True
+    _assert_sorted_import(before, after)
+    new.update(is_sorted=False, state="Dropped")
+    after["active"].pop(2)
+    with pytest.raises(AssertionError, match="no observable compaction"):
+        _assert_sorted_import(before, after)
+    after["all"][3] = after["active"][3] = dict(old, compaction_from=(2,))
+    _assert_sorted_import(before, after)
+
+
+@pytest.mark.tags("CompactionIntegrityUnit")
 def test_compaction_integrity_empty_round_start_is_a_stable_checkpoint(monkeypatch):
     class EmptyTasks:
         plans = ()
@@ -4095,6 +4128,8 @@ class TestMilvusClientCompactionDataIntegrity(TestMilvusClientV2Base):
                 primary_key_type,
                 expected_storage_version=storage_version,
             )
+            if ingress_type == "import":
+                _assert_sorted_import(round_start_checkpoint, ingress_checkpoint)
             _log_compaction_integrity_evidence(
                 "round_ingress_checkpoint",
                 collection=collection_name,

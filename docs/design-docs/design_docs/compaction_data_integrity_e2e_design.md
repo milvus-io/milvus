@@ -361,9 +361,12 @@ Internally, DataCoord exposes a more detailed import state machine, while the le
 
 `ImportCompleted` does not expose segment IDs, lineage, or QueryCoord serving adoption, so it is necessary but insufficient and must be combined with the common segment and serving checkpoint.
 
-When SortCompaction is enabled for imported data, the round lineage should show the imported source and its sorted target through `compaction_from`.
-
-The workload requires the startup-only `dataCoord.sortCompaction.enable=true` behavior and proves that prerequisite operationally by requiring every accepted active frontier to be `Flushed` and sorted and every non-empty round to expose an attributable origin-to-sorted lineage path.
+The Bulk Import workload requires sorting. Before requesting manual Mix,
+each round must expose new input segments and a sorted active frontier.
+An imported segment may first appear already sorted. When its source is
+visible but retired, follow `compaction_from` to a sorted active descendant.
+The later round check still requires an attributable compaction transition.
+A ready PK index alone cannot satisfy the import sorting check.
 
 Phase 1B preserves every server-visible value emitted by the Parquet writer, but its current writer contract cannot distinguish nullable Struct Array `None` from an empty array and nullable sparse-vector `None` from an empty sparse vector; therefore ImportIngress uses empty/non-empty Struct Arrays and deterministic non-empty sparse-vector fingerprints, while InsertIngress remains the authoritative null-semantics coverage for those two fields.
 
@@ -625,7 +628,7 @@ the selection without altering the process-wide RNG.
 
 The four checkpoints are:
 
-- `C0_initial`: the original dataset is Flushed, sorted, serving entirely as V2,
+- `C0_initial`: the original dataset is Flushed, satisfies the PK readiness policy, serves entirely as V2,
   and every row and cell matches the independent oracle;
 - `C1_add_field`: add the nullable INT64 `added_default_payload` with its fixed
   default, request ordinary compaction, and verify the default on every old row
@@ -640,7 +643,7 @@ The four checkpoints are:
 All three DDL checkpoints require schema-version convergence, a new successful
 `MixCompaction` whose output reaches the final active frontier, replacement of
 every pre-DDL active segment through valid lineage with Dropped sources, V2-only
-Flushed/sorted active segments, matching sealed serving segments, and a full
+Flushed active segments satisfying the PK readiness policy, matching sealed serving segments, and a full
 Retrieve verification enclosed by stable frontier checkpoints.
 No Bump task may appear in the dedicated collection's retained task history.
 The manual job ID is retained for diagnosis, but automatic Mix rewrites are equally
@@ -681,7 +684,9 @@ Neither the L3 label, the marker, nor `-n 0` provides cross-job isolation: the d
 
 The job must archive the pass-path and failure-path audit evidence required by Section 9.1; successful-test audit retention requires both the workload marker and `persist_on_pass=True` records, while unmarked tests retain their existing JSON, HTML, and worker-report formats without an added empty `logs` field.
 
-The shared `tests/scripts/ci_e2e.sh` remains unchanged from the PR base; the dedicated job instead uses `tests/scripts/ci_compaction_integrity.sh`, which starts exactly one pytest invocation scoped to the workload class, preserves caller options, and fixes execution to `-n 0`.
+The dedicated L3 job uses `tests/scripts/ci_compaction_integrity.sh`.
+Each invocation preserves caller options and runs the selected workloads
+serially with `-n 0`.
 
 The dedicated job must first run the server-independent unit step below with its
 compatible observability SDK, and stop on any nonzero exit status before running
@@ -714,7 +719,11 @@ The addresses and bucket above are examples that the job must replace with its d
 For distributed deployments, pass reachable Proxy and MixCoord management URLs
 through `MILVUS_MANAGEMENT_URI` and `MILVUS_MIXCOORD_MANAGEMENT_URI`. The Helm
 runner supplies the MixCoord service address. The dedicated Operator job uses
-the single ready MixCoord pod when no override is set. The default
+the single ready MixCoord pod when no override is set. For local kind runs,
+supply management URLs reachable from the pytest container for checks that
+need them. A gRPC NodePort alone does not expose either management endpoint.
+
+The default
 `MILVUS_EXPECTED_PK_POLICY=either` accepts sorted segments or verifies PK
 readiness for unsorted segments. Set `pk_indexed` to require system indexes
 even for sorted segments. On 3.0 the default waits for sorted segments.

@@ -607,6 +607,29 @@ def test_pk_cursor_rejects_cross_page_regression(keys):
     cursor.close.assert_called_once()
 
 
+@pytest.mark.parametrize("with_management", [False, True])
+def test_large_pk_iterator(monkeypatch, with_management):
+    from milvus_client import test_milvus_client_pk_lookup as lookup
+
+    monkeypatch.setenv("MILVUS_MANAGEMENT_URI", "http://proxy:9091" if with_management else "")
+    window = Mock(return_value=1)
+    monkeypatch.setattr(lookup, "query_window", window)
+    client = Mock()
+    client.query.side_effect = [[{"id": 1}], MilvusException(message="invalid max query result window")]
+    cursor = Mock()
+    cursor.next.side_effect = [[{"id": 1, "row_token": "one"}], []]
+    client.query_iterator.side_effect = [MilvusException(message="invalid max query result window"), cursor]
+    lookup._check_large_iterator(client, "c", {1: "one"})
+    sizes = [call.kwargs["batch_size"] for call in client.query_iterator.call_args_list]
+    assert len(sizes) == 2 and sizes[0] > sizes[1]
+    assert window.call_count == int(with_management)
+    assert [c.kwargs["offset"] for c in client.query.call_args_list] == ([0, 1] if with_management else [])
+    cursor.close.assert_called_once()
+    client.query_iterator.side_effect = MilvusException(message="other failure")
+    with pytest.raises(MilvusException, match="other failure"):
+        lookup._check_large_iterator(client, "c", {1: "one"})
+
+
 @pytest.mark.parametrize(
     "config,expected",
     [

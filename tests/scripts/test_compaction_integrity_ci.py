@@ -306,9 +306,14 @@ def test_operator_mixcoord_endpoint(tmp_path, policy, override, ready, expected)
         {"metadata": {"deletionTimestamp": "now"}, "status": status},
         {"status": dict(status, conditions=[])},
     ]
+    # Model the 4am runner, including on hosts without GNU timeout.
+    timeout = tmp_path / "timeout"
+    timeout.write_text('#!/bin/bash\n[[ "$1 $2" == "10s kubectl" ]] || exit 1\nshift\nexec "$@"\n')
+    timeout.chmod(0o755)
     kubectl = tmp_path / "kubectl"
     kubectl.write_text(
         f"#!{sys.executable}\nimport sys\n"
+        "assert not any(arg.startswith('--request-timeout') for arg in sys.argv)\n"
         "assert 'app.kubernetes.io/instance=foo,app.kubernetes.io/component=mixcoord' in sys.argv\n"
         "assert sys.argv[sys.argv.index('-n')+1]=='qa'\n"
         f"print({json.dumps({'items': pods})!r})\n"
