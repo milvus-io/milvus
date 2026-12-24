@@ -4624,6 +4624,8 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
         AssertInfo(reader != nullptr,
                    "vector reader capabilities are incomplete for field {}",
                    field_id.get());
+        ScopedChunkedColumnBinding column_binding(
+            field_id, get_chunk_column(runtime, field_id));
         query::SearchOnSealedIndex(field_meta,
                                    *reader,
                                    search_info,
@@ -12084,10 +12086,8 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
                         storage::VectorDataViewScope vector_data_view_scope;
                         if (IsVectorDataType(load_index_info_ptr->field_type)) {
                             vector_data_view_scope =
-                                CreateChunkedColumnDataViewScope(
-                                    [this, field_id] {
-                                        return get_column(field_id);
-                                    });
+                                CreateScopedChunkedColumnDataViewScope(
+                                    field_id);
                         }
 
                         if (load_index_info_ptr->use_lazy_slot) {

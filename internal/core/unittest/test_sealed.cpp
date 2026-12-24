@@ -1667,6 +1667,126 @@ TEST(SealedLazyIndexSlot, MRLRefinementRetainsViewAcrossDeferredLoading) {
     }
 }
 
+TEST(SealedLazyIndexSlot, MRLRefinementSurvivesLoaderForkRelease) {
+    constexpr int64_t rows = 3;
+    constexpr int64_t dim = 4;
+    auto [schema, vector] = MakeLazyVectorSchema(dim);
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+
+    // Row 0 has exact prefix match [0, 0] but huge tail [10, 0] (L2^2 = 100).
+    // Row 1 has prefix [0.1, 0] and zero tail (L2^2 = 0.01).
+    // Row 2 has prefix [2, 0] and zero tail (L2^2 = 4.0).
+    const std::vector<float> values{0.0F,
+                                    0.0F,
+                                    10.0F,
+                                    0.0F,
+                                    0.1F,
+                                    0.0F,
+                                    0.0F,
+                                    0.0F,
+                                    2.0F,
+                                    0.0F,
+                                    0.0F,
+                                    0.0F};
+    auto prepared =
+        fixture.Prepare(7023,
+                        DataType::VECTOR_FLOAT,
+                        DataType::NONE,
+                        false,
+                        knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+                        rows,
+                        dim,
+                        {{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                         {MRL_DIM_KEY, 2},
+                         {WITH_MRL_REFINE_KEY, true}});
+    auto data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, false, dim, rows);
+    data->FillFieldData(values.data(), rows);
+    fixture.WriteInsert(prepared, data);
+    const auto artifact =
+        MakeLazyLoadInfo(schema,
+                         vector,
+                         7023,
+                         knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+                         fixture.Publish(prepared),
+                         rows,
+                         dim);
+
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto dataset = DataGen(schema, rows);
+
+    for (const bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy ? "lazy" : "eager");
+        LazyIndexSlotConfigGuard guard(lazy);
+
+        auto segment_a = CreateSealedSegment(schema, empty_index_meta);
+        auto* sealed_a =
+            dynamic_cast<ChunkedSegmentSealedImpl*>(segment_a.get());
+        ASSERT_NE(sealed_a, nullptr);
+
+        auto other_info = PrepareInsertBinlog(kCollectionID,
+                                              kPartitionID,
+                                              kSegmentID,
+                                              dataset,
+                                              cm,
+                                              "",
+                                              {vector.get()});
+        ASSERT_NO_THROW(segment_a->LoadFieldData(other_info));
+        auto vec_info = PrepareSingleFieldInsertBinlog(
+            kCollectionID, kPartitionID, kSegmentID, vector.get(), {data}, cm);
+        ASSERT_NO_THROW(segment_a->LoadFieldData(vec_info));
+
+        auto info = artifact;
+        info.index_params[MRL_DIM_KEY] = "2";
+        info.index_params[WITH_MRL_REFINE_KEY] = "true";
+        info.index_params["warmup"] = lazy ? "disable" : "sync";
+        info.warmup_policy = lazy ? "disable" : "sync";
+        info.use_lazy_slot = lazy;
+
+        std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+        indexes[vector].push_back(std::move(info));
+        sealed_a->TestLoadBatchIndexes(indexes);
+
+        // Pin fork B sharing the loaded index handle, then destroy loader A
+        // before searching B.
+        auto fork_b = sealed_a->PinReadState();
+        segment_a.reset();
+
+        proto::plan::PlanNode node;
+        auto* anns = node.mutable_vector_anns();
+        anns->set_vector_type(proto::plan::VectorType::FloatVector);
+        anns->set_placeholder_tag("$0");
+        anns->set_field_id(vector.get());
+        auto* qinfo = anns->mutable_query_info();
+        qinfo->set_topk(2);
+        qinfo->set_metric_type(knowhere::metric::L2);
+        qinfo->set_round_decimal(-1);
+        qinfo->set_search_params("{}");
+        auto plan_str = node.SerializeAsString();
+        auto plan = query::CreateSearchPlanByExpr(
+            schema, plan_str.data(), plan_str.size());
+
+        proto::common::PlaceholderGroup raw_group;
+        auto* ph = raw_group.add_placeholders();
+        ph->set_tag("$0");
+        ph->set_type(proto::common::PlaceholderType::FloatVector);
+        const std::array<float, dim> origin{};
+        ph->add_values(origin.data(), origin.size() * sizeof(float));
+        auto parsed =
+            ParsePlaceholderGroup(plan.get(), raw_group.SerializeAsString());
+
+        auto sr = fork_b->Search(plan.get(), parsed.get(), MAX_TIMESTAMP);
+        ASSERT_EQ(sr->seg_offsets_.size(), 2u);
+        ASSERT_EQ(sr->distances_.size(), 2u);
+        EXPECT_EQ(sr->seg_offsets_[0], 1);
+        EXPECT_NEAR(sr->distances_[0], 0.01F, 1e-4F);
+        EXPECT_EQ(sr->seg_offsets_[1], 0);
+        EXPECT_NEAR(sr->distances_[1], 100.0F, 1e-4F);
+    }
+}
+
 class SealedCardinalWarmupTest
     : public ::testing::TestWithParam<std::tuple<bool, std::string>> {};
 
