@@ -1220,27 +1220,47 @@ TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRequiresCipherPlugin) {
 }
 
 TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRoundtrip) {
+    constexpr int64_t kEzId = 1;
     FileManagerContext context({100, 2, 3, 101},
                                {3, 101, 1000, 1},
                                std::make_shared<LocalChunkManager>("remote"),
                                fs_);
     const auto data = GeneratePattern(1024);
     for (bool encrypted : {false, true}) {
+        const auto path =
+            kV3FilePath + (encrypted ? "_unified_encrypted" : "_unified_plain");
         if (encrypted) {
             context.set_plugin_context(
                 PluginLoader::GetInstance().registerCipherPluginContext(
-                    1, 100, "key"));
+                    kEzId, 100, "key"));
         }
         MemFileManagerImpl manager(context);
         const auto prefix = manager.GetRemoteIndexObjectPrefix();
         ASSERT_TRUE(fs_->CreateDir(prefix, true).ok());
-        auto writer = manager.CreateIndexEntryWriterUnified(kV3FilePath);
+        auto writer = manager.CreateIndexEntryWriterUnified(path);
         EXPECT_EQ(dynamic_cast<IndexEntryEncryptedLocalWriter*>(writer.get()) !=
                       nullptr,
                   encrypted);
         writer->WriteEntry("data", data.data(), data.size());
         writer->Finish();
-        auto input = manager.OpenInputStream(kV3FilePath);
+
+        // The V3 footer ends with the byte length of the JSON directory.
+        auto input = manager.OpenInputStream(path);
+        std::vector<uint8_t> bytes(input->Size());
+        ASSERT_GE(bytes.size(), MILVUS_V3_FOOTER_SIZE);
+        ASSERT_EQ(input->ReadAt(bytes.data(), 0, bytes.size()), bytes.size());
+        const auto* end = bytes.data() + bytes.size();
+        uint32_t dir_size;
+        std::memcpy(&dir_size, end - sizeof(dir_size), sizeof(dir_size));
+        ASSERT_LE(dir_size, bytes.size() - MILVUS_V3_FOOTER_SIZE);
+        const auto* footer = end - MILVUS_V3_FOOTER_SIZE;
+        const auto directory = nlohmann::json::parse(footer - dir_size, footer);
+        ASSERT_EQ(directory.contains("__edek__"), encrypted);
+        ASSERT_EQ(directory.contains("__ez_id__"), encrypted);
+        if (encrypted) {
+            EXPECT_EQ(directory.at("__ez_id__"), std::to_string(kEzId));
+            EXPECT_FALSE(directory.at("__edek__").get<std::string>().empty());
+        }
         auto reader = IndexEntryReader::Open(input, input->Size(), 100);
         EXPECT_EQ(reader->ReadEntry("data").data, data);
     }
