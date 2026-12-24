@@ -512,21 +512,30 @@ def pk_ready_policy(timeout):
     return "either" if enabled and sorting else "none"
 
 
-def pk_lookup_snapshot(collection_id, timeout):
+def pk_lookup_snapshot(collection_id, timeout, *, expected_rows=None):
     """Read DataCoord's PK gate for this collection. User index progress excludes system indexes."""
     segments = management_get("/api/v1/_dc/segments", {"in": "dc", "collection_id": collection_id}, timeout)
-    return {
-        int(s["segment_id"]): s.get("pk_lookup_ready")
-        for s in segments
-        if int(s["collection_id"]) == collection_id
-        and s.get("state") == "Flushed"
-        and s.get("level") == "L1"
-        and not s.get("is_invisible")
-        and not s.get("is_importing")
-    }
+    ready, rows = {}, {}
+    for s in segments:
+        if (
+            int(s["collection_id"]) != collection_id
+            or s.get("state") != "Flushed"
+            or s.get("level") != "L1"
+            or s.get("is_invisible")
+            or s.get("is_importing")
+        ):
+            continue
+        sid = int(s["segment_id"])
+        assert sid not in ready, f"duplicate L1 inventory entry for {sid}"
+        ready[sid] = s.get("pk_lookup_ready")
+        if expected_rows is not None:
+            rows[sid] = int(s.get("num_of_rows", 0))
+    if expected_rows is not None:
+        assert rows == expected_rows, f"L1 inventory changed: expected={expected_rows}, observed={rows}"
+    return ready
 
 
-def _pk_sample_once(collection_id, segment_ids, deadline, expected_policy):
+def _pk_sample_once(collection_id, segment_ids, deadline, expected_policy, expected_rows):
     """Bracket a positive DC sample with the refreshable MixCoord policy."""
 
     def read_policy():
@@ -544,7 +553,9 @@ def _pk_sample_once(collection_id, segment_ids, deadline, expected_policy):
     # eligible. In particular, "none" can return true without a PK index.
     if policy not in ("either", "pk_indexed") or remaining <= 0:
         return policy, {}
-    ready = pk_lookup_snapshot(collection_id, min(10, remaining))
+    # Compare physical inventory and readiness from a single DataCoord response.
+    kwargs = {} if expected_rows is None else {"expected_rows": expected_rows}
+    ready = pk_lookup_snapshot(collection_id, min(10, remaining), **kwargs)
     if time.monotonic() >= deadline:
         return policy, {}
     malformed = [sid for sid in segment_ids if sid in ready and not isinstance(ready[sid], bool)]
@@ -555,11 +566,11 @@ def _pk_sample_once(collection_id, segment_ids, deadline, expected_policy):
     return policy, ready
 
 
-def _pk_sample(collection_id, segment_ids, deadline, expected_policy=None):
+def _pk_sample(collection_id, segment_ids, deadline, expected_policy=None, expected_rows=None):
     # Never reuse a positive DC response after a failed policy recheck.
     for attempt in range(3):
         try:
-            return _pk_sample_once(collection_id, segment_ids, deadline, expected_policy)
+            return _pk_sample_once(collection_id, segment_ids, deadline, expected_policy, expected_rows)
         except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
             raise
         except (requests.Timeout, requests.ConnectionError):
@@ -571,8 +582,8 @@ def _pk_sample(collection_id, segment_ids, deadline, expected_policy=None):
             time.sleep(delay)
 
 
-def strict_pk_snapshot(collection_id, segment_ids, deadline, expected_policy="pk_indexed"):
-    _, ready = _pk_sample(collection_id, segment_ids, deadline, expected_policy)
+def strict_pk_snapshot(collection_id, segment_ids, deadline, expected_policy="pk_indexed", *, expected_rows=None):
+    _, ready = _pk_sample(collection_id, segment_ids, deadline, expected_policy, expected_rows)
     return ready
 
 

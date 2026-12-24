@@ -155,7 +155,7 @@ def assert_lifecycle_indexes_preserved(previous):
     if previous is None:
         return
     collection_id, rows = previous
-    ready = strict_pk_snapshot(collection_id, set(rows), time.monotonic() + 30)
+    ready = strict_pk_snapshot(collection_id, set(rows), time.monotonic() + 30, expected_rows=rows)
     assert all(ready.get(sid) is True for sid in rows), f"system PK index lost: expected={rows}, observed={ready}"
 
 

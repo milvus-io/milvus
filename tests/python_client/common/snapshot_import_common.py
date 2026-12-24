@@ -1803,6 +1803,9 @@ def _index_objects(base, entry, segment, index_root, collection_id, direct_paths
     assert build > 0 and version >= 0
     path_version = int(entry["index_store_path_version"])
     if path_version == 2:
+        if direct_paths is None:
+            # Segment-rooted paths are literal object keys. Do not clean aliases.
+            assert entry["path"] == f"{build}/{version}", entry
         expected = posixpath.join(base, "_index", str(build), str(version))
     elif path_version == 1:
         suffix = f"index_v1/{collection_id}/{segment['partition_id']}/{segment['segment_id']}/{build}/{version}"
@@ -1828,6 +1831,7 @@ def _owned_pk_files(store, bucket, base, manifest, segment, pk, index_root, coll
     entry = entries[0]
     assert (int(entry["index_id"]), int(entry["field_id"]), entry["index_type"]) == (-pk, pk, "STL_SORT"), entry
     assert int(entry["num_rows"]) == segment["num_of_rows"]
+    assert entry.get("index_name") and entry.get("mem_size", -1) >= 0, entry
     if required:
         # Only fresh V3 targets captured with manifest publication enabled require this layout.
         assert segment.get("manifest_has_index") is True, (
@@ -1895,6 +1899,7 @@ def inspect_snapshot_ownership(
         "lob_files": set(),
         "index_files": set(),
         "pk_index_files": set(),
+        "pk_builds": {},
     }
     eligible_segments = {segment["segment_id"] for segment in segments if segment["num_of_rows"] >= minimum_rows}
     segments_with_index = set()
@@ -1936,6 +1941,9 @@ def inspect_snapshot_ownership(
             )
             assert found["pk_index_files"].isdisjoint(files)
             found["pk_index_files"].update(files)
+            if files:
+                entry = next(item for item in manifest["indexes"] if int(item["index_id"]) < 0)
+                found["pk_builds"][segment["segment_id"]] = (int(entry["build_id"]), int(entry["index_version"]))
         # 9e0485da stores completed index files in the captured OCF segment record.
         # Newer runtimes can additionally publish them in the packed manifest.
         entries = [(entry, None) for entry in manifest.get("indexes", [])]
@@ -2004,7 +2012,7 @@ def _snapshot_segment_rows(segments, expected, layout, view, *, legacy_queryview
     return rows
 
 
-def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_rows):
+def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_rows, *, reloaded=False):
     """Correlate a captured target manifest with the serving segments."""
     eligible = set(evidence["eligible_segments"])
     expected = evidence["segment_rows"]
@@ -2018,7 +2026,7 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
     if strict:
         collection_id = client.describe_collection(name)["collection_id"]
     started = time.monotonic()
-    deadline = started + (660 if strict else 90)
+    deadline = started + (660 if strict and not reloaded else 90)
     persisted, serving, readiness = {}, {}, {}
     legacy_queryview = None
     while (remaining := deadline - time.monotonic()) > 0:
@@ -2039,6 +2047,12 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
         serving = _snapshot_segment_rows(observed, expected, layout, "QueryView", legacy_queryview=legacy_queryview)
         if strict:
             readiness = strict_pk_snapshot(collection_id, expected, deadline)
+            if reloaded:
+                # QueryView may still be converging. The already published DC
+                # index must remain ready throughout that handoff.
+                assert all(readiness.get(sid) is True for sid in expected), (
+                    f"FN-17 system PK index lost on reload: expected={expected}, observed={readiness}"
+                )
         if time.monotonic() >= deadline:
             continue
         if persisted == serving == expected and (not strict or all(readiness.get(sid) is True for sid in expected)):

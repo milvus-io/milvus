@@ -2499,9 +2499,22 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             assert self.get_load_state(client, target)[0]["state"].name == "NotLoad"
             self.load_collection(client, target)
             assert self.get_load_state(client, target)[0]["state"].name == "Loaded"
-            self._assert_owned_snapshot_rows(client, target, rows)
-            self._assert_owned_snapshot_search(client, target, rows, target_indexes[scenario], target_evidence[target])
             evidence = target_evidence[target]
+            self._assert_owned_snapshot_search(client, target, rows, target_indexes[scenario], evidence, reloaded=True)
+            if settings["require_pk_manifest"]:
+                # Old objects can survive a rebuild. Inspect a new target snapshot
+                # before comparing the bytes referenced by the current manifest.
+                _, current = capture(
+                    target,
+                    snapshot + "_" + scenario + "_reload",
+                    *target_indexes[scenario],
+                    minimum_rows=minimum,
+                    require_pk_manifest=True,
+                    retry_missing=False,
+                )
+                for key in ("segment_rows", "segment_layout", "index_id", "index_files", "pk_builds", "pk_index_files"):
+                    assert current[key] == evidence[key], (key, current[key], evidence[key])
+            self._assert_owned_snapshot_rows(client, target, rows)
             assert (
                 snapshot_file_fingerprints(store, bucket, evidence["index_files"] + evidence["pk_index_files"])
                 == evidence["index_fingerprints"]
@@ -2930,7 +2943,17 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
         owned_snapshots = []
         assert not list(store.list_objects(bucket, prefix=prefix, recursive=True))
 
-        def capture(name, snap, index_name, index_type, index_params, *, minimum_rows, require_pk_manifest=False):
+        def capture(
+            name,
+            snap,
+            index_name,
+            index_type,
+            index_params,
+            *,
+            minimum_rows,
+            require_pk_manifest=False,
+            retry_missing=True,
+        ):
             deadline = time.monotonic() + 120
             owned_snapshots.append((name, snap))
             fields = {f["name"]: f for f in self.describe_collection(client, name)[0]["fields"]}
@@ -2954,6 +2977,8 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                     )
                     return uri, evidence
                 except IndexEvidencePending as exc:
+                    if not retry_missing:
+                        raise AssertionError(f"FN-17 index missing on reload: {exc}") from exc
                     self.drop_snapshot(client, snap, name, db_name=db_name)
                     assert time.monotonic() < deadline, f"FN-17 index evidence NotCovered after 120s: {exc}"
                     time.sleep(min(2, max(0, deadline - time.monotonic())))
@@ -3036,9 +3061,9 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                     assert row[field] == truth[field], (name, row["id"], field)
                     assert len(row[field].encode("utf-8")) == len(truth[field].encode("utf-8"))
 
-    def _assert_owned_snapshot_search(self, client, name, rows, index, evidence):
+    def _assert_owned_snapshot_search(self, client, name, rows, index, evidence, *, reloaded=False):
         index_name, index_type, index_params = index
-        wait_for_owned_indexes(client, name, evidence, index_name, index_type, len(rows))
+        wait_for_owned_indexes(client, name, evidence, index_name, index_type, len(rows), reloaded=reloaded)
         exact = index_type == "IVF_FLAT"
         search_params = {"nprobe": index_params["nlist"]} if exact else {"ef": 128}
         queries = [rows[pk]["vec"] for pk in (0, 2048, 4095)]

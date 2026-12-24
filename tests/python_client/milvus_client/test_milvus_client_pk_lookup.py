@@ -204,8 +204,9 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         client = self._client()
         name = create_pk_collection(self, client, dtype)
         rows = _scrambled(dtype, 4096)
-        client.insert(name, rows)
+        assert client.insert(name, rows)["insert_count"] == len(rows)
         client.flush(name)
+        assert_visible(client, name, rows, [pk_value(dtype, i) for i in (4096, 4098)])
         deleted = [pk_value(dtype, i) for i in range(0, 4100, 2)]
         set_deleted = set(deleted)
         keep = [r for r in rows if r["id"] not in set_deleted]

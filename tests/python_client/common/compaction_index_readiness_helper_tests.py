@@ -892,6 +892,9 @@ def test_snapshot_manifest_mode_from_mixcoord(monkeypatch, value, expected):
         "marker_false",
         "marker_absent",
         "legacy_v1",
+        "index_name",
+        "mem_size",
+        "noncanonical",
         "legacy_v0",
     ],
 )
@@ -901,6 +904,8 @@ def test_snapshot_pk_manifest_ownership(fault):
     segment = {"segment_id": 5, "partition_id": 4, "num_of_rows": 3, "manifest_has_index": True}
     entry = dict(
         index_id=-100,
+        index_name="__milvus_pk_lookup",
+        mem_size=10,
         field_id=100,
         index_type="STL_SORT",
         num_rows=3,
@@ -938,6 +943,8 @@ def test_snapshot_pk_manifest_ownership(fault):
             segment["manifest_has_index"] = False
         elif fault == "marker_absent":
             del segment["manifest_has_index"]
+        elif fault == "noncanonical":
+            entry["path"] = "17//1"
         elif fault == "zero_version_and_path":
             entry.update(index_version=0, path="17/0")
         elif fault == "duplicate":
@@ -945,6 +952,8 @@ def test_snapshot_pk_manifest_ownership(fault):
         elif fault != "empty":
             entry[fault] = {
                 "path": "../../6/_index/17/1",
+                "index_name": "",
+                "mem_size": -1,
                 "index_file_keys": [],
                 "index_type": "INVERTED",
                 "index_id": -101,
@@ -1213,3 +1222,65 @@ def test_snapshot_never_exposes_system_index_during_handoff(monkeypatch, policy)
     with pytest.raises(AssertionError, match="exposed internal index"):
         wait_for_owned_indexes(client, "c", _evidence({21: 4096}, [21]), "vec_index", "IVF_FLAT", 4096)
     client.list_loaded_segments.assert_called_once()
+
+
+@pytest.mark.parametrize("bad", ["shift", "extra", "duplicate", "none"])
+def test_lifecycle_dc_inventory(monkeypatch, bad):
+    from common.pk_lookup_oracle import assert_lifecycle_indexes_preserved
+
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda _: "pk_indexed")
+
+    def segment(sid, rows, **kwargs):
+        return (
+            dict(
+                collection_id="42",
+                segment_id=str(sid),
+                num_of_rows=str(rows),
+                state="Flushed",
+                level="L1",
+                pk_lookup_ready=True,
+            )
+            | kwargs
+        )
+
+    response = [
+        segment(21, 4096),
+        segment(22, 1),
+        segment(23, 2, level="L0"),
+        segment(24, 5, is_invisible=True),
+        segment(25, 8, is_importing=True),
+    ]
+    if bad == "shift":
+        response[:2] = [segment(21, 4095), segment(22, 2)]
+    elif bad == "extra":
+        response.append(segment(26, 9))
+    elif bad == "duplicate":
+        response.append(segment(21, 4096))
+    monkeypatch.setattr(compaction_utils, "management_get", Mock(return_value=response))
+    prior = (42, {21: 4096, 22: 1})
+    if bad == "none":
+        assert_lifecycle_indexes_preserved(prior)
+    else:
+        with pytest.raises(AssertionError, match="L1 inventory"):
+            assert_lifecycle_indexes_preserved(prior)
+
+
+@pytest.mark.parametrize("lost", [{21: False}, {}])
+def test_snapshot_reload_rejects_pk_rebuild(monkeypatch, lost):
+    from common.snapshot_import_common import wait_for_owned_indexes
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda _: "pk_indexed")
+    monkeypatch.setattr(compaction_utils.time, "sleep", lambda _: None)
+    gate = Mock(side_effect=[lost, {21: True}])
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
+    client = Mock()
+    client.describe_collection.return_value = {"collection_id": 11}
+    seg = _loaded_segment(21, 4096, index_id=7, index_name="vec_index")
+    client.list_segments.return_value = _persistent(seg)
+    client.list_loaded_segments.return_value = [seg]
+    with pytest.raises(AssertionError, match="system PK index lost"):
+        wait_for_owned_indexes(
+            client, "test", _evidence({21: 4096}, [21]), "vec_index", "IVF_FLAT", 4096, reloaded=True
+        )
+    assert gate.call_count == 1
