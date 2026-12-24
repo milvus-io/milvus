@@ -136,7 +136,17 @@ func (*highlightAnalyzer) RunAnalyzer(context.Context, *streamingpb.StreamingNod
 }
 
 func TestHighlightStreamingAnalyzer(t *testing.T) {
-	for _, scenario := range []string{"success", "retired shard", "old schema", "metadata", "no channel", "business", "late business", "transport", "canceled", "malformed"} {
+	origBase, origMax := metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay
+	origStalled := metacache.SplitRefusalRetryMaxStalledAttempts
+	metacache.SplitRefusalRetryBaseDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxStalledAttempts = 3
+	t.Cleanup(func() {
+		metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = origBase, origMax
+		metacache.SplitRefusalRetryMaxStalledAttempts = origStalled
+	})
+
+	for _, scenario := range []string{"success", "retired shard", "switch window", "stalled switch", "old schema", "metadata", "no channel", "business", "late business", "transport", "canceled", "malformed"} {
 		mockey.PatchConvey(scenario, t, func() {
 			version := int32(0) // Zero is an exact version, not the current-schema selector.
 			if scenario == "old schema" {
@@ -157,8 +167,12 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 					return nil, merr.ErrCollectionNotFound
 				}
 				info := &collectionInfo{VChannels: []string{"p_7v0", "p_7v1"}}
-				if scenario == "retired shard" && removedByID > 0 {
+				if scenario == "switch window" || scenario == "stalled switch" {
+					info.UpdateTimestamp = 10
+				}
+				if (scenario == "retired shard" && removedByID > 0) || (scenario == "switch window" && removedByID >= 3) {
 					info.VChannels = []string{"p_7v1"}
+					info.UpdateTimestamp = 20
 				}
 				if scenario == "no channel" {
 					info.VChannels = nil
@@ -168,15 +182,18 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 			calls := 0
 			mockey.Mock((*highlightAnalyzer).RunAnalyzer).To(func(_ *highlightAnalyzer, _ context.Context, req *streamingpb.StreamingNodeRunAnalyzerRequest) (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
 				calls++
-				if scenario == "retired shard" && calls == 1 {
+				if (scenario == "retired shard" || scenario == "switch window" || scenario == "stalled switch") && req.GetFieldAnalyzer().GetVchannel() == "p_7v0" {
 					require.Equal(t, int64(101), req.GetFieldAnalyzer().GetFieldId())
-					require.Equal(t, "p_7v0", req.GetFieldAnalyzer().GetVchannel())
 					return nil, streamingstatus.NewShardFenced("retired source shard")
 				}
 				fieldIndex := calls
 				wantVChannel := "p_7v0"
-				if scenario == "retired shard" {
+				switch scenario {
+				case "retired shard":
 					fieldIndex = calls - 1
+					wantVChannel = "p_7v1"
+				case "switch window":
+					fieldIndex = calls - 3
 					wantVChannel = "p_7v1"
 				}
 				require.Equal(t, int64(100+fieldIndex), req.GetFieldAnalyzer().GetFieldId())
@@ -213,7 +230,7 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 				task.Tasks = append(task.Tasks, &querypb.HighlightTask{FieldId: id, Texts: []string{"hello", "世界", "hello 👋", "你好世界"}, SearchTextNum: 2, CorpusTextNum: 2, AnalyzerNames: []string{"default", "zh", "default", "zh"}, Options: &querypb.HighlightOptions{FragmentSize: 100, NumOfFragments: 5}})
 			}
 			err := task.Execute(t.Context())
-			if scenario != "success" && scenario != "old schema" && scenario != "retired shard" {
+			if scenario != "success" && scenario != "old schema" && scenario != "retired shard" && scenario != "switch window" {
 				require.Error(t, err)
 				require.Nil(t, task.result, "do not publish partial highlight results")
 				if scenario == "business" || scenario == "late business" {
@@ -225,14 +242,23 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 				if scenario == "canceled" {
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 				}
+				if scenario == "stalled switch" {
+					require.ErrorIs(t, err, merr.ErrServiceNotReady)
+					require.Equal(t, 4, removedByID)
+					return
+				}
 				require.Zero(t, removedByID)
 				return
 			}
 			require.NoError(t, err)
-			if scenario == "retired shard" {
+			switch scenario {
+			case "retired shard":
 				require.Equal(t, 3, calls)
 				require.Equal(t, 1, removedByID)
-			} else {
+			case "switch window":
+				require.Equal(t, 5, calls)
+				require.Equal(t, 3, removedByID)
+			default:
 				require.Equal(t, 2, calls)
 				require.Zero(t, removedByID)
 			}

@@ -19,7 +19,6 @@ package dml
 import (
 	"context"
 	"slices"
-	"time"
 
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -98,25 +97,15 @@ func resolveWriteSchemaWithSplitRefresh(ctx context.Context, cache Cache, dbName
 	if !isSplitRefusal(err) {
 		return colInfo, schema, err
 	}
-	var refreshed *collectionInfo
-	if colInfo.UpdateTimestamp != 0 {
-		cached, err := cache.GetCollectionInfo(ctx, dbName, "", collID)
+	retry := metacache.NewImmediateSplitRefusalRetry(colInfo.UpdateTimestamp)
+	for isSplitRefusal(err) {
+		colInfo, err = retry.RefreshCollection(ctx, cache, dbName, collID)
 		if err != nil {
 			return nil, nil, err
 		}
-		if cached.UpdateTimestamp > colInfo.UpdateTimestamp {
-			refreshed = cached
-		}
+		schema, err = colInfo.GetWriteSchema(ctx)
 	}
-	if refreshed == nil {
-		cache.RemoveCollectionsByID(ctx, collID)
-		refreshed, err = cache.GetCollectionInfo(ctx, dbName, "", collID)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	schema, err = refreshed.GetWriteSchema(ctx)
-	return refreshed, schema, err
+	return colInfo, schema, err
 }
 
 // An ambiguous or unrelated failure takes precedence over a routing refusal.
@@ -163,66 +152,21 @@ func splitRejections(msgs []message.MutableMessage, resp types.AppendResponses) 
 	return refused, nil
 }
 
-var (
-	splitWriteRetryBaseDelay          = 50 * time.Millisecond
-	splitWriteRetryMaxDelay           = 500 * time.Millisecond
-	splitWriteRetryMaxStalledAttempts = 60
-	splitWriteRetryMaxTotalAttempts   = 120
-)
-
 type splitRouteRetry struct {
-	knownUpdateTS   uint64
-	attempts        int
-	stalledAttempts int
-	hasLastTS       bool
-	lastUpdateTS    uint64
+	inner metacache.SplitRefusalRetry
 }
 
 func newSplitRouteRetry(knownUpdateTS uint64) splitRouteRetry {
-	return splitRouteRetry{knownUpdateTS: knownUpdateTS}
+	return splitRouteRetry{inner: metacache.NewSplitRefusalRetry(knownUpdateTS)}
 }
 
 func (r *splitRouteRetry) refresh(ctx context.Context, cache Cache, collectionID int64) (*collectionInfo, error) {
-	if r.attempts >= splitWriteRetryMaxTotalAttempts {
-		return nil, merr.WrapErrServiceNotReadyMsg("collection %d shard split routing retry limit (%d) exceeded", collectionID, r.attempts)
-	}
-	info, err := refreshSplitRoute(ctx, cache, collectionID, r.attempts, r.knownUpdateTS)
-	if err != nil {
-		return nil, err
-	}
-	r.attempts++
-	r.knownUpdateTS = info.UpdateTimestamp
-	if r.hasLastTS && info.UpdateTimestamp == r.lastUpdateTS {
-		r.stalledAttempts++
-		if r.stalledAttempts >= splitWriteRetryMaxStalledAttempts {
-			return nil, merr.WrapErrServiceNotReadyMsg("collection %d shard split routing did not advance after %d retries", collectionID, r.stalledAttempts)
-		}
-	} else {
-		r.hasLastTS = true
-		r.lastUpdateTS = info.UpdateTimestamp
-		r.stalledAttempts = 0
-	}
-	return info, nil
+	return r.inner.RefreshCollection(ctx, cache, "", collectionID)
 }
 
 func refreshSplitRoute(ctx context.Context, cache Cache, collectionID int64, attempt int, knownTS uint64) (*collectionInfo, error) {
-	delay := min(splitWriteRetryMaxDelay, splitWriteRetryBaseDelay<<min(attempt, 4))
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-timer.C:
+	if err := metacache.WaitSplitRefusalBackoff(ctx, attempt); err != nil {
+		return nil, err
 	}
-	if knownTS != 0 {
-		cached, err := cache.GetCollectionInfo(ctx, "", "", collectionID)
-		if err != nil {
-			return nil, err
-		}
-		if cached.UpdateTimestamp > knownTS {
-			return cached, nil
-		}
-	}
-	cache.RemoveCollectionsByID(ctx, collectionID)
-	return cache.GetCollectionInfo(ctx, "", "", collectionID)
+	return metacache.RefreshCollectionOnce(ctx, cache, "", collectionID, knownTS)
 }

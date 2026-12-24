@@ -113,7 +113,7 @@ func (t *HighlightTask) Execute(ctx context.Context) error {
 		return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
 	}
 	result := &querypb.GetHighlightResponse{Status: merr.Success()}
-	refreshed := false
+	splitRetry := metacache.NewImmediateSplitRefusalRetry(info.UpdateTimestamp)
 	for _, task := range t.GetTasks() {
 		texts := make([][]byte, len(task.GetTexts()))
 		for i, text := range task.GetTexts() {
@@ -131,10 +131,8 @@ func (t *HighlightTask) Execute(ctx context.Context) error {
 			}},
 		}
 		response, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, req)
-		if !refreshed && metacache.IsSplitRefusalError(err) {
-			refreshed = true
-			t.GetMetaCache().RemoveCollectionsByID(ctx, t.collectionID)
-			info, err = t.GetMetaCache().GetCollectionInfo(ctx, t.dbName, "", t.collectionID)
+		for metacache.IsSplitRefusalError(err) {
+			info, err = splitRetry.RefreshCollection(ctx, t.GetMetaCache(), t.dbName, t.collectionID)
 			if err != nil {
 				return err
 			}
