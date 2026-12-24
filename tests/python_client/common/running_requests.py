@@ -19,8 +19,10 @@ import pytest
 import requests
 from common.external_table_common import build_external_source, build_external_spec, upload_parquet
 from common.external_table_fixtures import minio_env as minio_env
+from minio.error import S3Error
 from pymilvus import DataType, Function, FunctionType, MilvusClient, MilvusException
 from pymilvus.client.types import IndexState
+from pymilvus.grpc_gen import common_pb2
 from utils.util_log import test_log
 
 DIM = 128
@@ -34,21 +36,49 @@ TOPK = 10
 _DATASET_FIXTURES = pytest.StashKey[dict]()
 
 
+class CleanupFailures:
+    """Keep unresolved names across fixture teardown and pytest reruns on one worker."""
+
+    pending = set()
+    before_item = pytest.StashKey[set]()
+
+    @classmethod
+    def register(cls, config):
+        plugins = config.pluginmanager
+        if not plugins.hasplugin("running-requests-cleanup"):
+            plugins.register(cls(), "running-requests-cleanup")
+
+    def pytest_sessionfinish(self, session):
+        # A retry may fail before the function fixture can restore parent finalizers.
+        # Config cleanup runs after xdist has sent the worker's final report.
+        active = session.config.stash.get(_DATASET_FIXTURES, {})
+        errors = []
+        for fixture, owner in reversed(list(active.items())):
+            try:
+                fixture.finish(owner)
+            except Exception as error:
+                errors.append(f"{fixture.argname} teardown failed: {type(error).__name__}")
+        if self.pending:
+            errors.append(f"Unresolved resources after teardown: {sorted(self.pending)}")
+            self.pending.clear()
+        if not errors:
+            return
+        if session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        session.config.hook.pytest_collectreport(
+            report=pytest.CollectReport(
+                nodeid="Running-request resource cleanup",
+                outcome="failed",
+                result=None,
+                longrepr="\n".join(errors),
+            )
+        )
+
+
 def track_dataset_fixture(request):
     """Keep only live dataset fixtures, in setup order, on the current worker."""
-    stash = request.config.stash
-    if _DATASET_FIXTURES not in stash:
-        active = stash[_DATASET_FIXTURES] = {}
-
-        def finish_pending():
-            # A retry can fail during setup before the function fixture runs.
-            with ExitStack() as cleanup:
-                for fixture, owner in active.items():
-                    cleanup.callback(fixture.finish, request=owner)
-
-        request.config.add_cleanup(finish_pending)
-
-    active = stash[_DATASET_FIXTURES]
+    CleanupFailures.register(request.config)
+    active = request.config.stash.setdefault(_DATASET_FIXTURES, {})
     fixture = request._fixturedef
     active[fixture] = request
     request.addfinalizer(lambda: active.pop(fixture, None))
@@ -83,12 +113,18 @@ class DatasetSetup:
 def cached_dataset(addfinalizer, build):
     """Reuse successful builds. Finish failed rollbacks before rebuilding the same key."""
     failed = {}
+    recovery_attempts = Counter()
 
     @cache
     def prepare(key):
         if key in failed:
+            # Share recovery across consumers and reruns. The fixture finalizer stays armed.
+            if failed[key].cleanup is not None and recovery_attempts[key] >= 2:
+                raise RuntimeError(f"Dataset rollback still unresolved for {key}")
+            recovery_attempts[key] += 1
             failed[key].close()
             del failed[key]
+            del recovery_attempts[key]
         setup = DatasetSetup(addfinalizer)
         try:
             return build(setup, key)
@@ -107,32 +143,27 @@ def cached_dataset(addfinalizer, build):
     return prepare
 
 
-def wait_for_created_resource(exists, *, uncertain, timeout=10):
+def wait_for_created_resource(exists, *, resource, uncertain, timeout):
     """Recheck after the final wait only when Create was not acknowledged."""
     if not uncertain:
         return exists(timeout)
-    deadline = monotonic() + 5
+    deadline = monotonic() + timeout
+    final_timeout = 0.5
     while True:
         remaining = deadline - monotonic()
         try:
-            if exists(max(0.5, remaining)):
+            if exists(max(final_timeout, remaining)):
                 return True
-        except (MilvusException, grpc.RpcError, OSError) as error:
+            final_timeout = 0.5
+        except (MilvusException, grpc.RpcError, TimeoutError, ConnectionError) as error:
+            if not _transient_cleanup_error(error, lookup=True):
+                raise
             if remaining <= 0:
-                raise
-            # PyMilvus may wrap a gRPC status in MilvusException.code.
-            code = getattr(error, "code", None)
-            if callable(code):
-                code = code()
-            if isinstance(error, MilvusException) and (error.is_input_error or code in (1100, 1400, 1401)):
-                raise
-            if isinstance(code, grpc.StatusCode) and code not in (
-                grpc.StatusCode.DEADLINE_EXCEEDED,
-                grpc.StatusCode.UNAVAILABLE,
-            ):
-                raise
+                raise RuntimeError(f"Create outcome unresolved for {resource}") from error
+            # A stalled lookup can consume the entire visibility window.
+            final_timeout = 5
         if remaining <= 0:
-            return False
+            raise RuntimeError(f"Create outcome unresolved for {resource}")
         sleep(min(0.5, max(0, deadline - monotonic())))
 
 
@@ -173,9 +204,31 @@ async def close_client_on_exit(client):
         await client.close()
 
 
-def _transient_cleanup_error(error):
-    if isinstance(error, MilvusException) and error.is_input_error:
-        return False
+def _transient_cleanup_error(error, *, lookup=False):
+    if isinstance(error, MilvusException):
+        if error.is_input_error:
+            return False
+        # PyMilvus wraps exhausted retries without the server flags. Its error
+        # handler resets __cause__, but the original status remains in __context__.
+        original = error.__context__
+        if (
+            isinstance(original, MilvusException)
+            and original.code == error.code
+            and isinstance(error.message, str)
+            and "] Retry timeout: " in error.message
+            and error.message.endswith(f", message={original.message}")
+        ):
+            error = original
+            if error.is_input_error:
+                return False
+        # PyMilvus also uses code 1 for generic client errors.
+        if error.code == 1:
+            return error.compatible_code == common_pb2.NotReadyServe and error.retriable
+        if error.code == 8:
+            return error.compatible_code == common_pb2.RateLimit and error.retriable
+        # Other retryable statuses apply only to the read-only visibility check.
+        if lookup and error.retriable:
+            return True
     code = getattr(error, "code", None)
     if callable(code):
         code = code()
@@ -187,24 +240,65 @@ def _transient_cleanup_error(error):
     )
 
 
-def drop_owned_resource(exists, drop, *, uncertain, timeout, lookup_timeout=10):
-    """A lost Drop response requires a fresh ownership check, never a blind Drop."""
-    try:
-        if wait_for_created_resource(exists, uncertain=uncertain, timeout=lookup_timeout):
+def ddl_once(app, method, name, timeout, **options):
+    # A replayed Create can outlive cleanup. A replayed Drop can hit a replacement.
+    # With a timeout, PyMilvus ignores retry_times. Bypass only the handler's retry decorator.
+    if method == "create_collection":
+        schema = options.pop("schema")
+        schema.verify()
+        options["fields"] = schema
+    handler = app._get_connection()
+    send = getattr(handler, method).__wrapped__
+    return send(handler, name, timeout=timeout, context=app._generate_call_context(), **options)
+
+
+def drop_owned_resource(exists, drop, *, resource, uncertain, timeout, lookup_timeout=10):
+    """Each new send requires a fresh ownership check, even after a lost response."""
+    CleanupFailures.pending.add(resource)
+    first_error = None
+    attempted = False
+    # Ownership lookup failures must not exhaust the Drop budget, or vice versa.
+    retried = Counter()
+    while True:
+        phase = "lookup"
+        try:
+            if not wait_for_created_resource(
+                exists,
+                resource=resource,
+                uncertain=uncertain,
+                timeout=5 if retried else (timeout if uncertain else lookup_timeout),
+            ):
+                break
             uncertain = False
-            drop(timeout)
-    except (TimeoutError, ConnectionError, MilvusException, grpc.RpcError) as error:
-        if not _transient_cleanup_error(error):
-            raise
-        # Keep the first cleanup error visible even when compensation succeeds.
-        with _report_cleanup_failure(error):
-            if wait_for_created_resource(exists, uncertain=uncertain, timeout=5):
-                drop(5)
+            if attempted:
+                sleep(0.5)
+                if not exists(5):
+                    break
+            phase = "drop"
+            attempted = True
+            drop(5 if retried else timeout)
+            break
+        except Exception as error:
+            # A failed ownership check must stop compensation and retain the original RPC failure.
+            if retried[phase] >= 2 or not _transient_cleanup_error(error, lookup=phase == "lookup"):
+                if first_error is not None:
+                    raise first_error from error
+                raise
+            if first_error is None:
+                first_error = error
+            retried[phase] += 1
+            sleep(0.1 * retried[phase])
+    CleanupFailures.pending.discard(resource)
+    if first_error is not None:
+        raise first_error
 
-        raise
 
+def _drop_owned_collection(
+    app, collection, owner, *, timeout, uncertain=False, setup=None, after_drop=None, object_key=None
+):
+    if setup is not None:
+        uncertain = not setup.created
 
-def _drop_owned_collection(app, collection, owner, *, timeout, uncertain=False, after_drop=None):
     def exists(timeout):
         try:
             info = app.describe_collection(collection, timeout=timeout)
@@ -214,6 +308,9 @@ def _drop_owned_collection(app, collection, owner, *, timeout, uncertain=False, 
             raise
         if info.get("description") != owner:
             raise RuntimeError(f"Refusing to drop collection {collection} without its test owner marker")
+        # Keep the confirmed Create across teardown retries even if Drop loses its reply.
+        if setup is not None and uncertain:
+            setup.created = True
         return True
 
     attempted = False
@@ -221,16 +318,21 @@ def _drop_owned_collection(app, collection, owner, *, timeout, uncertain=False, 
     def drop(seconds):
         nonlocal attempted
         attempted = True
-        app.drop_collection(collection, timeout=seconds)
+        ddl_once(app, "drop_collection", collection, seconds)
 
+    resource = f"{collection} (retained Parquet object {object_key})" if object_key else collection
     try:
-        drop_owned_resource(exists, drop, uncertain=uncertain, timeout=timeout)
+        drop_owned_resource(exists, drop, resource=resource, uncertain=uncertain, timeout=timeout)
     except Exception as error:
+        # A reconciled Drop still raises the original RPC error. Only external sources need further cleanup.
+        if setup is not None and after_drop is None and resource not in CleanupFailures.pending:
+            setup.cleanup = None
         # A lost Drop response still allows a separate absence check. A failed
         # ownership lookup alone must never authorize deleting the data source.
         if attempted and after_drop is not None:
             with _report_cleanup_failure(error):
                 after_drop()
+                CleanupFailures.pending.discard(resource)
         raise
     if after_drop is not None:
         after_drop()
@@ -251,7 +353,7 @@ def search_collection(
         _drop_owned_collection(app, collection, owner, timeout=drop_timeout, uncertain=not created)
 
     with cleanup_on_exit(cleanup):
-        app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
+        ddl_once(app, "create_collection", collection, schema=schema, consistency_level="Strong", timeout=120)
         created = True
         generator = np.random.default_rng(1113)
         for start in range(0, rows, 5000):
@@ -260,7 +362,7 @@ def search_collection(
             batch = [
                 {"id": start + offset, **dict(zip(fields, vectors))} for offset, vectors in enumerate(zip(*columns))
             ]
-            app.insert(collection, batch, timeout=60)
+            insert_checked_batch(app, collection, batch)
             if on_insert is not None:
                 on_insert(batch)
         app.flush(collection, timeout=120)
@@ -277,7 +379,9 @@ def search_collection(
             consistency_level="Strong",
             timeout=30,
         )
-        assert visible == [{"count(*)": rows}], (collection, visible)
+        assert isinstance(visible, list) and len(visible) == 1, (collection, visible)
+        assert set(visible[0]) == {"count(*)"}, (collection, visible)
+        assert sdk_int64(visible[0]["count(*)"]) == rows, (collection, visible)
         yield generator.random((NQ, DIM), dtype=np.float32)
 
 
@@ -370,6 +474,7 @@ def assert_sdk_snapshots(rows, started, *, previous=(), owners=None):
     # List includes all earlier tasks because progress is checked on each poll.
     if owners is None:
         owners = {}
+    assert isinstance(rows, list), rows
     for row in previous:
         check_task_owners(owners, row.proxy_id, row.request_id, row.task_ids)
     for row in rows:
@@ -389,7 +494,6 @@ def validate_management_records(result, started, *, expected_owners=()):
     assert result.complete is True and isinstance(nodes, list) and nodes, result
     node_ids = {answered_node_id(node) for node in nodes}
     assert len(node_ids) == len(nodes) and set(expected_owners) <= node_ids, result
-    assert isinstance(result.requests, list), result
     seen = set()
     for row in result.requests:
         assert_request_owner(row.request_id, row.proxy_id)
@@ -467,6 +571,19 @@ def checked_live_requests(matches, collection, request_type, expected, db_name, 
     return current
 
 
+def require_in_flight(message, *calls, rest=False):
+    """Surface completed RPC errors before reporting a missed overlap."""
+    completed = False
+    for call in calls:
+        if call.done():
+            result = call.result()
+            if rest:
+                assert type(result["code"]) is int and result["code"] == 0, (result["code"], result.get("message"))
+            completed = True
+    if completed:
+        pytest.fail(message)
+
+
 def wait_for_requests(operator, collection, calls, request_type="Search", *, expected, expected_user, db_name=None):
     """Check (trace ID, NQ, TopK) by expression even when only some calls are visible."""
     assert calls.keys() == expected.keys()
@@ -474,12 +591,9 @@ def wait_for_requests(operator, collection, calls, request_type="Search", *, exp
     deadline = monotonic() + 30
     while monotonic() < deadline:
         matches = management_records(operator, collection_name=collection, db_name=db_name)
-        live = checked_live_requests(matches, collection, request_type, expected, db_name, expected_user, live)
         # A call can finish while List is in flight, even when its snapshot still contains the row.
-        for call in calls.values():
-            if call.done():
-                call.result()
-                pytest.fail(f"{request_type} completed before List returned all expected requests")
+        require_in_flight(f"{request_type} completed before List returned all expected requests", *calls.values())
+        live = checked_live_requests(matches, collection, request_type, expected, db_name, expected_user, live)
         if len(live) == len(calls):
             return live
         sleep(0.02)
@@ -586,13 +700,29 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
     owner = uuid4().hex
     uploaded = False
     collection_attempted = False
+    create_rejected = False
 
     def cleanup_external():
+        nonlocal uploaded
+        CleanupFailures.pending.add(object_key)
         if not uploaded:
-            # DELETE of a missing key succeeds even if the timed-out PUT commits later.
-            sleep(5)
+            # DELETE also succeeds for a missing key. First reconcile the unacknowledged PUT.
+            deadline = monotonic() + 30
+            while True:
+                try:
+                    minio.stat_object(config["bucket"], object_key)
+                    uploaded = True
+                    break
+                except S3Error as error:
+                    if error.code != "NoSuchKey":
+                        raise
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError(f"Unresolved Parquet upload: {object_key}") from error
+                    sleep(min(0.5, remaining))
         if not collection_attempted:
             minio.remove_object(config["bucket"], object_key)
+            CleanupFailures.pending.discard(object_key)
             return
 
         def remove_source():
@@ -607,10 +737,21 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
                     f"External collection {collection} still exists; retained Parquet object {object_key}"
                 )
             minio.remove_object(config["bucket"], object_key)
+            CleanupFailures.pending.discard(object_key)
             setup.cleanup = None
 
+        if create_rejected:
+            remove_source()
+            return
+
         _drop_owned_collection(
-            app, collection, owner, timeout=60, uncertain=not setup.created, after_drop=remove_source
+            app,
+            collection,
+            owner,
+            timeout=60,
+            setup=setup,
+            after_drop=remove_source,
+            object_key=object_key,
         )
 
     with BytesIO() as data:
@@ -628,14 +769,22 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
     schema.add_field("id", DataType.INT64, external_field="id")
     schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=dim, external_field="embedding")
     collection_attempted = True
-    app.create_collection(collection, schema=schema, timeout=90)
+    try:
+        ddl_once(app, "create_collection", collection, schema=schema, timeout=90)
+    except MilvusException as error:
+        # A single quota or permission rejection rules out a late Create.
+        create_rejected = error.code in (102, 1401)
+        raise
+    except grpc.RpcError as error:
+        create_rejected = error.code() == grpc.StatusCode.PERMISSION_DENIED
+        raise
     setup.created = True
-    job = app.refresh_external_collection(collection, timeout=30)
-    assert job > 0, job
+    job = ddl_once(app, "refresh_external_collection", collection, timeout=30)
+    assert sdk_int64(job) > 0, job
     deadline = monotonic() + 180
     while monotonic() < deadline:
         progress = app.get_refresh_external_collection_progress(job, timeout=10)
-        assert (progress.job_id, progress.collection_name) == (job, collection), (
+        assert (sdk_int64(progress.job_id), progress.collection_name) == (job, collection), (
             progress.job_id,
             progress.collection_name,
         )
@@ -659,10 +808,11 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
 # Specialized schemas, StructArray fields, and indexes
 
 
-def _insert_schema_batch(app, collection, rows):
-    result = app.insert(collection, rows, timeout=60)
-    assert result["insert_count"] == len(rows), (
-        f"{collection} batch starting at ID {rows[0]['id']}: expected {len(rows)}, insert_count={result['insert_count']}"
+def insert_checked_batch(app, collection, rows):
+    # Keep the schema-mismatch retry after rejection, but never replay an ambiguous Insert.
+    result = ddl_once(app, "insert_rows", collection, timeout=60, entities=rows, partition_name="")
+    assert sdk_int64(result.insert_count) == len(rows), (
+        f"{collection} batch starting at ID {rows[0]['id']}: expected {len(rows)}, insert_count={result.insert_count}"
     )
 
 
@@ -674,8 +824,8 @@ def prepare_running_request_schema_collection(setup, app, variant):
     schema.add_field("vector", DataType.FLOAT_VECTOR, dim=128)
     if variant == "nullable":
         schema.add_field("extra", DataType.INT64, nullable=True)
-    setup.cleanup = lambda: _drop_owned_collection(app, collection, owner, timeout=60, uncertain=not setup.created)
-    app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=60)
+    setup.cleanup = lambda: _drop_owned_collection(app, collection, owner, timeout=60, setup=setup)
+    ddl_once(app, "create_collection", collection, schema=schema, consistency_level="Strong", timeout=60)
     setup.created = True
     vectors = np.random.default_rng(1315).random((32_000, 128), dtype=np.float32)
     for start in range(0, len(vectors), 1000):
@@ -683,7 +833,7 @@ def prepare_running_request_schema_collection(setup, app, variant):
         if variant == "nullable":
             for row in rows:
                 row["extra"] = None if row["id"] % 2 == 0 else row["id"]
-        _insert_schema_batch(app, collection, rows)
+        insert_checked_batch(app, collection, rows)
     app.flush(collection, timeout=120)
     return collection, vectors
 
@@ -713,8 +863,8 @@ def prepare_running_request_struct_collection(request, app):
     struct.add_field("embedding", DataType.FLOAT_VECTOR, dim=STRUCT_DIM)
     schema.add_field("chunks", DataType.ARRAY, element_type=DataType.STRUCT, struct_schema=struct, max_capacity=2)
     setup = DatasetSetup(request.addfinalizer)
-    setup.cleanup = lambda: _drop_owned_collection(app, collection, owner, timeout=60, uncertain=not setup.created)
-    app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=90)
+    setup.cleanup = lambda: _drop_owned_collection(app, collection, owner, timeout=60, setup=setup)
+    ddl_once(app, "create_collection", collection, schema=schema, consistency_level="Strong", timeout=90)
     setup.created = True
     embeddings = np.random.default_rng(1313).random((STRUCT_ROWS, 2, STRUCT_DIM)).astype(np.float32)
     for start in range(0, STRUCT_ROWS, 1000):
@@ -726,7 +876,7 @@ def prepare_running_request_struct_collection(request, app):
             # The REST control reads IDs 0 through 2. Make MATCH_ANY depend on opposite chunks for IDs 0 and 2.
             rows[0]["chunks"][1]["value"] = 1
             rows[2]["chunks"][0]["value"] = 1
-        _insert_schema_batch(app, collection, rows)
+        insert_checked_batch(app, collection, rows)
     app.flush(collection, timeout=120)
     indexes = app.prepare_index_params()
     indexes.add_index(
@@ -801,7 +951,7 @@ def indexed_search(request, indexed_searches):
 def assert_indexed_segments(app, collection, index_type, *, row_count):
     # PyMilvus fills segment.collection_name from the request. Compare server IDs instead.
     info = app.describe_collection(collection, timeout=10)
-    assert info["collection_name"] == collection and info["collection_id"] > 0, collection
+    assert info["collection_name"] == collection and sdk_int64(info["collection_id"]) > 0, collection
     # MilvusClient.list_indexes strips indexID. Use the same connection and database context.
     indexes = app._get_connection().list_indexes(collection, context=app._generate_call_context(), timeout=10)
     (index,) = [item for item in indexes if item.field_name == "vector"]
@@ -811,13 +961,13 @@ def assert_indexed_segments(app, collection, index_type, *, row_count):
     assert index.total_rows == index.indexed_rows == row_count and index.pending_index_rows == 0, index
     segments = app.list_loaded_segments(collection, timeout=10)
     # QueryView exposes only the first index, which can be the implicit primary key index.
-    (primary,) = [field for field in info["fields"] if field.get("is_primary")]
+    (primary,) = [field for field in info["fields"] if field.get("is_primary") is True]
     for segment in segments:
-        assert segment.collection_id == info["collection_id"] and segment.state_name == "Sealed", segment
-        if segment.index_id != index.indexID:
-            assert (segment.index_id, segment.index_name) == (-primary["field_id"], "STL_SORT"), segment
-    assert len({segment.segment_id for segment in segments}) == len(segments), segments
-    assert sum(segment.num_rows for segment in segments) == row_count, (collection, row_count, segments)
+        assert sdk_int64(segment.collection_id) == info["collection_id"] and segment.state_name == "Sealed", segment
+        if sdk_int64(segment.index_id) != index.indexID:
+            assert (segment.index_id, segment.index_name) == (-sdk_int64(primary["field_id"]), "STL_SORT"), segment
+    assert len({sdk_int64(segment.segment_id) for segment in segments}) == len(segments), segments
+    assert sum(sdk_int64(segment.num_rows) for segment in segments) == row_count, (collection, row_count, segments)
 
 
 def prepare_indexed_search(path, setup, target, operator):
@@ -859,14 +1009,14 @@ def prepare_indexed_search(path, setup, target, operator):
                 return ["request cancellation" if i % 2 else "request cancellation search" for i in range(count)]
             return [{0: 1.0, int(i): float(rng.random())} for i in rng.integers(1, 64, count)]
 
-    setup.cleanup = lambda: _drop_owned_collection(target, collection, owner, timeout=30, uncertain=not setup.created)
-    target.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
+    setup.cleanup = lambda: _drop_owned_collection(target, collection, owner, timeout=30, setup=setup)
+    ddl_once(target, "create_collection", collection, schema=schema, consistency_level="Strong", timeout=120)
     setup.created = True
     input_field = "text" if path == "bm25" else "vector"
     for first in range(0, row_count, 5000):
         data = samples(min(5000, row_count - first))
         rows = [{"id": first + i, input_field: value} for i, value in enumerate(data)]
-        _insert_schema_batch(target, collection, rows)
+        insert_checked_batch(target, collection, rows)
     target.flush(collection, timeout=120)
     indexes = target.prepare_index_params()
     indexes.add_index("vector", index_type=index, metric_type=metric, params={"nlist": 64} if path == "ivf" else {})

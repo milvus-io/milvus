@@ -4,15 +4,15 @@ import json
 import logging
 import os
 import re
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from pathlib import Path
 from time import monotonic, sleep, time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-import grpc
 import numpy as np
 import pytest
 import requests
@@ -77,9 +77,12 @@ def running_requests_rest_client(endpoint, token):
             auth=lambda request: request,
             allow_redirects=False,
         )
-        # The proxy can time out before the client. Let cleanup recheck ownership before retrying Drop.
-        if response.status_code == 408 and path in ("collections/describe", "collections/drop"):
-            raise requests.Timeout(f"{path} returned HTTP 408", response=response)
+        # Let cleanup recheck ownership before retrying a potentially committed Drop.
+        if path in ("collections/describe", "collections/drop"):
+            if response.status_code == 408:
+                raise requests.Timeout(f"{path} returned HTTP 408", response=response)
+            if response.status_code in (502, 503, 504):
+                response.raise_for_status()
         assert response.status_code == 200, (path, response.status_code, response.text)
         body = response.json()
         assert isinstance(body, dict) and type(body.get("code")) is int, (path, body)
@@ -124,9 +127,9 @@ def running_requests_rest_client(endpoint, token):
                 ):
                     assert isinstance(row.get(field), str), (path, field, row)
                 assert type(row.get("cancellable")) is bool, (path, row)
-                for field in ("nq", "topk", "startTimeMs", "queuedMs", "elapsedMs"):
+                for field in ("nq", "topk", "queuedMs", "elapsedMs"):
                     assert type(row.get(field)) is int and row[field] >= 0, (path, field, row)
-                assert row["startTimeMs"] > 0, (path, row)
+                assert type(row.get("startTimeMs")) is int and row["startTimeMs"] > 0, (path, row)
                 check_queue_time(row["queuedMs"], row["elapsedMs"], started)
                 check_request_id(row["requestId"], row["proxyId"])
                 assert row["proxyId"] in node_ids, (path, row)
@@ -204,6 +207,34 @@ def search_summary(outcome):
     }
 
 
+@contextmanager
+def running_search(search, *args, **kwargs):
+    # Shutdown already waits for the request. Preserve late failures alongside List/Cancel errors.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(search, *args, **kwargs)
+        try:
+            yield call
+        except BaseException as original:
+            if not call.cancelled():
+                error = call.exception()
+                if error is not None and error is not original:
+                    original.add_note(f"Concurrent Search: {type(error).__name__}: {str(error)[:256]}")
+                elif error is None:
+                    reply = call.result()
+                    if (
+                        isinstance(reply, dict)
+                        and "code" in reply
+                        and (type(reply["code"]) is not int or reply["code"] != 0)
+                    ):
+                        original.add_note(f"Concurrent Search: {search_summary(reply)}")
+            raise
+
+
+def require_pending_search(call, message):
+    if call.done():
+        pytest.fail(f"{message}: {search_summary(call.result())}")
+
+
 def explicit_user(token):
     # Opaque keys do not tell us the caller's username.
     user, _, password = (token or "").partition(":")
@@ -235,7 +266,11 @@ def expected_request_user(running_requests_connection):
     return explicit_user(token)
 
 
-def live_search_row(rows):
+def live_search_row(rows, call=None):
+    if not rows and call is not None:
+        # Unregistration can precede delivery of the original RPC failure.
+        # This snapshot is mandatory, even if the response turns out to be successful.
+        require_pending_search(call, "Search completed before the next snapshot")
     assert rows, "Test requires the observed Search to remain visible until Cancel"
     assert len(rows) == 1, ("Unexpected extra requests in the private collection", rows)
     return rows[0]
@@ -251,7 +286,6 @@ def check_search_identity(row, collection, node_id, expr, trace_id, expected_use
     else:
         assert row["user"] == expected_user, row
     assert row["traceId"] == trace_id, row
-    assert re.fullmatch(r"[0-9a-f]{32}", row["traceId"]), row
     assert row["type"] == "Search" and row["expr"] == expr, row
     assert row["collectionName"] == collection and row["dbName"] == "default", row
     assert row["proxyId"] == node_id and row["cancellable"] is True, row
@@ -305,10 +339,18 @@ def rest_workload_slot(directory):
         pytest.fail("Timed out waiting for the REST running-request workload slot")
 
 
+class CollectionLimitExceeded(AssertionError):
+    """The server rejected this collection before creating it."""
+
+
 class RestWorkload:
     """One private collection per pytest run, including local xdist workers."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, failfast_module=None, config=None):
+        self.failfast_module = failfast_module
+        self.config = config
+        self.in_use = False
+        self.stopping = directory / "running-requests.stopping"
         self.directory = directory
         self.state = directory / "running-requests.json"
         self.data = None
@@ -326,15 +368,39 @@ class RestWorkload:
             return
         state = json.loads(self.state.read_text())
         try:
-            drop_rest_collection(rest, state["collection"], state["owner"], uncertain=not state["ready"])
+            drop_rest_collection(
+                rest,
+                state["collection"],
+                state["owner"],
+                uncertain=not (state["ready"] or state.get("recovery") in ("dropping", "dropped", "quota_exceeded")),
+                phase=state.get("recovery"),
+            )
         except Exception:
             self.state.replace(self.state.with_suffix(".failed"))
             raise
         self.state.unlink()
 
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_logreport(self, report):
+        # With -x, xdist can terminate workers during sessionfinish. Drain this
+        # module's workload before forwarding a final failure (never a rerun).
+        if not report.failed or report.nodeid.split("::", 1)[0] != self.failfast_module:
+            return
+        try:
+            self.stopping.touch()
+            # Without rerunfailures, call reports precede fixture teardown.
+            with nullcontext() if self.in_use else rest_workload_slot(self.directory):
+                if self.state.exists():
+                    option = self.config.getoption
+                    self.cleanup(running_requests_rest_client(option("--endpoint"), option("--token")))
+        except (Exception, pytest.fail.Exception):
+            report.sections.append(
+                ("REST running-request cleanup", str(pytest.ExceptionInfo.from_current().getrepr(style="short")))
+            )
+
     def pytest_sessionfinish(self, session):
-        # Fallback for -x, interrupted setup or a crashed peer. The last worker
-        # may never have run this fixture, so don't rely on its fixture cache.
+        # An item's teardown can precede its retry. Only the last session
+        # releasing its lease knows that no consumer can still use the table.
         with self.lease:
             flock(self.lease, LOCK_UN)
             try:
@@ -346,6 +412,8 @@ class RestWorkload:
                 try:
                     self.cleanup(running_requests_rest_client(option("--endpoint"), option("--token")))
                 except Exception:
+                    if session.exitstatus == pytest.ExitCode.OK:
+                        session.exitstatus = pytest.ExitCode.TESTS_FAILED
                     # xdist can discard sessionfinish exceptions. This worker may have no
                     # current test, so send a failure independent of any test item.
                     session.config.hook.pytest_collectreport(
@@ -365,40 +433,64 @@ def pytest_generate_tests(metafunc):
     plugins = config.pluginmanager
     if not plugins.hasplugin("running-requests-workload"):
         directory = Path(config.getoption("basetemp")).parent
-        plugins.register(RestWorkload(directory), "running-requests-workload")
+        module = metafunc.definition.nodeid.split("::", 1)[0] if config.getoption("maxfail") == 1 else None
+        plugins.register(RestWorkload(directory, failfast_module=module, config=config), "running-requests-workload")
 
 
 @pytest.fixture(scope="module")
-def rest_workload(request, tmp_path_factory, rest):
-    shared = request.config.pluginmanager.getplugin("running-requests-workload")
-    if shared is not None:
-        yield shared
-        shared.data = None
-        return
-    local = RestWorkload(tmp_path_factory.mktemp("running-requests"))
-    request.addfinalizer(local.lease.close)
-    request.addfinalizer(lambda: local.cleanup(rest))
-    yield local
+def rest_workload(request, tmp_path_factory):
+    plugins = request.config.pluginmanager
+    shared = plugins.getplugin("running-requests-workload")
+    if shared is None:
+        shared = RestWorkload(tmp_path_factory.mktemp("running-requests"))
+        plugins.register(shared, "running-requests-workload")
+    yield shared
+    shared.data = None
 
 
 @pytest.fixture
-def rest_search_workload(rest, request, single_proxy_id, rest_workload):
+def rest_search_workload(rest, single_proxy_id, rest_workload):
     shared = rest_workload
     with rest_workload_slot(shared.directory):
-        if shared.state.exists():
-            state = json.loads(shared.state.read_text())
-            if not state["ready"]:
-                pytest.fail("Shared REST collection setup was interrupted")
-        else:
+        if shared.stopping.exists():
+            pytest.skip("REST workload is shutting down after a final failure with -x")
+        state = json.loads(shared.state.read_text()) if shared.state.exists() else None
+        if state is not None and not state["ready"]:
+            if state.get("recovery") == "quota_exceeded":
+                pytest.fail("Shared REST collection creation rejected by the collection limit (102)")
+            if state.get("rebuilt"):
+                pytest.fail("Shared REST collection setup failed after recovery")
+            # Share one recovery and one interrupted recovery's resume across
+            # workers. Later items must not restart the entire timeout budget.
+            if state.get("recovery_attempts", 0) >= 2:
+                pytest.fail("Shared REST collection recovery exhausted")
+            state["recovery_attempts"] = state.get("recovery_attempts", 0) + 1
+            # Resume a dead worker's cleanup without treating a missing, unconfirmed Create as success.
+            phase = state.get("recovery")
+            if phase is None:
+                state["recovery"] = "checking"
+                state["check_until"] = monotonic() + 60
+            shared.save(state)
+
+            def mark_recovery_drop(status):
+                state["recovery"] = status
+                shared.save(state)
+
+            drop_rest_collection(
+                rest,
+                state["collection"],
+                state["owner"],
+                uncertain=phase not in ("dropping", "dropped"),
+                phase=phase,
+                create_deadline=state.get("check_until"),
+                mark_recovery_drop=mark_recovery_drop,
+            )
+        if state is None or not state["ready"]:
             state = {
+                "rebuilt": state is not None,
                 "collection": f"running_requests_{uuid4().hex}",
                 "owner": uuid4().hex,
                 "ready": False,
-                "remaining": [
-                    item.nodeid
-                    for item in request.session.items
-                    if item.path == request.node.path and "rest_search_workload" in item.fixturenames
-                ],
             }
             # Persist ownership before Create so even a lost response can be reconciled.
             shared.save(state)
@@ -406,70 +498,124 @@ def rest_search_workload(rest, request, single_proxy_id, rest_workload):
             # The previous worker died while holding the slot. Its Search may still be live.
             listed = successful(rest, "requests/running/list", {"collectionName": state["collection"]})
             assert single_node_id(listed) == single_proxy_id and not listed["requests"], listed
-        if shared.data is None:
-            shared.data = prepare_rest_search_workload(rest, single_proxy_id, state)
+        if shared.data is None or shared.data[0]["collectionName"] != state["collection"]:
+            shared.data = None
+            try:
+                shared.data = prepare_rest_search_workload(rest, single_proxy_id, state)
+            except CollectionLimitExceeded:
+                state["recovery"] = "quota_exceeded"
+                shared.save(state)
+                raise
         state.update(ready=True, active=True)
         shared.save(state)
+        shared.in_use = True
         try:
             yield shared.data
         finally:
-            state["active"] = False
-            state["remaining"].remove(request.node.nodeid)
-            if state["remaining"]:
+            shared.in_use = False
+            if shared.state.exists():
+                state["active"] = False
                 shared.save(state)
-            else:
-                shared.cleanup(rest)
 
 
-def drop_owned_resource(lookup, drop, *, uncertain, drop_timeout=10):
+def drop_owned_resource(
+    lookup, drop, *, resource, uncertain, drop_timeout, mark_recovery_drop=None, phase=None, create_deadline=None
+):
     """Recheck ownership before each Drop, including after a lost response."""
+    if uncertain and create_deadline is None:
+        create_deadline = monotonic() + drop_timeout
+    resumed_drop = phase == "dropping"
+    pending = resumed_drop
+    phase = "confirm" if phase == "dropped" else "lookup"
 
     def attempt(recheck=False):
-        nonlocal uncertain
-        deadline = monotonic() + (5 if uncertain or recheck else 10)
+        nonlocal uncertain, phase, pending
+        if phase != "confirm":
+            phase = "lookup"
+        deadline = create_deadline if uncertain else monotonic() + (5 if recheck else 10)
         while True:
             remaining = deadline - monotonic()
-            owned = lookup(max(0.5, remaining))
-            if owned is not None:
+            if lookup(max(5 if recheck else 0.5, remaining)):
                 break
-            if not uncertain or remaining <= 0:
+            if not uncertain:
                 return
+            if remaining <= 0:
+                raise RuntimeError(f"Create outcome unresolved for collection {resource}")
             sleep(min(0.5, max(0, deadline - monotonic())))
-        if not owned:
-            if uncertain:
-                return  # A failed Create can refer to a pre-existing resource.
-            raise RuntimeError("Refusing to drop a resource without its test owner marker")
         uncertain = False
-        drop(5 if recheck else drop_timeout)
+        if phase == "confirm":
+            raise RuntimeError(f"Collection {resource} still exists after acknowledged Drop")
+        if pending:
+            # A lost reply can precede the original Drop becoming visible.
+            sleep(0.5)
+            if not lookup(5):
+                return
+        if mark_recovery_drop is not None:
+            mark_recovery_drop("dropping")
+        pending = True
+        phase = "drop"
+        drop(5 if recheck or resumed_drop else drop_timeout)
+        if mark_recovery_drop is not None:
+            phase = "confirm"
+            mark_recovery_drop("dropped")
+            assert not lookup(10), "Previous REST collection was not confirmed absent"
 
-    try:
-        attempt()
-    except (
-        MilvusException,
-        grpc.RpcError,
-        requests.Timeout,
-        requests.ConnectionError,
-        requests.exceptions.ChunkedEncodingError,
-        TimeoutError,
-        ConnectionError,
-    ) as error:
-        if isinstance(error, MilvusException) and getattr(error, "is_input_error", False):
-            raise
-        if isinstance(error, (MilvusException, grpc.RpcError)):
-            code = getattr(error, "code", None)
-            if callable(code):
-                code = code()
-            # Milvus service unavailable and timeout, or the underlying gRPC status.
-            if code not in (2, 10001, grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
-                raise
+    def transient(error):
+        if isinstance(error, requests.HTTPError):
+            return error.response is not None and error.response.status_code in (502, 503, 504)
+        if isinstance(error, MilvusException):
+            code = error.code
+            # HTTP 1807 also wraps quota denials. Only retry the rate limiter's transient rejection.
+            if code == 1807:
+                return isinstance(error.message, str) and error.message.startswith(
+                    "request is rejected by limiter, error: request is rejected by grpc RateLimiter middleware, "
+                    "please retry later: rate limit exceeded[rate="
+                )
+            # REST omits the legacy status and retry flag. Only accept the exact readiness responses.
+            if code == 1:
+                return (
+                    isinstance(error.message, str)
+                    and re.fullmatch(
+                        r"(?:state code: (?:Initializing|Abnormal|StandBy|Stopping): )?service not ready", error.message
+                    )
+                    is not None
+                )
+            return code in (2, 10001)
+        return isinstance(
+            error,
+            (
+                requests.Timeout,
+                requests.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+                TimeoutError,
+                ConnectionError,
+            ),
+        )
+
+    # Bound recovery independently at lookup, Drop and confirmation.
+    retried = Counter()
+    first_error = None
+    while True:
         try:
-            attempt(recheck=True)
-        except Exception:
-            logging.exception("Failed to finish running-request cleanup after a transient error")
-        raise
+            attempt(recheck=bool(retried))
+            break
+        except Exception as error:
+            if not transient(error) or retried[phase] >= 2:
+                if first_error is not None and mark_recovery_drop is None:
+                    raise first_error from error
+                raise
+            if first_error is None:
+                first_error = error
+            retried[phase] += 1
+            logging.warning("Rechecking REST cleanup after transient %s failure for %s", phase, resource)
+            sleep(0.1 * retried[phase])
+    if first_error is not None and mark_recovery_drop is None:
+        raise first_error
 
 
-def drop_rest_collection(rest, collection, owner, *, uncertain):
+def drop_rest_collection(
+    rest, collection, owner, *, uncertain, mark_recovery_drop=None, phase=None, create_deadline=None
+):
     filters = {"collectionName": collection}
 
     def collection_call(action, timeout):
@@ -481,7 +627,7 @@ def drop_rest_collection(rest, collection, owner, *, uncertain):
     def owned_collection_exists(timeout):
         info = collection_call("describe", timeout)
         if info["code"] == 100:
-            return None
+            return False
         if info["data"].get("description") != owner:
             raise RuntimeError(f"Refusing to drop collection {collection} without its test owner marker")
         return True
@@ -489,8 +635,12 @@ def drop_rest_collection(rest, collection, owner, *, uncertain):
     drop_owned_resource(
         owned_collection_exists,
         lambda timeout: collection_call("drop", timeout),
+        resource=collection,
         uncertain=uncertain,
         drop_timeout=60,
+        mark_recovery_drop=mark_recovery_drop,
+        phase=phase,
+        create_deadline=create_deadline,
     )
 
 
@@ -517,8 +667,7 @@ def prepare_rest_search_workload(rest, node_id, state):
 
 def load_rest_collection(rest, filters, owner, inserted_vectors, batch_size):
     collection = filters["collectionName"]
-    successful(
-        rest,
+    reply = rest(
         "collections/create",
         {
             "collectionName": collection,
@@ -538,6 +687,9 @@ def load_rest_collection(rest, filters, owner, inserted_vectors, batch_size):
         },
         timeout=120,
     )
+    if reply["code"] == 102:
+        raise CollectionLimitExceeded(reply)
+    assert reply["code"] == 0, reply
     for start in range(0, len(inserted_vectors), batch_size):
         batch = inserted_vectors[start : start + batch_size]
         vectors = batch.tolist()
@@ -646,9 +798,8 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, expected_reque
         assert single_node_id(listed) == node_id
         return listed["requests"]
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        trace_id = uuid4().hex
-        call = pool.submit(search, vectors, trace_id)
+    trace_id = uuid4().hex
+    with running_search(search, vectors, trace_id) as call:
         deadline = monotonic() + 30
         while monotonic() < deadline:
             rows = records()
@@ -656,15 +807,14 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, expected_reque
                 row = live_search_row(rows)
                 check_search_identity(row, collection, node_id, expr, trace_id, expected_request_user)
                 break
-            if call.done():
-                pytest.fail(f"Search completed before List captured it: {search_summary(call.result())}")
+            require_pending_search(call, "Search completed before List captured it")
             sleep(0.01)
         else:
             pytest.fail("List did not capture REST Search")
-        assert not call.done(), "Search completed before Cancel"
+        require_pending_search(call, "Search completed before Cancel")
         canceled = successful(rest, "requests/running/cancel", {"requestIds": [row["requestId"]], "reason": reason})
         assert single_node_id(canceled) == node_id
-        (snapshot,) = canceled["canceled"]
+        snapshot = live_search_row(canceled["canceled"], call)
         check_live_snapshot(row, snapshot)
         assert canceled["notFound"] == canceled["undetermined"] == [], canceled
         outcome = call.result(timeout=95)
@@ -697,14 +847,13 @@ def test_rest_malformed_cancel_batch_preserves_live_request(
         assert single_node_id(listed) == node_id
         return listed["requests"]
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        call = pool.submit(
-            rest,
-            "entities/search",
-            {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
-            trace_id=trace_id,
-            timeout=90,
-        )
+    with running_search(
+        rest,
+        "entities/search",
+        {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+        trace_id=trace_id,
+        timeout=90,
+    ) as call:
         deadline = monotonic() + 30
         while monotonic() < deadline:
             rows = records()
@@ -713,26 +862,25 @@ def test_rest_malformed_cancel_batch_preserves_live_request(
                 check_search_identity(row, filters["collectionName"], node_id, expr, trace_id, expected_request_user)
                 request_id = row["requestId"]
                 break
-            if call.done():
-                pytest.fail(f"Search completed before List captured it: {search_summary(call.result())}")
+            require_pending_search(call, "Search completed before List captured it")
             sleep(0.01)
         else:
             pytest.fail("List did not capture REST Search")
 
         ids = [123, request_id] if invalid_first else [request_id, 123]
-        assert not call.done(), "Search completed before malformed batch Cancel"
+        require_pending_search(call, "Search completed before malformed batch Cancel")
         payload = {"requestIds": ids, "reason": f"malformed-{uuid4().hex}"}
         rejected = rest("requests/running/cancel", payload)
         assert_binding_error(rejected, "requestIds", payload)
-        still_running = live_search_row(records())
+        still_running = live_search_row(records(), call)
         check_live_snapshot(row, still_running)
-        assert not call.done(), "Search completed during malformed batch validation"
+        require_pending_search(call, "Search completed during malformed batch validation")
 
         reason = f"valid-cancel-{uuid4().hex}"
         canceled = successful(rest, "requests/running/cancel", {"requestIds": [request_id], "reason": reason})
         assert single_node_id(canceled) == node_id
-        assert [row["requestId"] for row in canceled["canceled"]] == [request_id], canceled
-        check_live_snapshot(still_running, canceled["canceled"][0])
+        snapshot = live_search_row(canceled["canceled"], call)
+        check_live_snapshot(still_running, snapshot)
         assert canceled["notFound"] == canceled["undetermined"] == [], canceled
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], search_summary(outcome)
@@ -772,16 +920,17 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
         assert single_node_id(listed) == node_id
         return listed["requests"]
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        submitted_ms = time() * 1000
-        submitted = monotonic()
-        call = pool.submit(
-            rest,
-            "entities/search",
-            {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
-            trace_id=trace_id,
-            timeout=90,
-        )
+    rejected_reason = f"wrong-user-{trace_id}"
+
+    submitted_ms = time() * 1000
+    submitted = monotonic()
+    with running_search(
+        rest,
+        "entities/search",
+        {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+        trace_id=trace_id,
+        timeout=90,
+    ) as call:
 
         def require_normal_completion():
             # A successful Search may still be in transit after unregistration.
@@ -790,8 +939,12 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
             assert not remaining, ("Search still registered", remaining)
             outcome = call.result(timeout=2)
             assert outcome["code"] == 0, search_summary(outcome)
-            assert outcome["topks"] == [TOPK] * len(vectors), search_summary(outcome)
-            assert len(outcome["data"]) == TOPK * len(vectors), search_summary(outcome)
+            topks = outcome["topks"]
+            assert isinstance(topks, list) and len(topks) == len(vectors), search_summary(outcome)
+            assert all(type(k) is int and k == TOPK for k in topks), search_summary(outcome)
+            assert isinstance(outcome["data"], list) and len(outcome["data"]) == TOPK * len(vectors), search_summary(
+                outcome
+            )
 
         deadline = monotonic() + 30
         first = None
@@ -853,17 +1006,18 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
         payload = {**filters, "minElapsedMs": 2**63}
         overflow = rest("requests/running/list", payload)
         assert_binding_error(overflow, "minElapsedMs", payload)
-        wrong_user = f"missing_{uuid4().hex}"
-        assert records(user=wrong_user) == []
-        rejected_reason = f"wrong-user-{trace_id}"
-        missed = successful(
-            rest,
-            "requests/running/cancel",
-            {"requestIds": [request_id], "user": wrong_user, "reason": rejected_reason},
-        )
-        assert single_node_id(missed) == node_id
-        assert missed["notFound"] == [request_id] and missed["canceled"] == missed["undetermined"] == [], missed
-        # The same request must survive the negative filters and the rejected Cancel.
+        # Only the authenticated RBAC suite controls the grants of non-root users.
+        if expected_request_user in ("", "root"):
+            wrong_user = f"missing_{uuid4().hex}"
+            assert records(user=wrong_user) == []
+            missed = successful(
+                rest,
+                "requests/running/cancel",
+                {"requestIds": [request_id], "user": wrong_user, "reason": rejected_reason},
+            )
+            assert single_node_id(missed) == node_id
+            assert missed["notFound"] == [request_id] and missed["canceled"] == missed["undetermined"] == [], missed
+        # The same request must survive the negative filters.
         last_begin = monotonic()
         still_running = records(user=first["user"], minElapsedMs=-1)
         last_end = monotonic()
@@ -885,7 +1039,7 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
         if result["notFound"] == [request_id] and result["canceled"] == result["undetermined"] == []:
             require_normal_completion()
             return False
-        (canceled,) = result["canceled"]
+        canceled = live_search_row(result["canceled"], call)
         check_snapshot(canceled, last, last_begin, last_end, cancel_begin, cancel_end)
         assert result["notFound"] == result["undetermined"] == []
         outcome = call.result(timeout=95)
@@ -908,14 +1062,13 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload, expect
         assert single_node_id(result) == node_id
         return result["requests"]
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        call = pool.submit(
-            rest,
-            "entities/search",
-            {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
-            trace_id=trace_id,
-            timeout=90,
-        )
+    with running_search(
+        rest,
+        "entities/search",
+        {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+        trace_id=trace_id,
+        timeout=90,
+    ) as call:
         deadline = monotonic() + 30
         while monotonic() < deadline:
             rows = records(filters)
@@ -924,8 +1077,7 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload, expect
                 check_search_identity(row, filters["collectionName"], node_id, expr, trace_id, expected_request_user)
                 request_id = row["requestId"]
                 break
-            if call.done():
-                pytest.fail(f"Search completed before List captured it: {search_summary(call.result())}")
+            require_pending_search(call, "Search completed before List captured it")
             sleep(0.02)
         else:
             pytest.fail("List did not capture the live Search")
@@ -935,10 +1087,10 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload, expect
             {"dbName": None, "user": None, "minElapsedMs": None},
         ):
             rows = records({**filters, **defaults})
-            current = live_search_row(rows)
+            current = live_search_row(rows, call)
             check_live_snapshot(row, current)
             row = current
-        assert not call.done(), "Search completed while applying optional List fields"
+        require_pending_search(call, "Search completed while applying optional List fields")
         canceled = successful(
             rest,
             "requests/running/cancel",
@@ -949,7 +1101,7 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload, expect
             },
         )
         assert single_node_id(canceled) == node_id
-        (snapshot,) = canceled["canceled"]
+        snapshot = live_search_row(canceled["canceled"], call)
         check_live_snapshot(row, snapshot)
         assert canceled["notFound"] == canceled["undetermined"] == [], canceled
         response = call.result(timeout=95)
@@ -984,34 +1136,32 @@ def test_rest_exact_running_id_and_task_id_wire_types(
         assert single_node_id(data) == node_id
         return data["requests"]
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        call = pool.submit(
-            rest,
-            "entities/search",
-            {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
-            trace_id=trace_id,
-            timeout=90,
-        )
+    with running_search(
+        rest,
+        "entities/search",
+        {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+        trace_id=trace_id,
+        timeout=90,
+    ) as call:
         deadline = monotonic() + 30
         snapshot = None
         while monotonic() < deadline:
             rows = records()
             if rows or snapshot is not None:
-                row = live_search_row(rows)
+                row = live_search_row(rows, call)
                 check_search_identity(
                     row, filters["collectionName"], node_id, expr, trace_id, expected_request_user, previous=snapshot
                 )
                 snapshot = row
                 if snapshot["state"] == "Running":
                     break
-            if call.done():
-                pytest.fail(f"Search completed before List observed a Running task: {search_summary(call.result())}")
+            require_pending_search(call, "Search completed before List observed a Running task")
             sleep(0.02)
         else:
             pytest.fail("List did not capture a Running Search with a task ID")
 
         request_id = snapshot["requestId"]
-        numeric = live_search_row(records(allow_int64=True))
+        numeric = live_search_row(records(allow_int64=True), call)
         check_live_snapshot(snapshot, numeric)
 
         assert any(int(value) > 2**53 for value in snapshot["taskIds"]), snapshot
@@ -1025,7 +1175,7 @@ def test_rest_exact_running_id_and_task_id_wire_types(
             assert type(sdk_node.node_id) is int and sdk_node.node_id == node_id, sdk_node
             assert sdk_node.unimplemented is False, sdk_node
             assert isinstance(sdk_result.requests, list), sdk_result
-            sdk_row = live_search_row(sdk_result.requests)
+            sdk_row = live_search_row(sdk_result.requests, call)
             check_request_id(sdk_row.request_id, sdk_row.proxy_id)
             assert isinstance(sdk_row.task_ids, list), sdk_row
             assert type(sdk_row.queued_ms) is int and sdk_row.queued_ms >= 0, sdk_row
@@ -1060,23 +1210,23 @@ def test_rest_exact_running_id_and_task_id_wire_types(
         nonmatching.discard(
             request_id
         )  # A request ID containing digits only in its varying fields may have no case variant.
-        assert not call.done(), "Search completed before wrong-ID Cancel"
+        require_pending_search(call, "Search completed before wrong-ID Cancel")
         missed = successful(
             rest, "requests/running/cancel", {"requestIds": sorted(nonmatching), "reason": f"wrong-id-{uuid4().hex}"}
         )
         assert single_node_id(missed) == node_id
         assert sorted(missed["notFound"]) == sorted(nonmatching), missed
         assert missed["canceled"] == missed["undetermined"] == [], missed
-        still_running = live_search_row(records())
+        still_running = live_search_row(records(), call)
         check_live_snapshot(sdk_snapshot, still_running)
-        assert not call.done(), "Search completed before exact-ID Cancel"
+        require_pending_search(call, "Search completed before exact-ID Cancel")
 
         # Cancel parses the int64 header independently of List. Preserve the exact IDs across both encodings.
         reply = rest("requests/running/cancel", {"requestIds": [request_id], "reason": reason}, allow_int64=True)
         assert reply["code"] == 0, reply
         result = reply["data"]
         assert single_node_id(result) == node_id
-        (canceled,) = result["canceled"]
+        canceled = live_search_row(result["canceled"], call)
         assert not result["notFound"] and not result["undetermined"], result
         check_live_snapshot(still_running, canceled)
         outcome = call.result(timeout=95)
