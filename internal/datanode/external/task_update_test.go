@@ -5173,14 +5173,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestIsRetryableSegmentManifestErr()
 	s.True(isRetryableSegmentManifestErr(context.Background(), merr.WrapErrStorage(rawNoSuchUploadErr, "commit manifest")))
 }
 
-func (s *RefreshExternalCollectionTaskSuite) setFastSegmentManifestRetry(sleep time.Duration) func() {
-	origSleep := segmentManifestRetrySleep
-	segmentManifestRetrySleep = sleep
-	return func() {
-		segmentManifestRetrySleep = origSleep
-	}
-}
-
 func (s *RefreshExternalCollectionTaskSuite) newFunctionRefreshTask(idBegin, idEnd int64) *RefreshExternalCollectionTask {
 	schema := &schemapb.CollectionSchema{
 		Version:      1,
@@ -5209,13 +5201,13 @@ func (s *RefreshExternalCollectionTaskSuite) newFunctionRefreshTask(idBegin, idE
 	task.columns = []string{"text_col"}
 	task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
 	task.nextAllocID = req.GetPreAllocatedSegmentIds().GetBegin()
+	task.segmentManifestRetrySleep = time.Millisecond
 	return task
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_RetriesFunctionSegmentWithFreshIDOnNoSuchUpload() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
-	task := s.newFunctionRefreshTask(3000, 3010)
+	const idBegin = int64(3000)
+	task := s.newFunctionRefreshTask(idBegin, idBegin+10)
 	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
 
 	// Run through the real ExecuteFunctionsForSegment and streamBatches path,
@@ -5240,7 +5232,13 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	}).Build()
 	defer mockOpen.UnPatch()
 
-	mockRun := mockey.Mock(embedding.RunAll).Return(nil).Build()
+	var runCalls atomic.Int32
+	mockRun := mockey.Mock(embedding.RunAll).To(func(
+		_ context.Context, _ *schemapb.CollectionSchema, _ *storage.InsertData, _ embedding.RunOptions,
+	) error {
+		runCalls.Add(1)
+		return nil
+	}).Build()
 	defer mockRun.UnPatch()
 	mockAcc := mockey.Mock(accumulateBM25Stats).Return(nil).Build()
 	defer mockAcc.UnPatch()
@@ -5316,24 +5314,27 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	s.Require().Len(seenInputBasePaths, 2)
 	s.Require().Len(writerBasePaths, 2)
 	s.Require().Len(createdWriters, 2)
+	initialSegID := idBegin
+	initialBinlogID := idBegin + 1
+	retrySegID := idBegin + 2
 	s.NotSame(createdWriters[0], createdWriters[1], "retry must allocate a fresh FFIPackedWriter")
-	s.Contains(writerBasePaths[0], "/3000")
-	s.Contains(writerBasePaths[1], "/3002")
+	s.Contains(writerBasePaths[0], fmt.Sprintf("/%d", initialSegID))
+	s.Contains(writerBasePaths[1], fmt.Sprintf("/%d", retrySegID))
+	s.Equal(int32(2), runCalls.Load(), "whole-segment rebuild on NoSuchUpload replays function execution")
 	s.Equal(int32(2), closeCalls.Load())
 	s.Equal(int32(2), destroyedCount.Load())
 	s.Equal([]string{writerBasePaths[1]}, statsBasePaths, "failed attempt must not publish BM25 stats")
 	s.Equal([]string{packed.MarshalManifestPath(writerBasePaths[1], 1)}, committedInputManifests, "failed attempt must not commit output manifest")
-	s.Equal(int64(3002), segs[0].GetID())
+	s.Equal(retrySegID, segs[0].GetID())
 	s.Equal(packed.MarshalManifestPath(writerBasePaths[1], 2), segs[0].GetManifestPath())
 	s.Equal(segs[0].GetManifestPath(), sampledManifest)
-	s.Equal(int64(3001), segs[0].GetBinlogs()[0].GetBinlogs()[0].GetLogID())
-	s.Equal(int64(3003), task.nextAllocID)
+	s.Equal(initialBinlogID, segs[0].GetBinlogs()[0].GetBinlogs()[0].GetLogID())
+	s.Equal(retrySegID+1, task.nextAllocID)
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_RetriesNonFunctionSegmentWithFreshID() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
-	task := s.newFunctionRefreshTask(4000, 4010)
+	const idBegin = int64(4000)
+	task := s.newFunctionRefreshTask(idBegin, idBegin+10)
 	task.req.Schema.Functions = nil
 	task.req.Schema.Fields = task.req.Schema.Fields[:1]
 	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 50, RowCount: 50}}
@@ -5358,15 +5359,13 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 	s.Require().NoError(err)
 	s.Require().Len(segs, 1)
 	s.Len(seenBasePaths, 2)
-	s.Contains(seenBasePaths[0], "/4000")
-	s.Contains(seenBasePaths[1], "/4002")
-	s.Equal(int64(4002), segs[0].GetID())
-	s.Equal(int64(4003), task.nextAllocID)
+	s.Contains(seenBasePaths[0], fmt.Sprintf("/%d", idBegin))
+	s.Contains(seenBasePaths[1], fmt.Sprintf("/%d", idBegin+2))
+	s.Equal(idBegin+2, segs[0].GetID())
+	s.Equal(idBegin+3, task.nextAllocID)
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_DoesNotRetryNonStorageErrors() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
 	cases := []struct {
 		name string
 		err  error
@@ -5411,8 +5410,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Does
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_RetryBudgetExhausted() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
 	task := s.newFunctionRefreshTask(3000, 3010)
 	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
 
@@ -5439,8 +5436,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Retr
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_PreAllocatedIDExhaustedStopsRetry() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
 	// Only 2 IDs pre-allocated (segmentID=5000, binlogLogID=5001): no spare ID for rebuild.
 	task := s.newFunctionRefreshTask(5000, 5002)
 	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
@@ -5465,12 +5460,11 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_PreA
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_ContextCanceledDuringRetryBackoff() {
-	defer s.setFastSegmentManifestRetry(5 * time.Second)()
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	task := s.newFunctionRefreshTask(6000, 6010)
+	task.segmentManifestRetrySleep = 5 * time.Second
 	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
 
 	var calls atomic.Int32
@@ -5495,8 +5489,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Cont
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_ConcurrentRetriesAllocateUniqueIDs() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
 	task := s.newFunctionRefreshTask(8000, 8020)
 	task.req.TargetRowsPerSegment = 100
 	fragments := []packed.Fragment{
@@ -5538,9 +5530,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Conc
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_PermanentFailureCancelsSiblingRetry() {
-	defer s.setFastSegmentManifestRetry(5 * time.Second)()
-
 	task := s.newFunctionRefreshTask(9000, 9020)
+	task.segmentManifestRetrySleep = 5 * time.Second
 	task.req.TargetRowsPerSegment = 100
 	// Put trans.parquet first so Await encounters its context.Canceled before
 	// perm.parquet's terminal error, exercising cancellation replacement.
@@ -5551,6 +5542,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Perm
 
 	transientEntered := make(chan struct{})
 	var transientCalls atomic.Int32
+	var waitTimedOut atomic.Bool
 	mockExec := mockey.Mock(ExecuteFunctionsForSegment).To(func(
 		_ context.Context, _ *schemapb.CollectionSchema, frags []packed.Fragment, _ string,
 		_ *indexpb.StorageConfig, _ int64, _ int64, _ string, _ string,
@@ -5561,7 +5553,11 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Perm
 			}
 			return "", merr.Wrap(packed.NewNoSuchUploadErrorForTest("ERROR: AwsErrorNoSuchUpload"), "close output writer")
 		}
-		<-transientEntered
+		select {
+		case <-transientEntered:
+		case <-time.After(5 * time.Second):
+			waitTimedOut.Store(true)
+		}
 		return "", merr.Wrap(packed.ErrLoonPermanent, "access denied")
 	}).Build()
 	defer mockExec.UnPatch()
@@ -5572,14 +5568,13 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Perm
 	s.Error(err)
 	s.ErrorIs(err, packed.ErrLoonPermanent, "must surface the real terminal failure rather than sibling context.Canceled")
 	s.Nil(segs)
+	s.False(waitTimedOut.Load(), "sibling must observe transient worker start without timing out")
 	s.Less(elapsed, 2*time.Second, "sibling retry backoff must abort immediately after terminal failure")
 	s.Equal(int32(1), transientCalls.Load(), "sibling must not start a retry after phase cancellation")
 	s.Equal(int64(9004), task.nextAllocID, "canceled sibling must not allocate a fresh segment ID")
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_RetryPreservesIndependentTimeoutAttribution() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
 	task := s.newFunctionRefreshTask(9500, 9510)
 	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
 
@@ -5691,8 +5686,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestExecuteFunctionsForSegment_Stre
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_SiblingFailureDoesNotInterruptInFlightWriter() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
 	task := s.newFunctionRefreshTask(9600, 9620)
 	task.req.TargetRowsPerSegment = 100
 	fragments := []packed.Fragment{
@@ -5809,8 +5802,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Sibl
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_SubmittedUnstartedWorkerExitsOnPhaseCancel() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
 	task := s.newFunctionRefreshTask(9700, 9720)
 	task.req.TargetRowsPerSegment = 100
 	fragments := []packed.Fragment{
@@ -5901,8 +5892,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Subm
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_ContextCanceledAtCallbackEntry() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
 	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
 
 	s.Run("canceled at attempt 1 callback entry", func() {
@@ -5987,8 +5976,6 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateSegmentManifestWithRetry_
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_DoesNotRetryFunctionUploadOnGenericTransient503() {
-	defer s.setFastSegmentManifestRetry(time.Millisecond)()
-
 	fragments := []packed.Fragment{{FilePath: "s3://bucket/data/a.parquet", StartRow: 0, EndRow: 100, RowCount: 100}}
 	service503Err := merr.Wrapf(packed.ErrLoonTransient, "FFI operation failed (code=110): ERROR: StorageTransientService 503")
 

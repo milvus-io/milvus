@@ -345,6 +345,10 @@ func streamBatches(
 		// milvus-storage's loon_writer_destroy does not call Abort() on
 		// SDK/GCS multipart streams, so skipping Close() mid-upload could
 		// leave un-aborted multipart parts invisible to object GC.
+		// Mid-stream errors from reader.Next(), embedding.RunAll(ctx, ...),
+		// or writeOutputBatch after writeStarted still exit without Close(),
+		// matching pre-existing behavior until milvus-storage adds native
+		// AbortMultipartUpload cleanup on S3CustomOutputStream error/destroy.
 		if !writeStarted {
 			if err := ensureContext(ctx); err != nil {
 				return totalRows, err

@@ -74,9 +74,11 @@ const (
 	// when rebuilding a segment after a transient storage failure (e.g.
 	// AwsErrorNoSuchUpload after an ambiguous S3 CompleteMultipartUpload).
 	segmentManifestRetryAttempts uint = 3
-)
 
-var segmentManifestRetrySleep = 500 * time.Millisecond
+	// defaultSegmentManifestRetrySleep is the initial backoff between segment
+	// rebuild retries unless overridden on a task instance in tests.
+	defaultSegmentManifestRetrySleep = 500 * time.Millisecond
+)
 
 type manifestBuildResult struct {
 	segmentID    int64
@@ -152,6 +154,9 @@ type RefreshExternalCollectionTask struct {
 	// Pre-allocated segment IDs
 	preallocatedIDRange *datapb.IDRange // pre-allocated segment ID range (begin, end)
 	nextAllocID         int64           // next available segment ID from pre-allocated range
+
+	// Optional per-task retry backoff override (defaults to defaultSegmentManifestRetrySleep).
+	segmentManifestRetrySleep time.Duration
 }
 
 // NewRefreshExternalCollectionTask creates a new refresh-external-collection task.
@@ -1431,6 +1436,10 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 			}
 			continue
 		}
+		// Retried segments intentionally keep their Phase-1 binlogLogID instead
+		// of allocating a fresh pair: buildFakeBinlogs only requires a unique
+		// synthetic LogID from preallocatedIDRange and has no path or adjacency
+		// invariant coupling binlogLogID to segmentID+1.
 		works[i].segmentID = res.segmentID
 		manifestPaths[i] = res.manifestPath
 	}
@@ -1616,6 +1625,10 @@ func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
 	var manifestPath string
 	var attempt uint
 	var lastTransientErr error
+	retrySleep := t.segmentManifestRetrySleep
+	if retrySleep <= 0 {
+		retrySleep = defaultSegmentManifestRetrySleep
+	}
 	err := retry.Do(retryCtx, func() error {
 		attempt++
 		if err := ensureContext(retryCtx); err != nil {
@@ -1657,7 +1670,7 @@ func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
 		return wrapped
 	},
 		retry.Attempts(segmentManifestRetryAttempts),
-		retry.Sleep(segmentManifestRetrySleep),
+		retry.Sleep(retrySleep),
 		retry.RetryErr(func(err error) bool {
 			return isRetryableSegmentManifestErr(retryCtx, err)
 		}),
