@@ -200,7 +200,7 @@ func TestRRRunningRelease(t *testing.T) {
 
 func TestRRCheckpointCollision(t *testing.T) {
 	path := t.TempDir() + "/receipt"
-	require.NoError(t, os.Mkdir(path, 0700))
+	require.NoError(t, os.Mkdir(path, 0o700))
 	event := t12Event{RequestID: "1-ab-1", TaskID: 1}
 	published, err := writeT12Event(path, event)
 	require.Error(t, err)

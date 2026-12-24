@@ -18,7 +18,6 @@ package reqregistry
 
 import (
 	"context"
-
 	"os"
 	"time"
 
