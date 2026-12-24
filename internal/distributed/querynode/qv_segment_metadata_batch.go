@@ -60,12 +60,11 @@ func (p *lazyQueryViewLoadMetadataProvider) GetQueryViewSegmentLoadInfo(ctx cont
 	if err := merr.Error(result.GetStatus()); err != nil {
 		return qnview.SegmentLoadInfoSnapshot{}, err
 	}
-	info := result.GetLoadInfo()
-	if info == nil || info.GetSegmentID() != segmentID || info.GetCollectionID() != collectionID {
-		return qnview.SegmentLoadInfoSnapshot{}, merr.WrapErrServiceInternalMsg("mismatched metadata snapshot for segment %d", segmentID)
-	}
 	snapshot := qnview.SegmentLoadInfoSnapshot{
-		CollectionID: collectionID, SegmentID: segmentID, LoadInfo: info, ManifestIndexes: result.GetManifestIndexes(),
+		CollectionID: collectionID, SegmentID: segmentID, LoadInfo: result.GetLoadInfo(), ManifestIndexes: result.GetManifestIndexes(),
+	}
+	if err := snapshot.ValidateIdentity(collectionID, segmentID); err != nil {
+		return qnview.SegmentLoadInfoSnapshot{}, err
 	}
 	if snapshot.ManifestIndexes != nil {
 		snapshot.LiveIndexIDs = b.liveIndexIDs

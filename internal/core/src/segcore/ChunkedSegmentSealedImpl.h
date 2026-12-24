@@ -249,9 +249,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     ~ChunkedSegmentSealedImpl() override;
 
-    // A read-only segment facade retaining the current column/index state.
-    // The caller must retain the source segment until this facade is released:
-    // deletes still use its shared record and PK lookup callback.
+    // The new fork retains its own references to the current columns and indexes.
+    // An intermediate fork may be released after this call. The original base
+    // must outlive every fork because the shared delete record's PK lookup
+    // callback captures the base.
     std::unique_ptr<ChunkedSegmentSealedImpl>
     PinReadState() const;
 

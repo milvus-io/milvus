@@ -183,6 +183,7 @@ func (p *ComponentParam) init(bt *BaseTable) {
 		Version:      "2.6.7",
 		DefaultValue: "true",
 		Export:       true,
+		Doc:          `Whether to use Storage V3 for new writes and compaction output. This parameter is refreshable.`,
 	}
 	p.CommonCfg.UseLoonFFI.Init(bt.mgr)
 	p.DataNodeCfg.init(bt)
@@ -1120,6 +1121,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 			"Redirects follow storage SDK defaults; redirect targets are not checked.\n" +
 			"JSON array string, not a YAML list or comma-separated URLs.\n" +
 			"Example: '[\"https://broker.example.com/token?scope=a,b\"]'\n" +
+			"Credential broker requests whose endpoint is not on this allow-list are rejected.\n" +
 			"Empty or [] denies all Brokers. Restart all components after changing this value.",
 	}
 	p.CredentialBrokerAllowedEndpoints.Init(base.mgr)
@@ -1151,6 +1153,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Version:      "2.0.0",
 		DefaultValue: "false",
 		Export:       true,
+		Doc:          `Whether to enable authorization. When true, requests are authenticated and checked against role-based access control (RBAC) privileges.`,
 	}
 	p.AuthorizationEnabled.Init(base.mgr)
 
@@ -2526,6 +2529,9 @@ func (p *mixCoordConfig) init(base *BaseTable) {
 		DefaultValue: "false",
 		Export:       true,
 		FallbackKeys: []string{"rootCoord.enableActiveStandby"},
+		Doc: `Whether to enable active-standby mode for mixCoord. When enabled, a standby mixCoord
+keeps its progress synchronized with the active one and takes over if the active instance fails.
+If this key is not set, the value of rootCoord.enableActiveStandby applies.`,
 	}
 	p.EnableActiveStandby.Init(base.mgr)
 }
@@ -2591,6 +2597,10 @@ Segments with smaller size than this parameter will not be indexed, and will be 
 		Version:      "2.2.0",
 		DefaultValue: "false",
 		Export:       true,
+		Doc: `Whether to enable active-standby mode for rootCoord. When enabled, a standby rootCoord
+keeps its progress synchronized with the active one and takes over if the active instance fails.
+In mixed-coordination deployments, mixCoord.enableActiveStandby takes precedence and falls
+back to this key when unset.`,
 	}
 	p.EnableActiveStandby.Init(base.mgr)
 
@@ -4940,6 +4950,11 @@ type queryNodeConfig struct {
 	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
 
+	LoadMaxInflightRatio ParamItem `refreshable:"true"`
+
+	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
+	LoadMaxPendingPlans ParamItem `refreshable:"true"`
+
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
 	LoadTransientBudgetBytes         ParamItem `refreshable:"true"`
@@ -6351,7 +6366,39 @@ user-task-polling:
 	}
 	p.SchedulePolicyMaxPendingTaskPerUser.Init(base.mgr)
 
+	// TODO: Check the combined Go and native worker counts against the node's thread budget.
 	p.initPoolParams(base)
+
+	p.LoadMaxInflightRatio = ParamItem{
+		Key:          "queryNode.load.scheduler.maxInflightRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0",
+		Export:       true,
+		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. The default of 0 disables the byte limit while retaining accounting and resource checks. With a positive limit, an oversized request can run only when idle. Changes do not cancel executing tasks. Invalid values use 0.",
+		Formatter: func(value string) string {
+			if ratio, err := strconv.ParseFloat(value, 64); err != nil || ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+				return p.LoadMaxInflightRatio.DefaultValue
+			}
+			return value
+		},
+	}
+	p.LoadMaxInflightRatio.Init(base.mgr)
+
+	p.LoadMaxPendingPlans = ParamItem{
+		Key:          "queryNode.load.scheduler.maxPendingPlans",
+		Version:      "3.1.0",
+		DefaultValue: "-1",
+		Export:       true,
+		Doc:          "Maximum pending physical load plans per QueryNode (-1 for unlimited, or 1 to 65536). Counts metadata fetch, preparation, queued plans and admission until execution starts or cancellation cleanup finishes. Changes apply to new requests without canceling existing plans. Invalid values use -1.",
+		Formatter: func(value string) string {
+			count, err := strconv.Atoi(value)
+			if err != nil || count < -1 || count == 0 || count > 65536 {
+				return "-1"
+			}
+			return value
+		},
+	}
+	p.LoadMaxPendingPlans.Init(base.mgr)
 
 	p.LoadTransientBudgetBytes = ParamItem{
 		Key:          "queryNode.segcore.load.admission.transientBudgetBytes",
@@ -6555,7 +6602,6 @@ user-task-polling:
 		Version:      "3.0.0",
 		DefaultValue: "true",
 		Doc:          "enable expression result cache",
-		Export:       true,
 	}
 	p.ExprResCacheEnabled.Init(base.mgr)
 
@@ -6604,7 +6650,7 @@ user-task-polling:
 		Key:          "queryNode.exprCache.materialization.maxBytes",
 		Version:      "3.0.0",
 		DefaultValue: "268435456",
-		Doc:          "max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB)",
+		Doc:          "max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB). When the budget is exhausted, queries still run: the affected results are computed without a materialized (cached) bitmap.",
 		Export:       true,
 	}
 	p.ExprResCacheMaterializationMaxBytes.Init(base.mgr)
@@ -6747,8 +6793,17 @@ user-task-polling:
 		Key:          "proxy.partialResultRequiredDataRatio",
 		Version:      "2.6.0",
 		DefaultValue: "1",
-		Doc:          `partial result required data ratio, default to 1 which means disable partial result, otherwise, it will be used as the minimum data ratio for partial result`,
-		Export:       true,
+		Doc: `The minimum data ratio required to return a partial search result instead of failing. The default of
+1 disables partial results: a search fails when the shard distribution is not fully serviceable.
+Any value below 1, including 0, enables partial results. When this value is below 1, searches do not wait
+for the latest streaming data to become visible and read at the current timestamp instead. Coverage is
+checked against the loaded sealed-segment row count in two stages: shard admission requires the channel-wide
+loaded ratio to reach this value, and when segment search subtasks fail or required sealed segments are
+offline or still loading, a partial result is returned if the required segments, after partition filtering
+and pruning, meet the ratio (evaluated per sub-request in hybrid search). A search over growing segments
+only still fails even at 0. Despite the proxy. prefix, this parameter is defined in the QueryNode
+configuration and read by QueryNodes; it is hot-updatable.`,
+		Export: true,
 	}
 	p.PartialResultRequiredDataRatio.Init(base.mgr)
 
@@ -7308,8 +7363,14 @@ exceeds this threshold, the earliest growing segments will be sealed.`,
 		Key:          "dataCoord.dataview.forceAllIndexReady",
 		Version:      "2.6.2",
 		DefaultValue: "true",
-		Doc:          `If set to true, Milvus will wait all indices ready before the segment appears in indexed dataview.`,
-		Export:       false,
+		Doc: `Whether to wait for all indexes on a segment to be ready before the segment appears in the indexed data view.
+When true, both the vector and the scalar indexes of a segment must finish building before it enters the
+indexed data view. When false, only the indexes on vector fields are required. Even when true, a segment
+whose row count is below indexCoord.segment.minSegmentNumRowsToEnableIndex (default 1024) is exempt: it may
+enter the indexed data view and serve queries without its indexes finished. A collection without vector
+fields falls back to requiring every scalar index on the collection to be finished. This parameter is not
+exported to the default configuration file.`,
+		Export: false,
 	}
 	p.DVForceAllIndexReady.Init(base.mgr)
 
@@ -7602,7 +7663,7 @@ segments while automatic compaction is disabled. 0 or a negative value means unl
 		Key:          "dataCoord.compaction.storageVersion.enabled",
 		Version:      "2.6.10",
 		DefaultValue: "true",
-		Doc:          "Enable storage version compaction",
+		Doc:          `Whether compaction can rewrite eligible existing data to the current storage version. This parameter is refreshable.`,
 		Export:       false,
 	}
 	p.StorageVersionCompactionEnabled.Init(base.mgr)
@@ -8538,6 +8599,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Version:      "2.0.0",
 		DefaultValue: "false",
 		Export:       true,
+		Doc:          `Whether the coordinator binds directly to a fixed worker node by address and server ID instead of discovering workers through session registration. When true, worker session events are ignored.`,
 	}
 	p.BindIndexNodeMode.Init(base.mgr)
 
@@ -8547,6 +8609,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		DefaultValue: "localhost:22930",
 		Export:       true,
 		Sensitivity:  Sensitive,
+		Doc:          `Address of the worker node to bind to when indexCoord.bindIndexNodeMode.enable is true.`,
 	}
 	p.IndexNodeAddress.Init(base.mgr)
 
@@ -8556,6 +8619,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		DefaultValue: "false",
 		Export:       true,
 		Sensitivity:  Sensitive,
+		Doc:          `Whether the client created for the bound worker node uses credentials when indexCoord.bindIndexNodeMode.enable is true.`,
 	}
 	p.WithCredential.Init(base.mgr)
 
@@ -8564,6 +8628,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Version:      "2.0.0",
 		DefaultValue: "0",
 		Export:       true,
+		Doc:          `Server ID of the worker node to bind to when indexCoord.bindIndexNodeMode.enable is true.`,
 	}
 	p.IndexNodeID.Init(base.mgr)
 	p.TaskScheduleInterval = ParamItem{
@@ -8981,7 +9046,6 @@ raise this for files written with small row groups, many columns, or untruncated
 		Key:          "dataCoord.import.maxSegmentsPerCopyTask",
 		Version:      "2.5.0",
 		Doc:          "Maximum segments per snapshot export or restore copy task, including TEXT snapshots; must be positive.",
-		DefaultValue: "100",
 		PanicIfEmpty: false,
 		Export:       true,
 	}
@@ -9962,7 +10026,6 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 		Version:      "3.0.0",
 		DefaultValue: "true",
 		Doc:          "DataCoord reads this flag and passes it to DataNode via plan.JsonParams to size blocked Bloom filters from the rows written by Mix, Sort, and BumpSchemaVersion compactions.",
-		Export:       true,
 	}
 	p.EnableDeferredBloomFilter.Init(base.mgr)
 
@@ -10080,6 +10143,9 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 		Version:      "2.0.0",
 		DefaultValue: "1",
 		Export:       true,
+		Doc: `Parallel factor for index build tasks on the worker node. A node's slot capacity reported
+to the coordinator is multiplied by this value, so it determines how many index build tasks
+the coordinator assigns to the node in parallel. Values below 1 are treated as 1.`,
 	}
 	p.BuildParallel.Init(base.mgr)
 

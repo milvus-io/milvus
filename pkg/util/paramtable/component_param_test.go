@@ -1067,6 +1067,50 @@ func TestLoadWorkerLimits(t *testing.T) {
 	require.Equal(t, 1024, cfg.AsyncLoadExecutorSize.GetAsInt())
 }
 
+func TestQueryNodeLoadMaxPendingPlans(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	item := &params.QueryNodeCfg.LoadMaxPendingPlans
+	require.Equal(t, "queryNode.load.scheduler.maxPendingPlans", item.Key)
+	require.Equal(t, -1, item.GetAsInt())
+	for _, value := range []string{"0", "-2", "bad", "1.5", "65537", "1073741824", "999999999999999999999999"} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.Equal(t, -1, item.GetAsInt(), value)
+	}
+	require.NoError(t, params.Save(item.Key, "32"))
+	require.Equal(t, 32, item.GetAsInt())
+	require.NoError(t, params.Save(item.Key, "-1"))
+	require.Equal(t, -1, item.GetAsInt())
+	field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("LoadMaxPendingPlans")
+	require.True(t, ok)
+	require.Equal(t, "true", field.Tag.Get("refreshable"))
+}
+
+func TestQueryNodeLoadMaxInflightRatio(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	item := &params.QueryNodeCfg.LoadMaxInflightRatio
+	require.Equal(t, "queryNode.load.scheduler.maxInflightRatio", item.Key)
+	require.Zero(t, item.GetAsFloat())
+	for _, value := range []string{"-0.1", "bad", "NaN", "+Inf", "-Inf", "1e309", ""} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.Zero(t, item.GetAsFloat(), value)
+	}
+	for _, value := range []string{"0", "0.25", "1", "2.0"} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.Equal(t, value, item.GetValue())
+	}
+	require.NoError(t, params.Reset(item.Key))
+	require.Zero(t, item.GetAsFloat())
+	field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("LoadMaxInflightRatio")
+	require.True(t, ok)
+	require.Equal(t, "true", field.Tag.Get("refreshable"))
+}
+
 func TestComponentParam_LazyColumnGroupEnabled(t *testing.T) {
 	Init()
 	params := Get()
