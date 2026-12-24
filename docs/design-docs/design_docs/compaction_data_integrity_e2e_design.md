@@ -692,10 +692,10 @@ CI_LOG_PATH=/tmp/compaction-integrity-unit \
   bash tests/scripts/ci_compaction_integrity_unit.sh
 ```
 
-This entry selects `CompactionIntegrityUnit` to run the SDK-dependent helpers,
-module-level oracles, diagnostics and `testcases/test_compaction_waiter.py`
-without a server connection. The waiter tests retain their L0 tag. The helper
-modules that require the observability SDK stay outside default pytest discovery.
+The `CompactionIntegrityUnit` tag selects the SDK-dependent helpers,
+compaction waiter checks, data-integrity oracles and diagnostics without
+a server connection. The waiter tests retain their L0 tag. The SDK-dependent
+helper modules stay outside default pytest discovery.
 
 After preparing the Python environment and exclusively reserving the deployment, a dedicated job invokes the entry from the repository root, for example:
 
@@ -709,41 +709,13 @@ CI_LOG_PATH=/tmp/compaction-integrity-job \
 
 The addresses and bucket above are examples that the job must replace with its deployment values; job provisioning, dependencies, timeouts, and artifact archival remain the job's responsibility, and no per-PR or Nightly pipeline is extended by this entry.
 
-For distributed deployments, set `MILVUS_MANAGEMENT_URI` to the Proxy management
-URL and `MILVUS_MIXCOORD_MANAGEMENT_URI` to the MixCoord management URL when
-discovery is unavailable. The kind runner discovers the MixCoord NodePort
-independently of the Proxy service. For a ClusterIP-only MixCoord, forward port
-9091 to an address reachable from the pytest container and set the MixCoord
-URL explicitly. A host loopback URL inside the container points to the
-container itself. With `MILVUS_CLUSTER_ENABLED=true`, checks that need
-DataCoord settings fail with a configuration message if the URL is missing.
-
-For Mix inputs and integrity checkpoints, `MILVUS_EXPECTED_PK_POLICY=sorted`
-waits for sorting without reading the system PK policy. With the default
-`either`, a confirmed 3.0 server also waits for sorting because it lacks
-the policy API. A missing QueryView storage version is accepted only on
-3.0 and only when comparing against the same persisted segment. Explicit
-`pk_indexed` checks still require a system index. The Operator runner
-recognizes 3.0 release tags and dated branch builds only. Prerelease tags
-such as `3.0.0-beta` retain the default checks. Invalid policy values fail
-before PK verification, including empty strings and trailing whitespace.
-
-For `auto`, resolve the legacy stats switch when the raw sort switch is
-absent or equals its default `true`, as MixCoord does. Parse the selected
-value with the exact spellings accepted by Go's `strconv.ParseBool` and
-fail on malformed values. The management API reports source values.
-Keep the sort switch and its legacy fallback unchanged from startup for
-`auto` runs because MixCoord freezes the effective sort switch at startup.
-A ready flag under
-`none` cannot establish the presence of a PK index. DataCoord and QueryView
-must agree on segment level, partition, row count, sort status and storage
-version. Each serving segment must have a node assignment. Moving a segment
-between nodes alone does not invalidate the checkpoint.
-
-If a management request times out or loses its connection, PK readiness
-checks retry the entire sample up to twice within the original deadline.
-A positive DataCoord response is discarded if the following policy check
-fails. HTTP errors, TLS errors and malformed responses fail immediately.
+For distributed deployments, pass reachable Proxy and MixCoord management URLs
+through `MILVUS_MANAGEMENT_URI` and `MILVUS_MIXCOORD_MANAGEMENT_URI`. The Helm
+runner supplies the MixCoord service address. The dedicated Operator job uses
+the single ready MixCoord pod when no override is set. The default
+`MILVUS_EXPECTED_PK_POLICY=either` accepts sorted segments or verifies PK
+readiness for unsorted segments. Set `pk_indexed` to require system indexes
+even for sorted segments. On 3.0 the default waits for sorted segments.
 
 Each invocation must use its own `CI_LOG_PATH` so reports are not overwritten by another run; `--collect-only` and `-k` remain available for selection checks and targeted diagnosis without a second hidden pytest invocation.
 

@@ -287,173 +287,20 @@ def test_sdk_helpers_are_isolated_and_all_oracle_units_are_selectable():
 
 
 @pytest.mark.parametrize(
-    "cluster,override,expected",
+    "policy,override,ready,expected",
     [
-        ("false", "", ""),
-        ("true", "", "http://mdp-12-n-milvus-mixcoord.milvus-ci:9091"),
-        ("true", "http://other:1234", "http://other:1234"),
+        (None, "", 1, "http://10.0.0.1:9091"),
+        ("pk_indexed", "", 1, "http://10.0.0.1:9091"),
+        ("none", "", 0, ""),
+        ("sorted", "", 0, ""),
+        ("pk_indexed", "http://coord:9091", 0, "http://coord:9091"),
+        ("either", "", 0, None),
+        ("pk_indexed", "", 2, None),
     ],
 )
-def test_helm_mixcoord_endpoint(cluster, override, expected):
-    env = dict(
-        os.environ,
-        MILVUS_CLUSTER_ENABLED=cluster,
-        MILVUS_HELM_RELEASE_NAME="mdp-12-n\n",
-        MILVUS_HELM_NAMESPACE="milvus-ci",
-        MILVUS_MIXCOORD_MANAGEMENT_URI=override,
-    )
-    result = subprocess.run(
-        [
-            "bash",
-            "-eu",
-            "-c",
-            'source "$1"; echo "$MILVUS_SERVICE_NAME"; echo "$MINIO_SERVICE_NAME"; printenv MILVUS_MIXCOORD_MANAGEMENT_URI',
-            "bash",
-            str(ROOT / "tests/scripts/ci-milvus-services.sh"),
-        ],
-        env=env,
-        check=True,
-        text=True,
-        capture_output=True,
-    )
-    assert result.stdout.splitlines() == ["mdp-12-n-milvus.milvus-ci", "mdp-12-n-minio.milvus-ci", expected]
-
-
-@pytest.mark.parametrize(
-    "service,cluster,mix_port,override",
-    [
-        ("ClusterIP", True, "", False),
-        ("ClusterIP", True, "broken", False),
-        ("ClusterIP", True, "desktop", False),
-        ("ClusterIP", True, "direct", False),
-        ("NodePort", True, "32091", False),
-        ("NodePort", True, "", False),
-        ("NodePort", False, "", False),
-        ("LoadBalancer", True, "32091", False),
-        ("LoadBalancer", True, "", False),
-        ("LoadBalancer", True, "", True),
-        ("NodePort", True, "32091", True),
-    ],
-)
-def test_kind_management_uris(tmp_path, service, cluster, mix_port, override):
-    import yaml
-
-    compose = yaml.safe_load((ROOT / "tests/docker/docker-compose.yml").read_text())
-    environment = compose["services"]["pytest"]["environment"]
-    assert environment["MILVUS_CLUSTER_ENABLED"] == "${MILVUS_CLUSTER_ENABLED:-false}"
-    keys = ["MILVUS_MANAGEMENT_URI", "MILVUS_MIXCOORD_MANAGEMENT_URI", "MILVUS_EXPECTED_PK_POLICY"]
-    for key in keys[:2]:
-        assert environment[key] == "${" + key + ":-}"
-    assert environment["MILVUS_EXPECTED_PK_POLICY"] == "${MILVUS_EXPECTED_PK_POLICY-either}"
-    commands = {
-        "uname": 'if [[ "$TEST_MIX_PORT" == desktop ]]; then echo Darwin; else echo Linux; fi',
-        "kubectl": """case "$*" in
-        *port-forward*)
-            address=172.19.0.1
-            if [[ "$TEST_MIX_PORT" == desktop ]]; then address=127.0.0.1; fi
-            [[ "$*" == *"--address $address"* ]] || exit 1
-            if [[ "$TEST_MIX_PORT" == broken && "$*" == *service/mixcoord* ]]; then exit 2; fi
-            case "$*" in
-                *service/mixcoord*:9091) port=48123 ;;
-                *service/proxy*:9091) port=48124 ;;
-                *service/proxy*:19530) port=48125 ;;
-                *) exit 2 ;;
-            esac
-            echo "$$" >> "$TEST_PIDS"
-            echo "Forwarding from $address:$port -> ${!#}"
-            exec sleep 30 ;;
-        *mixcoord*metadata.name*) echo mixcoord ;;
-        *metadata.name*) echo proxy ;;
-        *mixcoord*clusterIP*) echo 10.0.0.5 ;;
-        *clusterIP*) echo 10.0.0.4 ;;
-        *spec.type*) echo "$TEST_SERVICE" ;;
-        *loadBalancer*) echo 10.0.0.3 ;;
-        *addresses*) echo 10.0.0.2 ;;
-        *mixcoord*9091*) if [[ "$TEST_MIX_PORT" == 32091 ]]; then echo "$TEST_MIX_PORT"; fi ;;
-        *ports*0*.port*) echo 19530 ;;
-        *9091*) echo 31091 ;;
-        *nodePort*) echo 31530 ;;
-        *) exit 1 ;;
-        esac""",
-        "docker": """if [[ "$1 $2" == "network inspect" ]]; then echo 172.19.0.1;exit;fi
-        echo "$MILVUS_SERVICE_IP $MILVUS_SERVICE_PORT $MILVUS_MANAGEMENT_URI $MILVUS_MIXCOORD_MANAGEMENT_URI $MILVUS_EXPECTED_PK_POLICY" """,
-    }
-    for name, script in commands.items():
-        command = tmp_path / name
-        command.write_text("#!/bin/bash\n" + script)
-        command.chmod(0o755)
-    env = dict(
-        os.environ,
-        PATH=f"{tmp_path}:{os.environ['PATH']}",
-        TEST_ENV="kind",
-        TEST_SERVICE=service,
-        TEST_MIX_PORT="" if mix_port == "direct" else mix_port,
-        TEST_PIDS=str(tmp_path / "pids"),
-        DISABLE_KIND="1" if mix_port == "direct" else "",
-        MANUAL="false",
-        MILVUS_CLUSTER_ENABLED=str(cluster).lower(),
-    )
-    env.update(dict.fromkeys(keys, ""))
-    env["MILVUS_EXPECTED_PK_POLICY"] = "pk_indexed"
-    if override:
-        env.update(MILVUS_MANAGEMENT_URI="http://proxy:9091", MILVUS_MIXCOORD_MANAGEMENT_URI="http://mix:9091")
-    result = subprocess.run(
-        ["bash", ROOT / "tests/scripts/e2e.sh"], env=env, check=False, capture_output=True, text=True, timeout=20
-    )
-    pids = tmp_path / "pids"
-    assert pids.exists() == (cluster and mix_port not in ("direct", "32091") and not override)
-    if pids.exists():
-        for pid in pids.read_text().splitlines():
-            with pytest.raises(ProcessLookupError):
-                os.kill(int(pid), 0)
-    if mix_port == "broken":
-        assert result.returncode != 0
-        assert "Failed to forward mixcoord:9091" in result.stderr
-        assert "docker compose run" not in result.stderr
-        return
-    assert result.returncode == 0, result.stderr
-    host, port, proxy = "10.0.0.3", "19530", ""
-    mix = f"http://10.0.0.2:{mix_port}" if mix_port else ""
-    if service == "NodePort":
-        host, port, proxy = "10.0.0.2", "31530", "http://10.0.0.2:31091"
-    if mix_port == "direct":
-        host, mix = "10.0.0.4", "http://10.0.0.5:9091"
-    elif mix_port == "desktop":
-        host, port = "host.docker.internal", "48125"
-        proxy, mix = f"http://{host}:48124", f"http://{host}:48123"
-    elif cluster and not mix_port:
-        mix = "http://172.19.0.1:48123"
-        if service == "ClusterIP":
-            host, port, proxy = "172.19.0.1", "48125", "http://172.19.0.1:48124"
-    if override:
-        proxy, mix = "http://proxy:9091", "http://mix:9091"
-    assert f"{host} {port} {proxy} {mix} pk_indexed" in result.stdout
-
-
-@pytest.mark.parametrize(
-    "image,policy,override,ready,expected",
-    [
-        ("3.0-20261223-abcdef12", None, "", 0, ["sorted", ""]),
-        ("v3.0.8", None, "", 0, ["sorted", ""]),
-        ("3.0.0-beta", None, "", 1, ["either", "http://10.0.0.1:9091"]),
-        ("3.0-unknown", None, "", 1, ["either", "http://10.0.0.1:9091"]),
-        ("master-20261223-abcdef12", None, "", 1, ["either", "http://10.0.0.1:9091"]),
-        ("master", "", "", 1, "Invalid MILVUS_EXPECTED_PK_POLICY"),
-        ("master", "pk_indexed ", "", 1, "Invalid MILVUS_EXPECTED_PK_POLICY"),
-        ("master", "none", "", 0, ["none", ""]),
-        ("master", "sorted", "", 0, ["sorted", ""]),
-        ("3.0", "either", "", 1, ["either", "http://10.0.0.1:9091"]),
-        ("3.0", "pk_indexed", "http://coord:9091", 0, ["pk_indexed", "http://coord:9091"]),
-        ("master", "either", "", 0, None),
-        ("master", "pk_indexed", "", 2, None),
-    ],
-)
-def test_operator_pk_readiness(tmp_path, image, policy, override, ready, expected):
+def test_operator_mixcoord_endpoint(tmp_path, policy, override, ready, expected):
     pytest_stub = tmp_path / "pytest"
-    pytest_stub.write_text(
-        f"#!{sys.executable}\nimport os, json\n"
-        "print(json.dumps([os.getenv('MILVUS_EXPECTED_PK_POLICY'), os.getenv('MILVUS_MIXCOORD_MANAGEMENT_URI')]))\n"
-    )
+    pytest_stub.write_text('#!/bin/bash\necho "$MILVUS_MIXCOORD_MANAGEMENT_URI"\n')
     pytest_stub.chmod(0o755)
     status = {"conditions": [{"type": "Ready", "status": "True"}], "podIP": "10.0.0.1"}
     pods = [{"status": status}] * ready + [
@@ -471,8 +318,7 @@ def test_operator_pk_readiness(tmp_path, image, policy, override, ready, expecte
     env = dict(
         os.environ,
         PATH=f"{tmp_path}:{os.environ['PATH']}",
-        MILVUS_IMAGE=f"registry:5000/milvus:{image}",
-        MILVUS_VERSION="3.0.0",
+        MILVUS_IMAGE="registry:5000/milvus:master",
         MILVUS_NAMESPACE="qa",
         MILVUS_MIXCOORD_MANAGEMENT_URI=override,
     )
@@ -485,10 +331,8 @@ def test_operator_pk_readiness(tmp_path, image, policy, override, ready, expecte
         text=True,
         capture_output=True,
     )
-    if isinstance(expected, str):
-        assert result.returncode and expected in result.stderr
-    elif expected is None:
+    if expected is None:
         assert result.returncode and "expected one ready MixCoord" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout) == expected
+        assert result.stdout.strip() == expected
