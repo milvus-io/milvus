@@ -151,6 +151,14 @@ func (mcm *RemoteChunkManager) ReaderAtOffset(ctx context.Context, filePath stri
 	return reader, nil
 }
 
+// retryAttempts returns the attempt budget of one Read / Size call. A caller
+// that runs its own retry loop around the chunk manager sets the budget through
+// retry.WithMaxAttemptsContext, so that the two loops share one budget instead
+// of multiplying each other.
+func (mcm *RemoteChunkManager) retryAttempts(ctx context.Context) uint {
+	return retry.MaxAttemptsFromContextOrDefault(ctx, mcm.readRetryAttempts)
+}
+
 func (mcm *RemoteChunkManager) Size(ctx context.Context, filePath string) (int64, error) {
 	var objectInfo int64
 	var err error
@@ -165,7 +173,7 @@ func (mcm *RemoteChunkManager) Size(ctx context.Context, filePath string) (int64
 			return true, err
 		}
 		return false, err
-	}, retry.Attempts(mcm.readRetryAttempts))
+	}, retry.Attempts(mcm.retryAttempts(ctx)))
 	return objectInfo, err
 }
 
@@ -239,7 +247,7 @@ func (mcm *RemoteChunkManager) Read(ctx context.Context, filePath string) ([]byt
 		}
 		metrics.PersistentDataKvSize.WithLabelValues(metrics.DataGetLabel).Observe(float64(size))
 		return nil
-	}, retry.Attempts(mcm.readRetryAttempts), retry.RetryErr(merr.IsRetryableErr))
+	}, retry.Attempts(mcm.retryAttempts(ctx)), retry.RetryErr(merr.IsRetryableErr))
 	if err != nil {
 		return nil, err
 	}
