@@ -437,7 +437,7 @@ func (m *MetaCache) validateAndTouchShard(collectionID typeutil.UniqueID, normal
 }
 
 func (m *MetaCache) update(ctx context.Context, database, collectionName string, collectionID typeutil.UniqueID) (*CollectionInfo, error) {
-	return m.updateInternal(ctx, database, collectionName, collectionID, false, 0)
+	return m.updateInternal(ctx, database, collectionName, collectionID, false)
 }
 
 func (m *MetaCache) updateInternal(
@@ -445,10 +445,9 @@ func (m *MetaCache) updateInternal(
 	database, collectionName string,
 	collectionID typeutil.UniqueID,
 	forceRefresh bool,
-	knownTS uint64,
 ) (*CollectionInfo, error) {
 	if collInfo, ok := m.getCollection(database, collectionName, collectionID); ok {
-		if !forceRefresh || (knownTS != 0 && collInfo.UpdateTimestamp > knownTS) {
+		if !forceRefresh {
 			return collInfo, nil
 		}
 		if database == "" && collInfo.DBName != "" {
@@ -857,19 +856,6 @@ func (m *MetaCache) RefreshCollectionByID(ctx context.Context, database string, 
 			database = cached.DBName
 		}
 	}
-	if m.mixCoord == nil {
-		if knownTS != 0 {
-			cached, err := m.GetCollectionInfo(ctx, database, "", collectionID)
-			if err != nil {
-				return nil, err
-			}
-			if cached.UpdateTimestamp > knownTS {
-				return cached, nil
-			}
-		}
-		m.RemoveCollectionsByID(ctx, collectionID)
-		return m.GetCollectionInfo(ctx, database, "", collectionID)
-	}
 	key := "refresh--" + strconv.FormatInt(collectionID, 10)
 	var retry SplitRefusalRetry
 	for {
@@ -877,7 +863,7 @@ func (m *MetaCache) RefreshCollectionByID(ctx context.Context, database string, 
 		collection, err, _ := m.sfGlobal.Do(key, func() (*CollectionInfo, error) {
 			fillCtx, cancel := newFillContext(ctx)
 			defer cancel()
-			info, err := m.updateInternal(fillCtx, database, "", collectionID, true, knownTS)
+			info, err := m.updateInternal(fillCtx, database, "", collectionID, true)
 			return info, fillError(fillCtx, err)
 		})
 		m.fillMu.RUnlock()

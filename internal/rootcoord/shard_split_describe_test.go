@@ -55,7 +55,7 @@ func TestFillSplitRoutingPreservesPublishedReadChannelsAndFullInternalShards(t *
 	require.Equal(t, []string{"s", "u"}, resp.GetVirtualChannelNames())
 	require.Equal(t, []string{"ps", "pu"}, resp.GetPhysicalChannelNames())
 	require.Equal(t, int32(2), resp.GetShardsNum())
-	require.Equal(t, "hash(key)", resp.GetShardBy())
+	require.Empty(t, resp.GetShardBy())
 	require.Equal(t, uint64(4), resp.GetRoutingModulus())
 	require.Len(t, resp.GetShardInfos(), 4)
 

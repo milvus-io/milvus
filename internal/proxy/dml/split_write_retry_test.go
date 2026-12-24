@@ -1580,4 +1580,66 @@ func TestPartialUpsertMixedSplitRefusalAndCASConflictRefreshesRouteBeforeRebuild
 		require.False(t, merr.IsRetryableErr(gotErr))
 		require.ErrorIs(t, merr.Error(task.Result().GetStatus()), merr.ErrCollectionPartialUpdateConflict)
 	})
+
+	t.Run("terminal CAS attempt with mixed split refusal and CAS conflict aborts immediately without stalled route refresh", func(t *testing.T) {
+		task := partialUpdateAutoIDInsertTestTask(t, false)
+		pkField := task.schema.Fields[0]
+		pkField.AutoID = false
+		tags := arrayIntFieldSchema("tags", false, 16)
+		task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Name: task.req.CollectionName, Fields: []*schemapb.FieldSchema{pkField, tags}})
+		task.vChannels, task.writeRoute, task.routeUpdateTS = names, preparing, 10
+		task.req.NumRows = uint32(len(ids))
+		task.upsertMsg.InsertMsg.NumRows = uint64(len(ids))
+		task.req.FieldsData = []*schemapb.FieldData{partialUpdateCASPKFieldData(ids), arrayLongFieldData("tags", [][]int64{{10}, {20}})}
+		task.req.FieldOps = []*schemapb.FieldPartialUpdateOp{{FieldName: "tags", Op: schemapb.FieldPartialUpdateOp_REPLACE}}
+		task.upsertMsg.InsertMsg.FieldsData = task.req.FieldsData
+		task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+		plans, _, planErr := resolveFieldPartialUpdateOps(task.req, task.schema)
+		require.NoError(t, planErr)
+		task.fieldPartialUpdatePlans = plans
+
+		cache := NewMockCache(t)
+		task.MetaCache = cache
+		cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+
+		wal := newPartialUpdateCASTestWAL(t, 9)
+		old := streaming.WAL()
+		streaming.SetWALForTest(wal)
+		defer streaming.SetWALForTest(old)
+
+		read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, _ *UpsertTask, requested *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+			pks := requested.GetIntId().Data
+			rows := make([][]int64, len(pks))
+			for _, proof := range task.partialUpdateCASGroups {
+				proof.ReadTs = 200
+			}
+			field := arrayLongFieldData("tags", rows)
+			field.FieldId = tags.FieldID
+			return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData(pks), field}}, segcore.StorageCost{}, nil
+		}).Build()
+		defer read.UnPatch()
+
+		wal.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+			out := types.NewAppendResponseN(len(msgs))
+			for i, msg := range msgs {
+				// First N-1 attempts hit pure CAS conflict; final attempt hits mixed SHARD_FENCED + CAS conflict.
+				// Because no CAS retry remains, appendUpsertAttempt must NOT call cache refresh at all.
+				if wal.appendCalls == partialUpdateCASMaxRetryAttempts && msg.VChannel() == "s" {
+					out.Responses[i].Error = status.NewShardFenced("s fenced on final CAS attempt")
+				} else {
+					out.Responses[i].Error = status.NewPartialUpdateRetryable("u CAS conflict")
+				}
+			}
+			return out
+		}
+
+		ctx := t.Context()
+		require.NoError(t, task.prepareUpsert(ctx))
+		require.NoError(t, task.insertPreExecute(ctx))
+		require.NoError(t, task.deletePreExecute(ctx))
+		gotErr := task.Execute(ctx)
+		require.ErrorIs(t, gotErr, merr.ErrServiceUnavailable)
+		require.Equal(t, partialUpdateCASMaxRetryAttempts, wal.appendCalls)
+		require.ErrorIs(t, merr.Error(task.Result().GetStatus()), merr.ErrServiceUnavailable)
+	})
 }

@@ -30,7 +30,7 @@ import (
 // PhysicalChannelNames / ShardsNum while preserving the complete per-shard
 // routing table in RoutingModulus and ShardInfos for internal Proxy decoding.
 // Proxy's public DescribeCollection constructs user responses explicitly without
-// copying RoutingModulus, ShardBy, or ShardInfos.
+// copying RoutingModulus or ShardInfos.
 func fillSplitRouting(coll *model.Collection, resp *milvuspb.DescribeCollectionResponse) {
 	if coll.ShardModulus == 0 {
 		return
@@ -41,12 +41,6 @@ func fillSplitRouting(coll *model.Collection, resp *milvuspb.DescribeCollectionR
 	resp.PhysicalChannelNames = make([]string, len(channels))
 	resp.ShardsNum = int32(len(channels))
 	resp.RoutingModulus = uint64(coll.ShardModulus)
-	for _, f := range resp.Schema.GetFields() {
-		if f.GetIsPrimaryKey() {
-			resp.ShardBy = "hash(" + f.GetName() + ")"
-			break
-		}
-	}
 
 	physical := make(map[string]string, len(coll.VirtualChannelNames))
 	for i, name := range coll.VirtualChannelNames {

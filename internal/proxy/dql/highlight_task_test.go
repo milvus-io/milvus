@@ -155,10 +155,10 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 			mockey.Mock(streaming.WAL).Return(&highlightWAL{}).Build()
 			mockey.Mock((*highlightWAL).AnalyzerClient).Return(&highlightAnalyzer{}).Build()
 			removedByID := 0
-			mockey.Mock((*metacache.MetaCache).RemoveCollectionsByID).To(func(_ *metacache.MetaCache, _ context.Context, id int64) []string {
+			mockey.Mock((*metacache.MetaCache).RefreshCollectionByID).To(func(c *metacache.MetaCache, ctx context.Context, db string, id int64, _ uint64) (*collectionInfo, error) {
 				require.Equal(t, int64(7), id)
 				removedByID++
-				return nil
+				return c.GetCollectionInfo(ctx, db, "", id)
 			}).Build()
 			mockey.Mock((*metacache.MetaCache).GetCollectionInfo).To(func(_ *metacache.MetaCache, _ context.Context, db, name string, id int64) (*collectionInfo, error) {
 				require.Empty(t, name)
