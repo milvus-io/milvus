@@ -65,15 +65,13 @@ Each worker calls [SQHandle.Poll](../../../../../internal/views/sqscheduler/poll
 | `PollContinue` | Run the next claimed task on this worker. It may be another segment, another branch or a successor such as `search_reduce`. |
 | `PollRequestSchedule` | Keep one claim and wake the dispatcher for newly published parallel work. |
 
-A worker first tries to claim one ready successor inline under the scheduler lock. The primary member has first choice. A follower may inherit the slot only if the primary has no eligible pending work. A GPU scan releases its GPU slot before CPU reduction. A CPU stage that needs a busy GPU queues its successor.
-
-Without an inline successor, the worker picks the global eligible queue head, even if another handle owns it. It uses the dispatcher's NQ matching and expiry checks and retries if cancellation invalidates the selection. The worker retires the old claims after the handoff so uninterrupted service incurs no handle wait. It yields when no eligible work remains, capacity has shrunk below the required level or the scheduler has closed.
+The handle chooses the next stage. Under the scheduler lock the worker reserves an eligible successor, or claims pending work from the same handle using the usual NQ matching and cancellation checks. A shared scan gives the primary handle first choice of the slot. Other members can use the dispatcher for their next stages. A GPU scan releases its GPU slot before CPU reduction. A CPU stage that needs a busy GPU queues its successor. The worker yields when no eligible work remains or the slot limit has shrunk.
 
 Only the last return from a stage publishes its successor. Any tasks left after the local claim remain available to other workers. A handle enters a resource heap only when its list of ready stages for that class changes from empty to nonempty. Concurrent polls remove claims from that same list under the lock, so they cannot dispatch a task twice or insert duplicate heap entries.
 
 ### Progress and shutdown
 
-- With one execution slot, a worker can keep polling across handles. A lone handle can drain all its runnable segments and branches without waking a second worker. Workers never wait for siblings or capacity while holding a slot.
+- With one execution slot, a worker can drain all runnable segments and branches of a handle in one dispatch. Workers never wait for siblings or capacity while holding a slot.
 - The dispatcher checks eligibility under the same lock used for publication and slot accounting. Submission, extra ready tasks, slot release, GPU-to-CPU handoff and capacity changes wake it to check again.
 - Only the RPC waits on the future. On shutdown, the scheduler stops admission, cancels handles and wakes the dispatcher before unlocking and joining workers. Each RPC must close its handle. Close releases finished branches outside the lock. If a physical task outlives its handle, shutdown also joins its deferred provider cleanup. A slow cleanup cannot hold a slot needed by a surviving NQ member.
 
@@ -85,51 +83,20 @@ Only the last return from a stage publishes its successor. Any tasks left after 
 | --- | --- | --- |
 | In-flight RPCs per worker | `queryNode.scheduler.unsolvedQueueSize = 1024` | All five Phase 2 entry points share the counter. At the limit, admission immediately returns `TooManyRequests`. A nonpositive value disables this limit. A Hybrid Search counts once. Lowering the limit lets admitted RPCs finish. |
 | Pending work | One logical task per segment in an initial scan | An admitted RPC can enqueue a batch of any width atomically. The queue has no separate length limit. Unary Hybrid Search prepares all executable subqueries before submitting them with one enqueue timestamp. |
-| Execution slots | `queryNode.search.poolSizeFactor = auto` | The scheduler, Go SQPool and C++ search executor share the same size. A numeric factor sets workers per CPU, rounded up. Invalid factors and sizes over 1,024 use the default, capped at 1,024. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
+| Execution slots | `queryNode.segcore.cgoPoolSizeRatio = 2.0` | SQScheduler follows the existing search execution pool capacity used by the Go SQPool and native executor. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
 | GPU slots | `queryNode.scheduler.maxGpuReadConcurrency = 6` | Vector scans and index-based refinement on GPU-indexed collections occupy one execution slot and one GPU slot. Count-only scans, reduction, reranking and field reads use the shared execution slots. The effective GPU limit is at least one. |
-
-The shared CGO call limit takes the search pool size once when the CGO
-future wrapper initializes. Resizing search workers leaves this limit
-unchanged, including for load submissions and future cleanup.
-
-The C++ search fanout and driver prefetch pools have their own factors,
-`queryNode.segcore.search.fanoutPoolSizeFactor` and
-`queryNode.segcore.search.prefetchPoolSizeFactor`. Both default to 2 workers
-per CPU. Resizing either pool leaves execution slots unchanged.
-
-With `auto`, search and prefetch independently use the old settings. Milvus
-truncates `CPU × queryNode.scheduler.maxReadConcurrentRatio` (default 1),
-clamps it to the range 1 through `100 × CPU`, then multiplies by
-`queryNode.segcore.cgoPoolSizeRatio` (default 2) and rounds up. Fanout in
-`auto` mode uses `queryNode.segcore.searchFanoutPoolSizeRatio` and rounds
-to the nearest worker. Setting a numeric factor overrides the old settings
-for that pool alone. Switching back to `auto` restores the old settings.
 
 Each QN and SN scheduler applies its own slot limit. In standalone mode the two roles share the process's native query pool. A pure Go reduction occupies only an SQ slot on its own worker.
 
-Consider a worker with two slots and only CPU work. A five-segment Search A occupies both slots and leaves three CPU scans pending. A single-segment CPU Query B arrives. The most recent wide CPU dispatch allows B to take the next available slot ahead of A's remaining scans. If another single-segment CPU Query arrives behind B, A gets the next queued claim before that Query. Tasks already running keep their slots. If both run longer than B's queue budget, B can still expire before its first claim.
+Consider a worker with two slots. A five-segment Search A occupies both slots and leaves three tasks pending. A single-segment Query B can still enter the queue. As slots become available, A's three ready tasks dispatch before B because A entered first. A wide request can therefore delay a later small request and retain many pinned reads while queued.
 
 The scheduler runs a dispatch loop and a cancellation loop. Under one lock, the dispatcher selects the primary task, freezes batch membership, removes the corresponding logical entries and reserves a physical slot. It runs the operator outside the lock and waits for a state change when no eligible slot is available. Context callbacks and queue timers wake the cancellation loop even when the pool is full. When GPU capacity is exhausted, ready CPU work can still use free execution slots. [Dispatch loop](../../../../../internal/views/sqscheduler/scheduler.go) · [Slot accounting](../../../../../internal/views/sqscheduler/execution_slots.go)
 
 ### Dispatch order and NQ batching
 
-At submission the scheduler counts the initial logical tasks across all branches, including both CPU and GPU scans. A handle is **narrow** if this count fits within the worker's total execution capacity at that moment. Otherwise it is **wide**. Capacity is at least one and uses the same rounded-up pool size as slot reservation. The number of free slots and the GPU limit affect eligibility only. The handle keeps its class and submission rank through later stages and capacity changes.
+The first submission assigns a monotonically increasing rank. Each resource class (CPU or GPU) has one indexed heap ordered solely by handle rank. A handle appears once in a class while it has unclaimed tasks there. Its ready stages are FIFO within the class. A stage cursor tracks the next unclaimed task, so 3,000 pending segments add one heap entry and 3,000 logical tasks. The dispatcher picks the lowest eligible rank across classes. Inline continuations keep their worker without competing by rank. A wide early request can delay later narrow ones. [Pending queue](../../../../../internal/views/sqscheduler/pending_queue.go)
 
-The [pending queue](../../../../../internal/views/sqscheduler/pending_queue.go) has four indexed heaps, one CPU and one GPU heap for each class. A handle has at most one entry per resource type. Ready stages within a lane run in FIFO order, and a cursor tracks the next unclaimed task. A stage with 3,000 pending scans therefore adds one heap entry. Each heap orders handles by submission rank.
-
-The dispatcher and workers continuing from the queue use separate narrow-yield allowances for CPU and GPU work. The resource of the queued primary task determines which allowance applies, even when a handle has both CPU and GPU stages.
-
-1. Choose the resource first. Compare the oldest CPU submission rank across both CPU heaps with the oldest GPU rank across both GPU heaps. Ignore GPU work when no GPU slot is available. The lower rank wins, with CPU first when the same handle heads both resources.
-2. Apply the 1:1 yield only within the winning resource. Its oldest handle runs unless it is a started wide handle with an available yield and a later narrow handle waiting on that same resource. In that case the oldest narrow handle on the resource runs instead. A CPU request can yield only to CPU work, and a GPU request only to GPU work.
-3. A queued wide primary sets its resource's allowance to one. A narrow primary spends it only when it actually passes an older, started wide head on that resource. Ordinary FIFO claims by narrow handles and inline successors leave both allowances unchanged.
-
-For example, suppose a started wide GPU handle has rank 1, a CPU handle has rank 2 and a narrow GPU handle has rank 3. With a GPU slot and a GPU yield available, rank 1 wins the resource comparison and rank 3 takes the GPU turn. If rank 1 remains eligible, it takes the next queued claim before rank 2. The scheduler never compares the replacement's rank against the other resource again for that turn.
-
-For each resource, a continuously eligible wide head competing with later narrow requests gets at least every other queued primary claim on that resource. CPU field reads cannot replenish or consume a GPU yield between two GPU scans. On a single slot, a narrow scan can inherit the slot for reduction and fetch before the wide request takes another queued turn. Wide handles retain FIFO order within each resource, and waiting handles keep their first-claim budgets until they receive service.
-
-Multiple slots can overlap visits, and completion order can differ from dispatch order. The 1:1 bound counts queued primary claims within a resource. Competition for shared slots, inline stages, unavailable GPU capacity and non-preemptible visits can extend wall-clock wait.
-
-Under the scheduler lock, `nqMergeIndex` finds compatible pending scans across classes. A merged dispatch marks every member as started. Only the primary determines the yield allowance. A follower with initial scans still pending can retain its queue timer after starting. Poll executes the shared scan and split outside the lock. Each member advances its own branch.
+Under the dispatch lock, `nqMergeIndex` finds compatible pending scans and the scheduler claims all members together. Poll executes the shared scan and split outside the lock. Each member advances its own branch. Only one successor can inherit the shared slot. Other ready members return to their own handles at their original ranks.
 
 A search group represents one Search or hybrid subquery. SQScheduler compares FilterOnly, expression caching, the execution MVCC timestamp, effective TTL cutoffs and serialized plan bytes. The collection cutoff comes from the execution request (zero disables it). The entity TTL clock contributes only when the pinned read schema defines a TTL field. A zero clock resolves to the physical part of execution MVCC in microseconds, matching segcore. This applies to both ANN and FilterOnly scans. The pinned segment identity already identifies the collection binding and physical segment. Both workers execute the serialized plan directly. A 64-bit hash finds candidate buckets and an exact comparison resolves collisions. QN and SN apply each request’s partition scope before pinning segments. At dispatch, requests with different partition scopes can share a scan on a common pinned segment. Partition-key predicates in the serialized plan still participate in exact comparison. [QueryView scan signature](../../../../../internal/views/sqscheduler/nq_signature.go)
 
@@ -162,9 +129,7 @@ queue admission. It leaves cancellation, execution and NQ batching deadlines
 unchanged. After the source wins, subsequent background fanouts omit the hint
 and Proxy bounds warmup using the timeout supplied by SN.
 
-Before publishing the initial scans, the scheduler refuses a submission with `TooManyRequests` if sustained wait exceeds half of its budget. Four admission queues match the dispatch classes. Narrow CPU, narrow GPU, wide CPU and wide GPU each track their own first-claim waiters in submission order and keep separate wait samples. A handle with any nonempty CPU branch uses its width class's CPU queue, even if it also has GPU work. Only handles with exclusively GPU work use a GPU queue.
-
-Within each queue, the estimate is the minimum of the current head's wait and the shortest wait to first claim observed over `queryNode.scheduler.queueWaitSustainWindow` (default 100 ms). A monotonic deque maintains this minimum in amortized constant time. An empty queue contributes zero at the start of a burst. With no recent observations or a zero window, only that queue's head counts. Fast narrow claims cannot mask a wide backlog, and a stalled wide head cannot trigger early refusal of a narrow request.
+Before publishing the initial scans, the scheduler refuses a submission with `TooManyRequests` if sustained wait exceeds half of its budget. Each resource class tracks handles waiting for their first claim in submission order. A handle that can start on either class uses the CPU queue. The estimate is the minimum of the current head's wait and the shortest wait to first claim observed over `queryNode.scheduler.queueWaitSustainWindow` (default 100 ms). A monotonic deque maintains this minimum in amortized constant time. An empty queue contributes zero at the start of a burst. With no recent observations or a zero window, only the current head counts.
 
 Each handle contributes one dispatch sample, including a first claim in a merged scan. Extra segments of running handles and later stage waits do not enter this estimate. Disabling the queue budget also disables early refusal. RPC capacity and cancellation still apply.
 

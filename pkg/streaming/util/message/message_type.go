@@ -68,10 +68,6 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 	MessageTypeRollbackImport: {
 		ExclusiveRequired: true,
 	},
-	// Split phase changes must serialize against DML and transaction commits.
-	MessageTypePrepareShardSplit:   {ExclusiveRequired: true},
-	MessageTypeSwitchShardSplit:    {ExclusiveRequired: true},
-	MessageTypeRetireSplitSource:   {ExclusiveRequired: true},
 	MessageTypeBatchUpdateManifest: {},
 	MessageTypeCreateSegment: {
 		SelfControlled: true,

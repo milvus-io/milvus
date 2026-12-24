@@ -165,10 +165,8 @@ type cSegmentImpl struct {
 	ptr C.CSegmentInterface
 }
 
-// PinSealedReadState retains the source's current columns and indexes.
-// If source is a previous read state, it only needs to stay alive through
-// this call. Keep the original base segment alive until the returned segment
-// is released because the shared delete record calls back into the base.
+// PinSealedReadState retains the current immutable columns and indexes. The
+// caller must keep the source alive until the returned segment is released.
 func PinSealedReadState(source CSegment) (CSegment, error) {
 	var ptr C.CSegmentInterface
 	status := C.PinSealedSegmentReadState(C.CSegmentInterface(source.RawPointer()), &ptr)
@@ -186,14 +184,6 @@ func (s *cSegmentImpl) ID() int64 {
 // RawPointer returns the raw pointer of the segment.
 func (s *cSegmentImpl) RawPointer() CSegmentInterface {
 	return CSegmentInterface(s.ptr)
-}
-
-// PhysicalRowCount includes deleted rows because deletes do not renumber offsets.
-// The caller must hold the segment's read handle for the duration of the call.
-func PhysicalRowCount(segment CSegment) int64 {
-	count := C.GetRowCount(C.CSegmentInterface(segment.RawPointer()))
-	runtime.KeepAlive(segment)
-	return int64(count)
 }
 
 // RowNum returns the number of rows in the segment.

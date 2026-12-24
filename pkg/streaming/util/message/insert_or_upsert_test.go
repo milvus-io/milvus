@@ -300,46 +300,6 @@ func TestWithUpsertDeleteEffectsOnInsertV2(t *testing.T) {
 			require.Equal(t, uint64(3), promoted.Header().DeleteRows)
 			require.Equal(t, int64(42), promoted.Header().CollectionId)
 			require.Equal(t, int32(3), promoted.Header().GetSchemaVersion())
-			require.Nil(t, SplitTargetOf(promotedMsg))
-
-			// Verify WAL envelope `_st` (nil, ordinal 0, and ordinal 1) survives Insert V2 -> Upsert V2 promotion
-			// under both plaintext and CMEK encryption without touching DML headers.
-			for _, tc := range []struct {
-				name   string
-				target *SplitTarget
-			}{
-				{name: "no_split_target", target: nil},
-				{name: "ordinal_0", target: &SplitTarget{Ordinal: 0, Vchannel: "p_1v1"}},
-				{name: "ordinal_1", target: &SplitTarget{Ordinal: 1, Vchannel: "p_1v2"}},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					tagged := NewInsertMessageBuilderV2().
-						WithVChannel("p_1v0").
-						WithHeader(&InsertMessageHeaderV2{
-							CollectionId:  42,
-							Partitions:    []*PartitionSegmentAssignment{{PartitionId: 10, Rows: 3}},
-							SchemaVersion: &schemaVersion,
-						}).
-						WithBody(&InsertMessageBody{Rows: rows}).
-						WithSplitTarget(tc.target).
-						WithCipher(config).
-						MustBuildMutable()
-
-					if tc.target == nil {
-						require.Nil(t, SplitTargetOf(tagged))
-					} else {
-						require.True(t, proto.Equal(tc.target, SplitTargetOf(tagged)))
-					}
-
-					outMsg, _, err := WithUpsertDeleteEffects(t.Context(), tagged, []*messagespb.UpsertDeleteEffect{effect})
-					require.NoError(t, err)
-					if tc.target == nil {
-						require.Nil(t, SplitTargetOf(outMsg))
-					} else {
-						require.True(t, proto.Equal(tc.target, SplitTargetOf(outMsg)))
-					}
-				})
-			}
 
 			// Verify wire compaction (AllInsertedKeys), normalized deleteBytes, and decoded body preservation.
 			plainPayload, err := promotedMsg.(*messageImpl).decodePayload(t.Context())

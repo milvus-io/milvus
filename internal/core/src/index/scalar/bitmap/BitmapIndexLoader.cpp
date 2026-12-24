@@ -48,7 +48,6 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/File.h"
-#include "common/Utils.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/FileSourceUtils.h"
 #include "storage/FileWriter.h"
@@ -119,14 +118,8 @@ ParseRuntimeParams(const Config& params) {
     result.value_lookup = (result.field_type != DataType::ARRAY &&
                            !IsJsonArrayProjection(params)) ||
                           result.nested;
-    const auto cache = params.find(ENABLE_OFFSET_CACHE);
-    if (cache != params.end() && cache->is_string()) {
-        result.offset_cache =
-            IsGoBoolTrue(cache->get_ref<const std::string&>());
-    } else {
-        result.offset_cache = GetValueFromConfigOrFallback<bool>(
-            params, ENABLE_OFFSET_CACHE, false);
-    }
+    result.offset_cache =
+        GetValueFromConfigOrFallback<bool>(params, ENABLE_OFFSET_CACHE, false);
     return result;
 }
 

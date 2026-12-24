@@ -117,12 +117,6 @@ inline constexpr std::string_view kLegacyNested = "is_nested_index";
 inline constexpr std::string_view kNested = "is_nested";
 inline constexpr std::string_view kValidBitset = "valid_bitset";
 inline constexpr std::string_view kIdxToOffsets = "idx_to_offsets";
-// Optional numeric metadata of the single-cell V3 layout. When true, every
-// null row of idx_to_offsets holds -1 and every valid row holds a position in
-// [0, index_length). Builders write it only for maps they build with this
-// property. Older builders did not write it, and their maps can break either
-// half of it, so a loader checks the map of a file without it.
-inline constexpr std::string_view kIdxToOffsetsExact = "idx_to_offsets_exact";
 inline constexpr std::string_view kVersion = "version";
 
 // Version 1 and 2 share one byte layout. String and posting offsets are stored

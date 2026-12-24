@@ -561,8 +561,8 @@
     {
       "id": 13,
       "type": "timeseries",
-      "title": "Physical load P99 — successful attempts",
-      "description": "physical_load spans preparation through cleanup and reservation release. Preparation includes all successful handoffs, even when later execution fails. Scheduler timing starts at handoff. A successful task can outlive its last consumer. Use view_load / prepare for QV readiness. Read each P99 independently.",
+      "title": "Segment load P99",
+      "description": "Each stage retains its own population; nested stages overlap.",
       "datasource": {
         "type": "prometheus",
         "uid": "$DS_PROMETHEUS"
@@ -570,59 +570,20 @@
       "gridPos": {
         "x": 0,
         "y": 52,
-        "w": 8,
+        "w": 12,
         "h": 8
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, sum by (operation,le) (rate(milvus_qv_stage_duration_seconds_bucket{instance=~\"$instance\",component=\"queryNode\",operation=~\"physical_load|physical_load_prepare|physical_load_scheduler\",stage=\"total\",result=\"success\"}[$__rate_interval])))",
-          "legendFormat": "{{operation}}",
+          "expr": "histogram_quantile(0.99, sum by (stage,le) (rate(milvus_qv_stage_duration_seconds_bucket{instance=~\"$instance\",component=\"queryNode\",operation=\"segment_load\"}[$__rate_interval])))",
+          "legendFormat": "{{stage}} {{result}} {{kind}}",
           "range": true
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "s"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 25,
-      "type": "timeseries",
-      "title": "Physical load outcomes / second",
-      "description": "Completed physical load attempts per second, grouped by result. Includes preparation failures and queued cancellations. Admission retries share one outcome. Excludes metadata fetch and QV catchup. Each result series starts on first use, so rate can miss events before the first scrape.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$DS_PROMETHEUS"
-      },
-      "gridPos": {
-        "x": 8,
-        "y": 52,
-        "w": 8,
-        "h": 8
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (result) (rate(milvus_qv_stage_duration_seconds_count{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load\",stage=\"total\"}[$__rate_interval]))",
-          "legendFormat": "{{result}}",
-          "range": true
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops"
         },
         "overrides": []
       },
@@ -646,9 +607,9 @@
         "uid": "$DS_PROMETHEUS"
       },
       "gridPos": {
-        "x": 16,
+        "x": 12,
         "y": 52,
-        "w": 8,
+        "w": 12,
         "h": 8
       },
       "targets": [
@@ -656,215 +617,6 @@
           "refId": "A",
           "expr": "histogram_quantile(0.99, sum by (stage,le) (rate(milvus_qv_stage_duration_seconds_bucket{instance=~\"$instance\",component=\"queryNode\",operation=\"segment_create\"}[$__rate_interval])))",
           "legendFormat": "{{stage}} {{result}} {{kind}}",
-          "range": true
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 26,
-      "type": "timeseries",
-      "title": "Physical loads queued",
-      "description": "Submitted tasks awaiting worker entry on each QueryNode. Includes admission, retry delays and worker startup. Tasks that never start leave this count when cleanup begins.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$DS_PROMETHEUS"
-      },
-      "gridPos": {
-        "x": 0,
-        "y": 60,
-        "w": 8,
-        "h": 8
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (instance) (milvus_qv_stage_inflight{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"queued\"})",
-          "legendFormat": "{{instance}}",
-          "range": true
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "decimals": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 27,
-      "type": "timeseries",
-      "title": "Physical loads running",
-      "description": "Active tasks per QueryNode from worker entry through cleanup and reservation release. Excludes idle workers.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$DS_PROMETHEUS"
-      },
-      "gridPos": {
-        "x": 8,
-        "y": 60,
-        "w": 8,
-        "h": 8
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (instance) (milvus_qv_stage_inflight{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"worker\"}) or on (instance) (0 * sum by (instance) (milvus_qv_stage_inflight{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"queued\"}))",
-          "legendFormat": "{{instance}}",
-          "range": true
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "decimals": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 28,
-      "type": "timeseries",
-      "title": "Retryable admission refusals / second",
-      "description": "Admission attempts that returned not_ready per QueryNode. Each retry can count again. Excludes cancellations, timeouts and other errors. The first refusal can precede the first scrape of its counter.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$DS_PROMETHEUS"
-      },
-      "gridPos": {
-        "x": 16,
-        "y": 60,
-        "w": 8,
-        "h": 8
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "sum by (instance) (rate(milvus_qv_stage_duration_seconds_count{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"admission\",result=\"not_ready\"}[$__rate_interval])) or on (instance) (0 * sum by (instance) (milvus_qv_stage_inflight{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage=\"queued\"}))",
-          "legendFormat": "{{instance}}",
-          "range": true
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "lastNotNull"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 23,
-      "type": "timeseries",
-      "title": "Physical load scheduler P99",
-      "description": "Queued time includes admission and retries. High and low reflect priority at queue exit. Admission measures one attempt. Worker includes cleanup. Pool blocking measures the scheduler as a whole.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$DS_PROMETHEUS"
-      },
-      "gridPos": {
-        "x": 0,
-        "y": 68,
-        "w": 12,
-        "h": 8
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "histogram_quantile(0.99, sum by (stage,result,le) (rate(milvus_qv_stage_duration_seconds_bucket{instance=~\"$instance\",component=\"queryNode\",operation=\"physical_load_scheduler\",stage!=\"total\"}[$__rate_interval])))",
-          "legendFormat": "{{stage}} / {{result}}",
-          "range": true
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi"
-        }
-      }
-    },
-    {
-      "id": 24,
-      "type": "timeseries",
-      "title": "Physical load phases and reservations P99",
-      "description": "New bases can load PK data alongside sealed execution. execute_read includes delta loading and validation. segment_load covers Pacer calls across load paths. Stages overlap.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "$DS_PROMETHEUS"
-      },
-      "gridPos": {
-        "x": 12,
-        "y": 68,
-        "w": 12,
-        "h": 8
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "histogram_quantile(0.99, sum by (operation,stage,result,le) (rate(milvus_qv_stage_duration_seconds_bucket{instance=~\"$instance\",component=\"queryNode\",operation=~\"physical_load|segment_load\",stage!=\"total\"}[$__rate_interval])))",
-          "legendFormat": "{{operation}} / {{stage}} / {{result}}",
           "range": true
         }
       ],
@@ -895,7 +647,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 76,
+        "y": 60,
         "w": 12,
         "h": 8
       },
@@ -934,7 +686,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 76,
+        "y": 60,
         "w": 12,
         "h": 8
       },
@@ -973,7 +725,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 84,
+        "y": 68,
         "w": 12,
         "h": 8
       },
@@ -1012,7 +764,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 84,
+        "y": 68,
         "w": 12,
         "h": 8
       },
@@ -1051,7 +803,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 92,
+        "y": 76,
         "w": 12,
         "h": 8
       },
@@ -1090,7 +842,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 92,
+        "y": 76,
         "w": 12,
         "h": 8
       },
@@ -1129,7 +881,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 100,
+        "y": 84,
         "w": 12,
         "h": 8
       },
@@ -1168,7 +920,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 100,
+        "y": 84,
         "w": 12,
         "h": 8
       },

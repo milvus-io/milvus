@@ -54,7 +54,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
 #include "storage/EntryStreamUtils.h"
-#include "cachinglayer/LoadOverheadController.h"
+#include "storage/LoadOverheadController.h"
 #include "storage/LoadConfig.h"
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
@@ -316,7 +316,7 @@ TEST_P(GroupChunkTranslatorTest,
         std::vector<std::string> files;
         auto translator = MakeFooterReuseTranslator(fs, files);
         OpContext ctx;
-        ctx.runtime_load_priority = ToLoadSchedulingPriority(priority);
+        ctx.runtime_load_priority = priority;
         folly::CPUThreadPoolExecutor executor(1);
         std::promise<std::string> opened;
         auto opened_future = opened.get_future();
@@ -449,8 +449,8 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     milvus::storage::SetLoadAsyncReadEnabled(false);
 
     auto memory_group =
-        milvus::cachinglayer::LoadMemoryOverheadController::GetInstance()
-            .GetOrCreate(milvus::storage::InitialLoadOverheadExecutorSlots());
+        milvus::storage::LoadMemoryOverheadController::GetInstance()
+            .GetOrCreate();
     ASSERT_TRUE(translator->meta()->loading_overhead_config.has_value());
     ASSERT_TRUE(
         translator->meta()->loading_overhead_config->memory.has_value());
@@ -465,11 +465,9 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
     if (use_mmap) {
         ASSERT_TRUE(
             translator->meta()->loading_overhead_config->file.has_value());
-        EXPECT_EQ(
-            translator->meta()->loading_overhead_config->file->group,
-            milvus::cachinglayer::LoadFileOverheadController::GetInstance()
-                .GetOrCreate(
-                    milvus::storage::InitialLoadOverheadExecutorSlots()));
+        EXPECT_EQ(translator->meta()->loading_overhead_config->file->group,
+                  milvus::storage::LoadFileOverheadController::GetInstance()
+                      .GetOrCreate());
         ASSERT_TRUE(
             translator->meta()
                 ->loading_overhead_config->file->max_runtime_unit.has_value());

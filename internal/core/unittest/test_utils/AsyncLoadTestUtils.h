@@ -42,7 +42,7 @@ namespace milvus::test {
 class ScopedLoadTransientBudget {
  public:
     explicit ScopedLoadTransientBudget(size_t capacity_bytes)
-        : budget_(cachinglayer::LoadAdmissionController::GetInstance()),
+        : budget_(storage::LoadAdmissionController::GetInstance()),
           previous_capacity_bytes_(budget_.CapacityBytes()) {
         budget_.SetCapacityBytes(capacity_bytes);
     }
@@ -56,7 +56,7 @@ class ScopedLoadTransientBudget {
     }
 
  private:
-    cachinglayer::LoadAdmissionController& budget_;
+    storage::LoadAdmissionController& budget_;
     size_t previous_capacity_bytes_;
 };
 

@@ -23,7 +23,6 @@
 #include <type_traits>
 
 #include "common/Json.h"
-#include "exec/expression/ActiveRows.h"
 #include "storage/MmapManager.h"
 
 namespace milvus {
@@ -156,17 +155,30 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImpl(
             processed_cursor += size;
             return;
         }
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (int i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
+            // Upstream-excluded candidates are checked FIRST and stay at
+            // their initial (false, valid) even when the field value is
+            // NULL — the contract pinned across all three membership test
+            // suites (BitmapInputPrunesByCandidatePosition,
+            // ScalarBitmapInputLeavesExcludedNullCandidatesUntouched) and
+            // mirrored by the framework's index-path helper, which leaves
+            // excluded slots untouched so raw and index-only load states
+            // return bit-identical columns. A probed NULL row never
+            // matches, under either polarity: res = valid = false.
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
+            }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             res[i] = probe_(data[offset]);
-        });
+        }
         processed_cursor += size;
     };
 
@@ -340,14 +352,21 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImplJson(
             processed_cursor += size;
             return;
         }
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (int i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
+            // Excluded candidates first (untouched semantics, matching the
+            // scalar paths and the JsonBitmapInput test pin), then the
+            // whole-row NULL rule: NULL never matches, either polarity.
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
+            }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             // STRICTLY TYPED probe: the hash domain has exactly two kinds,
             // int64 (8-byte LE) and raw UTF-8 bytes, and a JSON value is
@@ -381,7 +400,7 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImplJson(
                     res[i] = valid_res[i] = false;
                     break;
             }
-        });
+        }
         processed_cursor += size;
     };
 

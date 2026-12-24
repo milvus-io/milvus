@@ -141,13 +141,13 @@ func TestGetForcedStrategy_AllTypes(t *testing.T) {
 			name:        "mix compaction split 1->N",
 			compType:    datapb.CompactionType_MixCompaction,
 			sourceCount: 1, targetCount: 3,
-			wantStrategy: LOBStrategyReuseAll, wantForced: false,
+			wantStrategy: LOBStrategyRewriteAll, wantForced: true,
 		},
 		{
-			name:        "mix compaction N->M not forced",
+			name:        "mix compaction N->M forced",
 			compType:    datapb.CompactionType_MixCompaction,
 			sourceCount: 3, targetCount: 2,
-			wantStrategy: LOBStrategyReuseAll, wantForced: false,
+			wantStrategy: LOBStrategyRewriteAll, wantForced: true,
 		},
 		{
 			name:        "mix compaction N->1 not forced",
@@ -554,16 +554,15 @@ func TestGetForcedStrategy_SortCompaction(t *testing.T) {
 }
 
 func TestGetForcedStrategy_MixCompaction_MultiOutput(t *testing.T) {
-	ctx := NewLOBCompactionContext()
-	ctx.SetCompactionType(datapb.CompactionType_MixCompaction, 3, 2)
-	ctx.AddSegmentLobFiles(1, []packed.LobFileInfo{
-		{Path: "full.vx", FieldID: 101, TotalRows: 100, ValidRows: 100},
-		{Path: "sparse.vx", FieldID: 102, TotalRows: 100, ValidRows: 10},
-	})
-	ctx.ComputeStrategies([]int64{101, 102}, DefaultLOBHoleRatioThreshold)
-	assert.False(t, ctx.IsForced)
-	assert.Equal(t, LOBStrategyReuseAll, ctx.GetStrategy(101))
-	assert.Equal(t, LOBStrategyRewriteAll, ctx.GetStrategy(102))
+	// 1->N forces REWRITE_ALL
+	strategy, forced := GetForcedStrategy(datapb.CompactionType_MixCompaction, 1, 3)
+	assert.True(t, forced)
+	assert.Equal(t, LOBStrategyRewriteAll, strategy)
+
+	// N->M (M>1) also forces REWRITE_ALL
+	strategy, forced = GetForcedStrategy(datapb.CompactionType_MixCompaction, 3, 2)
+	assert.True(t, forced)
+	assert.Equal(t, LOBStrategyRewriteAll, strategy)
 }
 
 func TestGetForcedStrategy_MixCompaction_SingleOutput(t *testing.T) {

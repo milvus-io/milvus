@@ -236,11 +236,6 @@ func (bm *broadcastTaskManager) WithResourceKeys(ctx context.Context, resourceKe
 // WithUnreplicableResourceKeys acquires the resource keys for a broadcast that stays in this cluster.
 // The message never leaves this cluster, so the replicate role is not checked.
 func (bm *broadcastTaskManager) WithUnreplicableResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (BroadcastAPI, error) {
-	// A Flush retry can reach the old coordinator while gRPC is draining.
-	// Its previous task may still hold the collection lock until recovery.
-	if bm.ctx.Err() != nil {
-		return nil, broadcastShutdownError(ctx)
-	}
 	return bm.withResourceKeys(ctx, func(ctx context.Context) error { return ctx.Err() }, true, resourceKeys...)
 }
 
@@ -375,9 +370,11 @@ func (bm *broadcastTaskManager) broadcast(
 ) (*types.BroadcastAppendResult, error) {
 	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
 		guards.Unlock()
-		return nil, errors.Mark(broadcastShutdownError(ctx), ErrBroadcastTaskNotCreated)
+		return nil, errors.Mark(status.NewOnShutdownError("broadcaster is closing"), ErrBroadcastTaskNotCreated)
 	}
 	defer bm.lifetime.Done()
+	ctx, cancel := contextutil.MergeContext(ctx, bm.ctx)
+	defer cancel()
 
 	// Validation is now done before calling broadcast (in DataCoord for import operations)
 	// CheckCallback mechanism has been removed as part of the import refactoring
@@ -401,7 +398,7 @@ func (bm *broadcastTaskManager) broadcast(
 		// bounded by the request context, which answers with the caller's own timeout
 		// instead of an ID that nothing backs. An owner already tombstoned returns
 		// immediately.
-		result, err := task.BlockUntilDone(ctx, bm.ctx.Done())
+		result, err := task.BlockUntilDone(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -411,14 +408,6 @@ func (bm *broadcastTaskManager) broadcast(
 
 	// Add it into broadcast scheduler to broadcast the message into all vchannels.
 	return bm.broadcastScheduler.AddTask(ctx, newPendingBroadcastTask(task))
-}
-
-// Prefer the caller's cancellation or deadline if it races with shutdown.
-func broadcastShutdownError(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return status.NewOnShutdownError("broadcaster is closing")
 }
 
 // LegacyAck is the legacy ack function for the broadcast task.

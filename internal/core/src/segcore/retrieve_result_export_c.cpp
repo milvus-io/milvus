@@ -330,7 +330,7 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                                                materialized) {
                 milvus::OpContext op_ctx(cancel_token);
                 op_ctx.runtime_load_priority =
-                    milvus::LoadSchedulingPriority::High;
+                    milvus::proto::common::LoadPriority::HIGH;
                 auto read_lease =
                     AcquireSegmentReadLease(materialized.segment, cancel_token);
                 // Capture the request-scoped read snapshot once per segment so

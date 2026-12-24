@@ -4322,7 +4322,7 @@ TEST(ElementFilter, DriverPrefetchElementSearchMatchesNoPrefetch) {
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
     ASSERT_EQ(runtime->fields.count(int_array_fid), 1);
     auto prices = std::make_shared<PrefetchWorkerRecordingColumn>(
-        runtime->GetChunkColumn(int_array_fid));
+        runtime->fields.at(int_array_fid));
     runtime->fields[int_array_fid] = prices;
     sealed->TestPublishRuntimeResourceState(std::move(runtime));
 

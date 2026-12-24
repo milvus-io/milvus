@@ -569,16 +569,6 @@ func TestWithUnreplicableResourceKeys(t *testing.T) {
 	api.Close()
 
 	bc.Close()
-
-	// A retry can reach the same server before its gRPC listener stops.
-	_, err = bc.WithUnreplicableResourceKeys(context.Background(), message.NewExclusiveClusterResourceKey())
-	require.Error(t, err)
-	require.True(t, streamingstatus.AsStreamingError(err).IsOnShutdown())
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err = bc.WithUnreplicableResourceKeys(ctx, message.NewExclusiveClusterResourceKey())
-	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestWithSecondaryClusterResourceKey(t *testing.T) {
@@ -863,54 +853,6 @@ func TestSortByControlChannelTimeTick(t *testing.T) {
 	assert.Equal(t, uint64(1), tasks[2].Header().BroadcastID)
 }
 
-func TestBroadcasterSchedulerInterruptedAckWait(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		cancelCaller bool
-		shutdown     bool
-	}{
-		{"shutdown", false, true},
-		{"caller canceled", true, false},
-		{"caller canceled before shutdown", true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			scheduler := &broadcasterScheduler{
-				backgroundTaskNotifier: syncutil.NewAsyncTaskNotifier[struct{}](),
-				pendingChan:            make(chan *pendingBroadcastTask),
-			}
-			defer scheduler.backgroundTaskNotifier.Cancel()
-			task := &pendingBroadcastTask{broadcastTask: &broadcastTask{done: make(chan struct{})}}
-			done := make(chan error, 1)
-			go func() {
-				_, err := scheduler.AddTask(ctx, task)
-				done <- err
-			}()
-			// Accept the task but withhold its ACK until the wait is interrupted.
-			<-scheduler.pendingChan
-			if tc.cancelCaller {
-				cancel()
-			}
-			if tc.shutdown {
-				scheduler.backgroundTaskNotifier.Cancel()
-			}
-			select {
-			case err := <-done:
-				if tc.cancelCaller {
-					require.ErrorIs(t, err, context.Canceled)
-				} else {
-					require.Error(t, err)
-					require.True(t, streamingstatus.AsStreamingError(err).IsOnShutdown())
-					require.False(t, IsBroadcastTaskNotCreated(err))
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("still waiting for broadcast ACK")
-			}
-		})
-	}
-}
-
 func TestBroadcasterSchedulerAddTaskAfterClose(t *testing.T) {
 	// Regression for the shutdown race in the same family as #50550.
 	// broadcastTaskManager.Close cancels the broadcaster (broadcastScheduler.Close)
@@ -925,9 +867,7 @@ func TestBroadcasterSchedulerAddTaskAfterClose(t *testing.T) {
 	// select before it ever touches the task.
 	result, err := scheduler.AddTask(context.Background(), nil)
 	assert.Nil(t, result)
-	require.Error(t, err)
-	require.True(t, streamingstatus.AsStreamingError(err).IsOnShutdown())
-	require.False(t, IsBroadcastTaskNotCreated(err))
+	assert.Error(t, err)
 }
 
 func TestFixIncompleteBroadcastsForForcePromote(t *testing.T) {

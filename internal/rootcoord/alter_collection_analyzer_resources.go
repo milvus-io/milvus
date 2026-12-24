@@ -117,19 +117,7 @@ func analyzerFunctionInputs(schema *schemapb.CollectionSchema) map[analyzerFunct
 func resolveSchemaAnalyzerPaths(schema, previous *schemapb.CollectionSchema) error {
 	oldFields := lo.KeyBy(typeutil.GetAllFieldSchemas(previous), (*schemapb.FieldSchema).GetName)
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		old := oldFields[field.GetName()]
-		// Duplicate CREATE compares dormant definitions as JSON. Schema updates
-		// use resolveFieldAnalyzerPaths directly and preserve their original bytes.
-		if old != nil && !usesNamedAnalyzers(schema, field) && !usesNamedAnalyzers(previous, old) {
-			if before, present := common.GetStringValue(old.GetTypeParams(), common.MultiAnalyzerParamKey); present {
-				for _, kv := range field.GetTypeParams() {
-					if kv.GetKey() == common.MultiAnalyzerParamKey && sameAnalyzerParams(kv.GetValue(), before) {
-						kv.Value = before
-					}
-				}
-			}
-		}
-		if err := resolveFieldAnalyzerPaths(schema, field, previous, old); err != nil {
+		if err := resolveFieldAnalyzerPaths(schema, field, previous, oldFields[field.GetName()]); err != nil {
 			return err
 		}
 	}
@@ -154,13 +142,7 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 		oldParams = common.KeyValuePairs(old.GetTypeParams()).ToMap()
 	}
 	for _, kv := range field.GetTypeParams() {
-		switch kv.Key {
-		case common.MultiAnalyzerParamKey:
-			if !named {
-				continue
-			}
-		case common.AnalyzerParamKey:
-		default:
+		if kv.Key != "analyzer_params" && kv.Key != "multi_analyzer_params" {
 			continue
 		}
 		before, had := oldParams[kv.Key]
@@ -168,10 +150,10 @@ func resolveFieldAnalyzerPaths(schema *schemapb.CollectionSchema, field *schemap
 			kv.Value = before
 			continue
 		}
-		if kv.Key == common.AnalyzerParamKey && named {
+		if (kv.Key == "multi_analyzer_params") != named {
 			continue
 		}
-		if kv.Key == common.AnalyzerParamKey {
+		if kv.Key == "analyzer_params" {
 			value, err := analyzer.ResolveLocalPaths(kv.Value, cfg.FunctionCfg.LocalResourcePath.GetValue(), cfg.TLSAllowedPath.GetValue())
 			if err != nil {
 				return err
@@ -212,28 +194,11 @@ func usesNamedAnalyzers(schema *schemapb.CollectionSchema, field *schemapb.Field
 
 func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collection, schema *schemapb.CollectionSchema) ([]int64, error) {
 	previous := coll.ToCollectionSchemaPB()
-	oldFields := lo.KeyBy(previous.GetFields(), (*schemapb.FieldSchema).GetName)
-	oldChildren := make(map[string]*schemapb.FieldSchema)
-	for _, parent := range previous.GetStructArrayFields() {
-		for _, child := range parent.GetFields() {
-			oldChildren[child.GetName()] = child
-		}
-	}
-	topLevel := typeutil.NewSet(schema.GetFields()...)
+	oldFields := lo.KeyBy(typeutil.GetAllFieldSchemas(previous), (*schemapb.FieldSchema).GetName)
 	var changed []*querypb.AnalyzerInfo
 	var retained []*querypb.AnalyzerInfo
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		before := oldFields[field.GetName()]
-		if !topLevel.Contain(field) {
-			before = oldChildren[field.GetName()]
-		}
-		// Check new fields and BM25/match conflicts before resolving paths.
-		// Existing dormant definitions can remain in unrelated schema updates.
-		if before == nil || (typeutil.IsBm25FunctionInputField(schema, field) && typeutil.IsTextMatchEnabled(field)) {
-			if err := validateMultiAnalyzerAdmission(schema, field, false); err != nil {
-				return nil, err
-			}
-		}
 		var oldInfos, infos []*querypb.AnalyzerInfo
 		if before != nil && usesNamedAnalyzers(previous, before) == usesNamedAnalyzers(schema, field) {
 			if err := validateAnalyzer(previous, before, &oldInfos); err != nil {

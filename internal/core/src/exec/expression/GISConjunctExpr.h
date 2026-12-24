@@ -119,15 +119,13 @@ SetGISGroupStateObserverForTest(GISGroupStateObserver observer);
 // EARLY (indexed bucket) so its bitmap prunes other predicates via bitmap_input.
 class PhyGISCoarseConjunctExpr : public SegmentExpr {
  public:
-    PhyGISCoarseConjunctExpr(
-        GISGroupStatePtr state,
-        const std::string& name,
-        milvus::OpContext* op_ctx,
-        const segcore::SegmentInternalInterface* segment,
-        int64_t active_count,
-        int64_t batch_size,
-        int32_t consistency_level,
-        const segcore::SegmentReadSnapshot* snapshot = nullptr)
+    PhyGISCoarseConjunctExpr(GISGroupStatePtr state,
+                             const std::string& name,
+                             milvus::OpContext* op_ctx,
+                             const segcore::SegmentInternalInterface* segment,
+                             int64_t active_count,
+                             int64_t batch_size,
+                             int32_t consistency_level)
         : SegmentExpr({},
                       name,
                       op_ctx,
@@ -137,11 +135,7 @@ class PhyGISCoarseConjunctExpr : public SegmentExpr {
                       DataType::GEOMETRY,
                       active_count,
                       batch_size,
-                      consistency_level,
-                      false,
-                      false,
-                      {},
-                      snapshot),
+                      consistency_level),
           st_(std::move(state)) {
     }
 
@@ -229,15 +223,13 @@ class PhyGISCoarseConjunctExpr : public SegmentExpr {
 // the block against it (fusion, K->1). Scheduled LAST (heavy bucket).
 class PhyGISRefineConjunctExpr : public SegmentExpr {
  public:
-    PhyGISRefineConjunctExpr(
-        GISGroupStatePtr state,
-        const std::string& name,
-        milvus::OpContext* op_ctx,
-        const segcore::SegmentInternalInterface* segment,
-        int64_t active_count,
-        int64_t batch_size,
-        int32_t consistency_level,
-        const segcore::SegmentReadSnapshot* snapshot = nullptr)
+    PhyGISRefineConjunctExpr(GISGroupStatePtr state,
+                             const std::string& name,
+                             milvus::OpContext* op_ctx,
+                             const segcore::SegmentInternalInterface* segment,
+                             int64_t active_count,
+                             int64_t batch_size,
+                             int32_t consistency_level)
         : SegmentExpr({},
                       name,
                       op_ctx,
@@ -247,11 +239,7 @@ class PhyGISRefineConjunctExpr : public SegmentExpr {
                       DataType::GEOMETRY,
                       active_count,
                       batch_size,
-                      consistency_level,
-                      false,
-                      false,
-                      {},
-                      snapshot),
+                      consistency_level),
           st_(std::move(state)) {
     }
 

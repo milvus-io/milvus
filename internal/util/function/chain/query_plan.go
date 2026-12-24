@@ -65,7 +65,6 @@ func PrepareQueryChain(chains []*schemapb.FunctionChain, schema *schemapb.Collec
 	if len(pb.GetOutputColumns()) > 0 && strings.TrimSpace(pb.GetName()) == "" {
 		return nil, merr.WrapErrParameterInvalidMsg("Query chain with output_columns requires a name")
 	}
-	schema = userVisibleSchema(schema)
 	fields := make(map[string]*schemapb.FieldSchema)
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		fields[field.GetName()] = field

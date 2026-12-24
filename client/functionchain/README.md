@@ -33,7 +33,6 @@ results, err := client.Search(ctx, option)
 | `.merge(strategy, ...)` | `.Merge(strategy, MergeOptions{...})` |
 | `.grep(field, arguments=..., output="matches")` | `.Grep(field, arguments)` or `.Grep(field, arguments, output)` |
 | `fn.num_combine`, `fn.decay`, `fn.round_decimal` | `NumCombine`, `Decay`, `RoundDecimal` |
-| `FunctionChainExpr("boost_score", params={"weight": 2.0})` | `BoostScore(2.0)` (L0 only) |
 | `fn.xgboost`, `fn.rerank_model` | `XGBoost`, `RerankModel` |
 | `function_chains=chain` or a list | `.WithFunctionChains(chain, ...)` |
 | `client.grep(...)` | `client.Grep(ctx, NewGrepOption(...))` |
@@ -45,46 +44,20 @@ booleans, signed integers, unsigned integers within int64 range, floats, strings
 `[]byte`, slices/arrays and string-keyed maps. Strings are literals; use `Col` for
 field references. Nil literals and cyclic parameter structures are rejected.
 
-## Hybrid search
-
-For a top-level chain, use one `L2Rerank` chain with exactly one `Merge`
-as its first operation. The SDK can serialize additional stages, but the
-server rejects unsupported stages, duplicate stages and misplaced operators.
+The SDK serializes top-level hybrid search chains without enforcing stage or
+chain-count rules; the server validates which combinations it supports. Current
+server support is limited to a single top-level L2Rerank chain. Combinations such
+as PreProcess + L2Rerank + PostProcess can be constructed and sent by the SDK,
+but require a server that supports them. Request-construction tests verify the
+wire representation, not server execution support.
 Use `Merge("rrf")` (default k=60), `Merge("weighted", MergeOptions{Weights: ...})`,
 or server-supported max/sum/avg merging. The latter strategies default
 `norm_score` to true. `MergeOptions.K` and `NormScore` are pointers so explicit
-zero/false overrides remain distinct from omitted options.
-
-Each `AnnRequest` may use `WithFunctionScore` for legacy Boost **or**
-`WithFunctionChains` for L0/L1 chains. Each stage can occur once per ANN
-request. The following example uses the `entity` package from
-`github.com/milvus-io/milvus/client/v3/entity` and a shared `[]entity.Vector`
-named `vectors`. The first ANN request uses a template in legacy Boost.
-The second uses a literal filter in an L0 chain.
-
-```go
-legacyBoost := entity.NewFunctionScore().AddFunction(
-    entity.NewFunction().WithName("vip").WithType(entity.FunctionTypeRerank).
-        WithParam("reranker", "boost").WithParam("weight", 2).
-        WithParam("filter", "category == {tier}"),
-)
-a := milvusclient.NewAnnRequest("vector", 20, vectors...).
-    WithTemplateParam("tier", "vip").WithFunctionScore(legacyBoost)
-
-chain := fc.NewFunctionChain(fc.L0Rerank).
-    Map("bonus", fc.BoostScore(3).WithParam("filter", `category == "new"`)).
-    Map("$score", fc.NumCombine(fc.Col("$score"), fc.Col("bonus")).
-        WithParam("mode", "multiply").WithParam("null_policy", "skip"))
-b := milvusclient.NewAnnRequest("vector", 20, vectors...).WithFunctionChains(chain)
-merge := fc.NewFunctionChain(fc.L2Rerank).Merge("rrf")
-option := milvusclient.NewHybridSearchOption("docs", 10, a, b).WithFunctionChains(merge)
-```
-
-A top-level `WithFunctionScore` excludes chains at both levels. A top-level
-Boost applies to all ANN requests, so it also excludes per-request Boost.
-A top-level merge chain also excludes `WithReranker` on the hybrid request.
-
-## Grep
+zero/false overrides remain distinct from omitted options. ANN sub-requests
+accept chains through `NewAnnRequest(...).WithFunctionChains(...)`. Sub-search
+chains must be non-empty and have distinct stages. Legacy function scores
+cannot be combined with chains on the same request; top-level hybrid chains
+also exclude legacy merge rankers.
 
 ```go
 option := milvusclient.NewGrepOption("docs", "content", "-i -e 'timeout'").
@@ -147,34 +120,3 @@ Each serialization returns an independent protobuf snapshot. Calling
 `testdata/*.json` are actual PyMilvus protobuf outputs, compared with Go outputs
 using protobuf equality. Regenerate with `testdata/generate.py` in the referenced
 PyMilvus environment.
-
-## Boost score
-
-`BoostScore(weight)` runs at L0 and accepts no public column arguments. Configure
-an optional `filter` and `random_score` object using `WithParam`:
-
-```go
-boost := fc.BoostScore(2.0).WithParam("filter", `category == "vip"`)
-chain := fc.NewFunctionChain(fc.L0Rerank).
-    Map("boost", boost).
-    Map("$score", fc.NumCombine(fc.Col("$score"), fc.Col("boost")).
-        WithParam("mode", "multiply").WithParam("null_policy", "skip"))
-```
-
-An omitted filter matches all candidates. Rows that do not match produce NULL;
-`null_policy="skip"` preserves their original score. Zero weight is valid.
-Random scoring uses `WithParam("random_score", map[string]any{"field": "id",
-"seed": int64(42)})`; both entries are optional, and the field must be an Int64
-field in the collection. The seed defaults to zero. Without a field, scores
-depend on the segment ID and row offset and may change after compaction.
-
-Use literal values in L0 `boost_score` filters. They use the search timezone
-but do not bind template parameters. For a templated Boost filter, including
-`membership_match`, use legacy `function_score`. The main search filter can
-still use templates. In [hybrid search](#hybrid-search), put `boost_score` on
-the ANN request at L0. The top-level L2 merge chain cannot run it.
-
-To reproduce multiple legacy Boost functions, map each result to a temporary
-column. Combine those columns with `NumCombine` using the legacy `function_mode`,
-then combine that result with `$score` using `boost_mode`. Both steps accept
-`sum` or `multiply` and need `null_policy="skip"` to preserve misses.

@@ -92,8 +92,7 @@ class FaultingSegment final : public SegmentGrowingImpl {
     }
 
     std::function<void()> fault = [] {};
-    LoadSchedulingPriority expected_load_priority =
-        LoadSchedulingPriority::High;
+    int32_t expected_load_priority = proto::common::LoadPriority::HIGH;
 
     std::unique_ptr<DataArray>
     bulk_subscript(OpContext* ctx,
@@ -160,9 +159,9 @@ class ArrowExportBoundaryTest : public testing::Test {
 
     CStatus
     Export(int entry, ArrowSchema* out_schema, ArrowArray* out_array) {
-        segment->expected_load_priority = entry == 0
-                                              ? LoadSchedulingPriority::High
-                                              : LoadSchedulingPriority::Urgent;
+        segment->expected_load_priority =
+            entry == 0 ? proto::common::LoadPriority::HIGH
+                       : kUrgentRuntimeLoadPriority;
         int32_t index = 0;
         int64_t offset = 0;
         if (entry == 0) {

@@ -252,10 +252,6 @@ func (s *scalarIndexSuite) runCell(cell scalarCell) {
 			},
 		},
 	}
-	if cell.dataType == schemapb.DataType_Array {
-		schema.Fields[1].ElementType = schemapb.DataType_Int64
-		schema.Fields[1].TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "4"}}
-	}
 	if cell.dataType == schemapb.DataType_VarChar {
 		typeParams := []*commonpb.KeyValuePair{
 			{Key: common.MaxLengthKey, Value: "256"},

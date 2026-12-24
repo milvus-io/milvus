@@ -128,9 +128,7 @@ func ResolveForeignStorage(
 	direction Direction,
 	foreignURI string,
 	externalSpec string,
-) (result *ResolvedForeignStorage, err error) {
-	defer func() { err = RedactExternalError(err, externalSpec) }()
-
+) (*ResolvedForeignStorage, error) {
 	resolvedCfg, err := resolveForeignStorageConfig(instanceCfg, direction, foreignURI, externalSpec)
 	if err != nil {
 		return nil, err

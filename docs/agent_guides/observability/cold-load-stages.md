@@ -1,53 +1,54 @@
 # Cold Load latency attribution
 
-## QueryView load stages
+These metrics answer two separate questions: where each completed segment load
+spent wall time, and which manifest caller spent time across the existing FFI.
+They add observability only; they do not change load concurrency, cache capacity,
+retry policy, or lazy loading.
 
-Use `milvus_qv_stage_duration_seconds{component="queryNode"}` to follow a
-segment from metadata fetch to completion. For end-to-end physical load latency,
-use `physical_load/total`. Each attempt starts after metadata fetch and ends
-after cleanup and any reservation release, including failed preparation and
-queued cancellation. Admission retries share the same timer. QV catchup runs
-separately. Check **Physical load outcomes / second** alongside successful P99.
-Early failures can lower P99 by removing slow attempts from the success sample.
+## Completion populations and containment
 
-When **Physical loads queued** rises, compare **Physical loads running** and
-**Retryable admission refusals / second** for the same QueryNode. Repeated
-refusals count once per attempt. If refusals stay low, check `pool_blocked`
-for time spent waiting for a worker slot.
+`milvus_qv_stage_duration_seconds{component="queryNode",operation="segment_load_attempt",stage,result}`
+records every segment read-preparation attempt (`segmentResource.prepare`), even
+when the periodic timing log has not filled its batch. All 17 stages share the
+attempt's final outcome and observation count. Stages not reached contribute zero.
+The existing `segment_load/total` outcome follows the same rule.
 
-Use the following stages to locate delays.
+```text
+segment_load_attempt.total
+├── physical_load
+│   ├── new_segment
+│   │   └── existing segcore conversion/marshal/NewSegment timers
+│   │       └── manifest_create (its own manifest-call population)
+│   ├── load_segment
+│   │   ├── reserve_resource
+│   │   └── sealed_load
+│   │       ├── sealed_prepare: sealed data preparation
+│   │       │   └── manifest_preload
+│   │       ├── load_pool_queue: Go pool submission → worker entry
+│   │       ├── local_segment_load
+│   │       │   ├── csegment_load: Go/C++ boundary, native executor and Load
+│   │       │   └── sync_json_stats
+│   │       │       └── manifest_postsync
+│   │       └── sealed_post_load: field index bookkeeping + patchEntryNumber
+│   ├── delta_logs
+│   ├── pk_candidate
+│   └── release_resource
+└── on_loaded: read-state preparation on a reused base
+    ├── reserve_resource
+    └── release_resource
+```
 
-1. `load_info/fetch` covers the metadata request.
-2. `physical_load_prepare/total` covers manifest resolution and plan preparation
-   through submission or failure on the NodeScheduler worker.
-3. `physical_load_scheduler/total` starts at submission and ends after cleanup
-   and reservation release. Its `queued` stage includes admission attempts and
-   retry delays. Its `worker` stage includes cleanup. Tasks canceled before
-   worker entry still record cleanup.
+`physical_load` and its children are reached only when no loaded base of the
+segment can be reused for the requested read. The first read is part of
+`physical_load`. Reserve and release measure the single combined admission
+inside the selected branch. A new L0 uses the private read plan directly
+inside `physical_load`. An empty demand skips both measurements. PK loading
+can overlap sealed execution after admission.
 
-Within the worker, `physical_load/execute_segment` measures sealed loading and
-field validation. Only a new non-L0 base records a separate `physical_load/delta`
-timer. Within sealed loading, `csegment_load` measures the native call,
-`sync_json_stats` updates JSON stats, and `sealed_post_load` updates index
-metadata and patches entry counts. For a new non-L0 base,
-`physical_load/pk` overlaps sealed execution only when reading eager or
-source-table PK stats. Lazy and virtual PK setup runs inline. L0 records PK
-work before `execute_read`. A read on an existing base reuses PK state and
-emits no PK sample.
-A successful `sync_json_stats` means the function returned normally. It includes
-disabled stats, fallback to LoadInfo after a manifest error, and skipped fields
-with incompatible formats. Check the QueryNode warnings for these cases.
-For a private read, `physical_load/execute_read` includes native execution and
-validation. Only a new L0 base also loads historical deletes in that stage.
-Reopening an existing base reuses its delete state.
-The `segment_load` operation measures Pacer calls
-across load paths. Both `segment_load/reserve` and
-`physical_load_scheduler/admission` report retryable capacity refusals as
-`not_ready`. A canceled or expired context takes precedence.
-
-Do not add overlapping stages. Each admission attempt produces a sample, so one
-task can contribute several. Historical `segment_load_attempt` samples include
-preparation and cannot be compared directly with scheduler totals.
+Parent stages include children. Small unlisted wrapper, logging and cleanup
+intervals remain in their parents; these Go stages are not an exact partition.
+Do not add parent and child means. Manifest reads, native Load calls, and Go
+preparation attempts are different populations, especially on failures or retries.
 
 ## Native Load phases and parallel tasks
 
@@ -62,7 +63,8 @@ Native cancellation is included in `error`, matching the native stage family.
 For prepared plans, `prepare` measures execution-time validation of the captured
 state; a stale plan is recorded as an error. Earlier `PrepareLoadPlan` metadata
 I/O, resource estimation and Go admission are outside this native execution
-timer.
+timer. The Go `csegment_load` stage covers plan execution and `sync_json_stats`
+covers the subsequent stats synchronization, as on the legacy Load path.
 
 | Active phase | Boundary |
 |---|---|
@@ -130,10 +132,10 @@ including its completions. Mean Go stage duration in milliseconds:
 ```promql
 1000 * sum by (stage) (
   increase(milvus_qv_stage_duration_seconds_sum{
-    component="queryNode",operation="physical_load_scheduler",result="success"}[5m])
+    component="queryNode",operation="segment_load_attempt",result="success"}[5m])
 ) / sum by (stage) (
   increase(milvus_qv_stage_duration_seconds_count{
-    component="queryNode",operation="physical_load_scheduler",result="success"}[5m])
+    component="queryNode",operation="segment_load_attempt",result="success"}[5m])
 )
 ```
 
@@ -147,10 +149,8 @@ scrape after the workload settles. Historical runs cannot recover missing stages
 
 ## Source and validation
 
-- `internal/querynodev2/qnview/segment_resource_{manager,preparation}.go`
-- `internal/querynodev2/segmentload/scheduler/metrics.go`
-- `internal/querynodev2/segmentload/{execute,pacer}.go`
-- `internal/querynodev2/segments/native_load.go`
+- `internal/querynodev2/qnview/segment_{resource_manager,load_timing}.go`
+- `internal/querynodev2/segments/{segment_loader,physical_load_timing}.go`
 - `internal/storagev2/packed/{manifest_read_metrics,stats_resolver,ffi_stats,packed_reader_ffi}.go`
 - `internal/core/src/monitor/{SegmentLoadMetrics,QueryMetrics}.{h,cpp}`
 - `internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp`

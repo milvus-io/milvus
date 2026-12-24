@@ -57,16 +57,6 @@ func InitQueryNode(ctx context.Context) error {
 	return err
 }
 
-func warnLegacyAsyncLoadThreads(ctx context.Context, pt *paramtable.ComponentParam) {
-	const key = "queryNode.segcore.load.executorThreads"
-	item := &pt.QueryNodeCfg.AsyncLoadExecutorSize
-	if raw := pt.GetWithDefault(key, ""); raw != "" && raw != "0" && !item.IsSetByUser() {
-		mlog.Warn(ctx, "legacy setting no longer sizes this pool, configure workers per CPU using the replacement key",
-			mlog.String("legacyKey", key), mlog.String("replacementKey", item.Key),
-			mlog.Int("requestedWorkers", item.GetAsInt()))
-	}
-}
-
 // doInitQueryNodeOnce initializes query node once.
 func doInitQueryNodeOnce(ctx context.Context) error {
 	if err := InitStorageRuntime(); err != nil {
@@ -140,16 +130,17 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 
 	cCPUNum := C.int(hardware.GetCPUNum())
 	C.InitCpuNum(cCPUNum)
-	pt := paramtable.Get()
-	warnLegacyAsyncLoadThreads(ctx, pt)
-	pt.WatchPoolSize(&pt.QueryNodeCfg.SearchFanoutPoolSize, "querynode.searchfanout.poolsize", updateSearchFanoutThreads)
+	UpdateSearchFanoutThreadCoreCoefficient(paramtable.Get().QueryNodeCfg.SearchFanoutPoolSizeRatio.GetAsFloat())
 
-	knowhereBuildPoolSize := pt.QueryNodeCfg.KnowhereBuildPoolWorkers()
+	knowhereBuildPoolSize := uint32(float32(paramtable.Get().QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat()) * float32(hardware.GetCPUNum()))
+	if knowhereBuildPoolSize < uint32(1) {
+		knowhereBuildPoolSize = uint32(1)
+	}
 	mlog.Info(ctx, "set up knowhere build pool size", mlog.Uint32("pool_size", knowhereBuildPoolSize))
 	cKnowhereBuildPoolSize := C.uint32_t(knowhereBuildPoolSize)
 	C.SegcoreSetKnowhereBuildThreadPoolNum(cKnowhereBuildPoolSize)
 
-	cGrowingBuildPoolRatio := C.float(pt.QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat())
+	cGrowingBuildPoolRatio := C.float(paramtable.Get().QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat())
 	C.SegcoreSetGrowingIndexBuildPoolRatio(cGrowingBuildPoolRatio)
 
 	cExprBatchSize := C.int64_t(paramtable.Get().QueryNodeCfg.ExprEvalBatchSize.GetAsInt64())
@@ -233,11 +224,11 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
-	factorKey := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeFactor.Key
-	if pt.GetWithDefault("common.diskWriteNumThreads", "") != "" &&
-		pt.GetWithDefault(factorKey, "") == "" {
-		mlog.Warn(ctx, "common.diskWriteNumThreads is ignored, set the local file I/O factor to preserve the previous limit or use 0 to disable the pool",
-			mlog.String("replacementKey", factorKey),
+	pt := paramtable.Get()
+	ratioKey := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeRatio.Key
+	if pt.GetWithDefault("common.diskWriteNumThreads", "") != "" && pt.GetWithDefault(ratioKey, "") == "" {
+		mlog.Warn(ctx, "common.diskWriteNumThreads is ignored, set the local file I/O ratio to preserve the previous limit or use 0 to disable the pool",
+			mlog.String("replacementKey", ratioKey),
 			mlog.Int("requestedWorkers", pt.QueryNodeCfg.LocalFileIOWorkers()))
 	}
 	err = InitDiskFileWriterConfig(ctx, pt)

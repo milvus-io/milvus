@@ -118,42 +118,23 @@ func TestCollectActiveThreadGroups(t *testing.T) {
 }
 
 func TestAdditionalThreadPools(t *testing.T) {
-	groups := make(map[string]bool)
 	for _, rule := range threadNameGroupRules {
-		require.False(t, groups[rule.group], "duplicate CPU metric publication for %s", rule.group)
-		groups[rule.group] = true
-		require.LessOrEqual(t, len(rule.legacyPrefix), 15)
 		require.LessOrEqual(t, len(rule.prefix), 15, "prefix must fit Linux comm: %s", rule.prefix)
 	}
 	for name, want := range map[string]string{
-		"HIGH_SEGC_POOL0":           "segcore_high",
-		"MIDD_SEGC_POOL0":           "segcore_middle",
-		"LOW_SEGC_POOL0":            "segcore_low",
-		"SEGC_IO_123":               "local_file_io",
-		"SEGC_ALOAD_123":            "async_load",
-		"SEGC_LOAD_123":             "milvus_load",
-		"MILVUS_LOAD_0":             "milvus_load",
-		"MILVUS_ASYNC_LOAD_0":       "async_load",
-		"MILVUS_LF_IO_0":            "local_file_io",
-		"SEGC_SQ_123":               "milvus_search",
-		"MILVUS_SEARCH_1":           "milvus_search",
-		"SEGC_PFETCH_123":           "prefetch",
-		"SEGC_SQ_FAN_123":           "search_fanout",
-		"SRCH_FAN_POOL1":            "search_fanout",
-		"SEGC_JSON_123":             "json_stats_build",
-		"MILVUS_JSON_STATS_BUILD_1": "json_stats_build",
-		"SEGC_GROW_123":             "growing_index_build",
-		"growing_index_build1":      "growing_index_build",
-		"CGO_CHAIN":                 "cgo_chain",
-		"CGO_MUTATE":                "cgo_mutate",
-		"MILVUS_PREFETCH":           "prefetch",
-		"AwsEventLoop1":             "aws_crt_event_loop",
-		"AwsEventLoop 1":            "aws_crt_event_loop",
-		"AwsHostResolver":           "aws_crt_resolver",
-		"EvntLoopCleanup":           "aws_crt_cleanup",
-		"knowhere_build0":           "knowhere_build",
-		"knowhere_search":           "knowhere_search",
-		"knowhere_fetch_":           "knowhere_fetch",
+		"HIGH_SEGC_POOL0":     "segcore_high",
+		"MIDD_SEGC_POOL0":     "segcore_middle",
+		"LOW_SEGC_POOL0":      "segcore_low",
+		"MILVUS_ASYNC_LOAD_0": "async_load",
+		"MILVUS_LF_IO_0":      "local_file_io",
+		"MILVUS_PREFETCH":     "prefetch",
+		"AwsEventLoop1":       "aws_crt_event_loop",
+		"AwsEventLoop 1":      "aws_crt_event_loop",
+		"AwsHostResolver":     "aws_crt_resolver",
+		"EvntLoopCleanup":     "aws_crt_cleanup",
+		"knowhere_build0":     "knowhere_build",
+		"knowhere_search":     "knowhere_search",
+		"knowhere_fetch_":     "knowhere_fetch",
 	} {
 		// Linux comm holds at most 15 name bytes plus the terminating NUL.
 		if len(name) > 15 {

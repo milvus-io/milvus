@@ -34,8 +34,7 @@
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryEncryptedLocalWriter.h"
-#include "cachinglayer/LoadAdmissionMetrics.h"
-#include "cachinglayer/LoadOverheadController.h"
+#include "storage/LoadOverheadController.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/PluginLoader.h"
@@ -251,7 +250,11 @@ class IndexMetadataContextTest : public ::testing::Test {
                         *source);
                 };
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveLoadExecutor({}, ResolveLoadPriority(&ctx)),
+                    storage::ResolveLoadExecutor(
+                        {},
+                        ctx.runtime_load_priority.value_or(0) != 0
+                            ? proto::common::LoadPriority::LOW
+                            : proto::common::LoadPriority::HIGH),
                     estimate()));
                 return;
             }
@@ -302,7 +305,7 @@ TEST_F(IndexMetadataContextTest, CancelledConstructionDoesNotOpenFiles) {
 }
 
 TEST_F(IndexMetadataContextTest, LowPriorityMetadataWaitIsCancellable) {
-    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
+    auto& budget = storage::LoadAdmissionController::GetInstance();
     const auto previous_slots = budget.CapacitySlots();
     auto restore =
         folly::makeGuard([&] { budget.SetCapacitySlots(previous_slots); });
@@ -313,11 +316,11 @@ TEST_F(IndexMetadataContextTest, LowPriorityMetadataWaitIsCancellable) {
             SCOPED_TRACE(::testing::Message()
                          << packed << "/" << resource_only);
             fixture.context.use_async_load = true;
-            auto held = folly::coro::blockingWait(
-                budget.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+            auto held = folly::coro::blockingWait(budget.AcquireAsync(
+                {0, 1}, storage::LoadSchedulingPriority::High));
             folly::CancellationSource cancel;
             OpContext ctx(cancel.getToken());
-            ctx.runtime_load_priority = LoadSchedulingPriority::Low;
+            ctx.runtime_load_priority = 1;
             if (!resource_only)
                 ctx.runtime_load_priority.reset();
             const auto original_priority = ctx.runtime_load_priority;
@@ -333,22 +336,20 @@ TEST_F(IndexMetadataContextTest, LowPriorityMetadataWaitIsCancellable) {
                 std::chrono::steady_clock::now() + std::chrono::seconds(5);
             do {
                 budget.UpdateMetrics();
-                if (cachinglayer::monitor::
-                            internal_load_admission_pending_requests_low
-                                .Value() +
-                        cachinglayer::monitor::
-                            internal_load_admission_pending_requests_high
-                                .Value() >
+                if (monitor::internal_load_admission_pending_requests_low
+                            .Value() +
+                        monitor::internal_load_admission_pending_requests_high
+                            .Value() >
                     0)
                     break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             } while (std::chrono::steady_clock::now() < deadline);
-            EXPECT_EQ(cachinglayer::monitor::
-                          internal_load_admission_pending_requests_low.Value(),
-                      1);
-            EXPECT_EQ(cachinglayer::monitor::
-                          internal_load_admission_pending_requests_high.Value(),
-                      0);
+            EXPECT_EQ(
+                monitor::internal_load_admission_pending_requests_low.Value(),
+                1);
+            EXPECT_EQ(
+                monitor::internal_load_admission_pending_requests_high.Value(),
+                0);
             cancel.requestCancellation();
             EXPECT_EQ(task.wait_for(std::chrono::seconds(2)),
                       std::future_status::ready);
@@ -785,7 +786,7 @@ TEST(ScalarIndexV3ResourceTest,
 TEST(ScalarIndexV3ResourceTest,
      PinnedEstimatesRetainSharedGroupAcrossLiveLimits) {
     ResourceFixture fixture;
-    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
+    auto& budget = storage::LoadAdmissionController::GetInstance();
     const auto old_bytes = budget.CapacityBytes();
     const auto old_slots = budget.CapacitySlots();
     const auto old_workers = storage::GetAsyncLoadThreadPoolSize();
@@ -827,11 +828,9 @@ TEST(ScalarIndexV3ResourceTest,
                               baseline.shared_overhead.memory_bytes,
                           nullable ? sizeof(size_t) : 0);
                 ASSERT_TRUE(baseline.overhead->memory.has_value());
-                EXPECT_EQ(
-                    baseline.overhead->memory->group,
-                    cachinglayer::LoadMemoryOverheadController::GetInstance()
-                        .GetOrCreate(milvus::storage::
-                                         InitialLoadOverheadExecutorSlots()));
+                EXPECT_EQ(baseline.overhead->memory->group,
+                          storage::LoadMemoryOverheadController::GetInstance()
+                              .GetOrCreate());
                 EXPECT_FALSE(baseline.overhead->file.has_value());
                 if (async) {
                     ASSERT_TRUE(baseline.overhead->memory->max_runtime_unit
@@ -1150,7 +1149,7 @@ TEST(ScalarIndexV3ResourceTest, KnownPlainIgnoresInstalledCipherPlugin) {
         std::make_shared<milvus::test::CollectionBoundPlannerCipherPlugin>(1);
     auto& plugins = storage::PluginLoader::GetInstance();
     plugins.registerPluginForTest(cipher);
-    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
+    auto& budget = storage::LoadAdmissionController::GetInstance();
     const auto old_bytes = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] {
         budget.SetCapacityBytes(old_bytes);
@@ -1184,7 +1183,7 @@ TEST(ScalarIndexV3ResourceTest, EncryptedEstimatesRetainFullScratch) {
         std::make_shared<milvus::test::CollectionBoundPlannerCipherPlugin>(1);
     auto& plugins = storage::PluginLoader::GetInstance();
     plugins.registerPluginForTest(cipher);
-    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
+    auto& budget = storage::LoadAdmissionController::GetInstance();
     const auto old_bytes = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] {
         budget.SetCapacityBytes(old_bytes);
@@ -1289,13 +1288,12 @@ TEST(ScalarIndexV3ResourceTest,
                             /*final_memory_cost=*/1024,
                             /*final_disk_cost=*/128,
                             /*has_raw_data=*/true};
-    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
+    auto& budget = storage::LoadAdmissionController::GetInstance();
     const auto old_bytes = budget.CapacityBytes();
     auto restore =
         folly::makeGuard([&] { budget.SetCapacityBytes(old_bytes); });
     auto group =
-        cachinglayer::LoadMemoryOverheadController::GetInstance().GetOrCreate(
-            milvus::storage::InitialLoadOverheadExecutorSlots());
+        storage::LoadMemoryOverheadController::GetInstance().GetOrCreate();
     std::optional<int64_t> max_task;
     auto fs = std::make_shared<RecordingOpenFileSystem>(fixture.context.fs);
     fixture.context.fs = fs;

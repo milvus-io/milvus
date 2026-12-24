@@ -31,8 +31,7 @@ class PhyTimestamptzArithCompareExpr : public SegmentExpr {
         const segcore::SegmentInternalInterface* segment,
         int64_t active_count,
         int64_t batch_size,
-        int32_t consistency_level,
-        const segcore::SegmentReadSnapshot* snapshot = nullptr)
+        int32_t consistency_level)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -42,11 +41,7 @@ class PhyTimestamptzArithCompareExpr : public SegmentExpr {
                       DataType::TIMESTAMPTZ,
                       active_count,
                       batch_size,
-                      consistency_level,
-                      false,
-                      false,
-                      {},
-                      snapshot),
+                      consistency_level),
           expr_(expr) {
         // DetermineExecPath();
     }

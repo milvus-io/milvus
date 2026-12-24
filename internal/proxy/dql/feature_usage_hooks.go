@@ -237,8 +237,8 @@ func collectLegacyRankStrategy(searchParams []*commonpb.KeyValuePair, set *featu
 	if set == nil {
 		return
 	}
-	strategy, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(RankTypeKey, searchParams)
-	if !ok || strategy == "" {
+	strategy, err := funcutil.GetAttrByKeyFromRepeatedKV(RankTypeKey, searchParams)
+	if err != nil || strategy == "" {
 		// REST v2 sends the key with an empty value when no ranker was given;
 		// that is no ranker, not an unrecognized one.
 		return
@@ -263,8 +263,8 @@ func collectLegacyRankStrategy(searchParams []*commonpb.KeyValuePair, set *featu
 // convertLegacyParams unmarshals a moment later, and only for a legacy hybrid
 // search that carries rank_params.
 func legacyNormScoreEnabled(searchParams []*commonpb.KeyValuePair) bool {
-	raw, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(ParamsKey, searchParams)
-	if !ok || raw == "" {
+	raw, err := funcutil.GetAttrByKeyFromRepeatedKV(ParamsKey, searchParams)
+	if err != nil || raw == "" {
 		return false
 	}
 	// The key has to appear literally for the object to hold it, so this skips

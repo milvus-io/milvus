@@ -29,69 +29,69 @@ import (
 // Function Registry
 // =============================================================================
 
-// FunctionRegistry stores immutable function definitions by name.
+// FunctionRegistry is a registry for function factories.
 type FunctionRegistry struct {
-	mu          sync.RWMutex
-	definitions map[string]FunctionDefinition
+	mu        sync.RWMutex
+	factories map[string]FunctionFactory
 }
 
 // NewFunctionRegistry creates a new FunctionRegistry.
 func NewFunctionRegistry() *FunctionRegistry {
 	return &FunctionRegistry{
-		definitions: make(map[string]FunctionDefinition),
+		factories: make(map[string]FunctionFactory),
 	}
 }
 
-// Register registers a function definition with the given name.
+// Register registers a function factory with the given name.
 // Returns an error if a function with the same name is already registered.
-func (r *FunctionRegistry) Register(name string, definition FunctionDefinition) error {
+func (r *FunctionRegistry) Register(name string, factory FunctionFactory) error {
 	if name == "" {
 		return merr.WrapErrParameterMissingMsg("function name cannot be empty")
 	}
-	if definition.Factory == nil {
+	if factory == nil {
 		return merr.WrapErrServiceInternalMsg("function factory cannot be nil for %q", name)
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, exists := r.definitions[name]; exists {
+	if _, exists := r.factories[name]; exists {
 		return merr.WrapErrServiceInternalMsg("function %q already registered", name)
 	}
-	r.definitions[name] = definition
+	r.factories[name] = factory
 	return nil
 }
 
-// MustRegister registers a function definition and panics on error.
+// MustRegister registers a function factory and panics on error.
 // Use this in init() functions to fail fast on registration errors.
-func (r *FunctionRegistry) MustRegister(name string, definition FunctionDefinition) {
-	if err := r.Register(name, definition); err != nil {
+func (r *FunctionRegistry) MustRegister(name string, factory FunctionFactory) {
+	if err := r.Register(name, factory); err != nil {
 		panic(fmt.Sprintf("failed to register function: %v", err))
 	}
 }
 
-// Get returns a copy of the function definition for the given name.
-func (r *FunctionRegistry) Get(name string) (FunctionDefinition, bool) {
+// Get returns the function factory for the given name.
+func (r *FunctionRegistry) Get(name string) (FunctionFactory, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	definition, ok := r.definitions[name]
-	return definition, ok
+	factory, ok := r.factories[name]
+	return factory, ok
 }
 
 // Create creates a FunctionExpr using the factory registered with the given name.
 func (r *FunctionRegistry) Create(ctx FunctionBuildContext, cfg FunctionConfig) (FunctionExpr, error) {
-	definition, ok := r.Get(cfg.Name)
+	factory, ok := r.Get(cfg.Name)
 	if !ok {
 		return nil, merr.WrapErrParameterInvalidMsg("unknown function: %s", cfg.Name)
 	}
-	return definition.Factory(ctx, cfg)
+	return factory(ctx, cfg)
 }
 
 // Has returns true if a function with the given name is registered.
 func (r *FunctionRegistry) Has(name string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	_, ok := r.definitions[name]
+	_, ok := r.factories[name]
 	return ok
 }
 
@@ -99,8 +99,8 @@ func (r *FunctionRegistry) Has(name string) bool {
 func (r *FunctionRegistry) Names() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	names := make([]string, 0, len(r.definitions))
-	for name := range r.definitions {
+	names := make([]string, 0, len(r.factories))
+	for name := range r.factories {
 		names = append(names, name)
 	}
 	return names
@@ -113,22 +113,21 @@ func (r *FunctionRegistry) Names() []string {
 // globalRegistry is the global function registry.
 var globalRegistry = NewFunctionRegistry()
 
-// RegisterFunction registers a function definition in the global registry.
+// RegisterFunction registers a function factory in the global registry.
 // Returns an error if a function with the same name is already registered.
-func RegisterFunction(name string, definition FunctionDefinition) error {
-	return globalRegistry.Register(name, definition)
+func RegisterFunction(name string, factory FunctionFactory) error {
+	return globalRegistry.Register(name, factory)
 }
 
-// MustRegisterFunction registers a function definition and panics on error.
+// MustRegisterFunction registers a function factory and panics on error.
 // Use this in init() functions to fail fast on registration errors.
-func MustRegisterFunction(name string, definition FunctionDefinition) {
-	globalRegistry.MustRegister(name, definition)
+func MustRegisterFunction(name string, factory FunctionFactory) {
+	globalRegistry.MustRegister(name, factory)
 }
 
 // GetFunctionFactory returns the function factory from the global registry.
 func GetFunctionFactory(name string) (FunctionFactory, bool) {
-	definition, ok := globalRegistry.Get(name)
-	return definition.Factory, ok
+	return globalRegistry.Get(name)
 }
 
 // CreateFunction creates a FunctionExpr using the global registry.
@@ -144,9 +143,4 @@ func HasFunction(name string) bool {
 // FunctionNames returns all registered function names from the global registry.
 func FunctionNames() []string {
 	return globalRegistry.Names()
-}
-
-// GetFunctionDefinition returns the registered function capabilities.
-func GetFunctionDefinition(name string) (FunctionDefinition, bool) {
-	return globalRegistry.Get(name)
 }

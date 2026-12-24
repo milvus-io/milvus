@@ -30,7 +30,6 @@
 #include "common/PreparedGeometry.h"
 #include "common/Types.h"
 #include "common/Utils.h"
-#include "exec/expression/ActiveRows.h"
 #include "index/contracts/query/ISpatialReader.h"
 #include "geos_c.h"
 #include "log/Log.h"
@@ -66,10 +65,14 @@ namespace exec {
              * predicate on a per-thread context so concurrent lock-free        \
              * readers never touch the same non-thread-safe context. */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
+            for (int i = 0; i < size; ++i) {                                     \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    return;                                                      \
+                    continue;                                                    \
+                }                                                                \
+                if (!bitmap_input.empty() &&                                     \
+                    !bitmap_input[batch_offset + i]) {                           \
+                    continue;                                                    \
                 }                                                                \
                 auto absolute_offset = segment_offsets[i];                       \
                 auto cached_geometry =                                           \
@@ -80,10 +83,10 @@ namespace exec {
                  * instead of failing the whole query. */ \
                 if (cached_geometry == nullptr) {                                \
                     res[i] = false;                                              \
-                    return;                                                      \
+                    continue;                                                    \
                 }                                                                \
                 res[i] = cached_geometry->method(right_source, tls_ctx);         \
-            });                                                                  \
+            }                                                                    \
         } else {                                                                 \
             /* Thread-local context: a throwing row can no longer leak a       \
              * per-batch GEOS_init_r context. TryParseFromWkb throws only on    \
@@ -92,19 +95,23 @@ namespace exec {
              * (see the KNOWN LIMIT note on TryParseFromWkb) -- evaluates to    \
              * false, matching the cache branch above. */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
+            for (int i = 0; i < size; ++i) {                                     \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    return;                                                      \
+                    continue;                                                    \
+                }                                                                \
+                if (!bitmap_input.empty() &&                                     \
+                    !bitmap_input[batch_offset + i]) {                           \
+                    continue;                                                    \
                 }                                                                \
                 Geometry left;                                                   \
                 if (!left.TryParseFromWkb(                                       \
                         tls_ctx, data[i].data(), data[i].size())) {              \
                     res[i] = false;                                              \
-                    return;                                                      \
+                    continue;                                                    \
                 }                                                                \
                 res[i] = left.method(right_source, tls_ctx);                     \
-            });                                                                  \
+            }                                                                    \
         }                                                                        \
     };                                                                           \
     int64_t processed_size = ProcessDataByScan<_DataType, true>(                 \
@@ -137,10 +144,14 @@ namespace exec {
              * predicate on a per-thread context so concurrent lock-free        \
              * readers never touch the same non-thread-safe context. */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
+            for (int i = 0; i < size; ++i) {                                     \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    return;                                                      \
+                    continue;                                                    \
+                }                                                                \
+                if (!bitmap_input.empty() &&                                     \
+                    !bitmap_input[batch_offset + i]) {                           \
+                    continue;                                                    \
                 }                                                                \
                 auto absolute_offset = segment_offsets[i];                       \
                 auto cached_geometry =                                           \
@@ -149,28 +160,32 @@ namespace exec {
                  * instead of failing the query (see the comparison macro). */ \
                 if (cached_geometry == nullptr) {                                \
                     res[i] = false;                                              \
-                    return;                                                      \
+                    continue;                                                    \
                 }                                                                \
                 res[i] = cached_geometry->method(                                \
                     right_source, expr_->distance_, tls_ctx);                    \
-            });                                                                  \
+            }                                                                    \
         } else {                                                                 \
             /* Thread-local context + non-throwing parse: no context leak,     \
              * corrupt rows evaluate to false (see the comparison macro). */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
+            for (int i = 0; i < size; ++i) {                                     \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    return;                                                      \
+                    continue;                                                    \
+                }                                                                \
+                if (!bitmap_input.empty() &&                                     \
+                    !bitmap_input[batch_offset + i]) {                           \
+                    continue;                                                    \
                 }                                                                \
                 Geometry left;                                                   \
                 if (!left.TryParseFromWkb(                                       \
                         tls_ctx, data[i].data(), data[i].size())) {              \
                     res[i] = false;                                              \
-                    return;                                                      \
+                    continue;                                                    \
                 }                                                                \
                 res[i] = left.method(right_source, expr_->distance_, tls_ctx);   \
-            });                                                                  \
+            }                                                                    \
         }                                                                        \
     };                                                                           \
     int64_t processed_size = ProcessDataByScan<_DataType, true>(                 \
@@ -203,10 +218,14 @@ namespace exec {
              * predicate on a per-thread context so concurrent lock-free        \
              * readers never touch the same non-thread-safe context. */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
+            for (int i = 0; i < size; ++i) {                                     \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    return;                                                      \
+                    continue;                                                    \
+                }                                                                \
+                if (!bitmap_input.empty() &&                                     \
+                    !bitmap_input[batch_offset + i]) {                           \
+                    continue;                                                    \
                 }                                                                \
                 auto absolute_offset = segment_offsets[i];                       \
                 auto cached_geometry =                                           \
@@ -216,27 +235,31 @@ namespace exec {
                  * comparison macro). */ \
                 if (cached_geometry == nullptr) {                                \
                     res[i] = false;                                              \
-                    return;                                                      \
+                    continue;                                                    \
                 }                                                                \
                 res[i] = cached_geometry->method(tls_ctx);                       \
-            });                                                                  \
+            }                                                                    \
         } else {                                                                 \
             /* Thread-local context + non-throwing parse: no context leak,     \
              * corrupt rows evaluate to false (see the comparison macro). */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
+            for (int i = 0; i < size; ++i) {                                     \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    return;                                                      \
+                    continue;                                                    \
+                }                                                                \
+                if (!bitmap_input.empty() &&                                     \
+                    !bitmap_input[batch_offset + i]) {                           \
+                    continue;                                                    \
                 }                                                                \
                 Geometry left;                                                   \
                 if (!left.TryParseFromWkb(                                       \
                         tls_ctx, data[i].data(), data[i].size())) {              \
                     res[i] = false;                                              \
-                    return;                                                      \
+                    continue;                                                    \
                 }                                                                \
                 res[i] = left.method(tls_ctx);                                   \
-            });                                                                  \
+            }                                                                    \
         }                                                                        \
     };                                                                           \
     int64_t processed_size = ProcessDataByScan<_DataType, true>(                 \

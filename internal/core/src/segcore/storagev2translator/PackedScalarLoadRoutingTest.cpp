@@ -190,12 +190,11 @@ TEST_F(PackedScalarLoadRoutingTest,
                                                  std::optional<bool>{false},
                                                  std::optional<bool>{true}}) {
             context_.use_async_load = pinned;
-            for (const auto priority :
-                 {LoadSchedulingPriority::High, LoadSchedulingPriority::Low}) {
+            for (const int priority : {0, 1}) {
                 SCOPED_TRACE(::testing::Message()
                              << global_async << "/"
                              << pinned.value_or(global_async) << "/"
-                             << static_cast<int>(priority));
+                             << priority);
                 fs->sync_opens = fs->async_opens = 0;
                 OpContext operation;
                 operation.runtime_load_priority = priority;
@@ -298,17 +297,15 @@ TEST_F(PackedScalarLoadRoutingTest,
     };
     for (const int workers : {0, 1}) {
         storage::LocalFileIOPool::GetInstance().Configure(workers);
-        for (const auto priority :
-             {LoadSchedulingPriority::High, LoadSchedulingPriority::Low}) {
+        for (const int priority : {0, 1}) {
             for (const bool file : {false, true}) {
                 for (const auto outcome : {Outcome::Success,
                                            Outcome::ReadFailure,
                                            Outcome::FinishFailure,
                                            Outcome::CancelDuringFinish}) {
                     SCOPED_TRACE(::testing::Message()
-                                 << workers << "/" << static_cast<int>(priority)
-                                 << "/" << file << "/"
-                                 << static_cast<int>(outcome));
+                                 << workers << "/" << priority << "/" << file
+                                 << "/" << static_cast<int>(outcome));
                     auto state = std::make_shared<LoadObservation>();
                     state->file_target = file;
                     state->fail_read = outcome == Outcome::ReadFailure;
@@ -358,7 +355,11 @@ TEST_F(PackedScalarLoadRoutingTest,
                             source, {}, plan, &FinishPayload, &operation);
                         return folly::coro::blockingWait(
                             folly::coro::co_withExecutor(
-                                storage::ResolveLoadExecutor({}, priority),
+                                storage::ResolveLoadExecutor(
+                                    {},
+                                    priority == 0
+                                        ? proto::common::LoadPriority::HIGH
+                                        : proto::common::LoadPriority::LOW),
                                 std::move(task)));
                     };
                     if (outcome == Outcome::Success) {
@@ -385,14 +386,14 @@ TEST_F(PackedScalarLoadRoutingTest,
                     EXPECT_EQ(state->finish_calls,
                               outcome == Outcome::ReadFailure ? 0 : 1);
                     const auto local_prefix =
-                        workers > 0 ? "SEGC_IO_" : "SEGC_ALOAD_";
+                        workers > 0 ? "MILVUS_LF_IO_" : "MILVUS_ASYNC";
                     EXPECT_TRUE(
                         state->planned_thread.starts_with(local_prefix));
                     EXPECT_TRUE(
                         state->cleanup_thread.starts_with(local_prefix));
                     if (outcome != Outcome::ReadFailure) {
                         EXPECT_TRUE(
-                            state->finish_thread.starts_with("SEGC_ALOAD_"));
+                            state->finish_thread.starts_with("MILVUS_ASYNC"));
                     }
                     if (file) {
                         ASSERT_NE(state->file, nullptr);
@@ -415,7 +416,7 @@ TEST_F(PackedScalarLoadRoutingTest, SortedMmapLoadsWithSingleLocalFileWorker) {
     storage::LocalFileIOPool::GetInstance().Configure(1);
     const auto path = WriteSorted();
     OpContext operation;
-    operation.runtime_load_priority = LoadSchedulingPriority::Low;
+    operation.runtime_load_priority = 1;
     auto reader = LoadSorted(path, &operation);
     ASSERT_NE(reader, nullptr);
     EXPECT_EQ(reader->Count(), 4);

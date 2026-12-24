@@ -68,7 +68,8 @@ struct GrowingBuildExecutor {
         : executor(
               std::pair<size_t, size_t>{
                   static_cast<size_t>(ComputeThreadPoolMaxThreads(ratio)), 1},
-              std::make_shared<folly::NamedThreadFactory>("SEGC_GROW_")) {
+              std::make_shared<folly::NamedThreadFactory>(
+                  "growing_index_build")) {
         executor.setThreadDeathTimeout(std::chrono::seconds(2));
         sampler.addFunction(
             [this] {

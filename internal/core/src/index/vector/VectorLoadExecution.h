@@ -23,7 +23,6 @@
 #include "folly/coro/WithCancellation.h"
 #include "folly/futures/Future.h"
 #include "index/LegacyIndexLoad.h"
-#include "index/Meta.h"
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "index/vector/KnowhereEngine.h"
 #include "storage/EntryStreamUtils.h"
@@ -55,8 +54,6 @@ CreateVectorSlot(LegacyIndexSource source,
                  IndexCacheConfig cache,
                  OpContext* context,
                  Load load_engine) {
-    // Keep Knowhere reads on the source's pinned mode across warmup and reloads.
-    options.params[ENABLE_ASYNC_LOAD] = source.use_async;
     bool sync_warmup = cache.meta.cache_warmup_policy ==
                        CacheWarmupPolicy::CacheWarmupPolicy_Sync;
     auto load = [source = std::move(source),

@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
-	"github.com/milvus-io/milvus/internal/querynodev2/segmentload"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -310,17 +309,16 @@ func TestGetLocalStorageMetrics(t *testing.T) {
 	})
 
 	const gib = int64(1024 * 1024 * 1024)
-	loader := &segmentload.Loader{}
-	sample := mockey.Mock((*segmentload.Loader).GetLocalDiskUsage).Return(2*gib, nil).Build()
-	defer sample.UnPatch()
+	loader := segments.NewMockLoader(t)
+	loader.EXPECT().GetLocalDiskUsage().Return(2*gib, nil).Once()
 	metrics := getLocalStorageMetrics(loader)
 	require.NotNil(t, metrics)
 	require.Equal(t, int64(1600)*gib, metrics.CapacityBytes)
 	require.Equal(t, int64(2)*gib, metrics.UsedBytes)
 
-	sample.Return(int64(0), errors.New("disk usage unavailable"))
-	require.Nil(t, getLocalStorageMetrics(loader))
-	require.Nil(t, getLocalStorageMetrics(nil))
+	missingLoader := segments.NewMockLoader(t)
+	missingLoader.EXPECT().GetLocalDiskUsage().Return(0, errors.New("disk usage unavailable")).Once()
+	require.Nil(t, getLocalStorageMetrics(missingLoader))
 }
 
 func TestGetQuotaMetricsReportsQueryViewCollections(t *testing.T) {
@@ -357,47 +355,4 @@ func TestGetQuotaMetricsReportsQueryViewCollections(t *testing.T) {
 	quotaMetrics, err := getQuotaMetrics(node)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []int64{1, 2, 3, 5}, quotaMetrics.Effect.CollectionIDs)
-}
-
-func TestCollectPoolStats(t *testing.T) {
-	paramtable.Init()
-	var names []string
-	for _, pool := range collectPoolStats() {
-		names = append(names, pool.Name)
-		assert.Positive(t, pool.Cap)
-	}
-	assert.ElementsMatch(t, []string{"SQPool", "LoadPool", "ChainPool", "DynamicPool", "MutatePool"}, names)
-}
-
-func TestLoadPoolFactorResize(t *testing.T) {
-	params := paramtable.Get()
-	pool := segmentload.GetLoadPool()
-	factor := params.QueryNodeCfg.LoadPoolSize.Key
-	legacy := params.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key
-	oldFactor := params.GetWithDefault(factor, params.QueryNodeCfg.LoadPoolSize.DefaultValue)
-	oldLegacy := params.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetValue()
-	t.Cleanup(func() {
-		require.NoError(t, params.Save(legacy, oldLegacy))
-		require.NoError(t, params.Save(factor, oldFactor))
-	})
-	checkLimit := func(want int) {
-		t.Helper()
-		require.Equal(t, want, pool.Cap())
-		for _, stats := range collectPoolStats() {
-			if stats.Name == "LoadPool" {
-				require.Equal(t, want, stats.Cap)
-				return
-			}
-		}
-		t.Fatal("missing LoadPool metrics")
-	}
-	cpu := hardware.GetCPUNum()
-	require.NoError(t, params.Save(factor, "0.5"))
-	checkLimit((cpu + 1) / 2)
-	require.NoError(t, params.Save(legacy, "2"))
-	checkLimit((cpu + 1) / 2)
-	require.NoError(t, params.Save(factor, "4096"))
-	checkLimit(min(1024, 5*cpu))
-	require.NoError(t, params.Remove(factor))
-	checkLimit(params.QueryNodeCfg.LoadPoolSize.GetAsInt())
 }

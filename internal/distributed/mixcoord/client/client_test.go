@@ -19,9 +19,7 @@ package grpcmixcoordclient
 import (
 	"context"
 	"math/rand"
-	"net"
 	"os"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +27,6 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	mock1 "github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -37,14 +34,12 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/mock"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var mockErr = errors.New("mock grpc err")
@@ -648,50 +643,6 @@ func Test_NewClient(t *testing.T) {
 	// clean up
 	err = client.Close()
 	assert.NoError(t, err)
-}
-
-type flushRetryServer struct {
-	datapb.UnimplementedDataCoordServer
-	t     *testing.T
-	calls atomic.Int32
-}
-
-func (s *flushRetryServer) Flush(_ context.Context, req *datapb.FlushRequest) (*datapb.FlushResponse, error) {
-	assert.EqualValues(s.t, 100, req.GetCollectionID())
-	assert.EqualValues(s.t, 42, req.GetBase().GetMsgID())
-	if s.calls.Add(1) == 1 {
-		shutdown := status.NewOnShutdownError("broadcaster is closing")
-		return &datapb.FlushResponse{Status: merr.Status(merr.WrapErrServiceUnavailableErr(shutdown, "manual flush interrupted by broadcaster shutdown"))}, nil
-	}
-	return &datapb.FlushResponse{Status: merr.Success(), TimeOfSeal: 123}, nil
-}
-
-func TestFlushRetryKeepsRequestIdentity(t *testing.T) {
-	paramtable.Init()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	server := grpc.NewServer()
-	dc := &flushRetryServer{t: t}
-	datapb.RegisterDataCoordServer(server, dc)
-	go server.Serve(listener)
-	defer server.Stop()
-
-	// Exercise the real ReCall loop with local discovery and no etcd session.
-	base := grpcclient.NewClientBase[MixCoordClient](&Params.RootCoordGrpcClientCfg, "milvus.proto.rootcoord.RootCoord")
-	client := &Client{grpcClient: base, ctx: t.Context()}
-	defer client.Close()
-	base.SetRole(typeutil.MixCoordRole)
-	base.SetGetAddrFunc(func() (string, error) { return listener.Addr().String(), nil })
-	base.SetNewGrpcClientFunc(client.newGrpcClient)
-	base.MaxAttempts = 2
-	base.InitialBackoff = 0.001
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	resp, err := client.Flush(ctx, &datapb.FlushRequest{CollectionID: 100, Base: &commonpb.MsgBase{MsgID: 42}})
-	require.NoError(t, merr.CheckRPCCall(resp, err))
-	require.EqualValues(t, 2, dc.calls.Load())
-	require.EqualValues(t, 123, resp.GetTimeOfSeal())
 }
 
 func Test_Flush(t *testing.T) {

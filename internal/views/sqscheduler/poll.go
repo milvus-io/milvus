@@ -95,9 +95,10 @@ func (s *SQScheduler) commitPoll(task *physicalTask, start time.Time, err error,
 	if published {
 		s.observeDepth()
 	}
-	// Without an inline successor, compete for queued work across all handles.
-	for local == nil && !s.closed && s.slots.available(false) {
-		head := s.queue.peek(s.slots.gpuAvailable(), s.cpuNarrowTurns > 0, s.gpuNarrowTurns > 0)
+	// A stage can still have unclaimed segments, or another branch may be
+	// runnable. Reuse the dispatcher's claim path, including NQ matching.
+	for local == nil {
+		head := primary.owner.pendingLocked()
 		if head == nil {
 			break
 		}
@@ -183,7 +184,6 @@ func (s *SQScheduler) claimLocalLocked(r *stageRequest) *physicalTask {
 	r.first = 1
 	task := &physicalTask{members: []*stageTask{entry}, ctx: r.owner.ctx, live: 1}
 	task.claim(entry)
-	r.owner.started = true // Inline successors leave the queue's yield budget alone.
 	s.metrics.TaskQueueWait.WithLabelValues(s.nodeLabel(), r.op, "dispatched").Observe(0)
 	return task
 }

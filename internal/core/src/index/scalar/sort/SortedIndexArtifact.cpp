@@ -257,14 +257,12 @@ SortedIndexArtifact<T>::SortedIndexArtifact(std::vector<IndexStructure<T>> data,
                                             TargetBitmap valid_bitset,
                                             std::vector<int32_t> idx_to_offsets,
                                             size_t total_num_rows,
-                                            bool nested,
-                                            bool exact_offsets)
+                                            bool nested)
     : data_(std::move(data)),
       valid_bitset_(std::move(valid_bitset)),
       idx_to_offsets_(std::move(idx_to_offsets)),
       total_num_rows_(total_num_rows),
-      nested_(nested),
-      exact_offsets_(exact_offsets) {
+      nested_(nested) {
     static_assert(std::is_trivially_copyable_v<IndexStructure<T>>);
 }
 
@@ -394,10 +392,6 @@ SortedIndexArtifact<T>::SerializeImpl(Output& sink) const {
                      nlohmann::json(total_num_rows_));
         sink.PutMeta(std::string(sort_format::kNested),
                      nlohmann::json(nested_));
-        if (exact_offsets_) {
-            sink.PutMeta(std::string(sort_format::kIdxToOffsetsExact),
-                         nlohmann::json(true));
-        }
         sink.WriteEntry(
             std::string(sort_format::kIndexData), data_.data(), data_bytes);
         sink.WriteEntry(std::string(sort_format::kIdxToOffsets),

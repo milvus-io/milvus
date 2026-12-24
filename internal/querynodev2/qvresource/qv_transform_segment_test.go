@@ -7,73 +7,41 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/querynodev2/transformlogbuffer"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
-	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-type transformTestCore struct {
-	segcore.CSegment
-	deletedPKs    storage.PrimaryKeys
-	deletedTS     []uint64
-	deleteStarted chan struct{}
-	finishDelete  chan struct{}
-}
+func TestQueryViewTransformSegment_ReleaseReleasesPhysicalSegment(t *testing.T) {
+	segment := &fakeQVSegment{id: 10, partitionID: 100}
+	wrapped := newQueryViewTransformSegment(segment, "v1", 50)
 
-func (*transformTestCore) RawPointer() segcore.CSegmentInterface { return nil }
-
-func (s *transformTestCore) Delete(ctx context.Context, req *segcore.DeleteRequest) (*segcore.DeleteResult, error) {
-	s.deletedPKs = req.PrimaryKeys
-	s.deletedTS = req.Timestamps
-	if s.deleteStarted != nil {
-		close(s.deleteStarted)
-		select {
-		case <-s.finishDelete:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return &segcore.DeleteResult{}, nil
-}
-
-func newTransformTestSegment(t *testing.T, pk pkoracle.Candidate) (*queryViewTransformSegment, *transformTestCore) {
-	t.Helper()
-	paramtable.Init()
-	core := &transformTestCore{}
-	defer mockey.Mock((*segments.Collection).CreateCSegment).Return(core, nil).Build().UnPatch()
-	local, err := segments.NewSegment(t.Context(), preparedQVRuntime().collection, segments.NewSegmentManager(), segments.SegmentTypeSealed, 0,
-		&querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10, PartitionID: 100, InsertChannel: "by-dev-rootcoord-dml_0_1v0"})
+	err := wrapped.Release(context.Background())
 	require.NoError(t, err)
-	local.SetPKCandidate(pk)
-	return newQueryViewTransformSegment(local, "v1", 50), core
+	assert.True(t, segment.released)
 }
 
 func TestQueryViewTransformSegment_ReleaseIsIdempotent(t *testing.T) {
-	release := mockey.Mock((*segments.LocalSegment).Release).Return().Build()
-	defer release.UnPatch()
-	wrapped := newQueryViewTransformSegment(&segments.LocalSegment{}, "v1", 50)
-	require.NoError(t, wrapped.Release(t.Context()))
-	require.Equal(t, 1, release.Times())
-	require.NoError(t, wrapped.Release(t.Context()))
-	require.Equal(t, 1, release.Times())
+	segment := &fakeQVSegment{id: 10, partitionID: 100}
+	wrapped := newQueryViewTransformSegment(segment, "v1", 50)
+
+	require.NoError(t, wrapped.Release(context.Background()))
+	require.NoError(t, wrapped.Release(context.Background()))
+	assert.Equal(t, 1, segment.releaseCount)
 }
 
 func TestQueryViewTransformSegment_AppliesDeleteForMatchingPartition(t *testing.T) {
-	wrapped, segment := newTransformTestSegment(t, nil)
+	segment := &fakeQVSegment{id: 10, partitionID: 100}
+	wrapped := newQueryViewTransformSegment(segment, "v1", 50)
 
 	err := wrapped.ApplyTransform(context.Background(), &streamingpb.TransformLogEntry{
 		TimeTick: 99,
@@ -98,7 +66,8 @@ func TestQueryViewTransformSegment_AppliesDeleteForMatchingPartition(t *testing.
 }
 
 func TestQueryViewTransformSegment_AppliesAllPartitionsDelete(t *testing.T) {
-	wrapped, segment := newTransformTestSegment(t, nil)
+	segment := &fakeQVSegment{id: 10, partitionID: 100}
+	wrapped := newQueryViewTransformSegment(segment, "v1", 50)
 
 	err := wrapped.ApplyTransform(context.Background(), &streamingpb.TransformLogEntry{
 		TimeTick: 99,
@@ -118,16 +87,9 @@ func TestQueryViewTransformSegment_AppliesAllPartitionsDelete(t *testing.T) {
 	assert.Equal(t, []uint64{99, 99}, segment.deletedTS)
 }
 
-type transformTestCandidate struct{ pkoracle.Candidate }
-
-func (transformTestCandidate) PkCandidateExist() bool { return true }
-
-func (transformTestCandidate) BatchPkExist(*storage.BatchLocationsCache) []bool {
-	return []bool{false, true, false}
-}
-
 func TestQueryViewTransformSegment_FiltersDeleteByPKCandidate(t *testing.T) {
-	wrapped, segment := newTransformTestSegment(t, transformTestCandidate{})
+	segment := &fakeQVSegment{id: 10, partitionID: 100, candidateOK: true, hits: []bool{false, true, false}}
+	wrapped := newQueryViewTransformSegment(segment, "v1", 50)
 
 	err := wrapped.ApplyTransform(context.Background(), &streamingpb.TransformLogEntry{
 		TimeTick: 99,
@@ -146,6 +108,32 @@ func TestQueryViewTransformSegment_FiltersDeleteByPKCandidate(t *testing.T) {
 	require.Equal(t, 1, segment.deletedPKs.Len())
 	assert.Equal(t, storage.NewInt64PrimaryKey(2), segment.deletedPKs.Get(0))
 	assert.Equal(t, []uint64{99}, segment.deletedTS)
+}
+
+type transformSegmentWithLazyBloom struct {
+	*fakeQVSegment
+	bloom         *pkoracle.BloomFilterSet
+	deleteStarted chan struct{}
+	finishDelete  chan struct{}
+}
+
+func (s *transformSegmentWithLazyBloom) PkCandidateExist() bool {
+	return s.bloom.PkCandidateExist()
+}
+
+func (s *transformSegmentWithLazyBloom) BatchPkExist(lc *storage.BatchLocationsCache) []bool {
+	return s.bloom.BatchPkExist(lc)
+}
+
+func (s *transformSegmentWithLazyBloom) Delete(ctx context.Context, pks storage.PrimaryKeys, timestamps []uint64) error {
+	err := s.fakeQVSegment.Delete(ctx, pks, timestamps)
+	close(s.deleteStarted)
+	select {
+	case <-s.finishDelete:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type transformDeleteTestStream struct {
@@ -200,10 +188,13 @@ func TestQueryViewTransformSegment_AppliesDeleteWhileBloomIsLoading(t *testing.T
 		<-ctx.Done()
 		return ctx.Err()
 	})
-	wrapped, segment := newTransformTestSegment(t, bloom)
-	segment.deleteStarted = make(chan struct{})
-	segment.finishDelete = make(chan struct{})
-	reg, err := buffer.RegisterSegment(ctx, wrapped)
+	segment := &transformSegmentWithLazyBloom{
+		fakeQVSegment: &fakeQVSegment{id: 10, partitionID: 100},
+		bloom:         bloom,
+		deleteStarted: make(chan struct{}),
+		finishDelete:  make(chan struct{}),
+	}
+	reg, err := buffer.RegisterSegment(ctx, newQueryViewTransformSegment(segment, channel, startTick))
 	require.NoError(t, err)
 	defer reg.Unregister()
 	defer bloom.Refund()
@@ -248,7 +239,8 @@ func TestQueryViewTransformSegment_AppliesDeleteWhileBloomIsLoading(t *testing.T
 }
 
 func TestQueryViewTransformSegment_ReturnsErrorForMalformedDeletePrimaryKeys(t *testing.T) {
-	wrapped, segment := newTransformTestSegment(t, nil)
+	segment := &fakeQVSegment{id: 10, partitionID: 100}
+	wrapped := newQueryViewTransformSegment(segment, "v1", 50)
 
 	var err error
 	require.NotPanics(t, func() {

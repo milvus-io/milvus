@@ -26,7 +26,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -144,7 +143,6 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*imp
 		Files:            append([]*internalpb.ImportFile(nil), files...),
 		Options:          append([]*commonpb.KeyValuePair(nil), job.GetOptions()...),
 		FragmentSize:     fragmentSize,
-		FragmentMaxRows:  importV3FragmentMaxRows(),
 	}, nil
 }
 
@@ -201,22 +199,6 @@ func importFragmentSizeBytes(cfg importV3Config) (int64, error) {
 			"dataCoord.import.fragmentSizeInMB must be positive, got %q", cfg.fragmentSizeInMBRaw)
 	}
 	return cfg.fragmentSizeInMB * 1024 * 1024, nil
-}
-
-// importV3FragmentMaxRows is the row limit of one fragment of a reshard run:
-// half the row cap of a segment (dataCoord.segment.maxRows), 0 without a cap.
-//
-// Segment planning packs whole fragments and never splits one, so a fragment
-// has to hold fewer rows than a segment may. The DataNode counts the rows of a
-// bucket and starts a new fragment at this limit; half the cap lets planning
-// pack two fragments into one segment. The limit is independent of the byte
-// target (FragmentSize): a fragment is closed by whichever is reached first.
-func importV3FragmentMaxRows() int64 {
-	maxRows := policy.GetSegmentMaxRows()
-	if maxRows <= 0 {
-		return 0
-	}
-	return max(maxRows/2, 1)
 }
 
 // bm25OutputFieldCount returns the number of BM25 function output columns in

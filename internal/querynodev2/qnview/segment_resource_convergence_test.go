@@ -167,6 +167,10 @@ func TestSegmentResourcePrunesDepartedScope(t *testing.T) {
 
 type adoptingResourceLoader struct{ PhysicalSegmentLoader }
 
+func (l *adoptingResourceLoader) PrepareReadState(ctx context.Context, s TransformSegment, reuse segments.ReadState, c CollectionRuntime, info SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+	return l.PhysicalSegmentLoader.PrepareReadState(ctx, s, reuse, c, info)
+}
+
 func (*adoptingResourceLoader) AdoptReadState(TransformSegment, segments.ReadState) error {
 	panic("unpatched")
 }

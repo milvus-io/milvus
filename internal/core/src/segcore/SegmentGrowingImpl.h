@@ -490,8 +490,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr,
-               const SegmentReadSnapshot* = nullptr) const override;
+               milvus::OpContext* op_ctx = nullptr) const override;
 
     bool
     HasIndex(FieldId field_id) const override {
@@ -644,8 +643,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset,
-             const SegmentReadSnapshot* = nullptr) const override {
+             BitsetTypeView& bitset) const override {
         insert_record_.search_pk_range(pk, op, bitset);
     }
 
@@ -725,22 +723,18 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         TargetBitmapView valid_result) const override;
 
     void
-    ApplyFieldValidDataByRange(
-        milvus::OpContext* op_ctx,
-        FieldId field_id,
-        int64_t logical_offset,
-        int64_t count,
-        TargetBitmapView valid_result,
-        const SegmentReadSnapshot* = nullptr) const override;
+    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
+                               FieldId field_id,
+                               int64_t logical_offset,
+                               int64_t count,
+                               TargetBitmapView valid_result) const override;
 
     void
-    ApplyFieldValidDataByOffsets(
-        milvus::OpContext* op_ctx,
-        FieldId field_id,
-        const int64_t* offsets,
-        int64_t count,
-        TargetBitmapView valid_result,
-        const SegmentReadSnapshot* = nullptr) const override;
+    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
+                                 FieldId field_id,
+                                 const int64_t* offsets,
+                                 int64_t count,
+                                 TargetBitmapView valid_result) const override;
 
  protected:
     int64_t
@@ -818,8 +812,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         int64_t begin,
                         int64_t end,
                         int64_t backfill_end,
-                        bool record_size,
-                        bool record_stats);
+                        bool record_size);
 
     void
     EnsureStructElementOffsetsForField(const FieldMeta& field_meta,

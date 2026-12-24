@@ -41,24 +41,12 @@ import (
 type Catalog struct {
 	Txn kv.TxnKV
 
-	pool                         *conc.Pool[any]
-	reportRecoveredCollectionIDs func([]int64)
+	pool *conc.Pool[any]
 }
 
-type CatalogOption func(*Catalog)
-
-// WithRecoveredCollectionIDs reports the collection IDs before child metadata is read.
-func WithRecoveredCollectionIDs(report func([]int64)) CatalogOption {
-	return func(c *Catalog) { c.reportRecoveredCollectionIDs = report }
-}
-
-func NewCatalog(metaKV kv.TxnKV, options ...CatalogOption) metastore.RootCoordCatalog {
+func NewCatalog(metaKV kv.TxnKV) metastore.RootCoordCatalog {
 	ioPool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-	catalog := &Catalog{Txn: metaKV, pool: ioPool}
-	for _, option := range options {
-		option(catalog)
-	}
-	return catalog
+	return &Catalog{Txn: metaKV, pool: ioPool}
 }
 
 func BuildCollectionKey(dbID typeutil.UniqueID, collectionID typeutil.UniqueID) string {
@@ -696,7 +684,6 @@ func (kc *Catalog) alterModifyCollection(ctx context.Context, oldColl *model.Col
 	oldCollClone.EnableDynamicField = newColl.EnableDynamicField
 	oldCollClone.SchemaVersion = newColl.SchemaVersion
 	oldCollClone.ShardInfos = newColl.ShardInfos
-	oldCollClone.ShardModulus = newColl.ShardModulus
 	oldCollClone.ExternalSource = newColl.ExternalSource
 	oldCollClone.ExternalSpec = newColl.ExternalSpec
 

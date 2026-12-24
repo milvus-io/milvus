@@ -89,18 +89,9 @@ class ColumnInterface {
     }
 
     using ArrayLengthRows = std::variant<RowRange, OffsetView>;
-    // Lengths of the input rows [out_pos, out_pos + size). NULL elements count
-    // towards their containing array's length. An empty validity means every
-    // row is valid; the length of a NULL row is unspecified. The column owns
-    // both buffers, which are valid only during the consumer call.
-    struct ArrayLengthBatch {
-        int64_t out_pos;
-        int64_t size;
-        const int64_t* lengths;
-        ValidityView validity;
-    };
-    // Synchronous, input-ordered, bounded batches that cover the input once.
-    using ArrayLengthConsumer = std::function<void(const ArrayLengthBatch&)>;
+    // Synchronous, input-ordered batches: -1 denotes a NULL row, not an
+    // empty array. NULL elements count towards their containing array's length.
+    using ArrayLengthConsumer = std::function<void(std::span<const int64_t>)>;
     virtual void
     ReadArrayLengths(OpContext*,
                      const ArrayLengthRows&,
@@ -112,6 +103,13 @@ class ColumnInterface {
     // Resolve lazy metadata with the caller's context, without pinning data.
     virtual void
     Prepare(milvus::OpContext* op_ctx) const {
+    }
+
+    // Optional eager warmup, from this segment row to the end of the column.
+    virtual void
+    PrefetchFrom(OpContext*,
+                 int64_t start,
+                 const detail::ColumnFilterPtr&) const {
     }
 
     // True means preloaded statistics rule out all matches. Callers that
@@ -152,11 +150,6 @@ class ColumnInterface {
     // Get total number of rows in the column
     virtual size_t
     NumRows() const = 0;
-
-    // Bytes attributed to this field for sealed load accounting. Backends
-    // without a chargeable sealed representation explicitly return zero.
-    virtual size_t
-    DataByteSize() const = 0;
 
     // A partially indexed field can retain only a suffix in raw storage.
     virtual bool

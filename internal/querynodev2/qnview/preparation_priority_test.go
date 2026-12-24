@@ -53,7 +53,6 @@ func TestSegmentResourceCatchupPublishesReadyWithFullScheduler(t *testing.T) {
 		f.caughtUp = false
 		f.wake()
 		f.runNext()
-		f.runNext()
 		require.Len(t, f.r.reads, 1)
 		require.Zero(t, f.r.pendingPriorityLocked(), "catch-up is still pending")
 		require.False(t, binding.reported)
@@ -79,7 +78,7 @@ func TestSegmentResourceCatchupPublishesReadyWithFullScheduler(t *testing.T) {
 		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(instantTransformRegistration{}, nil).Build()
 
 		f.r.manager.mu.Lock()
-		f.r.manager.nodeScheduler = scheduler
+		f.r.manager.scheduler = scheduler
 		f.r.manager.buffer = &fakeTransformLogBuffer{}
 		base := f.r.reads[0].base
 		base.ctx, base.catchupRunning = f.r.ctx, true
@@ -87,7 +86,7 @@ func TestSegmentResourceCatchupPublishesReadyWithFullScheduler(t *testing.T) {
 		f.r.wakeLocked()
 		load := f.r.taskHandle
 		f.r.manager.mu.Unlock()
-		f.r.catchup(base, binding.view.buffer.Clone())
+		f.r.catchup(base)
 		synctest.Wait()
 		require.True(t, binding.reported)
 		select {
@@ -138,7 +137,7 @@ func TestSegmentResourceQueuedPriorityWithdrawal(t *testing.T) {
 			return nil
 		}))
 		<-started
-		f.r.manager.nodeScheduler = scheduler
+		f.r.manager.scheduler = scheduler
 		low := f.r.bindings[0]
 		low.view.req.Meta.Control = &viewpb.QueryViewControl{PreparationPriority: -20}
 		high := f.addBinding(2)

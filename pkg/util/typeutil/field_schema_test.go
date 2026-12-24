@@ -17,7 +17,6 @@
 package typeutil
 
 import (
-	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -49,32 +48,6 @@ func TestIsTextMatchEnabled(t *testing.T) {
 			}
 			require.Equal(t, tc.want, IsTextMatchEnabled(field))
 		})
-	}
-}
-
-func TestTextBooleanTypeParams(t *testing.T) {
-	for _, dt := range []schemapb.DataType{schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Array} {
-		field := &schemapb.FieldSchema{DataType: dt}
-		if dt == schemapb.DataType_Array {
-			field.ElementType = schemapb.DataType_VarChar
-			field.TypeParams = []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}}
-		}
-		require.False(t, CreateFieldSchemaHelper(field).EnableAnalyzer())
-		require.False(t, IsTextMatchEnabled(field))
-		analyzer := &commonpb.KeyValuePair{Key: common.EnableAnalyzerKey}
-		match := &commonpb.KeyValuePair{Key: common.EnableMatchKey}
-		field.TypeParams = append(field.TypeParams, analyzer, match)
-		for _, value := range []string{
-			"true", "True", "TRUE", "1", "t", "T", "TrUe", "TrueXXXX", " true", "true ",
-			"false", "False", "FALSE", "0", "f", "F", "",
-		} {
-			enabled, err := strconv.ParseBool(value)
-			want := err == nil && enabled
-			analyzer.Value, match.Value = value, value
-			require.Equal(t, want, CreateFieldSchemaHelper(field).EnableAnalyzer(), "%s %q", dt, value)
-			analyzer.Value = "true"
-			require.Equal(t, want, IsTextMatchEnabled(field), "%s %q", dt, value)
-		}
 	}
 }
 

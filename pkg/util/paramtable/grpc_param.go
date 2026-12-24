@@ -147,7 +147,6 @@ func (p *grpcConfig) init(domain string, base *BaseTable) {
 		DefaultValue: "0",
 		Export:       true,
 		Sensitivity:  Sensitive,
-		Doc:          `TLS mode for the Milvus service: 0 disables TLS, 1 enables one-way TLS (the server presents a certificate), 2 enables two-way TLS (mutual authentication; clients must also present a certificate).`,
 	}
 	p.TLSMode.Init(base.mgr)
 
@@ -367,7 +366,6 @@ func (p *GrpcClientConfig) Init(domain string, base *BaseTable) {
 	p.DialTimeout = ParamItem{
 		Key:     "grpc.client.dialTimeout",
 		Version: "2.0.0",
-		Doc:     "Timeout in milliseconds for establishing a gRPC connection.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return dialTimeout
@@ -389,7 +387,6 @@ func (p *GrpcClientConfig) Init(domain string, base *BaseTable) {
 	p.KeepAliveTimeout = ParamItem{
 		Key:     "grpc.client.keepAliveTimeout",
 		Version: "2.0.0",
-		Doc:     "Timeout in milliseconds to wait for a keepalive probe response before treating the connection as dead.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return keepAliveTimeout
@@ -411,7 +408,6 @@ func (p *GrpcClientConfig) Init(domain string, base *BaseTable) {
 	p.KeepAliveTime = ParamItem{
 		Key:     "grpc.client.keepAliveTime",
 		Version: "2.0.0",
-		Doc:     "Interval in milliseconds between client keepalive probes on an idle gRPC connection.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return keepAliveTime
@@ -433,7 +429,6 @@ func (p *GrpcClientConfig) Init(domain string, base *BaseTable) {
 	p.MaxAttempts = ParamItem{
 		Key:     "grpc.client.maxMaxAttempts",
 		Version: "2.0.0",
-		Doc:     "Maximum number of attempts for a retried gRPC call, including the original attempt.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return maxAttempts
@@ -455,7 +450,6 @@ func (p *GrpcClientConfig) Init(domain string, base *BaseTable) {
 	p.InitialBackoff = ParamItem{
 		Key:     "grpc.client.initialBackoff",
 		Version: "2.0.0",
-		Doc:     "Initial backoff, in seconds, before the first retry of a failed gRPC call.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return initialBackoff
@@ -477,7 +471,6 @@ func (p *GrpcClientConfig) Init(domain string, base *BaseTable) {
 	p.MaxBackoff = ParamItem{
 		Key:     "grpc.client.maxBackoff",
 		Version: "2.0.0",
-		Doc:     "Upper bound, in seconds, on the backoff between retries of a failed gRPC call.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return maxBackoff
@@ -500,7 +493,6 @@ func (p *GrpcClientConfig) Init(domain string, base *BaseTable) {
 		Version:      "2.5.0",
 		DefaultValue: "2.0",
 		Export:       true,
-		Doc:          `Multiplier applied to the retry backoff after each failed attempt of a gRPC call.`,
 	}
 	p.BackoffMultiplier.Init(base.mgr)
 
@@ -508,7 +500,6 @@ func (p *GrpcClientConfig) Init(domain string, base *BaseTable) {
 	p.CompressionEnabled = ParamItem{
 		Key:     "grpc.client.compressionEnabled",
 		Version: "2.0.0",
-		Doc:     "Whether to enable compression for outgoing gRPC messages.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return compressionEnabled
@@ -641,7 +632,6 @@ Raising this at a high compressionLevel is therefore expensive.`,
 	p.MinResetInterval = ParamItem{
 		Key:          "grpc.client.minResetInterval",
 		DefaultValue: "1000",
-		Doc:          "Minimum interval in milliseconds between gRPC connection resets; forced resets bypass this limit.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return "1000"
@@ -662,7 +652,6 @@ Raising this at a high compressionLevel is therefore expensive.`,
 	p.MinSessionCheckInterval = ParamItem{
 		Key:          "grpc.client.minSessionCheckInterval",
 		DefaultValue: "200",
-		Doc:          "Minimum interval in milliseconds between gRPC session verification checks; more frequent checks are skipped.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return "200"
@@ -683,7 +672,6 @@ Raising this at a high compressionLevel is therefore expensive.`,
 	p.MaxCancelError = ParamItem{
 		Key:          "grpc.client.maxCancelError",
 		DefaultValue: "32",
-		Doc:          "Number of consecutive context-cancel errors tolerated before the gRPC client resets its connection; the counter resets after each reconnect.",
 		Formatter: func(v string) string {
 			if v == "" {
 				return "32"
@@ -762,7 +750,6 @@ func (p *InternalTLSConfig) Init(base *BaseTable) {
 		DefaultValue: "false",
 		Export:       true,
 		Sensitivity:  Sensitive,
-		Doc:          `Whether to enable TLS for internal gRPC communication among Milvus components.`,
 	}
 	p.InternalTLSEnabled.Init(base.mgr)
 

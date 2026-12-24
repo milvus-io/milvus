@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -21,7 +20,6 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	storage "github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -295,7 +293,6 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 			101: {FieldID: 101, MemorySize: 200},
 		},
 	}
-	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true})
 	segment := &LocalSegment{baseSegment: baseSegment{
 		collection:         NewTestCollection(loadInfo.GetCollectionID(), querypb.LoadType_LoadCollection, schema),
 		segmentType:        SegmentTypeSealed,
@@ -303,9 +300,7 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 		resourceUsageCache: atomic.NewPointer[ResourceUsage](nil),
 	}}
 
-	manifest, manifestInfo, _ := finalEstimateManifest(t, t.TempDir(), packed.TextIndexStatEntries(loadInfo.GetTextStatsLogs(), 3))
-	loadInfo.ManifestPath = manifestInfo.GetManifestPath()
-	require.NoError(t, segment.FinalizeLoad(packed.WithLoadManifest(t.Context(), manifest)))
+	FinalizeLoad(segment)
 
 	assert.Empty(t, segment.LoadInfo().GetBinlogPaths())
 	assert.Nil(t, segment.LoadInfo().GetStats())
@@ -393,6 +388,7 @@ func (suite *SegmentSuite) TestResourceUsageEstimate() {
 	// mmap is on
 	suite.NotZero(usage.MemorySize)
 	suite.Zero(usage.DiskSize)
+	suite.Zero(usage.MmapFieldCount)
 }
 
 func (suite *SegmentSuite) TestDelete() {
@@ -576,42 +572,6 @@ func (suite *SegmentSuite) TestLoadDeltaData_OutOfOrderKeepsEarliestDelete() {
 	suite.ElementsMatch([]int64{1, 2, 3}, retrieve())
 	loadDelete(2, 500)
 	suite.ElementsMatch([]int64{1, 3}, retrieve())
-}
-
-func (suite *SegmentSuite) TestLoadDeltaData_CanceledBeforeReplay() {
-	segment := suite.sealed.(*LocalSegment)
-	before := segment.LastDeltaTimestamp()
-	pks := storage.NewInt64PrimaryKeys(1)
-	pks.AppendRaw(1)
-	delta, err := storage.NewDeltaDataWithData(pks, []uint64{before + 1})
-	suite.Require().NoError(err)
-	ids, err := storage.ParsePrimaryKeysBatch2IDs(pks)
-	suite.Require().NoError(err)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	parsing := mockey.Mock(storage.ParsePrimaryKeysBatch2IDs).To(func(storage.PrimaryKeys) (*schemapb.IDs, error) {
-		cancel()
-		return ids, nil
-	}).Build()
-	defer parsing.UnPatch()
-
-	suite.ErrorIs(segment.LoadDeltaData(ctx, delta), context.Canceled, "canceled during encoding")
-	suite.ErrorIs(segment.LoadDeltaData(ctx, delta), context.Canceled, "already canceled at entry")
-	suite.Equal(1, parsing.Times())
-	suite.Equal(before, segment.LastDeltaTimestamp())
-}
-
-func (suite *SegmentSuite) TestLoadDeltaData_FailurePreservesWatermark() {
-	segment := suite.sealed.(*LocalSegment)
-	before := segment.LastDeltaTimestamp()
-	pks := storage.NewInt64PrimaryKeys(1)
-	pks.AppendRaw(1)
-	delta, err := storage.NewDeltaDataWithData(pks, []uint64{before + 1})
-	suite.Require().NoError(err)
-	injected := merr.ErrServiceUnavailable
-	defer mockey.Mock(HandleCStatus).Return(injected).Build().UnPatch()
-	suite.Require().ErrorIs(segment.LoadDeltaData(suite.T().Context(), delta), injected)
-	suite.Equal(before, segment.LastDeltaTimestamp())
 }
 
 // TestAdvanceLastDeltaTimestamp_NeverRegresses verifies the watermark is

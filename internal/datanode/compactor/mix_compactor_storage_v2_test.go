@@ -369,10 +369,11 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	s.task.compactionParams.EnableDeferredBloomFilter = enabled
 	s.task.compactionParams.StorageVersion = version
 	s.task.compactionParams.UseLoonFFI = version == storage.StorageV3
-	// The target is two fifths of the input, so the writer cuts the input into
-	// full output segments and a smaller last one.
+	// Each input fits in one record. A one-byte target forces rotation before
+	// the next record, producing differently sized output segments.
 	rows := []int64{100, 200, 30}
 	const inputRows = 330
+	s.task.plan.MaxSize = 1
 	s.task.plan.SegmentBinlogs = nil
 	statsBlobs := make(map[string][]byte)
 	var statsMu sync.Mutex
@@ -405,24 +406,6 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 		})
 	}
 
-	var inputSize int64
-	for _, seg := range s.task.plan.SegmentBinlogs {
-		for _, field := range seg.FieldBinlogs {
-			for _, binlog := range field.Binlogs {
-				inputSize += binlog.GetMemorySize()
-			}
-		}
-	}
-	s.Require().Positive(inputSize)
-	s.task.plan.MaxSize = inputSize * 2 / 5
-	// The primary keys in input order. Each output holds a consecutive run.
-	pks := make([]int64, 0, inputRows)
-	for i, n := range rows {
-		for pk := int64(1000 * (i + 1)); pk < int64(1000*(i+1))+n; pk++ {
-			pks = append(pks, pk)
-		}
-	}
-
 	if underestimate {
 		// Simulate stale size metadata predicting one output while actual writes rotate.
 		for _, seg := range s.task.plan.SegmentBinlogs {
@@ -437,9 +420,9 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 
 	result, err := s.task.Compact()
 	s.Require().NoError(err)
-	s.Require().Greater(len(result.GetSegments()), 1)
+	s.Require().Len(result.GetSegments(), len(rows))
 	if version == storage.StorageV2 {
-		s.Require().Len(statsBlobs, len(result.GetSegments()))
+		s.Require().Len(statsBlobs, len(rows))
 	}
 	if underestimate {
 		s.Equal(int64(1), s.task.estimatedOutputSegmentCount)
@@ -448,33 +431,26 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	}
 	fp := paramtable.Get().CommonCfg.MaxBloomFalsePositive.GetAsFloat()
 	var totalRows int64
-	outputRows := make([]int64, 0, len(result.GetSegments()))
-	for _, segment := range result.GetSegments() {
-		n := segment.GetNumOfRows()
-		s.Require().Positive(n)
-		s.Require().LessOrEqual(totalRows+n, int64(inputRows))
-		outputPKs := pks[totalRows : totalRows+n]
-		totalRows += n
-		outputRows = append(outputRows, n)
+	for i, segment := range result.GetSegments() {
+		s.Require().Equal(rows[i], segment.GetNumOfRows())
+		totalRows += segment.GetNumOfRows()
 		stats := s.readOutputPkStats(segment, statsBlobs, version)
 		s.Equal(bloomfilter.BlockedBF, stats.BFType)
 		expectedRows := uint(inputRows)
 		if enabled {
-			expectedRows = uint(n)
+			expectedRows = uint(rows[i])
 			s.Less(stats.BF.Cap(), bloomfilter.NewBloomFilterWithType(inputRows, fp, bloomfilter.BlockBFName).Cap())
 		}
 		s.Equal(bloomfilter.NewBloomFilterWithType(expectedRows, fp, bloomfilter.BlockBFName).Cap(), stats.BF.Cap())
-		s.Equal(outputPKs[0], stats.MinPk.GetValue())
-		s.Equal(outputPKs[len(outputPKs)-1], stats.MaxPk.GetValue())
-		for _, pk := range outputPKs {
+		seed := int64(1000 * (i + 1))
+		s.Equal(seed, stats.MinPk.GetValue())
+		s.Equal(seed+rows[i]-1, stats.MaxPk.GetValue())
+		for pk := seed; pk < seed+rows[i]; pk++ {
 			var key [8]byte
 			common.Endian.PutUint64(key[:], uint64(pk))
 			s.True(stats.BF.Test(key[:]), "segment %d missing PK %d", segment.GetSegmentID(), pk)
 		}
 	}
-	// The outputs are differently sized, so a filter sized for one output
-	// does not fit the others by accident.
-	s.Greater(len(lo.Uniq(outputRows)), 1, "output rows %v", outputRows)
 	s.EqualValues(inputRows, totalRows)
 }
 

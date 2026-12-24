@@ -46,6 +46,10 @@ using namespace milvus::cachinglayer;
 // Physical access retained for the sealed segment compatibility paths and backends.
 class ChunkStorage : public ColumnInterface, public FieldChunkMetricsProvider {
  public:
+    // Used to account for the loaded sealed representation, not the logical rows.
+    virtual size_t
+    DataByteSize() const = 0;
+
     bool
     CanSkipAll(OpContext* ctx,
                const detail::ColumnFilterPtr& filter) const override;

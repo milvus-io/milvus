@@ -183,8 +183,10 @@ func setupArrowFetchFixture(tb testing.TB, rowsPerSegment int) *arrowFetchFixtur
 		seg, err := NewSegment(ctx, collection, manager.Segment, SegmentTypeSealed, 0, loadInfo)
 		require.NoError(tb, err)
 
+		localSeg, ok := seg.(*LocalSegment)
+		require.True(tb, ok, "sealed segment must be *LocalSegment for the Arrow retrieve path")
 		for _, binlog := range binlogs {
-			require.NoError(tb, seg.LoadFieldData(ctx, binlog.FieldID, int64(rowsPerSegment), binlog))
+			require.NoError(tb, localSeg.LoadFieldData(ctx, binlog.FieldID, int64(rowsPerSegment), binlog))
 		}
 
 		manager.Segment.Put(ctx, SegmentTypeSealed, seg)

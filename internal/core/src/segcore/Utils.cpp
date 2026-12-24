@@ -62,7 +62,6 @@
 #include "storage/ChunkManager.h"
 #include "storage/DataCodec.h"
 #include "storage/FileManager.h"
-#include "storage/LoadContext.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
@@ -292,8 +291,14 @@ LookupSegmentPk(const SegmentInternalInterface& segment,
                       segment.get_segment_id(),
                       pk_field_id.get(),
                       "SearchIteratorV2TiePk");
-    storage::LoadContext read(op_context);
-    auto& local_ctx = read.ctx;
+    milvus::OpContext local_ctx;
+    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    if (op_context != nullptr) {
+        local_ctx.cancellation_token = op_context->cancellation_token;
+        local_ctx.runtime_load_priority =
+            op_context->runtime_load_priority.value_or(
+                milvus::proto::common::LoadPriority::HIGH);
+    }
     auto field_data =
         segment.bulk_subscript(&local_ctx, pk_field_id, &offset, 1);
     const auto cold_bytes = local_ctx.storage_usage.scanned_cold_bytes.load();
@@ -1833,9 +1838,8 @@ bulk_script_field_data(
 }
 
 // sortEqualScoresOneNQ sorts an equal-score run within [nq_begin, nq_end) by
-// PK ASC (and element_index ASC when element_level_ is set), using in-place
-// cyclic permutation. Handles optional element_indices_ and
-// composite_group_by_values_ fields.
+// PK ASC, using in-place cyclic permutation. Handles optional element_indices_
+// and composite_group_by_values_ fields.
 static void
 sortEqualScoresOneNQ(size_t nq_begin,
                      size_t nq_end,
@@ -1858,26 +1862,17 @@ sortEqualScoresOneNQ(size_t nq_begin,
             indices.resize(end - start);
             std::iota(indices.begin(), indices.end(), 0);
 
+            std::sort(indices.begin(),
+                      indices.end(),
+                      [&search_result, start](size_t i, size_t j) {
+                          return search_result->primary_keys_[start + i] <
+                                 search_result->primary_keys_[start + j];
+                      });
+
             const bool has_element_level =
                 search_result->element_level_ &&
                 !search_result->element_indices_.empty();
             const bool has_group_by = search_result->HasGroupBy();
-
-            std::sort(
-                indices.begin(),
-                indices.end(),
-                [&search_result, start, has_element_level](size_t i, size_t j) {
-                    const auto& pk_i = search_result->primary_keys_[start + i];
-                    const auto& pk_j = search_result->primary_keys_[start + j];
-                    if (pk_i != pk_j) {
-                        return pk_i < pk_j;
-                    }
-                    if (has_element_level) {
-                        return search_result->element_indices_[start + i] <
-                               search_result->element_indices_[start + j];
-                    }
-                    return false;
-                });
 
             // In-place cyclic permutation over the equal-score run.
             for (size_t i = 0; i < indices.size();) {

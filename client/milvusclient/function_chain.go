@@ -38,9 +38,8 @@ func (opt *searchOption) WithFunctionChains(chains ...*functionchain.FunctionCha
 	return opt
 }
 
-// WithFunctionChains sets the top-level hybrid merge chain. The server accepts
-// one L2 chain starting with Merge. It excludes other top-level rankers.
-// Each ANN request may independently use legacy Boost or L0/L1 chains.
+// WithFunctionChains sets top-level hybrid search chains. Supported stages and
+// chain combinations are validated by the server. Legacy rerankers cannot be combined.
 func (opt *hybridSearchOption) WithFunctionChains(chains ...*functionchain.FunctionChain) *hybridSearchOption {
 	opt.functionChains = append([]*functionchain.FunctionChain(nil), chains...)
 	return opt

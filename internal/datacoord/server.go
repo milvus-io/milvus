@@ -75,7 +75,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
-	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -210,8 +209,6 @@ type Server struct {
 
 	// file resource
 	fileResourceObserver FileResourceObserver
-
-	metaPrefetch atomic.Pointer[metaPrefetch]
 }
 
 type FileResourceObserver interface {
@@ -794,17 +791,13 @@ type domainMetas struct {
 }
 
 // loadDomainMetas returns a DomainMetaLoader that builds every domain meta in parallel into out and returns the index catalog and the compaction protection.
-func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, out *domainMetas, prefetched ...*conc.Future[*index.IndexMeta]) meta.DomainMetaLoader {
+func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, out *domainMetas) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		g, _ := errgroup.WithContext(ctx)
 
 		g.Go(func() error {
 			var err error
-			if len(prefetched) == 1 && prefetched[0] != nil {
-				out.indexMeta, err = prefetched[0].Await()
-			} else {
-				out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs)
-			}
+			out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs)
 			return err
 		})
 
@@ -905,27 +898,12 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
 	)
-	prefetched := s.metaPrefetch.Swap(nil)
-	defer func() { prefetched.close() }()
-	if prefetched != nil && !prefetched.matches(s.metaStore.GetCollectionIDs()) {
-		prefetched.close()
-		prefetched = nil
-	}
 	reloadEtcdFn := func() error {
 		var (
 			err error
 			dm  domainMetas
 		)
-		var reads *metacache.RecoveryRead
-		var indexRead *conc.Future[*index.IndexMeta]
-		if prefetched != nil {
-			defer prefetched.close()
-			reads = prefetched.segments
-			indexRead = prefetched.index
-			prefetched = nil
-		}
-		recoveredMeta, err = meta.NewMetaWithPrefetch(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker,
-			loadDomainMetas(s.catalog, chunkManager, &dm, indexRead), reads)
+		recoveredMeta, err = meta.NewMeta(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker, loadDomainMetas(s.catalog, chunkManager, &dm))
 		recoveredDomainMetas = dm
 		if err == nil {
 			recoveredMeta.PreparationSchema = coordinatorPreparationSchema

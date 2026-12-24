@@ -22,7 +22,6 @@ import (
 // Framework serves unary and streaming Phase 2 RPCs for either role.
 type Framework struct {
 	viewpb.UnimplementedViewQueryServiceServer
-	provider   SegmentHandleProvider
 	execution  nodeExecution
 	activeRPCs atomic.Int64
 	onFull     func()

@@ -43,18 +43,11 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
-	"github.com/milvus-io/milvus/internal/querynodev2/qvresource"
-	"github.com/milvus-io/milvus/internal/querynodev2/segmentload"
-	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/querynodev2/transformlogbuffer"
 	"github.com/milvus-io/milvus/internal/registry"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
@@ -66,7 +59,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
-	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -76,7 +68,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
-	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -114,7 +105,7 @@ type QueryNode struct {
 	serverID            int64
 
 	// segment loader
-	loader *segmentload.Loader
+	loader segments.Loader
 
 	// etcd client
 	etcdCli *clientv3.Client
@@ -132,11 +123,6 @@ type QueryNode struct {
 	metricsRequest *metricsinfo.MetricsRequest
 }
 
-type queryViewServices struct {
-	handler   *qnview.QNQueryViewHandler
-	scheduler *sqscheduler.SQScheduler
-}
-
 // NewQueryNode will return a QueryNode with abnormal state.
 func NewQueryNode(ctx context.Context, factory dependency.Factory) *QueryNode {
 	ctx, cancel := context.WithCancel(ctx)
@@ -149,30 +135,6 @@ func NewQueryNode(ctx context.Context, factory dependency.Factory) *QueryNode {
 	}
 
 	return node
-}
-
-// NewQueryViewSegmentManager builds the manager for the node's lazy QueryView handler.
-// The manager owns the load scheduler and transform buffer. The node scheduler and load pool are shared.
-func (node *QueryNode) NewQueryViewSegmentManager(ctx context.Context, meta qnview.QueryViewLoadMetadataProvider, streams wal.TransformLogStreamManager, metadata qnview.SegmentLoadInfoProvider) qnview.SegmentManager {
-	if node == nil || node.manager == nil || node.loader == nil || meta == nil || streams == nil || metadata == nil {
-		return nil
-	}
-
-	loader := qvresource.NewPhysicalSegmentLoader(node.manager.Segment, node.loader)
-	nodeScheduler := nodescheduler.Get()
-	collections := qvresource.NewCollectionRuntimeManager(meta, streaming.WAL().SchemaClient())
-	pool := segmentload.GetLoadPool()
-	buffer := transformlogbuffer.NewConfigured(ctx, streams)
-	loadScheduler := scheduler.New(pool, paramtable.Get().QueryNodeCfg.LoadMaxPendingPlans.GetAsInt)
-	manager := qnview.NewSegmentResourceManager(ctx, nodeScheduler, loadScheduler, loader,
-		metadata, buffer, collections, packed.OpenLoadManifest)
-	node.queryViewSegments.Store(manager)
-	return manager
-}
-
-// SetQueryViewServices binds the RPC handler and its scheduler to the same shutdown lifecycle.
-func (node *QueryNode) SetQueryViewServices(handler *qnview.QNQueryViewHandler, scheduler *sqscheduler.SQScheduler) {
-	node.queryViewServices.Store(&queryViewServices{handler: handler, scheduler: scheduler})
 }
 
 func (node *QueryNode) initSession() error {
@@ -236,9 +198,9 @@ func ResizeAllPools(evt *config.Event) {
 		pt := paramtable.Get()
 		// Update the max threads size first to ensure the new limit is applied during resize
 		C.SetThreadPoolMaxThreadsSize(C.int(pt.CommonCfg.ThreadPoolMaxThreadsSize.GetAsInt()))
-		ResizeHighPriorityPool(evt)
-		ResizeMiddlePriorityPool(evt)
-		ResizeLowPriorityPool(evt)
+		C.ResizeTheadPool(C.int64_t(0), C.float(pt.CommonCfg.HighPriorityThreadCoreCoefficient.GetAsFloat()))
+		C.ResizeTheadPool(C.int64_t(1), C.float(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsFloat()))
+		C.ResizeTheadPool(C.int64_t(2), C.float(pt.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsFloat()))
 	}
 }
 
@@ -381,7 +343,8 @@ func (node *QueryNode) Init() error {
 		}
 
 		node.manager = segments.NewManager()
-		node.loader = segmentload.New(node.ctx, node.chunkManager)
+		node.loader = segments.NewLoader(node.ctx, node.manager, node.chunkManager)
+		node.manager.SetLoader(node.loader)
 		fileresource.InitManager(node.chunkManager, fileresource.GetLocalMode())
 
 		err = initcore.InitQueryNode(node.ctx)
@@ -422,7 +385,7 @@ func (node *QueryNode) Start() error {
 
 		metrics.SetPoolCollectFn(
 			fmt.Sprint(node.GetNodeID()),
-			collectPoolStats,
+			segments.CollectPoolStats,
 		)
 
 		registry.GetInMemoryResolver().RegisterQueryNode(node.GetNodeID(), node)

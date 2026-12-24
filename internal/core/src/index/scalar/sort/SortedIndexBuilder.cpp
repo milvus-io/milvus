@@ -321,16 +321,13 @@ SortedIndexBuilder<T>::Build(const ScalarBuildInput<T>& input) && {
         ThrowInfo(DataIsEmpty, "sorted index cannot build empty input");
     }
     std::sort(data_.begin(), data_.end());
-    // Each valid coordinate has exactly one entry and each invalid one none,
-    // so the map is exact: MakeNumericOffsets starts every row at -1.
     auto offsets = MakeNumericOffsets(data_, total_num_rows_);
     auto artifact =
         std::make_unique<SortedIndexArtifact<T>>(std::move(data_),
                                                  std::move(validity_),
                                                  std::move(offsets),
                                                  total_num_rows_,
-                                                 params_.nested,
-                                                 true);
+                                                 params_.nested);
     return artifact;
 }
 
@@ -425,14 +422,11 @@ class NumericArrayBuilderImpl final : public SortedArrayIndexBuilder::Impl {
     storage::ArtifactPtr
     Finish(TargetBitmap validity, size_t count) override {
         std::sort(data_.begin(), data_.end());
-        // A valid row without comparable elements keeps -1, so the map is not
-        // exact.
         auto offsets = MakeNumericOffsets(data_, count);
         return std::make_unique<SortedIndexArtifact<T>>(std::move(data_),
                                                         std::move(validity),
                                                         std::move(offsets),
                                                         count,
-                                                        false,
                                                         false);
     }
 

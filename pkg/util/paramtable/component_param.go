@@ -71,6 +71,8 @@ const (
 	DefaultThreadPoolMaxThreadsSize            = 16
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
+	DefaultSearchFanoutPoolSizeRatio           = 2
+	DefaultKnowhereFetchThreadPoolMaxSize      = 100
 
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
@@ -183,7 +185,6 @@ func (p *ComponentParam) init(bt *BaseTable) {
 		Version:      "2.6.7",
 		DefaultValue: "true",
 		Export:       true,
-		Doc:          `Whether to use Storage V3 for new writes and compaction output. This parameter is refreshable.`,
 	}
 	p.CommonCfg.UseLoonFFI.Init(bt.mgr)
 	p.DataNodeCfg.init(bt)
@@ -915,10 +916,10 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 	p.HighPriorityThreadCoreCoefficient.Init(base.mgr)
 
 	p.MiddlePriorityThreadCoreCoefficient = ParamItem{
-		Key:          middlePriorityKey,
+		Key:          "common.threadCoreCoefficient.middlePriority",
 		Version:      "2.0.0",
 		DefaultValue: strconv.Itoa(DefaultMiddlePriorityThreadCoreCoefficient),
-		Doc:          "CPU multiplier for the native middle-priority pool, capped by maxThreadsSize.",
+		Doc:          "Thread-to-core ratio for the middle priority pool; follows maxThreadsSize.",
 		Export:       true,
 	}
 	p.MiddlePriorityThreadCoreCoefficient.Init(base.mgr)
@@ -1121,7 +1122,6 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 			"Redirects follow storage SDK defaults; redirect targets are not checked.\n" +
 			"JSON array string, not a YAML list or comma-separated URLs.\n" +
 			"Example: '[\"https://broker.example.com/token?scope=a,b\"]'\n" +
-			"Credential broker requests whose endpoint is not on this allow-list are rejected.\n" +
 			"Empty or [] denies all Brokers. Restart all components after changing this value.",
 	}
 	p.CredentialBrokerAllowedEndpoints.Init(base.mgr)
@@ -1153,7 +1153,6 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Version:      "2.0.0",
 		DefaultValue: "false",
 		Export:       true,
-		Doc:          `Whether to enable authorization. When true, requests are authenticated and checked against role-based access control (RBAC) privileges.`,
 	}
 	p.AuthorizationEnabled.Init(base.mgr)
 
@@ -2529,9 +2528,6 @@ func (p *mixCoordConfig) init(base *BaseTable) {
 		DefaultValue: "false",
 		Export:       true,
 		FallbackKeys: []string{"rootCoord.enableActiveStandby"},
-		Doc: `Whether to enable active-standby mode for mixCoord. When enabled, a standby mixCoord
-keeps its progress synchronized with the active one and takes over if the active instance fails.
-If this key is not set, the value of rootCoord.enableActiveStandby applies.`,
 	}
 	p.EnableActiveStandby.Init(base.mgr)
 }
@@ -2597,10 +2593,6 @@ Segments with smaller size than this parameter will not be indexed, and will be 
 		Version:      "2.2.0",
 		DefaultValue: "false",
 		Export:       true,
-		Doc: `Whether to enable active-standby mode for rootCoord. When enabled, a standby rootCoord
-keeps its progress synchronized with the active one and takes over if the active instance fails.
-In mixed-coordination deployments, mixCoord.enableActiveStandby takes precedence and falls
-back to this key when unset.`,
 	}
 	p.EnableActiveStandby.Init(base.mgr)
 
@@ -4787,6 +4779,7 @@ type queryNodeConfig struct {
 	KnowhereFetchThreadPoolMaxSize     ParamItem `refreshable:"true"`
 	KnowhereFetchThreadPoolSize        ParamItem `refreshable:"true"`
 	KnowhereThreadPoolSize             ParamItem `refreshable:"true"`
+	SearchFanoutPoolSizeRatio          ParamItem `refreshable:"true"`
 	ChunkRows                          ParamItem `refreshable:"false"`
 	FmindexCostRatio                   ParamItem `refreshable:"false"`
 	EnableInterminSegmentIndex         ParamItem `refreshable:"false"`
@@ -4875,6 +4868,7 @@ type queryNodeConfig struct {
 	MaxQueueWaitRatio      ParamItem `refreshable:"true"`
 	MaxQueueWait           ParamItem `refreshable:"true"`
 	QueueWaitSustainWindow ParamItem `refreshable:"true"`
+	MaxReadConcurrency     ParamItem `refreshable:"true"`
 	MaxGpuReadConcurrency  ParamItem `refreshable:"false"`
 	MaxGroupNQ             ParamItem `refreshable:"true"`
 	NQMergeRatio           ParamItem `refreshable:"true"`
@@ -4916,12 +4910,8 @@ type queryNodeConfig struct {
 	SchedulePolicyEnableCrossUserGrouping ParamItem `refreshable:"true"`
 	SchedulePolicyMaxPendingTaskPerUser   ParamItem `refreshable:"true"`
 
-	// These items resolve CPU factors to worker counts before callers read them.
-	SearchPoolSize         ParamItem `refreshable:"true"`
-	SearchFanoutPoolSize   ParamItem `refreshable:"true"`
-	SearchPrefetchPoolSize ParamItem `refreshable:"true"`
-	LoadPoolSize           ParamItem `refreshable:"true"`
-	AsyncLoadExecutorSize  ParamItem `refreshable:"true"`
+	// CGOPoolSize ratio to MaxReadConcurrency
+	CGOPoolSizeRatio ParamItem `refreshable:"true"`
 
 	// ChainPoolSizeFactor bounds native chain execution independently of SQPool.
 	ChainPoolSizeFactor ParamItem `refreshable:"true"`
@@ -4939,9 +4929,9 @@ type queryNodeConfig struct {
 	// as CPUNum * factor.
 	DeletePoolSizeFactor ParamItem `refreshable:"true"`
 
-	DiskWriteMode                   ParamItem `refreshable:"true"`
-	DiskWriteBufferSizeKb           ParamItem `refreshable:"true"`
-	LocalFileIOThreadPoolSizeFactor ParamItem `refreshable:"true"`
+	DiskWriteMode                  ParamItem `refreshable:"true"`
+	DiskWriteBufferSizeKb          ParamItem `refreshable:"true"`
+	LocalFileIOThreadPoolSizeRatio ParamItem `refreshable:"true"`
 
 	DiskWriteRateLimiterRefillPeriodUs      ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterAvgKBps             ParamItem `refreshable:"true"`
@@ -4950,13 +4940,9 @@ type queryNodeConfig struct {
 	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
 
-	LoadMaxInflightRatio ParamItem `refreshable:"true"`
-
-	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
-	LoadMaxPendingPlans ParamItem `refreshable:"true"`
-
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
+	LoadExecutorThreads              ParamItem `refreshable:"true"`
 	LoadTransientBudgetBytes         ParamItem `refreshable:"true"`
 	LoadAdmissionSlots               ParamItem `refreshable:"true"`
 	LoadFieldDataCellTargetSizeBytes ParamItem `refreshable:"true"`
@@ -5074,6 +5060,21 @@ func (p *queryNodeConfig) ResolveDiskWriterSettings() DiskWriterSettings {
 		MiddlePriorityRatio: getAsInt(p.DiskWriteRateLimiterMiddlePriorityRatio.GetValue()),
 		LowPriorityRatio:    getAsInt(p.DiskWriteRateLimiterLowPriorityRatio.GetValue()),
 	}
+}
+
+// LocalFileIOWorkers resolves the ratio before converting it to a native int.
+func (p *queryNodeConfig) LocalFileIOWorkers() int {
+	cores := hardware.GetCPUNum()
+	ratio, err := strconv.ParseFloat(p.LocalFileIOThreadPoolSizeRatio.GetValue(), 64)
+	workers := float64(cores) * ratio
+	if err != nil || ratio < 0 || math.IsNaN(workers) || workers > math.MaxInt32 {
+		return cores
+	}
+	// A decimal ratio such as 0.14 on 50 cores can land one ULP above 7.
+	if workers > 1 {
+		workers = math.Nextafter(workers, 0)
+	}
+	return int(math.Ceil(workers))
 }
 
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
@@ -5529,6 +5530,77 @@ If set to 0, time based eviction is disabled.`,
 	}
 	p.EnableDisk.Init(base.mgr)
 
+	p.KnowhereThreadPoolSize = ParamItem{
+		Key:          "queryNode.segcore.knowhereThreadPoolNumRatio",
+		Version:      "2.0.0",
+		DefaultValue: "4",
+		Formatter: func(v string) string {
+			factor := getAsFloat(v)
+			if factor <= 0 || !p.EnableDisk.GetAsBool() {
+				factor = 1
+			} else if factor > 32 {
+				factor = 32
+			}
+			knowhereThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
+			return strconv.FormatUint(uint64(knowhereThreadPoolSize), 10)
+		},
+		Doc:    "The number of threads in knowhere's thread pool. If disk is enabled, the pool size will multiply with knowhereThreadPoolNumRatio([1, 32]).",
+		Export: true,
+	}
+	p.KnowhereThreadPoolSize.Init(base.mgr)
+
+	p.SearchFanoutPoolSizeRatio = ParamItem{
+		Key:          "queryNode.segcore.searchFanoutPoolSizeRatio",
+		Version:      "3.0.0",
+		DefaultValue: strconv.Itoa(DefaultSearchFanoutPoolSizeRatio),
+		Formatter: func(value string) string {
+			ratio, err := strconv.ParseFloat(value, 64)
+			// C++ multiplies the core count and ratio as floats before rounding to int.
+			threads := math.Round(float64(float32(hardware.GetCPUNum()) * float32(ratio)))
+			if err != nil || math.IsNaN(threads) || math.IsInf(threads, 0) || float32(ratio) <= 0 || threads > math.MaxInt32 {
+				return strconv.Itoa(DefaultSearchFanoutPoolSizeRatio)
+			}
+			return value
+		},
+		Doc:    "Thread-to-core ratio for the search fanout pool; independent of the search executor and not limited by common.threadCoreCoefficient.maxThreadsSize. Invalid, non-positive, non-finite or overflowing values use the default ratio of 2.",
+		Export: true,
+	}
+	p.SearchFanoutPoolSizeRatio.Init(base.mgr)
+
+	p.KnowhereFetchThreadPoolMaxSize = ParamItem{
+		Key:          "queryNode.segcore.knowhereFetchThreadPoolMaxSize",
+		Version:      "3.1.0",
+		DefaultValue: strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize),
+		Formatter: func(v string) string {
+			if limit, err := strconv.ParseUint(v, 10, 32); err != nil || limit == 0 {
+				return strconv.Itoa(DefaultKnowhereFetchThreadPoolMaxSize)
+			}
+			return v
+		},
+		Doc:    "Maximum number of threads in the Knowhere object storage fetch pool. Invalid or non-positive values use the default of 100.",
+		Export: true,
+	}
+	p.KnowhereFetchThreadPoolMaxSize.Init(base.mgr)
+
+	p.KnowhereFetchThreadPoolSize = ParamItem{
+		Key:          "queryNode.segcore.knowhereFetchThreadPoolNumRatio",
+		Version:      "2.6.0",
+		DefaultValue: "16",
+		Formatter: func(v string) string {
+			factor := getAsFloat(v)
+			if factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
+				factor = 1
+			}
+			// Apply the limit before converting large products to an integer.
+			limit := p.KnowhereFetchThreadPoolMaxSize.GetAsUint32()
+			threads := min(float64(hardware.GetCPUNum())*factor, float64(limit))
+			return strconv.FormatUint(uint64(max(1, threads)), 10)
+		},
+		Doc:    "Fetch threads per CPU core, limited by knowhereFetchThreadPoolMaxSize. Invalid or non-positive ratios use 1. The pool has at least one thread.",
+		Export: true,
+	}
+	p.KnowhereFetchThreadPoolSize.Init(base.mgr)
+
 	p.ChunkRows = ParamItem{
 		Key:          "queryNode.segcore.chunkRows",
 		Version:      "2.0.0",
@@ -5654,6 +5726,15 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Export:       true,
 	}
 	p.InterimIndexMemExpandRate.Init(base.mgr)
+
+	p.InterimIndexBuildParallelRate = ParamItem{
+		Key:          "queryNode.segcore.interimIndex.buildParallelRate",
+		Version:      "2.0.0",
+		DefaultValue: "0.5",
+		Doc:          "the ratio of building interim index parallel matched with cpu num",
+		Export:       true,
+	}
+	p.InterimIndexBuildParallelRate.Init(base.mgr)
 
 	p.InterimIndexGrowingBuildThreadRate = ParamItem{
 		Key:          "queryNode.segcore.interimIndex.growingBuildThreadRate",
@@ -5994,6 +6075,26 @@ However, this optimization may come at the cost of a slight decrease in query la
 		Export:       false,
 	}
 	p.ChunkCacheWarmingUp.Init(base.mgr)
+
+	p.MaxReadConcurrency = ParamItem{
+		Key:          "queryNode.scheduler.maxReadConcurrentRatio",
+		Version:      "2.0.0",
+		DefaultValue: "1.0",
+		Formatter: func(v string) string {
+			ratio := getAsFloat(v)
+			cpuNum := int64(hardware.GetCPUNum())
+			concurrency := int64(float64(cpuNum) * ratio)
+			if concurrency < 1 {
+				return "1" // MaxReadConcurrency must >= 1
+			} else if concurrency > cpuNum*100 {
+				return strconv.FormatInt(cpuNum*100, 10) // MaxReadConcurrency must <= 100*cpuNum
+			}
+			return strconv.FormatInt(concurrency, 10)
+		},
+		Doc:    "Deprecated as a separate QueryView concurrency limit. This ratio still sets the legacy read concurrency used to size the search execution pools.",
+		Export: true,
+	}
+	p.MaxReadConcurrency.Init(base.mgr)
 
 	p.MaxGpuReadConcurrency = ParamItem{
 		Key:          "queryNode.scheduler.maxGpuReadConcurrency",
@@ -6365,40 +6466,49 @@ user-task-polling:
 		Export:       true,
 	}
 	p.SchedulePolicyMaxPendingTaskPerUser.Init(base.mgr)
-
-	// TODO: Check the combined Go and native worker counts against the node's thread budget.
-	p.initPoolParams(base)
-
-	p.LoadMaxInflightRatio = ParamItem{
-		Key:          "queryNode.load.scheduler.maxInflightRatio",
-		Version:      "3.1.0",
-		DefaultValue: "0",
-		Export:       true,
-		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. The default of 0 disables the byte limit while retaining accounting and resource checks. With a positive limit, an oversized request can run only when idle. Changes do not cancel executing tasks. Invalid values use 0.",
-		Formatter: func(value string) string {
-			if ratio, err := strconv.ParseFloat(value, 64); err != nil || ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
-				return p.LoadMaxInflightRatio.DefaultValue
-			}
-			return value
-		},
+	p.CGOPoolSizeRatio = ParamItem{
+		Key:          "queryNode.segcore.cgoPoolSizeRatio",
+		Version:      "2.3.0",
+		DefaultValue: "2.0",
+		Doc:          "cgo pool size ratio to max read concurrency",
 	}
-	p.LoadMaxInflightRatio.Init(base.mgr)
+	p.CGOPoolSizeRatio.Init(base.mgr)
 
-	p.LoadMaxPendingPlans = ParamItem{
-		Key:          "queryNode.load.scheduler.maxPendingPlans",
+	p.ChainPoolSizeFactor = ParamItem{
+		Key:          "queryNode.segcore.chainPoolSizeFactor",
 		Version:      "3.1.0",
-		DefaultValue: "-1",
+		DefaultValue: "1",
+		Doc:          "size factor (CPUNum * factor) of the native function-chain pool; isolated from ordinary query field retrieval; values below 1 use 1",
 		Export:       true,
-		Doc:          "Maximum pending physical load plans per QueryNode (-1 for unlimited, or 1 to 65536). Counts metadata fetch, preparation, queued plans and admission until execution starts or cancellation cleanup finishes. Changes apply to new requests without canceling existing plans. Invalid values use -1.",
-		Formatter: func(value string) string {
-			count, err := strconv.Atoi(value)
-			if err != nil || count < -1 || count == 0 || count > 65536 {
-				return "-1"
-			}
-			return value
-		},
 	}
-	p.LoadMaxPendingPlans.Init(base.mgr)
+	p.ChainPoolSizeFactor.Init(base.mgr)
+
+	p.MutatePoolSizeFactor = ParamItem{
+		Key:          "queryNode.segcore.mutatePoolSizeFactor",
+		Version:      "3.0.0",
+		DefaultValue: "2",
+		Doc:          "size factor (CPUNum * factor) of the online-write cgo pool for segment insert/delete; isolated from the load/management pool so segment loading cannot starve online writes",
+		Export:       true,
+	}
+	p.MutatePoolSizeFactor.Init(base.mgr)
+
+	p.DynamicPoolSizeFactor = ParamItem{
+		Key:          "queryNode.segcore.dynamicPoolSizeFactor",
+		Version:      "3.0.0",
+		DefaultValue: "1",
+		Doc:          "size factor (CPUNum * factor) of the dynamic cgo pool for segment create/release/statistics/index-info",
+		Export:       true,
+	}
+	p.DynamicPoolSizeFactor.Init(base.mgr)
+
+	p.DeletePoolSizeFactor = ParamItem{
+		Key:          "queryNode.segcore.deletePoolSizeFactor",
+		Version:      "3.0.0",
+		DefaultValue: "1",
+		Doc:          "size factor (CPUNum * factor) of the DeleteBatch dispatch pool",
+		Export:       true,
+	}
+	p.DeletePoolSizeFactor.Init(base.mgr)
 
 	p.LoadTransientBudgetBytes = ParamItem{
 		Key:          "queryNode.segcore.load.admission.transientBudgetBytes",
@@ -6471,10 +6581,20 @@ user-task-polling:
 	}
 	p.LoadFieldDataCellTargetSizeBytes.Init(base.mgr)
 
+	const localIO = "queryNode.segcore.load.localFileIO."
+	p.LocalFileIOThreadPoolSizeRatio = ParamItem{
+		Key:          localIO + "threadPoolSizeRatio",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Dedicated file workers per CPU, rounded up to at most 1024. Zero uses ASYNC_LOAD.",
+		Export:       false,
+	}
+	p.LocalFileIOThreadPoolSizeRatio.Init(base.mgr)
+
 	// Preserve the existing disk writer keys as fallbacks during migration.
 	initWriter := func(item *ParamItem, key, legacy, value, doc string) {
 		*item = ParamItem{
-			Key:          localFileIOPrefix + key,
+			Key:          localIO + key,
 			FallbackKeys: []string{"common.diskWrite" + legacy},
 			Version:      "2.6.0",
 			DefaultValue: value,
@@ -6505,6 +6625,27 @@ user-task-polling:
 		Export:       false,
 	}
 	p.LoadAsyncReadEnabled.Init(base.mgr)
+
+	p.LoadExecutorThreads = ParamItem{
+		Key:          "queryNode.segcore.load.executorThreads",
+		Version:      "3.1.0",
+		DefaultValue: strconv.Itoa(max(1, min(hardware.GetCPUNum(), DefaultThreadPoolMaxThreadsSize))),
+		Doc: `Worker count for the shared QueryNode async-load executor. ` +
+			`Must be a positive integer; defaults to min(CPUNUM, 16). ` +
+			`Independent of admission slots and the legacy load-pool thread coefficients. ` +
+			`The executor is created on first use; updates resize the existing executor.`,
+		Export: false,
+		Formatter: func(v string) string {
+			parsed, err := strconv.ParseInt(v, 10, 32)
+			if err != nil || parsed <= 0 {
+				mlog.Warn(context.TODO(), "queryNode.segcore.load.executorThreads must be a positive int32, using default",
+					mlog.String("configured", v))
+				return p.LoadExecutorThreads.DefaultValue
+			}
+			return v
+		},
+	}
+	p.LoadExecutorThreads.Init(base.mgr)
 
 	p.LoadSequenceQueueEnabled = ParamItem{
 		Key:          "queryNode.segcore.load.useSequenceQueue",
@@ -6602,6 +6743,7 @@ user-task-polling:
 		Version:      "3.0.0",
 		DefaultValue: "true",
 		Doc:          "enable expression result cache",
+		Export:       true,
 	}
 	p.ExprResCacheEnabled.Init(base.mgr)
 
@@ -6650,7 +6792,7 @@ user-task-polling:
 		Key:          "queryNode.exprCache.materialization.maxBytes",
 		Version:      "3.0.0",
 		DefaultValue: "268435456",
-		Doc:          "max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB). When the budget is exhausted, queries still run: the affected results are computed without a materialized (cached) bitmap.",
+		Doc:          "max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB)",
 		Export:       true,
 	}
 	p.ExprResCacheMaterializationMaxBytes.Init(base.mgr)
@@ -6789,21 +6931,21 @@ user-task-polling:
 	}
 	p.SkipGrowingSegmentBF.Init(base.mgr)
 
+	p.WorkerPoolingSize = ParamItem{
+		Key:          "queryNode.workerPooling.size",
+		Version:      "2.4.7",
+		Doc:          "the size for worker querynode client pool",
+		DefaultValue: "10",
+		Export:       true,
+	}
+	p.WorkerPoolingSize.Init(base.mgr)
+
 	p.PartialResultRequiredDataRatio = ParamItem{
 		Key:          "proxy.partialResultRequiredDataRatio",
 		Version:      "2.6.0",
 		DefaultValue: "1",
-		Doc: `The minimum data ratio required to return a partial search result instead of failing. The default of
-1 disables partial results: a search fails when the shard distribution is not fully serviceable.
-Any value below 1, including 0, enables partial results. When this value is below 1, searches do not wait
-for the latest streaming data to become visible and read at the current timestamp instead. Coverage is
-checked against the loaded sealed-segment row count in two stages: shard admission requires the channel-wide
-loaded ratio to reach this value, and when segment search subtasks fail or required sealed segments are
-offline or still loading, a partial result is returned if the required segments, after partition filtering
-and pruning, meet the ratio (evaluated per sub-request in hybrid search). A search over growing segments
-only still fails even at 0. Despite the proxy. prefix, this parameter is defined in the QueryNode
-configuration and read by QueryNodes; it is hot-updatable.`,
-		Export: true,
+		Doc:          `partial result required data ratio, default to 1 which means disable partial result, otherwise, it will be used as the minimum data ratio for partial result`,
+		Export:       true,
 	}
 	p.PartialResultRequiredDataRatio.Init(base.mgr)
 
@@ -6879,6 +7021,18 @@ configuration and read by QueryNodes; it is hot-updatable.`,
 		Export:       false,
 	}
 	p.ExternalCollectionRawDataFactor.Init(base.mgr)
+
+	p.QueryViewTransformLogDrainConcurrency = ParamItem{
+		Key:          "queryNode.queryView.transformLogDrainConcurrencyRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.25",
+		Doc:          "QueryNode-wide TransformLog backlog drain worker count is max(1, floor(CPU count * ratio)). Updates existing worker pools dynamically.",
+		Export:       true,
+		Formatter: func(v string) string {
+			return strconv.Itoa(max(1, int(float64(hardware.GetCPUNum())*getAsFloat(v))))
+		},
+	}
+	p.QueryViewTransformLogDrainConcurrency.Init(base.mgr)
 }
 
 // /////////////////////////////////////////////////////////////////////////////
@@ -7363,14 +7517,8 @@ exceeds this threshold, the earliest growing segments will be sealed.`,
 		Key:          "dataCoord.dataview.forceAllIndexReady",
 		Version:      "2.6.2",
 		DefaultValue: "true",
-		Doc: `Whether to wait for all indexes on a segment to be ready before the segment appears in the indexed data view.
-When true, both the vector and the scalar indexes of a segment must finish building before it enters the
-indexed data view. When false, only the indexes on vector fields are required. Even when true, a segment
-whose row count is below indexCoord.segment.minSegmentNumRowsToEnableIndex (default 1024) is exempt: it may
-enter the indexed data view and serve queries without its indexes finished. A collection without vector
-fields falls back to requiring every scalar index on the collection to be finished. This parameter is not
-exported to the default configuration file.`,
-		Export: false,
+		Doc:          `If set to true, Milvus will wait all indices ready before the segment appears in indexed dataview.`,
+		Export:       false,
 	}
 	p.DVForceAllIndexReady.Init(base.mgr)
 
@@ -7663,7 +7811,7 @@ segments while automatic compaction is disabled. 0 or a negative value means unl
 		Key:          "dataCoord.compaction.storageVersion.enabled",
 		Version:      "2.6.10",
 		DefaultValue: "true",
-		Doc:          `Whether compaction can rewrite eligible existing data to the current storage version. This parameter is refreshable.`,
+		Doc:          "Enable storage version compaction",
 		Export:       false,
 	}
 	p.StorageVersionCompactionEnabled.Init(base.mgr)
@@ -8599,7 +8747,6 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Version:      "2.0.0",
 		DefaultValue: "false",
 		Export:       true,
-		Doc:          `Whether the coordinator binds directly to a fixed worker node by address and server ID instead of discovering workers through session registration. When true, worker session events are ignored.`,
 	}
 	p.BindIndexNodeMode.Init(base.mgr)
 
@@ -8609,7 +8756,6 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		DefaultValue: "localhost:22930",
 		Export:       true,
 		Sensitivity:  Sensitive,
-		Doc:          `Address of the worker node to bind to when indexCoord.bindIndexNodeMode.enable is true.`,
 	}
 	p.IndexNodeAddress.Init(base.mgr)
 
@@ -8619,7 +8765,6 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		DefaultValue: "false",
 		Export:       true,
 		Sensitivity:  Sensitive,
-		Doc:          `Whether the client created for the bound worker node uses credentials when indexCoord.bindIndexNodeMode.enable is true.`,
 	}
 	p.WithCredential.Init(base.mgr)
 
@@ -8628,7 +8773,6 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Version:      "2.0.0",
 		DefaultValue: "0",
 		Export:       true,
-		Doc:          `Server ID of the worker node to bind to when indexCoord.bindIndexNodeMode.enable is true.`,
 	}
 	p.IndexNodeID.Init(base.mgr)
 	p.TaskScheduleInterval = ParamItem{
@@ -9046,6 +9190,7 @@ raise this for files written with small row groups, many columns, or untruncated
 		Key:          "dataCoord.import.maxSegmentsPerCopyTask",
 		Version:      "2.5.0",
 		Doc:          "Maximum segments per snapshot export or restore copy task, including TEXT snapshots; must be positive.",
+		DefaultValue: "100",
 		PanicIfEmpty: false,
 		Export:       true,
 	}
@@ -10026,6 +10171,7 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 		Version:      "3.0.0",
 		DefaultValue: "true",
 		Doc:          "DataCoord reads this flag and passes it to DataNode via plan.JsonParams to size blocked Bloom filters from the rows written by Mix, Sort, and BumpSchemaVersion compactions.",
+		Export:       true,
 	}
 	p.EnableDeferredBloomFilter.Init(base.mgr)
 
@@ -10143,9 +10289,6 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 		Version:      "2.0.0",
 		DefaultValue: "1",
 		Export:       true,
-		Doc: `Parallel factor for index build tasks on the worker node. A node's slot capacity reported
-to the coordinator is multiplied by this value, so it determines how many index build tasks
-the coordinator assigns to the node in parallel. Values below 1 are treated as 1.`,
 	}
 	p.BuildParallel.Init(base.mgr)
 

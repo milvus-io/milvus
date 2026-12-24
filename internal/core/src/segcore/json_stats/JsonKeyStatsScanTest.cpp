@@ -154,11 +154,8 @@ class RecordingColumn : public Base {
 
     ScanResult
     Scan(OpContext* ctx, const ScanOptions& options) const override {
-        // Concurrent warmups share this trace. Record only demand scans here.
-        if (!options.prefetch) {
-            ++trace_->scans;
-            trace_->pin_policy = options.pin_policy;
-        }
+        ++trace_->scans;
+        trace_->pin_policy = options.pin_policy;
         return std::make_unique<RecordingCursor>(Base::Scan(ctx, options),
                                                  trace_);
     }
@@ -293,8 +290,6 @@ TEST(JsonStatsPrefetchTest, RepeatedStringPathSharesPhysicalReads) {
     fetch_kind();
     first.get();
     EXPECT_EQ(kind.trace->prefetch_calls.load(), 2);
-    EXPECT_EQ(kind.trace->returned_rows, 0);
-    EXPECT_TRUE(kind.trace->pinned_chunks.empty());
     EXPECT_EQ(kind.trace->loaded_cells.load(), 2);
     EXPECT_EQ(operation.trace->loaded_cells.load(), 0);
 

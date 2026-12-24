@@ -37,7 +37,7 @@ import (
 // retired, including schema lookup and all shard results. This also applies to
 // explicitly loaded collections. Iterators retain their original read binding.
 func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, params []*commonpb.KeyValuePair, execute func(context.Context) (bool, error)) error {
-	iteratorValue, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, params)
+	iteratorValue, _ := funcutil.GetAttrByKeyFromRepeatedKV(IteratorField, params)
 	isIterator, _ := strconv.ParseBool(iteratorValue)
 	refreshes := 0
 	autoLoad := Params.ProxyCfg.EnableAutoLoad.GetAsBool()

@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -35,9 +34,6 @@ type TransformLogGuard interface {
 // TransformRegistration is a live segment registration in the TransformLogBuffer.
 type TransformRegistration interface {
 	WaitCatchup(ctx context.Context) error
-	// AppliedTimeTick returns the applied watermark (exclusive replay start),
-	// or zero after terminal failure. It must be safe under the resource lock.
-	AppliedTimeTick() uint64
 	// OnFailure installs the owner's terminal-failure callback, including an
 	// already recorded failure. The callback must only schedule reconciliation;
 	// it must not wait for application or unregister the resource inline.
@@ -52,11 +48,9 @@ type QueryViewCollectionRuntimeManager interface {
 	Acquire(ctx context.Context, view *qviews.QueryViewAtQueryNode) (guard CollectionRuntimeGuard, retryable bool, err error)
 }
 
-// CollectionRuntimeGuard pins the runtime until the view and any shared loads release it.
+// CollectionRuntimeGuard releases a QueryView-scoped collection runtime pin.
 type CollectionRuntimeGuard interface {
 	CollectionRuntime
-	// Retain adds a pin while the caller still owns one. It must not block.
-	Retain()
 	Release()
 }
 
@@ -140,25 +134,9 @@ type SegmentLoadInfoSnapshot struct {
 	LiveIndexIDs typeutil.UniqueSet
 }
 
-// LoadRequest uses the resolved load info for one attempt. A nil Base requests
-// a new segment and its first read. An existing Base can have a nil Reuse.
-type LoadRequest struct {
-	Collection CollectionRuntime
-	LoadInfo   *querypb.SegmentLoadInfo
-	Base       TransformSegment
-	Reuse      segments.ReadState
-}
-
-// LoadResult receives a new Base only on initial load. Execute transfers the
-// successful result to the caller, which may publish or discard it after Close.
-type LoadResult struct {
-	Base TransformSegment
-	Read segments.ReadState
-}
-
-// PhysicalSegmentLoader borrows Reuse only during PrepareLoad, which pins a private read.
-// The caller retains the collection, manifest and base through task cleanup.
 type PhysicalSegmentLoader interface {
-	PrepareLoad(context.Context, LoadRequest, *LoadResult) (scheduler.Prepared, error)
+	// LoadBase returns the physical base and its first private read together.
+	LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, segments.ReadState, error)
+	PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (segments.ReadState, error)
 	AdoptReadState(TransformSegment, segments.ReadState) error
 }

@@ -305,43 +305,6 @@ func TestCatalogSaveRecoverySnapshotBaseMetaDoesNotRewriteSchemas(t *testing.T) 
 	}))
 }
 
-func TestCatalogSaveRecoverySnapshotPersistsSplitState(t *testing.T) {
-	kv := mocks.NewMetaKv(t)
-	meta := &streamingpb.VChannelMeta{
-		Vchannel: "p1_100v2",
-		State:    streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
-		Split: &streamingpb.VChannelSplitState{
-			SplitTaskId:     202,
-			SourceVchannel:  "p1_100v2",
-			TargetVchannels: []string{"p2_100v4", "p3_100v5"},
-			SwitchTimeTick:  450,
-		},
-		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 100},
-	}
-	var persisted string
-	key := buildVChannelKey("p1", meta.GetVchannel())
-	kv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.MatchedBy(func(kvs map[string]string) bool {
-		var ok bool
-		persisted, ok = kvs[key]
-		return ok
-	}), mock.Anything, mock.Anything).Return(nil)
-	kv.EXPECT().Load(mock.Anything, key).RunAndReturn(func(context.Context, string) (string, error) {
-		return persisted, nil
-	})
-
-	catalog := mockWriter(kv)
-	require.NoError(t, catalog.SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
-		VChannelBaseMetas: map[string]*streamingpb.VChannelMeta{meta.GetVchannel(): meta},
-	}))
-	loaded, err := catalog.GetVChannelBase(context.Background(), "p1", meta.GetVchannel())
-	require.NoError(t, err)
-	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED, loaded.GetState())
-	require.Equal(t, uint64(450), loaded.GetSplit().GetSwitchTimeTick())
-	require.Equal(t, int64(202), loaded.GetSplit().GetSplitTaskId())
-	require.Equal(t, []string{"p2_100v4", "p3_100v5"}, loaded.GetSplit().GetTargetVchannels())
-}
-
 func TestCatalogListSegmentAssignmentRejectsMismatchedOwner(t *testing.T) {
 	kv := mocks.NewMetaKv(t)
 	segment := &streamingpb.SegmentAssignmentMeta{

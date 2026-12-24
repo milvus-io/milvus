@@ -246,7 +246,10 @@ TextMatchIndexLoader::TextMatchIndexLoader(
         };
         file_load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, &metadata_ctx.ctx),
+                storage::ResolveLoadExecutor(
+                    {},
+                    &metadata_ctx.ctx,
+                    milvus::ResolveLoadPriority(&metadata_ctx.ctx)),
                 inspect()));
         if (meta_.cache_warmup_policy ==
             CacheWarmupPolicy::CacheWarmupPolicy_Disable) {

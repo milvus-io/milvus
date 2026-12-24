@@ -33,7 +33,6 @@
 #include "common/Types.h"
 #include "common/type_c.h"
 #include "common/ScopedTimer.h"
-#include "exec/expression/ActiveRows.h"
 #include "exec/expression/EvalCtx.h"
 #include "fmt/core.h"
 #include "folly/FBVector.h"
@@ -436,14 +435,18 @@ PhyJsonContainsFilterExpr::ExecArrayContainsImpl(EvalCtx& context) {
             }
             return false;
         };
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (int i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
             if constexpr (std::is_same_v<ArrayType, ArrayValueView>) {
                 if (nested_index >= 0) {
@@ -451,14 +454,14 @@ PhyJsonContainsFilterExpr::ExecArrayContainsImpl(EvalCtx& context) {
                         NestedArrayElementAt(data[offset], nested_index);
                     if (!inner.has_value()) {
                         res[i] = valid_res[i] = false;
-                        return;
+                        continue;
                     }
                     res[i] = executor(*inner);
-                    return;
+                    continue;
                 }
             }
             res[i] = executor(data[offset]);
-        });
+        }
         processed_cursor += size;
     };
 
@@ -583,22 +586,26 @@ PhyJsonContainsFilterExpr::ExecJsonContains(EvalCtx& context) {
             }
             return std::make_pair(true, false);
         };
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (size_t i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             res[i] = matched;
-        });
+        }
         processed_cursor += size;
     };
 
@@ -831,22 +838,26 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArray(EvalCtx& context) {
             }
             return std::make_pair(true, false);
         };
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (size_t i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             res[i] = matched;
-        });
+        }
         processed_cursor += size;
     };
 
@@ -1108,14 +1119,18 @@ PhyJsonContainsFilterExpr::ExecArrayContainsAllImpl(EvalCtx& context) {
                 return remaining == 0;
             }
         };
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (int i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
             if constexpr (std::is_same_v<ArrayType, ArrayValueView>) {
                 if (nested_index >= 0) {
@@ -1123,14 +1138,14 @@ PhyJsonContainsFilterExpr::ExecArrayContainsAllImpl(EvalCtx& context) {
                         NestedArrayElementAt(data[offset], nested_index);
                     if (!inner.has_value()) {
                         res[i] = valid_res[i] = false;
-                        return;
+                        continue;
                     }
                     res[i] = executor(*inner);
-                    return;
+                    continue;
                 }
             }
             res[i] = executor(data[offset]);
-        });
+        }
         processed_cursor += size;
     };
     int64_t processed_size;
@@ -1296,22 +1311,26 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAll(EvalCtx& context) {
                 return std::make_pair(true, remaining == 0);
             }
         };
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (size_t i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             res[i] = matched;
-        });
+        }
         processed_cursor += size;
     };
 
@@ -1639,23 +1658,27 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffType(EvalCtx& context) {
             }
             return std::make_pair(true, tmp_elements_index.size() == 0);
         };
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (size_t i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
 
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             res[i] = matched;
-        });
+        }
         processed_cursor += size;
     };
 
@@ -1940,23 +1963,27 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArray(EvalCtx& context) {
             return std::make_pair(
                 true, exist_elements_index.size() == elements.size());
         };
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (size_t i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
 
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             res[i] = matched;
-        });
+        }
         processed_cursor += size;
     };
 
@@ -2223,23 +2250,27 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffType(EvalCtx& context) {
             }
             return std::make_pair(true, false);
         };
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (size_t i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
 
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             res[i] = matched;
-        });
+        }
         processed_cursor += size;
     };
 

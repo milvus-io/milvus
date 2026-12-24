@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -40,79 +39,11 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
-
-func TestImportCheckerSortingCollection(t *testing.T) {
-	paramtable.Init()
-	type handler struct{ meta.Handler }
-	type inspector struct{ compaction.CompactionInspector }
-	type alloc struct{ allocator.Allocator }
-	created := &meta.CollectionInfo{ID: 1}
-	dropping := &meta.CollectionInfo{ID: 1, State: etcdpb.CollectionState_CollectionDropping}
-	for _, tc := range []struct {
-		name        string
-		collection  *meta.CollectionInfo
-		addSegments bool
-		wantLookups int
-		wantState   internalpb.ImportJobState
-		wantInputs  []int64
-	}{
-		{name: "missing", collection: nil, addSegments: true, wantLookups: 0, wantState: internalpb.ImportJobState_Failed},
-		{name: "dropping", collection: dropping, addSegments: true, wantLookups: 0, wantState: internalpb.ImportJobState_Failed},
-		{name: "all origins dropped and collection missing", collection: nil, addSegments: false, wantLookups: 0, wantState: internalpb.ImportJobState_Failed},
-		{name: "healthy", collection: created, addSegments: true, wantLookups: 2, wantState: internalpb.ImportJobState_Sorting, wantInputs: []int64{10, 11}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			mt, err := meta.NewMemoryMeta(t)
-			require.NoError(t, err)
-			if tc.collection != nil {
-				mt.AddCollection(tc.collection)
-			}
-			job := &Job{ImportJob: &datapb.ImportJob{JobID: 2, CollectionID: 1, State: internalpb.ImportJobState_Sorting}}
-			im := NewMetaForTest(mt.Catalog, job)
-			for _, id := range []int64{10, 11} {
-				task := &Task{}
-				task.Task.Store(&datapb.ImportTaskV2{
-					JobID: 2, TaskID: id, CollectionID: 1, State: datapb.ImportTaskStateV2_Completed,
-					SegmentIDs: []int64{id, id + 100}, SortedSegmentIDs: []int64{id + 10, id + 110},
-				})
-				require.NoError(t, im.AddTask(ctx, task))
-				if tc.addSegments {
-					require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-						ID: id, CollectionID: 1, State: commonpb.SegmentState_Flushed, NumOfRows: 100, IsImporting: true,
-					}}))
-				}
-			}
-			lookup := mockey.Mock((*handler).GetCollection).Return(tc.collection, nil).Build()
-			defer lookup.UnPatch()
-			ids := mockey.Mock((*alloc).AllocN).Return(int64(100), int64(102), nil).Build()
-			defer ids.UnPatch()
-			var inputs []int64
-			enqueue := mockey.Mock((*inspector).EnqueueCompaction).To(func(_ *inspector, task *datapb.CompactionTask) error {
-				inputs = append(inputs, task.GetInputSegments()...)
-				return nil
-			}).Build()
-			defer enqueue.UnPatch()
-
-			checker := &Checker{Ctx: ctx, Meta: mt, ImportMeta: im, handler: &handler{}, alloc: &alloc{}, Ci: &inspector{}}
-			checker.CheckSortingJob(job)
-			got := im.GetJob(ctx, job.GetJobID())
-			assert.Equal(t, tc.wantLookups, lookup.Times())
-			assert.Equal(t, tc.wantState, got.GetState())
-			if tc.wantState == internalpb.ImportJobState_Failed {
-				assert.Equal(t, "collection 1 dropped", got.GetReason())
-			}
-			assert.Equal(t, len(tc.wantInputs), enqueue.Times())
-			assert.ElementsMatch(t, tc.wantInputs, inputs)
-		})
-	}
-}
 
 func TestImportCheckerCompaction(t *testing.T) {
 	paramtable.Init()
@@ -335,7 +266,6 @@ func TestImportCheckerCompaction(t *testing.T) {
 		err = checker.Meta.UpdateChannelCheckpoint(context.TODO(), segment.GetInsertChannel(), &msgpb.MsgPosition{MsgID: []byte{0}})
 		assert.NoError(t, err)
 	}
-	checker.Meta.AddCollection(&meta.CollectionInfo{ID: job.GetCollectionID()})
 	assert.Eventually(t, func() bool {
 		job := importMeta.GetJob(context.TODO(), jobID)
 		return job.GetState() == internalpb.ImportJobState_Sorting

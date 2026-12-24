@@ -66,7 +66,7 @@ func TestAckQueueUnboundedEnqueuePreservesConflictingCallbackOrder(t *testing.T)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	for _, task := range tasks {
-		_, err := task.BlockUntilDone(ctx, nil)
+		_, err := task.BlockUntilDone(ctx)
 		require.NoError(t, err)
 	}
 	for i := 1; i <= count; i++ {
@@ -85,7 +85,7 @@ func TestAckQueueUnboundedEnqueuePreservesConflictingCallbackOrder(t *testing.T)
 	case <-ctx.Done():
 		t.Fatal("enqueue wakeup was lost")
 	}
-	_, err := next.BlockUntilDone(ctx, nil)
+	_, err := next.BlockUntilDone(ctx)
 	require.NoError(t, err)
 }
 

@@ -426,9 +426,12 @@ func (r *AnnRequest) WithRoundDecimal(roundDecimal int) *AnnRequest {
 	return r
 }
 
-// WithFunctionReranker adds a scoring function to this ANN request.
-// Hybrid sub-requests accept only Boost. Other ANN requests may use their
-// own chains, and a top-level L2 chain may merge the results.
+// WithFunctionReranker adds a scoring Function to the request. On a hybrid
+// search the score is attached to this sub-request and applied to this leg on
+// the server (server support for per-sub-request FunctionScore is in flight,
+// see https://github.com/milvus-io/milvus/issues/52956); to apply the same
+// score to every leg today, use HybridSearchOption.WithFunctionRerankers or
+// HybridSearchOption.WithFunctionScore instead.
 func (r *AnnRequest) WithFunctionReranker(fr *entity.Function) *AnnRequest {
 	if r.functionScore == nil {
 		r.functionScore = entity.NewFunctionScore()
@@ -824,9 +827,10 @@ func (opt *hybridSearchOption) WithTimeFields(timeFields string) *hybridSearchOp
 	return opt
 }
 
-// WithFunctionRerankers adds a function to the top-level FunctionScore.
-// A top-level Boost applies to every ANN request and conflicts with any
-// sub-request Boost. To boost one leg, use AnnRequest.WithFunctionReranker.
+// WithFunctionRerankers adds a scoring Function applied to every leg of the
+// hybrid search on the server. For per-sub-request scores (server support in
+// flight, see https://github.com/milvus-io/milvus/issues/52956), attach the
+// Function to the sub-request's AnnRequest instead.
 func (opt *hybridSearchOption) WithFunctionRerankers(functionReranker *entity.Function) *hybridSearchOption {
 	if opt.functionScore == nil {
 		opt.functionScore = entity.NewFunctionScore()
@@ -839,7 +843,6 @@ func (opt *hybridSearchOption) WithFunctionRerankers(functionReranker *entity.Fu
 // options such as boost_mode / function_mode). It replaces any functions
 // accumulated via WithFunctionRerankers, and stores a copy so the caller's
 // FunctionScore is never mutated or shared with other options.
-// A top-level FunctionScore excludes chains at both levels of the request.
 func (opt *hybridSearchOption) WithFunctionScore(fs *entity.FunctionScore) *hybridSearchOption {
 	if fs == nil {
 		opt.functionScore = nil

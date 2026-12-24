@@ -1696,7 +1696,6 @@ TEST(SortedInt64PkValueLookupTest, SkipsColdUserIndexesAndReadsRawColumn) {
         ASSERT_NE(pk_indexed_sealed, nullptr);
         EXPECT_FALSE(pk_indexed_sealed->is_sorted_by_pk());
         EXPECT_FALSE(pk_indexed_sealed->HasPkIndex());
-        auto before_load = pk_indexed_sealed->CaptureReadSnapshot();
 
         std::atomic<int> pk_indexed_factory_calls{0};
         auto system_pk_info = make_cold_pk_index(
@@ -1714,21 +1713,6 @@ TEST(SortedInt64PkValueLookupTest, SkipsColdUserIndexesAndReadsRawColumn) {
         exec::ValueLookupSource pk_lookup(
             pk_indexed_sealed, nullptr, pk_fid, DataType::INT64, N);
         EXPECT_FALSE(pk_lookup.HasReader());
-
-        // Loading the system PK index must not change an older request's
-        // choice of value source, even though the raw column is unchanged.
-        auto after_load = pk_indexed_sealed->CaptureReadSnapshot();
-        EXPECT_FALSE(pk_indexed_sealed->PreferRawColumnForValueLookup(
-            pk_fid, DataType::INT64, before_load.get()));
-        EXPECT_TRUE(pk_indexed_sealed->PreferRawColumnForValueLookup(
-            pk_fid, DataType::INT64, after_load.get()));
-        exec::ValueLookupSource pinned_lookup(pk_indexed_sealed,
-                                              nullptr,
-                                              pk_fid,
-                                              DataType::INT64,
-                                              N,
-                                              after_load.get());
-        EXPECT_FALSE(pinned_lookup.HasReader());
 
         auto cmp_expr =
             std::make_shared<expr::CompareExpr>(pk_fid,

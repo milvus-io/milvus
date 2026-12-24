@@ -37,10 +37,6 @@ func (s *RawDataV2Suite) SetupSuite() {
 	s.setupRawData(2)
 }
 
-func (s *RawDataV2Suite) TestNullDefaultAndEmptyValues() {
-	s.runRawDataCampaign(newRawValuesCampaign())
-}
-
 func (s *RawDataV2Suite) TestRawScalar() {
 	s.runRawDataCampaign(newRawScalarCampaign())
 }

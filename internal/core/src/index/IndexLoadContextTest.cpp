@@ -16,43 +16,20 @@
 namespace milvus::index {
 namespace {
 
-TEST(IndexLoadContextTest, LoadDefaultsAreLocalAndBothTokensCancelChildren) {
-    using proto::common::LoadPriority;
-    folly::CancellationSource parent_cancel, caller_cancel;
-    OpContext parent(parent_cancel.getToken());
-    storage::LoadContext background(
-        &parent, LoadPriority::LOW, caller_cancel.getToken());
-    storage::LoadContext foreground(&parent, LoadPriority::HIGH);
-    EXPECT_FALSE(parent.runtime_load_priority.has_value());
-    EXPECT_EQ(background.ctx.runtime_load_priority,
-              LoadSchedulingPriority::Low);
-    EXPECT_EQ(foreground.ctx.runtime_load_priority,
-              LoadSchedulingPriority::High);
-    EXPECT_EQ(background.ctx.sequence_id, parent.sequence_id);
-    caller_cancel.requestCancellation();
-    EXPECT_TRUE(background.ctx.cancellation_token.isCancellationRequested());
-    EXPECT_FALSE(foreground.ctx.cancellation_token.isCancellationRequested());
-    parent_cancel.requestCancellation();
-    EXPECT_TRUE(foreground.ctx.cancellation_token.isCancellationRequested());
-}
-
 TEST(IndexLoadContextTest, PriorityOverridePreservesCallerStateAndAccounting) {
     folly::CancellationSource cancel;
     OpContext parent(cancel.getToken());
     parent.coload_fields = {101, 102};
     parent.pinned_segment_state = std::make_shared<const int>(7);
     parent.pinned_state_owner = &parent;
-    using Priority = LoadSchedulingPriority;
-    for (const auto runtime : {std::optional<Priority>{},
-                               std::optional{Priority::High},
-                               std::optional{Priority::Low},
-                               std::optional{Priority::Urgent}}) {
+    for (const auto runtime : {std::optional<int32_t>{},
+                               std::optional<int32_t>{0},
+                               std::optional<int32_t>{1}}) {
         parent.runtime_load_priority = runtime;
         {
             IndexLoadContext load(&parent, 1);
             EXPECT_EQ(load.ctx.sequence_id, parent.sequence_id);
-            EXPECT_EQ(load.ctx.runtime_load_priority,
-                      runtime.value_or(Priority::Low));
+            EXPECT_EQ(load.ctx.runtime_load_priority, runtime.value_or(1));
             EXPECT_EQ(load.ctx.coload_fields, parent.coload_fields);
             EXPECT_EQ(load.ctx.pinned_segment_state,
                       parent.pinned_segment_state);
@@ -64,11 +41,11 @@ TEST(IndexLoadContextTest, PriorityOverridePreservesCallerStateAndAccounting) {
         }
         EXPECT_EQ(parent.runtime_load_priority, runtime);
     }
-    EXPECT_EQ(parent.storage_usage.scanned_cold_bytes, 12);
-    EXPECT_EQ(parent.storage_usage.scanned_total_bytes, 20);
+    EXPECT_EQ(parent.storage_usage.scanned_cold_bytes, 9);
+    EXPECT_EQ(parent.storage_usage.scanned_total_bytes, 15);
     IndexLoadContext warmup(nullptr, 1);
     EXPECT_GT(warmup.ctx.sequence_id, parent.sequence_id);
-    EXPECT_EQ(warmup.ctx.runtime_load_priority, Priority::Low);
+    EXPECT_EQ(warmup.ctx.runtime_load_priority, 1);
 }
 
 }  // namespace

@@ -15,7 +15,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	catalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
-	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -417,8 +416,5 @@ func TestCloseCancelsBroadcastWaitingForDuplicateOwner(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close waited for a broadcast whose wait was not canceled")
 	}
-	err := <-broadcastDone
-	require.Error(t, err)
-	require.True(t, status.AsStreamingError(err).IsOnShutdown())
-	require.False(t, IsBroadcastTaskNotCreated(err))
+	require.ErrorIs(t, <-broadcastDone, context.Canceled)
 }

@@ -144,46 +144,6 @@ func TestConvertHybridSearchPairsSubFunctionScore(t *testing.T) {
 func TestHybridSubFunctionScorePlan(t *testing.T) {
 	paramtable.Init()
 
-	t.Run("legacy boost binds each sub-search template independently", func(t *testing.T) {
-		request := newSubBoostHybridRequest(t)
-		for i, sub := range request.Requests {
-			sub.FunctionScore = &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{
-				rerankFunction("boost", map[string]string{"filter": "pk >= {threshold}", "weight": "2"}),
-			}}
-			sub.ExprTemplateValues = map[string]*schemapb.TemplateValue{"threshold": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: int64(i + 4)}}}
-		}
-		task, err := newSubBoostSearchTask(t, request)
-		require.NoError(t, err)
-		for i := range request.Requests {
-			scorers := subSearchPlan(t, task, i).GetScorers()
-			require.Len(t, scorers, 1)
-			require.EqualValues(t, i+4, scorers[0].GetFilter().GetUnaryRangeExpr().GetValue().GetInt64Val())
-		}
-	})
-
-	t.Run("L2 merge keeps sibling boost plans independent", func(t *testing.T) {
-		request := newSubBoostHybridRequest(t)
-		request.FunctionScore = nil
-		request.FunctionChains = []*schemapb.FunctionChain{l2FunctionChain(&schemapb.FunctionChainOp{
-			Op: "merge", Params: map[string]*schemapb.FunctionParamValue{"strategy": chainStringParam("rrf")},
-		})}
-		request.Requests[0].FunctionScore = boostFunctionScore()
-		boost := mapOp("$score", "boost_score")
-		boost.Expr.Params["weight"] = chainDoubleParam(2)
-		worker := l0FunctionChain(boost)
-		request.Requests[1].FunctionChains = []*schemapb.FunctionChain{worker}
-
-		task, err := newSubBoostSearchTask(t, request)
-		require.NoError(t, err)
-		require.IsType(t, &functionChainRerankMeta{}, task.rerankMeta)
-		first, second := subSearchPlan(t, task, 0), subSearchPlan(t, task, 1)
-		require.Len(t, first.GetScorers(), 1)
-		require.Empty(t, first.GetQuerynodeFunctionChains())
-		require.Empty(t, second.GetScorers())
-		require.Len(t, second.GetQuerynodeFunctionChains(), 1)
-		require.True(t, proto.Equal(worker, second.GetQuerynodeFunctionChains()[0]))
-	})
-
 	t.Run("boost lands only in its own sub-search plan", func(t *testing.T) {
 		request := newSubBoostHybridRequest(t)
 		request.Requests[1].FunctionScore = boostFunctionScore()

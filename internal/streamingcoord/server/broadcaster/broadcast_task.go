@@ -548,13 +548,11 @@ func (b *broadcastTask) controlChannelAckedLocked() bool {
 	return false
 }
 
-// BlockUntilDone keeps the caller's cancellation distinct from broadcaster shutdown.
-func (b *broadcastTask) BlockUntilDone(ctx context.Context, shutdown <-chan struct{}) (*types.BroadcastAppendResult, error) {
+// BlockUntilDone blocks until the broadcast task is done.
+func (b *broadcastTask) BlockUntilDone(ctx context.Context) (*types.BroadcastAppendResult, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-shutdown:
-		return nil, broadcastShutdownError(ctx)
 	case <-b.done:
 		_, result := b.BroadcastResult()
 		return &types.BroadcastAppendResult{
