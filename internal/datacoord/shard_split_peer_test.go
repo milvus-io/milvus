@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -373,6 +374,10 @@ func TestSplitPeerProbeRequiresAnAuthenticatedSuccessfulMetricsRPC(t *testing.T)
 	ready, err = s.CheckShardSplitSecondaries(t.Context(), task)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	require.False(t, ready)
+	err = s.CheckShardSplitPeersReachable(t.Context(), v)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.ErrorContains(t, err, "standby peer rejected split admission probe")
+	require.Equal(t, "peer_unreachable", classifySplitDeferredReason(err))
 	response.Store(&milvuspb.GetMetricsResponse{Status: merr.Success(), Response: "{"})
 	ready, err = s.CheckShardSplitSecondaries(t.Context(), task)
 	var invalid *json.SyntaxError
@@ -437,8 +442,88 @@ func TestCheckShardSplitPeersReachable(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &proof))
 	require.False(t, proof.Ready)
 
+	// Secondary rejects CheckShardSplitPeersReachable; mismatched expectedVersion rejects; version==0 is a no-op.
+	require.ErrorIs(t, s.CheckShardSplitPeersReachable(ctx, v), merr.ErrServiceNotReady)
+	require.ErrorIs(t, s.CheckShardSplitPeersReachable(ctx, v+1), merr.ErrServiceNotReady)
+	topoPatch.UnPatch()
+	emptyPatch := mockey.Mock(ddl.GetReplicationTopology).Return(&commonpb.ReplicateConfiguration{}, nil).Build()
+	defer emptyPatch.UnPatch()
+	require.NoError(t, s.CheckShardSplitPeersReachable(ctx, 0))
+	_, err = s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(rawReq))
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
 	require.Equal(t, "pchannel_exhausted", classifySplitDeferredReason(merr.Wrapf(merr.ErrServiceResourceInsufficient, "not enough available pchannels")))
 	require.Equal(t, "peer_unreachable", classifySplitDeferredReason(merr.WrapErrServiceNotReadyMsg("standby peer is unreachable")))
 	require.Equal(t, "ineligible", classifySplitDeferredReason(merr.WrapErrParameterInvalidMsg("collection 1 is ineligible")))
 	require.Equal(t, "other", classifySplitDeferredReason(merr.WrapErrServiceNotReadyMsg("already splitting")))
+}
+
+func TestStandbySplitReadinessEnforcesSecondaryNodeCapabilities(t *testing.T) {
+	ctx := t.Context()
+	local := Params.CommonCfg.ClusterPrefix.GetValue()
+	cfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "primary", Pchannels: []string{"p0", "p1"}},
+			{ClusterId: local, Pchannels: []string{"p0", "p1"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: "primary", TargetClusterId: local},
+		},
+	}
+	topoPatch := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, nil).Build()
+	defer topoPatch.UnPatch()
+
+	s, task, _, _ := splitFixture(t)
+	task.State = datapb.ShardSplitTaskState_ShardSplitPrewarming
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+	v, err := shardSplitTopologyVersion(cfg)
+	require.NoError(t, err)
+
+	s.session = &sessionutil.Session{}
+	var legacyLive atomic.Bool
+	legacyLive.Store(true)
+	sessPatch := mockey.Mock((*sessionutil.Session).GetSessions).To(func(_ *sessionutil.Session, _ context.Context, role string) (map[string]*sessionutil.Session, int64, error) {
+		sessions := map[string]*sessionutil.Session{
+			"1": {SessionRaw: sessionutil.SessionRaw{ServerID: 1, ShardSplitCapable: true}},
+			"2": {SessionRaw: sessionutil.SessionRaw{ServerID: 2, Stopping: true, ShardSplitCapable: false}},
+		}
+		if role == typeutil.QueryNodeRole && legacyLive.Load() {
+			sessions["3"] = &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: 3, ShardSplitCapable: false}}
+		}
+		return sessions, 1, nil
+	}).Build()
+	defer sessPatch.UnPatch()
+
+	admissionReq, err := json.Marshal(map[string]any{"topology": v})
+	require.NoError(t, err)
+	prewarmReq, err := json.Marshal(map[string]any{
+		"collection_id":   task.CollectionId,
+		"task_id":         task.TaskId,
+		"source_vchannel": task.SourceVchannel,
+		"topology":        v,
+	})
+	require.NoError(t, err)
+
+	// Un-upgraded live node on secondary rejects both admission probe (task_id=0) and prewarm readiness.
+	_, err = s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(admissionReq))
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.ErrorContains(t, err, "does not advertise shard split capability")
+
+	_, err = s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(prewarmReq))
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.ErrorContains(t, err, "does not advertise shard split capability")
+
+	// Once all live nodes advertise ShardSplitCapable (ignoring Stopping sessions), both probes succeed.
+	legacyLive.Store(false)
+	out, err := s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(admissionReq))
+	require.NoError(t, err)
+	var proof shardSplitPeerProof
+	require.NoError(t, json.Unmarshal([]byte(out), &proof))
+	require.True(t, proof.Ready)
+
+	out, err = s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(prewarmReq))
+	require.NoError(t, err)
+	proof = shardSplitPeerProof{}
+	require.NoError(t, json.Unmarshal([]byte(out), &proof))
+	require.True(t, proof.Ready)
 }
