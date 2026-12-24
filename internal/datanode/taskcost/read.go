@@ -35,33 +35,48 @@ func SegmentBasis(basis int64) int64 {
 	return paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() << 20
 }
 
-// ImportReadBasis recovers the original basis for both reads and writes.
-// Older requests may carry only the memory budget, or neither value.
-func ImportReadBasis(basis, memoryBudget int64) int64 {
-	if basis <= 0 {
-		basis = memoryBudget / 2
-	}
-	return SegmentBasis(basis)
-}
-
 // PreImportReadBatchBytes shares the scan budget across all input files.
 func PreImportReadBatchBytes(req *datapb.PreImportRequest, memoryBudget int64) int64 {
-	basis := ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
-	return NewBudget(basis).ReadBatchBytes(len(req.GetImportFiles()))
+	return NewTaskBudget(memoryBudget, req.GetReadBasisBytes()).ReadBatchBytes(len(req.GetImportFiles()))
 }
 
-// Budget holds the task basis t, before any admission floor. Only the number
-// of live streams or destinations varies between stages. The unused part of
-// 2t covers decoding, encoding and in-flight records. Never allocate it again.
+// Budget divides the admitted task memory between read rounds, output
+// buffers and the remaining working state. Direct unpriced requests retain
+// their data-basis fallback.
 //
 // Every output stage (builder, bucket and writer) uses WriteBufferBytes(k)
 // unchanged. Segment and file boundaries decide layout, not buffer capacity.
 type Budget struct {
-	basis int64
+	basis         int64
+	readCapacity  int64
+	writeCapacity uint64
 }
 
+// NewBudget is the data-basis fallback for unpriced requests.
 func NewBudget(basis int64) Budget {
-	return Budget{basis: SegmentBasis(basis)}
+	basis = SegmentBasis(basis)
+	return Budget{basis: basis, writeCapacity: 2 * uint64(basis)}
+}
+
+// NewTaskBudget divides the admitted memory. A known input or phase size
+// can reduce the I/O allocation, including for tasks that retain data across
+// batches. It never increases the allocation beyond the memory grant.
+func NewTaskBudget(memoryBytes, inputBasis int64) Budget {
+	if memoryBytes <= 0 {
+		return NewBudget(inputBasis)
+	}
+	basis := max(int64(1), memoryBytes/2)
+	budget := Budget{basis: basis, readCapacity: max(int64(1), memoryBytes/2), writeCapacity: uint64(memoryBytes)}
+	if inputBasis > 0 {
+		budget.basis = min(basis, inputBasis)
+		budget.readCapacity = min(budget.readCapacity, max(inputBasis, MinTaskMemory()))
+		budget.writeCapacity = min(budget.writeCapacity, 2*uint64(inputBasis))
+	}
+	return budget
+}
+
+func (b Budget) BasisBytes() int64 {
+	return b.basis
 }
 
 // MinTaskMemory is shared with native Analyze, which determines its
@@ -79,19 +94,19 @@ func ReadBatchCount() int64 {
 // A stream may prepare N+1 while processing N. Hand it off before starting
 // N+2. Storage may split a round into parallel requests, but must not add
 // another queue of rounds behind the caller's prefetch.
-// Apply the task minimum once before splitting the read budget. Dictionary
-// reservations and admission factors do not increase the read window.
 func (b Budget) ReadBatchBytes(readers int) int64 {
-	basis := max(b.basis, MinTaskMemory())
-	return max(int64(1), basis/ReadBatchCount()/int64(max(1, readers)))
+	readCapacity := b.readCapacity
+	if readCapacity <= 0 {
+		readCapacity = max(b.basis, MinTaskMemory())
+	}
+	return max(int64(1), readCapacity/ReadBatchCount()/int64(max(1, readers)))
 }
 
-// WriteBufferBytes divides the base task budget (2t) once across all
-// destinations. Neither the scheduler floor nor reader settings enter here.
+// WriteBufferBytes divides the admitted output budget once across all
+// destinations.
 func (b Budget) WriteBufferBytes(outputs int) int64 {
 	coefficient := paramtable.Get().CommonCfg.WriteBufferCoefficient.GetAsInt64()
-	// A positive int64 basis can be doubled safely in uint64.
-	share := 2 * uint64(b.basis) / uint64(coefficient) / uint64(max(1, outputs))
+	share := b.writeCapacity / uint64(coefficient) / uint64(max(1, outputs))
 	return max(1, int64(min(share, math.MaxInt64)))
 }
 

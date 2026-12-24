@@ -90,17 +90,24 @@ func TestPreImportV3TaskQueryTaskOnWorkerResetsOnError(t *testing.T) {
 
 	task := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 2, CollectionId: 3, NodeId: 7, State: datapb.ImportTaskStateV2_InProgress,
+		FileStats: []*datapb.ImportV3FileStats{{FileId: 11, FileSize: 8 << 20}},
 	}, im)
 	require.NoError(t, im.AddTask(context.TODO(), task))
 
 	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QueryPreImportV3(mock.Anything, mock.Anything).Return(&datapb.QueryPreImportV3Response{
+		State:     datapb.ImportTaskStateV2_InProgress,
+		FileStats: []*datapb.ImportV3FileStats{{FileId: 11}},
+	}, nil).Once()
 	cluster.EXPECT().QueryPreImportV3(mock.Anything, mock.Anything).
 		Return(&datapb.QueryPreImportV3Response{}, context.DeadlineExceeded).Once()
 
 	task.QueryTaskOnWorker(cluster)
+	require.EqualValues(t, 8<<20, task.ioBasis())
+	task.QueryTaskOnWorker(cluster)
 
 	require.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
-	require.Empty(t, task.GetV3FileStats())
+	require.EqualValues(t, 8<<20, task.ioBasis())
 }
 
 // newPreImportV3TestImportMeta returns an ImportMeta whose catalog serves the
@@ -137,7 +144,7 @@ func TestPreImportV3TaskCreateTaskOnWorkerSendsImportFiles(t *testing.T) {
 
 	task := newPreImportTaskV3(&datapb.PreImportTaskV3{
 		JobId: 1, TaskId: 3, CollectionId: 2, SegmentTargetBytes: 16 << 20,
-		FileStats: []*datapb.ImportV3FileStats{{FileId: 11}, {FileId: 12}},
+		FileStats: []*datapb.ImportV3FileStats{{FileId: 11, FileSize: 2 << 20}, {FileId: 12, FileSize: 3 << 20}},
 	}, im)
 	require.NoError(t, im.AddTask(context.TODO(), task))
 
@@ -152,7 +159,7 @@ func TestPreImportV3TaskCreateTaskOnWorkerSendsImportFiles(t *testing.T) {
 	task.CreateTaskOnWorker(7, cluster, task.GetTaskResource())
 
 	require.NotNil(t, captured)
-	require.EqualValues(t, 16<<20, captured.GetReadBasisBytes())
+	require.EqualValues(t, 5<<20, captured.GetReadBasisBytes())
 	require.Len(t, captured.GetImportFiles(), 2, "the V3 preimport request must carry the task's files")
 	require.Equal(t, int64(11), captured.GetImportFiles()[0].GetId())
 	require.Equal(t, int64(12), captured.GetImportFiles()[1].GetId())

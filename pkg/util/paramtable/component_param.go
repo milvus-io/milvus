@@ -6681,49 +6681,32 @@ type dataCoordConfig struct {
 
 	// Two-dimensional task pricing (dataCoord.taskResource.*). CPU in cores,
 	// memory as a multiplier of the input size or an absolute size.
-	TaskResourceVectorIndexCPU                  ParamItem `refreshable:"true"`
-	TaskResourceScalarIndexCPU                  ParamItem `refreshable:"true"`
-	TaskResourceAnalyzeCPU                      ParamItem `refreshable:"true"`
-	TaskResourceClusteringCompactionCPU         ParamItem `refreshable:"true"`
-	TaskResourceMixCompactionCPU                ParamItem `refreshable:"true"`
-	TaskResourceL0CompactionCPU                 ParamItem `refreshable:"true"`
-	TaskResourceStatsCPU                        ParamItem `refreshable:"true"`
-	TaskResourceTextStatsCPU                    ParamItem `refreshable:"true"`
-	TaskResourceJSONKeyStatsCPU                 ParamItem `refreshable:"true"`
-	TaskResourceSortCPU                         ParamItem `refreshable:"true"`
-	TaskResourcePreImportV2CPU                  ParamItem `refreshable:"true"`
-	TaskResourceImportV2CPU                     ParamItem `refreshable:"true"`
-	TaskResourcePreImportV3CPU                  ParamItem `refreshable:"true"`
-	TaskResourcePreImportV3MetadataCPU          ParamItem `refreshable:"true"`
-	TaskResourceReshardCPU                      ParamItem `refreshable:"true"`
-	TaskResourceImportV3CPU                     ParamItem `refreshable:"true"`
-	TaskResourceExternalRefreshCPU              ParamItem `refreshable:"true"`
-	TaskResourceDefaultCPU                      ParamItem `refreshable:"true"`
-	TaskResourceIndexMemoryFactor               ParamItem `refreshable:"true"`
-	TaskResourceScalarIndexMemoryFactor         ParamItem `refreshable:"true"`
-	TaskResourceFMIndexMemoryFactor             ParamItem `refreshable:"true"`
-	TaskResourceStatsMemoryFactor               ParamItem `refreshable:"true"`
-	TaskResourceTextStatsMemoryFactor           ParamItem `refreshable:"true"`
-	TaskResourceJSONKeyStatsMemoryFactor        ParamItem `refreshable:"true"`
-	TaskResourceSortMemoryFactor                ParamItem `refreshable:"true"`
-	TaskResourceMergeSortMemoryFactor           ParamItem `refreshable:"true"`
-	TaskResourceMergeSplitMemoryFactor          ParamItem `refreshable:"true"`
-	TaskResourceBumpSchemaVersionMemoryFactor   ParamItem `refreshable:"true"`
-	TaskResourceL0CompactionMemoryFactor        ParamItem `refreshable:"true"`
-	TaskResourceScalarClusteringMemoryFactor    ParamItem `refreshable:"true"`
-	TaskResourceVectorClusteringMemoryFactor    ParamItem `refreshable:"true"`
-	TaskResourceAnalyzeMemoryFactor             ParamItem `refreshable:"true"`
-	TaskResourcePreImportV2MemoryFactor         ParamItem `refreshable:"true"`
-	TaskResourceImportV2MemoryFactor            ParamItem `refreshable:"true"`
-	TaskResourcePreImportV3MemoryFactor         ParamItem `refreshable:"true"`
-	TaskResourcePreImportV3MetadataMemoryFactor ParamItem `refreshable:"true"`
-	TaskResourceReshardMemoryFactor             ParamItem `refreshable:"true"`
-	TaskResourceImportV3MemoryFactor            ParamItem `refreshable:"true"`
-	TaskResourceCopySegmentMemoryFactor         ParamItem `refreshable:"true"`
-	TaskResourceExternalRefreshMemoryFactor     ParamItem `refreshable:"true"`
-	TaskResourceMinTaskMemory                   ParamItem `refreshable:"true"`
-	TaskResourceCopySegmentMemory               ParamItem `refreshable:"true"`
-	TaskResourceExternalRefreshMemory           ParamItem `refreshable:"true"`
+	TaskResourceVectorIndexCPU          ParamItem `refreshable:"true"`
+	TaskResourceScalarIndexCPU          ParamItem `refreshable:"true"`
+	TaskResourceAnalyzeCPU              ParamItem `refreshable:"true"`
+	TaskResourceClusteringCompactionCPU ParamItem `refreshable:"true"`
+	TaskResourceMixCompactionCPU        ParamItem `refreshable:"true"`
+	TaskResourceL0CompactionCPU         ParamItem `refreshable:"true"`
+	TaskResourceStatsCPU                ParamItem `refreshable:"true"`
+	TaskResourceTextStatsCPU            ParamItem `refreshable:"true"`
+	TaskResourceJSONKeyStatsCPU         ParamItem `refreshable:"true"`
+	TaskResourceSortCPU                 ParamItem `refreshable:"true"`
+	TaskResourcePreImportV2CPU          ParamItem `refreshable:"true"`
+	TaskResourceImportV2CPU             ParamItem `refreshable:"true"`
+	TaskResourcePreImportV3CPU          ParamItem `refreshable:"true"`
+	TaskResourcePreImportV3MetadataCPU  ParamItem `refreshable:"true"`
+	TaskResourceReshardCPU              ParamItem `refreshable:"true"`
+	TaskResourceImportV3CPU             ParamItem `refreshable:"true"`
+	TaskResourceExternalRefreshCPU      ParamItem `refreshable:"true"`
+	TaskResourceDefaultCPU              ParamItem `refreshable:"true"`
+	TaskResourceVectorIndexMemoryFactor ParamItem `refreshable:"true"`
+	TaskResourceScalarIndexMemoryFactor ParamItem `refreshable:"true"`
+	TaskResourceStatsMemoryFactor       ParamItem `refreshable:"true"`
+	TaskResourceCompactionMemoryFactor  ParamItem `refreshable:"true"`
+	TaskResourceImportMemoryFactor      ParamItem `refreshable:"true"`
+	TaskResourceMinTaskMemory           ParamItem `refreshable:"true"`
+	TaskResourceCopySegmentMemory       ParamItem `refreshable:"true"`
+	TaskResourceExternalRefreshMemory   ParamItem `refreshable:"true"`
 
 	EnableSortCompaction       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
@@ -8545,28 +8528,11 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		}
 		item.Init(base.mgr)
 	}
-	initMemoryFactor(&p.TaskResourceIndexMemoryFactor, "indexMemoryFactor", "2", "Vector index field size")
-	initMemoryFactor(&p.TaskResourceScalarIndexMemoryFactor, "scalarIndexMemoryFactor", "2", "Scalar index field size")
-	initMemoryFactor(&p.TaskResourceFMIndexMemoryFactor, "fmIndexMemoryFactor", "1", "FM index modeled peak")
-	initMemoryFactor(&p.TaskResourceStatsMemoryFactor, "statsMemoryFactor", "2", "BM25 statistics input")
-	initMemoryFactor(&p.TaskResourceTextStatsMemoryFactor, "textStatsMemoryFactor", "2", "Standalone text statistics input (512 MiB minimum before scaling)")
-	initMemoryFactor(&p.TaskResourceJSONKeyStatsMemoryFactor, "jsonKeyStatsMemoryFactor", "2", "Standalone JSON key statistics input (512 MiB minimum before scaling)")
-	initMemoryFactor(&p.TaskResourceSortMemoryFactor, "sortMemoryFactor", "2", "Whole-segment sorting, including inline dictionaries")
-	initMemoryFactor(&p.TaskResourceMergeSortMemoryFactor, "mergeSortMemoryFactor", "2", "Sorted merge")
-	initMemoryFactor(&p.TaskResourceMergeSplitMemoryFactor, "mergeSplitMemoryFactor", "2", "Merge split")
-	initMemoryFactor(&p.TaskResourceBumpSchemaVersionMemoryFactor, "bumpSchemaVersionMemoryFactor", "2", "Schema append or rewrite")
-	initMemoryFactor(&p.TaskResourceL0CompactionMemoryFactor, "l0CompactionMemoryFactor", "2", "L0 deltas and target filters")
-	initMemoryFactor(&p.TaskResourceScalarClusteringMemoryFactor, "scalarClusteringMemoryFactor", "2", "Scalar clustering over the full input")
-	initMemoryFactor(&p.TaskResourceVectorClusteringMemoryFactor, "vectorClusteringMemoryFactor", "2", "Vector clustering")
-	initMemoryFactor(&p.TaskResourceAnalyzeMemoryFactor, "analyzeMemoryFactor", "2", "Analyze training input")
-	initMemoryFactor(&p.TaskResourcePreImportV2MemoryFactor, "preImportV2MemoryFactor", "2", "PreImport V2 scan")
-	initMemoryFactor(&p.TaskResourceImportV2MemoryFactor, "importV2MemoryFactor", "3", "Import V2")
-	initMemoryFactor(&p.TaskResourcePreImportV3MemoryFactor, "preImportV3MemoryFactor", "2", "PreImport V3 scan")
-	initMemoryFactor(&p.TaskResourcePreImportV3MetadataMemoryFactor, "preImportV3MetadataMemoryFactor", "2", "PreImport V3 Parquet footer")
-	initMemoryFactor(&p.TaskResourceReshardMemoryFactor, "reshardMemoryFactor", "3", "Reshard")
-	initMemoryFactor(&p.TaskResourceImportV3MemoryFactor, "importV3MemoryFactor", "2", "Import V3 fragment merge")
-	initMemoryFactor(&p.TaskResourceCopySegmentMemoryFactor, "copySegmentMemoryFactor", "1", "Segment copy reservation")
-	initMemoryFactor(&p.TaskResourceExternalRefreshMemoryFactor, "externalRefreshMemoryFactor", "1", "External refresh reservation")
+	initMemoryFactor(&p.TaskResourceVectorIndexMemoryFactor, "vectorIndexMemoryFactor", "2", "Vector index")
+	initMemoryFactor(&p.TaskResourceScalarIndexMemoryFactor, "scalarIndexMemoryFactor", "2", "Scalar index including FM index")
+	initMemoryFactor(&p.TaskResourceStatsMemoryFactor, "statsMemoryFactor", "2", "Statistics")
+	initMemoryFactor(&p.TaskResourceCompactionMemoryFactor, "compactionMemoryFactor", "2", "Compaction and clustering")
+	initMemoryFactor(&p.TaskResourceImportMemoryFactor, "importMemoryFactor", "2", "Import, copy and external refresh")
 
 	p.TaskResourceMinTaskMemory = ParamItem{
 		Key:          "dataCoord.taskResource.minTaskMemory",
@@ -8581,7 +8547,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Key:          "dataCoord.taskResource.copySegmentMemory",
 		Version:      "3.0.7",
 		DefaultValue: "1g",
-		Doc:          "Memory budget per snapshot export or restore copy task.",
+		Doc:          "Memory basis per snapshot export or restore copy task, before applying importMemoryFactor.",
 		Export:       false,
 	}
 	p.TaskResourceCopySegmentMemory.Init(base.mgr)
@@ -8590,7 +8556,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Key:          "dataCoord.taskResource.externalRefreshMemory",
 		Version:      "3.0.1",
 		DefaultValue: "1g",
-		Doc:          "memory of a refresh external collection task; it does not scale with an input DataCoord can size, so it is a fixed budget",
+		Doc:          "Memory basis per external collection refresh task, before applying importMemoryFactor.",
 		Export:       false,
 	}
 	p.TaskResourceExternalRefreshMemory.Init(base.mgr)

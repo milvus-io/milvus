@@ -1438,7 +1438,7 @@ func (s *SchedulerSuite) TestImportSingleRowWithGeneratedIDs() {
 		}).Once()
 	s.Require().NoError(runImportFile(task, reader))
 	s.Greater(int64(data.GetRowSize(0)), req.GetReadBasisBytes())
-	s.Equal(req.GetReadBasisBytes(), task.bufferBasis())
+	s.Equal(req.GetReadBasisBytes(), task.budget().BasisBytes())
 }
 
 func (s *SchedulerSuite) TestScheduler_ImportFileWithFunction() {

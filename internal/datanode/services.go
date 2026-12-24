@@ -1341,7 +1341,7 @@ func (node *DataNode) createRefreshExternalCollectionTask(ctx context.Context, r
 	// The task will execute asynchronously in the manager's goroutine pool
 	clusterID := req.GetClusterID()
 	err := node.externalCollectionManager.SubmitTask(clusterID, req, resource, func(taskCtx context.Context) (*datapb.RefreshExternalCollectionTaskResponse, error) {
-		task := external.NewRefreshExternalCollectionTask(taskCtx, req)
+		task := external.NewRefreshExternalCollectionTask(taskCtx, req, resource.Memory)
 
 		if err := task.PreExecute(taskCtx); err != nil {
 			mlog.Warn(context.TODO(), "external collection task PreExecute failed", mlog.Err(err))
