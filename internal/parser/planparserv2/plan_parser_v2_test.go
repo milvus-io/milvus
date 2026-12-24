@@ -1653,45 +1653,69 @@ func TestExpr_castValue(t *testing.T) {
 	assert.NotNil(t, expr.GetBinaryArithOpEvalRangeExpr().GetValue().GetFloatVal())
 }
 
-// Call the operator directly so parser recovery cannot hide a divide-by-zero panic.
-func TestDivideArrayOperands(t *testing.T) {
+// Call each operator directly so parser recovery cannot hide a divide-by-zero panic.
+func TestArithmeticArrayOperands(t *testing.T) {
 	empty := &planpb.GenericValue{Val: &planpb.GenericValue_ArrayVal{ArrayVal: &planpb.Array{}}}
 	array := &planpb.GenericValue{Val: &planpb.GenericValue_ArrayVal{ArrayVal: &planpb.Array{
 		Array: []*planpb.GenericValue{NewInt(1)}, ElementType: schemapb.DataType_Int64, SameType: true,
 	}}}
-	for _, tc := range []struct {
+	operands := []struct {
 		name string
 		a, b *planpb.GenericValue
 	}{
-		{"0 / []", NewInt(0), empty},
-		{"1 / [1]", NewInt(1), array},
-		{"1.5 / []", NewFloat(1.5), empty},
-		{"1.5 / [1]", NewFloat(1.5), array},
-		{"[] / 1", empty, NewInt(1)},
-		{"[1] / 1", array, NewInt(1)},
-		{"[] / 1.5", empty, NewFloat(1.5)},
-		{"[1] / 1.5", array, NewFloat(1.5)},
-		{"[] / [1]", empty, array},
-		{"[] / 0", empty, NewInt(0)},
+		{"0 and []", NewInt(0), empty},
+		{"1 and [1]", NewInt(1), array},
+		{"1.5 and []", NewFloat(1.5), empty},
+		{"1.5 and [1]", NewFloat(1.5), array},
+		{"[] and 1", empty, NewInt(1)},
+		{"[1] and 1", array, NewInt(1)},
+		{"[] and 1.5", empty, NewFloat(1.5)},
+		{"[1] and 1.5", array, NewFloat(1.5)},
+		{"[] and [1]", empty, array},
+		{"[] and 0", empty, NewInt(0)},
+	}
+	for _, op := range []struct {
+		name string
+		fold func(a, b *planpb.GenericValue) (*ExprWithType, error)
+	}{
+		{"add", Add},
+		{"subtract", Subtract},
+		{"multiply", Multiply},
+		{"divide", Divide},
+		{"power", Power},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var result *ExprWithType
-			var err error
-			require.NotPanics(t, func() { result, err = Divide(tc.a, tc.b) })
-			require.ErrorContains(t, err, "divide requires numeric operands")
-			require.ErrorIs(t, err, merr.ErrQueryPlan)
-			require.Nil(t, result)
-		})
+		for _, tc := range operands {
+			t.Run(op.name+"/"+tc.name, func(t *testing.T) {
+				var result *ExprWithType
+				var err error
+				require.NotPanics(t, func() { result, err = op.fold(tc.a, tc.b) })
+				require.ErrorContains(t, err, op.name+" requires numeric operands")
+				require.ErrorIs(t, err, merr.ErrQueryPlan)
+				require.Nil(t, result)
+			})
+		}
 	}
 }
 
-// Distinguish operand errors from recovered panics and valid numeric division.
-func TestExpr_ConstantDivision(t *testing.T) {
+// Check the failing operator's diagnostic, including when nested inside valid arithmetic.
+func TestExpr_ConstantArithmetic(t *testing.T) {
 	helper := newTestSchemaHelper(t)
-	for _, input := range []string{"0 / [] == 1", "1 / [1] == 1", "[] / 1.5 == 1", "[] / 1 == 1"} {
-		t.Run(input, func(t *testing.T) {
-			expr, err := ParseExpr(helper, input, nil)
-			require.ErrorContains(t, err, "divide requires numeric operands")
+	for _, tc := range []struct {
+		input, op string
+	}{
+		{"0 / [] == 1", "divide"},
+		{"1 / [1] == 1", "divide"},
+		{"[] / 1.5 == 1", "divide"},
+		{"[] / 1 == 1", "divide"},
+		{"[] + 1 == 1", "add"},
+		{"1 - [] == 1", "subtract"},
+		{"[] * 123 == 0", "multiply"},
+		{"2 ** [] == 1", "power"},
+		{"1 / ([] + 1) == 1", "add"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			expr, err := ParseExpr(helper, tc.input, nil)
+			require.ErrorContains(t, err, tc.op+" requires numeric operands", "unexpected plan: %v", expr)
 			require.ErrorIs(t, err, merr.ErrQueryPlan)
 			require.Nil(t, expr)
 		})
@@ -1702,6 +1726,9 @@ func TestExpr_ConstantDivision(t *testing.T) {
 	expr, err := ParseExpr(helper, "2 / 1 == 2", nil)
 	require.NoError(t, err)
 	require.NotNil(t, expr.GetAlwaysTrueExpr())
+
+	_, err = ParseExpr(helper, "Int64Field in [1, 2]", nil)
+	require.NoError(t, err)
 }
 
 func TestExpr_BinaryArith(t *testing.T) {
