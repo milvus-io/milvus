@@ -1505,7 +1505,7 @@ The default value is 1, which is enough for most cases.`,
 	p.StorageParquetReaderBackend = ParamItem{
 		Key:          "common.storage.parquetReaderBackend",
 		Version:      "3.1.0",
-		DefaultValue: "cpp",
+		DefaultValue: "rust",
 		Forbidden:    true,
 		Doc:          "V3 Parquet reader backend in milvus-storage format dispatch paths (excludes legacy V2 packed files such as _delta). Options: [cpp, rust, auto]. auto uses rust for external collections and cpp for internal collections. Rust supports 16/32-byte AES_GCM_V1 CMEK keys only (not 24-byte AES-192). Requires a restart.",
 		Export:       true,
