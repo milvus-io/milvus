@@ -944,3 +944,142 @@ func TestMultiReadWithRetry_RetryableError(t *testing.T) {
 	assert.Equal(t, [][]byte{[]byte("data")}, result)
 	assert.Equal(t, 3, callCount, "retryable error should be retried until success")
 }
+
+// A response header timeout is a plain net/http error: cm.Read maps it to
+// ErrIoFailed (not retriable) and returns on the first occurrence. The delta
+// log read must retry it, as the insert log read does.
+func TestNewBinlogReader_TransientErrorRetried(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	path := "backup/delta_log/seg/1"
+
+	cm := mocks.NewChunkManager(t)
+	callCount := 0
+	cm.EXPECT().Read(mock.Anything, path).
+		RunAndReturn(func(ctx context.Context, p string) ([]byte, error) {
+			callCount++
+			if callCount < 3 {
+				return nil, storage.ToMilvusIoError(p, errors.New("net/http: timeout awaiting response headers"))
+			}
+			return []byte("data"), nil
+		})
+
+	data, err := readWithRetry(ctx, cm, path, 5)
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("data"), data)
+	assert.Equal(t, 3, callCount, "transient error should be retried until success")
+}
+
+func TestNewBinlogReader_RawErrorRetried(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	path := "backup/delta_log/seg/1"
+
+	cm := mocks.NewChunkManager(t)
+	callCount := 0
+	cm.EXPECT().Read(mock.Anything, path).
+		RunAndReturn(func(ctx context.Context, p string) ([]byte, error) {
+			callCount++
+			if callCount < 2 {
+				// getObject errors are returned by cm.Read without mapping.
+				return nil, errors.New("net/http: timeout awaiting response headers")
+			}
+			return []byte("data"), nil
+		})
+
+	data, err := readWithRetry(ctx, cm, path, 5)
+	assert.NoError(t, err)
+	assert.Equal(t, []byte("data"), data)
+	assert.Equal(t, 2, callCount)
+}
+
+func TestNewBinlogReader_NonRetryableErrorFailsFast(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	path := "backup/delta_log/seg/1"
+
+	cm := mocks.NewChunkManager(t)
+	callCount := 0
+	cm.EXPECT().Read(mock.Anything, path).
+		RunAndReturn(func(ctx context.Context, p string) ([]byte, error) {
+			callCount++
+			return nil, merr.WrapErrIoKeyNotFound(p, "no such key")
+		})
+
+	_, err := newBinlogReader(ctx, cm, path, 5)
+	assert.Error(t, err)
+	assert.Equal(t, 1, callCount, "non-retryable error should not be retried")
+	assert.Contains(t, err.Error(), "failed to open binlog "+path)
+	assert.Contains(t, err.Error(), "no such key", "underlying storage error should be kept")
+}
+
+func TestNewBinlogReader_RetryExhausted(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	path := "backup/delta_log/seg/1"
+
+	cm := mocks.NewChunkManager(t)
+	callCount := 0
+	cm.EXPECT().Read(mock.Anything, path).
+		RunAndReturn(func(ctx context.Context, p string) ([]byte, error) {
+			callCount++
+			return nil, storage.ToMilvusIoError(p, errors.New("net/http: timeout awaiting response headers"))
+		})
+
+	_, err := newBinlogReader(ctx, cm, path, 3)
+	assert.Error(t, err)
+	assert.Equal(t, 3, callCount, "should stop after retryAttempts")
+	assert.Contains(t, err.Error(), "failed to open binlog "+path)
+	assert.Contains(t, err.Error(), "timeout awaiting response headers", "underlying storage error should be kept")
+}
+
+func TestFilesSizeWithRetry(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	paths := []string{"backup/insert_log/seg/0/1", "backup/insert_log/seg/101/2"}
+
+	t.Run("transient error retried", func(t *testing.T) {
+		cm := mocks.NewChunkManager(t)
+		calls := map[string]int{}
+		cm.EXPECT().Size(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, p string) (int64, error) {
+				calls[p]++
+				if p == paths[1] && calls[p] < 3 {
+					return 0, storage.ToMilvusIoError(p, errors.New("net/http: timeout awaiting response headers"))
+				}
+				return 10, nil
+			})
+		size, err := filesSizeWithRetry(ctx, cm, paths, 5)
+		assert.NoError(t, err)
+		assert.EqualValues(t, 20, size)
+		assert.Equal(t, 1, calls[paths[0]])
+		assert.Equal(t, 3, calls[paths[1]])
+	})
+
+	t.Run("non-retryable error fails fast", func(t *testing.T) {
+		cm := mocks.NewChunkManager(t)
+		calls := 0
+		cm.EXPECT().Size(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, p string) (int64, error) {
+				calls++
+				return 0, merr.WrapErrIoKeyNotFound(p, "no such key")
+			})
+		_, err := filesSizeWithRetry(ctx, cm, paths, 5)
+		assert.Error(t, err)
+		assert.True(t, errors.Is(err, merr.ErrIoKeyNotFound))
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("retry exhausted", func(t *testing.T) {
+		cm := mocks.NewChunkManager(t)
+		calls := 0
+		cm.EXPECT().Size(mock.Anything, mock.Anything).
+			RunAndReturn(func(ctx context.Context, p string) (int64, error) {
+				calls++
+				return 0, storage.ToMilvusIoError(p, errors.New("net/http: timeout awaiting response headers"))
+			})
+		_, err := filesSizeWithRetry(ctx, cm, paths, 3)
+		assert.Error(t, err)
+		assert.Equal(t, 3, calls)
+	})
+}
