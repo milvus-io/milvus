@@ -49,6 +49,10 @@ func newScheduler(policy schedulePolicy) Scheduler {
 	if cfg.RequeryPoolEnabled.GetAsBool() {
 		concurrency := cfg.RequeryPoolConcurrency.GetAsInt()
 		log.Info("query node use dedicated Requery scheduler", zap.Int("effective_cpus", hardware.GetCPUNum()), zap.Int("concurrency", concurrency))
+		// Use FIFO for completion-phase Requery independently of the regular policy.
+		// This avoids another per-user admission limit for an admitted search, but
+		// also bypasses user-task-polling's fairness. The unsolvedQueueSize limit,
+		// cancellation and queue-wait budget checks still apply.
 		s.requeryPolicy = newFIFOPolicy()
 		s.requeryExecChan = make(chan *queuedTask)
 		s.requeryPool = conc.NewPool[any](concurrency, conc.WithPreAlloc(true))
