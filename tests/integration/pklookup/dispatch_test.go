@@ -18,6 +18,7 @@ package pklookup
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
-	"github.com/milvus-io/milvus/internal/util/pklookupfixture/observation"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -40,7 +41,18 @@ import (
 	"github.com/milvus-io/milvus/tests/integration"
 	"github.com/milvus-io/milvus/tests/integration/cluster"
 	"github.com/milvus-io/milvus/tests/integration/cluster/process"
+	fixture "github.com/milvus-io/milvus/tests/integration/failpoint"
+	"github.com/milvus-io/milvus/tests/integration/pklookup/observation"
 )
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	// Go test discovery does not need an instrumented server.
+	if flag.Lookup("test.list").Value.String() != "" {
+		os.Exit(m.Run())
+	}
+	os.Exit(fixture.Run(m))
+}
 
 type dispatchSuite struct {
 	integration.MiniClusterSuite
@@ -50,8 +62,7 @@ type dispatchSuite struct {
 	reads  observation.Collector
 }
 
-// Each MiniCluster owns a separate case timeout and trace receiver. Keep the
-// original basic cases together and restart or kill nodes in isolated suites.
+// Each suite owns a MiniCluster, a case timeout and a trace receiver.
 type (
 	basicSuite    struct{ dispatchSuite }
 	readSuite     struct{ dispatchSuite }
@@ -60,15 +71,15 @@ type (
 	restartSuite  struct{ dispatchSuite }
 )
 
-func TestPKLookupBasic(t *testing.T) { runSuite(t, new(basicSuite)) }
+func TestPKLookupBasic(t *testing.T) { suite.Run(t, new(basicSuite)) }
 
-func TestPKLookupRead(t *testing.T) { runSuite(t, new(readSuite)) }
+func TestPKLookupRead(t *testing.T) { suite.Run(t, new(readSuite)) }
 
-func TestPKLookupRecovery(t *testing.T) { runSuite(t, new(recoverySuite)) }
+func TestPKLookupRecovery(t *testing.T) { suite.Run(t, new(recoverySuite)) }
 
-func TestPKLookupPipeline(t *testing.T) { runSuite(t, new(pipelineSuite)) }
+func TestPKLookupPipeline(t *testing.T) { suite.Run(t, new(pipelineSuite)) }
 
-func TestPKLookupRestart(t *testing.T) { runSuite(t, new(restartSuite)) }
+func TestPKLookupRestart(t *testing.T) { suite.Run(t, new(restartSuite)) }
 
 func (s *dispatchSuite) SetupSuite() {
 	s.root = s.T().TempDir()

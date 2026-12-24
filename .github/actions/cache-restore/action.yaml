@@ -1,5 +1,5 @@
 name: 'Milvus Cache'
-description: Restore Milvus native build and Go module caches
+description: ''
 inputs:
   os:
     description: 'OS name'

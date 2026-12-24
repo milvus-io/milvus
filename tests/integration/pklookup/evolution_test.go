@@ -30,9 +30,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
-	"github.com/milvus-io/milvus/internal/util/pklookupfixture/observation"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/tests/integration/pklookup/observation"
 )
 
 func (s *readSuite) TestPinnedRead() {
