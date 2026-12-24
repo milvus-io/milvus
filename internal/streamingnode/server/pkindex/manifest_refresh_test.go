@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -33,6 +34,7 @@ import (
 
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
+	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -1195,6 +1197,104 @@ func TestManifestRefreshCountsNoopWhenAlreadyUpToDate(t *testing.T) {
 
 	afterNoop := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop))
 	assert.Equal(t, beforeNoop+1, afterNoop, "up-to-date refresh must increment noop metric")
+}
+
+func TestInstallCommittedErrorHonorsKeepDownloadsOnError(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("retryable error keeps downloads for reuse and prunes stale retained", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		stale := buildAndUploadCompactedSST(t, env.store, basePath, 979, []struct {
+			pk  int64
+			seg int64
+		}{{0, 5}})
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 980, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 981, []struct {
+			pk  int64
+			seg int64
+		}{{2, 20}})
+		key1 := pkroot.SSTKey(basePath, 980)
+		key2 := pkroot.SSTKey(basePath, 981)
+
+		// Seed a previously retained download (979.sst) from an earlier superseded version.
+		stalePath, _, err := idx.sstStore.resolveLocal(ctx, basePath, stale, nil, nil)
+		require.NoError(t, err)
+		idx.sstStore.mu.Lock()
+		idx.sstStore.retainedDownloads = map[sst.ID]string{stale.ID: stalePath}
+		idx.sstStore.mu.Unlock()
+
+		counter := &failNthDownloadStore{Store: env.store}
+		idx.sstStore.remote = counter
+
+		m := ManifestView{
+			Version:            2,
+			SSTBasePath:        basePath,
+			CheckpointTimeTick: 10,
+			SSTs:               []sst.Info{sst1, sst2},
+		}
+		guard := installGuard{
+			checkEpoch:           true,
+			epoch:                idx.resetEpoch(),
+			keepDownloadsOnError: true,
+		}
+
+		// Fail InstallCommitted once with a retryable local IO error (e.g. EMFILE).
+		patch := mockey.Mock((*engine.Engine).InstallCommitted).Return(
+			pkroot.MarkIO(errors.New("too many open files"), "open"),
+		).Build()
+		err = idx.sstStore.installIfNewer(ctx, idx.eng, m, nil, guard)
+		patch.UnPatch()
+		require.Error(t, err)
+		assert.False(t, IsFatal(err))
+
+		// Newly downloaded 980.sst and 981.sst must stay on disk; stale 979.sst must be pruned.
+		assert.Equal(t, []string{"980.sst", "981.sst"}, listSSTFiles(t, idx.sstStore.dir))
+
+		// Retry must succeed and reuse both SSTs from disk without re-downloading.
+		require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, m, nil, guard))
+		assert.EqualValues(t, 2, idx.sstStore.version())
+		assert.Equal(t, 1, counter.downloads[key1], "retry must reuse 980.sst without re-downloading")
+		assert.Equal(t, 1, counter.downloads[key2], "retry must reuse 981.sst without re-downloading")
+	})
+
+	t.Run("fatal error deletes downloaded SSTs even when keepDownloadsOnError is true", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 982, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		m := ManifestView{
+			Version:            2,
+			SSTBasePath:        basePath,
+			CheckpointTimeTick: 10,
+			SSTs:               []sst.Info{sst1},
+		}
+		guard := installGuard{
+			checkEpoch:           true,
+			epoch:                idx.resetEpoch(),
+			keepDownloadsOnError: true,
+		}
+
+		patch := mockey.Mock((*engine.Engine).InstallCommitted).Return(
+			errors.Wrap(pkroot.ErrCorrupted, "corrupt sst"),
+		).Build()
+		err := idx.sstStore.installIfNewer(ctx, idx.eng, m, nil, guard)
+		patch.UnPatch()
+		require.Error(t, err)
+		assert.True(t, IsFatal(err))
+		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir), "fatal InstallCommitted error must delete downloaded SSTs")
+	})
 }
 
 func TestStepDoesNotClearStallSinceWhenSubmitHandoverLosesCAS(t *testing.T) {

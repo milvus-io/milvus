@@ -194,11 +194,10 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 	for _, ref := range m.SSTs {
 		path, didDownload, err := s.resolveLocal(ctx, m.SSTBasePath, ref, local, known)
 		if err != nil {
-			if guard.keepDownloadsOnError {
-				s.retainDownloads(ctx, m, downloaded, guard)
-			} else {
-				s.cleanupOrphanDownloads(ctx, downloaded)
-			}
+			s.mu.Lock()
+			orphans := s.settleInstallErrorLocked(m, downloaded, guard, err)
+			s.mu.Unlock()
+			s.removeObsolete(ctx, orphans)
 			return err
 		}
 		if didDownload {
@@ -212,30 +211,26 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 
 	s.mu.Lock()
 	if guard.checkEpoch && s.resetEpoch != guard.epoch {
-		orphans := diffRemovedPaths(s.installedPaths, downloaded, s.retainedDownloads)
-		s.retainedDownloads = nil
+		orphans := s.clearDownloadsLocked(downloaded)
 		s.mu.Unlock()
 		s.removeObsolete(ctx, orphans)
 		return errResetDuringCommit
 	}
 	if guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load() {
-		orphans := diffRemovedPaths(s.installedPaths, downloaded, s.retainedDownloads)
-		s.retainedDownloads = nil
+		orphans := s.clearDownloadsLocked(downloaded)
 		s.mu.Unlock()
 		s.removeObsolete(ctx, orphans)
 		return nil
 	}
 	if m.Version <= s.installedVersion {
 		err := s.retireCoveredLocked(ctx, eng, m, gens)
-		obsolete := diffRemovedPaths(s.installedPaths, local, downloaded, s.retainedDownloads)
-		s.retainedDownloads = nil
+		obsolete := s.clearDownloadsLocked(local, downloaded)
 		s.mu.Unlock()
 		s.removeObsolete(ctx, obsolete)
 		return err
 	}
 	if err := eng.InstallCommitted(ctx, tables, gens...); err != nil {
-		orphans := diffRemovedPaths(s.installedPaths, downloaded, s.retainedDownloads)
-		s.retainedDownloads = nil
+		orphans := s.settleInstallErrorLocked(m, downloaded, guard, err)
 		s.mu.Unlock()
 		s.removeObsolete(ctx, orphans)
 		return err
@@ -257,24 +252,38 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 	return nil
 }
 
-// retainDownloads records partial downloads kept for a retry under
-// keepDownloadsOnError so subsequent installs or Reset can reclaim them if
-// they are superseded or aborted. If a Reset or newer install already ran, the
-// files are removed immediately instead of being recorded.
-func (s *sstStore) retainDownloads(ctx context.Context, m ManifestView, downloaded map[sst.ID]string, guard installGuard) {
-	s.mu.Lock()
-	if len(downloaded) == 0 && len(s.retainedDownloads) == 0 {
-		s.mu.Unlock()
-		return
-	}
-	reset := (guard.checkEpoch && s.resetEpoch != guard.epoch) ||
+// isResetLocked reports whether guard has been invalidated by a Reset.
+// The caller holds s.mu.
+func (s *sstStore) isResetLocked(m ManifestView, guard installGuard) bool {
+	return (guard.checkEpoch && s.resetEpoch != guard.epoch) ||
 		(guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load())
-	if reset || m.Version <= s.installedVersion {
-		orphans := diffRemovedPaths(s.installedPaths, downloaded, s.retainedDownloads)
-		s.retainedDownloads = nil
-		s.mu.Unlock()
-		s.removeObsolete(ctx, orphans)
-		return
+}
+
+// clearDownloadsLocked clears retainedDownloads and returns every file in
+// sources and retainedDownloads that is not in installedPaths.
+// The caller holds s.mu.
+func (s *sstStore) clearDownloadsLocked(sources ...map[sst.ID]string) map[sst.ID]string {
+	all := append(sources, s.retainedDownloads)
+	orphans := diffRemovedPaths(s.installedPaths, all...)
+	s.retainedDownloads = nil
+	return orphans
+}
+
+// settleInstallErrorLocked decides whether completed downloads from a failed
+// download or InstallCommitted attempt should be retained for retry or deleted,
+// returning the obsolete local SST files to remove after releasing s.mu.
+// The caller holds s.mu.
+func (s *sstStore) settleInstallErrorLocked(m ManifestView, downloaded map[sst.ID]string, guard installGuard, err error) map[sst.ID]string {
+	if len(downloaded) == 0 && len(s.retainedDownloads) == 0 {
+		return nil
+	}
+	keep := guard.keepDownloadsOnError &&
+		!s.isResetLocked(m, guard) &&
+		m.Version > s.installedVersion &&
+		!IsFatal(err) &&
+		!errors.Is(err, engine.ErrClosed)
+	if !keep {
+		return s.clearDownloadsLocked(downloaded)
 	}
 	var stale map[sst.ID]string
 	if len(s.retainedDownloads) > 0 {
@@ -304,20 +313,7 @@ func (s *sstStore) retainDownloads(ctx context.Context, m ManifestView, download
 		}
 		s.retainedDownloads[id] = path
 	}
-	s.mu.Unlock()
-	s.removeObsolete(ctx, stale)
-}
-
-// cleanupOrphanDownloads removes newly downloaded files that are not in the
-// currently installed set.
-func (s *sstStore) cleanupOrphanDownloads(ctx context.Context, downloaded map[sst.ID]string) {
-	if len(downloaded) == 0 {
-		return
-	}
-	s.mu.Lock()
-	orphans := diffRemovedPaths(s.installedPaths, downloaded)
-	s.mu.Unlock()
-	s.removeObsolete(ctx, orphans)
+	return stale
 }
 
 // retireCovered drops gens when a newer manifest than m is installed, and
@@ -334,8 +330,7 @@ func (s *sstStore) retireCovered(ctx context.Context, eng *engine.Engine, m Mani
 		return nil
 	}
 	err := s.retireCoveredLocked(ctx, eng, m, gens)
-	obsolete := diffRemovedPaths(s.installedPaths, local, s.retainedDownloads)
-	s.retainedDownloads = nil
+	obsolete := s.clearDownloadsLocked(local)
 	s.mu.Unlock()
 	s.removeObsolete(ctx, obsolete)
 	return err
