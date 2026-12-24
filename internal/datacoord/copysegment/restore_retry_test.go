@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -66,6 +67,10 @@ func TestRestoreRetryWorkerFailure(t *testing.T) {
 		{"unclassified system error", merr.ErrIoFailed, false},
 		{"worker upgrade", merr.ErrServiceUnimplemented, false},
 		{"corrupt source", merr.ErrDataIntegrity, true},
+		{"permanent manifest", merr.WrapErrDataIntegrity(merr.WrapErrStorage(objectstorage.ErrLoonPermanent, "read"), "permanent storage manifest error"), true},
+		{"transient manifest", merr.WrapErrStorage(objectstorage.ErrLoonTransient, "read"), false},
+		{"bare transient", objectstorage.ErrLoonTransient, false},
+		{"storage error", merr.ErrStorage, false},
 		{"missing source object", merr.ErrIoKeyNotFound, true},
 		{"missing snapshot", merr.ErrSnapshotNotFound, true},
 		{"invalid credentials", merr.ErrIoInvalidCredentials, true},
@@ -208,7 +213,32 @@ func TestRestoreRetryRescheduleSaveFailure(t *testing.T) {
 }
 
 func TestRestoreRegistrationFailureClassification(t *testing.T) {
-	for _, sourceErr := range []error{merr.ErrServiceUnavailable, merr.ErrDataIntegrity} {
+	for _, tc := range []struct {
+		err       error
+		permanent bool
+	}{
+		{merr.ErrServiceUnavailable, false},
+		{merr.ErrDataIntegrity, true},
+		{objectstorage.ErrLoonPermanent, true},
+		{merr.WrapErrStorage(objectstorage.ErrLoonPermanent, "read"), true},
+		{objectstorage.ErrLoonTransient, false},
+		{merr.WrapErrStorage(objectstorage.ErrLoonTransient, "read"), false},
+		{merr.ErrStorage, false},
+		{errors.Join(objectstorage.ErrLoonPermanent, objectstorage.ErrLoonTransient), false},
+	} {
+		sourceErr := tc.err
+		require.Equal(t, tc.permanent, IsPermanentSnapshotError(sourceErr))
+		mockey.PatchConvey("dispatch "+sourceErr.Error(), t, func() {
+			task, copies, _, job := newForwardRetryTestJob(t)
+			require.NoError(t, copies.UpdateTask(t.Context(), task.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskPending)))
+			mockey.Mock(AssembleCopySegmentRequest).Return(nil, sourceErr).Build()
+			task.CreateTaskOnWorker(42, &copySegmentClusterMock{}, task.GetTaskResource())
+			expected := datapb.CopySegmentJobState_CopySegmentJobExecuting
+			if tc.permanent {
+				expected = datapb.CopySegmentJobState_CopySegmentJobFailed
+			}
+			require.Equal(t, expected, copies.GetJob(t.Context(), job.JobId).GetState())
+		})
 		mockey.PatchConvey(sourceErr.Error(), t, func() {
 			_, copies, m, job := newForwardRetryTestJob(t)
 			require.NoError(t, copies.UpdateJob(t.Context(), job.JobId, UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobPending)))
@@ -217,7 +247,7 @@ func TestRestoreRegistrationFailureClassification(t *testing.T) {
 			mockey.Mock((*Checker).registerRestoreSegments).Return(sourceErr).Build()
 			checker.checkPendingJob(copies.GetJob(t.Context(), job.JobId))
 			expected := datapb.CopySegmentJobState_CopySegmentJobPending
-			if sourceErr == merr.ErrDataIntegrity {
+			if tc.permanent {
 				expected = datapb.CopySegmentJobState_CopySegmentJobFailed
 			}
 			require.Equal(t, expected, copies.GetJob(t.Context(), job.JobId).GetState())

@@ -299,14 +299,21 @@ behavior.
   An unknown end or a missing frontier on a live collection defers GC.
 - Index GC retracts an obsolete build by publishing a new manifest revision
   and a deleted SegmentIndex row in one transaction. The row keeps the file
-  inventory across restarts. Physical deletion, including orphan cleanup in
-  all three index layouts, waits for pinned revisions and published snapshots
-  to release that build. A loaded reader at the new revision allows cleanup.
-- Historical TEXT and JSON files wait for readers of older revisions. TEXT
-  LOB GC also reads pinned and published snapshot manifests and abandons the
-  sweep if any required revision cannot be read. Object deletion workers
-  recheck reader and snapshot protection after queueing. A busy collection
-  defers the affected deletions.
+  inventory across restarts. Physical deletion checks snapshot protection
+  and compares the minimum retained DataView revision with current SegmentMeta.
+  A retained missing or unhealthy segment blocks deletion even at the same
+  revision because a dropped segment cannot publish a retraction. Historical
+  TEXT and JSON cleanup uses the same rule. A new reader at a converged
+  revision does not block cleanup.
+- DataView checks use in-memory indexes, including temporary tombstones and
+  legacy zero revisions. Workers repeat the checks under the snapshot guard.
+  Busy collections defer affected deletions. After Copy, task and summary
+  filtering, V0 orphans without an owner require cluster-wide convergence.
+- TEXT LOB GC reads current manifests of live and retained dropped segments
+  and the manifests of published snapshots. A required read failure aborts
+  the sweep. Before deletion, workers verify the snapshot generation and
+  DataView convergence for the LOB's collection. Unknown layouts fall back
+  to the cluster-wide check. Historical DataViews require no manifest reads.
 
 - V1/V2: delete recorded files and periodically scan standard layouts for
   orphans, including independent `bm25_stats` files.

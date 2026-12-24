@@ -165,7 +165,7 @@ func TestSummaryGCProtectsManifestWithoutResidentBuild(t *testing.T) {
 	}
 	read := mockey.Mock(packed.GetManifestIndexInfosAsync).Return([]packed.ManifestIndexInfo{entry}, nil).Build()
 	defer read.UnPatch()
-	reclaim := gc.fileProtection().newIndexFileReclaimChecker(ctx)
+	reclaim := gc.newIndexFileReclaimChecker(ctx)
 	require.False(t, reclaim(path.Join(entry.Path, "index"), 1, 3, 5))
 	require.True(t, reclaim(path.Join(entry.Path, "obsolete"), 1, 3, 5))
 	require.True(t, reclaim(path.Join(base, "_index/6/1/orphan"), 1, 3, 6))
@@ -180,7 +180,7 @@ func TestSummaryGCProtectsManifestWithoutResidentBuild(t *testing.T) {
 	read.UnPatch()
 	read = mockey.Mock(packed.GetManifestIndexInfosAsync).Return(nil, merr.ErrServiceUnavailable).Build()
 	defer read.UnPatch()
-	reclaim = gc.fileProtection().newIndexFileReclaimChecker(ctx)
+	reclaim = gc.newIndexFileReclaimChecker(ctx)
 	require.False(t, reclaim(path.Join(entry.Path, "index"), 1, 3, 5))
 	require.False(t, reclaim(path.Join(base, "_index/6/1/orphan"), 1, 3, 6))
 }
@@ -216,7 +216,7 @@ func TestSummaryGCRefreshesSegmentAfterTaskRetirement(t *testing.T) {
 	}).Build()
 	defer read.UnPatch()
 	gc := NewGarbageCollector(mt, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{Cli: cm}))
-	require.False(t, gc.fileProtection().newIndexFileReclaimChecker(t.Context())(path.Join(entry.Path, "index"), 1, 3, 5))
+	require.False(t, gc.newIndexFileReclaimChecker(t.Context())(path.Join(entry.Path, "index"), 1, 3, 5))
 }
 
 func TestSummaryGCLoadsFileDetailsExplicitly(t *testing.T) {
@@ -319,7 +319,7 @@ func TestSummaryGCRechecksPinAfterTaskLookup(t *testing.T) {
 	defer lookup.UnPatch()
 
 	gc := &GarbageCollector{Meta: mt, Option: GcTestDomainOption(dm, GcOption{})}
-	reclaim := gc.fileProtection().newIndexFileReclaimChecker(ctx)
+	reclaim := gc.newIndexFileReclaimChecker(ctx)
 	require.False(t, reclaim("files/insert_log/1/2/3/_index/5/1/index", 1, 3, 5))
 	require.False(t, reclaim("files/insert_log/1/2/3/_index/5/1/index", 1, 3, 5))
 	require.Equal(t, 1, lookup.Times())

@@ -25,6 +25,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -50,7 +51,8 @@ type SnapshotSource interface {
 }
 
 func IsPermanentSnapshotError(err error) bool {
-	return errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrSnapshotNotFound) ||
+	return (errors.Is(err, objectstorage.ErrLoonPermanent) && !errors.Is(err, objectstorage.ErrLoonTransient)) ||
+		errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrSnapshotNotFound) ||
 		merr.GetErrorType(err) == merr.InputError ||
 		merr.IsNonRetryableErr(err)
 }

@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -204,6 +205,11 @@ func (t *CopySegmentTask) GetFailureStatus() *commonpb.Status {
 
 // UpdateCopyFailure keeps the typed execution error in the manager-owned snapshot.
 func UpdateCopyFailure(err error) UpdateAction {
+	// Native sentinels lose their identity across the worker RPC. Preserve
+	// permanent failures for restore jobs that otherwise retry indefinitely.
+	if errors.Is(err, objectstorage.ErrLoonPermanent) && !errors.Is(err, objectstorage.ErrLoonTransient) {
+		err = merr.WrapErrDataIntegrity(err, "permanent storage manifest error")
+	}
 	return func(task Task) {
 		task.(*CopySegmentTask).failureStatus = merr.Status(err)
 	}

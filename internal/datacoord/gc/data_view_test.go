@@ -33,13 +33,13 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
+	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
@@ -160,6 +160,7 @@ func TestManifestIndexGCConvergesWithPinnedQueryViewAfterRestart(t *testing.T) {
 	sm, _ := openGCGenerations(t, next)
 	sm.RegisterSnapshotProtection(&datapb.SnapshotInfo{CollectionId: collection}, []int64{segment}, []int64{build})
 	old.Deref()
+	require.NoError(t, reloaded.DataViewManager.GarbageCollect(ctx, collection, 1))
 	next.RecycleUnusedSegIndexes(ctx, nil)
 	require.True(t, recovered.HasBuildInfo(build))
 	require.Zero(t, removed.Load())
@@ -202,7 +203,7 @@ func assertGCFiles(t *testing.T, gc *GarbageCollector, exist bool, files ...stri
 }
 
 func TestGCPinnedRevisionSweepsAndConvergence(t *testing.T) {
-	gc, seg := gcViewFixture(t)
+	gc, _ := gcViewFixture(t)
 	ctx := t.Context()
 	root := gc.Option.Cli.RootPath()
 	files := []string{
@@ -230,25 +231,17 @@ func TestGCPinnedRevisionSweepsAndConvergence(t *testing.T) {
 		gc.RecycleUnusedJSONStatsFiles(ctx, nil)
 		gc.RecycleUnusedJSONIndexFiles(ctx, nil)
 	}
-	base, _, err := packed.UnmarshalManifestPath(seg.GetManifestPath())
-	require.NoError(t, err)
-	var fail bool
-	defer mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).To(func(_ *meta.Meta, _ context.Context, _ *packed.ManifestIOContext, manifest string, _ *indexpb.StorageConfig) ([]packed.ManifestIndexInfo, error) {
-		require.Equal(t, packed.MarshalManifestPath(base, 1), manifest)
-		if fail {
-			return nil, merr.ErrServiceUnavailable
-		}
-		return []packed.ManifestIndexInfo{{BuildID: 5}}, nil
-	}).Build().UnPatch()
+	reads := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return(nil, merr.ErrServiceUnavailable).Build()
+	defer reads.UnPatch()
 	old := pinGCView(t, gc.Meta, 3, 1)
 	loaded := pinGCView(t, gc.Meta, 3, 3)
 	defer loaded.Deref()
 	run()
 	assertGCFiles(t, gc, true, files...)
-	fail = true
+	old.Deref() // Still acquirable until version GC.
 	run()
 	assertGCFiles(t, gc, true, files...)
-	old.Deref()
+	require.NoError(t, gc.Meta.DataViewManager.GarbageCollect(ctx, 1, 1))
 	_, _, abort, err := gc.Meta.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{CollectionID: 1})
 	require.NoError(t, err)
 	defer abort()
@@ -258,6 +251,7 @@ func TestGCPinnedRevisionSweepsAndConvergence(t *testing.T) {
 	run()
 	assertGCFiles(t, gc, false, files...)
 	assertGCFiles(t, gc, true, current...)
+	require.Zero(t, reads.Times())
 }
 
 func TestGCSharedJSONFormatResolvesEachOwner(t *testing.T) {
@@ -335,7 +329,12 @@ func TestQueuedV0DeletionRechecksReaders(t *testing.T) {
 			switch reader {
 			case "DataView":
 				ref := pinGCView(t, gc.Meta, 3, 1)
-				release = ref.Deref
+				release = func() {
+					ref.Deref()
+					current := pinGCView(t, gc.Meta, 3, 3)
+					current.Deref()
+					require.NoError(t, gc.Meta.DataViewManager.GarbageCollect(ctx, 1, 1))
+				}
 			case "snapshot":
 				sm.RegisterSnapshotProtection(&datapb.SnapshotInfo{CollectionId: 1}, nil, []int64{5})
 				release = sm.RebuildAllSegmentProtection
@@ -375,4 +374,274 @@ func TestGCL0RetainsTransformWindow(t *testing.T) {
 		gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), id)
 		require.Equal(t, tc.retained, gc.Meta.GetSegment(ctx, id) != nil, "case %d", i)
 	}
+}
+
+func advanceGCFrontier(t *testing.T, mt *meta.Meta, collection int64, ts uint64) dataview.DataViewRef {
+	t.Helper()
+	ctx := t.Context()
+	view, publish, abort, err := mt.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+		CollectionID: collection, GrowingTransformStarts: map[string]uint64{gcChannel: ts},
+	})
+	require.NoError(t, err)
+	defer abort()
+	require.NoError(t, mt.Catalog.Update(ctx, metastore.SaveDataView(view)))
+	publish()
+	ref, err := mt.DataViewManager.Latest(ctx, collection)
+	require.NoError(t, err)
+	t.Cleanup(ref.Deref)
+	return ref
+}
+
+func TestGCManifestRetractionAfterDelayedRecompute(t *testing.T) {
+	ctx := t.Context()
+	const collection, segment, build = meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID
+	meta.WithSegmentIndexManifestWrites(t, false)
+	meta.NewFakeManifestStore(t)
+	mt := index.BootMigrationMeta(t, metastorekv.NewCatalog(meta.NewMetaMemoryKV(), ""), collection)
+	index.SeedLegacyBackfillRecord(t, mt, segment, build)
+	im := mt.IndexCatalog.(*index.IndexMeta)
+	installGCViews(t, mt, collection)
+	gc := NewGarbageCollector(mt, nil, GcOption{Cli: mt.ChunkManager, IndexMeta: im})
+	t.Cleanup(gc.Close)
+	_, m1, err := packed.UnmarshalManifestPath(mt.GetSegment(ctx, segment).GetManifestPath())
+	require.NoError(t, err)
+	first := pinGCView(t, mt, segment, m1)
+	require.False(t, gc.dataViewBlocksManifestGC(ctx, collection, segment, nil))
+	require.NoError(t, index.NewMigrationBackfillInspector(ctx, mt).BackfillIndexesForTest(ctx, segment, build))
+	_, m2, err := packed.UnmarshalManifestPath(mt.GetSegment(ctx, segment).GetManifestPath())
+	require.NoError(t, err)
+	require.Greater(t, m2, m1)
+	require.True(t, gc.dataViewBlocksManifestGC(ctx, collection, segment, nil))
+	// A delayed recompute catches up before the GC retraction.
+	second := pinGCView(t, mt, segment, m2)
+	first.Deref()
+	require.NoError(t, mt.DataViewManager.GarbageCollect(ctx, collection, 1))
+	require.False(t, gc.dataViewBlocksManifestGC(ctx, collection, segment, nil))
+	require.NoError(t, im.MarkIndexAsDeleted(ctx, collection, []int64{meta.RestartIndexID}))
+	notifications := captureUnlockedManifestNotifications(t, mt)
+	remove := mockey.Mock((*GarbageCollector).RemoveObjectFiles).Return(nil).Build()
+	defer remove.UnPatch()
+	gc.RecycleUnusedSegIndexes(ctx, nil)
+	require.Len(t, *notifications, 1)
+	_, m3, err := packed.UnmarshalManifestPath((*notifications)[0])
+	require.NoError(t, err)
+	require.Greater(t, m3, m2)
+	require.True(t, gc.dataViewBlocksManifestGC(ctx, collection, segment, nil))
+	require.Zero(t, remove.Times())
+	require.True(t, im.HasBuildInfo(build))
+	third := pinGCView(t, mt, segment, m3)
+	defer third.Deref()
+	second.Deref()
+	require.NoError(t, mt.DataViewManager.GarbageCollect(ctx, collection, 1))
+	reads := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return(nil, merr.ErrServiceUnavailable).Build()
+	defer reads.UnPatch()
+	gc.RecycleUnusedSegIndexes(ctx, nil)
+	require.Zero(t, reads.Times())
+	require.Equal(t, 1, remove.Times())
+	require.False(t, im.HasBuildInfo(build))
+}
+
+func TestGCForwardPinDuringManifestSweep(t *testing.T) {
+	ctx := t.Context()
+	mt, _, _, _ := index.PublishedBackfillFixture(t)
+	const collection, segment, build = meta.RestartCollID, meta.RestartSegID, meta.RestartBuildID
+	im := mt.IndexCatalog.(*index.IndexMeta)
+	index.SeedLegacyBackfillRecord(t, mt, segment+1, build+1)
+	require.NoError(t, index.NewMigrationBackfillInspector(ctx, mt).BackfillIndexesForTest(ctx, segment+1, build+1))
+	require.NoError(t, im.MarkIndexAsDeleted(ctx, collection, []int64{meta.RestartIndexID}))
+	installGCViews(t, mt, collection)
+	before := advanceGCFrontier(t, mt, collection, 51)
+	gc := NewGarbageCollector(mt, nil, GcOption{Cli: mt.ChunkManager, IndexMeta: im})
+	t.Cleanup(gc.Close)
+	// Both builds belong to segments not yet selected by the loaded view.
+	// Publishing a new view during the first removal must not block the second.
+	var calls int
+	defer mockey.Mock((*GarbageCollector).RemoveObjectFiles).To(func(_ *GarbageCollector, _ context.Context, _ map[string]struct{}, allowed func() bool) error {
+		calls++
+		if calls == 1 {
+			after := advanceGCFrontier(t, mt, collection, 52)
+			require.NotEqual(t, before.Version(), after.Version())
+		}
+		require.True(t, allowed())
+		return nil
+	}).Build().UnPatch()
+	gc.RecycleUnusedSegIndexes(ctx, nil)
+	require.Equal(t, 2, calls)
+	require.False(t, im.HasBuildInfo(build))
+	require.False(t, im.HasBuildInfo(build+1))
+}
+
+func TestGCDroppedSegmentKeepsCurrentManifestBuild(t *testing.T) {
+	for _, stage := range []string{"after selection", "before scan"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			gc, seg := gcViewFixture(t)
+			ref := pinGCView(t, gc.Meta, 3, 3)
+			defer ref.Deref()
+			record := &model.SegmentIndex{
+				CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: 5,
+				IsDeleted: true, IndexVersion: 1, IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"key"},
+			}
+			require.NoError(t, gc.Option.IndexMeta.AddSegmentIndex(ctx, record))
+			dropped := seg.Clone()
+			dropped.State = commonpb.SegmentState_Dropped
+			dropped.ManifestHasIndex = true
+			gc.Meta.Segments.SetSegment(3, dropped)
+			var original func(*GarbageCollector, int64) (func(), bool)
+			guard := mockey.Mock((*GarbageCollector).guardIndexGC).Origin(&original).To(func(gc *GarbageCollector, id int64) (func(), bool) {
+				return original(gc, id)
+			}).Build()
+			defer guard.UnPatch()
+			remove := mockey.Mock((*GarbageCollector).RemoveObjectFiles).Return(nil).Build()
+			defer remove.UnPatch()
+			item := segmentIndexGCItem{summary: model.SummarizeSegmentIndex(record), files: gc.GetAllIndexFilesOfIndex(record)}
+			if stage == "after selection" {
+				// The real commit returns ErrSegmentNotFound for a retired segment.
+				gc.recycleManifestSegmentIndexes(ctx, []segmentIndexGCItem{item})
+			} else {
+				gc.RecycleUnusedSegIndexes(ctx, nil)
+			}
+			require.Equal(t, 1, guard.Times(), "must reach the physical deletion check")
+			require.Zero(t, remove.Times())
+			require.True(t, gc.Option.IndexMeta.HasBuildInfo(5))
+			require.True(t, gc.blocksStats(ctx, seg))
+			require.True(t, gc.blocksBuild(ctx, 1, 3, 5))
+		})
+	}
+}
+
+func TestGCForwardPinInQueuedDelete(t *testing.T) {
+	for _, family := range []string{"stats", "v1", "v3"} {
+		for _, mode := range []string{"converged", "lagging"} {
+			t.Run(family+"/"+mode, func(t *testing.T) {
+				ctx := t.Context()
+				gc, seg := gcViewFixture(t)
+				before := pinGCView(t, gc.Meta, 3, 3)
+				defer before.Deref()
+				root := gc.Option.Cli.RootPath()
+				file := path.Join(root, common.SegmentIndexV1Path, "1/2/3/5/1/key")
+				run := func() { gc.recycleUnusedIndexFilesV1(ctx) }
+				switch family {
+				case "stats":
+					file = path.Join(metautil.BuildTextIndexPrefix(root, 6, 1, 1, 2, 3, 100), "key")
+					run = func() { gc.RecycleUnusedTextIndexFiles(ctx, nil) }
+				case "v3":
+					file = path.Join(root, common.SegmentInsertLogPath, "1/2/3/_index/5/1/key")
+					run = func() { gc.RecycleUnusedBinlogFiles(ctx) }
+				}
+				require.NoError(t, gc.Option.Cli.Write(ctx, file, []byte("orphan")))
+				queued, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var original func(*GarbageCollector, int64) (func(), bool)
+				defer mockey.Mock((*GarbageCollector).guardIndexGC).Origin(&original).To(func(gc *GarbageCollector, id int64) (func(), bool) {
+					close(queued)
+					<-resume
+					return original(gc, id)
+				}).Build().UnPatch()
+				go func() { defer close(done); run() }()
+				unblock := sync.OnceFunc(func() { close(resume); <-done })
+				defer unblock()
+				select {
+				case <-queued:
+				case <-done:
+					t.Fatal("no queued removal")
+				case <-time.After(5 * time.Second):
+					t.Fatal("worker did not reach guard")
+				}
+				after := advanceGCFrontier(t, gc.Meta, 1, 60)
+				require.NotEqual(t, before.Version(), after.Version())
+				if mode == "lagging" {
+					next := seg.Clone()
+					next.ManifestPath = packed.MarshalManifestPath(path.Join(root, "insert_log/1/2/3"), 4)
+					gc.Meta.Segments.SetSegment(3, next)
+				}
+				unblock()
+				assertGCFiles(t, gc, mode == "lagging", file)
+			})
+		}
+	}
+}
+
+func TestGCL0AdvancesAfterVersionGC(t *testing.T) {
+	gc, _ := gcViewFixture(t)
+	ctx := t.Context()
+	old := pinGCView(t, gc.Meta, 3, 3)
+	l0 := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 7, CollectionID: 1, PartitionID: 2, InsertChannel: gcChannel,
+		State: commonpb.SegmentState_Dropped, Level: datapb.SegmentLevel_L0, Compacted: true, DmlPosition: &msgpb.MsgPosition{Timestamp: 60},
+	})
+	require.NoError(t, gc.Meta.AddSegment(ctx, l0))
+	advanceGCFrontier(t, gc.Meta, 1, 60)
+	require.NoError(t, gc.Meta.DataViewManager.GarbageCollect(ctx, 1, 1))
+	gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 7)
+	require.NotNil(t, gc.Meta.GetSegment(ctx, 7))
+	old.Deref()
+	require.NoError(t, gc.Meta.DataViewManager.GarbageCollect(ctx, 1, 1))
+	_, _, abort, err := gc.Meta.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{CollectionID: 1})
+	require.NoError(t, err)
+	defer abort()
+	require.True(t, gc.dataViewRetainsL0(l0))
+	abort()
+	gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 7)
+	require.Nil(t, gc.Meta.GetSegment(ctx, 7))
+}
+
+func TestGCManifestProtectionDuringMigration(t *testing.T) {
+	ctx := t.Context()
+	gc, seg := gcViewFixture(t)
+	legacy := seg.Clone()
+	legacy.StorageVersion, legacy.ManifestPath = storage.StorageV2, ""
+	gc.Meta.Segments.SetSegment(3, legacy)
+	ref := pinGCView(t, gc.Meta, 3, 0)
+	defer ref.Deref()
+	require.True(t, gc.dataViewRetainsSegment(-1, 3, nil))
+	require.False(t, gc.dataViewHasLaggingManifest(ctx, 1))
+	require.False(t, gc.blocksBuild(ctx, 1, 3, 5))
+	gc.Meta.Segments.SetSegment(3, seg)
+	require.True(t, gc.blocksBuild(ctx, 1, 3, 5))
+	require.True(t, gc.dataViewHasLaggingManifest(ctx, 1))
+	invalid := seg.Clone()
+	invalid.ManifestPath = "invalid"
+	gc.Meta.Segments.SetSegment(3, invalid)
+	require.True(t, gc.blocksStats(ctx, seg))
+	require.True(t, gc.dataViewHasLaggingManifest(ctx, 1))
+	gc.Meta.Segments.DropSegment(3)
+	require.True(t, gc.blocksBuild(ctx, 1, 3, 5))
+	require.True(t, gc.dataViewHasLaggingManifest(ctx, -1))
+	require.False(t, gc.blocksBuild(ctx, 1, 99, 6))
+}
+
+func TestV0OrphanChecksLagOnlyAfterOwnerFiltering(t *testing.T) {
+	ctx := t.Context()
+	gc, _ := gcViewFixture(t)
+	root := path.Join(gc.Option.Cli.RootPath(), common.SegmentIndexV0Path) + "/"
+	prefix := root + "5/"
+	file := prefix + "1/2/3/key"
+	require.NoError(t, gc.Option.Cli.Write(ctx, file, []byte("artifact")))
+	record := &model.SegmentIndex{
+		CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: 5,
+		IndexVersion: 1, IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"key"},
+	}
+	require.NoError(t, gc.Option.IndexMeta.AddSegmentIndex(ctx, record))
+	func() {
+		check := mockey.Mock((*GarbageCollector).dataViewHasLaggingManifest).Return(true).Build()
+		defer check.UnPatch()
+		gc.recycleV0Orphans(ctx, root, map[string]int64{prefix: 5})
+		require.Zero(t, check.Times())
+	}()
+	require.NoError(t, gc.Option.IndexMeta.RemoveSegmentIndex(ctx, 5))
+	// A lagging version appears after the initial cluster check.
+	var guard func(*GarbageCollector, int64) (func(), bool)
+	patch := mockey.Mock((*GarbageCollector).guardIndexGC).Origin(&guard).To(func(gc *GarbageCollector, collection int64) (func(), bool) {
+		require.EqualValues(t, -1, collection)
+		ref := pinGCView(t, gc.Meta, 3, 1)
+		t.Cleanup(ref.Deref)
+		return guard(gc, collection)
+	}).Build()
+	defer patch.UnPatch()
+	reads := mockey.Mock((*meta.Meta).ReadManifestIndexesWithIO).Return(nil, merr.ErrServiceUnavailable).Build()
+	defer reads.UnPatch()
+	gc.recycleV0Orphans(ctx, root, map[string]int64{prefix: 5})
+	require.Equal(t, 1, patch.Times())
+	require.Zero(t, reads.Times())
+	assertGCFiles(t, gc, true, file)
 }

@@ -336,7 +336,9 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 		require.Equal(t, []string{filepath.Join(cfg.RootPath, "index_files/59/1/1/1/index.bin")}, files[0].IndexFilePaths)
 		result.SnapshotInfo = &datapb.SnapshotInfo{Id: 42, CollectionId: 1, Name: "historical"}
 
-		require.Equal(t, []int64{1}, m.DataViewManager.SnapshotGCProtection().PinnedManifestVersions[1])
+		minimum, found, busy := m.DataViewManager.MinManifestVersion(1, 1)
+		require.True(t, found && !busy)
+		require.EqualValues(t, 1, minimum)
 		require.NoError(t, sm.SaveSnapshot(t.Context(), result))
 		require.Equal(t, []int64{56, 59}, result.BuildIDs)
 		sm.SetManifestIndexReader(m.ReadManifestIndexesWithIO)
@@ -982,8 +984,11 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	missing.UnPatch()
 	require.ErrorIs(t, err, merr.ErrDataIntegrity, "uncommitted snapshot requires its original version")
 	require.NoError(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()))
-	require.Equal(t, []int64{1}, manager.SnapshotGCProtection().PinnedManifestVersions[1])
 	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+	attached, err := manager.Get(ctx, 1, version)
+	require.NoError(t, err)
+	require.NotNil(t, attached)
+	attached.Deref()
 	callbacks := &ddl.Callbacks{Deps: ddl.Deps{Meta: m, SnapshotManager: snapshot.NewSnapshotManager(m, sm, nil, nil, h, nil, nil, nil)}}
 	callbacks.RegisterSnapshotCallbacks()
 	// Fail the TOMBSTONE save after the real AckAll has committed. The original
@@ -1016,7 +1021,6 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{1}, published.SegmentIDs)
 	// A failed TOMBSTONE save retains the version and file pin until shutdown.
-	require.Equal(t, []int64{1}, manager.SnapshotGCProtection().PinnedManifestVersions[1])
 	require.True(t, sm.IsSegmentGCBlocked(1, 1))
 	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
 	pinned, err := manager.Get(ctx, 1, version)
@@ -1025,7 +1029,6 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	pinned.Deref()
 	closeBC()
 	unpatch()
-	require.Empty(t, manager.SnapshotGCProtection().PinnedManifestVersions)
 	require.True(t, sm.IsSegmentGCBlocked(1, 1))
 
 	rows, err := catalog.ListBroadcastTask(ctx)
@@ -1049,13 +1052,16 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 		return err == nil && len(rows) == 1 && rows[0].GetState() == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Eventually(t, func() bool {
-		return len(manager.SnapshotGCProtection().PinnedManifestVersions) == 0 &&
-			!reopened.HasPendingBroadcast(1, message.MessageTypeCreateSnapshot)
+		if reopened.HasPendingBroadcast(1, message.MessageTypeCreateSnapshot) || manager.GarbageCollect(ctx, 1, 1) != nil {
+			return false
+		}
+		ref, err := manager.Get(ctx, 1, version)
+		if ref != nil {
+			ref.Deref()
+			return false
+		}
+		return err == nil
 	}, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
-	ref, err := manager.Get(ctx, 1, version)
-	require.NoError(t, err)
-	require.Nil(t, ref)
 }
 
 func TestSnapshotEmptyCollectionRequiresStorageV3(t *testing.T) {

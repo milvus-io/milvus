@@ -19,6 +19,7 @@ package gc
 import (
 	"context"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +28,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
-	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -126,7 +126,6 @@ type lobGCContext struct {
 	gc                 *GarbageCollector
 	cache              *lobManifestCache
 	storageConfig      *indexpb.StorageConfig
-	protection         dataview.RetainedDataViewProtection
 	snapshotGeneration uint64
 }
 
@@ -206,31 +205,8 @@ func (lobCtx *lobGCContext) collectUsedLOBFiles(ctx context.Context) (typeutil.S
 		}
 	}
 	protected := gc.dataViewCompactionProtection(children)
-	if len(protected.BusyCollections) != 0 {
-		return nil, merr.WrapErrServiceNotReadyMsg("a retained DataView is busy during LOB GC")
-	}
-	lobCtx.protection = protected.RetainedDataViewProtection
-	// The same LOB may be reachable only from an older immutable manifest.
-	// Include both in-flight readers and snapshots which have released their
-	// DataViews after publication. The cache deduplicates repeated revisions.
-	for id, versions := range protected.PinnedManifestVersions {
-		segment := gc.Meta.GetSegment(ctx, id)
-		if segment == nil {
-			return nil, merr.WrapErrServiceNotReadyMsg("missing pinned LOB segment %d", id)
-		}
-		base, current, err := packed.UnmarshalManifestPath(segment.GetManifestPath())
-		if err != nil || base == "" {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid pinned LOB manifest for segment %d", id)
-		}
-		for _, version := range versions {
-			if version > current {
-				return nil, merr.WrapErrServiceNotReadyMsg("LOB manifest for segment %d has not reached %d", id, version)
-			}
-			if err := lobCtx.collectManifestLOBs(ctx, io, id, packed.MarshalManifestPath(base, version), usedFiles); err != nil {
-				return nil, err
-			}
-		}
-	}
+	// Published snapshots can outlive their DataViews. Lagging DataViews
+	// are checked per collection at deletion time without reading old manifests.
 	if sm := gc.Option.SnapshotMeta; sm != nil {
 		manifests, generation, complete := sm.RetainedManifests()
 		if !complete {
@@ -374,12 +350,13 @@ func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFile
 	for _, file := range orphanFiles {
 		filePath := file.FilePath
 		future := lobCtx.gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			release, ok := lobCtx.gc.guardIndexGC(-1)
+			collectionID := lobCollectionID(lobCtx.gc.Option.Cli.RootPath(), filePath)
+			release, ok := lobCtx.gc.guardIndexGC(collectionID)
 			if !ok {
 				return struct{}{}, nil
 			}
 			defer release()
-			if !lobCtx.protection.CoversPins(-1) {
+			if lobCtx.gc.dataViewHasLaggingManifest(ctx, collectionID) {
 				return struct{}{}, nil
 			}
 			if sm := lobCtx.gc.Option.SnapshotMeta; sm != nil && !sm.ManifestGenerationMatches(lobCtx.snapshotGeneration) {
@@ -407,6 +384,23 @@ func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFile
 	logger.Info(ctx, "orphan LOB files removal completed",
 		mlog.Int32("removed", removed.Load()),
 		mlog.Int32("failed", failed.Load()))
+}
+
+// Unknown layouts require the cluster-wide guard.
+func lobCollectionID(root, file string) int64 {
+	rel, ok := strings.CutPrefix(file, path.Join(root, common.SegmentInsertLogPath)+"/")
+	parts := strings.SplitN(rel, "/", 4)
+	if !ok || len(parts) != 4 || parts[2] != "lobs" {
+		return -1
+	}
+	id, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || id < 0 {
+		return -1
+	}
+	if _, err := strconv.ParseInt(parts[1], 10, 64); err != nil {
+		return -1
+	}
+	return id
 }
 
 // isLOBFile checks if a file path is a LOB file
