@@ -1,17 +1,27 @@
 package dml
 
 import (
-	"math"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (it *InsertTask) reassignAutoIDForStableIdempotency(primaryFieldSchema *schemapb.FieldSchema, channelNames []vChan) error {
-	if len(channelNames) <= 1 || len(it.insertMsg.GetRowIDs()) == 0 {
+	it.vChannels = channelNames
+	return it.stabilizeAutoIDOffsets(primaryFieldSchema, channelNames, nil)
+}
+
+func (it *InsertTask) restabilizePendingAutoIDForSplitRetry(channelNames []vChan, pendingOffsets []int) error {
+	if !it.idempotencyEnabled || !it.excludeAutoIDPrimary || len(pendingOffsets) == 0 {
+		return nil
+	}
+	return it.stabilizeAutoIDOffsets(it.primaryFieldSchema, channelNames, pendingOffsets)
+}
+
+func (it *InsertTask) stabilizeAutoIDOffsets(primaryFieldSchema *schemapb.FieldSchema, channelNames []vChan, selectedOffsets []int) error {
+	if it.writeRoute.TargetCount(channelNames) <= 1 || len(it.insertMsg.GetRowIDs()) == 0 {
 		return nil
 	}
 	if it.idempotencyKey == "" {
@@ -21,21 +31,21 @@ func (it *InsertTask) reassignAutoIDForStableIdempotency(primaryFieldSchema *sch
 		return merr.WrapErrServiceInternalMsg("id allocator is required to stabilize auto id shard assignment")
 	}
 
-	// The routing base must stay exactly the channel list returned by the channel
-	// manager: PK routing is index-based (HashPK2Channels only uses len(channels),
-	// then channelNames[idx]), and delete / the delete leg of upsert hash against
-	// that same unpermuted list. Reordering it here would map a PK to a different
-	// vchannel than delete later picks for the very same PK.
-	it.vChannels = channelNames
 	clusterID := paramtable.Get().CommonCfg.ClusterID.GetAsUint64()
-	if err := reassignAutoIDByOffsetChannels(
+	changed, err := reassignAutoIDOffsetsByRoute(
 		it.insertMsg.RowIDs,
+		selectedOffsets,
 		primaryFieldSchema.GetDataType(),
+		it.writeRoute,
 		channelNames,
 		clusterID,
 		it.idAllocator.Alloc,
-	); err != nil {
+	)
+	if err != nil {
 		return err
+	}
+	if !changed && selectedOffsets != nil {
+		return nil
 	}
 
 	primaryFieldData, err := autoGenPrimaryFieldData(primaryFieldSchema, it.insertMsg.GetRowIDs())
@@ -70,112 +80,166 @@ func reassignAutoIDByOffsetChannels(
 	clusterID uint64,
 	allocFunc func(uint32) (int64, int64, error),
 ) error {
-	numChannels := len(channelNames)
-	if len(rowIDs) == 0 || numChannels <= 1 {
-		return nil
+	return reassignAutoIDByOffsetRoute(rowIDs, primaryDataType, nil, channelNames, clusterID, allocFunc)
+}
+
+func reassignAutoIDByOffsetRoute(
+	rowIDs []int64,
+	primaryDataType schemapb.DataType,
+	writeRoute *routing.WriteRoute,
+	channelNames []vChan,
+	clusterID uint64,
+	allocFunc func(uint32) (int64, int64, error),
+) error {
+	_, err := reassignAutoIDOffsetsByRoute(rowIDs, nil, primaryDataType, writeRoute, channelNames, clusterID, allocFunc)
+	return err
+}
+
+func reassignAutoIDOffsetsByRoute(
+	rowIDs []int64,
+	selectedOffsets []int,
+	primaryDataType schemapb.DataType,
+	writeRoute *routing.WriteRoute,
+	channelNames []vChan,
+	clusterID uint64,
+	allocFunc func(uint32) (int64, int64, error),
+) (bool, error) {
+	numTargets := writeRoute.TargetCount(channelNames)
+	if len(rowIDs) == 0 || numTargets <= 1 {
+		return false, nil
+	}
+	if selectedOffsets != nil && len(selectedOffsets) == 0 {
+		return false, nil
 	}
 	if allocFunc == nil {
-		return merr.WrapErrServiceInternalMsg("id allocator is nil")
+		return false, merr.WrapErrServiceInternalMsg("id allocator is nil")
 	}
 
-	// Retry stability comes from the offset bucketing alone: offset%numChannels is
-	// evaluated against the caller's channel order, which is the collection's stored
-	// vchannel list. That order must not be permuted here, otherwise the resulting
-	// PK->vchannel map diverges from the one delete uses; see
-	// reassignAutoIDForStableIdempotency.
-	required := make([]int, numChannels)
-	for offset := range rowIDs {
-		required[offset%numChannels]++
+	legacyLen := len(channelNames)
+	required := make([]int, numTargets)
+	var candidates []int64
+	if selectedOffsets == nil {
+		for offset := range rowIDs {
+			required[writeRoute.TargetForOffset(offset, legacyLen)]++
+		}
+		candidates = rowIDs
+	} else {
+		candidates = make([]int64, len(selectedOffsets))
+		for i, offset := range selectedOffsets {
+			required[writeRoute.TargetForOffset(offset, legacyLen)]++
+			candidates[i] = rowIDs[offset]
+		}
 	}
 
-	buckets := make([][]int64, numChannels)
-	if err := appendAutoIDCandidatesByChannels(buckets, rowIDs, primaryDataType, channelNames); err != nil {
-		return err
+	buckets := make([][]int64, numTargets)
+	candidateTargets, err := appendAutoIDCandidatesByRoute(buckets, candidates, primaryDataType, writeRoute, channelNames)
+	if err != nil {
+		return false, err
 	}
-	// Each round allocates ids and routes them to buckets by PK hash, which
-	// normally fills every short bucket within a couple of rounds. Bound the loop
-	// so a pathological hash distribution cannot spin forever and keep burning the
-	// global id space; fail loudly after a generous cap instead.
-	//
-	// COST (accepted by design): a candidate that hashes into an already-satisfied
-	// bucket is discarded, and each top-up round deliberately over-allocates
-	// (missing * numChannels) so that one round almost always suffices. Id
-	// amplification therefore grows with shard count and shrinks with batch size:
-	// ~1.01x for 100k rows over 4 shards, ~1.25x for 10k over 16, but ~21x for a
-	// 100-row insert over 64 shards, where the over-allocation dominates. Rounds
-	// stay at 1 in the common case, far below maxAutoIDStabilizeRounds. The id
-	// space is int64, so even the worst ratio is immaterial in absolute terms:
-	// 21x of a 100-row insert is ~2k ids. The alternatives do not work: deriving the
-	// shard from the row offset directly would break Delete/Upsert, whose
-	// index-based routing hashes the PK against the same channel list (the
-	// insert's row->shard assignment MUST equal hash(assignedPK)%%n), and
-	// deterministic PRNG-generated ids cannot guarantee global uniqueness. The
-	// id space is int64, so the burn is negligible; the extra RTT only applies
-	// to autoID inserts carrying an explicit idempotency key.
+	if selectedOffsets != nil {
+		alreadyAligned := true
+		for i, offset := range selectedOffsets {
+			if int(candidateTargets[i]) != writeRoute.TargetForOffset(offset, legacyLen) {
+				alreadyAligned = false
+				break
+			}
+		}
+		if alreadyAligned {
+			return false, nil
+		}
+	}
+
+	// Each round allocates fresh IDs scaled by the missing targets' residue weights
+	// and routes them into target buckets by PK hash. Bound the loop so a
+	// pathological hash distribution cannot spin forever.
 	const maxAutoIDStabilizeRounds = 256
+	shortByTarget := make([]int, numTargets)
 	for round := 0; ; round++ {
-		missing := missingAutoIDBucketCount(required, buckets)
+		missing := computeShortAutoIDTargets(required, buckets, shortByTarget)
 		if missing == 0 {
 			break
 		}
 		if round >= maxAutoIDStabilizeRounds {
-			return merr.WrapErrServiceInternalMsg("failed to stabilize idempotent autoID assignment: still short %d candidate(s) across %d channels after %d allocation rounds", missing, numChannels, maxAutoIDStabilizeRounds)
+			return false, merr.WrapErrServiceInternalMsg(
+				"failed to stabilize idempotent autoID assignment: still short %d candidate(s) across %d target shards after %d allocation rounds",
+				missing, numTargets, maxAutoIDStabilizeRounds,
+			)
 		}
-		allocCount := uint64(missing) * uint64(numChannels)
-		if allocCount < uint64(numChannels) {
-			allocCount = uint64(numChannels)
-		}
-		if allocCount > math.MaxUint32 {
-			allocCount = math.MaxUint32
-		}
-		begin, end, err := common.AllocAutoID(allocFunc, uint32(allocCount), clusterID)
+		allocCount := writeRoute.TopUpAllocationCount(shortByTarget)
+		begin, end, err := common.AllocAutoID(allocFunc, allocCount, clusterID)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if err := appendAutoIDRangeCandidates(buckets, begin, end, primaryDataType, channelNames); err != nil {
-			return err
+		if _, err := appendAutoIDRangeCandidates(buckets, begin, end, primaryDataType, writeRoute, channelNames); err != nil {
+			return false, err
 		}
 	}
 
-	cursor := make([]int, numChannels)
-	for offset := range rowIDs {
-		bucket := offset % numChannels
-		rowIDs[offset] = buckets[bucket][cursor[bucket]]
-		cursor[bucket]++
+	cursor := make([]int, numTargets)
+	changed := false
+	if selectedOffsets == nil {
+		for offset := range rowIDs {
+			target := writeRoute.TargetForOffset(offset, legacyLen)
+			next := buckets[target][cursor[target]]
+			cursor[target]++
+			if rowIDs[offset] != next {
+				rowIDs[offset] = next
+				changed = true
+			}
+		}
+	} else {
+		for _, offset := range selectedOffsets {
+			target := writeRoute.TargetForOffset(offset, legacyLen)
+			next := buckets[target][cursor[target]]
+			cursor[target]++
+			if rowIDs[offset] != next {
+				rowIDs[offset] = next
+				changed = true
+			}
+		}
 	}
-	return nil
+	return changed, nil
 }
 
-func appendAutoIDRangeCandidates(buckets [][]int64, begin, end int64, primaryDataType schemapb.DataType, channelNames []vChan) error {
+func appendAutoIDRangeCandidates(buckets [][]int64, begin, end int64, primaryDataType schemapb.DataType, writeRoute *routing.WriteRoute, channelNames []vChan) ([]uint32, error) {
 	rowIDs := make([]int64, 0, end-begin)
 	for id := begin; id < end; id++ {
 		rowIDs = append(rowIDs, id)
 	}
-	return appendAutoIDCandidatesByChannels(buckets, rowIDs, primaryDataType, channelNames)
+	return appendAutoIDCandidatesByRoute(buckets, rowIDs, primaryDataType, writeRoute, channelNames)
 }
 
 func appendAutoIDCandidatesByChannels(buckets [][]int64, rowIDs []int64, primaryDataType schemapb.DataType, channelNames []vChan) error {
-	ids, err := autoIDCandidatesToPrimaryIDs(rowIDs, primaryDataType)
-	if err != nil {
-		return err
-	}
-	hashes, err := typeutil.HashPK2Channels(ids, channelNames)
-	if err != nil {
-		return err
-	}
-	for channel, selected := range groupRowsByChannel(hashes, len(channelNames)) {
-		for _, row := range selected {
-			buckets[channel] = append(buckets[channel], rowIDs[row])
-		}
-	}
-	return nil
+	_, err := appendAutoIDCandidatesByRoute(buckets, rowIDs, primaryDataType, nil, channelNames)
+	return err
 }
 
-func missingAutoIDBucketCount(required []int, buckets [][]int64) int {
+func appendAutoIDCandidatesByRoute(buckets [][]int64, rowIDs []int64, primaryDataType schemapb.DataType, writeRoute *routing.WriteRoute, channelNames []vChan) ([]uint32, error) {
+	ids, err := autoIDCandidatesToPrimaryIDs(rowIDs, primaryDataType)
+	if err != nil {
+		return nil, err
+	}
+	hashes, err := writeRoute.HashIndexes(ids, channelNames)
+	if err != nil {
+		return nil, err
+	}
+	for bucket, selected := range groupRowsByChannel(hashes, len(buckets)) {
+		for _, row := range selected {
+			buckets[bucket] = append(buckets[bucket], rowIDs[row])
+		}
+	}
+	return hashes, nil
+}
+
+func computeShortAutoIDTargets(required []int, buckets [][]int64, shortByTarget []int) int {
 	missing := 0
-	for bucket, count := range required {
-		if count > len(buckets[bucket]) {
-			missing += count - len(buckets[bucket])
+	for target, count := range required {
+		short := count - len(buckets[target])
+		if short > 0 {
+			shortByTarget[target] = short
+			missing += short
+		} else {
+			shortByTarget[target] = 0
 		}
 	}
 	return missing
