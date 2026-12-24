@@ -22,7 +22,8 @@
 #include <vector>
 
 #include "common/Types.h"
-#include "index/scalar/sort/SortedIndexReader.h"
+#include "index/scalar/sort/IndexStructure.h"
+#include "index/scalar/sort/SortedStringPostingList.h"
 #include "storage/artifact/Artifact.h"
 #include "storage/artifact/FileSink.h"
 
@@ -38,9 +39,11 @@ struct SortedStringPackedPlan {
 
 // Computes the packed sorted-string payload size and the format version to
 // persist: sort_format::kStringWrappedVersion iff a stored offset wraps.
-// Throws Unsupported if the layout exceeds a packed-format limit.
+// Takes the byte length of each value and the row count of each posting.
+// Throws Unsupported if a value or posting exceeds a packed-format limit.
 SortedStringPackedPlan
-PlanSortedStringPayload(const SortedStringLayout& layout);
+PlanSortedStringPayload(const std::vector<size_t>& value_sizes,
+                        const std::vector<size_t>& posting_sizes);
 
 struct BlockPolicy {
     bool by_rows;
@@ -119,7 +122,8 @@ class SortedStringIndexArtifact final : public SortedArtifact {
     void
     SerializeImpl(Output& sink) const;
 
-    std::shared_ptr<const SortedStringLayout> layout_;
+    std::vector<std::string> unique_values_;
+    std::vector<SortedStringPostingList> posting_lists_;
     TargetBitmap valid_bitset_;
     std::vector<int32_t> idx_to_offsets_;
     size_t total_num_rows_{0};

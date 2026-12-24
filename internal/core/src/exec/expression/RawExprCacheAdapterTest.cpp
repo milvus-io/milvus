@@ -1107,16 +1107,13 @@ TEST_F(RawExprCacheAdapterTest, ScalarPrefetchLoadsStorageBeforeEvaluation) {
     using Storage = index::SortedIndexStorage<std::string_view>;
     auto load = [&](OpContext*) -> folly::coro::Task<std::unique_ptr<Storage>> {
         ++load_count;
-        auto offsets = std::make_shared<const std::vector<int32_t>>(
-            std::initializer_list<int32_t>{0, 1, 0});
+        auto built = index::SortedLayout<std::string_view>::Build(
+            {"apple", "banana"}, {{0, 2}, {1}}, 3, {});
         Storage::OpenArgs args;
-        args.state.valid_bitset = std::make_shared<TargetBitmap>(3, true);
-        args.state.idx_to_offsets = offsets->data();
-        args.state.idx_to_offsets_size = offsets->size();
-        args.state.idx_to_offsets_owner = std::move(offsets);
+        args.state.valid_bitset =
+            std::make_shared<TargetBitmap>(std::move(built.validity));
         args.state.total_num_rows = 3;
-        args.storage.layout = index::SortedStringLayout::FromHeap(
-            {"apple", "banana"}, {{0, 2}, {1}}, 3);
+        args.storage.layout = std::move(built.layout);
         co_return std::make_unique<Storage>(std::move(args));
     };
     index::IndexCacheConfig cache{

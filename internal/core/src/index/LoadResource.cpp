@@ -31,6 +31,7 @@
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
+#include "index/scalar/sort/SortedLayout.h"
 #include "index/scalar/spatial/RTreeIndexReader.h"
 #include "index/scalar/spatial/RTreeSerialization.h"
 #include <boost/geometry/index/detail/rtree/utilities/view.hpp>
@@ -199,17 +200,47 @@ BitmapMmapFrozenBufferBytes(int64_t num_rows, uint64_t index_size_in_bytes) {
                          uint64_t{2 * kBitmapFrozenBatchBytes});
 }
 
+// Sorted indexes convert index_data into a load-time layout while it
+// downloads. Coordinates bound the rows of every posting: array and JSON
+// fields index elements, not rows, so their count is bounded by the smallest
+// stored pair (int8 value, int32 row: 8 B).
 uint64_t
-SortLegacyAuxBytes(int64_t num_rows) {
-    if (num_rows <= 0) {
-        return 0;
+SortCoordinates(DataType field_type,
+                uint64_t index_size_in_bytes,
+                int64_t num_rows) {
+    auto coordinates = static_cast<uint64_t>(std::max<int64_t>(0, num_rows));
+    if (field_type == DataType::ARRAY || field_type == DataType::JSON) {
+        coordinates = std::max(coordinates, index_size_in_bytes / uint64_t{8});
     }
-    auto rows = static_cast<uint64_t>(num_rows);
-    if (rows > (std::numeric_limits<uint64_t>::max() - BitsetBytes(num_rows)) /
-                   sizeof(int32_t)) {
-        return std::numeric_limits<uint64_t>::max();
-    }
-    return rows * sizeof(int32_t) + BitsetBytes(num_rows);
+    return coordinates;
+}
+
+// Bounds the layout, from the bound its builder guarantees. String keys
+// take at most the payload size.
+uint64_t
+SortLayoutBytes(DataType field_type,
+                uint64_t index_size_in_bytes,
+                int64_t num_rows) {
+    const auto coordinates =
+        SortCoordinates(field_type, index_size_in_bytes, num_rows);
+    return index::SortedLayoutBytesBound(
+        coordinates,
+        coordinates,
+        IsStringDataType(field_type) ? index_size_in_bytes : 0);
+}
+
+// Bounds what the conversion gathers on the heap before the layout exists:
+// keys and their offsets, within the payload size, and a 4-byte row id per
+// stored value.
+uint64_t
+SortBuildBytes(DataType field_type,
+               uint64_t index_size_in_bytes,
+               int64_t num_rows) {
+    return SaturatingAdd(
+        index_size_in_bytes,
+        SaturatingMultiply(
+            SortCoordinates(field_type, index_size_in_bytes, num_rows),
+            uint64_t{4}));
 }
 
 uint64_t
@@ -317,25 +348,34 @@ ScalarIndexLoadResourceWithOverhead(
     request.has_raw_data = false;
 
     if (index_type == milvus::index::ASCENDING_SORT) {
-        // Old V3 sort files do not have idx_to_offsets and valid_bitset
-        // entries, so LoadEntries rebuilds them into heap memory.
-        auto legacy_aux_bytes = SortLegacyAuxBytes(num_rows);
+        // index_data streams into a converter that gathers keys and rows on
+        // the heap, then writes the layout once: to the heap, or to a mapped
+        // local file. Only validity stays on the heap for mmap loads,
+        // persisted and derived copies side by side while they are checked.
+        // Validity covers coordinates, which are elements for nested
+        // arrays.
+        const auto layout_bytes =
+            SortLayoutBytes(field_type, index_size_in_bytes, num_rows);
+        const auto build_bytes =
+            SortBuildBytes(field_type, index_size_in_bytes, num_rows);
+        const auto validity_bytes = AlignUp(
+            (SortCoordinates(field_type, index_size_in_bytes, num_rows) + 7) /
+                8,
+            sizeof(uint64_t));
+        const auto transient_bytes = SaturatingAdd(
+            SaturatingAdd(validity_bytes, build_bytes), stream_memory_overhead);
         if (mmap_enable) {
-            // V3 streaming: chunks streamed to disk + mmap. The index data is
-            // not heap-resident, but legacy metadata may be heap-resident.
-            auto resident_bytes = legacy_aux_bytes;
-            request.final_memory_cost = resident_bytes;
-            request.final_disk_cost = index_size_in_bytes;
+            request.final_memory_cost = validity_bytes;
+            request.final_disk_cost = layout_bytes;
             request.max_memory_cost =
-                SaturatingAdd(resident_bytes, stream_memory_overhead);
-            request.max_disk_cost = index_size_in_bytes;
+                SaturatingAdd(validity_bytes, transient_bytes);
+            request.max_disk_cost = layout_bytes;
         } else {
-            // V3 streaming: pre-allocate target, stream into it
             request.final_memory_cost =
-                SaturatingAdd(index_size_in_bytes, legacy_aux_bytes);
+                SaturatingAdd(layout_bytes, validity_bytes);
             request.final_disk_cost = 0;
-            request.max_memory_cost = SaturatingAdd(request.final_memory_cost,
-                                                    stream_memory_overhead);
+            request.max_memory_cost =
+                SaturatingAdd(request.final_memory_cost, transient_bytes);
             request.max_disk_cost = 0;
         }
         request.has_raw_data = true;
@@ -565,13 +605,6 @@ ScalarIndexLoadResource(DataType field_type,
                                                        mmap_enable,
                                                        num_rows,
                                                        stream_memory_overhead);
-    if (scalar_version < 3 && index_type == milvus::index::ASCENDING_SORT) {
-        // V1/V2 numeric sorted heap loads stage index_data on local disk
-        // before decoding it. Numeric and string values are not distinguished
-        // here, so string sorts reserve the same disk.
-        request.max_disk_cost =
-            std::max(request.max_disk_cost, index_size_in_bytes);
-    }
     return request;
 }
 
@@ -879,10 +912,13 @@ PackedScalarIndexLoadResource(
                              type == RTREE_INDEX_TYPE;
     const bool worker_writes = type != BITMAP_INDEX_TYPE;
     const bool bounded_load = use_async_load || worker_writes;
+    // Sorted loads stream index_data into a consumer, which keeps each slice
+    // in a buffer as file writes do.
     const bool may_write_files =
         (!use_async_load && worker_writes) ||
-        (use_async_load && (mmap_enable || file_stream || type == MARISA_TRIE ||
-                            type == MARISA_TRIE_UPPER));
+        (use_async_load &&
+         (mmap_enable || file_stream || type == MARISA_TRIE ||
+          type == MARISA_TRIE_UPPER || type == ASCENDING_SORT));
     EntryStreamLoadInfo legacy_stream;
     PackedReadEstimate reads;
     for (const auto& entry : directory.Entries()) {

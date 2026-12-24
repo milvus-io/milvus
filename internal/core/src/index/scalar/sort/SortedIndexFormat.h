@@ -126,7 +126,7 @@ inline constexpr std::string_view kIdxToOffsetsExact = "idx_to_offsets_exact";
 inline constexpr std::string_view kVersion = "version";
 
 // Version 1 and 2 share one byte layout. String and posting offsets are stored
-// modulo 2^32 (see SortedStringOffsetTable). Version 2 is written only when at
+// modulo 2^32 (see SortedStringStream). Version 2 is written only when at
 // least one stored offset wrapped, so readers that predate wrapped offsets
 // reject the payload instead of misreading it. Old writers produced wrapped
 // offsets under version 1, so readers treat both versions the same way.

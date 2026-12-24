@@ -108,6 +108,10 @@ const int64_t DEFAULT_CHUNK_MANAGER_REQUEST_TIMEOUT_MS = 10000;
 
 const int64_t DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND = 500;
 
+// Sorted indexes keep one bitset per value up to this many distinct values
+// when loaded, and posting lists above it.
+const int64_t SORT_BITSET_MODE_MAX_VALUES = 128;
+
 const int64_t DEFAULT_HYBRID_INDEX_BITMAP_CARDINALITY_LIMIT = 100;
 
 const size_t MARISA_NULL_KEY_ID = -1;

@@ -32,9 +32,12 @@
 #include <benchmark/benchmark.h>
 #include <fmt/format.h>
 
+#include "common/Consts.h"
 #include "common/Types.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/scalar/sort/SortedIndexReader.h"
+#include "index/scalar/sort/SortedLayout.h"
+#include "index/scalar/sort/SortedLayoutStream.h"
 
 namespace milvus::index {
 namespace {
@@ -79,38 +82,24 @@ MakeReader(typename SortedIndexStorage<T>::OpenArgs args) {
     return std::make_unique<SortedIndexReader<T>>(std::move(args));
 }
 
-void
-SetState(sorted_reader_detail::SortedReaderState& state,
-         std::vector<int32_t> offsets) {
-    auto owner = std::make_shared<std::vector<int32_t>>(std::move(offsets));
-    state.valid_bitset = std::make_shared<TargetBitmap>(kRows, true);
-    state.idx_to_offsets = owner->data();
-    state.idx_to_offsets_size = owner->size();
-    state.idx_to_offsets_heap_bytes = owner->capacity() * sizeof(int32_t);
-    state.idx_to_offsets_owner = std::move(owner);
-    state.total_num_rows = kRows;
-}
-
-// Heap numeric layout, as loaded without mmap.
+// Heap numeric layout, built from sorted pairs as the loader does without
+// mmap.
 Reader<int64_t>
 MakeInt64Reader(const std::vector<int64_t>& values) {
-    auto data = std::make_shared<std::vector<IndexStructure<int64_t>>>();
-    data->reserve(values.size());
+    std::vector<IndexStructure<int64_t>> pairs;
+    pairs.reserve(values.size());
     for (size_t row = 0; row < values.size(); ++row) {
-        data->emplace_back(values[row], static_cast<int32_t>(row));
+        pairs.emplace_back(values[row], static_cast<int32_t>(row));
     }
-    std::stable_sort(data->begin(), data->end());
-    std::vector<int32_t> offsets(values.size(), -1);
-    for (size_t i = 0; i < data->size(); ++i) {
-        offsets[static_cast<size_t>((*data)[i].idx_)] = static_cast<int32_t>(i);
-    }
+    std::stable_sort(pairs.begin(), pairs.end());
+    SortedLayout<int64_t>::BuildOptions options;
+    auto built = SortedLayout<int64_t>::Build(
+        pairs.data(), pairs.size(), kRows, options);
     SortedIndexStorage<int64_t>::OpenArgs args;
-    SetState(args.state, std::move(offsets));
-    args.storage.data = data->data();
-    args.storage.size = data->size();
-    args.storage.data_heap_bytes =
-        data->capacity() * sizeof(IndexStructure<int64_t>);
-    args.storage.data_owner = std::move(data);
+    args.state.valid_bitset =
+        std::make_shared<TargetBitmap>(std::move(built.validity));
+    args.state.total_num_rows = kRows;
+    args.storage.layout = std::move(built.layout);
     return MakeReader<int64_t>(std::move(args));
 }
 
@@ -123,7 +112,7 @@ Append(std::vector<uint8_t>& out, const U& value) {
 }
 
 // The packed string payload the loader reads (SerializeStrings in
-// SortedIndexArtifact.cpp); ParsePacked validates it on load.
+// SortedIndexArtifact.cpp).
 std::vector<uint8_t>
 PackStrings(const std::vector<std::string>& values,
             const std::vector<std::vector<uint32_t>>& postings) {
@@ -157,7 +146,8 @@ PackStrings(const std::vector<std::string>& values,
     return out;
 }
 
-// Packed heap string layout, as loaded without mmap.
+// Heap string layout, converted from the packed payload as the loader does
+// without mmap.
 Reader<std::string_view>
 MakeVarcharReader(const std::vector<int64_t>& values) {
     std::vector<std::pair<int64_t, uint32_t>> sorted;
@@ -176,11 +166,15 @@ MakeVarcharReader(const std::vector<int64_t>& values) {
         }
         postings.back().push_back(row);
     }
-    auto layout =
-        SortedStringLayout::FromPackedHeap(PackStrings(unique, postings));
+    const auto payload = PackStrings(unique, postings);
+    SortedStringStream stream(kRows, {}, payload.size());
+    stream.Consume(payload.data(), payload.size());
+    auto built = stream.Finish();
     SortedIndexStorage<std::string_view>::OpenArgs args;
-    SetState(args.state, layout->BuildOffsets(kRows));
-    args.storage.layout = std::move(layout);
+    args.state.valid_bitset =
+        std::make_shared<TargetBitmap>(std::move(built.validity));
+    args.state.total_num_rows = kRows;
+    args.storage.layout = std::move(built.layout);
     return MakeReader<std::string_view>(std::move(args));
 }
 

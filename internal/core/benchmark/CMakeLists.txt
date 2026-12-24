@@ -90,3 +90,19 @@ if (LINUX)
     target_link_options(sorted_range_benchmark PRIVATE "LINKER:--allow-multiple-definition")
 endif ()
 install(TARGETS sorted_range_benchmark DESTINATION benchmark)
+
+# STL_SORT against BITMAP on the same int64 column: filters, gather and the
+# load-time layout conversion. main() refuses to run unless built with NDEBUG.
+add_executable(sorted_bitmap_benchmark SortedBitmapBenchmark.cpp)
+target_include_directories(sorted_bitmap_benchmark PRIVATE
+    ${CMAKE_HOME_DIRECTORY}/src
+    ${CMAKE_HOME_DIRECTORY}/src/thirdparty
+    ${KNOWHERE_INCLUDE_DIR}
+    ${MILVUS_STORAGE_INCLUDE_DIR}
+    ${MILVUS_COMMON_INCLUDE_DIR})
+target_link_libraries(sorted_bitmap_benchmark PRIVATE milvus_core milvus_conan_deps benchmark::benchmark)
+if (LINUX)
+    # Same XXH symbol collision as the unit-test binaries, see unittest/CMakeLists.txt.
+    target_link_options(sorted_bitmap_benchmark PRIVATE "LINKER:--allow-multiple-definition")
+endif ()
+install(TARGETS sorted_bitmap_benchmark DESTINATION benchmark)

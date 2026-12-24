@@ -207,9 +207,10 @@ WriteTargetAsync(const EntryTarget& target,
             },
             priority);
     } else {
-        std::memcpy(std::get<MemoryEntryTarget>(target).data + offset,
-                    bytes.data(),
-                    bytes.size());
+        const auto* memory = std::get_if<MemoryEntryTarget>(&target);
+        AssertInfo(memory != nullptr,
+                   "Legacy index files do not stream into consumers");
+        std::memcpy(memory->data + offset, bytes.data(), bytes.size());
     }
 }
 

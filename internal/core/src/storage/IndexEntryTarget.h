@@ -103,7 +103,28 @@ struct FileEntryTarget {
     size_t bytes;
 };
 
-using EntryTarget = std::variant<MemoryEntryTarget, FileEntryTarget>;
+// Receives an entry's plaintext in entry order, one piece at a time, on the
+// loading worker. Calls never overlap; a piece is valid only during its call.
+// CRC is verified as pieces arrive, so a consumer may see data of an entry
+// whose later piece fails; the load then fails and discards the consumer.
+class EntryStreamConsumer {
+ public:
+    virtual ~EntryStreamConsumer() = default;
+
+    virtual void
+    Consume(const uint8_t* data, size_t bytes) = 0;
+};
+
+// Streams an entry into a consumer instead of materializing it, so index
+// code can convert it while it downloads.
+struct StreamEntryTarget {
+    std::shared_ptr<EntryStreamConsumer> consumer;
+    // Entry size the plan expects.
+    size_t bytes;
+};
+
+using EntryTarget =
+    std::variant<MemoryEntryTarget, FileEntryTarget, StreamEntryTarget>;
 
 inline size_t
 EntryTargetSize(const EntryTarget& target) {

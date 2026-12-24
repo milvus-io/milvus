@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <vector>
 
 #include "folly/coro/BlockingWait.h"
@@ -33,16 +35,21 @@
 
 namespace milvus::index {
 
-// Key cells own an ordered value slice with global postings. Forward cells
-// own a disjoint slice of the row -> ordinal map and its validity bits.
+// Forward cells own a disjoint slice of the row -> entry map and its
+// validity bits, as persisted.
+struct SortedForwardState {
+    std::shared_ptr<const TargetBitmap> valid_bitset;
+    const int32_t* idx_to_offsets{nullptr};
+    std::shared_ptr<const void> idx_to_offsets_owner;
+    size_t idx_to_offsets_heap_bytes{0};
+    size_t idx_to_offsets_file_bytes{0};
+};
+
+// Key cells own an ordered value slice with global postings, converted at
+// load into a SortedLayout (see SortedKeyBlock). Forward cells own
+// `state`.
 template <typename T>
 struct SortedBlockStorage {
-    explicit SortedBlockStorage(typename SortedIndexStorage<T>::OpenArgs args)
-        : state(std::move(args.state)) {
-        if (!state.valid_bitset) {
-            values.emplace(std::move(args.storage));
-        }
-    }
     cachinglayer::ResourceUsage
     CellByteSize() const {
         const int64_t sidecar =
@@ -56,8 +63,8 @@ struct SortedBlockStorage {
                     sidecar,
                 static_cast<int64_t>(state.idx_to_offsets_file_bytes)};
     }
-    sorted_reader_detail::SortedReaderState state;
-    std::optional<sorted_reader_detail::SortedStorageView<T>> values;
+    SortedForwardState state;
+    std::optional<sorted_reader_detail::SortedKeyBlock<T>> values;
     std::shared_ptr<const TargetBitmap> json_exists;
 };
 

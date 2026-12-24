@@ -35,7 +35,9 @@
 #include <vector>
 
 #include "folly/OperationCancelled.h"
+#include "folly/ScopeGuard.h"
 #include "folly/coro/AsyncScope.h"
+#include "folly/coro/Baton.h"
 #include "folly/coro/Task.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/LoadScheduling.h"
@@ -237,7 +239,7 @@ struct Slice {
 
 // Slice layout is derived once from the directory, never supplied by index code.
 std::vector<Slice>
-BuildSlices(const EntryMeta& entry, bool file_target) {
+BuildSlices(const EntryMeta& entry, const EntryTarget& target) {
     std::vector<Slice> slices;
     if (const auto* encrypted =
             std::get_if<EncryptedEntrySource>(&entry.source)) {
@@ -266,13 +268,20 @@ BuildSlices(const EntryMeta& entry, bool file_target) {
             offset += bytes;
         }
     }
-    if (file_target) {
+    if (std::holds_alternative<FileEntryTarget>(target)) {
         for (auto& slice : slices) {
             // File reads retain a destination buffer through the local write.
             // Include possible direct-I/O tail padding in the temporary bound.
             slice.admission_bytes = SaturatingAdd(
                 slice.admission_bytes,
                 SaturatingAdd(slice.bytes, 2 * FileWriter::ALIGNMENT_MASK));
+        }
+    } else if (std::holds_alternative<StreamEntryTarget>(target)) {
+        for (auto& slice : slices) {
+            // Stream reads retain a buffer until the slice's turn to be
+            // consumed has come and gone.
+            slice.admission_bytes =
+                SaturatingAdd(slice.admission_bytes, slice.bytes);
         }
     }
     return slices;
@@ -282,10 +291,14 @@ struct EntryState {
     EntryState(const EntryLoadPlan& entry_plan, const EntryMeta& source)
         : plan(entry_plan),
           source(source),
-          slices(BuildSlices(
-              source, std::holds_alternative<FileEntryTarget>(plan.target))),
+          slices(BuildSlices(source, plan.target)),
           slice_crcs(slices.size()),
           remaining_slices(slices.size()) {
+        if (std::holds_alternative<StreamEntryTarget>(plan.target) &&
+            !slices.empty()) {
+            turns = std::make_unique<folly::coro::Baton[]>(slices.size());
+            turns[0].post();
+        }
     }
 
     const EntryLoadPlan& plan;
@@ -295,6 +308,10 @@ struct EntryState {
     std::vector<RangeCrc> slice_crcs;
     std::atomic<size_t> remaining_slices;
     std::atomic<bool> failed{false};
+    // Stream targets only: slice i may consume once turns[i] is posted, and
+    // posts turns[i + 1] when done, whether or not it succeeded. Slices of
+    // one entry are issued in order, so every awaited turn is posted.
+    std::unique_ptr<folly::coro::Baton[]> turns;
 };
 
 void
@@ -343,6 +360,11 @@ ValidatePlan(const IndexEntryDirectory& directory,
                      begin,
                      begin + directory_entry.plaintext_size});
             }
+        } else if (const auto* stream =
+                       std::get_if<StreamEntryTarget>(&entry.target)) {
+            AssertInfo(stream->consumer != nullptr,
+                       "Stream Entry '{}' consumer is null",
+                       entry.name);
         } else {
             const auto& mmap = std::get<FileEntryTarget>(entry.target);
             AssertInfo(mmap.staging != nullptr,
@@ -613,6 +635,10 @@ TryReadContiguous(
                 std::get_if<MemoryEntryTarget>(&piece.plan->target);
             memory && size) {
             std::memcpy(memory->data, data, size);
+        } else if (const auto* stream =
+                       std::get_if<StreamEntryTarget>(&piece.plan->target)) {
+            // Each piece is a whole entry, checked above.
+            stream->consumer->Consume(data, size);
         }
     }
     if (largest_file) {
@@ -717,12 +743,23 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
                           std::shared_ptr<FailureState> failure_state)
         -> folly::coro::Task<void> {
         bool decremented = false;
+        auto* stream = std::get_if<StreamEntryTarget>(&state->plan.target);
+        // Hand the stream to the next slice however this one ends; after a
+        // failure, recorded before this runs, it skips consuming.
+        auto pass_turn = folly::makeGuard([&] {
+            if (stream != nullptr && slice_index + 1 < state->slices.size()) {
+                state->turns[slice_index + 1].post();
+            }
+        });
         try {
             const auto& slice = state->slices[slice_index];
             std::vector<uint8_t> buffer;
             std::span<uint8_t> target;
             auto* file = std::get_if<FileEntryTarget>(&state->plan.target);
-            if (file != nullptr) {
+            if (stream != nullptr) {
+                buffer.resize(slice.bytes);
+                target = {buffer.data(), slice.bytes};
+            } else if (file != nullptr) {
                 // Padding belongs to this entry's reserved target region. Never
                 // extend a write into the next entry, even on buffered I/O.
                 auto write_bytes = slice.bytes;
@@ -766,6 +803,12 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
                                                buffer.size());
                     },
                     priority);
+            }
+            if (stream != nullptr) {
+                co_await state->turns[slice_index];
+                if (!state->failed.load(std::memory_order_acquire)) {
+                    stream->consumer->Consume(buffer.data(), buffer.size());
+                }
             }
 
             auto remaining =
