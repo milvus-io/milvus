@@ -18,6 +18,7 @@ package querycoordv2
 
 import (
 	"context"
+	"slices"
 
 	"go.uber.org/zap"
 
@@ -25,20 +26,42 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
 
 func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx context.Context, req *querypb.LoadPartitionsRequest) error {
-	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
+	broadcaster, coll, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
 
-	// double check if the collection is already dropped
-	coll, err := s.broker.DescribeCollection(ctx, req.GetCollectionID())
+	// double check if all requested partitions still exist under the collection broadcast lock
+	partitionIDs, err := s.broker.GetPartitions(ctx, coll.CollectionID)
 	if err != nil {
 		return err
+	}
+	reqPartitionIDs := req.GetPartitionIDs()
+	if len(reqPartitionIDs) == 1 {
+		if !slices.Contains(partitionIDs, reqPartitionIDs[0]) {
+			return merr.WrapErrPartitionNotFound(reqPartitionIDs[0])
+		}
+	} else if len(reqPartitionIDs) > 1 {
+		missing := typeutil.NewUniqueSet(reqPartitionIDs...)
+		for _, partitionID := range partitionIDs {
+			missing.Remove(partitionID)
+			if missing.Len() == 0 {
+				break
+			}
+		}
+		if missing.Len() > 0 {
+			for _, partitionID := range reqPartitionIDs {
+				if missing.Contain(partitionID) {
+					return merr.WrapErrPartitionNotFound(partitionID)
+				}
+			}
+		}
 	}
 
 	replicaNumber, resourceGroups, userSpecifiedReplicaMode, err := s.getLoadReplicaConfigForRequest(
