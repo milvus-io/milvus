@@ -20,10 +20,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/tests/integration/cmek/inspector"
 )
 
@@ -42,6 +45,23 @@ func TestSelectFlushSegmentsDoesNotSubstituteCompactionChildren(t *testing.T) {
 	require.Empty(t, selectFlushSegments([]int64{11}, []*datapb.SegmentInfo{child}))
 	require.Empty(t, selectFlushSegments([]int64{11, 12}, []*datapb.SegmentInfo{original, child}))
 	require.Equal(t, []*datapb.SegmentInfo{original, second}, selectFlushSegments([]int64{11, 12}, []*datapb.SegmentInfo{original, second, child}))
+}
+
+func TestParquetReadSnapshotWALWriters(t *testing.T) {
+	sessions := &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{
+		{Value: []byte(`{"ServerID":1,"Address":"sn1","WALReplicas":[{"pchannel":"p","wal_replica_id":11,"writer_term":7},{"pchannel":"ro","wal_replica_id":12}]}`)},
+		{Value: []byte(`{"ServerID":2,"Address":"sn2","WALReplicas":[{"pchannel":"p","wal_replica_id":21,"writer_term":6}]}`)},
+		{Value: []byte(`{"ServerID":3,"Stopping":true,"WALReplicas":[{"pchannel":"p","wal_replica_id":31,"writer_term":8}]}`)},
+	}}
+	writers := snapshotWALWriters(t, sessions)
+	require.Nil(t, writers["ro"].Session)
+	require.NotNil(t, writers["p"].Session)
+	route := writers["p"].Assignment()
+	require.Equal(t, types.StreamingNodeInfo{ServerID: 1, Address: "sn1"}, route.Node)
+	require.Equal(t, types.PChannelInfo{Name: "p", Term: 7, WALReplicaID: 11, AccessMode: types.AccessModeRW}, route.Channel)
+
+	sessions.Kvs = append(sessions.Kvs, &mvccpb.KeyValue{Value: []byte(`{"ServerID":4,"WALReplicas":[{"pchannel":"p","wal_replica_id":41,"writer_term":7}]}`)})
+	require.Nil(t, snapshotWALWriters(t, sessions)["p"].Session, "ambiguous writers cannot serve the snapshot")
 }
 
 func TestParquetReadSnapshotRequiresPhysicalAndServingIdentity(t *testing.T) {

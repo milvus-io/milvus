@@ -21,21 +21,38 @@ package cmek
 import (
 	"context"
 	"encoding/json"
+	"path"
 	"sort"
+	"testing"
 
+	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/tests/integration/cluster/process"
 )
+
+func snapshotWALWriters(t *testing.T, sessions *clientv3.GetResponse) discoverer.WALWriters {
+	t.Helper()
+	writers := make(discoverer.WALWriters)
+	for _, kv := range sessions.Kvs {
+		var node sessionutil.SessionRaw
+		require.NoError(t, json.Unmarshal(kv.Value, &node))
+		if !node.Stopping {
+			writers.Observe(&node)
+		}
+	}
+	return writers
+}
 
 // Keep physical QN metrics separate from durable QV requirements and live SN serving.
 func (s *RawDataSuite) parquetReadSnapshot(ctx context.Context, collectionID int64) v3ReadSnapshot {
@@ -56,22 +73,21 @@ func (s *RawDataSuite) parquetReadSnapshot(ctx context.Context, collectionID int
 		}
 	}
 	distribution := s.GetQueryViewDistribution(ctx, collectionID)
-	assignments := make(map[string]*streamingpb.PChannelMeta)
-	for _, assignment := range ReadPropagationRecords(ctx, s, "streamingcoord-meta/pchannel", func() *streamingpb.PChannelMeta { return &streamingpb.PChannelMeta{} }) {
-		assignments[assignment.GetChannel().GetName()] = assignment
-	}
+	prefix := path.Join(s.Cluster.RootPath(), "meta", "session", "streamingnode-")
+	sessions, err := s.Cluster.EtcdCli.Get(ctx, prefix, clientv3.WithPrefix())
+	s.Require().NoError(err)
+	writers := snapshotWALWriters(s.T(), sessions)
 	for _, view := range distribution.UpViews {
 		id := qviews.ShardID{VChannel: view.GetMeta().GetVchannel(), ReplicaID: view.GetMeta().GetReplicaId()}
-		assignment := assignments[funcutil.ToPhysicalChannel(id.VChannel)]
-		if assignment.GetState() != streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED {
+		writer := writers[funcutil.ToPhysicalChannel(id.VChannel)]
+		if writer.Session == nil {
 			snapshot.Unserviceable = true
 			continue
 		}
-		conn, err := process.DailGRPClient(ctx, assignment.GetNode().GetAddress(), s.Cluster.RootPath(), assignment.GetNode().GetServerId())
+		assignment := writer.Assignment()
+		conn, err := process.DailGRPClient(ctx, assignment.Node.Address, s.Cluster.RootPath(), assignment.Node.ServerID)
 		s.Require().NoError(err)
-		rpcctx := handler.EncodeQueryViewPChannelToOutgoingContext(ctx, types.PChannelInfo{
-			Name: assignment.GetChannel().GetName(), Term: assignment.GetChannel().GetTerm(), AccessMode: types.AccessModeRW,
-		})
+		rpcctx := handler.EncodeQueryViewPChannelToOutgoingContext(ctx, assignment.Channel)
 		response, err := viewpb.NewQueryPlanServiceClient(conn).GetQueryPlan(rpcctx, &viewpb.GetQueryPlanRequest{
 			CollectionId: collectionID, ShardId: id.IntoProto(),
 			Mvcc:    &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
