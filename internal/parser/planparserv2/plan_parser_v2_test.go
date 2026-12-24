@@ -1653,6 +1653,57 @@ func TestExpr_castValue(t *testing.T) {
 	assert.NotNil(t, expr.GetBinaryArithOpEvalRangeExpr().GetValue().GetFloatVal())
 }
 
+// Call the operator directly so parser recovery cannot hide a divide-by-zero panic.
+func TestDivideArrayOperands(t *testing.T) {
+	empty := &planpb.GenericValue{Val: &planpb.GenericValue_ArrayVal{ArrayVal: &planpb.Array{}}}
+	array := &planpb.GenericValue{Val: &planpb.GenericValue_ArrayVal{ArrayVal: &planpb.Array{
+		Array: []*planpb.GenericValue{NewInt(1)}, ElementType: schemapb.DataType_Int64, SameType: true,
+	}}}
+	for _, tc := range []struct {
+		name string
+		a, b *planpb.GenericValue
+	}{
+		{"0 / []", NewInt(0), empty},
+		{"1 / [1]", NewInt(1), array},
+		{"1.5 / []", NewFloat(1.5), empty},
+		{"1.5 / [1]", NewFloat(1.5), array},
+		{"[] / 1", empty, NewInt(1)},
+		{"[1] / 1", array, NewInt(1)},
+		{"[] / 1.5", empty, NewFloat(1.5)},
+		{"[1] / 1.5", array, NewFloat(1.5)},
+		{"[] / [1]", empty, array},
+		{"[] / 0", empty, NewInt(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var result *ExprWithType
+			var err error
+			require.NotPanics(t, func() { result, err = Divide(tc.a, tc.b) })
+			require.ErrorContains(t, err, "divide requires numeric operands")
+			require.ErrorIs(t, err, merr.ErrQueryPlan)
+			require.Nil(t, result)
+		})
+	}
+}
+
+// Distinguish operand errors from recovered panics and valid numeric division.
+func TestExpr_ConstantDivision(t *testing.T) {
+	helper := newTestSchemaHelper(t)
+	for _, input := range []string{"0 / [] == 1", "1 / [1] == 1", "[] / 1.5 == 1", "[] / 1 == 1"} {
+		t.Run(input, func(t *testing.T) {
+			expr, err := ParseExpr(helper, input, nil)
+			require.ErrorContains(t, err, "divide requires numeric operands")
+			require.ErrorIs(t, err, merr.ErrQueryPlan)
+			require.Nil(t, expr)
+		})
+	}
+
+	_, err := ParseExpr(helper, "1 / 0 == 1", nil)
+	require.ErrorContains(t, err, "cannot divide by zero")
+	expr, err := ParseExpr(helper, "2 / 1 == 2", nil)
+	require.NoError(t, err)
+	require.NotNil(t, expr.GetAlwaysTrueExpr())
+}
+
 func TestExpr_BinaryArith(t *testing.T) {
 	schema := newTestSchema(true)
 	helper, err := typeutil.CreateSchemaHelper(schema)

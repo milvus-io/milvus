@@ -225,21 +225,31 @@ func Multiply(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	return ret, nil
 }
 
+// Reject nonnumeric constants before protobuf getters can turn them into zeros.
+func validateNumericOperands(op string, a, b *planpb.GenericValue) error {
+	if IsNumber(a) && IsNumber(b) {
+		return nil
+	}
+	if IsBool(a) || IsBool(b) {
+		return merr.WrapErrQueryPlanMsg("%s cannot apply on bool field", op)
+	}
+	if IsString(a) || IsString(b) {
+		return merr.WrapErrQueryPlanMsg("%s cannot apply on string field", op)
+	}
+	return merr.WrapErrQueryPlanMsg("%s requires numeric operands", op)
+}
+
 func Divide(a, b *planpb.GenericValue) (*ExprWithType, error) {
+	if err := validateNumericOperands("divide", a, b); err != nil {
+		return nil, err
+	}
+
 	ret := &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ValueExpr{
 				ValueExpr: &planpb.ValueExpr{},
 			},
 		},
-	}
-
-	if IsBool(a) || IsBool(b) {
-		return nil, merr.WrapErrQueryPlanMsg("divide cannot apply on bool field")
-	}
-
-	if IsString(a) || IsString(b) {
-		return nil, merr.WrapErrQueryPlanMsg("divide cannot apply on string field")
 	}
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
