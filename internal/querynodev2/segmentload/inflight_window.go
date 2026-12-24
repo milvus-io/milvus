@@ -50,6 +50,17 @@ type inflightHistory struct {
 	probes    int
 }
 
+func (w *inflightWindow) stale(now time.Time) bool {
+	return !w.sampledAt.IsZero() && now.Sub(w.sampledAt) > inflightStaleAfter
+}
+
+func (w *inflightWindow) limit() uint64 {
+	if w.mode == "enforce" {
+		return w.target
+	}
+	return w.ceiling
+}
+
 // Refresh on admission as well as on ticks. A stalled sampler must not leave
 // a reduced limit in effect, even while a single oversized load is draining.
 func (w *inflightWindow) refresh(now time.Time, mode string, ceiling uint64) uint64 {
@@ -57,17 +68,14 @@ func (w *inflightWindow) refresh(now time.Time, mode string, ceiling uint64) uin
 	case ceiling == 0 || (mode != "observe" && mode != "enforce"):
 		*w = inflightWindow{}
 		return ceiling
-	case w.mode != mode || ceiling > w.ceiling || (!w.sampledAt.IsZero() && now.Sub(w.sampledAt) > inflightStaleAfter):
+	case w.mode != mode || ceiling > w.ceiling || w.stale(now):
 		*w = inflightWindow{mode: mode, ceiling: ceiling, target: ceiling}
 	case ceiling < w.ceiling:
 		w.ceiling, w.target = ceiling, min(ceiling, w.target)
 		w.history = inflightHistory{}
 		w.interval = inflightInterval{}
 	}
-	if mode == "enforce" {
-		return w.target
-	}
-	return ceiling
+	return w.limit()
 }
 
 // A positive oldest wait implies a pending native request. Saturation alone

@@ -135,15 +135,40 @@ func TestDynamicWindowRechecksGPUWaiter(t *testing.T) {
 	active, err := testAdmit(t.Context(), l, &loadEstimate{FieldGpuMemorySize: []uint64{1}})
 	require.NoError(t, err)
 	defer active.admission.Release()
-	plan := &Plan{native: newTestNativeLoad(t), loader: l, usage: &loadEstimate{
-		InflightBytes: 64 << 20, FieldGpuMemorySize: []uint64{1},
-	}}
+	samples := mockey.Mock(loadresource.GetSharedLoadOverheadLimit).Return(LoadResource{}, nil).Build()
+	defer samples.UnPatch()
+	plan := &Plan{native: newTestNativeLoad(t), loader: l, usage: profileUsage(1, 1)}
+	plan.usage.InflightBytes = 64 << 20
+	plan.usage.FieldGpuMemorySize = []uint64{1}
+	l.pacer.window.target = 80 << 20
+	for range 3 {
+		_, retry, err := plan.Admit(t.Context())
+		require.ErrorIs(t, err, errGPULoadBusy)
+		require.True(t, retry)
+	}
+	require.Equal(t, 1, samples.Times(), "unchanged GPU retries reuse the refusal")
+	l.pacer.window.sampledAt = time.Now().Add(-3 * time.Second)
 	_, _, err = plan.Admit(t.Context())
 	require.ErrorIs(t, err, errGPULoadBusy)
+	require.Equal(t, 2, samples.Times(), "stale samples force a fresh check")
+	require.Equal(t, l.pacer.window.ceiling, l.pacer.window.target)
 	l.pacer.window.target = 48 << 20
 	_, _, err = plan.Admit(t.Context())
 	var oversized *oversizedLoadError
 	require.ErrorAs(t, err, &oversized)
+	require.Equal(t, 3, samples.Times(), "the smaller target requires placement checks")
+	cfg := paramtable.Get()
+	require.NoError(t, cfg.Save(cfg.QueryNodeCfg.LoadDynamicInflightMode.Key, "observe"))
+	_, _, err = plan.Admit(t.Context())
+	require.ErrorIs(t, err, errGPULoadBusy)
+	require.NoError(t, cfg.Save(cfg.QueryNodeCfg.LoadDynamicInflightMode.Key, "enforce"))
+	_, _, err = plan.Admit(t.Context())
+	require.ErrorIs(t, err, errGPULoadBusy)
+	require.Equal(t, 5, samples.Times(), "a mode change invalidates a cached refusal")
+	active.admission.Release()
+	grant, _, err := plan.Admit(t.Context())
+	require.NoError(t, err)
+	grant.Release()
 }
 
 func TestInflightShrinkDuringCacheReservation(t *testing.T) {

@@ -117,6 +117,7 @@ type inflightLoadError struct {
 	weight        uint64 // Recheck against a resized window.
 	waitForGPU    bool
 	ratio         float64 // A new ratio can make a cached GPU waiter oversized.
+	mode          string
 }
 
 func (e *inflightLoadError) Unwrap() error { return e.error }
@@ -207,6 +208,26 @@ func (p *segmentLoadPacer) gpuBusy() bool {
 	return p.inflight.gpuLoads != 0
 }
 
+// A smaller limit can turn a GPU waiter into an oversized load. Reuse only
+// a slot refusal that still describes the current window.
+func (p *segmentLoadPacer) canReuseGPUWait(wait *inflightLoadError) bool {
+	if wait.ratio != inflightRatio() {
+		return false
+	}
+	mode := dynamicInflightMode()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.inflight.gpuLoads == 0 {
+		return false
+	}
+	if wait.ratio == 0 || mode == "disabled" {
+		return wait.mode == ""
+	}
+	w := &p.window
+	return mode == wait.mode && mode == w.mode && !w.stale(time.Now()) &&
+		w.limit() == wait.weight+wait.maxOtherBytes
+}
+
 // checkInflight runs under the pacer mutex. The candidate includes the new request,
 // but the notification belongs to the live counter, even on rollback.
 func (p *segmentLoadPacer) checkInflight(candidate inflightLoads, weight, totalMemory uint64, ratio float64, shadowRefused *bool) error {
@@ -237,7 +258,10 @@ func (p *segmentLoadPacer) checkInflight(candidate inflightLoads, weight, totalM
 		if ratio != 0 {
 			room = limit - weight
 		}
-		return &inflightLoadError{error: errGPULoadBusy, waitForGPU: true, maxOtherBytes: room, weight: weight, ratio: ratio}
+		return &inflightLoadError{
+			error: errGPULoadBusy, waitForGPU: true, maxOtherBytes: room,
+			weight: weight, ratio: ratio, mode: w.mode,
+		}
 	}
 	if ratio == 0 || (candidate.carry == 0 && candidate.bytes <= limit) {
 		return nil
