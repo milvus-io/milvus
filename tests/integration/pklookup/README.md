@@ -111,8 +111,9 @@ summary. Check the serialized size against actual file sizes. When a user
 index is present these checks apply to both indexes. The previously published
 peer must retain its build ID, version, file paths and SHA-256 digests across
 publication. Retain all stats metadata, paths and object digests, permitting
-only the selected addition. A metadata-only completion may have no physical
-files.
+only the selected addition. For tiny segments, wait for the metadata-only FLAT summary before
+releasing the lookup. Compare the complete summary inventory, including
+peers with no physical files, across publication and reload.
 
 ## Upsert and delete during publication
 
@@ -180,6 +181,8 @@ same-segment comparison.
   visibility across QueryNode and StreamingNode restarts. After killing the
   old StreamingNode, verify a new write on the same shard, a native growing
   read on the replacement node and a flush watermark covering that write.
+  Check the new L1 manifest, PK stats, Bloom filter and index files. Require
+  three sealed system readers on one new trace, each returning one row.
 - `TestWriteModeSwitch` restarts MixCoord in both write-mode directions.
   Verify the original task layout, unchanged data and PK stats, filtered
   results and native reads before release and after reload. Manifest

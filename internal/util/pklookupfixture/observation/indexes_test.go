@@ -174,3 +174,23 @@ func TestIndexResourceMetadata(t *testing.T) {
 		})
 	}
 }
+
+// A small FLAT completion lives only in SegmentInfo. Publishing a system
+// index must not erase it, even if the manifest remains self-consistent.
+func TestPublicationPreservesMetadataOnlyPeer(t *testing.T) {
+	n := int64(3)
+	flat := &datapb.SegmentIndexSummary{FieldId: 101, IndexId: 42, IndexType: "FLAT", BuildId: 99, NumRows: &n}
+	pk := &datapb.SegmentIndexSummary{FieldId: 100, IndexId: -100, BuildId: 98, HasArtifact: true}
+	seg := &datapb.SegmentInfo{IndexSummaries: []*datapb.SegmentIndexSummary{flat}}
+	before := CaptureSummaries(seg)
+	seg.IndexSummaries = append(seg.IndexSummaries, pk)
+	require.NoError(t, CheckSummaryPublication(before, CaptureSummaries(seg), -100))
+	require.Error(t, CheckSummaryPublication(before, before, -100))
+	flat.BuildId++
+	require.Error(t, CheckSummaryPublication(before, CaptureSummaries(seg), -100))
+	flat.BuildId--
+	n++
+	require.Error(t, CheckSummaryPublication(before, CaptureSummaries(seg), -100))
+	seg.IndexSummaries = []*datapb.SegmentIndexSummary{pk}
+	require.Error(t, CheckSummaryPublication(before, CaptureSummaries(seg), -100))
+}

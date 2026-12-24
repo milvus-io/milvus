@@ -309,6 +309,16 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 
 	// Observe actual persisted summaries rather than user-facing DescribeIndex.
 	// Keep the peer's BuildID to ensure releasing the target preserves it.
+	// The tiny FLAT peer is completed without files. Wait for its durable
+	// summary before taking the pre-publication inventory.
+	var flatID int64
+	if tc.read != nil && rows < 1024 && s.config[writeModeKey] == "true" {
+		indexes, err := c.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: name, IndexName: "vec_flat"})
+		s.Require().NoError(merr.CheckRPCCall(indexes, err))
+		s.Require().Len(indexes.GetIndexDescriptions(), 1)
+		flatID = indexes.GetIndexDescriptions()[0].GetIndexID()
+		s.Require().Positive(flatID)
+	}
 	var peerBuild int64
 	s.Require().Eventually(func() bool {
 		segment := s.segment(name, hit.SegmentID)
@@ -316,7 +326,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 			return false
 		}
 		peer := summary(segment, other)
-		if withUser && !peer.GetHasArtifact() {
+		if (withUser && !peer.GetHasArtifact()) || (flatID != 0 && summary(segment, flatID) == nil) {
 			return false
 		}
 		peerBuild = peer.GetBuildId()
@@ -330,6 +340,13 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	s.Require().EqualValues(rows, before.GetNumOfRows())
 	s.Require().Equal(datapb.SegmentLevel_L1, before.GetLevel())
 	s.Require().Nil(summary(before, selected))
+	if flatID != 0 {
+		flat := summary(before, flatID)
+		s.Require().Positive(flat.GetBuildId())
+		s.Require().Equal("FLAT", flat.GetIndexType())
+		s.Require().False(flat.GetHasArtifact())
+		s.Require().EqualValues(rows, flat.GetNumRows())
+	}
 	if withUser {
 		s.Require().Positive(peerBuild)
 		s.Require().NotEqual(hit.BuildID, peerBuild)

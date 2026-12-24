@@ -19,6 +19,8 @@ package observation
 import (
 	"slices"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -99,6 +101,33 @@ func CheckIndexes(seg *datapb.SegmentInfo, entries []storagev2.ManifestIndexInfo
 		if meta.GetHasArtifact() {
 			return merr.WrapErrServiceInternalMsg("missing manifest artifact %d for segment %d", id, seg.GetID())
 		}
+	}
+	return nil
+}
+
+// Summaries includes completions without files, which the manifest cannot represent.
+// CheckIndexes validates uniqueness before this snapshot is taken.
+type Summaries map[int64]*datapb.SegmentIndexSummary
+
+func CaptureSummaries(seg *datapb.SegmentInfo) Summaries {
+	result := make(Summaries, len(seg.GetIndexSummaries()))
+	for _, item := range seg.GetIndexSummaries() {
+		result[item.GetIndexId()] = proto.CloneOf(item)
+	}
+	return result
+}
+
+func CheckSummaryPublication(before, after Summaries, published int64) error {
+	if before[published] != nil || !after[published].GetHasArtifact() {
+		return merr.WrapErrServiceInternalMsg("expected new artifact for index %d", published)
+	}
+	for id, peer := range before {
+		if !proto.Equal(peer, after[id]) {
+			return merr.WrapErrServiceInternalMsg("publishing %d changed peer summary %d: before %v, after %v", published, id, peer, after[id])
+		}
+	}
+	if len(after) != len(before)+1 {
+		return merr.WrapErrServiceInternalMsg("unexpected summaries after publishing %d: %v", published, after)
 	}
 	return nil
 }

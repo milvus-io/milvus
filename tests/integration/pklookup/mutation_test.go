@@ -399,5 +399,13 @@ func (s *dispatchSuite) verifyReassignedChannel(ctx context.Context, name string
 	s.Require().NoError(err)
 	s.Require().True(ready)
 	s.T().Logf("reassigned channel=%s insert=%d persisted=%d trace=%s reads=%+v", seg.GetInsertChannel(), watermark, seg.GetDmlPosition().GetTimestamp(), trace, got)
-	s.queryRows(ctx, name, r, fullReadLimit)
+	// The trace above precedes Flush. A successful query alone could
+	// still be served by the SN or by a fallback map on the new L1.
+	var published *datapb.SegmentInfo
+	s.Require().Eventually(func() bool {
+		published = s.segment(name, seg.GetID())
+		return summary(published, -r.pkField).GetHasArtifact()
+	}, remaining(ctx, time.Minute), 200*time.Millisecond, "missing lookup after SN restart for %d", seg.GetID())
+	s.verifyL1(ctx, r, r.pkField, published, []int64{20}, nil)
+	s.verifyRead(ctx, name, r, old, "ReplaySealed", "system_reader", next, published)
 }

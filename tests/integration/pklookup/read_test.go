@@ -270,8 +270,9 @@ func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase
 		if r.omitTen {
 			rows--
 		}
-		if r.stage == deleted {
-			// Only key 30 survives on the original L1. The new L1 owns key 10.
+		if r.stage == deleted || r.restored {
+			// Key 30 survives on the original L1. Separate L1s own
+			// updated key 10 and, after SN replay, restored key 20.
 			rows = 1
 		}
 		ids = append(ids, current.GetID())

@@ -55,6 +55,7 @@ type indexSnapshot struct {
 // The old physical rows and their Bloom filter survive logical deletes.
 // Compare immutable data separately from the changing manifest revision.
 type physicalData struct {
+	summaries   observation.Summaries
 	stats       map[string]statsSnapshot
 	indexes     map[int64]indexSnapshot
 	groups      []packed.ColumnGroupEntry
@@ -73,6 +74,8 @@ type mutationSnapshot struct {
 func (s *dispatchSuite) verifyPublication(before, after physicalData, published int64) {
 	s.Require().NotContains(before.indexes, published)
 	s.Require().Contains(after.indexes, published)
+	s.Require().NoError(observation.CheckSummaryPublication(before.summaries, after.summaries, published))
+	before.summaries, after.summaries = nil, nil
 	after.indexes = maps.Clone(after.indexes)
 	delete(after.indexes, published)
 	s.Require().Equal(before, after, "publishing index %d changed existing objects", published)
@@ -212,7 +215,7 @@ func (s *dispatchSuite) verifyPhysicalL1(ctx context.Context, r *readCase, pk in
 		}
 		refs[key] = statsSnapshot{entry: entry, files: files}
 	}
-	return physicalData{indexes: indexes, stats: refs, groups: groups, statsPath: paths[0], statsDigest: sha256.Sum256(blob), dataDigests: dataDigests}
+	return physicalData{summaries: observation.CaptureSummaries(seg), indexes: indexes, stats: refs, groups: groups, statsPath: paths[0], statsDigest: sha256.Sum256(blob), dataDigests: dataDigests}
 }
 
 func (s *dispatchSuite) verifyTaskIdentity(task *indexpb.SegmentIndex, seg *datapb.SegmentInfo, hit pklookupfixture.Receipt) {

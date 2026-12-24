@@ -133,6 +133,7 @@ func (s *dispatchSuite) dropUserAndVerify(ctx context.Context, name string, r *r
 	for id, index := range prior.indexes {
 		if id > 0 && index.entry.FieldID == pk && summary(current, id) == nil {
 			delete(prior.indexes, id)
+			delete(prior.summaries, id)
 		}
 	}
 	s.Require().Equal(prior, now)
