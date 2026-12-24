@@ -729,7 +729,12 @@ such as `3.0.0-beta` retain the default checks. Invalid policy values fail
 before PK verification, including empty strings and trailing whitespace.
 
 For `auto`, resolve the legacy stats switch when the raw sort switch is
-absent or equals its default `true`, as MixCoord does. A ready flag under
+absent or equals its default `true`, as MixCoord does. Parse the selected
+value with the exact spellings accepted by Go's `strconv.ParseBool` and
+fail on malformed values. The management API reports source values.
+Keep the sort switch and its legacy fallback unchanged from startup for
+`auto` runs because MixCoord freezes the effective sort switch at startup.
+A ready flag under
 `none` cannot establish the presence of a PK index. DataCoord and QueryView
 must agree on segment level, partition, row count, sort status and storage
 version. Each serving segment must have a node assignment. Moving a segment

@@ -2,11 +2,12 @@
 
 import json
 import os
+import time
 
 import numpy as np
 from common import common_func as cf
-from common.compaction_utils import management_get
-from pymilvus import DataType, MilvusException
+from common.compaction_utils import expected_pk_policy, management_get, strict_pk_snapshot, wait_for_strict_pk_indexes
+from pymilvus import DataType, MilvusException, SegmentState
 
 
 def pk_value(dtype, i, prefix="k"):
@@ -129,6 +130,33 @@ def assert_index_coverage(index, field, kind, rows):
     assert index and (index["field_name"], index["index_type"]) == (field, kind), index
     assert index["state"] == "Finished", index
     assert index["total_rows"] == index["indexed_rows"] == rows and index["pending_index_rows"] == 0, index
+
+
+def wait_for_lifecycle_indexes(client, name, physical_rows, previous=None):
+    """Record the flushed L1s for this fixture with automatic compaction disabled."""
+    if expected_pk_policy() != "pk_indexed":
+        return None
+    segments = [
+        s for s in client.list_segments(name, states=[SegmentState.Flushed]) if s.level_name == "L1" and s.num_rows > 0
+    ]
+    rows = {s.segment_id: s.num_rows for s in segments}
+    assert len(rows) == len(segments) and sum(rows.values()) == physical_rows, rows
+    collection_id = segments[0].collection_id
+    assert all(s.collection_id == collection_id for s in segments)
+    if previous is not None:
+        original_id, original_rows = previous
+        assert collection_id == original_id and original_rows.items() < rows.items(), (previous, rows)
+    wait_for_strict_pk_indexes(collection_id, set(rows), timeout=180)
+    return collection_id, rows
+
+
+def assert_lifecycle_indexes_preserved(previous):
+    """Do not wait for rebuilds after DropIndex. Check every previously ready segment."""
+    if previous is None:
+        return
+    collection_id, rows = previous
+    ready = strict_pk_snapshot(collection_id, set(rows), time.monotonic() + 30)
+    assert all(ready.get(sid) is True for sid in rows), f"system PK index lost: expected={rows}, observed={ready}"
 
 
 def assert_visible(client, name, rows, missing=(), *, affected=(), partition=None):

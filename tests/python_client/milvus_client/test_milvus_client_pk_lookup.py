@@ -6,10 +6,10 @@ import random
 import pytest
 from base.client_v2_base import TestMilvusClientV2Base
 from common.common_type import CaseLabel
-from common.compaction_utils import expected_pk_policy, wait_for_strict_pk_indexes
 from common.pk_lookup_oracle import (
     assert_filtered_search,
     assert_index_coverage,
+    assert_lifecycle_indexes_preserved,
     assert_rows,
     assert_version,
     assert_visible,
@@ -18,8 +18,9 @@ from common.pk_lookup_oracle import (
     pk_value,
     query_window,
     reload_collection,
+    wait_for_lifecycle_indexes,
 )
-from pymilvus import DataType, MilvusException, SegmentState
+from pymilvus import DataType, MilvusException
 
 PK_TYPES = [DataType.INT64, DataType.VARCHAR]
 
@@ -162,10 +163,7 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         client.load_collection(name)
         check_indexes(True)
         assert_index_coverage(client.describe_index(name, "user_pk"), "id", kind, len(rows))
-        if expected_pk_policy() == "pk_indexed":
-            segments = client.list_segments(name, states=[SegmentState.Flushed])
-            assert sum(s.num_rows for s in segments) == len(rows)
-            wait_for_strict_pk_indexes(segments[0].collection_id, {s.segment_id for s in segments}, timeout=180)
+        original = wait_for_lifecycle_indexes(client, name, len(rows))
         assert_visible(client, name, rows, [missing])
         old, deleted = make_row(dtype, 10), make_row(dtype, 20)
         new = make_row(dtype, 10, 2)
@@ -185,12 +183,17 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
 
         check_mutations()
         client.flush(name)
+        # Upsert adds a physical row. The two tombstones do not shrink the original L1.
+        flushed = wait_for_lifecycle_indexes(client, name, len(rows) + 1, original)
         reload_collection(client, name)
         check_indexes(True)
         check_mutations()
         client.release_collection(name)
+        assert_lifecycle_indexes_preserved(flushed)
         client.drop_index(name, "user_pk")
+        assert_lifecycle_indexes_preserved(flushed)
         client.load_collection(name)
+        assert_lifecycle_indexes_preserved(flushed)
         check_indexes(False)
         check_mutations()
 

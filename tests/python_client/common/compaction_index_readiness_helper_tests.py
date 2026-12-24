@@ -391,6 +391,7 @@ def _loaded_segment(segment_id, num_rows, **kwargs):
         is_sorted=True,
         state_name="Sealed",
         node_ids=[9],
+        level_name="L1",
         **kwargs,
     )
 
@@ -402,7 +403,7 @@ def _persistent(*segments):
 def _evidence(rows, eligible):
     return {
         "segment_rows": rows,
-        "segment_layout": {sid: (4, 3, True) for sid in rows},
+        "segment_layout": {sid: (4, 3, True, "L1") for sid in rows},
         "eligible_segments": eligible,
         "index_id": 7,
     }
@@ -410,7 +411,14 @@ def _evidence(rows, eligible):
 
 @pytest.mark.parametrize("view", ["DataCoord", "QueryView"])
 @pytest.mark.parametrize(
-    "field,bad", [("partition_id", 7), ("storage_version", 2), ("is_sorted", False), ("state_name", "Growing")]
+    "field,bad",
+    [
+        ("level_name", "L2"),
+        ("partition_id", 7),
+        ("storage_version", 2),
+        ("is_sorted", False),
+        ("state_name", "Growing"),
+    ],
 )
 def test_snapshot_rejects_inconsistent_physical_segments(view, field, bad):
     from common.snapshot_import_common import _snapshot_segment_rows
@@ -420,7 +428,7 @@ def test_snapshot_rejects_inconsistent_physical_segments(view, field, bad):
         segment = _persistent(segment)[0]
     setattr(segment, field, bad)
     with pytest.raises(AssertionError):
-        _snapshot_segment_rows([segment], {21: 4096}, {21: (4, 3, True)}, view)
+        _snapshot_segment_rows([segment], {21: 4096}, {21: (4, 3, True, "L1")}, view)
 
 
 def test_snapshot_rejects_missing_serving_node():
@@ -429,11 +437,12 @@ def test_snapshot_rejects_missing_serving_node():
     segment = _loaded_segment(21, 4096)
     segment.node_ids = []
     with pytest.raises(AssertionError, match="unplaced"):
-        _snapshot_segment_rows([segment], {21: 4096}, {21: (4, 3, True)}, "QueryView")
+        _snapshot_segment_rows([segment], {21: 4096}, {21: (4, 3, True, "L1")}, "QueryView")
 
 
 @pytest.mark.parametrize(
-    "bad", [None, "wrong_pk", "wrong_type", "wrong_vector", "pending", "coverage", "failed", "total", "missing_gate"]
+    "bad",
+    [None, "system_pk", "zero", "wrong_type", "wrong_vector", "pending", "coverage", "failed", "total", "missing_gate"],
 )
 def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
     from common import snapshot_import_common as snapshot
@@ -445,15 +454,17 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
     client = Mock()
     client.describe_collection.return_value = {"collection_id": 11, "fields": [{"is_primary": True, "field_id": 102}]}
-    segment = _loaded_segment(21, 4096, index_id=-102, index_name="STL_SORT")
-    if bad == "wrong_pk":
-        segment.index_id = -100
+    segment = _loaded_segment(21, 4096, index_id=7, index_name="vec_index")
+    if bad == "system_pk":
+        segment.index_id, segment.index_name = -102, "STL_SORT"
+    if bad == "zero":
+        segment.index_id = 0
     if bad == "wrong_type":
         segment.index_name = "INVERTED"
     if bad == "wrong_vector":
         segment.index_id, segment.index_name = 6, "IVF_FLAT"
     client.list_segments.return_value = _persistent(segment)
-    client.list_loaded_segments.side_effect = [[SimpleNamespace(segment_id=20, num_rows=4096)], [segment]]
+    client.list_loaded_segments.side_effect = [[SimpleNamespace(segment_id=20, num_rows=4096, index_id=0)], [segment]]
     client.describe_index.return_value = {
         "field_name": "vec",
         "index_type": "IVF_FLAT",
@@ -473,6 +484,11 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
             4096,
         )
 
+    if bad == "system_pk":
+        with pytest.raises(AssertionError, match="exposed internal index"):
+            check()
+        assert gate.call_count == 1
+        return
     if bad:
         with pytest.raises(AssertionError):
             check()
@@ -494,11 +510,11 @@ def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
     client = Mock()
     client.describe_collection.return_value = {"collection_id": 1, "fields": [{"is_primary": True, "field_id": 100}]}
-    large = _loaded_segment(10, 3900, index_id=-100, index_name="STL_SORT")
+    large = _loaded_segment(10, 3900, index_id=7, index_name="vec_index")
     small = _loaded_segment(11, 196, index_id=0)
     if delay in ("foreign_small", "valid_small"):
         small.index_id, small.index_name = (999, "source_hnsw") if delay == "foreign_small" else (7, "vec_index")
-    old = SimpleNamespace(segment_id=9, num_rows=196)
+    old = SimpleNamespace(segment_id=9, num_rows=196, index_id=0)
     first = {"small_pk": [large, small], "stale": [large, small, old], "missing_small": [large, old]}
     client.list_loaded_segments.side_effect = [first.get(delay, [large, small]), [large, small]]
     client.list_segments.side_effect = [
@@ -544,7 +560,7 @@ def test_snapshot_rejects_per_segment_row_corruption(monkeypatch, view, counts, 
 
     def segments(rows):
         return [
-            _loaded_segment(10, rows[0], index_id=-100, index_name="STL_SORT"),
+            _loaded_segment(10, rows[0], index_id=7, index_name="vec_index"),
             _loaded_segment(11, rows[1], index_id=0),
         ]
 
@@ -776,7 +792,7 @@ def test_strict_import_rejects_policy_change(monkeypatch, kind, transition):
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
     client = Mock()
     client.describe_collection.return_value = {"collection_id": 11}
-    segment = _loaded_segment(21, 4096)
+    segment = _loaded_segment(21, 4096, index_id=7, index_name="vec_index")
     client.list_segments.return_value = _persistent(segment)
     client.list_loaded_segments.return_value = [segment]
     evidence = _evidence({21: 4096}, [21])
@@ -838,7 +854,10 @@ def test_pk_visibility_retries_small_proxy_window(monkeypatch, size):
         oracle.assert_visible(client, "c", rows)
 
 
-@pytest.mark.parametrize("value,expected", [("false", False), ("true", True), (None, True), ("invalid", None)])
+@pytest.mark.parametrize(
+    "value,expected",
+    [("false", False), ("true", True), (None, True), ("invalid", None), ("tRuE", None), ("1", True), ("f", False)],
+)
 def test_snapshot_manifest_mode_from_mixcoord(monkeypatch, value, expected):
     monkeypatch.setenv("MILVUS_MIXCOORD_MANAGEMENT_URI", "http://coord:9091")
     key = "dataCoord.index.writeSegmentIndexToManifest"
@@ -1076,3 +1095,121 @@ def test_pk_visibility_is_scoped_to_partition(swapped):
         assert all(call.kwargs["partition_names"] == ["p0"] for call in method.call_args_list)
     assert client.get.call_args.kwargs["ids"] == [0, 1]
     assert client.search.call_args.kwargs["filter"] == "id in [0, 1]"
+
+
+@pytest.mark.parametrize("key", ["enableCompaction", "sortCompaction.enable", "statsTask.enable"])
+@pytest.mark.parametrize(
+    "raw", ["1", "t", "T", "TRUE", "True", "true", "0", "f", "F", "FALSE", "False", "false", "tRuE", "false "]
+)
+def test_auto_pk_go_bool(monkeypatch, key, raw):
+    def settings(keys, timeout):
+        return [
+            {"key": k, "value": raw if k == "dataCoord." + key else "auto" if k.endswith("Policy") else "true"}
+            for k in keys
+        ]
+
+    monkeypatch.setattr(compaction_utils, "_mixcoord_settings", settings)
+    if raw in {"tRuE", "false "}:
+        with pytest.raises(ValueError):
+            compaction_utils.pk_ready_policy(1)
+    else:
+        expected = "either" if raw in {"1", "t", "T", "TRUE", "True", "true"} else "none"
+        assert compaction_utils.pk_ready_policy(1) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [("true", "none"), ("TRUE", "either"), ("1", "either"), (None, "none")])
+def test_auto_pk_fallback_uses_unparsed_sort_value(monkeypatch, raw, expected):
+    def settings(keys, timeout):
+        values = ["auto", "true", raw, "false"]
+        return [
+            dict(key=k, **({"value": v} if v is not None else {"error": "key not found"}))
+            for k, v in zip(keys, values, strict=True)
+        ]
+
+    monkeypatch.setattr(compaction_utils, "_mixcoord_settings", settings)
+    assert compaction_utils.pk_ready_policy(1) == expected
+
+
+def test_snapshot_detects_wrong_captured_level():
+    from common.snapshot_import_common import _snapshot_segment_rows
+
+    with pytest.raises(AssertionError, match="layout mismatch"):
+        _snapshot_segment_rows(
+            _persistent(_loaded_segment(21, 4096)), {21: 4096}, {21: (4, 3, True, "L2")}, "DataCoord"
+        )
+
+
+@pytest.mark.parametrize("policy", ["either", "sorted", "none"])
+def test_lifecycle_only_requires_dc_in_strict_mode(monkeypatch, policy):
+    from common import pk_lookup_oracle as oracle
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", policy)
+    client = Mock()
+    check = Mock()
+    monkeypatch.setattr(oracle, "strict_pk_snapshot", check)
+    original = oracle.wait_for_lifecycle_indexes(client, "c", 4096)
+    oracle.assert_lifecycle_indexes_preserved(original)
+    client.list_segments.assert_not_called()
+    check.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", [None, 21, 22])
+def test_lifecycle_preserves_original_and_upsert_index(monkeypatch, missing):
+    from common import pk_lookup_oracle as oracle
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda _: "pk_indexed")
+    monkeypatch.setattr(compaction_utils.time, "sleep", lambda _: None)
+    # A later positive observation must not rescue a missing lookup at drop.
+    both = {21: True, 22: True}
+    after_drop = {key: True for key in both if key != missing}
+    gate = Mock(side_effect=[{21: True}, {21: True, 22: False}, both, after_drop, both])
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
+    client = Mock()
+    first = _loaded_segment(21, 4096, collection_id=42)
+    upsert = _loaded_segment(22, 1, collection_id=42)
+    delta = _loaded_segment(23, 2, collection_id=42)
+    delta.level_name = "L0"
+    client.list_segments.side_effect = [_persistent(first), _persistent(delta, upsert, first)]
+    original = oracle.wait_for_lifecycle_indexes(client, "c", 4096)
+    flushed = oracle.wait_for_lifecycle_indexes(client, "c", 4097, original)
+    assert flushed == (42, {21: 4096, 22: 1})
+    assert gate.call_count == 3
+    if missing is None:
+        oracle.assert_lifecycle_indexes_preserved(flushed)
+    else:
+        with pytest.raises(AssertionError, match="system PK index lost"):
+            oracle.assert_lifecycle_indexes_preserved(flushed)
+    assert gate.call_count == 4
+
+
+@pytest.mark.parametrize("replacement", [[(21, 4097)], [(31, 4096), (22, 1)], [(21, 4096)]])
+def test_lifecycle_rejects_replaced_or_incomplete_l1s(monkeypatch, replacement):
+    from common import pk_lookup_oracle as oracle
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
+    client = Mock()
+    client.list_segments.return_value = _persistent(
+        *[_loaded_segment(sid, rows, collection_id=42) for sid, rows in replacement]
+    )
+    wait = Mock()
+    monkeypatch.setattr(oracle, "wait_for_strict_pk_indexes", wait)
+    with pytest.raises(AssertionError):
+        oracle.wait_for_lifecycle_indexes(client, "c", 4097, (42, {21: 4096}))
+    wait.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", ["either", "pk_indexed"])
+def test_snapshot_never_exposes_system_index_during_handoff(monkeypatch, policy):
+    from common.snapshot_import_common import wait_for_owned_indexes
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", policy)
+    client = Mock()
+    client.describe_collection.return_value = {"collection_id": 42}
+    segment = _loaded_segment(21, 4096, index_id=7, index_name="vec_index")
+    client.list_segments.return_value = _persistent(segment)
+    stale = _loaded_segment(20, 196, index_id=-102, index_name="STL_SORT")
+    client.list_loaded_segments.side_effect = [[stale], [segment]]
+    with pytest.raises(AssertionError, match="exposed internal index"):
+        wait_for_owned_indexes(client, "c", _evidence({21: 4096}, [21]), "vec_index", "IVF_FLAT", 4096)
+    client.list_loaded_segments.assert_called_once()

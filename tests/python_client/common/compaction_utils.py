@@ -470,12 +470,19 @@ def _setting(configs, key, default=None):
     return item["value"]
 
 
+def _go_bool(key, value):
+    # strconv.ParseBool accepts only these exact spellings. Fail closed
+    # instead of mistaking a malformed switch for a positive PK signal.
+    if value in {"1", "t", "T", "true", "True", "TRUE"}:
+        return True
+    if value in {"0", "f", "F", "false", "False", "FALSE"}:
+        return False
+    raise ValueError(f"invalid setting for {key}: {value!r}")
+
+
 def writes_segment_indexes_to_manifest(timeout):
     key = "dataCoord.index.writeSegmentIndexToManifest"
-    value = _setting(_mixcoord_settings([key], timeout), key, "true").lower()
-    if value not in {"true", "false"}:
-        raise ValueError(f"invalid setting for {key}")
-    return value == "true"
+    return _go_bool(key, _setting(_mixcoord_settings([key], timeout), key, "true"))
 
 
 def expected_pk_policy():
@@ -497,16 +504,12 @@ def pk_ready_policy(timeout):
     mode = _setting(configs, policy, "auto")
     if mode != "auto":
         return mode
-    enabled = _setting(configs, compact, "true").lower()
+    enabled = _go_bool(compact, _setting(configs, compact, "true"))
     # ParamItem.readValue checks the fallback when the primary raw value
     # equals its default, even if milvus.yaml explicitly supplied it.
-    sorting = _setting(configs, sort, "true")
-    if sorting == "true":
-        sorting = _setting(configs, legacy, "true")
-    sorting = sorting.lower()
-    if not {enabled, sorting} <= {"true", "false"}:
-        raise ValueError("invalid compaction settings")
-    return "either" if enabled == sorting == "true" else "none"
+    key = legacy if _setting(configs, sort, "true") == "true" else sort
+    sorting = _go_bool(key, _setting(configs, key, "true"))
+    return "either" if enabled and sorting else "none"
 
 
 def pk_lookup_snapshot(collection_id, timeout):

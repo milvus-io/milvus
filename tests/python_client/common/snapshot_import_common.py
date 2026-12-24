@@ -43,6 +43,7 @@ from minio.credentials import StaticProvider
 from minio.error import MinioAdminException, S3Error
 from minio.minioadmin import MinioAdmin
 from pymilvus import DataType, Function, FunctionType, SegmentState
+from pymilvus.grpc_gen import common_pb2
 from shapely import wkt
 from utils.util_log import test_log as log
 
@@ -1880,7 +1881,12 @@ def inspect_snapshot_ownership(
         "segment_ids": [],
         "segment_rows": {s["segment_id"]: s["num_of_rows"] for s in segments if s["num_of_rows"] > 0},
         "segment_layout": {
-            s["segment_id"]: (s["partition_id"], s["storage_version"], s["is_sorted"])
+            s["segment_id"]: (
+                s["partition_id"],
+                s["storage_version"],
+                s["is_sorted"],
+                common_pb2.SegmentLevel.Name(s["segment_level"]),
+            )
             for s in segments
             if s["num_of_rows"] > 0
         },
@@ -1988,7 +1994,7 @@ def _snapshot_segment_rows(segments, expected, layout, view, *, legacy_queryview
             version = segment.storage_version
             if view == "QueryView" and legacy_queryview and version == 0:
                 version = layout[sid][1]
-            observed = (segment.partition_id, version, segment.is_sorted)
+            observed = (segment.partition_id, version, segment.is_sorted, segment.level_name)
             assert observed == layout[sid], f"FN-17 {view} layout mismatch for {sid}: {observed} != {layout[sid]}"
             if view == "QueryView":
                 assert segment.state_name == "Sealed" and segment.node_ids, f"FN-17 unplaced or unsealed: {segment}"
@@ -2003,15 +2009,14 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
     eligible = set(evidence["eligible_segments"])
     expected = evidence["segment_rows"]
     layout = evidence["segment_layout"]
-    assert layout.keys() == expected.keys() and all(version == 3 for _, version, _ in layout.values()), layout
+    assert layout.keys() == expected.keys() and all(version == 3 for _, version, _, _ in layout.values()), layout
     assert eligible and eligible <= expected.keys()
     assert sum(expected.values()) == num_rows, expected
     # Import can finish with a sorted L1 before its system index is scheduled.
     # Strict mode allows one DataCoord reconciliation (10 x 60s by default).
     strict = expected_pk_policy() == "pk_indexed"
-    schema = client.describe_collection(name)
     if strict:
-        collection_id = schema["collection_id"]
+        collection_id = client.describe_collection(name)["collection_id"]
     started = time.monotonic()
     deadline = started + (660 if strict else 90)
     persisted, serving, readiness = {}, {}, {}
@@ -2023,6 +2028,9 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
         if remaining <= 0:
             continue
         observed = client.list_loaded_segments(name, timeout=min(30, remaining))
+        # A later healthy handoff must not hide a leaked system index.
+        for segment in observed:
+            assert segment.index_id >= 0, f"FN-17 exposed internal index: {segment}"
         if legacy_queryview is None and any(s.segment_id in expected and s.storage_version == 0 for s in observed):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2041,17 +2049,13 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
         raise AssertionError(
             f"FN-17 expected {expected} in {name}, DataCoord={persisted}, QueryView={serving}, pk_ready={readiness}"
         )
-    # QueryView sorts required indexes by signed ID and exposes only
-    # the first through GetQuerySegmentInfo. A system lookup can occupy
-    # this slot. The snapshot already proves the vector ID/type/files
-    # on every eligible segment. Also require current public coverage.
-    pk = next(field["field_id"] for field in schema["fields"] if field.get("is_primary"))
+    # GetQuerySegmentInfo exposes only public indexes (#57284). Check the
+    # system lookup independently via the DC gate and captured manifest.
+    assert evidence["index_id"] > 0
     for segment in observed:
         if segment.segment_id not in expected:
             continue
-        if segment.index_id < 0:
-            assert (segment.index_id, segment.index_name) == (-pk, "STL_SORT"), segment
-        elif segment.index_id != 0 or segment.segment_id in eligible:
+        if segment.index_id != 0 or segment.segment_id in eligible:
             assert segment.index_id == evidence["index_id"], segment
             assert segment.index_name in (index_name, index_type), segment
     vector = client.describe_index(name, index_name)
