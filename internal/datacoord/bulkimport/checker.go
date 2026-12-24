@@ -151,6 +151,9 @@ func (c *Checker) runStateMachineLoop() {
 			jobs := c.ImportMeta.GetJobBy(c.Ctx,
 				WithJobVersions(internalpb.ImportVersion_ImportVersionV2),
 				WithoutJobStates(internalpb.ImportJobState_Completed))
+			// All pending jobs share one best-effort sizing deadline. State
+			// transitions continue even when the sizing budget is exhausted.
+			sizingCtx, cancel := context.WithTimeout(c.Ctx, Params.DataCoordCfg.ImportCheckIntervalHigh.GetAsDuration(time.Second))
 			for _, job := range jobs {
 				if !funcutil.SliceSetEqual[string](job.GetVchannels(), job.GetReadyVchannels()) {
 					// wait for all channels to send signals
@@ -162,7 +165,7 @@ func (c *Checker) runStateMachineLoop() {
 				}
 				switch job.GetState() {
 				case internalpb.ImportJobState_Pending:
-					c.CheckPendingJob(job)
+					c.CheckPendingJob(sizingCtx, job)
 				case internalpb.ImportJobState_PreImporting:
 					c.CheckPreImportingJob(job)
 				case internalpb.ImportJobState_AssigningIDRange:
@@ -181,6 +184,7 @@ func (c *Checker) runStateMachineLoop() {
 					c.CheckFailedJob(job)
 				}
 			}
+			cancel()
 		}
 	}
 }
@@ -294,7 +298,7 @@ func (c *Checker) getLackFilesForImports(job ImportJob) []*datapb.ImportFileStat
 	return lo.Values(lacks)
 }
 
-func (c *Checker) CheckPendingJob(job ImportJob) {
+func (c *Checker) CheckPendingJob(sizingCtx context.Context, job ImportJob) {
 	if importutilv2.IsSnapshotPreparation(job.GetFiles()) {
 		c.scheduleSnapshotPreparation(job)
 		return
@@ -306,7 +310,8 @@ func (c *Checker) CheckPendingJob(job ImportJob) {
 	}
 	fileGroups := groupPreImportFiles(lacks, Params.DataCoordCfg.FilesPerPreImportTask.GetAsInt())
 
-	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.ImportMeta, GetSegmentMaxSize(job, c.IndexMeta))
+	fileSizes := preImportFileSizes(sizingCtx, c.Meta, job, lacks)
+	newTasks, err := NewPreImportTasks(fileGroups, job, c.alloc, c.ImportMeta, GetSegmentMaxSize(job, c.IndexMeta), fileSizes)
 	if err != nil {
 		log.Warn(c.Ctx, "new preimport tasks failed", mlog.Err(err))
 		return

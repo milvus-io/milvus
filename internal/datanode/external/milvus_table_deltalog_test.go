@@ -62,7 +62,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestReadMilvusTableSourceFilesUsesR
 		ExternalSpec:   `{"format":"milvus-table","extfs":{"endpoint_url":"http://minio"}}`,
 		StorageConfig:  storageConfig,
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	paths := []string{
 		"s3://minio/minio/files/insert_log/1",
 		"s3://minio/minio/files/insert_log/2",
@@ -126,7 +126,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 		},
 		StorageConfig: &indexpb.StorageConfig{RootPath: "files", StorageType: "local"},
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 	task.columns = []string{"101"}
 
@@ -195,7 +195,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 		},
 		StorageConfig: storageConfig,
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 	task.columns = []string{"101"}
 
@@ -292,7 +292,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 		},
 		StorageConfig: storageConfig,
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 	task.columns = []string{"101"}
 
@@ -340,7 +340,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestTranslateMilvusTableDeltalogsTo
 		StorageConfig:  &indexpb.StorageConfig{StorageType: "local"},
 		ExternalSource: "s3://source-bucket/snapshots/10/metadata/20.json",
 		ExternalSpec:   `{"format":"milvus-table"}`,
-	})
+	}, 0)
 	task.milvusTableSourcePKField = &schemapb.FieldSchema{
 		FieldID:      100,
 		Name:         "source_id",
@@ -457,7 +457,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 		},
 		StorageConfig: storageConfig,
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 	task.columns = []string{"101"}
 
@@ -580,7 +580,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 		},
 		StorageConfig: storageConfig,
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 	task.columns = []string{"101"}
 
@@ -630,10 +630,10 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestWithFunctions_Mil
 			}},
 		},
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 
-	manifestPath, err := task.createManifestWithFunctions(ctx, 3000, []packed.Fragment{{FragmentID: 1}})
+	manifestPath, err := task.createManifestWithFunctions(ctx, 3000, []packed.Fragment{{FragmentID: 1}}, 1)
 	s.ErrorIs(err, merr.ErrParameterInvalid)
 	s.ErrorContains(err, "does not support function output fields")
 	s.Empty(manifestPath)
@@ -1028,7 +1028,7 @@ func TestGetMilvusTableSourcePKFieldMetadataErrors(t *testing.T) {
 			task := NewRefreshExternalCollectionTask(context.Background(), &datapb.RefreshExternalCollectionTaskRequest{
 				ExternalSource: "s3://source-bucket/snapshots/10/metadata/20.json",
 				ExternalSpec:   `{"format":"milvus-table"}`,
-			})
+			}, 0)
 
 			field, err := task.getMilvusTableSourcePKField()
 			require.ErrorIs(t, err, tc.wantErr)
@@ -1046,7 +1046,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestGetMilvusTableSourcePKFieldCach
 		ExternalSource: "s3://source-bucket/snapshots/10/metadata/20.json",
 		ExternalSpec:   `{"format":"milvus-table"}`,
 		StorageConfig:  &indexpb.StorageConfig{StorageType: "local"},
-	})
+	}, 0)
 	sourcePKField := &schemapb.FieldSchema{
 		FieldID:      100,
 		Name:         "source_id",
@@ -1102,7 +1102,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestLoadMilvusTableSourceDeltalogDe
 		ExternalSource: "s3://source-bucket/snapshots/10/metadata/20.json",
 		ExternalSpec:   `{"format":"milvus-table"}`,
 		StorageConfig:  &indexpb.StorageConfig{StorageType: "local"},
-	})
+	}, 0)
 	ref := milvusTableDeltalogRef{sourcePath: "source/_delta/1", logID: 1, numEntries: 2}
 
 	s.Run("success", func() {

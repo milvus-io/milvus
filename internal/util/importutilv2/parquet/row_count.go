@@ -218,8 +218,8 @@ func NumRowsAndBytes(ctx context.Context, cm storage.ChunkManager, schema *schem
 		return 0, 0, 0, err
 	}
 
-	// Sum the uncompressed column-chunk sizes from the footer. They are the
-	// data's decoded size, which is what the reshard task actually materializes.
+	// Sum the uncompressed column-chunk sizes from the footer as an input-size
+	// estimate. Dictionary encoding can make this smaller than materialized data.
 	var logicalBytes int64
 	if md := pr.MetaData(); md != nil {
 		for _, rg := range md.RowGroups {

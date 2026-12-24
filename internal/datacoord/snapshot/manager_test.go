@@ -7058,7 +7058,7 @@ func TestSnapshotExportRangeTask_SharedPoolProtocol(t *testing.T) {
 	m.cluster = session.NewCluster(nodes).(session.SnapshotExportCluster)
 	pending := &snapshotExportCopyTask{manager: m, request: req}
 	resource := pending.GetTaskResource()
-	require.EqualValues(t, 1<<30, resource.Memory)
+	require.EqualValues(t, 2<<30, resource.Memory)
 	var created bool
 	defer mockey.Mock((*snapshotExportProtocolClient).CreateTask).To(func(_ context.Context, in *workerpb.CreateTaskRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
 		wireRequest := &datapb.SnapshotExportCopyRequest{}

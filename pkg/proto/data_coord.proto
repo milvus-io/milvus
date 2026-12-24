@@ -1722,13 +1722,11 @@ message ImportV3FileStats {
   int64 file_id = 1;
   int64 file_size = 2;
   int64 total_rows = 3;
-  // total_memory_size is a packing hint for the reshard BFD balance, NOT a
-  // memory size: the parquet/numpy metadata path fills an encoded size estimate
-  // (dictionary/RLE under-count), the JSON/CSV scan path a real decoded size.
-  // It must not be used for quota or memory budgets.
+  // Estimated input data size from metadata or a row scan, used for task
+  // grouping and memory admission. File size is the fallback when unknown.
   int64 total_memory_size = 4;
-  // Present only when a full scan measured decoded input for admission.
-  int64 decoded_bytes = 5;
+  reserved 5;
+  reserved "decoded_bytes";
 }
 
 // PreImportTaskV3 is the Import V3 count-only preimport control record. It is
@@ -1802,7 +1800,7 @@ message ReshardTask {
   string complete_time = 11;
   // Output target chosen by the originating collection.
   int64 segment_target_bytes = 12;
-  int64 decoded_bytes = 13; // Zero if any source has only a packing size.
+  int64 input_bytes = 13; // Estimated source size, zero if any input size is unknown.
 }
 
 // ImportTaskV3 persists only the per-segment ownership that Planning recovery

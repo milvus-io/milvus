@@ -54,7 +54,7 @@ func TestInitializeMilvusTableFieldMappingRejectsFunctionOutput(t *testing.T) {
 				{FieldID: 102, Name: "extra", DataType: schemapb.DataType_Int64, ExternalField: "extra"},
 			},
 		},
-	})
+	}, 0)
 	task.milvusTableSourceSchema = &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{FieldID: 101, Name: "extra", DataType: schemapb.DataType_Int64},
@@ -107,7 +107,7 @@ func TestMilvusTableRefreshReadsTargetManifestOnce(t *testing.T) {
 		PreAllocatedSegmentIds: &datapb.IDRange{Begin: 100, End: 200},
 		CurrentSegments:        []*datapb.SegmentInfo{{ID: 1, ManifestPath: manifest, NumOfRows: 3}},
 		Schema:                 &schemapb.CollectionSchema{},
-	})
+	}, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 	task.columns = []string{"101"}
 	task.milvusTableFieldIDMapping = map[string]string{"103": "101"}
@@ -160,7 +160,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_MilvusTableL0R
 		}},
 		PreAllocatedSegmentIds: &datapb.IDRange{Begin: 100, End: 200},
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 	task.nextAllocID = req.GetPreAllocatedSegmentIds().GetBegin()
 	task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
@@ -232,7 +232,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestRefreshMilvusTableSegmentManife
 			},
 		},
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 
 	// Exercise result propagation without inspecting stack-backed slices in a
@@ -392,7 +392,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestRefreshMilvusTableSegmentManife
 				Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, ExternalField: "pk"},
 				}},
-			})
+			}, 0)
 			oldManifest := packed.MarshalManifestPath("files/segment", 1)
 			if stage == "manifest path" {
 				oldManifest = "invalid"
@@ -458,7 +458,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestRefreshMilvusTableSegmentManife
 		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: common.VirtualPKFieldName, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		}},
-	})
+	}, 0)
 	task.columns = []string{"text"}
 	source := packed.MarshalManifestPath("source/segment", 1)
 	mockSource := mockey.Mock(packed.GetMilvusTableSourceDeltalogs).
@@ -885,7 +885,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_MilvusTableL0R
 		}},
 		PreAllocatedSegmentIds: &datapb.IDRange{Begin: 100, End: 200},
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 	task.columns = typeutil.NewStorageColumnResolver(req.GetSchema()).SourceDataColumnNames()
 	task.nextAllocID = req.GetPreAllocatedSegmentIds().GetBegin()
@@ -954,7 +954,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestShouldRefreshMilvusTableDeltalo
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			},
 		},
-	})
+	}, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 
 	seg := &datapb.SegmentInfo{
@@ -1004,7 +1004,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestShouldRefreshMilvusTableDeltalo
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			},
 		},
-	})
+	}, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 
 	seg := &datapb.SegmentInfo{
@@ -1076,7 +1076,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestShouldRefreshMilvusTableDeltalo
 				{FieldID: 101, Name: "source_pk", DataType: schemapb.DataType_Int64},
 			},
 		},
-	})
+	}, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 	task.nextAllocID = 200
 
@@ -1127,7 +1127,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestShouldRefreshMilvusTableDeltalo
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			},
 		},
-	})
+	}, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 
 	seg := &datapb.SegmentInfo{
@@ -1173,7 +1173,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestGetMilvusTableSourceManifestDel
 		StorageConfig:  &indexpb.StorageConfig{StorageType: "local"},
 		ExternalSource: "s3://bucket/snapshot/metadata.json",
 		ExternalSpec:   `{"format":"milvus-table"}`,
-	})
+	}, 0)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 
 	readCount := 0
@@ -1219,7 +1219,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestBalanceFragmentsToSegments_Milv
 			},
 		},
 	}
-	task := NewRefreshExternalCollectionTask(ctx, req)
+	task := NewRefreshExternalCollectionTask(ctx, req, 0)
 	task.preallocatedIDRange = req.GetPreAllocatedSegmentIds()
 	task.nextAllocID = task.preallocatedIDRange.Begin
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
@@ -1450,7 +1450,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestSourceManifestReadRejectsMissin
 			{FieldID: 100, Name: "id", ExternalField: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
 			{FieldID: 103, Name: "extra", ExternalField: "extra", Nullable: true, DataType: schemapb.DataType_Int64},
 		}},
-	})
+	}, 0)
 	for i := 0; i < 2; i++ {
 		logs, err := task.getMilvusTableSourceManifestDeltalogs(source)
 		s.Require().Error(err, "a failed validation must not enter the task cache")
@@ -1489,7 +1489,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_KeptSourceMiss
 			task := NewRefreshExternalCollectionTask(context.Background(), &datapb.RefreshExternalCollectionTaskRequest{
 				StorageConfig: cfg, ExternalSpec: `{"format":"milvus-table"}`, Schema: &schemapb.CollectionSchema{Fields: fields},
 				CurrentSegments: []*datapb.SegmentInfo{seg},
-			})
+			}, 0)
 			task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 			fragment := packed.Fragment{FilePath: source, RowCount: 3, EndRow: 3}
 			result, err := task.organizeSegments(context.Background(), packed.SegmentFragments{1: {fragment}}, []packed.Fragment{fragment})

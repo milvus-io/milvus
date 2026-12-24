@@ -215,7 +215,7 @@ func TestExternalCollectionManager_MissingExploreManifestFailsTask(t *testing.T)
 			manager := NewExternalCollectionManager(ctx, 1)
 			defer manager.Close()
 			err := manager.SubmitTask("test-cluster", req, taskcommon.Resource{}, func(taskCtx context.Context) (*datapb.RefreshExternalCollectionTaskResponse, error) {
-				task := NewRefreshExternalCollectionTask(taskCtx, req)
+				task := NewRefreshExternalCollectionTask(taskCtx, req, 0)
 				if err := task.PreExecute(taskCtx); err != nil {
 					return nil, err
 				}

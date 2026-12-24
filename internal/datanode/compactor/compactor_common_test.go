@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestCompactionSegmentBinlogFieldsUsesChildFields(t *testing.T) {
@@ -371,4 +372,17 @@ func TestCompactionDeleteReadBuffer(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCompactionTaskBudget(t *testing.T) {
+	paramtable.Init()
+	plan := &datapb.CompactionPlan{MaxSize: 1 << 30, ReadBasisBytes: 4 << 30}
+	budget := compactionBudget(plan, 320<<20)
+	require.EqualValues(t, 40<<20, budget.ReadBatchBytes(1))
+	require.EqualValues(t, 80<<20, budget.WriteBufferBytes(1))
+	// Scalar clustering may reserve far more than the target. Keep
+	// the same bounded streaming phase when its grant grows.
+	budget = compactionBudget(plan, 128<<30)
+	require.EqualValues(t, 256<<20, budget.ReadBatchBytes(1))
+	require.EqualValues(t, 512<<20, budget.WriteBufferBytes(1))
 }

@@ -75,8 +75,7 @@ func TestPreImportV3TaskProducesImportV3FileStats(t *testing.T) {
 	require.Len(t, stats, 1)
 	require.Equal(t, int64(7), stats[0].GetFileId())
 	require.Equal(t, int64(3), stats[0].GetTotalRows())
-	require.Positive(t, stats[0].GetDecodedBytes())
-	require.Equal(t, stats[0].GetTotalMemorySize(), stats[0].GetDecodedBytes())
+	require.Positive(t, stats[0].GetTotalMemorySize())
 	require.Equal(t, int64(len(content)), stats[0].GetFileSize())
 }
 
@@ -119,6 +118,28 @@ func TestPreImportV3TaskSizeOnlyBackup(t *testing.T) {
 	require.Equal(t, int64(35), stats[0].GetFileSize())
 	require.Equal(t, int64(0), stats[0].GetTotalRows())
 	require.Equal(t, int64(0), stats[0].GetTotalMemorySize())
+}
+
+func TestPreImportMetadataSizes(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{
+			FieldID: 101, Name: "vector", DataType: schemapb.DataType_FloatVector,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "768"}},
+		},
+	}}
+	task := &preImportTask{req: &datapb.PreImportRequest{Schema: schema}}
+	for _, file := range []string{"data.parquet", "data.npy"} {
+		t.Run(file, func(t *testing.T) {
+			mock := mockey.Mock((*preImportTask).simpleRowCount).Return(int64(1000), int64(200), int64(100), true, nil).Build()
+			defer mock.UnPatch()
+			stat, err := task.countFile(context.Background(), nil, &internalpb.ImportFile{Paths: []string{file}}, 1<<20)
+			require.NoError(t, err)
+			require.EqualValues(t, 200, stat.GetTotalMemorySize())
+			require.EqualValues(t, 100, stat.GetFileSize())
+			require.EqualValues(t, 1000, stat.GetTotalRows())
+		})
+	}
 }
 
 // TestPreImportCheapRowCountDispatchesByFileType pins the metadata fast-path

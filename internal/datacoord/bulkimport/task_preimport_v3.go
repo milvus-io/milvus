@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -123,7 +124,7 @@ func (p *preImportV3Task) GetTaskSlot() int64 {
 	return 1
 }
 
-// A pending scan has no decoded measurement. All files share one task budget.
+// A pending scan uses the physical input sizes. All files share one task budget.
 func (p *preImportV3Task) GetTaskResource() taskcommon.Resource {
 	if metadataOnly, hasParquet := p.metadataMode(); metadataOnly {
 		if hasParquet {
@@ -132,7 +133,12 @@ func (p *preImportV3Task) GetTaskResource() taskcommon.Resource {
 		}
 		return taskresource.PreImportV3Metadata(0)
 	}
-	return taskresource.PreImportV3Scan(p.task.Load().GetSegmentTargetBytes())
+	return taskresource.PreImportV3Scan(p.ioBasis())
+}
+
+func (p *preImportV3Task) ioBasis() int64 {
+	record := p.task.Load()
+	return taskresource.BoundedSegmentBasis(sumKnownBytes(record.GetFileStats(), (*datapb.ImportV3FileStats).GetFileSize), record.GetSegmentTargetBytes())
 }
 
 type preImportMode struct {
@@ -220,7 +226,7 @@ func (p *preImportV3Task) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 		p.Fail(err.Error())
 		return
 	}
-	req.ReadBasisBytes = taskresource.BoundedSegmentBasis(0, p.task.Load().GetSegmentTargetBytes())
+	req.ReadBasisBytes = p.ioBasis()
 	err = cluster.CreatePreImportV3(nodeID, req, req.GetTaskSlot(), resource)
 	if err != nil {
 		mlog.Warn(context.TODO(), "preimport v3 failed", WrapTaskLog(p, mlog.Err(err))...)
@@ -275,10 +281,20 @@ func (p *preImportV3Task) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	actions := []UpdateAction{}
 	if resp.GetState() == datapb.ImportTaskStateV2_InProgress {
-		if resp.GetFileStats() == nil {
+		stats := resp.GetFileStats()
+		if stats == nil {
 			return
 		}
-		actions = append(actions, UpdateV3FileStats(resp.GetFileStats()))
+		// Preserve the pre-dispatch size until the worker reports a result.
+		knownSizes := lo.SliceToMap(p.GetV3FileStats(), func(file *datapb.ImportV3FileStats) (int64, int64) {
+			return file.GetFileId(), file.GetFileSize()
+		})
+		for _, file := range stats {
+			if file != nil && file.GetFileSize() == 0 {
+				file.FileSize = knownSizes[file.GetFileId()]
+			}
+		}
+		actions = append(actions, UpdateV3FileStats(stats))
 	}
 	if resp.GetState() == datapb.ImportTaskStateV2_Completed {
 		actions = append(actions, UpdateV3FileStats(resp.GetFileStats()))

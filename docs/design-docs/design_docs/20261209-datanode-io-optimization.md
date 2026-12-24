@@ -10,14 +10,12 @@ upload should eventually stop its producer from reading more data.
 DataCoord estimates the memory needed to run tasks together. Reserving
 space for an entire streaming scan can leave workers idle. Reserving one
 read batch for a sort misses the input retained for reordering. The choice
-depends on which data survives the next batch. DataNode sizes I/O from
-the work to be done. With the same readers and destinations, changing
-the admission factor leaves their byte shares unchanged.
+depends on which data survives the next batch. DataNode sizes I/O within the admitted memory, using known input and phase sizes to limit allocations.
 
 ## From a plan to a batch
 
 For a segment-bounded scan, the I/O basis `t` is the smaller of the
-estimated decoded input and the task's target segment size. If an input
+estimated input and the task's target segment size. If an input
 size is missing, the scan uses its target because a partial sum can
 underestimate the work. When the plan lacks a target, the configured
 segment size supplies the bound. The [task estimates](#task-estimates)
@@ -25,38 +23,30 @@ below describe tasks that size their work by a field, a whole segment
 or state retained across batches.
 
 [DataCoord](../../../internal/datacoord/taskresource/resource.go) sends the
-original basis `t` separately from the memory grant. Older import requests
-that omit `read_basis_bytes` can recover an approximate basis from half
-the grant under the old 2× model.
+memory estimate in `task_memory`. Hummer supplies the same property for
+legacy slot-only requests. The existing `read_basis_bytes` is useful when
+an input or a phase has a smaller working set than the memory reservation.
 
-[DataNode](../../../internal/datanode/taskcost/read.go) applies
-`dataCoord.taskResource.minTaskMemory` once to the task before dividing
-the read budget. Let `b = max(t, minTaskMemory)`, `n` be the number of
+[DataNode](../../../internal/datanode/taskcost/read.go) divides the admitted
+memory `M` between the read and write budgets. Let `n` be the number of
 simultaneous input streams and `k` the number of destinations accumulating
-rows independently. The admission factor `f` affects scheduling alone.
+rows independently.
 
-| Quantity | Bytes |
+| Quantity | Maximum bytes |
 | --- | --- |
-| Base streaming reservation | `max(minTaskMemory, f * b)` |
-| Read batch per stream | `b / readBatchCount / n` |
-| Write buffer per destination | `2 * t / writeBufferCoefficient / k` |
+| Read batch per stream | `M / 2 / readBatchCount / n` |
+| Write buffer per destination | `M / writeBufferCoefficient / k` |
 
-A small field can span many row groups when it shares a file with wider
-columns. Storage charges the whole row group against the read window even
-when it fetches only the selected column. Using the task minimum lets a
-reader fetch more groups together without increasing the reservation.
-
-For example, an 8 MB scalar field with the defaults reserves 128 MiB and
-gets a 16 MiB read window. A 48 MiB Import V2 task reserves 192 MiB.
-With two streams and three destinations, each stream gets an 8 MiB read
-window and each destination gets an 8 MiB write buffer. The write share
-and replay concurrency still use the original 48 MiB.
+A known input or phase size can reduce these shares. For example, a scalar
+clustering task may reserve memory for the full input while its I/O remains
+bounded by the target segment. Direct requests without a memory estimate
+retain the data-basis fallback. The scheduler's minimum and multiplier are
+already reflected in the memory grant. External refresh shares the same
+read and write limits across its concurrent function-output builders.
 
 Each byte share rounds down with a minimum of one byte because zero can
-mean unlimited. The fixed `2 * t` in the write formula represents one
-input and one output working set. It stays fixed even when `f` changes.
-A segment or file boundary can end a write early without changing the
-buffer size.
+mean unlimited. A segment or file boundary can end a write early without
+changing the buffer size.
 
 ## What stays live at the peak
 
@@ -67,11 +57,11 @@ Each destination can fill its next buffer while the previous write
 finishes. The two settings under `common.storage` control different
 parts of this overlap.
 
-| Owner | Logical payload across the task | At `t = 1 GiB` with defaults |
+| Owner | Logical payload across the task | At `M = 2 GiB` with defaults |
 | --- | --- | ---: |
-| Readers, current and next round | `2 * b / readBatchCount` | 512 MiB |
-| Producers, one buffer per destination | `2 * t / writeBufferCoefficient` | 512 MiB |
-| Writers, one pending handoff per destination | `2 * t / writeBufferCoefficient` | 512 MiB |
+| Readers, current and next round | `M / readBatchCount` | 512 MiB |
+| Producers, one buffer per destination | `M / writeBufferCoefficient` | 512 MiB |
+| Writers, one pending handoff per destination | `M / writeBufferCoefficient` | 512 MiB |
 
 A read divisor of four lets two rounds overlap using half an input
 working set. The divisor sizes a round. A scan spanning many segments
@@ -82,12 +72,9 @@ With four readers, each gets 64 MiB per round.
 With sixteen destinations, each gets 32 MiB per buffer. Changing either
 count divides the same total among more owners, up to rounding.
 
-With the defaults the three sets hold `0.5 * b + t` when full and distinct.
-In this example `b = t`, so their logical payload is `1.5 * t`. A `2 * t`
-reservation leaves `0.5 * t` for temporary work and differences between
-logical and allocated sizes. Changing only the read divisor to two would
+With the defaults the three sets hold up to `0.75 * M` when full and distinct. The remaining quarter covers temporary work and differences between logical and allocated sizes. Changing only the read divisor to two would
 use that entire margin. Changing only the write divisor to two would
-bring the total to `2.5 * t`.
+bring the total to `1.25 * M`.
 Larger divisors shrink each transfer and can increase request overhead.
 These are logical targets. Process RSS also depends on the allocator,
 shared buffers and other tasks.
@@ -153,12 +140,15 @@ enter either byte calculation.
 ## Task estimates
 
 The [scheduler](20260827-datanode-cpu-memory-slots.md) accounts for data that
-must remain live across batches. Each task kind has its own factor under
-[`dataCoord.taskResource`](../../../configs/milvus.yaml). Most default to 2.
-Import V2 and Reshard default to 3. FM index builds, segment copy and
-external refresh default to 1. The basis and the factor serve different
+must remain live across batches. Five categories share the admission factors under
+[`dataCoord.taskResource`](../../../configs/milvus.yaml): vector index, scalar
+index (including FM), statistics, compaction (including clustering and
+Analyze), and import (including Reshard, copy and external refresh).
+All default to 2. The basis and the factor serve different
 purposes. For example, FM already estimates a build peak, whereas the
-streaming estimate starts with the size of one working set.
+streaming estimate starts with the size of one working set. CopySegment and ExternalRefresh use
+configured memory bases (1 GiB by default), scaled by the import factor.
+With the default factor, each reserves 2 GiB.
 
 ### Compaction and clustering
 
@@ -216,28 +206,33 @@ the sample count or the tensor allocation.
 
 ### Import and Reshard
 
-PreImport V2 and V3 scans share one target across files and account for
-decoding. A metadata-only V3 Parquet scan accounts for the footer response
-and the Arrow destination by scaling the footer limit before applying the
-minimum. NumPy and backup metadata reads use the minimum.
+PreImport V2 and V3 scans use the sum of source file sizes, bounded by the
+target segment size, as their read basis. The coordinator records source object
+sizes when creating tasks, expanding backup and L0 prefixes to their concrete
+objects. It uses the target if any size is unavailable.
+The import memory factor applies after the working-set minimum. Metadata-only
+V3 tasks use the same minimum, including a larger configured Parquet footer
+when necessary.
 
 Import V2 shares reads across files and writes across assigned segments.
 Snapshot delete maps and bitmaps are charged once after scaling the row
-estimate. Reshard reads one stream and routes rows by channel and partition.
-Each pair counts as one destination.
+estimate. Reshard uses the preimport input size (falling back to physical
+file size) for grouping and memory admission. A missing input size uses the
+segment target. Reshard reads one stream and routes rows by channel and
+partition. Each pair counts as one destination.
 
 Both paths [gather selected rows](../../../internal/datanode/importv2/hash.go)
 into Arrow records while the decoded source batch is still live. Import V2
 can keep earlier records in a sync task until upload completes. Reshard separates
 routing from sorting. Sorting can hold input, reordered columns and
 encoder state at once.
-The [measured peaks](#evidence-for-the-default-factors) support allowing
-an extra working set for this overlap. With `t = 1 GiB`, raising `f` from
-two to three still gives 256 MiB per read round and 512 MiB across the
-accumulating buffers.
+The admission factor is shared by the import tasks. With `t = 1 GiB`, the default factor of two gives 256 MiB per read round and 512 MiB across the accumulating buffers.
 
-`fragmentSizeInMB` guides source grouping and sets the logical target
-of a sorted fragment independently of the write share.
+Reshard sorts a full fragment even when the input estimate is small.
+For admission, it takes the larger of the segment-bounded input and
+`fragmentSizeInMB` (in bytes). The shared import factor covers sorting
+and I/O together. The fragment target also guides source grouping and
+sets sort boundaries independently of the read and write buffers.
 
 Reshard counts logical row widths during selection. Each bucket records
 the row count and total bytes for each planned fragment. A row that
@@ -315,7 +310,7 @@ Copying even a nearly full buffer gives the builder the same guarantee
 for every input size. It retains only the vector payload.
 
 During the copy, the two allocations total `capacity + used` bytes.
-The scheduler uses the estimated field input and `indexMemoryFactor`
+The scheduler uses the estimated field input and `vectorIndexMemoryFactor`
 (default 2) to allow for temporary overlap. The estimate can use a logical
 field size even when the initial allocation covers a whole column group.
 For example, a 4 GiB payload in a 6 GiB allocation requires 10 GiB of
@@ -417,7 +412,7 @@ peaks, and reclamation of earlier allocations can reduce the increase.
 | Import V3, one task with two fragments | 292.5 | 372.2 |
 
 At a 1 GiB basis the first two samples fit within `2 * t`. Import V2
-and Reshard both exceeded `2 * t` and stayed below `3 * t`. This supports
+and Reshard both exceeded `2 * t` and stayed below `3 * t` in that historical experiment. This supported
 using a larger factor for those routing stages without increasing I/O
 sizes for every task.
 
@@ -442,15 +437,15 @@ limits running calls. A writer can survive across calls.
 before routing for Import V2, L0 import, Reshard, L0 compaction and
 clustering. The
 per-writer estimate `w` comes from `common.storage.writerMemorySizeInMB`
-(default 32 MiB). It leaves the write share `2t / writeBufferCoefficient / k`
-unchanged.
+(default 32 MiB). It preserves the write share selected by the task budget.
 
 - If the write share is at least `w` and no sort is required, stream
   directly. The share already limits fan-out. No separate writer limit
   applies.
 - Otherwise, finish routing to local storage before uploading. Preserve
   the original write share during replay. Run at most
-  `max(1, floor(t / max(w, s)))` writers, where `s` is the largest logical
+  `max(1, floor(t / max(w, s)))` writers, where `t` is the effective working
+  set capped by half the admission grant, and `s` is the largest logical
   sort input planned from the staged pieces, or zero without sorting.
   [Replay](../../../internal/storage/output_replay.go) takes a slot before
   assembling a sort input and releases it after close or abort. When all
