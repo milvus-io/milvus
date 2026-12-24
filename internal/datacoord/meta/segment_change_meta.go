@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -54,6 +55,9 @@ func WrapErrSegmentChangeGroupNotFound(groupID int64) error {
 // — is a data-integrity violation and is reported as an error so recovery can
 // fail closed instead of silently picking a winner.
 func (m *Meta) loadSegmentChangeGroups(ctx context.Context) (map[int64]*model.SegmentChangeGroup, map[int64]int64, map[int64]int64, error) {
+	if isNilInterface(m.Catalog) {
+		return make(map[int64]*model.SegmentChangeGroup), make(map[int64]int64), make(map[int64]int64), nil
+	}
 	// The catalog fails closed on a malformed record and names its key: a
 	// group record is the sole owner of its staged members' visibility
 	// (SegmentInfo has no change_group_id field), so skipping a bad key would
@@ -175,6 +179,11 @@ func (m *Meta) addSegmentChangeGroupLocked(ctx context.Context, group *model.Seg
 		m.groupNotifications.add(group.GroupID)
 	}
 	m.changeGroupPredecessorReferenceLocked(group.PreviousGroupID, 1)
+	if group.State != model.SegmentChangeStateCommitted {
+		for _, id := range group.UnpublishedSegmentIDs() {
+			m.unpublishedSegmentToGroup[id] = group.GroupID
+		}
+	}
 	if group.State == model.SegmentChangeStateStaged || group.State == model.SegmentChangeStateReady {
 		for _, id := range group.NewSegmentIDs {
 			m.stagedSegmentToGroup[id] = group.GroupID
@@ -275,6 +284,9 @@ func (m *Meta) validateSegmentChangeGroupTransitionLocked(group *model.SegmentCh
 	}
 	if groupHasCommittedImportFence(current) && group.CommitTS != 0 && group.CommitTS != current.CommitTS {
 		return merr.WrapErrDataIntegrityMsg("import group %d has WAL commit timestamp %d, received %d", group.GroupID, current.CommitTS, group.CommitTS)
+	}
+	if (current.HasCluster() || group.HasCluster()) && !sameClusterGroup(current, group) {
+		return merr.WrapErrDataIntegrityMsg("cluster group %d attempt changed", group.GroupID)
 	}
 	if !current.CanTransitionTo(group.State) {
 		return merr.WrapErrDataIntegrityMsg(
@@ -537,6 +549,28 @@ func (m *Meta) SegmentChangeCompactionExclusions(collectionID int64) typeutil.Un
 	return m.segmentChangeExclusionsLocked(collectionID, true)
 }
 
+// IsSegmentChangeCompactionExcluded performs an O(1), zero-allocation membership lookup
+// equivalent to m.SegmentChangeCompactionExclusions(collectionID).Contain(segmentID).
+func (m *Meta) IsSegmentChangeCompactionExcluded(collectionID, segmentID int64) bool {
+	if m == nil || segmentID <= 0 {
+		return false
+	}
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	groupID, ok := m.stagedSegmentToGroup[segmentID]
+	if !ok {
+		groupID, ok = m.supersededSegmentToGroup[segmentID]
+	}
+	if !ok && m.unpublishedSegmentToGroup != nil {
+		groupID, ok = m.unpublishedSegmentToGroup[segmentID]
+	}
+	if !ok {
+		return false
+	}
+	group := m.segmentChangeGroups[groupID]
+	return group != nil && group.State != model.SegmentChangeStateCommitted && (collectionID <= 0 || group.CollectionID == collectionID)
+}
+
 // GetSegmentChangeGroupByReferencedSegment returns the ALIVE group that
 // references segmentID — as a staged member OR as a superseded parent — or nil
 // when the segment is claimed by no alive group. This is the "is this segment
@@ -635,16 +669,8 @@ func (m *Meta) DropSegmentChangeGroupsOfCollection(ctx context.Context, collecti
 		if group.CollectionID != collectionID {
 			continue
 		}
-		for _, id := range group.NewSegmentIDs {
-			if m.stagedSegmentToGroup[id] == groupID {
-				delete(m.stagedSegmentToGroup, id)
-			}
-		}
-		for _, id := range group.SupersededSegmentIDs {
-			if m.supersededSegmentToGroup[id] == groupID {
-				delete(m.supersededSegmentToGroup, id)
-			}
-		}
+		m.dropGroupReferencesLocked(groupID)
+		m.unregisterGroupInflight(group)
 		delete(m.segmentChangeGroups, groupID)
 	}
 	m.rebuildSegmentChangeSuccessorsLocked()
@@ -820,6 +846,9 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			if err := entry.Validate(); err != nil {
 				return err
 			}
+			if entry.HasCluster() && len(groupActions) != 1 {
+				return merr.WrapErrDataIntegrityMsg("cluster plan %d must publish through one group", entry.SourceJobID)
+			}
 			if _, dup := seenGroupIDs[entry.GroupID]; dup {
 				return merr.WrapErrDataIntegrityMsg(
 					"duplicate segment change group %d in one composite write", entry.GroupID)
@@ -908,9 +937,15 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 			entry.State != model.SegmentChangeStateCommitted {
 			continue
 		}
+		if entry.HasCluster() {
+			if err := m.validateClusterCommitLocked(entry, dataView, updatePack, recovery); err != nil {
+				return err
+			}
+		}
 		if !recovery && (entry.Source == model.SegmentChangeSourceMixCompaction ||
 			entry.Source == model.SegmentChangeSourceSortCompaction ||
 			entry.Source == model.SegmentChangeSourceClustering ||
+			entry.Source == model.SegmentChangeSourceClusterShuffle ||
 			entry.Source == model.SegmentChangeSourceBumpSchema) &&
 			m.IsCollectionCompactionBlocked(entry.CollectionID) {
 			return merr.WrapErrServiceUnavailableMsg("segment change group %d publish is waiting for collection snapshot protection", entry.GroupID)
@@ -1172,6 +1207,46 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 	if dataView != nil {
 		visible = append(visible, metastore.SaveDataView(dataView))
 	}
+	var applyLedgerFns []func()
+	var lockedDeltaScopes []*clusteringpb.ClusterScope
+	var committedGroups []*model.SegmentChangeGroup
+	for _, action := range groupActions {
+		entry, ok := action.Entry.(*model.SegmentChangeGroup)
+		if !ok || action.Type != metastore.ActionUpdate || entry == nil || entry.State != model.SegmentChangeStateCommitted {
+			continue
+		}
+		if entry.SourceJobID > 0 {
+			committedGroups = append(committedGroups, entry)
+		}
+		if deltaCommit := entry.ClusterDeltaCommit(); deltaCommit != nil && deltaCommit.Scope != nil {
+			unlockLedger := m.DeltaLedger().LockScope(deltaCommit.Scope)
+			defer unlockLedger()
+			if syncErr := m.DeltaLedger().EnsureScopeSyncedLocked(ctx, m.Catalog, deltaCommit.Scope); syncErr != nil {
+				return syncErr
+			}
+			alreadyInView, recErr := m.recoveryGroupAlreadyInPersistedDataView(ctx, recovery, entry)
+			if recErr != nil {
+				return recErr
+			}
+			if !alreadyInView {
+				activeFloorVer, floorErr := m.resolveGroupClusterLedgerFloor(ctx, dataView, recovery, entry)
+				if floorErr != nil {
+					return floorErr
+				}
+				ledgerAction, hasAction, applyFn := m.DeltaLedger().PrepareCommit(
+					deltaCommit.Scope,
+					activeFloorVer,
+					entry.GroupID,
+					deltaCommit,
+				)
+				if hasAction {
+					visible = append(visible, ledgerAction)
+					applyLedgerFns = append(applyLedgerFns, applyFn)
+					lockedDeltaScopes = append(lockedDeltaScopes, deltaCommit.Scope)
+				}
+			}
+		}
+	}
 	// TERMINAL group actions (COMMITTED publish / FAILED / ABORTED) and group
 	// deletes join them, so a group is never COMMITTED without its DataView
 	// nor the DataView published under an alive group. A crash before the
@@ -1216,7 +1291,16 @@ func (m *Meta) applySegmentChangesLocked(ctx context.Context, dataView *viewpb.D
 		m.applySegmentChangeGroupActionMemoryLocked(action)
 	}
 	if err := update(m.Catalog.UpdateAtomic, visible); err != nil {
+		for _, sc := range lockedDeltaScopes {
+			_ = m.DeltaLedger().ReconcileScopeFromCatalogLocked(ctx, m.Catalog, sc)
+		}
 		return err
+	}
+	for _, applyFn := range applyLedgerFns {
+		applyFn()
+	}
+	for _, cg := range committedGroups {
+		m.unregisterGroupInflight(cg)
 	}
 	for _, info := range publishedStats {
 		m.PartitionStats.ApplySavedPartitionStatsLocked(info, info.GetVersion())
@@ -1260,6 +1344,11 @@ func (m *Meta) applySegmentChangeGroupActionMemoryLocked(action metastore.Update
 				}
 			}
 		}
+		if entry.State != model.SegmentChangeStateCommitted {
+			for _, id := range entry.UnpublishedSegmentIDs() {
+				m.unpublishedSegmentToGroup[id] = entry.GroupID
+			}
+		}
 		if entry.State == model.SegmentChangeStateStaged || entry.State == model.SegmentChangeStateReady {
 			for _, id := range entry.NewSegmentIDs {
 				m.stagedSegmentToGroup[id] = entry.GroupID
@@ -1273,6 +1362,8 @@ func (m *Meta) applySegmentChangeGroupActionMemoryLocked(action metastore.Update
 				}
 				m.supersededSegmentToGroup[id] = entry.GroupID
 			}
+		} else if entry.IsTerminal() {
+			m.unregisterGroupInflight(entry)
 		}
 	case metastore.ActionDelete:
 		if previous := m.segmentChangeGroups[entry.GroupID]; previous != nil {
@@ -1299,6 +1390,11 @@ func (m *Meta) dropGroupReferencesLocked(groupID int64) {
 	for _, id := range group.SupersededSegmentIDs {
 		if m.supersededSegmentToGroup[id] == groupID {
 			delete(m.supersededSegmentToGroup, id)
+		}
+	}
+	for _, id := range group.UnpublishedSegmentIDs() {
+		if m.unpublishedSegmentToGroup[id] == groupID {
+			delete(m.unpublishedSegmentToGroup, id)
 		}
 	}
 }
@@ -1359,6 +1455,16 @@ func (m *Meta) ensureSegmentChangeGroupStoreLocked() {
 	if m.supersededSegmentToGroup == nil {
 		m.supersededSegmentToGroup = make(map[int64]int64)
 	}
+	if m.unpublishedSegmentToGroup == nil {
+		m.unpublishedSegmentToGroup = make(map[int64]int64)
+		for _, g := range m.segmentChangeGroups {
+			if g != nil && g.State != model.SegmentChangeStateCommitted {
+				for _, id := range g.UnpublishedSegmentIDs() {
+					m.unpublishedSegmentToGroup[id] = g.GroupID
+				}
+			}
+		}
+	}
 	if m.segmentChangeSuccessors == nil {
 		m.rebuildSegmentChangeSuccessorsLocked()
 	}
@@ -1381,8 +1487,17 @@ func validateSegmentChangePredecessor(group, previous *model.SegmentChangeGroup)
 // reject the persisted group table.
 func (m *Meta) rebuildSegmentChangeSuccessorsLocked() {
 	m.segmentChangeSuccessors = make(map[int64]int)
+	m.unpublishedSegmentToGroup = make(map[int64]int64)
 	for _, group := range m.segmentChangeGroups {
+		if group == nil {
+			continue
+		}
 		m.changeGroupPredecessorReferenceLocked(group.PreviousGroupID, 1)
+		if group.State != model.SegmentChangeStateCommitted {
+			for _, id := range group.UnpublishedSegmentIDs() {
+				m.unpublishedSegmentToGroup[id] = group.GroupID
+			}
+		}
 	}
 }
 

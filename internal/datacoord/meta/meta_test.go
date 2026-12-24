@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	dataviewpkg "github.com/milvus-io/milvus/internal/dataview"
 	mockkv "github.com/milvus-io/milvus/internal/kv/mocks"
@@ -50,11 +51,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
@@ -2856,6 +2860,129 @@ func TestCompactionCompletionRecordsSegmentCreateTsFromTaskCreateTs(t *testing.T
 		require.Equal(t, uint64(777), infos[0].GetCreateTs())
 		require.Equal(t, uint64(777), meta.GetSegment(ctx, 1).GetCreateTs())
 	})
+}
+
+func TestMixCompactionPreservesClusteredL2MinVersionAndAtomicDelta(t *testing.T) {
+	prev := Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue("false")
+	t.Cleanup(func() { Params.DataCoordCfg.SegmentChangeEnabled.SwapTempValue(prev) })
+	ctx := context.Background()
+	for _, test := range []struct {
+		name   string
+		mutate func(*datapb.SegmentInfo, *datapb.CompactionSegment)
+		reject bool
+	}{
+		{"deletion", func(_ *datapb.SegmentInfo, _ *datapb.CompactionSegment) {}, false},
+		{"min snapshot version across two L2 inputs", func(s2 *datapb.SegmentInfo, out *datapb.CompactionSegment) {
+			s2.ClusterSnapshotVersion = 2
+			out.ClusterSnapshotVersion = 2
+		}, false},
+		{"rejects output snapshot version exceeding min input version", func(s2 *datapb.SegmentInfo, out *datapb.CompactionSegment) {
+			s2.ClusterSnapshotVersion = 2
+			out.ClusterSnapshotVersion = 5
+		}, true},
+		{"storage upgrade", func(_ *datapb.SegmentInfo, out *datapb.CompactionSegment) {
+			out.StorageVersion = 3
+			out.Manifest = "files/insert_log/100/10/3@1"
+			out.VectorClusterLogs = nil
+		}, false},
+		{"mixed levels", func(s *datapb.SegmentInfo, _ *datapb.CompactionSegment) {
+			s.Level = datapb.SegmentLevel_L1
+			s.ClusterGroupId, s.VectorClusterLogs = 0, nil
+		}, true},
+		{"different group", func(s *datapb.SegmentInfo, _ *datapb.CompactionSegment) { s.ClusterGroupId++ }, true},
+		{"different channel", func(s *datapb.SegmentInfo, _ *datapb.CompactionSegment) { s.InsertChannel = "other" }, true},
+		{"missing output stats", func(_ *datapb.SegmentInfo, out *datapb.CompactionSegment) {
+			out.ClusterGroupId, out.VectorClusterLogs = 0, nil
+		}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			schema := &schemapb.CollectionSchema{
+				Version: 1,
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, IsClusteringKey: true},
+				},
+			}
+			store := metacache.NewMetaStore(nil)
+			store.PutCollection(&CollectionInfo{ID: 100, Schema: schema, Partitions: []int64{10}, VChannelNames: []string{"ch"}})
+			catalog := datacoord.NewCatalog(NewMetaMemoryKV(), "")
+			dvMgr := dataviewpkg.NewManager(catalog, nil)
+			_, err := dvMgr.OnCreateCollection(ctx, dataviewpkg.CreateCollectionDataViewEvent{
+				CollectionID:  100,
+				SchemaVersion: 1,
+				VChannels:     []string{"ch"},
+			})
+			require.NoError(t, err)
+			m := &Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: NewSegmentsInfo(store), DataViewManager: dvMgr}
+			statsLogs := []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 77, EntriesNum: 3}}}}
+			first := &datapb.SegmentInfo{ID: 1, CollectionID: 100, PartitionID: 10, InsertChannel: "ch", Level: datapb.SegmentLevel_L2, State: commonpb.SegmentState_Flushed, NumOfRows: 3, SchemaVersion: 1, IsSorted: true, Binlogs: statsLogs, ClusterGroupId: 11, ClusterSnapshotVersion: 5, VectorClusterLogs: statsLogs}
+			second := proto.Clone(first).(*datapb.SegmentInfo)
+			second.ID = 2
+			outLogs := []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 88, EntriesNum: 3}}}}
+			out := &datapb.CompactionSegment{SegmentID: 3, NumOfRows: 3, InsertLogs: outLogs, IsSorted: true, ClusterGroupId: 11, ClusterSnapshotVersion: 5, VectorClusterLogs: outLogs}
+			test.mutate(second, out)
+			m.Segments.SetSegment(1, NewSegmentInfo(first))
+			m.Segments.SetSegment(2, NewSegmentInfo(second))
+			_, err = dvMgr.RecomputeNow(ctx, 100, m.LoadableProjection)
+			require.NoError(t, err)
+			scope := &clusteringpb.ClusterScope{CollectionId: 100, PartitionId: 10, Channel: "ch", FieldId: 101}
+			require.NoError(t, dvMgr.UpdateClusterStatsSnapshot(ctx, nil, &clusteringpb.ClusterSnapshotRef{
+				Scope:   scope,
+				Version: 5,
+				Path:    metautil.BuildClusterStatsSnapshotAttemptPath(t.TempDir(), 100, 10, "ch", 101, 1, 5, "v5"),
+			}))
+			unlock := m.DeltaLedger().LockScope(scope)
+			initAct, applyInit := m.DeltaLedger().PrepareInitAction(scope, 5)
+			require.NoError(t, catalog.Update(ctx, initAct))
+			applyInit()
+			unlock()
+
+			task := &datapb.CompactionTask{PlanID: 42, Type: datapb.CompactionType_MixCompaction, InputSegments: []int64{1, 2}, Channel: "ch", CollectionID: 100, PartitionID: 10, Schema: schema}
+			planResult := &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{out}}
+			if !test.reject && test.name != "min snapshot version across two L2 inputs" {
+				task.InputSegments = []int64{1}
+				if test.name == "deletion" {
+					first.NumOfRows = 6
+					first.VectorClusterLogs[0].Binlogs[0].EntriesNum = 6
+					planResult.ClusterDeltaLogId = 901
+					planResult.ChangedRows = 3
+				}
+			}
+			m.DeltaLedger().RegisterInflight(scope, 42, 2)
+			result, err := m.CompleteCompactionMutation(ctx, task, planResult)
+			if test.reject {
+				require.Error(t, err)
+				require.Nil(t, m.GetSegment(ctx, 3))
+				require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 1).GetState())
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			if g := m.GetSegmentChangeGroup(ctx, 100, 42); g != nil {
+				require.EqualValues(t, 2, m.DeltaLedger().MinInflightVersion(scope, 5), "inflight registration must stay pinned while change group is staged")
+				ready := g.Clone()
+				ready.State = model.SegmentChangeStateReady
+				ready.ReadyTS = 1
+				require.NoError(t, m.UpdateSegmentChangeGroup(ctx, ready))
+				localAlloc := allocator.NewMockAllocator(t)
+				localAlloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(1000), nil).Maybe()
+				require.NoError(t, m.PublishGroup(ctx, m.GetSegmentChangeGroup(ctx, 100, 42), localAlloc))
+			}
+			seg := m.GetSegment(ctx, 3)
+			require.Equal(t, datapb.SegmentLevel_L2, seg.GetLevel())
+			require.EqualValues(t, 3, seg.GetNumOfRows())
+			require.True(t, clusterutil.SameClusterGroup(out, seg))
+			if test.name == "min snapshot version across two L2 inputs" {
+				require.EqualValues(t, 2, seg.GetClusterSnapshotVersion(), "routine L2 compaction must assign min(compactFrom.cluster_snapshot_version)")
+			} else {
+				require.EqualValues(t, 5, seg.GetClusterSnapshotVersion())
+			}
+			if test.name == "deletion" {
+				require.True(t, m.DeltaLedger().HasDeltaLogID(scope, 901))
+			}
+			require.EqualValues(t, 5, m.DeltaLedger().MinInflightVersion(scope, 5), "inflight registration must be cleared after commit")
+			require.Equal(t, out.GetStorageVersion(), seg.GetStorageVersion())
+		})
+	}
 }
 
 func TestCompleteCompactionMutationPublishesOnlyFinalDataViewSegments(t *testing.T) {
