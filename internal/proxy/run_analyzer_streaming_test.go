@@ -57,10 +57,10 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 				return id, nil
 			}).Build()
 			removedByID := 0
-			mockey.Mock((*MetaCache).RemoveCollectionsByID).To(func(_ *MetaCache, _ context.Context, collectionID int64) []string {
+			mockey.Mock((*MetaCache).RefreshCollectionByID).To(func(c *MetaCache, ctx context.Context, db string, collectionID int64, _ uint64) (*collectionInfo, error) {
 				require.Equal(t, int64(7), collectionID)
 				removedByID++
-				return nil
+				return c.GetCollectionInfo(ctx, db, "", collectionID)
 			}).Build()
 			mockey.Mock((*MetaCache).GetCollectionInfo).To(func(_ *MetaCache, _ context.Context, _, name string, collectionID int64) (*collectionInfo, error) {
 				require.Empty(t, name)
