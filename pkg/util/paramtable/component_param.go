@@ -4961,7 +4961,8 @@ type queryNodeConfig struct {
 	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
 
-	LoadMaxInflightRatio ParamItem `refreshable:"true"`
+	LoadMaxInflightRatio    ParamItem `refreshable:"true"`
+	LoadDynamicInflightMode ParamItem `refreshable:"true"`
 
 	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
 	LoadMaxPendingPlans ParamItem `refreshable:"true"`
@@ -6397,6 +6398,23 @@ user-task-polling:
 		},
 	}
 	p.LoadMaxInflightRatio.Init(base.mgr)
+
+	p.LoadDynamicInflightMode = ParamItem{
+		Key:          "queryNode.load.scheduler.dynamicInflightMode",
+		Version:      "3.1.0",
+		DefaultValue: "disabled",
+		Export:       true,
+		Doc:          "Adjust the inflight byte limit on sustained native load queue pressure. Requires a positive maxInflightRatio. Use disabled (default), observe (record only), or enforce (apply to new admissions). Invalid values disable adjustment.",
+		Formatter: func(value string) string {
+			switch value {
+			case "observe", "enforce":
+				return value
+			default:
+				return "disabled"
+			}
+		},
+	}
+	p.LoadDynamicInflightMode.Init(base.mgr)
 
 	p.LoadMaxPendingPlans = ParamItem{
 		Key:          "queryNode.load.scheduler.maxPendingPlans",

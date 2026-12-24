@@ -1,0 +1,280 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package segmentload
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+func newControlledLoader(t *testing.T, tiered bool, mode string) *Loader {
+	t.Helper()
+	l := newResourceTestLoader(t, tiered)
+	setInflightRatio(t, "131072") // The test loader reports 1,000 bytes of physical memory, giving a 125 MiB ceiling.
+	cfg := paramtable.Get()
+	key := cfg.QueryNodeCfg.LoadDynamicInflightMode.Key
+	require.NoError(t, cfg.Save(key, mode))
+	t.Cleanup(func() { require.NoError(t, cfg.Reset(key)) })
+	return l
+}
+
+func TestDynamicInflightAdmission(t *testing.T) {
+	for _, tiered := range []bool{false, true} {
+		for _, mode := range []string{"observe", "enforce"} {
+			t.Run(mode, func(t *testing.T) {
+				l := newControlledLoader(t, tiered, mode)
+				defer mockey.Mock(loadresource.TryReserve).Return(true, nil).Build().UnPatch()
+				defer mockey.Mock(loadresource.Release).To(func(LoadResource) {}).Build().UnPatch()
+				p := &l.pacer
+				defer mockey.Mock(loadresource.LoadAdmissionPressure).To(func() (float64, time.Duration, bool) {
+					require.True(t, p.mu.TryLock(), "native sampling held the admission lock")
+					p.mu.Unlock()
+					return 1, time.Second, true
+				}).Build().UnPatch()
+				first, err := admitInflight(t.Context(), l, 32<<20)
+				require.NoError(t, err)
+				defer first.admission.Release()
+				second, err := admitInflight(t.Context(), l, 32<<20)
+				require.NoError(t, err)
+				for range 3 {
+					require.Zero(t, p.sampleInflight(mode, inflightRatio(), p.window.ceiling))
+				}
+				require.EqualValues(t, 48<<20, p.window.target)
+				require.EqualValues(t, 64<<20, p.inflight.bytes, "shrink never revokes active charges")
+				hint := second.admission.Release()
+				counter := metrics.QueryNodeLoadInflightEvents.WithLabelValues(paramtable.GetStringNodeID(), "would_block")
+				before := testutil.ToFloat64(counter)
+				next, err := admitInflight(t.Context(), l, 32<<20)
+				if mode == "observe" {
+					require.NoError(t, err)
+					next.admission.Release()
+					p.sampleInflight(mode, inflightRatio(), p.window.ceiling)
+					require.Equal(t, before+1, testutil.ToFloat64(counter))
+					require.Zero(t, hint.LimitBytes)
+				} else {
+					require.ErrorIs(t, err, errInflightLimit)
+					require.True(t, next.RetryAdmission)
+					require.EqualValues(t, 48<<20, hint.LimitBytes)
+					require.Equal(t, before, testutil.ToFloat64(counter))
+				}
+				require.EqualValues(t, 32<<20, p.inflight.bytes)
+			})
+		}
+	}
+}
+
+func TestInflightSamplerFollowsLiveConfiguration(t *testing.T) {
+	l := newControlledLoader(t, false, "disabled")
+	first, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	defer first.admission.Release()
+	second, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	defer second.admission.Release()
+	var samples atomic.Int32
+	defer mockey.Mock(loadresource.LoadAdmissionPressure).To(func() (float64, time.Duration, bool) {
+		samples.Add(1)
+		return 1, time.Second, true
+	}).Build().UnPatch()
+	pool := scheduler.NewPool(1)
+	defer pool.Release()
+	s := scheduler.New(pool, func() int { return 1 })
+	defer s.Close()
+	l.StartInflightControl(s)
+	sampled := func() bool { return samples.Load() > 0 }
+	require.Never(t, sampled, 2*inflightSamplePeriod, 10*time.Millisecond)
+	cfg := paramtable.Get()
+	setInflightRatio(t, "0")
+	require.NoError(t, cfg.Save(cfg.QueryNodeCfg.LoadDynamicInflightMode.Key, "enforce"))
+	require.Never(t, sampled, 2*inflightSamplePeriod, 10*time.Millisecond)
+	setInflightRatio(t, "131072")
+	require.Eventually(t, func() bool {
+		l.pacer.mu.Lock()
+		defer l.pacer.mu.Unlock()
+		return l.pacer.window.target == 48<<20
+	}, 5*time.Second, 10*time.Millisecond)
+	setInflightRatio(t, "0")
+	third, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	third.admission.Release()
+}
+
+func TestDynamicWindowRechecksGPUWaiter(t *testing.T) {
+	l := newControlledLoader(t, false, "enforce")
+	active, err := testAdmit(t.Context(), l, &loadEstimate{FieldGpuMemorySize: []uint64{1}})
+	require.NoError(t, err)
+	defer active.admission.Release()
+	plan := &Plan{native: newTestNativeLoad(t), loader: l, usage: &loadEstimate{
+		InflightBytes: 64 << 20, FieldGpuMemorySize: []uint64{1},
+	}}
+	_, _, err = plan.Admit(t.Context())
+	require.ErrorIs(t, err, errGPULoadBusy)
+	l.pacer.window.target = 48 << 20
+	_, _, err = plan.Admit(t.Context())
+	var oversized *oversizedLoadError
+	require.ErrorAs(t, err, &oversized)
+}
+
+func TestInflightShrinkDuringCacheReservation(t *testing.T) {
+	for _, mode := range []string{"observe", "enforce"} {
+		t.Run(mode, func(t *testing.T) {
+			l := newControlledLoader(t, true, mode)
+			p := &l.pacer
+			defer mockey.Mock(loadresource.LoadAdmissionPressure).Return(1.0, time.Second, true).Build().UnPatch()
+			released := 0
+			defer mockey.Mock(loadresource.Release).To(func(LoadResource) { released++ }).Build().UnPatch()
+			defer mockey.Mock(loadresource.TryReserve).To(func(context.Context, LoadResource) (bool, error) {
+				if p.inflight.count == 2 {
+					for range 3 {
+						p.sampleInflight(mode, inflightRatio(), p.window.ceiling)
+					}
+				}
+				return true, nil
+			}).Build().UnPatch()
+			first, err := admitInflight(t.Context(), l, 32<<20)
+			require.NoError(t, err)
+			second, err := admitInflight(t.Context(), l, 32<<20)
+			if mode == "observe" {
+				require.NoError(t, err)
+				require.Equal(t, 1, p.window.interval.wouldBlock)
+				second.admission.Release()
+			} else {
+				require.ErrorIs(t, err, errInflightLimit)
+				require.True(t, second.RetryAdmission)
+			}
+			require.Equal(t, 1, released)
+			require.Equal(t, 1, p.inflight.weighted)
+			first.admission.Release()
+			require.Equal(t, 2, released)
+			require.Zero(t, p.inflight)
+			require.Zero(t, p.ledger)
+		})
+	}
+}
+
+func TestInflightRecoveryRechecksOversizedAndByteWaiters(t *testing.T) {
+	l := newControlledLoader(t, false, "enforce")
+	p := &l.pacer
+	defer mockey.Mock(loadresource.LoadAdmissionPressure).Return(0.0, time.Duration(0), true).Build().UnPatch()
+	first, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	defer first.admission.Release()
+	p.window.target = 48 << 20
+	_, err = admitInflight(t.Context(), l, 64<<20)
+	var oversized *oversizedLoadError
+	require.ErrorAs(t, err, &oversized)
+	require.True(t, oversized.StillOversized())
+	var hint scheduler.InflightHint
+	var refused *inflightLoadError
+	for range probeWindows {
+		_, err = admitInflight(t.Context(), l, 32<<20)
+		require.ErrorAs(t, err, &refused)
+		for range recoverySamples {
+			hint = p.sampleInflight("enforce", inflightRatio(), p.window.ceiling)
+		}
+	}
+	require.EqualValues(t, 64<<20, hint.LimitBytes)
+	require.True(t, refused.CanRetryAfter(hint))
+	refused.waitForGPU = true
+	require.True(t, refused.CanRetryAfter(hint), "a free GPU waiter can also become eligible")
+	require.False(t, oversized.StillOversized())
+	second, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	require.EqualValues(t, 64<<20, second.admission.InflightAtAdmission().LimitBytes)
+	second.admission.Release()
+	p.window.target = 48 << 20
+	p.window.sampledAt = time.Now().Add(-3 * time.Second)
+	require.False(t, oversized.StillOversized())
+	require.EqualValues(t, 125<<20, p.window.target)
+}
+
+func TestInflightSampleRejectsOldAndMissingCapacity(t *testing.T) {
+	paramtable.Init()
+	setInflightRatio(t, "1")
+	cfg := paramtable.Get()
+	key := cfg.QueryNodeCfg.LoadDynamicInflightMode.Key
+	require.NoError(t, cfg.Save(key, "enforce"))
+	t.Cleanup(func() { require.NoError(t, cfg.Reset(key)) })
+	var p segmentLoadPacer
+	p.currentLimit(100, 1)
+	p.window.target = 20
+	defer mockey.Mock(loadresource.LoadAdmissionPressure).Return(1.0, time.Second, true).Build().UnPatch()
+	capacity := uint64(100)
+	defer mockey.Mock(hardware.GetMemoryCount).To(func() uint64 { return capacity }).Build().UnPatch()
+	require.EqualValues(t, 20, p.currentLimit(80, 1))
+	require.Zero(t, p.sampleInflight("enforce", 1, 100))
+	require.EqualValues(t, 20, p.window.target)
+	capacity = 80
+	require.EqualValues(t, 20, p.currentLimit(100, 1), "precheck read the old capacity before the shrink")
+	capacity = 100
+	require.EqualValues(t, 100, p.currentLimit(100, 1), "a confirmed increase resets the target")
+	p.currentLimit(80, 1)
+	p.window.target = 20
+	capacity = 0
+	missed := metrics.QueryNodeLoadInflightEvents.WithLabelValues(paramtable.GetStringNodeID(), "missed")
+	before := testutil.ToFloat64(missed)
+	require.Zero(t, p.sampleInflight("enforce", 1, 80))
+	require.Equal(t, before+1, testutil.ToFloat64(missed))
+	require.EqualValues(t, 20, p.window.target)
+	require.NoError(t, cfg.Save(key, "observe"))
+	p.currentLimit(80, 1)
+	p.window.target = 20
+	require.EqualValues(t, 100, p.currentLimit(100, 1), "a failed resample cannot alter static admission")
+}
+
+func TestInflightWindowIgnoresZeroWeightAndMissedSamples(t *testing.T) {
+	l := newControlledLoader(t, false, "enforce")
+	p := &l.pacer
+	valid := true
+	defer mockey.Mock(loadresource.LoadAdmissionPressure).To(func() (float64, time.Duration, bool) {
+		return 1, time.Second, valid
+	}).Build().UnPatch()
+	first, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	defer first.admission.Release()
+	zero, err := admitInflight(t.Context(), l, 0)
+	require.NoError(t, err)
+	defer zero.admission.Release()
+	for range 3 {
+		p.sampleInflight("enforce", inflightRatio(), p.window.ceiling)
+	}
+	for _, ok := range []bool{true, true, false, true, true} {
+		short, err := admitInflight(t.Context(), l, 32<<20)
+		require.NoError(t, err)
+		short.admission.Release()
+		valid = ok
+		p.sampleInflight("enforce", inflightRatio(), p.window.ceiling)
+		require.EqualValues(t, 125<<20, p.window.target)
+	}
+	short, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	short.admission.Release()
+	p.sampleInflight("enforce", inflightRatio(), p.window.ceiling)
+	require.EqualValues(t, 48<<20, p.window.target)
+}

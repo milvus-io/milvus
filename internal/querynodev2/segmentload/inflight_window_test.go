@@ -122,7 +122,7 @@ func TestInflightWindowResetAndBounds(t *testing.T) {
 	w = window
 	require.Equal(t, ceiling, w.refresh(now.Add(inflightStaleAfter+1), "enforce", ceiling))
 	require.Equal(t, ceiling, w.target)
-	for _, mode := range []string{"observe", "off", "unknown"} {
+	for _, mode := range []string{"observe", "disabled", "unknown"} {
 		w = window
 		require.Equal(t, ceiling, w.refresh(now, mode, ceiling))
 		require.Equal(t, ceiling, w.refresh(now, "enforce", ceiling))

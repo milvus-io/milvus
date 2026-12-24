@@ -1111,6 +1111,21 @@ func TestQueryNodeLoadMaxInflightRatio(t *testing.T) {
 	require.Equal(t, "true", field.Tag.Get("refreshable"))
 }
 
+func TestQueryNodeLoadDynamicInflightMode(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	mode := &params.QueryNodeCfg.LoadDynamicInflightMode
+	require.Equal(t, "disabled", mode.GetValue())
+	for _, value := range []string{"observe", "enforce", "disabled"} {
+		require.NoError(t, params.Save(mode.Key, value))
+		require.Equal(t, value, mode.GetValue())
+	}
+	require.NoError(t, params.Save(mode.Key, "invalid"))
+	require.Equal(t, "disabled", mode.GetValue())
+}
+
 func TestComponentParam_LazyColumnGroupEnabled(t *testing.T) {
 	Init()
 	params := Get()

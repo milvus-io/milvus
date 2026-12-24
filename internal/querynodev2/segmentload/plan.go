@@ -55,14 +55,16 @@ func (p *Plan) Admit(ctx context.Context) (scheduler.Admission, bool, error) {
 		return nil, false, nil
 	}
 	// Preserve the first attempt's capacity checks. Only skip sampling on GPU retries.
+	// An enforced window can turn a GPU waiter into an oversized plan at the same ratio.
+	cacheGPU := len(p.usage.FieldGpuMemorySize) != 0 && (inflightRatio() == 0 || dynamicInflightMode() != "enforce")
 	if p.gpuWait != nil {
-		if p.gpuWait.ratio == inflightRatio() && p.loader.pacer.gpuBusy() {
+		if cacheGPU && p.gpuWait.ratio == inflightRatio() && p.loader.pacer.gpuBusy() {
 			return nil, true, p.gpuWait
 		}
 		p.gpuWait = nil
 	}
 	admission, retry, err := p.loader.admitUsage(ctx, p.info, p.usage)
-	if retry && len(p.usage.FieldGpuMemorySize) != 0 {
+	if retry && cacheGPU {
 		var refused *inflightLoadError
 		// Cache slot contention alone. Oversized plans must recheck placement.
 		if errors.As(err, &refused) && refused.error == errGPULoadBusy {

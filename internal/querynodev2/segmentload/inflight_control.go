@@ -1,0 +1,164 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package segmentload
+
+import (
+	"time"
+
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+)
+
+func dynamicInflightMode() string {
+	return paramtable.Get().QueryNodeCfg.LoadDynamicInflightMode.GetValue()
+}
+
+// currentLimit runs under the pacer lock for provisional, final and drain checks.
+func (p *segmentLoadPacer) currentLimit(totalMemory uint64, ratio float64) uint64 {
+	if ratio == 0 && p.window.mode == "" {
+		return 0
+	}
+	w := &p.window
+	mode := dynamicInflightMode()
+	static := inflightLimit(totalMemory, ratio)
+	ceiling := static
+	// Prechecks and drains read capacity before locking. Confirm an expansion
+	// before letting an older reading erase a more recent reduction.
+	if mode == w.mode && w.target < w.ceiling && ceiling > w.ceiling {
+		if current := hardware.GetMemoryCount(); current != 0 && ratio == inflightRatio() {
+			ceiling = inflightLimit(current, ratio)
+		} else {
+			ceiling = w.ceiling
+		}
+	}
+	limit := w.refresh(time.Now(), mode, ceiling)
+	if mode == "observe" {
+		return static
+	}
+	return limit
+}
+
+func (w *inflightWindow) retryLimit() uint64 {
+	if w.mode == "enforce" {
+		return w.target
+	}
+	return 0
+}
+
+func (p *segmentLoadPacer) chargeInflight(next inflightLoads) {
+	p.inflight = next
+	if p.window.mode != "" {
+		p.window.interval.track(next)
+	}
+}
+
+func (i *inflightInterval) track(loads inflightLoads) {
+	i.peak = max(i.peak, loads.usedBytes())
+	i.overlapped = i.overlapped || loads.weighted >= 2
+}
+
+// StartInflightControl binds the sampler's lifetime to the physical scheduler.
+func (l *Loader) StartInflightControl(s *scheduler.Scheduler) {
+	p := &l.pacer
+	var reporting bool
+	s.StartInflightSampler(inflightSamplePeriod, func(queued bool) scheduler.InflightHint {
+		mode, ratio := dynamicInflightMode(), inflightRatio()
+		p.mu.Lock()
+		ceiling := p.window.ceiling
+		enabled := mode != "disabled" && ratio > 0
+		active := queued || p.inflight.count > 0 || p.window.interval.peak != 0 || p.window.interval.refused
+		if !enabled {
+			p.window = inflightWindow{}
+		}
+		p.mu.Unlock()
+		if !enabled || !active {
+			if reporting {
+				reportInflight(0, 0, 0)
+				reporting = false
+			}
+			return scheduler.InflightHint{}
+		}
+		reporting = true
+		return p.sampleInflight(mode, ratio, ceiling)
+	})
+}
+
+func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCeiling uint64) scheduler.InflightHint {
+	// Neither native queue inspection nor capacity sampling holds either Go lock.
+	started := time.Now()
+	capacity := hardware.GetMemoryCount()
+	utilization, wait, ok := loadresource.LoadAdmissionPressure()
+
+	p.mu.Lock()
+	now := time.Now()
+	w := &p.window
+	// A concurrent admission may already have seen a newer container limit.
+	if mode != dynamicInflightMode() || ratio != inflightRatio() || previousCeiling != w.ceiling {
+		p.mu.Unlock()
+		return scheduler.InflightHint{}
+	}
+	previous := w.retryLimit()
+	if capacity != 0 {
+		w.refresh(now, mode, inflightLimit(capacity, ratio))
+	}
+	before := w.target
+	activity := w.interval
+	w.interval = inflightInterval{}
+	w.interval.track(p.inflight)
+	valid := ok && capacity != 0 && now.Sub(started) <= inflightSamplePeriod
+	if valid {
+		w.sample(now, utilization, wait, activity)
+	} else {
+		w.history = inflightHistory{}
+	}
+	used, target, limit := p.inflight.usedBytes(), w.target, w.ceiling
+	gpuFree := p.inflight.gpuLoads == 0
+	if capacity == 0 {
+		target, limit = 0, 0
+	} else if mode == "enforce" {
+		limit = target
+	}
+	p.mu.Unlock()
+
+	reportInflight(used, target, limit)
+	id := paramtable.GetStringNodeID()
+	switch {
+	case !valid:
+		metrics.QueryNodeLoadInflightEvents.WithLabelValues(id, "missed").Inc()
+	case target < before:
+		metrics.QueryNodeLoadInflightEvents.WithLabelValues(id, "decrease").Inc()
+	case target > before:
+		metrics.QueryNodeLoadInflightEvents.WithLabelValues(id, "increase").Inc()
+	}
+	if activity.wouldBlock > 0 {
+		metrics.QueryNodeLoadInflightEvents.WithLabelValues(id, "would_block").Add(float64(activity.wouldBlock))
+	}
+	if mode == "enforce" && previous != 0 && limit > previous {
+		return scheduler.InflightHint{CheckBytes: true, CheckGPU: gpuFree, LimitBytes: limit, UsedBytes: used}
+	}
+	return scheduler.InflightHint{}
+}
+
+func reportInflight(used, target, limit uint64) {
+	id := paramtable.GetStringNodeID()
+	metrics.QueryNodeLoadInflightBytes.WithLabelValues(id, "used").Set(float64(used))
+	metrics.QueryNodeLoadInflightBytes.WithLabelValues(id, "target").Set(float64(target))
+	metrics.QueryNodeLoadInflightBytes.WithLabelValues(id, "limit").Set(float64(limit))
+}
