@@ -926,6 +926,92 @@ TEST(VectorFamilyEdgeTest, MRLDisablesGlobalRefineCapability) {
     }
 }
 
+TEST(VectorFamilyEdgeTest, MRLIvfPqUsesMrlDimForReserveBuildAndLoad) {
+    constexpr int64_t rows = 300;
+    constexpr int64_t source_dim = 100;
+    constexpr int64_t mrl_dim = 64;
+    std::vector<float> values(rows * source_dim);
+    for (int64_t row = 0; row < rows; ++row) {
+        for (int64_t d = 0; d < source_dim; ++d) {
+            values[row * source_dim + d] =
+                static_cast<float>((row * 31 + d * 17) % 97) * 0.01F;
+        }
+    }
+
+    for (bool with_refine : {false, true}) {
+        SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
+                                 : "with_mrl_refine=false");
+        Profile profile{"MrlIvfPqNonDivisibleSourceDim",
+                        knowhere::IndexEnum::INDEX_FAISS_IVFPQ,
+                        "L2",
+                        DataType::VECTOR_FLOAT,
+                        source_dim,
+                        {{knowhere::indexparam::NLIST, 8},
+                         {knowhere::indexparam::M, 16},
+                         {knowhere::indexparam::NBITS, 8}},
+                        {{knowhere::indexparam::NPROBE, 8}}};
+        auto adapted = Adapt(profile, rows);
+        adapted.params[MRL_DIM_KEY] = mrl_dim;
+        adapted.params[WITH_MRL_REFINE_KEY] = with_refine;
+
+        auto builder =
+            BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+                adapted.family, adapted.params);
+        ASSERT_NE(builder, nullptr);
+        EXPECT_TRUE(builder->TryReserveBuild({.rows = rows, .dim = source_dim}));
+        auto artifact = std::move(*builder).Build(VectorBuildInput<float>{
+            .physical_values = values,
+            .logical_rows = rows,
+            .physical_rows = rows,
+            .dim = source_dim,
+        });
+        ASSERT_NE(artifact, nullptr);
+
+        TestArtifactData persisted;
+        TestArtifactSink sink(persisted, storage::Generation::V1V2);
+        artifact->Serialize(sink);
+        sink.Finish();
+
+        auto source = std::make_shared<TestArtifactSource>(
+            persisted, storage::Generation::V1V2);
+        storage::LoadOptions options;
+        options.params = adapted.params;
+        if (with_refine) {
+            options.vector_data_view_scope = [&values](milvus::OpContext*) {
+                return [&values](size_t id) {
+                    return static_cast<const void*>(values.data() +
+                                                    id * source_dim);
+                };
+            };
+        }
+        auto loaded =
+            LoaderRegistry::Instance()
+                .Lookup(adapted.family)
+                .Load({OpenedIndexSource{LegacyIndexSource{source, false}},
+                       options,
+                       milvus::index::test::TestIndexCacheConfig()})
+                ->CreateReader(nullptr);
+        const auto* reader = dynamic_cast<const IVectorReader*>(loaded.get());
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->Dim(), source_dim);
+        EXPECT_FALSE(reader->HasRawData());
+
+        VectorSearchParams search{
+            .search_params_ = {{knowhere::indexparam::NPROBE, 8}},
+            .metric_type_ = "L2",
+            .topk_ = 3,
+        };
+        SearchResult result;
+        reader->Search(
+            GenDataset(1, source_dim, values.data()), search, BitsetView{}, result);
+        ASSERT_EQ(result.seg_offsets_.size(), 3);
+        if (with_refine) {
+            EXPECT_EQ(result.seg_offsets_[0], 0);
+            EXPECT_FLOAT_EQ(result.distances_[0], 0.0F);
+        }
+    }
+}
+
 TEST(VectorFamilyEdgeTest, InterimIVFPQChunksBuildAddAndFilteredSearch) {
     auto values = FloatData();
     Profile profile{"InterimIVFPQ",

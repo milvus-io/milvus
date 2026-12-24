@@ -61,13 +61,19 @@ CountValidParents(int64_t logical_rows, ValidityView parent_validity) {
 }
 
 // knowhere reads the embedding-list layout from the dataset, so the build
-// config carries only the request's engine params.
+// config carries only the request's engine params. When MRL is active,
+// knowhere's pre-dispatch config checks (e.g. IVF_PQ dim % m) must validate
+// against mrl_dim while the engine and dataset retain source_dim.
 knowhere::Json
-PrepareBuildConfig(const knowhere::Json& build_params) {
+PrepareBuildConfig(const knowhere::Json& build_params,
+                   const KnowhereEngine& engine) {
     auto config = build_params;
     config.erase(INSERT_FILES_KEY);
     config.erase(VEC_OPT_FIELDS);
     EraseNormalizedBuildContract(config);
+    if (engine.IsMRLEnabled()) {
+        config[DIM_KEY] = ResolveMRLConfig(config, engine.Dim()).mrl_dim;
+    }
     return config;
 }
 
@@ -209,7 +215,7 @@ BuildIdMapOnly(KnowhereEngine& engine,
         dataset->SetIsSparse(true);
     }
     dataset->SetIdMapData(prepared.IdMapDataFor(logical_rows, true));
-    auto config = PrepareBuildConfig(build_params);
+    auto config = PrepareBuildConfig(build_params, engine);
     const auto status = engine.native_index.Build(
         dataset, config, engine.UseBuildPool(), prepared.options);
     if (status != knowhere::Status::success) {
@@ -521,7 +527,7 @@ VectorMemBuilder<T>::Build(VectorBuildInput<T>&& input) && {
                 prepared.IdMapDataFor(input.logical_rows, true));
         }
 
-        auto config = PrepareBuildConfig(build_params_);
+        auto config = PrepareBuildConfig(build_params_, engine);
         const auto status = engine.native_index.Build(dataset,
                                                       config,
                                                       engine.UseBuildPool(),
@@ -585,7 +591,7 @@ VectorMemBuilder<T>::Build(const InterimVectorBuildInput<T>& input) && {
 
         AssertInfo(input.physical_rows > 0,
                    "non-empty interim vector input has no physical vectors");
-        auto config = PrepareBuildConfig(build_params_);
+        auto config = PrepareBuildConfig(build_params_, engine);
 
         const auto chunks = input.physical_chunks;
         const auto batch = PlanInterimBuild(
