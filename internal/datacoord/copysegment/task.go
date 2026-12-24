@@ -1587,11 +1587,11 @@ func validateV0CopyDestinations(task CopySegmentTask, results []*datapb.CopySegm
 			builder := metautil.NewIndexPathBuilder(root, layout, task.GetCollectionId(), partitionID, segmentID, info.GetBuildId(), info.GetVersion())
 			prefix := builder.BuildPrefix() + "/"
 			if _, reserved := planned[prefix]; !mapped || !reserved {
-				return merr.WrapErrServiceInternalMsg("copy task %d returned unplanned V0 index destination %s; retry the restore", task.GetTaskId(), prefix)
+				return merr.WrapErrDataIntegrityMsg("copy task %d returned unplanned V0 index destination %s", task.GetTaskId(), prefix)
 			}
 			for _, key := range info.GetIndexFilePaths() {
 				if !strings.HasPrefix(builder.BuildFilePath(key), prefix) {
-					return merr.WrapErrServiceInternalMsg("copy task %d returned V0 index file key %q outside %s; retry the restore", task.GetTaskId(), key, prefix)
+					return merr.WrapErrDataIntegrityMsg("copy task %d returned V0 index file key %q outside %s", task.GetTaskId(), key, prefix)
 				}
 			}
 		}
@@ -2423,10 +2423,10 @@ func syncVectorScalarIndexesWithSummary(ctx context.Context, result *datapb.Copy
 
 		if summaries != nil {
 			if hasArtifact && !manifestResident {
-				return merr.Wrap(merr.ErrServiceUnimplemented, "copied index artifact is missing from the target manifest")
+				return merr.WrapErrDataIntegrityMsg("copied index artifact is missing from the target manifest")
 			}
 			if _, exists := seenIndexIDs[targetIndexID]; exists {
-				return merr.WrapErrServiceInternalMsg("copied indexes contain a duplicate index ID")
+				return merr.WrapErrDataIntegrityMsg("copied indexes contain a duplicate index ID")
 			}
 			seenIndexIDs[targetIndexID] = struct{}{}
 			*summaries = append(*summaries, &datapb.SegmentIndexSummary{
