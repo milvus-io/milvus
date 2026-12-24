@@ -26,10 +26,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 )
 
-// publicSplitPlacement describes the published physical owners. During Prepare
-// both children share their source's WAL and that source still serves reads.
-// Only the internal snapshot exposes the child labels used for packing.
-func publicSplitPlacement(coll *model.Collection, resp *milvuspb.DescribeCollectionResponse) {
+// fillSplitRouting projects published read shards onto VirtualChannelNames /
+// PhysicalChannelNames / ShardsNum while preserving the complete per-shard
+// routing table in RoutingModulus and ShardInfos for internal Proxy decoding.
+// Proxy's public DescribeCollection constructs user responses explicitly without
+// copying RoutingModulus, ShardBy, or ShardInfos.
+func fillSplitRouting(coll *model.Collection, resp *milvuspb.DescribeCollectionResponse) {
 	if coll.ShardModulus == 0 {
 		return
 	}
@@ -45,54 +47,54 @@ func publicSplitPlacement(coll *model.Collection, resp *milvuspb.DescribeCollect
 			break
 		}
 	}
-	var preparingSource string
-	for _, name := range coll.VirtualChannelNames {
-		if info := coll.ShardInfos[name]; info != nil && info.State == etcdpb.ShardState_ShardSplitSourcePreparing {
-			preparingSource = name
-			break
-		}
-	}
-	byOwner := make(map[string][]uint64, len(channels))
+
 	physical := make(map[string]string, len(coll.VirtualChannelNames))
 	for i, name := range coll.VirtualChannelNames {
-		physical[name] = coll.PhysicalChannelNames[i]
-		info := coll.ShardInfos[name]
-		if info == nil {
-			continue
-		}
-		owner := name
-		if info.State == etcdpb.ShardState_ShardSplitTargetPreparing && preparingSource != "" {
-			owner = preparingSource
-		}
-		for _, r := range info.Residues {
-			byOwner[owner] = append(byOwner[owner], uint64(r))
+		if i < len(coll.PhysicalChannelNames) {
+			physical[name] = coll.PhysicalChannelNames[i]
 		}
 	}
 	for i, name := range channels {
 		resp.PhysicalChannelNames[i] = physical[name]
-		buckets := byOwner[name]
-		slices.Sort(buckets)
+	}
+
+	resp.ShardInfos = make([]*schemapb.CollectionShardInfo, 0, len(coll.VirtualChannelNames))
+	for _, name := range coll.VirtualChannelNames {
+		info := coll.ShardInfos[name]
+		state := schemapb.ShardState_ShardNormal
 		var lastTruncate uint64
-		if info := coll.ShardInfos[name]; info != nil {
+		var hashRouting *schemapb.CollectionShardInfo_HashRouting
+		if info != nil {
 			lastTruncate = info.LastTruncateTimeTick
+			switch info.State {
+			case etcdpb.ShardState_ShardNormal:
+				state = schemapb.ShardState_ShardNormal
+			case etcdpb.ShardState_ShardSplitSourcePreparing:
+				state = schemapb.ShardState_ShardSplitting
+			case etcdpb.ShardState_ShardSplitTargetPreparing:
+				state = schemapb.ShardState_ShardCreating
+			case etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardRetired:
+				state = schemapb.ShardState_ShardDropped
+			}
+			if len(info.Residues) > 0 {
+				buckets := make([]uint64, len(info.Residues))
+				for i, r := range info.Residues {
+					buckets[i] = uint64(r)
+				}
+				slices.Sort(buckets)
+				hashRouting = &schemapb.CollectionShardInfo_HashRouting{
+					HashRouting: &schemapb.HashRouting{Buckets: buckets},
+				}
+			}
 		}
-		resp.ShardInfos = append(resp.ShardInfos, &schemapb.CollectionShardInfo{
+		shard := &schemapb.CollectionShardInfo{
 			VchannelName:         name,
 			LastTruncateTimeTick: lastTruncate,
-			Routing:              &schemapb.CollectionShardInfo_HashRouting{HashRouting: &schemapb.HashRouting{Buckets: buckets}},
-		})
-	}
-}
-
-func splitImage(coll *model.Collection) *etcdpb.ShardRoutingImage {
-	if coll.ShardModulus == 0 {
-		return nil
-	}
-	wire := model.MarshalCollectionModel(coll)
-	return &etcdpb.ShardRoutingImage{
-		ShardModulus:         wire.GetShardModulus(),
-		VirtualChannelNames:  wire.GetVirtualChannelNames(),
-		PhysicalChannelNames: wire.GetPhysicalChannelNames(),
-		ShardInfos:           wire.GetShardInfos(),
+			State:                state,
+		}
+		if hashRouting != nil {
+			shard.Routing = hashRouting
+		}
+		resp.ShardInfos = append(resp.ShardInfos, shard)
 	}
 }

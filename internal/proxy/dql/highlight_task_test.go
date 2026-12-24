@@ -146,7 +146,7 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 		metacache.SplitRefusalRetryMaxStalledAttempts = origStalled
 	})
 
-	for _, scenario := range []string{"success", "retired shard", "switch window", "stalled switch", "old schema", "metadata", "no channel", "business", "late business", "transport", "canceled", "malformed"} {
+	for _, scenario := range []string{"success", "sibling failover", "retired shard", "switch window", "stalled switch", "old schema", "metadata", "no channel", "business", "late business", "transport", "canceled", "malformed"} {
 		mockey.PatchConvey(scenario, t, func() {
 			version := int32(0) // Zero is an exact version, not the current-schema selector.
 			if scenario == "old schema" {
@@ -167,6 +167,9 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 					return nil, merr.ErrCollectionNotFound
 				}
 				info := &collectionInfo{VChannels: []string{"p_7v0", "p_7v1"}}
+				if scenario == "retired shard" || scenario == "switch window" || scenario == "stalled switch" {
+					info.VChannels = []string{"p_7v0"}
+				}
 				if scenario == "switch window" || scenario == "stalled switch" {
 					info.UpdateTimestamp = 10
 				}
@@ -182,14 +185,14 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 			calls := 0
 			mockey.Mock((*highlightAnalyzer).RunAnalyzer).To(func(_ *highlightAnalyzer, _ context.Context, req *streamingpb.StreamingNodeRunAnalyzerRequest) (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
 				calls++
-				if (scenario == "retired shard" || scenario == "switch window" || scenario == "stalled switch") && req.GetFieldAnalyzer().GetVchannel() == "p_7v0" {
+				if (scenario == "sibling failover" || scenario == "retired shard" || scenario == "switch window" || scenario == "stalled switch") && req.GetFieldAnalyzer().GetVchannel() == "p_7v0" {
 					require.Equal(t, int64(101), req.GetFieldAnalyzer().GetFieldId())
 					return nil, streamingstatus.NewShardFenced("retired source shard")
 				}
 				fieldIndex := calls
 				wantVChannel := "p_7v0"
 				switch scenario {
-				case "retired shard":
+				case "sibling failover", "retired shard":
 					fieldIndex = calls - 1
 					wantVChannel = "p_7v1"
 				case "switch window":
@@ -230,7 +233,7 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 				task.Tasks = append(task.Tasks, &querypb.HighlightTask{FieldId: id, Texts: []string{"hello", "世界", "hello 👋", "你好世界"}, SearchTextNum: 2, CorpusTextNum: 2, AnalyzerNames: []string{"default", "zh", "default", "zh"}, Options: &querypb.HighlightOptions{FragmentSize: 100, NumOfFragments: 5}})
 			}
 			err := task.Execute(t.Context())
-			if scenario != "success" && scenario != "old schema" && scenario != "retired shard" && scenario != "switch window" {
+			if scenario != "success" && scenario != "sibling failover" && scenario != "old schema" && scenario != "retired shard" && scenario != "switch window" {
 				require.Error(t, err)
 				require.Nil(t, task.result, "do not publish partial highlight results")
 				if scenario == "business" || scenario == "late business" {
@@ -252,6 +255,9 @@ func TestHighlightStreamingAnalyzer(t *testing.T) {
 			}
 			require.NoError(t, err)
 			switch scenario {
+			case "sibling failover":
+				require.Equal(t, 3, calls)
+				require.Zero(t, removedByID)
 			case "retired shard":
 				require.Equal(t, 3, calls)
 				require.Equal(t, 1, removedByID)

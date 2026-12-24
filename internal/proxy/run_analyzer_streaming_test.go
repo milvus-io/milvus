@@ -41,7 +41,7 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 		metacache.SplitRefusalRetryMaxStalledAttempts = origStalled
 	})
 
-	for _, scenario := range []string{"success", "retired shard", "switch window", "stalled switch", "analyzer failure", "transport failure", "drop recreate", "resource group", "collection missing", "field missing", "no channel"} {
+	for _, scenario := range []string{"success", "sibling failover", "retired shard", "switch window", "stalled switch", "analyzer failure", "transport failure", "drop recreate", "resource group", "collection missing", "field missing", "no channel"} {
 		mockey.PatchConvey(scenario, t, func() {
 			// No scheduler, TSO allocator, Coordinator or load configuration is needed.
 			node := &Proxy{metaCache: &MetaCache{}}
@@ -72,6 +72,9 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 					return nil, merr.WrapErrCollectionNotFound(collectionID)
 				}
 				vchannels := []string{"test_7v0"}
+				if scenario == "sibling failover" {
+					vchannels = []string{"test_7v0", "test_7v1"}
+				}
 				var updateTS uint64
 				if scenario == "switch window" || scenario == "stalled switch" {
 					updateTS = 10
@@ -99,10 +102,10 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 				require.True(t, req.GetTokenize().GetWithHash())
 				require.Equal(t, request.GetAnalyzerNames(), req.GetFieldAnalyzer().GetAnalyzerNames())
 				require.Equal(t, int64(7), req.GetFieldAnalyzer().GetCollectionId())
-				if (scenario == "retired shard" || scenario == "switch window" || scenario == "stalled switch") && req.GetFieldAnalyzer().GetVchannel() == "test_7v0" {
+				if (scenario == "sibling failover" || scenario == "retired shard" || scenario == "switch window" || scenario == "stalled switch") && req.GetFieldAnalyzer().GetVchannel() == "test_7v0" {
 					return nil, status.NewShardFenced("retired source shard")
 				}
-				if scenario == "retired shard" || scenario == "switch window" {
+				if scenario == "sibling failover" || scenario == "retired shard" || scenario == "switch window" {
 					require.Equal(t, "test_7v1", req.GetFieldAnalyzer().GetVchannel())
 				} else {
 					require.Equal(t, "test_7v0", req.GetFieldAnalyzer().GetVchannel())
@@ -142,6 +145,11 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 				require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
 				require.Equal(t, 1, calls, "Proxy must not wrap AnalyzerClient in another retry loop")
 				require.Zero(t, removedByID)
+			case "sibling failover":
+				require.NoError(t, merr.Error(resp.GetStatus()))
+				require.Equal(t, 2, calls)
+				require.Zero(t, removedByID)
+				require.Len(t, resp.GetResults(), 1)
 			case "retired shard":
 				require.NoError(t, merr.Error(resp.GetStatus()))
 				require.Equal(t, 2, calls)

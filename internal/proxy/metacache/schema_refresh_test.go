@@ -13,7 +13,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -27,12 +26,12 @@ func TestMetaCacheMissRefreshesSchemaBeforePublication(t *testing.T) {
 	require.NoError(t, err)
 	description := "before alter"
 	var describes, refreshes int
-	p = mockey.Mock((*MetaCache).describeCollection).To(func(*MetaCache, context.Context, string, string, int64) (*milvuspb.DescribeCollectionResponse, *etcdpb.ShardRoutingImage, error) {
+	p = mockey.Mock((*MetaCache).describeCollection).To(func(*MetaCache, context.Context, string, string, int64) (*milvuspb.DescribeCollectionResponse, error) {
 		describes++
 		return &milvuspb.DescribeCollectionResponse{
 			CollectionID: 1, DbName: "default", VirtualChannelNames: []string{"p_1v0"},
 			Schema: &schemapb.CollectionSchema{Name: "c", Description: description, Version: 3},
-		}, nil, nil
+		}, nil
 	}).Build()
 	defer p.UnPatch()
 	refreshErr := error(merr.ErrServiceUnavailable)
@@ -99,7 +98,7 @@ func TestMetaCacheInvalidationDrainsSchemaRefresh(t *testing.T) {
 	p = mockey.Mock((*MetaCache).describeCollection).Return(&milvuspb.DescribeCollectionResponse{
 		CollectionID: 1, DbName: "default", VirtualChannelNames: []string{"p_1v0"},
 		Schema: &schemapb.CollectionSchema{Name: "c"},
-	}, nil, nil).Build()
+	}, nil).Build()
 	defer p.UnPatch()
 	started, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once

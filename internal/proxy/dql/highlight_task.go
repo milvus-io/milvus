@@ -109,8 +109,27 @@ func (t *HighlightTask) Execute(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(info.VChannels) == 0 {
+	if len(info.PreferredVChannels()) == 0 {
 		return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
+	}
+	preferredOffset := 0
+	runHighlightOnPreferred := func(cur *metacache.CollectionInfo, req *streamingpb.StreamingNodeRunAnalyzerRequest) (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
+		candidates := cur.PreferredVChannels()
+		if len(candidates) == 0 {
+			return nil, merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
+		}
+		var resp *streamingpb.StreamingNodeRunAnalyzerResponse
+		var runErr error
+		for i := range candidates {
+			idx := (preferredOffset + i) % len(candidates)
+			req.GetFieldAnalyzer().Vchannel = candidates[idx]
+			resp, runErr = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, req)
+			if !metacache.IsSplitRefusalError(runErr) {
+				preferredOffset = idx
+				return resp, runErr
+			}
+		}
+		return nil, runErr
 	}
 	result := &querypb.GetHighlightResponse{Status: merr.Success()}
 	splitRetry := metacache.NewImmediateSplitRefusalRetry(info.UpdateTimestamp)
@@ -122,7 +141,7 @@ func (t *HighlightTask) Execute(ctx context.Context) error {
 		req := &streamingpb.StreamingNodeRunAnalyzerRequest{
 			Placeholder: texts,
 			Source: &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
-				CollectionId: t.collectionID, Vchannel: info.VChannels[0], FieldId: task.GetFieldId(), AnalyzerNames: task.GetAnalyzerNames(), ReadSchemaVersion: t.readSchemaVersion,
+				CollectionId: t.collectionID, FieldId: task.GetFieldId(), AnalyzerNames: task.GetAnalyzerNames(), ReadSchemaVersion: t.readSchemaVersion,
 			}},
 			Operation: &streamingpb.StreamingNodeRunAnalyzerRequest_Highlight{Highlight: &streamingpb.HighlightOptions{
 				SearchTextNum: task.GetSearchTextNum(), CorpusTextNum: task.GetCorpusTextNum(),
@@ -130,17 +149,14 @@ func (t *HighlightTask) Execute(ctx context.Context) error {
 				FragmentSize: task.GetOptions().GetFragmentSize(), FragmentOffset: task.GetOptions().GetFragmentOffset(), NumOfFragments: task.GetOptions().GetNumOfFragments(),
 			}},
 		}
-		response, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, req)
+		response, err := runHighlightOnPreferred(info, req)
 		for metacache.IsSplitRefusalError(err) {
 			info, err = splitRetry.RefreshCollection(ctx, t.GetMetaCache(), t.dbName, t.collectionID)
 			if err != nil {
 				return err
 			}
-			if len(info.VChannels) == 0 {
-				return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
-			}
-			req.GetFieldAnalyzer().Vchannel = info.VChannels[0]
-			response, err = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, req)
+			preferredOffset = 0
+			response, err = runHighlightOnPreferred(info, req)
 		}
 		if err != nil {
 			if status.IsCanceled(err) {
