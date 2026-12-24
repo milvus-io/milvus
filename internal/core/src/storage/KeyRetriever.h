@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "common/type_c.h"
+#include "milvus-storage/format/format_reader.h"
 #include "parquet/encryption/encryption.h"
 #include "parquet/properties.h"
 
@@ -24,6 +25,9 @@ class Reader;
 }
 
 namespace milvus::storage {
+
+[[nodiscard]] milvus_storage::KeyRetriever
+MakeManifestKeyRetriever(bool needed);
 
 void
 SetManifestKeyRetriever(milvus_storage::api::Reader& reader, bool needed);

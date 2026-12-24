@@ -218,7 +218,10 @@ TEST(CipherPluginContextTest, ManifestKeyRetrieverFollowsCollectionSchema) {
                             return static_cast<bool>(callback);
                         })))
             .Times(expected ? 1 : 0);
-        SetManifestKeyRetriever(reader, fields.NeedsManifestKeyRetriever());
+        const bool needed = fields.NeedsManifestKeyRetriever();
+        EXPECT_EQ(static_cast<bool>(MakeManifestKeyRetriever(needed)),
+                  expected);
+        SetManifestKeyRetriever(reader, needed);
     };
 
     check(false);

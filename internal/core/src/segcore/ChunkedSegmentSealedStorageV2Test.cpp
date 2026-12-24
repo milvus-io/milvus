@@ -1060,6 +1060,49 @@ TEST_P(TestLazyManifest, ColumnLoaderLoadSearchAndReopen) {
     EXPECT_FALSE(
         sealed->TestTryTakeForSearch(&output, offsets, 3, across_readers));
 
+    // The same fields can still share a reader in a pinned earlier snapshot.
+    query::RetrievePlan take_plan(schema_);
+    take_plan.field_ids_ = {value, text};
+    auto taken = std::make_unique<proto::segcore::RetrieveResults>();
+    EXPECT_FALSE(sealed->TryTakeForRetrieve(
+        &take_plan, taken, offsets, 3, false, false, partial_state));
+    ASSERT_TRUE(sealed->TryTakeForRetrieve(
+        &take_plan, taken, offsets, 3, false, false, initial));
+    ASSERT_EQ(taken->fields_data_size(), 2);
+    EXPECT_EQ(taken->fields_data(0).scalars().long_data().data(0), 40);
+
+    // Only the vector changes. The logical columns stay bound even though
+    // this plan has no incremental ColumnLoader work.
+    auto physical =
+        std::make_shared<milvus_storage::api::ColumnGroups>(*partial);
+    const auto vector_name = std::to_string(vec.get());
+    for (size_t i = 0; i < physical->size(); ++i) {
+        if (physical->at(i)->columns == std::vector<std::string>{vector_name}) {
+            ASSERT_EQ(replacement_groups.at(i)->columns,
+                      physical->at(i)->columns);
+            physical->at(i) = replacement_groups.at(i);
+        }
+    }
+    auto physical_info = info;
+    physical_info.set_manifest_path(
+        nlohmann::json(
+            {{"base_path", first.BasePath()}, {"ver", first.Version() + 2}})
+            .dump());
+    auto physical_only = sealed->PrepareLoadPlan(
+        &ctx, &physical_info, nullptr, {physical, nullptr});
+    ASSERT_TRUE(physical_only->diff.use_column_loader);
+    ASSERT_EQ(physical_only->diff.column_loader, nullptr);
+    ASSERT_TRUE(physical_only->diff.HasColumnGroupActions());
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *physical_only));
+    const auto updated = sealed->TestGetPublishedStateSnapshot();
+    EXPECT_EQ(updated->runtime->reader, nullptr);
+    EXPECT_NE(updated->runtime->fields.at(vec),
+              partial_state->runtime->fields.at(vec));
+    EXPECT_EQ(updated->runtime->fields.at(value),
+              partial_state->runtime->fields.at(value));
+    EXPECT_FALSE(sealed->TryTakeForRetrieve(
+        &take_plan, taken, offsets, 3, false, false, updated));
+
     plan = sealed->PrepareLoadPlan(&ctx, &replacement);
     ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
     plan.reset();

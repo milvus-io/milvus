@@ -926,6 +926,13 @@ class SegmentGrowingImpl : public SegmentGrowing {
     LoadColumnsGroups(std::string manifest_path, milvus::OpContext* op_ctx);
 
     void
+    LoadCheckpointWithColumnLoader(
+        const SchemaPtr& schema,
+        const milvus_storage::api::ColumnGroups& column_groups,
+        int64_t num_rows,
+        milvus::OpContext* op_ctx);
+
+    void
     ApplyCheckpointFields(
         const SchemaPtr& schema,
         int64_t num_rows,

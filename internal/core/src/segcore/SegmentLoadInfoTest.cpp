@@ -4686,6 +4686,30 @@ TEST_F(SegmentLoadInfoTest,
     EXPECT_EQ(diff.column_loader, nullptr);
     EXPECT_TRUE(diff.field_data_to_drop.contains(FieldId(102)));
 
+    // A change in a mixed group must be planned exactly once per field.
+    SegmentLoadInfo mixed(after, fields);
+    auto mixed_groups =
+        MakeColumnGroups({{{100, 101}, {"merged"}}, {{102}, {"value"}}});
+    for (const auto& group : *mixed_groups) {
+        group->files.front().end_index = 1000;
+    }
+    mixed.SetColumnGroupsForTesting(mixed_groups);
+    diff = current.ComputeDiff(mixed, fields);
+    EXPECT_EQ(diff.needed_columns, std::vector<std::string>{"101"});
+    ASSERT_EQ(diff.column_groups_to_replace.size(), 1);
+    EXPECT_EQ(diff.column_groups_to_replace.front().field_ids,
+              std::vector<FieldId>{FieldId(100)});
+
+    config.set_use_column_loader(false);
+    const auto legacy = current.ComputeDiff(replacement, fields);
+    EXPECT_FALSE(legacy.use_column_loader);
+    EXPECT_EQ(legacy.column_loader, nullptr);
+    EXPECT_TRUE(legacy.needed_columns.empty());
+    EXPECT_TRUE(ColumnGroupFieldPresent(legacy.column_groups_to_load, 103));
+    EXPECT_TRUE(ColumnGroupFieldPresent(legacy.column_groups_to_replace, 102));
+    EXPECT_TRUE(legacy.field_data_to_drop.contains(FieldId(101)));
+    config.set_use_column_loader(true);
+
     // The files can stay identical while losing an index restores raw reads.
     AddScalarIndex(before, 101, 6001, milvus::index::ASCENDING_SORT);
     SegmentLoadInfo indexed(before, fields);

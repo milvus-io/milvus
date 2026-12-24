@@ -195,7 +195,8 @@ class V3SegmentTestData {
                       const std::string& root_path,
                       const std::string& base_path,
                       const std::string& column_group_pattern = "",
-                      bool file_per_batch = false)
+                      bool file_per_batch = false,
+                      milvus_storage::api::Properties props = {})
         : schema_(schema),
           // Keys are complete paths: the loon local filesystem is rooted at
           // "/" and base_path lives under root_path (see LoonFSRootPath).
@@ -250,7 +251,6 @@ class V3SegmentTestData {
         auto pattern = column_group_pattern.empty()
                            ? GenerateColumnGroupPattern(schema_)
                            : column_group_pattern;
-        milvus_storage::api::Properties props;
         milvus_storage::api::SetValue(
             props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
         milvus_storage::api::SetValue(

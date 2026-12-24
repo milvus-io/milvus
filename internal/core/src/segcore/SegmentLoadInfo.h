@@ -1439,6 +1439,12 @@ class SegmentLoadInfo {
                        const SealedFieldLayoutPtr& fields);
 
     void
+    ComputeColumnLoaderDiff(LoadDiff& diff,
+                            const SegmentLoadInfo& target,
+                            const SealedFieldLayoutPtr& fields,
+                            const LoadDiffInputState& existing) const;
+
+    void
     ComputeDiffColumnGroups(LoadDiff& diff,
                             SegmentLoadInfo& new_info,
                             const SealedFieldLayoutPtr& fields,

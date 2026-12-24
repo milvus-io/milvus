@@ -45,7 +45,7 @@
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include "mmap/StorageColumn.h"
-#include "storage/PluginLoader.h"
+#include "storage/KeyRetriever.h"
 
 namespace milvus::segcore {
 
@@ -697,12 +697,182 @@ SegmentLoadInfo::ComputeDiffBinlogs(LoadDiff& diff,
 }
 
 void
+SegmentLoadInfo::ComputeColumnLoaderDiff(
+    LoadDiff& diff,
+    const SegmentLoadInfo& target,
+    const SealedFieldLayoutPtr& fields,
+    const LoadDiffInputState& existing) const {
+    const auto& config = SegcoreConfig::default_config();
+    const auto& old_fields = existing.fields ? existing.fields : fields;
+    const bool prefer_field_data =
+        config.get_prefer_field_data_when_index_has_raw_data();
+    const auto groups = target.LoadPlanningMetadata();
+    const auto previous = LoadPlanningMetadata();
+    const auto pk = fields->get_primary_field_id();
+    const auto& mmap = storage::MmapManager::GetInstance().GetMmapConfig();
+
+    // Bind policies only for fields that can use a logical accessor. The
+    // physical diff below still covers every column in both manifests.
+    auto arrow_fields = fields->ConvertToLoonArrowSchema(true)->fields();
+    std::unordered_set<FieldId> accessor_fields;
+    for (auto& field : arrow_fields) {
+        const FieldId id(std::stoll(field->name()));
+        if (id.get() < START_USER_FIELDID || pk == id ||
+            !target.HasFieldInSchema(id)) {
+            continue;
+        }
+        const auto& meta = (*fields)[id];
+        if (!StorageColumn::Supports(meta) || meta.enable_match() ||
+            GetStructNameForArrayField(meta) ||
+            target.IsInterimIndexCandidate(id, fields, diff) ||
+            (meta.get_data_type() == DataType::GEOMETRY &&
+             config.get_enable_geometry_cache())) {
+            continue;
+        }
+        accessor_fields.insert(id);
+        const bool eager =
+            target.ShouldEagerLoadManifestField(id, fields, prefer_field_data);
+        const auto [has_warmup, warmup] =
+            fields->WarmupPolicy(id, false, false);
+        const auto [has_mmap, use_mmap] = fields->MmapEnabled(id);
+        const bool mmap_enabled =
+            has_mmap ? use_mmap : mmap.GetScalarFieldEnableMmap();
+        field = field->WithMergedMetadata(arrow::key_value_metadata(
+            {"preload", "warmup", "mmap", "has_index"},
+            {eager ? "true" : "false",
+             WarmupPolicyToString(getCacheWarmupPolicy(
+                 has_warmup ? warmup : "", false, false, eager)),
+             mmap_enabled ? "true" : "false",
+             target.HasPersistedIndex(id) ? "true" : "false"}));
+    }
+
+    using milvus_storage::api::Manifest;
+    auto loader = milvus_storage::api::ColumnLoader::create(
+        std::make_shared<const Manifest>(*groups),
+        arrow::schema(std::move(arrow_fields)),
+        config.GetColumnLoaderProperties(),
+        storage::MakeManifestKeyRetriever(fields->NeedsManifestKeyRetriever()));
+    const auto changes = loader->diff(
+        previous ? std::make_shared<const Manifest>(*previous) : nullptr);
+    if (!changes.ok()) {
+        throw milvus_storage::ToSegcoreError(changes.status());
+    }
+    for (const auto& name : changes->removed) {
+        const FieldId id(std::stoll(name));
+        if (HasFieldInSchema(id) &&
+            (!target.HasFieldInSchema(id) || !prefer_field_data ||
+             !target.IndexSkipsRawFieldData(id, fields))) {
+            diff.field_data_to_drop.insert(id);
+        }
+    }
+
+    const std::unordered_set<std::string_view> added(changes->added.begin(),
+                                                     changes->added.end());
+    const std::unordered_set<std::string_view> replaced(
+        changes->replaced.begin(), changes->replaced.end());
+    auto formats = ResolveVortexColumnGroupLocalFormats(groups, fields);
+    for (int i = 0; i < groups->size(); ++i) {
+        const auto& group = *groups->at(i);
+        // Native Vortex tasks expand to all siblings. Use projected readers
+        // for physical fields in a group shared with a logical accessor.
+        if (formats[i] == VortexColumnGroupLocalFormat::Vortex &&
+            std::any_of(group.columns.begin(),
+                        group.columns.end(),
+                        [&](const auto& name) {
+                            return accessor_fields.contains(
+                                FieldId(std::stoll(name)));
+                        })) {
+            formats[i] = VortexColumnGroupLocalFormat::Raw;
+        }
+        std::vector<FieldId> load_fields;
+        std::vector<FieldId> replace_fields;
+        for (const auto& name : group.columns) {
+            const FieldId id(std::stoll(name));
+            const bool retained = !added.contains(name) && HasFieldInSchema(id);
+            if (!target.HasFieldInSchema(id)) {
+                if (retained) {
+                    diff.field_data_to_drop.insert(id);
+                }
+                continue;
+            }
+            const bool skip_raw =
+                !prefer_field_data && target.IndexSkipsRawFieldData(id, fields);
+            if (id.get() >= START_USER_FIELDID && skip_raw &&
+                (*fields)[id].is_vector()) {
+                if (retained && !IndexSkipsRawFieldData(id, old_fields)) {
+                    diff.field_data_to_drop.insert(id);
+                }
+                continue;
+            }
+            const bool restore_raw = !prefer_field_data && !skip_raw &&
+                                     IndexSkipsRawFieldData(id, old_fields);
+            const bool replace = fields_filled_with_default_.contains(id) ||
+                                 restore_raw ||
+                                 (retained && replaced.contains(name));
+            const bool policy_changed =
+                retained && old_fields != fields &&
+                !old_fields->SameVortexLoadPolicy(id, *fields);
+            if (accessor_fields.contains(id)) {
+                diff.use_column_loader = true;
+                if (!retained || replace || policy_changed ||
+                    (existing.fields && !existing.stored_fields.contains(id)) ||
+                    HasPersistedIndex(id) != target.HasPersistedIndex(id)) {
+                    diff.needed_columns.push_back(name);
+                    diff.loaded_column_fields.insert(id);
+                }
+                continue;
+            }
+
+            // System fields, primary keys and physical consumers use the
+            // same storage delta, with group tasks for their chunk readers.
+            const bool vortex =
+                formats[i] == VortexColumnGroupLocalFormat::Vortex;
+            const bool backend_changed =
+                existing.stored_fields.contains(id) &&
+                existing.vortex_sources.contains(id) != vortex;
+            if (retained && !replace && !backend_changed &&
+                !(vortex && policy_changed)) {
+                continue;
+            }
+            if (target.ShouldEagerLoadManifestField(
+                    id, fields, prefer_field_data)) {
+                (replace ? replace_fields : load_fields).push_back(id);
+            } else {
+                auto& lazy = replace ? diff.column_groups_to_lazyreplace
+                                     : diff.column_groups_to_lazyload;
+                lazy.emplace_back(i, std::vector<FieldId>{id});
+            }
+        }
+        if (!load_fields.empty()) {
+            diff.column_groups_to_load.emplace_back(i, std::move(load_fields));
+        }
+        if (!replace_fields.empty()) {
+            diff.column_groups_to_replace.emplace_back(
+                i, std::move(replace_fields));
+        }
+    }
+    if (diff.HasColumnGroupActions()) {
+        diff.column_group_formats = std::move(formats);
+    }
+    if (!diff.needed_columns.empty()) {
+        diff.column_loader = std::move(loader);
+    }
+}
+
+void
 SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                                          SegmentLoadInfo& new_info,
                                          const SealedFieldLayoutPtr& fields,
                                          const LoadDiffInputState& existing) {
-    const auto& old_fields = existing.fields ? existing.fields : fields;
     const auto& config = SegcoreConfig::default_config();
+    const bool use_loader = config.get_use_column_loader() &&
+                            new_info.GetStorageVersion() == STORAGE_V3;
+    if (use_loader) {
+        ComputeColumnLoaderDiff(diff, new_info, fields, existing);
+        return;
+    }
+
+    const auto& old_fields = existing.fields ? existing.fields : fields;
     const bool prefer_field_data =
         config.get_prefer_field_data_when_index_has_raw_data();
     const auto cur_column_group =
@@ -713,64 +883,6 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
 
     AssertInfo(cur_column_group, "current column groups shall not be null");
     AssertInfo(new_column_group, "new column groups shall not be null");
-
-    const bool use_loader =
-        config.get_use_column_loader() &&
-        new_info.GetStorageVersion() == STORAGE_V3 &&
-        !storage::PluginLoader::GetInstance().getCipherPlugin();
-    std::unordered_set<std::string> changed_columns;
-    std::unordered_set<int64_t> removed_fields;
-    if (use_loader) {
-        // Bind the target schema before diffing. Storage compares the complete
-        // manifests, including columns outside the current logical load scope.
-        const auto schema = fields->ConvertToLoonArrowSchema(true);
-        auto arrow_fields = schema->fields();
-        const auto& mmap = storage::MmapManager::GetInstance().GetMmapConfig();
-        const auto pk = fields->get_primary_field_id();
-        for (auto& field : arrow_fields) {
-            const FieldId id(std::stoll(field->name()));
-            if (id.get() < START_USER_FIELDID || pk == id ||
-                !new_info.HasFieldInSchema(id) ||
-                !StorageColumn::Supports((*fields)[id])) {
-                continue;
-            }
-            const bool eager = new_info.ShouldEagerLoadManifestField(
-                id, fields, prefer_field_data);
-            const auto [has_warmup, warmup] =
-                fields->WarmupPolicy(id, false, false);
-            const auto [has_mmap, use_mmap] = fields->MmapEnabled(id);
-            const bool mmap_enabled =
-                has_mmap ? use_mmap : mmap.GetScalarFieldEnableMmap();
-            field = field->WithMergedMetadata(arrow::key_value_metadata(
-                {"preload", "warmup", "mmap", "has_index"},
-                {eager ? "true" : "false",
-                 WarmupPolicyToString(getCacheWarmupPolicy(
-                     has_warmup ? warmup : "", false, false, eager)),
-                 mmap_enabled ? "true" : "false",
-                 new_info.HasPersistedIndex(id) ? "true" : "false"}));
-        }
-        using milvus_storage::api::Manifest;
-        diff.column_loader = milvus_storage::api::ColumnLoader::create(
-            std::make_shared<const Manifest>(*new_column_group),
-            arrow::schema(std::move(arrow_fields)),
-            config.GetColumnLoaderProperties());
-        auto result = diff.column_loader->diff(
-            HasManifestPath()
-                ? std::make_shared<const Manifest>(*cur_column_group)
-                : nullptr);
-        if (!result.ok()) {
-            throw milvus_storage::ToSegcoreError(result.status());
-        }
-        changed_columns.reserve(result->added.size() + result->replaced.size());
-        for (auto* columns : {&result->added, &result->replaced}) {
-            for (auto& name : *columns) {
-                changed_columns.emplace(std::move(name));
-            }
-        }
-        for (const auto& name : result->removed) {
-            removed_fields.emplace(std::stoll(name));
-        }
-    }
 
     // A field can move between groups without changing its backing files.
     // Manifest group indices are local to each revision, not stable IDs.
@@ -784,9 +896,6 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             auto field_id = std::stoll(column);
             if (HasFieldInSchema(FieldId(field_id))) {
                 cur_field_to_group[field_id] = i;
-                if (!use_loader) {
-                    removed_fields.insert(field_id);
-                }
             }
         }
     }
@@ -841,6 +950,7 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
     auto formats = check_policy ? ResolveVortexColumnGroupLocalFormats(
                                       new_column_group, fields)
                                 : std::vector<VortexColumnGroupLocalFormat>{};
+    std::set<int64_t> new_seen_field_ids;
     // Each old group may split; compare its files once per new group.
     std::vector<std::pair<int, bool>> file_comparisons(
         different_groups ? cur_column_group->size() : 0, {-1, false});
@@ -889,9 +999,7 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             if (!new_info.HasFieldInSchema(fid)) {
                 continue;
             }
-            if (!use_loader) {
-                removed_fields.erase(field_id);
-            }
+            new_seen_field_ids.emplace(field_id);
 
             const auto cur_iter = cur_field_to_group.find(field_id);
             const bool retained = cur_iter != cur_field_to_group.end();
@@ -923,49 +1031,6 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                 !new_info.IndexSkipsRawFieldData(fid, fields);
             const bool is_new_field =
                 !retained && !was_default_filled && !restore_raw;
-            const bool is_vector_field =
-                IsVectorDataType(fields->operator[](fid).get_data_type());
-            // Indexed BM25 outputs and vectors retrievable from the index
-            // can omit the raw column. Scalar consumers still use the column.
-            if (field_id >= START_USER_FIELDID && is_vector_field &&
-                !prefer_field_data &&
-                new_info.IndexSkipsRawFieldData(fid, fields)) {
-                // Drop the old raw column when the new index makes it redundant.
-                if (retained && !IndexSkipsRawFieldData(fid, old_fields)) {
-                    diff.field_data_to_drop.emplace(field_id);
-                }
-                continue;
-            }
-            if (use_loader && field_id >= START_USER_FIELDID &&
-                fields->get_primary_field_id() != fid) {
-                const auto& meta = (*fields)[fid];
-                // Derived index builders retain physical resources. Leave
-                // their accounting and setup on the existing path for now.
-                if (StorageColumn::Supports(meta) && !meta.enable_match() &&
-                    !GetStructNameForArrayField(meta) &&
-                    !new_info.IsInterimIndexCandidate(fid, fields, diff) &&
-                    !(meta.get_data_type() == DataType::GEOMETRY &&
-                      SegcoreConfig::default_config()
-                          .get_enable_geometry_cache())) {
-                    diff.use_column_loader = true;
-                    // A field can become required without any change to its files.
-                    const bool needs_binding =
-                        HasManifestPath() &&
-                        (!HasFieldInSchema(fid) || backend_changed ||
-                         was_default_filled || restore_raw ||
-                         (existing.fields &&
-                          !existing.stored_fields.contains(fid)) ||
-                         (old_fields != fields &&
-                          !old_fields->SameVortexLoadPolicy(fid, *fields)) ||
-                         HasPersistedIndex(fid) !=
-                             new_info.HasPersistedIndex(fid));
-                    if (changed_columns.contains(column) || needs_binding) {
-                        diff.needed_columns.push_back(column);
-                        diff.loaded_column_fields.insert(fid);
-                    }
-                    continue;
-                }
-            }
             bool files_changed = false;
             if (retained && different_groups) {
                 const auto previous = cur_iter->second;
@@ -980,6 +1045,19 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             }
             const bool is_replace_field =
                 was_default_filled || files_changed || restore_raw;
+            bool is_vector_field =
+                IsVectorDataType(fields->operator[](fid).get_data_type());
+            // Indexed BM25 outputs and vectors retrievable from the index
+            // can omit the raw column. Scalar consumers still use the column.
+            if (field_id >= START_USER_FIELDID && is_vector_field &&
+                !prefer_field_data &&
+                new_info.IndexSkipsRawFieldData(fid, fields)) {
+                // Drop the old raw column when the new index makes it redundant.
+                if (retained && !IndexSkipsRawFieldData(fid, old_fields)) {
+                    diff.field_data_to_drop.emplace(field_id);
+                }
+                continue;
+            }
             if (!is_new_field && !is_replace_field && !backend_changed &&
                 !reproject) {
                 continue;
@@ -1021,18 +1099,14 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
         diff.column_group_formats = std::move(formats);
     }
 
-    if (diff.needed_columns.empty()) {
-        diff.column_loader.reset();
-    }
-
-    // A physical removal and a field leaving the logical scope both retire data.
+    // Find field data to drop: fields in current but not in new
     for (const auto& [field_id, _] : cur_field_to_group) {
         auto fid = FieldId(field_id);
         if (!new_info.HasFieldInSchema(fid)) {
             diff.field_data_to_drop.emplace(field_id);
             continue;
         }
-        if (removed_fields.contains(field_id)) {
+        if (new_seen_field_ids.find(field_id) == new_seen_field_ids.end()) {
             if (prefer_field_data &&
                 new_info.IndexSkipsRawFieldData(fid, fields)) {
                 continue;

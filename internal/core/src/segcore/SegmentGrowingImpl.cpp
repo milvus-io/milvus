@@ -4686,127 +4686,90 @@ SegmentGrowingImpl::FillAbsentFieldsThrough(int64_t row_end) {
 }
 
 void
-SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
-                                      milvus::OpContext* op_ctx) {
-    milvus::OpContext fallback_ctx;
-    op_ctx = op_ctx ? op_ctx : &fallback_ctx;
-    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
-    LOG_INFO(
-        "Loading segment {} field data with manifest {}", id_, manifest_path);
-    // size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
-    auto num_rows = load_info_.num_of_rows();
-    auto schema = get_schema_snapshot();
-    const bool use_loader =
-        SegcoreConfig::default_config().get_use_column_loader() &&
-        load_info_.storageversion() == STORAGE_V3 &&
-        !schema->is_external_collection() &&
-        !storage::PluginLoader::GetInstance().getCipherPlugin();
-    const auto& storage_properties =
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
-    auto column_groups = std::move(load_column_groups_);
-    if (!column_groups) {
-        auto properties = storage_properties.GetProperties(
-            {.talon_stage = milvus::storage::kTalonStageManifest});
-        auto manifest = GetLoonManifest(manifest_path, properties);
-        column_groups = std::make_shared<milvus_storage::api::ColumnGroups>(
-            manifest->columnGroups());
-    }
-
-    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
-    // Initialize LOB paths before field data is loaded so TEXT text-match
-    // indexes can be built from resolved text instead of raw LOB references.
-    InitTextLobPaths(manifest_path);
-
-    auto arrow_schema =
-        schema->ConvertToLoonArrowSchema(/*text_lob_as_binary=*/true);
-    if (use_loader) {
-        auto loader = milvus_storage::api::ColumnLoader::create(
-            std::make_shared<const milvus_storage::api::Manifest>(
-                *column_groups),
-            arrow_schema,
-            segcore_config_.GetColumnLoaderProperties());
-        const auto unwrap = [](auto result) {
-            if (!result.ok()) {
-                if (result.status().IsCancelled()) {
-                    throw SegcoreError(ErrorCode::FollyCancel,
-                                       result.status().ToString());
-                }
-                throw milvus_storage::ToSegcoreError(result.status());
+SegmentGrowingImpl::LoadCheckpointWithColumnLoader(
+    const SchemaPtr& schema,
+    const milvus_storage::api::ColumnGroups& column_groups,
+    int64_t num_rows,
+    milvus::OpContext* op_ctx) {
+    auto loader = milvus_storage::api::ColumnLoader::create(
+        std::make_shared<const milvus_storage::api::Manifest>(column_groups),
+        schema->ConvertToLoonArrowSchema(/*text_lob_as_binary=*/true),
+        segcore_config_.GetColumnLoaderProperties(),
+        storage::MakeManifestKeyRetriever(schema->has_encryption_zone()));
+    const auto unwrap = [](auto result) {
+        if (!result.ok()) {
+            if (result.status().IsCancelled()) {
+                throw SegcoreError(ErrorCode::FollyCancel,
+                                   result.status().ToString());
             }
-            return std::move(result).ValueOrDie();
-        };
-        auto names = unwrap(loader->diff(nullptr)).added;
-        std::erase_if(names, [&](const auto& name) {
-            return !schema->has_field(schema->ResolveColumnFieldId(name));
-        });
-        const auto priority =
-            cachinglayer::LoadAdmissionController::ResolvePriority(
-                op_ctx, ToLoadSchedulingPriority(load_info_.priority()));
-        folly::Executor::KeepAlive<> pool;
-        if (storage::LoadAsyncReadEnabled()) {
-            pool =
-                storage::ResolveLoadExecutor({}, priority, op_ctx->sequence_id);
-        } else {
-            pool = folly::getKeepAliveToken(
-                &ThreadPools::GetExecutor(PriorityForLoad(priority)));
+            throw milvus_storage::ToSegcoreError(result.status());
         }
-        const auto& token = op_ctx->cancellation_token;
-        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
-        std::vector<std::unordered_map<FieldId, std::vector<FieldDataPtr>>>
-            results(1);
-        try {
-            auto columns = unwrap(loader->load_async(std::move(names), token)
-                                      .via(pool.copy())
-                                      .get());
-            std::vector<folly::SemiFuture<std::pair<FieldId, FieldDataPtr>>>
-                tasks;
-            auto drain =
-                folly::makeGuard([&] { storage::DrainFutures(tasks); });
-            for (const auto& [id, column] : columns) {
-                if (column.num_rows < num_rows) {
-                    ThrowInfo(ErrorCode::DataFormatBroken,
-                              "Growing field {} has fewer rows than checkpoint "
-                              "row count, loaded rows {}, expected rows {}",
-                              id,
-                              column.num_rows,
-                              num_rows);
+        return std::move(result).ValueOrDie();
+    };
+    auto names = unwrap(loader->diff(nullptr)).added;
+    std::erase_if(names, [&](const auto& name) {
+        return !schema->has_field(schema->ResolveColumnFieldId(name));
+    });
+    const auto priority =
+        cachinglayer::LoadAdmissionController::ResolvePriority(
+            op_ctx, ToLoadSchedulingPriority(load_info_.priority()));
+    folly::Executor::KeepAlive<> pool;
+    if (storage::LoadAsyncReadEnabled()) {
+        pool = storage::ResolveLoadExecutor({}, priority, op_ctx->sequence_id);
+    } else {
+        pool = folly::getKeepAliveToken(
+            &ThreadPools::GetExecutor(PriorityForLoad(priority)));
+    }
+    const auto& token = op_ctx->cancellation_token;
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
+    std::vector<std::unordered_map<FieldId, std::vector<FieldDataPtr>>> results(
+        1);
+    try {
+        auto columns = unwrap(
+            loader->load_async(std::move(names), token).via(pool.copy()).get());
+        std::vector<folly::SemiFuture<std::pair<FieldId, FieldDataPtr>>> tasks;
+        auto drain = folly::makeGuard([&] { storage::DrainFutures(tasks); });
+        for (const auto& [id, column] : columns) {
+            if (column.num_rows < num_rows) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "Growing field {} has fewer rows than checkpoint "
+                          "row count, loaded rows {}, expected rows {}",
+                          id,
+                          column.num_rows,
+                          num_rows);
+            }
+            const auto field = (*schema)[FieldId(id)];
+            auto chunks = unwrap(column.accessor->get_chunk_infos_async(token)
+                                     .via(pool.copy())
+                                     .get());
+            int64_t start = 0;
+            for (size_t i = 0; i < chunks->size() && start < num_rows; ++i) {
+                const auto& chunk = (*chunks)[i];
+                const auto rows =
+                    std::min<int64_t>(chunk.number_of_rows, num_rows - start);
+                if (!rows) {
+                    continue;
                 }
-                const auto field = (*schema)[FieldId(id)];
-                auto chunks =
-                    unwrap(column.accessor->get_chunk_infos_async(token)
-                               .via(pool.copy())
-                               .get());
-                int64_t start = 0;
-                for (size_t i = 0; i < chunks->size() && start < num_rows;
-                     ++i) {
-                    const auto& chunk = (*chunks)[i];
-                    const auto rows = std::min<int64_t>(chunk.number_of_rows,
-                                                        num_rows - start);
-                    if (!rows) {
-                        continue;
-                    }
-                    // The accessor reads a whole chunk even for the checkpoint
-                    // tail. Hold its transient budget through conversion.
-                    const size_t bytes =
-                        chunk.memory_size_available && chunk.avg_memory_size
-                            ? chunk.avg_memory_size
-                            : storage::LoadFieldDataReadWindowSizeBytes();
-                    auto lease =
-                        folly::coro::blockingWait(admission.AcquireAsync(
-                            {bytes, 1}, priority, token, op_ctx->sequence_id));
-                    tasks.push_back(
-                        column.accessor->scan_async(i, std::string{}, token)
-                            .via(pool.copy())
-                            .thenValue([field,
-                                        start,
-                                        rows,
-                                        end = static_cast<int64_t>(
-                                            chunk.global_row_end),
-                                        unwrap,
-                                        lease = std::move(lease)](
-                                           arrow::Result<
-                                               milvus_storage::api::ScanBatch>&&
-                                               result) mutable {
+                // The accessor reads a whole chunk even for the checkpoint
+                // tail. Hold its transient budget through conversion.
+                const size_t bytes =
+                    chunk.memory_size_available && chunk.avg_memory_size
+                        ? chunk.avg_memory_size
+                        : storage::LoadFieldDataReadWindowSizeBytes();
+                auto lease = folly::coro::blockingWait(admission.AcquireAsync(
+                    {bytes, 1}, priority, token, op_ctx->sequence_id));
+                tasks.push_back(
+                    column.accessor->scan_async(i, std::string{}, token)
+                        .via(pool.copy())
+                        .thenValue(
+                            [field,
+                             start,
+                             rows,
+                             end = static_cast<int64_t>(chunk.global_row_end),
+                             unwrap,
+                             lease = std::move(lease)](
+                                arrow::Result<milvus_storage::api::ScanBatch>&&
+                                    result) mutable {
                                 auto active = std::move(lease);
                                 auto scan = unwrap(std::move(result));
                                 if (!scan.batch ||
@@ -4825,25 +4788,62 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
                                     CheckpointFieldData(
                                         field, scan.batch->column(0), rows));
                             })
-                            .semi());
-                    start += rows;
-                }
+                        .semi());
+                start += rows;
             }
-            // Collect in submission order before reserving any growing rows.
-            for (auto& task : tasks) {
-                auto [field, data] = std::move(task).get();
-                results.front()[field].push_back(std::move(data));
-            }
-            CheckCancellation(op_ctx, id_, "Growing checkpoint conversion");
-            if (manifest_sizes_complete_ && !columns.empty()) {
-                reader_ = columns.begin()->second.reader;
-            }
-        } catch (...) {
-            storagev2translator::detail::RethrowAsyncLoadException();
         }
-        ApplyCheckpointFields(schema, num_rows, results, op_ctx);
+        // Collect in submission order before reserving any growing rows.
+        for (auto& task : tasks) {
+            auto [field, data] = std::move(task).get();
+            results.front()[field].push_back(std::move(data));
+        }
+        CheckCancellation(op_ctx, id_, "Growing checkpoint conversion");
+        if (manifest_sizes_complete_ && !columns.empty()) {
+            reader_ = columns.begin()->second.reader;
+        }
+    } catch (...) {
+        storagev2translator::detail::RethrowAsyncLoadException();
+    }
+    ApplyCheckpointFields(schema, num_rows, results, op_ctx);
+}
+
+void
+SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
+                                      milvus::OpContext* op_ctx) {
+    milvus::OpContext fallback_ctx;
+    op_ctx = op_ctx ? op_ctx : &fallback_ctx;
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
+    LOG_INFO(
+        "Loading segment {} field data with manifest {}", id_, manifest_path);
+    const auto& storage_properties =
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
+    auto column_groups = std::move(load_column_groups_);
+    if (!column_groups) {
+        auto properties = storage_properties.GetProperties(
+            {.talon_stage = milvus::storage::kTalonStageManifest});
+        auto manifest = GetLoonManifest(manifest_path, properties);
+        column_groups = std::make_shared<milvus_storage::api::ColumnGroups>(
+            manifest->columnGroups());
+    }
+
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
+    // Initialize LOB paths before field data is loaded so TEXT text-match
+    // indexes can be built from resolved text instead of raw LOB references.
+    InitTextLobPaths(manifest_path);
+
+    const auto schema = get_schema_snapshot();
+    const auto num_rows = load_info_.num_of_rows();
+    const bool use_loader = segcore_config_.get_use_column_loader() &&
+                            load_info_.storageversion() == STORAGE_V3 &&
+                            !schema->is_external_collection();
+    if (use_loader) {
+        LoadCheckpointWithColumnLoader(
+            schema, *column_groups, num_rows, op_ctx);
         return;
     }
+
+    auto arrow_schema =
+        schema->ConvertToLoonArrowSchema(/*text_lob_as_binary=*/true);
     auto properties = storage_properties.GetProperties(
         {.talon_stage = milvus::storage::kTalonStageLoadOpen});
     reader_ = milvus_storage::api::Reader::create(
