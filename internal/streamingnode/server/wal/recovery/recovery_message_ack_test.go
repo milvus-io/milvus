@@ -533,10 +533,7 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 			storage.vchannelManager = manager
 			storage.summaryManager = summary
 			acked := make(chan struct{})
-			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
-				close(acked)
-				return nil
-			}
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { close(acked); return nil }
 			raw := newBroadcastAckMessageWith(t, message.NewManualFlushMessageBuilderV2().WithBroadcast([]string{"v1"}).
 				WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}), 1, 20)
 			storage.observeMessage(ctx, raw)

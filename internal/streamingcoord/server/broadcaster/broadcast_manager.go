@@ -174,7 +174,7 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 			if newPending := newPendingBroadcastTask(task); newPending != nil {
 				// if there's some pending messages that is not appended, it should be continued to be appended.
 				pendingTasks = append(pendingTasks, newPending)
-			} else {
+			} else if task.isControlChannelAcked() || isAllDone(task.task) {
 				// if there's no pending messages, it should be added to the pending ack callback tasks
 				// to call the ack callback function.
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)

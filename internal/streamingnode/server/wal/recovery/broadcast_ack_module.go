@@ -259,7 +259,8 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pend
 			var poisoned bool
 			end, batchBytes := next, 0
 			t.module.ackTaskMu.Lock()
-			for ; end < len(pendingReplicated); end++ {
+			poisoned = t.module.hasEarlierPoisonedLocked(t)
+			for ; !poisoned && end < len(pendingReplicated); end++ {
 				entry := pendingReplicated[end]
 				if entry.task.completed {
 					continue
@@ -333,10 +334,14 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pend
 }
 
 // Recheck every unfinished predecessor (observed or non-replicated) before
-// sending ForcePromote's consuming ACK.
+// sending ForcePromote's observe batches or consuming ACK.
 func (m *broadcastAckModule) hasEarlierPoisoned(task *broadcastAckTask) bool {
 	m.ackTaskMu.Lock()
 	defer m.ackTaskMu.Unlock()
+	return m.hasEarlierPoisonedLocked(task)
+}
+
+func (m *broadcastAckModule) hasEarlierPoisonedLocked(task *broadcastAckTask) bool {
 	for _, candidate := range m.ackTasks {
 		if candidate == task {
 			break

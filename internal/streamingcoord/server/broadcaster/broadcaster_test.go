@@ -759,6 +759,23 @@ func TestIsForcePromoteMessage(t *testing.T) {
 		assert.False(t, task.IsForcePromoteMessage())
 	})
 
+	t.Run("force_promote_ignored", func(t *testing.T) {
+		msg := message.NewAlterReplicateConfigMessageBuilderV2().
+			WithHeader(&message.AlterReplicateConfigMessageHeader{
+				ReplicateConfiguration: &commonpb.ReplicateConfiguration{},
+				ForcePromote:           true,
+				Ignore:                 true,
+			}).
+			WithBody(&message.AlterReplicateConfigMessageBody{}).
+			WithBroadcast([]string{"v1"}).
+			MustBuildBroadcast().WithBroadcastID(4)
+		proto := createNewWaitAckBroadcastTaskFromMessage(msg,
+			streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
+			[]byte{0x00})
+		task := newBroadcastTaskFromProto(proto, metrics, ackScheduler)
+		assert.False(t, task.IsForcePromoteMessage())
+	})
+
 	t.Run("non_alter_replicate_config", func(t *testing.T) {
 		proto := createNewBroadcastTask(3, []string{"v1"})
 		task := newBroadcastTaskFromProto(proto, metrics, ackScheduler)
