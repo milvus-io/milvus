@@ -675,6 +675,75 @@ func TestPlanImportV3CanonicalFragmentOrder(t *testing.T) {
 	require.Equal(t, []string{"a1", "a2", "b1", "b2"}, paths)
 }
 
+// TestPlanImportV3EmptyReshardManifests verifies that reshard tasks with zero
+// fragments (e.g. a backup segment whose rows were all deleted) succeed both
+// when all tasks are empty (completing the job directly) and when mixed with
+// non-empty tasks (planning only the non-empty fragments).
+func TestPlanImportV3EmptyReshardManifests(t *testing.T) {
+	ctx := context.Background()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.DiskProtectionEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.DiskProtectionEnabled.Key)
+
+	t.Run("all reshard manifests empty finishes job", func(t *testing.T) {
+		mt, im, cm, schema := newImportV3PlanningTestMeta(t)
+		// Mix a new non-empty-payload empty manifest (run_id set) and a legacy 0-byte manifest.
+		writeReshardManifest(t, cm, 1, 20, 1, &importv3pb.ReshardManifest{RunId: 1})
+		require.NoError(t, cm.Write(ctx, path.Join(cm.RootPath(), metautil.BuildImportReshardResultPath(1, 30, 1)), []byte{}))
+
+		importMeta := NewMockImportMeta(t)
+		checker := &importCheckerV3{ctx: ctx, meta: mt, indexMeta: im, importMeta: importMeta, alloc: meta.NewMockAllocator(t)}
+		job := &Job{ImportJob: &datapb.ImportJob{
+			JobID: 1, CollectionID: 2, State: internalpb.ImportJobState_Planning, DataTs: 1, AutoCommit: true,
+			Schema: schema, Vchannels: []string{"v0"}, PartitionIDs: []int64{3},
+		}}
+		reshard20 := newReshardTask(&datapb.ReshardTask{JobId: 1, TaskId: 20, CollectionId: 2, RunId: 1, State: datapb.ImportTaskStateV2_Completed}, importMeta, mt, nil)
+		reshard30 := newReshardTask(&datapb.ReshardTask{JobId: 1, TaskId: 30, CollectionId: 2, RunId: 1, State: datapb.ImportTaskStateV2_Completed}, importMeta, mt, nil)
+		newPlanImportV3ProbeImportMeta(t, importMeta, []ImportTask{reshard20, reshard30})
+
+		importMeta.EXPECT().UpdateJob(mock.Anything, int64(1), mock.Anything, mock.Anything).
+			Run(func(_ context.Context, _ int64, actions ...UpdateJobAction) {
+				require.Equal(t, internalpb.ImportJobState_Completed, applyJobActions(actions...).GetState())
+			}).Return(nil).Once()
+
+		require.NoError(t, planImportV3(newImportV3JobContext(checker, job)))
+	})
+
+	t.Run("empty reshard manifest mixed with non-empty plans remaining fragments", func(t *testing.T) {
+		mt, im, cm, schema := newImportV3PlanningTestMeta(t)
+		writeReshardManifest(t, cm, 1, 20, 1, &importv3pb.ReshardManifest{RunId: 1})
+		writeReshardManifest(t, cm, 1, 30, 1, &importv3pb.ReshardManifest{
+			RunId: 1,
+			Fragments: []*importv3pb.FragmentDescriptor{
+				{Path: "b1", Rows: 4, LogicalBytes: 40, VchannelIndex: 0, PartitionId: 3, Seq: 0},
+			},
+		})
+
+		importMeta := NewMockImportMeta(t)
+		checker := &importCheckerV3{ctx: ctx, meta: mt, indexMeta: im, importMeta: importMeta, alloc: meta.NewMockAllocator(t)}
+		job := &Job{ImportJob: &datapb.ImportJob{
+			JobID: 1, CollectionID: 2, State: internalpb.ImportJobState_Planning, DataTs: 1,
+			Schema: schema, Vchannels: []string{"v0"}, PartitionIDs: []int64{3},
+		}}
+		reshard20 := newReshardTask(&datapb.ReshardTask{JobId: 1, TaskId: 20, CollectionId: 2, RunId: 1, State: datapb.ImportTaskStateV2_Completed}, importMeta, mt, nil)
+		reshard30 := newReshardTask(&datapb.ReshardTask{JobId: 1, TaskId: 30, CollectionId: 2, RunId: 1, State: datapb.ImportTaskStateV2_Completed}, importMeta, mt, nil)
+		newPlanImportV3ProbeImportMeta(t, importMeta, []ImportTask{reshard20, reshard30})
+
+		var paths []string
+		importMeta.EXPECT().AddTask(mock.Anything, mock.Anything).Run(func(_ context.Context, added ImportTask) {
+			for _, f := range added.(*importTaskV3).task.Load().GetFragments() {
+				paths = append(paths, f.GetPath())
+			}
+		}).Return(nil).Once()
+		importMeta.EXPECT().UpdateJob(mock.Anything, int64(1), mock.Anything, mock.Anything).
+			Run(func(_ context.Context, _ int64, actions ...UpdateJobAction) {
+				require.Equal(t, internalpb.ImportJobState_Importing, applyJobActions(actions...).GetState())
+			}).Return(nil).Once()
+
+		require.NoError(t, planImportV3(newImportV3JobContext(checker, job)))
+		require.Equal(t, []string{"b1"}, paths)
+	})
+}
+
 // TestPlanImportV3RejectsInvalidFragment pins the two ErrDataIntegrity gates a
 // manifest fragment must pass: its channel ordinal must index the job's
 // vchannels, and its partition must be one of the job's partitions.
