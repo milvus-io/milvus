@@ -2,6 +2,7 @@ package datacoord
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"path"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus"
@@ -53,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
@@ -5238,6 +5241,100 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Error(t, merr.Error(resp.GetStatus()))
 		require.Len(t, resp.GetSegmentStatuses(), 1)
 		assert.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "not greater than current")
+	})
+
+	t.Run("v3_measured_replace_shared_group", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		setSegmentChangeTestParam(t, &Params.CommonCfg.StorageType, "local")
+		setSegmentChangeTestParam(t, &Params.LocalStorageCfg.Path, root)
+		base, cfg := path.Join(root, "seg806"), meta.CreateStorageConfig()
+		schema := &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "a", DataType: schemapb.DataType_Int64},
+			{FieldID: 102, Name: "b", DataType: schemapb.DataType_Int64},
+			{FieldID: 103, Name: "score", DataType: schemapb.DataType_Int64},
+		}}
+		write := func(fields []*schemapb.FieldSchema, score int64) (packed.ColumnGroupEntry, *datapb.ColumnGroupStatistics) {
+			t.Helper()
+			projected := &schemapb.CollectionSchema{Fields: fields}
+			group := storagecommon.ColumnGroup{GroupID: 7, Format: "parquet"}
+			data := &storage.InsertData{Data: map[int64]storage.FieldData{}}
+			for i, f := range fields {
+				group.Fields = append(group.Fields, f.FieldID)
+				group.Columns = append(group.Columns, i)
+				value := f.FieldID
+				if value == 103 {
+					value = score
+				}
+				data.Data[f.FieldID] = &storage.Int64FieldData{Data: []int64{value, value + 1}}
+			}
+			rec, err := storage.NewSelectedRecord(data, projected, nil, true)
+			require.NoError(t, err)
+			defer rec.Release()
+			w, err := storage.NewPartialPackedRecordBatchWriter(base, projected, 1<<20, 0, []storagecommon.ColumnGroup{group}, cfg, nil, "parquet", nil)
+			require.NoError(t, err)
+			defer w.Abort()
+			require.NoError(t, w.Write(rec))
+			out, err := w.Close()
+			require.NoError(t, err)
+			defer out.Destroy()
+			groups, err := out.(*packed.ColumnGroups).ColumnGroupEntries()
+			require.NoError(t, err)
+			require.Len(t, groups, 1)
+			return groups[0], &datapb.ColumnGroupStatistics{
+				GroupId: 7, FieldIds: group.Fields, MemorySize: int64(w.GetColumnGroupWrittenUncompressed(7)), FieldMemorySizes: w.GetFieldMemorySizes(group),
+			}
+		}
+		old, stats := write(schema.Fields, 10)
+		manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{ColumnGroups: []packed.ColumnGroupEntry{old}})
+		require.NoError(t, err)
+		m, dm, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: schema})
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 806, CollectionID: 100, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3, NumOfRows: 2, ManifestPath: manifest,
+			Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: stats.MemorySize, LoadResource: &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{stats},
+			}},
+		}}))
+		fresh, measured := write(schema.Fields[2:], 42)
+		props, err := json.Marshal(fresh.Files[0].Properties)
+		require.NoError(t, err)
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"806":{"rowCount":2,
+			"ops":[{"type":"replace","columns":["103"],"format":"parquet","files":[{"path":%[1]q,"endIndex":2,"properties":%[2]s}]}],
+			"writeStats":{"baseVersion":1,"groups":[{"fieldIds":[103],"format":"parquet","files":[{"path":%[1]q,"endIndex":2,"memorySize":%[3]d,"fields":{"103":{"nullCount":0}}}]}]}}}}`, fresh.Files[0].Path, props, measured.MemorySize)
+		server := newServerForCommit(t, m, nil, []byte(result))
+		req := &datapb.CommitBackfillResultRequest{ResultPath: "result.json"}
+		resp, err := server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+		published := m.GetSegment(ctx, 806).GetManifestPath()
+		require.NotEqual(t, manifest, published)
+		require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, FieldID: 103, IndexID: 10, IndexName: "score"}))
+		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 806, IndexID: 10, BuildID: 501, IndexState: commonpb.IndexState_InProgress}))
+		resp, err = server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+		require.Len(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 806), 1)
+		persisted, err := metastore.ListSegments(ctx, m.Catalog, 100, "")
+		require.NoError(t, err)
+		require.Len(t, persisted, 1)
+		require.Equal(t, published, persisted[0].ManifestPath)
+		got := persisted[0].Stats
+		require.EqualValues(t, 2, got.InsertBinlogCount)
+		require.Equal(t, stats.MemorySize-stats.FieldMemorySizes[103]+measured.MemorySize, got.InsertBinlogSize)
+		require.Len(t, got.LoadResource.ColumnGroups, 2)
+		kept := got.LoadResource.ColumnGroups[0]
+		require.Equal(t, []int64{101, 102}, kept.FieldIds)
+		require.Equal(t, map[int64]int64{101: stats.FieldMemorySizes[101], 102: stats.FieldMemorySizes[102]}, kept.FieldMemorySizes)
+		reader, err := storage.NewRecordReaderFromManifest(published, schema, 1<<20, cfg, nil)
+		require.NoError(t, err)
+		defer reader.Close()
+		rec, err := reader.Next()
+		require.NoError(t, err)
+		require.Equal(t, []int64{101, 102}, rec.Column(101).(*array.Int64).Int64Values())
+		require.Equal(t, []int64{102, 103}, rec.Column(102).(*array.Int64).Int64Values())
+		require.Equal(t, []int64{42, 43}, rec.Column(103).(*array.Int64).Int64Values())
 	})
 
 	t.Run("v3_measured_replace_replays_after_null_count_pruning", func(t *testing.T) {

@@ -98,6 +98,9 @@ func TestPackedRecordBatchWriterFieldLogicalSizes(t *testing.T) {
 	defer write.UnPatch()
 	require.Nil(t, w.GetFieldLogicalSizes())
 	require.NoError(t, w.Write(inline))
+	firstMemory := w.GetFieldMemorySizes(w.columnGroups[0])
+	require.Len(t, firstMemory, 2)
+	require.EqualValues(t, w.GetColumnGroupWrittenUncompressed(7), firstMemory[100]+firstMemory[101])
 	first := w.GetFieldLogicalSizes()
 	require.EqualValues(t, 1, first.Version)
 	require.EqualValues(t, 1, first.RowCount)
@@ -108,6 +111,7 @@ func TestPackedRecordBatchWriterFieldLogicalSizes(t *testing.T) {
 	delete(first.Fields, 100)
 
 	require.ErrorIs(t, w.Write(external), merr.ErrServiceUnavailable)
+	require.Equal(t, firstMemory, w.GetFieldMemorySizes(w.columnGroups[0]))
 	afterFailure := w.GetFieldLogicalSizes()
 	require.EqualValues(t, 1, afterFailure.RowCount)
 	requireLogicalSize(t, afterFailure.Fields[100], 3, 0)
@@ -159,6 +163,12 @@ func TestPackedRecordBatchWriterFieldLogicalSizesAcrossGroups(t *testing.T) {
 			ends:        []int64{3},
 		},
 		{
+			name:        "shared sliced batches",
+			compression: "zstd",
+			groups:      []storagecommon.ColumnGroup{{GroupID: 7, Columns: []int{0, 1}, Fields: []int64{pk, text}}},
+			ends:        []int64{1, 3},
+		},
+		{
 			name:        "two compressed groups and batches",
 			compression: "zstd",
 			groups: []storagecommon.ColumnGroup{
@@ -200,6 +210,13 @@ func TestPackedRecordBatchWriterFieldLogicalSizesAcrossGroups(t *testing.T) {
 			requireLogicalSize(t, sizes.Fields[pk], 5, 0)
 			requireLogicalSize(t, sizes.Fields[text], 4096, 3)
 
+			if len(tc.groups) == 1 {
+				// Each slice has its own terminal offset and one byte of validity.
+				overhead := int64(4*(3+len(tc.ends)) + len(tc.ends))
+				require.Equal(t, map[int64]int64{pk: 5 + overhead, text: 4096 + overhead}, w.GetFieldMemorySizes(tc.groups[0]))
+			} else {
+				require.Nil(t, w.GetFieldMemorySizes(tc.groups[0]))
+			}
 			groups, err := out.(*packed.ColumnGroups).ColumnGroupEntries()
 			require.NoError(t, err)
 			require.Len(t, groups, len(tc.groups))

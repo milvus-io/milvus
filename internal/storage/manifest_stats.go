@@ -133,6 +133,7 @@ func computeManifestInsertStats(
 	allPresentFields := typeutil.GetAllFieldSchemas(presentSchema)
 	presentSchemaFieldIDs := make(map[int64]struct{}, len(allPresentFields))
 	fieldBytes := make(map[int64]int64, len(allPresentFields))
+	missing := make(map[int64]bool)
 	nullCounts := make(map[int64]int64, len(allPresentFields))
 	for _, field := range allPresentFields {
 		fID := field.GetFieldID()
@@ -191,6 +192,7 @@ func computeManifestInsertStats(
 				fID := field.GetFieldID()
 				col, ok := TryRecordColumn(rec, fID)
 				if !ok || col == nil {
+					missing[fID] = true
 					continue
 				}
 				nullCounts[fID] += int64(col.NullN())
@@ -261,14 +263,27 @@ func computeManifestInsertStats(
 				formatSet[f] = struct{}{}
 			}
 			var groupBytes int64
+			var sizes map[int64]int64
+			if len(cg.FieldIDs) > 1 {
+				sizes = make(map[int64]int64, len(cg.FieldIDs))
+			}
 			if len(cg.FieldIDs) > 0 {
 				allFieldsRead := true
 				for _, fID := range cg.FieldIDs {
 					if _, ok := presentSchemaFieldIDs[fID]; !ok {
 						allFieldsRead = false
+						sizes = nil
 						continue
 					}
-					addSaturatedInt64(&groupBytes, fieldBytes[fID])
+					// Only publish a breakdown from a complete scan. A fallback
+					// file size cannot be attributed to individual fields.
+					n, measured := fieldBytes[fID]
+					if !measured || missing[fID] || n >= math.MaxInt64-groupBytes {
+						sizes = nil
+					} else if sizes != nil {
+						sizes[fID] = n
+					}
+					addSaturatedInt64(&groupBytes, n)
 				}
 				if !allFieldsRead && cg.FallbackBytes > groupBytes {
 					groupBytes = cg.FallbackBytes
@@ -284,9 +299,10 @@ func computeManifestInsertStats(
 			fieldIDs := slices.Clone(cg.FieldIDs)
 			slices.Sort(fieldIDs)
 			groups = append(groups, &datapb.ColumnGroupStatistics{
-				GroupId:    int64(i),
-				FieldIds:   fieldIDs,
-				MemorySize: groupBytes,
+				GroupId:          int64(i),
+				FieldIds:         fieldIDs,
+				MemorySize:       groupBytes,
+				FieldMemorySizes: sizes,
 			})
 		}
 		if len(formatSet) > 0 {

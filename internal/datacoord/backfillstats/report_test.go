@@ -18,6 +18,7 @@ package backfillstats
 
 import (
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -139,5 +140,106 @@ func TestMeasureRejectsIncompleteOrMismatchedReports(t *testing.T) {
 			_, err := g.Measure(data, 10)
 			require.Error(t, err)
 		})
+	}
+}
+
+func TestProjectSharedGroup(t *testing.T) {
+	const mib = 1 << 20
+	const rows = 10000
+	original := packed.ColumnGroupEntry{
+		Format: "parquet", Columns: []string{"101", "102"},
+		Files: []packed.ColumnGroupFileEntry{{Path: "original", EndIndex: rows}},
+	}
+	base := &datapb.Statistics{
+		InsertBinlogSize: 100 * mib, InsertBinlogCount: 1, Formats: []string{"parquet"},
+		NullCounts: map[int64]int64{101: 3, 102: 4},
+		LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{
+			GroupId: 102, FieldIds: []int64{101, 102}, MemorySize: 100 * mib,
+			FieldMemorySizes: map[int64]int64{101: 80 * mib, 102: 20 * mib},
+		}}},
+	}
+	var report Report
+	var writes []packed.ColumnGroupEntry
+	for _, id := range []int64{102, 101} {
+		size, nulls := int64(30*mib), int64(0)
+		path := strconv.FormatInt(id, 10)
+		report.Groups = append(report.Groups, Group{Format: "vortex", FieldIDs: []int64{id}, Files: []File{{
+			Path: path, EndIndex: rows, MemorySize: &size, Fields: map[int64]Field{id: {NullCount: &nulls}},
+		}}})
+		writes = append(writes, packed.ColumnGroupEntry{
+			Format: "vortex", Columns: []string{path},
+			Files: []packed.ColumnGroupFileEntry{{Path: path, EndIndex: rows}},
+		})
+	}
+	one := Report{Groups: report.Groups[:1]}
+	existing := []packed.ColumnGroupEntry{original}
+	before := proto.CloneOf(base)
+	got, err := one.Project(base, existing, writes[:1], rows)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(before, base))
+	require.EqualValues(t, 110*mib, got.InsertBinlogSize)
+	require.EqualValues(t, 2, got.InsertBinlogCount)
+	require.Equal(t, []string{"parquet", "vortex"}, got.Formats)
+	require.Equal(t, map[int64]int64{101: 3, 102: 0}, got.NullCounts)
+	require.Len(t, got.LoadResource.ColumnGroups, 2)
+	newGroup, kept := got.LoadResource.ColumnGroups[0], got.LoadResource.ColumnGroups[1]
+	require.Equal(t, []int64{102}, newGroup.FieldIds)
+	require.EqualValues(t, 30*mib, newGroup.MemorySize)
+	require.EqualValues(t, 102, kept.GroupId)
+	require.Equal(t, []int64{101}, kept.FieldIds)
+	require.EqualValues(t, 80*mib, kept.MemorySize)
+	require.Empty(t, kept.FieldMemorySizes)
+	remaining := original
+	remaining.Columns = []string{"101"}
+	replayed, err := one.Project(got, []packed.ColumnGroupEntry{remaining, writes[0]}, writes[:1], rows)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(got, replayed))
+
+	// Both writes split the same group. The two remaining columns still
+	// reference the original files. Another group shares both files.
+	t.Run("multiple replacements and shared files", func(t *testing.T) {
+		wide := proto.CloneOf(base)
+		wide.InsertBinlogCount = 2
+		wide.InsertBinlogSize = 160 * mib
+		wide.LoadResource.ColumnGroups = []*datapb.ColumnGroupStatistics{
+			{
+				GroupId: 7, FieldIds: []int64{101, 102, 103, 104}, MemorySize: 150 * mib,
+				FieldMemorySizes: map[int64]int64{101: 80 * mib, 102: 20 * mib, 103: 50 * mib, 104: 0},
+			},
+			{GroupId: 9, FieldIds: []int64{105}, MemorySize: 10 * mib},
+		}
+		files := []packed.ColumnGroupFileEntry{{Path: "first", EndIndex: rows / 2}, {Path: "second", EndIndex: rows / 2}}
+		layout := []packed.ColumnGroupEntry{
+			{Format: "parquet", Columns: []string{"101", "102", "103", "104"}, Files: files},
+			{Format: "parquet", Columns: []string{"105"}, Files: files},
+		}
+		projected, err := report.Project(wide, layout, writes, rows)
+		require.NoError(t, err)
+		require.EqualValues(t, 120*mib, projected.InsertBinlogSize)
+		require.EqualValues(t, 4, projected.InsertBinlogCount)
+		require.Len(t, projected.LoadResource.ColumnGroups, 4)
+		left := projected.LoadResource.ColumnGroups[0]
+		require.Equal(t, []int64{103, 104}, left.FieldIds)
+		require.Equal(t, map[int64]int64{103: 50 * mib, 104: 0}, left.FieldMemorySizes)
+		layout[0].Columns = []string{"103", "104"}
+		again, err := report.Project(projected, append(layout, writes...), writes, rows)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(projected, again))
+	})
+
+	for _, sizes := range []map[int64]int64{nil, {101: 80 * mib}, {101: 90 * mib, 102: 20 * mib}, {101: -1, 102: 100*mib + 1}} {
+		legacy := proto.CloneOf(base)
+		legacy.LoadResource.ColumnGroups[0].FieldMemorySizes = sizes
+		_, err = one.Project(legacy, existing, writes[:1], rows)
+		require.Error(t, err)
+		// Replacing every field retires the old file once, even on legacy segments.
+		all, err := report.Project(legacy, existing, writes, rows)
+		require.NoError(t, err)
+		require.EqualValues(t, 60*mib, all.InsertBinlogSize)
+		require.EqualValues(t, 2, all.InsertBinlogCount)
+		require.Equal(t, []string{"vortex"}, all.Formats)
+		again, err := report.Project(all, writes, writes, rows)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(all, again))
 	}
 }

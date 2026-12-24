@@ -31,7 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// Project computes the insert statistics after replacing or adding complete groups.
+// Project computes the insert statistics for the field membership after all drops and adds.
 // The report and writes are ordered like the operations in the result JSON.
 func (r Report) Project(base *datapb.Statistics, existing, writes []packed.ColumnGroupEntry, rows int64) (*datapb.Statistics, error) {
 	if len(writes) == 0 || len(r.Groups) != len(writes) {
@@ -55,9 +55,10 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 		}
 	}
 	layout := make([]storagecommon.ColumnGroup, 0, len(existing))
-	// Only single-field groups can be retired by a measured replacement.
-	oldFilesByField := make(map[int64]int64)
-	var oldCount int64
+	// A file can still be referenced after dropping a subset of its columns.
+	// Keep descriptors separate from logical group IDs, which may be normalized.
+	filesByField := make(map[int64][]packed.ColumnGroupFileEntry)
+	files := make(map[string]bool)
 	for _, g := range existing {
 		group := storagecommon.ColumnGroup{Format: g.Format}
 		for _, col := range g.Columns {
@@ -65,15 +66,14 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 			if err != nil {
 				return nil, merr.WrapErrDataIntegrityMsg("cannot match existing manifest column %q to segment statistics", col)
 			}
-			group.Fields = append(group.Fields, id)
-		}
-		fileCount := int64(len(g.Files))
-		if len(group.Fields) == 1 {
-			id := group.Fields[0]
-			if _, duplicate := oldFilesByField[id]; duplicate {
+			if _, duplicate := filesByField[id]; duplicate {
 				return nil, merr.WrapErrDataIntegrityMsg("duplicate manifest group for field %d", id)
 			}
-			oldFilesByField[id] = fileCount
+			filesByField[id] = g.Files
+			group.Fields = append(group.Fields, id)
+		}
+		if len(group.Fields) == 1 {
+			id := group.Fields[0]
 			if !counted[id] {
 				// A legacy add did not contribute to the persisted totals.
 				// A complete replacement can supply this group's measurements.
@@ -84,7 +84,9 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 			}
 		}
 		layout = append(layout, group)
-		oldCount += fileCount
+		for _, file := range g.Files {
+			files[file.Path] = true
+		}
 	}
 	layout, err := storagecommon.RestoreColumnGroupLayout(layout, base.GetLoadResource().GetColumnGroups())
 	if err != nil {
@@ -101,7 +103,7 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 		}
 		oldSize += g.GetMemorySize()
 	}
-	if oldCount != base.GetInsertBinlogCount() || oldSize != base.GetInsertBinlogSize() {
+	if int64(len(files)) != base.GetInsertBinlogCount() || oldSize != base.GetInsertBinlogSize() {
 		return nil, merr.WrapErrDataIntegrityMsg("segment statistics do not cover the current backfill layout")
 	}
 	if out == nil {
@@ -113,45 +115,53 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 	if out.NullCounts == nil {
 		out.NullCounts = make(map[int64]int64)
 	}
-	groupsByField := make(map[int64]*datapb.ColumnGroupStatistics)
-	usedIDs := make(map[int64]bool)
-	for _, g := range out.LoadResource.ColumnGroups {
-		usedIDs[g.GroupId] = true
-		for _, id := range g.FieldIds {
-			groupsByField[id] = g
-		}
-	}
+	// Retire or shrink each old group once, even if several writes target it.
+	// NormalizeColumnGroupStatistics returned an owned copy.
 	formats := make(map[int64]string)
 	for _, g := range layout {
 		formats[g.GroupID] = g.Format
 	}
-	// Subtract retired groups before adding their replacements.
-	for id := range written {
-		if old := groupsByField[id]; old != nil {
-			if len(old.FieldIds) != 1 {
-				return nil, merr.WrapErrDataIntegrityMsg("replacing field %d in a shared group requires remeasuring the remaining columns", id)
-			}
-			out.InsertBinlogSize -= old.MemorySize
-			out.InsertBinlogCount -= oldFilesByField[id]
+	clear(files)
+	standalone := make(map[int64]*datapb.ColumnGroupStatistics)
+	kept := out.LoadResource.ColumnGroups[:0]
+	out.InsertBinlogSize = 0
+	for _, group := range out.LoadResource.ColumnGroups {
+		if len(group.FieldIds) == 1 && written[group.FieldIds[0]] {
+			// Keep the original logical ID for a standalone replacement or replay.
+			standalone[group.FieldIds[0]] = group
+			kept = append(kept, group)
+			continue
+		}
+		if err := retainUnwrittenFields(group, written); err != nil {
+			return nil, err
+		}
+		if len(group.FieldIds) == 0 {
+			delete(formats, group.GroupId)
+			continue
+		}
+		kept = append(kept, group)
+		out.InsertBinlogSize += group.MemorySize
+		for _, file := range filesByField[group.FieldIds[0]] {
+			files[file.Path] = true
 		}
 	}
-	for i := 0; i < len(writes) && i < len(r.Groups); i++ {
-		g := r.Groups[i]
+	out.LoadResource.ColumnGroups = kept
+	for i, g := range r.Groups {
 		m, err := g.Measure(writes[i], rows)
 		if err != nil {
 			return nil, err
 		}
 		id := g.FieldIDs[0]
-		dst := groupsByField[id]
+		dst := standalone[id]
 		if dst == nil {
 			groupID := id
-			if usedIDs[groupID] {
+			if _, used := formats[groupID]; used {
+				// Every live group has a non-empty physical format.
 				groupID = 0
-				for usedIDs[groupID] {
+				for formats[groupID] != "" {
 					groupID++
 				}
 			}
-			usedIDs[groupID] = true
 			dst = &datapb.ColumnGroupStatistics{GroupId: groupID, FieldIds: []int64{id}}
 			out.LoadResource.ColumnGroups = append(out.LoadResource.ColumnGroups, dst)
 		}
@@ -159,9 +169,12 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 			return nil, merr.WrapErrParameterInvalidMsg("backfill insert size overflows for field %d", id)
 		}
 		dst.MemorySize = m.MemorySize
+		dst.FieldMemorySizes = nil
 		formats[dst.GroupId] = g.Format
 		out.InsertBinlogSize += m.MemorySize
-		out.InsertBinlogCount += int64(len(g.Files))
+		for _, file := range g.Files {
+			files[file.Path] = true
+		}
 		out.NullCounts[id] = m.NullCounts[id]
 		delete(out.ValidElementCounts, id)
 		if n, ok := m.ValidElementCounts[id]; ok {
@@ -171,9 +184,39 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 			out.ValidElementCounts[id] = n
 		}
 	}
+	out.InsertBinlogCount = int64(len(files))
 	slices.SortFunc(out.LoadResource.ColumnGroups, func(a, b *datapb.ColumnGroupStatistics) int { return cmp.Compare(a.GroupId, b.GroupId) })
 	out.Formats = slices.Compact(slices.Sorted(maps.Values(formats)))
 	return out, nil
+}
+
+// retainUnwrittenFields mirrors the manifest's DropColumn operation. Retiring
+// a whole group needs no breakdown, even if it predates per-field accounting.
+func retainUnwrittenFields(group *datapb.ColumnGroupStatistics, written map[int64]bool) error {
+	if !slices.ContainsFunc(group.FieldIds, func(id int64) bool { return written[id] }) {
+		return nil
+	}
+	if !slices.ContainsFunc(group.FieldIds, func(id int64) bool { return !written[id] }) {
+		group.FieldIds = nil
+		return nil
+	}
+	if !storagecommon.FieldMemorySizesComplete(group.FieldIds, group.MemorySize, group.FieldMemorySizes) {
+		return merr.WrapErrDataIntegrityMsg("shared group %d requires remeasuring the remaining columns or replacing all fields %v", group.GroupId, group.FieldIds)
+	}
+	kept := group.FieldIds[:0]
+	for _, id := range group.FieldIds {
+		if written[id] {
+			group.MemorySize -= group.FieldMemorySizes[id]
+			delete(group.FieldMemorySizes, id)
+		} else {
+			kept = append(kept, id)
+		}
+	}
+	group.FieldIds = kept
+	if len(kept) == 1 {
+		group.FieldMemorySizes = nil
+	}
+	return nil
 }
 
 // Install updates just the insert projection, retaining concurrently published
