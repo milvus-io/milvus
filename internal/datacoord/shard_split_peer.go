@@ -88,8 +88,12 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 	}
 	if proof.Task == 0 {
 		// Admission-time reachability probe before PrepareShardSplit creates the task
-		// on secondaries: verify secondary role and matching live topology/channel mapping.
+		// on secondaries: verify secondary role, matching live topology/channel mapping,
+		// and that every live node on the secondary advertises shard split capability.
 		if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && version == proof.Topology {
+			if err := s.checkSplitClusterCapabilities(ctx); err != nil {
+				return "", err
+			}
 			proof.Ready = true
 		}
 		raw, err := json.Marshal(proof)
@@ -101,6 +105,9 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 	}
 	if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && version == proof.Topology &&
 		task.GetTaskId() == proof.Task && task.GetSourceVchannel() == proof.Source && task.GetState() == datapb.ShardSplitTaskState_ShardSplitPrewarming {
+		if err := s.checkSplitClusterCapabilities(ctx); err != nil {
+			return "", err
+		}
 		proof.Mixed, proof.PrewarmReady, err = s.LocalShardSplitPrecondition(ctx, task)
 		if err != nil {
 			return "", err
@@ -246,7 +253,7 @@ func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVers
 			}
 			res, err := client.GetService().GetMetrics(ctx, req)
 			if err = merr.CheckRPCCall(res, err); err != nil {
-				return merr.WrapErrServiceNotReadyMsg("standby %s rejected split admission probe: %v", want.Cluster, err)
+				return merr.Wrapf(err, "standby %s rejected split admission probe", want.Cluster)
 			}
 			var got shardSplitPeerProof
 			if err := json.Unmarshal([]byte(res.GetResponse()), &got); err != nil {
