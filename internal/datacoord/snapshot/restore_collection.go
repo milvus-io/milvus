@@ -240,7 +240,7 @@ func (sm *Manager) ApplyRestoreCollection(ctx context.Context, result message.Br
 		// Replaying the same WAL recipe between pinning and AddJob reuses it.
 		id, active, err := sm.snapshotMeta.PinSnapshotWithID(ctx, h.GetSourceCollectionId(), h.GetSnapshotId(), h.GetSnapshotName(), 0, h.GetJobId())
 		if err != nil {
-			_, err = sm.handleRestoreSourceError(ctx, h.GetSourceCollectionId(), h.GetSnapshotName(), "", h.GetCollectionId(),
+			_, err = sm.handleRestoreSourceError(ctx, h.GetSourceCollectionId(), h.GetSnapshotName(), "", "", h.GetCollectionId(),
 				h.GetJobId(), "failed to pin restore snapshot", err, false, 0, publication)
 			return err
 		}
