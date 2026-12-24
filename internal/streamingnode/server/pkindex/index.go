@@ -84,6 +84,10 @@ type Index struct {
 	recoveredMu sync.Mutex
 	recovered   *ManifestView
 
+	// refreshCancel cancels an in-flight periodic manifest refresh when Reset
+	// invalidates the index. Guarded by sstStore.mu.
+	refreshCancel context.CancelFunc
+
 	// failWrites, when set, makes every engine write of Apply fail with it.
 	// Only the tests set it.
 	failWrites atomic.Pointer[error]

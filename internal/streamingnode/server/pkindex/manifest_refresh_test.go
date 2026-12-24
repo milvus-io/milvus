@@ -1083,16 +1083,118 @@ func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T)
 
 type hookDownloadStore struct {
 	pkroot.Store
-	onDownload func(key string) error
+	onDownload    func(key string) error
+	onDownloadCtx func(ctx context.Context, key string) error
 }
 
 func (s *hookDownloadStore) DownloadFile(ctx context.Context, key, dst string) error {
+	if s.onDownloadCtx != nil {
+		if err := s.onDownloadCtx(ctx, key); err != nil {
+			return err
+		}
+	}
 	if s.onDownload != nil {
 		if err := s.onDownload(key); err != nil {
 			return err
 		}
 	}
 	return s.Store.DownloadFile(ctx, key, dst)
+}
+
+func TestManifestRefreshCanceledByResetUnblocksResetHandover(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+	basePath := idx.sstStore.sstBasePath
+
+	// Handover 1 (v1).
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 1, idx.sstStore.version())
+
+	// Compaction produces v2 with two SSTs; block on downloading the second SST until ctx is canceled.
+	sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 970, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 971, []struct {
+		pk  int64
+		seg int64
+	}{{2, 20}})
+	env.client.SetManifest("v0", &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        basePath,
+			CheckpointTimeTick: 1,
+			SSTs:               []sst.Info{sst1, sst2},
+		},
+		LastFlushTerm: ch.info.Term,
+	})
+
+	downloadStarted := make(chan struct{})
+	idx.sstStore.remote = &hookDownloadStore{
+		Store: env.store,
+		onDownloadCtx: func(dlCtx context.Context, key string) error {
+			if key == pkroot.SSTKey(basePath, 971) {
+				close(downloadStarted)
+				<-dlCtx.Done()
+				return dlCtx.Err()
+			}
+			return nil
+		},
+	}
+
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		ch.refreshManifests(ctx)
+	}()
+
+	select {
+	case <-downloadStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for refresh download to start")
+	}
+
+	// Reset must cancel the in-flight refresh download so refresh exits promptly
+	// without manually releasing the download hook.
+	require.NoError(t, ch.ResetIndex(ctx, "v0", 5))
+	select {
+	case <-refreshDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh was not canceled by Reset")
+	}
+
+	// Both the old v1 SST and the partially downloaded 970.sst must be cleaned up.
+	assert.Empty(t, listSSTFiles(t, idx.sstStore.dir))
+
+	// The reset handover must now commit cleanly.
+	ch.ObserveTimeTick(5, WALTailSnapshot{})
+	ch.RequestFlush("v0", 5)
+	ch.step(farFuture)
+	assert.EqualValues(t, 5, idx.LastCommittedTimeTick())
+}
+
+func TestManifestRefreshCountsNoopWhenAlreadyUpToDate(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 1, idx.sstStore.version())
+
+	nodeID := paramtable.GetStringNodeID()
+	beforeNoop := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop))
+
+	ch.refreshManifests(ctx)
+
+	afterNoop := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop))
+	assert.Equal(t, beforeNoop+1, afterNoop, "up-to-date refresh must increment noop metric")
 }
 
 func TestStepDoesNotClearStallSinceWhenSubmitHandoverLosesCAS(t *testing.T) {

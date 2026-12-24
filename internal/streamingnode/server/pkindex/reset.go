@@ -61,6 +61,8 @@ func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error
 	idx.sstStore.installedPaths = nil
 	oldRetained := idx.sstStore.retainedDownloads
 	idx.sstStore.retainedDownloads = nil
+	refreshCancel := idx.refreshCancel
+	idx.refreshCancel = nil
 	idx.recoveredMu.Lock()
 	idx.recovered = nil
 	idx.recoveredMu.Unlock()
@@ -68,6 +70,9 @@ func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error
 	dirtied = idx.markDirty()
 	idx.sstStore.mu.Unlock()
 
+	if refreshCancel != nil {
+		refreshCancel()
+	}
 	idx.sstStore.removeLinks(ctx, oldInstalled)
 	idx.sstStore.removeObsolete(ctx, oldRetained)
 	if oldPending != nil {

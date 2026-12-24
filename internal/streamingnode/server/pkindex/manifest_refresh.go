@@ -233,6 +233,7 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 				continue
 			}
 			if !ans.Found || ans.Version <= cand.installedVersion {
+				metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
 				continue
 			}
 			c.refreshIndex(parentCtx, cand.idx, ans, nodeID)
@@ -268,10 +269,19 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	if idx.schedule.stopped.Load() || idx.hasPending() {
 		return
 	}
-	epoch := idx.resetEpoch()
+	idx.sstStore.mu.Lock()
+	epoch := idx.sstStore.resetEpoch
 	if idx.resetTT.Load() > idx.LastCommittedTimeTick() {
+		idx.sstStore.mu.Unlock()
 		return
 	}
+	idx.refreshCancel = cancel
+	idx.sstStore.mu.Unlock()
+	defer func() {
+		idx.sstStore.mu.Lock()
+		idx.refreshCancel = nil
+		idx.sstStore.mu.Unlock()
+	}()
 	before := idx.sstStore.version()
 	if ans.Version <= before {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
