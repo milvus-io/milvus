@@ -423,7 +423,7 @@ func newCipherRuntimeManager(t *testing.T, lookup func(int64) string) *queryView
 		return &indexcgopb.StoragePluginContext{EncryptionKey: lookup(id)}, nil
 	}).Build()
 	t.Cleanup(func() { keys.UnPatch() })
-	return newQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, &queryViewSchemaClient{})
+	return NewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, &queryViewSchemaClient{})
 }
 
 func awaitRuntimeResult[T any](t *testing.T, ch <-chan T) T {

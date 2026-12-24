@@ -252,6 +252,7 @@ func (s *RawDataSuite) ConfigurePropagationCompaction() {
 	// This setting is forbidden from runtime updates. Pause compaction after
 	// startup instead, once the real trigger loops have been initialized.
 	s.WithMilvusConfig("dataCoord.sortCompaction.enable", "true")
+	s.WithMilvusConfig("dataCoord.segmentPKReadyPolicy", "sorted")
 	s.WithMilvusConfig("dataCoord.compaction.mix.triggerInterval", "1")
 	s.WithMilvusConfig("dataCoord.compaction.bumpSchemaVersion.triggerInterval", "1")
 	s.WithMilvusConfig("dataCoord.compaction.bumpSchemaVersion.enabled", "false")
