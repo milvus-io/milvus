@@ -1234,27 +1234,37 @@ TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRequiresCipherPlugin) {
 }
 
 TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRoundtrip) {
+    constexpr int64_t kEzId = 1;
     FileManagerContext context({100, 2, 3, 101},
                                {3, 101, 1000, 1},
                                std::make_shared<LocalChunkManager>("remote"),
                                fs_);
     const auto data = GeneratePattern(1024);
     for (bool encrypted : {false, true}) {
+        const auto path =
+            kV3FilePath + (encrypted ? "_unified_encrypted" : "_unified_plain");
         if (encrypted) {
             context.set_plugin_context(
                 PluginLoader::GetInstance().registerCipherPluginContext(
-                    1, 100, "key"));
+                    kEzId, 100, "key"));
         }
         MemFileManagerImpl manager(context);
         const auto prefix = manager.GetRemoteIndexObjectPrefix();
         ASSERT_TRUE(fs_->CreateDir(prefix, true).ok());
-        auto writer = manager.CreateIndexEntryWriterUnified(kV3FilePath);
+        auto writer = manager.CreateIndexEntryWriterUnified(path);
         EXPECT_EQ(dynamic_cast<IndexEntryEncryptedLocalWriter*>(writer.get()) !=
                       nullptr,
                   encrypted);
         writer->WriteEntry("data", data.data(), data.size());
         writer->Finish();
-        auto input = manager.OpenInputStream(kV3FilePath);
+        auto input = manager.OpenInputStream(path);
+        const auto encryption =
+            ReadIndexEntryDirectory(input, input->Size(), {}).second;
+        ASSERT_EQ(encryption.has_value(), encrypted);
+        if (encrypted) {
+            EXPECT_EQ(encryption->ez_id, kEzId);
+            EXPECT_FALSE(encryption->edek.empty());
+        }
         auto reader = IndexEntryReader::Open(input, input->Size(), 100);
         EXPECT_EQ(reader->ReadEntry("data").data, data);
     }
