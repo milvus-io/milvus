@@ -3,7 +3,10 @@ package qvresource
 import (
 	"context"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -15,12 +18,17 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -394,4 +402,191 @@ func TestQueryViewCollectionRuntimeRetainsFlatReferenceWithoutPhysicalBinding(t 
 	require.EqualValues(t, 11, collection.putIndexMeta.IndexMetas[0].IndexId)
 	require.Equal(t, []int64{10, 11}, info.RequiredFields[0].IndexIds)
 	require.Len(t, info.IndexInfos, 2, "resolved historical metadata must remain owned by its provider")
+}
+
+// Use real collection managers and native bindings. Only the schema service and
+// cipher plugin are replaced, so the tests exercise Ref and Unref end to end.
+func newCipherRuntimeManager(t *testing.T, lookup func(int64) string) *queryViewCollectionRuntimeManager {
+	t.Helper()
+	paramtable.Init()
+	schemas := mockey.Mock((*queryViewSchemaClient).GetSchemaVersion).To(
+		func(_ *queryViewSchemaClient, _ context.Context, req streaming.GetSchemaVersionRequest) (*schemautil.SchemaInfo, error) {
+			id := funcutil.GetCollectionIDFromVChannel(req.VChannel)
+			return &schemautil.SchemaInfo{CollectionSchema: &schemapb.CollectionSchema{
+				Name: "encrypted", Version: req.Version,
+				Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64}},
+				Properties: []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: strconv.FormatInt(id, 10)}},
+			}}, nil
+		}).Build()
+	t.Cleanup(func() { schemas.UnPatch() })
+	keys := mockey.Mock(hookutil.GetCollectionPluginContext).To(func(_ []*commonpb.KeyValuePair, id int64) (*indexcgopb.StoragePluginContext, error) {
+		return &indexcgopb.StoragePluginContext{EncryptionKey: lookup(id)}, nil
+	}).Build()
+	t.Cleanup(func() { keys.UnPatch() })
+	return newQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, &queryViewSchemaClient{})
+}
+
+func awaitRuntimeResult[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case result := <-ch:
+		return result
+	case <-time.After(5 * time.Second):
+		t.Fatal("collection runtime operation blocked")
+		var zero T
+		return zero
+	}
+}
+
+func acquireRuntimeAsync(t *testing.T, workers *sync.WaitGroup, m *queryViewCollectionRuntimeManager, id int64) <-chan qnview.CollectionRuntimeGuard {
+	t.Helper()
+	done := make(chan qnview.CollectionRuntimeGuard, 1)
+	workers.Go(func() {
+		view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{
+			CollectionId: id, Vchannel: funcutil.GetVirtualChannel("p", id, 0), LoadInfoVersion: 7,
+		}, &viewpb.QueryViewOfQueryNode{}).(*qviews.QueryViewAtQueryNode)
+		guard, _, err := m.Acquire(t.Context(), view)
+		assert.NoError(t, err)
+		done <- guard
+	})
+	return done
+}
+
+func releaseRuntimeAsync(workers *sync.WaitGroup, guard qnview.CollectionRuntimeGuard) <-chan struct{} {
+	done := make(chan struct{})
+	workers.Go(func() {
+		guard.Release()
+		close(done)
+	})
+	return done
+}
+
+func TestQueryViewCollectionRuntimeBlockedCipherLookup(t *testing.T) {
+	entered, resume := make(chan struct{}), make(chan struct{})
+	m := newCipherRuntimeManager(t, func(id int64) string {
+		if id == 901 {
+			close(entered)
+			<-resume
+		}
+		return "K1"
+	})
+	defer mockey.Mock(segcore.PutOrRefPluginContext).Return(nil).Build().UnPatch()
+	unref := mockey.Mock(segcore.UnRefPluginContext).Return(nil).Build()
+	defer unref.UnPatch()
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+
+	cached := awaitRuntimeResult(t, acquireRuntimeAsync(t, &workers, m, 902))
+	pending := acquireRuntimeAsync(t, &workers, m, 901)
+	awaitRuntimeResult(t, entered)
+	other := awaitRuntimeResult(t, acquireRuntimeAsync(t, &workers, m, 903))
+	awaitRuntimeResult(t, releaseRuntimeAsync(&workers, other))
+	hit := awaitRuntimeResult(t, acquireRuntimeAsync(t, &workers, m, 902))
+	require.Same(t, cached.CCollection(), hit.CCollection())
+	awaitRuntimeResult(t, releaseRuntimeAsync(&workers, cached))
+	awaitRuntimeResult(t, releaseRuntimeAsync(&workers, hit))
+	require.Equal(t, 2, unref.Times())
+	unblock()
+	awaitRuntimeResult(t, pending).Release()
+	require.Empty(t, m.collections)
+}
+
+func TestQueryViewCollectionRuntimeConcurrentMiss(t *testing.T) {
+	m := newCipherRuntimeManager(t, func(int64) string { return "K1" })
+	register := mockey.Mock(segcore.PutOrRefPluginContext).Return(nil).Build()
+	defer register.UnPatch()
+	unref := mockey.Mock(segcore.UnRefPluginContext).Return(nil).Build()
+	defer unref.UnPatch()
+
+	// Pause the first candidate after creation, before it can win publication.
+	created := make(chan *segcore.CCollection, 1)
+	resume := make(chan struct{})
+	var first atomic.Bool
+	var create func(*segcore.CreateCCollectionRequest) (*segcore.CCollection, error)
+	defer mockey.Mock(segcore.CreateCCollection).Origin(&create).To(func(req *segcore.CreateCCollectionRequest) (*segcore.CCollection, error) {
+		c, err := create(req)
+		if first.CompareAndSwap(false, true) {
+			created <- c
+			<-resume
+		}
+		return c, err
+	}).Build().UnPatch()
+
+	// Neither cleanup overlaps another manager operation in this interleaving.
+	var released []*segcore.CCollection
+	var drop func(*segments.Collection, uint32) uint32
+	defer mockey.Mock((*segments.Collection).Unref).Origin(&drop).To(func(c *segments.Collection, count uint32) uint32 {
+		if m.mu.TryLock() {
+			m.mu.Unlock()
+		} else {
+			t.Error("Unref called with runtime manager locked")
+		}
+		released = append(released, c.GetCCollection())
+		assert.EqualValues(t, 1, count)
+		return drop(c, count)
+	}).Build().UnPatch()
+
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	pending := acquireRuntimeAsync(t, &workers, m, 904)
+	duplicate := awaitRuntimeResult(t, created)
+	winner := awaitRuntimeResult(t, acquireRuntimeAsync(t, &workers, m, 904))
+	unblock()
+	second := awaitRuntimeResult(t, pending)
+	require.NotSame(t, duplicate, winner.CCollection())
+	require.Same(t, winner.CCollection(), second.CCollection())
+	require.Len(t, m.collections, 1)
+	require.Len(t, released, 1)
+	require.Same(t, duplicate, released[0])
+	require.Equal(t, 3, register.Times(), "both creations and a refresh of the winner")
+	winner.Release()
+	require.Len(t, released, 1)
+	require.Zero(t, unref.Times())
+	second.Release()
+	require.Len(t, released, 2)
+	require.Same(t, winner.CCollection(), released[1])
+	require.Equal(t, 1, unref.Times())
+	require.Empty(t, m.collections)
+}
+
+func TestQueryViewCollectionRuntimeConcurrentRefreshAndRelease(t *testing.T) {
+	entered, resume := make(chan struct{}), make(chan struct{})
+	keyset := "K1"
+	m := newCipherRuntimeManager(t, func(int64) string {
+		if keyset != "K1" {
+			close(entered)
+			<-resume
+		}
+		return keyset
+	})
+	var updates []string
+	defer mockey.Mock(segcore.PutOrRefPluginContext).To(func(_ *hookutil.EZ, keys string) error {
+		updates = append(updates, keys)
+		return nil
+	}).Build().UnPatch()
+	unref := mockey.Mock(segcore.UnRefPluginContext).Return(nil).Build()
+	defer unref.UnPatch()
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+
+	original := awaitRuntimeResult(t, acquireRuntimeAsync(t, &workers, m, 905))
+	keyset = "K1,K2"
+	pending := acquireRuntimeAsync(t, &workers, m, 905)
+	awaitRuntimeResult(t, entered)
+	awaitRuntimeResult(t, releaseRuntimeAsync(&workers, original))
+	require.Zero(t, unref.Times())
+	require.Len(t, m.collections, 1)
+	unblock()
+	hit := awaitRuntimeResult(t, pending)
+	require.Same(t, original.CCollection(), hit.CCollection())
+	require.Equal(t, []string{"K1", "K1,K2"}, updates)
+	hit.Release()
+	require.Equal(t, 1, unref.Times())
+	require.Empty(t, m.collections)
 }
