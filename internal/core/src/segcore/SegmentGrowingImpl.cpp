@@ -48,11 +48,9 @@
 #include "storage/loon_ffi/util.h"
 #include "storage/Util.h"
 #include "storage/ThreadPools.h"
-#include "storage/KeyRetriever.h"
 #include "common/TypeTraits.h"
 #include "knowhere/comp/index_param.h"
 
-#include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/common/constants.h"
 
@@ -1024,26 +1022,16 @@ SegmentGrowingImpl::load_column_group_data_internal(
         // Get all row groups for each file
         std::vector<std::vector<int64_t>> row_group_lists;
         row_group_lists.reserve(insert_files.size());
-        PreparedParquetFiles prepared_files;
-        prepared_files.reserve(insert_files.size());
-        for (const auto& file : insert_files) {
-            CheckCancellation(
-                op_ctx,
-                id_,
-                column_group_id.get(),
-                "SegmentGrowingImpl::load_column_group_data_internal()");
-            auto result = milvus_storage::PreparedParquetFile::Open(
-                fs, file, storage::GetReaderProperties());
-            AssertInfo(result.ok(),
-                       "[StorageV2] Failed to prepare file {}: {}",
-                       file,
-                       result.status().ToString());
-            auto prepared = std::move(result).ValueOrDie();
-            auto row_group_num = prepared->row_group_metadata().size();
-            std::vector<int64_t> all_row_groups(row_group_num);
-            std::iota(all_row_groups.begin(), all_row_groups.end(), 0);
-            row_group_lists.push_back(all_row_groups);
-            prepared_files.push_back(std::move(prepared));
+        auto prepared_files = PrepareGrowingParquetFiles(insert_files,
+                                                         fs,
+                                                         infos.load_priority,
+                                                         op_ctx,
+                                                         id_,
+                                                         column_group_id.get());
+        for (const auto& prepared : prepared_files) {
+            auto& groups = row_group_lists.emplace_back(
+                prepared->row_group_metadata().size());
+            std::iota(groups.begin(), groups.end(), 0);
         }
 
         // create parallel degree split strategy
@@ -1114,23 +1102,25 @@ SegmentGrowingImpl::load_column_group_data_internal(
                                        ->metadata()
                                        ->Get(milvus_storage::ARROW_FIELD_ID_KEY)
                                        ->data());
-                    for (auto& field : schema_->get_fields()) {
-                        if (field.second.get_id().get() != field_id) {
-                            continue;
-                        }
-                        auto data_type = field.second.get_data_type();
-                        auto field_data = storage::CreateFieldData(
-                            data_type,
-                            field.second.get_element_type(),
-                            field.second.is_nullable(),
-                            IsVectorDataType(data_type) &&
-                                    !IsSparseFloatVectorDataType(data_type)
-                                ? field.second.get_dim()
-                                : 1,
-                            batch_num_rows);
-                        field_data->FillFieldData(table_info.table->column(i));
-                        field_data_map[FieldId(field_id)].push_back(field_data);
+                    const auto& fields = schema_->get_fields();
+                    const auto it = fields.find(FieldId(field_id));
+                    if (it == fields.end()) {
+                        continue;
                     }
+
+                    const auto& field = it->second;
+                    auto data_type = field.get_data_type();
+                    auto field_data = storage::CreateFieldData(
+                        data_type,
+                        field.get_element_type(),
+                        field.is_nullable(),
+                        IsVectorDataType(data_type) &&
+                                !IsSparseFloatVectorDataType(data_type)
+                            ? field.get_dim()
+                            : 1,
+                        batch_num_rows);
+                    field_data->FillFieldData(table_info.table->column(i));
+                    field_data_map[it->first].push_back(std::move(field_data));
                 }
             }
         }

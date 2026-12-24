@@ -16,6 +16,7 @@
 #include "segcore/memory_planner.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <exception>
 #include <future>
@@ -49,6 +50,18 @@ MemoryBasedSplitStrategy::MemoryBasedSplitStrategy(
 }
 
 namespace {
+
+std::shared_ptr<milvus_storage::PreparedParquetFile>
+OpenParquetFile(const milvus_storage::ArrowFileSystemPtr& fs,
+                const std::string& file) {
+    auto result = milvus_storage::PreparedParquetFile::Open(
+        fs, file, storage::GetReaderProperties());
+    AssertInfo(result.ok(),
+               "[StorageV2] Failed to prepare file {}: {}",
+               file,
+               result.status().ToString());
+    return std::move(result).ValueOrDie();
+}
 
 arrow::Result<std::vector<std::shared_ptr<arrow::Table>>>
 ReadFileRowGroupBlock(
@@ -175,6 +188,49 @@ ParallelDegreeSplitStrategy::split(
     return create_continuous_blocks(avg_block_size);
 }
 
+PreparedParquetFiles
+PrepareGrowingParquetFiles(const std::vector<std::string>& files,
+                           const milvus_storage::ArrowFileSystemPtr& fs,
+                           proto::common::LoadPriority priority,
+                           OpContext* op_ctx,
+                           int64_t segment_id,
+                           int64_t column_group_id) {
+    auto check_cancel = [&] {
+        static const std::string operation = "PrepareGrowingParquetFiles";
+        CheckCancellation(op_ctx, segment_id, column_group_id, operation);
+    };
+    auto open_file = [&](size_t index) {
+        check_cancel();
+        return OpenParquetFile(fs, files[index]);
+    };
+
+    PreparedParquetFiles prepared;
+    prepared.reserve(files.size());
+    if (files.size() == 1) {
+        prepared.push_back(open_file(0));
+    } else if (!files.empty()) {
+        constexpr size_t kMaxConcurrentFooterReads = 4;
+        auto& pool = ThreadPools::GetThreadPool(PriorityForLoad(priority));
+        std::array<std::future<PreparedParquetFiles::value_type>,
+                   kMaxConcurrentFooterReads>
+            pending;
+        // Tasks borrow the paths and operation context, even on partial submission.
+        auto drain = folly::makeGuard([&] { storage::DrainFutures(pending); });
+        for (size_t first = 0; first < files.size(); first += pending.size()) {
+            const auto count = std::min(pending.size(), files.size() - first);
+            for (size_t i = 0; i < count; ++i) {
+                check_cancel();
+                pending[i] = pool.Submit(open_file, first + i);
+            }
+            for (size_t i = 0; i < count; ++i) {
+                prepared.push_back(pending[i].get());
+            }
+        }
+    }
+    check_cancel();
+    return prepared;
+}
+
 void
 LoadWithStrategy(const std::vector<std::string>& remote_files,
                  std::shared_ptr<ArrowReaderChannel> channel,
@@ -207,18 +263,8 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                 continue;
             }
 
-            std::shared_ptr<milvus_storage::PreparedParquetFile> prepared;
-            if (prepared_files.empty()) {
-                auto result = milvus_storage::PreparedParquetFile::Open(
-                    fs, file, milvus::storage::GetReaderProperties());
-                AssertInfo(result.ok(),
-                           "[StorageV2] Failed to prepare file {}: {}",
-                           file,
-                           result.status().ToString());
-                prepared = std::move(result).ValueOrDie();
-            } else {
-                prepared = prepared_files[file_idx];
-            }
+            auto prepared = prepared_files.empty() ? OpenParquetFile(fs, file)
+                                                   : prepared_files[file_idx];
             AssertInfo(prepared != nullptr,
                        "[StorageV2] Prepared file {} is null",
                        file);
