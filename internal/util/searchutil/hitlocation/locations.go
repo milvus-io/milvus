@@ -26,10 +26,11 @@ func Validate(loc *internalpb.SearchHitLocations, rows int) error {
 	return nil
 }
 
-// Builder consumes selected rows in output order. Mixed-version winners make
-// the result ineligible for physical materialization.
+// Builder consumes selected rows in output order. All winners must have
+// locations and agree on whether the proxy has assigned source indices.
 type Builder struct {
 	out        *internalpb.SearchHitLocations
+	hasSources bool
 	incomplete bool
 }
 
@@ -37,16 +38,19 @@ func (b *Builder) Append(loc *internalpb.SearchHitLocations, row int64) {
 	if b.incomplete {
 		return
 	}
-	if loc == nil {
+	hasSources := len(loc.GetSourceIndices()) != 0
+	// Source zero is valid, so missing sources cannot be padded.
+	if loc == nil || (b.out != nil && b.hasSources != hasSources) {
 		b.incomplete = true
 		b.out = nil
 		return
 	}
 	if b.out == nil {
 		b.out = &internalpb.SearchHitLocations{}
+		b.hasSources = hasSources
 	}
 	out := b.out
-	if len(loc.SourceIndices) > 0 {
+	if hasSources {
 		out.SourceIndices = append(out.SourceIndices, loc.SourceIndices[row])
 	}
 	out.SegmentIds = append(out.SegmentIds, loc.SegmentIds[row])
