@@ -454,6 +454,9 @@ To exercise a feature before it becomes the default, add its configuration overr
 Add a value check for each new override in `checkRepositoryOverrides` in
 [`test_config_test.go`](pkg/util/paramtable/test_config_test.go). CI fails if a setting has no check.
 Remove the override once the feature is enabled by default on that branch.
+When no overrides are needed, leave only comments. This keeps release defaults
+intact even if an older binary loads the file automatically. Use job-specific
+values for tests that force a downgrade of the scalar index engine.
 
 Set `MILVUS_ENABLE_TEST_CONFIG=true` on the Milvus processes at startup to load the
 file shipped in the image. Leave it unset to test release defaults with the same image.
@@ -472,14 +475,10 @@ its configuration directory as well. Older binaries load any `_test.yaml` they f
 For Helm, include the following in the CI values passed with `-f`. Set `extraEnv` on
 each enabled Milvus component. This example covers standalone and a cluster with
 MixCoord. If a component already uses `extraEnv`, append the variable to its list.
-Set the chart's log level in the CI values as well because Helm writes it to
-`default.yaml`, which takes precedence over `_test.yaml`. Omit these CI values
-when testing release defaults.
+Helm writes the chart's log level to `default.yaml`, which takes precedence
+over `_test.yaml`. Set `log.level` in the chart values if a job needs debug logs.
 
 ```yaml
-log:
-  level: debug
-
 standalone:
   extraEnv: &testEnv
     - name: MILVUS_ENABLE_TEST_CONFIG

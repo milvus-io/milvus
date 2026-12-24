@@ -46,10 +46,19 @@ func TestRepositoryTestConfig(t *testing.T) {
 	overrides, err := decodeRepositoryOverrides(data)
 	require.NoError(t, err)
 
-	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+	// Local deployment files must not mask a stale target in the shared profile.
+	base := NewBaseTable(Files([]string{"milvus.yaml", TestConfigFile}), SkipRemote(true), SkipEnv(true), Interval(0))
 	t.Cleanup(base.Manager().Close)
 	params := NewComponentParamForConfigGeneration(base)
 	checkRepositoryOverrides(t, params, overrides)
+
+	// With forced rebuilds DataCoord uses the target even when it is older
+	// than the current engine. Keep downgrade tests in job-specific values.
+	coord := &params.DataCoordCfg
+	if target := coord.TargetScalarIndexVersion.GetAsInt32(); target != -1 && coord.ForceRebuildScalarSegmentIndex.GetAsBool() {
+		require.GreaterOrEqual(t, target, common.CurrentScalarIndexEngineVersion,
+			"shared test configuration must not force a scalar index downgrade")
+	}
 }
 
 func checkRepositoryOverrides(t *testing.T, params *ComponentParam, overrides map[string]any) {

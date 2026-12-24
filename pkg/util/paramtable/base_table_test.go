@@ -91,6 +91,14 @@ func TestBaseTable_TestConfigOverlay(t *testing.T) {
 
 	t.Setenv(toggle, "true")
 	testFile := filepath.Join(dir, "_test.yaml")
+	t.Run("comment-only test file preserves defaults", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(testFile, []byte("# no overrides\n"), 0o600))
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Interval(0))
+		t.Cleanup(base.mgr.Close)
+		assert.Equal(t, "base", base.Get("feature"))
+		assert.Equal(t, "chart-default", base.Get("chart"))
+		assert.Equal(t, "user-override", base.Get("user"))
+	})
 	t.Run("legacy YAML keys and duplicate values", func(t *testing.T) {
 		const data = "proxy: {accessLog: {formatters: {01: {format: first, format: last}, '01': {format: quoted}}}}\n"
 		require.NoError(t, os.WriteFile(testFile, []byte(data), 0o600))
