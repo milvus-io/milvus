@@ -37,6 +37,29 @@ struct ChunkedColumnDataViewState {
 
 }  // namespace
 
+thread_local const ScopedChunkedColumnBinding::Frame*
+    ScopedChunkedColumnBinding::current_ = nullptr;
+
+ScopedChunkedColumnBinding::ScopedChunkedColumnBinding(
+    FieldId field_id, std::shared_ptr<ChunkStorage> column)
+    : frame_{field_id, std::move(column), current_} {
+    current_ = &frame_;
+}
+
+ScopedChunkedColumnBinding::~ScopedChunkedColumnBinding() {
+    current_ = frame_.prev;
+}
+
+std::shared_ptr<ChunkStorage>
+ScopedChunkedColumnBinding::Current(FieldId field_id) {
+    for (const auto* frame = current_; frame != nullptr; frame = frame->prev) {
+        if (frame->field_id == field_id) {
+            return frame->column;
+        }
+    }
+    return nullptr;
+}
+
 storage::VectorDataViewScope
 CreateChunkedColumnDataViewScope(ChunkedColumnResolver resolve_column) {
     AssertInfo(static_cast<bool>(resolve_column),
@@ -75,6 +98,12 @@ CreateChunkedColumnDataViewScope(ChunkedColumnResolver resolve_column) {
             return static_cast<const void*>(chunk->ValueAt(physical_offset));
         };
     };
+}
+
+storage::VectorDataViewScope
+CreateScopedChunkedColumnDataViewScope(FieldId field_id) {
+    return CreateChunkedColumnDataViewScope(
+        [field_id] { return ScopedChunkedColumnBinding::Current(field_id); });
 }
 
 }  // namespace milvus::segcore

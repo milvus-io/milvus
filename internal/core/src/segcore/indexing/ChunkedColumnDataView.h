@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 
+#include "common/Types.h"
 #include "storage/artifact/LoadOptions.h"
 
 namespace milvus {
@@ -29,9 +30,41 @@ namespace segcore {
 
 using ChunkedColumnResolver = std::function<std::shared_ptr<ChunkStorage>()>;
 
+// Binds the searching read-state's vector column on the calling search thread
+// so shared MRL index handles never capture a raw segment pointer across
+// read-state forks.
+class ScopedChunkedColumnBinding {
+ public:
+    ScopedChunkedColumnBinding(FieldId field_id,
+                               std::shared_ptr<ChunkStorage> column);
+    ~ScopedChunkedColumnBinding();
+
+    ScopedChunkedColumnBinding(const ScopedChunkedColumnBinding&) = delete;
+    ScopedChunkedColumnBinding&
+    operator=(const ScopedChunkedColumnBinding&) = delete;
+
+    static std::shared_ptr<ChunkStorage>
+    Current(FieldId field_id);
+
+ private:
+    struct Frame {
+        FieldId field_id;
+        std::shared_ptr<ChunkStorage> column;
+        const Frame* prev;
+    };
+
+    static thread_local const Frame* current_;
+    Frame frame_;
+};
+
 // Creates logical-row data views whose chunk pins live for one search scope.
 storage::VectorDataViewScope
 CreateChunkedColumnDataViewScope(ChunkedColumnResolver resolve_column);
+
+// Creates logical-row data views resolved from the active search thread's
+// ScopedChunkedColumnBinding for `field_id`.
+storage::VectorDataViewScope
+CreateScopedChunkedColumnDataViewScope(FieldId field_id);
 
 }  // namespace segcore
 }  // namespace milvus
