@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1701,4 +1702,70 @@ func TestApplySegmentChangesPreservesErrCompactionBlocked(t *testing.T) {
 	m.CompactionProtection = blockedCollectionCompaction{collectionID: g.CollectionID}
 	err = m.UpdateSegmentsInfoAndChangeGroups(ctx, []metastore.UpdateAction{metastore.SaveSegmentChangeGroup(committed)})
 	require.ErrorIs(t, err, merr.ErrCompactionBlocked)
+}
+
+func TestPublishClusteringSegmentsPartialOutputChunksAndErrorClassification(t *testing.T) {
+	t.Run("crash between output chunks resumes under snapshot barrier without dual generations", func(t *testing.T) {
+		ctx := t.Context()
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		// Simulate crash between output chunks: output 200 is already visible,
+		// output 201 is still invisible, and inputs 100 & 101 are still Flushed.
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 100, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		})))
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 101, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		})))
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+			CreatedByCompaction: true, IsInvisible: false, PartitionStatsVersion: 99,
+		})))
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 201, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+			CreatedByCompaction: true, IsInvisible: true,
+		})))
+
+		// Even with an active batch snapshot barrier, partial publication must finish
+		// flipping output 201 visible and dropping inputs 100 & 101.
+		m.CompactionProtection = blockedCollectionCompaction{collectionID: 10}
+		require.NoError(t, m.PublishClusteringSegments(ctx, 10, 99, []int64{100, 101}, []int64{200, 201}, nil))
+
+		candidates := m.SnapshotCandidateSegments(10)
+		gotIDs := make([]int64, 0, len(candidates))
+		for _, seg := range candidates {
+			gotIDs = append(gotIDs, seg.GetID())
+		}
+		require.ElementsMatch(t, []int64{200, 201}, gotIDs, "snapshot candidates must contain only the complete output generation")
+		require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(100).GetState())
+		require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(101).GetState())
+	})
+
+	t.Run("preserves permanent and transient catalog error classification", func(t *testing.T) {
+		ctx := t.Context()
+		m, err := NewMemoryMeta(t)
+		require.NoError(t, err)
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 100, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		})))
+		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+			CreatedByCompaction: true, IsInvisible: true,
+		})))
+
+		permErr := merr.WrapErrDataIntegrityMsg("corrupt segment metadata")
+		permPatch := mockey.Mock(metastore.AlterSegments).Return(permErr).Build()
+		err = m.PublishClusteringSegments(ctx, 10, 99, []int64{100}, []int64{200}, nil)
+		permPatch.UnPatch()
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.False(t, merr.IsRetryableErr(err), "permanent catalog error must remain non-retryable")
+		require.Contains(t, err.Error(), "publishClusteringSegments AlterSegments")
+
+		transientErr := merr.WrapErrServiceUnavailableMsg("etcd unavailable")
+		transientPatch := mockey.Mock(metastore.AlterSegments).Return(transientErr).Build()
+		err = m.PublishClusteringSegments(ctx, 10, 99, []int64{100}, []int64{200}, nil)
+		transientPatch.UnPatch()
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.True(t, merr.IsRetryableErr(err), "transient catalog error must remain retryable")
+	})
 }

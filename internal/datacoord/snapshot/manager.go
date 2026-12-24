@@ -502,6 +502,12 @@ func (sm *Manager) ReconcileCommittedSnapshot(ctx context.Context, collectionID,
 	return sm.snapshotMeta.ReconcileCommittedSnapshot(ctx, collectionID, snapshotID)
 }
 
+// ListCollectionIDsBySnapshotName returns the distinct collection IDs that
+// currently hold a committed snapshot with the given name.
+func (sm *Manager) ListCollectionIDsBySnapshotName(name string) []int64 {
+	return sm.snapshotMeta.ListCollectionIDsBySnapshotName(name)
+}
+
 func (sm *Manager) createSnapshot(
 	ctx context.Context,
 	snapshotID, collectionID int64,

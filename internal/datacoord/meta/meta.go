@@ -926,7 +926,7 @@ func (m *Meta) PublishClusteringSegments(
 	unlockSegments := m.LockSegments(allIDs...)
 	defer unlockSegments()
 
-	allOutputsVisible := len(resultSegmentIDs) > 0
+	publicationStarted := false
 	visibleByID := make(map[int64]*SegmentInfo, len(resultSegmentIDs))
 	visibleUpdates := make([]*SegmentInfo, 0, len(resultSegmentIDs))
 	visiblePBs := make([]*datapb.SegmentInfo, 0, len(resultSegmentIDs))
@@ -936,20 +936,20 @@ func (m *Meta) PublishClusteringSegments(
 		}
 		seg := m.Segments.GetSegment(segID)
 		if seg == nil {
-			allOutputsVisible = false
 			mlog.Warn(ctx, "meta update: clustering result segment not found when marking visible",
 				mlog.Int64("segmentID", segID))
 			continue
 		}
-		if seg.GetIsInvisible() || seg.GetPartitionStatsVersion() != planID {
-			allOutputsVisible = false
-			cloned := seg.Clone()
-			cloned.IsInvisible = false
-			cloned.PartitionStatsVersion = planID
-			visibleByID[segID] = cloned
-			visibleUpdates = append(visibleUpdates, cloned)
-			visiblePBs = append(visiblePBs, cloned.SegmentInfo)
+		if !seg.GetIsInvisible() && seg.GetPartitionStatsVersion() == planID {
+			publicationStarted = true
+			continue
 		}
+		cloned := seg.Clone()
+		cloned.IsInvisible = false
+		cloned.PartitionStatsVersion = planID
+		visibleByID[segID] = cloned
+		visibleUpdates = append(visibleUpdates, cloned)
+		visiblePBs = append(visiblePBs, cloned.SegmentInfo)
 	}
 
 	droppedByID := make(map[int64]*SegmentInfo, len(inputSegmentIDs))
@@ -981,10 +981,10 @@ func (m *Meta) PublishClusteringSegments(
 
 	m.snapshotBarrierMu.RLock()
 	defer m.snapshotBarrierMu.RUnlock()
-	// When outputs were already flipped visible before a crash during a chunked
-	// >maxEtcdTxnNum retirement, finish retiring remaining inputs instead of
-	// stranding dual generations behind a later snapshot barrier.
-	if !allOutputsVisible {
+	// When any output chunk was already flipped visible before a crash during a
+	// chunked >maxEtcdTxnNum write, finish publishing remaining outputs and
+	// retiring inputs instead of stranding dual generations behind a later barrier.
+	if !publicationStarted {
 		if err := m.checkCompactionPublicationBlocked(collectionID, inputSegmentIDs); err != nil {
 			return err
 		}
@@ -999,7 +999,7 @@ func (m *Meta) PublishClusteringSegments(
 	if len(combinedPBs) > 0 {
 		if err := metastore.AlterSegments(ctx, m.Catalog, combinedPBs); err != nil {
 			mlog.Warn(ctx, "publishClusteringSegments AlterSegments fail", mlog.Err(err))
-			return merr.WrapErrClusteringCompactionMetaError("markResultSegmentVisible UpdateSegmentsInfo", err)
+			return merr.Wrapf(err, "publishClusteringSegments AlterSegments for plan %d", planID)
 		}
 		combinedUpdates := make([]*SegmentInfo, 0, len(visibleUpdates)+len(droppedUpdates))
 		combinedUpdates = append(combinedUpdates, visibleUpdates...)

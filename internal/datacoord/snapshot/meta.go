@@ -248,12 +248,10 @@ type SnapshotMeta struct {
 	// Precise-grained GC protection: once we know a snapshot's referenced segments, we can
 	// point-query this set instead of scanning all snapshots per candidate.
 	segmentReferencedByGC typeutil.UniqueSet
-	// Ref-count backing maps for O(1) incremental eviction without full-table rebuilds.
-	protectionRefCountsReady   bool
-	segmentGCRefCount          map[int64]int
-	buildIDGCRefCount          map[int64]int
-	gcBlockedCollCount         map[int64]int
-	compactionBlockedCollCount map[int64]int
+	// Ref-count backing maps for O(|S_dropped|) incremental eviction of loaded snapshots.
+	protectionRefCountsReady bool
+	segmentGCRefCount        map[int64]int
+	buildIDGCRefCount        map[int64]int
 	// buildIDReferencedByGC: set of index buildIDs referenced by at least one loaded snapshot.
 	buildIDReferencedByGC typeutil.UniqueSet
 
@@ -1613,6 +1611,29 @@ func (sm *SnapshotMeta) HasSnapshotName(name string) bool {
 	return sm.snapshotNameCounts[name] > 0
 }
 
+// ListCollectionIDsBySnapshotName returns the distinct collection IDs that
+// currently hold a committed snapshot with the given name.
+func (sm *SnapshotMeta) ListCollectionIDsBySnapshotName(name string) []int64 {
+	if sm == nil || name == "" {
+		return nil
+	}
+	seen := make(map[int64]struct{})
+	var collIDs []int64
+	sm.SnapshotID2Info.Range(func(_ UniqueID, info *datapb.SnapshotInfo) bool {
+		if info.GetName() != name {
+			return true
+		}
+		collID := info.GetCollectionId()
+		if _, dup := seen[collID]; dup {
+			return true
+		}
+		seen[collID] = struct{}{}
+		collIDs = append(collIDs, collID)
+		return true
+	})
+	return collIDs
+}
+
 func (sm *SnapshotMeta) BatchCreatedAt(id int64) uint64 {
 	if sm == nil || id < 0 || sm.BatchCollectionCreatedAt == nil {
 		return 0
@@ -2018,25 +2039,11 @@ func (sm *SnapshotMeta) evictSnapshotProtectionLocked(
 	refIndex *SnapshotRefIndex,
 	remainingCollSnapIDs []int64,
 ) {
-	collID := current.GetCollectionId()
 	expireTime := current.GetCompactionExpireTime()
 	now := uint64(time.Now().Unix())
 
 	if refIndex == nil || !refIndex.IsLoaded() {
-		if sm.gcBlockedCollCount[collID] <= 1 {
-			delete(sm.gcBlockedCollCount, collID)
-			sm.gcBlockedCollections.Remove(collID)
-		} else {
-			sm.gcBlockedCollCount[collID]--
-		}
-		if isProtectionActive(expireTime, now) {
-			if sm.compactionBlockedCollCount[collID] <= 1 {
-				delete(sm.compactionBlockedCollCount, collID)
-				sm.CompactionBlockedCollections.Remove(collID)
-			} else {
-				sm.compactionBlockedCollCount[collID]--
-			}
-		}
+		sm.rebuildAllSegmentProtectionLocked()
 		return
 	}
 
@@ -2172,8 +2179,6 @@ func (sm *SnapshotMeta) rebuildAllSegmentProtectionLocked() {
 	buildRefGC := typeutil.NewUniqueSet()
 	segRefCount := make(map[int64]int)
 	buildRefCount := make(map[int64]int)
-	gcBlockedCount := make(map[int64]int)
-	compactionBlockedCount := make(map[int64]int)
 
 	now := uint64(time.Now().Unix())
 	sm.SnapshotID2Info.Range(func(id UniqueID, info *datapb.SnapshotInfo) bool {
@@ -2185,7 +2190,6 @@ func (sm *SnapshotMeta) rebuildAllSegmentProtectionLocked() {
 			// Fail-closed: we don't know which segments/buildIDs this snapshot references.
 			// Coarse-block the entire collection for GC until the RefIndex loads.
 			gcBlocked.Insert(info.GetCollectionId())
-			gcBlockedCount[info.GetCollectionId()]++
 		} else {
 			// Precise: record every referenced segment/buildID for O(1) lookups.
 			for _, segID := range refIndex.GetSegmentIDs() {
@@ -2208,7 +2212,6 @@ func (sm *SnapshotMeta) rebuildAllSegmentProtectionLocked() {
 		if !loaded {
 			// Fail-closed: active TTL but RefIndex not loaded.
 			compactionBlocked.Insert(info.GetCollectionId())
-			compactionBlockedCount[info.GetCollectionId()]++
 			mlog.Info(context.TODO(), "blocking compaction for collection due to unloaded protected snapshot RefIndex",
 				mlog.Int64("snapshotID", id),
 				mlog.Int64("collectionID", info.GetCollectionId()),
@@ -2228,8 +2231,6 @@ func (sm *SnapshotMeta) rebuildAllSegmentProtectionLocked() {
 	sm.buildIDReferencedByGC = buildRefGC
 	sm.segmentGCRefCount = segRefCount
 	sm.buildIDGCRefCount = buildRefCount
-	sm.gcBlockedCollCount = gcBlockedCount
-	sm.compactionBlockedCollCount = compactionBlockedCount
 	sm.protectionRefCountsReady = true
 	for _, entry := range sm.pendingProtections {
 		sm.registerReferencesLocked(entry.compactionExpireTime, entry.segmentIDs, entry.buildIDs)

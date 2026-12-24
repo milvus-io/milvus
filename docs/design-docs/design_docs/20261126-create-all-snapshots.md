@@ -58,7 +58,7 @@ DataCoord checks this barrier in compaction, backfill, external-table refresh, a
 To support thousands to tens of thousands of ordinary snapshots safely:
 - `dataCoord.snapshot.smallSnapshotMaxTotalBytes` defaults to 256 MiB (explicit `0` remains unlimited) so MetaKV inline snapshots cannot exhaust etcd's quota.
 - `LoadMetadataBatch` reads unloaded RefIndexes with bounded concurrency (16 workers) and rebuilds protection progressively every 256 snapshots.
-- `SnapshotMeta` maintains reference-counted GC/compaction protection state so `DropSnapshot` evicts in $O(1)$ per-collection work instead of full-table $O(N)$ rebuilds.
+- `SnapshotMeta` maintains reference-counted GC/compaction protection state for loaded snapshots so steady-state `DropSnapshot` evicts in $O(|S_{\text{dropped}}|)$ work (falling back to a same-collection scan when recomputing an active max compaction TTL, or a locked full rebuild while any RefIndex is unloaded or pending protections exist) instead of unconditional full-table $O(N)$ rebuilds.
 - `recycleSnapshots` lists timed-out PENDING and DELETING snapshots in a single catalog scan.
 
 ## Configuration

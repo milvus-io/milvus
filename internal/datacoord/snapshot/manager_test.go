@@ -67,6 +67,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	internaltypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -10644,4 +10645,172 @@ func TestBatchSnapshotReconcileSharesDeadlineAndRespectsClose(t *testing.T) {
 	require.Less(t, time.Since(closeStart), time.Second, "Close must cancel reconciliation immediately")
 	require.Equal(t, int32(1), calls.Load(), "loop must stop starting new reconciliations once canceled")
 	require.Len(t, batchMgr.listJobAmbiguousIDs(601), 2)
+}
+
+func TestBatchSnapshotFencedAmbiguousIDAllocatesFreshIDWithoutGC(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name      string
+		smallOpt  string
+		injectErr func(cat *memSnapshotCatalog) (cleanup func())
+	}{
+		{
+			name:     "object_storage_phase2_cas_timeout_fenced_to_deleting",
+			smallOpt: "false",
+			injectErr: func(cat *memSnapshotCatalog) func() {
+				var failedOnce atomic.Bool
+				cat.onSaveCAS = func(_ context.Context, _, updated *datapb.SnapshotInfo) error {
+					if updated.GetState() == datapb.SnapshotState_SnapshotStateCommitted && !failedOnce.Swap(true) {
+						return context.DeadlineExceeded
+					}
+					return nil
+				}
+				return func() { cat.onSaveCAS = nil }
+			},
+		},
+		{
+			name:     "metakv_save_timeout_fenced_with_deleting_tombstone",
+			smallOpt: "true",
+			injectErr: func(cat *memSnapshotCatalog) func() {
+				cat.mu.Lock()
+				cat.saveErrOnce = context.DeadlineExceeded
+				cat.saveCommit = false
+				cat.mu.Unlock()
+				return func() {}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldOpt := Params.DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(tc.smallOpt)
+			defer Params.DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldOpt)
+
+			ctx := t.Context()
+			var nextID atomic.Int64
+			nextID.Store(5000)
+			defer mockey.Mock((*restoreAllocatorTarget).AllocID).To(func(context.Context) (int64, error) {
+				return nextID.Add(1), nil
+			}).Build().UnPatch()
+			defer mockey.Mock((*meta.MockHandler).GenSnapshot).To(func(_ context.Context, id int64, _ []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
+				return &snapshotstorage.SnapshotData{
+					SnapshotInfo: &datapb.SnapshotInfo{CollectionId: id},
+					Collection:   &datapb.CollectionDescription{},
+				}, nil
+			}).Build().UnPatch()
+
+			snapCat := newMemSnapshotCatalog()
+			cleanup := tc.injectErr(snapCat)
+			defer cleanup()
+
+			smMeta := CreateTestSnapshotMetaLoaded(t)
+			smMeta.catalog = snapCat
+			realMgr := NewSnapshotManager(nil, smMeta, nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+
+			jobCat := &batchCheckpointCatalog{}
+			jobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+			require.NoError(t, err)
+			smMeta.BatchJobs = jobs
+			colls := meta.NewMetaWithCollections(
+				&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+			)
+			batchMgr := NewBatchSnapshotManager(ctx, jobs, colls, realMgr)
+			defer batchMgr.Close()
+
+			job := &datapb.BatchSnapshotJob{
+				JobId:            700,
+				SnapshotName:     "daily",
+				State:            batchPending,
+				CchannelFreezeTs: 100,
+				TotalCollections: 1,
+				DeadlineTime:     uint64(time.Now().Add(time.Minute).UnixMilli()),
+			}
+			require.NoError(t, jobs.save(ctx, job, true))
+
+			// Execute runs materialize without GC: attempt 0 hits ambiguous timeout on ID 5001,
+			// attempt 1 reconciles and fences 5001 to DELETING, clears pending ID, allocates
+			// fresh ID 5002, and succeeds cleanly without waiting for GC.
+			require.NoError(t, batchMgr.execute(jobs.GetJob(700)))
+			done := jobs.GetJob(700)
+			require.Equal(t, batchCompleted, done.State)
+			require.EqualValues(t, 1, done.SucceededCollections)
+
+			got, err := smMeta.GetSnapshot(ctx, 10, "daily")
+			require.NoError(t, err)
+			require.Equal(t, int64(5002), got.GetId(), "must allocate fresh ID after fencing old ambiguous ID")
+
+			// Verify old ID 5001 remains fenced as DELETING and rejects delayed commits.
+			fenced, exists, err := snapCat.LoadSnapshot(ctx, 10, 5001)
+			require.NoError(t, err)
+			require.True(t, exists)
+			require.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, fenced.GetState())
+
+			latePending := cloneSnapshotInfo(fenced)
+			latePending.State = datapb.SnapshotState_SnapshotStatePending
+			lateCommitted := cloneSnapshotInfo(fenced)
+			lateCommitted.State = datapb.SnapshotState_SnapshotStateCommitted
+			lateCommitted.Name = "daily"
+			casErr := snapCat.SaveSnapshotCAS(ctx, latePending, lateCommitted)
+			require.True(t, errors.Is(casErr, predicates.ErrNotMet), "late CAS commit must be fenced: %v", casErr)
+			payloadErr := snapCat.SaveSnapshotWithPayload(ctx, lateCommitted, []byte("late"))
+			require.True(t, errors.Is(payloadErr, predicates.ErrNotMet), "late KeyNotExist commit must be fenced: %v", payloadErr)
+		})
+	}
+}
+
+func TestBatchSnapshotRestartAcrossDeadlineAndSaveFailureCountsCommittedOnce(t *testing.T) {
+	ctx := t.Context()
+	snapCat := newMemSnapshotCatalog()
+	smMeta := CreateTestSnapshotMetaLoaded(t)
+	smMeta.catalog = snapCat
+	realMgr := NewSnapshotManager(nil, smMeta, nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+
+	// Collection 20 already committed out of order under the job's reserved name "daily"
+	// while collection 10 remained deferred behind CursorCollectionId=10 (persisted count=0).
+	require.NoError(t, smMeta.SaveSnapshot(ctx, newTestSmallSnapshotData(20, 8100, "daily")))
+
+	jobCat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+	require.NoError(t, err)
+	smMeta.BatchJobs = jobs
+	mt := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+	)
+
+	// Simulate DataCoord restart AFTER DeadlineTime: in-memory outOfOrderDone and
+	// ambiguousIDs are empty, CursorCollectionId=10, SucceededCollections=0.
+	job := &datapb.BatchSnapshotJob{
+		JobId:                701,
+		SnapshotName:         "daily",
+		State:                batchExecuting,
+		CchannelFreezeTs:     100,
+		CursorCollectionId:   10,
+		TotalCollections:     2,
+		SucceededCollections: 0,
+		DeadlineTime:         uint64(time.Now().Add(-time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, realMgr)
+	defer batchMgr.Close()
+
+	// First terminal save fails transiently; retry must still report exact count 1 (never 0 or 2).
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	var origSave func(*batchCheckpointCatalog, context.Context, *datapb.BatchSnapshotJob) error
+	savePatch := mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).Origin(&origSave).
+		To(func(c *batchCheckpointCatalog, callCtx context.Context, saved *datapb.BatchSnapshotJob) error {
+			if failOnce.Swap(false) {
+				return merr.ErrServiceUnavailable
+			}
+			return origSave(c, callCtx, saved)
+		}).Build()
+	defer savePatch.UnPatch()
+
+	require.ErrorIs(t, batchMgr.execute(jobs.GetJob(701)), merr.ErrServiceUnavailable)
+	require.Zero(t, jobs.GetJob(701).SucceededCollections, "failed terminal save must not mutate persisted job")
+
+	require.NoError(t, batchMgr.execute(jobs.GetJob(701)))
+	final := jobs.GetJob(701)
+	require.Equal(t, batchFailed, final.State)
+	require.EqualValues(t, 1, final.SucceededCollections, "restart across deadline and terminal save retry must count committed out-of-order snapshot exactly once")
 }
