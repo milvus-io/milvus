@@ -12,6 +12,7 @@
 #include <assert.h>
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -1795,4 +1796,297 @@ TEST(test_chunk_segment,
             }
         }
     }
+}
+
+namespace {
+
+class ReloadableNullableVectorChunkTranslator
+    : public cachinglayer::Translator<milvus::Chunk> {
+ public:
+    struct ChunkPayload {
+        int64_t row_count{0};
+        std::vector<char> bytes;
+    };
+
+    ReloadableNullableVectorChunkTranslator(std::vector<ChunkPayload> payloads,
+                                            int64_t dim,
+                                            std::string key)
+        : payloads_(std::move(payloads)),
+          dim_(dim),
+          key_(std::move(key)),
+          meta_(segcore::storagev1translator::CTMeta(
+              cachinglayer::StorageType::MEMORY,
+              cachinglayer::CellIdMappingMode::IDENTICAL,
+              cachinglayer::CellDataType::VECTOR_FIELD,
+              CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+              true)) {
+        meta_.num_rows_until_chunk_.reserve(payloads_.size() + 1);
+        meta_.num_rows_until_chunk_.push_back(0);
+        int64_t total_rows = 0;
+        for (const auto& payload : payloads_) {
+            total_rows += payload.row_count;
+            meta_.num_rows_until_chunk_.push_back(total_rows);
+        }
+        segcore::storagev1translator::virtual_chunk_config(
+            total_rows,
+            payloads_.size(),
+            meta_.num_rows_until_chunk_,
+            meta_.virt_chunk_order_,
+            meta_.vcid_to_cid_arr_);
+    }
+
+    size_t
+    num_cells() const override {
+        return payloads_.size();
+    }
+
+    cachinglayer::cid_t
+    cell_id_of(cachinglayer::uid_t uid) const override {
+        return uid;
+    }
+
+    cachinglayer::LoadingResourceUsage
+    estimated_loading_usage(
+        const std::vector<cachinglayer::cid_t>&) const override {
+        return {};
+    }
+
+    int64_t
+    cells_storage_bytes(
+        const std::vector<cachinglayer::cid_t>&) const override {
+        return 0;
+    }
+
+    const std::string&
+    key() const override {
+        return key_;
+    }
+
+    cachinglayer::Meta*
+    meta() override {
+        return &meta_;
+    }
+
+    std::vector<std::pair<cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>
+    get_cells(milvus::OpContext*,
+              const std::vector<cachinglayer::cid_t>& cids) override {
+        std::vector<
+            std::pair<cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>
+            res;
+        res.reserve(cids.size());
+        for (auto cid : cids) {
+            ++load_calls_;
+            const auto& payload = payloads_.at(cid);
+            res.emplace_back(cid,
+                             std::make_unique<FixedWidthChunk>(
+                                 payload.row_count,
+                                 dim_,
+                                 const_cast<char*>(payload.bytes.data()),
+                                 payload.bytes.size(),
+                                 sizeof(float),
+                                 true,
+                                 nullptr));
+        }
+        return res;
+    }
+
+    int64_t
+    load_calls() const {
+        return load_calls_;
+    }
+
+ private:
+    std::vector<ChunkPayload> payloads_;
+    int64_t dim_{0};
+    std::string key_;
+    segcore::storagev1translator::CTMeta meta_;
+    int64_t load_calls_{0};
+};
+
+}  // namespace
+
+TEST(SealedInterimIndexTest, NullableMRLRefinementAndChunkPinLifetime) {
+    constexpr int64_t kDim = 8;
+    constexpr int64_t kMrlDim = 4;
+    const std::vector<int64_t> chunk_rows{350, 350, 350};
+    constexpr int64_t kTotalRows = 1050;
+
+    // 10 leading nulls in chunk 0 + interleaved nulls every 3rd row across all
+    // three chunks. Place three prefix-identical targets across chunk 0 and
+    // chunk 2 (with last_valid_logical > valid_count).
+    std::vector<std::optional<std::array<float, kDim>>> rows(kTotalRows);
+    int64_t valid_count = 0;
+    int64_t last_valid_logical = -1;
+    for (int64_t i = 10; i < kTotalRows; ++i) {
+        if (i == 11 || (i > 12 && i < kTotalRows - 1 && (i % 3 == 0))) {
+            continue;
+        }
+        std::array<float, kDim> v{};
+        v.fill(100.0F);
+        rows[i] = v;
+        ++valid_count;
+        last_valid_logical = i;
+    }
+    ASSERT_GT(valid_count, 624);
+    ASSERT_GT(last_valid_logical, valid_count);
+    rows[10] = std::array<float, kDim>{0, 0, 0, 0, 10, 0, 0, 0};
+    rows[12] = std::array<float, kDim>{0, 0, 0, 0, 1, 0, 0, 0};
+    rows[last_valid_logical] = std::array<float, kDim>{0, 0, 0, 0, 2, 0, 0, 0};
+
+    auto make_payloads = [&]() {
+        std::vector<ReloadableNullableVectorChunkTranslator::ChunkPayload>
+            payloads;
+        int64_t cursor = 0;
+        for (int64_t count : chunk_rows) {
+            const size_t bitmap_bytes = static_cast<size_t>((count + 7) / 8);
+            std::vector<float> compact_vecs;
+            std::vector<uint8_t> bitmap(bitmap_bytes, 0);
+            for (int64_t i = 0; i < count; ++i) {
+                if (rows[cursor + i].has_value()) {
+                    bitmap[static_cast<size_t>(i) >> 3] |=
+                        static_cast<uint8_t>(1U << (i & 7));
+                    compact_vecs.insert(compact_vecs.end(),
+                                        rows[cursor + i]->begin(),
+                                        rows[cursor + i]->end());
+                }
+            }
+            std::vector<char> bytes(bitmap_bytes +
+                                    compact_vecs.size() * sizeof(float));
+            std::memcpy(bytes.data(), bitmap.data(), bitmap_bytes);
+            if (!compact_vecs.empty()) {
+                std::memcpy(bytes.data() + bitmap_bytes,
+                            compact_vecs.data(),
+                            compact_vecs.size() * sizeof(float));
+            }
+            payloads.push_back({count, std::move(bytes)});
+            cursor += count;
+        }
+        return payloads;
+    };
+
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    const std::array<int64_t, 3> chunk_probe_offsets{0, 350, 700};
+
+    auto run_case = [&](const std::string& interim_type,
+                        bool with_refine,
+                        const std::string& key_suffix) {
+        SCOPED_TRACE(interim_type + "/" +
+                     (with_refine ? "refine_on" : "refine_off"));
+        knowhere::Json build{
+            {knowhere::meta::DIM, kDim},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+            {knowhere::meta::NUM_BUILD_THREAD, 1},
+            {knowhere::indexparam::NLIST, 16},
+            {knowhere::indexparam::SUB_DIM, 2},
+            {knowhere::indexparam::REFINE_TYPE,
+             knowhere::RefineType::DATA_VIEW},
+            {MRL_DIM_KEY, kMrlDim},
+            {WITH_MRL_REFINE_KEY, with_refine},
+        };
+        if (interim_type == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR) {
+            std::string error;
+            knowhere::Json check_cfg = build;
+            check_cfg[knowhere::meta::DIM] = kMrlDim;
+            const auto status = knowhere::IndexStaticFaced<float>::ConfigCheck(
+                interim_type, version, check_cfg, error);
+            if (status == knowhere::Status::invalid_instruction_set) {
+                GTEST_SKIP() << "SCANN_DVR requires PQ fast scan";
+            }
+        }
+
+        auto translator_ptr =
+            std::make_unique<ReloadableNullableVectorChunkTranslator>(
+                make_payloads(), kDim, "interim-mrl-nullable-" + key_suffix);
+        auto* raw_translator = translator_ptr.get();
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::move(translator_ptr));
+        auto schema = std::make_shared<Schema>();
+        auto field = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, kDim, knowhere::metric::L2, true);
+        auto column =
+            std::make_shared<ChunkedColumn>(std::move(slot), (*schema)[field]);
+        column->BuildValidRowIds(nullptr);
+
+        auto cells = [&] {
+            InterimSealedIndexTranslator translator(column,
+                                                    1,
+                                                    field.get(),
+                                                    interim_type,
+                                                    knowhere::metric::L2,
+                                                    version,
+                                                    build,
+                                                    kDim,
+                                                    false,
+                                                    DataType::VECTOR_FLOAT,
+                                                    624);
+            return translator.get_cells(nullptr, {0});
+        }();
+        ASSERT_EQ(cells.size(), 1u);
+        ASSERT_NE(cells.front().second, nullptr);
+        auto& index = cells.front().second->native_index;
+        ASSERT_EQ(index.Count(), valid_count);
+
+        if (interim_type == knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC) {
+            // Build-time GetAllChunks() pins must already be released for
+            // IVF_FLAT_CC regardless of with_mrl_refine.
+            column->ManualEvictCache();
+            for (int64_t probe : chunk_probe_offsets) {
+                EXPECT_FALSE(column->CellsLoaded(&probe, 1))
+                    << "chunk containing row " << probe
+                    << " remained pinned after build";
+            }
+        }
+
+        const auto loads_before_search = raw_translator->load_calls();
+        std::array<float, kDim> origin{};
+        auto query = knowhere::GenDataSet(1, kDim, origin.data());
+        const knowhere::Json search{
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+            {knowhere::meta::TOPK, 3},
+            {knowhere::indexparam::NPROBE, 16},
+            {knowhere::indexparam::MRL_REFINE_RATIO, 2.0F},
+            {knowhere::indexparam::REFINE_RATIO, 2.0F},
+            {knowhere::indexparam::REFINE_WITH_QUANT, false},
+        };
+        auto hits = index.Search(query, search, knowhere::BitsetView{});
+        ASSERT_TRUE(hits.has_value()) << hits.what();
+        ASSERT_EQ(hits.value()->GetRows(), 1);
+        ASSERT_EQ(hits.value()->GetDim(), 3);
+        const auto* ids = hits.value()->GetIds();
+        const auto* dists = hits.value()->GetDistance();
+
+        if (!with_refine) {
+            if (interim_type == knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC) {
+                EXPECT_EQ(raw_translator->load_calls(), loads_before_search);
+            }
+            for (int i = 0; i < 3; ++i) {
+                EXPECT_NEAR(dists[i], 0.0F, 1e-4F);
+                EXPECT_TRUE(ids[i] == 10 || ids[i] == 12 ||
+                            ids[i] == last_valid_logical);
+            }
+        } else {
+            EXPECT_EQ(ids[0], 12);
+            EXPECT_NEAR(dists[0], 1.0F, 1e-4F);
+            EXPECT_EQ(ids[1], last_valid_logical);
+            EXPECT_NEAR(dists[1], 4.0F, 1e-4F);
+            EXPECT_EQ(ids[2], 10);
+            EXPECT_NEAR(dists[2], 100.0F, 1e-4F);
+
+            if (interim_type == knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC) {
+                // Only touched candidate chunks were loaded during search, and
+                // their pins must be released once Search returns.
+                EXPECT_GT(raw_translator->load_calls(), loads_before_search);
+                column->ManualEvictCache();
+                for (int64_t probe : chunk_probe_offsets) {
+                    EXPECT_FALSE(column->CellsLoaded(&probe, 1))
+                        << "chunk containing row " << probe
+                        << " remained pinned after search";
+                }
+            }
+        }
+    };
+
+    run_case(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, false, "ivf-off");
+    run_case(knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC, true, "ivf-on");
+    run_case(knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR, true, "scann-on");
 }

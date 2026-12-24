@@ -344,6 +344,7 @@ VectorMemBuilder<T>::VectorMemBuilder(DataType elem_type,
                        dim,
                        std::move(build_params),
                        std::nullopt,
+                       knowhere::ViewDataScopeOp{},
                        use_knowhere_build_pool) {
 }
 
@@ -364,6 +365,7 @@ VectorMemBuilder<T>::VectorMemBuilder(DataType elem_type,
           dim,
           std::move(build_params),
           std::optional<knowhere::ViewDataOp>(std::move(view_data)),
+          knowhere::ViewDataScopeOp{},
           use_knowhere_build_pool) {
 }
 
@@ -376,6 +378,7 @@ VectorMemBuilder<T>::VectorMemBuilder(
     int64_t dim,
     knowhere::Json build_params,
     std::optional<knowhere::ViewDataOp> view_data,
+    knowhere::ViewDataScopeOp mrl_view_data_scope,
     bool use_knowhere_build_pool)
     : engine_(view_data.has_value()
                   ? KnowhereEngine(PhysicalVectorDataType<T>(),
@@ -405,12 +408,7 @@ VectorMemBuilder<T>::VectorMemBuilder(
                    dim);
     }
     engine_.SetDim(dim);
-    knowhere::ViewDataScopeOp view_data_scope;
-    if (view_data.has_value()) {
-        view_data_scope = [view_data = std::move(*view_data)](
-                              milvus::OpContext*) { return view_data; };
-    }
-    ConfigureMRL(engine_, dim, build_params_, std::move(view_data_scope));
+    ConfigureMRL(engine_, dim, build_params_, std::move(mrl_view_data_scope));
 
     expected_rows_ =
         GetValueFromConfig<int64_t>(build_params_, INDEX_NUM_ROWS_KEY);
