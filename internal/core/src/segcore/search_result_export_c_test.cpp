@@ -2975,7 +2975,7 @@ TEST(SearchResultExport,
         auto runtime = sealed->TestCloneMutableRuntimeResourceState();
         runtime->fields[field_fid] =
             std::make_shared<BlockingSearchOutputColumn>(
-                runtime->fields.at(field_fid),
+                runtime->GetChunkColumn(field_fid),
                 [reads_ptr = &reads](milvus::OpContext*) { ++*reads_ptr; });
         sealed->TestPublishRuntimeResourceState(std::move(runtime));
     };
@@ -3286,7 +3286,7 @@ TEST(SearchResultExport,
     };
     auto runtime = chunked->TestCloneMutableRuntimeResourceState();
     runtime->fields[first] = std::make_shared<BlockingSearchOutputColumn>(
-        runtime->fields.at(first),
+        runtime->GetChunkColumn(first),
         [&](milvus::OpContext* ctx) {
             ctx->storage_usage.scanned_cold_bytes += 7;
             ctx->storage_usage.scanned_total_bytes += 11;
@@ -3295,7 +3295,7 @@ TEST(SearchResultExport,
         },
         record_cost);
     runtime->fields[last] = std::make_shared<BlockingSearchOutputColumn>(
-        runtime->fields.at(last),
+        runtime->GetChunkColumn(last),
         [&](milvus::OpContext* ctx) {
             ctx->storage_usage.scanned_cold_bytes += 7;
             ctx->storage_usage.scanned_total_bytes += 11;
@@ -3893,7 +3893,7 @@ TEST(SearchResultExport,
         auto failed_runtime = failed->TestCloneMutableRuntimeResourceState();
         failed_runtime->fields[field] =
             std::make_shared<BlockingSearchOutputColumn>(
-                failed_runtime->fields.at(field), [&](milvus::OpContext*) {
+                failed_runtime->GetChunkColumn(field), [&](milvus::OpContext*) {
                     EXPECT_EQ(blocked_ready.wait_for(std::chrono::seconds(5)),
                               std::future_status::ready);
                     segment_failed.set_value();
@@ -3904,7 +3904,8 @@ TEST(SearchResultExport,
         auto blocked_runtime = blocked->TestCloneMutableRuntimeResourceState();
         blocked_runtime->fields[field] =
             std::make_shared<BlockingSearchOutputColumn>(
-                blocked_runtime->fields.at(field), [&](milvus::OpContext*) {
+                blocked_runtime->GetChunkColumn(field),
+                [&](milvus::OpContext*) {
                     blocked_started.set_value();
                     EXPECT_EQ(released.wait_for(std::chrono::seconds(5)),
                               std::future_status::ready);
@@ -3992,10 +3993,10 @@ TEST(SearchResultExport,
     };
     auto runtime = chunked->TestCloneMutableRuntimeResourceState();
     runtime->fields[first] = std::make_shared<BlockingSearchOutputColumn>(
-        runtime->fields.at(first),
+        runtime->GetChunkColumn(first),
         [&](milvus::OpContext* ctx) { before_read(first_started, ctx); });
     runtime->fields[last] = std::make_shared<BlockingSearchOutputColumn>(
-        runtime->fields.at(last),
+        runtime->GetChunkColumn(last),
         [&](milvus::OpContext* ctx) { before_read(last_started, ctx); });
     chunked->TestPublishRuntimeResourceState(std::move(runtime));
 

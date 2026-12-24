@@ -145,7 +145,13 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
 // capture them in an index reader; a surviving reader could otherwise use a
 // stale mapping after column replacement.
 struct RuntimeResourceState {
-    std::unordered_map<FieldId, std::shared_ptr<ChunkStorage>> fields;
+    std::unordered_map<FieldId, std::shared_ptr<ColumnInterface>> fields;
+
+    // Only physical readers require chunks. A missing field is distinct from
+    // a bound column that cannot serve a physical read.
+    std::shared_ptr<ChunkStorage>
+    GetChunkColumn(FieldId field_id) const;
+
     struct MemoryCharge {
         size_t fields{0};
         size_t bytes{0};
@@ -154,7 +160,7 @@ struct RuntimeResourceState {
     std::unordered_map<const void*, MemoryCharge> memory_charges;
     size_t memory_size{0};
     void
-    ChargeColumnMemory(const ChunkStorage& column);
+    ChargeColumnMemory(const ColumnInterface& column);
     void
     ReleaseColumnMemory(FieldId id);
 
@@ -243,9 +249,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     ~ChunkedSegmentSealedImpl() override;
 
-    // A read-only segment facade retaining the current column/index state.
-    // The caller must retain the source segment until this facade is released:
-    // deletes still use its shared record and PK lookup callback.
+    // The new fork retains its own references to the current columns and indexes.
+    // An intermediate fork may be released after this call. The original base
+    // must outlive every fork because the shared delete record's PK lookup
+    // callback captures the base.
     std::unique_ptr<ChunkedSegmentSealedImpl>
     PinReadState() const;
 
@@ -1057,7 +1064,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     std::shared_ptr<milvus::exec::SimpleGeometryCache>
     BuildGeometryCacheDetached(milvus::OpContext* op_ctx,
                                FieldId field_id,
-                               const std::shared_ptr<ChunkStorage>& column);
+                               const std::shared_ptr<ColumnInterface>& column);
 
  private:
     void
@@ -1627,7 +1634,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     ValidResult
     FilterVectorValidOffsetsFromColumn(milvus::OpContext* op_ctx,
-                                       const ChunkStorage* column,
+                                       const ColumnInterface* column,
                                        const int64_t* seg_offsets,
                                        int64_t count) const;
 
@@ -1764,7 +1771,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     static void
     PrefetchColumn(milvus::OpContext* op_ctx,
-                   const std::shared_ptr<ChunkStorage>& column);
+                   const std::shared_ptr<ColumnInterface>& field);
 
     void
     fill_empty_field(const FieldMeta& field_meta,
@@ -1893,7 +1900,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         // Returns whether a prior binding (and its memory charge) was replaced.
         bool
         BindColumnLocked(FieldId id,
-                         const std::shared_ptr<ChunkStorage>& column,
+                         const std::shared_ptr<ColumnInterface>& column,
                          bool is_replace);
 
         void
@@ -2499,7 +2506,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     struct FieldBinding {
         const FieldMeta& meta;
-        std::shared_ptr<ChunkStorage> column;
+        std::shared_ptr<ColumnInterface> column;
         std::shared_ptr<milvus::exec::SimpleGeometryCache> geometry_cache{};
     };
 
@@ -2516,7 +2523,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // Pure function of the published runtime state: never touches this.
     // Static so callers that already hold a snapshot (SealedReadSnapshot,
     // bulk_subscript_from_state) can look a column up without a fresh capture.
-    static std::shared_ptr<ChunkStorage>
+    static std::shared_ptr<ColumnInterface>
     get_column(const std::shared_ptr<const RuntimeResourceState>& runtime,
                FieldId field_id) {
         if (runtime == nullptr) {
@@ -2533,7 +2540,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // Returns a pointer owned by the published runtime state; callers must not
     // retain it past the request (same rule as
     // SegmentReadSnapshot::GetColumn).
-    static const ChunkStorage*
+    static const ColumnInterface*
     BorrowColumn(const std::shared_ptr<const RuntimeResourceState>& runtime,
                  FieldId field_id) {
         if (runtime == nullptr) {
@@ -2543,7 +2550,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         return it == runtime->fields.end() ? nullptr : it->second.get();
     }
 
-    std::shared_ptr<ChunkStorage>
+    std::shared_ptr<ColumnInterface>
     get_column(FieldId field_id) const {
         return get_column(CaptureRuntimeResourceState(), field_id);
     }
@@ -2571,7 +2578,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                     const std::string& warmup_policy = "");
 
     std::shared_ptr<CacheSlot<storagev2translator::PkIndexCell>>
-    BuildPkIndexSlot(const std::shared_ptr<ChunkStorage>& column,
+    BuildPkIndexSlot(const std::shared_ptr<ColumnInterface>& column,
                      DataType data_type,
                      bool eager,
                      const std::string& warmup,
@@ -2833,7 +2840,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                                 explicit_warmup_policy);
     }
 
-    std::shared_ptr<ChunkStorage>
+    std::shared_ptr<ColumnInterface>
     TestStageLoadColumnGroupWithReader(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const std::shared_ptr<const milvus_storage::api::Properties>&
@@ -2855,7 +2862,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     // Returns eager columns first, then lazy columns, in input order.
-    std::vector<std::shared_ptr<ChunkStorage>>
+    std::vector<std::shared_ptr<ColumnInterface>>
     TestStageLoadColumnGroupsWithReader(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const std::shared_ptr<const milvus_storage::api::Properties>&
@@ -2914,7 +2921,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
         BuildInterimIndexes(
             interim_indexes, schema_snapshot, nullptr, committer);
-        std::vector<std::shared_ptr<ChunkStorage>> columns;
+        std::vector<std::shared_ptr<ColumnInterface>> columns;
         for (const auto* cg_field_ids :
              {&diff.column_groups_to_load, &diff.column_groups_to_lazyload}) {
             for (const auto& action : *cg_field_ids) {
@@ -3056,7 +3063,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     TestStageLoadFieldDataThenPublish(
         FieldId field_id,
-        const std::shared_ptr<ChunkStorage>& column,
+        const std::shared_ptr<ColumnInterface>& column,
         size_t num_rows,
         DataType data_type,
         const TestFieldLayout& schema_snapshot,

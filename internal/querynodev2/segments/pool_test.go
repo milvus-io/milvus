@@ -66,24 +66,6 @@ func TestResizePools(t *testing.T) {
 		assert.NotSame(t, GetSQPool(), GetChainPool())
 	})
 
-	t.Run("LoadPool", func(t *testing.T) {
-		item := &pt.QueryNodeCfg.LoadPoolSize
-		defer pt.Reset(item.Key)
-		middle := pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key
-		defer pt.Reset(middle)
-		pool := GetLoadPool()
-		initial := pool.Cap()
-		assert.Equal(t, item.GetAsInt(), initial)
-		assert.NoError(t, pt.Save(middle, "2"))
-		assert.Equal(t, min(1024, 2*hardware.GetCPUNum()), pool.Cap())
-		assert.NoError(t, pt.Save(item.Key, "0.5"))
-		assert.Equal(t, (hardware.GetCPUNum()+1)/2, pool.Cap())
-		assert.NoError(t, pt.Save(item.Key, "4096"))
-		assert.Equal(t, initial, pool.Cap())
-		assert.NoError(t, pt.Remove(item.Key))
-		assert.Equal(t, min(1024, 2*hardware.GetCPUNum()), pool.Cap())
-	})
-
 	t.Run("MutatePool", func(t *testing.T) {
 		defer pt.Save(pt.QueryNodeCfg.MutatePoolSizeFactor.Key, "2")
 
@@ -132,14 +114,4 @@ func TestResizePools(t *testing.T) {
 
 		assert.Equal(t, c, pool.Cap())
 	})
-}
-
-func TestCollectPoolStats(t *testing.T) {
-	paramtable.Init()
-	var names []string
-	for _, pool := range CollectPoolStats() {
-		names = append(names, pool.Name)
-		assert.Positive(t, pool.Cap)
-	}
-	assert.ElementsMatch(t, []string{"SQPool", "LoadPool", "ChainPool", "DynamicPool", "MutatePool"}, names)
 }

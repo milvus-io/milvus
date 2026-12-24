@@ -20,14 +20,18 @@ import (
 	"context"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 func TestLocalSegmentLoadRecordsEnteredPhases(t *testing.T) {
@@ -51,15 +55,33 @@ func TestLocalSegmentLoadRecordsEnteredPhases(t *testing.T) {
 				baseSegment: baseSegment{loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{})},
 				csegment:    native,
 			}
-			timing := &PhysicalLoadTiming{}
-			err := segment.load(WithPhysicalLoadTiming(context.Background(), timing), segment.LoadInfo(), native.Load)
+			outcome := stage.Outcome(tc.err).String()
+			nativeBefore := physicalPhaseCount(t, "csegment_load", outcome)
+			syncBefore := physicalPhaseCount(t, "sync_json_stats", "success")
+			err := segment.load(context.Background(), segment.LoadInfo(), native.Load)
 			require.ErrorIs(t, err, tc.err)
-			require.Positive(t, timing.CSegmentLoad)
+			require.Equal(t, nativeBefore+1, physicalPhaseCount(t, "csegment_load", outcome))
 			if tc.err == nil {
-				require.Positive(t, timing.SyncJSONStats)
-			} else {
-				require.Zero(t, timing.SyncJSONStats, "native failure must not run post-load stats sync")
+				syncBefore++
 			}
+			require.Equal(t, syncBefore, physicalPhaseCount(t, "sync_json_stats", "success"))
 		})
 	}
+}
+
+func physicalPhaseCount(t *testing.T, name, result string) uint64 {
+	t.Helper()
+	observer := metrics.QueryStageDuration.WithLabelValues("queryNode", "physical_load", name, result)
+	sample := &dto.Metric{}
+	require.NoError(t, observer.(prometheus.Metric).Write(sample))
+	return sample.GetHistogram().GetSampleCount()
+}
+
+func TestPhysicalLoadPhasePropagatesPanic(t *testing.T) {
+	before := physicalPhaseCount(t, "csegment_load", "error")
+	require.PanicsWithValue(t, "native panic", func() {
+		segment := &LocalSegment{}
+		_ = segment.load(context.Background(), nil, func(context.Context) error { panic("native panic") })
+	})
+	require.Equal(t, before+1, physicalPhaseCount(t, "csegment_load", "error"))
 }

@@ -256,6 +256,7 @@ message AllocSegmentRequest {
   int64 storage_version = 5;
   bool is_created_by_streaming = 6;
   int32 schema_version = 7;
+  string split_target_vchannel = 8;
 }
 
 message AllocSegmentResponse {
@@ -512,6 +513,8 @@ message SegmentInfo {
   // Persisted atomically with manifest_path so crash recovery recognizes an applied
   // refresh patch even if a subsequent index or stats commit advances manifest_path.
   int64 last_external_refresh_job_id = 45;
+  // Target-pure segment still physically owned by the source until cutover completes.
+  string split_target_vchannel = 46;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -642,6 +645,7 @@ message SaveBinlogPathsRequest {
   // L1 Flush committing. Other unpublished L1 segments cannot require an
   // earlier TransformLog start. Zero means no new proof (older writers).
   uint64 growing_transform_start_after_timetick = 20;
+  string split_target_vchannel = 21;
 }
 
 message CheckPoint {
@@ -823,6 +827,44 @@ message ChannelWatchInfo {
     repeated common.KeyValuePair dbProperties = 8;
 }
 
+
+// Forward-only shard split lifecycle. DropCollection may preempt any state.
+enum ShardSplitTaskState {
+  ShardSplitPlanning = 0;
+  ShardSplitPreparing = 1;
+  ShardSplitCompacting = 2;
+  ShardSplitPrewarming = 3;
+  ShardSplitSwitching = 4;
+  ShardSplitDraining = 5;
+  ShardSplitRetiringSource = 6;
+  ShardSplitDone = 7;
+}
+
+message ShardResidues {
+  string vchannel = 1;
+  repeated uint32 residues = 2;
+}
+
+message ShardSplitTaskInfo {
+  int64 task_id = 1;
+  int64 collection_id = 2;
+  string source_vchannel = 3;
+  repeated string target_vchannels = 4; // Ordinal order, immutable for the task.
+  ShardSplitTaskState state = 5;
+  uint64 switch_time_tick = 6;
+  bool collection_dropping = 7;
+}
+
+// Immutable per-plan routing projection for HashSplitCompaction workers and
+// persisted CompactionTask records. Keeps compaction metadata decoupled from
+// mutable coordinator ShardSplitTaskInfo state.
+message HashSplitRouting {
+  int64 task_id = 1;
+  string source_vchannel = 2;
+  uint32 new_shard_modulus = 3;
+  repeated ShardResidues targets = 4; // Ordinal order.
+}
+
 enum CompactionType {
   UndefinedCompaction = 0;
   reserved 1;
@@ -840,6 +882,7 @@ enum CompactionType {
   BumpSchemaVersionCompaction = 12;
   // Coordinator restore task; workers execute the ordinary L0 delete plan.
   RestoreLevel0DeleteCompaction = 13;
+  HashSplitCompaction = 14;
 }
 
 message CompactionStateRequest {
@@ -899,6 +942,7 @@ message CompactionSegmentBinlogs {
   // plan-level directive CompactionPlan.pk_index_type (the input itself
   // carries no index meta; DataCoord reads the strategy from segment index
   // meta and issues one directive per plan).
+  string split_target_vchannel = 16;
 }
 
 message CompactionPlan {
@@ -944,6 +988,7 @@ message CompactionPlan {
   bool enable_manifest_delta = 32;
   // Streaming buffer basis before admission floors. max_size still controls segment rollover.
   int64 read_basis_bytes = 33;
+  HashSplitRouting split_routing = 34; // Immutable routing used by HashSplitCompaction.
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1033,6 +1078,7 @@ message CompactionSegment {
   SegmentManifestDelta manifest_delta = 17;
   // All fields materialized in place. Clear the old size for each ID without a new entry.
   repeated int64 field_logical_size_update_ids = 18;
+  string split_target_vchannel = 19;
 }
 
 message CompactionPlanResult {
@@ -1982,6 +2028,7 @@ message CompactionTask{
   // Preserve the task outcome after state advances to cleaned. Older cleaned
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
+  HashSplitRouting split_routing = 32; // Retain HashSplitCompaction routing across rescheduling.
 }
 
 message PartitionStatsInfo {

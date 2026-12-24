@@ -323,7 +323,7 @@ InstallTestSkipMetrics(segcore::SegmentSealed* segment,
     auto* sealed = dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment);
     ASSERT_NE(sealed, nullptr);
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
-    auto column = runtime->fields.at(field_id);
+    auto column = runtime->GetChunkColumn(field_id);
     if (metrics.empty()) {
         metrics.resize(column->num_chunks(),
                        std::make_shared<index::NoneFieldChunkMetrics>());

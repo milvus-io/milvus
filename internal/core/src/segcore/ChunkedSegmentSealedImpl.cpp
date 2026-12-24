@@ -774,11 +774,32 @@ IsLazyColumn(const std::shared_ptr<ChunkStorage>& column) {
 
 }  // namespace
 
+std::shared_ptr<ChunkStorage>
+RuntimeResourceState::GetChunkColumn(FieldId field_id) const {
+    const auto it = fields.find(field_id);
+    if (it == fields.end() || !it->second) {
+        return nullptr;
+    }
+    auto chunks = std::dynamic_pointer_cast<ChunkStorage>(it->second);
+    if (!chunks) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "field {} does not support physical chunk access",
+                  field_id.get());
+    }
+    return chunks;
+}
+
+static std::shared_ptr<ChunkStorage>
+get_chunk_column(const std::shared_ptr<const RuntimeResourceState>& runtime,
+                 FieldId field_id) {
+    return runtime ? runtime->GetChunkColumn(field_id) : nullptr;
+}
+
 static void
 CheckVectorOutputCellsLoaded(int64_t segment_id,
                              FieldId field_id,
                              const FieldMeta& field_meta,
-                             const ChunkStorage* column,
+                             const ColumnInterface* column,
                              const int64_t* offsets,
                              int64_t count);
 
@@ -1092,7 +1113,7 @@ ChunkedSegmentSealedImpl::ReadTimestamp(
     // batched ReadTimestamps(offsets, count) that pins all involved chunks
     // once and dedups resolution per distinct chunk (see ForEachResolvedRow
     // in mmap/ChunkedColumnGroup.h for the shape).
-    auto column = get_column(runtime, TimestampFieldID);
+    auto column = get_chunk_column(runtime, TimestampFieldID);
     AssertInfo(column != nullptr, "timestamp data is not ready");
     const auto chunk_pos = column->GetChunkIDByOffset(offset);
     auto pin = column->Span(nullptr, chunk_pos.first);
@@ -1186,7 +1207,7 @@ ChunkedSegmentSealedImpl::Contain(const PkType& pk,
     if (is_sorted_by_pk_) {
         auto pk_field_id = primary_key_field_id_;
         AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
-        auto pk_column = get_column(runtime, pk_field_id);
+        auto pk_column = get_chunk_column(runtime, pk_field_id);
         if (pk_column != nullptr) {
             auto num_chunks = pk_column->num_chunks();
             auto all_chunks = pk_column->GetAllChunks(nullptr);
@@ -1318,7 +1339,7 @@ ChunkedSegmentSealedImpl::init_storage_v2_timestamp_index(
 
 std::shared_ptr<cachinglayer::CacheSlot<storagev2translator::PkIndexCell>>
 ChunkedSegmentSealedImpl::BuildPkIndexSlot(
-    const std::shared_ptr<ChunkStorage>& column,
+    const std::shared_ptr<ColumnInterface>& column,
     DataType data_type,
     bool eager,
     const std::string& warmup,
@@ -1341,7 +1362,9 @@ ChunkedSegmentSealedImpl::BuildPkIndexSlot(
 
 bool
 ChunkedSegmentSealedImpl::StagedStateCommitter::BindColumnLocked(
-    FieldId id, const std::shared_ptr<ChunkStorage>& column, bool is_replace) {
+    FieldId id,
+    const std::shared_ptr<ColumnInterface>& column,
+    bool is_replace) {
     const auto old = runtime_->fields.find(id);
     // A projection can rebind an inherited column, never a second binding
     // from this staged load.
@@ -1865,6 +1888,12 @@ ChunkedSegmentSealedImpl::PrepareStructElementOffsets(
     }
 }
 
+static FieldSkipMetricsView
+ColumnSkipMetrics(const std::shared_ptr<ColumnInterface>& column) {
+    return FieldSkipMetricsView::FromProvider(
+        std::dynamic_pointer_cast<FieldChunkMetricsProvider>(column));
+}
+
 // Columns, row visibility and struct offsets all belong to the captured generation.
 class ChunkedSegmentSealedImpl::SealedReadSnapshot
     : public SegmentReadSnapshot {
@@ -1935,15 +1964,15 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
     std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId field_id) const override {
         auto column = get_column(state_->runtime, field_id);
-        auto view = FieldSkipMetricsView::FromProvider(column);
+        auto view = ColumnSkipMetrics(column);
         return {std::move(column), std::move(view)};
     }
 
     // Hot-loop column accessor: borrowed pointer straight out of the frozen
     // published state, no shared_ptr copies and no skip-metrics construction.
-    const ChunkStorage*
+    const ColumnInterface*
     GetColumn(FieldId field_id) const override {
-        return Column(field_id);
+        return BorrowColumn(state_->runtime, field_id);
     }
 
     std::shared_ptr<const IStructElementOffsets>
@@ -1967,11 +1996,6 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
     }
 
  private:
-    const ChunkStorage*
-    Column(FieldId field_id) const {
-        return BorrowColumn(state_->runtime, field_id);
-    }
-
     std::shared_ptr<const PublishedSegmentState> state_;
 };
 
@@ -2173,7 +2197,7 @@ ChunkedSegmentSealedImpl::BuildRuntimeResourceState() {
 
 // Release only needs the identity: asking a lazy group for its size opens it.
 static const void*
-ColumnMemoryOwner(const ChunkStorage& column, size_t* bytes = nullptr) {
+ColumnMemoryOwner(const ColumnInterface& column, size_t* bytes = nullptr) {
     if (const auto* vortex = dynamic_cast<const VortexColumn*>(&column)) {
         if (bytes) {
             *bytes = vortex->Group().file_size();
@@ -2193,7 +2217,7 @@ ColumnMemoryOwner(const ChunkStorage& column, size_t* bytes = nullptr) {
 }
 
 void
-RuntimeResourceState::ChargeColumnMemory(const ChunkStorage& column) {
+RuntimeResourceState::ChargeColumnMemory(const ColumnInterface& column) {
     size_t bytes;
     auto& charge = memory_charges[ColumnMemoryOwner(column, &bytes)];
     if (++charge.fields == 1) {
@@ -3145,7 +3169,7 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
             return CreateColumnGroupTranslator(context, op_ctx);
         });
 
-    std::vector<std::pair<FieldId, std::shared_ptr<ChunkStorage>>> columns;
+    std::vector<std::pair<FieldId, std::shared_ptr<ColumnInterface>>> columns;
     columns.reserve(milvus_field_ids.size());
 
     for (const auto& field_id : milvus_field_ids) {
@@ -3326,7 +3350,7 @@ ChunkedSegmentSealedImpl::SynthesizeExternalSystemFields(
                id_);
 
     auto get_runtime_column =
-        [&](FieldId field_id) -> std::shared_ptr<ChunkStorage> {
+        [&](FieldId field_id) -> std::shared_ptr<ColumnInterface> {
         auto it = runtime->fields.find(field_id);
         if (it != runtime->fields.end()) {
             return it->second;
@@ -4001,7 +4025,7 @@ ChunkedSegmentSealedImpl::num_chunk_data(FieldId field_id,
     if (!get_bit(snapshot->field_data_ready_bitset, field_id)) {
         return 0;
     }
-    auto column = get_column(snapshot->runtime, field_id);
+    auto column = get_chunk_column(snapshot->runtime, field_id);
     if (column) {
         column->Prepare(op_ctx);
     }
@@ -4014,7 +4038,7 @@ ChunkedSegmentSealedImpl::num_chunk(FieldId field_id) const {
     if (!get_bit(snapshot->field_data_ready_bitset, field_id)) {
         return 1;
     }
-    auto column = get_column(snapshot->runtime, field_id);
+    auto column = get_chunk_column(snapshot->runtime, field_id);
     return column ? column->num_chunks() : 1;
 }
 
@@ -4031,7 +4055,7 @@ ChunkedSegmentSealedImpl::chunk_size(FieldId field_id,
     if (!get_bit(snapshot->field_data_ready_bitset, field_id)) {
         return 0;
     }
-    auto column = get_column(snapshot->runtime, field_id);
+    auto column = get_chunk_column(snapshot->runtime, field_id);
     if (column) {
         column->Prepare(op_ctx);
     }
@@ -4044,7 +4068,7 @@ ChunkedSegmentSealedImpl::get_chunk_by_offset(FieldId field_id,
                                               int64_t offset,
                                               OpContext* op_ctx) const {
     auto snapshot = CapturePublishedState();
-    auto column = get_column(snapshot->runtime, field_id);
+    auto column = get_chunk_column(snapshot->runtime, field_id);
     AssertInfo(column != nullptr,
                "field {} must exist when getting chunk by offset",
                field_id.get());
@@ -4057,7 +4081,7 @@ ChunkedSegmentSealedImpl::num_rows_until_chunk(FieldId field_id,
                                                int64_t chunk_id,
                                                OpContext* op_ctx) const {
     auto snapshot = CapturePublishedState();
-    auto column = get_column(snapshot->runtime, field_id);
+    auto column = get_chunk_column(snapshot->runtime, field_id);
     AssertInfo(column != nullptr,
                "field {} must exist when getting rows until chunk",
                field_id.get());
@@ -4074,21 +4098,31 @@ ChunkedSegmentSealedImpl::is_mmap_field(FieldId field_id) const {
 
 void
 ChunkedSegmentSealedImpl::PrefetchColumn(
-    milvus::OpContext* op_ctx, const std::shared_ptr<ChunkStorage>& column) {
-    if (column) {
-        // num_chunks may synchronously open a cold manifest reader.
-        milvus::monitor::QueryStageTimer prepare_timer(
-            milvus::monitor::QueryStage::FieldPrefetchPrepare);
-        column->Prepare(op_ctx);
-        auto num_chunks = column->num_chunks();
-        std::vector<int64_t> ids(num_chunks);
-        std::iota(ids.begin(), ids.end(), 0);
-        prepare_timer.End();
-        // Includes cache admission, storage I/O, conversion and publication.
-        milvus::monitor::QueryStageTimer load_timer(
-            milvus::monitor::QueryStage::FieldPrefetchLoad);
-        column->PrefetchChunks(op_ctx, ids);
+    milvus::OpContext* op_ctx, const std::shared_ptr<ColumnInterface>& field) {
+    if (!field) {
+        return;
     }
+    const auto* column = dynamic_cast<const ChunkStorage*>(field.get());
+    if (!column) {
+        if (field->NumRows() != 0) {
+            auto options = ScanOptions::ForData(0, TargetType::None);
+            options.prefetch = true;
+            field->Scan(op_ctx, options);
+        }
+        return;
+    }
+    // num_chunks may synchronously open a cold manifest reader.
+    milvus::monitor::QueryStageTimer prepare_timer(
+        milvus::monitor::QueryStage::FieldPrefetchPrepare);
+    column->Prepare(op_ctx);
+    auto num_chunks = column->num_chunks();
+    std::vector<int64_t> ids(num_chunks);
+    std::iota(ids.begin(), ids.end(), 0);
+    prepare_timer.End();
+    // Includes cache admission, storage I/O, conversion and publication.
+    milvus::monitor::QueryStageTimer load_timer(
+        milvus::monitor::QueryStage::FieldPrefetchLoad);
+    column->PrefetchChunks(op_ctx, ids);
 }
 
 void
@@ -4121,10 +4155,9 @@ ChunkedSegmentSealedImpl::ApplyFieldValidData(
     }
 
     auto snapshot = CapturePublishedState();
-    std::shared_ptr<ChunkStorage> column;
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    column = get_column(snapshot->runtime, field_id);
+    const auto column = get_chunk_column(snapshot->runtime, field_id);
     AssertInfo(column != nullptr,
                "field {} column must exist when validity is requested",
                field_id.get());
@@ -4229,10 +4262,9 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsets(
         }
     }
 
-    std::shared_ptr<ChunkStorage> column;
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    column = get_column(snapshot->runtime, field_id);
+    const auto column = get_column(snapshot->runtime, field_id);
     AssertInfo(column != nullptr,
                "field {} column must exist when validity is requested",
                field_id.get());
@@ -4261,7 +4293,7 @@ ChunkedSegmentSealedImpl::chunk_data_impl(milvus::OpContext* op_ctx,
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+    if (auto column = get_chunk_column(snapshot->runtime, field_id)) {
         return column->Span(op_ctx, chunk_id);
     }
     ThrowInfo(ErrorCode::UnexpectedError,
@@ -4277,7 +4309,7 @@ ChunkedSegmentSealedImpl::chunk_array_view_impl(
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+    if (auto column = get_chunk_column(snapshot->runtime, field_id)) {
         return column->ArrayViews(op_ctx, chunk_id, offset_len);
     }
     ThrowInfo(ErrorCode::UnexpectedError,
@@ -4293,7 +4325,7 @@ ChunkedSegmentSealedImpl::chunk_array_value_view_impl(
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+    if (auto column = get_chunk_column(snapshot->runtime, field_id)) {
         return column->ArrayValueViews(op_ctx, chunk_id, offset_len);
     }
     ThrowInfo(ErrorCode::UnexpectedError,
@@ -4309,7 +4341,7 @@ ChunkedSegmentSealedImpl::chunk_vector_array_view_impl(
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+    if (auto column = get_chunk_column(snapshot->runtime, field_id)) {
         return column->VectorArrayViews(op_ctx, chunk_id, offset_len);
     }
     ThrowInfo(ErrorCode::UnexpectedError,
@@ -4325,7 +4357,7 @@ ChunkedSegmentSealedImpl::chunk_string_view_impl(
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+    if (auto column = get_chunk_column(snapshot->runtime, field_id)) {
         return column->StringViews(op_ctx, chunk_id, offset_len);
     }
     ThrowInfo(ErrorCode::UnexpectedError,
@@ -4342,7 +4374,7 @@ ChunkedSegmentSealedImpl::chunk_string_views_by_offsets(
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+    if (auto column = get_chunk_column(snapshot->runtime, field_id)) {
         return column->StringViewsByOffsets(op_ctx, chunk_id, offsets);
     }
     ThrowInfo(ErrorCode::UnexpectedError,
@@ -4358,7 +4390,7 @@ ChunkedSegmentSealedImpl::chunk_array_views_by_offsets(
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+    if (auto column = get_chunk_column(snapshot->runtime, field_id)) {
         return column->ArrayViewsByOffsets(op_ctx, chunk_id, offsets);
     }
     ThrowInfo(ErrorCode::UnexpectedError,
@@ -4376,7 +4408,7 @@ ChunkedSegmentSealedImpl::chunk_array_value_views_by_offsets(
     auto snapshot = CapturePublishedState();
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
                "Can't get bitset element at " + std::to_string(field_id.get()));
-    if (auto column = get_column(snapshot->runtime, field_id)) {
+    if (auto column = get_chunk_column(snapshot->runtime, field_id)) {
         return column->ArrayValueViewsByOffsets(op_ctx, chunk_id, offsets);
     }
     ThrowInfo(ErrorCode::UnexpectedError,
@@ -4468,25 +4500,13 @@ ChunkedSegmentSealedImpl::set_field_avg_size(FieldId field_id,
 
 FieldSkipMetricsView
 ChunkedSegmentSealedImpl::GetFieldSkipMetrics(FieldId field_id) const {
-    auto runtime = CaptureRuntimeResourceState();
-    if (runtime == nullptr) {
-        return {};
-    }
-    auto it = runtime->fields.find(field_id);
-    if (it == runtime->fields.end() || it->second == nullptr) {
-        return {};
-    }
-    return FieldSkipMetricsView::FromProvider(it->second);
+    return ColumnSkipMetrics(get_column(field_id));
 }
 
 std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
 ChunkedSegmentSealedImpl::GetDataScanResources(FieldId field_id) const {
-    auto runtime = CaptureRuntimeResourceState();
-    if (runtime == nullptr) {
-        return {nullptr, {}};
-    }
-    auto column = get_column(runtime, field_id);
-    auto view = FieldSkipMetricsView::FromProvider(column);
+    auto column = get_column(field_id);
+    auto view = ColumnSkipMetrics(column);
     return {std::move(column), std::move(view)};
 }
 
@@ -4624,7 +4644,7 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
             "Field Data is not loaded: " + std::to_string(field_id.get()));
         auto row_count = runtime != nullptr ? runtime->row_count : 0;
         AssertInfo(row_count > 0, "Can't get row count value");
-        auto vec_data = get_column(snapshot->runtime, field_id);
+        auto vec_data = get_chunk_column(snapshot->runtime, field_id);
         AssertInfo(
             vec_data != nullptr, "vector field {} not loaded", field_id.get());
 
@@ -4685,7 +4705,7 @@ ChunkedSegmentSealedImpl::FilterVectorValidOffsetsFromIndex(
 ChunkedSegmentSealedImpl::ValidResult
 ChunkedSegmentSealedImpl::FilterVectorValidOffsetsFromColumn(
     milvus::OpContext* op_ctx,
-    const ChunkStorage* column,
+    const ColumnInterface* column,
     const int64_t* seg_offsets,
     int64_t count) const {
     ValidResult result;
@@ -5176,7 +5196,7 @@ ChunkedSegmentSealedImpl::search_pks(
 
     auto pk_field_id = primary_key_field_id_;
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
-    auto pk_column = get_column(snapshot->runtime, pk_field_id);
+    auto pk_column = get_chunk_column(snapshot->runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
     switch (primary_key_type_) {
@@ -5243,7 +5263,7 @@ ChunkedSegmentSealedImpl::search_batch_pks(
         }
         if (offset < ts_chunk_base || offset >= ts_chunk_limit) {
             if (!ts_column) {
-                ts_column = get_column(runtime, TimestampFieldID);
+                ts_column = get_chunk_column(runtime, TimestampFieldID);
                 AssertInfo(ts_column != nullptr, "timestamp data is not ready");
             }
             auto [cid, off_in_chunk] = ts_column->GetChunkIDByOffset(offset);
@@ -5444,7 +5464,7 @@ ChunkedSegmentSealedImpl::search_batch_pks(
 
     auto pk_field_id = primary_key_field_id_;
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
-    auto pk_column = get_column(snapshot->runtime, pk_field_id);
+    auto pk_column = get_chunk_column(snapshot->runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
     auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
@@ -5647,7 +5667,7 @@ ChunkedSegmentSealedImpl::search_sorted_pk_range(
     const std::shared_ptr<const PublishedSegmentState>& snapshot) const {
     auto pk_field_id = primary_key_field_id_;
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
-    auto pk_column = get_column(snapshot->runtime, pk_field_id);
+    auto pk_column = get_chunk_column(snapshot->runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
     switch (primary_key_type_) {
@@ -5765,7 +5785,7 @@ ChunkedSegmentSealedImpl::pk_binary_range(
     // For sorted segments, use binary search
     auto pk_field_id = primary_key_field_id_;
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
-    auto pk_column = get_column(runtime, pk_field_id);
+    auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
 
     switch (primary_key_type_) {
@@ -5858,7 +5878,7 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     // supersedes the earlier ones.
     auto pk_field_id = primary_key_field_id_;
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
-    auto pk_column = get_column(runtime, pk_field_id);
+    auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
     auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
 
@@ -5972,7 +5992,7 @@ ChunkedSegmentSealedImpl::find_first_n_element(
     if (cursor.has_value()) {
         auto pk_field_id = primary_key_field_id_;
         AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
-        auto pk_column = get_column(runtime, pk_field_id);
+        auto pk_column = get_chunk_column(runtime, pk_field_id);
         AssertInfo(pk_column != nullptr, "primary key column not loaded");
         switch (primary_key_type_) {
             case DataType::INT64:
@@ -5995,7 +6015,7 @@ ChunkedSegmentSealedImpl::find_first_n_element(
 
     auto pk_field_id = primary_key_field_id_;
     AssertInfo(pk_field_id.get() != -1, "Primary key is -1");
-    auto pk_column = get_column(runtime, pk_field_id);
+    auto pk_column = get_chunk_column(runtime, pk_field_id);
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
     auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
 
@@ -6916,7 +6936,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
     // Release source cursors and pins before finalizing the index.
     {
         auto it = target_runtime->fields.find(field_id);
-        std::shared_ptr<ChunkStorage> column =
+        std::shared_ptr<ColumnInterface> column =
             it != target_runtime->fields.end() ? it->second : nullptr;
         // TODO(plan): Plan the text-index source (raw column or scalar index) from target capabilities.
         if (column) {
@@ -7645,7 +7665,12 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
     int64_t count) const {
     // The caller's pinned snapshot keeps the column alive for the request
     // lifetime (shared ownership lives in the published runtime).
-    auto column = get_column(snapshot.runtime, field_id);
+    const auto chunks = field_meta.is_vector()
+                            ? get_chunk_column(snapshot.runtime, field_id)
+                            : nullptr;
+    const auto* column = field_meta.is_vector()
+                             ? chunks.get()
+                             : BorrowColumn(snapshot.runtime, field_id);
     AssertInfo(column != nullptr,
                "field {} must exist when getting raw data",
                field_id.get());
@@ -7658,7 +7683,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
         field_meta.is_vector() && field_meta.is_nullable();
     if (nullable_vector) {
         filter_result = FilterVectorValidOffsetsFromColumn(
-            op_ctx, column.get(), seg_offsets, count);
+            op_ctx, column, seg_offsets, count);
         valid_count = filter_result.valid_count;
         valid_data = filter_result.valid_data.get();
         valid_offsets = filter_result.valid_offsets.data();
@@ -7673,7 +7698,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
     const bool native_array_output = field_meta.is_native_list_array();
     if (!field_meta.is_vector()) {
         take = TakeColumnData(op_ctx,
-                              column.get(),
+                              column,
                               TakeTargetType(field_meta),
                               seg_offsets,
                               count,
@@ -7834,7 +7859,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
         case DataType::VECTOR_FLOAT: {
             bulk_subscript_impl(op_ctx,
                                 field_meta.get_sizeof(),
-                                column.get(),
+                                chunks.get(),
                                 valid_offsets,
                                 valid_count,
                                 ret->mutable_vectors()
@@ -7847,7 +7872,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
             bulk_subscript_impl(
                 op_ctx,
                 field_meta.get_sizeof(),
-                column.get(),
+                chunks.get(),
                 valid_offsets,
                 valid_count,
                 ret->mutable_vectors()->mutable_float16_vector()->data());
@@ -7857,7 +7882,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
             bulk_subscript_impl(
                 op_ctx,
                 field_meta.get_sizeof(),
-                column.get(),
+                chunks.get(),
                 valid_offsets,
                 valid_count,
                 ret->mutable_vectors()->mutable_bfloat16_vector()->data());
@@ -7867,7 +7892,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
             bulk_subscript_impl(
                 op_ctx,
                 field_meta.get_sizeof(),
-                column.get(),
+                chunks.get(),
                 valid_offsets,
                 valid_count,
                 ret->mutable_vectors()->mutable_binary_vector()->data());
@@ -7877,7 +7902,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
             bulk_subscript_impl(
                 op_ctx,
                 field_meta.get_sizeof(),
-                column.get(),
+                chunks.get(),
                 valid_offsets,
                 valid_count,
                 ret->mutable_vectors()->mutable_int8_vector()->data());
@@ -7886,7 +7911,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
         case DataType::VECTOR_SPARSE_U32_F32: {
             auto dst = ret->mutable_vectors()->mutable_sparse_float_vector();
             int64_t max_dim = 0;
-            column->BulkValueAt(
+            chunks->BulkValueAt(
                 op_ctx,
                 [&](const char* value, size_t i) mutable {
                     auto offset = valid_offsets[i];
@@ -7923,7 +7948,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
                         valid_logical_offsets.push_back(i);
                     }
                 }
-                column->BulkVectorArrayAt(
+                chunks->BulkVectorArrayAt(
                     op_ctx,
                     [dst, &valid_logical_offsets](VectorFieldProto&& array,
                                                   size_t i) {
@@ -7933,7 +7958,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
                     valid_count);
             } else {
                 bulk_subscript_vector_array_impl(
-                    op_ctx, column.get(), seg_offsets, count, dst);
+                    op_ctx, chunks.get(), seg_offsets, count, dst);
             }
             break;
         }
@@ -8769,14 +8794,13 @@ ChunkedSegmentSealedImpl::BuildInterimIndexes(
                 columns;
             columns.reserve(fields.size());
             for (const auto field : fields) {
-                const auto it = committer.runtime()->fields.find(field);
-                AssertInfo(it != committer.runtime()->fields.end(),
+                auto column = committer.runtime()->GetChunkColumn(field);
+                AssertInfo(column != nullptr,
                            "planned interim index field {} is not loaded",
                            field.get());
                 // Nullable interim preparation scans valid rows and opens lazy columns.
-                if (!IsLazyColumn(it->second) ||
-                    !(*layout)[field].is_nullable()) {
-                    columns.emplace_back(field, it->second);
+                if (!IsLazyColumn(column) || !(*layout)[field].is_nullable()) {
+                    columns.emplace_back(field, std::move(column));
                 }
             }
             if (columns.empty()) {
@@ -11222,7 +11246,7 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
     const SealedFieldLayoutPtr& schema_snapshot,
     StagedStateCommitter& committer,
     const DefaultFieldLoadPolicies& policies) {
-    std::vector<std::pair<FieldMeta, std::shared_ptr<ChunkStorage>>>
+    std::vector<std::pair<FieldMeta, std::shared_ptr<ColumnInterface>>>
         fields_to_commit;
     fields_to_commit.reserve(field_ids.size());
     for (const auto field_id : field_ids) {
@@ -11321,7 +11345,7 @@ std::shared_ptr<milvus::exec::SimpleGeometryCache>
 ChunkedSegmentSealedImpl::BuildGeometryCacheDetached(
     milvus::OpContext* op_ctx,
     FieldId field_id,
-    const std::shared_ptr<ChunkStorage>& column) {
+    const std::shared_ptr<ColumnInterface>& column) {
     try {
         // Build into a DETACHED cache -- deliberately NOT the live one from
         // the manager. A load can be a REPLACE on this same object (a
@@ -12363,7 +12387,7 @@ static void
 CheckVectorOutputCellsLoaded(int64_t segment_id,
                              FieldId field_id,
                              const FieldMeta& field_meta,
-                             const ChunkStorage* column,
+                             const ColumnInterface* column,
                              const int64_t* offsets,
                              int64_t count) {
     if (!SegcoreConfig::default_config().get_reject_remote_vector_output() ||
@@ -13490,8 +13514,12 @@ ChunkedSegmentSealedImpl::MakeVectorPrefetch(
             return {};
         }
     } else {
-        auto column = BorrowColumn(runtime, field_id);
-        if (!column || column->AllCellsCached()) {
+        auto field = BorrowColumn(runtime, field_id);
+        if (!field) {
+            return {};
+        }
+        if (const auto* column = dynamic_cast<const ChunkStorage*>(field);
+            column && column->AllCellsCached()) {
             return {};
         }
     }
@@ -13509,21 +13537,24 @@ ChunkedSegmentSealedImpl::MakeVectorPrefetch(
             index_reader->Prefetch(ctx);
             return;
         }
-        auto column = get_column(runtime, field_id);
-        if (!column) {
+        auto field = get_column(runtime, field_id);
+        if (!field) {
             return;
         }
-        column->Prepare(ctx);
-        if (column->num_chunks() > 1) {
-            auto source = column->MakeCellPrefetchSource(ctx);
-            if (source.read) {
-                if (!ctx->cancellation_token.isCancellationRequested()) {
-                    source.read(ctx, {0});
+        if (const auto* column =
+                dynamic_cast<const ChunkStorage*>(field.get())) {
+            column->Prepare(ctx);
+            if (column->num_chunks() > 1) {
+                auto source = column->MakeCellPrefetchSource(ctx);
+                if (source.read) {
+                    if (!ctx->cancellation_token.isCancellationRequested()) {
+                        source.read(ctx, {0});
+                    }
+                    return;
                 }
-                return;
             }
         }
-        PrefetchColumn(ctx, column);
+        PrefetchColumn(ctx, field);
     };
 }
 }  // namespace milvus::segcore

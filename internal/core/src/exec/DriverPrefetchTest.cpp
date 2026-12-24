@@ -528,7 +528,7 @@ TEST_F(DriverPrefetchTest, EmptyFilterReturnsWhileVectorWarmReadIsRunning) {
     std::promise<void> release;
     auto runtime = segment_->TestCloneMutableRuntimeResourceState();
     auto column = std::make_shared<BlockingColumn>(
-        runtime->fields.at(field_), release.get_future().share());
+        runtime->GetChunkColumn(field_), release.get_future().share());
     runtime->fields[field_] = column;
     segment_->TestPublishRuntimeResourceState(std::move(runtime));
     segment_->use_real_vector_prefetch = true;
@@ -706,7 +706,7 @@ TEST_F(DriverPrefetchTest, WriterCanLockDuringWholeColumnAndVectorWarmReads) {
         auto runtime = segment_->TestCloneMutableRuntimeResourceState();
         auto field = vector ? field_ : schema_->get_primary_field_id().value();
         auto column = std::make_shared<BlockingColumn>(
-            runtime->fields.at(field), release.get_future().share());
+            runtime->GetChunkColumn(field), release.get_future().share());
         runtime->fields[field] = column;
         segment_->TestPublishRuntimeResourceState(std::move(runtime));
         auto warm = std::async(std::launch::async, [&] {

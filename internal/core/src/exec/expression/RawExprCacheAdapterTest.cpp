@@ -1236,7 +1236,7 @@ TEST_F(RawExprCacheAdapterTest, ScalarPrefetchLoadsStorageBeforeEvaluation) {
         dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
-    auto raw_column = runtime->fields.at(field_id);
+    auto raw_column = runtime->GetChunkColumn(field_id);
     ASSERT_FALSE(raw_column->AllCellsCached());
     ASSERT_TRUE(owner->IsCached());
     auto observed_column = std::make_shared<ObservedRawColumn>(raw_column);
