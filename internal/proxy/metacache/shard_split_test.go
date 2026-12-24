@@ -18,6 +18,8 @@ package metacache
 
 import (
 	"context"
+	"math"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,59 +34,58 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/mocks"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func TestSplitDescribeRefreshUsesCoherentImage(t *testing.T) {
-	root := mocks.NewMockMixCoordClient(t)
-	cache, err := NewMetaCache(root)
-	require.NoError(t, err)
-	defer cache.Close()
-	probe := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, UpdateTimestamp: 1}
-	fresh := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), DbName: "db", CollectionID: 12, RoutingModulus: 2, UpdateTimestamp: 2, VirtualChannelNames: []string{"a", "b"}, Schema: &schemapb.CollectionSchema{Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}}
-	image := &etcdpb.ShardRoutingImage{ShardModulus: 2, VirtualChannelNames: []string{"a", "b"}, ShardInfos: []*etcdpb.CollectionShardInfo{{Residues: []uint32{0}}, {Residues: []uint32{1}}}}
-	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(probe, nil).Twice()
-	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: fresh, Routing: image}, nil).Once()
-	desc, got, err := cache.describeCollection(t.Context(), "db", "c", 0)
-	require.NoError(t, err)
-	require.Equal(t, uint64(2), desc.UpdateTimestamp)
-	require.Same(t, image, got)
-	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: fresh}, nil).Once()
-	_, _, err = cache.describeCollection(t.Context(), "db", "c", 0)
-	require.Error(t, err)
+func shardInfoProto(name string, state schemapb.ShardState, buckets ...uint64) *schemapb.CollectionShardInfo {
+	info := &schemapb.CollectionShardInfo{
+		VchannelName: name,
+		State:        state,
+	}
+	if len(buckets) > 0 {
+		info.Routing = &schemapb.CollectionShardInfo_HashRouting{
+			HashRouting: &schemapb.HashRouting{Buckets: buckets},
+		}
+	}
+	return info
 }
 
-// The first Prepare publishes both logical children while preserving epoch zero
-// and source-only reads. Fill the actual cache used by Insert/Upsert/Drop.
-func TestPrepareCachesInitialReadEpoch(t *testing.T) {
-	root := mocks.NewMockMixCoordClient(t)
-	cache, err := NewMetaCache(root)
-	require.NoError(t, err)
-	defer cache.Close()
-	schema := &schemapb.CollectionSchema{Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
-	desc := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db", VirtualChannelNames: []string{"s"}, Schema: schema}
+func TestSplitDescribeSingleRPCDecodeAndValidation(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Name:   "c",
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	}
 	info, err := NewSchemaInfo(schema)
 	require.NoError(t, err)
 	wal, client := &schemaTestWAL{}, &schemaTestClient{}
-	p := mockey.Mock(streaming.WAL).Return(wal).Build()
-	defer p.UnPatch()
-	p = mockey.Mock((*schemaTestWAL).SchemaClient).Return(client).Build()
-	defer p.UnPatch()
-	p = mockey.Mock((*schemaTestClient).GetSchemaVersion).Return(info, nil).Build()
-	defer p.UnPatch()
-	image := &etcdpb.ShardRoutingImage{
-		ShardModulus:        2,
-		VirtualChannelNames: []string{"s", "a", "b"},
-		ShardInfos: []*etcdpb.CollectionShardInfo{
-			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}},
+	p1 := mockey.Mock(streaming.WAL).Return(wal).Build()
+	defer p1.UnPatch()
+	p2 := mockey.Mock((*schemaTestWAL).SchemaClient).Return(client).Build()
+	defer p2.UnPatch()
+	p3 := mockey.Mock((*schemaTestClient).GetSchemaVersion).Return(info, nil).Build()
+	defer p3.UnPatch()
+
+	root := mocks.NewMockMixCoordClient(t)
+	cache, err := NewMetaCache(root)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	// Preparing 1 -> 2 split decoded in a single DescribeCollection RPC.
+	prepDesc := &milvuspb.DescribeCollectionResponse{
+		Status:              merr.Success(),
+		CollectionID:        12,
+		DbName:              "db",
+		RoutingModulus:      2,
+		VirtualChannelNames: []string{"s"},
+		ShardInfos: []*schemapb.CollectionShardInfo{
+			shardInfoProto("s", schemapb.ShardState_ShardSplitting),
+			shardInfoProto("a", schemapb.ShardState_ShardCreating, 0),
+			shardInfoProto("b", schemapb.ShardState_ShardCreating, 1),
 		},
+		Schema:          schema,
+		UpdateTimestamp: 10,
 	}
-	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(desc, nil).Twice()
-	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: desc, Routing: image}, nil).Twice()
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(prepDesc, nil).Once()
 	coll, err := cache.GetCollectionInfo(t.Context(), "db", "c", 12)
 	require.NoError(t, err)
 	require.Zero(t, coll.ReadShardEpoch)
@@ -92,69 +93,108 @@ func TestPrepareCachesInitialReadEpoch(t *testing.T) {
 	for _, child := range []string{"a", "b"} {
 		require.Equal(t, "s", coll.WriteRoute.Target(child).PhysicalWriteVChannel)
 	}
-	cache.RemoveCollectionsByID(t.Context(), 12)
-	image.ShardInfos[0].State = etcdpb.ShardState_ShardFenced
-	_, err = cache.GetCollectionInfo(t.Context(), "db", "c", 12)
-	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+	// Malformed split metadata rejected with ErrDataIntegrity.
+	for _, bad := range []*milvuspb.DescribeCollectionResponse{
+		{CollectionID: 1, RoutingModulus: math.MaxUint32 + 1},
+		{CollectionID: 2, RoutingModulus: 2},
+		{CollectionID: 3, RoutingModulus: 2, ShardInfos: []*schemapb.CollectionShardInfo{{}}},
+		{CollectionID: 4, RoutingModulus: 2, ShardInfos: []*schemapb.CollectionShardInfo{shardInfoProto("a", schemapb.ShardState(99), 0)}},
+		{CollectionID: 5, RoutingModulus: 2, ShardInfos: []*schemapb.CollectionShardInfo{shardInfoProto("a", schemapb.ShardState_ShardNormal, math.MaxUint32+1)}},
+		{
+			CollectionID:   6,
+			RoutingModulus: 2,
+			ShardInfos: []*schemapb.CollectionShardInfo{
+				shardInfoProto("s", schemapb.ShardState_ShardDropped),
+				shardInfoProto("a", schemapb.ShardState_ShardCreating, 0),
+				shardInfoProto("b", schemapb.ShardState_ShardCreating, 1),
+			},
+		},
+	} {
+		_, _, _, err := decodeSplitRouting(bad)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	}
 }
 
-func TestMetaCacheFillRetriesLoadSchemaOnRetiredShard(t *testing.T) {
+func TestMetaCachePrefersShardNormalAndFailsOverToSiblingChannel(t *testing.T) {
 	require.False(t, IsSplitRefusalError(nil))
 	require.False(t, IsSplitRefusalError(merr.ErrCollectionNotFound))
+	require.False(t, IsSplitRefusalError(streamingstatus.MarkAppendOutcomeUnknown(streamingstatus.NewShardFenced("retired"))))
+	require.False(t, IsSplitRefusalError(streamingstatus.MarkAppendOutcomeUnknown(streamingstatus.NewRoutingStale("stale"))))
 	require.True(t, IsSplitRefusalError(streamingstatus.NewShardFenced("retired")))
 	require.True(t, IsSplitRefusalError(streamingstatus.NewRoutingStale("stale")))
+	require.Nil(t, ((*CollectionInfo)(nil)).PreferredVChannels())
+
+	schema := &schemapb.CollectionSchema{
+		Name:   "c",
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	}
+	info, err := NewSchemaInfo(schema)
+	require.NoError(t, err)
+	wal, client := &schemaTestWAL{}, &schemaTestClient{}
+	p1 := mockey.Mock(streaming.WAL).Return(wal).Build()
+	defer p1.UnPatch()
+	p2 := mockey.Mock((*schemaTestWAL).SchemaClient).Return(client).Build()
+	defer p2.UnPatch()
+
+	var versionChans, writeChans []string
+	p3 := mockey.Mock((*schemaTestClient).GetSchemaVersion).To(func(_ *schemaTestClient, _ context.Context, req streaming.GetSchemaVersionRequest) (*SchemaInfo, error) {
+		versionChans = append(versionChans, req.VChannel)
+		if req.VChannel == "s" {
+			return nil, streamingstatus.NewShardFenced("splitting source fenced")
+		}
+		return info, nil
+	}).Build()
+	defer p3.UnPatch()
+	p4 := mockey.Mock((*schemaTestClient).GetCurrentWriteSchema).To(func(_ *schemaTestClient, _ context.Context, req streaming.GetCurrentWriteSchemaRequest) (*SchemaInfo, error) {
+		writeChans = append(writeChans, req.VChannel)
+		if req.VChannel == "s" {
+			return nil, streamingstatus.NewShardFenced("splitting source fenced")
+		}
+		return info, nil
+	}).Build()
+	defer p4.UnPatch()
 
 	root := mocks.NewMockMixCoordClient(t)
 	cache, err := NewMetaCache(root)
 	require.NoError(t, err)
 	defer cache.Close()
-	schema := &schemapb.CollectionSchema{Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
-	staleDesc := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db", VirtualChannelNames: []string{"s"}, Schema: schema, UpdateTimestamp: 1}
-	freshDesc := &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db", VirtualChannelNames: []string{"a", "b"}, Schema: schema, UpdateTimestamp: 2}
-	staleImage := &etcdpb.ShardRoutingImage{
-		ShardModulus:        2,
-		VirtualChannelNames: []string{"s", "a", "b"},
-		ShardInfos: []*etcdpb.CollectionShardInfo{
-			{State: etcdpb.ShardState_ShardFenced},
-			{Residues: []uint32{0}},
-			{Residues: []uint32{1}},
-		},
-	}
-	freshImage := &etcdpb.ShardRoutingImage{
-		ShardModulus:        2,
-		VirtualChannelNames: []string{"s", "a", "b"},
-		ShardInfos: []*etcdpb.CollectionShardInfo{
-			{State: etcdpb.ShardState_ShardRetired},
-			{Residues: []uint32{0}},
-			{Residues: []uint32{1}},
-		},
-	}
-	info, err := NewSchemaInfo(schema)
-	require.NoError(t, err)
-	wal, client := &schemaTestWAL{}, &schemaTestClient{}
-	p := mockey.Mock(streaming.WAL).Return(wal).Build()
-	defer p.UnPatch()
-	p = mockey.Mock((*schemaTestWAL).SchemaClient).Return(client).Build()
-	defer p.UnPatch()
-	var seen []string
-	p = mockey.Mock((*schemaTestClient).GetSchemaVersion).To(func(_ *schemaTestClient, _ context.Context, req streaming.GetSchemaVersionRequest) (*SchemaInfo, error) {
-		seen = append(seen, req.VChannel)
-		if req.VChannel == "s" {
-			return nil, streamingstatus.NewShardFenced("retired source")
-		}
-		return info, nil
-	}).Build()
-	defer p.UnPatch()
-	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(staleDesc, nil).Once()
-	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: staleDesc, Routing: staleImage}, nil).Once()
-	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(freshDesc, nil).Once()
-	root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: freshDesc, Routing: freshImage}, nil).Once()
 
+	// Shard "s" is ShardSplitting at index 0 while sibling "u" is ShardNormal at index 1.
+	// Both loadCollectionSchema and GetWriteSchema must prefer "u" first without hitting "s".
+	prepMultiShard := &milvuspb.DescribeCollectionResponse{
+		Status:              merr.Success(),
+		CollectionID:        12,
+		DbName:              "db",
+		RoutingModulus:      4,
+		VirtualChannelNames: []string{"s", "u"},
+		ShardInfos: []*schemapb.CollectionShardInfo{
+			shardInfoProto("s", schemapb.ShardState_ShardSplitting),
+			shardInfoProto("u", schemapb.ShardState_ShardNormal, 1, 3),
+			shardInfoProto("a", schemapb.ShardState_ShardCreating, 0),
+			shardInfoProto("b", schemapb.ShardState_ShardCreating, 2),
+		},
+		Schema:          schema,
+		UpdateTimestamp: 1,
+	}
+	root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(prepMultiShard, nil).Once()
 	coll, err := cache.GetCollectionInfo(t.Context(), "db", "c", 12)
 	require.NoError(t, err)
-	require.Equal(t, []string{"s", "a"}, seen)
-	require.Equal(t, []string{"a", "b"}, coll.VChannels)
-	require.Equal(t, uint64(1), coll.ReadShardEpoch)
+	require.Equal(t, []string{"u", "s"}, coll.PreferredVChannels())
+	require.Equal(t, []string{"u"}, versionChans)
+
+	gotWrite, err := coll.GetWriteSchema(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, gotWrite)
+	require.Equal(t, []string{"u"}, writeChans)
+
+	// Even on an unsplit snapshot ["s", "u"] where "s" was just fenced, sibling failover
+	// immediately succeeds on "u" with 0 re-describe RPCs.
+	unsplitMulti := &CollectionInfo{CollID: 99, VChannels: []string{"s", "u"}}
+	writeChans = nil
+	_, err = unsplitMulti.GetWriteSchema(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"s", "u"}, writeChans)
 }
 
 func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
@@ -175,29 +215,23 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 	}
 	staleDesc := &milvuspb.DescribeCollectionResponse{
 		Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db",
-		VirtualChannelNames: []string{"s"}, Schema: schema, UpdateTimestamp: 1,
+		VirtualChannelNames: []string{"s"},
+		ShardInfos: []*schemapb.CollectionShardInfo{
+			shardInfoProto("s", schemapb.ShardState_ShardSplitting),
+			shardInfoProto("a", schemapb.ShardState_ShardCreating, 0),
+			shardInfoProto("b", schemapb.ShardState_ShardCreating, 1),
+		},
+		Schema: schema, UpdateTimestamp: 1,
 	}
 	freshDesc := &milvuspb.DescribeCollectionResponse{
 		Status: merr.Success(), CollectionID: 12, RoutingModulus: 2, DbName: "db",
-		VirtualChannelNames: []string{"a", "b"}, Schema: schema, UpdateTimestamp: 2,
-	}
-	staleImage := &etcdpb.ShardRoutingImage{
-		ShardModulus:        2,
-		VirtualChannelNames: []string{"s", "a", "b"},
-		ShardInfos: []*etcdpb.CollectionShardInfo{
-			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
-			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}},
+		VirtualChannelNames: []string{"a", "b"},
+		ShardInfos: []*schemapb.CollectionShardInfo{
+			shardInfoProto("s", schemapb.ShardState_ShardDropped),
+			shardInfoProto("a", schemapb.ShardState_ShardNormal, 0),
+			shardInfoProto("b", schemapb.ShardState_ShardNormal, 1),
 		},
-	}
-	freshImage := &etcdpb.ShardRoutingImage{
-		ShardModulus:        2,
-		VirtualChannelNames: []string{"s", "a", "b"},
-		ShardInfos: []*etcdpb.CollectionShardInfo{
-			{State: etcdpb.ShardState_ShardFenced},
-			{Residues: []uint32{0}},
-			{Residues: []uint32{1}},
-		},
+		Schema: schema, UpdateTimestamp: 2,
 	}
 	info, err := NewSchemaInfo(schema)
 	require.NoError(t, err)
@@ -223,12 +257,8 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		}).Build()
 		defer p3.UnPatch()
 
-		// Round 0 (initial + immediate re-describe) and Round 1 (initial + immediate re-describe) still see staleDesc;
-		// Round 2 sees freshDesc after RootCoord's SwitchShardSplit callback commits.
 		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(staleDesc, nil).Times(4)
-		root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: staleDesc, Routing: staleImage}, nil).Times(4)
 		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(freshDesc, nil).Once()
-		root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: freshDesc, Routing: freshImage}, nil).Once()
 
 		coll, err := cache.GetCollectionInfo(t.Context(), "db", "c", 12)
 		require.NoError(t, err)
@@ -264,23 +294,17 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		defer p3.UnPatch()
 
 		var switched atomic.Bool
-		var routingCalls atomic.Int32
+		var descCalls atomic.Int32
 		firstFlightDone := make(chan struct{})
 		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, *milvuspb.DescribeCollectionRequest, ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
-			if switched.Load() {
-				return freshDesc, nil
-			}
-			return staleDesc, nil
-		})
-		root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, *milvuspb.DescribeCollectionRequest, ...grpc.CallOption) (*rootcoordpb.DescribeCollectionForRoutingResponse, error) {
-			n := routingCalls.Add(1)
+			n := descCalls.Add(1)
 			if n == 2 {
 				close(firstFlightDone)
 			}
 			if switched.Load() {
-				return &rootcoordpb.DescribeCollectionForRoutingResponse{Collection: freshDesc, Routing: freshImage}, nil
+				return freshDesc, nil
 			}
-			return &rootcoordpb.DescribeCollectionForRoutingResponse{Collection: staleDesc, Routing: staleImage}, nil
+			return staleDesc, nil
 		})
 
 		errCh := make(chan error, 1)
@@ -290,9 +314,6 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		}()
 
 		<-firstFlightDone
-		// RootCoord's SwitchShardSplit invalidation takes fillMu.Lock(); this only
-		// completes before switched=true if updateWithSingleflight releases fillMu.RLock()
-		// across backoff sleeps.
 		cache.InvalidateCollectionMeta(t.Context(), "db", "c", 12, false)
 		switched.Store(true)
 
@@ -314,7 +335,6 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		defer p3.UnPatch()
 
 		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(staleDesc, nil)
-		root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: staleDesc, Routing: staleImage}, nil)
 
 		_, err = cache.GetCollectionInfo(t.Context(), "db", "", 12)
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
@@ -342,7 +362,6 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		defer p3.UnPatch()
 
 		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(staleDesc, nil).Once()
-		root.EXPECT().DescribeCollectionForRouting(mock.Anything, mock.Anything).Return(&rootcoordpb.DescribeCollectionForRoutingResponse{Collection: staleDesc, Routing: staleImage}, nil).Once()
 		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(nil, merr.ErrServiceUnavailable).Once()
 
 		_, err = cache.GetCollectionInfo(t.Context(), "db", "", 12)
@@ -355,12 +374,76 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		require.ErrorIs(t, retry.Wait(ctx, "c", 12), context.Canceled)
 	})
 
-	t.Run("SplitRefusalRetry RefreshCollection covers immediate, reuse, backoff, stalled, total, and errors", func(t *testing.T) {
+	t.Run("RefreshCollectionByID updates in place via singleflight and preserves partitionCache", func(t *testing.T) {
 		root := mocks.NewMockMixCoordClient(t)
 		cache, err := NewMetaCache(root)
 		require.NoError(t, err)
 		defer cache.Close()
 
+		wal, client := &schemaTestWAL{}, &schemaTestClient{}
+		p1 := mockey.Mock(streaming.WAL).Return(wal).Build()
+		defer p1.UnPatch()
+		p2 := mockey.Mock((*schemaTestWAL).SchemaClient).Return(client).Build()
+		defer p2.UnPatch()
+		p3 := mockey.Mock((*schemaTestClient).GetSchemaVersion).Return(info, nil).Build()
+		defer p3.UnPatch()
+
+		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(staleDesc, nil).Once()
+		root.EXPECT().ShowPartitions(mock.Anything, mock.Anything).Return(&milvuspb.ShowPartitionsResponse{
+			Status:               merr.Success(),
+			PartitionNames:       []string{"_default"},
+			PartitionIDs:         []int64{100},
+			CreatedTimestamps:    []uint64{1},
+			CreatedUtcTimestamps: []uint64{1},
+		}, nil).Once()
+		initial, err := cache.GetCollectionInfo(t.Context(), "db", "c", 12)
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), initial.UpdateTimestamp)
+		partID, err := cache.GetPartitionID(t.Context(), "db", "c", "_default")
+		require.NoError(t, err)
+		require.Equal(t, int64(100), partID)
+
+		gate := make(chan struct{})
+		entered := make(chan struct{})
+		var once sync.Once
+		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, *milvuspb.DescribeCollectionRequest, ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+			once.Do(func() { close(entered) })
+			<-gate
+			return freshDesc, nil
+		}).Once()
+
+		var wg sync.WaitGroup
+		results := make([]*CollectionInfo, 4)
+		for i := range results {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				got, refreshErr := RefreshCollectionOnce(t.Context(), cache, "", 12, 1)
+				require.NoError(t, refreshErr)
+				results[idx] = got
+			}(i)
+		}
+		<-entered
+		close(gate)
+		wg.Wait()
+		for _, got := range results {
+			require.Equal(t, uint64(2), got.UpdateTimestamp)
+			require.Equal(t, []string{"a", "b"}, got.VChannels)
+		}
+		// Partition cache was NOT evicted (ShowPartitions is NOT called again!).
+		partID2, err := cache.GetPartitionID(t.Context(), "db", "c", "_default")
+		require.NoError(t, err)
+		require.Equal(t, int64(100), partID2)
+
+		// knownTS < cached.UpdateTimestamp (1 < 2) reuses cached entry with 0 RPCs.
+		fast, err := RefreshCollectionOnce(t.Context(), cache, "db", 12, 1)
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), fast.UpdateTimestamp)
+	})
+
+	t.Run("SplitRefusalRetry RefreshCollection covers immediate, reuse, backoff, stalled, total, and errors", func(t *testing.T) {
+		// Zero-value &MetaCache{mixCoord == nil} exercises the mock-compatible fallback path.
+		cache := &MetaCache{}
 		var ts uint64 = 10
 		var getErr error
 		pGet := mockey.Mock((*MetaCache).GetCollectionInfo).To(func(_ *MetaCache, _ context.Context, _, _ string, id int64) (*CollectionInfo, error) {
@@ -377,7 +460,6 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		}).Build()
 		defer pRem.UnPatch()
 
-		// Immediate first refresh reuses already-advanced cache when knownUpdateTS < ts.
 		imm := NewImmediateSplitRefusalRetry(5)
 		got, err := imm.RefreshCollection(t.Context(), cache, "db", 12)
 		require.NoError(t, err)
@@ -385,7 +467,6 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		require.Equal(t, uint64(10), imm.KnownUpdateTS())
 		require.Zero(t, removed)
 
-		// Subsequent stalled refreshes trip SplitRefusalRetryMaxStalledAttempts (3).
 		for i := 0; i < 2; i++ {
 			_, err = imm.RefreshCollection(t.Context(), cache, "db", 12)
 			require.NoError(t, err)
@@ -393,7 +474,6 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		_, err = imm.RefreshCollection(t.Context(), cache, "db", 12)
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
 
-		// Advancing UpdateTimestamp resets stalled counter and stops at SplitRefusalRetryMaxTotalAttempts (5).
 		adv := NewSplitRefusalRetry(0)
 		for i := 0; i < 5; i++ {
 			ts++
@@ -403,7 +483,6 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		_, err = adv.RefreshCollection(t.Context(), cache, "db", 12)
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
 
-		// Error propagation on immediate refresh, backoff refresh, and canceled context.
 		getErr = merr.ErrCollectionNotFound
 		immErr := NewImmediateSplitRefusalRetry(10)
 		_, err = immErr.RefreshCollection(t.Context(), cache, "db", 12)
@@ -418,5 +497,19 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		canceledRetry := NewSplitRefusalRetry(0)
 		_, err = canceledRetry.RefreshCollection(ctx, cache, "db", 12)
 		require.ErrorIs(t, err, context.Canceled)
+
+		// Generic Cache implementation without RefreshCollectionByID uses fallback path.
+		getErr = nil
+		type genericCache struct{ Cache }
+		gc := genericCache{Cache: cache}
+		got, err = RefreshCollectionOnce(t.Context(), gc, "db", 12, 5)
+		require.NoError(t, err)
+		require.Equal(t, uint64(15), got.UpdateTimestamp)
+		got, err = RefreshCollectionOnce(t.Context(), gc, "db", 12, 15)
+		require.NoError(t, err)
+		require.Equal(t, uint64(15), got.UpdateTimestamp)
+		getErr = merr.ErrCollectionNotFound
+		_, err = RefreshCollectionOnce(t.Context(), gc, "db", 12, 5)
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	})
 }
