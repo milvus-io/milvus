@@ -972,12 +972,24 @@ func (s *DataNodeServicesSuite) TestCreateTask() {
 	})
 
 	s.Run("create analyze task", func() {
+		analyzeReq := &workerpb.AnalyzeRequest{
+			ClusterID:     "cluster-0",
+			TaskID:        100,
+			CollectionID:  1,
+			PartitionID:   2,
+			FieldID:       101,
+			FieldType:     schemapb.DataType_FloatVector,
+			Dim:           8,
+			StorageConfig: &indexpb.StorageConfig{RootPath: s.T().TempDir(), StorageType: "local"},
+		}
+		payload, err := proto.Marshal(analyzeReq)
+		s.NoError(err)
 		req := &workerpb.CreateTaskRequest{
 			Properties: map[string]string{
 				taskcommon.ClusterIDKey: "cluster-0",
 				taskcommon.TypeKey:      taskcommon.Analyze,
 			},
-			Payload: []byte{},
+			Payload: payload,
 		}
 		status, err := s.node.CreateTask(s.ctx, req)
 		s.NoError(merr.CheckRPCCall(status, err))
