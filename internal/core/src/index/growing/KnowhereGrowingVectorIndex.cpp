@@ -273,12 +273,16 @@ KnowhereGrowingVectorIndex<T>::CreateEngine() const {
 template <typename T>
 knowhere::Json
 KnowhereGrowingVectorIndex<T>::BuildConfig() const {
-    if (!build_thread_num_) {
-        return build_params_;
-    }
     auto config = build_params_;
-    config[knowhere::meta::NUM_BUILD_THREAD] =
-        std::to_string(build_thread_num_());
+    if (build_thread_num_) {
+        config[knowhere::meta::NUM_BUILD_THREAD] =
+            std::to_string(build_thread_num_());
+    }
+    if constexpr (!kSparseVector<T>) {
+        if (const auto mrl = ResolveMRLConfig(config, dim_); mrl.enabled) {
+            config[DIM_KEY] = mrl.mrl_dim;
+        }
+    }
     return config;
 }
 

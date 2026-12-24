@@ -449,6 +449,10 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
                        "delivery");
             auto config = build_params_;
             EraseNormalizedBuildContract(config);
+            if (engine_->IsMRLEnabled()) {
+                config[DIM_KEY] =
+                    ResolveMRLConfig(config, engine_->Dim()).mrl_dim;
+            }
             config[EMB_LIST] = embedding_list;
             config[DISK_ANN_RAW_DATA_PATH] = input.raw_path;
             config[DISK_ANN_PREFIX_PATH] = file_manager_->IndexPrefix();
