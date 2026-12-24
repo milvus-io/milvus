@@ -190,7 +190,7 @@ func TestPrepareCleansLocalLinksOnConcurrentReset(t *testing.T) {
 		var allocCalls atomic.Int32
 		var targetIdx *Index
 		blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
-		require.NoError(t, os.WriteFile(blockerFile, []byte("x"), 0o644))
+		require.NoError(t, os.WriteFile(blockerFile, []byte("x"), 0o600))
 
 		env := newTestEnv(t, syncScheduler{})
 		origAlloc := env.mgr.cfg.AllocID
