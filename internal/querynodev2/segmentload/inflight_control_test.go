@@ -141,6 +141,7 @@ func TestDynamicWindowRechecksGPUWaiter(t *testing.T) {
 	plan.usage.InflightBytes = 64 << 20
 	plan.usage.FieldGpuMemorySize = []uint64{1}
 	l.pacer.window.target = 80 << 20
+	l.pacer.window.sampledAt = time.Now()
 	for range 3 {
 		_, retry, err := plan.Admit(t.Context())
 		require.ErrorIs(t, err, errGPULoadBusy)
@@ -153,6 +154,7 @@ func TestDynamicWindowRechecksGPUWaiter(t *testing.T) {
 	require.Equal(t, 2, samples.Times(), "stale samples force a fresh check")
 	require.Equal(t, l.pacer.window.ceiling, l.pacer.window.target)
 	l.pacer.window.target = 48 << 20
+	l.pacer.window.sampledAt = time.Now()
 	_, _, err = plan.Admit(t.Context())
 	var oversized *oversizedLoadError
 	require.ErrorAs(t, err, &oversized)
@@ -161,10 +163,19 @@ func TestDynamicWindowRechecksGPUWaiter(t *testing.T) {
 	require.NoError(t, cfg.Save(cfg.QueryNodeCfg.LoadDynamicInflightMode.Key, "observe"))
 	_, _, err = plan.Admit(t.Context())
 	require.ErrorIs(t, err, errGPULoadBusy)
+	l.pacer.window.ceiling = 48 << 20
+	l.pacer.window.target = 48 << 20
+	l.pacer.window.sampledAt = time.Now().Add(-3 * time.Second)
+	_, _, err = plan.Admit(t.Context())
+	require.ErrorIs(t, err, errGPULoadBusy)
+	require.Equal(t, 4, samples.Times(), "observation must use the same GPU retry rules as disabled")
 	require.NoError(t, cfg.Save(cfg.QueryNodeCfg.LoadDynamicInflightMode.Key, "enforce"))
 	_, _, err = plan.Admit(t.Context())
 	require.ErrorIs(t, err, errGPULoadBusy)
 	require.Equal(t, 5, samples.Times(), "a mode change invalidates a cached refusal")
+	_, _, err = plan.Admit(t.Context())
+	require.ErrorIs(t, err, errGPULoadBusy)
+	require.Equal(t, 6, samples.Times(), "enforcement needs a valid sample to reuse a refusal")
 	active.admission.Release()
 	grant, _, err := plan.Admit(t.Context())
 	require.NoError(t, err)

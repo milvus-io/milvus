@@ -117,7 +117,7 @@ type inflightLoadError struct {
 	weight        uint64 // Recheck against a resized window.
 	waitForGPU    bool
 	ratio         float64 // A new ratio can make a cached GPU waiter oversized.
-	mode          string
+	enforced      bool
 }
 
 func (e *inflightLoadError) Unwrap() error { return e.error }
@@ -214,18 +214,19 @@ func (p *segmentLoadPacer) canReuseGPUWait(wait *inflightLoadError) bool {
 	if wait.ratio != inflightRatio() {
 		return false
 	}
-	mode := dynamicInflightMode()
+	enforce := wait.ratio != 0 && dynamicInflightMode() == "enforce"
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.inflight.gpuLoads == 0 {
+	if p.inflight.gpuLoads == 0 || enforce != wait.enforced {
 		return false
 	}
-	if wait.ratio == 0 || mode == "disabled" {
-		return wait.mode == ""
+	// Observation must leave the static GPU retry policy unchanged.
+	if !enforce {
+		return true
 	}
 	w := &p.window
-	return mode == wait.mode && mode == w.mode && !w.stale(time.Now()) &&
-		w.limit() == wait.weight+wait.maxOtherBytes
+	return !w.sampledAt.IsZero() && !w.stale(time.Now()) &&
+		w.retryLimit() == wait.weight+wait.maxOtherBytes
 }
 
 // checkInflight runs under the pacer mutex. The candidate includes the new request,
@@ -260,7 +261,7 @@ func (p *segmentLoadPacer) checkInflight(candidate inflightLoads, weight, totalM
 		}
 		return &inflightLoadError{
 			error: errGPULoadBusy, waitForGPU: true, maxOtherBytes: room,
-			weight: weight, ratio: ratio, mode: w.mode,
+			weight: weight, ratio: ratio, enforced: w.mode == "enforce",
 		}
 	}
 	if ratio == 0 || (candidate.carry == 0 && candidate.bytes <= limit) {

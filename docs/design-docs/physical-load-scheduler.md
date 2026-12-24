@@ -475,8 +475,9 @@ the native estimate identifies changed indexes, a CPU-only index update
 that retains a GPU index can also take the GPU slot.
 This trades multi-GPU loading throughput for protection against stale samples.
 While a GPU load holds the slot, a waiting plan can reuse its slot refusal.
-With dynamic control enabled, the pacer rechecks admission if the mode,
-ratio or effective limit changes, or if the pressure sample expires.
+The static retry policy applies in both `disabled` and `observe`. Switching
+to or from `enforce` invalidates that refusal. In `enforce`, reuse requires
+a fresh sample and an unchanged ratio and effective limit.
 Any GPU load must pass the GPU placement check before it can pause
 other dispatches.
 
