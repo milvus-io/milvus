@@ -58,6 +58,7 @@
 #include "index/vector/VectorDiskArtifact.h"
 #include "index/vector/VectorDiskBuilder.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
+#include "index/vector/VectorLoadResource.h"
 #include "index/vector/VectorMemLoader.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "knowhere/index/index_factory.h"
@@ -1208,31 +1209,73 @@ TEST(VectorDiskFamilyTest, MRLBuildLoadAndRefine) {
     }
     std::copy_n(values.data(), kDim / 2, values.data() + kDim);
     WriteRaw(raw_path, values, kRows, kDim);
-    OpenedDiskIndex<float> opened;
-    BuildDisk(
-        raw_path, files->Path(), opened, {.view_data = [&values](size_t id) {
-            return static_cast<const void*>(values.data() + id * kDim);
-        }});
-    ASSERT_NE(opened.base, nullptr);
-    const auto* reader = dynamic_cast<const IVectorReader*>(opened.base.get());
-    ASSERT_NE(reader, nullptr);
-    EXPECT_EQ(reader->Dim(), kDim);
-    EXPECT_FALSE(reader->HasRawData());
+    for (bool request_mmap : {false, true}) {
+        SCOPED_TRACE(request_mmap ? "mmap=true" : "mmap=false");
+        auto run_dir = storage::LocalDirectory::CreateOwned(
+            files->Path(), "run_XXXXXX", "vector disk MRL run");
+        OpenedDiskIndex<float> opened;
+        BuildDisk(raw_path,
+                  run_dir->Path(),
+                  opened,
+                  {.mmap = request_mmap,
+                   .view_data = [&values](size_t id) {
+                       return static_cast<const void*>(values.data() +
+                                                       id * kDim);
+                   }});
+        ASSERT_NE(opened.base, nullptr);
+        const auto* reader =
+            dynamic_cast<const IVectorReader*>(opened.base.get());
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->Dim(), kDim);
+        EXPECT_FALSE(reader->HasRawData());
 
-    VectorSearchParams params{
-        // This correctness test must retrieve both identical vector prefixes.
-        .search_params_ = {{DISK_ANN_QUERY_LIST, kRows}},
-        .metric_type_ = "L2",
-        .topk_ = 2,
+        VectorSearchParams params{
+            // This correctness test must retrieve both identical vector prefixes.
+            .search_params_ = {{DISK_ANN_QUERY_LIST, kRows}},
+            .metric_type_ = "L2",
+            .topk_ = 2,
+        };
+        SearchResult result;
+        reader->Search(GenDataset(1, kDim, values.data() + kDim),
+                       params,
+                       BitsetView{},
+                       result);
+        ASSERT_EQ(result.seg_offsets_.size(), 2);
+        EXPECT_EQ(result.seg_offsets_[0], 1);
+        EXPECT_FLOAT_EQ(result.distances_[0], 0.0F);
+    }
+
+    const std::map<std::string, std::string> mrl_disk_params{
+        {INDEX_TYPE, knowhere::IndexEnum::INDEX_DISKANN},
+        {METRIC_TYPE, "L2"},
+        {MRL_DIM_KEY, std::to_string(kDim / 2)},
+        {WITH_MRL_REFINE_KEY, "true"},
+        {DISK_ANN_SEARCH_CACHE_BUDGET, "0.001"},
     };
-    SearchResult result;
-    reader->Search(GenDataset(1, kDim, values.data() + kDim),
-                   params,
-                   BitsetView{},
-                   result);
-    ASSERT_EQ(result.seg_offsets_.size(), 2);
-    EXPECT_EQ(result.seg_offsets_[0], 1);
-    EXPECT_FLOAT_EQ(result.distances_[0], 0.0F);
+    const auto no_mmap_res = VecIndexLoadResource(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        knowhere::Version::GetCurrentVersion().VersionNumber(),
+        4096,
+        mrl_disk_params,
+        false,
+        kRows,
+        kDim);
+    const auto mmap_res = VecIndexLoadResource(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        knowhere::Version::GetCurrentVersion().VersionNumber(),
+        4096,
+        mrl_disk_params,
+        true,
+        kRows,
+        kDim);
+    EXPECT_FALSE(no_mmap_res.has_raw_data);
+    EXPECT_FALSE(mmap_res.has_raw_data);
+    EXPECT_EQ(mmap_res.final_memory_cost, no_mmap_res.final_memory_cost);
+    EXPECT_EQ(mmap_res.max_memory_cost, no_mmap_res.max_memory_cost);
+    EXPECT_EQ(mmap_res.final_disk_cost, no_mmap_res.final_disk_cost);
+    EXPECT_EQ(mmap_res.max_disk_cost, no_mmap_res.max_disk_cost);
 }
 
 TEST(VectorDiskFamilyTest, MRLMaterializerStreamsCompleteRawFile) {
