@@ -137,27 +137,38 @@ avoids the corresponding read.
 
 For single-valued fields, membership sorts and deduplicates query keys
 once. Boolean membership checks for the two possible values directly.
-The reader merges adjacent matches while a key block is pinned. It marks
-sparse hits immediately and carries the cost of the current run across
-block cuts. If a run becomes dense in a later block, only its remaining
-suffix needs a forward scan. The reader combines the scan and posting
-bitmaps and excludes nulls from negative results.
+When a single boolean is excluded and all rows are valid, the reader
+can clear a sparse excluded run directly. For long strings without
+directory bounds, the first and last keys in each pinned dictionary
+bound the query subrange.
+
+The reader merges adjacent matches within each pinned block and marks
+sparse hits immediately. It can fill a bitmap range for a long string
+posting after verifying that every row ID is consecutive. Repeated
+rows and gaps use individual marks. An all-valid negative predicate
+can flip the sparse bitmap in place. Coverage is tracked in key order
+independently of scan selection, so excluding every indexed value
+returns an empty result without reading validity.
 
 For N coordinates, the v6 cost thresholds are N/16 rows per numeric scan
 and N/32 units per string scan. A string dictionary entry costs four
-units plus its posting row count. Membership counts these rows during
-the original key visit. After 16 disjoint numeric runs or 32 string
-runs, subsequent runs use postings. This bounds the deferred intervals
-even for large IN lists.
+units plus its posting row count. Only unmarked hits count toward a new
+scan. A run adjacent to an already deferred interval can extend it
+without another pass. At most 16 numeric or 32 string intervals are
+deferred. The reader combines the scan and posting bitmaps and excludes
+nulls from negative results. Both the cost estimate and scan skip
+all-null forward blocks, preserving original row offsets.
 
 Before reading string postings to estimate a range, the reader checks
 whether the forward scan fits the I/O budget. It estimates missing bytes
 and read batches on both paths, accounting for gaps, pin windows, mapped
 block limits and encrypted cells. A dense scan may add one batch of up
 to 8 MiB. Larger or fragmented scans must fit both the missing byte and
-batch counts of the postings they would avoid. Membership has already
-read its candidate keys, so it has no remaining key reads to offset a
-larger forward scan. Cache residency can change after this estimate.
+batch counts of the postings they would avoid. Membership visits its
+candidate keys, and a string range that needs posting counts must
+also visit every matching key block. Neither can charge those reads
+against a later forward scan. Cache residency can change after this
+estimate.
 
 A full interval can use validity directly. For near-total numeric
 coverage, the reader can clear the excluded rows if their key blocks

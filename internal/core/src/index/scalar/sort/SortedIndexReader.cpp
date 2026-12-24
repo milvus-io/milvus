@@ -528,6 +528,26 @@ WritePosting(TargetBitmap& result, const SortedStringPostingView posting) {
     }
 }
 
+// A packed posting may contain gaps or repeated rows, even when its
+// endpoints look consecutive. Verify the interior with a vectorizable
+// reduction before replacing individual writes with a bitmap fill.
+bool
+CanFillPosting(const SortedStringPostingView& posting, size_t rows) {
+    if (posting.size < 64) {
+        return false;
+    }
+    const size_t start = PostingRow(posting, 0);
+    if (start >= rows || posting.size > rows - start ||
+        PostingRow(posting, posting.size - 1) != start + posting.size - 1) {
+        return false;
+    }
+    uint32_t mismatch = 0;
+    for (size_t i = 0; i < posting.size; ++i) {
+        mismatch |= PostingRow(posting, i) ^ static_cast<uint32_t>(start + i);
+    }
+    return mismatch == 0;
+}
+
 // Sets (set) or clears the rows of postings [first, end).
 template <typename Layout>
 void
@@ -537,10 +557,13 @@ WritePostings(TargetBitmap& result,
               size_t end,
               bool set) {
     for (size_t i = first; i < end; ++i) {
-        if (set) {
-            WritePosting<true>(result, layout.Posting(i));
+        const auto posting = layout.Posting(i);
+        if (CanFillPosting(posting, result.size())) {
+            result.set(PostingRow(posting, 0), posting.size, set);
+        } else if (set) {
+            WritePosting<true>(result, posting);
         } else {
-            WritePosting<false>(result, layout.Posting(i));
+            WritePosting<false>(result, posting);
         }
     }
 }
