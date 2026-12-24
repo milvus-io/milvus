@@ -115,12 +115,6 @@ func newReplica(replica *querypb.Replica) *Replica {
 	}
 }
 
-func NewReplicaWithPriority(replica *querypb.Replica, priority commonpb.LoadPriority) *Replica {
-	r := newReplica(replica)
-	r.replicaPB.LoadPriority = priority
-	return r
-}
-
 func (replica *Replica) LoadPriority() commonpb.LoadPriority {
 	return replica.replicaPB.GetLoadPriority()
 }
