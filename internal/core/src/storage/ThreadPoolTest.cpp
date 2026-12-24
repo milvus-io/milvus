@@ -19,6 +19,7 @@
 #include <concepts>
 #include <future>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -126,6 +127,41 @@ TEST_F(ThreadPoolTest, LoadContextBindsConfigurationPerTranslator) {
     cancel.requestCancellation();
     EXPECT_TRUE(low.ctx.cancellation_token.isCancellationRequested());
     EXPECT_TRUE(demand.ctx.cancellation_token.isCancellationRequested());
+}
+
+TEST_F(ThreadPoolTest, FieldReadsInheritRequestStateWithIndependentCounters) {
+    folly::CancellationSource cancel;
+    OpContext parent(cancel.getToken());
+    parent.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    parent.coload_fields = {100, 101};
+    parent.pinned_segment_state = std::make_shared<const int>(42);
+    parent.pinned_state_owner = &parent;
+    const uint8_t trace_id[16] = {1};
+    const uint8_t span_id[8] = {2};
+    parent.SetTraceContext({trace_id, span_id, 1});
+    parent.trace_span = tracer::StartSpan("field read");
+    parent.storage_usage.scanned_cold_bytes = 7;
+    parent.storage_usage.scanned_total_bytes = 11;
+
+    storage::LoadContext load(&parent);
+    EXPECT_TRUE(load.ctx.coload_fields.empty());
+    EXPECT_EQ(load.ctx.pinned_segment_state, nullptr);
+    EXPECT_EQ(load.ctx.pinned_state_owner, nullptr);
+    EXPECT_FALSE(load.ctx.trace_context.has_value());
+    EXPECT_EQ(load.ctx.trace_span, nullptr);
+
+    auto read = storage::LoadContext::ForFieldRead(&parent);
+    EXPECT_EQ(read.ctx.sequence_id, parent.sequence_id);
+    EXPECT_EQ(read.ctx.runtime_load_priority, parent.runtime_load_priority);
+    EXPECT_EQ(read.ctx.cancellation_token, parent.cancellation_token);
+    EXPECT_EQ(read.ctx.coload_fields, parent.coload_fields);
+    EXPECT_EQ(read.ctx.pinned_segment_state, parent.pinned_segment_state);
+    EXPECT_EQ(read.ctx.pinned_state_owner, parent.pinned_state_owner);
+    ASSERT_TRUE(read.ctx.trace_context.has_value());
+    EXPECT_EQ(read.ctx.trace_context->trace_id, parent.trace_context->trace_id);
+    EXPECT_EQ(read.ctx.trace_span, parent.trace_span);
+    EXPECT_EQ(read.ctx.storage_usage.scanned_cold_bytes.load(), 0);
+    EXPECT_EQ(read.ctx.storage_usage.scanned_total_bytes.load(), 0);
 }
 
 TEST_F(ThreadPoolTest, LoadContextPreservesNestedScheduling) {
