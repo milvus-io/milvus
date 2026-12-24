@@ -35,6 +35,8 @@
 #include "index/contracts/query/IPkLookupReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/Meta.h"
+#include "cachinglayer/Manager.h"
+#include "index/scalar/sort/BlockedSortedIndex.h"
 #include "index/scalar/sort/SortedBlockTranslator.h"
 #include "index/scalar/sort/SortedIndexArtifact.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
@@ -1084,30 +1086,198 @@ TEST(SortedIndexArtifactTest,
     }
 }
 
+// One key per window, two forward blocks per window. Simulate eviction
+// during a later load without changing the process-wide cache capacity.
+struct WindowedStringIndex {
+    using T = std::string_view;
+    using Directory = SortedBlockDirectory<T>;
+    using Translator = SortedBlockTranslator<T>;
+    static constexpr size_t kRows = 4096;
+    static constexpr size_t kBlock = 1024;
+    static constexpr size_t kForwardBytes = 4224;
+
+    std::shared_ptr<Directory> directory = std::make_shared<Directory>();
+    std::vector<int32_t> positions = std::vector<int32_t>(kRows);
+    SortedStringPostingList postings[4];
+    std::vector<size_t> reads;
+    bool evict_on_c = false;
+
+    explicit WindowedStringIndex(bool nullable = false) {
+        directory->pin_budget = kForwardBytes * 2;
+        std::vector<Translator::Size> sizes;
+        for (size_t i = 0; i < kRows; ++i) {
+            if (nullable && i % kBlock == kBlock - 1) {
+                positions[i] = -1;
+                continue;
+            }
+            const int32_t key = i < 2048 ? 0 : std::min<size_t>(3, i - 2047);
+            positions[i] = key;
+            postings[key].push_back(i);
+            ++directory->valid_count;
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            const std::string value(1, 'a' + i);
+            directory->keys.push_back({.id = i,
+                                       .start = i,
+                                       .count = 1,
+                                       .bytes = 8192,
+                                       .bounds = std::pair{value, value}});
+            sizes.push_back({8192, {8192, 0}});
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            directory->forward.push_back({.id = 4 + i,
+                                          .start = i * kBlock,
+                                          .count = kBlock,
+                                          .bytes = kForwardBytes,
+                                          .valid_count = kBlock - nullable});
+            sizes.push_back({kForwardBytes, {kForwardBytes, 0}});
+        }
+        auto cache = TestIndexCacheConfig();
+        cache.meta.support_eviction = true;
+        cache.meta.cache_warmup_policy =
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+        auto load = [this](size_t begin, size_t end, OpContext*)
+            -> folly::coro::Task<std::unique_ptr<Translator::Batch>> {
+            reads.push_back(begin);
+            if (begin == 2 && evict_on_c) {
+                for (size_t id : {0, 1, 4, 5, 6, 7}) {
+                    if (directory->slot->IsCached(id)) {
+                        directory->slot->ManualEvict(id);
+                    }
+                }
+            }
+            auto result = std::make_unique<Translator::Batch>();
+            for (auto id = begin; id < end; ++id) {
+                SortedIndexStorage<T>::OpenArgs args;
+                if (id < 4) {
+                    args.storage.layout = SortedStringLayout::FromHeap(
+                        {std::string(1, 'a' + id)}, {postings[id]}, kRows);
+                } else {
+                    const auto offset = (id - 4) * kBlock;
+                    auto valid = std::make_shared<TargetBitmap>(kBlock, true);
+                    if (positions[offset + kBlock - 1] < 0) {
+                        valid->reset(kBlock - 1);
+                    }
+                    args.state.valid_bitset = valid;
+                    args.state.idx_to_offsets = positions.data() + offset;
+                    args.state.idx_to_offsets_size = kBlock;
+                }
+                result->push_back(
+                    std::make_unique<Directory::Cell>(std::move(args)));
+            }
+            co_return result;
+        };
+        directory->slot =
+            cachinglayer::Manager::GetInstance()
+                .CreateCacheSlot<Directory::Cell>(
+                    std::make_unique<Translator>(
+                        cache, std::move(sizes), false, std::move(load)),
+                    nullptr);
+    }
+
+    BlockedSortedReader<T>
+    Reader(bool warm_forward) {
+        if (warm_forward) {
+            for (const auto& b : directory->forward) {
+                directory->Pin(b.id, nullptr);
+            }
+            reads.clear();
+        }
+        IndexMetadata meta;
+        meta.count = kRows;
+        meta.caps.value_lookup = true;
+        return {directory, meta, nullptr};
+    }
+};
+
+TEST(SortedIndexArtifactTest, SparseStringRangeMarksBeforeEviction) {
+    WindowedStringIndex index;
+    auto reader = index.Reader(true);
+    index.evict_on_c = true;
+    auto hits = reader.Range("b", true, "d", false);
+    EXPECT_EQ(hits.count(), 2);
+    EXPECT_TRUE(hits[2048] && hits[2049]);
+    EXPECT_EQ(index.reads, (std::vector<size_t>{1, 2}));
+}
+
+TEST(SortedIndexArtifactTest, DenseStringRangeStopsOpeningKeyWindows) {
+    WindowedStringIndex index;
+    auto reader = index.Reader(true);
+    auto hits = reader.Range("a", true, "d", false);
+    EXPECT_EQ(hits.count(), 2050);
+    EXPECT_EQ(index.reads, (std::vector<size_t>{0}));
+}
+
+TEST(SortedIndexArtifactTest, StringRangeCanSwitchAfterSparsePrefix) {
+    WindowedStringIndex index(true);
+    auto reader = index.Reader(true);
+    // b and c were already marked when the dense posting for d was seen.
+    auto hits = reader.Range("b", CompareOp::GreaterEqual);
+    for (size_t i = 0; i < hits.size(); ++i) {
+        EXPECT_EQ(bool(hits[i]), i >= 2048 && i % 1024 != 1023);
+    }
+    EXPECT_EQ(index.reads, (std::vector<size_t>{1, 2, 3}));
+}
+
+TEST(SortedIndexArtifactTest, NegativeMembershipBatchesMixedValidity) {
+    WindowedStringIndex index(true);
+    auto reader = index.Reader(false);
+    const std::string_view key = "a";
+    auto hits = reader.NotIn(1, &key);
+    EXPECT_EQ(hits.count(), 2046);
+    EXPECT_TRUE(hits[2048]);
+    EXPECT_TRUE(hits[2049]);
+    EXPECT_FALSE(hits[3071]);
+    EXPECT_EQ(index.reads, (std::vector<size_t>{0, 4, 6}));
+}
+
+TEST(SortedIndexArtifactTest, MembershipRechecksEvictedForwardWindows) {
+    for (bool match : {false, true}) {
+        WindowedStringIndex index;
+        auto reader = index.Reader(true);
+        index.evict_on_c = true;
+        const std::string_view keys[] = {"a", "c"};
+        auto hits = match ? reader.In(2, keys) : reader.NotIn(2, keys);
+        EXPECT_EQ(hits.count(), match ? 2049 : 2047);
+        EXPECT_EQ(bool(hits[0]), match);
+        EXPECT_EQ(bool(hits[2048]), !match);
+        EXPECT_EQ(bool(hits[2049]), match);
+        EXPECT_EQ(index.reads, (std::vector<size_t>{0, 2, 0}));
+    }
+}
+
 TEST(SortedIndexArtifactTest, BlockedBoolClearsRareExclusions) {
-    constexpr size_t rows = 16384;
-    auto params = ScalarReaderBackends()
-                      .Get<bool>("SortedBool")
-                      .LoadParams({.row_count = rows});
-    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
-    params["sort_block_rows"] = "1024";
-    for (bool rare : {false, true}) {
-        std::vector<bool> values(rows, !rare);
-        std::fill_n(values.begin(), 1024, rare);
-        ScalarTestData<bool> data(std::move(values));
-        auto stream = std::make_shared<CountingSortedStream>(
-            std::make_shared<arrow::io::BufferReader>(
-                MakePackedArtifactBuffer(BuildRows(data, 7, params))));
-        auto reader = OpenSortedStream(stream, params, false, false)
-                          ->CreateReader(nullptr);
-        auto& pred = dynamic_cast<IScalarPredicateReader<bool>&>(*reader);
-        stream->bytes = 0;
-        auto result = pred.NotIn(1, &rare);
-        EXPECT_EQ(result.count(), rows - 1024);
-        EXPECT_FALSE(result[0]);
-        EXPECT_TRUE(result[1024]);
-        EXPECT_TRUE(result == pred.Range(rare, CompareOp::NotEqual));
-        EXPECT_EQ(stream->bytes.load(), 1024 * sizeof(IndexStructure<bool>));
+    for (size_t nulls : {0, 1024}) {
+        const size_t rows = 16384 + nulls;
+        auto params = ScalarReaderBackends()
+                          .Get<bool>("SortedBool")
+                          .LoadParams({.row_count = rows});
+        params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+        params["sort_block_rows"] = "1024";
+        for (bool rare : {false, true}) {
+            std::vector<bool> values(rows, !rare);
+            std::fill_n(values.begin(), 1024, rare);
+            ScalarTestData<bool> data(std::move(values));
+            // Uniform blocks can reconstruct validity even with an all-null tail.
+            for (size_t i = rows - nulls; i < rows; ++i) {
+                data.validity.reset(i);
+            }
+            auto stream = std::make_shared<CountingSortedStream>(
+                std::make_shared<arrow::io::BufferReader>(
+                    MakePackedArtifactBuffer(BuildRows(data, 7, params))));
+            auto reader = OpenSortedStream(stream, params, false, false)
+                              ->CreateReader(nullptr);
+            auto& pred = dynamic_cast<IScalarPredicateReader<bool>&>(*reader);
+            stream->bytes = 0;
+            auto result = pred.NotIn(1, &rare);
+            EXPECT_EQ(result.count(), rows - nulls - 1024);
+            EXPECT_EQ(bool(result[rows - 1]), nulls == 0);
+            EXPECT_FALSE(result[0]);
+            EXPECT_TRUE(result[1024]);
+            EXPECT_TRUE(result == pred.Range(rare, CompareOp::NotEqual));
+            EXPECT_EQ(stream->bytes.load(),
+                      1024 * sizeof(IndexStructure<bool>));
+        }
     }
 }
 

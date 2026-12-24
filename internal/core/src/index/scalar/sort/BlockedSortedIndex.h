@@ -507,13 +507,22 @@ class BlockedSortedReader final
     struct ReadCost {
         size_t bytes = 0;
         size_t batches = 0;
+
+        bool
+        Fits(ReadCost budget) const {
+            return bytes <= budget.bytes && batches <= budget.batches;
+        }
     };
+
+    enum class ForwardUse { Positive, Negative, Validity };
 
     // Model VisitRuns windows and the translator's consecutive misses.
     // IsNotNull pins mixed blocks individually. Cache state is advisory.
     template <typename Locations>
     ReadCost
-    MissingReads(const Locations& locations, bool validity_only) const {
+    MissingReads(const Locations& locations,
+                 bool validity_only,
+                 ReadCost limit = {SIZE_MAX, SIZE_MAX}) const {
         ReadCost cost;
         size_t window = 0, batch = 0, cells = 0, next = 0;
         for (const Block* block : locations) {
@@ -540,6 +549,9 @@ class BlockedSortedReader final
             }
             batch += block->bytes;
             cost.bytes += block->bytes;
+            if (!cost.Fits(limit)) {
+                break;
+            }
             ++cells;
             if (block->encrypted) {
                 cells = 0;
@@ -559,27 +571,43 @@ class BlockedSortedReader final
 
     bool
     ForwardFits(std::span<const Block* const> matches,
-                bool validity_only = false) const {
+                ForwardUse use = ForwardUse::Positive) const {
+        const bool validity_only = use == ForwardUse::Validity;
         if (validity_only && SharedValidity()) {
             return true;
         }
-        const auto forward = MissingReads(ForwardBlocks(), validity_only);
-        if (!forward.batches) {
+        // A posting-based NOT IN must fetch the mixed validity cells.
+        // A forward scan reads those same cells, often in fewer batches.
+        ReadCost fallback;
+        if (use == ForwardUse::Negative && !SharedValidity()) {
+            fallback = MissingReads(ForwardBlocks(), true);
+        }
+        const ReadCost speculative =
+            validity_only ? ReadCost{}
+                          : ReadCost{sort_format::kReadBatchBytes, 1};
+        // With no remaining key reads there is a hard upper bound. Stop
+        // as soon as the misses exceed both possible budgets.
+        const ReadCost limit =
+            matches.empty()
+                ? ReadCost{std::max(speculative.bytes, fallback.bytes),
+                           std::max(speculative.batches, fallback.batches)}
+                : ReadCost{SIZE_MAX, SIZE_MAX};
+        const auto forward =
+            MissingReads(ForwardBlocks(), validity_only, limit);
+        if (forward.Fits(speculative) || forward.Fits(fallback)) {
             return true;
         }
-        // Allow one bounded speculative read for a dense scan. A validity
-        // shortcut must also be cheaper than reading the missing postings.
-        if (!validity_only && forward.batches == 1 &&
-            forward.bytes <= sort_format::kReadBatchBytes) {
-            return true;
+        if (matches.empty()) {
+            return false;
         }
         const auto keys = MissingReads(matches, false);
-        return forward.batches <= keys.batches && forward.bytes <= keys.bytes;
+        return forward.Fits(
+            {keys.bytes + fallback.bytes, keys.batches + fallback.batches});
     }
 
     TargetBitmap
-    ScanForward(Intervals ranges, bool match) const {
-        TargetBitmap result(Count(), false);
+    ScanForward(Intervals ranges, bool match, TargetBitmap result = {}) const {
+        result.resize(Count(), false);
         TargetBitmap extra;
         auto scan_block = [&](size_t i, const Cell* cell) {
             if (!cell) {
@@ -613,29 +641,45 @@ class BlockedSortedReader final
         return result;
     }
 
-    bool
-    ScanRange(Intervals ranges,
-              const std::vector<const Block*>& matches) const {
-        const auto matched = ranges.front().second - ranges.front().first;
-        if constexpr (std::is_same_v<T, std::string_view>) {
-            if (sorted_reader_detail::StringScanPays(Count(), matched, 0)) {
-                return ForwardFits(matches);
-            }
-            // Counting posting rows visits every matching key block. None
-            // of those reads can still be saved by a subsequent scan.
-            if (!ForwardFits({})) {
-                return false;
-            }
-            size_t rows = 0;
-            VisitIntervals(
-                ranges, matches, [&](const auto& values, size_t lo, size_t hi) {
-                    rows += values.PostingRows(lo, hi);
-                });
-            return sorted_reader_detail::StringScanPays(Count(), matched, rows);
-        } else {
-            return sorted_reader_detail::NumericScanPays(Count(), matched, 1) &&
-                   ForwardFits(matches);
+    // The dictionary alone did not justify a scan. Price each slice
+    // while pinned, then either mark it immediately or stop opening
+    // windows and scan. A marked prefix cannot pay for a later scan.
+    TargetBitmap
+    SelectStringRange(Interval range,
+                      const std::vector<const Block*>& matches) const
+        requires std::is_same_v<T, std::string_view>
+    {
+        TargetBitmap result;
+        bool can_scan = true;
+        const bool complete =
+            VisitRunsWhile(matches, [&](size_t i, const Cell* cell) {
+                const auto& b = *matches[i];
+                const auto first = std::max(range.first, b.start);
+                const auto lo = first - b.start;
+                const auto hi = std::min(range.second - b.start, b.count);
+                const auto& values = *cell->values;
+                if (can_scan && sorted_reader_detail::StringScanPays(
+                                    Count(),
+                                    range.second - first,
+                                    values.PostingRows(lo, hi))) {
+                    // Do not credit the key blocks opened for this estimate.
+                    if (ForwardFits({})) {
+                        return false;
+                    }
+                    can_scan = false;
+                }
+                if (result.empty()) {
+                    result.resize(Count(), false);
+                }
+                values.MarkRange(result, lo, hi, true);
+                return true;
+            });
+        if (complete) {
+            return result;
         }
+        // All pins are released. One pass covers the entire interval,
+        // including any prefix already marked in the temporary bitmap.
+        return ScanForward(Intervals{&range, 1}, true, std::move(result));
     }
 
     // A full or near-full interval can use validity and the few excluded
@@ -652,7 +696,7 @@ class BlockedSortedReader final
             if (!match) {
                 return TargetBitmap(Count(), false);
             }
-            if (ForwardFits(matches, true)) {
+            if (ForwardFits(matches, ForwardUse::Validity)) {
                 return IsNotNull();
             }
         } else if constexpr (!std::is_same_v<T, std::string_view>) {
@@ -660,7 +704,7 @@ class BlockedSortedReader final
                 total - covered <=
                     static_cast<size_t>(Count()) /
                         sorted_reader_detail::kNumericScanDivisor &&
-                (!match || ForwardFits(matches, true))) {
+                (!match || ForwardFits(matches, ForwardUse::Validity))) {
                 detail::SortedRanges gaps;
                 detail::AppendSortedRange(gaps, 0, first);
                 detail::AppendSortedRange(gaps, end, total);
@@ -692,8 +736,21 @@ class BlockedSortedReader final
             if (auto result = TryComplement(range, true, matches)) {
                 return std::move(*result);
             }
-            if (!full && ScanRange(ranges, matches)) {
-                return ScanForward(ranges, true);
+            if (!full) {
+                const auto matched = range.second - range.first;
+                if constexpr (std::is_same_v<T, std::string_view>) {
+                    if (!sorted_reader_detail::StringScanPays(
+                            Count(), matched, 0)) {
+                        return SelectStringRange(range, matches);
+                    }
+                    if (ForwardFits(matches)) {
+                        return ScanForward(ranges, true);
+                    }
+                } else if (sorted_reader_detail::NumericScanPays(
+                               Count(), matched, 1) &&
+                           ForwardFits(matches)) {
+                    return ScanForward(ranges, true);
+                }
             }
         }
         TargetBitmap result(Count(), false);
@@ -750,9 +807,17 @@ class BlockedSortedReader final
     template <typename Locations, typename Visit>
     void
     VisitRuns(const Locations& locations, Visit visit) const {
+        VisitRunsWhile(locations, [&](size_t i, const Cell* cell) {
+            visit(i, cell);
+            return true;
+        });
+    }
+
+    template <typename Locations, typename Visit>
+    bool
+    VisitRunsWhile(const Locations& locations, Visit visit) const {
         if (locations.size() == 1 && locations.front()) {
-            visit(0, blocks_->Pin(locations.front()->id, ctx_).get());
-            return;
+            return visit(0, blocks_->Pin(locations.front()->id, ctx_).get());
         }
         std::vector<cachinglayer::uid_t> ids;
         for (size_t begin = 0; begin < locations.size();) {
@@ -774,17 +839,23 @@ class BlockedSortedReader final
                 auto pin =
                     ids.empty() ? nullptr : blocks_->Pin(ids.front(), ctx_);
                 for (; begin < end; ++begin) {
-                    visit(begin, locations[begin] ? pin.get() : nullptr);
+                    if (!visit(begin, locations[begin] ? pin.get() : nullptr)) {
+                        return false;
+                    }
                 }
             } else {
                 auto pins = cachinglayer::SemiInlineGet(
                     blocks_->slot->PinCells(ctx_, ids));
                 for (; begin < end; ++begin) {
                     const auto* b = locations[begin];
-                    visit(begin, b ? pins->get_ith_cell(b->id) : nullptr);
+                    if (!visit(begin,
+                               b ? pins->get_ith_cell(b->id) : nullptr)) {
+                        return false;
+                    }
                 }
             }
         }
+        return true;
     }
 
     TargetBitmap
@@ -837,9 +908,9 @@ class BlockedSortedReader final
             if (count == 0) {
                 return IsNotNull();
             }
-            if (SharedValidity() &&
-                !sorted_reader_detail::NumericScanPays(Count(), count, 1)) {
-                TargetBitmap result(Count(), true);
+            if (!sorted_reader_detail::NumericScanPays(Count(), count, 1) &&
+                ForwardFits({}, ForwardUse::Validity)) {
+                auto result = IsNotNull();
                 const Intervals ranges{&excluded, 1};
                 MarkIntervals(result, ranges, MatchingBlocks(ranges), false);
                 return result;
@@ -897,6 +968,7 @@ class BlockedSortedReader final
             return match ? TargetBitmap(Count(), false) : IsNotNull();
         }
         std::vector<const Block*> candidates;
+        size_t candidate_bytes = 0;
         for (const auto& b : blocks_->keys) {
             if (b.bounds) {
                 auto it = std::lower_bound(
@@ -906,6 +978,7 @@ class BlockedSortedReader final
                 }
             }
             candidates.push_back(&b);
+            candidate_bytes += b.bytes;
         }
         // A key cell may be evicted as soon as VisitRuns releases it.
         // Mark sparse runs while pinned and defer only dense runs that can
@@ -914,6 +987,7 @@ class BlockedSortedReader final
         detail::SortedRanges scans;
         // Coverage is independent of the choice of postings or scans.
         size_t covered = 0;
+        const auto use = match ? ForwardUse::Positive : ForwardUse::Negative;
         std::optional<bool> can_scan;
         VisitRuns(candidates, [&](size_t i, const Cell* cell) {
             const auto& b = *candidates[i];
@@ -936,7 +1010,7 @@ class BlockedSortedReader final
                 if (can_scan.value_or(true) &&
                     ScanPays(values, first, end, scans.size())) {
                     if (!can_scan.has_value()) {
-                        can_scan = ForwardFits({});
+                        can_scan = ForwardFits({}, use);
                     }
                     if (*can_scan) {
                         scans.emplace_back(b.start + first, b.start + end);
@@ -958,6 +1032,19 @@ class BlockedSortedReader final
         if (scans.size() == 1 && sparse.empty()) {
             if (auto result = TryComplement(scans.front(), match, {})) {
                 return std::move(*result);
+            }
+        }
+        // Pinning later key windows can evict an initially hot row map.
+        // Only deferred intervals would have to be read again on fallback.
+        if (!scans.empty() && candidates.size() > 1 &&
+            candidate_bytes > blocks_->pin_budget) {
+            const auto deferred = MatchingBlocks(scans);
+            if (!ForwardFits(deferred, use)) {
+                if (sparse.empty()) {
+                    sparse.resize(Count(), false);
+                }
+                MarkIntervals(sparse, scans, deferred, true);
+                scans.clear();
             }
         }
         if (scans.empty() && !match && !sparse.empty() &&

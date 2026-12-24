@@ -137,8 +137,9 @@ avoids the corresponding read.
 
 For single-valued fields, membership sorts and deduplicates query keys
 once. Boolean membership checks for the two possible values directly.
-When a single boolean is excluded and all rows are valid, the reader
-can clear a sparse excluded run directly. For long strings without
+For a sparse boolean exclusion the reader can clear postings directly
+when validity requires no cold reads. This includes a mixture of all-null
+and all-valid blocks as well as resident mixed blocks. For long strings without
 directory bounds, the first and last keys in each pinned dictionary
 bound the query subrange.
 
@@ -159,16 +160,26 @@ deferred. The reader combines the scan and posting bitmaps and excludes
 nulls from negative results. Both the cost estimate and scan skip
 all-null forward blocks, preserving original row offsets.
 
-Before reading string postings to estimate a range, the reader checks
-whether the forward scan fits the I/O budget. It estimates missing bytes
-and read batches on both paths, accounting for gaps, pin windows, mapped
-block limits and encrypted cells. A dense scan may add one batch of up
-to 8 MiB. Larger or fragmented scans must fit both the missing byte and
-batch counts of the postings they would avoid. Membership visits its
-candidate keys, and a string range that needs posting counts must
-also visit every matching key block. Neither can charge those reads
-against a later forward scan. Cache residency can change after this
-estimate.
+If the dictionary size alone does not justify a string range scan, the
+reader counts postings while each matching key block is pinned. It marks
+sparse slices immediately. If an unmarked slice and the remaining keys
+justify a scan, the reader stops opening key windows, releases its pins
+and scans the entire interval. Rejecting the scan needs no second walk
+over the keys.
+
+The reader compares missing bytes and read batches, accounting for gaps,
+pin windows, mapped block limits and encrypted cells. A dense scan may
+add one batch of up to 8 MiB. Otherwise it must fit both costs of the
+posting path. Reads already spent on string estimation or membership
+cannot offset a later scan. For negative membership the posting path also
+needs each missing mixed validity cell. A scan may fetch those same
+cells in contiguous batches. When there are no outstanding key reads,
+the estimator can stop once the missing data exceeds both budgets.
+
+After multiple key windows, the reader checks residency again before
+executing deferred membership scans. If later pins evicted the row map,
+the fallback reopens only the blocks for deferred intervals and merges
+those hits with the sparse bitmap. Residency can still change during I/O.
 
 A full interval can use validity directly. For near-total numeric
 coverage, the reader can clear the excluded rows if their key blocks
