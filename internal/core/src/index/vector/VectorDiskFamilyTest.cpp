@@ -168,7 +168,7 @@ class SerializationTestSink final : public storage::FileSink {
             throw std::runtime_error("sink write failed");
         }
         ++entries;
-        EXPECT_EQ(name, "metadata");
+        EXPECT_EQ(name, "MRL_META");
         EXPECT_EQ(std::string(static_cast<const char*>(data), size), "payload");
     }
     void
@@ -895,7 +895,7 @@ TEST(VectorDiskFamilyTest, SerializationRequiresMemoryOrFileOutput) {
                 if (outputs & 4) {
                     auto bytes = std::shared_ptr<uint8_t[]>(new uint8_t[7]);
                     std::copy_n("payload", 7, bytes.get());
-                    entries.Append("metadata", std::move(bytes), 7);
+                    entries.Append("MRL_META", std::move(bytes), 7);
                 }
                 for (bool memory : {false, true}) {
                     if ((outputs & (memory ? 1 : 2)) == 0) {
@@ -911,10 +911,10 @@ TEST(VectorDiskFamilyTest, SerializationRequiresMemoryOrFileOutput) {
             });
         VectorDiskArtifact artifact(std::move(engine), manager);
         SerializationTestSink sink;
-        if (outputs == 0) {
+        if ((outputs & 3) == 0) {
             try {
                 artifact.Serialize(sink);
-                FAIL() << "empty output was accepted";
+                FAIL() << "empty or metadata-only output was accepted";
             } catch (const SegcoreError& error) {
                 EXPECT_NE(std::string(error.what()).find("no completed output"),
                           std::string::npos);
@@ -928,7 +928,7 @@ TEST(VectorDiskFamilyTest, SerializationRequiresMemoryOrFileOutput) {
         }
         EXPECT_EQ(calls, 1);
         EXPECT_TRUE(manager->TakeOutput().empty());
-        if (outputs == 1 || outputs == 4 || outputs == 5) {
+        if (outputs == 1 || outputs == 5) {
             SerializationTestSink failed;
             failed.fail_write = true;
             EXPECT_THROW(artifact.Serialize(failed), std::runtime_error);
@@ -940,6 +940,39 @@ TEST(VectorDiskFamilyTest, SerializationRequiresMemoryOrFileOutput) {
             EXPECT_EQ(calls, 3);
         }
     }
+}
+
+TEST(VectorDiskFamilyTest, SerializationRejectsUnsupportedSidecar) {
+    auto owner = storage::LocalDirectory::CreateOwned(
+        "/tmp", "vector_serialize_sidecar_XXXXXX", "sidecar validation test");
+    auto manager = std::make_shared<VectorDiskBuildFileManager>(owner);
+    auto engine = std::make_unique<KnowhereEngine>(
+        DataType::VECTOR_FLOAT,
+        DataType::NONE,
+        knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+        "L2",
+        knowhere::Version::GetCurrentVersion().VersionNumber());
+    engine->native_index = knowhere::Index<SerializationTestNode>::Create(
+        [&](knowhere::BinarySet& entries) {
+            auto bytes = std::shared_ptr<uint8_t[]>(new uint8_t[7]);
+            std::copy_n("payload", 7, bytes.get());
+            entries.Append("metadata", std::move(bytes), 7);
+            auto stream = manager->OpenOutputStream(owner->Path() + "/memory",
+                                                    {.use_memory = true});
+            stream->Write("payload", 7);
+            stream->Close();
+            return knowhere::Status::success;
+        });
+    VectorDiskArtifact artifact(std::move(engine), manager);
+    SerializationTestSink sink;
+    try {
+        artifact.Serialize(sink);
+        FAIL() << "unsupported sidecar was accepted";
+    } catch (const SegcoreError& error) {
+        EXPECT_NE(std::string(error.what()).find("unsupported sidecar"),
+                  std::string::npos);
+    }
+    EXPECT_EQ(sink.buffers + sink.files + sink.entries, 0);
 }
 
 TEST(VectorDiskCacheTest, ColdMetadataAndCancelledCountDoNotOpenEngine) {
