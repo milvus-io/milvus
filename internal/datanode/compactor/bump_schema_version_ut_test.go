@@ -117,9 +117,9 @@ type fixtureSpec struct {
 	ttlProperty      string
 	deletedPKs       map[any]uint64 // pk -> delete ts, written as a real V3 deltalog
 	commitTs         uint64
-	fillTextAnalyzer bool  // decorate the base text field with multi_analyzer_params (by_field=lang)
-	textLOBFieldID   int64 // >0: write this source TEXT field through the LOB-aware writer
-	legacyNamespace  bool  // write the source under localStorage.path/files instead of the canonical root
+	fillTextAnalyzer bool    // decorate the base text field with multi_analyzer_params (by_field=lang)
+	textLOBFieldIDs  []int64 // source TEXT fields for the LOB-aware writer
+	legacyNamespace  bool    // write the source under localStorage.path/files instead of the canonical root
 }
 
 type fixtureOpt func(*fixtureSpec)
@@ -166,8 +166,8 @@ func withDeletedPKs(pks map[any]uint64) fixtureOpt {
 
 func withCommitTs(ts uint64) fixtureOpt { return func(s *fixtureSpec) { s.commitTs = ts } }
 
-func withTextLOBSource(fieldID int64) fixtureOpt {
-	return func(s *fixtureSpec) { s.textLOBFieldID = fieldID }
+func withTextLOBSource(fieldIDs ...int64) fixtureOpt {
+	return func(s *fixtureSpec) { s.textLOBFieldIDs = fieldIDs }
 }
 
 func withLegacySourceNamespace() fixtureOpt {
@@ -287,17 +287,19 @@ func buildBumpFixture(t *testing.T, opts ...fixtureOpt) *bumpFixture {
 		storage.WithStorageConfig(sourceStorageConfig),
 		storage.WithVersion(storage.StorageV3),
 	}
-	if spec.textLOBFieldID > 0 {
-		lobBasePath := path.Join(
-			storage.SegmentPartitionBasePath(sourceStorageConfig.GetRootPath(), CollectionID, PartitionID),
-			"lobs", strconv.FormatInt(spec.textLOBFieldID, 10))
-		fixtureWriterOpts = append(fixtureWriterOpts, storage.WithTextColumnConfigs([]packed.TextColumnConfig{{
-			FieldID:             spec.textLOBFieldID,
-			LobBasePath:         lobBasePath,
-			InlineThreshold:     params.TextInlineThreshold,
-			MaxLobFileBytes:     params.TextMaxLobFileBytes,
-			FlushThresholdBytes: params.TextFlushThresholdBytes,
-		}}))
+	if len(spec.textLOBFieldIDs) > 0 {
+		base := storage.SegmentPartitionBasePath(sourceStorageConfig.GetRootPath(), CollectionID, PartitionID)
+		var configs []packed.TextColumnConfig
+		for _, id := range spec.textLOBFieldIDs {
+			configs = append(configs, packed.TextColumnConfig{
+				FieldID:             id,
+				LobBasePath:         path.Join(base, "lobs", strconv.FormatInt(id, 10)),
+				InlineThreshold:     params.TextInlineThreshold,
+				MaxLobFileBytes:     params.TextMaxLobFileBytes,
+				FlushThresholdBytes: params.TextFlushThresholdBytes,
+			})
+		}
+		fixtureWriterOpts = append(fixtureWriterOpts, storage.WithTextColumnConfigs(configs))
 	}
 	writer, err := NewMultiSegmentWriter(context.Background(), binlogIO, compAlloc,
 		64*1024*1024, sourceSchema, params, int64(spec.rows)+1000, PartitionID, CollectionID,
@@ -2308,6 +2310,7 @@ func TestBumpUTFullRewriteTextLOBRewritesAcrossPartitionNamespaces(t *testing.T)
 }
 
 func mustManifestLobFiles(t *testing.T, fix *bumpFixture, manifest string) []packed.LobFileInfo {
+	t.Helper()
 	lobFiles, err := packed.GetManifestLobFiles(manifest, fix.cfg)
 	require.NoError(t, err)
 	return lobFiles

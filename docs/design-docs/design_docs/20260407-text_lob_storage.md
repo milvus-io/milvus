@@ -313,25 +313,27 @@ The query and expression layers above `GetText` are unchanged.
 
 ### Compaction
 
-Compaction decides upfront by scanning the reference binlogs of the source
-segments to collect per-`file_id` reference counts:
+Mix compaction chooses a strategy per TEXT field for any number of outputs.
+If any source and the output have different [partition bases](../../agent_guides/storage/path_contract.md#local-upgrade-compatibility),
+Mix decodes all TEXT fields at the source and rewrites them under the output
+base. Otherwise, Mix computes each field's hole ratio from the source manifests.
 
 ```
-total_refs = Σ ref_count over all (segment, file)
-total_rows = Σ row_count over all distinct file_ids   (from Vortex file metadata)
+total_refs = Σ ValidRows across source manifests
+total_rows = Σ TotalRows over distinct LOB file paths
 hole_ratio = 1 - total_refs / total_rows
 ```
 
-- **REUSE_ALL** (`hole_ratio < threshold`, default 0.3): the TEXT column
-  in the output is built by **byte-copying** the encoded reference rows
-  from each source binlog. `file_id` and `row_offset` are unchanged. LOB
-  Vortex files are not touched. This is the common
-  case and is essentially free.
-- **REWRITE_ALL** (`hole_ratio ≥ threshold`): for each live row, the
-  compactor reads the original text (inline or via LOB) and feeds it
-  through `loon_segment_writer_*` again. The output gets brand-new LOB
-  files with dense `row_offset`s starting from 0. Old LOB files that
-  lose all references are reclaimed by GC.
+- **REUSE_ALL** applies when `total_rows` is zero or the hole ratio is below
+  the threshold (default 0.3). Mix copies encoded references unchanged.
+  After each successful write, it counts external references by file for
+  the segment that received those rows. Each output manifest records only
+  the files it references, with its own `ValidRows` and the original
+  `TotalRows`. Several outputs can share one immutable file.
+- **REWRITE_ALL** applies when the hole ratio reaches or exceeds the
+  threshold. Mix reads the surviving values and writes new LOB files
+  through `loon_segment_writer_*`. GC can reclaim files that lose all
+  references.
 
 Some compaction kinds bypass the hole-ratio decision and force a fixed
 strategy because their data movement is predetermined:
@@ -339,15 +341,12 @@ strategy because their data movement is predetermined:
 - **Clustering compaction** (including `ClusteringPartitionKeySortCompaction`):
   always REWRITE_ALL — data is repartitioned across the output segments,
   so LOB references cannot be reused as-is.
-- **Mix compaction with split (1 → N)**: always REWRITE_ALL — rows are
-  redistributed across multiple output segments.
 - **Sort compaction** (including `PartitionKeySortCompaction`): always
   REUSE_ALL — only row order changes, the underlying byte content of
   each row is unchanged, so reference rows can be byte-copied into the
   output.
 - **L0 delete compaction**: always SKIP — only applies delete logs to
   segments; LOB references in the source segments are unchanged.
-- **Non-split mix compaction**: uses the hole-ratio decision above.
 
 ### Garbage collection
 
