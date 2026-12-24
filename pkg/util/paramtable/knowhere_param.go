@@ -208,6 +208,12 @@ func (p *knowhereConfig) UpdateIndexParams(indexType string, stage string, index
 	defaultParams := p.getIndexParamReadOnly(indexType, stage)
 
 	for key, val := range defaultParams {
+		// MRL keys are immutable logical-index properties resolved at index
+		// creation and persisted in index metadata; injecting them only at
+		// build dispatch would cause build/load mismatches on QueryNode.
+		if key == common.MRLDimKey || key == common.WithMRLRefineKey {
+			continue
+		}
 		if GetKeyFromSlice(indexParams, key) == "" {
 			indexParams = append(indexParams,
 				&commonpb.KeyValuePair{
@@ -222,6 +228,9 @@ func (p *knowhereConfig) UpdateIndexParams(indexType string, stage string, index
 		overrideIndexParams := p.getIndexParamReadOnly(overrideIndexType, stage)
 		mlog.Info(context.TODO(), "override index params", mlog.String("overrideIndexType", overrideIndexType), mlog.Any("overrideIndexParams", overrideIndexParams))
 		for key, val := range overrideIndexParams {
+			if key == common.MRLDimKey || key == common.WithMRLRefineKey {
+				continue
+			}
 			indexParams = append(indexParams,
 				&commonpb.KeyValuePair{
 					Key:   key,
