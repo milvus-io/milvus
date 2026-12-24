@@ -170,15 +170,19 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequest() {
 
 	// Add a segment to meta
 	segmentID := int64(101)
+	clusterLogs := []*datapb.FieldBinlog{{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 777, EntriesNum: 1000}}}}
 	err := s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
 		SegmentInfo: &datapb.SegmentInfo{
-			ID:            segmentID,
-			CollectionID:  1,
-			PartitionID:   10,
-			InsertChannel: "ch-1",
-			Level:         datapb.SegmentLevel_L1,
-			State:         commonpb.SegmentState_Flushed,
-			NumOfRows:     1000,
+			ID:                     segmentID,
+			CollectionID:           1,
+			PartitionID:            10,
+			InsertChannel:          "ch-1",
+			Level:                  datapb.SegmentLevel_L2,
+			ClusterGroupId:         2,
+			ClusterSnapshotVersion: 3,
+			VectorClusterLogs:      clusterLogs,
+			State:                  commonpb.SegmentState_Flushed,
+			NumOfRows:              1000,
 			Binlogs: []*datapb.FieldBinlog{
 				{
 					FieldID: 101,
@@ -207,6 +211,9 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequest() {
 	s.Equal(segmentID, plan.GetSegmentBinlogs()[0].GetSegmentID())
 	s.Equal(int64(1), plan.GetSegmentBinlogs()[0].GetCollectionID())
 	s.Equal(int64(10), plan.GetSegmentBinlogs()[0].GetPartitionID())
+	s.EqualValues(2, plan.GetSegmentBinlogs()[0].GetClusterGroupId())
+	s.EqualValues(3, plan.GetSegmentBinlogs()[0].GetClusterSnapshotVersion())
+	s.Len(plan.GetSegmentBinlogs()[0].GetVectorClusterLogs(), 1)
 	s.Require().NotNil(plan.GetSchema())
 	s.Equal(task.GetTaskProto().GetSchema().GetVersion(), plan.GetSchema().GetVersion())
 	s.Equal(int32(3), plan.GetCurrentScalarIndexVersion())

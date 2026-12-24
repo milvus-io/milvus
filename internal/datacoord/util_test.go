@@ -60,6 +60,7 @@ func (suite *UtilSuite) TestCompactionMergeInfoEnums() {
 		datapb.CompactionType_RestoreLevel0DeleteCompaction:        commonpb.CompactionType_CompactionTypeLevel0Delete,
 		datapb.CompactionType_Level0DeleteCompaction:               commonpb.CompactionType_CompactionTypeLevel0Delete,
 		datapb.CompactionType_ClusteringCompaction:                 commonpb.CompactionType_CompactionTypeClustering,
+		datapb.CompactionType_ClusterShuffleCompaction:             commonpb.CompactionType_CompactionTypeClustering,
 		datapb.CompactionType_SortCompaction:                       commonpb.CompactionType_CompactionTypeSort,
 		datapb.CompactionType_PartitionKeySortCompaction:           commonpb.CompactionType_CompactionTypePartitionKeySort,
 		datapb.CompactionType_ClusteringPartitionKeySortCompaction: commonpb.CompactionType_CompactionTypeClusteringPartitionKeySort,

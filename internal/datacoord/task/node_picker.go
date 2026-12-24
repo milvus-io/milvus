@@ -116,7 +116,8 @@ type demand struct {
 	// memoryShare bounds the memory on each node to this fraction of the
 	// node's machine memory; 0 leaves the estimate as it is (see
 	// NodeMemoryBounded).
-	memoryShare float64
+	memoryShare  float64
+	strictMemory bool
 }
 
 // on is the resource the task takes on n: its estimate, with memory bounded
@@ -133,12 +134,26 @@ func (d demand) on(n *resourceNode) taskcommon.Resource {
 // memoryShare caps the estimate at that share of the worker's machine memory
 // (see NodeMemoryBounded).
 func (p *nodePicker) PickBounded(taskSlot int64, req taskcommon.Resource, memoryShare float64) (int64, taskcommon.Resource) {
-	return p.pick(demand{slot: taskSlot, resource: req, memoryShare: memoryShare})
+	return p.PickBoundedStrict(taskSlot, req, memoryShare, false)
+}
+
+// PickBoundedStrict behaves like PickBounded, except when strictMemory is true
+// and resource-reporting workers are present, it refuses to overcommit an idle
+// worker whose available memory is below the bounded demand.
+func (p *nodePicker) PickBoundedStrict(taskSlot int64, req taskcommon.Resource, memoryShare float64, strictMemory bool) (int64, taskcommon.Resource) {
+	return p.pick(demand{slot: taskSlot, resource: req, memoryShare: memoryShare, strictMemory: strictMemory})
+}
+
+func (p *nodePicker) hasResourceNodes() bool {
+	return len(p.nodes) > 0
 }
 
 func (p *nodePicker) pick(d demand) (int64, taskcommon.Resource) {
 	if nodeID, resource := p.pickByResource(d); nodeID != NullNodeID {
 		return nodeID, resource
+	}
+	if d.strictMemory && len(p.nodes) > 0 {
+		return NullNodeID, taskcommon.Resource{}
 	}
 	if nodeID := pickNodeFromHeap(p.heap, d.slot); nodeID != NullNodeID {
 		return nodeID, d.resource

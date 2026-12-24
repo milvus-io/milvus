@@ -148,23 +148,27 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 	segments, groups := metadata.SelectSegmentsWithUnpublishedGroups(ctx, view.GetCollectionId())
 	importFences := make(map[int64]uint64)
 	retiredImports := make(map[int64]bool)
+	unpublished := make(map[int64]bool)
 	for _, group := range groups {
-		if !group.AwaitCommitFence ||
-			(group.Source != model.SegmentChangeSourceImportJob && group.Source != model.SegmentChangeSourceCDCReplicated) {
-			continue
-		}
-		if group.State == model.SegmentChangeStateFailed || group.State == model.SegmentChangeStateAborted {
+		if group.AwaitCommitFence &&
+			(group.Source == model.SegmentChangeSourceImportJob || group.Source == model.SegmentChangeSourceCDCReplicated) {
+			if group.State == model.SegmentChangeStateFailed || group.State == model.SegmentChangeStateAborted {
+				for _, id := range group.NewSegmentIDs {
+					retiredImports[id] = true
+				}
+				continue
+			}
+			start := group.CommitTS
+			if start == 0 {
+				start = previousW[group.VChannel]
+			}
 			for _, id := range group.NewSegmentIDs {
-				retiredImports[id] = true
+				importFences[id] = start
 			}
 			continue
 		}
-		start := group.CommitTS
-		if start == 0 {
-			start = previousW[group.VChannel]
-		}
-		for _, id := range group.NewSegmentIDs {
-			importFences[id] = start
+		for _, id := range group.UnpublishedSegmentIDs() {
+			unpublished[id] = true
 		}
 	}
 	for _, segment := range segments {
@@ -182,10 +186,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 			pin(segment.GetInsertChannel(), start)
 			continue
 		}
-		if segment.GetIsImporting() {
-			// ImportJob owns the constraint until commit installs the exact
-			// Segment cursor and clears IsImporting. Failed-job leftovers cannot
-			// become visible; they must not block other commits either.
+		if segment.GetIsImporting() || unpublished[segment.GetID()] {
 			continue
 		}
 		start := meta.SegmentTransformStart(segment)

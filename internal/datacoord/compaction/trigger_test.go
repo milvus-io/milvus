@@ -3951,3 +3951,46 @@ func TestHasTooManyDeletions(t *testing.T) {
 		})
 	}
 }
+
+func TestCompactionTriggerGetCandidatesSeparatesL1AndL2ClusterGroups(t *testing.T) {
+	paramtable.Init()
+	catalog := mocks.NewGenericCatalog(t)
+	metaStore := metacache.NewMetaStore(catalog)
+	m := &meta.Meta{
+		Segments: meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{
+			1: meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 1, CollectionID: 50, PartitionID: 60, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsSorted: true, NumOfRows: 100,
+			}),
+			2: meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 2, CollectionID: 50, PartitionID: 60, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+				ClusterGroupId: 201, ClusterSnapshotVersion: 2,
+			}),
+			3: meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 3, CollectionID: 50, PartitionID: 60, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+				ClusterGroupId: 201, ClusterSnapshotVersion: 3,
+			}),
+			4: meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 4, CollectionID: 50, PartitionID: 60, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsSorted: true, NumOfRows: 100,
+				ClusterGroupId: 202, ClusterSnapshotVersion: 3,
+			}),
+		}),
+		MetaStore: metaStore,
+	}
+	tr := &compactionTrigger{meta: m}
+	buckets, err := tr.getCandidates(NewCompactionSignal().WithCollectionID(50).WithPartitionID(60).WithChannel("ch-1").WithIsForce(true))
+	require.NoError(t, err)
+	require.Len(t, buckets, 3, "must separate L1, L2 group 201, and L2 group 202 without sub-splitting group 201 by snapshot version")
+
+	countsByGroupKey := make(map[policy.MixGroupKey]int, len(buckets))
+	for _, b := range buckets {
+		require.NotEmpty(t, b.Segments)
+		countsByGroupKey[policy.SegmentMixGroup(b.Segments[0])] = len(b.Segments)
+	}
+	require.Equal(t, 1, countsByGroupKey[policy.SegmentMixGroup(m.Segments.GetSegment(1))])
+	require.Equal(t, 2, countsByGroupKey[policy.SegmentMixGroup(m.Segments.GetSegment(2))])
+	require.Equal(t, 1, countsByGroupKey[policy.SegmentMixGroup(m.Segments.GetSegment(4))])
+}
