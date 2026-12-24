@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -40,6 +41,14 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 
 	rows := &splitWriteRows{}
 	routeRetry := newSplitRouteRetry(it.routeUpdateTS)
+	var committedResps types.AppendResponses
+	projectPartialCommitErr := func(err error, msg string) error {
+		if len(committedResps.Responses) > 0 && !it.idempotencyEnabled && triggersAutomaticClientReplay(err) {
+			mlog.Warn(ctx, msg, mlog.FieldCollectionID(collID), mlog.Err(err))
+			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, msg)
+		}
+		return err
+	}
 	for {
 		channelNames = it.writeRoute.ChannelNames(channelNames)
 		mlog.Debug(ctx, "send insert request to virtual channels",
@@ -57,6 +66,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 		msgs, err := packInsertOrUpsertMessages(ctx, it.GetMetaCache(), channelNames, it.insertMsg, it.result.GetIDs(), it.partitionKeys, it.schema, it.schemaVersion, ez, nil, message.IdempotencyKey(it.idempotencyKey), nil, 0, message.MessageTypeInsert, it.writeRoute, rows)
 		if err != nil {
 			mlog.Warn(ctx, "failed to pack Insert WAL messages", mlog.Err(err))
+			err = projectPartialCommitErr(err, "insert repack failed after partial shard commit")
 			it.result.Status = merr.Status(err)
 			return err
 		}
@@ -70,28 +80,43 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 			if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
 				appendErr = merr.ErrCollectionSchemaMismatch
 			}
+			appendErr = projectPartialCommitErr(appendErr, "insert failed after partial shard commit during split retry")
 			it.result.Status = merr.Status(appendErr)
 			return nil
 		}
 		if len(refused) > 0 {
+			for i, msg := range msgs {
+				if !refused[msg.VChannel()] && resp.Responses[i].Error == nil {
+					committedResps.Responses = append(committedResps.Responses, resp.Responses[i])
+				}
+			}
 			info, err := routeRetry.refresh(ctx, it.GetMetaCache(), collID)
 			if err != nil {
+				err = projectPartialCommitErr(err, "insert split route refresh failed after partial shard commit")
 				it.result.Status = merr.Status(err)
 				return err
 			}
 			it.writeRoute = info.WriteRoute
 			it.routeUpdateTS = info.UpdateTimestamp
 			channelNames = info.VChannels
-			it.result.Timestamp = max(it.result.Timestamp, resp.MaxTimeTick())
 			rows.retry(refused)
+			if err := it.restabilizePendingAutoIDForSplitRetry(channelNames, rows.pendingOffsets()); err != nil {
+				mlog.Warn(ctx, "failed to restabilize idempotent autoID assignment after split refresh",
+					mlog.FieldCollectionID(collID), mlog.Err(err))
+				err = projectPartialCommitErr(err, "insert idempotent autoID restabilization failed after partial shard commit")
+				it.result.Status = merr.Status(err)
+				return err
+			}
 			continue
 		}
-		// Update result.Timestamp for session consistency.
-		it.result.Timestamp = max(it.result.Timestamp, resp.MaxTimeTick())
+		committedResps.Responses = append(committedResps.Responses, resp.Responses...)
+		// Overwrite PreExecute's placeholder EndTs with the max WAL TimeTick across
+		// all committed shards (preserving deduplicated idempotent retry timestamps).
+		it.result.Timestamp = committedResps.MaxTimeTick()
 
 		if it.idempotencyEnabled {
-			warnOnPartialIdempotentDuplicate(ctx, it.idempotencyKey, resp)
-			if err := mergeDuplicateInsertResults(it.result, resp); err != nil {
+			warnOnPartialIdempotentDuplicate(ctx, it.idempotencyKey, committedResps)
+			if err := mergeDuplicateInsertResults(it.result, committedResps); err != nil {
 				// The append itself already committed (or deduplicated) durably; the
 				// only reachable cause of a merge failure is an EXPLICIT idempotency
 				// key reused with a payload of a DIFFERENT SHAPE (row count / PK

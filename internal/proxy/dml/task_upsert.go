@@ -54,6 +54,7 @@ import (
 
 type UpsertTask struct {
 	splitRows      *splitWriteRows
+	routeRetry     *splitRouteRetry
 	writeRoute     *routing.WriteRoute
 	readShardEpoch uint64
 	routeUpdateTS  uint64

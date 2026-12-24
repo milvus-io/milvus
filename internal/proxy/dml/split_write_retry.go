@@ -20,6 +20,8 @@ import (
 	"context"
 	"slices"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -88,8 +90,27 @@ func (r *splitWriteRows) retryOffsets(offsets ...[]int) {
 	r.messages = nil
 }
 
+func (r *splitWriteRows) pendingOffsets() []int {
+	if r == nil || len(r.pending) == 0 {
+		return nil
+	}
+	offsets := make([]int, 0, len(r.pending))
+	for row := range r.pending {
+		offsets = append(offsets, row)
+	}
+	slices.Sort(offsets)
+	return offsets
+}
+
 func isSplitRefusal(err error) bool {
 	return metacache.IsSplitRefusalError(err)
+}
+
+// triggersAutomaticClientReplay reports whether returning err to a client SDK
+// can trigger an automatic whole-request replay (either via Status.Retriable or
+// via SDK schema-cache invalidation retry on ErrCollectionSchemaMismatch).
+func triggersAutomaticClientReplay(err error) bool {
+	return merr.IsRetryableErr(err) || errors.Is(err, merr.ErrCollectionSchemaMismatch)
 }
 
 func resolveWriteSchemaWithSplitRefresh(ctx context.Context, cache Cache, dbName string, collID int64, colInfo *collectionInfo) (*collectionInfo, *schemaInfo, error) {
@@ -139,15 +160,15 @@ func splitRejections(msgs []message.MutableMessage, resp types.AppendResponses) 
 	if otherError != nil {
 		return nil, otherError
 	}
-	if casError != nil {
-		return nil, casError
-	}
 	if len(refused) > 0 {
 		for i, reply := range resp.Responses {
 			if reply.Error == nil && refused[msgs[i].VChannel()] {
 				return nil, merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "contradictory append results for vchannel %s", msgs[i].VChannel())
 			}
 		}
+	}
+	if casError != nil {
+		return refused, casError
 	}
 	return refused, nil
 }
