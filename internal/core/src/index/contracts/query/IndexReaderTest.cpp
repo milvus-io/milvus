@@ -23,6 +23,7 @@
 #include <string_view>
 #include <utility>
 
+#include "index/contracts/query/IConditionTreeReader.h"
 #include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/INullReader.h"
@@ -50,6 +51,8 @@ ExpectInterfacesMatchCaps(const IIndexReaderBase& reader) {
     EXPECT_EQ(Implements<IPatternMatchReader>(reader), caps.pattern_match);
     EXPECT_EQ(Implements<ITextMatchReader>(reader), caps.text_match);
     EXPECT_EQ(Implements<INgramReader>(reader), caps.ngram_candidates);
+    EXPECT_EQ(Implements<IConditionTreeReader>(reader),
+              caps.condition_tree_candidates);
     EXPECT_EQ(Implements<ISpatialReader>(reader), caps.spatial);
     EXPECT_EQ(Implements<IScalarValueReader<T>>(reader), caps.value_lookup);
     EXPECT_EQ(Implements<IJsonIndexReader>(reader), caps.json_paths);
@@ -76,6 +79,7 @@ ObserveReaderMetadata(const ReaderBackend& backend,
                              &ReaderCaps::pattern_match,
                              &ReaderCaps::text_match,
                              &ReaderCaps::ngram_candidates,
+                             &ReaderCaps::condition_tree_candidates,
                              &ReaderCaps::spatial,
                              &ReaderCaps::nested,
                              &ReaderCaps::value_lookup,

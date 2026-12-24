@@ -735,6 +735,28 @@ func EstimateFieldSize(segment *meta.SegmentInfo, schema *schemapb.CollectionSch
 	return segmentSize
 }
 
+// EstimateFieldPayloadSize returns value bytes for models that account for
+// validity separately. Older segments use the usual field-size estimate.
+func EstimateFieldPayloadSize(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, fieldID int64) int64 {
+	if size, ok := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[fieldID]; ok {
+		return int64(min(size.PayloadBytes, uint64(math.MaxInt64)))
+	}
+	return EstimateFieldSize(segment, schema, fieldID)
+}
+
+// EstimateFMIndexPayloadSize returns payload bytes and whether the estimate can be cached.
+func EstimateFMIndexPayloadSize(segment *meta.SegmentInfo, coll *meta.CollectionInfo, fieldID int64) (int64, bool) {
+	if size, ok := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[fieldID]; ok {
+		return int64(min(size.PayloadBytes, uint64(math.MaxInt64))), true
+	}
+	if coll != nil && coll.Schema != nil {
+		payload := EstimateFieldSize(segment, coll.Schema, fieldID)
+		return payload, payload > 0
+	}
+	// Until the schema arrives the recorded bytes may only cover TEXT LOB references.
+	return max(EstimateFieldSize(segment, nil, fieldID), meta.SaturatingMul(segment.GetNumOfRows(), unknownTextBytesPerRow)), false
+}
+
 // Cache memoizes a resolved estimate to avoid repeating the metadata walk.
 // Unresolved estimates are retried on the next pricing call. Placement passes
 // its selected estimate to request construction unchanged.

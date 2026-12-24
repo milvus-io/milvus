@@ -10,6 +10,8 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <gtest/gtest.h>
+#include <arrow/filesystem/localfs.h>
+#include <filesystem>
 
 #include <array>
 #include <algorithm>
@@ -33,6 +35,10 @@
 #include "query/ExecPlanNodeVisitor.h"
 #include "query/PlanProto.h"
 #include "test_utils/GenExprProto.h"
+#include "storage/Util.h"
+#include "storage/artifact/LocalDirectory.h"
+#include "milvus-storage/lob_column/lob_column_manager.h"
+#include "milvus-storage/lob_column/lob_column_writer.h"
 
 using namespace milvus;
 
@@ -53,13 +59,13 @@ MakeMatchTypedExpr(const SchemaPtr& schema,
                    bool nullable,
                    proto::plan::OpType op = proto::plan::OpType::Match) {
     auto* unary = test::GenUnaryRangeExpr(op, pattern);
-    unary->set_allocated_column_info(
-        test::GenColumnInfo(field_id.get(),
-                            proto::schema::DataType::VarChar,
-                            false,
-                            false,
-                            proto::schema::DataType::None,
-                            nullable));
+    unary->set_allocated_column_info(test::GenColumnInfo(
+        field_id.get(),
+        static_cast<proto::schema::DataType>(schema->GetFieldType(field_id)),
+        false,
+        false,
+        proto::schema::DataType::None,
+        nullable));
     auto expr = test::GenExpr();
     expr->set_allocated_unary_range_expr(unary);
     auto parser = milvus::query::ProtoParser(schema);
@@ -498,6 +504,107 @@ TEST_P(FmIndexPatternExpressionTest, NullableAndOffsets) {
     for (size_t j = 0; j < offsets.size(); j++) {
         const auto i = static_cast<size_t>(offsets[j]);
         EXPECT_EQ(offset_view[j], full[i]) << "offset row " << i;
+    }
+}
+
+TEST(FmIndexExpressionTest, SealedTextRechecksLobCandidatesAcrossBatches) {
+    using namespace milvus_storage::lob_column;
+    auto schema = std::make_shared<Schema>();
+    const auto id = schema->AddDebugField("text", DataType::TEXT, true);
+    auto directory = storage::LocalDirectory::CreateOwned(
+        std::filesystem::temp_directory_path().string(),
+        "fm-text-XXXXXX",
+        "FM-index TEXT test");
+    LobColumnConfig lob;
+    lob.lob_base_path = directory->Path() + "/lobs";
+    lob.field_id = id.get();
+    lob.inline_threshold = 32;
+    auto manager = LobColumnManager::Create(
+                       std::make_shared<arrow::fs::LocalFileSystem>(), lob)
+                       .ValueOrDie();
+    auto writer = manager->CreateWriter().ValueOrDie();
+    constexpr size_t n = 192;
+    std::vector<std::string> rows(n, std::string(700, 'y'));
+    std::vector<uint8_t> validity(n / 8, 0xff);
+    const std::string pad(512, 'x');
+    for (size_t base : {0, 64, 128}) {
+        rows[base] = "alpha omega";
+        rows[base + 1] = "omega" + pad + "alpha";  // wrong order
+        rows[base + 2] = "alpha" + pad + "omega";
+        rows[base + 3] = "beta" + pad + "gamma";
+        rows[base + 4] = "";
+        rows[base + 5] = "alpha omega";
+        validity[base / 8] &= ~(1u << 5);
+    }
+    auto encoded = writer->WriteBatch(rows).ValueOrDie();
+    ASSERT_TRUE(writer->Close().ok());
+    std::vector<std::string> stored;
+    for (const auto& value : encoded) {
+        stored.emplace_back(reinterpret_cast<const char*>(value.data()),
+                            value.size());
+    }
+    auto field = [&](const std::vector<std::string>& values) {
+        auto data =
+            storage::CreateFieldData(DataType::TEXT, DataType::NONE, true);
+        data->FillFieldData(values.data(), validity.data(), n, 0);
+        return data;
+    };
+    test::expr_index::RawFieldFiles files;
+    auto info = files.Prepare(id, {field(stored)});
+    auto raw = segcore::CreateSealedSegment(schema);
+    auto indexed = segcore::CreateSealedSegment(schema);
+    for (auto* segment : {raw.get(), indexed.get()}) {
+        segment->LoadFieldData(info);
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment)
+            ->SetTextLobPathForTesting(id, lob.lob_base_path);
+    }
+    auto opened = test::expr_index::BuildIndex(
+        id, DataType::TEXT, index::FMINDEX_INDEX_TYPE, {field(rows)});
+    test::expr_index::InstallIndex(
+        *indexed, id, DataType::TEXT, std::move(opened));
+
+    test::ExprBatchSizeGuard guard(64);
+    for (auto op : {proto::plan::Match, proto::plan::RegexMatch}) {
+        const auto pattern = op == proto::plan::Match
+                                 ? "%alpha%omega%"
+                                 : "alpha.*omega|beta.*gamma";
+        auto expr = MakeMatchTypedExpr(schema, id, pattern, true, op);
+        ASSERT_TRUE(CompiledUseIndexCursor(expr, indexed.get(), n));
+        ASSERT_FALSE(CompiledUseIndexCursor(expr, raw.get(), n));
+        for (bool negate : {false, true}) {
+            expr::TypedExprPtr root = expr;
+            if (negate) {
+                root = std::make_shared<expr::LogicalUnaryExpr>(
+                    expr::LogicalUnaryExpr::OpType::LogicalNot, expr);
+            }
+            auto expected = test::EvalExprInBatches(root, raw.get(), n);
+            auto actual = test::EvalExprInBatches(root, indexed.get(), n);
+            ASSERT_EQ(actual.batch_sizes.size(), 3);
+            TargetBitmapView hits(actual.result->GetRawData(), n);
+            TargetBitmapView valid(actual.result->GetValidRawData(), n);
+            TargetBitmapView scan(expected.result->GetRawData(), n);
+            TargetBitmapView scan_valid(expected.result->GetValidRawData(), n);
+            for (size_t i = 0; i < n; ++i) {
+                EXPECT_EQ(valid[i], scan_valid[i]);
+                EXPECT_EQ(hits[i], scan[i]) << pattern << " row=" << i;
+            }
+            EXPECT_EQ(hits[129], negate);
+            EXPECT_EQ(hits[130], !negate);
+            EXPECT_FALSE(valid[133]);
+
+            exec::OffsetVector offsets{130, 65, 0, 133, 4, 67};
+            plan::FilterBitsNode node(DEFAULT_PLANNODE_ID, root);
+            auto selected = test::gen_filter_res(
+                &node, indexed.get(), n, MAX_TIMESTAMP, &offsets);
+            ASSERT_EQ(selected->size(), offsets.size());
+            TargetBitmapView subset(selected->GetRawData(), offsets.size());
+            TargetBitmapView subset_valid(selected->GetValidRawData(),
+                                          offsets.size());
+            for (size_t j = 0; j < offsets.size(); ++j) {
+                EXPECT_EQ(subset_valid[j], scan_valid[offsets[j]]);
+                EXPECT_EQ(subset[j], scan[offsets[j]]);
+            }
+        }
     }
 }
 

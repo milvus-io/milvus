@@ -29,12 +29,14 @@
 
 #include "common/Types.h"
 #include "index/contracts/IIndex.h"
+#include "index/contracts/query/IConditionTreeReader.h"
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IPatternMatchReader.h"
 
-// FM query reader: IPatternMatchReader and INullReader, without unrelated
-// point/range or reverse-lookup methods. Null predicates use its null bitmap.
+// FM query reader: IPatternMatchReader, IConditionTreeReader, and INullReader,
+// without unrelated point/range or reverse-lookup methods. Null predicates use
+// its null bitmap.
 
 namespace milvus::index {
 
@@ -173,6 +175,7 @@ class FmIndex final : public IIndex,
 
 class FmIndexReader final : public IIndexReaderBase,
                             public IPatternMatchReader,
+                            public IConditionTreeReader,
                             public INullReader {
  public:
     // Query cost guard, injected at construction rather than read from global
@@ -217,6 +220,16 @@ class FmIndexReader final : public IIndexReaderBase,
 
     bool
     ShouldUseForOp(PatternOp op, std::string_view pattern) const override;
+
+    // ---- IConditionTreeReader ------------------------------------
+
+    bool
+    CanHandleConditionTree(
+        const RegexLiteralCondition& condition) const override;
+
+    void
+    ConditionTreeCandidates(const RegexLiteralCondition& condition,
+                            TargetBitmap& candidates) const override;
 
     // ---- INullReader -----------------------------------------------
 

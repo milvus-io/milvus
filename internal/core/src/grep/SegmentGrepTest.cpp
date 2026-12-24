@@ -22,10 +22,15 @@
 #include "grep/GrepBatchReader.h"
 #include "grep/segment_grep_c.h"
 #include "grep/SegmentGrepTestHooks.h"
+#include "index/Families.h"
+#include "index/Meta.h"
+#include "index/contracts/query/IConditionTreeReader.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/INullReader.h"
+#include "index/contracts/query/IPatternMatchReader.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"
 #include "query/PlanImpl.h"
+#include "segcore/indexing/IndexInventory.h"
 #include "segcore/retrieve_result_export_c.h"
 #include "segcore/test_utils/TextMatchTestUtils.h"
 #include "segcore/arrow_field_utils.h"
@@ -271,6 +276,154 @@ class ObservedNgramReader final : public index::IIndexReaderBase,
     std::shared_ptr<NgramProbe> probe_;
 };
 
+struct FmProbe {
+    int can_handle_calls = 0;
+    int handled_calls = 0;
+    int queries = 0;
+    std::vector<int64_t> input_rows;
+    bool short_coverage = false;
+    bool element_domain = false;
+    bool fail = false;
+    folly::CancellationSource* cancel = nullptr;
+};
+
+class ObservedFmReader final : public index::IIndexReaderBase,
+                               public index::IPatternMatchReader,
+                               public index::IConditionTreeReader,
+                               public index::INullReader {
+ public:
+    ObservedFmReader(index::IIndexReaderBasePtr reader,
+                     std::shared_ptr<FmProbe> probe)
+        : reader_(std::move(reader)), probe_(std::move(probe)) {
+    }
+    index::ReaderCaps
+    Caps() const override {
+        return reader_->Caps();
+    }
+    index::Domain
+    CoordDomain() const override {
+        return probe_->element_domain ? index::Domain::Element
+                                      : reader_->CoordDomain();
+    }
+    int64_t
+    Count() const override {
+        return reader_->Count() - probe_->short_coverage;
+    }
+    DataType
+    ValueType() const override {
+        return reader_->ValueType();
+    }
+    bool
+    ShouldUseForOp(index::PatternOp op,
+                   std::string_view pattern) const override {
+        return Pattern().ShouldUseForOp(op, pattern);
+    }
+    bool
+    PatternMatchIsExact(index::PatternOp op) const override {
+        return Pattern().PatternMatchIsExact(op);
+    }
+    TargetBitmap
+    PatternMatch(std::string_view pattern,
+                 index::PatternOp op) const override {
+        return Pattern().PatternMatch(pattern, op);
+    }
+    bool
+    CanHandleConditionTree(
+        const RegexLiteralCondition& condition) const override {
+        ++probe_->can_handle_calls;
+        const bool handled = Cond().CanHandleConditionTree(condition);
+        if (handled) {
+            ++probe_->handled_calls;
+        }
+        return handled;
+    }
+    void
+    ConditionTreeCandidates(const RegexLiteralCondition& condition,
+                            TargetBitmap& candidates) const override {
+        ++probe_->queries;
+        probe_->input_rows.clear();
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i]) {
+                probe_->input_rows.push_back(i);
+            }
+        }
+        if (probe_->fail) {
+            ThrowInfo(DataFormatBroken, "injected FM Grep posting failure");
+        }
+        Cond().ConditionTreeCandidates(condition, candidates);
+        if (probe_->cancel) {
+            probe_->cancel->requestCancellation();
+        }
+    }
+    TargetBitmap
+    IsNull() const override {
+        return dynamic_cast<const index::INullReader&>(*reader_).IsNull();
+    }
+    TargetBitmap
+    IsNotNull() const override {
+        return dynamic_cast<const index::INullReader&>(*reader_).IsNotNull();
+    }
+
+ private:
+    const index::IPatternMatchReader&
+    Pattern() const {
+        return dynamic_cast<const index::IPatternMatchReader&>(*reader_);
+    }
+    const index::IConditionTreeReader&
+    Cond() const {
+        return dynamic_cast<const index::IConditionTreeReader&>(*reader_);
+    }
+    index::IIndexReaderBasePtr reader_;
+    std::shared_ptr<FmProbe> probe_;
+};
+
+class ScopedFmCostRatio {
+ public:
+    explicit ScopedFmCostRatio(float ratio)
+        : previous_(SegcoreConfig::default_config().get_fmindex_cost_ratio()) {
+        SegcoreConfig::default_config().set_fmindex_cost_ratio(ratio);
+    }
+    ScopedFmCostRatio(const ScopedFmCostRatio&) = delete;
+    ScopedFmCostRatio&
+    operator=(const ScopedFmCostRatio&) = delete;
+    ~ScopedFmCostRatio() {
+        SegcoreConfig::default_config().set_fmindex_cost_ratio(previous_);
+    }
+
+ private:
+    float previous_;
+};
+
+class MultiIndexSealedSegment final : public ChunkedSegmentSealedImpl {
+ public:
+    using ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl;
+
+    void
+    RegisterEntry(std::shared_ptr<IndexInventory::Entry> entry) {
+        inventory_.Register(std::move(entry));
+    }
+
+    FieldIndexCapability
+    ResolveIndexCapability(milvus::OpContext* op_ctx,
+                           FieldId field_id) const override {
+        return inventory_.ResolveCapability(op_ctx, field_id);
+    }
+
+    std::vector<IndexRegistration>
+    IndexRegistrations(FieldId field_id) const override {
+        return inventory_.Entries(field_id);
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(milvus::OpContext* op_ctx,
+                      const IndexKey& key) const override {
+        return inventory_.CreateIndexReader(op_ctx, key);
+    }
+
+ private:
+    IndexInventory inventory_;
+};
+
 class GrepScanTest
     : public ::testing::TestWithParam<std::tuple<bool, DataType>> {
  protected:
@@ -420,14 +573,15 @@ class GrepScanTest
         lob_files = std::move(directory);
     }
 
-    std::shared_ptr<NgramProbe>
-    AttachNgram(const std::vector<std::string>& texts,
-                const std::vector<bool>& valid,
-                bool mmap = false) {
+    std::pair<test::expr_index::OpenedIndex, std::shared_ptr<NgramProbe>>
+    BuildObservedNgram(const std::vector<std::string>& texts,
+                       const std::vector<bool>& valid,
+                       bool mmap = false) {
         std::vector<uint8_t> bitmap((texts.size() + 7) / 8, 0);
         for (size_t i = 0; i < valid.size(); ++i) {
-            if (valid[i])
+            if (valid[i]) {
                 bitmap[i / 8] |= uint8_t{1} << (i % 8);
+            }
         }
         const auto type = std::get<1>(GetParam());
         auto field = std::make_shared<FieldData<std::string>>(type, true);
@@ -448,12 +602,101 @@ class GrepScanTest
                 return std::make_unique<ObservedNgramReader>(std::move(reader),
                                                              probe);
             });
+        return {std::move(opened), std::move(probe)};
+    }
+
+    std::shared_ptr<NgramProbe>
+    AttachNgram(const std::vector<std::string>& texts,
+                const std::vector<bool>& valid,
+                bool mmap = false) {
+        auto [opened, probe] = BuildObservedNgram(texts, valid, mmap);
         test::expr_index::InstallIndex(
             *dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get()),
             FieldId(101),
-            type,
+            std::get<1>(GetParam()),
             std::move(opened));
         return probe;
+    }
+
+    std::pair<test::expr_index::OpenedIndex, std::shared_ptr<FmProbe>>
+    BuildObservedFmIndex(const std::vector<std::string>& texts,
+                         const std::vector<bool>& valid,
+                         bool mmap = false,
+                         int sa_sample_rate = 8) {
+        std::vector<uint8_t> bitmap((texts.size() + 7) / 8, 0);
+        for (size_t i = 0; i < valid.size(); ++i) {
+            if (valid[i]) {
+                bitmap[i / 8] |= uint8_t{1} << (i % 8);
+            }
+        }
+        const auto type = std::get<1>(GetParam());
+        auto field = std::make_shared<FieldData<std::string>>(type, true);
+        static_cast<FieldDataBase&>(*field).FillFieldData(
+            texts.data(), bitmap.data(), texts.size(), 0);
+        auto opened = test::expr_index::BuildIndex(
+            FieldId(101),
+            type,
+            index::FMINDEX_INDEX_TYPE,
+            {field},
+            Config{{index::FM_SA_SAMPLE_RATE, sa_sample_rate}},
+            DataType::NONE,
+            false,
+            mmap);
+        auto probe = std::make_shared<FmProbe>();
+        test::expr_index::DecorateIndex(
+            opened, [probe](index::IIndexReaderBasePtr reader) {
+                return std::make_unique<ObservedFmReader>(std::move(reader),
+                                                          probe);
+            });
+        return {std::move(opened), std::move(probe)};
+    }
+
+    std::shared_ptr<FmProbe>
+    AttachFmIndex(const std::vector<std::string>& texts,
+                  const std::vector<bool>& valid,
+                  bool mmap = false,
+                  int sa_sample_rate = 8) {
+        auto [opened, probe] =
+            BuildObservedFmIndex(texts, valid, mmap, sa_sample_rate);
+        test::expr_index::InstallIndex(
+            *dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get()),
+            FieldId(101),
+            std::get<1>(GetParam()),
+            std::move(opened));
+        return probe;
+    }
+
+    MultiIndexSealedSegment*
+    LoadMultiIndexSealed(const std::vector<std::string>& texts,
+                         const std::vector<bool>& valid) {
+        segment.reset();
+        auto data = text_test::DataGen(schema, texts.size());
+        binlogs = data.binlogs;
+        auto* field = data.raw_->mutable_fields_data(1);
+        for (size_t i = 0; i < texts.size(); ++i) {
+            std::string value = texts[i];
+            if (std::get<1>(GetParam()) == DataType::TEXT) {
+                auto encoded =
+                    milvus_storage::lob_column::EncodeInlineText(value);
+                value.assign(reinterpret_cast<const char*>(encoded.data()),
+                             encoded.size());
+            }
+            field->mutable_scalars()->mutable_string_data()->set_data(i, value);
+            MutableFieldDataRowValidData(field)->Set(i, valid[i]);
+        }
+        auto manager = storage::CreateChunkManager(
+            text_test::get_default_local_storage_config());
+        auto info = text_test::PrepareInsertBinlog(1, 2, 3, data, manager);
+        auto multi = std::make_unique<MultiIndexSealedSegment>(
+            schema, empty_index_meta, config, 0);
+        multi->LoadFieldData(info);
+        if (std::get<1>(GetParam()) == DataType::TEXT) {
+            multi->SetTextLobPathForTesting(FieldId(101),
+                                            binlogs->Path() + "/lobs");
+        }
+        auto* raw_ptr = multi.get();
+        segment = std::move(multi);
+        return raw_ptr;
     }
     std::shared_ptr<arrow::RecordBatch>
     Scan(const std::vector<int64_t>& offsets,
@@ -2810,6 +3053,433 @@ TEST_P(GrepScanTest, OnlyReturnedDetailsRequireValidUtf8) {
             std::static_pointer_cast<arrow::BinaryArray>(summary->column(1));
         EXPECT_EQ(values->GetString(1), mode == 1 ? R"({"count":1})" : "{}");
     }
+}
+
+TEST_P(GrepScanTest, FmIndexMatchesRawPositionsAndDetails) {
+    if (std::get<0>(GetParam())) {
+        GTEST_SKIP() << "sealed index route";
+    }
+    // Put ordinary rows first so VARCHAR exhausts its 256-row probe budget
+    // and exercises FMINDEX, while keeping total tokens large enough for
+    // the default 0.001 cost ratio.
+    std::vector<std::string> texts(400, std::string(400, 'x') + " ordinary");
+    texts.insert(texts.end(),
+                 {"error timeout",
+                  "timeout error",
+                  "warn timeout",
+                  "ordinary",
+                  "ERROR timeout",
+                  "error\ntimeout",
+                  "",
+                  "error timeout",  // Marked NULL below.
+                  "中文 error timeout",
+                  "ab",
+                  "中",
+                  std::string("a\0b tail", 8),
+                  "b69 needle"});
+    std::vector<bool> valid(texts.size(), true);
+    valid[407] = false;
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    // Include sparse out-of-order and repeated positions at the end.
+    offsets.push_back(400);
+    offsets.push_back(408);
+    offsets.push_back(407);
+
+    std::string wide_or = "b0";
+    for (int i = 1; i < 70; ++i) {
+        wide_or += "|b" + std::to_string(i);
+    }
+    const std::vector<std::string> patterns{"error.*timeout",
+                                            "(error|warn).*timeout",
+                                            "(?i:error).*timeout",
+                                            "ab",
+                                            "中",
+                                            R"(a\x00b)",
+                                            "absent_phrase",
+                                            wide_or,
+                                            ".*"};
+
+    for (bool mmap : {false, true}) {
+        SCOPED_TRACE(mmap);
+        Load(texts, valid, {200, static_cast<int64_t>(texts.size() - 200)});
+        std::vector<std::shared_ptr<arrow::RecordBatch>> expected;
+        for (const auto& pattern : patterns) {
+            for (auto limit : {1, 100}) {
+                for (auto batch_size : {1, 3, 128}) {
+                    options.limit = limit;
+                    options.batch_size = batch_size;
+                    expected.push_back(Scan(offsets, pattern));
+                }
+            }
+        }
+        auto probe = AttachFmIndex(texts, valid, mmap, /*sa_sample_rate=*/8);
+        size_t i = 0;
+        for (const auto& pattern : patterns) {
+            SCOPED_TRACE(pattern);
+            for (auto limit : {1, 100}) {
+                for (auto batch_size : {1, 3, 128}) {
+                    options.limit = limit;
+                    options.batch_size = batch_size;
+                    auto actual = Scan(offsets, pattern);
+                    ASSERT_NE(actual, nullptr);
+                    ASSERT_NE(expected[i], nullptr);
+                    EXPECT_TRUE(actual->Equals(*expected[i++]))
+                        << actual->ToString();
+                }
+            }
+        }
+        // 8 prunable patterns * 2 limits * 3 batch_sizes = 48 queries.
+        // ".*" is True and declines before pinning/querying FMINDEX.
+        EXPECT_EQ(probe->queries, 48);
+        EXPECT_EQ(probe->can_handle_calls, 48);
+        EXPECT_EQ(probe->handled_calls, 48);
+        ASSERT_EQ(Scan({})->num_rows(), 0);
+        EXPECT_EQ(probe->queries, 48);
+    }
+}
+
+TEST_P(GrepScanTest, FmIndexCostGuardDeclinesCommonAndAcceptsRareAndAbsent) {
+    if (std::get<0>(GetParam())) {
+        GTEST_SKIP() << "sealed index route";
+    }
+    std::vector<std::string> texts(1000, std::string(500, 'x') + " common");
+    texts[900] = "rare_needle";
+    const std::vector<bool> valid(texts.size(), true);
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    options.limit = 2000;
+    options.batch_size = 128;
+
+    Load(texts, valid);
+    auto expected_rare = Scan(offsets, "rare_needle");
+    auto expected_common = Scan(offsets, "common");
+    auto probe = AttachFmIndex(texts, valid, false, /*sa_sample_rate=*/8);
+
+    auto rare = Scan(offsets, "rare_needle");
+    ASSERT_NE(rare, nullptr);
+    EXPECT_TRUE(rare->Equals(*expected_rare));
+    EXPECT_EQ(probe->can_handle_calls, 1);
+    EXPECT_EQ(probe->handled_calls, 1);
+    EXPECT_EQ(probe->queries, 1);
+
+    auto absent = Scan(offsets, "absent_needle");
+    ASSERT_NE(absent, nullptr);
+    EXPECT_EQ(absent->num_rows(), 0);
+    EXPECT_EQ(probe->can_handle_calls, 2);
+    EXPECT_EQ(probe->handled_calls, 2);
+    EXPECT_EQ(probe->queries, 2);
+
+    auto common = Scan(offsets, "common");
+    ASSERT_NE(common, nullptr);
+    EXPECT_TRUE(common->Equals(*expected_common));
+    EXPECT_EQ(common->num_rows(), 999);
+    EXPECT_EQ(probe->can_handle_calls, 3);
+    EXPECT_EQ(probe->handled_calls, 2);
+    EXPECT_EQ(probe->queries, 2);
+}
+
+TEST_P(GrepScanTest, FmIndexTextLobSkipsRejectedReadsAndPreservesDetails) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT) {
+        GTEST_SKIP() << "sealed TEXT LOB route";
+    }
+    using namespace milvus_storage::lob_column;
+
+    std::vector<std::string> texts(400, std::string(1024, 'x') + " ordinary");
+    texts.push_back(std::string(80 * 1024, 'y') + "\nerror_lob");
+    texts.push_back(std::string(4096, 'z') + "\ntimeout_file");
+    const std::vector<bool> valid(texts.size(), true);
+    ASSERT_NO_FATAL_FAILURE(LoadLobText(texts, valid));
+    const std::vector<int64_t> offsets = {400, 401, 0, 400, 401};
+
+    for (const int64_t limit : {1, 2, 100}) {
+        for (const int64_t batch_size : {1, 2, 128}) {
+            options.limit = limit;
+            options.batch_size = batch_size;
+            auto expected = Scan(offsets, "(?i:error_lob)|timeout_file");
+            ASSERT_NE(expected, nullptr);
+            auto probe = AttachFmIndex(texts, valid, false, 8);
+            auto actual = Scan(offsets, "(?i:error_lob)|timeout_file");
+            ASSERT_NE(actual, nullptr);
+            EXPECT_TRUE(actual->Equals(*expected));
+            EXPECT_EQ(probe->queries, 1);
+            LoadLobText(texts, valid);
+        }
+    }
+
+    // Missing LOB references must not be read when FMINDEX prunes the row,
+    // and must fail when the pattern is unprunable or declined by cost guard.
+    const auto inline_rare = EncodeInlineText("rare_inline");
+    const uint8_t uuid[16] = {};
+    const auto missing_lob = EncodeLOBReference(uuid, 0);
+    std::vector<std::string> stored;
+    std::vector<std::string> plain;
+    const std::string common_inline =
+        std::string(512, 'x') + " common_inline";
+    const auto encoded_common = EncodeInlineText(common_inline);
+    stored.emplace_back(reinterpret_cast<const char*>(inline_rare.data()),
+                        inline_rare.size());
+    plain.push_back("rare_inline");
+    stored.emplace_back(reinterpret_cast<const char*>(missing_lob.data()),
+                        missing_lob.size());
+    plain.push_back("missing_placeholder");
+    for (int i = 0; i < 400; ++i) {
+        stored.emplace_back(
+            reinterpret_cast<const char*>(encoded_common.data()),
+            encoded_common.size());
+        plain.push_back(common_inline);
+    }
+    const std::vector<bool> mixed_valid(stored.size(), true);
+    Load(stored, mixed_valid, {}, false);
+    auto probe = AttachFmIndex(plain, mixed_valid, false, 8);
+    options.limit = 100;
+    options.batch_size = 128;
+
+    auto hit = Scan({1, 0, 1, 0}, "rare_inline");
+    ASSERT_NE(hit, nullptr);
+    ASSERT_EQ(hit->num_rows(), 2);
+    auto positions =
+        std::static_pointer_cast<arrow::Int64Array>(hit->column(0));
+    EXPECT_EQ(positions->Value(0), 1);
+    EXPECT_EQ(positions->Value(1), 3);
+    EXPECT_EQ(probe->queries, 1);
+
+    auto empty = Scan({1, 0, 1}, "absent_phrase");
+    ASSERT_NE(empty, nullptr);
+    EXPECT_EQ(empty->num_rows(), 0);
+    EXPECT_EQ(probe->queries, 2);
+
+    // Unprunable ".*" and cost-declined "common_inline" fall back to scan and
+    // must propagate the LOB read error.
+    for (const std::string fallback_pat : {".*", "common_inline"}) {
+        ArrowSchema out_schema{};
+        ArrowArray out_array{};
+        const int64_t missing_only[] = {1};
+        const uint64_t len = fallback_pat.size();
+        auto status = ScanGrepByOffsets(
+            segment.get(),
+            missing_only,
+            1,
+            &options,
+            reinterpret_cast<const uint8_t*>(fallback_pat.data()),
+            len,
+            &len,
+            1,
+            &out_schema,
+            &out_array,
+            nullptr);
+        EXPECT_NE(status.error_code, Success) << fallback_pat;
+        EXPECT_EQ(out_schema.release, nullptr);
+        EXPECT_EQ(out_array.release, nullptr);
+        free(const_cast<char*>(status.error_msg));
+    }
+    EXPECT_EQ(probe->queries, 2);
+}
+
+TEST_P(GrepScanTest, FmIndexProbeSummaryContextAndBounds) {
+    if (std::get<0>(GetParam())) {
+        GTEST_SKIP() << "sealed index route";
+    }
+    std::vector<std::string> texts(512, std::string(400, 'x') + " ordinary");
+    texts[300] = "before\nneedle needle\nmid\nneedle\nafter\n";
+    texts[301] = "needle";
+    texts[302] = "needle ignored NULL";
+    const std::vector<bool> valid = [&] {
+        std::vector<bool> v(texts.size(), true);
+        v[302] = false;
+        return v;
+    }();
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    offsets.push_back(300);  // Repeated physical offset in unread suffix.
+    offsets.push_back(-1);   // Unread invalid suffix in later window.
+
+    Load(texts, valid);
+    options.limit = 2;
+    options.batch_size = 128;
+    options.before_context = 1;
+    options.after_context = 1;
+    auto expected_details = Scan(offsets, "needle");
+    ASSERT_NE(expected_details, nullptr);
+    options.result_mode = 1;
+    auto expected_count = Scan(offsets, "needle");
+    ASSERT_NE(expected_count, nullptr);
+    options.result_mode = 2;
+    auto expected_exists = Scan(offsets, "needle");
+    ASSERT_NE(expected_exists, nullptr);
+
+    auto probe = AttachFmIndex(texts, valid, false, 8);
+    options.result_mode = 0;
+    auto actual_details = Scan(offsets, "needle");
+    ASSERT_NE(actual_details, nullptr);
+    EXPECT_TRUE(actual_details->Equals(*expected_details));
+    options.result_mode = 1;
+    auto actual_count = Scan(offsets, "needle");
+    ASSERT_NE(actual_count, nullptr);
+    EXPECT_TRUE(actual_count->Equals(*expected_count));
+    options.result_mode = 2;
+    auto actual_exists = Scan(offsets, "needle");
+    ASSERT_NE(actual_exists, nullptr);
+    EXPECT_TRUE(actual_exists->Equals(*expected_exists));
+    EXPECT_EQ(probe->queries, 3);
+
+    // -m 0 skips compilation and FMINDEX checks completely.
+    options.result_mode = 0;
+    options.has_max_count = 1;
+    options.max_count = 0;
+    auto max_zero = Scan(offsets, "[");
+    ASSERT_NE(max_zero, nullptr);
+    EXPECT_EQ(max_zero->num_rows(), 0);
+    EXPECT_EQ(probe->can_handle_calls, 3);
+    EXPECT_EQ(probe->queries, 3);
+    options.has_max_count = 0;
+
+    // Element quota stops before the final repeated row when quota is filled.
+    element_counts.assign(offsets.size(), 1);
+    element_counts[300] = 3;
+    options.limit = 4;
+    auto quota_res = Scan(offsets, "needle");
+    ASSERT_NE(quota_res, nullptr);
+    ASSERT_EQ(quota_res->num_rows(), 2);
+    EXPECT_EQ(
+        std::static_pointer_cast<arrow::Int64Array>(quota_res->column(0))
+            ->Value(0),
+        300);
+    EXPECT_EQ(
+        std::static_pointer_cast<arrow::Int64Array>(quota_res->column(0))
+            ->Value(1),
+        301);
+
+    // max_scan_rows still enforces scan limit after FMINDEX candidate pruning.
+    element_counts.clear();
+    options.limit = 2;
+    options.batch_size = 1;
+    options.max_scan_rows = std::get<1>(GetParam()) == DataType::VARCHAR ? 33 : 1;
+    std::vector<int64_t> valid_offsets(texts.size());
+    std::iota(valid_offsets.begin(), valid_offsets.end(), 0);
+    auto capped_scan = Scan(valid_offsets, "needle");
+    ASSERT_NE(capped_scan, nullptr);
+    EXPECT_EQ(capped_scan->num_rows(), 1);
+    options.max_scan_rows = 0;
+
+    // Invalid offset validation in unread/rejected candidate path.
+    Scan({9999}, "absent_phrase", UnexpectedError);
+    Scan({-1}, "absent_phrase", UnexpectedError);
+}
+
+TEST_P(GrepScanTest, FmIndexIncompatibleReadersFallbackAndErrorsPropagate) {
+    if (std::get<0>(GetParam())) {
+        GTEST_SKIP() << "sealed index route";
+    }
+    std::vector<std::string> texts(350, std::string(400, 'x') + " ordinary");
+    texts.back() = "error timeout";
+    const std::vector<bool> valid(texts.size(), true);
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    Load(texts, valid);
+    auto expected = Scan(offsets, "error.*timeout");
+    auto probe = AttachFmIndex(texts, valid, false, 8);
+
+    probe->short_coverage = true;
+    ASSERT_TRUE(Scan(offsets, "error.*timeout")->Equals(*expected));
+    probe->short_coverage = false;
+    probe->element_domain = true;
+    ASSERT_TRUE(Scan(offsets, "error.*timeout")->Equals(*expected));
+    probe->element_domain = false;
+    EXPECT_EQ(probe->queries, 0);
+
+    probe->fail = true;
+    Scan(offsets,
+         "error.*timeout",
+         DataFormatBroken,
+         nullptr,
+         {"injected FM Grep posting failure"});
+    probe->fail = false;
+
+    folly::CancellationSource cancel;
+    probe->cancel = &cancel;
+    Scan(offsets, "error.*timeout", FollyCancel, &cancel);
+    probe->cancel = nullptr;
+}
+
+TEST_P(GrepScanTest, FmIndexPriorityOverNgramAndFallbackOnDecline) {
+    if (std::get<0>(GetParam())) {
+        GTEST_SKIP() << "sealed index route";
+    }
+    std::vector<std::string> texts(1000, std::string(500, 'x') + " common");
+    texts[900] = "rare_needle";
+    const std::vector<bool> valid(texts.size(), true);
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    options.limit = 2000;
+    options.batch_size = 128;
+
+    Load(texts, valid);
+    auto expected_rare = Scan(offsets, "rare_needle");
+    auto expected_common = Scan(offsets, "common");
+
+    auto* multi = LoadMultiIndexSealed(texts, valid);
+    const auto field_type = std::get<1>(GetParam());
+    auto [ngram_opened, ngram_probe] = BuildObservedNgram(texts, valid, false);
+    auto [fm_opened, fm_probe] = BuildObservedFmIndex(texts, valid, false, 8);
+
+    // Register NGRAM with smaller index_id (1) and FMINDEX with larger id (2)
+    // to confirm routing priority prefers FMINDEX regardless of registration id.
+    auto make_entry = [&](int64_t id, test::expr_index::OpenedIndex&& opened) {
+        IndexCapabilityEntry meta{
+            IndexKey{FieldId(101), IndexIdentity::PreBuiltIndex(id)}};
+        meta.family = std::move(opened.family);
+        meta.value_type = opened.reader->ValueType();
+        meta.caps = opened.caps;
+        return std::make_shared<IndexInventory::Entry>(
+            std::move(meta), std::move(opened.index));
+    };
+    multi->RegisterEntry(make_entry(1, std::move(ngram_opened)));
+    multi->RegisterEntry(make_entry(2, std::move(fm_opened)));
+
+    auto rare = Scan(offsets, "rare_needle");
+    ASSERT_NE(rare, nullptr);
+    EXPECT_TRUE(rare->Equals(*expected_rare));
+    EXPECT_EQ(fm_probe->queries, 1);
+    EXPECT_EQ(ngram_probe->queries, 0);
+
+    // When FMINDEX declines due to cost guard, SegmentGrep falls through to NGRAM.
+    auto common = Scan(offsets, "common");
+    ASSERT_NE(common, nullptr);
+    EXPECT_TRUE(common->Equals(*expected_common));
+    EXPECT_EQ(fm_probe->can_handle_calls, 2);
+    EXPECT_EQ(fm_probe->handled_calls, 1);
+    EXPECT_EQ(fm_probe->queries, 1);
+    EXPECT_EQ(ngram_probe->queries, 1);
+    (void)field_type;
+}
+
+TEST_P(GrepScanTest, LazyNonConditionTreeScalarIndexNotResolvedByGrep) {
+    if (std::get<0>(GetParam())) {
+        GTEST_SKIP() << "sealed index route";
+    }
+    const std::vector<std::string> texts = {"ordinary", "timeout", "other"};
+    const std::vector<bool> valid = {true, true, true};
+    Load(texts, valid);
+    auto expected = Scan({0, 1, 2}, "timeout");
+
+    auto* multi = LoadMultiIndexSealed(texts, valid);
+    std::atomic<int> resolve_calls{0};
+    IndexRegistration scalar_reg{
+        IndexKey{FieldId(101), IndexIdentity::PreBuiltIndex(1)},
+        IndexKind::Scalar,
+        "",
+        JsonCastType::UNKNOWN};
+    multi->RegisterEntry(std::make_shared<IndexInventory::Entry>(
+        scalar_reg, [&](milvus::OpContext*) -> IndexInventory::ResolvedData {
+            ++resolve_calls;
+            return {};
+        }));
+
+    auto actual = Scan({0, 1, 2}, "timeout");
+    ASSERT_NE(actual, nullptr);
+    EXPECT_TRUE(actual->Equals(*expected));
+    EXPECT_EQ(resolve_calls.load(), 0);
 }
 }  // namespace
 }  // namespace milvus::segcore

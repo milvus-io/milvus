@@ -93,6 +93,7 @@ enum class IndexKind : uint8_t {
     Vector,
     Text,
     Ngram,
+    FmIndex,
 };
 
 // PK lookup index type carried by DataCoord-set pk_indexed segments (design

@@ -136,6 +136,8 @@ func (it *indexBuildTask) GetTaskID() int64 {
 // index type a vector build would be frozen at the scalar CPU request. So those
 // two states answer with the whole segment, which bounds any one field of it,
 // and do not cache: the exact field size replaces the bound next round.
+// FMINDEX can use known logical bytes without a schema. Otherwise its
+// estimate must also account for potentially external TEXT bodies.
 //
 // The whole-segment bound is deliberately an over-estimate rather than the
 // floor. The task is placed on whatever this returns, so the fallback must err
@@ -157,17 +159,15 @@ func (it *indexBuildTask) GetTaskResource() taskcommon.Resource {
 		indexParams := it.indexMeta.GetIndexParams(it.CollectionID, it.IndexID)
 		indexType := meta.GetIndexType(indexParams)
 		coll := it.meta.GetCollection(it.CollectionID)
-		if coll == nil || coll.Schema == nil {
-			if indexType == indexparamcheck.IndexFMINDEX {
-				// The index params do not need the schema. An FM-index peaks at
-				// several times its field, above the generic factor on the whole
-				// segment, so bound it with the FM-index model on the field's
-				// upper bound without a schema: its recorded size, or the whole
-				// segment.
-				fieldID := it.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID)
-				bound := taskresource.EstimateFieldSize(segment, nil, fieldID)
-				return taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(bound, segment.GetNumOfRows(), indexParams)), false
+		if indexType == indexparamcheck.IndexFMINDEX {
+			fieldID := it.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID)
+			payload, known := taskresource.EstimateFMIndexPayloadSize(segment, coll, fieldID)
+			if payload <= 0 && !known {
+				return taskresource.Default(), false
 			}
+			return taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(payload, segment.GetNumOfRows(), indexParams)), known
+		}
+		if coll == nil || coll.Schema == nil {
 			return taskresource.UnresolvedIndex(taskresource.EstimateSegmentSize(segment, nil)), false
 		}
 		if indexType == "" || indexType == meta.InvalidIndexType {
@@ -180,10 +180,6 @@ func (it *indexBuildTask) GetTaskResource() taskcommon.Resource {
 			if _, known := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[fieldID]; !known {
 				return taskresource.Default(), false
 			}
-		}
-		// A known zero still needs the index's CPU and FM-index row overhead.
-		if indexType == indexparamcheck.IndexFMINDEX {
-			return taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(fieldSize, segment.GetNumOfRows(), indexParams)), true
 		}
 		return taskresource.Index(fieldSize, isVectorIndex), true
 	})

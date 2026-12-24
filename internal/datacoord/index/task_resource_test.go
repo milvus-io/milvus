@@ -161,10 +161,10 @@ func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
 		{"nullable vector payload", "HNSW", schemapb.DataType_FloatVector, 256000000, 1000000, 8, 512250000},
 		// With the default FM parameters, the suffix-array phase determines
 		// these peaks for one million VARCHAR rows (including empty values).
-		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 4, 373930884},
+		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 4, 389930884},
 		{"ngram known zero", "NGRAM", schemapb.DataType_Text, 0, 0, 4, 2 << 20},
 		{"inverted known zero", "INVERTED", schemapb.DataType_Text, 0, 0, 4, 2 << 20},
-		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 4, 64930884},
+		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 4, 80930884},
 		{"empty sparse vectors", "SPARSE_INVERTED_INDEX", schemapb.DataType_SparseFloatVector, 0, 0, 8, 2 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -287,10 +287,58 @@ func TestTaskResource_IndexFMIndex(t *testing.T) {
 		"the generic factor would under-price an FM-index build")
 }
 
-// TestTaskResource_IndexFMIndexSchemaCacheMiss: while the schema is missing an
-// FM-index is still bounded by its own peak model, on the field's upper bound
-// without a schema, because the generic factor on the whole segment falls
-// below an FM-index build whose text is a large share of the segment.
+func TestTaskResource_TextFMIndex(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	minMemory := params.DataCoordCfg.TaskResourceMinTaskMemory.Key
+	require.NoError(t, params.Save(minMemory, "1MB"))
+	t.Cleanup(func() { params.Reset(minMemory) })
+
+	const rows = taskresource.BigFixtureRows
+	for _, tc := range []struct {
+		name    string
+		known   bool
+		payload int64
+	}{
+		{"logical LOB payload", true, 16 << 30},
+		{"all NULL", true, 0},
+		{"unknown LOB payload", false, rows * 64 * 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(true))
+			schema := taskresource.FixtureSchema()
+			schema.Fields[2] = &schemapb.FieldSchema{FieldID: 102, DataType: schemapb.DataType_Text, Nullable: true}
+			taskresource.PutFixtureSchema(mt, schema)
+			idx := im.Indexes[1][4]
+			idx.FieldID = 102
+			idx.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexFMINDEX}}
+			taskresource.UpdateFixtureSegment(mt, func(seg *datapb.SegmentInfo) {
+				seg.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+				seg.Stats.LoadResource = &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 102, FieldIds: []int64{102}, MemorySize: rows * 24},
+				}}
+				if tc.known {
+					seg.FieldLogicalSizesManifest = seg.ManifestPath
+					seg.Stats.FieldLogicalSizes = &datapb.FieldLogicalSizes{
+						Version: 1, RowCount: rows,
+						Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: uint64(tc.payload), ValidityBits: uint64(rows)}},
+					}
+				}
+			})
+			want := taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(tc.payload, rows, idx.IndexParams))
+			got := bigFixtureIndexTask(mt, im).GetTaskResource()
+			require.Equal(t, want, got)
+			if tc.known {
+				assert.Greater(t, got.Memory, taskresource.Default().Memory)
+				assert.Less(t, got.Memory, EstimateFMIndexBuildPeakBytes(tc.payload+rows/8, rows, idx.IndexParams))
+			}
+			taskresource.DropFixtureSchema(mt)
+			assert.Equal(t, want, bigFixtureIndexTask(mt, im).GetTaskResource())
+		})
+	}
+}
+
+// Without a schema even a VARCHAR field must be priced as possible TEXT until repriced.
 func TestTaskResource_IndexFMIndexSchemaCacheMiss(t *testing.T) {
 	paramtable.Init()
 	mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(true))
@@ -300,8 +348,7 @@ func TestTaskResource_IndexFMIndexSchemaCacheMiss(t *testing.T) {
 	taskresource.DropFixtureSchema(mt)
 
 	segment := mt.Segments.GetSegment(3)
-	bound := taskresource.EstimateFieldSize(segment, nil, 102)
-	assert.Positive(t, bound)
+	bound := max(taskresource.EstimateFieldSize(segment, nil, 102), taskresource.BigFixtureRows*64*1024)
 	want := taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(bound, taskresource.BigFixtureRows, idx.IndexParams))
 
 	it := bigFixtureIndexTask(mt, im)
@@ -408,6 +455,21 @@ func TestTaskResource_IndexUnpriceableField(t *testing.T) {
 	it := NewIndexBuildTask(&model.SegmentIndex{CollectionID: 1, SegmentID: 3, IndexID: 4, BuildID: 5, NumRows: 1000}, 1, mt, im, nil, nil, nil)
 	assert.Equal(t, taskresource.Default(), it.GetTaskResource())
 	assert.Equal(t, taskresource.Default(), it.GetTaskResource())
+
+	idx := im.Indexes[1][4]
+	idx.FieldID = 102
+	idx.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexFMINDEX}}
+	fm := NewIndexBuildTask(&model.SegmentIndex{CollectionID: 1, SegmentID: 3, IndexID: 4, BuildID: 6, NumRows: 1000}, 1, mt, im, nil, nil, nil)
+	assert.Equal(t, taskresource.Default(), fm.GetTaskResource())
+	taskresource.UpdateFixtureSegment(mt, func(seg *datapb.SegmentInfo) {
+		seg.NumOfRows = taskresource.BigFixtureRows
+		seg.Stats = &datapb.Statistics{
+			InsertBinlogSize: taskresource.BigFixtureSegmentSize,
+		}
+	})
+	fieldSize := taskresource.EstimateFieldSize(mt.Segments.GetSegment(3), taskresource.FixtureSchema(), 102)
+	want := taskresource.FMIndex(EstimateFMIndexBuildPeakBytes(fieldSize, taskresource.BigFixtureRows, idx.IndexParams))
+	assert.Equal(t, want, fm.GetTaskResource())
 }
 
 func TestTaskResource_DroppedIndexBypassesCachedPrice(t *testing.T) {

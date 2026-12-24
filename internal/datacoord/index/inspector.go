@@ -25,8 +25,10 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -396,7 +398,7 @@ func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *
 	indexType := meta.GetIndexType(indexParams)
 	isVectorIndex := vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType)
 	fieldID := i.indexMeta.GetFieldIDByIndexID(segment.CollectionID, indexID)
-	fieldSize := i.estimateIndexFieldSize(ctx, collection, segment, fieldID)
+	fieldSize := i.estimateIndexFieldSize(ctx, collection, segment, fieldID, indexType)
 	taskSlot := CalculateIndexTaskSlot(fieldSize, segment.NumOfRows, indexParams)
 
 	// rewrite the index type if needed, and this final index type will be persisted in the meta
@@ -453,7 +455,7 @@ func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *
 }
 
 // estimateIndexFieldSize returns the amount of data the index build task reads
-// for fieldID, which drives the task slot estimation.
+// for fieldID (logical payload for FMINDEX), which drives the task slot estimation.
 //
 // A manifest-backed StorageV3 index build projects the indexed column, while
 // the binlog size covers the whole column group holding it. StorageV2 reads the
@@ -465,7 +467,11 @@ func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *
 // applies to segments flushed or refreshed during the current DataCoord
 // process lifetime; a segment recovered after a restart carries no binlogs and
 // keeps the whole-segment size until it is rewritten.
-func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.CollectionInfo, segment *meta.SegmentInfo, fieldID int64) int64 {
+func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.CollectionInfo, segment *meta.SegmentInfo, fieldID int64, indexType string) int64 {
+	if indexType == indexparamcheck.IndexFMINDEX {
+		payload, _ := taskresource.EstimateFMIndexPayloadSize(segment, coll, fieldID)
+		return payload
+	}
 	binlogSize := segment.GetFieldBinlogSize(fieldID)
 	if !meta.SupportsFieldProjection(segment) {
 		return binlogSize
@@ -535,10 +541,8 @@ func (i *IndexInspector) reloadFromMeta() {
 		indexParams := i.indexMeta.GetIndexParams(segment.CollectionID, segIndex.IndexID)
 		fieldID := i.indexMeta.GetFieldIDByIndexID(segment.CollectionID, segIndex.IndexID)
 		// Only the local cache is consulted: this recovery pass must not load
-		// collections through rootcoord. On a cold cache the estimation falls
-		// back to the conservative binlog size, which is the pre-optimization
-		// behavior.
-		fieldSize := i.estimateIndexFieldSize(i.ctx, i.meta.GetCollection(segment.GetCollectionID()), segment, fieldID)
+		// collections through rootcoord.
+		fieldSize := i.estimateIndexFieldSize(i.ctx, i.meta.GetCollection(segment.GetCollectionID()), segment, fieldID, meta.GetIndexType(indexParams))
 		taskSlot := CalculateIndexTaskSlot(fieldSize, segment.NumOfRows, indexParams)
 
 		i.scheduler.Enqueue(NewIndexBuildTask(

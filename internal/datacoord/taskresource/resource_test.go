@@ -618,6 +618,7 @@ func TestEstimateUnknownTextFieldSize(t *testing.T) {
 			fieldSize, basis := IndexFieldSizes(segment, schema, schema.Fields[0])
 			assert.Equal(t, segment.GetFieldBinlogSize(102), fieldSize)
 			assert.Equal(t, fieldSize, basis)
+			assert.Equal(t, tc.want, EstimateFieldPayloadSize(segment, schema, 102))
 		})
 	}
 }
@@ -640,6 +641,14 @@ func TestTextFieldSizeUsesLogicalStatsWhenAvailable(t *testing.T) {
 	fieldSize, basis := IndexFieldSizes(segment, schema, schema.Fields[0])
 	assert.EqualValues(t, 256, fieldSize)
 	assert.EqualValues(t, 500, basis)
+
+	size := segment.Stats.FieldLogicalSizes.Fields[102]
+	size.ValidityBits = 10
+	assert.EqualValues(t, 500, EstimateFieldPayloadSize(segment, schema, 102))
+	size.PayloadBytes = 0
+	assert.Zero(t, EstimateFieldPayloadSize(segment, schema, 102))
+	size.PayloadBytes = math.MaxUint64
+	assert.EqualValues(t, math.MaxInt64, EstimateFieldPayloadSize(segment, schema, 102))
 }
 
 func TestEstimateFieldSizeLogicalSizes(t *testing.T) {

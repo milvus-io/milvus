@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,9 @@ class ScratchArray {
  public:
     explicit ScratchArray(size_t size) : size_(size) {
 #ifdef FMIX_USE_MMAP_SCRATCH
+        if (size_ > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::length_error("fmindex: scratch array too large");
+        }
         const size_t bytes = size_ * sizeof(T);
         if (bytes >= (size_t{1} << 20)) {
             void* mapping = mmap(nullptr,
@@ -116,7 +120,7 @@ check_libsais_rc(int64_t rc) {
     if (rc == -2) {
         // libsais reserves -2 specifically for allocation failure. Preserve that
         // distinction so Milvus can surface MemAllocateFailed (retriable) instead
-        // of collapsing an OOM into a permanent generic build error.
+        // of collapsing an OOM into a generic build error.
         throw std::bad_alloc();
     }
     if (rc != 0) {
@@ -187,27 +191,24 @@ build_suffix_array_symbols32(int32_t* t, size_t m, int32_t sigma, int32_t* sa) {
     check_libsais_rc(rc);
 }
 
-// 64-bit counterpart (int64 positions), for m >= 2^31 and up to 2^63. Same
-// semantics and identical result values as the 32-bit path; uses libsais64_long,
-// the integer-alphabet SA over 64-bit indices. 8 bytes/position, so prefer the
-// 32-bit path when m < 2^31.
-inline std::vector<int64_t>
-build_suffix_array_symbols64(int64_t* t, size_t m, int64_t sigma) {
+// Wide counterpart for signed 64-bit positions. The caller supplies m entries
+// plus kSuffixArrayExtraSpace workspace entries, just as on the compact path.
+inline void
+build_suffix_array_symbols64(int64_t* t, size_t m, int64_t sigma, int64_t* sa) {
     if (m <= 1) {
-        return std::vector<int64_t>(m, 0);
+        if (m == 1) {
+            sa[0] = 0;
+        }
+        return;
     }
-    const int64_t fs = 6 * 1024;
-    std::vector<int64_t> sa(m + fs);
+    constexpr int64_t fs = static_cast<int64_t>(kSuffixArrayExtraSpace);
 #ifdef LIBSAIS_OPENMP
     int64_t rc =
-        libsais64_long_omp(t, sa.data(), static_cast<int64_t>(m), sigma, fs, 0);
+        libsais64_long_omp(t, sa, static_cast<int64_t>(m), sigma, fs, 0);
 #else
-    int64_t rc =
-        libsais64_long(t, sa.data(), static_cast<int64_t>(m), sigma, fs);
+    int64_t rc = libsais64_long(t, sa, static_cast<int64_t>(m), sigma, fs);
 #endif
     check_libsais_rc(rc);
-    sa.resize(m);
-    return sa;
 }
 
 // Suffix array of the sentinel-terminated text, built directly over BYTES with

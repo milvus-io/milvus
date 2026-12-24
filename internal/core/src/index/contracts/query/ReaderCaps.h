@@ -37,6 +37,10 @@ struct ReaderCaps {
     // Candidate family: the hit set is a SUPERSET, exec must verify.
     bool ngram_candidates = false;
 
+    // Necessary-condition-tree candidate superset (IConditionTreeReader).
+    // Results always require raw-value verification by the consumer.
+    bool condition_tree_candidates = false;
+
     // Candidate family: spatial relation predicates (MBR coarse filter).
     bool spatial = false;
 
