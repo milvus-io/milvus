@@ -1488,7 +1488,8 @@ TEST_P(TestLazyManifest, PrewarmLoadsLazyColumnsAndPkIndex) {
     auto runtime = segment_impl->TestGetPublishedStateSnapshot()->runtime;
     ASSERT_NE(runtime->pk_index_slot, nullptr);
     EXPECT_FALSE(runtime->pk_index_slot->IsCached(0));
-    auto column = runtime->fields.at(fields.at("int64"));
+    auto column = runtime->GetChunkColumn(fields.at("int64"));
+    ASSERT_NE(column, nullptr);
     ASSERT_GT(column->num_chunks(), 2);
     int64_t offset = 0;
     for (const std::string name : {"int64", "string1"}) {
