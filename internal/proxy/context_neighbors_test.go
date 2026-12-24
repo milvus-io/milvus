@@ -258,28 +258,23 @@ func TestContextNeighborsEmptyScope(t *testing.T) {
 		return query(ctx, q)
 	}
 	ids := []int64{1, 99, 1}
-	anchors := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}}
-	got, err := contextResponse(t.Context(), r, p, anchors, ids)
+	got, err := readNeighbors(t.Context(), r, p, ids)
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
-	require.Equal(t, res.SessionTs, got.SessionTs)
-	require.Equal(t, ids, got.AnchorIds.GetIntId().Data)
-	require.Len(t, got.Windows, len(ids))
-	for _, w := range got.Windows {
+	require.Equal(t, res.SessionTs, got.projection.SessionTs)
+	require.Empty(t, got.Rows)
+	require.Len(t, got.Slots, len(ids))
+	for i, w := range got.Slots {
+		require.Equal(t, ids[i], w.ID)
 		require.False(t, w.Found)
 		require.Empty(t, w.Before)
 		require.Empty(t, w.After)
 	}
-	require.Len(t, got.FieldsData, 2)
-	require.Equal(t, "text", got.FieldsData[0].FieldName)
-	require.Empty(t, got.FieldsData[0].GetScalars().GetStringData().Data)
-	require.Equal(t, "id", got.FieldsData[1].FieldName)
-	require.Empty(t, got.FieldsData[1].GetScalars().GetLongData().Data)
-
-	p.limits.MaxBytes = proto.Size(got) - 1
-	_, err = contextResponse(t.Context(), r, p, anchors, ids)
-	require.ErrorIs(t, err, neighbors.ErrLimit)
-	require.Equal(t, 2, calls)
+	require.Len(t, got.projection.FieldsData, 2)
+	require.Equal(t, "text", got.projection.FieldsData[0].FieldName)
+	require.Empty(t, got.projection.FieldsData[0].GetScalars().GetStringData().Data)
+	require.Equal(t, "id", got.projection.FieldsData[1].FieldName)
+	require.Empty(t, got.projection.FieldsData[1].GetScalars().GetLongData().Data)
 }
 
 func TestContextNeighborsSeek(t *testing.T) {

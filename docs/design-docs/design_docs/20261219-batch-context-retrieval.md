@@ -7,10 +7,19 @@
 - **Related Issues:** #57139, #57136
 - **Released:** N/A
 
+## Implementation scope
+
+This first change covers Segcore selection, distributed reduction and
+internal Proxy orchestration. Tests invoke the reader through a test-only
+hook. No public RPC is registered here. The API contract, authorization
+and response limits below describe the planned integration with
+[milvus-proto #722](https://github.com/milvus-io/milvus-proto/pull/722).
+Measurements involving that RPC come from the combined prototype.
+
 ## Summary
 
 QueryContext is a bounded read that returns earlier and later entities for each
-anchor. This change accepts explicit primary keys and requires Strong consistency. Reusing an earlier Query or Search page's snapshot is outside this change.
+anchor. The proposed API accepts explicit primary keys and requires Strong consistency. Reusing an earlier Query or Search page's snapshot is outside this change.
 
 ## Motivation
 

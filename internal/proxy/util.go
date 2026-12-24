@@ -1554,21 +1554,6 @@ func GetRequestInfo(ctx context.Context, metaCache Cache, req proto.Message) (in
 	case *milvuspb.HybridSearchRequest:
 		dbID, collToPartIDs, err := getCollectionAndPartitionIDs(ctx, metaCache, req.(reqPartNames))
 		return dbID, collToPartIDs, internalpb.RateType_DQLSearch, int(hybridSearchRequestNq(r)), err
-	case *milvuspb.QueryContextRequest:
-		dbID, collToPartIDs, err := getCollectionAndPartitionIDs(ctx, metaCache, r)
-		// Reserve for the anchor lookup, per-side ranges and final projection.
-		n := len(r.GetAnchorIds().GetIntId().GetData()) + len(r.GetAnchorIds().GetStrId().GetData())
-		cost := 1
-		if n > 0 {
-			cost++
-			if r.Before > 0 {
-				cost += n
-			}
-			if r.After > 0 {
-				cost += n
-			}
-		}
-		return dbID, collToPartIDs, internalpb.RateType_DQLQuery, cost, err
 	case *milvuspb.QueryRequest:
 		dbID, collToPartIDs, err := getCollectionAndPartitionIDs(ctx, metaCache, req.(reqPartNames))
 		return dbID, collToPartIDs, internalpb.RateType_DQLQuery, 1, err // think of the query request's nq as 1
@@ -1680,8 +1665,6 @@ func GetFailedResponse(req any, err error) any {
 		return &milvuspb.SearchResults{
 			Status: merr.Status(err),
 		}
-	case *milvuspb.QueryContextRequest:
-		return &milvuspb.QueryContextResults{Status: merr.Status(err)}
 	case *milvuspb.QueryRequest:
 		return &milvuspb.QueryResults{
 			Status: merr.Status(err),

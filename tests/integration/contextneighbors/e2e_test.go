@@ -19,6 +19,7 @@
 package contextneighbors
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"os/exec"
@@ -29,7 +30,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -43,7 +43,6 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/tests/integration"
 	"github.com/milvus-io/milvus/tests/integration/cluster"
@@ -61,10 +60,7 @@ func TestContextNeighborsE2E(t *testing.T) {
 		old := item.SwapTempValue(root)
 		defer item.SwapTempValue(old)
 	}
-	s := &contextSuite{check: checkReader, large: os.Getenv("MILVUS_NEIGHBOR_SCALE") != ""}
-	if os.Getenv("MILVUS_NEIGHBOR_SCALE") == "trace" {
-		s.trace = traceFixture
-	}
+	s := &contextSuite{check: checkReader, large: os.Getenv("MILVUS_NEIGHBOR_SCALE") == "scale"}
 	s.WithClusterOptions(cluster.WithRootPath(root))
 	suite.Run(t, s)
 }
@@ -92,15 +88,10 @@ func checkReader(ctx context.Context, s *contextSuite, name string, expected []i
 	defer view.Close()
 	node.SetViewQueryClient(view)
 	require.NoError(t, node.Start())
-	if s.trace != nil {
-		runAgentTrace(ctx, s, node, name)
-		return
-	}
 	if s.large {
 		runScale(ctx, s, node, name)
 		return
 	}
-	checkContextRPC(ctx, s, name, expected)
 	mid := len(expected) / 2
 	ids := []int64{expected[mid], expected[mid+1], expected[0], expected[len(expected)-1], expected[mid], 42, 999999}
 	// Move a second sealed segment after resolving the anchors. The range
@@ -148,7 +139,25 @@ func checkReader(ctx context.Context, s *contextSuite, name string, expected []i
 		check(slot.Before, expected[max(0, pos-7):pos])
 		check(slot.After, expected[pos+1:min(len(expected), pos+8)])
 	}
-	checkStringReader(ctx, s, name+"str")
+	// Exercise the single-sequence native plan as well as the mixed-order ranges.
+	ordered := slices.Clone(expected)
+	slices.SortFunc(ordered, func(a, b int64) int { return cmp.Or(cmp.Compare(a%11, b%11), cmp.Compare(a, b)) })
+	anchors := ordered[mid : mid+2]
+	batch, _, stats, err := node.ReadNativeNeighborsForTest(ctx, name, integration.Int64Field, anchors)
+	require.NoError(t, err)
+	require.Equal(t, 3, stats.Calls)
+	require.Len(t, batch.Slots, 2)
+	for i, slot := range batch.Slots {
+		pos := mid + i
+		require.True(t, slot.Found)
+		require.Equal(t, anchors[i], slot.ID)
+		require.Len(t, slot.Before, 7)
+		require.Len(t, slot.After, 7)
+		for j := range 7 {
+			require.Equal(t, ordered[pos-7+j], batch.Rows[slot.Before[j]])
+			require.Equal(t, ordered[pos+1+j], batch.Rows[slot.After[j]])
+		}
+	}
 	checkSnapshot(ctx, s, node, name, expected[len(expected)-1])
 }
 
@@ -247,36 +256,4 @@ func checkSnapshot(ctx context.Context, s *contextSuite, node *proxy.Proxy, name
 	}
 	require.Equal(t, current, recovered)
 	require.NotNil(t, fields)
-}
-
-func checkStringReader(ctx context.Context, s *contextSuite, name string) {
-	t := s.T()
-	schema := integration.ConstructSchema(name, 16, false)
-	schema.Fields[0].Name = "uid"
-	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{Name: "topic"}, &schemapb.FieldSchema{Name: "stamp"})
-	for _, f := range schema.Fields {
-		if f.Name == integration.FloatVecField {
-			continue
-		}
-		f.DataType = schemapb.DataType_VarChar
-		f.TypeParams = []*commonpb.KeyValuePair{{Key: "max_length", Value: "128"}}
-	}
-	data, err := proto.Marshal(schema)
-	require.NoError(t, err)
-	client := s.Cluster.MilvusClient
-	require.NoError(t, merr.CheckRPCCall(client.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{CollectionName: name, Schema: data, ShardsNum: 2})))
-	require.NoError(t, merr.CheckRPCCall(client.CreateIndex(ctx, &milvuspb.CreateIndexRequest{CollectionName: name, FieldName: integration.FloatVecField, IndexName: "_default", ExtraParams: integration.ConstructIndexParam(16, integration.IndexFaissIvfFlat, metric.IP)})))
-	s.WaitForIndexBuilt(ctx, name, integration.FloatVecField)
-	require.NoError(t, merr.CheckRPCCall(client.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: name})))
-	s.WaitForLoad(ctx, name)
-	column := func(field string, values ...string) *schemapb.FieldData {
-		return &schemapb.FieldData{FieldName: field, Type: schemapb.DataType_VarChar, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: values}}}}}
-	}
-	const key = "b\" or true or \""
-	const topic = "topic\\\""
-	require.NoError(t, merr.CheckRPCCall(client.Insert(ctx, &milvuspb.InsertRequest{
-		CollectionName: name, NumRows: 4, HashKeys: integration.GenerateHashKeys(4),
-		FieldsData: []*schemapb.FieldData{column("uid", "a", key, "c", "d"), column("topic", topic, topic, topic, "other"), column("stamp", "x", "x", "y", "x"), integration.NewFloatVectorFieldData(integration.FloatVecField, 4, 16)},
-	})))
-	checkStringContextRPC(ctx, s, name, key, topic)
 }

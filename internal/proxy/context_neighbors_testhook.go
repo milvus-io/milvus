@@ -33,11 +33,22 @@ import (
 type NeighborReadStats struct{ Calls, Rows, Bytes int }
 
 func (node *Proxy) ReadNeighborsForTest(ctx context.Context, collection, pk string, ids []int64, afterAnchor func()) (*neighbors.Result[int64], *milvuspb.QueryResults, NeighborReadStats, error) {
+	return node.readNeighborsForTest(ctx, collection, pk, ids, afterAnchor, false)
+}
+
+func (node *Proxy) ReadNativeNeighborsForTest(ctx context.Context, collection, pk string, ids []int64) (*neighbors.Result[int64], *milvuspb.QueryResults, NeighborReadStats, error) {
+	return node.readNeighborsForTest(ctx, collection, pk, ids, nil, true)
+}
+
+func (node *Proxy) readNeighborsForTest(ctx context.Context, collection, pk string, ids []int64, afterAnchor func(), native bool) (*neighbors.Result[int64], *milvuspb.QueryResults, NeighborReadStats, error) {
 	p := neighborPlan{
 		db: "default", collection: collection, scope: pk + " >= 100", primary: pk, partitionBy: []string{"topic"},
 		order: []neighborOrder{{"stamp", false}, {"priority", true}}, output: []string{pk, "stamp", "priority", "topic"},
 		before: 7, after: 7, maxScan: 8192,
 		limits: neighbors.Limits{MaxAnchors: 32, MaxPerSide: 7, MaxOccurrences: 448, MaxCandidates: 448, MaxBytes: 1 << 20},
+	}
+	if native {
+		p.order = p.order[:1]
 	}
 	if err := p.limits.CheckRequest(len(ids), p.before, p.after); err != nil {
 		return nil, nil, NeighborReadStats{}, err
