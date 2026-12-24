@@ -27,7 +27,6 @@ exec pytest "$@" \
   -n 0 \
   --tags CompactionIntegrityUnit \
   -- \
-  testcases/test_compaction_waiter.py \
   common/compaction_index_readiness_helper_tests.py \
   milvus_client/compaction_integrity_helper_tests.py \
   milvus_client/test_milvus_client_data_integrity.py \

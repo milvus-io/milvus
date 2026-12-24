@@ -692,10 +692,12 @@ CI_LOG_PATH=/tmp/compaction-integrity-unit \
   bash tests/scripts/ci_compaction_integrity_unit.sh
 ```
 
-The `CompactionIntegrityUnit` tag selects the SDK-dependent helpers,
-compaction waiter checks, data-integrity oracles and diagnostics without
-a server connection. The waiter tests retain their L0 tag. The SDK-dependent
-helper modules stay outside default pytest discovery.
+This entry explicitly collects `milvus_client/compaction_integrity_helper_tests.py`
+and the data-integrity module, selecting `CompactionIntegrityUnit` to run both
+the SDK-dependent helper tests and the module-level oracle tests without any
+E2E class or server connection; the unit-test filename intentionally stays outside
+default pytest discovery so the older shared SDK can still collect ordinary
+E2E tests, and no shared SDK pin, runner, or global import-error handling changes.
 
 After preparing the Python environment and exclusively reserving the deployment, a dedicated job invokes the entry from the repository root, for example:
 
