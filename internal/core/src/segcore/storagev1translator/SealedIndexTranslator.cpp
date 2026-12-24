@@ -42,7 +42,8 @@ SealedIndexTranslator::SealedIndexTranslator(
     const milvus::segcore::LoadIndexInfo* load_index_info,
     milvus::tracer::TraceContext ctx,
     milvus::storage::FileManagerContext file_manager_context,
-    Config config)
+    Config config,
+    const milvus::OpContext* op_ctx)
     : index_info_(std::move(index_info)),
       ctx_(ctx),
       file_manager_context_(std::move(file_manager_context)),
@@ -88,7 +89,7 @@ SealedIndexTranslator::SealedIndexTranslator(
     std::optional<milvus::storage::EntryStreamLoadInfo> stream_load_info;
     bool use_shared_memory_overhead_group = false;
     load_resource_request_ = EstimateLoadResource(
-        &stream_load_info, &use_shared_memory_overhead_group);
+        &stream_load_info, &use_shared_memory_overhead_group, op_ctx);
 
     auto scalar_version =
         milvus::index::GetValueFromConfig<int32_t>(
@@ -119,7 +120,8 @@ SealedIndexTranslator::SealedIndexTranslator(
 LoadResourceRequest
 SealedIndexTranslator::EstimateLoadResource(
     std::optional<milvus::storage::EntryStreamLoadInfo>* stream_load_info,
-    bool* use_shared_memory_overhead_group) const {
+    bool* use_shared_memory_overhead_group,
+    const milvus::OpContext* op_ctx) const {
     auto estimated =
         milvus::index::IndexFactory::GetInstance().IndexLoadResource(
             index_load_info_.field_type,
@@ -133,7 +135,8 @@ SealedIndexTranslator::EstimateLoadResource(
             index_load_info_.index_files,
             file_manager_context_,
             stream_load_info,
-            use_shared_memory_overhead_group);
+            use_shared_memory_overhead_group,
+            op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{});
     if (index_load_info_.load_resource_request.has_value()) {
         return *index_load_info_.load_resource_request;
     }

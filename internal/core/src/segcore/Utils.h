@@ -212,6 +212,14 @@ getCacheWarmupPolicy(const std::string& warmup_policy,
 milvus::cachinglayer::CellDataType
 getCellDataType(bool is_vector, bool is_index);
 
+bool
+CanLazyCreateSealedIndexSlot(int64_t field_id,
+                             const std::string& warmup_policy,
+                             bool is_vector);
+
+index::CacheIndexBasePtr
+CreateLazySealedIndexSlot(const LoadIndexInfo& info, OpContext* op_ctx);
+
 void
 LoadIndexData(milvus::tracer::TraceContext& ctx,
               milvus::segcore::LoadIndexInfo* load_index_info,

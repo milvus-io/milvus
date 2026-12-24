@@ -55,6 +55,7 @@
 #include "nlohmann/json.hpp"
 #include "pb/schema.pb.h"
 #include "segcore/ConcurrentVector.h"
+#include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Types.h"
 #include "segcore/storagev1translator/SealedIndexTranslator.h"
@@ -62,6 +63,7 @@
 #include "storage/DataCodec.h"
 #include "storage/FileManager.h"
 #include "storage/IndexEntryReader.h"
+#include "storage/LoadSequence.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
@@ -83,28 +85,41 @@ FindFileByBasename(const std::vector<std::string>& files,
 }
 
 bool
-IsCompatibleLegacyNestedScalarIndex(
+ValidateIndexForLoad(
     const milvus::segcore::LoadIndexInfo* load_index_info,
     const milvus::index::CreateIndexInfo& index_info,
     const Config& config,
     const milvus::storage::FileManagerContext& file_manager_context) {
-    if (!milvus::IsStructSubField(load_index_info->schema.name()) ||
-        milvus::IsVectorDataType(load_index_info->field_type)) {
+    if (milvus::IsVectorDataType(load_index_info->field_type)) {
         return true;
     }
 
-    if (milvus::index::GetValueFromConfig<bool>(
-            config, milvus::index::LEGACY_ROW_DOMAIN_KEY)
-            .value_or(false)) {
+    const bool nested =
+        milvus::IsStructSubField(load_index_info->schema.name());
+    if (nested && milvus::index::GetValueFromConfig<bool>(
+                      config, milvus::index::LEGACY_ROW_DOMAIN_KEY)
+                      .value_or(false)) {
         return false;
     }
 
+    // Validate the file list before lazy slot creation or legacy nested
+    // metadata inspection. V3 always uses one packed file.
     const auto& index_files = load_index_info->index_files;
     const auto scalar_version = index_info.scalar_index_engine_version;
-    const bool is_v3 = scalar_version >= 3 && index_files.size() == 1 &&
-                       file_manager_context.fs != nullptr;
+    if (scalar_version >= 3 && index_files.size() != 1) {
+        ThrowInfo(DataFormatBroken,
+                  "packed scalar index {} for field {} in segment {} requires "
+                  "exactly one file, got {}",
+                  load_index_info->index_id,
+                  load_index_info->field_id,
+                  load_index_info->segment_id,
+                  index_files.size());
+    }
+    if (!nested) {
+        return true;
+    }
 
-    if (is_v3) {
+    if (scalar_version >= 3) {
         milvus::storage::MemFileManagerImpl file_manager(file_manager_context);
         auto input = file_manager.OpenInputStream(index_files[0]);
         AssertInfo(input != nullptr,
@@ -1786,10 +1801,43 @@ getCellDataType(bool is_vector, bool is_index) {
     }
 }
 
-void
-LoadIndexData(milvus::tracer::TraceContext& ctx,
-              milvus::segcore::LoadIndexInfo* load_index_info,
-              milvus::OpContext* op_ctx) {
+bool
+CanLazyCreateSealedIndexSlot(int64_t field_id,
+                             const std::string& warmup_policy,
+                             bool is_vector) {
+    return SegcoreConfig::default_config().get_lazy_index_slot_enabled() &&
+           field_id >= START_USER_FIELDID &&
+           getCacheWarmupPolicy(warmup_policy, is_vector, /*is_index=*/true) ==
+               CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+}
+
+namespace {
+
+struct PreparedIndex {
+    index::CreateIndexInfo index_info;
+    Config config;
+    storage::FileManagerContext file_manager_context;
+
+    index::CacheIndexBasePtr
+    CreateSlot(const LoadIndexInfo& info,
+               milvus::tracer::TraceContext ctx,
+               OpContext* op_ctx) {
+        config[index::INDEX_FILES] = info.index_files;
+        std::unique_ptr<cachinglayer::Translator<index::IndexBase>> translator =
+            std::make_unique<storagev1translator::SealedIndexTranslator>(
+                std::move(index_info),
+                &info,
+                ctx,
+                std::move(file_manager_context),
+                std::move(config),
+                op_ctx);
+        return cachinglayer::Manager::GetInstance().CreateCacheSlot(
+            std::move(translator), op_ctx);
+    }
+};
+
+PreparedIndex
+PrepareIndex(const LoadIndexInfo* load_index_info) {
     auto& index_params = load_index_info->index_params;
     auto field_type = load_index_info->field_type;
     auto engine_version = load_index_info->index_engine_version;
@@ -1817,17 +1865,6 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
             config, milvus::index::TANTIVY_INDEX_VERSION)
             .value_or(milvus::index::TANTIVY_INDEX_LATEST_VERSION);
 
-    LOG_INFO(
-        "[collection={}][segment={}][field={}][enable_mmap={}][load_"
-        "priority={}] load index {}, "
-        "mmap_dir_path={}",
-        load_index_info->collection_id,
-        load_index_info->segment_id,
-        load_index_info->field_id,
-        load_index_info->enable_mmap,
-        load_priority_str,
-        load_index_info->index_id,
-        load_index_info->mmap_dir_path);
     // get index type
     AssertInfo(index_params.find("index_type") != index_params.end(),
                "index type is empty");
@@ -1893,7 +1930,6 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
                                           load_index_info->index_version};
     index_meta.index_store_path_version =
         load_index_info->index_store_path_version;
-    config[milvus::index::INDEX_FILES] = load_index_info->index_files;
 
     if (load_index_info->field_type == milvus::DataType::JSON) {
         index_info.json_cast_type = milvus::JsonCastType::FromString(
@@ -1909,7 +1945,40 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
         field_meta, index_meta, remote_chunk_manager, fs);
     file_manager_context.set_for_loading_index(true);
 
-    if (!IsCompatibleLegacyNestedScalarIndex(
+    return {std::move(index_info),
+            std::move(config),
+            std::move(file_manager_context)};
+}
+
+}  // namespace
+
+index::CacheIndexBasePtr
+CreateLazySealedIndexSlot(const LoadIndexInfo& info, OpContext* op_ctx) {
+    // HYBRID metadata reads can submit work before get_cells binds the query.
+    storage::ScopedLoadSequence load_sequence(op_ctx);
+    return PrepareIndex(&info).CreateSlot(info, {}, op_ctx);
+}
+
+void
+LoadIndexData(milvus::tracer::TraceContext& ctx,
+              milvus::segcore::LoadIndexInfo* load_index_info,
+              milvus::OpContext* op_ctx) {
+    auto prepared = PrepareIndex(load_index_info);
+    LOG_INFO(
+        "[collection={}][segment={}][field={}][enable_mmap={}][load_"
+        "priority={}] load index {}, "
+        "mmap_dir_path={}",
+        load_index_info->collection_id,
+        load_index_info->segment_id,
+        load_index_info->field_id,
+        load_index_info->enable_mmap,
+        load_index_info->index_params.at(milvus::LOAD_PRIORITY),
+        load_index_info->index_id,
+        load_index_info->mmap_dir_path);
+    const auto& [index_info, config, file_manager_context] = prepared;
+    // Legacy nested index compatibility affects publication, so even a cold
+    // index must pass this check before the column can be skipped.
+    if (!ValidateIndexForLoad(
             load_index_info, index_info, config, file_manager_context)) {
         LOG_WARN(
             "skip incompatible legacy nested scalar index: collection={}, "
@@ -1927,15 +1996,16 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
     }
     load_index_info->skipped = false;
 
-    // use cache layer to load vector/scalar index
-    std::unique_ptr<milvus::cachinglayer::Translator<milvus::index::IndexBase>>
-        translator = std::make_unique<
-            milvus::segcore::storagev1translator::SealedIndexTranslator>(
-            index_info, load_index_info, ctx, file_manager_context, config);
-
+    load_index_info->use_lazy_slot = CanLazyCreateSealedIndexSlot(
+        load_index_info->field_id,
+        load_index_info->warmup_policy,
+        IsVectorDataType(load_index_info->field_type));
+    if (load_index_info->use_lazy_slot) {
+        load_index_info->cache_index.reset();
+        return;
+    }
     load_index_info->cache_index =
-        milvus::cachinglayer::Manager::GetInstance().CreateCacheSlot(
-            std::move(translator), op_ctx);
+        prepared.CreateSlot(*load_index_info, ctx, op_ctx);
 }
 
 FieldDataPtr

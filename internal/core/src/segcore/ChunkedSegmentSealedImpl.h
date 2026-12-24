@@ -305,16 +305,16 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     struct RuntimeResourceState;
 
+    using TextIndexSlot = SealedIndexSlot<index::TextMatchIndex>;
     using TextIndexVariant =
-        std::variant<std::shared_ptr<milvus::index::TextMatchIndexHolder>,
-                     std::shared_ptr<milvus::cachinglayer::CacheSlot<
-                         milvus::index::TextMatchIndex>>>;
+        std::variant<std::shared_ptr<index::TextMatchIndexHolder>,
+                     TextIndexSlot>;
 
     struct JsonIndex {
         FieldId field_id;
         std::string nested_path;
         JsonCastType cast_type{JsonCastType::UNKNOWN};
-        index::CacheIndexBasePtr index;
+        IndexSlot index;
     };
 
     struct RuntimeResourceState {
@@ -325,14 +325,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             struct_to_element_offsets;
         std::unordered_map<FieldId, std::shared_ptr<StructElementOffsetsSealed>>
             struct_element_offsets_map;
-        std::unordered_map<FieldId, index::CacheIndexBasePtr> scalar_indexings;
+        std::unordered_map<FieldId, IndexSlot> scalar_indexings;
         std::unordered_map<FieldId, SealedIndexingEntryPtr> vector_indexings;
         std::unordered_map<FieldId, std::shared_ptr<const VecIndexConfig>>
             vec_binlog_config;
         std::unordered_set<FieldId> ngram_fields;
-        std::unordered_map<
-            FieldId,
-            std::unordered_map<std::string, index::CacheIndexBasePtr>>
+        std::unordered_map<FieldId, std::unordered_map<std::string, IndexSlot>>
             ngram_indexings;
         std::unordered_map<FieldId, std::string> text_lob_paths;
         std::unordered_map<FieldId, TextIndexVariant> text_indexes;
@@ -1634,8 +1632,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     CaptureReaderSnapshot() const;
 
     static SealedIndexingEntryPtr
-    BuildVectorIndexEntry(const MetricType& metric_type,
-                          index::CacheIndexBasePtr indexing);
+    BuildVectorIndexEntry(const MetricType& metric_type, IndexSlot indexing);
 
     static bool
     RuntimeVectorIndexReady(const RuntimeResourceState* runtime,
@@ -1730,7 +1727,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         void
         StageVectorIndexMutationLocked(FieldId field_id,
                                        const MetricType& metric_type,
-                                       index::CacheIndexBasePtr indexing,
+                                       IndexSlot indexing,
                                        bool drop_existing) {
             if (drop_existing) {
                 RetireVectorIndexingLocked(field_id);
@@ -1780,9 +1777,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             }
             segment_.PublishStateOnline(std::move(next), op_ctx, publish_mode);
             for (auto& entry : retired_indexings) {
-                if (entry != nullptr && entry->indexing_ != nullptr) {
-                    entry->indexing_->CancelWarmup();
-                }
+                entry->indexing_.CancelWarmup();
             }
             for (auto& indexing : retired_cache_indexings) {
                 if (indexing != nullptr) {
@@ -1995,7 +1990,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
             auto iter = runtime.scalar_indexings.find(field_id);
             if (iter != runtime.scalar_indexings.end()) {
-                auto ca = SemiInlineGet(iter->second->PinCells(op_ctx, {0}));
+                auto ca = iter->second.Pin(op_ctx);
                 auto index = ca->get_cell_of(0);
                 return {
                     PinWrapper<const index::IndexBase*>(std::move(ca), index)};
@@ -2461,6 +2456,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
 #ifdef MILVUS_UNIT_TEST
  public:
+    void
+    TestApplyLoadDiff(LoadDiff& diff) {
+        std::lock_guard<std::mutex> guard(reopen_mutex_);
+        auto info = *CaptureLoadInfoSnapshot();
+        ApplyLoadDiff(nullptr, info, diff);
+    }
+
     // Test-only: inject a mock Reader for unit testing take() paths.
     void
     SetReaderForTesting(std::unique_ptr<milvus_storage::api::Reader> r) {

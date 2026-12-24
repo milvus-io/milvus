@@ -53,6 +53,7 @@ struct LoadIndexInfo {
     index::IndexBasePtr index;
     index::CacheIndexBasePtr cache_index;
     bool skipped{false};
+    bool use_lazy_slot{false};
     std::string uri;
     // Missing historical metadata preserves the compatibility estimate.
     std::optional<bool> encrypted;
@@ -128,6 +129,7 @@ struct LoadIndexInfo {
             index_files = other.index_files;
             index = nullptr;
             cache_index = nullptr;
+            use_lazy_slot = false;
             skipped = other.skipped;
             uri = other.uri;
             index_engine_version = other.index_engine_version;

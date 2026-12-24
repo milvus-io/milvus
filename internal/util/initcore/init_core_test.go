@@ -209,6 +209,19 @@ func TestLazyColumnGroupHotUpdate(t *testing.T) {
 	}
 }
 
+func TestTieredLazyIndexSlotUpdate(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	SetupCoreConfigChangelCallback()
+	key := pt.QueryNodeCfg.TieredLazyIndexSlotEnabled.Key
+	previous := pt.QueryNodeCfg.TieredLazyIndexSlotEnabled.GetValue()
+	t.Cleanup(func() { assert.NoError(t, pt.Save(key, previous)) })
+	for _, value := range []string{"false", "true", "false"} {
+		assert.NoError(t, pt.Save(key, value))
+		assert.Equal(t, value == "true", getLazyIndexSlotEnabled())
+	}
+}
+
 func TestResolveArrowIOThreadPoolCapacity(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()

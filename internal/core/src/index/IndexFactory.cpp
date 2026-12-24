@@ -17,6 +17,7 @@
 #include "index/IndexFactory.h"
 
 #include <assert.h>
+#include <folly/futures/Future.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -287,18 +288,26 @@ ParsePhysicalTypeFromPackedFileName(const std::string& filename) {
 std::optional<storage::EntryStreamLoadInfo>
 InspectScalarIndexStreamLoadInfo(
     const std::vector<std::string>& index_files,
-    const storage::FileManagerContext& file_manager_context) {
+    const storage::FileManagerContext& file_manager_context,
+    const folly::CancellationToken& token) {
     if (index_files.size() != 1 || !file_manager_context.Valid()) {
         return std::nullopt;
     }
 
-    storage::MemFileManagerImpl file_manager(file_manager_context);
-    auto input = file_manager.OpenInputStream(index_files[0]);
-    AssertInfo(input != nullptr,
-               "failed to open packed scalar index file: {}",
-               index_files[0]);
-    return storage::IndexEntryReader::InspectStreamLoadInfo(input,
-                                                            input->Size());
+    storage::ThrowIfCancelled(token, "inspect packed scalar index");
+    try {
+        storage::MemFileManagerImpl file_manager(file_manager_context);
+        auto input = file_manager.OpenInputStream(index_files[0]);
+        AssertInfo(input != nullptr,
+                   "failed to open packed scalar index file: {}",
+                   index_files[0]);
+        return storage::IndexEntryReader::InspectStreamLoadInfo(
+            input, input->Size(), token);
+    } catch (...) {
+        // A failed synchronous open/read can bypass the reader's post-I/O check.
+        storage::ThrowIfCancelled(token, "inspect packed scalar index");
+        throw;
+    }
 }
 
 }  // namespace
@@ -353,7 +362,8 @@ std::optional<ScalarIndexType>
 IndexFactory::ResolveHybridInternalIndexType(
     const std::vector<std::string>& index_files,
     const storage::FileManagerContext& file_manager_context,
-    std::optional<storage::EntryStreamLoadInfo>* stream_load_info) {
+    std::optional<storage::EntryStreamLoadInfo>* stream_load_info,
+    const folly::CancellationToken& token) {
     if (stream_load_info != nullptr) {
         stream_load_info->reset();
     }
@@ -361,6 +371,7 @@ IndexFactory::ResolveHybridInternalIndexType(
         return std::nullopt;
     }
 
+    storage::ThrowIfCancelled(token, "resolve hybrid index type");
     auto load_priority = milvus::proto::common::LoadPriority::HIGH;
     storage::MemFileManagerImpl file_manager(file_manager_context);
 
@@ -370,7 +381,7 @@ IndexFactory::ResolveHybridInternalIndexType(
         });
     if (index_type_file != index_files.end()) {
         auto index_datas = file_manager.LoadIndexToMemory(
-            std::vector<std::string>{*index_type_file}, load_priority);
+            std::vector<std::string>{*index_type_file}, load_priority, token);
         BinarySet binary_set;
         AssembleIndexDatas(index_datas, binary_set);
 
@@ -390,7 +401,9 @@ IndexFactory::ResolveHybridInternalIndexType(
         auto reader = storage::IndexEntryReader::Open(
             input,
             input->Size(),
-            file_manager_context.fieldDataMeta.collection_id);
+            file_manager_context.fieldDataMeta.collection_id,
+            ThreadPoolPriority::HIGH,
+            token);
         AssertInfo(reader != nullptr,
                    "failed to create IndexEntryReader for hybrid index file");
         if (stream_load_info != nullptr) {
@@ -512,7 +525,8 @@ IndexFactory::IndexLoadResource(
     const std::vector<std::string>& index_files,
     const storage::FileManagerContext& file_manager_context,
     std::optional<storage::EntryStreamLoadInfo>* stream_load_info,
-    bool* use_shared_memory_overhead_group) {
+    bool* use_shared_memory_overhead_group,
+    const folly::CancellationToken& token) {
     if (stream_load_info != nullptr) {
         stream_load_info->reset();
     }
@@ -538,7 +552,8 @@ IndexFactory::IndexLoadResource(
                                    index_files,
                                    file_manager_context,
                                    stream_load_info,
-                                   use_shared_memory_overhead_group);
+                                   use_shared_memory_overhead_group,
+                                   token);
 }
 
 LoadResourceRequest
@@ -971,7 +986,8 @@ IndexFactory::ScalarIndexLoadResource(
     const std::vector<std::string>& index_files,
     const storage::FileManagerContext& file_manager_context,
     std::optional<storage::EntryStreamLoadInfo>* stream_load_info,
-    bool* use_shared_memory_overhead_group) {
+    bool* use_shared_memory_overhead_group,
+    const folly::CancellationToken& token) {
     RejectJsonDocumentIndex(field_type, index_params);
     auto index_type_it = index_params.find("index_type");
     AssertInfo(index_type_it != index_params.end(), "index type is empty");
@@ -984,13 +1000,25 @@ IndexFactory::ScalarIndexLoadResource(
     std::optional<ScalarIndexType> internal_index_type;
     if (index_type_it->second == milvus::index::HYBRID_INDEX_TYPE) {
         try {
-            internal_index_type = ResolveHybridInternalIndexType(
-                index_files, file_manager_context, &inspected_stream_load_info);
-        } catch (std::exception& e) {
+            internal_index_type =
+                ResolveHybridInternalIndexType(index_files,
+                                               file_manager_context,
+                                               &inspected_stream_load_info,
+                                               token);
+        } catch (const folly::FutureCancellation&) {
+            throw;
+        } catch (const std::exception& e) {
+            // Cancellation belongs to the initiating request. Never reopen
+            // the file or share a fallback error with its waiters.
+            if (auto* error = dynamic_cast<const SegcoreError*>(&e);
+                error && error->get_error_code() == ErrorCode::FollyCancel) {
+                throw;
+            }
+            storage::ThrowIfCancelled(token, "resolve hybrid index type");
             if (scalar_version >= 3 &&
                 !inspected_stream_load_info.has_value()) {
                 inspected_stream_load_info = InspectScalarIndexStreamLoadInfo(
-                    index_files, file_manager_context);
+                    index_files, file_manager_context, token);
             }
             LOG_WARN(
                 "failed to resolve hybrid scalar internal index type, "
@@ -998,8 +1026,8 @@ IndexFactory::ScalarIndexLoadResource(
                 e.what());
         }
     } else if (scalar_version >= 3) {
-        inspected_stream_load_info =
-            InspectScalarIndexStreamLoadInfo(index_files, file_manager_context);
+        inspected_stream_load_info = InspectScalarIndexStreamLoadInfo(
+            index_files, file_manager_context, token);
     }
     if (stream_load_info != nullptr) {
         *stream_load_info = inspected_stream_load_info;
