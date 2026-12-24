@@ -717,6 +717,14 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 		return
 	}
 
+	// Collections are cached lazily on 3.0. Resolve a cache miss before counting dropped origins as done.
+	if c.Meta.GetCollection(job.GetCollectionID()) == nil {
+		if coll, err := c.handler.GetCollection(c.ctx, job.GetCollectionID()); err != nil || coll == nil {
+			c.CheckCollection(job.GetCollectionID(), []ImportJob{job})
+			return
+		}
+	}
+
 	// Check and trigger stats tasks.
 	var (
 		taskCnt = 0
