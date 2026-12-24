@@ -19,6 +19,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -44,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -1631,4 +1633,67 @@ func TestPKLookupEmptyWorkerResultAcrossRestart(t *testing.T) {
 	require.True(t, failed)
 	require.Contains(t, reason, "no artifact")
 	require.Empty(t, UnindexedSegmentsForTest(t.Context(), mt, dm.IndexMeta))
+}
+
+func (s *indexTaskSuite) TestPrepareJobRequestDiskANNSearchCachePrecedence() {
+	genericCacheKey := "knowhere.DISKANN.build.search_cache_budget_gb_ratio"
+	for _, key := range []string{
+		Params.KnowhereConfig.Enable.Key,
+		Params.AutoIndexConfig.Enable.Key,
+		Params.AutoIndexConfig.ExtraParams.Key,
+		Params.CommonCfg.SearchCacheBudgetGBRatio.Key,
+		genericCacheKey,
+	} {
+		k := key
+		s.T().Cleanup(func() { _ = Params.Reset(k) })
+	}
+	s.Require().NoError(Params.Save(Params.KnowhereConfig.Enable.Key, "true"))
+	s.Require().NoError(Params.Save(genericCacheKey, "0.1"))
+	s.Require().NoError(Params.Save(Params.CommonCfg.SearchCacheBudgetGBRatio.Key, "0.25"))
+	s.Require().NoError(Params.Save(Params.AutoIndexConfig.ExtraParams.Key, `{"prepare_ratio":"{\"search_cache_budget_gb\":0.225}"}`))
+
+	for _, tc := range []struct {
+		name   string
+		auto   bool
+		stored []*commonpb.KeyValuePair
+		want   string
+	}{
+		{"legacy missing prefers common over knowhere YAML", false, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}}, "0.250000"},
+		{"existing non-empty value preserved uncapped", false, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}, {Key: indexparams.SearchCacheBudgetRatioKey, Value: "0.5"}}, "0.5"},
+		{"AutoIndex overrides existing value", true, []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "DISKANN"}, {Key: indexparams.SearchCacheBudgetRatioKey, Value: "0.5"}}, "0.225000"},
+	} {
+		s.Run(tc.name, func() {
+			s.Require().NoError(Params.Save(Params.AutoIndexConfig.Enable.Key, strconv.FormatBool(tc.auto)))
+
+			catalog := catalogmocks.NewGenericCatalog(s.T())
+			im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
+			mt := &meta.Meta{IndexCatalog: im}
+			segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
+			s.Require().True(ok)
+			def := im.Indexes[s.collID][s.indexID]
+			def.IndexParams = tc.stored
+			def.TypeParams = []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}
+
+			field := &schemapb.FieldSchema{
+				Name: "vec", FieldID: s.fieldID, DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			}
+			handler := meta.NewNMockHandler(s.T())
+			handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
+				ID: s.collID, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}},
+			}, nil)
+			cm := mocks.NewChunkManager(s.T())
+			cm.EXPECT().RootPath().Return("root")
+
+			it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+				ID: s.segID, CollectionID: s.collID, PartitionID: s.partID, NumOfRows: 1024,
+			}}
+			req, err := it.prepareJobRequest(context.Background(), segment, segIndex, im.GetIndexParams(s.collID, s.indexID), "DISKANN")
+			s.Require().NoError(err)
+			val, err := GetIndexParam(req.GetIndexParams(), indexparams.SearchCacheBudgetRatioKey)
+			s.Require().NoError(err)
+			s.Equal(tc.want, val)
+		})
+	}
 }
