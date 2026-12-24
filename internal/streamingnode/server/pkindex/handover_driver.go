@@ -133,10 +133,9 @@ func (c *PChannelIndexManager) step(now time.Time) time.Time {
 	picks, next := c.pickHandovers(now)
 	stalled := false
 	for _, p := range picks {
-		if p.trigger == flushTriggerStall {
+		if c.submitHandover(p) && p.trigger == flushTriggerStall {
 			stalled = true
 		}
-		c.submitHandover(p)
 	}
 	if stalled {
 		// the next stall pick comes a stall timeout later, not at the next
@@ -183,13 +182,15 @@ func (c *PChannelIndexManager) wantsHandover() bool {
 
 // submitHandover submits one handover of p.idx to the node scheduler. Only the
 // driver step and the tests call it. It claims s.running via CAS to remain
-// mutually exclusive with periodic manifest refresh on the same Index.
-func (c *PChannelIndexManager) submitHandover(p flushPick) {
+// mutually exclusive with periodic manifest refresh on the same Index, and
+// returns whether a handover task was submitted.
+func (c *PChannelIndexManager) submitHandover(p flushPick) bool {
 	s := &p.idx.schedule
 	if !s.running.CompareAndSwap(scheduleIdle, scheduleHandover) {
-		return
+		return false
 	}
 	s.handle = c.m.cfg.Sched.Submit(&handoverTask{c: c, idx: p.idx, trigger: p.trigger})
+	return true
 }
 
 // reapHandover clears running when the scheduler finished a handover task

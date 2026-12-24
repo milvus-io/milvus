@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -33,7 +34,17 @@ const (
 	refreshResultUpdated = "updated"
 	refreshResultNoop    = "noop"
 	refreshResultError   = "error"
+
+	// manifestRefreshPriority places best-effort periodic manifest refreshes in
+	// nodescheduler band 0 (capped at 50% of workers) so an unreachable MixCoord
+	// cannot starve WAL recovery, queryresource, walsummary, or handover tasks.
+	manifestRefreshPriority int32 = -10
 )
+
+// manifestRefreshTimeout bounds one periodic manifest refresh pass so a stalled
+// GetCachedManifests (waitForReady: true) or remote read cannot hold a shared
+// nodescheduler worker indefinitely. Var so tests can override it.
+var manifestRefreshTimeout = 30 * time.Second
 
 // jitterRefreshInterval spreads periodic manifest refresh timers across
 // pchannels in [0.75 * interval, 1.25 * interval] to avoid thundering herds.
@@ -94,7 +105,7 @@ func (c *PChannelIndexManager) maybeScheduleRefresh(now time.Time) time.Time {
 	}
 	c.nextRefreshAt = now.Add(jitterRefreshInterval(interval))
 	if c.refreshRunning.CompareAndSwap(false, true) {
-		c.m.cfg.Sched.Submit(&manifestRefreshTask{c: c})
+		c.m.cfg.Sched.Submit(&manifestRefreshTask{c: c}, nodescheduler.WithPriority(manifestRefreshPriority))
 	}
 	return c.nextRefreshAt
 }
@@ -121,10 +132,12 @@ type refreshCandidate struct {
 
 // snapshotRefreshCandidates collects ready, idle, non-stopped Indexes on this
 // pchannel that already have a committed manifest installed (version > 0).
+// It snapshots the Index slice with c.list() before reading sstStore.version()
+// so c.mu is never held while waiting on per-Index sstStore.mu (e.g. during Reset).
 func (c *PChannelIndexManager) snapshotRefreshCandidates() []refreshCandidate {
-	c.mu.Lock()
-	candidates := make([]refreshCandidate, 0, len(c.indexes))
-	for _, idx := range c.indexes {
+	indexes := c.list()
+	candidates := make([]refreshCandidate, 0, len(indexes))
+	for _, idx := range indexes {
 		if !idx.Ready() || idx.schedule.stopped.Load() || idx.schedule.isRunning() || idx.hasPending() {
 			continue
 		}
@@ -147,7 +160,6 @@ func (c *PChannelIndexManager) snapshotRefreshCandidates() []refreshCandidate {
 			installedVersion: ver,
 		})
 	}
-	c.mu.Unlock()
 	return candidates
 }
 
@@ -160,10 +172,13 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 		return
 	}
 	defer c.lifetime.Done()
-	ctx, cancel := context.WithCancel(c.ctx)
-	defer cancel()
-	stop := context.AfterFunc(taskCtx, cancel)
+	parentCtx, parentCancel := context.WithCancel(c.ctx)
+	defer parentCancel()
+	stop := context.AfterFunc(taskCtx, parentCancel)
 	defer stop()
+
+	ctx, cancel := context.WithTimeout(parentCtx, manifestRefreshTimeout)
+	defer cancel()
 
 	committer := c.m.cfg.Committer
 	if committer == nil {
@@ -183,7 +198,12 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 	}()
 
 	for offset := 0; offset < len(candidates); offset += MaxRecoveryManifests {
+		if parentCtx.Err() != nil {
+			return
+		}
 		if ctx.Err() != nil {
+			metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
+			c.logger.Warn(parentCtx, "periodic primary key index manifest refresh timed out, will retry next interval", mlog.Err(ctx.Err()))
 			return
 		}
 		end := min(offset+MaxRecoveryManifests, len(candidates))
@@ -194,33 +214,38 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 		}
 		answers, err := committer.GetCachedManifests(ctx, refs)
 		if err != nil {
-			if ctx.Err() != nil {
+			if parentCtx.Err() != nil {
 				return
 			}
 			metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
-			c.logger.Warn(ctx, "periodic primary key index manifest lookup failed, will retry next interval", mlog.Err(err))
+			c.logger.Warn(parentCtx, "periodic primary key index manifest lookup failed, will retry next interval", mlog.Err(err))
 			return
 		}
 		if len(answers) != len(batch) {
 			metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
-			c.logger.Warn(ctx, "periodic primary key index manifest lookup returned mismatched count",
+			c.logger.Warn(parentCtx, "periodic primary key index manifest lookup returned mismatched count",
 				mlog.Int("want", len(batch)), mlog.Int("got", len(answers)))
 			return
 		}
 		for i, ans := range answers {
+			if parentCtx.Err() != nil {
+				return
+			}
 			if ctx.Err() != nil {
+				metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
+				c.logger.Warn(parentCtx, "periodic primary key index manifest refresh timed out, will retry next interval", mlog.Err(ctx.Err()))
 				return
 			}
 			cand := batch[i]
 			if ans.Err != nil {
 				metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
-				cand.idx.logger.Warn(ctx, "periodic primary key index manifest lookup entry failed", mlog.Err(ans.Err))
+				cand.idx.logger.Warn(parentCtx, "periodic primary key index manifest lookup entry failed", mlog.Err(ans.Err))
 				continue
 			}
 			if !ans.Found || ans.Version <= cand.installedVersion {
 				continue
 			}
-			c.refreshIndex(ctx, cand.idx, ans, nodeID)
+			c.refreshIndex(parentCtx, ctx, cand.idx, ans, nodeID)
 		}
 	}
 }
@@ -228,7 +253,7 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 // refreshIndex installs a newer manifest version on idx under the per-Index
 // singleflight guard (shared with handover). Any failure is logged and never
 // triggers OnFatal.
-func (c *PChannelIndexManager) refreshIndex(ctx context.Context, idx *Index, ans RecoveryManifest, nodeID string) {
+func (c *PChannelIndexManager) refreshIndex(parentCtx, ctx context.Context, idx *Index, ans RecoveryManifest, nodeID string) {
 	if !idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh) {
 		return
 	}
@@ -265,15 +290,22 @@ func (c *PChannelIndexManager) refreshIndex(ctx context.Context, idx *Index, ans
 
 	m, err := c.m.cfg.Committer.ReadManifest(idxCtx, ans.BodyKey)
 	if err != nil {
-		if idxCtx.Err() != nil {
+		if idx.ctx.Err() != nil || parentCtx.Err() != nil {
 			return
 		}
 		// A missing body (ErrCorrupted) can happen when rapid compactions + GC
 		// reclaim an older manifest between pointer lookup and body read. Never
 		// treat a best-effort refresh read error as fatal to the WAL.
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
-		idx.logger.Warn(idxCtx, "periodic primary key index manifest body read failed, will retry next interval",
+		idx.logger.Warn(parentCtx, "periodic primary key index manifest body read failed, will retry next interval",
 			mlog.Int64("targetVersion", ans.Version), mlog.String("bodyKey", ans.BodyKey), mlog.Err(err))
+		return
+	}
+	if m.Version != ans.Version {
+		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
+		idx.logger.Warn(parentCtx, "periodic primary key index manifest version mismatch, skipping refresh",
+			mlog.Int64("pointerVersion", ans.Version), mlog.Int64("bodyVersion", m.Version),
+			mlog.String("bodyKey", ans.BodyKey))
 		return
 	}
 	if m.Version <= before {
@@ -282,7 +314,7 @@ func (c *PChannelIndexManager) refreshIndex(ctx context.Context, idx *Index, ans
 	}
 	if m.SSTBasePath != idx.sstStore.sstBasePath {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
-		idx.logger.Warn(idxCtx, "periodic primary key index manifest sst base path mismatch, skipping refresh",
+		idx.logger.Warn(parentCtx, "periodic primary key index manifest sst base path mismatch, skipping refresh",
 			mlog.String("got", m.SSTBasePath), mlog.String("want", idx.sstStore.sstBasePath))
 		return
 	}
@@ -292,11 +324,11 @@ func (c *PChannelIndexManager) refreshIndex(ctx context.Context, idx *Index, ans
 		epoch:      epoch,
 		resetTT:    &idx.resetTT,
 	}); err != nil {
-		if idxCtx.Err() != nil || errors.Is(err, errResetDuringCommit) {
+		if idx.ctx.Err() != nil || parentCtx.Err() != nil || errors.Is(err, errResetDuringCommit) {
 			return
 		}
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
-		idx.logger.Warn(idxCtx, "periodic primary key index manifest install failed, will retry next interval",
+		idx.logger.Warn(parentCtx, "periodic primary key index manifest install failed, will retry next interval",
 			mlog.Int64("targetVersion", m.Version), mlog.Err(err))
 		return
 	}

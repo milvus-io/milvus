@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,7 +35,9 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 // listSSTFiles returns the sorted file names inside dir (empty if dir does not exist).
@@ -579,9 +582,262 @@ func TestManifestRefreshDriverTimerAndDisabledInterval(t *testing.T) {
 		// Without any further writes or handovers, the driver timer refreshes to v2
 		// and deletes the old local SST.
 		require.Eventually(t, func() bool {
-			return idx.sstStore.version() == 2
+			return idx.sstStore.version() == 2 &&
+				slices.Equal(listSSTFiles(t, idx.sstStore.dir), []string{"990.sst"})
 		}, 5*time.Second, 10*time.Millisecond)
-		assert.Equal(t, []string{"990.sst"}, listSSTFiles(t, idx.sstStore.dir))
 		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
 	})
+}
+
+type optionCapturingScheduler struct {
+	mu      sync.Mutex
+	optLens []int
+}
+
+func (s *optionCapturingScheduler) Submit(t nodescheduler.Task, opts ...nodescheduler.Option) nodescheduler.TaskHandle {
+	s.mu.Lock()
+	s.optLens = append(s.optLens, len(opts))
+	s.mu.Unlock()
+	return syncScheduler{}.Submit(t, opts...)
+}
+
+type blockingCachedCommitter struct {
+	Committer
+	onLookup func(ctx context.Context) error
+}
+
+func (c *blockingCachedCommitter) GetCachedManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error) {
+	if err := c.onLookup(ctx); err != nil {
+		return nil, err
+	}
+	return c.Committer.GetCachedManifests(ctx, refs)
+}
+
+func TestManifestRefreshPriorityAndTimeout(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("submits with low priority option", func(t *testing.T) {
+		sched := &optionCapturingScheduler{}
+		env := newTestEnv(t, sched)
+		env.setParams(func(p *Params) { p.ManifestRefreshInterval = 10 * time.Millisecond })
+		ch := env.channel(0)
+		_ = env.add(ch, "v0")
+
+		now := time.Now()
+		ch.nextRefreshAt = now.Add(-time.Second)
+		ch.maybeScheduleRefresh(now)
+
+		sched.mu.Lock()
+		defer sched.mu.Unlock()
+		require.Len(t, sched.optLens, 1)
+		assert.Equal(t, 1, sched.optLens[0], "manifestRefreshTask must pass nodescheduler.WithPriority")
+	})
+
+	t.Run("timeout on stalled GetCachedManifests returns promptly and records error metric", func(t *testing.T) {
+		origTimeout := manifestRefreshTimeout
+		manifestRefreshTimeout = 30 * time.Millisecond
+		t.Cleanup(func() { manifestRefreshTimeout = origTimeout })
+
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		_ = env.add(ch, "v0")
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.step(farFuture)
+
+		sawDeadline := false
+		env.mgr.cfg.Committer = &blockingCachedCommitter{
+			Committer: env.client,
+			onLookup: func(callCtx context.Context) error {
+				_, sawDeadline = callCtx.Deadline()
+				<-callCtx.Done()
+				return callCtx.Err()
+			},
+		}
+
+		nodeID := paramtable.GetStringNodeID()
+		beforeErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+
+		start := time.Now()
+		ch.refreshManifests(ctx)
+		assert.Less(t, time.Since(start), 2*time.Second)
+		assert.True(t, sawDeadline, "GetCachedManifests must receive a context with deadline")
+		afterErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+		assert.Equal(t, beforeErr+1, afterErr, "timeout must increment refresh error metric rather than being swallowed")
+		assert.Empty(t, env.fatalList())
+	})
+}
+
+func TestManifestRefreshRejectsMismatchedBodyVersion(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 1, idx.sstStore.version())
+
+	v1 := env.client.manifest("v0")
+	compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 960, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	m2 := &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        v1.SSTBasePath,
+			CheckpointTimeTick: v1.CheckpointTimeTick,
+			SSTs:               []sst.Info{compactedInfo},
+		},
+		LastFlushTerm: 1,
+	}
+	env.client.SetManifest("v0", m2)
+	// Pointer advertises version 2, but ReadManifest returns body version 3.
+	env.mgr.cfg.Committer = &readCommitter{
+		Committer: env.client,
+		reads: map[string]func(context.Context) (ManifestView, error){
+			FakeRecoveryManifest("v0", m2).BodyKey: func(context.Context) (ManifestView, error) {
+				bad := m2.View
+				bad.Version = 3
+				return bad, nil
+			},
+		},
+	}
+
+	nodeID := paramtable.GetStringNodeID()
+	beforeErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+
+	ch.refreshManifests(ctx)
+	assert.EqualValues(t, 1, idx.sstStore.version(), "mismatched body version must not be installed")
+	afterErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+	assert.Equal(t, beforeErr+1, afterErr)
+	assert.Empty(t, env.fatalList())
+}
+
+type failNthDownloadStore struct {
+	pkroot.Store
+	mu              sync.Mutex
+	failKey         string
+	failOnce        bool
+	writeBeforeFail bool
+	downloads       map[string]int
+}
+
+func (s *failNthDownloadStore) DownloadFile(ctx context.Context, key, path string) error {
+	s.mu.Lock()
+	if s.downloads == nil {
+		s.downloads = make(map[string]int)
+	}
+	s.downloads[key]++
+	shouldFail := key == s.failKey && s.failOnce
+	writeBeforeFail := s.writeBeforeFail
+	if shouldFail {
+		s.failOnce = false
+	}
+	s.mu.Unlock()
+	if shouldFail {
+		if writeBeforeFail {
+			if err := os.WriteFile(path, []byte("unsynced"), 0o644); err != nil {
+				return err
+			}
+		}
+		return errors.New("transient download failure")
+	}
+	return s.Store.DownloadFile(ctx, key, path)
+}
+
+func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("recovery keeps completed downloads for retry reuse", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 910, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 911, []struct {
+			pk  int64
+			seg int64
+		}{{2, 20}})
+		key1 := pkroot.SSTKey(basePath, 910)
+		key2 := pkroot.SSTKey(basePath, 911)
+
+		flaky := &failNthDownloadStore{Store: env.store, failKey: key2, failOnce: true}
+		idx.sstStore.remote = flaky
+
+		view := ManifestView{
+			Version:            1,
+			SSTBasePath:        basePath,
+			CheckpointTimeTick: 10,
+			SSTs:               []sst.Info{sst1, sst2},
+		}
+		err := idx.sstStore.installIfNewer(ctx, idx.eng, view, nil, installGuard{
+			resetTT:              &idx.resetTT,
+			keepDownloadsOnError: true,
+		})
+		require.Error(t, err)
+		assert.Equal(t, []string{"910.sst"}, listSSTFiles(t, idx.sstStore.dir), "completed SST must remain for recovery retry")
+
+		require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, view, nil, installGuard{
+			resetTT:              &idx.resetTT,
+			keepDownloadsOnError: true,
+		}))
+		assert.Equal(t, 1, flaky.downloads[key1], "first SST must be reused without re-downloading")
+		assert.Equal(t, 2, flaky.downloads[key2])
+		assert.Equal(t, []string{"910.sst", "911.sst"}, listSSTFiles(t, idx.sstStore.dir))
+	})
+
+	t.Run("resolveLocal removes target file left behind when DownloadFile fails after rename", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 920, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		key1 := pkroot.SSTKey(basePath, 920)
+		flaky := &failNthDownloadStore{Store: env.store, failKey: key1, failOnce: true, writeBeforeFail: true}
+		idx.sstStore.remote = flaky
+
+		_, _, err := idx.sstStore.resolveLocal(ctx, basePath, sst1, nil, nil)
+		require.Error(t, err)
+		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir), "unsynced file left by failed DownloadFile must be removed")
+	})
+}
+
+func TestStepDoesNotClearStallSinceWhenSubmitHandoverLosesCAS(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	env.setParams(func(p *Params) {
+		p.ActiveBytes = 1 << 30
+		p.TailBytes = 1 << 30
+		p.StallTimeout = 10 * time.Millisecond
+		p.ManifestRefreshInterval = 0
+	})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	base := time.Now().Add(-time.Second)
+	t1 := tsoutil.ComposeTSByTime(base)
+	t2 := tsoutil.ComposeTSByTime(base.Add(50 * time.Millisecond))
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: t1}))
+	ch.ObserveTimeTick(t1, WALTailSnapshot{CompletedTimeTick: t1})
+	ch.ObserveTimeTick(t2, WALTailSnapshot{CompletedTimeTick: t2})
+	require.Equal(t, t1, ch.stallSince.Load())
+
+	// Simulate refreshIndex winning the CAS into scheduleRefresh right before step submits handover.
+	require.True(t, idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh))
+	defer idx.schedule.running.Store(scheduleIdle)
+
+	ch.step(time.Now())
+	assert.Equal(t, t1, ch.stallSince.Load(), "stallSince must remain set when submitHandover loses CAS")
 }

@@ -151,9 +151,10 @@ func (s *sstStore) version() int64 {
 }
 
 type installGuard struct {
-	checkEpoch bool
-	epoch      uint64
-	resetTT    *atomic.Uint64
+	checkEpoch           bool
+	epoch                uint64
+	resetTT              *atomic.Uint64
+	keepDownloadsOnError bool
 }
 
 // installIfNewer installs the tables of m into eng when m is newer than the
@@ -192,7 +193,9 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 	for _, ref := range m.SSTs {
 		path, didDownload, err := s.resolveLocal(ctx, m.SSTBasePath, ref, local, known)
 		if err != nil {
-			s.cleanupOrphanDownloads(ctx, downloaded)
+			if !guard.keepDownloadsOnError {
+				s.cleanupOrphanDownloads(ctx, downloaded)
+			}
 			return err
 		}
 		if didDownload {
@@ -325,6 +328,14 @@ func (s *sstStore) resolveLocal(ctx context.Context, basePath string, ref sst.In
 		return "", false, pkroot.MarkIO(err, "create sst dir %s", s.dir)
 	}
 	if err := s.remote.DownloadFile(ctx, pkroot.SSTKey(basePath, int64(id)), path); err != nil {
+		// DownloadFile renames the temp file into place before calling syncDir.
+		// If syncDir fails, remove the unsynced file so it is never left untracked.
+		if _, statErr := os.Stat(path); statErr == nil {
+			if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+				s.logger.Warn(ctx, "failed to remove unsynced primary key index sst after download error",
+					mlog.String("path", path), mlog.Err(rmErr))
+			}
+		}
 		return "", false, err
 	}
 	s.logger.Info(ctx, "downloaded a committed primary key index table", mlog.Int64("sstID", int64(id)))

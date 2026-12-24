@@ -10307,7 +10307,7 @@ type streamingConfig struct {
 	PKIndexHandoverActiveBytes     ParamItem `refreshable:"true"`
 	PKIndexHandoverTailBytes       ParamItem `refreshable:"true"`
 	PKIndexHandoverMaxBackoff      ParamItem `refreshable:"true"`
-	PKIndexManifestRefreshInterval ParamItem `refreshable:"true"`
+	PKIndexManifestRefreshInterval ParamItem `refreshable:"false"`
 
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
