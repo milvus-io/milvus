@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -80,25 +81,41 @@ func Trace(ctx context.Context) string {
 	return trace.SpanFromContext(ctx).SpanContext().TraceID().String()
 }
 
-func Event(name string, v any) {
+func Event(name string, v any) error {
 	if !Enabled() {
-		return
+		return nil
 	}
-	b, e := json.Marshal(v)
-	if e != nil {
-		return
+	b, err := json.Marshal(v)
+	if err != nil {
+		return merr.WrapErrServiceInternalErr(err, "encode %s checkpoint", name)
 	}
 	writeMu.Lock()
 	defer writeMu.Unlock()
-	if e = os.MkdirAll(root, 0o700); e != nil {
-		return
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return merr.WrapErrServiceInternalErr(err, "create %s checkpoint directory", name)
 	}
-	f, e := os.OpenFile(filepath.Join(root, name+".jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if e != nil {
-		return
+	f, err := os.OpenFile(filepath.Join(root, name+".jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return merr.WrapErrServiceInternalErr(err, "open %s checkpoint", name)
 	}
-	_, _ = f.Write(append(b, '\n'))
-	f.Close()
+	_, writeErr := f.Write(append(b, '\n'))
+	closeErr := f.Close()
+	if writeErr != nil {
+		return merr.WrapErrServiceInternalErr(writeErr, "write %s checkpoint", name)
+	}
+	if closeErr != nil {
+		return merr.WrapErrServiceInternalErr(closeErr, "close %s checkpoint", name)
+	}
+	return nil
+}
+
+// LogEvent records asynchronous or terminal evidence without replacing the task result.
+func LogEvent(name string, event map[string]any) {
+	if err := Event(name, event); err != nil {
+		mlog.Warn(context.TODO(), "failed to publish checkpoint event",
+			mlog.String("checkpoint", name), mlog.Any("event", event["event"]),
+			mlog.Any("task_id", event["task_id"]), mlog.Any("group_id", event["group_id"]), mlog.Err(err))
+	}
 }
 
 func Exists(name string) bool { _, e := os.Stat(root + "/" + name); return e == nil }

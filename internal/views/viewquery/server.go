@@ -10,7 +10,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -80,6 +82,12 @@ func (s *Framework) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRe
 func (s *Framework) searchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	if err := validateSearchRequest(req); err != nil {
 		return nil, err
+	}
+	if rrcontrol.Enabled() {
+		unary := req.GetLegacyReq().GetIsAdvanced()
+		if unary || isHybridCheckpointBranch(ctx) {
+			ctx = segments.WithHybridNativeCheckpoint(ctx, unary)
+		}
 	}
 	result, err := s.execution.search(ctx, req)
 	if err != nil {

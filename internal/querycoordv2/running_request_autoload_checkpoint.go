@@ -65,9 +65,13 @@ func writeRunningRequestAutoLoadEvent(gate, event string, canceled bool) error {
 	if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "open auto-load checkpoint")
 	}
-	defer f.Close()
-	if err := json.NewEncoder(f).Encode(map[string]any{"event": event, "canceled": canceled}); err != nil {
-		return merr.WrapErrServiceInternalErr(err, "write auto-load checkpoint")
+	writeErr := json.NewEncoder(f).Encode(map[string]any{"event": event, "canceled": canceled})
+	closeErr := f.Close()
+	if writeErr != nil {
+		return merr.WrapErrServiceInternalErr(writeErr, "write auto-load checkpoint")
+	}
+	if closeErr != nil {
+		return merr.WrapErrServiceInternalErr(closeErr, "close auto-load checkpoint")
 	}
 	return nil
 }

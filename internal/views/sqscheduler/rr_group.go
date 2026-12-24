@@ -88,7 +88,7 @@ func (g *rrGroup) run() {
 			if !ok {
 				return
 			}
-			rrcontrol.Event("t10", e)
+			rrcontrol.LogEvent("t10", e)
 		case <-tick.C:
 			if rrcontrol.Exists("t10.release") {
 				close(g.release)

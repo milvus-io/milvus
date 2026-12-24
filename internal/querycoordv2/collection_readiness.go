@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/coord/readiness"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
@@ -123,24 +124,35 @@ func (s *Server) ensureCollectionReadyWithPath(ctx context.Context, req *querypb
 		waitTimer.End(err)
 		return nil, err
 	})
+	// Capture the caller outcome at selection. A later disconnect during
+	// deferred cleanup must not turn a completed load into a cancellation.
+	var callerCanceled bool
 	if gate != "" {
 		if err := writeRunningRequestAutoLoadEvent(gate, "waiting", false); err != nil {
 			return path, err
 		}
 		defer func() {
-			_ = writeRunningRequestAutoLoadEvent(gate, "exit", errors.Is(ctx.Err(), context.Canceled))
+			if err := writeRunningRequestAutoLoadEvent(gate, "exit", callerCanceled); err != nil {
+				mlog.Warn(ctx, "failed to publish auto-load exit", mlog.FieldCollectionID(collectionID), mlog.Err(err))
+			}
 		}()
 	}
 	callerTimer := autoLoadCallerWait.Begin()
 	select {
 	case r := <-result:
 		if ctx.Err() != nil {
+			if gate != "" {
+				callerCanceled = errors.Is(context.Cause(ctx), context.Canceled)
+			}
 			callerTimer.End(context.Cause(ctx))
 			return path, context.Cause(ctx)
 		}
 		callerTimer.End(r.Err)
 		return path, r.Err
 	case <-ctx.Done():
+		if gate != "" {
+			callerCanceled = errors.Is(context.Cause(ctx), context.Canceled)
+		}
 		callerTimer.End(context.Cause(ctx))
 		return path, context.Cause(ctx)
 	case <-runtime.readyChanges.Done():

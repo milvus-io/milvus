@@ -18,12 +18,11 @@ package reqregistry
 
 import (
 	"context"
-	"encoding/json"
+
 	"os"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/util/rrcontrol"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func T12HybridBefore(ctx context.Context, taskID int64) error {
@@ -43,15 +42,8 @@ func T12HybridBefore(ctx context.Context, taskID int64) error {
 		return nil
 	}
 	event := t12Event{RequestID: info.RequestID, TaskID: taskID, TaskIDs: info.TaskIDs}
-	data, err := json.Marshal(event)
-	if err != nil {
-		return merr.WrapErrServiceInternalErr(err, "encode hybrid checkpoint receipt")
-	}
-	if err := publishCheckpointFile(gate+".before", data); err != nil {
-		if os.IsExist(err) {
-			return nil
-		}
-		return merr.WrapErrServiceInternalErr(err, "publish hybrid checkpoint receipt")
+	if published, err := writeT12Event(gate+".before", event); err != nil || !published {
+		return err
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -65,8 +57,8 @@ func T12HybridBefore(ctx context.Context, taskID int64) error {
 			return context.DeadlineExceeded
 		case <-ticker.C:
 			if _, e := os.Stat(gate + ".advance"); e == nil {
-				writeT12Event(gate+".during", event)
-				return nil
+				_, err := writeT12Event(gate+".during", event)
+				return err
 			}
 		}
 	}

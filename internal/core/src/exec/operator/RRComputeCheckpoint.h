@@ -74,14 +74,18 @@ class ComputeCheckpoint {
         auto remaining = std::min<int64_t>(expires - now, 45);
         std::string mode;
         if (config >> mode) {
-            if (mode != "hybrid" || span.size() != 16 ||
-                span == "0000000000000000" ||
+            // Only Go can distinguish a hybrid branch from a plain Search
+            // sharing the same caller trace and NQ.
+            if (!scoped && (mode == "hybrid" || mode == "hybrid_branch"))
+                return std::nullopt;
+            if ((mode != "hybrid" && mode != "hybrid_branch") ||
+                span.size() != 16 || span == "0000000000000000" ||
                 span.find_first_not_of("0123456789abcdef") != std::string::npos)
                 ThrowInfo(ErrorCode::ConfigInvalid,
                           "Invalid hybrid checkpoint or branch span");
         }
         return ComputeCheckpoint(
-            root,
+            mode == "hybrid_branch" ? root + "/hybrid" : root,
             trace,
             nq,
             segment,
@@ -155,17 +159,17 @@ class ComputeCheckpoint {
             << ",\"remaining_queries\":" << nq_ - 1
             << ",\"canceled\":" << (canceled ? "true" : "false") << "}\n";
         out.close();
-        if (!out)
-            ThrowInfo(ErrorCode::FileWriteFailed,
-                      "Cannot flush T14 native evidence");
         std::error_code ec;
-        std::filesystem::rename(temporary, path, ec);
-        if (ec) {
-            std::error_code ignored;
-            std::filesystem::remove(temporary, ignored);
+        if (out)
+            std::filesystem::rename(temporary, path, ec);
+        if (!out || ec) {
+            std::error_code cleanup;
+            std::filesystem::remove(temporary, cleanup);
             ThrowInfo(ErrorCode::FileWriteFailed,
-                      "Cannot publish T14 native evidence: {}",
-                      ec.message());
+                      "Cannot publish T14 native evidence {}: {}; cleanup: {}",
+                      path,
+                      ec ? ec.message() : "flush failed",
+                      cleanup.message());
         }
     }
     std::string trace_, prefix_;

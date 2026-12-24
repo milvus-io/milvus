@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -30,10 +31,14 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus/internal/util/rrcontrol"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-const hybridBranchKey = "milvus-rr-hybrid-branch"
+const (
+	hybridBranchKey = "milvus-rr-hybrid-branch"
+	hybridTraceKey  = "milvus-rr-hybrid-trace"
+)
 
 var hybridInvocation atomic.Uint64
 
@@ -42,23 +47,44 @@ func WithHybridCheckpointBranch(ctx context.Context, index int) context.Context 
 	if !rrcontrol.Enabled() {
 		return ctx
 	}
-	return metadata.AppendToOutgoingContext(ctx, hybridBranchKey, strconv.Itoa(index))
+	return metadata.AppendToOutgoingContext(ctx, hybridTraceKey, rrcontrol.Trace(ctx), hybridBranchKey, strconv.Itoa(index))
+}
+
+// Hybrid streams are already split into plain ANN requests at the worker.
+func isHybridCheckpointBranch(ctx context.Context) bool {
+	traces := metadata.ValueFromIncomingContext(ctx, hybridTraceKey)
+	branches := metadata.ValueFromIncomingContext(ctx, hybridBranchKey)
+	return len(traces) == 1 && traces[0] == rrcontrol.Trace(ctx) &&
+		len(branches) == 1 && branches[0] != ""
 }
 
 // Used by the instrumented List/Cancel test build.
 func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, plan []byte, shard string) error {
+	// Plain ANN streams can share a collection and even a caller-supplied
+	// trace with a hybrid request. They must never inspect the hybrid gate.
+	traces := metadata.ValueFromIncomingContext(ctx, hybridTraceKey)
+	if len(traces) == 0 {
+		return nil
+	}
 	gate := fmt.Sprintf("/tmp/milvus-go-rr-hybrid-%d", collectionID)
-	if _, err := os.Stat(gate + "/armed"); os.IsNotExist(err) {
+	marker, err := os.ReadFile(gate + "/armed")
+	if os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "inspect hybrid stream checkpoint")
 	}
 
+	span := trace.SpanFromContext(ctx).SpanContext()
+	if target, scoped := strings.CutPrefix(strings.TrimSpace(string(marker)), "trace_id="); scoped && target != span.TraceID().String() {
+		return nil
+	}
+	if len(traces) != 1 || traces[0] != span.TraceID().String() || !span.IsValid() {
+		return merr.WrapErrServiceInternalMsg("invalid HybridSearch checkpoint trace")
+	}
 	branches := metadata.ValueFromIncomingContext(ctx, hybridBranchKey)
-	if len(branches) != 1 {
+	if len(branches) != 1 || branches[0] == "" {
 		return merr.WrapErrServiceInternalMsg("expected one HybridSearch checkpoint branch")
 	}
-	span := trace.SpanFromContext(ctx).SpanContext()
 	taskID := fmt.Sprintf("%x-%s-%d", sha256.Sum256(plan), span.SpanID(), hybridInvocation.Add(1))
 	write := func(event string, canceled bool) error {
 		data, err := json.Marshal(map[string]any{
@@ -71,10 +97,13 @@ func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, pla
 		if err != nil {
 			return merr.WrapErrServiceInternalErr(err, "open hybrid stream evidence")
 		}
-		defer f.Close()
-		_, err = f.Write(append(data, '\n'))
-		if err != nil {
-			return merr.WrapErrServiceInternalErr(err, "write hybrid stream evidence")
+		_, writeErr := f.Write(append(data, '\n'))
+		closeErr := f.Close()
+		if writeErr != nil {
+			return merr.WrapErrServiceInternalErr(writeErr, "write hybrid stream evidence")
+		}
+		if closeErr != nil {
+			return merr.WrapErrServiceInternalErr(closeErr, "close hybrid stream evidence")
 		}
 		return nil
 	}
@@ -83,15 +112,16 @@ func holdRunningRequestHybridStream(ctx context.Context, collectionID int64, pla
 	}
 	timer := time.NewTimer(40 * time.Second)
 	defer timer.Stop()
+	var cause error
 	select {
 	case <-ctx.Done():
-		cause := context.Cause(ctx)
-		if err := write("exit", cause == context.Canceled); err != nil {
-			return err
-		}
-		return cause
+		cause = context.Cause(ctx)
 	case <-timer.C:
-		_ = write("exit", false)
-		return context.DeadlineExceeded
+		cause = context.DeadlineExceeded
 	}
+	if err := write("exit", cause == context.Canceled); err != nil {
+		mlog.Warn(ctx, "failed to publish hybrid stream exit", mlog.String("event", "exit"),
+			mlog.String("task_id", taskID), mlog.String("trace", span.TraceID().String()), mlog.Err(err))
+	}
+	return cause
 }

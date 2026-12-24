@@ -79,6 +79,11 @@ func (b *searchState) scan(plan *querypb.SearchRequest) *stageRequest {
 	r.gpu = !plan.GetFilterOnly() && b.reads.Collection.IsGpuIndex()
 	r.search = &scheduledSearch{reads: b.reads, req: plan, state: b}
 	r.search.prepare()
+	// A merged scan inherits only its leader's context and shares errors.
+	// Keep an armed branch out of the merge index in either queue order.
+	if r.search.pendingReads > 0 && segments.HybridNativeCheckpointArmed(r.ctx) {
+		r.search.pendingReads = 0
+	}
 	r.release = b.release
 	failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
 		if enabled == true {

@@ -19,11 +19,18 @@ package reqregistry
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 var queuedCICollection = regexp.MustCompile(`^running_requests_l1_[0-9a-f]{32}$`)
+
+// Registry.requestID encodes proxy ID, start time and sequence.
+var checkpointRequestID = regexp.MustCompile(`^-?[0-9]+--?[0-9a-z]+-[0-9a-z]+$`)
 
 // Hold registration only after the entry is visible to List.
 func holdQueuedQueryForCI(ctx context.Context, entry *Entry) {
@@ -56,10 +63,22 @@ func holdT04(ctx context.Context, info Info, prefix string) {
 		return
 	}
 	reached := gate + ".reached"
-	if !publishCheckpoint(reached, []byte(info.RequestID)) {
+	if err := publishCheckpointFile(reached, []byte(info.RequestID)); err != nil {
+		if os.IsExist(err) {
+			data, readErr := readCheckpointFile(reached)
+			if os.IsNotExist(readErr) || (readErr == nil && checkpointRequestID.Match(data)) {
+				return
+			}
+			err = readErr
+			if err == nil {
+				err = merr.WrapErrServiceInternalMsg("invalid T04 checkpoint %s", reached)
+			}
+		}
+
+		mlog.Warn(ctx, "failed to publish T04 checkpoint", mlog.String("requestID", info.RequestID), mlog.Err(err))
 		return
 	}
-	defer os.Remove(reached)
+	defer removeCheckpointFile(reached)
 	deadline := time.NewTimer(35 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(50 * time.Millisecond)
@@ -83,18 +102,31 @@ func holdT04(ctx context.Context, info Info, prefix string) {
 	}
 }
 
-// publishCheckpoint publishes a complete event once. Concurrent requests must
-// never overwrite a receipt already owned by a different request.
-func publishCheckpoint(name string, data []byte) bool {
-	return publishCheckpointFile(name, data) == nil
+func removeCheckpointFile(path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		mlog.Warn(context.TODO(), "failed to remove checkpoint file", mlog.Err(err))
+	}
 }
 
+// A name collision is only benign when the first publisher left a receipt.
+func readCheckpointFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, merr.WrapErrServiceInternalMsg("invalid checkpoint file %s", path)
+	}
+	return os.ReadFile(path)
+}
+
+// Publish atomically without overwriting the first request's receipt.
 func publishCheckpointFile(name string, data []byte) error {
-	f, err := os.CreateTemp("/tmp", "milvus-rr-event-*")
+	f, err := os.CreateTemp(filepath.Dir(name), "milvus-rr-event-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer removeCheckpointFile(f.Name())
 	_, err = f.Write(data)
 	closeErr := f.Close()
 	if err != nil {

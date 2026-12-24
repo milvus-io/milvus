@@ -37,7 +37,9 @@ func rrGate(t *testing.T, prefix string) (string, string) {
 	require.NoError(t, file.Close())
 	t.Cleanup(func() {
 		for _, ext := range []string{".armed", ".reached", ".retry", ".advance", ".before", ".during", ".exit", ".unexpected"} {
-			_ = os.Remove(base + ext)
+			if err := os.Remove(base + ext); err != nil && !os.IsNotExist(err) {
+				t.Errorf("cleanup: %v", err)
+			}
 		}
 	})
 	return name, base
@@ -147,7 +149,7 @@ func TestRRRetryIdentity(t *testing.T) {
 		return ev
 	}
 	read(".before")
-	require.True(t, publishCheckpoint(gate+".advance", nil))
+	require.NoError(t, publishCheckpointFile(gate+".advance", nil))
 	read(".during")
 	e.Cancel("tester", "test", time.Now())
 	select {
@@ -194,4 +196,33 @@ func TestRRRunningRelease(t *testing.T) {
 	}
 	require.NoFileExists(t, gate+".reached")
 	require.Error(t, CancelCause(ctx))
+}
+
+func TestRRCheckpointCollision(t *testing.T) {
+	path := t.TempDir() + "/receipt"
+	require.NoError(t, os.Mkdir(path, 0700))
+	event := t12Event{RequestID: "1-ab-1", TaskID: 1}
+	published, err := writeT12Event(path, event)
+	require.Error(t, err)
+	require.False(t, published)
+	require.NoError(t, os.Remove(path))
+	published, err = writeT12Event(path, event)
+	require.NoError(t, err)
+	require.True(t, published)
+	published, err = writeT12Event(path, t12Event{RequestID: "1-ab-2", TaskID: 2})
+	require.NoError(t, err)
+	require.False(t, published)
+	first, err := readT12Event(path)
+	require.NoError(t, err)
+	require.Equal(t, event, first)
+	for _, data := range []string{
+		`{"request_id":"1-ab-1"}`,
+		`{"request_id":"1-ab-1","task_id":null,"task_ids":null,"canceled":false}`,
+		`{"request_id":"?","task_id":1,"task_ids":[1],"canceled":false}`,
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		published, err = writeT12Event(path, event)
+		require.Error(t, err)
+		require.False(t, published)
+	}
 }
