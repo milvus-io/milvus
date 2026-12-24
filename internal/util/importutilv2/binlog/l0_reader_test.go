@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 )
 
@@ -171,5 +172,44 @@ func TestFilterDeleteWithTimeRange(t *testing.T) {
 		assert.False(t, filter(dl))
 		dl.Ts = 6
 		assert.False(t, filter(dl))
+	})
+}
+
+// An L0 delta log read must survive a transient storage error the chunk
+// manager does not retry itself, and still fail fast on a permanent one.
+func TestL0Reader_ReadRetry(t *testing.T) {
+	ctx := context.Background()
+	deleteData := storage.NewDeleteData(nil, nil)
+	for i := 0; i < 10; i++ {
+		deleteData.Append(storage.NewVarCharPrimaryKey(fmt.Sprintf("No.%d", i)), uint64(i+1))
+	}
+	blob, err := storage.NewDeleteCodec().Serialize(1, 2, 3, deleteData)
+	assert.NoError(t, err)
+
+	newReader := func(cm storage.ChunkManager) *l0Reader {
+		return &l0Reader{ctx: ctx, cm: cm, bufferSize: 100, deltaLogs: []string{"a/b/c"}, retryAttempts: 5}
+	}
+
+	t.Run("transient error retried", func(t *testing.T) {
+		cm := mocks.NewChunkManager(t)
+		calls := 0
+		cm.EXPECT().Read(mock.Anything, "a/b/c").RunAndReturn(func(_ context.Context, p string) ([]byte, error) {
+			calls++
+			if calls < 3 {
+				return nil, storage.ToMilvusIoError(p, errors.New("net/http: timeout awaiting response headers"))
+			}
+			return blob.Value, nil
+		})
+		res, err := newReader(cm).Read()
+		assert.NoError(t, err)
+		assert.Equal(t, int64(10), res.RowCount)
+		assert.Equal(t, 3, calls)
+	})
+
+	t.Run("permanent error fails fast", func(t *testing.T) {
+		cm := mocks.NewChunkManager(t)
+		cm.EXPECT().Read(mock.Anything, "a/b/c").Return(nil, merr.WrapErrIoKeyNotFound("a/b/c", "no such key")).Once()
+		_, err := newReader(cm).Read()
+		assert.ErrorIs(t, err, merr.ErrIoKeyNotFound)
 	})
 }
