@@ -85,8 +85,8 @@ The following specification (either physical or virtual machine resources) is re
 
 | Platform | Compiler | Supported Versions |
 |----------|----------|-------------------|
-| macOS | LLVM/Clang | 15, 16, 17 |
-| Linux | GCC | 11, 12, 13, 14 |
+| macOS | LLVM/Clang | 19-23 |
+| Linux | GCC | 12-16 (also clang 19-23) |
 
 **Tool Requirements:**
 
@@ -94,7 +94,7 @@ The following specification (either physical or virtual machine resources) is re
 |------|----------------|-------|
 | Go | 1.21 | Required. Install from https://go.dev/dl/ |
 | CMake | 3.26 | Auto-installed by install_deps.sh |
-| Conan | 2.25.1 | Auto-installed by install_deps.sh |
+| Conan | 2.33.0 | Auto-installed by install_deps.sh |
 | Rust | 1.94 | Auto-installed by install_deps.sh |
 
 ### Compiler Setup
@@ -178,7 +178,7 @@ Milvus uses Conan to manage third-party dependencies for c++.
 Install Conan:
 
 ```shell
-pip install conan==2.25.1
+pip install conan==2.33.0
 ```
 
 ##### Working on master and release-2.5 / release-2.6 on the same machine
@@ -190,7 +190,7 @@ Conan 2.x as your default `conan` and install Conan 1.x alongside with a
 
 ```shell
 # Default conan stays 2.x (as above)
-pipx install conan==2.25.1
+pipx install conan==2.33.0
 
 # Add Conan 1.x for release-2.5 / release-2.6 work
 pipx install conan==1.66.0 --suffix=-1
@@ -270,30 +270,81 @@ make generated-proto-go
 
 If you want to know more, you can read Makefile.
 
-#### Building with a specific compiler version (gcc 12-16 / clang 17-23)
+#### Building with a specific compiler version (gcc 12-16 / clang 19-23)
 
-Milvus C++ is validated across the gcc-12..16 / clang-17..23 toolchain matrix (see the
+Milvus C++ is validated across the gcc-12..16 / clang-19..23 toolchain matrix (see the
 `try-build` workflow and the [conanfiles BUILD_MATRIX](https://github.com/milvus-io/conanfiles/blob/master/BUILD_MATRIX.md)).
-To build on your own machine with a compiler different from the runner default, point
-both the Conan dependency graph and the compilation at the requested toolchain:
+The build system selects the compiler once via `WITH_COMPILER`, which exports
+`CC`/`CXX` and the matching `CONAN_EXTRA` at the start of the build
+(`scripts/select_compiler.sh`). The compiler binaries must be installed and
+reachable under their versioned names (`gcc-N`/`g++-N` on Linux, `llvm@N` via
+Homebrew on macOS). Because Conan and name-calling build tools resolve the
+compiler by its **generic name** (`gcc`/`g++` or `clang`/`clang++`) and ignore
+`CC`/`CXX`, that generic name must also point at the requested version
+(`update-alternatives`, or the compiler's bin dir prepended to `PATH`);
+`scripts/select_compiler.sh` verifies this and fails fast otherwise.
+
+Linux (gcc-16):
+
+```bash
+sudo apt-get install gcc-16 g++-16
+sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-16 100
+sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-16 100
+
+make milvus WITH_COMPILER=gcc-16
+```
+
+Linux (clang-19):
+
+```bash
+sudo apt-get install clang-19 libomp-19-dev
+sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-19 100
+sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-19 100
+
+make milvus WITH_COMPILER=clang-19
+```
+
+macOS (clang-23):
+
+```bash
+brew install llvm@23
+
+make milvus WITH_COMPILER=clang-23
+```
+
+`WITH_COMPILER` translates `gcc-N` into:
+
+```bash
+export CC=/usr/bin/gcc-N
+export CXX=/usr/bin/g++-N
+export CONAN_EXTRA="-s compiler=gcc -s compiler.version=N -s compiler.libcxx=libstdc++11"
+```
+
+and `clang-N` into the analogous clang/clang++ paths (Homebrew on macOS, with
+`libc++` as the libcxx on macOS). `WITH_COMPILER` appends its `-s` settings to
+an already-set `CONAN_EXTRA` rather than replacing it, so extra conan args
+(such as `-c tools.build:jobs=2`) survive. The script is source-only
+(`source scripts/select_compiler.sh`); running it directly exits with an error.
+Its parsing and failure modes are covered by `scripts/tests/test_select_compiler.py`.
+
+For full control, you can still set the variables yourself instead of using
+`WITH_COMPILER`:
 
 | Variable | Purpose |
 |---|---|
-| `CONAN_REQUIRED_VERSION` | Overrides the hardcoded conan 2.25.1 pin in `scripts/3rdparty_build.sh` (default unchanged). Needed to express `gcc-16`/`clang-22`/`clang-23` settings, which conan 2.33.0 is the first to know. |
+| `CONAN_REQUIRED_VERSION` | Overrides the hardcoded conan 2.33.0 pin in `scripts/3rdparty_build.sh`. Needed to express `gcc-16`/`clang-22`/`clang-23` settings, which conan 2.33.0 is the first to know. |
 | `CONAN_EXTRA` | Appended to every `conan install`: `-s compiler=... -s compiler.version=... -s compiler.libcxx=...` to select the dependency toolchain. |
 | `CC` / `CXX` | The actual compilers used by CMake and the conan recipes. |
 
 The requested compiler must be reachable under its generic name on `PATH`
 (`gcc`/`g++` or `clang`/`clang++`) — Conan resolves those names, not `gcc-16`.
 
-Linux (gcc-16):
+Linux (gcc-16), manual:
 
 ```bash
 # Make gcc/g++ resolve to gcc-16 (update-alternatives, or prepend its bin dir to PATH)
 sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-16 100
 sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-16 100
-
-pip install conan==2.33.0
 
 export CONAN_REQUIRED_VERSION=2.33.0
 export CONAN_EXTRA="-s compiler=gcc -s compiler.version=16 -s compiler.libcxx=libstdc++11"
@@ -301,7 +352,7 @@ export CC=gcc CXX=g++
 make build-cpp
 ```
 
-macOS (clang-23):
+macOS (clang-23), manual:
 
 ```bash
 brew install llvm@23
@@ -322,6 +373,52 @@ Notes:
   `CONAN_BUILD_TYPE=Release` so only `milvus_core` builds with the requested type.
 - On macOS, `scripts/setenv.sh` honors a preset `CC`/`CXX` only when they are a
   Homebrew LLVM clang (`*/llvm*/bin/clang`); macOS/gcc is not supported by the C++ build.
+
+#### GPU builds (WITH_GPU=ON)
+
+A GPU build needs three things on top of the CPU prerequisites, because the
+GPU backend is **cuVS** (knowhere's GPU index library) built from source:
+
+1. **The CUDA host compiler must match the C++ toolchain — GPU builds only.**
+   `nvcc` is not a standalone compiler: for the CPU-side code inside `.cu`
+   files it invokes a host compiler, selected by `CUDAHOSTCXX`. If it is
+   unset, CMake does not pass `-ccbin` to `nvcc`, and `nvcc` falls back to
+   the default `gcc`/`g++` on `PATH`, which may be a different version than
+   the compiler the C++ side was built with. `scripts/core_build.sh` derives
+   `CMAKE_CUDA_HOST_COMPILER` from `CUDAHOSTCXX` (falling back to `CXX`)
+   **only when `WITH_GPU=ON`**; CPU builds do not set it. `WITH_COMPILER`
+   exports the same `CXX` that this derivation uses, so `make milvus
+   WITH_GPU=ON WITH_COMPILER=gcc-15` is consistent by construction; building
+   manually, export it too:
+
+   ```bash
+   export CUDAHOSTCXX=/usr/bin/g++-15
+   make milvus WITH_GPU=ON
+   ```
+
+2. **cuVS compiles its CUDA kernels with `-Werror` forwarded to nvcc's host
+   compiler**, so warnings like `-Wformat-truncation` become hard errors with
+   newer GCC hosts (e.g. gcc-15). `scripts/core_build.sh` exports
+   `NVCC_APPEND_FLAGS="-Xcompiler=-Wno-error=format-truncation"` for GPU
+   builds (appending to a caller-provided value if any); the flag is harmless
+   for a clang host compiler.
+
+3. **The `cuda-tile` Python package is required only when the cuVS backend
+   is enabled.** cuVS uses the **cuTile** kernel generator (`import
+   cuda.tile`) and fails configuration if it is missing when the CUDA toolkit
+   is 13.1+. cuVS is the default GPU backend (`WITH_GPU=ON` with the default
+   `index_engine=knowhere`); the Cardinal engine compiles its own CUDA
+   kernels and does not need cuTile. Install it into the same Python
+   interpreter that CMake probes (the default `python3` on `PATH`,
+   `/usr/bin/python3.12` on the GPU host):
+
+   ```bash
+   python3 -m pip install 'cuda-tile[tileiras]'
+   ```
+
+   The GPU builder images (`build/docker/builder/gpu/*/Dockerfile`) already
+   install it into their Python 3.12. Note cuTile targets Blackwell and
+   Ampere/Ada GPUs; Hopper support is pending upstream.
 
 ## A Quick Start for Testing Milvus
 
@@ -553,7 +650,7 @@ A: Python 3.12 has removed the imp module, please downgrade to 3.11 for now.
 
 Q: Conan: Unrecognized arguments: — install-folder conan
 
-A: The version is not correct. Please use Conan 2.25.1.
+A: The version is not correct. Please use Conan 2.33.0.
 
 ---
 
@@ -572,10 +669,11 @@ Q: LLVM: use of undeclared identifier 'kSecFormatOpenSSL'
 A: This is a known issue on macOS 15+. Try using a newer version of LLVM:
 
 ```bash
-brew install llvm@17
+brew install llvm@19
 ```
 
-The build scripts will automatically detect and use LLVM 15-17.
+The build scripts automatically detect an installed LLVM (14-23); the
+try-build-validated matrix is 19-23.
 
 ---
 
