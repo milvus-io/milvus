@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ranges>
+#include <span>
 #include <unordered_map>
 #include "index/scalar/sort/SortedBlockTranslator.h"
 
@@ -172,6 +174,17 @@ class BlockedSortedReader final
         result.flip();
         return result;
     }
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        if (blocks_->valid_count == static_cast<size_t>(Count())) {
+            return BitmapValidity{ValidityKind::AllValid};
+        }
+        if (blocks_->valid_count == 0) {
+            return BitmapValidity{ValidityKind::AllNull};
+        }
+        return std::nullopt;
+    }
+
     TargetBitmap
     IsNotNull() const override {
         TargetBitmap result;
@@ -409,90 +422,221 @@ class BlockedSortedReader final
         return keys.empty() ? 0 : keys.back().start + keys.back().count;
     }
 
+    using Interval = detail::SortedRanges::value_type;
+    using Intervals = std::span<const Interval>;
+
     TargetBitmap
     SelectRange(const T* lo, bool lo_inc, const T* hi, bool hi_inc) const {
-        TargetBitmap result(Count(), false);
         // NaN has no insertion point in the global order.
         if constexpr (std::is_floating_point_v<T>) {
             if ((lo && std::isnan(*lo)) || (hi && std::isnan(*hi))) {
-                return result;
+                return TargetBitmap(Count(), false);
             }
         }
         const auto& keys = blocks_->keys;
         if (keys.empty() ||
             (lo && hi && (*hi < *lo || (*lo == *hi && !(lo_inc && hi_inc))))) {
-            return result;
+            return TargetBitmap(Count(), false);
         }
         const auto first = lo ? Ordinal(*lo, !lo_inc) : 0;
         const auto end =
             hi ? Ordinal(*hi, hi_inc) : keys.back().start + keys.back().count;
         if (first >= end) {
-            return result;
+            return TargetBitmap(Count(), false);
         }
-        // Reuse the v6 ordinal scan for wide intervals when the forward
-        // map is resident. Membership in a multivalued array cannot be
-        // determined by a single reverse offset.
-        constexpr size_t divisor =
-            std::is_same_v<T, std::string_view> ? 32 : 16;
-        if (HasValueLookup() && (end - first) > result.size() / divisor &&
-            std::all_of(
-                blocks_->forward.begin(),
-                blocks_->forward.end(),
-                [&](const auto& b) { return blocks_->slot->IsCached(b.id); })) {
-            if constexpr (!std::is_same_v<T, std::string_view>) {
-                // A near-total numeric range can be produced by clearing
-                // the few excluded rows. Do not load cold, unrelated keys.
-                const size_t total = keys.back().start + keys.back().count;
-                if (total - (end - first) <= result.size() / divisor &&
-                    std::all_of(keys.begin(), keys.end(), [&](const auto& key) {
-                        return (key.start >= first &&
-                                key.start + key.count <= end) ||
-                               blocks_->slot->IsCached(key.id);
-                    })) {
-                    result = IsNotNull();
-                    MarkInterval(result, 0, first, false);
-                    MarkInterval(result, end, total, false);
-                    return result;
+        const Interval range{first, end};
+        return SelectIntervals({&range, 1}, true);
+    }
+
+    // Ordered, disjoint intervals. A cell shared by several intervals is
+    // pinned once per pass, even for sparse membership queries.
+    std::vector<const Block*>
+    MatchingBlocks(Intervals ranges) const {
+        const auto& keys = blocks_->keys;
+        std::vector<const Block*> matches;
+        for (const auto& [first, end] : ranges) {
+            for (size_t i = Locate(keys, first).id;
+                 i < keys.size() && keys[i].start < end;
+                 ++i) {
+                if (matches.empty() || matches.back() != &keys[i]) {
+                    matches.push_back(&keys[i]);
                 }
             }
-            for (const auto& f : blocks_->forward) {
-                const auto pin = blocks_->Pin(f.id, ctx_);
-                result.view(f.start, f.count)
-                    .template inplace_within_range_val<
-                        int32_t,
-                        bitset::RangeType::IncExc>(static_cast<int32_t>(first),
-                                                   static_cast<int32_t>(end),
-                                                   pin->state.idx_to_offsets,
-                                                   f.count);
-            }
-            return result;
         }
-        MarkInterval(result, first, end, true);
-        return result;
+        return matches;
+    }
+
+    template <typename Visit>
+    void
+    VisitIntervals(Intervals ranges,
+                   const std::vector<const Block*>& matches,
+                   Visit visit) const {
+        size_t next = 0;
+        VisitRuns(matches, [&](size_t i, const Cell* cell) {
+            const auto& b = *matches[i];
+            const auto limit = b.start + b.count;
+            while (next < ranges.size() && ranges[next].first < limit) {
+                const auto [first, end] = ranges[next];
+                visit(*cell->values,
+                      std::max(first, b.start) - b.start,
+                      std::min(end, limit) - b.start);
+                if (end > limit) {
+                    break;
+                }
+                ++next;
+            }
+        });
     }
 
     void
-    MarkInterval(TargetBitmap& result,
-                 size_t first,
-                 size_t end,
-                 bool set) const {
-        if (first == end) {
-            return;
+    MarkIntervals(TargetBitmap& result,
+                  Intervals ranges,
+                  const std::vector<const Block*>& matches,
+                  bool set) const {
+        VisitIntervals(
+            ranges, matches, [&](const auto& values, size_t lo, size_t hi) {
+                values.MarkRange(result, lo, hi, set);
+            });
+    }
+
+    // Permit a cold scan when it fits one read batch or the key blocks
+    // covered by the predicate are at least as large as the missing map.
+    bool
+    ForwardFits(const std::vector<const Block*>& matches) const {
+        size_t missing = 0;
+        for (const auto& f : blocks_->forward) {
+            if (!blocks_->slot->IsCached(f.id)) {
+                missing += f.bytes;
+            }
+        }
+        if (missing <= sort_format::kReadBatchBytes) {
+            return true;
+        }
+        size_t key_bytes = 0;
+        for (const auto* b : matches) {
+            key_bytes += b->bytes;
+        }
+        return missing <= key_bytes;
+    }
+
+    TargetBitmap
+    ScanForward(Intervals ranges, bool match) const {
+        TargetBitmap result(Count(), false);
+        TargetBitmap extra;
+        auto scan_block = [&](size_t i, const Cell* cell) {
+            const auto& f = blocks_->forward[i];
+            auto scan = [&](auto bits, Interval range) {
+                bits.template inplace_within_range_val<
+                    int32_t,
+                    bitset::RangeType::IncExc>(
+                    static_cast<int32_t>(range.first),
+                    static_cast<int32_t>(range.second),
+                    cell->state.idx_to_offsets,
+                    f.count);
+            };
+            auto bits = result.view(f.start, f.count);
+            scan(bits, ranges.front());
+            for (const auto& range : ranges.subspan(1)) {
+                extra.resize(f.count, false);
+                scan(extra.view(), range);
+                bits |= extra.view();
+            }
+            if (!match) {
+                bits.flip();
+                if (f.valid_count != f.count) {
+                    bits &= cell->state.valid_bitset->view();
+                }
+            }
+        };
+        const auto& forward = blocks_->forward;
+        if (forward.size() == 1) {
+            scan_block(0, blocks_->Pin(forward.front().id, ctx_).get());
+        } else {
+            std::vector<const Block*> cells;
+            cells.reserve(forward.size());
+            for (const auto& block : forward) {
+                cells.push_back(&block);
+            }
+            VisitRuns(cells, scan_block);
+        }
+        return result;
+    }
+
+    bool
+    ScanPays(Intervals ranges, const std::vector<const Block*>& matches) const {
+        size_t matched = 0;
+        for (const auto& [lo, hi] : ranges) {
+            matched += hi - lo;
+        }
+
+        if constexpr (std::is_same_v<T, std::string_view>) {
+            // A string ordinal denotes a whole posting list.
+            auto pays = [&](size_t rows) {
+                return sorted_reader_detail::StringScanPays(
+                    Count(), matched, rows, ranges.size());
+            };
+            if (pays(0)) {
+                return true;
+            }
+            if (ranges.size() > sorted_reader_detail::kStringScanDivisor) {
+                return false;
+            }
+            size_t rows = 0;
+            VisitIntervals(
+                ranges, matches, [&](const auto& values, size_t lo, size_t hi) {
+                    rows += values.PostingRows(lo, hi);
+                });
+            return pays(rows);
+        } else {
+            return sorted_reader_detail::NumericScanPays(
+                Count(), matched, ranges.size());
+        }
+    }
+
+    TargetBitmap
+    SelectIntervals(Intervals ranges, bool match) const {
+        if (ranges.empty()) {
+            return match ? TargetBitmap(Count(), false) : IsNotNull();
         }
         const auto& keys = blocks_->keys;
-        std::vector<const Block*> matches;
-        for (size_t id = Locate(keys, first).id;
-             id < keys.size() && keys[id].start < end;
-             ++id) {
-            matches.push_back(&keys[id]);
+        const auto total = keys.back().start + keys.back().count;
+        if (HasValueLookup() && ranges.size() == 1) {
+            const auto [first, end] = ranges.front();
+            if (end - first == total) {
+                return match ? IsNotNull() : TargetBitmap(Count(), false);
+            }
+            if constexpr (!std::is_same_v<T, std::string_view>) {
+                // For near-total coverage clear only the excluded rows.
+                // Avoid reading unrelated cold cells for this shortcut.
+                if (total - (end - first) <=
+                        static_cast<size_t>(Count()) /
+                            sorted_reader_detail::kNumericScanDivisor &&
+                    end - first > total / 2) {
+                    detail::SortedRanges gaps;
+                    detail::AppendSortedRange(gaps, 0, first);
+                    detail::AppendSortedRange(gaps, end, total);
+                    auto excluded = MatchingBlocks(gaps);
+                    if (std::all_of(excluded.begin(),
+                                    excluded.end(),
+                                    [&](const auto* key) {
+                                        return blocks_->slot->IsCached(key->id);
+                                    })) {
+                        auto result =
+                            match ? IsNotNull() : TargetBitmap(Count(), false);
+                        MarkIntervals(result, gaps, excluded, !match);
+                        return result;
+                    }
+                }
+            }
         }
-        VisitRuns(matches, [&](size_t i, const Cell* cell) {
-            const auto& b = *matches[i];
-            cell->values->MarkRange(result,
-                                    std::max(first, b.start) - b.start,
-                                    std::min(end - b.start, b.count),
-                                    set);
-        });
+        auto matches = MatchingBlocks(ranges);
+        if (HasValueLookup() && ScanPays(ranges, matches) &&
+            ForwardFits(matches)) {
+            return ScanForward(ranges, match);
+        }
+        auto result = match ? TargetBitmap(Count(), false) : IsNotNull();
+        MarkIntervals(result, ranges, matches, match);
+        return result;
     }
 
     static const Block&
@@ -544,6 +688,10 @@ class BlockedSortedReader final
     template <typename Visit>
     void
     VisitRuns(const std::vector<const Block*>& locations, Visit visit) const {
+        if (locations.size() == 1 && locations.front()) {
+            visit(0, blocks_->Pin(locations.front()->id, ctx_).get());
+            return;
+        }
         std::vector<cachinglayer::uid_t> ids;
         for (size_t begin = 0; begin < locations.size();) {
             ids.clear();
@@ -580,15 +728,18 @@ class BlockedSortedReader final
     TargetBitmap
     Membership(size_t n, const T* keys, bool match) const {
         AssertInfo(!n || keys, "sorted membership needs keys");
-        // All postings address the same result, including array rows with
-        // elements in different cells. Negative membership only clears bits.
-        auto result = match ? TargetBitmap(Count(), false) : IsNotNull();
+        if (n == 0 || blocks_->keys.empty()) {
+            return match ? TargetBitmap(Count(), false) : IsNotNull();
+        }
         if constexpr (std::is_floating_point_v<T>) {
             if (n == 1 && std::isnan(keys[0])) {
-                return result;
+                return match ? TargetBitmap(Count(), false) : IsNotNull();
             }
         }
-        if (n) {
+        if (!HasValueLookup()) {
+            // A multivalued row can occur in unrelated cells. Negative
+            // membership only clears bits, even for mixed matching rows.
+            auto result = match ? TargetBitmap(Count(), false) : IsNotNull();
             VisitKeys(
                 [&](const auto& b) {
                     return std::any_of(keys, keys + n, [&](const T& key) {
@@ -598,8 +749,36 @@ class BlockedSortedReader final
                 [&](const auto& v) {
                     v.MarkMembership(result, n, keys, match);
                 });
+            return result;
         }
-        return result;
+        const auto queries = detail::SortedQueryKeys(n, keys);
+        if (queries.empty()) {
+            return match ? TargetBitmap(Count(), false) : IsNotNull();
+        }
+        std::vector<const Block*> candidates;
+        for (const auto& b : blocks_->keys) {
+            if (b.bounds) {
+                auto it = std::lower_bound(
+                    queries.begin(), queries.end(), b.bounds->first);
+                if (it == queries.end() || *it > b.bounds->second) {
+                    continue;
+                }
+            }
+            candidates.push_back(&b);
+        }
+        detail::SortedRanges ranges;
+        VisitRuns(candidates, [&](size_t i, const Cell* cell) {
+            const auto& b = *candidates[i];
+            auto lo = queries.begin();
+            auto hi = queries.end();
+            if (b.bounds) {
+                lo = std::lower_bound(lo, hi, b.bounds->first);
+                hi = std::upper_bound(lo, hi, b.bounds->second);
+            }
+            cell->values->AppendMatches(
+                std::ranges::subrange(lo, hi), b.start, ranges);
+        });
+        return SelectIntervals(ranges, match);
     }
 
     template <typename Select, typename Query>

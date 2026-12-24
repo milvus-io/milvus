@@ -501,7 +501,11 @@ TEST(SortedIndexArtifactTest, NoKeysKeepsForwardValidityAndNoPostings) {
     EXPECT_EQ(pk.FindFirstN(1, all.view()),
               std::make_pair(std::vector<int64_t>{}, false));
     EXPECT_EQ(pk.Range(0, CompareOp::GreaterThan).count(), 0);
-    EXPECT_EQ(dynamic_cast<INullReader&>(*reader).IsNull().count(), 3);
+    auto& nulls = dynamic_cast<INullReader&>(*reader);
+    EXPECT_EQ(nulls.IsNull().count(), 3);
+    auto validity = nulls.SharedValidity();
+    ASSERT_TRUE(validity);
+    EXPECT_EQ(validity->kind, ValidityKind::AllNull);
     EXPECT_FALSE(dynamic_cast<IScalarValueReader<int64_t>&>(*reader).Lookup(1));
 }
 
@@ -526,7 +530,9 @@ TEST(SortedIndexArtifactTest, BlockedParallelReadsDrainAndRetry) {
     input->calls = 0;
     input->pending.emplace();
     auto& predicate = dynamic_cast<IScalarPredicateReader<int64_t>&>(*parallel);
-    EXPECT_EQ(predicate.Range(0, true, rows - 1, true).count(), rows);
+    // Sparse keys force both key cells, even with adaptive range scans.
+    const int64_t keys[] = {0, rows - 1};
+    EXPECT_EQ(predicate.In(2, keys).count(), 2);
     EXPECT_EQ(input->calls.load(), 2);
 
     // A failed read in a multi-batch request must leave the slot retryable.
@@ -543,10 +549,9 @@ TEST(SortedIndexArtifactTest, BlockedParallelReadsDrainAndRetry) {
         OpenSortedRows(packed, params, true, true)->CreateReader(nullptr);
     const auto& broad = dynamic_cast<IScalarPredicateReader<int64_t>&>(*retry);
     byte ^= 1;
-    ExpectSegcoreError(DataFormatBroken,
-                       [&] { (void)broad.Range(0, true, rows - 1, true); });
+    ExpectSegcoreError(DataFormatBroken, [&] { (void)broad.In(2, keys); });
     byte ^= 1;
-    EXPECT_EQ(broad.Range(0, true, rows - 1, true).count(), rows);
+    EXPECT_EQ(broad.In(2, keys).count(), 2);
 }
 
 TEST(SortedIndexArtifactTest, BlockedSizesCountDictionaryAndKeepOversizeRows) {
@@ -720,12 +725,13 @@ TEST(SortedIndexArtifactTest, BlockedReadCombinesOnlyAdjacentMisses) {
                 EXPECT_EQ(input->bytes.load(), warmup ? 0 : block_bytes);
                 input->calls = 0;
                 input->bytes = 0;
-                EXPECT_EQ(predicate.Range(0, true, 4095, true).count(), 4096);
+                const int64_t keys[] = {0, 1024, 2048, 4095};
+                EXPECT_EQ(predicate.In(4, keys).count(), 4);
                 EXPECT_EQ(input->calls.load(), warmup ? 0 : 2);
                 EXPECT_EQ(
                     input->bytes.load(),
                     warmup ? 0 : 3 * 1024 * sizeof(IndexStructure<int64_t>));
-                // Range warmed all key cells, but no other forward cell.
+                // Membership warmed all key cells, but no other forward cell.
                 EXPECT_EQ(lookup.Lookup(3073), 3073);
                 EXPECT_EQ(input->calls.load(), warmup ? 0 : 3);
             }
@@ -744,6 +750,149 @@ TEST(SortedIndexArtifactTest, BlockedReadCombinesOnlyAdjacentMisses) {
             EXPECT_EQ(input->calls.load(), 2);
         }
     }
+}
+
+TEST(SortedIndexArtifactTest, BlockedWideRangeLoadsForwardOnDemand) {
+    constexpr size_t rows = 4096;
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    params["sort_block_rows"] = "1024";
+    std::vector<int64_t> values(rows);
+    std::iota(values.rbegin(), values.rend(), 0);
+    ScalarTestData<int64_t> data(std::move(values));
+    auto buffer = MakePackedArtifactBuffer(BuildRows(data, 7, params));
+    for (bool async : {false, true}) {
+        auto stream = std::make_shared<CountingSortedStream>(
+            std::make_shared<arrow::io::BufferReader>(buffer));
+        auto reader = OpenSortedStream(stream, params, async, false)
+                          ->CreateReader(nullptr);
+        auto& pred = dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
+        auto& nulls = dynamic_cast<INullReader&>(*reader);
+        stream->bytes = 0;
+        auto validity = nulls.SharedValidity();
+        ASSERT_TRUE(validity);
+        EXPECT_EQ(validity->kind, ValidityKind::AllValid);
+        EXPECT_EQ(pred.Range(0, true, rows - 1, true).count(), rows);
+        EXPECT_EQ(stream->bytes.load(), 0);
+        EXPECT_EQ(pred.Range(42, CompareOp::Equal).count(), 1);
+        EXPECT_EQ(stream->bytes.load(), 1024 * sizeof(IndexStructure<int64_t>));
+        // A near-total range can clear the excluded rows in the one
+        // resident key cell, leaving both other keys and the map cold.
+        stream->bytes = 0;
+        auto near = pred.Range(10, CompareOp::GreaterEqual);
+        EXPECT_EQ(near.count(), rows - 10);
+        EXPECT_TRUE(near[rows - 11]);
+        EXPECT_FALSE(near[rows - 10]);
+        EXPECT_EQ(stream->bytes.load(), 0);
+        // Both bounds coincide with cuts. No key cell is needed to scan.
+        stream->bytes = 0;
+        stream->calls = 0;
+        auto wide = pred.Range(1024, true, 3072, false);
+        EXPECT_EQ(stream->calls.load(), 1);
+        EXPECT_EQ(stream->bytes.load(), rows * sizeof(int32_t) + rows / 8);
+        for (size_t row = 0; row < rows; ++row) {
+            EXPECT_EQ(bool(wide[row]), row >= 1024 && row < 3072);
+        }
+        stream->bytes = 0;
+        EXPECT_TRUE(wide == pred.Range(1024, true, 3072, false));
+        EXPECT_EQ(stream->bytes.load(), 0);
+    }
+}
+
+TEST(SortedIndexArtifactTest,
+     BlockedForwardScanPropagatesCorruptionAndRetries) {
+    constexpr size_t rows = 4096;
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    params["sort_block_rows"] = "1024";
+    std::vector<int64_t> values(rows);
+    std::iota(values.begin(), values.end(), 0);
+    ScalarTestData<int64_t> data(std::move(values));
+    auto artifact = BuildRows(data, 7, params);
+    const auto first_forward = artifact.metadata.at("sort_blocks").size();
+    auto packed = MakePackedArtifactBuffer(artifact);
+    auto stream = std::make_shared<storage::RemoteInputStream>(
+        std::make_shared<arrow::io::BufferReader>(packed));
+    auto directory = storage::IndexEntryReader::Open(stream, stream->Size());
+    const auto& offsets = directory->Directory().At(
+        sort_format::BlockEntry(first_forward, sort_format::kIdxToOffsets));
+    auto& byte =
+        packed->mutable_data()
+            [std::get<storage::PlainEntrySource>(offsets.source).remote_offset];
+    for (bool async : {false, true}) {
+        auto reader =
+            OpenSortedRows(packed, params, async)->CreateReader(nullptr);
+        auto& pred = dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
+        byte ^= 1;
+        EXPECT_EQ(pred.Range(42, CompareOp::Equal).count(), 1);
+        ExpectSegcoreError(DataFormatBroken,
+                           [&] { (void)pred.Range(1024, true, 3072, false); });
+        byte ^= 1;
+        EXPECT_EQ(pred.Range(1024, true, 3072, false).count(), 2048);
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedMembershipScansMergedGlobalIntervals) {
+    constexpr size_t rows = 8197;
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    // Subsequent bitmap slices start at non-word-aligned offsets.
+    params["sort_block_rows"] = "1025";
+    std::vector<int64_t> values(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        values[i] = i % 6;
+    }
+    ScalarTestData<int64_t> data(std::move(values));
+    for (size_t i = 0; i < rows; i += 13) {
+        data.validity.reset(i);
+    }
+    auto reader =
+        OpenSortedRows(MakePackedArtifactBuffer(BuildRows(data, 7, params)),
+                       params)
+            ->CreateReader(nullptr);
+    auto& pred = dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
+    EXPECT_FALSE(dynamic_cast<INullReader&>(*reader).SharedValidity());
+    const int64_t keys[] = {5, 2, 1, 2, 4, -1, 7};
+    auto hits = pred.In(std::size(keys), keys);
+    auto misses = pred.NotIn(std::size(keys), keys);
+    for (size_t i = 0; i < rows; ++i) {
+        EXPECT_EQ(bool(hits[i]), i % 13 != 0 && i % 3 != 0);
+        EXPECT_EQ(bool(misses[i]), i % 13 != 0 && i % 3 == 0);
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedStringScanUsesPostingRows) {
+    constexpr size_t rows = 4096;
+    auto params = ScalarReaderBackends()
+                      .Get<std::string_view>("SortedVarchar")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    std::vector<std::string> values(rows, "b");
+    values.front() = "a";
+    values.back() = "c";
+    ScalarTestData<std::string_view> data(std::move(values));
+    auto stream = std::make_shared<CountingSortedStream>(
+        std::make_shared<arrow::io::BufferReader>(
+            MakePackedArtifactBuffer(BuildRows(data, 7, params))));
+    auto reader =
+        OpenSortedStream(stream, params, false, false)->CreateReader(nullptr);
+    auto& pred =
+        dynamic_cast<IScalarPredicateReader<std::string_view>&>(*reader);
+    EXPECT_EQ(pred.Range("a", CompareOp::Equal).count(), 1);
+    stream->bytes = 0;
+    auto hits = pred.Range("b", true, "c", false);
+    EXPECT_EQ(hits.count(), rows - 2);
+    EXPECT_FALSE(hits[0]);
+    EXPECT_FALSE(hits[rows - 1]);
+    EXPECT_EQ(stream->bytes.load(), rows * sizeof(int32_t) + rows / 8);
+    const std::string_view keys[] = {"b", "b", "missing"};
+    EXPECT_TRUE(hits == pred.In(std::size(keys), keys));
 }
 
 TEST(SortedIndexArtifactTest, BlockedVersionIsNegotiatedAndValidatedAtOpen) {
@@ -886,10 +1035,15 @@ TEST(SortedIndexArtifactTest, BlockedPredicatesAndLookupSkipUnrelatedPayload) {
                              ->CreateReader(nullptr);
             auto& broad =
                 dynamic_cast<IScalarPredicateReader<int64_t>&>(*batch);
-            ExpectSegcoreError(DataFormatBroken,
-                               [&] { (void)broad.Range(0, true, last, true); });
+            ExpectSegcoreError(DataFormatBroken, [&] {
+                (void)broad.Range(sort_format::kRowsPerBlock + 1,
+                                  CompareOp::Equal);
+            });
             corrupt ^= 1;
-            EXPECT_EQ(broad.Range(0, true, last, true).count(), rows - 1);
+            EXPECT_EQ(
+                broad.Range(sort_format::kRowsPerBlock + 1, CompareOp::Equal)
+                    .count(),
+                1);
             folly::CancellationSource cancellation;
             cancellation.requestCancellation();
             OpContext cancelled(cancellation.getToken());

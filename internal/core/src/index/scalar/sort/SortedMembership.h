@@ -180,36 +180,14 @@ AppendSortedRange(SortedRanges& ranges, size_t begin, size_t end) {
     }
 }
 
-// Ranges of entries in [first, last) equal to any of `values`, found with two
-// searches per distinct query instead of a visit per matched entry.
-// Floating-point NaN query elements never match any indexed value under
-// IEEE-754 and are skipped before sorting and deduplicating finite queries.
-template <typename Iterator, typename Value>
-bool
-CollectSortedMatchRanges(Iterator first,
-                         Iterator last,
-                         size_t n,
-                         const Value* values,
-                         SortedRanges& ranges) {
-    ranges.clear();
-    if (n == 0 || first == last) {
-        return true;
-    }
-    std::vector<Value> queries;
-    queries.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        if constexpr (std::is_floating_point_v<Value>) {
-            if (std::isnan(values[i])) {
-                continue;
-            }
-        }
-        queries.push_back(values[i]);
-    }
-    if (queries.empty()) {
-        return true;
-    }
-    std::sort(queries.begin(), queries.end());
-    queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
+// The query keys are sorted and distinct. Adjacent runs can span cells.
+template <typename Iterator, typename Queries>
+void
+AppendSortedMatchRanges(Iterator first,
+                        Iterator last,
+                        const Queries& queries,
+                        size_t base,
+                        SortedRanges& ranges) {
     // Gallop from the previous match, so close queries cost O(log gap) and
     // not a search of the whole remaining range each.
     const auto gallop = [&](Iterator cursor, auto before) {
@@ -237,10 +215,47 @@ CollectSortedMatchRanges(Iterator first,
         const auto hi =
             gallop(lo, [&](const auto& entry) { return !(value < entry.a_); });
         AppendSortedRange(ranges,
-                          static_cast<size_t>(lo - first),
-                          static_cast<size_t>(hi - first));
+                          base + static_cast<size_t>(lo - first),
+                          base + static_cast<size_t>(hi - first));
         cursor = hi;
     }
+}
+
+template <typename Value>
+std::vector<Value>
+SortedQueryKeys(size_t n, const Value* values) {
+    std::vector<Value> queries;
+    queries.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if constexpr (std::is_floating_point_v<Value>) {
+            if (std::isnan(values[i])) {
+                continue;
+            }
+        }
+        queries.push_back(values[i]);
+    }
+    std::sort(queries.begin(), queries.end());
+    queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
+    return queries;
+}
+
+// Ranges of entries in [first, last) equal to any of `values`, found with two
+// searches per distinct query instead of a visit per matched entry.
+// Floating-point NaN query elements never match any indexed value under
+// IEEE-754 and are skipped before sorting and deduplicating finite queries.
+template <typename Iterator, typename Value>
+bool
+CollectSortedMatchRanges(Iterator first,
+                         Iterator last,
+                         size_t n,
+                         const Value* values,
+                         SortedRanges& ranges) {
+    ranges.clear();
+    if (n == 0 || first == last) {
+        return true;
+    }
+    const auto queries = SortedQueryKeys(n, values);
+    AppendSortedMatchRanges(first, last, queries, 0, ranges);
     return true;
 }
 
