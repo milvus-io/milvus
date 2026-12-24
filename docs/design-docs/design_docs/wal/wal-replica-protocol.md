@@ -49,7 +49,7 @@ works when Proxy hedging is disabled. RW waits retain their existing bounds.
 
 ## 3. Watch snapshots, changes and reports
 
-WatchWALReplicaState is a bidirectional stream for one PChannel. The RO opens with an `open` request identifying the writer instance and term it discovered in the session and its own subscriber instance. The RW verifies identity and role. When the endpoint relinquishes write ownership, callbacks and reports on its old streams expire. The first response on every connection is a `snapshot`, followed by `changes` or `persisted_time_tick` frames. Only snapshots and changes carry `WALReplicaState`.
+WatchWALReplicaState is a bidirectional stream for one PChannel. The RO opens with an `open` request identifying the writer instance and term it discovered in the session and its own subscriber instance. The RW verifies identity and role. When the endpoint relinquishes write ownership, callbacks and reports on its old streams expire. The first response on every connection is a `snapshot`, followed by `changes` or `persisted_time_tick` (`WALReplicaPersistedTimeTick`) frames. Only snapshots and changes carry `WALReplicaState`.
 
 | WALReplicaState field | First response | Changes and RO behavior |
 | --- | --- | --- |
@@ -70,8 +70,9 @@ It repeats the sample every `max(1ms, gracefulTime / 2)`, including unchanged
 values on idle channels. The timer reads the current setting each cycle and
 polls once a second when disabled. Loss of confirmation suspends heartbeats.
 
-The RO associates every frame with the opening writer term. A higher advertised
-term cancels the current watch. Disconnect and every fresh snapshot clear the
+The RO associates every frame with the opening writer term. Losing the writer's
+session, observing a different writer identity, or observing a different term
+cancels the current watch. Disconnect and every fresh snapshot clear the
 heartbeat timestamp, including same-term reconnects. Older terms cannot update
 or clear a newer sample. The heartbeat only gates Bounded admission. Scanned
 progress, query floors, buffer release and writer handoff remain independent

@@ -325,15 +325,17 @@ func (w *roWALAdaptorImpl) canServeBounded() bool {
 	w.writerSyncMu.Lock()
 	persisted, syncedAt := w.writerPersisted, w.writerSyncedAt
 	w.writerSyncMu.Unlock()
-	if syncedAt.IsZero() {
+	if syncedAt.IsZero() || time.Since(syncedAt) > graceful {
 		return false
 	}
 	through := w.replicaBuffer.Through()
 	if through == 0 {
 		return false
 	}
-	lag := max(0, tsoutil.PhysicalTime(persisted).Sub(tsoutil.PhysicalTime(through)))
-	return time.Since(syncedAt) <= graceful-lag
+	if through >= persisted {
+		return true
+	}
+	return time.Since(tsoutil.PhysicalTime(through)) <= graceful
 }
 
 func (w *roWALAdaptorImpl) stopFollowing() {

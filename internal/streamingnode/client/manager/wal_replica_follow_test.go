@@ -142,7 +142,7 @@ func TestWALReplicaClientFollowPreemptsStaleWriterTerm(t *testing.T) {
 						Snapshot: &streamingpb.WALReplicaState{},
 					},
 				}
-				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: 30}}
+				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: &streamingpb.WALReplicaPersistedTimeTick{TimeTick: 30}}}
 				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{
 					Response: &streamingpb.WatchWALReplicaStateResponse_Changes{
 						Changes: &streamingpb.WALReplicaState{},
@@ -232,9 +232,9 @@ func TestWALReplicaClientDisconnectOnStreamLoss(t *testing.T) {
 	writer := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p", Term: 7}}
 	stream := &fakeReplicaWatchStream{ctx: t.Context(), recvQ: make(chan *streamingpb.WatchWALReplicaStateResponse, 2)}
 	stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: &streamingpb.WALReplicaState{}}}
-	stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: 123}}
+	stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: &streamingpb.WALReplicaPersistedTimeTick{TimeTick: 123}}}
 	close(stream.recvQ)
-	defer mockey.Mock((*WALReplicaClient).Watch).Return(stream, nil).Build().UnPatch()
+	patch := mockey.Mock((*WALReplicaClient).Watch).Return(stream, nil).Build()
 	var events []string
 	err := client.followWriter(t.Context(), writer, 2, ReplicaWatchHandler{
 		Apply: func(_ context.Context, term int64, state *streamingpb.WALReplicaState, snapshot bool) error {
@@ -258,6 +258,71 @@ func TestWALReplicaClientDisconnectOnStreamLoss(t *testing.T) {
 			events = append(events, "disconnected")
 		},
 	}, func() {})
+	patch.UnPatch()
 	require.ErrorIs(t, err, io.EOF)
 	require.Equal(t, []string{"snapshot", "heartbeat", "disconnected"}, events)
+
+	// Reject a malformed nil persisted_time_tick payload.
+	nilStream := &fakeReplicaWatchStream{ctx: t.Context(), recvQ: make(chan *streamingpb.WatchWALReplicaStateResponse, 2)}
+	nilStream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: &streamingpb.WALReplicaState{}}}
+	nilStream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: nil}}
+	defer mockey.Mock((*WALReplicaClient).Watch).Return(nilStream, nil).Build().UnPatch()
+	err = client.followWriter(t.Context(), writer, 2, ReplicaWatchHandler{
+		Apply: func(context.Context, int64, *streamingpb.WALReplicaState, bool) error { return nil },
+		NextReport: func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		PersistedTimeTick: func(int64, uint64) { t.Fatal("unexpected heartbeat callback") },
+		Disconnected:      func(int64) {},
+	}, func() {})
+	require.Error(t, err)
+}
+
+func TestWALReplicaClientCancelsOnWriterSessionLoss(t *testing.T) {
+	const pchannel = "by-dev-rootcoord-dml_0"
+	res := newFakeFollowResolver(writerVersionedState(pchannel, 11, 101, 1))
+	client := &WALReplicaClient{resolver: &fakeFollowResolverBuilder{res: res}}
+
+	stream := &fakeReplicaWatchStream{
+		ctx:   nil,
+		recvQ: make(chan *streamingpb.WatchWALReplicaStateResponse, 1),
+	}
+	stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{
+		Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: &streamingpb.WALReplicaState{}},
+	}
+	defer mockey.Mock((*WALReplicaClient).Watch).To(
+		func(_ *WALReplicaClient, ctx context.Context, _ *types.PChannelInfoAssigned, _ int64) (streamingpb.StreamingNodeWALReplicaService_WatchWALReplicaStateClient, error) {
+			stream.ctx = ctx
+			return stream, nil
+		},
+	).Build().UnPatch()
+
+	writer := &types.PChannelInfoAssigned{
+		Channel: types.PChannelInfo{Name: pchannel, Term: 1, WALReplicaID: 101},
+		Node:    types.StreamingNodeInfo{ServerID: 11},
+	}
+	snapSeen := make(chan struct{})
+	var disconnected int64
+	done := make(chan error, 1)
+	go func() {
+		done <- client.followWriter(t.Context(), writer, 202, ReplicaWatchHandler{
+			Apply: func(context.Context, int64, *streamingpb.WALReplicaState, bool) error {
+				close(snapSeen)
+				return nil
+			},
+			NextReport: func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			PersistedTimeTick: func(int64, uint64) {},
+			Disconnected:      func(term int64) { disconnected = term },
+		}, func() {})
+	}()
+
+	<-snapSeen
+	// Evict Writer 1's session completely without any successor advertising term 2.
+	res.Set(resolver.VersionedState{})
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.EqualValues(t, 1, disconnected)
 }

@@ -61,10 +61,10 @@ func (c *WALReplicaClient) followWriter(ctx context.Context, writer *types.PChan
 	defer handler.Disconnected(term)
 	if c.resolver != nil {
 		workers.Go(func() {
-			// An idle writer can keep the stream alive without a fenced append.
+			// Cancel when the writer's session disappears, changes identity, or advances term.
 			_ = c.WatchSessions(ctx, func(state resolver.VersionedState) error {
 				next, err := WriterFor(state, writer.Channel.Name)
-				if err == nil && next.Channel.Term > term {
+				if err != nil || next.Channel.Term != term || next.Node.ServerID != writer.Node.ServerID || next.Channel.WALReplicaID != writer.Channel.WALReplicaID {
 					cancel()
 				}
 				return ctx.Err()
@@ -109,7 +109,10 @@ func (c *WALReplicaClient) followWriter(ctx context.Context, writer *types.PChan
 				return err
 			}
 		case *streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick:
-			handler.PersistedTimeTick(term, frame.PersistedTimeTick)
+			if frame.PersistedTimeTick == nil {
+				return status.NewInvalidArgument("expected WAL replica persisted TimeTick")
+			}
+			handler.PersistedTimeTick(term, frame.PersistedTimeTick.GetTimeTick())
 		default:
 			return status.NewInvalidArgument("expected WAL replica changes or persisted TimeTick")
 		}

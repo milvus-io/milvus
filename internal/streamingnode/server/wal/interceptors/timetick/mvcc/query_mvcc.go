@@ -182,7 +182,7 @@ func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly
 		delete(cm.frontiers, channel)
 		return
 	}
-	if cm.replica != nil && cm.replica.dropped[channel] != 0 {
+	if cm.replica != nil && !cm.replica.dropped[channel].IsZero() {
 		return
 	}
 	current, live := cm.frontiers[channel]

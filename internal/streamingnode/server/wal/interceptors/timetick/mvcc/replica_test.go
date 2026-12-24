@@ -2,6 +2,7 @@ package mvcc
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -62,9 +63,30 @@ func TestReplicaQueryMVCCBaseline(t *testing.T) {
 	require.EqualValues(t, 215, pair.GrowingTimetick)
 	require.EqualValues(t, 215, pair.TransformingTimetick)
 	observe(225, "v", message.MessageTypeDropCollection)
-	require.EqualValues(t, 225, cm.replica.dropped["v"])
+	require.False(t, cm.replica.dropped["v"].IsZero())
 	observe(240, "", message.MessageTypeRecoveryBarrier)
 	check(0, 0)
+}
+
+func TestReplicaDroppedRetentionPruning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cm := NewReplicaQueryMVCCManager(1)
+		observe := func(tick uint64, vc string, kind message.MessageType) {
+			cm.ObserveReplica([]message.ImmutableMessage{createQueryTestMessage(t, tick, vc, kind, false, true).IntoImmutableMessage(nil)}, tick)
+		}
+		observe(10, "old", message.MessageTypeDropCollection)
+		require.Contains(t, cm.replica.dropped, "old")
+
+		time.Sleep(replicaDroppedRetention - time.Minute)
+		observe(20, "fresh", message.MessageTypeDropCollection)
+		require.Contains(t, cm.replica.dropped, "old")
+		require.Contains(t, cm.replica.dropped, "fresh")
+
+		time.Sleep(time.Minute)
+		observe(30, "", message.MessageTypeTimeTick)
+		require.NotContains(t, cm.replica.dropped, "old")
+		require.Contains(t, cm.replica.dropped, "fresh")
+	})
 }
 
 func TestReplicaQueryMVCCTransactions(t *testing.T) {

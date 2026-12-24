@@ -175,7 +175,11 @@ heartbeat:
 		if interval == 0 {
 			interval = time.Second // Poll for re-enablement without sending.
 		} else if tt, ok := pub.ConfirmedPersistedTimeTick(); ok {
-			if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: tt}}); err != nil {
+			if err := stream.Send(&streamingpb.WatchWALReplicaStateResponse{
+				Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{
+					PersistedTimeTick: &streamingpb.WALReplicaPersistedTimeTick{TimeTick: tt},
+				},
+			}); err != nil {
 				return err
 			}
 		}

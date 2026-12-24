@@ -39,12 +39,13 @@ or missing baseline causes `NotPrimary` during snapshot selection.
 
 While Coord confirms membership, the RW periodically sends its latest confirmed
 persisted TimeTick over the [watch](wal-replica-protocol.md#3-watch-snapshots-changes-and-reports).
-Bounded reads require a fresh sample whose age plus physical scanner lag fits
-within `common.gracefulTime`. An idle channel may keep using the same persisted
-position. A disconnected watch, disabled grace period or excessive lag causes
-immediate fallback at MVCC resolution. Eventually reads use the local snapshot
-independently of the watch. Session, fixed barriers and explicit execution pairs
-wait for physical coverage under the [query MVCC rules](../qviews/query/query_plan.md#ro-execution-frontiers).
+Bounded reads require a fresh sample received within `common.gracefulTime`; once
+the scanner catches up (`through >= persisted`) an idle channel keeps serving on
+the same persisted position, while a lagging scanner (`through < persisted`) also
+requires `time.Since(physical(through)) <= common.gracefulTime`. A disconnected watch,
+disabled grace period or excessive lag causes immediate fallback at MVCC resolution.
+Eventually reads use the local snapshot independently of the watch. Session, fixed
+barriers and explicit execution pairs wait for physical coverage under the [query MVCC rules](../qviews/query/query_plan.md#ro-execution-frontiers).
 
 The WAL portion of a plan, including streaming RPCs and retained requery, stays on the same (ServerID, WALReplicaID). In replica mode the physical reader owns each execution scope and pending segment pin. Seal, forced writer drain and in-place promotion or demotion preserve that reader. During forced drain the raw read lookup can still resolve the reader before the manager publishes the role change. Removing or replacing the replica cancels reader waits and invalidates the route. [Query discovery](../qviews/query/replica_discovery.md)
 

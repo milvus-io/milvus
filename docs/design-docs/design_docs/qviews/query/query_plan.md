@@ -121,10 +121,11 @@ physical progress to every active local read runtime.
 
 The [watch](../../wal/wal-replica-protocol.md#3-watch-snapshots-changes-and-reports)
 reports the writer's confirmed persisted TimeTick W. A Bounded request requires
-a connected sample, positive P and positive `common.gracefulTime`. It succeeds
-at the freshness check when time since local receipt plus
-`max(0, physical(W) - physical(P))` fits within that interval. Repeated samples
-of W refresh idle channels. A failed check immediately returns `NotPrimary`
+a connected sample whose local receipt age fits within positive `common.gracefulTime`
+and positive P. When `P >= W`, no unseen persisted writes existed at receipt so
+idle channels remain serviceable across repeated heartbeats. When `P < W`, RO
+lags behind a committed write and additionally requires `time.Since(physical(P))`
+to fit within `common.gracefulTime`. A failed check immediately returns `NotPrimary`
 without waiting for the scanner. A heartbeat never advances P, G or T.
 
 Each physical `WaitThrough` has a one-second budget. All plans still require

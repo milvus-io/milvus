@@ -1390,8 +1390,12 @@ message WatchWALReplicaStateResponse {
         // Periodic confirmed persisted TimeTick of the active writer (sent every
         // gracefulTime / 2). RO combines heartbeat age and physical lag against its
         // scanned Through() to decide whether it can serve Bounded queries.
-        uint64 persisted_time_tick = 3;
+        WALReplicaPersistedTimeTick persisted_time_tick = 3;
     }
+}
+
+message WALReplicaPersistedTimeTick {
+    uint64 time_tick = 1;
 }
 
 // Notification payload. RO bootstraps independently from the catalog and WAL.

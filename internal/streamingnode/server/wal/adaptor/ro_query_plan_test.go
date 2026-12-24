@@ -153,7 +153,7 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 			Mvcc:    &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded},
 			Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{GuaranteeTimestamp: tsoutil.ComposeTS(99999, 0)}},
 		}
-		through := tsoutil.ComposeTS(1000, 0)
+		through := tsoutil.ComposeTSByTime(time.Now())
 		check := func(serve bool) {
 			t.Helper()
 			start := time.Now()
@@ -174,19 +174,28 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 		check(false) // A heartbeat alone never establishes the execution baseline.
 		w.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, through, "", message.MessageTypeRecoveryBarrier, true)}, through)
 		check(true)
-		w.observeWriterPersistedTimeTick(1, tsoutil.ComposeTS(2001, 0))
-		check(false)
-		w.observeWriterPersistedTimeTick(2, tsoutil.ComposeTS(1600, 0))
-		time.Sleep(400 * time.Millisecond)
-		check(true)
-		time.Sleep(time.Nanosecond)
-		check(false)
-		w.observeWriterPersistedTimeTick(2, through-1)
-		w.clearWriterPersistedTimeTick(1)
+
+		// Caught up (through >= persisted) stays serviceable on an idle channel across fresh heartbeats.
+		time.Sleep(5 * time.Minute)
+		w.observeWriterPersistedTimeTick(1, through)
 		check(true)
 		time.Sleep(time.Second + time.Nanosecond)
+		check(false) // Stale heartbeat expires after gracefulTime.
+
+		// Behind a committed write (through < persisted): bounded by time.Since(PhysicalTime(through)) <= gracefulTime,
+		// so repeated idle heartbeats of the frozen persisted tick cannot mask a stalled RO scanner.
+		through = tsoutil.ComposeTSByTime(time.Now())
+		w.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, through, "", message.MessageTypeRecoveryBarrier, true)}, through)
+		persisted := tsoutil.ComposeTSByTime(time.Now().Add(100 * time.Millisecond))
+		w.observeWriterPersistedTimeTick(2, persisted)
+		time.Sleep(400 * time.Millisecond)
+		check(true)
+		time.Sleep(600*time.Millisecond + time.Nanosecond)
+		w.observeWriterPersistedTimeTick(2, persisted) // Fresh heartbeat, but through is > gracefulTime old.
 		check(false)
+
 		w.observeWriterPersistedTimeTick(2, through)
+		w.clearWriterPersistedTimeTick(1)
 		check(true)
 		w.clearWriterPersistedTimeTick(2)
 		w.observeWriterPersistedTimeTick(1, through)
@@ -197,6 +206,7 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 		graceful.SwapTempValue("0")
 		check(false)
 		req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}
+		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{GuaranteeTimestamp: through + 1}}
 		start := time.Now()
 		_, err := w.resolveQueryPlanMVCC(t.Context(), req, replicaVC)
 		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
@@ -480,7 +490,7 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 			if reader.canServeBounded() {
 				t.Error("reconnected reader retained stale heartbeat")
 			}
-			handler.PersistedTimeTick(term, 200)
+			handler.PersistedTimeTick(term, 100)
 			if !reader.canServeBounded() {
 				t.Error("missing heartbeat")
 			}

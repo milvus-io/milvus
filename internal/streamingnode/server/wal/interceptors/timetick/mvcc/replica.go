@@ -1,23 +1,31 @@
 package mvcc
 
 import (
+	"time"
+
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
 
+const (
+	replicaDroppedRetention = 10 * time.Minute
+	replicaDroppedPruneStep = time.Minute
+)
+
 // The scanner may start after Create. A persisted RecoveryBarrier covers
 // every historical channel, including those absent from the local suffix.
 type replicaBaseline struct {
 	created             map[string]uint64
-	dropped             map[string]uint64
+	dropped             map[string]time.Time
+	lastDroppedPrune    time.Time
 	recovery, transform uint64
 }
 
 func NewReplicaQueryMVCCManager(checkpoint uint64) *QueryMVCCManager {
 	cm := NewQueryMVCCManager(checkpoint)
-	cm.replica = &replicaBaseline{created: make(map[string]uint64), dropped: make(map[string]uint64)}
+	cm.replica = &replicaBaseline{created: make(map[string]uint64), dropped: make(map[string]time.Time)}
 	return cm
 }
 
@@ -27,6 +35,7 @@ func (cm *QueryMVCCManager) ObserveReplica(batch []message.ImmutableMessage, thr
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	r := cm.replica
+	var now time.Time
 	for _, msg := range batch {
 		tick := msg.TimeTick()
 		if tick <= cm.through || !msg.IsPersisted() {
@@ -39,7 +48,7 @@ func (cm *QueryMVCCManager) ObserveReplica(batch []message.ImmutableMessage, thr
 			msg = message.AsImmutableTxnMessage(msg).Commit()
 		case message.MessageTypeMVCCBarrier:
 			for _, vc := range message.MustAsImmutableMVCCBarrierMessageV2(msg).Header().GetVchannels() {
-				if vc != "" && !funcutil.IsControlChannel(vc) && r.dropped[vc] == 0 {
+				if vc != "" && !funcutil.IsControlChannel(vc) && r.dropped[vc].IsZero() {
 					cm.frontiers[vc] = QueryVChannelMVCC{GrowingTimetick: tick, TransformingTimetick: tick}
 				}
 			}
@@ -53,7 +62,10 @@ func (cm *QueryMVCCManager) ObserveReplica(batch []message.ImmutableMessage, thr
 			}
 			if msg.MessageType() == message.MessageTypeDropCollection {
 				delete(r.created, vc)
-				r.dropped[vc] = tick
+				if now.IsZero() {
+					now = time.Now()
+				}
+				r.dropped[vc] = now
 			} else {
 				r.created[vc] = tick
 				delete(r.dropped, vc)
@@ -66,6 +78,19 @@ func (cm *QueryMVCCManager) ObserveReplica(batch []message.ImmutableMessage, thr
 		}
 		cm.applyLocked(msg, insertOnly)
 	}
+	if len(r.dropped) > 0 {
+		if now.IsZero() {
+			now = time.Now()
+		}
+		if r.lastDroppedPrune.IsZero() || now.Sub(r.lastDroppedPrune) >= replicaDroppedPruneStep {
+			for vc, droppedAt := range r.dropped {
+				if now.Sub(droppedAt) >= replicaDroppedRetention {
+					delete(r.dropped, vc)
+				}
+			}
+			r.lastDroppedPrune = now
+		}
+	}
 	cm.through = max(cm.through, through)
 }
 
@@ -74,7 +99,7 @@ func (cm *QueryMVCCManager) ReplicaSnapshot(vc string, barrier uint64) (*viewpb.
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
 	r := cm.replica
-	if r.dropped[vc] != 0 || (r.created[vc] == 0 && r.recovery == 0) {
+	if !r.dropped[vc].IsZero() || (r.created[vc] == 0 && r.recovery == 0) {
 		return nil, false
 	}
 	limit := cm.through
