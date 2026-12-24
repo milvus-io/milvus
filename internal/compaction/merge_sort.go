@@ -17,7 +17,6 @@
 package compaction
 
 import (
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
@@ -25,23 +24,25 @@ import (
 // which merges without sorting and so requires every input to already be
 // ordered by the plan's merge key. A plan that is not eligible falls back to
 // mergeSplit, which does not assume ordering.
+//
+// Strategy dispatch: only data_sorted inputs (physically PK-ordered) are
+// eligible. pk_indexed inputs carry a segment-local PK lookup index instead of
+// a physical reorder — they are insert-order (heap) and can never merge-sort;
+// the sorted-flag check below already rejects them (a pk_indexed segment has
+// IsSorted=false). A coexisting segment (DataSorted && PKIndexed) is
+// physically ordered. DataCoord disables UseMergeSort on lookup-enabled mix
+// plans so even an all-sorted input group can switch to unsorted outputs.
 func CanMergeSort(plan *datapb.CompactionPlan, params Params) bool {
 	if !params.UseMergeSort {
 		return false
 	}
-	// Inputs must match this plan's order, not just have either sorted flag.
-	namespaceSorted := common.UsesNamespacePartitionKey(plan.GetSchema())
 	for _, segment := range plan.GetSegmentBinlogs() {
-		sortedByMergeKey := segment.GetIsSorted()
-		if namespaceSorted {
-			sortedByMergeKey = segment.GetIsSortedByNamespace()
-		}
-		if !sortedByMergeKey {
+		if !segment.GetIsSorted() {
 			return false
 		}
 	}
 	// Each reader holds a live record, so memory grows with the reader count. A
 	// single segment is allowed: merge sort keeps the output flagged sorted,
-	// whereas mergeSplit emits it unsorted and needs a follow-up sort compaction.
+	// whereas mergeSplit emits it unsorted for a lookup build or a later sort.
 	return len(plan.GetSegmentBinlogs()) <= params.MaxSegmentMergeSort
 }

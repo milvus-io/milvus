@@ -19,9 +19,12 @@ package bulkimport
 import (
 	"context"
 	"math"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	task2 "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -43,7 +47,7 @@ type ImportInspectorSuite struct {
 
 	collectionID int64
 
-	catalog    *mocks.DataCoordCatalog
+	catalog    *mocks.GenericCatalog
 	alloc      *allocator.MockAllocator
 	meta       *meta.Meta
 	importMeta ImportMeta
@@ -55,25 +59,24 @@ func (s *ImportInspectorSuite) SetupTest() {
 
 	s.collectionID = 1
 
-	s.catalog = mocks.NewDataCoordCatalog(s.T())
-	s.catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	s.catalog = mocks.NewGenericCatalog(s.T())
+	s.catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	s.alloc = allocator.NewMockAllocator(s.T())
 	brk := broker.NewMockBroker(s.T())
@@ -90,8 +93,8 @@ func (s *ImportInspectorSuite) SetupTest() {
 }
 
 func (s *ImportInspectorSuite) TestProcessPreImport() {
-	s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 
 	taskProto := &datapb.PreImportTask{
 		JobID:        0,
@@ -114,7 +117,6 @@ func (s *ImportInspectorSuite) TestProcessPreImport() {
 			TimeoutTs:    math.MaxUint64,
 			Schema:       &schemapb.CollectionSchema{},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
@@ -139,8 +141,8 @@ func (s *ImportInspectorSuite) TestProcessPreImport() {
 }
 
 func (s *ImportInspectorSuite) TestProcessImport() {
-	s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	taskProto := &datapb.ImportTaskV2{
 		JobID:        0,
@@ -181,7 +183,6 @@ func (s *ImportInspectorSuite) TestProcessImport() {
 			Schema:       &schemapb.CollectionSchema{},
 			TimeoutTs:    math.MaxUint64,
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
@@ -209,8 +210,8 @@ func (s *ImportInspectorSuite) TestProcessImport() {
 }
 
 func (s *ImportInspectorSuite) TestProcessFailed() {
-	s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 
 	taskProto := &datapb.ImportTaskV2{
 		JobID:            0,
@@ -237,12 +238,11 @@ func (s *ImportInspectorSuite) TestProcessFailed() {
 			Schema:       &schemapb.CollectionSchema{},
 			TimeoutTs:    math.MaxUint64,
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
 
-	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 	for _, id := range task.(*Task).GetSegmentIDs() {
 		segment := &meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{ID: id, State: commonpb.SegmentState_Importing, IsImporting: true},
@@ -255,7 +255,7 @@ func (s *ImportInspectorSuite) TestProcessFailed() {
 		s.NotNil(segment)
 	}
 
-	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 	s.inspector.inspect()
 	for _, id := range task.(*Task).GetSegmentIDs() {
 		segment := s.meta.GetSegment(context.TODO(), id)
@@ -268,10 +268,10 @@ func (s *ImportInspectorSuite) TestProcessFailed() {
 
 func (s *ImportInspectorSuite) TestReloadFromMeta() {
 	// Test case 1: No jobs and tasks
-	s.catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	s.catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	s.catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	s.catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	s.inspector.Reload()
 
 	// Test case 2: Jobs with in-progress tasks
@@ -283,9 +283,8 @@ func (s *ImportInspectorSuite) TestReloadFromMeta() {
 	}
 	job := &Job{
 		ImportJob: jobProto,
-		Tr:        timerecord.NewTimeRecorder("import job"),
 	}
-	s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 	err := s.importMeta.AddJob(context.TODO(), job)
 	s.NoError(err)
 
@@ -300,7 +299,7 @@ func (s *ImportInspectorSuite) TestReloadFromMeta() {
 		CollectionID: s.collectionID,
 		State:        datapb.ImportTaskStateV2_InProgress,
 	})
-	s.catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil)
 	err = s.importMeta.AddTask(context.TODO(), inprogressPreImportTask)
 	s.NoError(err)
 
@@ -315,7 +314,7 @@ func (s *ImportInspectorSuite) TestReloadFromMeta() {
 		CollectionID: s.collectionID,
 		State:        datapb.ImportTaskStateV2_InProgress,
 	})
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 	err = s.importMeta.AddTask(context.TODO(), inprogressImportTask)
 	s.NoError(err)
 
@@ -330,7 +329,7 @@ func (s *ImportInspectorSuite) TestReloadFromMeta() {
 		CollectionID: s.collectionID,
 		State:        datapb.ImportTaskStateV2_Pending,
 	})
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 	_ = s.importMeta.AddTask(context.TODO(), pendingImportTask)
 
 	// Mock scheduler expectations
@@ -354,12 +353,12 @@ func (s *ImportInspectorSuite) TestIgnoreOrphanTasks() {
 		return task
 	}
 
-	s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Times(3)
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil).Times(3)
 	s.NoError(s.importMeta.AddTask(context.TODO(), newTask(1, datapb.ImportTaskStateV2_InProgress)))
 	s.NoError(s.importMeta.AddTask(context.TODO(), newTask(2, datapb.ImportTaskStateV2_Pending)))
 	s.NoError(s.importMeta.AddTask(context.TODO(), newTask(3, datapb.ImportTaskStateV2_Failed, 10)))
 
-	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(s.catalog, nil)
 	s.NoError(s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
 		SegmentInfo: &datapb.SegmentInfo{
 			ID:          10,
@@ -383,9 +382,8 @@ func (s *ImportInspectorSuite) TestReloadEnqueuesInProgressTasks() {
 				TimeoutTs:    math.MaxUint64,
 				Schema:       &schemapb.CollectionSchema{},
 			},
-			Tr: timerecord.NewTimeRecorder("import job"),
 		}
-		s.catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
+		s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil)
 		s.NoError(s.importMeta.AddJob(context.TODO(), job))
 	}
 
@@ -400,7 +398,7 @@ func (s *ImportInspectorSuite) TestReloadEnqueuesInProgressTasks() {
 			CollectionID: s.collectionID,
 			State:        datapb.ImportTaskStateV2_InProgress,
 		})
-		s.catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil)
+		s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil)
 		s.NoError(s.importMeta.AddTask(context.TODO(), task))
 	}
 	addTask(2, 4)
@@ -434,7 +432,8 @@ func TestImportInspectorSkipsPendingTasksOfTerminalJobs(t *testing.T) {
 			preImport.Task.Store(&datapb.PreImportTask{JobID: 1, TaskID: 10, State: datapb.ImportTaskStateV2_Pending})
 			importing := &Task{}
 			importing.Task.Store(&datapb.ImportTaskV2{JobID: 1, TaskID: 20, State: datapb.ImportTaskStateV2_Pending})
-			importMeta.EXPECT().GetJobBy(mock.Anything).Return([]ImportJob{job}).Once()
+			importMeta.EXPECT().GetJobBy(mock.Anything, mock.Anything).Return([]ImportJob{job}).Once()
+			importMeta.EXPECT().GetJobBy(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 			importMeta.EXPECT().GetTaskByJob(mock.Anything, int64(1)).Return([]ImportTask{preImport, importing}).Once()
 			inspector.inspect()
 		})
@@ -480,7 +479,8 @@ func TestImportInspectorReshardDispatchGate(t *testing.T) {
 			task := newReshardTask(&datapb.ReshardTask{
 				JobId: 1, TaskId: 10, State: datapb.ImportTaskStateV2_Pending, NodeId: meta.NullNodeID,
 			}, importMeta, nil, nil)
-			importMeta.EXPECT().GetJobBy(mock.Anything).Return([]ImportJob{job}).Once()
+			importMeta.EXPECT().GetJobBy(mock.Anything, mock.Anything).Return([]ImportJob{job}).Once()
+			importMeta.EXPECT().GetJobBy(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 			importMeta.EXPECT().GetTaskByJob(mock.Anything, int64(1)).Return([]ImportTask{task}).Once()
 			if tc.dispatch {
 				scheduler.EXPECT().Enqueue(task).Once()
@@ -489,4 +489,180 @@ func TestImportInspectorReshardDispatchGate(t *testing.T) {
 			inspector.inspect()
 		})
 	}
+}
+
+func TestImportInspectorSkipsRetainedCompletedJobsWithRealMeta(t *testing.T) {
+	ctx := context.Background()
+	im := newTestImportMeta(t)
+
+	// Add 20 retained Completed V3 jobs with completed tasks plus 1 active job with a Pending task.
+	for i := int64(1); i <= 20; i++ {
+		require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+			JobID: i, State: internalpb.ImportJobState_Completed, Version: internalpb.ImportVersion_ImportVersionV3,
+		}}))
+		require.NoError(t, im.AddTask(ctx, newPreImportTaskV3(&datapb.PreImportTaskV3{
+			JobId: i, TaskId: i * 10, State: datapb.ImportTaskStateV2_Completed,
+		}, im)))
+	}
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+		JobID: 100, State: internalpb.ImportJobState_PreImporting, Version: internalpb.ImportVersion_ImportVersionV3,
+	}}))
+	pendingTask := newPreImportTaskV3(&datapb.PreImportTaskV3{
+		JobId: 100, TaskId: 1000, State: datapb.ImportTaskStateV2_Pending,
+	}, im)
+	require.NoError(t, im.AddTask(ctx, pendingTask))
+
+	scheduler := task2.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().Enqueue(pendingTask).Once()
+
+	inspector := NewImportInspector(ctx, nil, im, scheduler, nil).(*Inspector)
+	require.Len(t, im.GetJobBy(ctx, WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)), 1)
+	inspector.inspect()
+}
+
+func TestImportInspectorEventFilter(t *testing.T) {
+	inspector := NewImportInspector(context.Background(), nil, nil, nil, nil).(*Inspector)
+	drainDirty := func() []int64 {
+		inspector.workMu.Lock()
+		defer inspector.workMu.Unlock()
+		ids := inspector.dirty.Collect()
+		clear(inspector.dirty)
+		return ids
+	}
+
+	// Per-task Pending AddTask / retry-Pending UpdateTask must NOT wake Inspector
+	// (avoids O(N^2) rescans during batch task creation and premature dispatch before
+	// Planning finishes UpdateRequestedDiskSize).
+	planningJob := &Job{ImportJob: &datapb.ImportJob{JobID: 1, State: internalpb.ImportJobState_Planning, Version: internalpb.ImportVersion_ImportVersionV3}}
+	itV3 := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, TaskId: 10, State: datapb.ImportTaskStateV2_Pending}, nil, nil, nil)
+	inspector.onImportEvent(TaskChangeEvent{Task: itV3, Job: planningJob})
+	require.Empty(t, drainDirty())
+
+	inspector.onImportEvent(TaskChangeEvent{Task: itV3, PrevState: datapb.ImportTaskStateV2_InProgress, Job: planningJob})
+	require.Empty(t, drainDirty())
+
+	// V3 Failed job / V3 Failed task must NOT wake Inspector (ProcessFailed is V2-only).
+	v3Failed := &Job{ImportJob: &datapb.ImportJob{JobID: 1, State: internalpb.ImportJobState_Failed, Version: internalpb.ImportVersion_ImportVersionV3}}
+	inspector.onImportEvent(JobChangeEvent{Before: planningJob, After: v3Failed})
+	require.Empty(t, drainDirty())
+
+	itV3Failed := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, TaskId: 10, State: datapb.ImportTaskStateV2_Failed}, nil, nil, nil)
+	inspector.onImportEvent(TaskChangeEvent{Task: itV3Failed, PrevState: datapb.ImportTaskStateV2_InProgress, Job: v3Failed})
+	require.Empty(t, drainDirty())
+
+	// Job transitions into PreImporting / Resharding / Importing wake Inspector in batch.
+	for _, nextState := range []internalpb.ImportJobState{
+		internalpb.ImportJobState_PreImporting,
+		internalpb.ImportJobState_Resharding,
+		internalpb.ImportJobState_Importing,
+	} {
+		after := &Job{ImportJob: &datapb.ImportJob{JobID: 1, State: nextState, Version: internalpb.ImportVersion_ImportVersionV3}}
+		inspector.onImportEvent(JobChangeEvent{Before: planningJob, After: after})
+		require.Equal(t, []int64{1}, drainDirty())
+	}
+
+	// Failed job/task events do not wake Inspector; V2 Failed cleanup is handled by inspect()
+	// via the (V2, Failed) index bucket.
+	v2Importing := &Job{ImportJob: &datapb.ImportJob{JobID: 2, State: internalpb.ImportJobState_Importing, Version: internalpb.ImportVersion_ImportVersionV2}}
+	v2Failed := &Job{ImportJob: &datapb.ImportJob{JobID: 2, State: internalpb.ImportJobState_Failed, Version: internalpb.ImportVersion_ImportVersionV2}}
+	inspector.onImportEvent(JobChangeEvent{Before: v2Importing, After: v2Failed})
+	require.Empty(t, drainDirty())
+
+	v2Task := &Task{}
+	v2Task.Task.Store(&datapb.ImportTaskV2{JobID: 2, TaskID: 20, State: datapb.ImportTaskStateV2_Failed, SegmentIDs: []int64{100}})
+	inspector.onImportEvent(TaskChangeEvent{Task: v2Task, PrevState: datapb.ImportTaskStateV2_InProgress, Job: v2Failed})
+	require.Empty(t, drainDirty())
+}
+
+// inspectReadyMeta signals once Inspector.Start's initial inspect() pass has
+// finished (after Subscribe and both initial GetJobBy queries), preventing
+// event-driven tests from racing their mutations against the startup scan.
+type inspectReadyMeta struct {
+	ImportMeta
+	initialCalls atomic.Int32
+	initialDone  chan struct{}
+}
+
+func (m *inspectReadyMeta) GetJobBy(ctx context.Context, filters ...ImportJobFilter) []ImportJob {
+	jobs := m.ImportMeta.GetJobBy(ctx, filters...)
+	if m.initialCalls.Add(1) == 2 {
+		close(m.initialDone)
+	}
+	return jobs
+}
+
+func TestImportInspectorEventDrivenWakeup(t *testing.T) {
+	ctx := context.Background()
+	im := &inspectReadyMeta{
+		ImportMeta:  newTestImportMeta(t),
+		initialDone: make(chan struct{}),
+	}
+
+	enqueuedCh := make(chan ImportTask, 8)
+	scheduler := task2.NewMockGlobalScheduler(t)
+	scheduler.EXPECT().Enqueue(mock.Anything).Run(func(task task2.Task) {
+		enqueuedCh <- task.(ImportTask)
+	}).Maybe()
+
+	oldInterval := Params.DataCoordCfg.ImportScheduleInterval.SwapTempValue("60")
+	defer Params.DataCoordCfg.ImportScheduleInterval.SwapTempValue(oldInterval)
+
+	inspector := NewImportInspector(ctx, nil, im, scheduler, nil).(*Inspector)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		inspector.Start()
+	}()
+	defer func() {
+		inspector.Close()
+		<-done
+	}()
+
+	<-im.initialDone
+
+	// Batch AddTask in AssigningIDRange / Planning followed by state transition wakes
+	// Inspector once per stage and dispatches all tasks after requested disk size is persisted.
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+		JobID:   1,
+		State:   internalpb.ImportJobState_AssigningIDRange,
+		Version: internalpb.ImportVersion_ImportVersionV3,
+	}}))
+	rt := newReshardTask(&datapb.ReshardTask{
+		JobId: 1, TaskId: 10, State: datapb.ImportTaskStateV2_Pending, NodeId: meta.NullNodeID,
+	}, im, nil, nil)
+	require.NoError(t, im.AddTask(ctx, rt))
+	require.NoError(t, im.UpdateJob(ctx, 1, UpdateJobState(internalpb.ImportJobState_Resharding)))
+	select {
+	case got := <-enqueuedCh:
+		require.Equal(t, int64(10), got.GetTaskID())
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for event-driven ReshardTask dispatch after Resharding transition")
+	}
+
+	require.NoError(t, im.AddJob(ctx, &Job{ImportJob: &datapb.ImportJob{
+		JobID:   2,
+		State:   internalpb.ImportJobState_Planning,
+		Version: internalpb.ImportVersion_ImportVersionV3,
+	}}))
+	for _, tid := range []int64{20, 21} {
+		it := NewImportTaskV3(&datapb.ImportTaskV3{
+			JobId: 2, TaskId: tid, State: datapb.ImportTaskStateV2_Pending, NodeId: meta.NullNodeID,
+		}, im, nil, nil)
+		require.NoError(t, im.AddTask(ctx, it))
+	}
+	require.NoError(t, im.UpdateJob(ctx, 2,
+		UpdateJobState(internalpb.ImportJobState_Importing),
+		UpdateRequestedDiskSize(4096),
+	))
+	var gotIDs []int64
+	for range 2 {
+		select {
+		case got := <-enqueuedCh:
+			require.Equal(t, int64(4096), im.GetJob(ctx, 2).GetRequestedDiskSize())
+			gotIDs = append(gotIDs, got.GetTaskID())
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for batch ImportTaskV3 dispatch after Importing transition")
+		}
+	}
+	require.ElementsMatch(t, []int64{20, 21}, gotIDs)
 }

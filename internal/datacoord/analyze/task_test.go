@@ -62,7 +62,7 @@ func (s *analyzeTaskSuite) SetupSuite() {
 	s.taskID = 1000
 
 	// Mock analyze meta
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	catalog := catalogmocks.NewGenericCatalog(s.T())
 	analyzeMt := &AnalyzeMeta{
 		Ctx:     context.Background(),
 		Catalog: catalog,
@@ -189,8 +189,8 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker() {
 		cluster.EXPECT().CreateAnalyze(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
 		// Mock the UpdateVersion function
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil)
+		catalog := catalogmocks.NewGenericCatalog(s.T())
+		catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 		s.am.Catalog = catalog
 
 		at.CreateTaskOnWorker(1, cluster, at.GetTaskResource())
@@ -236,8 +236,8 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_SegmentNil() {
 	}()
 
 	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 	s.am.Catalog = catalog
 	defer s.restoreMetaTask(s.am.Tasks[s.taskID])
 
@@ -273,8 +273,8 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_DimExtractionError() {
 
 	// Must create task AFTER swapping collections so schema is the bad one
 	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 	s.am.Catalog = catalog
 
 	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
@@ -288,8 +288,8 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_DataTooSmall() {
 	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
 
 	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 	s.am.Catalog = catalog
 	defer s.restoreMetaTask(s.am.Tasks[s.taskID])
 
@@ -306,12 +306,12 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_TerminalStateNotPersisted() {
 	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
 
 	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
+	catalog := catalogmocks.NewGenericCatalog(s.T())
 	// The first save is UpdateVersion, the second one is the terminal state transition.
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil).Once()
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.On("Update", mock.Anything, mock.Anything).
 		Return(merr.WrapErrServiceInternalMsg("mock save error")).Once()
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil)
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 	s.am.Catalog = catalog
 	defer s.restoreMetaTask(s.am.Tasks[s.taskID])
 	stateBefore := s.am.GetTask(s.taskID).GetState()
@@ -333,8 +333,8 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_NumClustersCapped() {
 	defer Params.DataCoordCfg.SegmentMaxSize.SwapTempValue(origSegSize)
 
 	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 	s.am.Catalog = catalog
 
 	charged := taskcommon.Resource{CPU: 3, Memory: 123 << 20}
@@ -360,8 +360,8 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_CreateAnalyzeError() {
 	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
 
 	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 	s.am.Catalog = catalog
 
 	cluster := session.NewMockCluster(s.T())
@@ -379,8 +379,8 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_SegmentStatsPopulated() {
 	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
 
 	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 	s.am.Catalog = catalog
 
 	cluster := session.NewMockCluster(s.T())
@@ -445,8 +445,8 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_ManifestPropagated() {
 	})
 
 	at := s.newTask()
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.On("SaveAnalyzeTask", mock.Anything, mock.Anything).Return(nil)
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 	s.am.Catalog = catalog
 
 	cluster := session.NewMockCluster(s.T())
@@ -507,8 +507,8 @@ func (s *analyzeTaskSuite) TestQueryTaskOnWorker() {
 		}, nil)
 
 		// Mock the FinishTask function
-		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().SaveAnalyzeTask(mock.Anything, mock.Anything).Return(nil)
+		catalog := catalogmocks.NewGenericCatalog(s.T())
+		catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil)
 		s.am.Catalog = catalog
 
 		at.QueryTaskOnWorker(cluster)

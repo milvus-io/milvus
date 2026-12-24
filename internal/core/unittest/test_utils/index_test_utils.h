@@ -143,8 +143,7 @@ LoadPublished(const std::string& family,
                                family == index::families::kVectorDisk ||
                                        family == index::families::kInverted ||
                                        family == index::families::kNgram ||
-                                       family == index::families::kText ||
-                                       family == index::families::kJsonFlat
+                                       family == index::families::kText
                                    ? storage::V1SourceLayout::DiskFiles
                                    : storage::V1SourceLayout::MemoryEntries}},
          std::move(options),
@@ -261,7 +260,7 @@ BuildTestVectorIndex(
         std::is_same_v<T, sparse_u32_f32>
             ? count
             : (std::is_same_v<T, bin1> ? count * dim / 8 : count * dim);
-    const index::VectorBuildInput<T> input{
+    index::VectorBuildInput<T> input{
         .physical_values = {values, static_cast<size_t>(size)},
         .logical_rows = count,
         .physical_rows = count,
@@ -274,7 +273,7 @@ BuildTestVectorIndex(
         dim,
         adapted.params,
         use_knowhere_build_pool);
-    auto artifact = std::move(builder).Build(input);
+    auto artifact = std::move(builder).Build(std::move(input));
     return test_index_detail::PersistAndLoad(
         std::move(artifact), adapted.family, adapted.params);
 }

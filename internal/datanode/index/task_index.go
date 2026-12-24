@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
@@ -58,7 +59,7 @@ type indexBuildTask struct {
 	newTypeParams  map[string]string
 	newIndexParams map[string]string
 	tr             *timerecord.TimeRecorder
-	queueDur       time.Duration
+	queuedAt       time.Time
 	prepareDur     time.Duration // Preparation and input loading, excluding waits between stages.
 	manager        *TaskManager
 	info           *IndexTaskInfo
@@ -129,7 +130,6 @@ func (it *indexBuildTask) Name() string {
 
 func (it *indexBuildTask) SetState(state indexpb.JobState, failReason string) {
 	it.manager.StoreIndexTaskState(it.req.GetClusterID(), it.req.GetBuildID(), it.info, commonpb.IndexState(state), failReason)
-	it.observeStateMetrics(state)
 }
 
 // SetStateWithCost stores the final state/failReason together with the
@@ -138,14 +138,6 @@ func (it *indexBuildTask) SetState(state indexpb.JobState, failReason string) {
 // in-progress state.
 func (it *indexBuildTask) SetStateWithCost(state indexpb.JobState, failReason string, endMs, costTimeMs int64) {
 	it.manager.StoreIndexTaskExecutionEndWithState(it.req.GetClusterID(), it.req.GetBuildID(), it.info, endMs, costTimeMs, commonpb.IndexState(state), failReason)
-	it.observeStateMetrics(state)
-}
-
-func (it *indexBuildTask) observeStateMetrics(state indexpb.JobState) {
-	if state == indexpb.JobState_JobStateFinished {
-		metrics.DataNodeBuildIndexLatency.WithLabelValues(paramtable.GetStringNodeID()).Observe(it.tr.ElapseSpan().Seconds())
-		metrics.DataNodeIndexTaskLatencyInQueue.WithLabelValues(paramtable.GetStringNodeID()).Observe(float64(it.queueDur.Milliseconds()))
-	}
 }
 
 func (it *indexBuildTask) GetState() indexpb.JobState {
@@ -154,7 +146,6 @@ func (it *indexBuildTask) GetState() indexpb.JobState {
 
 // OnEnqueue enqueues indexing tasks.
 func (it *indexBuildTask) OnEnqueue(ctx context.Context) error {
-	it.queueDur = 0
 	it.prepareDur = 0
 	it.tr.RecordSpan()
 	mlog.Info(ctx, "IndexBuilderTask Enqueue", mlog.FieldBuildID(it.req.GetBuildID()),
@@ -177,7 +168,7 @@ func (it *indexBuildTask) IsVectorIndex() bool {
 
 func (it *indexBuildTask) PreExecute(ctx context.Context) error {
 	started := it.now()
-	it.queueDur = it.tr.RecordSpan()
+	it.tr.RecordSpan()
 	mlog.Info(ctx, "Begin to prepare indexBuildTask", mlog.FieldBuildID(it.req.GetBuildID()),
 		mlog.Int64("Collection", it.req.GetCollectionID()), mlog.Int64("SegmentID", it.req.GetSegmentID()))
 
@@ -241,6 +232,13 @@ func (it *indexBuildTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
+	if indexparams.IsJSONFlatIndex(it.req.GetField().GetDataType(), mapToKVPairs(it.newIndexParams)) {
+		// An old coordinator can still dispatch flat builds during an index-pool-first
+		// upgrade. Keep them retryable until coordinator retirement or worker rollback;
+		// the native Unsupported error would make the segment build permanently fail.
+		return merr.WrapErrServiceUnavailableMsg("JSON flat index building is retired on this worker; retry for coordinator upgrade or worker rollback")
+	}
+
 	it.req.CurrentIndexVersion = getCurrentIndexVersion(it.req.GetCurrentIndexVersion())
 	it.req.CurrentScalarIndexVersion = common.ClampScalarIndexVersion(it.req.GetCurrentScalarIndexVersion())
 
@@ -299,12 +297,14 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 	indexType := it.newIndexParams[common.IndexTypeKey]
 	var fieldDataSize uint64
 
-	// Estimate field data size, only used for diskann and aisaq
+	// Dense vector sizes also determine the index read budget.
 	dim := uint64(it.req.GetDim())
 	numRows := uint64(it.req.GetNumRows())
 	switch it.req.GetField().GetDataType() {
 	case schemapb.DataType_BinaryVector:
 		fieldDataSize = dim / 8 * numRows
+	case schemapb.DataType_Int8Vector:
+		fieldDataSize = dim * numRows
 	case schemapb.DataType_FloatVector:
 		fieldDataSize = dim * numRows * 4
 	case schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
@@ -364,7 +364,16 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		})
 	}
 
+	var readBatchBytes int64
+	if basis := it.req.GetReadBasisBytes(); basis > 0 {
+		readBatchBytes = taskcost.NewBudget(basis).ReadBatchBytes(1)
+	} else if fieldDataSize > 0 {
+		readBatchBytes = taskcost.NewBudget(int64(fieldDataSize)).ReadBatchBytes(1)
+	} else {
+		readBatchBytes = taskcost.FieldReadBatchBytes(it.req.GetInsertLogs(), []*schemapb.FieldSchema{it.req.GetField()}, 0, 1)
+	}
 	buildIndexParams := &indexcgopb.BuildIndexInfo{
+		ReadBatchBytes:            readBatchBytes,
 		ClusterID:                 it.req.GetClusterID(),
 		BuildID:                   it.req.GetBuildID(),
 		CollectionID:              it.req.GetCollectionID(),
@@ -374,6 +383,8 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		CurrentIndexVersion:       it.req.GetCurrentIndexVersion(),
 		CurrentScalarIndexVersion: it.req.GetCurrentScalarIndexVersion(),
 		NumRows:                   it.req.GetNumRows(),
+		MinEffectiveRows:          it.req.GetMinEffectiveRows(),
+		FieldSize:                 it.req.GetFieldSize(),
 		Dim:                       it.req.GetDim(),
 		IndexFilePrefix:           it.req.GetIndexFilePrefix(),
 		InsertFiles:               it.req.GetDataPaths(),
@@ -475,6 +486,7 @@ func (it *indexBuildTask) PostExecute(ctx context.Context) error {
 		it.req.GetCurrentIndexVersion(),
 		it.req.GetCurrentScalarIndexVersion(),
 		it.req.GetIndexStorePathVersion(),
+		indexStats.GetEncryptionState(),
 	)
 	saveIndexFileDur := it.tr.RecordSpan()
 	metrics.DataNodeSaveIndexFileLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10)).Observe(saveIndexFileDur.Seconds())

@@ -3,6 +3,7 @@ package qvresource
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 
@@ -15,9 +16,18 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
+
+type qvCollectionManager interface {
+	Get(collectionID int64) *segments.Collection
+	PutOrRef(collectionID int64, schema *schemapb.CollectionSchema, meta *segcorepb.CollectionIndexMeta, loadMeta *querypb.LoadMetaInfo) error
+	Ref(collectionID int64, count uint32) bool
+	Unref(collectionID int64, count uint32) bool
+}
 
 type collectionRuntimeKey struct {
 	collectionID    int64
@@ -33,7 +43,8 @@ type queryViewCollectionRuntimeManager struct {
 	newCollections func() qvCollectionManager
 }
 
-func newQueryViewCollectionRuntimeManager(meta qnview.QueryViewLoadMetadataProvider, schemas streaming.SchemaClient) *queryViewCollectionRuntimeManager {
+// NewCollectionRuntimeManager shares collection runtimes across compatible QueryViews.
+func NewCollectionRuntimeManager(meta qnview.QueryViewLoadMetadataProvider, schemas streaming.SchemaClient) *queryViewCollectionRuntimeManager {
 	return &queryViewCollectionRuntimeManager{
 		meta: meta, schemas: schemas,
 		collections:    make(map[collectionRuntimeKey]qvCollectionManager),
@@ -41,7 +52,9 @@ func newQueryViewCollectionRuntimeManager(meta qnview.QueryViewLoadMetadataProvi
 	}
 }
 
-func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *qviews.QueryViewAtQueryNode) (qnview.CollectionRuntimeGuard, bool, error) {
+func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *qviews.QueryViewAtQueryNode) (ret qnview.CollectionRuntimeGuard, retryable bool, retErr error) {
+	timer := runtimeAcquire.Begin()
+	defer timer.EndError(&retErr)
 	if view == nil {
 		return nil, false, merr.WrapErrServiceInternalMsg("query view is nil")
 	}
@@ -63,6 +76,7 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 	if err != nil {
 		return nil, isRetryableCollectionRuntimeError(err), err
 	}
+	physicalIndexes := segcore.PhysicalIndexInfos(loadInfo.IndexInfos, collection.CollectionSchema)
 	// The parsed native Schema is shared by collection and SchemaVersion; each
 	// LoadInfoVersion gets its own immutable index-metadata binding. Per-channel
 	// WAL ticks do not identify either resource.
@@ -71,7 +85,7 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 	defer m.mu.Unlock()
 	collections := m.collections[key]
 	if collections == nil {
-		indexMeta := segments.ComposeIndexMeta(ctx, loadInfo.IndexInfos, collection.CollectionSchema)
+		indexMeta := segments.ComposeIndexMeta(ctx, physicalIndexes, collection.CollectionSchema)
 		collections = m.newCollections()
 		if err := collections.PutOrRef(
 			meta.GetCollectionId(), collection.CollectionSchema, indexMeta,
@@ -93,7 +107,7 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 		localCollection = localCollection.WithLoadScope(loadInfo.PartitionIDs, loadInfoFieldIDs(loadInfo), loadInfoHintIDs(loadInfo))
 		ccollection = localCollection.GetCCollection()
 	}
-	return &queryViewCollectionRuntimeGuard{
+	guard := &queryViewCollectionRuntimeGuard{
 		manager:       m,
 		key:           key,
 		collection:    localCollection,
@@ -102,8 +116,10 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 		schema:        collection.CollectionSchema,
 		schemaVersion: int64(meta.GetSchemaVersion()),
 		ccollection:   ccollection,
-		indexes:       loadInfo.IndexInfos,
-	}, false, nil
+		indexes:       physicalIndexes,
+	}
+	guard.refs.Store(1)
+	return guard, false, nil
 }
 
 func isRetryableCollectionRuntimeError(err error) bool {
@@ -118,7 +134,9 @@ func isRetryableCollectionRuntimeError(err error) bool {
 		!errors.Is(err, merr.ErrIndexNotFound)
 }
 
-func (m *queryViewCollectionRuntimeManager) loadInfo(ctx context.Context, meta *viewpb.QueryViewMeta) (qnview.QueryViewLoadInfo, error) {
+func (m *queryViewCollectionRuntimeManager) loadInfo(ctx context.Context, meta *viewpb.QueryViewMeta) (ret qnview.QueryViewLoadInfo, retErr error) {
+	timer := runtimeMetadata.Begin()
+	defer timer.EndError(&retErr)
 	info, err := m.meta.GetQueryViewLoadInfo(ctx, meta.GetCollectionId(), qnview.QueryViewLoadInfoVersionFromProto(meta.GetLoadInfoVersion()))
 	if err != nil {
 		return qnview.QueryViewLoadInfo{}, err
@@ -131,6 +149,7 @@ func (m *queryViewCollectionRuntimeManager) loadInfo(ctx context.Context, meta *
 }
 
 type queryViewCollectionRuntimeGuard struct {
+	refs          atomic.Int64
 	manager       *queryViewCollectionRuntimeManager
 	key           collectionRuntimeKey
 	collection    *segments.Collection
@@ -166,8 +185,14 @@ func (g *queryViewCollectionRuntimeGuard) Collection() *segments.Collection {
 	return g.collection
 }
 
+func (g *queryViewCollectionRuntimeGuard) Retain() {
+	g.refs.Add(1)
+}
+
 func (g *queryViewCollectionRuntimeGuard) Release() {
-	g.manager.release(g.key)
+	if g.refs.Add(-1) == 0 {
+		g.manager.release(g.key)
+	}
 }
 
 func (m *queryViewCollectionRuntimeManager) release(key collectionRuntimeKey) {
@@ -199,3 +224,8 @@ func loadInfoHintIDs(info qnview.QueryViewLoadInfo) []int64 {
 }
 
 func (g *queryViewCollectionRuntimeGuard) IndexInfos() []*indexpb.IndexInfo { return g.indexes }
+
+var (
+	runtimeAcquire  = stage.New("queryNode", "prepare", "collection_runtime")
+	runtimeMetadata = stage.New("queryNode", "prepare", "collection_metadata")
+)

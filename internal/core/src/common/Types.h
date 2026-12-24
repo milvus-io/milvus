@@ -631,10 +631,39 @@ struct SegOffsetTag;
 
 using FieldId = fluent::
     NamedType<int64_t, impl::FieldIdTag, fluent::Comparable, fluent::Hashable>;
+// fluent::Comparable's operator==(Comparable<T> const&, T const&) becomes
+// ambiguous for FieldId == FieldId under C++20's rewritten-candidate rules on
+// gcc-16/clang-19+. std::find/count over std::vector<FieldId> instantiate
+// std::equal_to<void>, whose operator() compares FieldId == FieldId from
+// inside namespace std; overload resolution there can only see candidates
+// found by ADL. FieldId's associated namespaces are {fluent, milvus::impl}
+// (the `using FieldId` alias declaration site in milvus does NOT participate
+// in ADL), so this exact-match operator== must live in milvus::impl to be
+// visible. Both parameters bind FieldId exactly, which is strictly better
+// than fluent's candidates (one side needs a derived-to-base conversion),
+// making FieldId == FieldId and std::equal_to<void>-based algorithms
+// unambiguous on gcc-16 and clang-19+.
+namespace impl {
+inline bool
+operator==(const FieldId& lhs, const FieldId& rhs) {
+    return lhs.get() == rhs.get();
+}
+}  // namespace impl
 using FieldName = fluent::NamedType<std::string,
                                     impl::FieldNameTag,
                                     fluent::Comparable,
                                     fluent::Hashable>;
+// FieldName is built from the same fluent::Comparable machinery and shares
+// FieldId's associated namespaces {fluent, milvus::impl}, so give it the
+// same exact-match operator== to keep std::equal_to<FieldName> and
+// std::equal_to<void>-based algorithms (std::find/std::count over
+// std::vector<FieldName>) unambiguous on gcc-16/clang-19+.
+namespace impl {
+inline bool
+operator==(const FieldName& lhs, const FieldName& rhs) {
+    return lhs.get() == rhs.get();
+}
+}  // namespace impl
 
 // field id -> (field name, field type, element type, binlog paths)
 using OptFieldT = std::unordered_map<int64_t,
@@ -1498,12 +1527,31 @@ using column_index_t = uint32_t;
 class RowType final {
  public:
     RowType(std::vector<std::string>&& names,
-            std::vector<milvus::DataType>&& types)
-        : names_(std::move(names)), columns_types_(std::move(types)) {
+            std::vector<milvus::DataType>&& types,
+            std::vector<milvus::DataType>&& element_types = {})
+        : names_(std::move(names)),
+          columns_types_(std::move(types)),
+          columns_element_types_(std::move(element_types)) {
         AssertInfo(names_.size() == columns_types_.size(),
                    "Name count:{} and column count:{} must be the same",
                    names_.size(),
                    columns_types_.size());
+
+        if (columns_element_types_.empty()) {
+            columns_element_types_.resize(columns_types_.size(),
+                                          milvus::DataType::NONE);
+        }
+        AssertInfo(columns_element_types_.size() == columns_types_.size(),
+                   "Element type count:{} and column count:{} must be the same",
+                   columns_element_types_.size(),
+                   columns_types_.size());
+        for (size_t i = 0; i < columns_types_.size(); ++i) {
+            if (columns_types_[i] == milvus::DataType::ARRAY) {
+                AssertInfo(columns_element_types_[i] != milvus::DataType::NONE,
+                           "ARRAY column {} must specify an element type",
+                           names_[i]);
+            }
+        }
     };
 
     static const std::shared_ptr<const RowType> None;
@@ -1530,6 +1578,11 @@ class RowType final {
         return columns_types_.at(idx);
     }
 
+    milvus::DataType
+    column_element_type(uint32_t idx) const {
+        return columns_element_types_.at(idx);
+    }
+
     size_t
     column_count() const {
         return names_.size();
@@ -1538,6 +1591,7 @@ class RowType final {
  private:
     const std::vector<std::string> names_;
     const std::vector<milvus::DataType> columns_types_;
+    std::vector<milvus::DataType> columns_element_types_;
 };
 
 using RowTypePtr = std::shared_ptr<const RowType>;

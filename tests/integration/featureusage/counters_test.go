@@ -264,14 +264,6 @@ func (s *Suite) TestSearchCounters() {
 			want: map[string]int64{"hints=_other": 1},
 		},
 		{
-			name: "namespace",
-			run: func() {
-				ns := "tenant_a"
-				s.searchWith(ctx, func(r *milvuspb.SearchRequest) { r.Namespace = &ns })
-			},
-			want: map[string]int64{"namespace": 1},
-		},
-		{
 			// A real search by primary key, not the deprecated
 			// search_by_primary_keys bool: nothing sets that field, and the
 			// Proxy decides on the ids carried in search_input.

@@ -66,8 +66,13 @@ const (
 	ReQueryLabel     = "requery"
 	CacheHitLabel    = "hit"
 	CacheMissLabel   = "miss"
-	TimetickLabel    = "timetick"
-	AllLabel         = "all"
+
+	MetaCacheTypeCollection = "collection"
+	MetaCacheTypePartition  = "partition"
+	MetaCacheEvictReasonCap = "capacity"
+	MetaCacheEvictReasonDDL = "ddl"
+	TimetickLabel           = "timetick"
+	AllLabel                = "all"
 )
 
 const (
@@ -154,6 +159,7 @@ const (
 	roleNameLabelName              = "role_name"
 	cacheNameLabelName             = "cache_name"
 	cacheStateLabelName            = "cache_state"
+	cacheTypeLabelName             = "cache_type"
 	dataSourceLabelName            = "data_source"
 	dataTypeLabelName              = "data_type"
 	importStageLabelName           = "import_stage"
@@ -162,10 +168,6 @@ const (
 	fullMethodLabelName            = "full_method"
 	reduceLevelName                = "reduce_level"
 	reduceType                     = "reduce_type"
-	lockName                       = "lock_name"
-	lockSource                     = "lock_source"
-	lockType                       = "lock_type"
-	lockOp                         = "lock_op"
 	loadTypeName                   = "load_type"
 	pathLabelName                  = "path"
 	cgoNameLabelName               = `cgo_name`
@@ -213,18 +215,6 @@ var (
 			Help:      "number of nodes and coordinates",
 		}, []string{nodeIDLabelName, roleNameLabelName})
 
-	LockCosts = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Name:      "lock_time_cost",
-			Help:      "time cost for various kinds of locks",
-		}, []string{
-			lockName,
-			lockSource,
-			lockType,
-			lockOp,
-		})
-
 	metricRegisterer prometheus.Registerer
 )
 
@@ -241,12 +231,13 @@ func GetRegisterer() prometheus.Registerer {
 // Should be called by init function.
 func Register(r prometheus.Registerer) {
 	r.MustRegister(NumNodes)
-	r.MustRegister(LockCosts)
 	r.MustRegister(BuildInfo)
 	r.MustRegister(RuntimeInfo)
 	r.MustRegister(ThreadNum)
 	r.MustRegister(ThreadCPUActiveNumByPool)
 	r.MustRegister(AdminAuthTotal)
+	registerNodeScheduler(r)
+	registerQueryStages(r)
 	r.MustRegister(ThreadPoolCPUSeconds)
 	metricRegisterer = r
 }

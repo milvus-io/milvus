@@ -54,6 +54,12 @@ only deletes rows with `insert_ts < delete_ts`. A Delete at or before the
 earliest Insert cannot delete any row in that Segment. Transactions use their
 effective outer commit time. Imported rows use their per-VChannel commit time.
 
+The first data pack persists this logical cursor in SegmentInfo independently
+of accepting its physical StartPosition. An empty serialized seek ID does not
+invalidate the cursor: Woodpecker's valid `0/0` ID encodes as empty bytes. The
+catalog write must succeed before SN acknowledges that pack; retries preserve
+an already initialized cursor, including after recovery.
+
 External collections reject Insert/Delete/Upsert and WAL L1 Flush. Their persisted
 W therefore remains the business VChannel creation origin B across refreshes
 and recovery. New refresh broadcasts reach every target business VChannel and
@@ -180,8 +186,12 @@ CommitImport position, constrain that channel's next W certificate to its previo
 persisted W. This freezes advancement, without blocking other committed membership
 publications or requiring a later CommitImport to acquire the same broadcast lock.
 The pending projector reads W before the manager applies the incoming Flush
-certificate. AckOnce durably installs the actual per-channel commit fence before
-the full callback; Segment commit then transfers coverage to the selected base.
+certificate. Before AckAll, the broadcaster supplies the durable CommitImport
+position from `BroadcastTask.AckedCheckpoints`. AckAll persists the business
+channel positions in `ImportJob.TransformCommitTimeticks` with Committing,
+including for legacy jobs. Both projectors use the earliest nonzero fence
+per channel across the job and its active broadcasts. Segment commit then
+transfers coverage to the selected base.
 Uncommitted IsImporting Segments are excluded from membership and covered by job
 constraints, rather than requiring their as-yet nonexistent Segment commit cursor.
 Missing legacy W and missing commit fences still mean coverage is not ready. A stale
@@ -265,18 +275,26 @@ complete readable TransformLog lower bound <= required F
 
 WAL/WALSummary must retain the suffix needed by every View still eligible for
 serving, in-flight preparation, and future reload. Merely materializing Delete
-records into L0 does not authorize dropping that suffix. Aggregate View
-retention with SN local Segment retention; one owner must not overwrite the
-other's requirement in `SetQueryRetention`.
+records into L0 does not authorize dropping that suffix. The active L0 consumer
+retains WAL handles until materialization finishes, independently of Summary;
+its durable M is not an additional Summary GC gate.
 
-A conservative initial implementation can pin history from B for the live
-VChannel, installed before GC during creation/recovery. This trades storage
-space for avoiding an incomplete distributed View-retention protocol. Advancing
-storage GC later requires the minimum across the latest reloadable View and
-all still-protected older Views. Collection drop releases the protection only
-after its tombstone is durable, all local Segments have been cleaned, and no
-QueryView references remain. Release the pin before waiting for Summary
-retirement, then remove the VChannel metadata after retirement completes.
+RecoveryStorage initializes `dataViewRetention[vchannel]` from the collection
+creation TimeTick. Every GC round pulls `GetDataViewRetention` from Coord: each
+Collection contributes its oldest retained DataVersion's per-shard F, returned
+as a VChannel map filtered by the requested PChannel. F is nondecreasing across
+versions, so the oldest retained version covers the latest reloadable and
+protected older Views. Temporary tombstones remain included until catalog
+deletion completes. Failed RPCs postpone retirement; omitted channels retain
+their local pins, and unknown channels default to zero. Segment lifecycle events
+do not reset refreshed pins.
+
+Summary stays a continuous PChannel log. A chunk can retire only if every
+Transform section ends at or before its own channel's F; scanning stops at the
+first blocked chunk. This is continuous-prefix GC, not VChannel-level deletion.
+A low F for a channel absent from the chunk has no effect. Collection Drop pin
+retirement still needs a separate lifetime completion proof; omission in the
+response is not such proof.
 No pin can recreate history already deleted; existing collections require a
 readable-history check.
 

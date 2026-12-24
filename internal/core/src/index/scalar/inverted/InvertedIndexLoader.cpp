@@ -15,7 +15,7 @@
 // limitations under the License.
 
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "common/OpContext.h"
 #include "index/scalar/inverted/InvertedIndexLoader.h"
@@ -40,11 +40,13 @@
 #include <vector>
 
 #include "index/ParamUtils.h"
+#include "index/IndexLoadUtils.h"
 #include "index/scalar/PackedDirectoryLoad.h"
 #include <array>
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "index/scalar/ScalarIndexUtils.h"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/FileSourceUtils.h"
 #include "storage/artifact/LocalDirectory.h"
 #include "storage/artifact/LocalFileUtils.h"
@@ -63,6 +65,52 @@ namespace {
 
 using inverted_params::IsSupportedType;
 
+constexpr std::string_view kV3NestedKey = "is_nested";
+
+bool
+IsNestedMetadataCompatible(const nlohmann::json* packed_metadata,
+                           const Config& params,
+                           bool runtime_nested) {
+    if (packed_metadata != nullptr) {
+        if (packed_metadata->contains(kV3NestedKey)) {
+            return ReadRequiredIndexMeta<bool>(
+                       *packed_metadata, kV3NestedKey.data()) == runtime_nested;
+        }
+        // V3 packed INVERTED without `is_nested` comes from 3.0.0~3.0.6
+        // (already element-domain); 2.6 stepping-stone V3 writes
+        // `is_nested = false`, and pre-stepping-stone 2.6 indexes carry
+        // `legacy_row_domain = true`.
+        return true;
+    }
+    if (!runtime_nested) {
+        return true;
+    }
+    const auto scalar_version =
+        GetValueFromConfig<int32_t>(params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1);
+    return scalar_version >= 4;
+}
+
+void
+ValidatePackedNested(const nlohmann::json& metadata,
+                     const Config& params,
+                     bool runtime_nested) {
+    if (IsNestedMetadataCompatible(&metadata, params, runtime_nested)) {
+        return;
+    }
+    if (metadata.contains(kV3NestedKey)) {
+        ThrowInfo(DataFormatBroken,
+                  "inverted persisted nested flag disagrees with runtime");
+    }
+    const auto scalar_version =
+        GetValueFromConfig<int32_t>(params, SCALAR_INDEX_ENGINE_VERSION)
+            .value_or(1);
+    ThrowInfo(DataFormatBroken,
+              "legacy nested inverted index (version {}) lacks "
+              "persisted nested metadata",
+              scalar_version);
+}
+
 /**
  * @brief Normalized runtime field semantics used to interpret persisted data.
  */
@@ -70,6 +118,7 @@ struct RuntimeParams {
     DataType field_type{DataType::NONE};
     DataType value_type{DataType::NONE};
     bool nested{false};
+    bool element_nullable{false};
 };
 
 // Resolve scalar, array-element or JSON-cast types and reject incompatible
@@ -84,6 +133,8 @@ ParseRuntimeParams(const Config& params) {
     const auto configured =
         ReadDataTypeParam(params, "value_type").value_or(DataType::NONE);
     result.nested = ReadRequiredNestedParam(params, "inverted loader");
+    result.element_nullable =
+        GetValueFromConfigOrFallback<bool>(params, ELEMENT_NULLABLE, false);
 
     if (result.field_type == DataType::ARRAY) {
         if (configured != DataType::NONE && configured != DataType::ARRAY &&
@@ -197,24 +248,111 @@ using storage::LocalEntryGuard;
 
 using storage::FileDescriptorGuard;
 
-// Stage null offsets before allocation; nested indexes retain
-// element-versus-row semantics.
-folly::coro::Task<std::shared_ptr<const std::vector<size_t>>>
-ReadNullOffsets(bool use_async,
-                const storage::LoadOptions& opts,
-                storage::FileSource& source,
-                bool has_null,
-                const std::string& staging_parent,
-                size_t count,
-                bool nested) {
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
-    auto run_io =
-        [&]() -> folly::coro::Task<std::shared_ptr<const std::vector<size_t>>> {
+constexpr size_t kNullOffsetBlockSize = 8192;
+
+// Stream staged null offsets in bounded blocks directly into TargetBitmap so
+// loading never allocates a full offset_count * sizeof(size_t) temporary array.
+InvertedNullValidity
+DecodeStagedNullOffsetsFile(const std::string& path,
+                            size_t bytes,
+                            size_t count,
+                            bool ignore_null_offsets,
+                            const char* what) {
+    if (bytes == 0) {
+        return InvertedNullValidity{};
+    }
+    if (bytes % sizeof(size_t) != 0) {
+        ThrowInfo(DataFormatBroken,
+                  "invalid inverted null-offset byte size {}",
+                  bytes);
+    }
+    const auto offset_count = bytes / sizeof(size_t);
+    if (!ignore_null_offsets && offset_count > count) {
+        ThrowInfo(DataFormatBroken,
+                  "inverted null-offset count {} exceeds row count {}",
+                  offset_count,
+                  count);
+    }
+
+    const auto fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd == -1) {
+        ThrowInfo(FileOpenFailed,
+                  "failed to open {} {}: {}",
+                  what,
+                  path,
+                  std::strerror(errno));
+    }
+    FileDescriptorGuard descriptor(fd);
+
+    InvertedNullValidity result;
+    if (!ignore_null_offsets) {
+        result.all_valid = false;
+        result.valid_bitmap = TargetBitmap(count, true);
+    }
+    std::vector<size_t> buffer(std::min(offset_count, kNullOffsetBlockSize));
+    size_t previous = 0;
+    bool first = true;
+    size_t remaining = offset_count;
+    while (remaining > 0) {
+        const size_t chunk = std::min(remaining, kNullOffsetBlockSize);
+        storage::ReadAll(descriptor.Get(),
+                         buffer.data(),
+                         chunk * sizeof(size_t),
+                         path,
+                         what);
+        for (size_t i = 0; i < chunk; ++i) {
+            const auto offset = buffer[i];
+            if ((!first && offset <= previous) ||
+                (!ignore_null_offsets && offset >= count)) {
+                ThrowInfo(DataFormatBroken,
+                          "invalid inverted null offset {} for count {}",
+                          offset,
+                          count);
+            }
+            previous = offset;
+            first = false;
+            if (!ignore_null_offsets) {
+                result.valid_bitmap.reset(offset);
+            }
+        }
+        remaining -= chunk;
+    }
+    descriptor.CloseChecked(path, what);
+    return result;
+}
+
+InvertedNullValidity
+FinishPackedInvertedValidity(const PackedDirectoryTargets& targets,
+                             size_t count,
+                             bool ignore_null_offsets) {
+    if (targets.null_offsets) {
+        AssertInfo(targets.null_offsets->empty(),
+                   "inverted packed plan must stage non-empty null offsets");
+        return InvertedNullValidity{};
+    }
+    AssertInfo(targets.null_file != nullptr,
+               "missing packed null-offset target");
+    return DecodeStagedNullOffsetsFile(targets.null_file->path,
+                                       targets.null_file->file_size,
+                                       count,
+                                       ignore_null_offsets,
+                                       "packed null offsets");
+}
+
+// Stage null offsets before decoding directly into validity; nested indexes
+// retain element-versus-row semantics.
+folly::coro::Task<InvertedNullValidity>
+ReadNullValidity(bool use_async,
+                 const storage::LoadOptions& opts,
+                 storage::FileSource& source,
+                 bool has_null,
+                 const std::string& staging_parent,
+                 size_t count,
+                 bool ignore_null_offsets) {
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
+    auto run_io = [&]() -> folly::coro::Task<InvertedNullValidity> {
         if (!has_null) {
-            co_return std::make_shared<const std::vector<size_t>>();
+            co_return InvertedNullValidity{};
         }
 
         // The sidecar uses a separate owned child so it can never be enumerated
@@ -232,47 +370,23 @@ ReadNullOffsets(bool use_async,
         // #38834), so INVERTED and HYBRID-selected INVERTED indexes on a field
         // without nulls carry the entry with an empty payload. The legacy
         // loader read it as no nulls.
-        if (bytes == 0) {
-            local.RemoveChecked("inverted staging file");
-            co_return std::make_shared<const std::vector<size_t>>();
-        }
-        if (bytes % sizeof(size_t) != 0) {
-            ThrowInfo(DataFormatBroken,
-                      "invalid inverted null-offset byte size {}",
-                      bytes);
-        }
-        const auto offset_count = bytes / sizeof(size_t);
-        if (!nested && offset_count > count) {
-            ThrowInfo(DataFormatBroken,
-                      "inverted null-offset count {} exceeds row count {}",
-                      offset_count,
-                      count);
-        }
-
-        std::vector<size_t> result(offset_count);
-        const auto fd = ::open(local.Path().c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd == -1) {
-            ThrowInfo(FileOpenFailed,
-                      "failed to open inverted staging file {}: {}",
-                      local.Path(),
-                      std::strerror(errno));
-        }
-        FileDescriptorGuard descriptor(fd);
-        storage::ReadAll(descriptor.Get(),
-                         result.data(),
-                         bytes,
-                         local.Path(),
-                         "inverted staging file");
-        descriptor.CloseChecked(local.Path(), "inverted staging file");
+        auto validity = DecodeStagedNullOffsetsFile(local.Path(),
+                                                    bytes,
+                                                    count,
+                                                    ignore_null_offsets,
+                                                    "inverted staging file");
         local.RemoveChecked("inverted staging file");
-        co_return std::make_shared<const std::vector<size_t>>(
-            std::move(result));
+        co_return validity;
     };
     if (!use_async)
         co_return co_await run_io();
     co_return co_await folly::coro::co_withExecutor(
-        storage::ResolveAsyncLoadExecutor(
-            storage::LocalFileIOPool::GetInstance().GetExecutor(), priority),
+        storage::ResolveLoadExecutor(
+            storage::LocalFileIOPool::GetInstance().GetExecutor(),
+            storage::ResolveLoadSchedulingPriority(
+                co_await folly::coro::co_current_executor, priority),
+            storage::GetLoadSequence(
+                co_await folly::coro::co_current_executor)),
         run_io());
 }
 
@@ -315,7 +429,7 @@ struct InvertedLoadState {
     // Declaration order makes the engine release before its backing directory.
     std::shared_ptr<storage::LocalDirectory> directory;
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
-    std::shared_ptr<const std::vector<size_t>> null_offsets;
+    InvertedNullValidity validity;
     RuntimeParams params;
     bool mmap{false};
     size_t engine_bytes{0};
@@ -328,10 +442,7 @@ LoadState(bool use_async,
           storage::FileSource& source,
           const storage::LoadOptions& opts,
           RuntimeParams params) {
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     const auto effective = ResolveLoadOptions(opts);
     const auto entries = ReadPersistedEntries(source);
 
@@ -397,19 +508,20 @@ LoadState(bool use_async,
         }
     }
 
-    auto null_offsets =
-        (co_await ReadNullOffsets(use_async,
-                                  opts,
-                                  source,
-                                  entries.has_null,
-                                  effective.directory_parent,
-                                  static_cast<size_t>(engine->count()),
-                                  params.nested));
+    const bool ignore_null_offsets = params.nested && !params.element_nullable;
+    auto validity =
+        (co_await ReadNullValidity(use_async,
+                                   opts,
+                                   source,
+                                   entries.has_null,
+                                   effective.directory_parent,
+                                   static_cast<size_t>(engine->count()),
+                                   ignore_null_offsets));
 
     InvertedLoadState result;
     result.directory = directory;
     result.engine = engine;
-    result.null_offsets = std::move(null_offsets);
+    result.validity = std::move(validity);
     result.params = std::move(params);
     result.mmap = effective.mmap;
     result.engine_bytes = engine_bytes;
@@ -450,22 +562,21 @@ DispatchInvertedType(DataType type, F&& make) {
 
 template <typename T>
 std::unique_ptr<InvertedIndexStorage<T>>
-MakeStorage(const InvertedLoadState& state, const storage::LoadOptions& opts) {
+MakeStorage(InvertedLoadState state, const storage::LoadOptions& opts) {
     AssertInfo(state.directory != nullptr,
                "inverted load state requires a directory owner");
     AssertInfo(state.engine != nullptr,
                "inverted load state requires an engine");
-    AssertInfo(state.null_offsets != nullptr,
-               "inverted load state requires immutable null offsets");
+    const auto engine_path_bytes = state.directory->PathHeapBytes();
     auto storage = std::make_unique<InvertedIndexStorage<T>>(
-        state.mmap ? state.directory : nullptr,
-        state.engine,
-        state.null_offsets,
+        state.mmap ? std::move(state.directory) : nullptr,
+        std::move(state.engine),
+        std::move(state.validity),
         state.params.value_type,
         state.params.nested,
         state.mmap,
         state.engine_bytes,
-        state.directory->PathHeapBytes());
+        engine_path_bytes);
     if (!state.params.nested) {
         const auto rows =
             GetValueFromConfig<int64_t>(opts.params, INDEX_NUM_ROWS_KEY);
@@ -499,12 +610,10 @@ FinishPackedState(IndexLoadPlan& plan,
             plan.load_context);
     AssertInfo(state != nullptr, "Inverted packed load context is null");
     const auto& directory = state->targets.directory;
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
     size_t materialized_bytes = 0;
+    InvertedNullValidity validity;
     auto local_io = [&] {
         if (!tantivy_index_exist(directory->Path().c_str())) {
             ThrowInfo(DataFormatBroken,
@@ -515,20 +624,22 @@ FinishPackedState(IndexLoadPlan& plan,
 
         materialized_bytes =
             MaterializedBytes(state->targets.paths, !state->effective.mmap);
+        const bool ignore_null_offsets =
+            state->runtime.nested && !state->runtime.element_nullable;
+        validity =
+            FinishPackedInvertedValidity(state->targets,
+                                         static_cast<size_t>(engine->count()),
+                                         ignore_null_offsets);
     };
     if (use_async) {
         co_await storage::RunLocalFileIOAsync(local_io, priority);
     } else {
         local_io();
     }
-    auto null_offsets =
-        FinishPackedNullOffsets(state->targets,
-                                static_cast<size_t>(engine->count()),
-                                state->runtime.nested);
     InvertedLoadState loaded;
     loaded.directory = directory;
     loaded.engine = engine;
-    loaded.null_offsets = null_offsets;
+    loaded.validity = std::move(validity);
     loaded.params = state->runtime;
     loaded.mmap = state->effective.mmap;
     loaded.engine_bytes = materialized_bytes;
@@ -560,8 +671,25 @@ InvertedIndexLoader::Create(OpenedIndexSource source,
     if (const auto* legacy =
             std::get_if<LegacyIndexSource>(&*loader->source_)) {
         (void)ReadPersistedEntries(*legacy->source);
+    } else if (const auto* packed =
+                   std::get_if<PackedIndexSource>(&*loader->source_)) {
+        const auto runtime = ParseRuntimeParams(loader->options_.params);
+        ValidatePackedNested(
+            packed->Metadata(), loader->options_.params, runtime.nested);
     }
     co_return loader;
+}
+
+folly::coro::Task<bool>
+InvertedIndexLoader::CheckNestedCompatible(const OpenedIndexSource& source,
+                                           const Config& params) {
+    const bool runtime_nested =
+        ReadRequiredNestedParam(params, "inverted loader");
+    const auto* packed = std::get_if<PackedIndexSource>(&source);
+    co_return IsNestedMetadataCompatible(
+        packed != nullptr ? &packed->Metadata() : nullptr,
+        params,
+        runtime_nested);
 }
 
 template <typename T>
@@ -670,6 +798,7 @@ InvertedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     IndexLoadPlan plan;
     plan.load_context = state;
     state->runtime = ParseRuntimeParams(opts.params);
+    ValidatePackedNested(metadata, opts.params, state->runtime.nested);
     state->effective = ResolveLoadOptions(opts);
     state->projection = PreparePackedJsonProjectedOpen(
         kFamily, directory, metadata, opts, plan);

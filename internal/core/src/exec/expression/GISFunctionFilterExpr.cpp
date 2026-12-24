@@ -30,6 +30,7 @@
 #include "common/PreparedGeometry.h"
 #include "common/Types.h"
 #include "common/Utils.h"
+#include "exec/expression/ActiveRows.h"
 #include "index/contracts/query/ISpatialReader.h"
 #include "geos_c.h"
 #include "log/Log.h"
@@ -65,14 +66,10 @@ namespace exec {
              * predicate on a per-thread context so concurrent lock-free        \
              * readers never touch the same non-thread-safe context. */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            for (int i = 0; i < size; ++i) {                                     \
+            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    continue;                                                    \
-                }                                                                \
-                if (!bitmap_input.empty() &&                                     \
-                    !bitmap_input[batch_offset + i]) {                           \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 auto absolute_offset = segment_offsets[i];                       \
                 auto cached_geometry =                                           \
@@ -83,10 +80,10 @@ namespace exec {
                  * instead of failing the whole query. */ \
                 if (cached_geometry == nullptr) {                                \
                     res[i] = false;                                              \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 res[i] = cached_geometry->method(right_source, tls_ctx);         \
-            }                                                                    \
+            });                                                                  \
         } else {                                                                 \
             /* Thread-local context: a throwing row can no longer leak a       \
              * per-batch GEOS_init_r context. TryParseFromWkb throws only on    \
@@ -95,26 +92,22 @@ namespace exec {
              * (see the KNOWN LIMIT note on TryParseFromWkb) -- evaluates to    \
              * false, matching the cache branch above. */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            for (int i = 0; i < size; ++i) {                                     \
+            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    continue;                                                    \
-                }                                                                \
-                if (!bitmap_input.empty() &&                                     \
-                    !bitmap_input[batch_offset + i]) {                           \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 Geometry left;                                                   \
                 if (!left.TryParseFromWkb(                                       \
                         tls_ctx, data[i].data(), data[i].size())) {              \
                     res[i] = false;                                              \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 res[i] = left.method(right_source, tls_ctx);                     \
-            }                                                                    \
+            });                                                                  \
         }                                                                        \
     };                                                                           \
-    int64_t processed_size = ProcessDataChunks<_DataType, true>(                 \
+    int64_t processed_size = ProcessDataByScan<_DataType, true>(                 \
         execute_sub_batch, std::nullptr_t{}, res, valid_res, right_source);      \
     AssertInfo(processed_size == real_batch_size,                                \
                "internal error: expr processed rows {} not equal "               \
@@ -144,14 +137,10 @@ namespace exec {
              * predicate on a per-thread context so concurrent lock-free        \
              * readers never touch the same non-thread-safe context. */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            for (int i = 0; i < size; ++i) {                                     \
+            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    continue;                                                    \
-                }                                                                \
-                if (!bitmap_input.empty() &&                                     \
-                    !bitmap_input[batch_offset + i]) {                           \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 auto absolute_offset = segment_offsets[i];                       \
                 auto cached_geometry =                                           \
@@ -160,35 +149,31 @@ namespace exec {
                  * instead of failing the query (see the comparison macro). */ \
                 if (cached_geometry == nullptr) {                                \
                     res[i] = false;                                              \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 res[i] = cached_geometry->method(                                \
                     right_source, expr_->distance_, tls_ctx);                    \
-            }                                                                    \
+            });                                                                  \
         } else {                                                                 \
             /* Thread-local context + non-throwing parse: no context leak,     \
              * corrupt rows evaluate to false (see the comparison macro). */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            for (int i = 0; i < size; ++i) {                                     \
+            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    continue;                                                    \
-                }                                                                \
-                if (!bitmap_input.empty() &&                                     \
-                    !bitmap_input[batch_offset + i]) {                           \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 Geometry left;                                                   \
                 if (!left.TryParseFromWkb(                                       \
                         tls_ctx, data[i].data(), data[i].size())) {              \
                     res[i] = false;                                              \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 res[i] = left.method(right_source, expr_->distance_, tls_ctx);   \
-            }                                                                    \
+            });                                                                  \
         }                                                                        \
     };                                                                           \
-    int64_t processed_size = ProcessDataChunks<_DataType, true>(                 \
+    int64_t processed_size = ProcessDataByScan<_DataType, true>(                 \
         execute_sub_batch, std::nullptr_t{}, res, valid_res, right_source);      \
     AssertInfo(processed_size == real_batch_size,                                \
                "internal error: expr processed rows {} not equal "               \
@@ -218,14 +203,10 @@ namespace exec {
              * predicate on a per-thread context so concurrent lock-free        \
              * readers never touch the same non-thread-safe context. */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            for (int i = 0; i < size; ++i) {                                     \
+            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    continue;                                                    \
-                }                                                                \
-                if (!bitmap_input.empty() &&                                     \
-                    !bitmap_input[batch_offset + i]) {                           \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 auto absolute_offset = segment_offsets[i];                       \
                 auto cached_geometry =                                           \
@@ -235,34 +216,30 @@ namespace exec {
                  * comparison macro). */ \
                 if (cached_geometry == nullptr) {                                \
                     res[i] = false;                                              \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 res[i] = cached_geometry->method(tls_ctx);                       \
-            }                                                                    \
+            });                                                                  \
         } else {                                                                 \
             /* Thread-local context + non-throwing parse: no context leak,     \
              * corrupt rows evaluate to false (see the comparison macro). */ \
             GEOSContextHandle_t tls_ctx = GetThreadLocalGEOSContext();           \
-            for (int i = 0; i < size; ++i) {                                     \
+            ForEachActiveRow(bitmap_input, batch_offset, size, [&](int i) {      \
                 if (valid_data && !valid_data[i]) {                              \
                     res[i] = valid_res[i] = false;                               \
-                    continue;                                                    \
-                }                                                                \
-                if (!bitmap_input.empty() &&                                     \
-                    !bitmap_input[batch_offset + i]) {                           \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 Geometry left;                                                   \
                 if (!left.TryParseFromWkb(                                       \
                         tls_ctx, data[i].data(), data[i].size())) {              \
                     res[i] = false;                                              \
-                    continue;                                                    \
+                    return;                                                      \
                 }                                                                \
                 res[i] = left.method(tls_ctx);                                   \
-            }                                                                    \
+            });                                                                  \
         }                                                                        \
     };                                                                           \
-    int64_t processed_size = ProcessDataChunks<_DataType, true>(                 \
+    int64_t processed_size = ProcessDataByScan<_DataType, true>(                 \
         execute_sub_batch, std::nullptr_t{}, res, valid_res);                    \
     AssertInfo(processed_size == real_batch_size,                                \
                "internal error: expr processed rows {} not equal "               \
@@ -314,117 +291,45 @@ PhyGISFunctionFilterExpr::EvalForDataSegment(
     valid_res.set();
 
     if (expr_->op_ == proto::plan::GISFunctionFilterExpr_GISOp_STIsValid) {
-        if (segment_->type() == SegmentType::Growing &&
-            !storage::MmapManager::GetInstance()
-                 .GetMmapConfig()
-                 .growing_enable_mmap) {
-            GEOMETRY_EXECUTE_SUB_BATCH_UNARY(std::string, is_valid);
-        } else {
-            GEOMETRY_EXECUTE_SUB_BATCH_UNARY(std::string_view, is_valid);
-        }
+        GEOMETRY_EXECUTE_SUB_BATCH_UNARY(std::string_view, is_valid);
         return res_vec;
     }
 
     auto right_source =
         Geometry(GetThreadLocalGEOSContext(), expr_->geometry_wkt_.c_str());
 
-    // Choose underlying data type according to segment type to avoid element
-    // size mismatch: Sealed segments and growing segments with mmap use std::string_view;
-    // Growing segments without mmap use std::string.
     switch (expr_->op_) {
         case proto::plan::GISFunctionFilterExpr_GISOp_Equals: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string, equals);
-            } else {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
-                                                           equals);
-            }
+            GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
+                                                       equals);
         }
         case proto::plan::GISFunctionFilterExpr_GISOp_Touches: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string,
-                                                           touches);
-            } else {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
-                                                           touches);
-            }
+            GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
+                                                       touches);
         }
         case proto::plan::GISFunctionFilterExpr_GISOp_Overlaps: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string,
-                                                           overlaps);
-            } else {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
-                                                           overlaps);
-            }
+            GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
+                                                       overlaps);
         }
         case proto::plan::GISFunctionFilterExpr_GISOp_Crosses: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string,
-                                                           crosses);
-            } else {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
-                                                           crosses);
-            }
+            GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
+                                                       crosses);
         }
         case proto::plan::GISFunctionFilterExpr_GISOp_Contains: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string,
-                                                           contains);
-            } else {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
-                                                           contains);
-            }
+            GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
+                                                       contains);
         }
         case proto::plan::GISFunctionFilterExpr_GISOp_Intersects: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string,
-                                                           intersects);
-            } else {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
-                                                           intersects);
-            }
+            GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
+                                                       intersects);
         }
         case proto::plan::GISFunctionFilterExpr_GISOp_Within: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string, within);
-            } else {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
-                                                           within);
-            }
+            GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON(std::string_view,
+                                                       within);
         }
         case proto::plan::GISFunctionFilterExpr_GISOp_DWithin: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON_DISTANCE(std::string,
-                                                                    dwithin);
-            } else {
-                GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON_DISTANCE(
-                    std::string_view, dwithin);
-            }
+            GEOMETRY_EXECUTE_SUB_BATCH_WITH_COMPARISON_DISTANCE(
+                std::string_view, dwithin);
         }
         default: {
             ThrowInfo(NotImplemented,

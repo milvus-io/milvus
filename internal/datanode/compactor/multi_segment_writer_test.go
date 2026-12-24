@@ -18,11 +18,15 @@ package compactor
 
 import (
 	"context"
+	"io"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
@@ -34,9 +38,11 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestMultiSegmentWriterSuite(t *testing.T) {
@@ -158,9 +164,8 @@ func (s *MultiSegmentWriterSuite) SetupTest() {
 	s.mockAlloc = allocator.NewMockAllocator(s.T())
 	s.mockID.Store(time.Now().UnixMilli())
 	s.mockAlloc.EXPECT().Alloc(mock.Anything).RunAndReturn(func(x uint32) (int64, int64, error) {
-		start := s.mockID.Load()
 		end := s.mockID.Add(int64(x))
-		return start, end, nil
+		return end - int64(x), end, nil
 	}).Maybe()
 	s.mockAlloc.EXPECT().AllocOne().RunAndReturn(func() (int64, error) {
 		end := s.mockID.Add(1)
@@ -339,6 +344,8 @@ func (s *MultiSegmentWriterSuite) TestWriteMultipleSegments() {
 	)
 	s.Require().NoError(err)
 
+	baseOptionCount := len(writer.rwOption)
+
 	// Write enough data to exceed segment size multiple times
 	numRows := 1000
 	expectedSegments := 3 // Expect at least 3 segments given the small size
@@ -362,6 +369,7 @@ func (s *MultiSegmentWriterSuite) TestWriteMultipleSegments() {
 	// Check that multiple segments were created
 	segments := writer.GetCompactionSegments()
 	s.GreaterOrEqual(len(segments), expectedSegments)
+	s.Len(writer.rwOption, baseOptionCount)
 
 	// Verify all segments are valid
 	totalRows := int64(0)
@@ -447,10 +455,306 @@ func (s *MultiSegmentWriterSuite) TestWriteRotatesOnMaxRows() {
 		})
 		s.Equal([]int64{300, 300, 300, 100}, rows)
 	})
+	s.Run("source rows follow the actual output slices", func() {
+		writer := newWriter()
+		writer.SetSegmentMaxRows(2)
+		lineage := &textSizeLineage{sources: make([]textSizeSource, 2), outputs: make(map[int64]map[int]*textSizePortion)}
+		tracked := &mergeTextSizeWriter{MultiSegmentWriter: writer, lineage: lineage}
+		var values []*storage.Value
+		for i, source := range []int{0, 1, 1, 1, 0} {
+			values = append(values, s.genTestValue(int64(i)))
+			tracked.RecordSourceRow(source)
+		}
+		record, err := storage.ValueSerializer(values, schema)
+		s.Require().NoError(err)
+		defer record.Release()
+		s.Require().NoError(tracked.Write(record))
+		s.Require().NoError(writer.Close())
+		segments := writer.GetCompactionSegments()
+		s.Require().Len(segments, 3)
+		first := lineage.outputs[segments[0].GetSegmentID()]
+		s.EqualValues(1, first[0].rows)
+		s.EqualValues(1, first[1].rows)
+		s.EqualValues(2, lineage.outputs[segments[1].GetSegmentID()][1].rows)
+		s.EqualValues(1, lineage.outputs[segments[2].GetSegmentID()][0].rows)
+	})
+	s.Run("missing source rows only skip attribution for the affected batch", func() {
+		logs := mlog.CaptureGlobalLogs(s.T(), &mlog.Config{Level: "warn"})
+		lineage := &textSizeLineage{sources: make([]textSizeSource, 1), outputs: make(map[int64]map[int]*textSizePortion)}
+		tracked := &mergeTextSizeWriter{MultiSegmentWriter: newWriter(), lineage: lineage}
+		record, err := storage.ValueSerializer([]*storage.Value{s.genTestValue(0), s.genTestValue(1)}, schema)
+		s.Require().NoError(err)
+		defer record.Release()
+		tracked.RecordSourceRow(0)
+		s.Require().NoError(tracked.Write(record))
+		s.Empty(lineage.outputs)
+		s.Contains(logs.String(), "merge sort TEXT lineage row count mismatch")
+
+		tracked.RecordSourceRow(0)
+		tracked.RecordSourceRow(0)
+		s.Require().NoError(tracked.Write(record))
+		s.Require().NoError(tracked.Close())
+		segments := tracked.GetCompactionSegments()
+		s.Require().Len(segments, 1)
+		s.EqualValues(4, segments[0].GetNumOfRows())
+		s.EqualValues(2, lineage.outputs[segments[0].GetSegmentID()][0].rows)
+	})
 	s.Run("no row cap keeps one segment", func() {
 		writer := newWriter()
 		writer.SetSegmentMaxRows(0)
 		s.Equal([]int64{1000}, write(writer, 1000))
+	})
+}
+
+// MergeSort hands the writer batches of up to BinLogMaxSize bytes, which can
+// be larger than a whole segment. The batch is split on the segment size, so
+// one batch does not become one oversized segment.
+func (s *MultiSegmentWriterSuite) TestWriteSplitsRecordOnSegmentSize() {
+	schema := s.genSimpleSchema()
+	const numRows = 1000
+	values := make([]*storage.Value, 0, numRows)
+	for i := 0; i < numRows; i++ {
+		values = append(values, s.genTestValue(int64(i)))
+	}
+	record, err := storage.ValueSerializer(values, schema)
+	s.Require().NoError(err)
+	defer record.Release()
+
+	newWriter := func(alloc *compactionAlloactor, segmentSize int64) *MultiSegmentWriter {
+		writer, err := NewMultiSegmentWriter(
+			context.Background(),
+			s.mockBinlogIO,
+			alloc,
+			segmentSize,
+			schema,
+			s.params,
+			numRows,
+			s.partitionID,
+			s.collectionID,
+			s.channel,
+			s.batchSize,
+			storage.WithStorageConfig(s.params.StorageConfig),
+		)
+		s.Require().NoError(err)
+		return writer
+	}
+	segmentRows := func(writer *MultiSegmentWriter) []int64 {
+		return lo.Map(writer.GetCompactionSegments(), func(seg *datapb.CompactionSegment, _ int) int64 {
+			return seg.GetNumOfRows()
+		})
+	}
+
+	// The size the writer counts for the whole record.
+	probe := newWriter(NewCompactionAllocator(s.mockAlloc, s.mockAlloc), 1024*1024*1024)
+	s.Require().NoError(probe.Write(record))
+	recordBytes := probe.GetWrittenUncompressed()
+	s.Require().NoError(probe.Close())
+	s.Require().Equal([]int64{numRows}, segmentRows(probe))
+	s.Require().Positive(recordBytes)
+	segmentSize := int64(recordBytes) * 300 / numRows
+
+	s.Run("a record larger than the segment size is split", func() {
+		writer := newWriter(NewCompactionAllocator(s.mockAlloc, s.mockAlloc), segmentSize)
+		ranges := make(map[int64]int64)
+		next := 0
+		s.Require().NoError(writer.write(record, func(segmentID int64, slice storage.Record, offset int) {
+			s.Equal(next, offset)
+			s.Positive(slice.Len())
+			next = offset + slice.Len()
+			ranges[segmentID] += int64(slice.Len())
+		}))
+		s.Equal(numRows, next)
+		s.Require().NoError(writer.Close())
+
+		segments := writer.GetCompactionSegments()
+		s.Require().Len(segments, 4)
+		var total int64
+		for i, seg := range segments {
+			total += seg.GetNumOfRows()
+			// Every reported range is in the segment that took the rows.
+			s.Equal(seg.GetNumOfRows(), ranges[seg.GetSegmentID()])
+			if i < len(segments)-1 {
+				s.InDelta(300, seg.GetNumOfRows(), 3)
+			}
+		}
+		s.EqualValues(numRows, total)
+	})
+	s.Run("several records fill a segment to its size", func() {
+		writer := newWriter(NewCompactionAllocator(s.mockAlloc, s.mockAlloc), segmentSize)
+		for start := 0; start < numRows; start += 250 {
+			part, err := storage.ValueSerializer(values[start:start+250], schema)
+			s.Require().NoError(err)
+			s.Require().NoError(writer.Write(part))
+			part.Release()
+		}
+		s.Require().NoError(writer.Close())
+		rows := segmentRows(writer)
+		s.Require().Len(rows, 4)
+		for _, n := range rows[:3] {
+			s.InDelta(300, n, 3)
+		}
+		s.EqualValues(numRows, lo.Sum(rows))
+	})
+	s.Run("the row cap and the segment size both cut", func() {
+		writer := newWriter(NewCompactionAllocator(s.mockAlloc, s.mockAlloc), segmentSize)
+		writer.SetSegmentMaxRows(200)
+		s.Require().NoError(writer.Write(record))
+		s.Require().NoError(writer.Close())
+		s.Equal([]int64{200, 200, 200, 200, 200}, segmentRows(writer))
+	})
+	s.Run("an exhausted segment ID budget keeps the rest in the last segment", func() {
+		segmentAlloc := &testCompactionAllocator{failAllocOneAt: 3}
+		writer := newWriter(NewCompactionAllocator(segmentAlloc, s.mockAlloc), segmentSize)
+		s.Require().NoError(writer.Write(record))
+		s.Require().NoError(writer.Close())
+		rows := segmentRows(writer)
+		s.Require().Len(rows, 2)
+		s.InDelta(300, rows[0], 3)
+		s.EqualValues(numRows, lo.Sum(rows))
+	})
+	s.Run("a record below the segment size is written whole", func() {
+		writer := newWriter(NewCompactionAllocator(s.mockAlloc, s.mockAlloc), int64(recordBytes)*2)
+		calls := 0
+		s.Require().NoError(writer.write(record, func(_ int64, slice storage.Record, offset int) {
+			calls++
+			s.Equal(0, offset)
+			s.Equal(numRows, slice.Len())
+		}))
+		s.Equal(1, calls)
+		s.Require().NoError(writer.Close())
+		s.Equal([]int64{numRows}, segmentRows(writer))
+	})
+}
+
+// oneRecordReader returns one record and then io.EOF.
+type oneRecordReader struct {
+	record storage.Record
+}
+
+func (r *oneRecordReader) Next() (storage.Record, error) {
+	if r.record == nil {
+		return nil, io.EOF
+	}
+	record := r.record
+	r.record = nil
+	return record, nil
+}
+
+func (r *oneRecordReader) Close() error { return nil }
+
+// The cut is made on the real size of the rows and not on their average, so
+// an output exceeds the segment size by less than its last row however the
+// row sizes are distributed within a batch.
+func (s *MultiSegmentWriterSuite) TestWriteSplitsSkewedRecordOnSegmentSize() {
+	schema := s.genSimpleSchema()
+	const (
+		numRows  = 1000
+		longDoc  = 2000
+		shortDoc = 10
+	)
+	build := func(docLen func(i int) int) storage.Record {
+		values := make([]*storage.Value, 0, numRows)
+		for i := 0; i < numRows; i++ {
+			v := s.genTestValue(int64(i))
+			v.Value.(map[int64]interface{})[101] = strings.Repeat("x", docLen(i))
+			values = append(values, v)
+		}
+		record, err := storage.ValueSerializer(values, schema)
+		s.Require().NoError(err)
+		return record
+	}
+	newWriter := func(segmentSize int64) *MultiSegmentWriter {
+		writer, err := NewMultiSegmentWriter(context.Background(), s.mockBinlogIO,
+			NewCompactionAllocator(s.mockAlloc, s.mockAlloc), segmentSize, schema, s.params, numRows,
+			s.partitionID, s.collectionID, s.channel, s.batchSize,
+			storage.WithStorageConfig(s.params.StorageConfig))
+		s.Require().NoError(err)
+		return writer
+	}
+	// write writes the record and checks every output by the writer's own
+	// byte counter.
+	write := func(record storage.Record, segmentSize int64) []int64 {
+		writer := newWriter(segmentSize)
+		written, lastRow := map[int64]uint64{}, map[int64]uint64{}
+		s.Require().NoError(writer.write(record, func(segmentID int64, slice storage.Record, _ int) {
+			written[segmentID] = writer.GetWrittenUncompressed()
+			lastRow[segmentID] = storage.RecordRangeSize(schema, slice, slice.Len()-1, slice.Len())
+		}))
+		s.Require().NoError(writer.Close())
+		segments := writer.GetCompactionSegments()
+		rows := make([]int64, 0, len(segments))
+		for i, seg := range segments {
+			id := seg.GetSegmentID()
+			rows = append(rows, seg.GetNumOfRows())
+			s.Less(written[id], uint64(segmentSize)+lastRow[id], "segment %d of %d", i, len(segments))
+			if i < len(segments)-1 {
+				s.GreaterOrEqual(written[id], uint64(segmentSize), "segment %d of %d", i, len(segments))
+			}
+		}
+		s.EqualValues(numRows, lo.Sum(rows))
+		return rows
+	}
+
+	half := func(first, second int) func(int) int {
+		return func(i int) int {
+			if i < numRows/2 {
+				return first
+			}
+			return second
+		}
+	}
+	for name, docLen := range map[string]func(int) int{
+		"short rows first": half(shortDoc, longDoc),
+		"long rows first":  half(longDoc, shortDoc),
+	} {
+		s.Run(name, func() {
+			record := build(docLen)
+			defer record.Release()
+			total := storage.RecordRangeSize(schema, record, 0, numRows)
+			s.GreaterOrEqual(len(write(record, int64(total)*28/50)), 2)
+			s.GreaterOrEqual(len(write(record, int64(total)/5)), 5)
+		})
+	}
+	s.Run("a single row larger than the segment size", func() {
+		record := build(func(i int) int {
+			if i == 300 {
+				return 1 << 20
+			}
+			return shortDoc
+		})
+		defer record.Release()
+		// The long row closes the segment it lands in.
+		s.Equal([]int64{301, 699}, write(record, 512<<10))
+	})
+	s.Run("rows left by a delete filter", func() {
+		record := build(half(shortDoc, longDoc))
+		defer record.Release()
+		// Delete every other row and all of the rows 600 to 699.
+		keep := func(i int) bool { return i%2 == 0 && (i < 600 || i >= 700) }
+		kept := lo.Filter(lo.Range(numRows), func(i, _ int) bool { return keep(i) })
+		var keptBytes uint64
+		for _, i := range kept {
+			keptBytes += storage.RecordRangeSize(schema, record, i, i+1)
+		}
+		segmentSize := int64(keptBytes) / 3
+		writer := newWriter(segmentSize)
+		n, err := storage.MergeSort(64<<20, schema, []storage.RecordReader{&oneRecordReader{record: record}}, writer,
+			func(_ storage.Record, _, i int) bool { return keep(i) }, []int64{100})
+		s.Require().NoError(err)
+		s.Equal(len(kept), n)
+		s.Require().NoError(writer.Close())
+		var offset int64
+		segments := writer.GetCompactionSegments()
+		s.Require().GreaterOrEqual(len(segments), 3)
+		for _, seg := range segments {
+			var size uint64
+			for _, i := range kept[offset : offset+seg.GetNumOfRows()] {
+				size += uint64(len(record.Column(101).(*array.String).Value(i)))
+			}
+			s.LessOrEqual(size, uint64(segmentSize)+longDoc)
+			offset += seg.GetNumOfRows()
+		}
+		s.EqualValues(len(kept), offset)
 	})
 }
 
@@ -474,8 +778,9 @@ func (s *MultiSegmentWriterSuite) TestSegmentRotation() {
 	)
 	s.Require().NoError(err)
 
-	// Track segments as they are created
-	initialSegments := len(writer.GetCompactionSegments())
+	// Track segment ID changes as rotation triggers
+	var firstSegmentID typeutil.UniqueID
+	rotated := false
 
 	// Write data until we trigger rotation
 	for i := 0; i < 1000; i++ {
@@ -483,15 +788,16 @@ func (s *MultiSegmentWriterSuite) TestSegmentRotation() {
 		err := writer.WriteValue(value)
 		s.NoError(err)
 
-		// Check if rotation happened
-		if len(writer.GetCompactionSegments()) > initialSegments {
-			// First rotation detected
+		if firstSegmentID == 0 {
+			firstSegmentID = writer.currentSegmentID
+		} else if writer.currentSegmentID != firstSegmentID {
+			rotated = true
 			break
 		}
 	}
 
-	// Verify at least one segment was created during rotation
-	s.Greater(len(writer.GetCompactionSegments()), initialSegments)
+	// Verify rotation switched to a new segment
+	s.True(rotated)
 
 	// Continue writing to trigger more rotations
 	for i := 500; i < 1000; i++ {
@@ -576,11 +882,8 @@ func (s *MultiSegmentWriterSuite) TestRotateAllocFailureKeepsCurrentWriterOpen()
 	s.Len(writer.GetCompactionSegments(), 1)
 }
 
-func (s *MultiSegmentWriterSuite) TestLogIDExhaustionDuringRotationReturnsError() {
-	segmentAlloc := &testCompactionAllocator{next: 1000}
-	logAlloc := &testCompactionAllocator{next: 2000}
+func (s *MultiSegmentWriterSuite) TestSealedWriterLogIDExhaustionReturnsError() {
 	writer := &MultiSegmentWriter{
-		allocator: NewCompactionAllocator(segmentAlloc, logAlloc),
 		writer: &storage.BinlogValueWriter{
 			BinlogRecordWriter: closeErrBinlogRecordWriter{writtenUncompressed: 2},
 			SerializeWriter:    closeErrSerializeWriter{err: allocator.NewIDExhaustedError(0, 0, 1)},
@@ -594,11 +897,41 @@ func (s *MultiSegmentWriterSuite) TestLogIDExhaustionDuringRotationReturnsError(
 
 	var err error
 	s.NotPanics(func() {
-		err = writer.rotateWriterOrGrowCurrent()
+		s.Require().NoError(writer.sealWriter())
+		err = writer.Close()
 	})
 	s.True(allocator.IsIDExhausted(err))
 	s.Nil(writer.writer)
 	s.Empty(writer.GetCompactionSegments())
+}
+
+func (s *MultiSegmentWriterSuite) TestTextIndexRequiresSuccessfulClose() {
+	closeErr := errors.New("close failed")
+	for _, canceled := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		if canceled {
+			cancel()
+		}
+		writer := &MultiSegmentWriter{
+			ctx: ctx,
+			writer: &storage.BinlogValueWriter{
+				BinlogRecordWriter: closeErrBinlogRecordWriter{},
+				SerializeWriter:    closeErrSerializeWriter{err: closeErr},
+			},
+			textIndexes: &compactionTextIndexes{},
+		}
+		err := writer.Close()
+		cancel()
+		if canceled {
+			s.ErrorIs(err, context.Canceled)
+		} else {
+			s.ErrorIs(err, closeErr)
+		}
+		s.Empty(writer.textIndexes.pending)
+		s.Nil(writer.writer)
+		s.Empty(writer.GetCompactionSegments())
+		s.NoError(writer.Abort())
+	}
 }
 
 func (s *MultiSegmentWriterSuite) TestCloseFailureClearsWriter() {
@@ -609,7 +942,7 @@ func (s *MultiSegmentWriterSuite) TestCloseFailureClearsWriter() {
 		},
 	}
 
-	err := writer.closeWriter()
+	err := writer.Close()
 	s.ErrorIs(err, closeErr)
 	s.Nil(writer.writer)
 	s.Empty(writer.GetCompactionSegments())
@@ -791,10 +1124,8 @@ func (s *MultiSegmentWriterSuite) TestLargeDataWrite() {
 	s.Equal(int64(numRows), totalRows)
 }
 
-// The number of outputs estimated before a mix compaction decides the LOB
-// strategy (one input splitting into several outputs forces a rewrite). A plan
-// with a row cap splits on rows while the bytes stay under the size target, so
-// the estimate has to count rows too.
+// Deferred Bloom filter sizing needs to account for row caps even when
+// the bytes stay under the size target.
 func TestMixPreCompactEstimatesOutputsOnRows(t *testing.T) {
 	paramtable.Init()
 	newTask := func(maxSegmentRows int64) *mixCompactionTask {
@@ -835,4 +1166,15 @@ func TestMixPreCompactEstimatesOutputsOnRows(t *testing.T) {
 	if capped.estimatedOutputSegmentCount != 3 {
 		t.Fatalf("capped: want 3 outputs, got %d", capped.estimatedOutputSegmentCount)
 	}
+}
+
+// The bloom filter of an output segment is sized for the rows the segment can
+// hold, not for the rows of the whole plan.
+func TestMultiSegmentWriterBloomFilterRows(t *testing.T) {
+	w := &MultiSegmentWriter{maxRows: 89_000_000}
+	assert.Equal(t, int64(89_000_000), w.bloomFilterRows(), "no row cut")
+	w.SetSegmentMaxRows(4_000_000)
+	assert.Equal(t, int64(4_000_000), w.bloomFilterRows())
+	w.SetSegmentMaxRows(100_000_000)
+	assert.Equal(t, int64(89_000_000), w.bloomFilterRows(), "a plan smaller than the cut")
 }

@@ -40,6 +40,7 @@
 
 #include "folly/CancellationToken.h"
 #include "folly/ScopeGuard.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
@@ -56,6 +57,8 @@
 #include "storage/ThreadPools.h"
 
 using namespace milvus::storage;
+using milvus::LoadSchedulingPriority;
+using milvus::cachinglayer::LoadAdmissionController;
 
 namespace {
 
@@ -201,6 +204,21 @@ class MockCipherPlugin : public plugin::ICipherPlugin {
         return std::make_shared<MockDecryptor>(static_cast<uint8_t>(edek[0]));
     }
 
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& edek) const override {
+        return GetDecryptor(ez_id, coll_id, edek);
+    }
+
  private:
     mutable std::atomic<uint32_t> next_key_{0};
 };
@@ -247,6 +265,21 @@ class ExpandingMockCipherPlugin : public plugin::ICipherPlugin {
     std::shared_ptr<plugin::IDecryptor>
     GetDecryptor(int64_t, int64_t, const std::string&) const override {
         return nullptr;
+    }
+
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& safe_key) const override {
+        return GetDecryptor(ez_id, coll_id, safe_key);
     }
 };
 
@@ -544,6 +577,7 @@ TEST_F(IndexEntryWriterV3Test, SmallMemoryEntryRoundtrip) {
     {
         auto output = CreateOutputStream(file_path);
         IndexEntryDirectStreamWriter writer(output);
+        EXPECT_EQ(writer.IsEncrypted(), std::optional<bool>(false));
         writer.WriteEntry("small_entry", data.data(), data.size());
         writer.Finish();
     }
@@ -1187,6 +1221,7 @@ TEST_F(IndexEntryEncryptedV3Test, EncryptedSmallEntryRoundtrip) {
                                               /*collection_id=*/100,
                                               GetRootPath(),
                                               slice_size);
+        EXPECT_EQ(writer.IsEncrypted(), std::optional<bool>(true));
         writer.WriteEntry("enc_entry", data.data(), data.size());
         writer.Finish();
     }
@@ -1746,9 +1781,11 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamMatchesReadEntry) {
 
 TEST_F(IndexEntryWriterV3Test, ReadEntryStreamToFileWritesEntry) {
     const auto previous_mode = FileWriter::GetMode();
-    auto restore =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto restore = folly::makeGuard([&] {
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+    });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     const std::string file_path = kV3FilePath + "_stream_to_file";
     const size_t entry_size = 3 * 1024 * 1024 + 19;
     auto data = GeneratePattern(entry_size);
@@ -1853,7 +1890,7 @@ TEST_F(IndexEntryWriterV3Test,
     auto& budget = LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(2 * entry_size);
-    budget.Acquire({entry_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({entry_size, 1}, LoadSchedulingPriority::High);
     bool budget_held = true;
     auto budget_cleanup = folly::makeGuard([&]() {
         if (budget_held) {
@@ -1964,7 +2001,7 @@ class IndexEntryStreamAdmissionTest
     ExpectReservationReleased() {
         auto& admission = LoadAdmissionController::GetInstance();
         const bool acquired =
-            admission.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+            admission.TryAcquire({1, 1}, LoadSchedulingPriority::High);
         EXPECT_TRUE(acquired);
         if (acquired) {
             admission.Release({1, 1});
@@ -2187,7 +2224,7 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamCancellationWhileWaitingBudget) {
     const auto old_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
     budget.SetCapacitySlots(1);
-    budget.Acquire({slice_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({slice_size, 1}, LoadSchedulingPriority::High);
     auto cleanup =
         folly::makeGuard([&budget, old_capacity, old_slots, slice_size]() {
             budget.Release({slice_size, 1});
@@ -2251,9 +2288,11 @@ TEST_F(IndexEntryWriterV3Test, GetEntrySize) {
 // loop cannot reach future.get() until the worker releases that reservation.
 TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
     const auto previous_mode = FileWriter::GetMode();
-    auto restore_mode =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto restore_mode = folly::makeGuard([&] {
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+    });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     auto& budget = LoadAdmissionController::GetInstance();
     const auto previous = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(previous); });
@@ -2425,9 +2464,11 @@ TEST_F(IndexEntryWriterV3Test, PositionedConsumerShortReadDrains) {
 TEST_F(IndexEntryWriterV3Test,
        PositionedConsumerPreservesUnalignedConcatenation) {
     const auto previous_mode = FileWriter::GetMode();
-    auto restore =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto restore = folly::makeGuard([&] {
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+    });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     const auto path = kV3FilePath + "_positioned_concat";
     const auto first = GeneratePattern(kMinStreamSliceSize + 1);
     const auto second = GeneratePattern(997);
@@ -2581,7 +2622,7 @@ TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
     for (bool positioned : {false, true}) {
         SCOPED_TRACE(positioned);
         folly::CancellationSource cancel;
-        budget.Acquire({0, 1}, LoadAdmissionPriority::High);
+        budget.Acquire({0, 1}, LoadSchedulingPriority::High);
         bool held = true;
         std::atomic<size_t> callbacks{0};
         auto task =
@@ -2718,4 +2759,16 @@ TEST_F(IndexEntryWriterV3Test, PrecancelledStreamFilePreservesExistingTarget) {
                              std::istreambuf_iterator<char>()};
     EXPECT_EQ(actual, original);
     ::unlink(target.c_str());
+}
+
+TEST(IndexEntryFooterSizeTest, RejectsSizesBeyondUint32Field) {
+    constexpr size_t kMax = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(ToV3FooterSize(0, "meta"), 0U);
+    EXPECT_EQ(ToV3FooterSize(kMax, "meta"), kMax);
+    try {
+        static_cast<void>(ToV3FooterSize(kMax + 1, "directory"));
+        ADD_FAILURE() << "footer size beyond uint32 was accepted";
+    } catch (const milvus::SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::Unsupported);
+    }
 }

@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -51,7 +52,7 @@ type ClusteringCompactionPolicySuite struct {
 	mockTriggerManager *MockTriggerManager
 	handler            *meta.NMockHandler
 	inspector          *MockCompactionInspector
-	catalog            *mocks.DataCoordCatalog
+	catalog            *mocks.GenericCatalog
 	meta               *meta.Meta
 	compactionTaskMeta *ctask.CompactionTaskMeta
 	partitionStatsMeta *partitionstats.PartitionStatsMeta
@@ -61,13 +62,13 @@ type ClusteringCompactionPolicySuite struct {
 }
 
 func (s *ClusteringCompactionPolicySuite) SetupTest() {
-	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(s.T())
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 	s.catalog = catalog
 
 	compactionTaskMeta, _ := ctask.NewCompactionTaskMeta(context.TODO(), s.catalog)
@@ -368,23 +369,6 @@ func (s *ClusteringCompactionPolicySuite) TestTriggerOneCollectionNormal() {
 	s.Equal(1, len(cv))
 	s.NoError(err)
 	s.Equal(testLabel, cv[0].GetGroupLabel())
-}
-
-func (s *ClusteringCompactionPolicySuite) TestTriggerPartitionNamespaceWithPKSortedSegment() {
-	schema := newTestScalarClusteringKeySchema()
-	schema.EnableNamespace = true
-	schema.Properties = []*commonpb.KeyValuePair{{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition}}
-	coll := &meta.CollectionInfo{ID: 1, Schema: schema}
-	s.handler.EXPECT().GetCollection(mock.Anything, coll.ID).Return(coll, nil)
-	label := &view.CompactionGroupLabel{CollectionID: coll.ID, PartitionID: 10, Channel: "ch-1"}
-	segment := policy.GenTestSegmentInfo(label, 100, datapb.SegmentLevel_L1, commonpb.SegmentState_Flushed)
-	segment.IsSorted = true
-	s.meta.Segments.SetSegment(segment.GetID(), segment)
-
-	views, _, err := s.clusteringCompactionPolicy.TriggerOneCollection(context.Background(), coll.ID, true)
-	s.Require().NoError(err)
-	s.Require().Len(views, 1)
-	s.Equal(label, views[0].GetGroupLabel())
 }
 
 func (s *ClusteringCompactionPolicySuite) TestTriggerOneCollectionAllowsMixedSchemaVersionGroup() {

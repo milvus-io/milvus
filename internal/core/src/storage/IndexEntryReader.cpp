@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/IndexEntryReader.h"
+#include "storage/ThreadPools.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -42,31 +43,29 @@
 #include "storage/EntryStreamUtils.h"
 #include "storage/Crc32cUtil.h"
 #include "storage/PluginLoader.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 
 namespace milvus::storage {
 namespace {
-
-using SliceLoader = std::function<std::vector<uint8_t>(size_t seq)>;
-using SliceTransientBytes = std::function<size_t(size_t seq)>;
 
 struct ActiveSliceTask {
     size_t slice_transient_bytes{0};
     std::shared_ptr<StreamSliceResult> result;
     folly::SemiFuture<folly::Unit> future =
         folly::SemiFuture<folly::Unit>::makeEmpty();
-    LoadAdmissionLease lease;
+    cachinglayer::LoadAdmissionLease lease;
     bool manual_release = false;
 };
 
 // Translate admission cancellation without masking read/validation failures.
-folly::coro::Task<LoadAdmissionLease>
+folly::coro::Task<cachinglayer::LoadAdmissionLease>
 AcquireEntrySlice(size_t bytes,
-                  LoadAdmissionPriority priority,
+                  LoadSchedulingPriority priority,
+                  uint64_t sequence_id,
                   const folly::CancellationToken& token) {
     try {
-        co_return co_await LoadAdmissionController::GetInstance().AcquireAsync(
-            {bytes, 1}, priority, token);
+        co_return co_await cachinglayer::LoadAdmissionController::GetInstance()
+            .AcquireAsync({bytes, 1}, priority, token, sequence_id);
     } catch (const folly::OperationCancelled&) {
         ThrowInfo(ErrorCode::FollyCancel, "Index entry admission cancelled");
     }
@@ -132,20 +131,20 @@ DrainFuturesAsync(std::vector<folly::SemiFuture<folly::Unit>>& futures,
     }
 }
 
+}  // namespace
+
 folly::coro::Task<void>
-ReadOrderedEntryStream(
+IndexEntryReader::ReadOrderedEntryStream(
     size_t num_slices,
     uint32_t expected_crc,
     const std::string& crc_error_context,
-    ThreadPoolPriority priority,
-    folly::CancellationToken cancellation_token,
     const std::function<void(const uint8_t* data, size_t len)>& slice_consumer,
-    const SliceTransientBytes& slice_transient_bytes,
-    const SliceLoader& load_slice) {
+    const std::function<size_t(size_t)>& slice_transient_bytes,
+    const std::function<std::vector<uint8_t>(size_t)>& load_slice) const {
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
-    cancellation_token =
-        folly::cancellation_token_merge(cancellation_token, caller_token);
+    const auto cancellation_token =
+        folly::cancellation_token_merge(cancellation_token_, caller_token);
     ThrowIfCancelled(cancellation_token, "ReadEntryStream");
     if (num_slices == 0) {
         auto actual_crc = Crc32cValue(nullptr, 0);
@@ -159,9 +158,8 @@ ReadOrderedEntryStream(
         co_return;
     }
 
-    auto& pool = ThreadPools::GetExecutor(priority);
-    auto& budget = LoadAdmissionController::GetInstance();
-    const auto budget_priority = LoadAdmissionPriorityForThreadPool(priority);
+    auto& pool = ThreadPools::GetExecutor(priority_);
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const size_t max_active_tasks =
         std::min(num_slices, std::max<size_t>(1, pool.numThreads()));
 
@@ -200,12 +198,13 @@ ReadOrderedEntryStream(
             co_return false;
         }
 
-        LoadAdmissionLease admission;
+        cachinglayer::LoadAdmissionLease admission;
         if (block_for_budget) {
             try {
                 auto lease =
                     co_await AcquireEntrySlice(slice_transient_byte_count,
-                                               budget_priority,
+                                               admission_priority_,
+                                               sequence_id_,
                                                cancellation_token);
                 admission = std::move(lease);
             } catch (...) {
@@ -213,7 +212,7 @@ ReadOrderedEntryStream(
                 co_return false;
             }
         } else if (!budget.TryAcquire({slice_transient_byte_count, 1},
-                                      budget_priority)) {
+                                      admission_priority_)) {
             co_return false;
         }
 
@@ -335,11 +334,19 @@ ReadOrderedEntryStream(
     }
 }
 
-}  // namespace
-
 size_t
 DefaultEntryStreamSliceSize() {
     return DefaultStreamSliceSize();
+}
+
+void
+IndexEntryReader::SetLoadContext(const OpContext* context,
+                                 folly::CancellationToken token) {
+    admission_priority_ =
+        cachinglayer::LoadAdmissionController::ResolvePriority(context);
+    priority_ = PriorityForLoad(admission_priority_);
+    sequence_id_ = context ? context->sequence_id : 0;
+    cancellation_token_ = std::move(token);
 }
 
 folly::coro::Task<std::unique_ptr<IndexEntryReader>>
@@ -357,6 +364,7 @@ IndexEntryReader::OpenAsync(std::shared_ptr<milvus::InputStream> input,
     reader->file_size_ = file_size;
     reader->collection_id_ = collection_id;
     reader->priority_ = priority;
+    reader->admission_priority_ = LoadAdmissionPriorityForThreadPool(priority);
     reader->cancellation_token_ = cancellation_token;
     reader->CheckCancelled("IndexEntryReader::Open");
     if (file_size <
@@ -953,7 +961,6 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
         co_await folly::coro::co_current_cancellation_token;
     const auto cancellation_token = folly::cancellation_token_merge(
         cancellation_token_, failure.cancellation.getToken(), caller_token);
-    const auto budget_priority = LoadAdmissionPriorityForThreadPool(priority_);
     futures.reserve(futures.size() + StreamDownloadTaskCount(meta));
 
     if (std::holds_alternative<EncryptedEntrySource>(meta.source)) {
@@ -971,7 +978,8 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                 SaturatingAdd(
                     EncryptedStreamBudgetBytes(slice.remote_bytes, plain_len),
                     2 * FileWriter::ALIGNMENT_MASK),
-                budget_priority,
+                admission_priority_,
+                sequence_id_,
                 cancellation_token);
 
             ThrowIfCancelled(
@@ -1058,7 +1066,8 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
                 SaturatingAdd(
                     SaturatingMultiply(len, kFileStreamBufferMultiplier),
                     2 * FileWriter::ALIGNMENT_MASK),
-                budget_priority,
+                admission_priority_,
+                sequence_id_,
                 cancellation_token);
 
             ThrowIfCancelled(
@@ -1381,8 +1390,6 @@ IndexEntryReader::ReadPlainEntryStream(
     co_await ReadOrderedEntryStream(num_slices,
                                     meta.expected_crc,
                                     "CRC-32C mismatch in stream read",
-                                    priority_,
-                                    cancellation_token_,
                                     slice_consumer,
                                     sliceTransientBytes,
                                     load_slice);
@@ -1455,8 +1462,6 @@ IndexEntryReader::ReadEncryptedEntryStream(
     co_await ReadOrderedEntryStream(num_slices,
                                     meta.expected_crc,
                                     "CRC-32C mismatch in encrypted stream read",
-                                    priority_,
-                                    cancellation_token_,
                                     slice_consumer,
                                     sliceTransientBytes,
                                     load_slice);

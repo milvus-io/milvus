@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"google.golang.org/grpc"
 
@@ -163,79 +164,6 @@ func TestGetDataNodeMetrics(t *testing.T) {
 	info, err = svr.getDataNodeMetrics(ctx, req, 103)
 	assert.NoError(t, err)
 	assert.True(t, info.HasError)
-}
-
-func TestGetIndexNodeMetrics(t *testing.T) {
-	svr := newTestServer(t)
-	defer closeTestServer(t, svr)
-
-	ctx := context.Background()
-	req := &milvuspb.GetMetricsRequest{}
-	// nil node
-	_, err := svr.getIndexNodeMetrics(ctx, req, nil)
-	assert.Error(t, err)
-
-	// return error
-	dn := mocks.NewMockDataNodeClient(t)
-	dn.EXPECT().GetMetrics(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
-	info, err := svr.getIndexNodeMetrics(ctx, req, dn)
-	assert.NoError(t, err)
-	assert.True(t, info.HasError)
-
-	// failed
-	mockErr := errors.New("mocked error")
-	dn = mocks.NewMockDataNodeClient(t)
-	dn.EXPECT().GetMetrics(mock.Anything, mock.Anything).Return(&milvuspb.GetMetricsResponse{
-		Status:        merr.Status(mockErr),
-		ComponentName: "indexnode100",
-	}, nil)
-	info, err = svr.getIndexNodeMetrics(ctx, req, dn)
-	assert.NoError(t, err)
-	assert.True(t, info.HasError)
-	assert.Equal(t, metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, 100), info.Name)
-
-	// return unexpected
-	dn = mocks.NewMockDataNodeClient(t)
-	dn.EXPECT().GetMetrics(mock.Anything, mock.Anything).Return(&milvuspb.GetMetricsResponse{
-		Status:        merr.Success(),
-		Response:      "XXXXXXXXXXXXX",
-		ComponentName: "indexnode100",
-	}, nil)
-	info, err = svr.getIndexNodeMetrics(ctx, req, dn)
-	assert.NoError(t, err)
-	assert.True(t, info.HasError)
-	assert.Equal(t, metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, 100), info.Name)
-
-	// success
-	dn = mocks.NewMockDataNodeClient(t)
-	dn.EXPECT().GetMetrics(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.GetMetricsRequest, option ...grpc.CallOption) (*milvuspb.GetMetricsResponse, error) {
-		meta.NodeID = UniqueID(100)
-
-		nodeInfos := metricsinfo.DataNodeInfos{
-			BaseComponentInfos: metricsinfo.BaseComponentInfos{
-				Name: metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, meta.NodeID),
-				ID:   meta.NodeID,
-			},
-		}
-		resp, err := metricsinfo.MarshalComponentInfos(nodeInfos)
-		if err != nil {
-			return &milvuspb.GetMetricsResponse{
-				Status:        merr.Status(err),
-				ComponentName: metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, meta.NodeID),
-			}, nil
-		}
-
-		return &milvuspb.GetMetricsResponse{
-			Status:        merr.Success(),
-			Response:      resp,
-			ComponentName: metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, meta.NodeID),
-		}, nil
-	})
-	info, err = svr.getIndexNodeMetrics(ctx, req, dn)
-
-	assert.NoError(t, err)
-	assert.False(t, info.HasError)
-	assert.Equal(t, metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, 100), info.Name)
 }
 
 func TestGetSyncTaskMetrics(t *testing.T) {
@@ -618,6 +546,34 @@ func TestGetDistJSON(t *testing.T) {
 		actualJSON := svr.getDistJSON(ctx, req)
 		assert.Equal(t, expectedJSON, actualJSON)
 	})
+}
+
+func TestServer_getSegmentsJSON_PKLookup(t *testing.T) {
+	coll := readinessCollection(readinessCollID, readinessVectorSchema())
+	im := newReadinessIndexMeta(readinessCollID, map[int64]*model.Index{}, map[int64][]*model.SegmentIndex{
+		1: {segmentIndex(1, -1, commonpb.IndexState_InProgress), segmentIndex(1, 100, commonpb.IndexState_Finished)},
+		2: {segmentIndex(2, -1, commonpb.IndexState_Finished)},
+	})
+	mt := readinessMeta(coll, im)
+	for id := int64(1); id <= 3; id++ {
+		seg := readyFlushedSegment(id)
+		seg.Level = datapb.SegmentLevel_L1
+		seg.IsSorted = id == 3
+		seg.IsInvisible = id == 2
+		mt.Segments.SetSegment(id, seg)
+	}
+	s := &Server{meta: mt, domainMetas: domainMetas{indexMeta: im}}
+	result, err := s.getSegmentsJSON(context.Background(), &milvuspb.GetMetricsRequest{}, gjson.Parse(`{"in":"dc"}`))
+	require.NoError(t, err)
+	segments := gjson.Parse(result).Array()
+	require.Len(t, segments, 3)
+	for _, seg := range segments {
+		id := seg.Get("segment_id").Int()
+		require.True(t, seg.Get("pk_lookup_ready").Exists())
+		assert.Equal(t, id != 1, seg.Get("pk_lookup_ready").Bool())
+		assert.Equal(t, id == 3, seg.Get("is_sorted").Bool())
+		assert.Equal(t, id == 2, seg.Get("is_invisible").Bool())
+	}
 }
 
 func TestServer_getSegmentsJSON(t *testing.T) {

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace milvus::storage {
@@ -32,6 +33,10 @@ LoadAsyncReadEnabled();
 // readers that captured the previous mode before resuming loading.
 void
 SetLoadAsyncReadEnabled(bool enabled);
+
+// Initial concurrency for a shared overhead group before the first policy update.
+[[nodiscard]] size_t
+InitialLoadOverheadExecutorSlots();
 
 // Returns the process-wide Storage V3 field-data read-window size in bytes.
 [[nodiscard]] int64_t

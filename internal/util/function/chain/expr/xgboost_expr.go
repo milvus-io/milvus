@@ -62,6 +62,7 @@ func NewXGBoostExpr(modelResource string, output string, cache *xgboostModelCach
 			types.StageL0Rerank,
 			types.StageL1Rerank,
 			types.StageL2Rerank,
+			types.StagePostProcess,
 		}),
 		modelResource: modelResource,
 		output:        output,
@@ -178,5 +179,5 @@ func validateXGBoostInputChunks(inputs []*arrow.Chunked) error {
 }
 
 func init() {
-	types.MustRegisterFunction(XGBoostFuncName, NewXGBoostExprFromParams)
+	types.MustRegisterFunction(XGBoostFuncName, types.FunctionDefinition{Factory: NewXGBoostExprFromParams})
 }

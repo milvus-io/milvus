@@ -25,7 +25,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/types"
-	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -44,31 +43,45 @@ func RateLimitInterceptor(limiter types.Limiter) grpc.UnaryServerInterceptor {
 // request rate limiting. GetMetaCache is resolved per request so the interceptor observes
 // the meta cache initialized by the proxy after startup instead of a construction-time snapshot.
 func RateLimitInterceptorWithMetaCache(GetMetaCache func() Cache, limiter types.Limiter) grpc.UnaryServerInterceptor {
+	return rateLimitInterceptor(GetMetaCache, limiter, false, GetRequestInfo)
+}
+
+// ExecuteDQLRateLimitInterceptor requires a quota scope for every Search
+// attempt when quota is enabled.
+func ExecuteDQLRateLimitInterceptor(getMetaCache func() Cache, limiter types.Limiter) grpc.UnaryServerInterceptor {
+	return rateLimitInterceptor(getMetaCache, limiter, true, func(ctx context.Context, cache Cache, request proto.Message) (int64, map[int64][]int64, internalpb.RateType, int, error) {
+		return GetExecuteDQLQuotaInfo(ctx, cache, request.(*milvuspb.SearchRequest))
+	})
+}
+
+func rateLimitInterceptor(
+	getMetaCache func() Cache, limiter types.Limiter, requireQuotaScope bool,
+	getQuotaInfo func(context.Context, Cache, proto.Message) (int64, map[int64][]int64, internalpb.RateType, int, error),
+) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		request, ok := req.(proto.Message)
 		if !ok {
 			return nil, merr.WrapErrParameterInvalidMsg("wrong req format when check limiter")
 		}
-		dbID, collectionIDToPartIDs, rt, n, err := GetRequestInfo(ctx, GetMetaCache(), request)
+		dbID, collectionIDToPartIDs, rt, n, err := getQuotaInfo(ctx, getMetaCache(), request)
 		if err != nil {
+			if requireQuotaScope && paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.GetAsBool() {
+				return GetFailedResponse(req, NormalizeExecuteDQLError(err)), nil
+			}
 			mlog.Warn(context.TODO(), "failed to get request info", mlog.Err(err))
 			return handler(ctx, req)
 		}
 		if n == 0 {
 			return handler(ctx, req)
 		}
-		if rt == internalpb.RateType_DMLBulkLoad {
-			if importReq, ok := req.(*milvuspb.ImportRequest); ok {
-				if importutilv2.SkipDiskQuotaCheck(importReq.GetOptions()) {
-					return handler(ctx, req)
-				}
-			}
-		}
 		err = limiter.Check(dbID, collectionIDToPartIDs, rt, n)
 		nodeID := strconv.FormatInt(paramtable.GetNodeID(), 10)
 		metrics.ProxyRateLimitReqCount.WithLabelValues(nodeID, rt.String(), metrics.TotalLabel).Inc()
 		if err != nil {
 			metrics.ProxyRateLimitReqCount.WithLabelValues(nodeID, rt.String(), metrics.FailLabel).Inc()
+			if requireQuotaScope {
+				err = NormalizeExecuteDQLError(err)
+			}
 			rsp := GetFailedResponse(req, err)
 			if rsp != nil {
 				return rsp, nil
@@ -98,25 +111,6 @@ type reqCollName interface {
 	requestutil.CollectionNameGetter
 }
 
-func getRequestNamespace(req any) *string {
-	switch r := req.(type) {
-	case *milvuspb.InsertRequest:
-		return r.Namespace
-	case *milvuspb.UpsertRequest:
-		return r.Namespace
-	case *milvuspb.DeleteRequest:
-		return r.Namespace
-	case *milvuspb.SearchRequest:
-		return r.Namespace
-	case *milvuspb.HybridSearchRequest:
-		return r.Namespace
-	case *milvuspb.QueryRequest:
-		return r.Namespace
-	default:
-		return nil
-	}
-}
-
 func getCollectionAndPartitionID(ctx context.Context, metaCache Cache, r reqPartName) (int64, map[int64][]int64, error) {
 	db, err := metaCache.GetDatabaseInfo(ctx, r.GetDbName())
 	if err != nil {
@@ -127,31 +121,10 @@ func getCollectionAndPartitionID(ctx context.Context, metaCache Cache, r reqPart
 		return 0, nil, err
 	}
 
-	var collectionSchema *schemaInfo
-	if namespace := getRequestNamespace(r); namespace != nil {
-		collectionSchema, err = metaCache.GetCollectionSchema(ctx, r.GetDbName(), r.GetCollectionName())
-		if err != nil {
-			return 0, nil, err
-		}
-		partitionName, namespaceAsPartition, err := resolveNamespacePartitionName(collectionSchema.CollectionSchema, namespace, r.GetPartitionName())
-		if err != nil {
-			return 0, nil, err
-		}
-		if namespaceAsPartition {
-			part, err := metaCache.GetPartitionInfo(ctx, r.GetDbName(), r.GetCollectionName(), partitionName)
-			if err != nil {
-				return 0, nil, err
-			}
-			return db.DBID, map[int64][]int64{collectionID: {part.PartitionID}}, nil
-		}
-	}
-
 	if r.GetPartitionName() == "" {
-		if collectionSchema == nil {
-			collectionSchema, err = metaCache.GetCollectionSchema(ctx, r.GetDbName(), r.GetCollectionName())
-			if err != nil {
-				return 0, nil, err
-			}
+		collectionSchema, err := metaCache.GetCollectionSchema(ctx, r.GetDbName(), r.GetCollectionName())
+		if err != nil {
+			return 0, nil, err
 		}
 		if collectionSchema.IsPartitionKeyCollection() {
 			return db.DBID, map[int64][]int64{collectionID: {}}, nil
@@ -164,6 +137,15 @@ func getCollectionAndPartitionID(ctx context.Context, metaCache Cache, r reqPart
 	return db.DBID, map[int64][]int64{collectionID: {part.PartitionID}}, nil
 }
 
+// GetExecuteDQLQuotaInfo resolves the scope and quota cost of a prepared Search item.
+func GetExecuteDQLQuotaInfo(ctx context.Context, metaCache Cache, request *milvuspb.SearchRequest) (int64, map[int64][]int64, internalpb.RateType, int, error) {
+	if metaCache == nil {
+		return GetRequestInfo(ctx, metaCache, request)
+	}
+	dbID, parts, err := getCollectionAndPartitionIDs(ctx, metaCache, request)
+	return dbID, parts, internalpb.RateType_DQLSearch, int(searchRequestNq(request)), err
+}
+
 func getCollectionAndPartitionIDs(ctx context.Context, metaCache Cache, r reqPartNames) (int64, map[int64][]int64, error) {
 	db, err := metaCache.GetDatabaseInfo(ctx, r.GetDbName())
 	if err != nil {
@@ -174,15 +156,15 @@ func getCollectionAndPartitionIDs(ctx context.Context, metaCache Cache, r reqPar
 		return 0, nil, err
 	}
 	partitionNames := r.GetPartitionNames()
-	if namespace := getRequestNamespace(r); namespace != nil {
-		collectionSchema, err := metaCache.GetCollectionSchema(ctx, r.GetDbName(), r.GetCollectionName())
+
+	// Resolve regex selectors the same way as the DQL task so the limiter
+	// receives the matched partition IDs instead of a failed literal lookup.
+	if len(partitionNames) > 0 && paramtable.Get().ProxyCfg.PartitionNameRegexp.GetAsBool() {
+		parts, err := GetPartitionIDs(ctx, metaCache, r.GetDbName(), r.GetCollectionName(), partitionNames)
 		if err != nil {
 			return 0, nil, err
 		}
-		partitionNames, _, err = resolveNamespacePartitionNames(collectionSchema.CollectionSchema, namespace, partitionNames)
-		if err != nil {
-			return 0, nil, err
-		}
+		return db.DBID, map[int64][]int64{collectionID: parts}, nil
 	}
 
 	parts := make([]int64, len(partitionNames))

@@ -135,14 +135,16 @@ struct RoaringMembershipProbe {
 template <typename LogicalExpr, typename ProbePolicy>
 class PhyMembershipFilterExpr : public SegmentExpr {
  public:
-    PhyMembershipFilterExpr(std::vector<std::shared_ptr<Expr>> input,
-                            const std::shared_ptr<const LogicalExpr>& expr,
-                            const std::string& name,
-                            milvus::OpContext* op_ctx,
-                            const segcore::SegmentInternalInterface* segment,
-                            int64_t active_count,
-                            int64_t batch_size,
-                            int32_t consistency_level)
+    PhyMembershipFilterExpr(
+        std::vector<std::shared_ptr<Expr>> input,
+        const std::shared_ptr<const LogicalExpr>& expr,
+        const std::string& name,
+        milvus::OpContext* op_ctx,
+        const segcore::SegmentInternalInterface* segment,
+        int64_t active_count,
+        int64_t batch_size,
+        int32_t consistency_level,
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -152,7 +154,11 @@ class PhyMembershipFilterExpr : public SegmentExpr {
                       DataType::NONE,
                       active_count,
                       batch_size,
-                      consistency_level),
+                      consistency_level,
+                      false,
+                      false,
+                      {},
+                      snapshot),
           expr_(expr),
           probe_(*expr) {
         switch (expr_->column_.data_type_) {
@@ -220,7 +226,7 @@ class PhyMembershipFilterExpr : public SegmentExpr {
         }
         ClearSelectedIndex();
         // No raw data and no usable index: keep RawData. ExecVisitorImpl
-        // detects this (num_data_chunk_ == 0, not UseIndexCursor()) and throws
+        // detects this (!has_data_rows_at_init_, not UseIndexCursor()) and throws
         // a clear SegcoreError instead of asserting.
         exec_path_ = ExprExecPath::RawData;
     }

@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/testutil"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -418,7 +419,7 @@ func rmcText(segID int64, i int) string { return fmt.Sprintf("seg%d word%d commo
 // serialized blobs. Rows are written in ascending pk order so segments qualify
 // as sorted inputs for the merge-sort path.
 func rmcWriteSourceSegment(t *testing.T, segID int64, rows int, logIDStart int64) (map[string][]byte, []*datapb.FieldBinlog) {
-	writer, err := NewSegmentWriter(rmcSourceSchema(), int64(rows), compactionBatchSize, segID, PartitionID, CollectionID, nil)
+	writer, err := testutil.NewSegmentWriter(rmcSourceSchema(), int64(rows), compactionBatchSize, segID, PartitionID, CollectionID, nil)
 	require.NoError(t, err)
 	for i := 0; i < rows; i++ {
 		pk := segID*100000 + int64(i)
@@ -435,9 +436,8 @@ func rmcWriteSourceSegment(t *testing.T, segID int64, rows int, logIDStart int64
 		})
 		require.NoError(t, err)
 	}
-	writer.FlushAndIsFull()
 	alloc := allocator.NewLocalAllocator(logIDStart, math.MaxInt64)
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, writer)
+	kvs, fBinlogs, err := writer.Serialize(alloc)
 	require.NoError(t, err)
 	return kvs, lo.Values(fBinlogs)
 }

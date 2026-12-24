@@ -42,9 +42,29 @@ func (v *visitor) visitExpr(expr *planpb.Expr) interface{} {
 	case *planpb.Expr_RandomSampleExpr:
 		real.RandomSampleExpr.Predicate = v.visitExpr(real.RandomSampleExpr.GetPredicate()).(*planpb.Expr)
 		return expr
+	case *planpb.Expr_MatchExpr:
+		m := real.MatchExpr
+		if v.optimizeEnabled {
+			// Keep MATCH_ANY(arr, FALSE). Both [] and [NULL] have zero hits,
+			// but a NULL array yields UNKNOWN. Folding the whole MATCH to FALSE
+			// would make NOT MATCH_ANY select NULL arrays. MATCH_ALL also needs
+			// the array length: with zero hits, only an empty array matches.
+			m.Predicate = v.rewriteMatchPredicate(m.GetPredicate(), true)
+		} else {
+			m.Predicate = v.normalizeMatchPredicateValueExprs(m.GetPredicate())
+		}
+		return expr
 	case *planpb.Expr_ElementFilterExpr:
-		real.ElementFilterExpr.ElementExpr = v.visitExpr(real.ElementFilterExpr.GetElementExpr()).(*planpb.Expr)
-		real.ElementFilterExpr.Predicate = v.visitExpr(real.ElementFilterExpr.GetPredicate()).(*planpb.Expr)
+		ef := real.ElementFilterExpr
+		ef.Predicate = v.visitExpr(ef.GetPredicate()).(*planpb.Expr)
+		ef.ElementExpr = v.visitExpr(ef.GetElementExpr()).(*planpb.Expr)
+		// Keep the usual element_filter rewrites (including IN and text rules).
+		// Only at the root may a contradiction on a nullable element become
+		// FALSE: the filter selects definite TRUE hits, just like MATCH.
+		b := ef.ElementExpr.GetBinaryExpr()
+		if v.optimizeEnabled && b != nil && b.GetOp() == planpb.BinaryExpr_LogicalAnd {
+			ef.ElementExpr = v.mergeElementComparisons(b.GetOp(), flattenLogicalExpr(b), true)
+		}
 		return expr
 	// no optimization for other types
 	default:
@@ -111,10 +131,12 @@ func (v *visitor) visitBinaryExpr(expr *planpb.BinaryExpr) interface{} {
 // first, then common-factor extraction over the merged operands.
 func (v *visitor) mergeOrParts(parts []*planpb.Expr) *planpb.Expr {
 	parts = combineArrayContains(parts, planpb.JSONContainsExpr_ContainsAny)
-	parts = v.combineOrEqualsToIn(parts)
-	parts = v.combineOrTextMatchToMerged(parts)
+	// Temporarily disabled: concatenating TEXT_MATCH query strings with spaces
+	// can alter tokenization across query boundaries.
+	// parts = v.combineOrTextMatchToMerged(parts)
 	parts = v.combineOrRangePredicates(parts)
 	parts = v.combineOrBinaryRanges(parts)
+	parts = v.combineOrEqualsToIn(parts)
 	parts = v.combineOrInWithIn(parts)
 	parts = v.combineOrInWithNotEqual(parts)
 	parts = v.combineOrInWithEqual(parts)
@@ -166,7 +188,7 @@ func dropLogicalConstants(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) (
 // of the merged operands.
 func (v *visitor) mergeAndParts(parts []*planpb.Expr) *planpb.Expr {
 	parts = combineArrayContains(parts, planpb.JSONContainsExpr_ContainsAll)
-	parts = v.combineAndRangePredicates(parts)
+	parts = combineAndRangePredicates(parts, canFoldPredicateToBoolConstant)
 	parts = v.combineAndBinaryRanges(parts)
 	parts = v.combineAndInWithIn(parts)
 	parts = v.combineAndInWithNotEqual(parts)
@@ -235,7 +257,7 @@ func (v *visitor) visitUnaryExpr(expr *planpb.UnaryExpr) interface{} {
 	// Handle NOT(TermExpr) before visiting child.
 	// Skip bool types here — they are handled via visitTermExpr bool optimization + NOT simplification.
 	if expr.GetOp() == planpb.UnaryExpr_Not {
-		if te := expr.GetChild().GetTermExpr(); te != nil {
+		if te := expr.GetChild().GetTermExpr(); te != nil && !te.GetIsInField() {
 			sortTermValues(te)
 			col := te.GetColumnInfo()
 			if v.optimizeEnabled && effectiveDataType(col) == schemapb.DataType_Bool {
@@ -302,6 +324,9 @@ func (v *visitor) visitUnaryExpr(expr *planpb.UnaryExpr) interface{} {
 }
 
 func (v *visitor) visitTermExpr(expr *planpb.TermExpr) interface{} {
+	if expr.GetIsInField() {
+		return &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: expr}}
+	}
 	sortTermValues(expr)
 	if !v.optimizeEnabled {
 		return &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: expr}}
@@ -362,10 +387,9 @@ func allBoolVals(values []*planpb.GenericValue) bool {
 // visitValueExpr converts constant boolean ValueExpr to AlwaysTrueExpr/AlwaysFalseExpr.
 // This handles cases like "1==1" which the parser constant-folds into ValueExpr(bool=true),
 // normalizing them to the canonical AlwaysTrueExpr/AlwaysFalseExpr representation.
+// Normalization is mandatory even when optimizeEnabled is false because segcore has no
+// standalone ValueExpr predicate executor.
 func (v *visitor) visitValueExpr(expr *planpb.ValueExpr, original *planpb.Expr) interface{} {
-	if !v.optimizeEnabled {
-		return original
-	}
 	val := expr.GetValue()
 	if boolVal, ok := val.GetVal().(*planpb.GenericValue_BoolVal); ok {
 		if boolVal.BoolVal {

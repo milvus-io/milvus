@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -35,15 +36,83 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
+
+func TestImportCheckerSortingCollection(t *testing.T) {
+	paramtable.Init()
+	type handler struct{ meta.Handler }
+	type inspector struct{ compaction.CompactionInspector }
+	type alloc struct{ allocator.Allocator }
+	created := &meta.CollectionInfo{ID: 1}
+	dropping := &meta.CollectionInfo{ID: 1, State: etcdpb.CollectionState_CollectionDropping}
+	for _, tc := range []struct {
+		name        string
+		collection  *meta.CollectionInfo
+		addSegments bool
+		wantLookups int
+		wantState   internalpb.ImportJobState
+		wantInputs  []int64
+	}{
+		{name: "missing", collection: nil, addSegments: true, wantLookups: 0, wantState: internalpb.ImportJobState_Failed},
+		{name: "dropping", collection: dropping, addSegments: true, wantLookups: 0, wantState: internalpb.ImportJobState_Failed},
+		{name: "all origins dropped and collection missing", collection: nil, addSegments: false, wantLookups: 0, wantState: internalpb.ImportJobState_Failed},
+		{name: "healthy", collection: created, addSegments: true, wantLookups: 2, wantState: internalpb.ImportJobState_Sorting, wantInputs: []int64{10, 11}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			mt, err := meta.NewMemoryMeta(t)
+			require.NoError(t, err)
+			if tc.collection != nil {
+				mt.AddCollection(tc.collection)
+			}
+			job := &Job{ImportJob: &datapb.ImportJob{JobID: 2, CollectionID: 1, State: internalpb.ImportJobState_Sorting}}
+			im := NewMetaForTest(mt.Catalog, job)
+			for _, id := range []int64{10, 11} {
+				task := &Task{}
+				task.Task.Store(&datapb.ImportTaskV2{
+					JobID: 2, TaskID: id, CollectionID: 1, State: datapb.ImportTaskStateV2_Completed,
+					SegmentIDs: []int64{id, id + 100}, SortedSegmentIDs: []int64{id + 10, id + 110},
+				})
+				require.NoError(t, im.AddTask(ctx, task))
+				if tc.addSegments {
+					require.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+						ID: id, CollectionID: 1, State: commonpb.SegmentState_Flushed, NumOfRows: 100, IsImporting: true,
+					}}))
+				}
+			}
+			lookup := mockey.Mock((*handler).GetCollection).Return(tc.collection, nil).Build()
+			defer lookup.UnPatch()
+			ids := mockey.Mock((*alloc).AllocN).Return(int64(100), int64(102), nil).Build()
+			defer ids.UnPatch()
+			var inputs []int64
+			enqueue := mockey.Mock((*inspector).EnqueueCompaction).To(func(_ *inspector, task *datapb.CompactionTask) error {
+				inputs = append(inputs, task.GetInputSegments()...)
+				return nil
+			}).Build()
+			defer enqueue.UnPatch()
+
+			checker := &Checker{Ctx: ctx, Meta: mt, ImportMeta: im, handler: &handler{}, alloc: &alloc{}, Ci: &inspector{}}
+			checker.CheckSortingJob(job)
+			got := im.GetJob(ctx, job.GetJobID())
+			assert.Equal(t, tc.wantLookups, lookup.Times())
+			assert.Equal(t, tc.wantState, got.GetState())
+			if tc.wantState == internalpb.ImportJobState_Failed {
+				assert.Equal(t, "collection 1 dropped", got.GetReason())
+			}
+			assert.Equal(t, len(tc.wantInputs), enqueue.Times())
+			assert.ElementsMatch(t, tc.wantInputs, inputs)
+		})
+	}
+}
 
 func TestImportCheckerCompaction(t *testing.T) {
 	paramtable.Init()
@@ -53,25 +122,24 @@ func TestImportCheckerCompaction(t *testing.T) {
 	defer Params.Reset(Params.DataCoordCfg.ImportCheckIntervalLow.Key)
 
 	// prepare objects
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
 
 	alloc := allocator.NewMockAllocator(t)
 
@@ -139,9 +207,8 @@ func TestImportCheckerCompaction(t *testing.T) {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Once()
 	err = importMeta.AddJob(context.TODO(), job)
 	assert.NoError(t, err)
 	jobID := job.GetJobID()
@@ -151,7 +218,7 @@ func TestImportCheckerCompaction(t *testing.T) {
 
 	// sleep 1.5s and ready the job, go to pending stats
 	time.Sleep(1500 * time.Millisecond)
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Once()
 	job2 := &Job{
 		ImportJob: &datapb.ImportJob{
 			JobID:          1001,
@@ -187,7 +254,6 @@ func TestImportCheckerCompaction(t *testing.T) {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = importMeta.AddJob(context.TODO(), job2)
 	assert.NoError(t, err)
@@ -199,8 +265,8 @@ func TestImportCheckerCompaction(t *testing.T) {
 		return id, id + n, nil
 	}).Maybe()
 	alloc.EXPECT().AllocID(mock.Anything).Return(rand.Int63(), nil).Maybe()
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil).Twice()
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil).Twice()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Once()
 	assert.Eventually(t, func() bool {
 		job := importMeta.GetJob(context.TODO(), jobID)
 		preimportTasks := importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), WithType(PreImportTaskType))
@@ -211,11 +277,11 @@ func TestImportCheckerCompaction(t *testing.T) {
 	mlog.Info(context.TODO(), "job pre-importing")
 
 	// check pre-importing
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Once()
-	catalog.EXPECT().SavePreImportTask(mock.Anything, mock.Anything).Return(nil).Twice()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.PreImportTaskType)).Return(nil).Twice()
 	// The gate writes the job three times here: the AssigningIDRange transition, the ranges
 	// the assign hook applies, and the Importing transition.
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
 	preimportTasks := importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), WithType(PreImportTaskType))
 	// Complete every preimport task with one exact count per file, carrying the file id like
 	// the datanode report does: the range gate needs a row count per job file.
@@ -239,15 +305,15 @@ func TestImportCheckerCompaction(t *testing.T) {
 	mlog.Info(context.TODO(), "job importing")
 
 	// check importing
-	catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil)
+	mocks.ExpectSegmentWrites(catalog, nil)
 	// AlterSegments was previously driven by unsetSegmentImporting (removed in 2PC);
 	// the remaining segment writes in this flow may or may not hit it.
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+	mocks.ExpectSegmentWrites(catalog, nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType)).Return(nil).Once()
 	// Maybe, not Once: the open-ended SaveImportJob expectation set for the pre-importing
 	// gate window matches every later call first, so a later Once() would never be consumed.
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(nil).Once()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportTaskType)).Return(nil).Once()
 	importTasks := importMeta.GetTaskByJob(context.TODO(), job.GetJobID(), WithType(ImportTaskType))
 	targetSegmentIDs := make([]int64, 0)
 	for _, it := range importTasks {
@@ -269,6 +335,7 @@ func TestImportCheckerCompaction(t *testing.T) {
 		err = checker.Meta.UpdateChannelCheckpoint(context.TODO(), segment.GetInsertChannel(), &msgpb.MsgPosition{MsgID: []byte{0}})
 		assert.NoError(t, err)
 	}
+	checker.Meta.AddCollection(&meta.CollectionInfo{ID: job.GetCollectionID()})
 	assert.Eventually(t, func() bool {
 		job := importMeta.GetJob(context.TODO(), jobID)
 		return job.GetState() == internalpb.ImportJobState_Sorting
@@ -276,7 +343,7 @@ func TestImportCheckerCompaction(t *testing.T) {
 	mlog.Info(context.TODO(), "job stats")
 
 	// check stats
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
 	for _, targetSegmentID := range targetSegmentIDs {
 		segment := &meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{
@@ -298,7 +365,7 @@ func TestImportCheckerCompaction(t *testing.T) {
 
 	// check index building → Uncommitted (2PC: no longer transitions directly to Completed;
 	// the test does not wire up a CommitImport broadcaster, so the job stops at Uncommitted).
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
 	assert.Eventually(t, func() bool {
 		job := importMeta.GetJob(context.TODO(), jobID)
 		return job.GetState() == internalpb.ImportJobState_Uncommitted
@@ -395,7 +462,6 @@ func TestUpdateJobIDRanges_SetsRangesAndPersists(t *testing.T) {
 			State: internalpb.ImportJobState_PreImporting,
 			Files: []*internalpb.ImportFile{{Id: 10}, {Id: 11}},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	require.NoError(t, importMeta.AddJob(ctx, job))
 

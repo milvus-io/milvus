@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -45,7 +46,8 @@ func testSummaryCopyPublishesInventory(t *testing.T, reportedMemSize *uint64, ex
 	t.Helper()
 	fixture := &CopySegmentTaskSuite{}
 	fixture.SetT(t)
-	task, copies, mt, im, resp := fixture.newCopiedManifestReadBackFixture()
+	task, copies, mt, resp := fixture.newCopiedManifestResultFixture()
+	im := testCopyIndexMeta(mt)
 	require.NoError(t, im.UseSegmentSummaries(mt.MetaStore))
 	result := resp.GetSegmentResults()[0]
 	result.ManifestIndexRewritten = proto.Bool(true)
@@ -82,7 +84,7 @@ func testSummaryCopyPublishesInventory(t *testing.T, reportedMemSize *uint64, ex
 	require.EqualValues(t, 101, segment.GetIndexSummaries()[1].GetFieldId())
 	require.EqualValues(t, 7, segment.GetIndexSummaries()[1].GetVectorEngineVersion())
 	require.EqualValues(t, 2, segment.GetIndexSummaries()[1].GetScalarEngineVersion())
-	persisted, err := mt.Catalog.ListSegments(t.Context(), 100)
+	persisted, err := metastore.ListSegments(t.Context(), mt.Catalog, 100, "")
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	require.Equal(t, expectedMemSize, persisted[0].GetIndexSummaries()[1].GetMemSize())
@@ -95,10 +97,11 @@ func testSummaryCopyPublishesInventory(t *testing.T, reportedMemSize *uint64, ex
 func TestCopyWithoutIndexesAcceptsNilIndexMeta(t *testing.T) {
 	fixture := &CopySegmentTaskSuite{}
 	fixture.SetT(t)
-	task, copies, mt, _, resp := fixture.newCopiedManifestReadBackFixture()
+	task, copies, mt, resp := fixture.newCopiedManifestResultFixture()
 	result := resp.GetSegmentResults()[0]
 	result.ManifestIndexRewritten = proto.Bool(true)
 	result.IndexInfos = nil
+	result.ManifestIndexBuildIds = nil
 	require.NoError(t, SyncCopySegmentTask(t.Context(), task, resp, copies, mt, nil))
 	segment := mt.GetSegment(t.Context(), result.GetSegmentId())
 	require.Equal(t, commonpb.SegmentState_Flushed, segment.GetState())

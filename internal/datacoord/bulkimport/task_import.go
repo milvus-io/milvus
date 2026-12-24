@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/cockroachdb/errors"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -33,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -131,7 +129,7 @@ func (t *Task) GetTaskNodeID() int64 {
 }
 
 func (t *Task) GetTaskSlot() int64 {
-	return int64(CalculateTaskSlot(t, t.ImportMeta))
+	return int64(CalculateTaskSlot(t, t.ImportMeta, t.Task.Load().GetSegmentTargetBytes()))
 }
 
 func (t *Task) setState(state datapb.ImportTaskStateV2) {
@@ -158,34 +156,29 @@ func (t *Task) setStatsSegmentIDs(segmentIDs []UniqueID) {
 	t.Task.Load().SortedSegmentIDs = segmentIDs
 }
 
-// GetTaskResource prices an import by one read buffer per file, mirroring
-// what the worker allocates (taskresource.Import). A snapshot-source task is
-// priced on what its readers reserve, delete budgets included
-// (snapshotImportBufferBytes), from the same formula as its slot; the memory
-// factor applies to its row buffers only. It is not cached, and does not need
-// to be: the inputs are the task's file stats and three cheap job fields, so
-// re-reading them every round costs nothing a cache would save, and a job
-// amended between enqueue and dispatch is priced on what it will actually run
-// with.
+// All V2 inputs share the V3 basis. Snapshot deletes remain resident
+// independently of the rows read or written.
 func (t *Task) GetTaskResource() taskcommon.Resource {
 	job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
 	if job == nil {
 		return taskresource.Default()
 	}
-	perFile := importFileBufferSize(t, job)
-	if rowBytes, deleteBytes, ok := snapshotImportBufferBytes(t, job, perFile); ok {
-		return taskresource.Import(rowBytes, deleteBytes)
-	}
-	return taskresource.Import(taskresource.ImportBufferedBytes(t.GetFileStats(), perFile), 0)
+	basis := t.ioBasis()
+	return taskresource.ImportV2(basis, snapshotDeleteBytes(t, job))
 }
 
-// NodeMemoryShare implements task.NodeMemoryBounded. Every reader of a
-// non-L0 import reserves its buffer from the worker's import allocator, so the
-// task's read buffers never exceed the allocator's share of the node; the
-// hashed batches waiting for sync come on top and are covered by the import
-// memory factor (taskresource.ImportTaskNodeMemoryShare). An L0 import does
-// not go through that allocator and is not bounded.
+func (t *Task) ioBasis() int64 {
+	record := t.Task.Load()
+	return taskresource.BoundedSegmentBasis(decodedImportBytes(record.GetFileStats()), record.GetSegmentTargetBytes())
+}
+
+// NodeMemoryShare caps only reservations actually enforced by the snapshot
+// allocator. Capping a normal import here would discount outstanding writes.
 func (t *Task) NodeMemoryShare() float64 {
+	files := t.GetFileStats()
+	if len(files) == 0 || files[0].GetImportFile().GetSnapshotSource() == nil {
+		return 0
+	}
 	job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
 	if job == nil || importutilv2.IsL0Import(job.GetOptions()) {
 		return 0
@@ -196,31 +189,34 @@ func (t *Task) NodeMemoryShare() float64 {
 func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	mlog.Info(context.TODO(), "processing pending import task...", WrapTaskLog(t)...)
 	job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
+	if job == nil || job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
+		return
+	}
 	req, err := AssembleImportRequest(t, job, t.meta, t.alloc)
 	if err != nil {
 		mlog.Warn(context.TODO(), "assemble import request failed", WrapTaskLog(t, mlog.Err(err))...)
-		if errors.Is(err, importid.ErrIDRangeTooSmall) || errors.Is(err, errSnapshotTaskSource) {
-			// Immutable source mismatches and insufficient reservations cannot
-			// be repaired by retrying. Neither the source nor the per-file range
-			// and row count changes by rescheduling, so fail the job now
-			// and keep the precise reason -- otherwise the job stays Importing
-			// (checkImportingJob only advances once every task is Completed) until
-			// tryTimeoutJob overwrites the reason with a generic timeout message.
-			//
-			// Only the job is updated, as in preimport: the checker's tryFailingTasks
-			// marks this task Failed on the next tick.
-			if updateErr := t.ImportMeta.UpdateJob(context.TODO(), t.GetJobID(),
-				UpdateJobState(internalpb.ImportJobState_Failed),
-				UpdateJobReason(err.Error())); updateErr != nil {
-				mlog.Warn(context.TODO(), "failed to mark import job failed after assemble error",
-					WrapTaskLog(t, mlog.Err(updateErr))...)
-			}
+		if merr.IsRetryableErr(err) || merr.IsCanceledOrTimeout(err) {
+			t.retryTimes++
 			return
 		}
-		t.retryTimes++
+		// Non-retryable assemble errors (immutable source, cipher, or ID-range
+		// mismatches) cannot be repaired by rescheduling, so fail the job now
+		// and keep the precise reason -- otherwise the job stays Importing
+		// (checkImportingJob only advances once every task is Completed) until
+		// tryTimeoutJob overwrites the reason with a generic timeout message.
+		//
+		// Only the job is updated, as in preimport: the checker's tryFailingTasks
+		// marks this task Failed on the next tick.
+		if updateErr := t.ImportMeta.UpdateJob(context.TODO(), t.GetJobID(),
+			UpdateJobState(internalpb.ImportJobState_Failed),
+			UpdateJobReason(err.Error())); updateErr != nil {
+			mlog.Warn(context.TODO(), "failed to mark import job failed after assemble error",
+				WrapTaskLog(t, mlog.Err(updateErr))...)
+		}
 		return
 	}
-	err = cluster.CreateImport(nodeID, req, t.GetTaskSlot(), resource)
+	req.ReadBasisBytes = t.ioBasis()
+	err = cluster.CreateImport(nodeID, req, req.GetTaskSlot(), resource)
 	if err != nil {
 		mlog.Warn(context.TODO(), "import failed", WrapTaskLog(t, mlog.Err(err))...)
 		t.retryTimes++
@@ -433,25 +429,4 @@ func acceptImportSegmentOperator(segmentID int64) meta.UpdateOperator {
 				"import segment is "+segment.GetState().String()+", its result is not accepted"))
 		}
 	}
-}
-
-// importFileBufferSize mirrors importv2.ImportTask.GetBufferSize on the worker:
-// the base buffer per (vchannel, partition) pair of the request; an L0 import
-// uses the base buffer as is (importv2.L0ImportTask.GetBufferSize).
-//
-// The partitions are the ones the request carries (importTaskPartitionIDs),
-// not the job's: a snapshot-source task imports into a single target
-// partition, and the worker sizes its buffer from the request.
-//
-// It is deliberately NOT capped at the largest file. GetBufferSize reads a
-// largest-file cap from the task's own ImportTaskV2.FileStats, but the worker
-// never fills that field for an import task (NewImportTask leaves it nil), so
-// the cap never fires there and capping here would under-price every import.
-// The worker's remaining clamp, a percentage of its machine, is not applied.
-func importFileBufferSize(task ImportTask, job ImportJob) int64 {
-	base := Params.DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
-	if importutilv2.IsL0Import(job.GetOptions()) {
-		return base
-	}
-	return base * int64(len(job.GetVchannels())) * int64(len(importTaskPartitionIDs(task, job)))
 }

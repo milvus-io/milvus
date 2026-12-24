@@ -1,6 +1,8 @@
 package search_agg
 
 import (
+	"slices"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 )
@@ -60,6 +62,31 @@ func (c *SearchAggregationContext) ExtraOutputFieldIDs() []int64 {
 	return c.extraOutputFieldIDs
 }
 
+// ReadFieldIDs returns metric columns outside the group projection and keys
+// from each top-hits sort.
+func (c *SearchAggregationContext) ReadFieldIDs() []int64 {
+	var fields []int64
+	metrics := make(map[int64]struct{})
+	for _, level := range c.Levels {
+		for _, metric := range level.Metrics {
+			id := metric.FieldID
+			if _, seen := metrics[id]; id > 0 && !seen && !c.IsGroupByField(id) {
+				metrics[id] = struct{}{}
+				fields = append(fields, id)
+			}
+		}
+		if level.TopHits != nil {
+			for _, key := range level.TopHits.Sort {
+				if key.FieldID > 0 {
+					fields = append(fields, key.FieldID)
+				}
+			}
+		}
+	}
+	slices.Sort(fields)
+	return fields
+}
+
 // AllGroupByFieldIDs returns the flattened composite-key field list in the
 // order defined by each level's OwnFieldIDs. Used by proxy-side cross-shard
 // groupReduce to build composite keys consistent with the delegator.
@@ -70,8 +97,9 @@ func (c *SearchAggregationContext) AllGroupByFieldIDs() []int64 {
 type LevelContext struct {
 	OwnFieldIDs []int64
 	Metrics     map[string]MetricSpec
-	// metricPlans mirror Metrics so computeLevel can delegate state lifecycle to internal/agg.
-	metricPlans []metricPlan
+	// Metric order binds raw readers and result aliases to the same Core.
+	metricPlans []agg.LogicalAggregate
+	core        *agg.Core
 	TopHits     *TopHitsConfig
 	Order       []OrderCriterion
 	Size        int64
@@ -82,13 +110,6 @@ type MetricSpec struct {
 	Op        string
 	FieldID   int64
 	FieldType schemapb.DataType
-}
-
-// metricPlan is the executable form of a MetricSpec.
-type metricPlan struct {
-	alias     string
-	spec      MetricSpec
-	aggregate agg.AggregateBase
 }
 
 type TopHitsConfig struct {

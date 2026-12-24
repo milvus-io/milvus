@@ -19,6 +19,8 @@
 #include <set>
 
 #include "bitset/bitset.h"
+#include "common/Consts.h"
+#include "exec/expression/ActiveRows.h"
 #include "exec/expression/ExprCacheHelper.h"
 #include "common/EasyAssert.h"
 #include "common/Json.h"
@@ -70,6 +72,12 @@ EvaluateShreddedArrayExists(const std::string_view* values,
 }
 
 }  // namespace
+
+void
+PhyExistsFilterExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+                                           const std::string& pointer) const {
+    stats.PrefetchExistsColumns(op_ctx_, pointer);
+}
 
 void
 PhyExistsFilterExpr::DetermineExecPath() {
@@ -129,10 +137,12 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
         cached_index_chunk_id_ = 0;
 
         // Use ExprResCache for the full-segment bitset.
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = ExprCacheHelper::GetOrCompute(
-            segment_,
+            IsResultCacheAllowed() ? segment_ : nullptr,
             snapshot_,
-            [this]() { return this->ToString(); },
+            [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> ExprCacheHelper::ComputeResult {
                 auto pointer =
@@ -144,7 +154,10 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
                 return {std::move(res), std::move(valid)};
             },
             /*enable_cache_write=*/true,
-            feature_recorder_);
+            feature_recorder_,
+            !expr_->column_.element_level_ && !selected_element_level_result_
+                ? &flight_options
+                : nullptr);
         cached_index_chunk_res_ = cached.result;
     }
     auto res = MoveOrSliceBitmap(
@@ -198,21 +211,17 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
             processed_cursor += size;
             return;
         }
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
+                return;
             }
             res[i] = data[offset].exist(pointer);
-        }
+        });
         processed_cursor += size;
     };
 
@@ -225,7 +234,7 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
                                                     valid_res,
                                                     pointer);
     } else {
-        processed_size = ProcessDataChunks<Json>(
+        processed_size = ProcessDataByScan<Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, pointer);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -234,6 +243,62 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
                processed_size,
                real_batch_size);
     return res_vec;
+}
+
+// Legacy string NULLs may hide empty strings. Stats hits remain conclusive,
+// including hits from other descendants and shared BSON. Only unresolved rows
+// need raw JSON, and EXISTS stays two-valued even for a null JSON field.
+void
+PhyExistsFilterExpr::RecheckLegacyJsonStatsExists(TargetBitmapView result) {
+    if (result.all()) {
+        return;
+    }
+    // Keep a bounded default batch even when batch_size_ is the full segment.
+    constexpr size_t kRecheckBatchSize = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
+    OffsetVector offsets;
+    offsets.reserve(kRecheckBatchSize);
+    const auto pointer = milvus::Json::pointer(nested_path_);
+    auto evaluate = [&]<FilterType filter_type = FilterType::sequential>(
+        const milvus::Json* data,
+        ValidityView valid,
+        const int32_t* local_offsets,
+        int size,
+        TargetBitmapView res,
+        TargetBitmapView /*valid_res*/) {
+        for (int i = 0; i < size; ++i) {
+            const auto offset = local_offsets ? local_offsets[i] : i;
+            res[i] = data != nullptr && (!valid || valid[offset]) &&
+                     data[offset].exist(pointer);
+        }
+    };
+    auto recheck = [&] {
+        if (op_ctx_ != nullptr &&
+            op_ctx_->cancellation_token.isCancellationRequested()) {
+            throw folly::FutureCancellation();
+        }
+        TargetBitmap res(offsets.size(), false);
+        TargetBitmap valid(offsets.size(), true);
+        ProcessDataByOffsets<milvus::Json>(evaluate,
+                                           nullptr,
+                                           &offsets,
+                                           TargetBitmapView(res),
+                                           TargetBitmapView(valid));
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            result[offsets[i]] = res[i];
+        }
+        offsets.clear();
+    };
+    for (int64_t row = 0; row < active_count_; ++row) {
+        if (!result[row]) {
+            offsets.push_back(static_cast<int32_t>(row));
+            if (offsets.size() == kRecheckBatchSize) {
+                recheck();
+            }
+        }
+    }
+    if (!offsets.empty()) {
+        recheck();
+    }
 }
 
 VectorPtr
@@ -245,13 +310,16 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
 
     auto pointer = milvus::index::JsonPointer(expr_->column_.nested_path_);
     if (cached_index_chunk_id_ != 0 &&
-        segment_->type() == SegmentType::Sealed) {
+        segment_->type() == SegmentType::Sealed &&
+        !TryUseCachedIndexBitmaps(std::move(prefetched_json_stats_cache_))) {
         cached_index_chunk_id_ = 0;
 
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = ExprCacheHelper::GetOrCompute(
-            segment_,
+            IsResultCacheAllowed() ? segment_ : nullptr,
             snapshot_,
-            [this]() { return this->ToString(); },
+            [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> ExprCacheHelper::ComputeResult {
                 auto segment =
@@ -331,11 +399,17 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         });
                 }
 
+                if (filter_negated_ &&
+                    !index->CanUseForPath(pointer,
+                                          /*include_descendants=*/true)) {
+                    RecheckLegacyJsonStatsExists(res_view);
+                }
                 TargetBitmap valid(active_count_, true);
                 return {std::move(res), std::move(valid)};
             },
             /*enable_cache_write=*/true,
-            feature_recorder_);
+            feature_recorder_,
+            !expr_->column_.element_level_ ? &flight_options : nullptr);
         cached_index_chunk_res_ = cached.result;
     }
 

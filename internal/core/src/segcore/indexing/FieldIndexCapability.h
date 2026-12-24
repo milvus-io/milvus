@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -86,6 +87,24 @@ struct IndexKeyHash {
     operator()(const IndexKey& key) const;
 };
 
+// Index category available without initializing a lazy entry.
+enum class IndexKind : uint8_t {
+    Scalar,
+    Vector,
+    Text,
+    Ngram,
+};
+
+// PK lookup index type carried by DataCoord-set pk_indexed segments (design
+// 20261119). The implementation is fixed to STL_SORT (fixed-type decision
+// 2026-12-08: the OTHER placeholder is removed). UNKNOWN (0) is reserved: user
+// scalar indexes on the PK field never carry it, so HasPkIndex stays false for
+// them.
+enum class PkIndexType : uint8_t {
+    UNKNOWN = 0,
+    STL_SORT = 1,
+};
+
 // Resolved metadata for one index, used to select and validate its reader.
 struct IndexCapabilityEntry {
     IndexKey key;
@@ -99,8 +118,8 @@ struct IndexCapabilityEntry {
     // Non-JSON entries keep UNKNOWN.
     JsonCastType json_cast_type{JsonCastType::UNKNOWN};
 
-    // "inverted" / "bitmap" / "sort" / "marisa" / "fmindex" / "text" /
-    // "ngram" / "rtree" / "json_flat" ... — the canonical registry key.
+    // "inverted" / "bitmap" / "sort" / "marisa" / "fmindex" / "bsi" /
+    // "text" / "ngram" / "rtree" ... — the canonical registry key.
     std::string family;
 
     // The value type indexed by the reader. ARRAY uses its element type; a JSON
@@ -110,14 +129,22 @@ struct IndexCapabilityEntry {
     // Metadata-derived caps must equal the opened reader's Caps(); the inventory
     // checks that invariant after pinning.
     index::ReaderCaps caps;
+
+    // PK lookup index type (design 20261119). Copied through for eager entries
+    // so RegistrationFromCapability preserves the DataCoord-declared fact.
+    PkIndexType pk_index_type{PkIndexType::UNKNOWN};
 };
 
-// Index category available without initializing a lazy entry.
-enum class IndexKind : uint8_t {
-    Scalar,
-    Vector,
-    Text,
-    Ngram,
+struct StaticIndexCapability {
+    std::string family;
+    DataType value_type{DataType::NONE};
+    index::ReaderCaps caps;
+};
+
+struct CapabilityResolveOption {
+    // Target JSON path when selecting for a JSON expression; unrelated lazy
+    // typed JSON path entries stay cold instead of inspecting remote metadata.
+    std::optional<std::string_view> json_path;
 };
 
 struct IndexRegistration {
@@ -125,6 +152,17 @@ struct IndexRegistration {
     IndexKind kind{IndexKind::Scalar};
     std::string json_path;
     JsonCastType json_cast_type{JsonCastType::UNKNOWN};
+    // Meaningful only when the registration is the DataCoord-declared PK lookup
+    // index; otherwise UNKNOWN.
+    PkIndexType pk_index_type{PkIndexType::UNKNOWN};
+    // Set for scalar indexes (eager or lazy) that can serve raw column values.
+    bool has_raw_data{false};
+
+    bool
+    IsInterimVector() const {
+        return kind == IndexKind::Vector &&
+               key.identity.kind() == IndexIdentity::Kind::SegmentLocal;
+    }
 };
 
 // Copies registration metadata and classifies the resolved family.

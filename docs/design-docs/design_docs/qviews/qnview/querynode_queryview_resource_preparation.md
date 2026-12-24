@@ -156,9 +156,11 @@ required View-level buffer dependencies before reporting an empty ready set.
 
 ## 5. Reconciliation and scheduling
 
-`Reconcile` is the single decision point for advancing a Segment resource. It
-compares every live binding against resolved dependencies and actual prepared
+`Reconcile` compares live bindings against resolved dependencies and prepared
 capabilities, then selects executable work or publishes completed bindings.
+Successful Transform catch-up can also publish an already prepared read under
+the resource lock after registering its failure callback. The Ready callback
+runs asynchronously.
 
 ### 5.1 Inputs and wakeups
 
@@ -265,13 +267,53 @@ Physical preparation includes:
 1. preparing a private load-info copy with QueryNode-local index parameters;
 2. resolving index metadata and reserving execution resources;
 3. loading or reopening required fields, indexes and materialized Function data;
-4. loading historical deltalogs and required PK/Bloom Filter resources;
+4. loading historical deltalogs and required PK/Bloom Filter resources once
+   per new physical base;
 5. validating required capabilities and publishing a pinned ReadState.
 
-Reservations and temporary resources are released on every outcome. A reopened
-Manifest is not complete until its associated historical deltas are applied.
-External formats follow their storage-specific contracts; milvus-table source
-deletes and real-PK filtering remain part of preparation when applicable.
+Reservations and temporary resources are released on every outcome. `LoadBase`
+owns historical deletes. A new non-L0 base loads them after the sealed data
+load. A new L0 base supplies a PK callback to `PrepareReadState` so its private
+plan admits and loads both PK and delta resources. Reopening an existing base
+shares its PK candidate and delete state. The reopen reserves only the work
+required by its native plan and skips historical deltalog loading.
+
+For a new ReadState, the resource skips bases with a recorded catch-up or live
+application failure. Sharing requires the same Manifest, or an ordinary sealed
+Segment with the same row count. External collections require the same Manifest
+even when row counts match. A refreshed milvus-table Manifest gets a new base
+that loads its source deletes and prepares real-PK filtering when applicable.
+
+Let `C_base` be the physical base's exclusive replay start and `C_new` the
+cursor in the fetched snapshot. A base with `C_base > C_new` is ineligible.
+For `F <= C_base <= C_new`, preparation can share the base during catch-up
+because the incoming View retains the entire replay suffix after `C_base`.
+For `C_base < F`, reuse requires completed catch-up and an active registration
+with `AppliedTimeTick() >= F`. This ensures that `(C_base, F]` has already
+been applied before the older View drops. The incoming View keeps
+`(F, C_new]` available in both the QN buffer and WALSummary.
+If F is unspecified (zero), use `C_new` as the conservative threshold.
+If no base qualifies, `LoadBase` loads the snapshot at `C_new`.
+
+With `queryNode.segcore.tieredStorage.lazyBloomFilterEnabled` (default
+`false`), ordinary sealed segments register a PK candidate during preparation
+and try to load its optional Bloom filter stats on the first PK check.
+For V3, the candidate keeps the file paths and size from the manifest opened
+during preparation. The worker can read the stats after that manifest closes.
+A dedicated pool runs up to four loads, with at most one load per candidate and
+no queued work. During catch-up and live delivery, Delete passes the original
+primary keys and timestamps through until the complete filter is ready.
+The Transform watermark still advances only after Delete application succeeds.
+After the pool rejects a submission, PK checks skip new submissions for that
+candidate until the 100 ms cooldown expires.
+With tiered eviction enabled, the worker tries once to reserve loading memory
+and charges the completed filter while holding the reservation. A failed load
+uses a per-candidate backoff of 1 to 30 seconds.
+Release cancels the candidate and prevents late publication. A worker waiting
+for a V3 manifest I/O slot exits on cancellation. A native open already in
+progress can finish.
+The legacy delegator loads sealed stats before admitting a segment, keeping
+storage reads outside its delete lock.
 
 Readiness is capability-based: ordinary missing nullable/default columns can
 use supported projections; BM25/MinHash outputs require their actual derived
@@ -462,8 +504,11 @@ check so a retry can discover newly available artifacts. Ready bindings do not
 poll. This fallback does not add notifications for physical changes that do not
 create a new View. `GetQueryViewSegmentLoadInfo` is a unary batch request for Segment IDs
 in one Collection. It returns one result per distinct requested ID, including a
-per-Segment status and, on success, a complete current SegmentLoadInfo. Collection
-index definitions are included once for the batch. The response-level status is
+per-Segment status and, on success, the current SegmentLoadInfo. For ordinary
+StorageV3 segments, a capable QueryNode can receive summaries
+and retained finished tasks and resolve index files from the same manifest it
+uses for column groups, deltas and stats. Collection index definitions are
+included once for the batch. The response-level status is
 reserved for request-wide failures; a missing Segment or an uncertified replay
 cursor must not discard successful siblings. An empty ID list succeeds with no
 results. It does not promise historical SegmentInfo lookup. Manifest,
@@ -471,15 +516,21 @@ resource statistics and the certified Transform replay cursor must describe the
 same base; callers cannot combine a Manifest with a separately fetched cursor.
 
 A live SegmentResource shares the accepted snapshot across compatible View
-bindings. Reconciliation first reuses a compatible prepared ReadState. If an
-unmet binding needs a Manifest newer than the cached snapshot, or no snapshot
-exists, it performs Get outside resource/shard locks. NodeScheduler bounds
+bindings. Even with an unchanged Manifest, a compatible ReadState can be reused
+only if its base cursor reaches the incoming View's F or its caught-up
+registration has applied transforms through F. For an unmet binding, reconciliation
+performs Get outside resource/shard locks if the snapshot is missing, its
+Manifest is too old, or its cursor is below F. A response below F triggers
+backoff and retry without replacing the shared or binding snapshot. NodeScheduler bounds
 concurrent resource tasks, and the RPC has a timeout. The QN metadata adapter
 coalesces pending requests for the same Collection for up to 1 ms or 128 callers,
 deduplicates Segment IDs, then distributes individual results back to their
 resource owners. Different Collections never share a batch. A failed request retries
-only while a live unmet requirement needs it; physical load retries retain their
-accepted metadata rather than repeatedly calling the coordinator.
+only while a live unmet requirement needs it. A failed ordinary StorageV3
+preparation requires fresh metadata for that binding's retry. A newer committed
+revision can retract artifacts referenced by the failed load. Other bindings
+can still prepare from compatible accepted metadata. External preparation
+retains its exact-revision requirement.
 
 Successful preparation freezes the binding's ReadState. There is no metadata
 polling or same-View index-refresh subscription. Manifest publication requests
@@ -524,8 +575,8 @@ its exclusive replay start. It is fetched atomically with Manifest/binlogs in
 SegmentLoadInfo, never inferred from DeltaPosition/StartPosition. QueryView does
 not duplicate per-Segment cursors. A normal sealed View specifies a minimum
 Manifest version; external bases require the exact Manifest. An existing base
-keeps its original cursor/transform registration when compatible data resources
-are reused; a different fetched cursor never rewrites that registration. The buffer retains history required by live range
+keeps its original cursor and transform registration when reused under the
+coverage rules in Section 6. The buffer retains history required by live range
 references and unfinished replay. Compatible Views reuse one buffer and its
 subscription; moving a Segment within that covered range does not create an
 independent remote subscription for the Segment.
@@ -727,7 +778,7 @@ false Ready or silent indefinite waiting.
 | Schema owner retires while physical caches remain | Retained layouts own Schema/index metadata; Delete keeps independent PK state |
 | Original View exits before preparation completes | Reusable result has no dangling logical-schema borrow |
 | Result outlives native execution | Reduce, refill and zero-copy consumption retain all dependencies |
-| Same-ID Manifest update | Required content and deltas are applied before readiness |
+| Same-ID Manifest update | Reopen shares delete state only with compatible cursor coverage. A gap or changed external Manifest requires a fresh base with historical deltas. |
 | Query outlives View release and same-ID reconstruction | Its handles retain the exact resources and release their own owner |
 | Queued cancellation, running cancellation and shutdown | No leaked operation references or unresolved release completion |
 | Empty assignment, partial failure and reconnect | Complete readiness accounting and retained partial success |

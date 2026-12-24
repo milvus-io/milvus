@@ -336,32 +336,6 @@ func TestValidateTextRequiresStorageV3(t *testing.T) {
 	assert.NoError(t, ValidateTextRequiresStorageV3(textSchema, true))
 }
 
-func TestAllowGrowingSourceFlush(t *testing.T) {
-	ordinarySchema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, DataType: schemapb.DataType_Int64},
-		},
-	}
-	textSchema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, DataType: schemapb.DataType_Int64},
-			{FieldID: 101, DataType: schemapb.DataType_Text},
-		},
-	}
-
-	assert.False(t, AllowGrowingSourceFlush(ordinarySchema, false, true))
-	assert.False(t, AllowGrowingSourceFlush(textSchema, false, true))
-	assert.False(t, AllowGrowingSourceFlush(ordinarySchema, true, false))
-	assert.True(t, AllowGrowingSourceFlush(ordinarySchema, true, true))
-	assert.False(t, AllowGrowingSourceFlush(textSchema, true, false))
-	assert.True(t, AllowGrowingSourceFlush(textSchema, true, true))
-	assert.False(t, AllowGrowingSourceFlush(nil, true, false))
-	assert.True(t, AllowGrowingSourceFlush(nil, true, true))
-	assert.Equal(t,
-		AllowGrowingSourceFlush(textSchema, true, false),
-		UseGrowingSourceFlush(textSchema, true, false))
-}
-
 func TestSchema_GetVectorFieldSchemas(t *testing.T) {
 	schemaNormal := &schemapb.CollectionSchema{
 		Name:        "testColl",
@@ -5742,6 +5716,67 @@ func TestIsExternalCollection(t *testing.T) {
 	assert.True(t, IsExternalCollection(structOnlyNoExt))
 }
 
+func TestFindFieldSchemaByID(t *testing.T) {
+	rowID := &schemapb.FieldSchema{FieldID: 0}
+	top := &schemapb.FieldSchema{FieldID: 101}
+	sub := &schemapb.FieldSchema{FieldID: 201}
+	last := &schemapb.FieldSchema{FieldID: 301}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{nil, rowID, top, {FieldID: 101}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			nil,
+			{FieldID: 200, Fields: []*schemapb.FieldSchema{nil, {FieldID: 101}, sub}},
+			{FieldID: 300, Fields: []*schemapb.FieldSchema{{FieldID: 201}, last}},
+		},
+	}
+
+	assert.Nil(t, FindFieldSchemaByID(nil, 0))
+	assert.Nil(t, FindFieldSchemaByID(&schemapb.CollectionSchema{}, 0))
+	assert.Same(t, rowID, FindFieldSchemaByID(schema, 0))
+	assert.Same(t, top, FindFieldSchemaByID(schema, 101))
+	assert.Nil(t, FindFieldSchemaByID(schema, 200)) // Struct parents are not fields.
+	assert.Same(t, sub, FindFieldSchemaByID(schema, 201))
+	assert.Same(t, last, FindFieldSchemaByID(schema, 301))
+	assert.Nil(t, FindFieldSchemaByID(schema, 999))
+
+	var found *schemapb.FieldSchema
+	allocs := testing.AllocsPerRun(100, func() {
+		found = FindFieldSchemaByID(schema, 301)
+	})
+	assert.Same(t, last, found)
+	assert.Zero(t, allocs)
+}
+
+func BenchmarkFindFieldSchemaByID(b *testing.B) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 0}, {FieldID: 1}, {FieldID: 100}, {FieldID: 101}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{Fields: []*schemapb.FieldSchema{{FieldID: 200}, {FieldID: 201}}},
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		id   int64
+	}{{"Top", 101}, {"Sub", 201}, {"Missing", 999}} {
+		b.Run(tc.name+"/FindFieldSchemaByID", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				FindFieldSchemaByID(schema, tc.id)
+			}
+		})
+		b.Run(tc.name+"/GetAllFieldSchemas", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, field := range GetAllFieldSchemas(schema) {
+					if field.GetFieldID() == tc.id {
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestNormalizeAndValidateExternalCollectionSchema(t *testing.T) {
 	buildSchema := func() *schemapb.CollectionSchema {
 		return &schemapb.CollectionSchema{
@@ -6545,7 +6580,6 @@ func TestValidateMilvusTableSchemaIdentity(t *testing.T) {
 	t.Run("unmapped source partition or clustering key rejected", func(t *testing.T) {
 		for _, field := range []*schemapb.FieldSchema{
 			{FieldID: 102, Name: "partition_key", DataType: schemapb.DataType_Int64, IsPartitionKey: true},
-			{FieldID: 102, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar, IsPartitionKey: true},
 			{FieldID: 102, Name: "clustering_key", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
 		} {
 			sourceWithKey := proto.Clone(source).(*schemapb.CollectionSchema)
@@ -8124,6 +8158,7 @@ func TestMilvusTableStructOriginMarkerIdentity(t *testing.T) {
 				selected := target.StructArrayFields[0].Fields[0]
 				selected.ExternalField = selected.Name
 				original.TypeParams = append(original.TypeParams, &commonpb.KeyValuePair{Key: common.StructSubFieldAddedKey, Value: "true"})
+				original.TypeParams = append(original.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
 				switch change {
 				case "type":
 					selected.ElementType = schemapb.DataType_Float16Vector

@@ -77,7 +77,7 @@ func (c *fixtureCipher) unavailable(ezID, collectionID int64, operation string, 
 	if err := json.Unmarshal(data, &fault); err != nil {
 		panic(fmt.Errorf("fixture cipher: decode fault control: %w", err))
 	}
-	if fault.Role != c.role || fault.EZID != ezID || fault.CollectionID != collectionID || fault.Operation != operation {
+	if (fault.Role != "*" && fault.Role != c.role) || fault.EZID != ezID || fault.CollectionID != collectionID || fault.Operation != operation {
 		return false
 	}
 	if fault.Caller == "" {

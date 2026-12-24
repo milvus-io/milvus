@@ -73,7 +73,8 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
                         int32_t consistency_level = 0,
                         Timestamp collection_ttl = 0,
                         int64_t entity_ttl_physical_time_us = 0,
-                        milvus::tracer::SpanPtr trace_span = nullptr)
+                        milvus::tracer::SpanPtr trace_span = nullptr,
+                        const tracer::TraceContext* trace_ctx = nullptr)
         : segment_(segment),
           timestamp_(timestamp),
           entity_ttl_physical_time_us_(
@@ -86,7 +87,8 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
           cancel_token_(cancel_token),
           consistency_level_(consistency_level),
           collection_ttl_timestamp_(collection_ttl),
-          trace_span_(std::move(trace_span)) {
+          trace_span_(std::move(trace_span)),
+          trace_ctx_(trace_ctx) {
     }
 
     // Only used for test
@@ -150,6 +152,11 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
     }
 
     void
+    SetReadSnapshot(segcore::SegmentReadSnapshotPtr snapshot) {
+        read_snapshot_ = std::move(snapshot);
+    }
+
+    void
     SetFilterOnly(bool filter_only) {
         filter_only_ = filter_only;
     }
@@ -189,7 +196,15 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
         std::shared_ptr<milvus::exec::QueryContext> query_context);
 
  private:
+    // Direct visitor callers (tests) have no request entry to pin the state.
+    segcore::SegmentReadSnapshotPtr
+    ReadSnapshot(const segcore::SegmentInternalInterface& segment) const {
+        return read_snapshot_ ? *read_snapshot_ : segment.CaptureReadSnapshot();
+    }
+
     const segcore::SegmentInterface& segment_;
+    // A bound nullptr is the growing segment snapshot.
+    std::optional<segcore::SegmentReadSnapshotPtr> read_snapshot_;
     Timestamp timestamp_;
     int64_t entity_ttl_physical_time_us_;
     const PlaceholderGroup* placeholder_group_;
@@ -206,6 +221,7 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
     bool enable_expr_cache_ = false;
     SchemaPtr read_schema_;
     milvus::tracer::SpanPtr trace_span_ = nullptr;
+    const tracer::TraceContext* trace_ctx_ = nullptr;
 };
 
 namespace {

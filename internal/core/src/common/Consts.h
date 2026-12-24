@@ -63,6 +63,7 @@ const char VEC_OPT_FIELDS[] = "opt_fields";
 const char PAGE_RETAIN_ORDER[] = "page_retain_order";
 const char TEXT_LOG_ROOT_PATH[] = "text_log";
 const char ITERATIVE_FILTER[] = "iterative_filter";
+const char IN_FILTER[] = "in_filter";
 const char HINTS[] = "hints";
 // json stats related
 const char NGRAM_LOG_ROOT_PATH[] = "ngram_log";
@@ -115,7 +116,9 @@ const std::string JSON_CAST_TYPE = "json_cast_type";
 const std::string JSON_PATH = "json_path";
 const std::string JSON_CAST_FUNCTION = "json_cast_function";
 const bool DEFAULT_OPTIMIZE_EXPR_ENABLED = true;
-const bool DEFAULT_ENABLE_DRIVER_PREFETCH = true;
+// Same default as common.enableDriverPrefetch. QueryNode and StreamingNode set
+// the value from the config when they initialize segcore.
+const bool DEFAULT_ENABLE_DRIVER_PREFETCH = false;
 const bool DEFAULT_JSON_KEY_STATS_ENABLED = true;
 const bool DEFAULT_GROWING_JSON_KEY_STATS_ENABLED = false;
 const bool DEFAULT_CONFIG_PARAM_TYPE_CHECK_ENABLED = true;
@@ -150,7 +153,6 @@ const int64_t DEFAULT_SHORT_COLUMN_GROUP_ID = 0;
 
 // VectorArray related, used for fetch metadata from Arrow schema
 const std::string ELEMENT_TYPE_KEY_FOR_ARROW = "elementType";
-const std::string NAMESPACE_FIELD_NAME = "$namespace_id";
 const std::string MMAP_ENABLED_KEY = "mmap.enabled";
 constexpr const char* LOCAL_FORMAT_KEY = "local_format";
 constexpr const char* LOCAL_FORMAT_RAW = "raw";

@@ -17,6 +17,7 @@
 #include <barrier>
 #include <future>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/FieldMeta.h"
@@ -27,6 +28,101 @@
 #include "storage/Util.h"
 
 namespace milvus {
+
+TEST(FieldMetaTest, TextFlagsMatchGoParseBool) {
+    for (const auto type : {proto::schema::DataType::VarChar,
+                            proto::schema::DataType::Text,
+                            proto::schema::DataType::Array}) {
+        SCOPED_TRACE(type);
+        proto::schema::FieldSchema field;
+        field.set_fieldid(101);
+        field.set_name("body");
+        field.set_data_type(type);
+        auto add = [&](const char* key, const char* value) {
+            auto* param = field.add_type_params();
+            param->set_key(key);
+            param->set_value(value);
+            return param;
+        };
+        if (type != proto::schema::DataType::Text) {
+            add("max_length", "64");
+        }
+        if (type == proto::schema::DataType::Array) {
+            field.set_name("reviews[body]");
+            field.set_element_type(proto::schema::DataType::VarChar);
+            add("__array_text_match__", "true");
+        }
+        const auto missing = FieldMeta::ParseFrom(field);
+        EXPECT_FALSE(missing.enable_analyzer());
+        EXPECT_FALSE(missing.enable_match());
+        auto* analyzer = add("enable_analyzer", "true");
+        auto* match = add("enable_match", "true");
+        auto check = [&](const char* value, bool enabled) {
+            SCOPED_TRACE(value);
+            analyzer->set_value("true");
+            match->set_value(value);
+            EXPECT_EQ(FieldMeta::ParseFrom(field).enable_match(), enabled);
+            analyzer->set_value(value);
+            const auto meta = FieldMeta::ParseFrom(field);
+            EXPECT_EQ(meta.enable_analyzer(), enabled);
+            EXPECT_EQ(meta.enable_match(), enabled);
+            if (meta.enable_analyzer()) {
+                EXPECT_EQ(meta.get_analyzer_params(), "{}");
+            }
+            const auto restored = FieldMeta::ParseFrom(meta.ToProto());
+            EXPECT_EQ(restored.enable_analyzer(), enabled);
+            EXPECT_EQ(restored.enable_match(), enabled);
+        };
+        for (const auto* value : {"true", "True", "TRUE", "1", "t", "T"}) {
+            check(value, true);
+        }
+        for (const auto* value : {"false", "False", "FALSE", "0", "f", "F"}) {
+            check(value, false);
+        }
+        for (const auto* value : {"TrUe", "TrueXXXX", " true", "true ", ""}) {
+            check(value, false);
+        }
+    }
+}
+
+TEST(FieldMetaTest, StructTextRequiresTrustedMarker) {
+    proto::schema::FieldSchema field;
+    field.set_fieldid(220);
+    field.set_name("reviews[body]");
+    field.set_data_type(proto::schema::DataType::Array);
+    field.set_element_type(proto::schema::DataType::VarChar);
+    auto* max_length = field.add_type_params();
+    max_length->set_key("max_length");
+    max_length->set_value("64");
+    for (const auto* key : {"enable_match", "enable_analyzer"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    for (const auto* marker : {"", "false", "TRUE", "1", "true"}) {
+        auto candidate = field;
+        if (*marker) {
+            auto* param = candidate.add_type_params();
+            param->set_key("__array_text_match__");
+            param->set_value(marker);
+        }
+        const auto meta = FieldMeta::ParseFrom(candidate);
+        const bool enabled = std::string_view(marker) == "true";
+        EXPECT_EQ(meta.enable_analyzer(), enabled);
+        EXPECT_EQ(meta.enable_match(), enabled);
+        if (enabled) {
+            EXPECT_EQ(meta.get_analyzer_params(), "{}");
+        } else {
+            EXPECT_THROW(meta.get_analyzer_params(), SegcoreError);
+        }
+        const auto round_trip = FieldMeta::ParseFrom(meta.ToProto());
+        EXPECT_EQ(round_trip.enable_match(), enabled);
+    }
+    field.set_data_type(proto::schema::DataType::VarChar);
+    field.clear_element_type();
+    field.set_name("body");
+    EXPECT_TRUE(FieldMeta::ParseFrom(field).enable_match());
+}
 
 TEST(FieldMetaTest, CopiesShareDescriptionAndKeepIndependentExternalMappings) {
     proto::schema::FieldSchema schema_proto;
@@ -613,7 +709,7 @@ TEST(FieldMetaTest, ShouldLoadFieldExternalFieldIgnoredByLoadFields) {
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 }
 
-TEST(FieldMetaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
+TEST(FieldMetaTest, BM25FunctionOutputFollowsFieldLoadScope) {
     milvus::proto::schema::CollectionSchema schema_proto;
 
     auto* pk_field = schema_proto.add_fields();
@@ -635,10 +731,12 @@ TEST(FieldMetaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
 
     auto schema = Schema::ParseFrom(schema_proto);
 
+    EXPECT_TRUE(schema->IsBM25FunctionOutput(FieldId(101)));
+    EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(100)));
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(100)));
-    EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
+    EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
 
-    schema->UpdateLoadFields({101});
+    schema->UpdateLoadFields({100});
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 }
 
@@ -664,6 +762,7 @@ TEST(FieldMetaTest, ShouldLoadFieldIgnoresUnmarkedBM25FunctionOutput) {
     auto schema = Schema::ParseFrom(schema_proto);
 
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
+    EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(101)));
     EXPECT_FALSE(schema->is_function_output(FieldId(101)));
 }
 

@@ -53,19 +53,18 @@ const (
 	// TimeStampField is the ID of the Timestamp field reserved by the system
 	TimeStampField = 1
 
+	// CalcDistanceFieldID is the reserved FieldId of the synthetic per-row
+	// distance column that query() returns via the calc_distance query param.
+	// It is chosen to never collide with schema field ids (user ids start at
+	// StartOfUserFieldID). Both the proxy (ORDER BY remap target) and the
+	// QueryNode (column producer) reference this single constant.
+	CalcDistanceFieldID = int64(-10000)
+
 	// RowIDFieldName defines the name of the RowID field
 	RowIDFieldName = "RowID"
 
 	// TimeStampFieldName defines the name of the Timestamp field
 	TimeStampFieldName = "Timestamp"
-
-	// NamespaceFieldName defines the name of the Namespace field
-	NamespaceFieldName = "$namespace_id"
-
-	NamespaceModeKey          = "namespace.mode"
-	NamespaceModePartitionKey = "partition_key"
-	NamespaceModePartition    = "partition"
-	ValidNamespaceModes       = NamespaceModePartitionKey + ", " + NamespaceModePartition
 
 	// MetaFieldName is the field name of dynamic schema
 	MetaFieldName = "$meta"
@@ -136,9 +135,18 @@ const (
 	//   An older QueryNode does not recognize FMINDEX and would fail to load
 	//   such a segment, so creation is gated on the whole cluster reporting >= 5
 	//   (see MinScalarIndexVersionForFMINDEX).
+	// Scalar index engine version 6:
+	// - Scalar indexes (BITMAP, INVERTED, STL_SORT, HYBRID) on
+	//   element_nullable=true StructArray scalar sub-fields.
+	//   Creation, restore and build dispatch require a resolved scalar version
+	//   >= 6. An older build worker rejects element-nullable ARRAY input with
+	//   NotImplemented so the task is retried until an upgraded worker runs it.
+	// Version 7 enables partial loading of globally sorted STL_SORT.
+	// Keep new builds at version 6 by default until cold-query and synchronous
+	// warmup costs are evaluated.
 	MinimalScalarIndexEngineVersion = int32(0)
-	CurrentScalarIndexEngineVersion = int32(5)
-	MaximumScalarIndexEngineVersion = int32(5)
+	CurrentScalarIndexEngineVersion = int32(6)
+	MaximumScalarIndexEngineVersion = int32(7)
 
 	// MinScalarIndexVersionForJsonPathMultiType is the minimum scalar index
 	// engine version that supports STL_SORT / BITMAP / HYBRID on JSON fields.
@@ -157,6 +165,10 @@ const (
 	// that recognizes FMINDEX. Creating an FMINDEX while any node still reports a
 	// lower version would break rolling upgrade (old QueryNodes cannot load it).
 	MinScalarIndexVersionForFMINDEX = int32(5)
+	// MinScalarIndexVersionForElementNullable is the minimum scalar index engine
+	// version that supports element-level validity on element_nullable StructArray
+	// scalar sub-fields.
+	MinScalarIndexVersionForElementNullable = int32(6)
 )
 
 // ClampScalarIndexVersion clamps the given scalar index version to MaximumScalarIndexEngineVersion.
@@ -385,6 +397,9 @@ const (
 	SearchTopkRatioKey = "search_topk_ratio"
 	RefineTopkRatioKey = "refine_topk_ratio"
 
+	AutoInFilterKey           = "__auto_in_filter"
+	AutoInFilterSampleRowsKey = "__auto_in_filter_sample_rows"
+
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"
 	MetricTypeKey  = "metric_type"
@@ -402,6 +417,14 @@ const (
 	IgnoreGrowing                     = "ignore_growing"
 	ConsistencyLevel                  = "consistency_level"
 	HintsKey                          = "hints"
+
+	// PKIndexTypeKey is a system-reserved index-param key carrying the PK lookup
+	// index type (design 20261119). Only DataCoord-set pk_indexed segments carry
+	// it; user scalar indexes on the PK field never do, so segcore can
+	// distinguish the explicit pk_indexed fact from a user INVERTED/Trie/STL_SORT
+	// index.
+	PKIndexTypeKey     = "pk_index_type"
+	PKIndexTypeSTLSort = "STL_SORT"
 
 	JSONCastTypeKey     = "json_cast_type"
 	JSONPathKey         = "json_path"
@@ -421,9 +444,10 @@ const (
 
 // Doc-in-doc-out
 const (
-	EnableAnalyzerKey = `enable_analyzer`
-	AnalyzerParamKey  = `analyzer_params`
-	EnableMatchKey    = `enable_match`
+	EnableAnalyzerKey     = `enable_analyzer`
+	AnalyzerParamKey      = `analyzer_params`
+	MultiAnalyzerParamKey = `multi_analyzer_params`
+	EnableMatchKey        = `enable_match`
 )
 
 //  Collection properties key
@@ -501,6 +525,7 @@ const (
 // common properties
 const (
 	MmapEnabledKey             = "mmap.enabled"
+	IndexVisibleKey            = "visible"
 	LocalFormatKey             = "local_format"
 	LoadPriorityKey            = "load_priority"
 	PartitionKeyIsolationKey   = "partitionkey.isolation"
@@ -522,13 +547,36 @@ const (
 	// internal/util/schemautil/struct_subfield_origin.go.
 	StructSubFieldAddedKey = "__struct_sub_field_added__"
 
+	// ArrayTextMatchKey marks a flat Array<VarChar> field (top-level Array<VarChar>
+	// or Struct<VarChar> sub-field) admitted with validated text analysis support.
+	// Why it exists: pre-3.0 CreateCollection/AddCollectionField did not reject
+	// enable_analyzer, enable_match, or analyzer_params on flat Array<VarChar>
+	// fields and silently ignored them at runtime, so existing etcd schemas, WAL
+	// entries, and snapshots may carry unvalidated legacy flags; gating activation
+	// on this marker also keeps rolling upgrades safe when an older RootCoord sends
+	// raw legacy schemas to newer workers.
+	// Scope: flat FieldSchema.TypeParams for Array<VarChar> only. 3.0+ nested
+	// TypeSchema types (e.g. Struct[Array<VarChar>], Array<Array<VarChar>>, and
+	// deeper nested types) reject unsupported text params at DDL time from day one,
+	// so they never accumulate legacy dirty schemas and must not use or recurse
+	// this marker when text match is enabled for them later.
+	// Lifecycle: DescribeCollection returns this marker so backups record which
+	// VarChar struct sub-fields had text match enabled; CreateCollection accepts
+	// it on VarChar struct sub-fields with enable_analyzer=true as an
+	// undocumented ops parameter and validates marked children strictly
+	// (including analyzer and file resource checks), while unmarked children
+	// under preserve_field_ids=true remain unmarked to match in-place upgrades.
+	// AlterCollectionField rejects setting or deleting it.
+	ArrayTextMatchKey = "__array_text_match__"
+
+	// LegacyRowDomainKey marks StructArray scalar sub-field indexes built
+	// under 2.6 row-domain semantics so 3.0+ skips loading and rebuilds them.
+	LegacyRowDomainKey = "legacy_row_domain"
+
 	// query mode
 	QueryModeKey       = "query_mode"
 	QueryModeLargeTopK = "large_topk"
 	ValidQueryModes    = QueryModeLargeTopK // comma-separated if more modes added later
-
-	// namespace sharding
-	NamespaceShardingEnabledKey = "namespace.sharding.enabled"
 
 	// warmup related
 	WarmupKey            = "warmup"
@@ -580,6 +628,21 @@ func IsMmapIndexEnabled(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+// IsIndexVisible returns whether "visible" is true and whether it was
+// explicitly set to a valid boolean. Defaults to (true, false) when unset.
+func IsIndexVisible(kvs ...*commonpb.KeyValuePair) (bool, bool) {
+	for _, kv := range kvs {
+		if kv.GetKey() == IndexVisibleKey {
+			visible, err := strconv.ParseBool(kv.GetValue())
+			if err != nil {
+				return true, false
+			}
+			return visible, true
+		}
+	}
+	return true, false
 }
 
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs
@@ -768,68 +831,10 @@ func IsQueryModeLargeTopK(kvs ...*commonpb.KeyValuePair) bool {
 	return GetQueryMode(kvs...) == QueryModeLargeTopK
 }
 
-// IsNamespaceShardingEnabledKeyExists checks if namespace.sharding.enabled exists in the key-value pairs.
-func IsNamespaceShardingEnabledKeyExists(kvs ...*commonpb.KeyValuePair) bool {
-	for _, kv := range kvs {
-		if kv.Key == NamespaceShardingEnabledKey {
-			return true
-		}
-	}
-	return false
-}
-
-// IsNamespaceShardingEnabled extracts namespace.sharding.enabled from properties.
-// Returns false if not set.
-func IsNamespaceShardingEnabled(kvs ...*commonpb.KeyValuePair) (bool, error) {
-	for _, kv := range kvs {
-		if kv.Key == NamespaceShardingEnabledKey {
-			switch kv.Value {
-			case "true":
-				return true, nil
-			case "false":
-				return false, nil
-			default:
-				return false, merr.WrapErrParameterInvalidMsg("invalid namespace.sharding.enabled value %q, valid values: [true,false]", kv.Value)
-			}
-		}
-	}
-	return false, nil
-}
-
-// ValidateNamespaceShardingEnabled validates namespace.sharding.enabled. Returns nil if
-// the value is valid or if namespace.sharding.enabled is not set. Also rejects
-// case-variant keys that would be silently ignored.
-func ValidateNamespaceShardingEnabled(kvs ...*commonpb.KeyValuePair) error {
-	for _, kv := range kvs {
-		if kv.Key == NamespaceShardingEnabledKey {
-			_, err := IsNamespaceShardingEnabled(kv)
-			return err
-		}
-		if strings.EqualFold(kv.Key, NamespaceShardingEnabledKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", kv.Key, NamespaceShardingEnabledKey)
-		}
-	}
-	return nil
-}
-
-// ValidateNamespaceShardingEnabledNotAltered rejects attempts to update or
-// delete namespace.sharding.enabled after collection creation.
-func ValidateNamespaceShardingEnabledNotAltered(properties []*commonpb.KeyValuePair, deleteKeys []string) error {
-	for _, property := range properties {
-		if property.GetKey() == NamespaceShardingEnabledKey {
-			return merr.WrapErrParameterInvalidMsg("cannot alter %s after collection creation", NamespaceShardingEnabledKey)
-		}
-		if strings.EqualFold(property.GetKey(), NamespaceShardingEnabledKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", property.GetKey(), NamespaceShardingEnabledKey)
-		}
-	}
-	for _, key := range deleteKeys {
-		if key == NamespaceShardingEnabledKey {
-			return merr.WrapErrParameterInvalidMsg("cannot delete %s after collection creation", NamespaceShardingEnabledKey)
-		}
-		if strings.EqualFold(key, NamespaceShardingEnabledKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, NamespaceShardingEnabledKey)
-		}
+// CheckNamespaceUnsupported rejects any request that specifies the removed namespace parameter.
+func CheckNamespaceUnsupported(namespace *string) error {
+	if namespace != nil {
+		return merr.WrapErrParameterInvalidMsg("namespace is not supported")
 	}
 	return nil
 }
@@ -857,59 +862,6 @@ func IsDisableFuncRuntimeCheck(kvs ...*commonpb.KeyValuePair) (bool, error) {
 		}
 	}
 	return false, nil
-}
-
-func GetNamespaceMode(kvs ...*commonpb.KeyValuePair) string {
-	for _, kv := range kvs {
-		if kv.GetKey() == NamespaceModeKey {
-			mode, ok := normalizeNamespaceMode(kv.GetValue())
-			if ok {
-				return mode
-			}
-			return kv.GetValue()
-		}
-	}
-	return NamespaceModePartitionKey
-}
-
-func IsNamespaceModePartitionKey(kvs ...*commonpb.KeyValuePair) bool {
-	return GetNamespaceMode(kvs...) == NamespaceModePartitionKey
-}
-
-func IsNamespaceModePartition(kvs ...*commonpb.KeyValuePair) bool {
-	return GetNamespaceMode(kvs...) == NamespaceModePartition
-}
-
-// UsesNamespacePartitionKey reports whether rows carry the namespace as a partition
-// key. In partition mode the physical partition identifies the namespace instead.
-func UsesNamespacePartitionKey(schema *schemapb.CollectionSchema) bool {
-	return schema.GetEnableNamespace() && IsNamespaceModePartitionKey(schema.GetProperties()...)
-}
-
-func ValidateNamespaceMode(kvs ...*commonpb.KeyValuePair) error {
-	for _, kv := range kvs {
-		if kv.GetKey() == NamespaceModeKey {
-			if _, ok := normalizeNamespaceMode(kv.GetValue()); !ok {
-				return merr.WrapErrParameterInvalidMsg("invalid namespace.mode value %q, valid values: [%s]", kv.GetValue(), ValidNamespaceModes)
-			}
-			return nil
-		}
-		if strings.EqualFold(kv.GetKey(), NamespaceModeKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", kv.GetKey(), NamespaceModeKey)
-		}
-	}
-	return nil
-}
-
-func normalizeNamespaceMode(mode string) (string, bool) {
-	switch mode {
-	case "", NamespaceModePartitionKey:
-		return NamespaceModePartitionKey, true
-	case NamespaceModePartition:
-		return NamespaceModePartition, true
-	default:
-		return "", false
-	}
 }
 
 const (
@@ -1156,18 +1108,6 @@ func GetCollectionTTL(kvs []*commonpb.KeyValuePair) (time.Duration, error) {
 	}
 
 	return time.Duration(value) * time.Second, nil
-}
-
-func CheckNamespace(schema *schemapb.CollectionSchema, namespace *string) error {
-	enabled := schema.GetEnableNamespace()
-	namespaceIsSet := namespace != nil
-	if enabled != namespaceIsSet {
-		if namespaceIsSet {
-			return merr.WrapErrParameterInvalidMsg("namespace data is set but namespace disabled")
-		}
-		return merr.WrapErrParameterInvalidMsg("namespace data is not set but namespace enabled")
-	}
-	return nil
 }
 
 func ConvertWKTToWKB(wktStr string) ([]byte, error) {

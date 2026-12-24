@@ -3,8 +3,10 @@ package walsummary
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -61,6 +63,38 @@ func TestQueryStreamWaitsForBoundedCoverage(t *testing.T) {
 	}
 }
 
+func TestQueryStreamParentLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		manager := NewManager(ManagerConfig{})
+		manager.InitLastAcked(10)
+		completed := NewStreamWithContext(parent, manager)
+		handler := newRecordingTransformHandler()
+		_, err := completed.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{VChannel: "v1", StartAfterTimeTick: 11, EndTimeTick: 10, Handler: handler})
+		require.ErrorIs(t, err, wal.ErrTransformLogInvalidReadOption)
+		sub, err := completed.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{VChannel: "v1", EndTimeTick: 10, Handler: handler})
+		require.NoError(t, err)
+		<-handler.done
+		require.NoError(t, sub.Close())
+
+		active := NewStreamWithContext(parent, manager)
+		waiting := newRecordingTransformHandler()
+		sub, err = active.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{VChannel: "v2", EndTimeTick: 20, Handler: waiting})
+		require.NoError(t, err)
+		synctest.Wait()
+		cancel(io.ErrUnexpectedEOF)
+		synctest.Wait()
+		require.ErrorIs(t, active.Error(), io.ErrUnexpectedEOF)
+		require.NoError(t, sub.Close())
+
+		// The completed capture detached its callback without Stream.Close.
+		require.NoError(t, completed.Error())
+		_, err = completed.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{VChannel: "v1", Handler: newRecordingTransformHandler()})
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+}
+
 func TestQueryStreamStartsAtRetainedBoundary(t *testing.T) {
 	for _, end := range []uint64{5, 10, 20} {
 		t.Run(fmt.Sprint(end), func(t *testing.T) {
@@ -99,8 +133,8 @@ func TestQueryStreamResumesAfterGC(t *testing.T) {
 	manager, store := newTestManagerWithStore(t)
 	manager.ObserveMessage(ctx, newTestDeleteMessage(t, "v1", 10, 1, 10))
 	require.NoError(t, persistSummary(ctx, manager))
-	manager.AdvanceGCTimeTick("v1", 10)
-	manager.cfg.RetentionMaxBytes = 1
+	manager.SetDataViewRetention("v1", 10)
+	manager.cfg.MaxRetentionBytes = 0
 	require.NoError(t, gcSummary(ctx, manager))
 	// Exercise the durable GC boundary, not only an in-memory notification.
 	restored := newTestManager(t, nextTermStore(store), 1<<30)
@@ -119,18 +153,19 @@ func TestQueryStreamResumesAfterGC(t *testing.T) {
 	require.Equal(t, uint64(30), nextTransformEvent(t, handler).Entry.GetTimeTick())
 	require.Equal(t, uint64(30), nextTransformEvent(t, handler).SyncUp.TimeTick)
 	require.NoError(t, stream.Close())
+	require.Nil(t, stream.reader)
 	require.ErrorIs(t, stream.Error(), context.Canceled)
 	require.Empty(t, handler.events)
 	_, err = stream.Subscribe(ctx, wal.TransformLogSubscriptionOption{VChannel: "v1", Handler: handler})
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-func TestQueryRetentionPinsMaterializedDeletes(t *testing.T) {
-	manager := NewManager(ManagerConfig{RetentionMaxBytes: 1})
+func TestDataViewRetentionPinsMaterializedDeletes(t *testing.T) {
+	manager := NewManager(ManagerConfig{MaxRetentionBytes: 0})
 	manager.manifest.Chunks = []*streamingpb.PChannelSummaryChunkIndexEntry{{Generation: 1, ObjectSize: 10, Vchannels: []*streamingpb.VChannelSummaryChunkIndex{{Vchannel: "v1", Transform: &streamingpb.VChannelSummaryTransformIndex{EndTimeTick: 20}}}}}
 	manager.gcFrontiers["v1"] = 100
-	manager.SetQueryRetention("v1", 9)
+	manager.SetDataViewRetention("v1", 9)
 	require.Empty(t, manager.computeRetention(), "materialized deletes still belong to the old growing view")
-	manager.SetQueryRetention("v1", math.MaxUint64)
+	manager.SetDataViewRetention("v1", math.MaxUint64)
 	require.Len(t, manager.computeRetention(), 1)
 }

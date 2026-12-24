@@ -33,19 +33,10 @@ CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version);
 
 void
-SegcoreSetStorageV3Enabled(const bool);
-
-void
-SegcoreSetEnableGrowingSourceFlush(const bool);
-
-void
 SegcoreSetEnableGeometryCache(const bool);
 
 void
 SegcoreSetEnableGISSplitFusion(const bool);
-
-void
-SegcoreSetScanCursorOwnsPin(const bool);
 
 void
 SegcoreSetNlist(const int64_t);
@@ -75,6 +66,21 @@ SegcoreSetIndexBuildRatio(const float);
 
 void
 SegcoreSetGrowingIndexBuildThreadRate(const float);
+
+void
+SegcoreSetEnableAsyncGrowingIndexBuild(const bool value);
+
+void
+SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(const int64_t value);
+
+void
+SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(const int64_t value);
+
+// One-shot, not hot-updatable: the async growing-index build pool is a
+// function-local static sized from this ratio when the first async build
+// runs. Calls after that first construction have no effect on pool capacity.
+void
+SegcoreSetGrowingIndexBuildPoolRatio(const float value);
 
 CStatus
 SegcoreSetDenseVectorInterminIndexRefineQuantType(const char*);
@@ -184,6 +190,20 @@ UpdateTieredStorageConfig(const int64_t loading_timeout_ms,
                           const CacheWarmupPolicy vectorFieldCacheWarmupPolicy,
                           const CacheWarmupPolicy scalarIndexCacheWarmupPolicy,
                           const CacheWarmupPolicy vectorIndexCacheWarmupPolicy);
+
+typedef bool (*CInFilterDecisionFn)(double filter_ratio,
+                                    int64_t segment_rows,
+                                    int64_t topk,
+                                    bool is_disk_index);
+
+void
+SegcoreRegisterInFilterDecisionHook(CInFilterDecisionFn fn);
+
+bool
+SegcoreEvaluateInFilterDecision(double filter_ratio,
+                                int64_t segment_rows,
+                                int64_t topk,
+                                bool is_disk_index);
 
 #ifdef __cplusplus
 }

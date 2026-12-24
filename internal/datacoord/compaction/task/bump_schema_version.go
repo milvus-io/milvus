@@ -82,16 +82,18 @@ func (t *BumpSchemaVersionTask) GetTaskProto() *datapb.CompactionTask {
 	return t.taskProto.Load().(*datapb.CompactionTask)
 }
 
-// GetTaskResource: a schema bump streams one segment through the mix
-// compaction writer, so it is priced like a mix compaction of that segment.
 func (t *BumpSchemaVersionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
-		// The bump rewrites its one segment with that segment's delete map.
-		inputSize, readerBytes, deleteMapBytes, ok := mixCompactionInputs(t.meta, t.GetTaskProto())
-		if !ok {
+		task := t.GetTaskProto()
+		if len(task.GetInputSegments()) != 1 || task.GetSchema() == nil {
 			return taskresource.Default(), false
 		}
-		return taskresource.MixCompaction(inputSize, readerBytes, deleteMapBytes), true
+		segment := t.meta.GetHealthySegment(context.TODO(), task.GetInputSegments()[0])
+		if segment == nil {
+			return taskresource.Default(), false
+		}
+		resource, _ := taskresource.BumpSchemaVersion(segment, task.GetSchema(), task.GetMaxSize())
+		return resource, true
 	})
 }
 
@@ -141,6 +143,10 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 		if segInfo == nil {
 			return nil, merr.WrapErrSegmentNotFound(segID)
 		}
+		// Bump is one-to-one. Its streaming limit excludes non-buffer charges.
+		if _, basis := taskresource.BumpSchemaVersion(segInfo, taskProto.GetSchema(), taskProto.GetMaxSize()); basis > 0 {
+			plan.ReadBasisBytes = basis
+		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			SegmentID:           segID,
 			CollectionID:        segInfo.GetCollectionID(),
@@ -151,7 +157,6 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 			Field2StatslogPaths: segInfo.GetStatslogs(),
 			Deltalogs:           segInfo.GetDeltalogs(),
 			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
 			StorageVersion:      segInfo.GetStorageVersion(),
 			Manifest:            segInfo.GetManifestPath(),
 			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
@@ -160,15 +165,16 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 		segments = append(segments, segInfo)
 	}
 
+	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
+		return nil, err
+	}
+
 	logIDRange, err := PreAllocateBinlogIDs(t.allocator, segments, taskProto.GetSchema())
 	if err != nil {
 		return nil, err
 	}
 	plan.PreAllocatedLogIDs = logIDRange
 	plan.BeginLogID = logIDRange.Begin
-	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
-		return nil, err
-	}
 	return plan, nil
 }
 

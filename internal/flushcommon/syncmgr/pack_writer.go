@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -100,7 +101,7 @@ func (bw *BulkPackWriter) writeBlob(ctx context.Context, key string, blob []byte
 		if err == nil {
 			return false, nil
 		}
-		err = storage.ToMilvusIoError(key, err)
+		err = objectstorage.ToMilvusIoError(key, err)
 		if merr.IsNonRetryableErr(err) {
 			return false, err
 		}
@@ -128,7 +129,7 @@ func (bw *BulkPackWriter) writeLog(ctx context.Context, blob *storage.Blob,
 }
 
 func (bw *BulkPackWriter) writeInserts(ctx context.Context, pack *SyncPack) (map[int64]*datapb.FieldBinlog, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return make(map[int64]*datapb.FieldBinlog), nil
 	}
 
@@ -162,7 +163,7 @@ func (bw *BulkPackWriter) writeInserts(ctx context.Context, pack *SyncPack) (map
 }
 
 func (bw *BulkPackWriter) writeStats(ctx context.Context, pack *SyncPack) (map[int64]*datapb.FieldBinlog, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		// TODO: we should not skip here, if the flush operation don't carry any insert data,
 		// the merge stats operation will be skipped, which is a bad case.
 		return make(map[int64]*datapb.FieldBinlog), nil
@@ -279,7 +280,7 @@ func (bw *BulkPackWriter) writeBM25Stasts(ctx context.Context, pack *SyncPack) (
 }
 
 func (bw *BulkPackWriter) writeDelta(ctx context.Context, pack *SyncPack) (*datapb.FieldBinlog, error) {
-	if pack.deltaData == nil || pack.deltaData.RowCount == 0 {
+	if pack.deltaBatch.Rows == 0 && (pack.deltaData == nil || pack.deltaData.RowCount == 0) {
 		return &datapb.FieldBinlog{}, nil
 	}
 
@@ -310,14 +311,21 @@ func (bw *BulkPackWriter) writeDelta(ctx context.Context, pack *SyncPack) (*data
 		return nil, err
 	}
 
-	// Use existing utility to build delete record
-	record, tsFrom, tsTo, err := storage.BuildDeleteRecord(pack.deltaData.Pks, pack.deltaData.Tss)
-	if err != nil {
-		return nil, err
+	rows, size := pack.deltaBatch.Rows, pack.deltaBatch.LogicalBytes
+	var tsFrom, tsTo uint64
+	if pack.deltaData != nil {
+		var record storage.Record
+		record, tsFrom, tsTo, err = storage.BuildDeleteRecord(pack.deltaData.Pks, pack.deltaData.Tss)
+		if err != nil {
+			return nil, err
+		}
+		defer record.Release()
+		rows, size = pack.deltaData.RowCount, pack.deltaData.Size()
+		err = writer.Write(record)
+	} else {
+		tsFrom, tsTo, err = pack.deltaBatch.WriteDeletes(writer)
 	}
-	defer record.Release()
-
-	if err = writer.Write(record); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	if err = writer.Close(); err != nil {
@@ -325,12 +333,12 @@ func (bw *BulkPackWriter) writeDelta(ctx context.Context, pack *SyncPack) (*data
 	}
 
 	deltalog := &datapb.Binlog{
-		EntriesNum:    pack.deltaData.RowCount,
+		EntriesNum:    rows,
 		TimestampFrom: tsFrom,
 		TimestampTo:   tsTo,
 		LogPath:       deltaPath,
-		LogSize:       pack.deltaData.Size() / 4,
-		MemorySize:    pack.deltaData.Size(),
+		LogSize:       size / 4,
+		MemorySize:    size,
 	}
 	bw.sizeWritten += deltalog.LogSize
 

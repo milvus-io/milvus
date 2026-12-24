@@ -14,6 +14,7 @@
 //
 
 #include "ThreadPools.h"
+#include "storage/LoadScheduling.h"
 
 #include <math.h>
 #include <atomic>
@@ -26,7 +27,7 @@
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "monitor/Monitor.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/LoadConfig.h"
 
 namespace milvus {
@@ -168,15 +169,14 @@ UpdateLoadOverheadControllers(int64_t executor_workers) {
     if (milvus::storage::LoadAsyncReadEnabled()) {
         return true;
     }
-    // All current Group bindings provide max_runtime_unit, so both policy
-    // updates should succeed. If that invariant is violated and only one
-    // update succeeds, ResizeThreadPool's ordering keeps admission
-    // fail-conservative: expansion stops before resizing, while shrinking
-    // updates the policies after resizing.
-    auto memory_updated = storage::LoadMemoryOverheadController::GetInstance()
-                              .UpdateConcurrencyLimit(executor_workers);
-    auto file_updated = storage::LoadFileOverheadController::GetInstance()
-                            .UpdateConcurrencyLimit(executor_workers);
+    // Live resizes only update the worker bound. Switching the source of
+    // the limits requires quiescent loading.
+    const auto memory_updated =
+        cachinglayer::LoadMemoryOverheadController::GetInstance()
+            .UpdateConcurrencyLimit(executor_workers);
+    const auto file_updated =
+        cachinglayer::LoadFileOverheadController::GetInstance()
+            .UpdateConcurrencyLimit(executor_workers);
     if (memory_updated != file_updated) {
         LOG_ERROR(
             "Load overhead controllers were updated partially, "
@@ -235,10 +235,13 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
     LOG_INFO("Init thread pool:{}", name)
         << " with min worker num:" << 1
         << " and max worker num:" << max_threads;
+    const auto threads =
+        std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
+    auto factory = std::make_shared<folly::NamedThreadFactory>(name);
     ExecutorPtr pool(
-        new folly::CPUThreadPoolExecutor(
-            std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1},
-            std::make_shared<folly::NamedThreadFactory>(name)),
+        priority == MIDDLE
+            ? storage::MakeLoadPriorityExecutor(threads, factory, 1).release()
+            : new folly::CPUThreadPoolExecutor(threads, factory),
         ExecutorDeleter{});
     pool->setThreadDeathTimeout(std::chrono::seconds(2));
     const auto metrics = MetricsFor(priority);
@@ -266,6 +269,25 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
     sampler->start();
     pool.get_deleter().metrics_sampler = std::move(sampler);
     return *thread_pool_map.emplace(priority, std::move(pool)).first->second;
+}
+
+folly::Executor::KeepAlive<>
+ThreadPools::GetMiddleLoadExecutor(
+    const milvus::OpContext* ctx,
+    proto::common::LoadPriority configured_priority) {
+    return storage::ResolveLoadExecutor(
+        folly::getKeepAliveToken(&GetExecutor(MIDDLE)),
+        ctx,
+        configured_priority);
+}
+
+void
+ThreadPools::SetMiddleSchedulingWeights(std::array<size_t, 3> weights) {
+    std::unique_lock lock(mutex_);
+    auto it = thread_pool_map.find(MIDDLE);
+    if (it != thread_pool_map.end()) {
+        storage::SetLoadPriorityExecutorWeights(*it->second, weights);
+    }
 }
 
 void

@@ -1,6 +1,7 @@
 package balancer
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -8,8 +9,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	qnmanager "github.com/milvus-io/milvus/internal/querynodev2/client/manager"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/internal/views/coord/nodeview"
 	"github.com/milvus-io/milvus/internal/views/coord/viewfeedback"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 )
@@ -118,7 +122,7 @@ func TestPreparationPriorityCapturesRGReplicaRateShares(t *testing.T) {
 }
 
 func TestPreparationPriorityUpViewHealthAndAutoLoad(t *testing.T) {
-	mockey.PatchConvey("health is per shard; stopping still serves; persisted AutoLoad boosts only shards without healthy Up views", t, func() {
+	mockey.PatchConvey("health is per shard; stopping still serves; AutoLoad boosts initial preparation per shard", t, func() {
 		cfg := cfgFor(10, 1, nil, nil)
 		cache := newTestCache(cfg)
 		id := qviews.ShardID{ReplicaID: 1, VChannel: "p_10v0"}
@@ -145,14 +149,14 @@ func TestPreparationPriorityUpViewHealthAndAutoLoad(t *testing.T) {
 		cfg.AutoLoad = true
 		cache.PublishLoadConfig(10, cfg, 2)
 		auto := b.preparationPriorities()
-		require.EqualValues(t, 12, auto.preparationPriority(id), "AutoLoad with no healthy Up overrides cold history")
+		require.EqualValues(t, -3, auto.preparationPriority(id), "losing a serving QN does not restore the initial AutoLoad priority")
 		cache.PublishNode(1, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
 		require.EqualValues(t, -8, b.preparationPriorities().preparationPriority(id), "AutoLoad does not boost a cold handoff")
 		cache.PublishNode(1, nil)
 		cfg = cfg.Clone() // The cache retains published configs as immutable snapshots.
 		cfg.AutoLoad = false
 		cache.PublishLoadConfig(10, cfg, 3)
-		require.EqualValues(t, 12, auto.preparationPriority(id), "captured load config remains immutable")
+		require.EqualValues(t, 12, auto.preparationPriority(other), "captured AutoLoad config still applies to a sibling that never served")
 		require.EqualValues(t, -3, b.preparationPriorities().preparationPriority(id))
 		reader.snapshot = &viewfeedback.PlanningSnapshot{}
 		require.EqualValues(t, 2, b.preparationPriorities().preparationPriority(id))
@@ -160,8 +164,123 @@ func TestPreparationPriorityUpViewHealthAndAutoLoad(t *testing.T) {
 		cfg.AutoLoad = true
 		cache.PublishLoadConfig(10, cfg, 4)
 		b = NewDefaultBalancer(cache, nil, NewDefaultBalancePolicy(), nil)
-		require.EqualValues(t, 12, b.preparationPriorities().preparationPriority(id), "AutoLoad does not require feedback")
+		require.EqualValues(t, 2, b.preparationPriorities().preparationPriority(id), "no feedback after serving")
+		require.EqualValues(t, 12, b.preparationPriorities().preparationPriority(other), "initial AutoLoad does not require feedback")
 	})
+}
+
+type priorityTestNodeSources struct {
+	onNode  func(int64, *qnmanager.NodeInfo)
+	onGroup func(string, []int64)
+}
+
+func (s *priorityTestNodeSources) RegisterQueryNodeListener(_ context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
+	s.onNode = listener
+	return func() {}, nil
+}
+
+func (s *priorityTestNodeSources) RegisterResourceGroupListener(listener func(string, []int64)) func() {
+	s.onGroup = listener
+	return func() {}
+}
+
+func TestPreparationPriorityForWorkerDeparture(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		depart   func(*priorityTestNodeSources, *nodeview.QueryNodePublisher)
+		priority int32
+	}{
+		{
+			name: "resource group removal with a live session",
+			depart: func(s *priorityTestNodeSources, _ *nodeview.QueryNodePublisher) {
+				s.onGroup("rg1", []int64{2})
+			},
+			priority: 4,
+		},
+		{
+			name: "graceful shutdown",
+			depart: func(s *priorityTestNodeSources, _ *nodeview.QueryNodePublisher) {
+				s.onNode(1, &qnmanager.NodeInfo{ServerID: 1, Stopping: true})
+				s.onGroup("rg1", []int64{2})
+			},
+			priority: 4,
+		},
+		{
+			name: "resolver detects session loss before the group update",
+			depart: func(s *priorityTestNodeSources, _ *nodeview.QueryNodePublisher) {
+				s.onNode(1, nil)
+			},
+			priority: 20,
+		},
+		{
+			name: "QueryCoord detects session loss before the resolver",
+			depart: func(s *priorityTestNodeSources, p *nodeview.QueryNodePublisher) {
+				p.PublishNodeDown(1)
+				s.onGroup("rg1", []int64{2})
+				s.onNode(1, &qnmanager.NodeInfo{ServerID: 1, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}})
+				s.onGroup("rg1", []int64{1, 2})
+			},
+			priority: 20,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := cfgFor(10, 1, []int64{1}, nil)
+			cache := newTestCache(cfg)
+			id := qviews.ShardID{ReplicaID: 1, VChannel: "p_10v0"}
+			cache.PublishDataView(10, cacheData(10, id.VChannel, 100))
+			cache.PublishShard(id, cacheStats(10000, 1, 100, coordview.SegmentStateUp, true))
+			sources := &priorityTestNodeSources{}
+			publisher, err := nodeview.NewQueryNodePublisher(t.Context(), sources, sources)
+			require.NoError(t, err)
+			t.Cleanup(publisher.Close)
+			t.Cleanup(publisher.RegisterNodeListener(cache.PublishNode))
+			sources.onGroup("rg1", []int64{1, 2})
+			sources.onNode(1, &qnmanager.NodeInfo{ServerID: 1})
+			require.Equal(t, []int64{1}, newPlanningContext(cache).CandidateNodes("rg1"))
+			sources.onNode(2, &qnmanager.NodeInfo{ServerID: 2})
+			tc.depart(sources, publisher)
+			require.Nil(t, cache.GetResourceGroup(""))
+
+			sample := &viewfeedback.Snapshot{LastAccessUnixNanos: time.Now().UnixNano(), RequestRates: viewfeedback.RequestRates{Last6Windows: 100}}
+			reader := &benchmarkFeedbackReader{snapshot: priorityFeedbackSnapshot(t, []*loadmgr.LoadConfig{cfg}, map[int64]*viewfeedback.Snapshot{1: sample})}
+			controller := NewDefaultBalancer(cache, nil, NewDefaultBalancePolicy(WithViewFeedbackReader(reader)), nil)
+			require.Equal(t, tc.priority, controller.scoringContext().preparationPriority(id))
+			plan := controller.policy.Plan(cache, []qviews.ShardID{id})
+			require.Contains(t, plan.Prepares, id)
+			view := plan.Prepares[id].Build()
+			require.Equal(t, tc.priority, view.GetMeta().GetControl().GetPreparationPriority())
+			require.Len(t, view.GetQueryNode(), 1)
+			require.EqualValues(t, 2, view.GetQueryNode()[0].GetNodeId())
+		})
+	}
+}
+
+func TestAutoLoadPriorityAfterShardManagerRemoval(t *testing.T) {
+	cfg := cfgFor(10, 1, nil, nil)
+	cfg.AutoLoad = true
+	c := newTestCache(cfg)
+	id := qviews.ShardID{ReplicaID: 1, VChannel: "p_10v0"}
+	b := NewDefaultBalancer(c, nil, NewDefaultBalancePolicy(), nil)
+	priority := func() int32 { return b.preparationPriorities().preparationPriority(id) }
+	require.EqualValues(t, 12, priority())
+	c.PublishShard(id, &coordview.ShardStats{MaybeUped: true})
+	require.EqualValues(t, 2, priority())
+	c.PublishShard(id, nil) // Remember earlier Up across manager retirement while still desired.
+	require.EqualValues(t, 2, priority())
+	c.PublishShard(id, &coordview.ShardStats{})
+	require.EqualValues(t, 2, priority())
+	c.PublishShard(id, nil)
+	c.PublishLoadConfig(10, cfg.Clone(), 2)
+	require.EqualValues(t, 2, priority())
+
+	c.PublishLoadConfig(10, cfgFor(10, 2, nil, nil), 3)
+	c.PublishLoadConfig(10, cfg.Clone(), 4)
+	require.EqualValues(t, 12, priority(), "removing the replica ends its load cycle")
+	c.PublishShard(id, &coordview.ShardStats{MaybeUped: true})
+	c.PublishShard(id, nil)
+	c.PublishLoadConfig(10, nil, 5)
+	c.PublishLoadConfig(10, cfg.Clone(), 6)
+	require.EqualValues(t, 12, priority(), "full release resets AutoLoad for a new load")
 }
 
 func TestPreparationPriorityPlanPublishesImmutableControl(t *testing.T) {

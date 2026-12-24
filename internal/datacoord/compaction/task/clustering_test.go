@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -40,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -48,11 +48,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestClusteringCompactionTaskSuite(t *testing.T) {
@@ -74,7 +72,7 @@ type ClusteringCompactionTaskSuite struct {
 func (s *ClusteringCompactionTaskSuite) SetupTest() {
 	ctx := context.Background()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(""))
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	broker := broker.NewMockBroker(s.T())
 	dm := &compactionTaskTestMetas{}
 	mt, err := meta.NewMeta(ctx, catalog, cm, metacache.NewMetaStore(catalog), broker, loadCompactionTaskTestMetas(catalog, cm, dm))
@@ -347,10 +345,13 @@ func (s *ClusteringCompactionTaskSuite) generateBasicTask(vectorClusteringKey bo
 	}
 
 	compactionTask := &datapb.CompactionTask{
-		PlanID:             1,
-		TriggerID:          19530,
-		CollectionID:       1,
-		PartitionID:        10,
+		PlanID:       1,
+		TriggerID:    19530,
+		CollectionID: 1,
+		PartitionID:  10,
+		// The catalog rejects an empty key component, as in the partition
+		// stats key {coll}/{part}/{channel}/{version}.
+		Channel:            "ch-1",
 		Type:               datapb.CompactionType_ClusteringCompaction,
 		NodeID:             1,
 		State:              datapb.CompactionTaskState_pipelining,
@@ -363,96 +364,6 @@ func (s *ClusteringCompactionTaskSuite) generateBasicTask(vectorClusteringKey bo
 	task := NewClusteringCompactionTask(compactionTask, s.mockAlloc, s.meta, s.dm.compactionTaskMeta, s.dm.indexMeta, s.dm.analyzeMeta, s.dm.partitionStatsMeta, partitionstats.NewPartitionStatsCleaner(s.meta.ChunkManager, s.meta.Catalog, s.dm.analyzeMeta, s.dm.partitionStatsMeta), s.handler, s.analyzeScheduler, index.NewTestVersionManager())
 	task.maxRetryTimes = 0
 	return task
-}
-
-// newNamespaceClusteringTask builds a clustering task whose plan would be routed to the
-// namespace compactor on the DataNode (text index is built inline for sorted-by-namespace outputs).
-func (s *ClusteringCompactionTaskSuite) newNamespaceClusteringTask(enableNamespace bool, fileResourceIDs []int64) *ClusteringCompactionTask {
-	for _, segID := range []int64{101, 102} {
-		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-			ID:            segID,
-			CollectionID:  1,
-			PartitionID:   10,
-			InsertChannel: "ch-1",
-			State:         commonpb.SegmentState_Flushed,
-			Level:         datapb.SegmentLevel_L1,
-		}})
-	}
-
-	schema := ConstructClusteringSchema("TestNamespaceClustering", 32, true, false)
-	schema.EnableNamespace = enableNamespace
-	schema.FileResourceIds = fileResourceIDs
-
-	compactionTask := &datapb.CompactionTask{
-		PlanID:        1,
-		TriggerID:     19530,
-		CollectionID:  1,
-		PartitionID:   10,
-		Type:          datapb.CompactionType_ClusteringCompaction,
-		NodeID:        1,
-		State:         datapb.CompactionTaskState_pipelining,
-		Schema:        schema,
-		InputSegments: []int64{101, 102},
-		ClusteringKeyField: &schemapb.FieldSchema{
-			FieldID:         100,
-			Name:            Int64Field,
-			IsPrimaryKey:    true,
-			DataType:        schemapb.DataType_Int64,
-			IsClusteringKey: true,
-		},
-		PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 1, End: 100},
-	}
-	return NewClusteringCompactionTask(compactionTask, s.mockAlloc, s.meta, s.dm.compactionTaskMeta, s.dm.indexMeta, s.dm.analyzeMeta, s.dm.partitionStatsMeta, partitionstats.NewPartitionStatsCleaner(s.meta.ChunkManager, s.meta.Catalog, s.dm.analyzeMeta, s.dm.partitionStatsMeta), s.handler, s.analyzeScheduler, index.NewTestVersionManager())
-}
-
-func (s *ClusteringCompactionTaskSuite) TestBuildCompactionRequest_NamespaceFileResources() {
-	expectedResources := []*internalpb.FileResourceInfo{
-		{Id: 7, Name: "dict", Path: "dict.jieba"},
-	}
-
-	mockVer := mockey.Mock((*index.VersionManagerImpl).ResolveScalarIndexVersion).Return(int32(42)).Build()
-	defer mockVer.UnPatch()
-
-	s.Run("namespace_enabled_ref_mode", func() {
-		paramtable.Get().Save(Params.CommonCfg.DNFileResourceMode.Key, "ref")
-		s.T().Cleanup(func() {
-			paramtable.Get().Reset(Params.CommonCfg.DNFileResourceMode.Key)
-		})
-		resourceBroker := broker.NewMockBroker(s.T())
-		resourceBroker.EXPECT().GetFileResources(mock.Anything, int64(7)).Return(expectedResources, nil)
-		s.meta.Broker = resourceBroker
-		task := s.newNamespaceClusteringTask(true, []int64{7})
-		plan, err := task.BuildCompactionRequest()
-		s.Require().NoError(err)
-		s.Equal(expectedResources, plan.GetFileResources())
-		s.Equal(int32(42), plan.GetCurrentScalarIndexVersion(),
-			"clustering plan must carry CurrentScalarIndexVersion for inline text index metadata")
-	})
-
-	s.Run("namespace_enabled_sync_mode_skips_file_resources", func() {
-		paramtable.Get().Save(Params.CommonCfg.DNFileResourceMode.Key, "sync")
-		s.T().Cleanup(func() {
-			paramtable.Get().Reset(Params.CommonCfg.DNFileResourceMode.Key)
-		})
-		task := s.newNamespaceClusteringTask(true, []int64{7})
-		plan, err := task.BuildCompactionRequest()
-		s.Require().NoError(err)
-		s.Empty(plan.GetFileResources())
-		s.Equal(int32(42), plan.GetCurrentScalarIndexVersion())
-	})
-
-	s.Run("namespace_disabled_skips_file_resources", func() {
-		paramtable.Get().Save(Params.CommonCfg.DNFileResourceMode.Key, "ref")
-		s.T().Cleanup(func() {
-			paramtable.Get().Reset(Params.CommonCfg.DNFileResourceMode.Key)
-		})
-		task := s.newNamespaceClusteringTask(false, []int64{7})
-		plan, err := task.BuildCompactionRequest()
-		s.Require().NoError(err)
-		s.Empty(plan.GetFileResources(),
-			"non-namespace clustering does not build text index inline, so no FileResources are fetched")
-		s.Equal(int32(42), plan.GetCurrentScalarIndexVersion())
-	})
 }
 
 func (s *ClusteringCompactionTaskSuite) TestProcessRetryLogic() {
@@ -995,7 +906,7 @@ func (s *ClusteringCompactionTaskSuite) TestProcessStatsState() {
 		cli, err := chunkManagerFactory.NewPersistentStorageChunkManager(context.Background())
 		s.NoError(err)
 		partitionStatsFile := path.Join(cli.RootPath(), common.PartitionStatsPath,
-			metautil.JoinIDPath(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID()), task.plan.GetChannel(),
+			metautil.JoinIDPath(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID()), task.GetTaskProto().GetChannel(),
 			strconv.FormatInt(task.GetTaskProto().GetPlanID(), 10))
 
 		defer func() {
@@ -1041,7 +952,7 @@ func (s *ClusteringCompactionTaskSuite) TestProcessStatsState() {
 		cli, err := chunkManagerFactory.NewPersistentStorageChunkManager(context.Background())
 		s.NoError(err)
 		partitionStatsFile := path.Join(cli.RootPath(), common.PartitionStatsPath,
-			metautil.JoinIDPath(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID()), task.plan.GetChannel(),
+			metautil.JoinIDPath(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID()), task.GetTaskProto().GetChannel(),
 			strconv.FormatInt(task.GetTaskProto().GetPlanID(), 10))
 
 		defer func() {
@@ -1119,16 +1030,15 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		// the second succeeds. No DropCompaction may be issued in this branch --
 		// the worker keeps the failed entry until doCompact drops it.
 		realCatalog := s.dm.compactionTaskMeta.catalog
-		failing := catalogmocks.NewDataCoordCatalog(s.T())
+		failing := catalogmocks.NewGenericCatalog(s.T())
 		calls := 0
-		failing.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).RunAndReturn(
-			func(ctx context.Context, t *datapb.CompactionTask) error {
-				calls++
-				if calls == 1 {
-					return merr.WrapErrIoFailed("etcd", errors.New("transient unavailability"))
-				}
-				return realCatalog.SaveCompactionTask(ctx, t)
-			})
+		failing.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.CompactionTaskType)).RunAndReturn(catalogmocks.OnSaved(func(ctx context.Context, t *datapb.CompactionTask) error {
+			calls++
+			if calls == 1 {
+				return merr.WrapErrIoFailed("etcd", errors.New("transient unavailability"))
+			}
+			return realCatalog.Update(ctx, metastore.SaveCompactionTask(t))
+		}))
 		s.dm.compactionTaskMeta.catalog = failing
 		defer func() { s.dm.compactionTaskMeta.catalog = realCatalog }()
 
@@ -1315,4 +1225,36 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		cluster.EXPECT().CreateCompaction(int64(9), mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		s.NoError(task.doCompact(9, cluster, task.GetTaskResource()))
 	})
+}
+
+func (s *ClusteringCompactionTaskSuite) TestProcessIndexingWaitsForJSONCastSchema() {
+	setSegmentChangeTestParam(s.T(), &Params.DataCoordCfg.SegmentChangeEnabled, "false")
+	for _, fieldType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_JSON} {
+		s.Run(fieldType.String(), func() {
+			task := s.generateBasicTask(false)
+			s.Require().NoError(task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_indexing)))
+			s.Require().NoError(s.dm.indexMeta.CreateIndex(context.Background(), &model.Index{
+				CollectionID: 1, FieldID: 3, IndexID: 3, IndexName: "candidate",
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "INVERTED"},
+					{Key: common.JSONCastTypeKey, Value: "JSON"},
+				},
+			}))
+			var schema *schemapb.CollectionSchema
+			s.dm.indexMeta.SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema { return schema })
+			s.False(task.Process(), "missing schema must not complete clustering")
+			s.Equal(datapb.CompactionTaskState_indexing, task.GetTaskProto().GetState())
+			schema = &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 3, DataType: fieldType}}}
+			if fieldType == schemapb.DataType_Int64 {
+				s.False(task.Process(), "ordinary scalar index still needs a completed build")
+				for _, segmentID := range task.GetTaskProto().GetResultSegments() {
+					s.dm.indexMeta.UpdateSegmentIndex(&model.SegmentIndex{
+						CollectionID: 1, SegmentID: segmentID, IndexID: 3, IndexState: commonpb.IndexState_Finished,
+					})
+				}
+			}
+			s.True(task.Process())
+			s.Equal(datapb.CompactionTaskState_completed, task.GetTaskProto().GetState())
+		})
+	}
 }

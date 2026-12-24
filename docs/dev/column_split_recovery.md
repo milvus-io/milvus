@@ -9,6 +9,11 @@
 | master | `7648dd9b1f` | `fix/column-split-recovery-master` |
 | 3.0 | `ae6fb0128a` | `fix/column-split-recovery-3.0` |
 
+本文保留上述基线的故障分析和验证记录。master 已在
+[#55109](https://github.com/milvus-io/milvus/pull/55109) 中移除 QueryNode
+growing-source flush；下文涉及该路径的内容仅描述历史基线，不代表当前
+master 仍支持该路径，也不表示 3.0 已同步移除。
+
 V3 在 etcd 中省略 FieldBinlog 数组及其独立 KV，但仍持久化完整
 `SegmentInfo.Stats` 和精确版本的 `ManifestPath`。因此，Coord 重启不会
 丢失 Stats 中原有的逻辑 GroupID、字段集合；恢复代码未消费这些信息，
@@ -77,8 +82,11 @@ WALFlusher
   -> Broker.GetSegmentInfo(IncludeUnHealthy=true)
   -> initMetaCache
   -> metacache.NewSegmentInfo
-  -> SyncTask / GrowingSourceSyncTask
+  -> SyncTask
 ```
+
+上述 3.0 历史基线还包含 `GrowingSourceSyncTask`，同样消费 MetaCache
+中的分组布局；当前 master 已移除该任务。
 
 原 NewSegmentInfo 只从 Binlogs 重建 currentSplit。V3 Coord 重载后，
 Binlogs 可以为空，但 Stats.LoadResource.ColumnGroups 仍可用。
@@ -241,11 +249,15 @@ ErrLoonTransient，BulkPackWriterV3 的 classifyLoonErr 继续允许重试。
 classifyLoonErr 注释中的“bounded retry”当作线上有界重试的证据。
 已生成的 4 组文件不会因重复提交自动变成 3 组。
 
-3.0 全仓实际 SplitColumns 调用也已核对：SyncTask 与 GrowingSourceSyncTask
-共用 resolveColumnGroups；其余 PackedRecordWriter / ManifestRecordWriter /
+在上述 3.0 历史基线中，全仓实际 SplitColumns 调用已核对：SyncTask 与
+GrowingSourceSyncTask 共用 resolveColumnGroups；其余 PackedRecordWriter / ManifestRecordWriter /
 TextManifestRecordWriter 仅在传入布局为空时首次计算。修复恢复入口提供原布局，
 并从 manifest 补全 Format，让恢复后的两条 sync 路径不再丢失原分组。
 本次回归没有覆盖 QueryNode growing-source 的真实 RPC，也没有调整 FFI 分类。
+
+当前 master 的 `resolveColumnGroups` 仅由 `SyncTask` 调用，继续复用恢复的
+`currentSplit`。StreamingNode 的 `pack_writer.go` 也优先复用已有分组；
+移除 QueryNode growing-source flush 不改变保留原有列分组的要求。
 
 ### 本次执行结果与边界
 

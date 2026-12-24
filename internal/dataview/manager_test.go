@@ -18,6 +18,7 @@ package dataview
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -26,7 +27,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type fakeDataViewCatalog struct {
@@ -114,6 +117,75 @@ func (c *fakeDataViewCatalog) DropDataViews(_ context.Context, collectionID int6
 	return nil
 }
 
+// dataViewWriter is the typed write surface a test catalog overrides.
+type dataViewWriter interface {
+	SaveDataView(ctx context.Context, view *viewpb.DataViewOfCollection) error
+	DropDataView(ctx context.Context, collectionID int64, version *viewpb.DataVersion) error
+	DropDataViews(ctx context.Context, collectionID int64) error
+}
+
+// applyDataViewActions applies the DataView saves and drops of actions
+// through w, as the generic catalog does.
+func applyDataViewActions(ctx context.Context, w dataViewWriter, actions []metastore.UpdateAction) error {
+	for _, action := range actions {
+		var err error
+		switch entry := action.Entry.(type) {
+		case *viewpb.DataViewOfCollection:
+			if action.Type == metastore.ActionDelete {
+				err = w.DropDataView(ctx, entry.GetCollectionId(), entry.GetDataVersion())
+			} else {
+				err = w.SaveDataView(ctx, entry)
+			}
+		case metastore.Subtree:
+			collectionID, perr := strconv.ParseInt(entry.Coordinate[0], 10, 64)
+			if perr != nil {
+				return perr
+			}
+			err = w.DropDataViews(ctx, collectionID)
+		default:
+			return errors.Newf("fake DataView catalog cannot apply %T", action.Entry)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Update applies the DataView saves and drops of actions, as the generic
+// catalog does.
+func (c *fakeDataViewCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return applyDataViewActions(ctx, c, actions)
+}
+
+func (c *fakeDataViewCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return c.Update(ctx, actions...)
+}
+
+func (c *fakeDataViewCatalog) Get(context.Context, *metastore.ModelType, []string) (any, metastore.Revision, error) {
+	return nil, 0, merr.WrapErrIoKeyNotFound("fake DataView catalog")
+}
+
+// List lists the DataViews.
+func (c *fakeDataViewCatalog) List(ctx context.Context, t *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	if t != metastore.DataViewType {
+		return metastore.ListResult{}, errors.Newf("fake DataView catalog cannot list %s", t.Root)
+	}
+	views, err := c.ListAllDataViews(ctx)
+	if err != nil {
+		return metastore.ListResult{}, err
+	}
+	var res metastore.ListResult
+	for _, view := range views {
+		res.Values = append(res.Values, view)
+	}
+	return res, nil
+}
+
+func (c *fakeDataViewCatalog) Watch(context.Context, *metastore.ModelType, []string, metastore.WatchOptions, func(metastore.EventBatch) error) error {
+	return merr.ErrServiceUnimplemented
+}
+
 func newTestManager() (*dataViewManager, *fakeDataViewCatalog) {
 	catalog := &fakeDataViewCatalog{}
 	return NewManager(catalog, nil).(*dataViewManager), catalog
@@ -157,7 +229,7 @@ func flushAndCommit(t *testing.T, manager Manager, event FlushDataViewEvent) *vi
 	require.NotNil(t, commit)
 	require.NotNil(t, abort)
 	if mgr, ok := manager.(*dataViewManager); ok {
-		require.NoError(t, mgr.catalog.SaveDataView(context.Background(), view))
+		require.NoError(t, mgr.catalog.Update(context.Background(), metastore.SaveDataView(view)))
 	}
 	commit()
 	return view.GetDataVersion()
@@ -225,6 +297,7 @@ func TestManagerBootstrapCollection(t *testing.T) {
 	require.NoError(t, err)
 	defer ref.Deref()
 	view := ref.DataView()
+	requireVersion(t, view.GetMinimumHandoffDataVersion(), 1, 0)
 	require.Len(t, view.GetShards(), 2)
 	require.Equal(t, []int64{10, 20}, view.GetShards()[0].GetPartitions()[0].GetSegmentIds())
 	require.Equal(t, int64(100), view.GetShards()[0].GetPartitions()[0].GetPartitionId())
@@ -1542,4 +1615,49 @@ func TestManagerFlushStatsCarryBaseSegments(t *testing.T) {
 	// The DataView itself contains both segments.
 	ids := ref.DataView().GetShards()[0].GetPartitions()[0].GetSegmentIds()
 	require.ElementsMatch(t, []int64{10, 20}, ids)
+}
+
+func TestShardPublicationVersionsSurviveReplayAndRecovery(t *testing.T) {
+	ctx := t.Context()
+	m, catalog := newTestManager()
+	_, err := m.OnCreateCollection(ctx, CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"a", "b"}})
+	require.NoError(t, err)
+	a, b := segment(101, "a", 1), segment(102, "b", 1)
+	flush := func(s LoadableSegment) *viewpb.DataViewOfCollection {
+		v, commit, _, err := m.PrepareFlush(ctx, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{s}})
+		require.NoError(t, err)
+		require.NoError(t, catalog.SaveDataView(ctx, v))
+		commit()
+		return v
+	}
+	check := func(v *viewpb.DataViewOfCollection, wantA, wantB int64) {
+		require.Len(t, v.Shards, 2)
+		require.Equal(t, wantA, v.Shards[0].RequiredStreamingVersion)
+		require.Equal(t, wantB, v.Shards[1].RequiredStreamingVersion)
+	}
+	first := flush(a)
+	check(first, 2, 0)
+	second := flush(b)
+	check(second, 2, 3)
+	check(flush(a), 2, 3)
+	check(first, 2, 0)
+	// Refreshing an existing segment can advance the collection version.
+	// Neither the manifest change nor a rejected replay is a new first seal.
+	a.ManifestVersion = 7
+	a.TransformStartAfterTimetick = 25
+	refresh := flush(a)
+	require.Greater(t, refresh.DataVersion.StreamingVersion, second.DataVersion.StreamingVersion)
+	check(refresh, 2, 3)
+	a.TransformStartAfterTimetick--
+	_, _, _, err = m.PrepareFlush(ctx, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{a}})
+	require.Error(t, err)
+	_, err = m.RecomputeNow(ctx, 1, projectSegments(b))
+	require.NoError(t, err)
+	recovered, err := RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+	require.NoError(t, err)
+	ref, err := recovered.Latest(ctx, 1)
+	require.NoError(t, err)
+	defer ref.Deref()
+	check(ref.DataView(), 2, 3)
+	require.Positive(t, ref.Version().CompactVersion)
 }

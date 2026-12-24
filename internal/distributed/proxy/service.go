@@ -50,7 +50,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	mix "github.com/milvus-io/milvus/internal/distributed/mixcoord/client"
 	"github.com/milvus-io/milvus/internal/distributed/proxy/httpserver"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/distributed/proxy/httpserver/httpcompress"
 	"github.com/milvus-io/milvus/internal/distributed/utils"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	mhttp "github.com/milvus-io/milvus/internal/http"
@@ -69,7 +69,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
 	"github.com/milvus-io/milvus/pkg/v3/util"
-	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -106,6 +105,7 @@ type Server struct {
 	grpcInternalServer *grpc.Server
 	grpcExternalServer *grpc.Server
 	listenerManager    *listenerManager
+	executeDQLExecute  proxy.ExecuteDQLExecute
 
 	serverID atomic.Int64
 
@@ -267,16 +267,20 @@ func (s *Server) startHTTPServer(errChan chan error) {
 	if proxy.Params.CommonCfg.AuthorizationEnabled.GetAsBool() {
 		ginHandler.Use(authenticate)
 	}
+	decodeRequestBody := httpcompress.RequestBodyMiddleware(httpserver.AbortHTTPResponse)
 	if proxy.Params.HTTPCfg.EnableV1.GetAsBool() {
-		app := ginHandler.Group("/v1")
+		app := ginHandler.Group("/v1", decodeRequestBody)
 		httpserver.NewHandlersV1(s.proxy).RegisterRoutesToV1(app)
 	}
 	appV2 := ginHandler.Group("/v2/vectordb")
-	httpserver.NewHandlersV2(s.proxy).RegisterRoutesToV2(appV2)
+	httpserver.NewHandlersV2(s.proxy).RegisterRoutesToV2(appV2, decodeRequestBody)
 	http2Server := &http2.Server{}
 	Params := &proxy.Params.HTTPCfg
 	s.httpServer = &http.Server{
-		Handler:           h2c.NewHandler(s.httpHandler(httpserver.DQLStreamingHTTPHandler(ginHandler)), http2Server),
+		// Response compression wraps only the RESTful chain: httpHandler
+		// dispatches gRPC before it, and the DQL abort panic must pass through
+		// it unfinished.
+		Handler:           h2c.NewHandler(s.httpHandler(httpcompress.Handler(httpserver.DQLStreamingHTTPHandler(ginHandler))), http2Server),
 		ReadHeaderTimeout: Params.ReadHeaderTimeout.GetAsDurationByParse(),
 		ReadTimeout:       Params.ReadTimeout.GetAsDurationByParse(),
 		WriteTimeout:      Params.WriteTimeout.GetAsDurationByParse(),
@@ -355,20 +359,9 @@ func (s *Server) startExternalGrpc(errChan chan error) {
 	var unaryServerOption grpc.ServerOption
 	var streamServerOption grpc.ServerOption
 	if enableCustomInterceptor {
-		unaryServerOption = grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(
-			streaming.ForwardLegacyProxyUnaryServerInterceptor(),
-			proxy.DatabaseInterceptor(),
-			UnaryRequestStatsInterceptor,
-			accesslog.UnaryAccessLogInterceptor,
-			proxy.GrpcAuthInterceptor(proxy.AuthenticationInterceptorWithMetaCache(getMetaCache)),
-			proxy.UnaryServerInterceptor(proxy.PrivilegeInterceptorWithMetaCache(getMetaCache)),
-			proxy.UnaryServerHookInterceptor(),
-			mlog.UnaryServerInterceptor(typeutil.ProxyRole),
-			proxy.RateLimitInterceptorWithMetaCache(getMetaCache, limiter),
-			accesslog.UnaryUpdateAccessInfoInterceptor,
-			proxy.TraceLogInterceptor,
-			connection.KeepActiveInterceptor,
-		))
+		interceptor, execute := newExternalUnaryInterceptor(s.proxy, getMetaCache, limiter)
+		s.executeDQLExecute = execute
+		unaryServerOption = grpc.UnaryInterceptor(interceptor)
 		// Streaming RPCs (e.g. CreateReplicateStream, DumpMessages) bypass the
 		// unary chain, so they must be authenticated and authorized through a
 		// dedicated stream interceptor chain. Without this the external server
@@ -392,6 +385,7 @@ func (s *Server) startExternalGrpc(errChan chan error) {
 		grpc.StatsHandler(metrics.NewGRPCSizeStatsHandler().
 			// both inbound and outbound
 			WithTargetMethods(
+				milvuspb.MilvusService_ExecuteDQL_FullMethodName,
 				milvuspb.MilvusService_Search_FullMethodName,
 				milvuspb.MilvusService_HybridSearch_FullMethodName,
 				milvuspb.MilvusService_Query_FullMethodName,
@@ -464,6 +458,55 @@ func (s *Server) startExternalGrpc(errChan chan error) {
 		return
 	}
 	mlog.Info(context.TODO(), "Proxy external grpc server exited")
+}
+
+func newExternalUnaryInterceptor(component types.ProxyComponent, getMetaCache func() proxy.Cache, limiter types.Limiter) (grpc.UnaryServerInterceptor, proxy.ExecuteDQLExecute) {
+	authenticate := proxy.GrpcAuthInterceptor(proxy.AuthenticationInterceptorWithMetaCache(getMetaCache))
+	authorize := proxy.UnaryServerInterceptor(proxy.PrivilegeInterceptorWithMetaCache(getMetaCache))
+	hook := proxy.UnaryServerHookInterceptor()
+	logFields := mlog.UnaryServerInterceptor(typeutil.ProxyRole)
+	rateLimit := proxy.RateLimitInterceptorWithMetaCache(getMetaCache, limiter)
+	ordinary := grpc_middleware.ChainUnaryServer(
+		proxy.DatabaseInterceptor(),
+		UnaryRequestStatsInterceptor,
+		accesslog.UnaryAccessLogInterceptor,
+		authenticate,
+		authorize,
+		hook,
+		logFields,
+		rateLimit,
+		accesslog.UnaryUpdateAccessInfoInterceptor,
+		proxy.TraceLogInterceptor,
+		connection.KeepActiveInterceptor,
+	)
+	// Authenticate the caller once. Each search uses its own authorization,
+	// quota, hook and access-log state.
+	batch := grpc_middleware.ChainUnaryServer(
+		UnaryRequestStatsInterceptor,
+		accesslog.UnaryAccessLogInterceptor,
+		authenticate,
+		logFields,
+		accesslog.UnaryUpdateAccessInfoInterceptor,
+		connection.KeepActiveInterceptor,
+	)
+	search := grpc_middleware.ChainUnaryServer(
+		unaryRequestStatsWithoutLatencyInterceptor,
+		accesslog.UnaryAccessLogInterceptor,
+		authorize,
+		hook,
+		recoverExecuteDQLSearchInterceptor,
+		proxy.ExecuteDQLRateLimitInterceptor(getMetaCache, limiter),
+		accesslog.UnaryUpdateAccessInfoInterceptor,
+		proxy.TraceLogInterceptor,
+	)
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if info.FullMethod == milvuspb.MilvusService_ExecuteDQL_FullMethodName {
+			metrics.GetStats(ctx).SetNodeID(paramtable.GetNodeID()).SetInboundLabel("ExecuteDQL")
+			ctx = context.WithValue(ctx, executeDQLReceivedAtKey{}, time.Now())
+			return batch(ctx, req, info, handler)
+		}
+		return ordinary(ctx, req, info, handler)
+	}, newExecuteDQLExecutor(component, search)
 }
 
 // newStreamInterceptorOption builds the security-critical stream interceptor
@@ -582,18 +625,7 @@ func (s *Server) init() error {
 	serviceName := fmt.Sprintf("Proxy ip: %s, port: %d", Params.IP, Params.Port.GetAsInt())
 	mlog.Info(context.TODO(), "init Proxy's tracer done", mlog.String("service name", serviceName))
 
-	etcdCli, err := etcd.CreateEtcdClient(
-		etcdConfig.UseEmbedEtcd.GetAsBool(),
-		etcdConfig.EtcdEnableAuth.GetAsBool(),
-		etcdConfig.EtcdAuthUserName.GetValue(),
-		etcdConfig.EtcdAuthPassword.GetValue(),
-		etcdConfig.EtcdUseSSL.GetAsBool(),
-		etcdConfig.Endpoints.GetAsStrings(),
-		etcdConfig.EtcdTLSCert.GetValue(),
-		etcdConfig.EtcdTLSKey.GetValue(),
-		etcdConfig.EtcdTLSCACert.GetValue(),
-		etcdConfig.EtcdTLSMinVersion.GetValue(),
-		etcdConfig.ClientOptions()...)
+	etcdCli, err := etcdConfig.NewClientAtStartup(s.ctx)
 	if err != nil {
 		mlog.Debug(context.TODO(), "Proxy connect to etcd failed", mlog.Err(err))
 		return err
@@ -985,10 +1017,6 @@ func (s *Server) Flush(ctx context.Context, request *milvuspb.FlushRequest) (*mi
 
 func (s *Server) Query(ctx context.Context, request *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
 	return s.proxy.Query(ctx, request)
-}
-
-func (s *Server) CalcDistance(ctx context.Context, request *milvuspb.CalcDistanceRequest) (*milvuspb.CalcDistanceResults, error) {
-	return s.proxy.CalcDistance(ctx, request)
 }
 
 func (s *Server) FlushAll(ctx context.Context, request *milvuspb.FlushAllRequest) (*milvuspb.FlushAllResponse, error) {

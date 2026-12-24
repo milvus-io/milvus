@@ -24,15 +24,16 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/encoding/protojson"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
-	snapshotio "github.com/milvus-io/milvus/internal/snapshotio"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -46,6 +47,8 @@ const (
 
 // SnapshotData is the in-memory form of a stored snapshot.
 type SnapshotData struct {
+	originalLocation string
+
 	SnapshotInfo *datapb.SnapshotInfo
 	Collection   *datapb.CollectionDescription
 	Segments     []*datapb.SegmentDescription
@@ -53,21 +56,55 @@ type SnapshotData struct {
 
 	MetadataPath  string
 	ManifestPaths []string
-	SegmentIDs    []int64
-	BuildIDs      []int64
-	Layout        datapb.SnapshotLayout
+	// SegmentManifestPaths identifies the Avro object for each Avro-backed segment.
+	SegmentManifestPaths map[int64]string
+	// Top-level entries retained for validation when reading segment ranges.
+	StorageManifests []*datapb.StorageV2SegmentManifest
+	SegmentIDs       []int64
+	BuildIDs         []int64
+	Layout           datapb.SnapshotLayout
+	// IndexFilesFromManifest marks an inventory whose file paths are resolved on demand.
+	IndexFilesFromManifest bool
+	// Retain the recorded Avro version for metadata-only preflight fingerprints.
+	ManifestFormatVersion int32
+	// ResolvedManifestStats caches inline text/JSON stats extracted during the
+	// index-resolution manifest read so restore avoids reading the same manifest twice.
+	ResolvedManifestStats map[int64]packed.ManifestSnapshotMeta
+}
+
+// InlineV3Segments indexes the existing inline metadata for repeated segment lookups.
+func (s *SnapshotData) InlineV3Segments() map[int64]*datapb.SnapshotSegmentMeta {
+	if s == nil {
+		return nil
+	}
+	return snapshotio.InlineV3Segments(s.StorageManifests)
 }
 
 // SnapshotWriter writes snapshot metadata and segment manifests.
 type SnapshotWriter struct {
-	chunkManager milvusstorage.ChunkManager
+	chunkManager     milvusstorage.ChunkManager
+	inlineV3Metadata func() bool
 }
 
-// NewSnapshotWriter creates a snapshot writer.
-func NewSnapshotWriter(cm milvusstorage.ChunkManager) *SnapshotWriter {
-	return &SnapshotWriter{
-		chunkManager: cm,
+type SnapshotWriterOption func(*SnapshotWriter)
+
+// WithInlineV3Metadata enables the V6 inline extension for eligible segments.
+func WithInlineV3Metadata(enabled bool) SnapshotWriterOption {
+	return WithInlineV3MetadataProvider(func() bool { return enabled })
+}
+
+// WithInlineV3MetadataProvider evaluates the current write policy once per snapshot.
+func WithInlineV3MetadataProvider(enabled func() bool) SnapshotWriterOption {
+	return func(w *SnapshotWriter) { w.inlineV3Metadata = enabled }
+}
+
+// NewSnapshotWriter creates a snapshot writer. By default every segment uses Avro.
+func NewSnapshotWriter(cm milvusstorage.ChunkManager, opts ...SnapshotWriterOption) *SnapshotWriter {
+	w := &SnapshotWriter{chunkManager: cm}
+	for _, opt := range opts {
+		opt(w)
 	}
+	return w
 }
 
 // GetSnapshotPaths returns the manifest directory and metadata path for a snapshot.
@@ -129,47 +166,41 @@ func (w *SnapshotWriter) SaveToRootWithSize(
 	return metadataPath, manifestBytes + int64(len(metadataData)), nil
 }
 
-// PrepareToRootWithStaging writes final segment manifests and a private,
-// verified metadata object. The returned byte count describes the final bundle
-// and does not include the temporary staging object as an additional file.
-func (w *SnapshotWriter) PrepareToRootWithStaging(
-	ctx context.Context,
-	snapshot *SnapshotData,
-	rootPath string,
-	layout datapb.SnapshotLayout,
-	stagingMetadataPath string,
-) (string, int64, error) {
-	if strings.TrimSpace(stagingMetadataPath) == "" {
-		return "", 0, merr.WrapErrServiceInternalMsg("staging metadata path cannot be empty")
-	}
-	metadataPath, metadataData, manifestBytes, err := w.writeManifestsAndMarshalMetadata(
-		ctx,
-		snapshot,
-		rootPath,
-		layout,
-	)
+// PrepareMetadataWithStaging verifies and stages metadata after worker outputs exist.
+func (w *SnapshotWriter) PrepareMetadataWithStaging(ctx context.Context, metadata *datapb.SnapshotMetadata, metadataURI, stagingMetadataPath string) error {
+	data, err := marshalSnapshotMetadataMessage(metadata)
 	if err != nil {
-		return "", 0, err
+		return err
 	}
+	if err := validateStagedSnapshotMetadata(data, metadataURI); err != nil {
+		return err
+	}
+	return w.prepareMetadataWithStaging(ctx, NormalizeSnapshotObjectPath(metadataURI), data, stagingMetadataPath)
+}
+
+func (w *SnapshotWriter) prepareMetadataWithStaging(ctx context.Context, metadataPath string, metadataData []byte, stagingMetadataPath string) error {
 	stagingMetadataPath = NormalizeSnapshotObjectPath(stagingMetadataPath)
+	if strings.TrimSpace(stagingMetadataPath) == "" {
+		return merr.WrapErrServiceInternalMsg("staging metadata path cannot be empty")
+	}
 	if stagingMetadataPath == metadataPath {
-		return "", 0, merr.WrapErrServiceInternalMsg("staging metadata path must differ from final metadata path")
+		return merr.WrapErrServiceInternalMsg("staging metadata path must differ from final metadata path")
 	}
 	if err := ctx.Err(); err != nil {
-		return "", 0, err
+		return err
 	}
 	if err := w.chunkManager.Write(ctx, stagingMetadataPath, metadataData); err != nil {
-		return "", 0, merr.Wrap(err, "failed to write staged snapshot metadata object")
+		return merr.Wrap(err, "failed to write staged snapshot metadata object")
 	}
 	stagedData, err := w.chunkManager.Read(ctx, stagingMetadataPath)
 	if err != nil {
-		return "", 0, merr.Wrap(err, "failed to verify staged snapshot metadata object")
+		return merr.Wrap(err, "failed to verify staged snapshot metadata object")
 	}
 	if !bytes.Equal(stagedData, metadataData) {
-		return "", 0, merr.WrapErrDataIntegrityMsg("staged snapshot metadata differs from prepared metadata")
+		return merr.WrapErrDataIntegrityMsg("staged snapshot metadata differs from prepared metadata")
 	}
 
-	return metadataPath, manifestBytes + int64(len(metadataData)), nil
+	return nil
 }
 
 // CommitStagedMetadata publishes the prepared metadata idempotently. A write
@@ -256,9 +287,28 @@ func (w *SnapshotWriter) writeManifestsAndMarshalMetadata(
 	snapshot.Layout = layout
 	manifestDir, metadataPath := GetSnapshotPaths(rootPath, collectionID, snapshotID)
 
-	manifestPaths := make([]string, 0, len(snapshot.Segments))
+	inline := w.inlineV3Metadata != nil && w.inlineV3Metadata()
+	var channelIndexes map[string]int32
+	if inline {
+		channels := snapshot.Collection.GetVirtualChannelNames()
+		channelIndexes = make(map[string]int32, len(channels))
+		for i, channel := range channels {
+			channelIndexes[channel] = int32(i)
+		}
+	}
+
+	var manifestPaths []string
+	var storagev2Manifests []*datapb.StorageV2SegmentManifest
 	var totalBytes int64
 	for _, segment := range snapshot.Segments {
+		if segment.GetManifestPath() != "" {
+			mapping := &datapb.StorageV2SegmentManifest{SegmentId: segment.GetSegmentId(), Manifest: segment.GetManifestPath()}
+			storagev2Manifests = append(storagev2Manifests, mapping)
+			if inline && snapshotio.CanInlineV3Segment(segment) {
+				mapping.SegmentMeta = snapshotio.InlineV3SegmentMeta(segment, channelIndexes)
+				continue
+			}
+		}
 		manifestPath := GetSegmentManifestPath(manifestDir, segment.GetSegmentId())
 		manifestBytes, err := w.writeSegmentManifest(ctx, manifestPath, segment)
 		if err != nil {
@@ -269,18 +319,8 @@ func (w *SnapshotWriter) writeManifestsAndMarshalMetadata(
 	}
 
 	mlog.Info(ctx, "Successfully wrote segment manifest files",
-		mlog.Int("numSegments", len(snapshot.Segments)),
+		mlog.Int("numManifests", len(manifestPaths)),
 		mlog.String("manifestDir", manifestDir))
-
-	storagev2Manifests := make([]*datapb.StorageV2SegmentManifest, 0)
-	for _, segment := range snapshot.Segments {
-		if segment.GetManifestPath() != "" {
-			storagev2Manifests = append(storagev2Manifests, &datapb.StorageV2SegmentManifest{
-				SegmentId: segment.GetSegmentId(),
-				Manifest:  segment.GetManifestPath(),
-			})
-		}
-	}
 
 	metadataData, err := marshalSnapshotMetadata(snapshot, manifestPaths, storagev2Manifests)
 	if err != nil {
@@ -301,52 +341,30 @@ func (w *SnapshotWriter) writeSegmentManifest(ctx context.Context, manifestPath 
 }
 
 func marshalSnapshotMetadata(snapshot *SnapshotData, manifestPaths []string, storagev2Manifests []*datapb.StorageV2SegmentManifest) ([]byte, error) {
+	info := proto.Clone(snapshot.SnapshotInfo).(*datapb.SnapshotInfo)
+	clearSnapshotCatalogFields(info)
 	metadata := &datapb.SnapshotMetadata{
-		FormatVersion:         int32(SnapshotFormatVersion),
-		SnapshotInfo:          snapshot.SnapshotInfo,
-		Collection:            snapshot.Collection,
-		Indexes:               snapshot.Indexes,
-		ManifestList:          manifestPaths,
-		Storagev2ManifestList: storagev2Manifests,
-		SegmentIds:            snapshot.SegmentIDs,
-		BuildIds:              snapshot.BuildIDs,
-		Layout:                snapshot.Layout,
+		FormatVersion:          int32(SnapshotFormatVersion),
+		SnapshotInfo:           info,
+		Collection:             snapshot.Collection,
+		Indexes:                snapshot.Indexes,
+		ManifestList:           manifestPaths,
+		Storagev2ManifestList:  storagev2Manifests,
+		SegmentIds:             snapshot.SegmentIDs,
+		BuildIds:               snapshot.BuildIDs,
+		Layout:                 snapshot.Layout,
+		IndexFilesFromManifest: snapshot.IndexFilesFromManifest,
 	}
 
-	opts := protojson.MarshalOptions{
-		Multiline:       true,
-		Indent:          "  ",
-		UseProtoNames:   true,
-		EmitUnpopulated: false,
-	}
-	jsonData, err := opts.Marshal(metadata)
-	if err != nil {
-		return nil, merr.WrapErrServiceInternalErr(err, "failed to marshal metadata to JSON")
-	}
-	return jsonData, nil
+	return marshalSnapshotMetadataMessage(metadata)
+}
+
+func marshalSnapshotMetadataMessage(metadata *datapb.SnapshotMetadata) ([]byte, error) {
+	return snapshotio.MarshalSnapshotMetadata(metadata)
 }
 
 func validateStagedSnapshotMetadata(data []byte, metadataURI string) error {
-	metadata, err := snapshotio.ParseSnapshotMetadata(data)
-	if err != nil {
-		return merr.WrapErrDataIntegrity(err, "invalid staged snapshot metadata")
-	}
-	if metadata.GetSnapshotInfo() == nil {
-		return merr.WrapErrDataIntegrityMsg("invalid staged snapshot metadata: snapshot info cannot be nil")
-	}
-	if metadata.GetCollection() == nil {
-		return merr.WrapErrDataIntegrityMsg("invalid staged snapshot metadata: collection cannot be nil")
-	}
-	if metadata.GetLayout() != datapb.SnapshotLayout_SnapshotLayoutSelfContained {
-		return merr.WrapErrDataIntegrityMsg("invalid staged snapshot metadata: layout must be self-contained")
-	}
-	if metadata.GetSnapshotInfo().GetS3Location() != metadataURI {
-		return merr.WrapErrDataIntegrityMsg("staged snapshot metadata location does not match the export job")
-	}
-	if err := ValidateSelfContainedSnapshotMetadata(metadataURI, metadata, nil); err != nil {
-		return merr.Wrap(err, "invalid staged self-contained snapshot metadata")
-	}
-	return nil
+	return snapshotio.ValidateStagedSnapshotMetadata(data, metadataURI)
 }
 
 // Drop removes snapshot metadata and manifest files.
@@ -361,6 +379,7 @@ func (w *SnapshotWriter) Drop(ctx context.Context, metadataFilePath string) erro
 	}
 
 	snapshotID := metadata.GetSnapshotInfo().GetId()
+	collectionID := metadata.GetSnapshotInfo().GetCollectionId()
 
 	manifestList := metadata.GetManifestList()
 	if len(manifestList) > 0 {
@@ -370,6 +389,18 @@ func (w *SnapshotWriter) Drop(ctx context.Context, metadataFilePath string) erro
 		mlog.Info(ctx, "Successfully removed manifest files",
 			mlog.Int("count", len(manifestList)),
 			mlog.Int64("snapshotID", snapshotID))
+	}
+
+	// Clean up any stale per-segment Avro files left under this snapshot's
+	// exclusive manifest directory (for example, from an earlier retry before
+	// inlineV3MetadataEnabled was turned on).
+	if collectionID > 0 && snapshotID > 0 {
+		manifestDir, expectedMetaPath := GetSnapshotPaths(w.chunkManager.RootPath(), collectionID, snapshotID)
+		if NormalizeSnapshotObjectPath(metadataFilePath) == NormalizeSnapshotObjectPath(expectedMetaPath) {
+			if err := w.chunkManager.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
+				return merr.WrapErrServiceInternalErr(err, "failed to remove snapshot manifest directory")
+			}
+		}
 	}
 
 	if err := w.chunkManager.Remove(ctx, metadataFilePath); err != nil {
@@ -394,14 +425,31 @@ func (w *SnapshotWriter) readMetadataFile(ctx context.Context, filePath string) 
 
 // SnapshotReader reads snapshot metadata and segment manifests.
 type SnapshotReader struct {
-	chunkManager milvusstorage.ChunkManager
+	chunkManager        milvusstorage.ChunkManager
+	manifestReadPermits chan struct{}
 }
 
-// NewSnapshotReader creates a snapshot reader.
-func NewSnapshotReader(cm milvusstorage.ChunkManager) *SnapshotReader {
-	return &SnapshotReader{
+// SnapshotReaderOption configures how a reader loads snapshot manifests.
+type SnapshotReaderOption func(*SnapshotReader)
+
+// WithManifestReadPermits enables concurrent manifest reads and Avro decoding.
+// Export Snapshot shares these permits with file copies on the DataNode.
+// The caller owns the buffered channel; the reader never closes it. Nil keeps
+// the default serial behavior.
+func WithManifestReadPermits(permits chan struct{}) SnapshotReaderOption {
+	return func(r *SnapshotReader) { r.manifestReadPermits = permits }
+}
+
+// NewSnapshotReader creates a snapshot reader. Manifest reads are serial unless
+// shared permits are supplied explicitly by the caller.
+func NewSnapshotReader(cm milvusstorage.ChunkManager, options ...SnapshotReaderOption) *SnapshotReader {
+	r := &SnapshotReader{
 		chunkManager: cm,
 	}
+	for _, option := range options {
+		option(r)
+	}
+	return r
 }
 
 // ReadSnapshot reads a snapshot by metadata path.
@@ -418,7 +466,7 @@ func (r *SnapshotReader) ReadMetadata(ctx context.Context, metadataFilePath stri
 	if metadataFilePath == "" {
 		return nil, merr.WrapErrServiceInternalMsg("metadata file path cannot be empty")
 	}
-	normalizedMetadataPath, err := normalizeSnapshotPathReference(metadataFilePath)
+	normalizedMetadataPath, err := snapshotio.NormalizeSnapshotPathReference(metadataFilePath)
 	if err != nil {
 		return nil, err
 	}
@@ -433,6 +481,16 @@ func (r *SnapshotReader) ReadMetadata(ctx context.Context, metadataFilePath stri
 // ReadSnapshotFromMetadata never rereads the top-level metadata. Clone before
 // rebasing so retries and CDC consumers keep the same immutable input.
 func (r *SnapshotReader) ReadSnapshotFromMetadata(ctx context.Context, metadataFilePath string, metadata *datapb.SnapshotMetadata, includeSegments bool) (*SnapshotData, error) {
+	return r.readSnapshotFromMetadata(ctx, metadataFilePath, metadata, includeSegments, r.ReadSegmentManifest)
+}
+
+func (r *SnapshotReader) readSnapshotFromMetadata(
+	ctx context.Context,
+	metadataFilePath string,
+	metadata *datapb.SnapshotMetadata,
+	includeSegments bool,
+	readManifest func(context.Context, string, int) (*datapb.SegmentDescription, error),
+) (*SnapshotData, error) {
 	if metadata == nil {
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot metadata cannot be nil")
 	}
@@ -453,23 +511,10 @@ func (r *SnapshotReader) ReadSnapshotFromMetadata(ctx context.Context, metadataF
 	var oldRoot, newRoot string
 	shouldRebase := false
 	if layout == datapb.SnapshotLayout_SnapshotLayoutSelfContained {
-		// A self-contained bundle can be moved to a new root as long as the
-		// snapshots/.../metadata/... anchor and the bundle-internal layout remain
-		// unchanged. First rebase metadata manifest paths before loading segments.
-		var newRootFound bool
-		newRoot, newRootFound = DeriveSnapshotRootPath(metadataFilePath)
-		if !newRootFound {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid self-contained snapshot: cannot derive snapshot root from metadata path %q", metadataFilePath)
-		}
-		var oldRootFound bool
-		oldRoot, oldRootFound = DeriveSnapshotRootPath(metadata.GetSnapshotInfo().GetS3Location())
-		shouldRebase = oldRootFound && oldRoot != newRoot
-		if oldRootFound && oldRoot == newRoot {
-			// Preserve same-location URI spelling for persisted restore fingerprints.
-			// Only two known, different storage identities establish a relocation.
-			oldIdentity, oldURI, oldErr := parseSnapshotURIIdentity(metadata.GetSnapshotInfo().GetS3Location())
-			newIdentity, newURI, newErr := parseSnapshotURIIdentity(metadataFilePath)
-			shouldRebase = oldErr == nil && newErr == nil && oldURI && newURI && oldIdentity != newIdentity
+		var err error
+		oldRoot, newRoot, shouldRebase, err = snapshotio.ShouldRebaseSelfContained(metadataFilePath, metadata.GetSnapshotInfo().GetS3Location())
+		if err != nil {
+			return nil, err
 		}
 		if shouldRebase {
 			if err := RebaseSelfContainedSnapshotMetadata(metadata, oldRoot, newRoot); err != nil {
@@ -477,57 +522,69 @@ func (r *SnapshotReader) ReadSnapshotFromMetadata(ctx context.Context, metadataF
 			}
 		}
 	}
-	if err := checkSnapshotMetadataPaths(
+	if err := snapshotio.CheckSnapshotMetadataPaths(
 		metadata,
-		validateSnapshotPathReference,
-		validateSnapshotPathReference,
+		snapshotio.ValidateSnapshotPathReference,
+		snapshotio.ValidateSnapshotPathReference,
 	); err != nil {
 		return nil, err
 	}
 
+	manifestVersion := metadata.GetFormatVersion()
+	manifestPaths := metadata.GetManifestList()
+	snapshotData := &SnapshotData{
+		originalLocation:       metadata.GetSnapshotInfo().GetS3Location(),
+		SnapshotInfo:           metadata.GetSnapshotInfo(),
+		Collection:             metadata.GetCollection(),
+		Segments:               nil,
+		Indexes:                metadata.GetIndexes(),
+		MetadataPath:           metadataFilePath,
+		ManifestPaths:          append([]string(nil), manifestPaths...),
+		StorageManifests:       metadata.GetStoragev2ManifestList(),
+		SegmentIDs:             metadata.GetSegmentIds(),
+		BuildIDs:               metadata.GetBuildIds(),
+		Layout:                 layout,
+		IndexFilesFromManifest: metadata.GetIndexFilesFromManifest(),
+		ManifestFormatVersion:  manifestVersion,
+	}
+
 	var allSegments []*datapb.SegmentDescription
 	if includeSegments {
-		for _, manifestPath := range metadata.GetManifestList() {
-			segment, err := r.ReadSegmentManifest(ctx, manifestPath, int(metadata.GetFormatVersion()))
-			if err != nil {
-				return nil, merr.Wrapf(err, "failed to read manifest file %s", manifestPath)
-			}
-			allSegments = append(allSegments, segment)
-		}
-
-		if err := validateSnapshotSegmentIDs(metadata.GetSegmentIds(), allSegments); err != nil {
+		var err error
+		allSegments, err = r.readManifests(ctx, manifestPaths, int(manifestVersion), readManifest)
+		if err != nil {
 			return nil, err
 		}
-		if err := applyStorageManifestPaths(metadata.GetStoragev2ManifestList(), allSegments); err != nil {
+
+		snapshotData.SegmentManifestPaths = make(map[int64]string, len(allSegments))
+		for i, segment := range allSegments {
+			snapshotData.SegmentManifestPaths[segment.GetSegmentId()] = manifestPaths[i]
+		}
+		if shouldRebase {
+			// Rebase Avro contents before installing top-level native entry points,
+			// which metadata relocation has already rebased. Applying the old root
+			// twice would corrupt native paths if the new bundle is below that root.
+			if err := RebaseSelfContainedSnapshotData(&SnapshotData{SnapshotInfo: metadata.GetSnapshotInfo(), Segments: allSegments}, oldRoot, newRoot); err != nil {
+				return nil, merr.Wrap(err, "failed to rebase snapshot data")
+			}
+		}
+		allSegments, err = snapshotio.ApplyStorageManifestEntries(metadata.GetStoragev2ManifestList(), metadata.GetCollection().GetVirtualChannelNames(), allSegments)
+		if err != nil {
+			return nil, err
+		}
+		if err := snapshotio.ValidateSnapshotSegmentIDs(metadata.GetSegmentIds(), allSegments); err != nil {
 			return nil, err
 		}
 		for _, segment := range allSegments {
-			if err := checkSegmentSnapshotPaths(segment, validateSnapshotPathReference, validateSnapshotPathReference); err != nil {
+			if err := snapshotio.CheckSegmentSnapshotPaths(segment, snapshotio.ValidateSnapshotPathReference, snapshotio.ValidateSnapshotPathReference); err != nil {
 				return nil, err
 			}
 		}
 	}
 
-	snapshotData := &SnapshotData{
-		SnapshotInfo:  metadata.GetSnapshotInfo(),
-		Collection:    metadata.GetCollection(),
-		Segments:      allSegments,
-		Indexes:       metadata.GetIndexes(),
-		MetadataPath:  metadataFilePath,
-		ManifestPaths: append([]string(nil), metadata.GetManifestList()...),
-		SegmentIDs:    metadata.GetSegmentIds(),
-		BuildIDs:      metadata.GetBuildIds(),
-		Layout:        layout,
-	}
+	snapshotData.Segments = allSegments
 
 	if layout == datapb.SnapshotLayout_SnapshotLayoutSelfContained {
-		if shouldRebase {
-			// Segment manifests may contain data/index paths as well, so rebase
-			// them after the manifest files have been read.
-			if err := RebaseSelfContainedSnapshotData(snapshotData, oldRoot, newRoot); err != nil {
-				return nil, merr.Wrap(err, "failed to rebase snapshot data")
-			}
-		}
 		// Treat the metadata URI used by this read as the source of truth. The
 		// original S3Location may point to the pre-relocation bundle root.
 		snapshotData.SnapshotInfo.S3Location = metadataFilePath
@@ -539,73 +596,78 @@ func (r *SnapshotReader) ReadSnapshotFromMetadata(ctx context.Context, metadataF
 	return snapshotData, nil
 }
 
-func applyStorageManifestPaths(
-	manifestMappings []*datapb.StorageV2SegmentManifest,
-	segments []*datapb.SegmentDescription,
-) error {
-	segmentsByID := make(map[int64]*datapb.SegmentDescription, len(segments))
-	for _, segment := range segments {
-		segmentsByID[segment.GetSegmentId()] = segment
+func (r *SnapshotReader) readManifests(ctx context.Context, paths []string, formatVersion int, readManifest func(context.Context, string, int) (*datapb.SegmentDescription, error)) ([]*datapb.SegmentDescription, error) {
+	permits := r.manifestReadPermits
+	if permits != nil && cap(permits) == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("manifest read permits must be buffered")
 	}
-	seen := make(map[int64]struct{}, len(manifestMappings))
-	for index, mapping := range manifestMappings {
-		if mapping == nil {
-			return merr.WrapErrDataIntegrityMsg("storage manifest mapping at index %d cannot be nil", index)
+	if len(paths) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		segmentID := mapping.GetSegmentId()
-		if strings.TrimSpace(mapping.GetManifest()) == "" {
-			return merr.WrapErrDataIntegrityMsg("storage manifest mapping for segment %d cannot be empty", segmentID)
-		}
-		if _, ok := seen[segmentID]; ok {
-			return merr.WrapErrDataIntegrityMsg("duplicate storage manifest mapping for segment %d", segmentID)
-		}
-		segment, ok := segmentsByID[segmentID]
-		if !ok {
-			return merr.WrapErrDataIntegrityMsg("storage manifest mapping references unknown segment %d", segmentID)
-		}
-		seen[segmentID] = struct{}{}
-		segment.ManifestPath = mapping.GetManifest()
+		return []*datapb.SegmentDescription{}, nil
 	}
-	return nil
-}
-
-func validateSnapshotSegmentIDs(expected []int64, segments []*datapb.SegmentDescription) error {
-	// Older snapshot metadata may omit segment_ids. When present, it is the
-	// integrity declaration for the manifest set and must match exactly.
-	expectedSet := make(map[int64]struct{}, len(expected))
-	for _, segmentID := range expected {
-		if _, ok := expectedSet[segmentID]; ok {
-			return merr.WrapErrDataIntegrityMsg("snapshot segment IDs contain duplicate segment %d", segmentID)
+	segments := make([]*datapb.SegmentDescription, len(paths))
+	read := func(ctx context.Context, i int) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		expectedSet[segmentID] = struct{}{}
-	}
-
-	loadedSet := make(map[int64]struct{}, len(segments))
-	for index, segment := range segments {
-		if segment == nil {
-			return merr.WrapErrDataIntegrityMsg("snapshot manifest at index %d produced a nil segment", index)
+		segment, err := readManifest(ctx, paths[i], formatVersion)
+		if err != nil {
+			return merr.Wrapf(err, "failed to read manifest file %s", paths[i])
 		}
-		segmentID := segment.GetSegmentId()
-		if _, ok := loadedSet[segmentID]; ok {
-			return merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: duplicate manifest for segment %d", segmentID)
-		}
-		loadedSet[segmentID] = struct{}{}
-	}
-	if len(expected) == 0 {
+		// Each slot has one writer. Export relies on segments[i] matching paths[i].
+		segments[i] = segment
 		return nil
 	}
+	if permits == nil {
+		for i := range paths {
+			if err := read(ctx, i); err != nil {
+				return nil, err
+			}
+		}
+		return segments, nil
+	}
 
-	for _, segmentID := range expected {
-		if _, ok := loadedSet[segmentID]; !ok {
-			return merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: missing segment %d", segmentID)
+	group, readCtx := errgroup.WithContext(ctx)
+	workers := min(cap(permits), len(paths))
+	jobs := make(chan int, workers)
+	group.Go(func() error {
+		defer close(jobs)
+		for i := range paths {
+			select {
+			case jobs <- i:
+			case <-readCtx.Done():
+				return readCtx.Err()
+			}
 		}
+		return nil
+	})
+	for i := 0; i < workers; i++ {
+		group.Go(func() error {
+			for i := range jobs {
+				select {
+				case permits <- struct{}{}:
+				case <-readCtx.Done():
+					return readCtx.Err()
+				}
+				err := read(readCtx, i)
+				<-permits
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 	}
-	for _, segment := range segments {
-		if _, ok := expectedSet[segment.GetSegmentId()]; !ok {
-			return merr.WrapErrDataIntegrityMsg("snapshot segment IDs do not match manifests: unexpected segment %d", segment.GetSegmentId())
-		}
+	// Join every worker before returning so the caller can safely close clients.
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return segments, nil
 }
 
 func (r *SnapshotReader) readMetadataFile(ctx context.Context, filePath string) (*datapb.SnapshotMetadata, error) {

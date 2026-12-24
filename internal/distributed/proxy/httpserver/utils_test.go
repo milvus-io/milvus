@@ -3429,7 +3429,7 @@ func TestBuildQueryRespWithTextField(t *testing.T) {
 		ValidData: []bool{true, false, true},
 	}
 
-	count, err := fieldDataValueCount(fieldData)
+	count, err := fieldDataValueCount(fieldData, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), count)
 
@@ -4566,6 +4566,23 @@ func TestVector(t *testing.T) {
 	assertError(binaryVector, []int64{99999999, -99999999})
 	assertError(floatVector, []float64{math.MaxFloat64, 0})
 	assertError(sparseFloatVector, map[uint32]float32{0: -0.1, 1: 0.11, 2: 0.12})
+}
+
+func TestBuildQueryRespRejectsShortColumns(t *testing.T) {
+	for _, kind := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		_, err := buildQueryResp(2, nil, nil, generateIDs(kind, 1), nil, true, nil)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.Equal(t, merr.ErrInvalidSearchResult.Error(), resultErrMessage(err))
+	}
+	field := &schemapb.FieldData{
+		Type: schemapb.DataType_Int64, FieldName: "count",
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}},
+		}},
+	}
+	_, err := buildQueryResp(2, nil, []*schemapb.FieldData{field}, nil, nil, true, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.Equal(t, merr.ErrInvalidSearchResult.Error()+", error: failed to serialize output field count", resultErrMessage(err))
 }
 
 func TestBuildQueryResps(t *testing.T) {
@@ -6984,23 +7001,23 @@ func TestStructArrayFieldDataValueCount(t *testing.T) {
 	require.NoError(t, err)
 	fd, err := buildStructArrayFieldData(schema, []structArrayRow{row})
 	require.NoError(t, err)
-	count, err := fieldDataValueCount(fd)
+	count, err := fieldDataValueCount(fd, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), count)
 
 	subs := fd.GetStructArrays().GetFields()
 	fd.GetStructArrays().Fields = []*schemapb.FieldData{subs[1], subs[0]}
-	count, err = fieldDataValueCount(fd)
+	count, err = fieldDataValueCount(fd, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), count)
 
 	fd.GetStructArrays().Fields = nil
-	count, err = fieldDataValueCount(fd)
+	count, err = fieldDataValueCount(fd, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), count)
 
 	fd.GetStructArrays().Fields = []*schemapb.FieldData{{Type: schemapb.DataType_Bool}}
-	_, err = fieldDataValueCount(fd)
+	_, err = fieldDataValueCount(fd, 0)
 	assert.Error(t, err)
 }
 
@@ -10610,7 +10627,7 @@ func topLevelShapeErrorFields() map[string]func() []*schemapb.FieldData {
 				ValidData: []bool{true, true},
 			}}
 		},
-		"row index 2 out of range for field vec valid data length 2": func() []*schemapb.FieldData {
+		"expected at least 3 rows, got 2": func() []*schemapb.FieldData {
 			return []*schemapb.FieldData{
 				{
 					Type: schemapb.DataType_Int64, FieldName: "id",
@@ -10749,4 +10766,23 @@ func TestPrintFieldDetailElementNullable(t *testing.T) {
 	plain := printFieldDetail(buildStructArrayTestSchema().GetStructArrayFields()[0].GetFields()[0], false)
 	assert.NotContains(t, plain, HTTPReturnFieldElementNullable)
 	assert.NotContains(t, plain, HTTPReturnFieldTypeSchema)
+}
+
+func TestTopLevelNullableArrayREST(t *testing.T) {
+	field := &schemapb.FieldSchema{Name: "values", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+	params := paramtable.Get()
+	key := params.HTTPCfg.CompatibilityMode.Key
+	defer params.Reset(key)
+	for _, compatibilityMode := range []bool{true, false} {
+		require.NoError(t, params.Save(key, strconv.FormatBool(compatibilityMode)))
+		values, _, err := checkAndSetData([]byte(`{"data":[{"values":[null,"42",null]}]}`), schema, false)
+		require.NoError(t, err)
+		row := values[0]["values"].(*schemapb.ScalarField)
+		require.Equal(t, []bool{false, true, false}, row.GetValidData())
+		require.Equal(t, []int64{42}, row.GetLongData().GetData())
+		rendered, err := scalarFieldToRESTAny(row, false)
+		require.NoError(t, err)
+		require.Equal(t, []any{nil, "42", nil}, rendered)
+	}
 }

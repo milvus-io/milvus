@@ -114,7 +114,7 @@ func (c releaseCodec) Unmarshal(data mem.BufferSlice, v any) error {
 	buf := data.MaterializeToBuffer(c.pool())
 	defer buf.Free()
 	// Fast path for the top-level hot RPC messages supported by TryUnmarshal:
-	// RetrieveResults, InsertRequest, and UpsertRequest. Unsupported message
+	// RetrieveResults, InsertRequest, UpsertRequest, and ProduceRequest. Other message
 	// types fall through to the official codec.
 	if fastPBEnabled() {
 		if handled, err := fastpb.TryUnmarshal(v, buf.ReadOnlyData()); handled {

@@ -79,17 +79,20 @@ func NewContext(
 
 	topK, groupSize := deriveTopKAndGroupSize(levels)
 
-	// Compile metricPlans for any level where the caller populated Metrics
-	// but not metricPlans (typical for tests that handcraft Metrics).
 	for i := range levels {
-		if len(levels[i].Metrics) == 0 || len(levels[i].metricPlans) > 0 {
-			continue
+		level := &levels[i]
+		if len(level.Metrics) > 0 && len(level.metricPlans) == 0 {
+			plans, err := compileMetricPlans(level.Metrics)
+			if err != nil {
+				return nil, merr.Wrapf(err, "level %d metric compile failed", i)
+			}
+			level.metricPlans = plans
 		}
-		plans, err := compileMetricPlans(levels[i].Metrics)
+		core, err := agg.NewCore(level.metricPlans)
 		if err != nil {
 			return nil, merr.Wrapf(err, "level %d metric compile failed", i)
 		}
-		levels[i].metricPlans = plans
+		level.core = core
 	}
 
 	return &SearchAggregationContext{
@@ -104,31 +107,20 @@ func NewContext(
 	}, nil
 }
 
-func buildMetricPlan(alias string, spec MetricSpec) (metricPlan, error) {
-	if spec.Op == "avg" {
-		if err := agg.ValidateAggFieldType(spec.Op, spec.FieldType); err != nil {
-			return metricPlan{}, err
-		}
-		return metricPlan{alias: alias, spec: spec, aggregate: agg.NewAvgAggregate(spec.FieldID, alias)}, nil
-	}
-
-	aggregates, err := agg.NewAggregate(spec.Op, spec.FieldID, alias, spec.FieldType)
-	if err != nil {
-		return metricPlan{}, err
-	}
-	return metricPlan{alias: alias, spec: spec, aggregate: aggregates[0]}, nil
+func buildMetricPlan(alias string, spec MetricSpec) (agg.LogicalAggregate, error) {
+	return agg.NewAggregate(spec.Op, spec.FieldID, alias, spec.FieldType)
 }
 
 // compileMetricPlans turns user-populated Metrics into the executable plan
 // form used by the computer. Shared between BuildSearchAggregationContext and
 // tests that bypass spec parsing.
-func compileMetricPlans(metrics map[string]MetricSpec) ([]metricPlan, error) {
+func compileMetricPlans(metrics map[string]MetricSpec) ([]agg.LogicalAggregate, error) {
 	aliases := make([]string, 0, len(metrics))
 	for alias := range metrics {
 		aliases = append(aliases, alias)
 	}
 	sort.Strings(aliases)
-	plans := make([]metricPlan, 0, len(aliases))
+	plans := make([]agg.LogicalAggregate, 0, len(aliases))
 	for _, alias := range aliases {
 		plan, err := buildMetricPlan(alias, metrics[alias])
 		if err != nil {
@@ -325,7 +317,7 @@ func resolveAggregationSpec(groupBy *commonpb.SearchAggregationSpec, schema *sch
 				aliases = append(aliases, alias)
 			}
 			sort.Strings(aliases)
-			level.metricPlans = make([]metricPlan, 0, len(aliases))
+			level.metricPlans = make([]agg.LogicalAggregate, 0, len(aliases))
 			for _, alias := range aliases {
 				metric := spec.GetMetrics()[alias]
 				if strings.TrimSpace(alias) == "" {

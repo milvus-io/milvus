@@ -42,8 +42,6 @@ const (
 var rbacAnnotationAllowlist = map[protoreflect.Name]string{
 	// AllocTimestamp only allocates a logical timestamp and does not access user data.
 	"AllocTimestamp": "logical timestamp allocation without object access",
-	// CalcDistance is a deprecated endpoint that returns service-unavailable before object access.
-	"CalcDistance": "deprecated endpoint rejected before object access",
 	// CheckHealth is the unauthenticated readiness probe used by clients and orchestration.
 	"CheckHealth": "health probe",
 	// ComputePhraseMatchSlop runs text analysis from request literals without object lookup.
@@ -64,8 +62,8 @@ var rbacAnnotationAllowlist = map[protoreflect.Name]string{
 	"Dummy": "legacy debug shim with query-mode disabled",
 	// DumpMessages is authorized by the proxy stream chain (streamMethodAuthorizers, #52608): cluster-admin grant.
 	"DumpMessages": "stream-authenticated CDC/salvage dump",
-	// ExecuteDQL uses the unimplemented gRPC handler. Revisit authorization when implementing it.
-	"ExecuteDQL": "unimplemented endpoint with no object access",
+	// ExecuteDQL checks the Search privilege for each item in its resolved database and collection.
+	"ExecuteDQL": "per-item Search authorization in the proxy",
 	// GetCompactionState only polls the state of a previously-started compaction job.
 	"GetCompactionState": "async compaction status polling",
 	// GetCompactionStateWithPlans only polls detailed state for a previously-started compaction job.
@@ -78,8 +76,8 @@ var rbacAnnotationAllowlist = map[protoreflect.Name]string{
 	"GetFlushAllState": "async global flush status polling",
 	// GetImportState delegates persisted resource authorization to Proxy.GetImportProgress.
 	"GetImportState": "resource authorization in Proxy.GetImportProgress",
-	// GetMetrics is a diagnostics endpoint for system metrics.
-	"GetMetrics": "system metrics diagnostics",
+	// GetMetrics reports cluster-wide diagnostics and requires a cluster-admin grant in Proxy.
+	"GetMetrics": "cluster-admin authorization in Proxy.GetMetrics",
 	// GetPersistentSegmentInfo explicitly requires collection GetStatistics in Proxy.
 	"GetPersistentSegmentInfo": "explicit collection GetStatistics authorization",
 	// GetQuerySegmentInfo explicitly requires collection GetStatistics in Proxy.

@@ -41,12 +41,24 @@ import (
 type Catalog struct {
 	Txn kv.TxnKV
 
-	pool *conc.Pool[any]
+	pool                         *conc.Pool[any]
+	reportRecoveredCollectionIDs func([]int64)
 }
 
-func NewCatalog(metaKV kv.TxnKV) metastore.RootCoordCatalog {
+type CatalogOption func(*Catalog)
+
+// WithRecoveredCollectionIDs reports the collection IDs before child metadata is read.
+func WithRecoveredCollectionIDs(report func([]int64)) CatalogOption {
+	return func(c *Catalog) { c.reportRecoveredCollectionIDs = report }
+}
+
+func NewCatalog(metaKV kv.TxnKV, options ...CatalogOption) metastore.RootCoordCatalog {
 	ioPool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-	return &Catalog{Txn: metaKV, pool: ioPool}
+	catalog := &Catalog{Txn: metaKV, pool: ioPool}
+	for _, option := range options {
+		option(catalog)
+	}
+	return catalog
 }
 
 func BuildCollectionKey(dbID typeutil.UniqueID, collectionID typeutil.UniqueID) string {
@@ -306,7 +318,9 @@ func (kc *Catalog) loadCollection(ctx context.Context, dbID int64, collectionID 
 			}
 			return nil, err
 		}
-		kc.fixDefaultDBIDConsistency(ctx, info, ts)
+		if err := kc.fixDefaultDBIDConsistency(ctx, info, ts); err != nil {
+			return nil, err
+		}
 		return info, nil
 	}
 	info, err := kc.loadCollectionFromDb(ctx, dbID, collectionID, ts)
@@ -495,15 +509,18 @@ func (kc *Catalog) listFunctions(ctx context.Context, collectionID typeutil.Uniq
 }
 
 // decodeCollection decodes a stored collection, moves a collection still
-// marked with util.NonDBID to the default database, and reports whether its
-// partitions and fields are stored under the child prefixes.
-func (kc *Catalog) decodeCollection(ctx context.Context, value []byte, ts typeutil.Timestamp) (*model.Collection, bool, error) {
+// marked with util.NonDBID to the default database, reports whether its
+// partitions and fields are stored under the child prefixes, and reports
+// whether the stored schema has the removed enable_namespace flag set.
+func (kc *Catalog) decodeCollection(ctx context.Context, value []byte, ts typeutil.Timestamp) (*model.Collection, bool, bool, error) {
 	collMeta := &pb.CollectionInfo{}
 	if err := proto.Unmarshal(value, collMeta); err != nil {
-		return nil, false, merr.WrapErrDataIntegrity(err, "unmarshal collection metadata")
+		return nil, false, false, merr.WrapErrDataIntegrity(err, "unmarshal collection metadata")
 	}
-	kc.fixDefaultDBIDConsistency(ctx, collMeta, ts)
-	return model.UnmarshalCollectionModel(collMeta), childMetadataStoredSeparately(collMeta), nil
+	if err := kc.fixDefaultDBIDConsistency(ctx, collMeta, ts); err != nil {
+		return nil, false, false, err
+	}
+	return model.UnmarshalCollectionModel(collMeta), childMetadataStoredSeparately(collMeta), collMeta.GetSchema().GetEnableNamespace(), nil
 }
 
 func (kc *Catalog) appendPartitionAndFieldsInfo(ctx context.Context, collMeta *pb.CollectionInfo,
@@ -679,6 +696,7 @@ func (kc *Catalog) alterModifyCollection(ctx context.Context, oldColl *model.Col
 	oldCollClone.EnableDynamicField = newColl.EnableDynamicField
 	oldCollClone.SchemaVersion = newColl.SchemaVersion
 	oldCollClone.ShardInfos = newColl.ShardInfos
+	oldCollClone.ShardModulus = newColl.ShardModulus
 	oldCollClone.ExternalSource = newColl.ExternalSource
 	oldCollClone.ExternalSpec = newColl.ExternalSpec
 
@@ -940,7 +958,7 @@ func (kc *Catalog) ListCollections(ctx context.Context, dbID int64, ts typeutil.
 		i := i
 		val := val
 		futures = append(futures, kc.pool.Submit(func() (any, error) {
-			collection, childMetaStoredSeparately, err := kc.decodeCollection(ctx, []byte(val), ts)
+			collection, childMetaStoredSeparately, _, err := kc.decodeCollection(ctx, []byte(val), ts)
 			if err != nil {
 				mlog.Warn(ctx, "unmarshal collection info failed", mlog.Err(err))
 				return nil, err
@@ -967,15 +985,18 @@ func (kc *Catalog) ListCollections(ctx context.Context, dbID int64, ts typeutil.
 // all collections in default database should be marked with dbID 1.
 // this method also update dbid in meta store when dbid is 0
 // see also: https://github.com/milvus-io/milvus/issues/33608
-func (kc *Catalog) fixDefaultDBIDConsistency(ctx context.Context, collMeta *pb.CollectionInfo, ts typeutil.Timestamp) {
+func (kc *Catalog) fixDefaultDBIDConsistency(ctx context.Context, collMeta *pb.CollectionInfo, ts typeutil.Timestamp) error {
 	if collMeta.DbId == util.NonDBID {
 		coll := model.UnmarshalCollectionModel(collMeta)
 		cloned := coll.Clone()
 		cloned.DBID = util.DefaultDBID
-		kc.AlterCollectionDB(ctx, coll, cloned, ts)
+		if err := kc.AlterCollectionDB(ctx, coll, cloned, ts); err != nil {
+			return err
+		}
 
 		collMeta.DbId = util.DefaultDBID
 	}
+	return nil
 }
 
 func (kc *Catalog) listAliasesBefore210(ctx context.Context, ts typeutil.Timestamp) ([]*model.Alias, error) {

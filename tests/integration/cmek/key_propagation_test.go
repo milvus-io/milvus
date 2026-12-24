@@ -76,22 +76,55 @@ func TestKeyPropagationFlush(t *testing.T) {
 
 func TestKeyPropagationImport(t *testing.T) {
 	t.Skip("IT introduced by #53450: QueryView adaptation and acceptance deferred to a separate PR")
+	runImportMatrix(t, prepareImportBackup)
+}
+
+type importTarget func(t *testing.T, encrypted bool, stage string)
+
+func runImportMatrix(t *testing.T, prepare func(group, first *testing.T, protocol int, source bool) importTarget) {
 	for _, protocol := range []int{2, 3} {
 		for _, source := range []bool{false, true} {
-			for _, target := range []bool{false, true} {
-				stages := []string{"none"}
-				if target {
-					stages = append(stages, "preimport", "import")
-					if protocol == 3 {
-						stages = append(stages, "reshard")
+			t.Run(fmt.Sprintf("protocol%d/source=%t", protocol, source), func(group *testing.T) {
+				// Only the first selected TestBackup starts the shared source.
+				// Targets run serially and own their own fault and cleanup state.
+				var run importTarget
+				runImportTargets(group, protocol, func(t *testing.T, encrypted bool, stage string) {
+					if run == nil {
+						run = prepare(group, t, protocol, source)
 					}
-				}
-				for _, stage := range stages {
-					t.Run(fmt.Sprintf("protocol%d/source=%t/target=%t/fault=%s", protocol, source, target, stage), func(t *testing.T) {
-						suite.Run(t, &propagationImportSuite{protocol: protocol, sourceEncrypted: source, targetEncrypted: target, faultStage: stage})
-					})
-				}
+					run(t, encrypted, stage)
+				})
+			})
+		}
+	}
+}
+
+// Keep TestBackup as a real suite method so both -testify.m and the final
+// component of -run select the case before any MiniCluster work.
+type importCaseSuite struct {
+	suite.Suite
+	run       importTarget
+	encrypted bool
+	stage     string
+}
+
+func (s *importCaseSuite) TestBackup() {
+	s.run(s.T(), s.encrypted, s.stage)
+}
+
+func runImportTargets(t *testing.T, protocol int, run importTarget) {
+	for _, target := range []bool{false, true} {
+		stages := []string{"none"}
+		if target {
+			stages = append(stages, "preimport", "import")
+			if protocol == 3 {
+				stages = append(stages, "reshard")
 			}
+		}
+		for _, stage := range stages {
+			t.Run(fmt.Sprintf("target=%t/fault=%s", target, stage), func(t *testing.T) {
+				suite.Run(t, &importCaseSuite{run: run, encrypted: target, stage: stage})
+			})
 		}
 	}
 }
@@ -197,7 +230,7 @@ func (f propagationFixture) faultHits(t *testing.T, fault keyFaultControl) []key
 	t.Helper()
 	var hits []keyObservation
 	for _, event := range f.observations(t, "go") {
-		if event.Role == fault.Role && event.EZID == fault.EZID && event.CollectionID == fault.CollectionID &&
+		if (fault.Role == "*" || event.Role == fault.Role) && event.EZID == fault.EZID && event.CollectionID == fault.CollectionID &&
 			event.Operation == fault.Operation && event.Outcome == "unavailable" {
 			if fault.Caller != "" {
 				found := false
@@ -228,6 +261,11 @@ func (f propagationFixture) waitForRetry(t *testing.T, fault keyFaultControl, as
 
 func (f propagationFixture) assertRegistration(t *testing.T, nodeID, ezID, collectionID int64) {
 	t.Helper()
+	f.assertNativeCipherOperation(t, nodeID, ezID, collectionID, "register")
+}
+
+func (f propagationFixture) assertNativeCipherOperation(t *testing.T, nodeID, ezID, collectionID int64, operation string) {
+	t.Helper()
 	var goPID int
 	for _, event := range f.observations(t, "go") {
 		if event.NodeID == nodeID && event.Role == "datanode" && event.EZID == ezID && event.Operation == "register" {
@@ -237,12 +275,24 @@ func (f propagationFixture) assertRegistration(t *testing.T, nodeID, ezID, colle
 	require.Positive(t, goPID, "cold DataNode did not receive EZ %d", ezID)
 	var cppPID int
 	for _, event := range f.observations(t, "cpp") {
-		if event.NodeID == nodeID && event.EZID == ezID && event.CollectionID == collectionID && event.Operation == "register" {
+		if event.NodeID == nodeID && event.EZID == ezID && event.CollectionID == collectionID && event.Operation == operation {
 			cppPID = event.PID
 		}
 	}
-	require.Equal(t, goPID, cppPID, "C++ context must be registered in the executing DataNode process")
-	t.Logf("stage=registered node=%d pid=%d ez=%d collection=%d", nodeID, cppPID, ezID, collectionID)
+	require.Equal(t, goPID, cppPID, "C++ %s must run in the executing DataNode process", operation)
+	t.Logf("operation=%s node=%d pid=%d ez=%d collection=%d", operation, nodeID, cppPID, ezID, collectionID)
+}
+
+func (f propagationFixture) assertCppCipherOperation(t *testing.T, nodeID, ezID, collectionID int64, operation string) {
+	t.Helper()
+	var cppPID int
+	for _, event := range f.observations(t, "cpp") {
+		if event.NodeID == nodeID && event.EZID == ezID && event.CollectionID == collectionID && event.Operation == operation {
+			cppPID = event.PID
+		}
+	}
+	require.Positive(t, cppPID, "C++ %s did not run on DataNode %d for EZ %d collection %d", operation, nodeID, ezID, collectionID)
+	t.Logf("operation=%s node=%d pid=%d ez=%d collection=%d", operation, nodeID, cppPID, ezID, collectionID)
 }
 
 func (f propagationFixture) assertNotRegistered(t *testing.T, nodeID, ezID int64) {
@@ -254,9 +304,17 @@ func (f propagationFixture) assertNotRegistered(t *testing.T, nodeID, ezID int64
 }
 
 func (s *rawDataSuite) coldDataNode(f propagationFixture) int64 {
+	s.stopDataNodes()
+	return s.startColdDataNode(f)
+}
+
+func (s *rawDataSuite) stopDataNodes() {
 	for _, node := range s.Cluster.GetAllDataNodes() {
 		s.Require().NoError(node.Stop())
 	}
+}
+
+func (s *rawDataSuite) startColdDataNode(f propagationFixture) int64 {
 	nodeID := s.Cluster.AddDataNode().GetNodeID()
 	for _, event := range f.observations(s.T(), "go") {
 		s.Require().False(event.NodeID == nodeID && event.EZID == s.ezID && event.Operation == "register",

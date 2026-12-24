@@ -572,7 +572,7 @@ class TestMilvusClientPaimonSchema(_ClientBase):
         """
         target: PAI-L2-01 normalization
         method: Go typed decoder inputs
-        expected: accepted and exact snapshot GT.
+        expected: unique keys preserve snapshot results; duplicate keys are rejected.
         """
         case = paimon_case
         source = case.source("mixed", "s2")
@@ -587,6 +587,14 @@ class TestMilvusClientPaimonSchema(_ClientBase):
                 else '"scan_mode":"data-split","scan_mode":null'
             )
             encoded = json.dumps(spec)[:-1] + "," + tail + "}"
+            error = case.create(
+                source,
+                spec=encoded,
+                check_task=CheckTasks.err_res,
+                check_items={"err_code": 1100, "err_msg": 'external spec key "scan_mode" appears more than once'},
+            )
+            assert error.code == 1100, error
+            return
         name = case.create(source, spec=encoded)
         case.refresh(name)
         case.index_load(name)

@@ -29,6 +29,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1642,16 +1643,6 @@ func TestMetaCache_GetPartitionError(t *testing.T) {
 	assert.Equal(t, id, typeutil.UniqueID(0))
 }
 
-func TestMetaCache_GetShard(t *testing.T) {
-	t.Skip("GetShard has been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
-}
-
-func TestMetaCache_ClearShards(t *testing.T) {
-	t.Skip("DeprecateShardCache has been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
-}
-
 func TestMetaCache_PolicyInfo(t *testing.T) {
 	metacache.MockPublishedSchemaForTest(t)
 	client := &MockMixCoordClientInterface{}
@@ -1700,29 +1691,29 @@ func TestMetaCache_PolicyInfo(t *testing.T) {
 		_, err := initMetaCache(context.Background(), client)
 		assert.NoError(t, err)
 
-		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(typeutil.CacheOp{OpType: typeutil.CacheGrantPrivilege, OpKey: "policyX"})
+		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(context.Background(), typeutil.CacheOp{OpType: typeutil.CacheGrantPrivilege, OpKey: "policyX"})
 		assert.NoError(t, err)
 		policyInfos := privilege.GetPrivilegeCache().GetPrivilegeInfo(context.Background())
 		assert.Equal(t, 4, len(policyInfos))
 
-		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(typeutil.CacheOp{OpType: typeutil.CacheRevokePrivilege, OpKey: "policyX"})
+		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(context.Background(), typeutil.CacheOp{OpType: typeutil.CacheRevokePrivilege, OpKey: "policyX"})
 		assert.NoError(t, err)
 		policyInfos = privilege.GetPrivilegeCache().GetPrivilegeInfo(context.Background())
 		assert.Equal(t, 3, len(policyInfos))
 
-		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(typeutil.CacheOp{OpType: typeutil.CacheAddUserToRole, OpKey: funcutil.EncodeUserRoleCache("foo", "role3")})
+		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(context.Background(), typeutil.CacheOp{OpType: typeutil.CacheAddUserToRole, OpKey: funcutil.EncodeUserRoleCache("foo", "role3")})
 		assert.NoError(t, err)
 		roles := privilege.GetPrivilegeCache().GetUserRole("foo")
 		assert.Equal(t, 3, len(roles))
 
-		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(typeutil.CacheOp{OpType: typeutil.CacheRemoveUserFromRole, OpKey: funcutil.EncodeUserRoleCache("foo", "role3")})
+		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(context.Background(), typeutil.CacheOp{OpType: typeutil.CacheRemoveUserFromRole, OpKey: funcutil.EncodeUserRoleCache("foo", "role3")})
 		assert.NoError(t, err)
 		roles = privilege.GetPrivilegeCache().GetUserRole("foo")
 		assert.Equal(t, 2, len(roles))
 
-		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(typeutil.CacheOp{OpType: typeutil.CacheGrantPrivilege, OpKey: ""})
+		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(context.Background(), typeutil.CacheOp{OpType: typeutil.CacheGrantPrivilege, OpKey: ""})
 		assert.Error(t, err)
-		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(typeutil.CacheOp{OpType: 100, OpKey: "policyX"})
+		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(context.Background(), typeutil.CacheOp{OpType: 100, OpKey: "policyX"})
 		assert.Error(t, err)
 	})
 
@@ -1741,7 +1732,7 @@ func TestMetaCache_PolicyInfo(t *testing.T) {
 		_, err := initMetaCache(context.Background(), client)
 		assert.NoError(t, err)
 
-		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(typeutil.CacheOp{OpType: typeutil.CacheDeleteUser, OpKey: "foo"})
+		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(context.Background(), typeutil.CacheOp{OpType: typeutil.CacheDeleteUser, OpKey: "foo"})
 		assert.NoError(t, err)
 
 		roles := privilege.GetPrivilegeCache().GetUserRole("foo")
@@ -1750,7 +1741,7 @@ func TestMetaCache_PolicyInfo(t *testing.T) {
 		roles = privilege.GetPrivilegeCache().GetUserRole("foo2")
 		assert.Len(t, roles, 2)
 
-		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(typeutil.CacheOp{OpType: typeutil.CacheDropRole, OpKey: "role2"})
+		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(context.Background(), typeutil.CacheOp{OpType: typeutil.CacheDropRole, OpKey: "role2"})
 		assert.NoError(t, err)
 		roles = privilege.GetPrivilegeCache().GetUserRole("foo2")
 		assert.Len(t, roles, 1)
@@ -1763,7 +1754,7 @@ func TestMetaCache_PolicyInfo(t *testing.T) {
 				UserRoles:   []string{funcutil.EncodeUserRoleCache("foo", "role1"), funcutil.EncodeUserRoleCache("foo", "role2"), funcutil.EncodeUserRoleCache("foo2", "role2"), funcutil.EncodeUserRoleCache("foo2", "role3")},
 			}, nil
 		}
-		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(typeutil.CacheOp{OpType: typeutil.CacheRefresh})
+		err = privilege.GetPrivilegeCache().RefreshPolicyInfo(context.Background(), typeutil.CacheOp{OpType: typeutil.CacheRefresh})
 		assert.NoError(t, err)
 		roles = privilege.GetPrivilegeCache().GetUserRole("foo")
 		assert.Len(t, roles, 2)
@@ -1815,11 +1806,6 @@ func TestMetaCache_RemoveCollection(t *testing.T) {
 	assert.NoError(t, err)
 	// no collectionInfo of collection1, should access RootCoord
 	assert.Equal(t, rootCoord.GetAccessCount(), 4)
-}
-
-func TestGlobalMetaCache_ShuffleShardLeaders(t *testing.T) {
-	t.Skip("shardLeaders and nodeInfo have been moved to shardclient package")
-	// Test body removed - functionality moved to shardclient package
 }
 
 func TestMetaCache_Database(t *testing.T) {
@@ -2025,6 +2011,44 @@ func TestMetaCache_AllocID(t *testing.T) {
 		assert.Equal(t, id, int64(11198))
 	})
 
+	t.Run("expired refiller preserves all allocated IDs", func(t *testing.T) {
+		coord := mocks.NewMockMixCoordClient(t)
+		refillCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		coord.EXPECT().AllocID(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, *rootcoordpb.AllocIDRequest, ...grpc.CallOption) (*rootcoordpb.AllocIDResponse, error) {
+			cancel()
+			return &rootcoordpb.AllocIDResponse{Status: merr.Success(), ID: 41, Count: 2}, nil
+		}).Once()
+		cache, err := NewMetaCache(coord)
+		require.NoError(t, err)
+		for range 2 {
+			_, err := cache.AllocID(refillCtx)
+			require.ErrorIs(t, err, context.Canceled)
+		}
+		for _, want := range []int64{41, 42} {
+			id, err := cache.AllocID(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, want, id)
+		}
+	})
+
+	t.Run("failed and panicking refills allow another refill", func(t *testing.T) {
+		coord := mocks.NewMockMixCoordClient(t)
+		coord.EXPECT().AllocID(mock.Anything, mock.Anything).Panic("refill panic").Once()
+		coord.EXPECT().AllocID(mock.Anything, mock.Anything).Return(&rootcoordpb.AllocIDResponse{Status: merr.Success()}, nil).Once()
+		coord.EXPECT().AllocID(mock.Anything, mock.Anything).Return(&rootcoordpb.AllocIDResponse{Status: merr.Success(), ID: 7, Count: 1}, nil).Once()
+		cache, err := NewMetaCache(coord)
+		require.NoError(t, err)
+		require.PanicsWithValue(t, "refill panic", func() { _, _ = cache.AllocID(t.Context()) })
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		_, err = cache.AllocID(ctx)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		id, err := cache.AllocID(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 7, id)
+	})
+
 	t.Run("error", func(t *testing.T) {
 		rootCoord := mocks.NewMockMixCoordClient(t)
 		rootCoord.EXPECT().AllocID(mock.Anything, mock.Anything).Return(&rootcoordpb.AllocIDResponse{
@@ -2062,11 +2086,6 @@ func TestMetaCache_AllocID(t *testing.T) {
 		assert.Error(t, err)
 		assert.Equal(t, id, int64(0))
 	})
-}
-
-func TestMetaCache_InvalidateShardLeaderCache(t *testing.T) {
-	t.Skip("GetShard and InvalidateShardLeaderCache have been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
 }
 
 func TestSchemaInfo_GetLoadFieldIDs(t *testing.T) {
@@ -2488,11 +2507,6 @@ func TestMetaCache_FillInvalidateOrdering(t *testing.T) {
 	assert.Nil(t, cachedEntryLocked(cache, dbName, "collection1"), "the drained fill's pre-DDL write-back must not survive the eviction")
 	assert.Nil(t, collByIDLive(cache, 111))
 	assertMetaCacheByIDConsistent(t, cache)
-}
-
-func TestMetaCache_GetShardLeaderList(t *testing.T) {
-	t.Skip("GetShardLeaderList has been moved to ShardClientMgr in shardclient package")
-	// Test body removed - functionality moved to shardclient package
 }
 
 func TestMetaCache_GetPartitionInfo_CacheHit(t *testing.T) {
@@ -4789,12 +4803,11 @@ func TestMetaCache_RemoveDatabaseEvictsAllCollectionsAcrossBatch(t *testing.T) {
 	assertMetaCacheByIDConsistent(t, cache)
 }
 
-// TestMetaCache_FillPreservesCallerDeadlineAndOrdersInvalidation verifies that
-// MetaCache does not shorten the API deadline while still ordering a cache fill
-// before a concurrent invalidation. The invalidation must wait until the caller
-// cancels the fill; there is intentionally no MetaCache-specific timeout.
+// An earlier caller deadline still governs the fill and its cancellation releases the gate.
 func TestMetaCache_FillPreservesCallerDeadlineAndOrdersInvalidation(t *testing.T) {
 	metacache.MockPublishedSchemaForTest(t)
+	paramtable.Get().Save(Params.ProxyCfg.MetaCacheFillTimeout.Key, "60")
+	defer paramtable.Get().Reset(Params.ProxyCfg.MetaCacheFillTimeout.Key)
 	rootCoord := mocks.NewMockMixCoordClient(t)
 	rootCoord.EXPECT().ListPolicy(mock.Anything, mock.Anything).Return(&internalpb.ListPolicyResponse{
 		Status: merr.Success(),
@@ -4852,6 +4865,8 @@ func TestMetaCache_FillPreservesCallerDeadlineAndOrdersInvalidation(t *testing.T
 	select {
 	case err := <-fillDone:
 		assert.ErrorIs(t, err, context.Canceled)
+		assert.NotErrorIs(t, err, merr.ErrServiceUnavailable,
+			"a fill ended by its caller must not be reported as the MetaCache bound")
 	case <-time.After(time.Second):
 		t.Fatal("the fill did not return after its caller was canceled")
 	}
@@ -5192,4 +5207,28 @@ func TestMetaCache_Close(t *testing.T) {
 
 	cache.Close()
 	cache.Close()
+}
+
+func TestInitMetaCache_FailureUnwatchesConfigHandlers(t *testing.T) {
+	cfg := &paramtable.Get().ProxyCfg
+	mgr := paramtable.GetBaseTable().Manager()
+	baseEnabled := len(mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key))
+	baseMax := len(mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key))
+
+	client := &MockMixCoordClientInterface{
+		listPolicy: func(ctx context.Context, in *internalpb.ListPolicyRequest) (*internalpb.ListPolicyResponse, error) {
+			return nil, errors.New("mock listPolicy failure")
+		},
+	}
+
+	for i := 0; i < 5; i++ {
+		cache, err := initMetaCache(context.Background(), client)
+		assert.Error(t, err)
+		assert.Nil(t, cache)
+	}
+
+	assert.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheEvictionEnabled.Key), baseEnabled,
+		"failed initMetaCache must close MetaCache and unregister evictionEnabled watcher")
+	assert.Len(t, mgr.Dispatcher.Get(cfg.MetaCacheMaxCollections.Key), baseMax,
+		"failed initMetaCache must close MetaCache and unregister maxCollections watcher")
 }

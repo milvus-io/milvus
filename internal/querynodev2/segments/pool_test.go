@@ -17,7 +17,6 @@
 package segments
 
 import (
-	"math"
 	"strconv"
 	"testing"
 
@@ -33,33 +32,23 @@ func TestResizePools(t *testing.T) {
 	paramtable.Get().Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
 	pt := paramtable.Get()
 
-	defer func() {
-		pt.Reset(pt.QueryNodeCfg.MaxReadConcurrency.Key)
-		pt.Reset(pt.QueryNodeCfg.CGOPoolSizeRatio.Key)
-		pt.Reset(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key)
-		pt.Reset(pt.QueryNodeCfg.BloomFilterApplyParallelFactor.Key)
-	}()
-
 	t.Run("SQPool", func(t *testing.T) {
-		expectedCap := int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
-
-		ResizeSQPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetSQPool().Cap())
-
-		pt.Save(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, strconv.FormatFloat(pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()*2, 'f', 10, 64))
-		expectedCap = int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
-		ResizeSQPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetSQPool().Cap())
-
-		pt.Save(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, "0")
-		ResizeSQPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetSQPool().Cap(), "pool shall not be resized when newSize is 0")
+		item := &pt.QueryNodeCfg.SearchPoolSize
+		defer pt.Reset(item.Key)
+		pool := GetSQPool()
+		assert.Equal(t, item.GetAsInt(), pool.Cap())
+		const ratio = "queryNode.segcore.cgoPoolSizeRatio"
+		defer pt.Reset(ratio)
+		assert.NoError(t, pt.Save(ratio, "1"))
+		assert.Equal(t, hardware.GetCPUNum(), pool.Cap())
+		assert.NoError(t, pt.Save(item.Key, "0.5"))
+		assert.Equal(t, (hardware.GetCPUNum()+1)/2, pool.Cap())
+		assert.NoError(t, pt.Save(item.Key, "0"))
+		assert.Equal(t, item.GetAsInt(), pool.Cap())
+		assert.NoError(t, pt.Save(item.Key, "0.001"))
+		assert.Equal(t, 1, pool.Cap())
+		assert.NoError(t, pt.Remove(item.Key))
+		assert.Equal(t, item.GetAsInt(), pool.Cap())
 	})
 
 	t.Run("ChainPool", func(t *testing.T) {
@@ -75,27 +64,6 @@ func TestResizePools(t *testing.T) {
 			assert.Equal(t, sqCap, GetSQPool().Cap())
 		}
 		assert.NotSame(t, GetSQPool(), GetChainPool())
-	})
-
-	t.Run("LoadPool", func(t *testing.T) {
-		expectedCap := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
-
-		ResizeLoadPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetLoadPool().Cap())
-
-		pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, strconv.FormatFloat(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsFloat()*2, 'f', 10, 64))
-		ResizeLoadPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetLoadPool().Cap())
-
-		pt.Save(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, "0")
-		ResizeLoadPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetLoadPool().Cap())
 	})
 
 	t.Run("MutatePool", func(t *testing.T) {
@@ -136,44 +104,6 @@ func TestResizePools(t *testing.T) {
 			HasUpdated: true,
 		})
 		assert.Equal(t, hardware.GetCPUNum(), GetDynamicPool().Cap())
-	})
-
-	t.Run("DeletePool", func(t *testing.T) {
-		defer pt.Save(pt.QueryNodeCfg.DeletePoolSizeFactor.Key, "1")
-
-		pt.Save(pt.QueryNodeCfg.DeletePoolSizeFactor.Key, "3")
-		ResizeDeletePool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, hardware.GetCPUNum()*3, GetDeletePool().Cap())
-
-		// factor <= 0 clamps to CPUNum.
-		pt.Save(pt.QueryNodeCfg.DeletePoolSizeFactor.Key, "0")
-		ResizeDeletePool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, hardware.GetCPUNum(), GetDeletePool().Cap())
-	})
-
-	t.Run("BfApplyPool", func(t *testing.T) {
-		expectedCap := hardware.GetCPUNum() * pt.QueryNodeCfg.BloomFilterApplyParallelFactor.GetAsInt()
-
-		ResizeBFApplyPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetBFApplyPool().Cap())
-
-		pt.Save(pt.QueryNodeCfg.BloomFilterApplyParallelFactor.Key, strconv.FormatFloat(pt.QueryNodeCfg.BloomFilterApplyParallelFactor.GetAsFloat()*2, 'f', 10, 64))
-		ResizeBFApplyPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetBFApplyPool().Cap())
-
-		pt.Save(pt.QueryNodeCfg.BloomFilterApplyParallelFactor.Key, "0")
-		ResizeBFApplyPool(&config.Event{
-			HasUpdated: true,
-		})
-		assert.Equal(t, expectedCap, GetBFApplyPool().Cap())
 	})
 
 	t.Run("error_pool", func(*testing.T) {

@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <fmt/core.h>
+#include <folly/CancellationToken.h>
 #include <folly/FBVector.h>
 #include <folly/ScopeGuard.h>
 #include <stdlib.h>
@@ -17,9 +18,11 @@
 #include <time.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iosfwd>
 #include <map>
 #include <memory>
@@ -28,6 +31,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -61,13 +65,17 @@
 #include "common/protobuf_utils.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Expr.h"
+#include "exec/expression/ExprBatchTestUtils.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
+#include "futures/future_c.h"
 #include "gtest/gtest.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "index/Meta.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
+#include "milvus-storage/common/config.h"
+#include "milvus-storage/ffi_c.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
 #include "mmap/ChunkedColumn.h"
@@ -83,8 +91,10 @@
 #include "segcore/Collection.h"
 #include "segcore/segment_c.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/SegmentResourceEstimator.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
+#include "segcore/Utils.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/FileManager.h"
 #include "storage/RemoteChunkManagerSingleton.h"
@@ -197,7 +207,7 @@ struct OffsetsPreparationProbe {
     enum class Failure { None, Read, Cancel, Allocation };
     Failure failure = Failure::None;
     int calls = 0;
-    int bulk_is_valid_calls = 0;
+    int validity_read_calls = 0;
 };
 
 class ProbedVectorArrayColumn : public ChunkedVectorArrayColumn {
@@ -230,16 +240,28 @@ class ProbedVectorArrayColumn : public ChunkedVectorArrayColumn {
                 std::function<void(bool, size_t)> fn,
                 const int64_t* offsets = nullptr,
                 int64_t count = 0) const override {
-        ++probe_->bulk_is_valid_calls;
+        ++probe_->validity_read_calls;
         ChunkedVectorArrayColumn::BulkIsValid(
             op_ctx, std::move(fn), offsets, count);
+    }
+
+    ScanResult
+    Scan(OpContext* op_ctx, const ScanOptions& options) const override {
+        ++probe_->validity_read_calls;
+        return ChunkedVectorArrayColumn::Scan(op_ctx, options);
+    }
+
+    TakeResultPtr
+    Take(OpContext* op_ctx, TakeOptions options) const override {
+        ++probe_->validity_read_calls;
+        return ChunkedVectorArrayColumn::Take(op_ctx, std::move(options));
     }
 
  private:
     std::shared_ptr<OffsetsPreparationProbe> probe_;
 };
 
-std::shared_ptr<ChunkedColumnInterface>
+std::shared_ptr<ChunkStorage>
 BuildNullableVectorArrayColumn(
     const FieldMeta& field_meta,
     int64_t dim,
@@ -582,6 +604,419 @@ TEST(test_chunk_segment, PinnedFillTargetEntryMatchesUnpinned) {
               unpinned.search_storage_cost_.scanned_total_bytes);
 }
 
+namespace {
+
+template <typename T>
+void
+CheckProjectIndexOnly(DataType type,
+                      const std::array<T, 5>& values,
+                      bool nullable,
+                      bool all_null = false) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("value", type, nullable);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateColdVectorOutputSegment(schema, vec, values.size());
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::array<bool, 5> valid{true, false, true, true, false};
+    if (all_null) {
+        valid.fill(false);
+    }
+    auto opened =
+        test::consumer::BuildScalarReader(field,
+                                          type,
+                                          "STL_SORT",
+                                          values.size(),
+                                          values.data(),
+                                          nullable ? valid.data() : nullptr);
+    auto info =
+        test::consumer::MakeLoadIndexInfo(std::move(opened), type, field.get());
+    info.load_resource_request.reset();
+    segment->LoadIndex(info);
+    ASSERT_TRUE(sealed->IndexHasRawData(field));
+    segment->DropFieldData(field);
+    ASSERT_FALSE(segment->HasFieldData(field));
+
+    const int64_t offsets[] = {3, 1, 3, 0, 4};
+    TargetBitmap validity(5, true);
+    auto output = segcore::bulk_script_field_data(
+        nullptr, field, type, offsets, 5, segment.get(), validity);
+    ASSERT_EQ(output->Length(), 5);
+    const auto* data = static_cast<const T*>(output->Data());
+    for (int64_t i = 0; i < 5; ++i) {
+        auto is_valid = !nullable || valid[offsets[i]];
+        EXPECT_EQ(validity[i], is_valid);
+        if (is_valid) {
+            EXPECT_EQ(data[i], values[offsets[i]]);
+        }
+    }
+    TargetBitmap empty_validity(0);
+    auto empty = segcore::bulk_script_field_data(
+        nullptr, field, type, nullptr, 0, segment.get(), empty_validity);
+    EXPECT_EQ(empty->Length(), 0);
+    if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t>) {
+        std::array<int32_t, 7> widened;
+        widened.fill(123456789);
+        segment->bulk_subscript(nullptr,
+                                field,
+                                type,
+                                offsets,
+                                5,
+                                widened.data() + 1,
+                                validity,
+                                false);
+        EXPECT_EQ(widened.front(), 123456789);
+        EXPECT_EQ(widened.back(), 123456789);
+        for (int64_t i = 0; i < 5; ++i) {
+            bool is_valid = !nullable || valid[offsets[i]];
+            EXPECT_EQ(validity[i], is_valid);
+            if (is_valid) {
+                EXPECT_EQ(widened[i + 1], values[offsets[i]]);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+TEST(test_chunk_segment, ProjectBulkIndexOnly) {
+    for (int mode : {0, 1, 2}) {
+        bool nullable = mode != 0;
+        bool all_null = mode == 2;
+        CheckProjectIndexOnly<bool>(DataType::BOOL,
+                                    {true, false, true, false, true},
+                                    nullable,
+                                    all_null);
+        CheckProjectIndexOnly<int8_t>(
+            DataType::INT8, {-128, -1, 0, 127, 3}, nullable, all_null);
+        CheckProjectIndexOnly<int16_t>(
+            DataType::INT16, {-32768, -1, 0, 32767, 3}, nullable, all_null);
+        CheckProjectIndexOnly<int32_t>(
+            DataType::INT32, {-300000, -1, 0, 300000, 3}, nullable, all_null);
+        CheckProjectIndexOnly<int64_t>(DataType::INT64,
+                                       {-9000000000, -1, 0, 9000000000, 3},
+                                       nullable,
+                                       all_null);
+        CheckProjectIndexOnly<int64_t>(DataType::TIMESTAMPTZ,
+                                       {100, 200, 300, 400, 500},
+                                       nullable,
+                                       all_null);
+        CheckProjectIndexOnly<float>(
+            DataType::FLOAT, {-3.5, -1, 0, 3.5, 3}, nullable, all_null);
+        CheckProjectIndexOnly<double>(
+            DataType::DOUBLE, {-3.5, -1, 0, 3.5, 3}, nullable, all_null);
+        CheckProjectIndexOnly<std::string>(DataType::VARCHAR,
+                                           {"",
+                                            "short",
+                                            "unused",
+                                            std::string(256, 'x'),
+                                            std::string("a\0b", 3)},
+                                           nullable,
+                                           all_null);
+    }
+}
+
+TEST(test_chunk_segment, ProjectBulkUsesQuerySnapshot) {
+    for (bool index_backed : {false, true}) {
+        constexpr int64_t rows = 8;
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto field = schema->AddDebugField("value", DataType::INT64, true);
+        auto vec = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+        schema->set_primary_field_id(pk);
+        auto segment = CreateColdVectorOutputSegment(schema, vec, rows);
+        std::array<int64_t, rows> offsets;
+        std::iota(offsets.begin(), offsets.end(), 0);
+        auto expected =
+            segment->bulk_subscript(nullptr, field, offsets.data(), rows);
+        auto validity = GetFieldDataRowValidData(*expected);
+        auto make_index = [&](const int64_t* values) {
+            auto opened = test::consumer::BuildScalarReader(field,
+                                                            DataType::INT64,
+                                                            "STL_SORT",
+                                                            rows,
+                                                            values,
+                                                            validity.data());
+            auto info = test::consumer::MakeLoadIndexInfo(
+                std::move(opened), DataType::INT64, field.get());
+            info.load_resource_request.reset();
+            return info;
+        };
+        int64_t index_id = 0;
+        if (index_backed) {
+            auto info =
+                make_index(expected->scalars().long_data().data().data());
+            index_id = info.index_id;
+            segment->LoadIndex(info);
+            segment->DropFieldData(field);
+        }
+        auto snapshot = segment->CaptureReadSnapshot();
+        // Replay an old view explicitly; normal QN requests hold a read lease
+        // that prevents publication while they execute.
+        if (index_backed) {
+            std::array<int64_t, rows> replacement;
+            replacement.fill(987654321);
+            auto info = make_index(replacement.data());
+            info.index_id = index_id;
+            auto* sealed =
+                dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+            ASSERT_NE(sealed, nullptr);
+            sealed->TestLoadIndex(info, true, nullptr);
+            auto latest =
+                segment->bulk_subscript(nullptr, field, offsets.data(), rows);
+            for (int64_t i = 0; i < rows; ++i) {
+                if (validity[i]) {
+                    EXPECT_EQ(latest->scalars().long_data().data(i),
+                              replacement[i]);
+                }
+            }
+        } else {
+            segment->DropFieldData(field);
+        }
+        ASSERT_FALSE(segment->HasFieldData(field));
+
+        auto context = std::make_shared<exec::QueryContext>(
+            "project_snapshot",
+            segment.get(),
+            rows,
+            MAX_TIMESTAMP,
+            0,
+            0,
+            query::PlanOptions{false},
+            std::make_shared<exec::QueryConfig>());
+        OpContext op_context;
+        context->set_op_context(&op_context);
+        context->set_read_schema(schema);
+        context->set_read_snapshot(snapshot);
+        auto mvcc = std::make_shared<plan::MvccNode>(
+            "snapshot_mvcc", std::vector<plan::PlanNodePtr>{});
+        auto project = std::make_shared<plan::ProjectNode>(
+            "snapshot_project",
+            std::vector<FieldId>{field},
+            std::vector<std::string>{"value"},
+            std::vector<DataType>{DataType::INT64},
+            std::vector<plan::PlanNodePtr>{mvcc});
+        auto fragment = plan::PlanFragment(project);
+        auto output =
+            query::ExecPlanNodeVisitor::ExecuteTask(fragment, context);
+        ASSERT_NE(output, nullptr);
+        ASSERT_EQ(output->size(), rows);
+        auto column = std::dynamic_pointer_cast<ColumnVector>(output->child(0));
+        ASSERT_NE(column, nullptr);
+        auto expected_validity = GetFieldDataRowValidData(*expected);
+        for (int64_t i = 0; i < rows; ++i) {
+            ASSERT_EQ(column->ValidAt(i), expected_validity[i]);
+            if (expected_validity[i]) {
+                EXPECT_EQ(column->ValueAt<int64_t>(i),
+                          expected->scalars().long_data().data(i));
+            }
+        }
+    }
+}
+
+TEST(test_chunk_segment, ProjectBulkGrowingFallback) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("value", DataType::INT8, true);
+    schema->set_primary_field_id(pk);
+    auto dataset = segcore::DataGen(schema, 8);
+    auto segment = segcore::CreateGrowingSegment(schema, empty_index_meta);
+    segment->Insert(0,
+                    8,
+                    dataset.row_ids_.data(),
+                    dataset.timestamps_.data(),
+                    std::make_shared<InsertRecordProto>(*dataset.raw_));
+    ASSERT_EQ(segment->CaptureReadSnapshot(), nullptr);
+    auto values = dataset.get_col<int8_t>(field);
+    auto valid = dataset.get_col_valid(field);
+    const int64_t offsets[] = {3, 1, 3, 0};
+    TargetBitmap validity(4);
+    auto result = segcore::bulk_script_field_data(
+        nullptr, field, DataType::INT8, offsets, 4, segment.get(), validity);
+    ASSERT_EQ(result->Length(), 4);
+    auto* output = static_cast<const int8_t*>(result->Data());
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(validity[i], valid[offsets[i]]);
+        if (valid[offsets[i]]) {
+            EXPECT_EQ(output[i], values[offsets[i]]);
+        }
+    }
+}
+
+TEST(test_chunk_segment, ProjectBulkPrefersResidentFieldData) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("value", DataType::INT64);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateColdVectorOutputSegment(schema, vec, 5);
+    const int64_t offsets[] = {3, 1, 3, 0};
+    auto expected = segment->bulk_subscript(nullptr, field, offsets, 4);
+    const int64_t index_values[] = {10001, 10002, 10003, 10004, 10005};
+    auto opened = test::consumer::BuildScalarReader(
+        field, DataType::INT64, "STL_SORT", 5, index_values);
+    auto info = test::consumer::MakeLoadIndexInfo(
+        std::move(opened), DataType::INT64, field.get());
+    info.load_resource_request.reset();
+    segment->LoadIndex(info);
+    auto& config = segcore::SegcoreConfig::default_config();
+    auto original = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard([&] {
+        config.set_prefer_field_data_when_index_has_raw_data(original);
+    });
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+    TargetBitmap validity(4);
+    auto result = segcore::bulk_script_field_data(
+        nullptr, field, DataType::INT64, offsets, 4, segment.get(), validity);
+    const auto* output = static_cast<const int64_t*>(result->Data());
+    EXPECT_EQ(validity.count(), 4);
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(output[i], expected->scalars().long_data().data(i));
+    }
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    result = segcore::bulk_script_field_data(
+        nullptr, field, DataType::INT64, offsets, 4, segment.get(), validity);
+    output = static_cast<const int64_t*>(result->Data());
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(output[i], index_values[offsets[i]]);
+    }
+}
+
+TEST(test_chunk_segment, ScalarRawDataRequiresValueReader) {
+    using Sealed = segcore::ChunkedSegmentSealedImpl;
+    auto& config = segcore::SegcoreConfig::default_config();
+    auto original = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard([&] {
+        config.set_prefer_field_data_when_index_has_raw_data(original);
+    });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    for (const std::string scenario : {"missing_index",
+                                       "predicate_only",
+                                       "missing_runtime",
+                                       "initialization_error"}) {
+        SCOPED_TRACE(scenario);
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto field = schema->AddDebugField("value", DataType::INT64);
+        auto vec = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+        schema->set_primary_field_id(pk);
+        auto segment = CreateColdVectorOutputSegment(schema, vec, 5);
+        auto* sealed = dynamic_cast<Sealed*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        const int64_t offsets[] = {3, 1, 0};
+        auto expected = segment->bulk_subscript(nullptr, field, offsets, 3);
+        const int64_t values[] = {10, 20, 30, 40, 50};
+        auto opened = test::consumer::BuildScalarReader(
+            field,
+            DataType::INT64,
+            scenario == "predicate_only" ? "INVERTED" : "STL_SORT",
+            5,
+            values);
+        EXPECT_EQ(opened.caps.value_lookup, scenario != "predicate_only");
+        auto info = test::consumer::MakeLoadIndexInfo(
+            std::move(opened), DataType::INT64, field.get());
+        // Deliberately contradict the predicate-only index's real capability.
+        info.load_resource_request->has_raw_data = true;
+        segment->LoadIndex(info);
+        ASSERT_TRUE(sealed->IndexHasRawData(field));
+        ASSERT_TRUE(segment->HasFieldData(field));
+        auto current = sealed->TestGetPublishedStateSnapshot();
+        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+        auto entries = runtime->indexes.Entries(field);
+        ASSERT_EQ(entries.size(), 1);
+        if (scenario == "missing_index") {
+            runtime->indexes.Drop(entries.front().key);
+        } else if (scenario == "initialization_error") {
+            runtime->indexes.Register(
+                std::make_shared<segcore::IndexInventory::Entry>(
+                    entries.front(),
+                    [](OpContext*) -> segcore::IndexInventory::ResolvedData {
+                        throw SegcoreError(ErrorCode::FollyCancel,
+                                           "injected reader cancellation");
+                    }));
+        }
+        Sealed::StateDelta delta;
+        delta.runtime = scenario == "missing_runtime"
+                            ? nullptr
+                            : sealed->TestFreezeRuntimeResourceState(runtime);
+        auto snapshot = sealed->TestBuildNextPublishedState(current, delta);
+        if (scenario == "missing_index" || scenario == "missing_runtime") {
+            // NormalizePublishedState derives scalar index_has_raw_data from
+            // runtime->indexes, so inject the contradicted raw-data claim
+            // directly to exercise CreateScalarValueReaderFromState.
+            EXPECT_FALSE(snapshot->index_has_raw_data.contains(field) &&
+                         snapshot->index_has_raw_data.at(field));
+            snapshot->index_has_raw_data[field] = true;
+        }
+        ASSERT_TRUE(snapshot->index_has_raw_data.at(field));
+        TargetBitmap validity(3);
+        int64_t output[3] = {};
+        for (bool protobuf : {false, true}) {
+            SCOPED_TRACE(protobuf);
+            try {
+                if (protobuf) {
+                    sealed->bulk_subscript_from_state(
+                        snapshot, nullptr, field, offsets, 3);
+                } else {
+                    sealed->bulk_subscript_from_state(snapshot,
+                                                      nullptr,
+                                                      field,
+                                                      DataType::INT64,
+                                                      offsets,
+                                                      3,
+                                                      output,
+                                                      validity,
+                                                      true);
+                }
+                ADD_FAILURE() << "raw-data index contract must not fall back";
+            } catch (const SegcoreError& error) {
+                if (scenario == "initialization_error") {
+                    EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+                } else {
+                    EXPECT_EQ(error.get_error_code(),
+                              ErrorCode::UnexpectedError);
+                    EXPECT_NE(
+                        std::string(error.what()).find("index has raw data"),
+                        std::string::npos);
+                    EXPECT_NE(std::string(error.what())
+                                  .find(std::to_string(field.get())),
+                              std::string::npos);
+                }
+            }
+        }
+        if (scenario == "missing_runtime") {
+            continue;
+        }
+        // Without the raw-data claim, both APIs must still read the column.
+        snapshot->index_has_raw_data[field] = false;
+        sealed->bulk_subscript_from_state(snapshot,
+                                          nullptr,
+                                          field,
+                                          DataType::INT64,
+                                          offsets,
+                                          3,
+                                          output,
+                                          validity,
+                                          true);
+        EXPECT_EQ(validity.count(), 3);
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_EQ(output[i], expected->scalars().long_data().data(i));
+        }
+        auto retrieved = sealed->bulk_subscript_from_state(
+            snapshot, nullptr, field, offsets, 3);
+        EXPECT_EQ(retrieved->SerializeAsString(),
+                  expected->SerializeAsString());
+    }
+}
+
 TEST(test_chunk_segment, ViewReadStateRetainsColumnsAndSharesDeletes) {
     constexpr int64_t row_count = 16;
     auto schema = std::make_shared<Schema>();
@@ -636,7 +1071,9 @@ TEST(test_chunk_segment, EmptyViewScopeRetainsPrimaryKeyMetadata) {
         schema->set_primary_field_id(pk);
         auto layout = std::make_shared<const segcore::SealedFieldLayout>(
             schema, segcore::LoadScope({}));
-        EXPECT_EQ(layout->get_primary_field_id(), pk);
+        const auto primary = layout->get_primary_field_id();
+        ASSERT_TRUE(primary.has_value());
+        EXPECT_EQ(primary->get(), pk.get());
         EXPECT_EQ(layout->get_primary_field_type(), type);
         EXPECT_FALSE(layout->IsFieldInLoadScope(pk));
         EXPECT_FALSE(layout->ShouldLoadField(pk));
@@ -1372,7 +1809,7 @@ TEST(test_chunk_segment,
                    true);
     segment->Reopen(next);
 
-    EXPECT_EQ(probe->bulk_is_valid_calls, 0);
+    EXPECT_EQ(probe->validity_read_calls, 0);
     const int64_t row_ids[] = {0, 1, 2};
     milvus::OpContext op_ctx;
     auto result = segment->bulk_subscript(&op_ctx, added, row_ids, rows);
@@ -1766,6 +2203,251 @@ TEST(test_chunk_segment, InitialSegmentsHavePrivateLoadScopes) {
         EXPECT_TRUE(collection.get_schema()->IsFieldInLoadScope(left));
         EXPECT_TRUE(collection.get_schema()->IsFieldInLoadScope(right));
     }
+}
+
+TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto dataset = segcore::DataGen(schema, 5, 42);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* base =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    auto schema_proto = schema->ToProto();
+    segcore::Collection collection(&schema_proto);
+
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(5);
+    info.set_manifest_path(R"({"ver":3,"base_path":"segment"})");
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    base->SetLoadInfo(info, {groups, nullptr});
+
+    auto reopen = [&](segcore::ChunkedSegmentSealedImpl& read,
+                      const LoonManifest& manifest) {
+        const auto blob = info.SerializeAsString();
+        const int64_t field = pk.get();
+        auto* future = AsyncReopenSealedSegmentWithManifest(
+            {},
+            &read,
+            &collection,
+            reinterpret_cast<const uint8_t*>(blob.data()),
+            blob.size(),
+            &field,
+            1,
+            &manifest);
+        auto release = folly::makeGuard([&] { future_destroy(future); });
+        std::promise<void> ready;
+        auto done = ready.get_future();
+        future_register_ready_callback(
+            future,
+            [](CLockedGoMutex* state) {
+                reinterpret_cast<std::promise<void>*>(state)->set_value();
+            },
+            reinterpret_cast<CLockedGoMutex*>(&ready));
+        done.wait();
+        void* result = nullptr;
+        return future_leak_and_get(future, &result);
+    };
+
+    LoonManifest unused_manifest{};
+    unused_manifest.column_groups.num_of_column_groups = 1;
+    // Import would fail because the nonzero count has no backing array.
+    info.set_manifest_path(R"({"base_path":"segment","ver":3,"size":8})");
+    auto first = base->PinReadState();
+    auto second = first->PinReadState();
+    for (auto* read : {first.get(), second.get()}) {
+        auto status = reopen(*read, unused_manifest);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+        EXPECT_EQ(read->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
+                  groups);
+    }
+
+    LoonManifest next_manifest{};
+    info.set_manifest_path(R"({"ver":4,"base_path":"segment"})");
+    auto status = reopen(*second, next_manifest);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    auto next_groups =
+        second->TestGetLoadInfoSnapshot()->GetCachedColumnGroups();
+    EXPECT_NE(next_groups, nullptr);
+    EXPECT_NE(next_groups, groups);
+    EXPECT_EQ(first->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
+              groups);
+}
+
+TEST(test_chunk_segment, VortexReplacementRebuildsSiblingOffsets) {
+    auto schema = std::make_shared<Schema>();
+    const FieldId pk(100), scalar(101), child(102);
+    schema->AddField(
+        FieldMeta(FieldName("pk"), pk, DataType::INT64, false, std::nullopt));
+    schema->set_primary_field_id(pk);
+    schema->AddField(FieldMeta(FieldName("value"),
+                               scalar,
+                               DataType::INT64,
+                               false,
+                               std::nullopt,
+                               "",
+                               LOCAL_FORMAT_VORTEX));
+    schema->AddField(FieldMeta(FieldName("items[label]"),
+                               child,
+                               DataType::ARRAY,
+                               DataType::INT64,
+                               true,
+                               true,
+                               std::nullopt,
+                               "",
+                               LOCAL_FORMAT_VORTEX));
+    auto segment = segcore::CreateSealedSegment(schema);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_manifest_path("manifest");
+    info.set_num_of_rows(5);
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    group->format = LOON_FORMAT_VORTEX;
+    group->columns = {"101", "102"};
+    groups->push_back(group);
+    segcore::LoadDiffInputState existing;
+    existing.struct_element_counts["items"] = {5, 12};
+    existing.stored_fields.insert(child);
+    existing.vortex_sources.emplace(
+        child, segcore::RetainedVortexSource{child, 4096, false, 2});
+    const std::vector<int64_t> fields{scalar.get(), child.get()};
+    for (bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy);
+        // A preload hint on either sibling makes the entire group eager.
+        const auto layout = std::make_shared<const segcore::SealedFieldLayout>(
+            schema,
+            lazy ? segcore::LoadScope(fields)
+                 : segcore::LoadScope(fields, fields));
+        segcore::SegmentLoadInfo target(info, layout);
+        target.SetCachedManifestMetadata({groups, {}});
+        existing.fields = layout;
+        segcore::LoadDiff rebind;
+        auto& loads = lazy ? rebind.column_groups_to_lazyload
+                           : rebind.column_groups_to_load;
+        loads.push_back({0, {child}});
+        const auto rebound =
+            sealed->TestPrepareLoadActions(target, rebind, layout, existing);
+        EXPECT_TRUE(rebound.struct_offsets_to_build.empty());
+
+        segcore::LoadDiff diff;
+        auto& replacements = lazy ? diff.column_groups_to_lazyreplace
+                                  : diff.column_groups_to_replace;
+        replacements.push_back({0, {scalar}});
+        auto plan =
+            sealed->TestPrepareLoadActions(target, diff, layout, existing);
+        const auto& actions = lazy ? plan.column_groups_to_lazyreplace
+                                   : plan.column_groups_to_replace;
+        ASSERT_EQ(actions.size(), 1);
+        ASSERT_EQ(actions.front().field_ids.size(), 2);
+        ASSERT_TRUE(plan.struct_offsets_to_build.contains("items"));
+        const auto& source = plan.struct_offsets_to_build.at("items").source;
+        ASSERT_TRUE(source.has_value());
+        EXPECT_EQ(source->get(), child.get());
+    }
+}
+
+TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto label =
+        schema->AddDebugArrayField("items[label]", DataType::INT64, true);
+    auto score = schema->AddDebugArrayField(
+        "items[score]", DataType::VARCHAR, true, true);
+    auto segment = segcore::CreateSealedSegment(schema);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto layout = sealed->TestGetPublishedStateSnapshot()->fields;
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(5);
+    segcore::SegmentLoadInfo target(info, layout);
+    segcore::LoadDiff diff;
+    segcore::LoadDiffInputState existing;
+    existing.fields = layout;
+    auto check = [&](uint64_t bytes) {
+        const auto prepared =
+            sealed->TestPrepareLoadActions(target, diff, schema, existing);
+        const auto estimate =
+            segcore::EstimateLoadDiffResources(target, prepared, layout);
+        EXPECT_EQ(estimate.profile.added_usage.memory_bytes, bytes);
+        EXPECT_EQ(estimate.non_evictable.memory_bytes, bytes);
+        EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 0);
+    };
+    check(6 * sizeof(int32_t) + sizeof(uint64_t));
+    existing.struct_element_counts["items"] = {5, 5};
+    check(0);
+    diff.loaded_column_fields.insert(label);
+    check(6 * sizeof(int32_t) + sizeof(uint64_t));
+    info.set_storageversion(3);
+    info.set_manifest_path("manifest");
+    auto* descriptor = info.add_estimate_column_groups();
+    descriptor->add_child_fields(label.get());
+    descriptor->add_binlogs()->set_memory_size(4096);
+    segcore::SegmentLoadInfo retained(info, layout);
+    diff.loaded_column_fields.clear();
+    existing.struct_element_counts.clear();
+    existing.stored_fields.insert(label);
+    existing.raw_proxies.emplace(
+        label, segcore::LoadDiffInputState::RawProjection{label, false});
+    const auto prepared =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    const auto estimate =
+        segcore::EstimateLoadDiffResources(retained, prepared, layout);
+    EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 4096 + 32);
+    EXPECT_EQ(estimate.non_evictable.memory_bytes, 32);
+    EXPECT_GT(estimate.profile.shared_overhead.memory_bytes, 0);
+    existing.raw_proxies.at(label).mmap = true;
+    const auto mapped =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    const auto mapped_estimate =
+        segcore::EstimateLoadDiffResources(retained, mapped, layout);
+    EXPECT_EQ(mapped_estimate.profile.added_usage.disk_bytes, 4096);
+    EXPECT_EQ(mapped_estimate.profile.added_usage.memory_bytes, 32);
+    existing.raw_proxies.clear();
+    const auto warm =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    EXPECT_EQ(segcore::EstimateLoadDiffResources(retained, warm, layout)
+                  .profile.added_usage.memory_bytes,
+              32);
+    existing.vortex_sources.emplace(
+        label, segcore::RetainedVortexSource{label, 987, true});
+    auto vortex =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    EXPECT_EQ(segcore::EstimateLoadDiffResources(retained, vortex, layout)
+                  .profile.added_usage.disk_bytes,
+              987);
+
+    existing.struct_element_counts["items"] = {5, 12};
+    diff.text_indexes_to_create[score] = {};
+    const auto text_only =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    EXPECT_TRUE(text_only.struct_offsets_to_build.empty());
+    EXPECT_EQ(text_only.text_indexes_to_create.at(score).element_count, 12);
+    existing.struct_element_counts["items"].rows = 4;
+    EXPECT_FALSE(
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing)
+            .text_indexes_to_create.at(score)
+            .element_count.has_value());
+    diff.fields_to_fill_default.push_back(score);
+    existing.struct_element_counts["items"] = {5, 12};
+    auto count = [&]() {
+        auto actions =
+            sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+        return actions.text_indexes_to_create.at(score).element_count;
+    };
+    EXPECT_EQ(count(), 12);
+    existing.struct_element_counts["items"].rows = 4;
+    EXPECT_FALSE(count().has_value());
+    existing.struct_element_counts["items"].rows = 5;
+    existing.stored_fields.clear();
+    EXPECT_FALSE(count().has_value());
+    diff.fields_to_fill_default.push_back(label);
+    EXPECT_EQ(count(), 0);
 }
 
 TEST(test_chunk_segment, ReadStateLoadScopeReleasesStructOffsets) {
@@ -2691,6 +3373,45 @@ TEST_P(TestChunkSegment, TestCompareExpr) {
     ASSERT_EQ(chunk_num * test_data_count, final.count());
 }
 
+// Search and Retrieve hold the shared side of the segment mutex for the whole
+// call. Loading a scalar index must not wait for it: with reads that overlap
+// in time the shared side is never free.
+TEST_P(TestChunkSegment, LoadScalarIndexDoesNotWaitForReaders) {
+    auto fid = fields.at("int64");
+    std::vector<int64_t> data(test_data_count * chunk_num);
+    for (int i = 0; i < chunk_num; i++) {
+        auto pw = segment->chunk_data<int64_t>(nullptr, fid, i);
+        auto d = pw.get();
+        std::copy(d.data(),
+                  d.data() + test_data_count,
+                  data.begin() + i * test_data_count);
+    }
+    auto opened =
+        test::consumer::BuildScalarReader<int64_t>(fid,
+                                                   DataType::INT64,
+                                                   index::INVERTED_INDEX_TYPE,
+                                                   data.size(),
+                                                   data.data());
+    auto load_index_info = test::consumer::MakeLoadIndexInfo(
+        std::move(opened), DataType::INT64, fid.get());
+
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    auto reader_lock = sealed->TestAcquireSharedLock();
+    auto loaded = std::async(std::launch::async,
+                             [&] { segment->LoadIndex(load_index_info); });
+    auto status = loaded.wait_for(std::chrono::seconds(10));
+    // Release the reader before the assertion, so that a LoadIndex that waits
+    // for the lock can return and the future can be destroyed.
+    reader_lock.unlock();
+    ASSERT_EQ(status, std::future_status::ready)
+        << "LoadIndex waited for a reader of the segment mutex";
+    loaded.get();
+    ASSERT_TRUE(segment->HasIndex(fid));
+}
+
 TEST_P(TestChunkSegment, TestPkRange) {
     using namespace milvus::segcore;
     using namespace milvus::test::consumer;
@@ -3082,7 +3803,6 @@ VortexColumn::FileInfo
 WriteArrowVortexFile(const std::filesystem::path& path,
                      FieldId field_id,
                      const std::shared_ptr<arrow::Array>& array,
-                     int64_t start_index,
                      const milvus_storage::api::Properties& properties) {
     auto schema = arrow::schema(
         {arrow::field(std::to_string(field_id.get()), array->type(), true)});
@@ -3105,15 +3825,8 @@ WriteArrowVortexFile(const std::filesystem::path& path,
     if (!close_result.ok()) {
         return {};
     }
-    auto cg_file = close_result.ValueOrDie();
-    VortexColumn::FileInfo info;
+    auto info = std::move(close_result).ValueOrDie();
     info.path = path.string();
-    info.start_index = start_index;
-    info.end_index = start_index + array->length();
-    info.file_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFileSize, 0);
-    info.footer_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
     return info;
 }
 
@@ -3121,13 +3834,9 @@ VortexColumn::FileInfo
 WriteInt64ListVortexFile(const std::filesystem::path& path,
                          FieldId field_id,
                          const std::vector<VortexInt64ListRow>& rows,
-                         int64_t start_index,
                          const milvus_storage::api::Properties& properties) {
-    return WriteArrowVortexFile(path,
-                                field_id,
-                                BuildVortexInt64ListArray(rows),
-                                start_index,
-                                properties);
+    return WriteArrowVortexFile(
+        path, field_id, BuildVortexInt64ListArray(rows), properties);
 }
 
 }  // namespace
@@ -3173,7 +3882,6 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
         {std::vector<std::optional<int64_t>>{10, std::nullopt, 30},
          std::vector<std::optional<int64_t>>{std::nullopt},
          std::nullopt},
-        0,
         *properties);
     auto second = WriteInt64ListVortexFile(
         dir / "second.vx",
@@ -3181,7 +3889,6 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
         {std::vector<std::optional<int64_t>>{50, std::nullopt},
          std::vector<std::optional<int64_t>>{},
          std::vector<std::optional<int64_t>>{60}},
-        3,
         *properties);
     std::vector<std::string> field_names{std::to_string(field.get())};
     auto column_group = std::make_shared<VortexColumnGroup>(
@@ -3191,13 +3898,8 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
         field_names.size(),
         CacheWarmupPolicy::CacheWarmupPolicy_Disable,
         nullptr);
-    auto column = std::make_shared<VortexColumn>(field,
-                                                 field_meta,
-                                                 std::to_string(field.get()),
-                                                 properties,
-                                                 column_group);
-    ASSERT_EQ(column->GetLocalFormat(),
-              ChunkedColumnInterface::LocalFormat::Vortex);
+    auto column = std::make_shared<VortexColumn>(
+        field, field_meta, std::to_string(field.get()), column_group);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
@@ -3221,6 +3923,13 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
                                               current,
                                               final,
                                               [] {});
+
+    const auto captured = segcore::LoadDiffInputState::Capture(
+        sealed->TestGetPublishedStateSnapshot().get());
+    ASSERT_TRUE(captured.vortex_sources.contains(field));
+    EXPECT_EQ(captured.vortex_sources.at(field).file_bytes,
+              std::filesystem::file_size(dir / "first.vx") +
+                  std::filesystem::file_size(dir / "second.vx"));
 
     const std::vector<int64_t> offsets{5, 0, 2, 3, 1, 4, 0};
     auto result = segment->bulk_subscript(
@@ -3260,12 +3969,11 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
 }
 
 // A nested Array<Array<Int64>> struct sub-field with validity at every level,
-// loaded as Vortex. Row-nullable Vortex output goes through the owned Take with
-// ArrayValueView; the result must equal what BulkArrayValueAt returns for the
-// same rows.
+// loaded as Vortex. Output through Take<ArrayValueView> preserves every level
+// of validity as well as unordered and repeated offsets.
 //   0 [[1, NULL], NULL, []]   1 NULL row   2 []
 //   3 [[NULL], [4, 5]]        4 [[6]]
-TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
+TEST(test_chunk_segment, VortexNestedArrayOutputMatchesSourceRows) {
     proto::schema::FieldSchema field_schema;
     field_schema.set_name("s[nested]");
     field_schema.set_fieldid(101);
@@ -3320,14 +4028,12 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
         field,
         BuildVortexInt64NestedArray(
             {Row{Leaf{1, std::nullopt}, std::nullopt, Leaf{}}, std::nullopt}),
-        0,
         *properties);
     auto second = WriteArrowVortexFile(
         dir / "second.vx",
         field,
         BuildVortexInt64NestedArray(
             {Row{}, Row{Leaf{std::nullopt}, Leaf{4, 5}}, Row{Leaf{6}}}),
-        2,
         *properties);
     std::vector<std::string> field_names{std::to_string(field.get())};
     auto column_group = std::make_shared<VortexColumnGroup>(
@@ -3337,11 +4043,8 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
         field_names.size(),
         CacheWarmupPolicy::CacheWarmupPolicy_Disable,
         nullptr);
-    auto column = std::make_shared<VortexColumn>(field,
-                                                 field_meta,
-                                                 std::to_string(field.get()),
-                                                 properties,
-                                                 column_group);
+    auto column = std::make_shared<VortexColumn>(
+        field, field_meta, std::to_string(field.get()), column_group);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
@@ -3375,22 +4078,34 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
     const auto& array_data = result->scalars().array_data();
     ASSERT_EQ(array_data.data_size(), offsets.size());
 
-    std::vector<ScalarFieldProto> expected(offsets.size());
-    column->BulkArrayValueAt(
-        nullptr,
-        [&](ScalarFieldProto&& value, size_t i) {
-            expected.at(i) = std::move(value);
-        },
-        offsets.data(),
-        offsets.size());
+    const std::vector<std::optional<Row>> source_rows{
+        Row{Leaf{1, std::nullopt}, std::nullopt, Leaf{}},
+        std::nullopt,
+        Row{},
+        Row{Leaf{std::nullopt}, Leaf{4, 5}},
+        Row{Leaf{6}}};
     for (size_t i = 0; i < offsets.size(); ++i) {
         SCOPED_TRACE(offsets[i]);
-        EXPECT_EQ(row_valid[i], offsets[i] != 1);
-        if (offsets[i] == 1) {
-            continue;
+        const auto& source = source_rows[offsets[i]];
+        EXPECT_EQ(row_valid[i], source.has_value());
+        ScalarFieldProto expected;
+        if (source) {
+            auto* arrays = expected.mutable_array_data();
+            arrays->set_element_type(proto::schema::DataType::Int64);
+            for (const auto& inner : *source) {
+                expected.add_valid_data(inner.has_value());
+                auto* inner_output = arrays->add_data();
+                auto* values = inner_output->mutable_long_data();
+                if (inner) {
+                    for (const auto& value : *inner) {
+                        values->add_data(value.value_or(0));
+                        inner_output->add_valid_data(value.has_value());
+                    }
+                }
+            }
         }
         EXPECT_EQ(array_data.data(i).SerializeAsString(),
-                  expected[i].SerializeAsString());
+                  expected.SerializeAsString());
     }
 
     // Row 3: [[NULL], [4, 5]]
@@ -3415,4 +4130,994 @@ TEST(test_chunk_segment, VortexNestedArrayOutputMatchesBulkArrayValueAt) {
     EXPECT_EQ(view0.array_at(0).get_data_unchecked<int64_t>(0), 1);
     EXPECT_FALSE(view0.array_at(0).is_valid(1));
     EXPECT_TRUE(view0.array_at(2).empty());
+}
+
+TEST(test_chunk_segment, SearchIteratorV2TiePkOpContextPropagation) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 2, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+
+    auto data = segcore::DataGen(schema, 5);
+    const std::array<int64_t, 5> pks = {40, 10, 30, 20, 99};
+    for (auto& fd : *data.raw_->mutable_fields_data()) {
+        if (fd.field_id() == pk.get()) {
+            auto* longs = fd.mutable_scalars()->mutable_long_data();
+            longs->Clear();
+            longs->mutable_data()->Add(pks.begin(), pks.end());
+        } else if (fd.field_id() == vec.get()) {
+            auto* floats = fd.mutable_vectors()->mutable_float_vector();
+            floats->clear_data();
+            for (int i = 0; i < 4; ++i) {
+                floats->add_data(1.0f);
+                floats->add_data(0.0f);
+            }
+            floats->add_data(2.0f);
+            floats->add_data(0.0f);
+        }
+    }
+
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    ASSERT_NE(segment, nullptr);
+
+    auto encode_i64_pk = [](int64_t v) {
+        std::string s(8, '\0');
+        uint64_t u = static_cast<uint64_t>(v);
+        for (int i = 7; i >= 0; --i) {
+            s[i] = static_cast<char>(u & 0xff);
+            u >>= 8;
+        }
+        return s;
+    };
+
+    const std::array<float, 2> query_vec = {1.0f, 0.0f};
+    folly::CancellationSource cancel_source;
+    milvus::OpContext op_ctx(cancel_source.getToken());
+    auto run_page = [&](int64_t batch_size,
+                        std::optional<float> last_bound,
+                        std::optional<int64_t> last_pk) {
+        SearchInfo search_info;
+        search_info.field_id_ = vec;
+        search_info.metric_type_ = knowhere::metric::L2;
+        search_info.topk_ = batch_size;
+        search_info.round_decimal_ = -1;
+        search_info.search_params_ =
+            knowhere::Json{{knowhere::meta::METRIC_TYPE, knowhere::metric::L2}};
+        SearchIteratorV2Info v2{"", static_cast<uint32_t>(batch_size)};
+        v2.last_bound = last_bound;
+        if (last_pk.has_value()) {
+            v2.last_primary_key = encode_i64_pk(*last_pk);
+            v2.primary_key_type = DataType::INT64;
+        }
+        search_info.iterator_v2_info_ = v2;
+        SearchResult result;
+        segment->vector_search(search_info,
+                               query_vec.data(),
+                               nullptr,
+                               1,
+                               MAX_TIMESTAMP,
+                               BitsetView{},
+                               &op_ctx,
+                               result);
+        return result;
+    };
+
+    EXPECT_EQ(run_page(2, std::nullopt, std::nullopt).seg_offsets_,
+              (std::vector<int64_t>{1, 3}));
+    EXPECT_EQ(run_page(2, 0.0f, 20).seg_offsets_, (std::vector<int64_t>{2, 0}));
+    EXPECT_EQ(run_page(2, 0.0f, 40).seg_offsets_,
+              (std::vector<int64_t>{4, INVALID_SEG_OFFSET}));
+    EXPECT_EQ(run_page(6, std::nullopt, std::nullopt).seg_offsets_,
+              (std::vector<int64_t>{1, 3, 2, 0, 4, INVALID_SEG_OFFSET}));
+
+    cancel_source.requestCancellation();
+    try {
+        run_page(2, std::nullopt, std::nullopt);
+        FAIL() << "Expected SegcoreError when OpContext is cancelled";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+}
+
+TEST(PreparedSegmentLoadPlanTest, StalePlanDoesNotReadPayload) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateSealedSegment(schema, nullptr, 1);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(1);
+    info.set_num_of_rows(10);
+    info.set_storageversion(1);
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(pk.get());
+    auto* log = group->add_binlogs();
+    log->set_log_path("/must/not/read/prepared-plan");
+    log->set_entries_num(10);
+    log->set_memory_size(80);
+    sealed->SetLoadInfo(info);
+    auto plan = sealed->PrepareLoadPlan(nullptr);
+    ASSERT_FALSE(plan->diff.binlogs_to_load.empty());
+    CSegmentLoadEstimate estimate{};
+    auto status = EstimatePreparedSegmentLoad(plan.get(), {}, &estimate);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    // A metadata publication retires the base. The plan must not keep its
+    // runtime alive, and a stale Execute must not try the inaccessible file.
+    sealed->SetLoadInfo(info);
+    EXPECT_TRUE(plan->base.expired());
+    EXPECT_FALSE(sealed->ExecuteLoadPlan(nullptr, *plan));
+    status = EstimatePreparedSegmentLoad(plan.get(), {}, &estimate);
+    ASSERT_NE(status.error_code, 0);
+    free(const_cast<char*>(status.error_msg));
+    EXPECT_THROW(sealed->ExecuteLoadPlan(nullptr, *plan), SegcoreError);
+}
+
+TEST(PreparedSegmentLoadPlanTest, ReopenUsesTargetLayoutIndexMetadata) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    std::map<FieldId, FieldIndexMeta> field_metas;
+    field_metas.emplace(pk,
+                        FieldIndexMeta(pk, {{"index_type", "STL_SORT"}}, {}));
+    auto indexes =
+        std::make_shared<CollectionIndexMeta>(1024, std::move(field_metas));
+    auto segment = CreateSealedSegment(schema, indexes, 1);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_segmentid(1);
+    info.set_num_of_rows(10);
+    info.set_storageversion(1);
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(pk.get());
+    auto* log = group->add_binlogs();
+    log->set_log_path("/must/not/read/prepared-plan");
+    log->set_entries_num(10);
+    log->set_memory_size(80);
+    sealed->SetLoadInfo(info);
+
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    auto empty_plan = sealed->PrepareLoadPlan(nullptr, &info, layout);
+    EXPECT_EQ(empty_plan->fields->index_meta(), nullptr);
+
+    auto explicit_indexes = std::make_shared<CollectionIndexMeta>(
+        2048, std::map<FieldId, FieldIndexMeta>{});
+    auto explicit_plan = sealed->PrepareLoadPlan(
+        nullptr, &info, layout->WithIndexMeta(explicit_indexes));
+    EXPECT_EQ(explicit_plan->fields->index_meta(), explicit_indexes);
+}
+
+TEST(PreparedSegmentLoadPlanTest,
+     DroppingOnlyRawScalarIndexRestoresDefaultFillPlan) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto evolved =
+        schema->AddDebugField("evolved", DataType::INT64, /*nullable=*/true);
+
+    auto segment = CreateSealedSegment(schema, nullptr, 1);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    // Simulate a loaded segment whose schema-evolved field currently has only a
+    // single raw-data STL_SORT index (no binlog) and no raw column loaded.
+    proto::segcore::SegmentLoadInfo current_info;
+    current_info.set_segmentid(1);
+    current_info.set_num_of_rows(10);
+    current_info.set_storageversion(1);
+    auto* pk_group = current_info.add_binlog_paths();
+    pk_group->set_fieldid(pk.get());
+    auto* pk_log = pk_group->add_binlogs();
+    pk_log->set_log_path("/must/not/read/pk");
+    pk_log->set_entries_num(10);
+    pk_log->set_memory_size(80);
+    auto* idx = current_info.add_index_infos();
+    idx->set_fieldid(evolved.get());
+    idx->set_indexid(5001);
+    idx->set_buildid(5001);
+    idx->add_index_file_paths("/must/not/read/evolved.idx");
+    auto* param = idx->add_index_params();
+    param->set_key(milvus::index::INDEX_TYPE);
+    param->set_value(milvus::index::ASCENDING_SORT);
+    sealed->SetLoadInfo(current_info);
+
+    // Load an eager STL_SORT reader on evolved so existing.ready_index_raw_data
+    // records has_raw=true for the field.
+    std::vector<int64_t> vals(10, 7);
+    auto opened = milvus::test::consumer::BuildScalarReader<int64_t>(
+        evolved,
+        DataType::INT64,
+        milvus::index::ASCENDING_SORT,
+        10,
+        vals.data());
+    auto load_info = milvus::test::consumer::MakeLoadIndexInfo(
+        std::move(opened), DataType::INT64, evolved.get());
+    load_info.index_id = 5001;
+    load_info.load_resource_request.reset();
+    sealed->LoadIndex(load_info);
+    ASSERT_TRUE(sealed->IndexHasRawData(evolved));
+    ASSERT_FALSE(sealed->HasFieldData(evolved));
+
+    // Reopen dropping that only index (1 -> 0): target has no index and no
+    // binlog for `evolved`, so PrepareLoadPlan must schedule a real default fill
+    // rather than moving `evolved` into default_fields_to_mark_only.
+    proto::segcore::SegmentLoadInfo target_info = current_info;
+    target_info.clear_index_infos();
+    auto plan = sealed->PrepareLoadPlan(nullptr, &target_info, nullptr);
+    ASSERT_TRUE(plan->diff.indexes_to_drop.contains(evolved));
+    EXPECT_TRUE(std::find(plan->diff.fields_to_fill_default.begin(),
+                          plan->diff.fields_to_fill_default.end(),
+                          evolved) != plan->diff.fields_to_fill_default.end());
+    EXPECT_TRUE(std::find(plan->diff.default_fields_to_mark_only.begin(),
+                          plan->diff.default_fields_to_mark_only.end(),
+                          evolved) ==
+                plan->diff.default_fields_to_mark_only.end());
+}
+
+// ---------------------------------------------------------------------------
+// One field, several scalar indexes.
+//
+// A field's indexes live in one inventory keyed by (field, indexID), so a second
+// index on a field neither replaces nor hides its sibling. These cases pin the
+// container and selection contracts that makes that safe:
+//   * two indexes on one field both stay loaded, both are visible as capability
+//     metadata, and each one can be pinned on its own;
+//   * selection picks by static capability: an exact operator takes the predicate
+//     reader, a pattern operator takes the NGRAM candidate, and a field that
+//     cannot serve the operator falls back to the raw column;
+//   * the field-level "the index provides raw data" flag reports false while a
+//     field carries several indexes, so readers fall back to the raw column
+//     instead of reverse-looking-up through an index that may have no raw data.
+// ---------------------------------------------------------------------------
+namespace {
+
+// Installs one already-opened reader under an explicit indexID, so a test can
+// decide which index is the field's smallest and which one is loaded second.
+milvus::segcore::LoadIndexInfo
+MakeMultiIndexLoadInfo(milvus::test::consumer::OpenedIndex opened,
+                       DataType field_type,
+                       FieldId field_id,
+                       int64_t index_id,
+                       std::map<std::string, std::string> extra_params = {}) {
+    auto info = milvus::test::consumer::MakeLoadIndexInfo(
+        std::move(opened), field_type, field_id.get());
+    info.index_id = index_id;
+    for (auto& [key, value] : extra_params) {
+        info.index_params.emplace(std::move(key), std::move(value));
+    }
+    return info;
+}
+
+void
+LoadMultiIndex(milvus::segcore::SegmentSealed& segment,
+               milvus::test::consumer::OpenedIndex opened,
+               DataType field_type,
+               FieldId field_id,
+               int64_t index_id,
+               std::map<std::string, std::string> extra_params = {}) {
+    auto info = MakeMultiIndexLoadInfo(std::move(opened),
+                                       field_type,
+                                       field_id,
+                                       index_id,
+                                       std::move(extra_params));
+    segment.LoadIndex(info);
+}
+
+// A segment that records which inventory entry the expression layer pinned, so a
+// test can assert the selection decision itself and not only the result rows.
+class RecordingScalarIndexSegment
+    : public milvus::segcore::ChunkedSegmentSealedImpl {
+ public:
+    RecordingScalarIndexSegment(SchemaPtr schema, int64_t segment_id)
+        : ChunkedSegmentSealedImpl(
+              std::move(schema),
+              milvus::empty_index_meta,
+              milvus::segcore::SegcoreConfig::default_config(),
+              segment_id,
+              /*is_sorted_by_pk=*/false) {
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(milvus::OpContext* op_ctx,
+                      const milvus::segcore::IndexKey& key) const override {
+        pinned_keys_.push_back(key);
+        return ChunkedSegmentSealedImpl::CreateIndexReader(op_ctx, key);
+    }
+
+    // Only the entries the expression layer pinned, in pin order.
+    mutable std::vector<milvus::segcore::IndexKey> pinned_keys_;
+};
+
+constexpr int64_t kInvertedIndexId = 4001;
+constexpr int64_t kNgramIndexId = 4002;
+
+}  // namespace
+
+// T3: two scalar indexes on one field both load, both are reported as loaded,
+// and each one can be pinned on its own.
+//
+// This case used to be named MultiScalarIndexOnSameFieldAsserts and asserted
+// that loading a second index on a field trips AssertInfo(!has_index)
+// (ChunkedSegmentSealedImpl's LoadScalarIndex before this change). With the
+// inventory keyed by (field, indexID) the second index trips nothing and no
+// longer replaces its sibling: the two coexist as independent entries.
+//
+// The production path is LoadDiff -> LoadBatchIndexes -> committer.Commit ->
+// LoadIndex(is_replace=false); both entries share LoadScalarIndex, and
+// SegmentLoadInfoTest.GetLoadDiffWithTwoScalarIndexesOnSameField proves the two
+// land in the same indexes_to_load[field] vector.
+TEST_P(TestChunkSegment, MultiScalarIndexOnSameFieldLoads) {
+    using namespace milvus::segcore;
+    auto seg = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(seg, nullptr);
+    auto fid = fields.at("int64");
+
+    std::vector<int64_t> data(test_data_count * chunk_num);
+    for (int i = 0; i < chunk_num; i++) {
+        auto pw = seg->chunk_data<int64_t>(nullptr, fid, i);
+        auto d = pw.get();
+        std::copy(d.data(),
+                  d.data() + test_data_count,
+                  data.begin() + i * test_data_count);
+    }
+
+    // indexID -> the reader object itself; the assertions below pin down which
+    // one was handed back.
+    std::map<int64_t, const index::IIndexReaderBase*> raw_readers;
+    auto load_inverted_index = [&](int64_t index_id) {
+        auto opened = milvus::test::consumer::BuildScalarReader<int64_t>(
+            fid,
+            DataType::INT64,
+            index::INVERTED_INDEX_TYPE,
+            data.size(),
+            data.data());
+        raw_readers[index_id] = opened.reader.get();
+        LoadMultiIndex(*seg, std::move(opened), DataType::INT64, fid, index_id);
+    };
+
+    // first index: loads normally, the field turns index_ready
+    ASSERT_NO_THROW(load_inverted_index(1));
+    ASSERT_TRUE(seg->HasIndex(fid));
+
+    // second index (same field, different indexID): AssertInfo(!has_index) is gone
+    ASSERT_NO_THROW(load_inverted_index(2));
+
+    // Two entries in the inventory, reported ascending by index identity so the
+    // container's hash order plays no part.
+    const auto capability = seg->ResolveIndexCapability(nullptr, fid);
+    ASSERT_EQ(capability.entries().size(), 2u);
+    EXPECT_EQ(capability.entries()[0].key,
+              (IndexKey{fid, IndexIdentity::PreBuiltIndex(1)}));
+    EXPECT_EQ(capability.entries()[1].key,
+              (IndexKey{fid, IndexIdentity::PreBuiltIndex(2)}));
+    for (const auto& entry : capability.entries()) {
+        EXPECT_EQ(entry.family, index::families::kInverted);
+        EXPECT_TRUE(entry.json_path.empty());
+        EXPECT_TRUE(entry.caps.predicate);
+        EXPECT_FALSE(entry.caps.ngram_candidates);
+    }
+    EXPECT_TRUE(seg->HasIndex(fid));
+
+    // Both indexes can still be pinned, and each pins its own reader.
+    milvus::OpContext op_ctx;
+    auto pinned_1 = seg->CreateIndexReader(
+        &op_ctx, IndexKey{fid, IndexIdentity::PreBuiltIndex(1)});
+    ASSERT_NE(pinned_1, nullptr);
+    auto pinned_2 = seg->CreateIndexReader(
+        &op_ctx, IndexKey{fid, IndexIdentity::PreBuiltIndex(2)});
+    ASSERT_NE(pinned_2, nullptr);
+
+    // Loading the same indexID again is a no-op, not a second entry: a reopen
+    // that re-lists the index, or a retried load, must not disturb the field.
+    ASSERT_NO_THROW(load_inverted_index(2));
+    EXPECT_EQ(seg->ResolveIndexCapability(nullptr, fid).entries().size(), 2u);
+}
+
+// D9 + T8: two casts on one JSON path are two different identities (the identity
+// is the indexID, not the path), so both load and each can be pinned on its own.
+// One of them is the flat router (cast JSON) and the other a typed cast on the
+// same path, which is exactly the pair that must never be confused.
+//
+// Also covers I1/I3: a non-NGRAM JSON path index must NOT set the field's
+// index_ready_bitset -- HasIndex() feeds plan sampling and has to stay narrow.
+TEST(MultiScalarIndexOnSameField, JsonSamePathTwoCastTypesBothLoadAndPin) {
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto json_fid = schema->AddDebugField("json_field", DataType::JSON);
+    schema->set_primary_field_id(pk_fid);
+
+    auto segment = CreateSealedSegment(
+        schema, nullptr, -1, SegcoreConfig::default_config(), false);
+    auto seg = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(seg, nullptr);
+
+    const std::vector<std::string> json_rows = {
+        R"({"a": 1})", R"({"a": "2"})", R"({"a": 3})", R"({"a": "4"})"};
+    auto json_field = milvus::test::expr_index::JsonField(json_rows);
+
+    auto load_json_cast =
+        [&](int64_t index_id,
+            const std::string& cast) -> const index::IIndexReaderBase* {
+        auto opened = milvus::test::expr_index::BuildIndex(
+            json_fid,
+            DataType::JSON,
+            index::INVERTED_INDEX_TYPE,
+            {json_field},
+            {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, cast}});
+        auto* raw = opened.reader.get();
+        LoadMultiIndex(*seg,
+                       std::move(opened),
+                       DataType::JSON,
+                       json_fid,
+                       index_id,
+                       {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, cast}});
+        return raw;
+    };
+
+    auto* double_reader = load_json_cast(11, "DOUBLE");
+    auto* varchar_reader = load_json_cast(12, "VARCHAR");
+
+    const auto capability = seg->ResolveIndexCapability(nullptr, json_fid);
+    ASSERT_EQ(capability.entries().size(), 2u)
+        << "two casts on one path are two identities (different indexIDs)";
+    EXPECT_EQ(capability.entries()[0].json_path, "/a");
+    EXPECT_EQ(capability.entries()[0].json_cast_type.data_type(),
+              JsonCastType::DataType::DOUBLE);
+    EXPECT_EQ(capability.entries()[1].json_path, "/a");
+    EXPECT_EQ(capability.entries()[1].json_cast_type.data_type(),
+              JsonCastType::DataType::VARCHAR);
+
+    // Both pin individually, and each pins its own reader (not the sibling cast).
+    milvus::OpContext op_ctx;
+    auto pinned_double = seg->CreateIndexReader(
+        &op_ctx, IndexKey{json_fid, IndexIdentity::PreBuiltIndex(11)});
+    ASSERT_NE(pinned_double, nullptr);
+    auto pinned_varchar = seg->CreateIndexReader(
+        &op_ctx, IndexKey{json_fid, IndexIdentity::PreBuiltIndex(12)});
+    ASSERT_NE(pinned_varchar, nullptr);
+    (void)double_reader;
+    (void)varchar_reader;
+
+    // I2: HasJsonIndex recognises "a non-NGRAM JSON path index".
+    EXPECT_TRUE(seg->HasJsonIndex(json_fid));
+    // I1/I3: a JSON path index (non-NGRAM) does not go into index_ready_bitset.
+    EXPECT_FALSE(seg->HasIndex(json_fid));
+}
+
+// Regression: with an NGRAM index and a typed index on the same JSON path, an
+// exact operator must select the typed one.
+//
+// A JSON NGRAM's cast type is VARCHAR, so a plain string comparison looks
+// compatible and a term query over n-gram tokens would return wrong rows
+// silently (a row containing "xabcx" matches == "abc", and a literal longer than
+// the max gram never matches). Selection is metadata-only, so the rule is a
+// capability bit: an NGRAM entry is a candidate family (caps.exact == false) and
+// only pattern operators ask for it.
+TEST(MultiScalarIndexOnSameField, JsonPinSkipsNgramAndPicksTyped) {
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto json_fid = schema->AddDebugField("json_field", DataType::JSON);
+    schema->set_primary_field_id(pk_fid);
+
+    auto segment = CreateSealedSegment(
+        schema, nullptr, -1, SegcoreConfig::default_config(), false);
+    auto seg = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(seg, nullptr);
+
+    const std::vector<std::string> json_rows = {R"({"a": "abc"})",
+                                                R"({"a": "xabcx"})",
+                                                R"({"a": "abd"})",
+                                                R"({"a": "ab"})"};
+    auto json_field = milvus::test::expr_index::JsonField(json_rows);
+
+    auto load = [&](int64_t index_id,
+                    const std::string& index_type,
+                    std::map<std::string, std::string> extra_params)
+        -> const index::IIndexReaderBase* {
+        // The JSON identity params are fixed for this field; anything the caller adds
+        // (NGRAM's min_gram/max_gram, for one) has to reach the builder or the reader
+        // cannot be constructed at all.
+        std::map<std::string, std::string> params = {
+            {JSON_PATH, "/a"}, {JSON_CAST_TYPE, "VARCHAR"}};
+        params.insert(extra_params.begin(), extra_params.end());
+        auto opened = milvus::test::expr_index::BuildIndex(
+            json_fid, DataType::JSON, index_type, {json_field}, params);
+        auto* raw = opened.reader.get();
+        LoadMultiIndex(*seg,
+                       std::move(opened),
+                       DataType::JSON,
+                       json_fid,
+                       index_id,
+                       std::move(extra_params));
+        return raw;
+    };
+
+    // NGRAM has the smaller indexID: without the capability rule it would win the
+    // tie for an exact operator.
+    auto* ngram_reader = load(21,
+                              index::NGRAM_INDEX_TYPE,
+                              {{JSON_PATH, "/a"},
+                               {JSON_CAST_TYPE, "VARCHAR"},
+                               {index::MIN_GRAM, "2"},
+                               {index::MAX_GRAM, "4"}});
+    auto* typed_reader = load(22,
+                              index::INVERTED_INDEX_TYPE,
+                              {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "VARCHAR"}});
+    ASSERT_NE(ngram_reader, typed_reader);
+
+    const auto capability = seg->ResolveIndexCapability(nullptr, json_fid);
+    ASSERT_EQ(capability.entries().size(), 2u);
+    EXPECT_TRUE(capability.entries()[0].caps.ngram_candidates);
+    EXPECT_FALSE(capability.entries()[0].caps.exact);
+    EXPECT_TRUE(capability.entries()[1].caps.predicate);
+
+    // An exact operator on this path must resolve to the typed index.
+    exec::ExprIndexRequirement eq_req{
+        .field_id = json_fid,
+        .reader = exec::RequiredReader::Predicate,
+        .value_type = DataType::VARCHAR,
+        .is_json_field = true,
+        .json_path = "/a",
+        .accepts_candidates = false,
+    };
+    auto eq_decision = exec::DetermineExecPath(eq_req, capability);
+    ASSERT_TRUE(eq_decision.key.has_value());
+    EXPECT_EQ(*eq_decision.key,
+              (IndexKey{json_fid, IndexIdentity::PreBuiltIndex(22)}));
+    milvus::OpContext op_ctx;
+    auto pinned_eq = seg->CreateIndexReader(&op_ctx, *eq_decision.key);
+    ASSERT_NE(pinned_eq, nullptr);
+
+    // A pattern operator on the same path does take the NGRAM candidate.
+    exec::ExprIndexRequirement prefix_req{
+        .field_id = json_fid,
+        .reader = exec::RequiredReader::Ngram,
+        .value_type = DataType::VARCHAR,
+        .is_json_field = true,
+        .json_path = "/a",
+        .accepts_candidates = true,
+    };
+    auto prefix_decision = exec::DetermineExecPath(prefix_req, capability);
+    ASSERT_TRUE(prefix_decision.key.has_value());
+    EXPECT_EQ(*prefix_decision.key,
+              (IndexKey{json_fid, IndexIdentity::PreBuiltIndex(21)}));
+}
+
+// Regression (the observable half of the conservative raw-data flag): the
+// field-level flag has to report false while one field carries several indexes.
+//
+// The flag is per-field and written by whichever index was loaded last, while a
+// reader selects and pins one entry -- the two can differ, and a true would let
+// the reader reverse-look-up through an index that has no raw data and fail. With
+// several indexes it reports false, so readers fall back to the raw column.
+TEST(MultiScalarIndexOnSameField, RawDataFlagStaysFalseWithSeveralIndexes) {
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto int_fid = schema->AddDebugField("int64_field", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+
+    auto segment = CreateSealedSegment(
+        schema, nullptr, -1, SegcoreConfig::default_config(), false);
+    auto seg = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(seg, nullptr);
+
+    const std::vector<int64_t> values = {1, 2, 3, 4};
+    auto load = [&](int64_t index_id, bool has_raw_data) {
+        auto opened = milvus::test::consumer::BuildScalarReader<int64_t>(
+            int_fid,
+            DataType::INT64,
+            index::INVERTED_INDEX_TYPE,
+            values.size(),
+            values.data());
+        auto info = MakeMultiIndexLoadInfo(
+            std::move(opened), DataType::INT64, int_fid, index_id);
+        LoadResourceRequest request{};
+        request.has_raw_data = has_raw_data;
+        info.load_resource_request = request;
+        seg->LoadIndex(info);
+    };
+
+    // Single index: the flag reports what that index says.
+    load(31, /*has_raw_data=*/true);
+    EXPECT_TRUE(seg->IndexHasRawData(int_fid));
+
+    // Second index on the same field turns field-level IndexHasRawData false
+    // under the single-index raw-data rule, even when it also carries raw data.
+    load(32, /*has_raw_data=*/true);
+    EXPECT_FALSE(seg->IndexHasRawData(int_fid));
+
+    // Adding a sibling without raw data turns field-level IndexHasRawData false.
+    load(33, /*has_raw_data=*/false);
+    EXPECT_TRUE(seg->HasIndex(int_fid));
+    EXPECT_FALSE(seg->IndexHasRawData(int_fid))
+        << "with an entry that lacks raw data the field must fall back to the "
+           "column";
+    // Both predicates have to answer the same thing: the load/skip path (the
+    // column-group skip, FillDefaultValueFields) and the read path
+    // (bulk_subscript's fallback) read the same semantics. IndexHasRawData is the
+    // guarded predicate they all go through -- "HasIndexRawDataFromState("
+    // appears only at its definition and inside that guard.
+    //
+    // HasRawData(field) is deliberately not compared here: with no published
+    // index-ready bit it returns true by contract ("the column is the raw data"),
+    // a different layer from this case's staged-only LoadIndex.
+
+    // Both indexes are still there and both pin (the conservative flag hurt
+    // neither).
+    milvus::OpContext op_ctx;
+    EXPECT_NE(seg->CreateIndexReader(
+                  &op_ctx, IndexKey{int_fid, IndexIdentity::PreBuiltIndex(31)}),
+              nullptr);
+    EXPECT_NE(seg->CreateIndexReader(
+                  &op_ctx, IndexKey{int_fid, IndexIdentity::PreBuiltIndex(32)}),
+              nullptr);
+}
+
+// T4/T5/T6: which of a field's several indexes does a filter leaf take? The
+// choice is metadata-only (exec::DetermineExecPath over index::ReaderCaps) and
+// the pinned reader is not reachable from the expression, so a recording segment
+// captures "which inventory entry did the selection layer pin" -- that is the
+// layer's outward contract (IndexCapability(field) -> PinIndex(key)).
+TEST(MultiScalarIndexOnSameField, SelectionPicksByCapabilityPerLeaf) {
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto varchar_fid = schema->AddDebugField("varchar", DataType::VARCHAR);
+
+    const std::vector<std::string> rows = {
+        "prefix_a", "prefix_b", "other", "prefix_c", "other_d"};
+    auto field = milvus::test::expr_index::StringField(rows);
+
+    milvus::test::expr_index::RawFieldFiles raw_files;
+    auto segment =
+        std::make_unique<RecordingScalarIndexSegment>(schema, /*segment_id=*/1);
+    segment->LoadFieldData(raw_files.Prepare(varchar_fid, {field}));
+
+    LoadMultiIndex(
+        *segment,
+        milvus::test::expr_index::BuildIndex(varchar_fid,
+                                             DataType::VARCHAR,
+                                             index::INVERTED_INDEX_TYPE,
+                                             {field}),
+        DataType::VARCHAR,
+        varchar_fid,
+        kInvertedIndexId);
+    LoadMultiIndex(*segment,
+                   milvus::test::expr_index::BuildIndex(
+                       varchar_fid,
+                       DataType::VARCHAR,
+                       index::NGRAM_INDEX_TYPE,
+                       {field},
+                       {{index::MIN_GRAM, 2}, {index::MAX_GRAM, 4}}),
+                   DataType::VARCHAR,
+                   varchar_fid,
+                   kNgramIndexId);
+
+    // The leaf really has a choice: both entries are reported, ascending by
+    // index identity.
+    const auto capability =
+        segment->ResolveIndexCapability(nullptr, varchar_fid);
+    ASSERT_EQ(capability.entries().size(), 2u);
+    EXPECT_EQ(capability.entries()[0].key,
+              (IndexKey{varchar_fid,
+                        IndexIdentity::PreBuiltIndex(kInvertedIndexId)}));
+    EXPECT_TRUE(capability.entries()[0].caps.predicate);
+    EXPECT_EQ(
+        capability.entries()[1].key,
+        (IndexKey{varchar_fid, IndexIdentity::PreBuiltIndex(kNgramIndexId)}));
+    EXPECT_TRUE(capability.entries()[1].caps.ngram_candidates);
+
+    // T4: equality is not a pattern operator, so the NGRAM candidate is not even
+    // a candidate; INVERTED is pinned and there is no fallback to raw data.
+    proto::plan::GenericValue equal_value;
+    equal_value.set_string_val("prefix_a");
+    auto equal_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+        proto::plan::OpType::Equal,
+        equal_value,
+        std::vector<proto::plan::GenericValue>());
+    segment->pinned_keys_.clear();
+    EXPECT_TRUE(milvus::test::CanExprExecuteAllAtOnce(
+        equal_expr, segment.get(), rows.size()))
+        << "Equal must go through an index, not the raw column";
+    ASSERT_EQ(segment->pinned_keys_.size(), 1u)
+        << "only the index actually used is pinned";
+    EXPECT_EQ(
+        segment->pinned_keys_.front(),
+        (IndexKey{varchar_fid, IndexIdentity::PreBuiltIndex(kInvertedIndexId)}))
+        << "Equal must not pin the NGRAM sibling on the same field";
+
+    auto equal_plan =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, equal_expr);
+    auto equal_result = query::ExecuteQueryExpr(
+        equal_plan, segment.get(), rows.size(), MAX_TIMESTAMP);
+    EXPECT_EQ(equal_result.count(), 1);
+    EXPECT_TRUE(equal_result[0]);
+
+    // T5: LIKE '%prefix%' becomes InnerMatch plus the literal "prefix", which
+    // INVERTED cannot serve and an NGRAM candidate answers -- so the NGRAM
+    // entry is pinned and the INVERTED sibling is not.
+    proto::plan::GenericValue prefix_value;
+    prefix_value.set_string_val("prefix");
+    auto like_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+        proto::plan::OpType::InnerMatch,
+        prefix_value,
+        std::vector<proto::plan::GenericValue>());
+    segment->pinned_keys_.clear();
+    EXPECT_TRUE(milvus::test::CanExprExecuteAllAtOnce(
+        like_expr, segment.get(), rows.size()));
+    ASSERT_EQ(segment->pinned_keys_.size(), 1u);
+    EXPECT_EQ(
+        segment->pinned_keys_.front(),
+        (IndexKey{varchar_fid, IndexIdentity::PreBuiltIndex(kNgramIndexId)}))
+        << "LIKE must take the NGRAM candidate, not the INVERTED sibling";
+
+    auto like_plan =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, like_expr);
+    auto like_result = query::ExecuteQueryExpr(
+        like_plan, segment.get(), rows.size(), MAX_TIMESTAMP);
+    // The NGRAM candidate is a SUPERSET, so every row it returns has to be
+    // rechecked; the answer must still be exactly the raw-column answer.
+    EXPECT_EQ(like_result.count(), 3);
+    EXPECT_TRUE(like_result[0]);
+    EXPECT_TRUE(like_result[1]);
+    EXPECT_FALSE(like_result[2]);
+    EXPECT_TRUE(like_result[3]);
+    EXPECT_FALSE(like_result[4]);
+}
+
+// T6: a field with only an NGRAM index and an equality leaf. An NGRAM index
+// serves pattern leaves only, so the leaf must fall back to the raw column rather
+// than borrow it.
+TEST(MultiScalarIndexOnSameField, EqualNeverUsesAnNgramOnlyField) {
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto varchar_fid = schema->AddDebugField("varchar", DataType::VARCHAR);
+
+    const std::vector<std::string> rows = {"prefix_a", "other"};
+    auto field = milvus::test::expr_index::StringField(rows);
+
+    milvus::test::expr_index::RawFieldFiles raw_files;
+    auto segment =
+        std::make_unique<RecordingScalarIndexSegment>(schema, /*segment_id=*/2);
+    segment->LoadFieldData(raw_files.Prepare(varchar_fid, {field}));
+    LoadMultiIndex(*segment,
+                   milvus::test::expr_index::BuildIndex(
+                       varchar_fid,
+                       DataType::VARCHAR,
+                       index::NGRAM_INDEX_TYPE,
+                       {field},
+                       {{index::MIN_GRAM, 2}, {index::MAX_GRAM, 4}}),
+                   DataType::VARCHAR,
+                   varchar_fid,
+                   kNgramIndexId);
+
+    const auto capability =
+        segment->ResolveIndexCapability(nullptr, varchar_fid);
+    ASSERT_EQ(capability.entries().size(), 1u);
+    EXPECT_TRUE(capability.entries()[0].caps.ngram_candidates);
+    // A whole-field NGRAM index still folds into the field's readiness bit (a
+    // JSON NGRAM one does too; only JSON path indexes without NGRAM stay out), so
+    // the leaf does consider the index path before metadata rules it out.
+    EXPECT_TRUE(segment->HasIndex(varchar_fid));
+
+    // The segment-side half of the rule: metadata alone says no entry can serve
+    // an equality predicate.
+    exec::ExprIndexRequirement eq_req{
+        .field_id = varchar_fid,
+        .reader = exec::RequiredReader::Predicate,
+        .value_type = DataType::VARCHAR,
+        .is_json_field = false,
+        .accepts_candidates = false,
+    };
+    EXPECT_FALSE(exec::DetermineExecPath(eq_req, capability).key.has_value());
+
+    proto::plan::GenericValue equal_value;
+    equal_value.set_string_val("prefix_a");
+    auto equal_expr = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(varchar_fid, DataType::VARCHAR),
+        proto::plan::OpType::Equal,
+        equal_value,
+        std::vector<proto::plan::GenericValue>());
+    segment->pinned_keys_.clear();
+    EXPECT_FALSE(milvus::test::CanExprExecuteAllAtOnce(
+        equal_expr, segment.get(), rows.size()))
+        << "NGRAM cannot serve Equal => fall back to RawData";
+    EXPECT_TRUE(segment->pinned_keys_.empty())
+        << "Equal must not even try to pin the NGRAM index";
+
+    auto equal_plan =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, equal_expr);
+    auto equal_result = query::ExecuteQueryExpr(
+        equal_plan, segment.get(), rows.size(), MAX_TIMESTAMP);
+    EXPECT_EQ(equal_result.count(), 1);
+    EXPECT_TRUE(equal_result[0]);
+}
+
+TEST(MultiScalarIndexOnSameField,
+     SingleIndexRawDataRuleAndAvoidColdLazyResolve) {
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto varchar_fid =
+        schema->AddDebugField("varchar_field", DataType::VARCHAR);
+    schema->set_primary_field_id(pk_fid);
+
+    auto segment = CreateSealedSegment(
+        schema, nullptr, -1, SegcoreConfig::default_config(), false);
+    auto seg = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(seg, nullptr);
+
+    const std::vector<std::string> values = {"alpha", "beta", "gamma", "delta"};
+    auto field = milvus::test::expr_index::StringField(values);
+
+    auto load_type = [&](int64_t index_id,
+                         const std::string& index_type,
+                         bool has_raw_data) {
+        auto opened = milvus::test::expr_index::BuildIndex(
+            varchar_fid, DataType::VARCHAR, index_type, {field});
+        auto info = MakeMultiIndexLoadInfo(
+            std::move(opened), DataType::VARCHAR, varchar_fid, index_id);
+        LoadResourceRequest req{};
+        req.has_raw_data = has_raw_data;
+        info.load_resource_request = req;
+        seg->LoadIndex(info);
+    };
+
+    // Single index with raw data on field -> IndexHasRawData is true.
+    load_type(41, index::ASCENDING_SORT, true);
+    EXPECT_TRUE(seg->IndexHasRawData(varchar_fid));
+    EXPECT_TRUE(seg->HasRawData(varchar_fid.get()));
+
+    // Once a second index joins the same field (even with raw data), the rule
+    // requires IndexHasRawData == false so multi-index fields always use raw column.
+    load_type(42, index::MARISA_TRIE, true);
+    EXPECT_FALSE(seg->IndexHasRawData(varchar_fid));
+
+    // Verify lazy registration carries NGRAM kind and static capability
+    // without invoking the lazy factory during IndexHasRawData checks.
+    LoadIndexInfo lazy_ngram{};
+    lazy_ngram.field_id = varchar_fid.get();
+    lazy_ngram.field_type = DataType::VARCHAR;
+    lazy_ngram.index_id = 43;
+    lazy_ngram.index_params = {
+        {index::INDEX_TYPE, index::NGRAM_INDEX_TYPE},
+        {index::MIN_GRAM, "2"},
+        {index::MAX_GRAM, "5"},
+    };
+    const auto reg = MakeSealedIndexRegistration(lazy_ngram);
+    EXPECT_EQ(reg.registration.kind, IndexKind::Ngram);
+    ASSERT_TRUE(reg.static_capability.has_value());
+    EXPECT_EQ(reg.static_capability->family, index::families::kNgram);
+
+    std::atomic<int> factory_calls{0};
+    lazy_ngram.lazy_index_factory =
+        [&](milvus::OpContext*) -> IndexInventory::ResolvedData {
+        ++factory_calls;
+        ThrowInfo(ErrorCode::UnexpectedError, "cold lazy factory must not run");
+    };
+    seg->LoadIndex(lazy_ngram);
+    EXPECT_FALSE(seg->IndexHasRawData(varchar_fid));
+    EXPECT_EQ(factory_calls.load(), 0);
+
+    // Eager HYBRID resolved to sort must NOT claim has_raw_data=true, matching
+    // SegmentLoadInfo::BuildCache across reopens.
+    auto int_fid = schema->AddDebugField("int_field", DataType::INT64);
+    const std::vector<int64_t> int_rows = {10, 20, 30, 40, 50, 60, 70, 80};
+    auto int_field =
+        std::make_shared<FieldData<int64_t>>(DataType::INT64, false);
+    int_field->FillFieldData(int_rows.data(), int_rows.size());
+
+    auto seg3_ptr = CreateSealedSegment(
+        schema, nullptr, -1, SegcoreConfig::default_config(), false);
+    auto* seg3 = dynamic_cast<ChunkedSegmentSealedImpl*>(seg3_ptr.get());
+    ASSERT_NE(seg3, nullptr);
+    auto solo_hybrid = milvus::test::expr_index::BuildIndex(
+        int_fid,
+        DataType::INT64,
+        index::HYBRID_INDEX_TYPE,
+        {int_field},
+        {{index::BITMAP_INDEX_CARDINALITY_LIMIT, 2}});
+    auto solo_hybrid_info = MakeMultiIndexLoadInfo(
+        std::move(solo_hybrid), DataType::INT64, int_fid, 53);
+    solo_hybrid_info.load_resource_request.reset();
+    seg3->LoadIndex(solo_hybrid_info);
+    EXPECT_FALSE(seg3->IndexHasRawData(int_fid));
+}
+
+TEST(MultiScalarIndexOnSameField,
+     LazyTypedJsonRegistrationAvoidsPrematureCompletenessDerivation) {
+    using namespace milvus::segcore;
+    for (const auto& [index_type, cast_type] :
+         std::vector<std::pair<std::string, std::string>>{
+             {index::INVERTED_INDEX_TYPE, "VARCHAR"},
+             {index::ASCENDING_SORT, "DOUBLE"},
+             {index::BITMAP_INDEX_TYPE, "VARCHAR"},
+             {index::NGRAM_INDEX_TYPE, "VARCHAR"},
+         }) {
+        LoadIndexInfo lazy_json{};
+        lazy_json.field_id = 101;
+        lazy_json.field_type = DataType::JSON;
+        lazy_json.index_id = 61;
+        lazy_json.index_engine_version = 5;
+        lazy_json.index_params = {
+            {index::INDEX_TYPE, index_type},
+            {JSON_PATH, "/k"},
+            {JSON_CAST_TYPE, cast_type},
+        };
+        if (index_type == index::NGRAM_INDEX_TYPE) {
+            lazy_json.index_params[index::MIN_GRAM] = "2";
+            lazy_json.index_params[index::MAX_GRAM] = "4";
+        }
+        const auto reg = MakeSealedIndexRegistration(lazy_json);
+        EXPECT_FALSE(reg.static_capability.has_value())
+            << "typed JSON index " << index_type
+            << " must defer completeness-dependent caps to Resolve";
+    }
+}
+
+TEST(MultiScalarIndexOnSameField,
+     SortedPrimaryKeyLoadsUserScalarIndexesAndKeepsRawColumn) {
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::VARCHAR);
+    schema->set_primary_field_id(pk_fid);
+
+    auto segment = CreateSealedSegment(
+        schema, nullptr, -1, SegcoreConfig::default_config(), true);
+    auto* seg = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(seg, nullptr);
+
+    const std::vector<std::string> pks = {
+        "pk_alpha", "pk_beta", "pk_gamma", "pk_delta"};
+    auto pk_field = milvus::test::expr_index::StringField(pks);
+
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto raw_load_info = PrepareSingleFieldInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, pk_fid.get(), {pk_field}, cm);
+    seg->LoadFieldData(raw_load_info);
+
+    auto opened_trie = milvus::test::expr_index::BuildIndex(
+        pk_fid, DataType::VARCHAR, index::MARISA_TRIE, {pk_field});
+    auto trie_info = MakeMultiIndexLoadInfo(
+        std::move(opened_trie), DataType::VARCHAR, pk_fid, 71);
+    LoadResourceRequest trie_req{};
+    trie_req.has_raw_data = true;
+    trie_info.load_resource_request = trie_req;
+    seg->LoadIndex(trie_info);
+    EXPECT_FALSE(seg->IndexHasRawData(pk_fid))
+        << "PK must never mark index_has_raw_data even with a single "
+           "raw-capable scalar index";
+    EXPECT_TRUE(seg->HasRawData(pk_fid.get()))
+        << "PK raw column is loaded so HasRawData must remain true";
+
+    auto opened_ngram = milvus::test::expr_index::BuildIndex(
+        pk_fid,
+        DataType::VARCHAR,
+        index::NGRAM_INDEX_TYPE,
+        {pk_field},
+        {{index::MIN_GRAM, 2}, {index::MAX_GRAM, 4}});
+    LoadMultiIndex(
+        *seg, std::move(opened_ngram), DataType::VARCHAR, pk_fid, 72);
+
+    const auto caps = seg->ResolveIndexCapability(nullptr, pk_fid);
+    EXPECT_EQ(caps.entries().size(), 2u);
+    EXPECT_FALSE(seg->IndexHasRawData(pk_fid))
+        << "PK must never mark index_has_raw_data so raw PK column stays "
+           "loaded";
+    EXPECT_TRUE(seg->HasRawData(pk_fid.get()))
+        << "PK raw column remains loaded across multiple user scalar indexes";
 }

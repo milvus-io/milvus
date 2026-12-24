@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -60,7 +61,7 @@ type statsInspectorSuite struct {
 	mt        *meta.Meta
 	stm       *StatsTaskMeta
 	alloc     *allocator.MockAllocator
-	catalog   *mocks.DataCoordCatalog
+	catalog   *mocks.GenericCatalog
 	cluster   session.Cluster
 	scheduler task.GlobalScheduler
 	inspector *Inspector
@@ -87,10 +88,10 @@ func (s *statsInspectorSuite) SetupTest() {
 		return idCounter, nil
 	}).Maybe()
 
-	s.catalog = mocks.NewDataCoordCatalog(s.T())
-	s.catalog.EXPECT().SaveStatsTask(mock.Anything, mock.Anything).Return(nil).Maybe()
-	s.catalog.EXPECT().DropStatsTask(mock.Anything, mock.Anything).Return(nil).Maybe()
-	s.catalog.EXPECT().ListStatsTasks(mock.Anything).Return([]*indexpb.StatsTask{}, nil).Maybe()
+	s.catalog = mocks.NewGenericCatalog(s.T())
+	s.catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.StatsTaskType)).Return(nil).Maybe()
+	s.catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.StatsTaskType)).Return(nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf([]*indexpb.StatsTask{}), nil).Maybe()
 
 	store := metacache.NewMetaStore(nil)
 	store.PutCollection(&meta.CollectionInfo{
@@ -441,6 +442,20 @@ func (s *statsInspectorSuite) TestProcessStatsSegmentsSubmitsBothSubJobs() {
 	s.NotNil(s.stm.GetStatsTaskBySegmentID(220, indexpb.StatsSubJob_TextIndexJob))
 	s.NotNil(s.stm.GetStatsTaskBySegmentID(220, indexpb.StatsSubJob_JsonKeyIndexJob))
 	s.Empty(s.inspector.popStatsSegments(true))
+}
+
+func (s *statsInspectorSuite) TestPKIndexedFlushSubmitsTextAndJSONStats() {
+	collection := s.mt.GetCollection(1)
+	collection.Schema.Fields[0].IsPrimaryKey = true
+	collection.Schema.Fields = append(collection.Schema.Fields, &schemapb.FieldSchema{
+		FieldID: 102, Name: "json", DataType: schemapb.DataType_JSON,
+	})
+
+	// Segment 10 is an unsorted L1 segment. One notification must suffice.
+	s.processSegments(10)
+
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(10, indexpb.StatsSubJob_TextIndexJob))
+	s.NotNil(s.stm.GetStatsTaskBySegmentID(10, indexpb.StatsSubJob_JsonKeyIndexJob))
 }
 
 // jsonShreddingTriggerCount is deprecated, but 0 used to disable JSON key index
@@ -950,6 +965,23 @@ func (s *statsInspectorSuite) TestStatsTaskFieldIDs() {
 	s.Empty(statsTaskFieldIDs(coll.Schema, indexpb.StatsSubJob_JsonKeyIndexJob))
 }
 
+func (s *statsInspectorSuite) TestStructTextStatsUseChildFieldID() {
+	child := &schemapb.FieldSchema{
+		FieldID: 303, Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.EnableMatchKey, Value: "true"},
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+			{Key: common.StructSubFieldAddedKey, Value: "true"},
+		},
+	}
+	schema := &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{
+		{Name: "reviews", FieldID: 302, Fields: []*schemapb.FieldSchema{child}},
+	}}
+	s.Equal([]int64{303}, statsTaskFieldIDs(schema, indexpb.StatsSubJob_TextIndexJob))
+	s.Equal([]int64{303}, getStatsFields(&meta.CollectionInfo{Schema: schema}).text)
+}
+
 func (s *statsInspectorSuite) TestGetCollectionWithoutMeta() {
 	inspector := &Inspector{}
 	s.Nil(inspector.getCollection(1))
@@ -1114,7 +1146,6 @@ func (s *statsInspectorSuite) TestUnsortedStatsConvergeWhenSortingDisabled() {
 	for _, segment := range s.mt.Segments.GetSegments() {
 		clone := segment.Clone()
 		clone.IsSorted = false
-		clone.IsSortedByNamespace = false
 		s.mt.Segments.SetSegment(clone.GetID(), clone)
 	}
 	s.NotContains(s.inspector.getStatsCandidateSegments(s.ctx, collection), UniqueID(20))

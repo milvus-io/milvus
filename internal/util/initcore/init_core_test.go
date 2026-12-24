@@ -17,6 +17,7 @@
 package initcore
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"strconv"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/util/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -87,7 +89,7 @@ func TestResolveArrowIOThreadPoolCapacity(t *testing.T) {
 		wantErr                        bool
 	}{
 		{name: "default", coefficient: "", maxCapacity: "0", want: hardware.GetCPUNum()},
-		{name: "negative", coefficient: "-1", maxCapacity: "1", wantErr: true},
+		{name: "negative", coefficient: "-2", maxCapacity: "1", wantErr: true},
 		{name: "negative_fraction", coefficient: "-0.5", maxCapacity: "1", wantErr: true},
 		{name: "nan", coefficient: "NaN", maxCapacity: "0", wantErr: true},
 		{name: "infinite", coefficient: "+Inf", maxCapacity: "0", wantErr: true},
@@ -184,7 +186,7 @@ func TestInitStorageRuntime(t *testing.T) {
 		if scenario == "invalid_io" {
 			key = pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key
 		}
-		require.NoError(t, pt.Save(key, "-1"))
+		require.NoError(t, pt.Save(key, "-2"))
 		err := InitStorageRuntime()
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 		// A subsequent component must see the original failure, not success.
@@ -193,13 +195,19 @@ func TestInitStorageRuntime(t *testing.T) {
 		return
 	}
 
+	const queueSize = 375
+	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, strconv.Itoa(queueSize)))
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() { assert.NoError(t, InitStorageRuntime()) })
 	}
 	wg.Wait()
+	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
+	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, "500"))
 	require.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, "0"))
 	require.NoError(t, InitStorageRuntime())
+	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
+	require.EqualValues(t, queueSize, S3CRTQueueSizes())
 	families, err := metrics.NewCRegistry().Gather()
 	require.NoError(t, err)
 	for _, mf := range families {
@@ -234,19 +242,95 @@ func TestOtlpHang(t *testing.T) {
 	})
 }
 
+func TestWatchKnowhereFetchThreadPoolSize(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(2).Build()
+	defer patch.UnPatch()
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	t.Cleanup(base.Manager().Close)
+	pt := &paramtable.ComponentParam{}
+	pt.Init(base)
+	ratio := pt.QueryNodeCfg.KnowhereFetchThreadPoolSize.Key
+	limit := pt.QueryNodeCfg.KnowhereFetchThreadPoolMaxSize.Key
+	size := pt.QueryNodeCfg.KnowhereFetchThreadPoolSize.GetAsUint32()
+	watchKnowhereFetchThreadPoolSize(pt, func(n uint32) { size = n })
+
+	require.NoError(t, pt.Save(ratio, "64"))
+	assert.EqualValues(t, 100, size)
+	require.NoError(t, pt.Save(limit, "200"))
+	assert.EqualValues(t, 128, size)
+	require.NoError(t, pt.Save(limit, "8"))
+	assert.EqualValues(t, 8, size)
+	require.NoError(t, pt.Remove(limit))
+	assert.EqualValues(t, 100, size)
+	require.NoError(t, pt.Remove(ratio))
+	assert.EqualValues(t, 32, size)
+}
+
+func TestLegacyAsyncLoadThreadsWarning(t *testing.T) {
+	pt := &paramtable.ComponentParam{}
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	t.Cleanup(base.Manager().Close)
+	pt.Init(base)
+	const read = "queryNode.scheduler.maxReadConcurrentRatio"
+	const fanout = "queryNode.segcore.searchFanoutPoolSizeRatio"
+	const async = "queryNode.segcore.load.executorThreads"
+	require.NoError(t, pt.Save(read, "1.0"))
+	require.NoError(t, pt.Save(fanout, "4"))
+	require.NoError(t, pt.Save(async, "16"))
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.SearchFanoutPoolSize.Key, "3"))
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
+	warnLegacyAsyncLoadThreads(t.Context(), pt)
+	require.NotContains(t, sink.String(), read)
+	require.NotContains(t, sink.String(), fanout)
+	require.Contains(t, sink.String(), async)
+	require.Contains(t, sink.String(), pt.QueryNodeCfg.AsyncLoadExecutorSize.Key)
+}
+
+func TestSearchFanoutPoolSizeUpdates(t *testing.T) {
+	pt := &paramtable.ComponentParam{}
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	t.Cleanup(base.Manager().Close)
+	pt.Init(base)
+	item := &pt.QueryNodeCfg.SearchFanoutPoolSize
+	require.NoError(t, pt.Save(item.Key, "0.5"))
+	var workers int
+	defer pt.WatchPoolSize(item, "fanout", func(n int) { workers = n })()
+	require.Equal(t, (hardware.GetCPUNum()+1)/2, workers)
+	require.NoError(t, pt.Save(pt.CommonCfg.ThreadPoolMaxThreadsSize.Key, "1"))
+	require.Equal(t, (hardware.GetCPUNum()+1)/2, workers)
+
+	// Management updates publish the value before sending a separator-free key.
+	manager := base.Manager()
+	key := config.FormatKey(item.Key)
+	for _, change := range []struct {
+		eventType, value string
+		want             int
+	}{
+		{config.CreateType, "1", min(1024, hardware.GetCPUNum())},
+		{config.UpdateType, "NaN", min(1024, 2*hardware.GetCPUNum())},
+		{config.UpdateType, "0.0001", 1},
+		{config.DeleteType, "0.0001", min(1024, 2*hardware.GetCPUNum())},
+	} {
+		if change.eventType == config.DeleteType {
+			manager.ResetConfig(key)
+		} else {
+			manager.SetConfig(key, change.value)
+		}
+		manager.EvictCachedValue(key)
+		manager.OnEvent(&config.Event{
+			EventSource: "EtcdSource",
+			EventType:   change.eventType,
+			Key:         key,
+			Value:       change.value,
+			HasUpdated:  true,
+		})
+		require.Equal(t, change.want, workers, change.eventType)
+	}
+}
+
 func TestSetupCoreConfigChangeCallback(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
-	previousFanout := pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.GetValue()
-	t.Cleanup(func() {
-		assert.NoError(t, pt.Save(pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.Key, previousFanout))
-	})
-	var fanoutCoefficient float64
-	patch := mockey.Mock(UpdateSearchFanoutThreadCoreCoefficient).To(func(value float64) {
-		fanoutCoefficient = value
-	}).Build()
-	defer patch.UnPatch()
-
 	assert.NotPanics(t, func() { SetupCoreConfigChangelCallback() })
 
 	// verify thread pool callbacks are triggered by saving valid values
@@ -259,52 +343,8 @@ func TestSetupCoreConfigChangeCallback(t *testing.T) {
 	assert.NoError(t, pt.Save(pt.CommonCfg.LowPriorityThreadCoreCoefficient.Key, "2"))
 	assert.Equal(t, "2", pt.CommonCfg.LowPriorityThreadCoreCoefficient.GetValue())
 
-	assert.NoError(t, pt.Save(pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.Key, "3.5"))
-	assert.Equal(t, 3.5, fanoutCoefficient)
-
 	assert.NoError(t, pt.Save(pt.CommonCfg.ThreadPoolMaxThreadsSize.Key, "32"))
 	assert.Equal(t, "32", pt.CommonCfg.ThreadPoolMaxThreadsSize.GetValue())
-	assert.Equal(t, 3.5, fanoutCoefficient)
-
-	// Management updates publish the value before sending a separator-free key.
-	manager := paramtable.GetBaseTable().Manager()
-	fanoutKey := config.FormatKey(pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.Key)
-	for _, change := range []struct {
-		eventType, value string
-		want             float64
-	}{
-		{config.CreateType, "4.5", 4.5},
-		{config.UpdateType, "NaN", float64(paramtable.DefaultSearchFanoutPoolSizeRatio)},
-		{config.UpdateType, "+Inf", float64(paramtable.DefaultSearchFanoutPoolSizeRatio)},
-		{config.UpdateType, "1e100", float64(paramtable.DefaultSearchFanoutPoolSizeRatio)},
-		{config.UpdateType, "2147483647", float64(paramtable.DefaultSearchFanoutPoolSizeRatio)},
-		{config.UpdateType, "0.1", 0.1},
-	} {
-		manager.SetConfig(fanoutKey, change.value)
-		manager.EvictCachedValue(fanoutKey)
-		manager.OnEvent(&config.Event{
-			EventSource: "EtcdSource",
-			EventType:   change.eventType,
-			Key:         fanoutKey,
-			Value:       change.value,
-			HasUpdated:  true,
-		})
-		assert.Equal(t, change.want, pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.GetAsFloat())
-		assert.Equal(t, change.want, fanoutCoefficient)
-	}
-	manager.ResetConfig(fanoutKey)
-	manager.EvictCachedValue(fanoutKey)
-	fallbackRatio := pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.GetAsFloat()
-	require.NotEqual(t, 0.1, fallbackRatio)
-	// A delete event carries the removed value, not the current fallback.
-	manager.OnEvent(&config.Event{
-		EventSource: "EtcdSource",
-		EventType:   config.DeleteType,
-		Key:         fanoutKey,
-		Value:       "0.1",
-		HasUpdated:  true,
-	})
-	assert.Equal(t, fallbackRatio, fanoutCoefficient)
 
 	previousReadWindow := getLoadFieldDataReadWindowSizeBytes()
 	t.Cleanup(func() {
@@ -315,6 +355,19 @@ func TestSetupCoreConfigChangeCallback(t *testing.T) {
 	assert.EqualValues(t, paramtable.DefaultLoadFieldDataReadWindowSizeBytes, getLoadFieldDataReadWindowSizeBytes())
 	assert.NoError(t, pt.Save(pt.QueryNodeCfg.LoadFieldDataReadWindowSizeBytes.Key, "1048576"))
 	assert.EqualValues(t, 1048576, getLoadFieldDataReadWindowSizeBytes())
+
+	t.Cleanup(func() {
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncBuild.Key)
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key)
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key)
+	})
+	assert.NotPanics(t, func() { SyncAsyncGrowingIndexBuild(context.Background(), pt) })
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncBuild.Key, "true"))
+	assert.True(t, pt.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key, "35"))
+	assert.EqualValues(t, 35, pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key, "45000"))
+	assert.EqualValues(t, 45000, pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64())
 }
 
 func TestRegisterConfigWatcherWithCatchUpSerializesInitialSyncAndUpdates(t *testing.T) {
@@ -555,20 +608,53 @@ func TestInitExternalSparseConversionConfig(t *testing.T) {
 	}
 }
 
+func TestDiskFileWriterConfigLocksBeforeReading(t *testing.T) {
+	params := &paramtable.ComponentParam{}
+	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	read := false
+	params.QueryNodeCfg.DiskWriteMode.Formatter = func(string) string {
+		read = true
+		if diskFileWriterConfigMu.TryLock() {
+			diskFileWriterConfigMu.Unlock()
+			t.Fatal("read disk configuration outside the update lock")
+		}
+		// Reject the update before changing the process-wide native pool.
+		return "invalid"
+	}
+	require.Error(t, InitDiskFileWriterConfig(t.Context(), params))
+	require.True(t, read)
+	require.True(t, diskFileWriterConfigMu.TryLock())
+	diskFileWriterConfigMu.Unlock()
+}
+
+func TestDiskWriterConfigRefresh(t *testing.T) {
+	params := &paramtable.ComponentParam{}
+	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	cfg := &params.QueryNodeCfg
+	t.Cleanup(func() {
+		cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0")
+		cfg.DiskWriteBufferSizeKb.SwapTempValue("")
+		require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+	})
+	cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0")
+	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+	cfg.DiskWriteBufferSizeKb.SwapTempValue("128")
+	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+	cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0.001")
+	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
+}
+
 func TestInitLoonReaderConfig(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
-	// Defaults (both auto) keep the pre-existing sequential behavior
+	// Defaults keep the pre-existing sequential behavior
 	// outside a DataNode and must not create the pool: GetParallelism()
 	// reports 1 when no pool exists.
 	assert.NoError(t, InitLoonReaderConfig(pt))
 	assert.LessOrEqual(t, EffectiveLoonReaderThreadPoolSize(), int32(1))
-
-	assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "536870912"))
-	assert.NoError(t, InitLoonReaderConfig(pt))
 
 	// Out-of-range pool sizes are rejected instead of being narrowed to
 	// int32: 4294967296 would wrap to 0 and silently disable the pool.
@@ -579,17 +665,6 @@ func TestInitLoonReaderConfig(t *testing.T) {
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	}
 	assert.NoError(t, pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key))
-
-	// An out-of-range window is rejected before the (non-destroyable)
-	// reader pool is resized, so a rejected update leaves nothing applied.
-	before := EffectiveLoonReaderThreadPoolSize()
-	assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "8"))
-	assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "8589934592"))
-	err := InitLoonReaderConfig(pt)
-	assert.Error(t, err)
-	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	assert.Equal(t, before, EffectiveLoonReaderThreadPoolSize(),
-		"the reader pool must not be resized when the window is rejected")
 }
 
 // TestInitLoonReaderConfigSerialized pins the read-then-apply critical
@@ -602,7 +677,6 @@ func TestInitLoonReaderConfigSerialized(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
 	loonReaderConfigMu.Lock()
 	locked := true
@@ -640,7 +714,6 @@ func TestInitLoonReaderConfigConcurrent(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
 	var wg sync.WaitGroup
 	errs := make([]error, 8)
@@ -659,39 +732,21 @@ func TestInitLoonReaderConfigConcurrent(t *testing.T) {
 }
 
 // TestRegisterLoonReaderConfigWatchers verifies the helper registers a handler
-// under both loon reader keys and that the handler survives a rejected update.
+// on the reader pool key and that the handler survives a rejected update.
 func TestRegisterLoonReaderConfigWatchers(t *testing.T) {
 	paramtable.Init()
 	// The registered watchers outlive the test; on the global table a later
 	// test's pool write would fire them and create the non-destroyable pool.
 	pt := newIsolatedParams()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
 	assert.NotPanics(t, func() { RegisterLoonReaderConfigWatchers(pt, "test") })
 
-	var poolFires, windowFires atomic.Int32
+	var poolFires atomic.Int32
 	poolSentinel := config.NewHandler("sentinel-loon-pool", func(*config.Event) { poolFires.Add(1) })
-	windowSentinel := config.NewHandler("sentinel-loon-window", func(*config.Event) { windowFires.Add(1) })
 	pt.Watch(pt.CommonCfg.StorageReaderThreadPoolSize.Key, poolSentinel)
-	pt.Watch(pt.CommonCfg.IndexBuildReadWindowBytes.Key, windowSentinel)
 	defer pt.Unwatch(pt.CommonCfg.StorageReaderThreadPoolSize.Key, poolSentinel)
-	defer pt.Unwatch(pt.CommonCfg.IndexBuildReadWindowBytes.Key, windowSentinel)
-
-	// Updating only the window must not warn about the pool: with the pool
-	// disabled (default 0) the effective size reads back as 1 because the
-	// singleton does not exist, which is not a failure to destroy it.
-	assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "536870912"))
-	assert.Positive(t, windowFires.Load(),
-		"helper must have registered a handler on IndexBuildReadWindowBytes")
-
-	// Drive the handler's error branch: an out-of-range window is rejected
-	// by InitLoonReaderConfig, so the handler logs and returns.
-	assert.NotPanics(t, func() {
-		_ = pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "8589934592")
-	})
-	assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "0"))
-
+	assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "1025"))
 	assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "0"))
 	assert.Positive(t, poolFires.Load(),
 		"helper must have registered a handler on StorageReaderThreadPoolSize")
@@ -699,17 +754,17 @@ func TestRegisterLoonReaderConfigWatchers(t *testing.T) {
 
 func TestUpdateLoadTransientBudgetBytes(t *testing.T) {
 	assert.NotPanics(t, func() {
-		UpdateLoadTransientBudgetBytes(0)
-		UpdateLoadTransientBudgetBytes(128 * 1024 * 1024)
+		updateLoadTransientBudgetBytes(0)
+		updateLoadTransientBudgetBytes(128 * 1024 * 1024)
 	})
 }
 
 func TestUpdateLoadAdmissionSlots(t *testing.T) {
-	defer UpdateLoadAdmissionSlots(0)
+	defer updateLoadAdmissionSlots(0)
 	assert.NotPanics(t, func() {
-		UpdateLoadAdmissionSlots(0)
-		UpdateLoadAdmissionSlots(16)
-		UpdateLoadAdmissionSlots(-1)
+		updateLoadAdmissionSlots(0)
+		updateLoadAdmissionSlots(16)
+		updateLoadAdmissionSlots(-1)
 	})
 }
 

@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -41,12 +42,16 @@ func TestExternalRefreshTransformOrigin(t *testing.T) {
 	const channel = "by-dev-rootcoord-dml_0_v1"
 	const origin uint64 = 123
 	var persisted *viewpb.DataViewOfCollection
-	save := mockey.Mock((*catalogkv.Catalog).SaveDataView).To(func(_ *catalogkv.Catalog, _ context.Context, view *viewpb.DataViewOfCollection) error {
-		persisted = proto.Clone(view).(*viewpb.DataViewOfCollection)
+	save := mockey.Mock((*catalogkv.Catalog).Update).To(func(_ *catalogkv.Catalog, _ context.Context, actions ...metastore.UpdateAction) error {
+		for _, action := range actions {
+			if view, ok := action.Entry.(*viewpb.DataViewOfCollection); ok && action.Type != metastore.ActionDelete {
+				persisted = proto.Clone(view).(*viewpb.DataViewOfCollection)
+			}
+		}
 		return nil
 	}).Build()
 	defer save.UnPatch()
-	list := mockey.Mock((*catalogkv.Catalog).ListAllDataViews).To(func(_ *catalogkv.Catalog, _ context.Context) ([]*viewpb.DataViewOfCollection, error) {
+	list := mockey.Mock(metastore.ListDataViews).To(func(_ context.Context, _ metastore.GenericCatalog) ([]*viewpb.DataViewOfCollection, error) {
 		if persisted == nil {
 			return nil, nil
 		}

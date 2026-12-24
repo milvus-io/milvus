@@ -20,6 +20,7 @@
 #include "folly/coro/BlockingWait.h"
 #include "index/PackedIndexLoad.h"
 #include <thread>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <cstdlib>
@@ -32,7 +33,6 @@
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
-#include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "storage/EntryStreamUtils.h"
@@ -172,7 +172,7 @@ TEST(ScalarIndexV3LoadTest, TypedStorageCleanupPrecedesFailedPlanCleanup) {
                 auto run = [](auto task) {
                     return folly::coro::blockingWait(
                         folly::coro::co_withExecutor(
-                            storage::ResolveAsyncLoadExecutor(
+                            storage::ResolveLoadExecutor(
                                 {}, proto::common::LoadPriority::HIGH),
                             std::move(task)));
                 };
@@ -223,11 +223,14 @@ TEST(ScalarIndexV3LoadTest, TypedStorageCleanupPrecedesFailedPlanCleanup) {
 
 TEST(ScalarIndexV3AsyncTest, HeapAndMmapPreserveValuesAndNulls) {
     const auto previous_mode = storage::FileWriter::GetMode();
-    auto restore_mode =
-        folly::makeGuard([&] { storage::FileWriter::SetMode(previous_mode); });
-    storage::FileWriter::SetMode(storage::FileWriter::WriteMode::DIRECT);
+    auto restore_mode = folly::makeGuard([&] {
+        storage::FileWriter::Configure(previous_mode,
+                                       storage::FileWriter::GetBufferSize());
+    });
+    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
+                                   storage::FileWriter::GetBufferSize());
     milvus::OpContext context;
-    context.runtime_load_priority = 1;
+    context.runtime_load_priority = LoadSchedulingPriority::Low;
     for (bool use_async : {false, true}) {
         SCOPED_TRACE(use_async);
         for (const auto* name : {"BitmapVarchar",
@@ -340,42 +343,6 @@ TEST(ScalarIndexV3AsyncTest, TextMatchesAndNulls) {
         const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
         ASSERT_NE(nulls, nullptr);
         ExpectHits(nulls->IsNull(), 4, {3});
-    }
-}
-
-TEST(ScalarIndexV3AsyncTest, JsonPathsValuesAndNulls) {
-    for (const auto* name : {"JsonFlatV7", "JsonFlatV7Mmap"}) {
-        SCOPED_TRACE(name);
-        const auto& backend =
-            ScalarReaderBackends().Get<std::string_view>(name);
-        ScalarTestData<std::string_view> data({R"({"a":10})",
-                                               R"({"a":20})",
-                                               R"({"b":30})",
-                                               R"({"a":10})",
-                                               R"({"a":null})"});
-        data.validity.reset(3);
-        const ScalarTestInput<std::string_view> input(data);
-        auto artifact = backend.Build(input.View(), {.row_count = 5});
-        auto reader =
-            OpenV3(backend, SerializeV3(*artifact), {.row_count = 5}, true);
-        const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
-        ASSERT_NE(json, nullptr);
-        // Flat-index existence follows indexed values, excluding JSON null.
-        ExpectHits(json->Exists("/a"), 5, {0, 1});
-        auto resolved = json->Resolve("/a", JsonCastType::FromString("DOUBLE"));
-        ASSERT_TRUE(resolved);
-        const auto* predicate =
-            dynamic_cast<const IScalarPredicateReader<double>*>(resolved.get());
-        ASSERT_NE(predicate, nullptr);
-        const double value = 10;
-        ExpectHits(predicate->In(1, &value), 5, {0});
-        const auto* path_nulls =
-            dynamic_cast<const INullReader*>(resolved.get());
-        ASSERT_NE(path_nulls, nullptr);
-        ExpectHits(path_nulls->IsNull(), 5, {2, 3, 4});
-        const auto* nulls = dynamic_cast<const INullReader*>(reader.get());
-        ASSERT_NE(nulls, nullptr);
-        ExpectHits(nulls->IsNull(), 5, {3});
     }
 }
 
@@ -532,8 +499,7 @@ TEST(ScalarIndexV3AsyncTest, InvertedCancelledDirectReadCanRetry) {
     const auto packed = MakePackedArtifactBuffer(SerializeV3(*artifact));
     auto run = []<typename T>(folly::coro::Task<T> task) {
         return folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor(
-                {}, proto::common::LoadPriority::HIGH),
+            storage::ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH),
             std::move(task)));
     };
     for (bool mmap : {false, true}) {
@@ -643,7 +609,7 @@ namespace {
 void
 CheckControlledPackedLoad(bool cancel_first) {
     milvus::test::ScopedLoadTransientBudget budget(0);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto old_slots = admission.CapacitySlots();
     admission.SetCapacitySlots(8);
     auto restore =
@@ -664,8 +630,7 @@ CheckControlledPackedLoad(bool cancel_first) {
         "zulu", large, "alpha", "null", "omega"};
     auto run = []<typename T>(folly::coro::Task<T> task) {
         return folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor(
-                {}, proto::common::LoadPriority::HIGH),
+            storage::ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH),
             std::move(task)));
     };
     for (bool mmap : {false, true}) {
@@ -784,12 +749,120 @@ TEST(ScalarIndexV3AsyncTest, CancelledPayloadDrainsAndPreparedLoaderRetries) {
     CheckControlledPackedLoad(true);
 }
 
+TEST(ScalarIndexV3LoadTest, SyncCoalescedReadUsesBoundCancellation) {
+    TestArtifactData artifact;
+    artifact.entries["first"] = {42};
+    artifact.entries["next"] = {43};
+    auto input = std::make_shared<storage::RemoteInputStream>(
+        std::make_shared<arrow::io::BufferReader>(
+            MakePackedArtifactBuffer(artifact)));
+    auto reader = storage::IndexEntryReader::Open(input, input->Size());
+    uint8_t first = 0;
+    uint8_t next = 0;
+    const std::vector<storage::EntryLoadPlan> entries{
+        {"first", storage::MemoryEntryTarget{nullptr, &first, 1}},
+        {"next", storage::MemoryEntryTarget{nullptr, &next, 1}}};
+    auto read = [&] {
+        return folly::coro::blockingWait(
+            reader->TryReadContiguousAsync(entries));
+    };
+    folly::CancellationSource cancel;
+    OpContext context(cancel.getToken());
+    reader->SetLoadContext(&context, context.cancellation_token);
+    cancel.requestCancellation();
+    ExpectPackedLoadError(FollyCancel, read);
+    EXPECT_EQ(first, 0);
+    EXPECT_EQ(next, 0);
+
+    reader->SetLoadContext(nullptr, {});
+    ASSERT_TRUE(read());
+    EXPECT_EQ(first, 42);
+    EXPECT_EQ(next, 43);
+}
+
+TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
+    TestArtifactData artifact;
+    artifact.entries["data"] = {42};
+    artifact.entries["next"] = {43};
+    auto input = std::make_shared<storage::RemoteInputStream>(
+        std::make_shared<arrow::io::BufferReader>(
+            MakePackedArtifactBuffer(artifact)));
+    PackedIndexSource source{std::shared_ptr<storage::IndexEntryReader>(
+        storage::IndexEntryReader::Open(input, input->Size()))};
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
+    const auto slots = budget.CapacitySlots();
+    auto restore = folly::makeGuard([&] { budget.SetCapacitySlots(slots); });
+    budget.SetCapacitySlots(1);
+
+    for (const auto& [worker_writes, coalesce] : {std::pair{false, false},
+                                                  std::pair{true, false},
+                                                  std::pair{true, true}}) {
+        SCOPED_TRACE(worker_writes);
+        SCOPED_TRACE(coalesce);
+        OpContext context;
+        context.runtime_load_priority = LoadSchedulingPriority::Urgent;
+        auto running = folly::coro::blockingWait(
+            budget.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+        // Queue a later Urgent operation first. Losing either the class or
+        // the sequence would let it take the only slot before this reader.
+        auto later = budget.AcquireAsync({0, 1},
+                                         LoadSchedulingPriority::Urgent,
+                                         {},
+                                         context.sequence_id + 1);
+        uint8_t value = 0;
+        uint8_t next = 0;
+        auto plan = [&](const auto&, const auto&, const auto&) {
+            IndexLoadPlan result;
+            result.worker_writes = worker_writes;
+            result.entries.push_back(
+                {"data", storage::MemoryEntryTarget{nullptr, &value, 1}});
+            if (coalesce) {
+                result.coalesce = true;
+                result.entries.push_back(
+                    {"next", storage::MemoryEntryTarget{nullptr, &next, 1}});
+            }
+            return result;
+        };
+        auto finish = +[](IndexLoadPlan&, const storage::LoadOptions&) {
+            return std::make_unique<int>(1);
+        };
+        folly::ManualExecutor executor;
+        auto read = folly::coro::co_withExecutor(
+                        &executor,
+                        RunPackedIndexLoad<std::unique_ptr<int>>(
+                            source, {}, plan, finish, &context))
+                        .start();
+        executor.drain();
+        EXPECT_FALSE(read.isReady());
+        running.Release();
+        const bool overtaken = later.isReady();
+        EXPECT_FALSE(overtaken);
+        if (overtaken) {
+            folly::coro::blockingWait(std::move(later)).Release();
+        }
+        while (!read.isReady()) {
+            executor.drive();
+        }
+        std::move(read).get();
+        EXPECT_EQ(value, 42);
+        if (coalesce) {
+            EXPECT_EQ(next, 43);
+        }
+        if (!overtaken) {
+            folly::coro::blockingWait(std::move(later)).Release();
+        }
+    }
+}
+
 TEST(ScalarIndexV3LoadTest,
      BitmapCreateDefersTargetsAndCreatesIndependentReaders) {
     const auto old_mode = storage::FileWriter::GetMode();
-    auto restore_mode = folly::makeGuard(
-        [old_mode] { storage::FileWriter::SetMode(old_mode); });
-    storage::FileWriter::SetMode(storage::FileWriter::WriteMode::DIRECT);
+    auto restore_mode = folly::makeGuard([old_mode] {
+        storage::FileWriter::Configure(old_mode,
+                                       storage::FileWriter::GetBufferSize());
+    });
+    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
+                                   storage::FileWriter::GetBufferSize());
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("BitmapVarchar");
     std::vector<std::string> values;
@@ -806,7 +879,7 @@ TEST(ScalarIndexV3LoadTest,
                 if (use_async)
                     return folly::coro::blockingWait(
                         folly::coro::co_withExecutor(
-                            storage::ResolveAsyncLoadExecutor(
+                            storage::ResolveLoadExecutor(
                                 {}, proto::common::LoadPriority::HIGH),
                             std::move(task)));
                 return folly::coro::blockingWait(std::move(task));
@@ -839,7 +912,7 @@ TEST(ScalarIndexV3LoadTest,
             folly::CancellationSource first;
             OpContext first_context(first.getToken());
             // Low-priority warmup uses direct I/O; request readers reuse the cell.
-            first_context.runtime_load_priority = 1;
+            first_context.runtime_load_priority = LoadSchedulingPriority::Low;
             auto index = loader->Load(&first_context, TestIndexCacheConfig());
             auto reader1 = index->CreateReader(&first_context);
             reader1->Prefetch();
@@ -1103,7 +1176,7 @@ TEST(ScalarIndexV3ErrorCodeTest, CorruptPayloadCleansSyncAndAsyncTargets) {
                 const auto priority = proto::common::LoadPriority::HIGH;
                 auto async_source =
                     folly::coro::blockingWait(folly::coro::co_withExecutor(
-                        storage::ResolveAsyncLoadExecutor({}, priority),
+                        storage::ResolveLoadExecutor({}, priority),
                         storage::AsyncIndexEntryReader::Open(
                             input, 0, priority)));
                 static_cast<void>(
@@ -1338,7 +1411,7 @@ TEST(IndexArrayCacheTest, ElementCountsIgnoreParentRowMetadata) {
                                 storage::AsyncIndexEntryReader>(
                                 folly::coro::blockingWait(
                                     folly::coro::co_withExecutor(
-                                        storage::ResolveAsyncLoadExecutor(
+                                        storage::ResolveLoadExecutor(
                                             {},
                                             proto::common::LoadPriority::HIGH),
                                         storage::AsyncIndexEntryReader::Open(

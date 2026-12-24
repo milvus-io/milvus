@@ -17,7 +17,9 @@
 package config
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/suite"
@@ -146,6 +148,83 @@ func (s *EventDispatcherSuite) TestDispatch() {
 
 		s.True(keyCalled.Load())
 		s.True(prefixCalled.Load())
+	})
+}
+
+func (s *EventDispatcherSuite) TestDispatchReentrantHandler() {
+	s.Run("handler_registering_from_onevent_does_not_deadlock", func() {
+		dispatcher := NewEventDispatcher()
+		dispatcher.Register("reentrant", NewHandler("handler_1", func(*Event) {
+			dispatcher.Register("reentrant.next", NewHandler("handler_2", func(*Event) {}))
+		}))
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			dispatcher.Dispatch(newEvent("test", UpdateType, "reentrant", "b"))
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			s.T().Fatal("Dispatch deadlocked on a handler that calls Register")
+		}
+
+		s.ElementsMatch([]string{"handler_2"}, lo.Map(dispatcher.Get("reentrant.next"), func(h EventHandler, _ int) string { return h.GetIdentifier() }))
+	})
+
+	s.Run("handler_unregistering_from_onevent_does_not_deadlock", func() {
+		dispatcher := NewEventDispatcher()
+		dispatcher.Register("reentrant_unsub", NewHandler("handler_1", func(*Event) {
+			dispatcher.Unregister("reentrant_unsub", NewHandler("handler_1", func(*Event) {}))
+		}))
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			dispatcher.Dispatch(newEvent("test", UpdateType, "reentrant_unsub", "b"))
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			s.T().Fatal("Dispatch deadlocked on a handler that calls Unregister")
+		}
+
+		s.Empty(dispatcher.Get("reentrant_unsub"))
+	})
+}
+
+func (s *EventDispatcherSuite) TestGetReturnedSliceIsolated() {
+	s.Run("replacing_an_element_does_not_change_registry", func() {
+		dispatcher := NewEventDispatcher()
+		dispatcher.Register("iso", NewHandler("handler_1", func(*Event) {}))
+		handlers := dispatcher.Get("iso")
+		s.Require().Len(handlers, 1)
+		handlers[0] = NewHandler("handler_caller", func(*Event) {})
+
+		s.ElementsMatch([]string{"handler_1"}, lo.Map(dispatcher.Get("iso"), func(h EventHandler, _ int) string { return h.GetIdentifier() }))
+	})
+
+	s.Run("concurrent_register_and_caller_append_do_not_race", func() {
+		dispatcher := NewEventDispatcher()
+		// Register can append in place, regardless of the capacity of the Get copy.
+		group := make([]EventHandler, 1, 2)
+		group[0] = NewHandler("handler_init", func(*Event) {})
+		dispatcher.registry["race"] = group
+		handlers := dispatcher.Get("race")
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			dispatcher.Register("race", NewHandler("handler_concurrent", func(*Event) {}))
+		}()
+		go func() {
+			defer wg.Done()
+			_ = append(handlers, NewHandler("handler_caller", func(*Event) {}))
+		}()
+		wg.Wait()
 	})
 }
 

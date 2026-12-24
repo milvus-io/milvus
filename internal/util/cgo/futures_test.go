@@ -2,7 +2,6 @@ package cgo
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"runtime"
 	"sync"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -18,7 +18,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	paramtable.Init()
+	paramtable.InitWithBaseTable(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
 	initCGO()
 	exitCode := m.Run()
 	if exitCode > 0 {
@@ -26,10 +26,27 @@ func TestMain(m *testing.M) {
 	}
 }
 
+func TestCallerKeepsInitialCapacity(t *testing.T) {
+	pt := paramtable.Get()
+	item := &pt.QueryNodeCfg.SearchPoolSize
+	ch := getCGOCaller().ch
+	require.Equal(t, item.GetAsInt(), cap(ch))
+
+	factor := "0.0001"
+	if cap(ch) == 1 {
+		factor = "2"
+	}
+	t.Cleanup(func() { require.NoError(t, pt.Reset(item.Key)) })
+	require.NoError(t, pt.Save(item.Key, factor))
+	require.NotEqual(t, cap(ch), item.GetAsInt())
+	require.Equal(t, ch, getCGOCaller().ch)
+}
+
 func TestFutureWithConcurrentReleaseAndCancel(t *testing.T) {
 	wg := sync.WaitGroup{}
 	for i := 0; i < 20; i++ {
-		future := createFutureWithTestCase(context.Background(), testCase{
+		ctx, cancel := context.WithCancel(context.Background())
+		future := createFutureWithTestCase(ctx, testCase{
 			interval: 100 * time.Millisecond,
 			loopCnt:  10,
 			caseNo:   100,
@@ -46,10 +63,41 @@ func TestFutureWithConcurrentReleaseAndCancel(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			future.cancel(context.DeadlineExceeded)
+			cancel()
 		}()
 	}
 	wg.Wait()
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(activeFutures) == 0
+	}, 5*time.Second, time.Millisecond)
+}
+
+func TestFuturesCancelBeforeWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	futures := make([]Future, 512)
+	for i := range futures {
+		futures[i] = createFutureWithTestCase(ctx, testCase{
+			interval: time.Millisecond,
+			loopCnt:  10000,
+			caseNo:   100,
+		})
+		t.Cleanup(futures[i].Release)
+	}
+	require.Equal(t, float64(len(futures)), testutil.ToFloat64(activeFutures))
+
+	// Cancellation must reach C++ even before any waiter starts.
+	cancel()
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(activeFutures) == 0
+	}, 5*time.Second, time.Millisecond)
+	for _, future := range futures {
+		result, err := future.BlockAndLeakyGet()
+		require.Nil(t, result)
+		require.True(t, errors.Is(err, context.Canceled))
+		require.ErrorIs(t, err, merr.ErrSegcoreFollyCancel)
+	}
+	require.Zero(t, testutil.ToFloat64(activeFutures))
 }
 
 func TestFutureWithSuccessCase(t *testing.T) {
@@ -313,12 +361,7 @@ func TestConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 	assert.Eventually(t, func() bool {
-		totalActive := int64(0)
-		for _, m := range futureManagers {
-			totalActive += m.Stat().ActiveCount
-		}
-		fmt.Printf("active count: %d\n", totalActive)
-		return totalActive == 0
-	}, 5*time.Second, 100*time.Millisecond)
+		return testutil.ToFloat64(activeFutures) == 0
+	}, 5*time.Second, time.Millisecond)
 	runtime.GC()
 }

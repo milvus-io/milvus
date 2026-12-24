@@ -49,10 +49,10 @@ TEST(RTreeIndexCacheTest,
     const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
     auto dlist = std::make_shared<cachinglayer::internal::DList>(
         false, limit, limit, limit, cachinglayer::EvictionConfig{});
-    std::vector<int32_t> priorities;
+    std::vector<LoadSchedulingPriority> priorities;
     auto load = [&](OpContext* ctx)
         -> folly::coro::Task<std::unique_ptr<RTreeIndexState>> {
-        priorities.push_back(ctx->runtime_load_priority.value_or(-1));
+        priorities.push_back(ctx->runtime_load_priority.value());
         co_return RTreeIndexState::Create(
             RTreeQueryEngine::Create({}),
             std::make_shared<const std::vector<size_t>>(
@@ -85,9 +85,9 @@ TEST(RTreeIndexCacheTest,
     };
     auto index = make_index();
     OpContext first_ctx;
-    first_ctx.runtime_load_priority = 0;
+    first_ctx.runtime_load_priority = LoadSchedulingPriority::High;
     OpContext second_ctx;
-    second_ctx.runtime_load_priority = 1;
+    second_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     auto first = index->CreateReader(&first_ctx);
     EXPECT_EQ(first->Count(), 2);
     EXPECT_TRUE(priorities.empty());
@@ -101,7 +101,9 @@ TEST(RTreeIndexCacheTest,
     auto validity = spatial->Validity();
     EXPECT_EQ(validity->Count(), 2);
     EXPECT_EQ(first_ctx.storage_usage.scanned_total_bytes.load(), scanned);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
+    EXPECT_EQ(
+        priorities,
+        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
     index.reset();
     EXPECT_FALSE(slot_lifetime.expired());
     first.reset();
@@ -111,11 +113,15 @@ TEST(RTreeIndexCacheTest,
     EXPECT_TRUE(slot_lifetime.expired());
     index = make_index();
     auto second = index->CreateReader(&second_ctx);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
+    EXPECT_EQ(
+        priorities,
+        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
     const auto* nulls = dynamic_cast<const INullReader*>(second.get());
     ASSERT_NE(nulls, nullptr);
     EXPECT_EQ(nulls->IsNull().count(), 2);
-    EXPECT_EQ(priorities, (std::vector<int32_t>{0, 1}));
+    EXPECT_EQ(priorities,
+              (std::vector<LoadSchedulingPriority>{
+                  LoadSchedulingPriority::High, LoadSchedulingPriority::Low}));
     EXPECT_GT(second_ctx.storage_usage.scanned_total_bytes.load(), 0);
     index.reset();
     second.reset();

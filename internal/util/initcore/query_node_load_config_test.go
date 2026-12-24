@@ -65,7 +65,7 @@ func TestQueryNodeLoadConfigPublishesNativeLimits(t *testing.T) {
 	enabledKey := pt.QueryNodeCfg.LoadAsyncReadEnabled.Key
 	bytesKey := pt.QueryNodeCfg.LoadTransientBudgetBytes.Key
 	slotsKey := pt.QueryNodeCfg.LoadAdmissionSlots.Key
-	cpuSlots := int64(10 * hardware.GetCPUNum())
+	cpuSlots := int64(20 * hardware.GetCPUNum())
 	expect := func(wantBytes, wantSlots int64) {
 		t.Helper()
 		gotBytes, gotSlots := nativeLoadAdmissionLimits(t)
@@ -133,18 +133,23 @@ func TestQueryNodeAsyncLoadThreadPoolConfig(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, updateLoadExecutorThreads(previous)) })
 	pt := &paramtable.ComponentParam{}
 	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
-	item := &pt.QueryNodeCfg.LoadExecutorThreads
-	wantDefault := max(1, min(hardware.GetCPUNum(), 16))
+	key := pt.QueryNodeCfg.AsyncLoadExecutorSize.Key
+	cpu := hardware.GetCPUNum()
+	wantDefault := pt.QueryNodeCfg.AsyncLoadExecutorSize.GetAsInt()
 	// The first synchronization must pick up an override set before registration.
-	require.NoError(t, pt.Save(item.Key, "3"))
+	require.NoError(t, pt.Save(key, "1"))
 	require.NoError(t, registerQueryNodeAsyncLoadThreadPoolConfig(t.Context(), pt, updateLoadExecutorThreads))
-	assert.Equal(t, 3, getLoadExecutorThreads())
-	require.NoError(t, pt.Save(item.Key, "2"))
-	assert.Equal(t, 2, getLoadExecutorThreads())
-	require.NoError(t, pt.Save(item.Key, "typo"))
+	assert.Equal(t, pt.QueryNodeCfg.AsyncLoadExecutorSize.GetAsInt(), getLoadExecutorThreads())
+	factor := strconv.FormatFloat(3.5/float64(cpu), 'g', -1, 64)
+	require.NoError(t, pt.Save(key, factor))
+	assert.Equal(t, 4, getLoadExecutorThreads())
+	require.NoError(t, pt.Save(key, "4096"))
 	assert.Equal(t, wantDefault, getLoadExecutorThreads())
-	require.NoError(t, pt.Save(item.Key, "1"))
-	require.NoError(t, pt.Remove(item.Key))
+	require.NoError(t, pt.Save(key, factor))
+	require.NoError(t, pt.Remove(key))
+	assert.Equal(t, wantDefault, getLoadExecutorThreads())
+	require.NoError(t, pt.Save(key, "1"))
+	require.NoError(t, pt.Save(key, "typo"))
 	assert.Equal(t, wantDefault, getLoadExecutorThreads())
 	// Native callers also reject zero instead of stranding queued work.
 	require.Error(t, updateLoadExecutorThreads(0))
@@ -161,7 +166,7 @@ func TestQueryNodeAsyncLoadThreadPoolConfigReportsInitialFailure(t *testing.T) {
 func TestQueryNodeAsyncLoadThreadPoolConfigSerializesUpdates(t *testing.T) {
 	pt := &paramtable.ComponentParam{}
 	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
-	item := &pt.QueryNodeCfg.LoadExecutorThreads
+	item := &pt.QueryNodeCfg.AsyncLoadExecutorSize
 	require.NoError(t, pt.Save(item.Key, "1"))
 	firstApply := make(chan struct{})
 	releaseFirst := make(chan struct{})
@@ -194,13 +199,13 @@ func TestQueryNodeAsyncLoadThreadPoolConfigSerializesUpdates(t *testing.T) {
 		defer tasks.Done()
 		assert.NoError(t, pt.Save(item.Key, "2"))
 	}()
-	updated := assert.Eventually(t, func() bool { return item.GetAsInt() == 2 }, 2*time.Second, time.Millisecond)
+	updated := assert.Eventually(t, func() bool { return pt.GetWithDefault(item.Key, "") == "2" }, 2*time.Second, time.Millisecond)
 	release()
 	tasks.Wait()
 	require.True(t, updated)
 	assert.False(t, overlap.Load())
 	assert.EqualValues(t, 2, calls.Load())
-	assert.EqualValues(t, 2, lastThreads.Load())
+	assert.EqualValues(t, pt.QueryNodeCfg.AsyncLoadExecutorSize.GetAsInt(), lastThreads.Load())
 }
 
 func TestQueryNodeLoadConfigInvalidLimitsStayBounded(t *testing.T) {
@@ -215,7 +220,7 @@ func TestQueryNodeLoadConfigInvalidLimitsStayBounded(t *testing.T) {
 		require.NoError(t, pt.Save(pt.QueryNodeCfg.LoadAsyncReadEnabled.Key, enabled))
 		bytes, slots := nativeLoadAdmissionLimits(t)
 		assert.EqualValues(t, paramtable.DefaultLoadTransientBudgetBytes, bytes)
-		assert.EqualValues(t, 10*hardware.GetCPUNum(), slots)
+		assert.EqualValues(t, 20*hardware.GetCPUNum(), slots)
 	}
 }
 
@@ -282,33 +287,36 @@ func TestApplyQueryNodeLoadConfigOrdersRolloutAndLimits(t *testing.T) {
 		return nil
 	}).Build()
 	defer enabled.UnPatch()
-	memory := mockey.Mock(UpdateLoadTransientBudgetBytes).To(func(value int64) {
+	memory := mockey.Mock(updateLoadTransientBudgetBytes).To(func(value int64) {
 		calls = append(calls, "bytes="+strconv.FormatInt(value, 10))
 	}).Build()
 	defer memory.UnPatch()
-	slots := mockey.Mock(UpdateLoadAdmissionSlots).To(func(value int64) {
+	slots := mockey.Mock(updateLoadAdmissionSlots).To(func(value int64) {
 		calls = append(calls, "slots="+strconv.FormatInt(value, 10))
 	}).Build()
 	defer slots.UnPatch()
 
-	applyQueryNodeLoadConfig(true, 4096, 3)
+	require.NoError(t, applyQueryNodeLoadConfig(true, 4096, 3))
 	assert.Equal(t, []string{"bytes=4096", "slots=3", "enabled=true"}, calls)
 	calls = nil
-	applyQueryNodeLoadConfig(false, 0, 0)
+	require.NoError(t, applyQueryNodeLoadConfig(false, 0, 0))
 	assert.Equal(t, []string{"enabled=false", "bytes=0", "slots=0"}, calls)
 }
 
-func TestApplyQueryNodeLoadConfigStopsAfterRejectedDisable(t *testing.T) {
+func TestApplyQueryNodeLoadConfigModeFailure(t *testing.T) {
 	failure := errors.New("mode rejected")
 	enabled := mockey.Mock(updateLoadAsyncReadEnabled).To(func(bool) error { return failure }).Build()
 	defer enabled.UnPatch()
 	changed := false
-	memory := mockey.Mock(UpdateLoadTransientBudgetBytes).To(func(int64) { changed = true }).Build()
+	memory := mockey.Mock(updateLoadTransientBudgetBytes).To(func(int64) { changed = true }).Build()
 	defer memory.UnPatch()
-	slots := mockey.Mock(UpdateLoadAdmissionSlots).To(func(int64) { changed = true }).Build()
+	slots := mockey.Mock(updateLoadAdmissionSlots).To(func(int64) { changed = true }).Build()
 	defer slots.UnPatch()
 	require.ErrorIs(t, applyQueryNodeLoadConfig(false, 0, 0), failure)
 	assert.False(t, changed)
+
+	require.ErrorIs(t, applyQueryNodeLoadConfig(true, 4096, 3), failure)
+	require.True(t, changed)
 }
 
 func TestQueryNodeLoadConfigReportsStartupFailureAndAllowsRefresh(t *testing.T) {
@@ -326,4 +334,35 @@ func TestQueryNodeLoadConfigReportsStartupFailureAndAllowsRefresh(t *testing.T) 
 	require.ErrorIs(t, err, failure)
 	require.NoError(t, pt.Save(pt.QueryNodeCfg.LoadAdmissionSlots.Key, "7"))
 	assert.Equal(t, 2, calls)
+}
+
+func TestQueryNodeLoadSchedulingWeightsRefresh(t *testing.T) {
+	pt := &paramtable.ComponentParam{}
+	pt.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
+	item := &pt.QueryNodeCfg.LoadSchedulingWeights
+	var got [3]int
+	registerQueryNodeLoadSchedulingWeights(pt, func(urgent, high, low int) {
+		got = [3]int{urgent, high, low}
+	})
+	require.Equal(t, [3]int{32, 8, 1}, got)
+	legacy := item.FallbackKeys[0]
+	for _, step := range []struct {
+		key, value string
+		remove     bool
+		want       [3]int
+	}{
+		{legacy, "4,2,1", false, [3]int{4, 2, 1}},
+		{item.Key, " 8, 4, 2 ", false, [3]int{8, 4, 2}},
+		{legacy, "3,2,1", false, [3]int{8, 4, 2}},
+		{item.Key, "0,1,1", false, [3]int{32, 8, 1}},
+		{item.Key, "", true, [3]int{3, 2, 1}},
+		{legacy, "", true, [3]int{32, 8, 1}},
+	} {
+		if step.remove {
+			require.NoError(t, pt.Remove(step.key))
+		} else {
+			require.NoError(t, pt.Save(step.key, step.value))
+		}
+		require.Equal(t, step.want, got, step.key)
+	}
 }

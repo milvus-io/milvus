@@ -19,7 +19,6 @@ package querycoordv2
 import (
 	"context"
 
-	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
@@ -31,9 +30,5 @@ func (s *Server) alterLoadConfigV2AckCallback(ctx context.Context, result messag
 
 // applyLoadConfig is shared by AlterLoadConfig and CreatePartition callbacks.
 func (s *Server) applyLoadConfig(ctx context.Context, header *messagespb.AlterLoadConfigMessageHeader) error {
-	if err := s.qviewsRuntime.loadManager.ApplyLoadConfig(ctx, header); err != nil {
-		return err
-	}
-	meta.GlobalFailedLoadCache.Remove(header.GetCollectionId())
-	return nil
+	return s.qviewsRuntime.loadManager.ApplyLoadConfig(ctx, header)
 }

@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -40,6 +42,14 @@ struct SearchIteratorV2Info {
     std::string token = "";
     uint32_t batch_size = 0;
     std::optional<float> last_bound = std::nullopt;
+    // Tie-break continuation: primary key of the last returned row, encoded as
+    // INT64 -> 8-byte big-endian; VARCHAR/String -> raw bytes.
+    std::optional<std::string> last_primary_key = std::nullopt;
+    // milvus::DataType of the collection primary key field (INT64 or VARCHAR).
+    std::optional<milvus::DataType> primary_key_type = std::nullopt;
+    // Element index within the parent row for element-level (ArrayOfVector)
+    // searches, used alongside last_primary_key for tie-break continuation.
+    std::optional<int32_t> last_element_index = std::nullopt;
 };
 
 // Brute-force index params sourced from the collection-level index metadata at
@@ -54,7 +64,11 @@ struct BruteForceIndexParams {
 
 struct SearchInfo {
     int64_t topk_{0};
+    // Number of entities a strict_group_size search fills each group to.
     int64_t group_size_{1};
+    // Maximum number of entities kept per group. Values not larger than
+    // group_size_ mean group_size_; use KeptGroupSize().
+    int64_t max_group_size_{0};
     bool strict_group_size_{false};
     StrictGroupStrategy strict_group_strategy_{StrictGroupStrategy::PerGroup};
     int64_t strict_group_phase1_candidate_weight_{0};
@@ -70,6 +84,8 @@ struct SearchInfo {
     tracer::TraceContext trace_ctx_;
     bool materialized_view_involved = false;
     bool iterative_filter_execution = false;
+    bool in_filter_execution = false;
+    int32_t auto_in_filter_sample_rows = 0;
     std::optional<SearchIteratorV2Info> iterator_v2_info_ = std::nullopt;
     std::optional<std::string> json_path_;
     std::optional<milvus::DataType> json_type_;
@@ -104,6 +120,11 @@ struct SearchInfo {
     bool
     has_group_by() const {
         return !group_by_field_ids_.empty();
+    }
+
+    int64_t
+    KeptGroupSize() const {
+        return std::max(group_size_, max_group_size_);
     }
 };
 

@@ -20,7 +20,7 @@ func TestManualBalance(t *testing.T) {
 	id := cacheShard(1, 10)
 	dv := qviews.DataVersion{StreamingVersion: 1}
 	publishTestData(c, 1, dv, map[int64]*SegmentDataView{
-		101: {SegmentID: 101, LogicalSize: 10, ManifestVersion: 8, TransformStartAfterTimetick: 55},
+		101: {SegmentID: 101, LogicalSize: 10, RowNum: 6, ManifestVersion: 8, TransformStartAfterTimetick: 55},
 		102: {SegmentID: 102, LogicalSize: 20, ManifestVersion: 9, TransformStartAfterTimetick: 56},
 		201: {SegmentID: 201, LogicalSize: 1000, ManifestVersion: 10},
 	}, &viewpb.DataViewOfShard{Vchannel: id.VChannel, Partitions: []*viewpb.DataViewOfPartition{
@@ -38,7 +38,7 @@ func TestManualBalance(t *testing.T) {
 	manager := &coordview.ShardViewManager{}
 	var accepted []*viewpb.QueryViewOfShard
 	for _, patch := range []*mockey.Mocker{
-		mockey.Mock((*coordview.ShardViewRegistry).Get).Return(manager).Build(),
+		mockey.Mock((*coordview.ShardViewRegistry).Get).To(func(_ *coordview.ShardViewRegistry, _ qviews.ShardID) *coordview.ShardViewManager { return manager }).Build(),
 		mockey.Mock((*coordview.ShardViewManager).AddPreparing).To(func(_ *coordview.ShardViewManager, _ context.Context, builder *qviews.QueryViewAtCoordBuilder) error {
 			builder.SetQueryVersion(2)
 			accepted = append(accepted, builder.Build())
@@ -67,6 +67,14 @@ func TestManualBalance(t *testing.T) {
 			require.Empty(t, accepted)
 		})
 	}
+	// A retired shard cannot accept or publish a migration using this DataView.
+	t.Run("shard released before manual admission", func(t *testing.T) {
+		manager = nil
+		defer func() { manager = &coordview.ShardViewManager{} }()
+		_, err := b.MoveSegments(t.Context(), cfg, 1, []int64{2}, []int64{101})
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Empty(t, accepted)
+	})
 	moves, err := b.MoveSegments(t.Context(), cfg, 1, []int64{2}, []int64{101})
 	require.NoError(t, err)
 	require.Len(t, accepted, 1)
@@ -79,6 +87,7 @@ func TestManualBalance(t *testing.T) {
 		for _, partition := range node.Partitions {
 			if node.NodeId == 2 {
 				require.Equal(t, []int64{8}, partition.SegmentManifestVersions)
+				require.Equal(t, []int64{6}, partition.SegmentRowCounts)
 			}
 		}
 	}

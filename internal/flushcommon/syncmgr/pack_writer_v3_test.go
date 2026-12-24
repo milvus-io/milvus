@@ -842,12 +842,21 @@ func (s *PackWriterV3Suite) TestWrite_SingleVersionBumpAcrossSections() {
 		deletes.Append(storage.NewInt64PrimaryKey(int64(i+1)), uint64(100+i))
 	}
 
+	// One import sync can contain several records from the same segment.
+	data := genInsertData(rows, s.schema)
+	var records insertRecords
+	defer func() { records.release() }()
+	for _, selection := range [][]int{{0, 1, 2}, {3, 4, 5, 6, 7, 8, 9}} {
+		record, err := storage.NewSelectedRecord(data[0], s.schema, selection, true)
+		s.Require().NoError(err)
+		records = append(records, record)
+	}
 	pack := new(SyncPack).
 		WithCollectionID(collectionID).
 		WithPartitionID(partitionID).
 		WithSegmentID(segmentID).
 		WithChannelName(channelName).
-		WithInsertData(genInsertData(rows, s.schema)).
+		WithInsertRecords(records).
 		WithDeleteData(deletes).
 		WithFlush()
 
@@ -857,8 +866,17 @@ func (s *PackWriterV3Suite) TestWrite_SingleVersionBumpAcrossSections() {
 	bw := NewBulkPackWriterV3(mc, s.schema, s.cm, s.logIDAlloc,
 		packed.DefaultWriteBufferSize, 0, s.storageConfig, s.currentSplit, manifestPath)
 
-	_, _, _, _, writtenManifestPath, _, _, err := bw.Write(context.Background(), pack)
+	inserts, _, _, _, writtenManifestPath, _, _, err := bw.Write(context.Background(), pack)
 	s.Require().NoError(err)
+	s.Require().NotEmpty(inserts)
+	assertVectorArrayValidElementCounts(s.T(), new(SyncPack).WithInsertData(data), inserts, 103)
+	for _, group := range inserts {
+		s.Require().Len(group.GetBinlogs(), 1)
+		log := group.GetBinlogs()[0]
+		s.EqualValues(rows, log.GetEntriesNum())
+		s.EqualValues(1, log.GetTimestampFrom())
+		s.EqualValues(rows, log.GetTimestampTo())
+	}
 	_, newVer, err := packed.UnmarshalManifestPath(writtenManifestPath)
 	s.Require().NoError(err)
 	s.Equalf(baseVer+1, newVer,
@@ -882,7 +900,7 @@ func (s *PackWriterV3Suite) TestWrite_SingleVersionBumpAcrossSections() {
 	s.Require().NoError(err)
 	s.Equal(int64(len(compoundBlob)), metadataMemorySize)
 
-	resolvedMemorySize, err := packed.NewStatsResolver(writtenManifestPath, s.storageConfig).BloomFilterMemorySize(100)
+	resolvedMemorySize, err := packed.NewStatsResolver(writtenManifestPath, s.storageConfig).BloomFilterMemorySize(s.T().Context(), 100)
 	s.Require().NoError(err)
 	s.Equal(int64(len(compoundBlob)), resolvedMemorySize)
 }

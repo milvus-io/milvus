@@ -32,16 +32,17 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	imocks "github.com/milvus-io/milvus/internal/mocks"
-	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
+	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/tso"
 	mocktso "github.com/milvus-io/milvus/internal/tso/mocks"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
+	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -792,6 +793,147 @@ func TestDDLCallbacksAlterCollectionSchemaAnalyzerFileResourceRefs(t *testing.T)
 	assertFieldNotExists(t, ctx, core, dbName, collectionName, fieldName)
 }
 
+func TestDDLCallbacksAlterCollectionSchemaActivatesDormantMultiAnalyzer(t *testing.T) {
+	enableFunctionBackfillForTest(t)
+	core := initStreamingSystemAndCore(t)
+	ctx := context.Background()
+	meta := core.meta.(*MetaTable)
+	const resourceID int64 = 10003
+	resource := &internalpb.FileResourceInfo{Id: resourceID, Name: "bm25_dict", Path: "bm25_dict.txt"}
+	meta.fileResourceName2Meta = map[string]*internalpb.FileResourceInfo{resource.GetName(): resource}
+	meta.fileResourceID2Meta = map[int64]*internalpb.FileResourceInfo{resourceID: resource}
+	meta.fileResourceRefCnt = map[int64]int{}
+
+	const (
+		input        = "body"
+		output       = "body_sparse"
+		function     = "body_bm25"
+		goodAnalyzer = `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"remote","resource_name":"bm25_dict","file_name":"stop.txt"}}]}`
+		corrected    = `{"by_field":"lang","analyzers":{"default":` + goodAnalyzer + `}}`
+	)
+
+	for _, tc := range []struct {
+		name   string
+		params string
+		want   string
+	}{
+		{name: "malformed", params: "{", want: "invalid multi analyzer parameters"},
+		{
+			name: "missing by_field", params: `{"analyzers":{"default":{"type":"standard"}}}`,
+			want: "must set by_field",
+		},
+		{
+			name: "non VarChar by_field", params: `{"by_field":"field1","analyzers":{"default":{"type":"standard"}}}`,
+			want: "only support by string field",
+		},
+		{
+			name: "missing default", params: `{"by_field":"lang","analyzers":{"other":{"type":"standard"}}}`,
+			want: "must set default analyzer",
+		},
+		{
+			name: "invalid alias", params: `{"by_field":"lang","alias":{"en":5},"analyzers":{"default":{"type":"standard"}}}`,
+			want: "alias must be string map",
+		},
+		{
+			name: "native rejection", params: `{"by_field":"lang","analyzers":{"default":{"tokenizer":"unknown"}}}`,
+			want: "native analyzer rejected unknown tokenizer",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setValidateAnalyzer := mockAnalyzerValidation(t)
+			setValidateAnalyzer(func(_ context.Context, infos []*querypb.AnalyzerInfo) ([]int64, error) {
+				require.Len(t, infos, 1)
+				require.Equal(t, input, infos[0].GetField())
+				require.Equal(t, "default", infos[0].GetName())
+				if infos[0].GetParams() == `{"tokenizer":"unknown"}` {
+					return nil, merr.WrapErrParameterInvalidMsg("native analyzer rejected unknown tokenizer")
+				}
+				require.JSONEq(t, goodAnalyzer, infos[0].GetParams())
+				return []int64{resourceID}, nil
+			})
+
+			dbName := "testDB" + funcutil.RandomString(10)
+			collectionName := "testCollection" + funcutil.RandomString(10)
+			createCollectionWithVectorForTest(t, ctx, core, dbName, collectionName)
+			for _, field := range []*schemapb.FieldSchema{
+				{
+					Name: "lang", DataType: schemapb.DataType_VarChar, Nullable: true,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "16"}},
+				},
+				{
+					Name: input, DataType: schemapb.DataType_VarChar, Nullable: true,
+					TypeParams: []*commonpb.KeyValuePair{
+						{Key: common.MaxLengthKey, Value: "256"},
+						{Key: common.EnableAnalyzerKey, Value: "true"},
+						{Key: common.MultiAnalyzerParamKey, Value: tc.params},
+					},
+				},
+			} {
+				encoded, err := proto.Marshal(field)
+				require.NoError(t, err)
+				resp, err := core.AddCollectionField(ctx, &milvuspb.AddCollectionFieldRequest{
+					DbName: dbName, CollectionName: collectionName, Schema: encoded,
+				})
+				require.NoError(t, merr.CheckRPCCall(resp, err))
+			}
+			getCollection := func() *model.Collection {
+				coll, err := core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
+				require.NoError(t, err)
+				return coll
+			}
+			before := getCollection()
+			refCount := meta.fileResourceRefCnt[resourceID]
+			req := buildAlterSchemaReq(dbName, collectionName, input, output, function)
+			// The mock has no Broadcast expectation. Any WAL broadcast fails the test.
+			err := core.broadcastAlterCollectionSchemaAdd(ctx, mock_broadcaster.NewMockBroadcastAPI(t), before, req)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.want)
+			after := getCollection()
+			require.Equal(t, before.SchemaVersion, after.SchemaVersion)
+			require.Empty(t, after.FileResourceIds)
+			require.Empty(t, after.Functions)
+			require.Equal(t, refCount, meta.fileResourceRefCnt[resourceID])
+			assertFieldNotExists(t, ctx, core, dbName, collectionName, output)
+			stored, present := common.GetStringValue(getAlterCollectionField(after.ToCollectionSchemaPB(), input).GetTypeParams(), common.MultiAnalyzerParamKey)
+			require.True(t, present)
+			require.Equal(t, tc.params, stored)
+
+			alter := &milvuspb.AlterCollectionFieldRequest{
+				DbName: dbName, CollectionName: collectionName, FieldName: input,
+				Properties: []*commonpb.KeyValuePair{{Key: common.MultiAnalyzerParamKey, Value: corrected}},
+			}
+			status, err := core.AlterCollectionField(ctx, alter)
+			require.NoError(t, merr.CheckRPCCall(status, err))
+			require.Empty(t, getCollection().FileResourceIds)
+			require.Equal(t, refCount, meta.fileResourceRefCnt[resourceID])
+
+			resp, err := core.AlterCollectionSchema(ctx, req)
+			require.NoError(t, merr.CheckRPCCall(resp.GetAlterStatus(), err))
+			after = getCollection()
+			require.Equal(t, before.SchemaVersion+2, after.SchemaVersion)
+			require.Len(t, after.Functions, 1)
+			require.Equal(t, function, after.Functions[0].Name)
+			outputField := getAlterCollectionField(after.ToCollectionSchemaPB(), output)
+			require.True(t, outputField.GetIsFunctionOutput())
+			require.Equal(t, []int64{resourceID}, after.FileResourceIds)
+			require.Equal(t, refCount+1, meta.fileResourceRefCnt[resourceID])
+
+			// Repeat the add and try same-value and deletion mutations after activation.
+			resp, err = core.AlterCollectionSchema(ctx, req)
+			require.ErrorIs(t, merr.CheckRPCCall(resp.GetAlterStatus(), err), merr.ErrParameterInvalid)
+			alter.Properties[0].Value, _ = common.GetStringValue(getAlterCollectionField(after.ToCollectionSchemaPB(), input).GetTypeParams(), common.MultiAnalyzerParamKey)
+			status, err = core.AlterCollectionField(ctx, alter)
+			require.ErrorIs(t, merr.CheckRPCCall(status, err), merr.ErrParameterInvalid)
+			alter.Properties = nil
+			alter.DeleteKeys = []string{common.MultiAnalyzerParamKey}
+			status, err = core.AlterCollectionField(ctx, alter)
+			require.ErrorIs(t, merr.CheckRPCCall(status, err), merr.ErrParameterInvalid)
+			require.Equal(t, after.SchemaVersion, getCollection().SchemaVersion)
+			require.Equal(t, refCount+1, meta.fileResourceRefCnt[resourceID])
+		})
+	}
+}
+
 func TestDDLCallbacksAlterCollectionSchemaRejectsFunctionOnlyAdd(t *testing.T) {
 	core := initStreamingSystemAndCore(t)
 
@@ -997,7 +1139,6 @@ func TestDDLCallbacksAlterCollectionDropFieldWaitsForSchemaDropReady(t *testing.
 
 	barrierErr := errors.New("proxy version barrier")
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WaitUntilSchemaDropReady(mock.Anything).Return(barrierErr).Once()
 	b.EXPECT().Close().Return().Maybe()
 	balance.ResetBalancer()
@@ -1049,7 +1190,6 @@ func TestDDLCallbacksAlterCollectionSchemaAddSkipsSchemaDropReady(t *testing.T) 
 	assertSchemaVersion(t, ctx, core, dbName, collectionName, 1)
 
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().Close().Return().Maybe()
 	balance.ResetBalancer()
 	balance.Register(b)
@@ -1478,7 +1618,10 @@ func TestAlterCollectionV2AckCallbackUsesHeaderDroppedFieldIDs(t *testing.T) {
 	}).Build()
 	defer publish.UnPatch()
 	previous := qvresource.Resource()
-	qvresource.Init(&qvresource.Resources{ShardViews: &coordview.ShardViewRegistry{}})
+	qvresource.Init(&qvresource.Resources{
+		BalanceCache: balancercache.New(nil),
+		ShardViews:   &coordview.ShardViewRegistry{},
+	})
 	defer qvresource.Init(previous)
 	mixc := imocks.NewMixCoord(t)
 	handoff := mockey.Mock((*qvresource.Resources).PrepareSchema).To(func(_ *qvresource.Resources, _ context.Context, id int64, old, target *schemapb.CollectionSchema) error {
@@ -1893,10 +2036,7 @@ func TestPrepareBoundFieldIndex(t *testing.T) {
 }
 
 func TestApplyBoundFieldIndexesInline(t *testing.T) {
-	wal := mock_streaming.NewMockWALAccesser(t)
-	wal.EXPECT().ControlChannel().Return(funcutil.GetControlChannel("by-dev-rootcoord-dml_0")).Maybe()
-	streaming.SetWALForTest(wal)
-
+	defer mockey.Mock(cchannel.Get).Return("by-dev-rootcoord-dml_0_vcchan", nil).Build().UnPatch()
 	boundFieldIndex := &indexpb.FieldIndex{
 		IndexInfo: &indexpb.IndexInfo{
 			CollectionID: 1,
@@ -2004,6 +2144,7 @@ func TestPrepareAndBuildAlterSchemaAddStructSubField(t *testing.T) {
 			field *schemapb.FieldSchema
 		}{
 			{"scalar", &schemapb.FieldSchema{Name: "items[scalar]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}}}},
+			{"varchar", &schemapb.FieldSchema{Name: "items[varchar]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, ElementNullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}, {Key: common.MaxLengthKey, Value: "64"}, {Key: common.EnableAnalyzerKey, Value: "true"}, {Key: common.EnableMatchKey, Value: "true"}}}},
 			{"vector", &schemapb.FieldSchema{Name: "items[vector]", DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector, ElementNullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}, {Key: common.DimKey, Value: "8"}}}},
 			{"nested", newNestedField()},
 		} {
@@ -2023,6 +2164,9 @@ func TestPrepareAndBuildAlterSchemaAddStructSubField(t *testing.T) {
 				require.Equal(t, int64(104), added.GetFieldID())
 				require.Equal(t, "items["+tc.name+"]", added.GetName())
 				require.Equal(t, nullable, added.GetNullable())
+				if tc.name == "varchar" {
+					require.True(t, typeutil.IsTextMatchEnabled(added))
+				}
 				maxFieldID, found := funcutil.TryGetAttrByKeyFromRepeatedKV(common.MaxFieldIDKey, properties)
 				require.True(t, found)
 				require.Equal(t, "104", maxFieldID)
@@ -2159,6 +2303,29 @@ func TestPrepareAlterSchemaAddStructSubFieldAllowsStoredTextMatch(t *testing.T) 
 			require.ErrorContains(t, err, key+" is not supported on struct sub-field")
 		})
 	}
+	t.Run("admit new child without migrating stored siblings", func(t *testing.T) {
+		coll := rootStructSubFieldTestCollection(false)
+		sibling := coll.StructArrayFields[0].Fields[0]
+		sibling.ElementType = schemapb.DataType_VarChar
+		sibling.TypeParams = append(sibling.TypeParams,
+			&commonpb.KeyValuePair{Key: common.MaxLengthKey, Value: "64"},
+			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+			&commonpb.KeyValuePair{Key: common.AnalyzerParamKey, Value: "invalid legacy analyzer"})
+		field := &schemapb.FieldSchema{
+			Name: "items[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, ElementNullable: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}, {Key: common.MaxLengthKey, Value: "64"}, {Key: common.EnableMatchKey, Value: "true"}, {Key: common.EnableAnalyzerKey, Value: "true"}},
+		}
+		plan := &schemautil.AlterSchemaAddPlan{Kind: schemautil.AlterSchemaAddStructSubField, StructPath: "items", Field: field}
+		require.NoError(t, prepareAlterSchemaAddStructSubField(coll, plan))
+		schema, _, err := buildAlterSchemaAddSchema(coll, plan)
+		require.NoError(t, err)
+		require.False(t, typeutil.IsTextMatchEnabled(schema.StructArrayFields[0].Fields[0]))
+		require.True(t, typeutil.IsTextMatchEnabled(schema.StructArrayFields[0].Fields[1]))
+		infos, err := collectAnalyzerInfos(schema, false)
+		require.NoError(t, err, "legacy sibling analyzer parameters are ignored")
+		require.Empty(t, infos)
+	})
 }
 
 func TestDDLCallbacksAlterCollectionSchemaAddStructSubField(t *testing.T) {
@@ -2438,9 +2605,9 @@ func TestRootCoordRejectsStructSubFieldOriginMarker(t *testing.T) {
 	require.ErrorContains(t, err, "is reserved")
 
 	structs := []*schemapb.StructArrayFieldSchema{newRootAddStructFieldSchema("profile")}
-	require.NoError(t, rejectStructSubFieldOriginMarkers(structs))
+	require.NoError(t, rejectInternalStructSubFieldParams(structs))
 	marked(structs[0].Fields[0])
-	require.ErrorIs(t, rejectStructSubFieldOriginMarkers(structs), merr.ErrParameterInvalid)
+	require.ErrorIs(t, rejectInternalStructSubFieldParams(structs), merr.ErrParameterInvalid)
 
 	field := marked(&schemapb.FieldSchema{
 		Name: "items[added]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
@@ -2512,7 +2679,7 @@ func TestAlterCollectionV2AckCallbackCascadesDroppedStructSubFieldIndex(t *testi
 	require.Equal(t, []int64{201}, droppedIndexIDs)
 }
 
-func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
+func TestDDLCallbacksOrdinaryExternalAddStructSubField(t *testing.T) {
 	core := initStreamingSystemAndCore(t)
 	ctx := context.Background()
 	dbName := "testDB" + funcutil.RandomString(10)
@@ -2520,7 +2687,7 @@ func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
 	status, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
 	require.NoError(t, merr.CheckRPCCall(status, err))
 	profileStruct := newRootAddStructFieldSchema("profile")
-	profileStruct.ExternalField = "profile"
+	profileStruct.ExternalField = "source"
 	schema := &schemapb.CollectionSchema{
 		Name:           name,
 		ExternalSource: "s3://bucket/data", ExternalSpec: `{"format":"parquet","extfs":{"anonymous":"true","region":"us-east-1","cloud_provider":"aws"}}`,
@@ -2535,14 +2702,19 @@ func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
 	require.NoError(t, merr.CheckRPCCall(status, err))
 	before, err := core.meta.GetCollectionByName(ctx, dbName, name, typeutil.MaxTimestamp, false)
 	require.NoError(t, err)
-	beforeSchema := before.ToCollectionSchemaPB()
+	beforeCount := len(before.StructArrayFields[0].Fields)
 	field := &schemapb.FieldSchema{
-		Name: "profile[new_scalar]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		ExternalField: "new_scalar", Name: "profile[new_scalar]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
 		ElementNullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
 	}
 	response, err := core.AlterCollectionSchema(ctx, buildAlterSchemaAddFieldSchemaReq(dbName, name, field, false))
-	require.ErrorIs(t, merr.CheckRPCCall(response.GetAlterStatus(), err), merr.ErrParameterInvalid)
+	require.NoError(t, merr.CheckRPCCall(response.GetAlterStatus(), err))
 	after, err := core.meta.GetCollectionByName(ctx, dbName, name, typeutil.MaxTimestamp, false)
 	require.NoError(t, err)
-	require.True(t, proto.Equal(beforeSchema, after.ToCollectionSchemaPB()), "rejected child addition must not change collection metadata")
+	children := after.ToCollectionSchemaPB().GetStructArrayFields()[0].GetFields()
+	require.Len(t, children, beforeCount+1)
+	added := children[beforeCount]
+	require.Equal(t, "source[new_scalar]", added.GetExternalField())
+	require.Greater(t, added.GetFieldID(), children[beforeCount-1].GetFieldID())
+	require.True(t, schemautil.IsAddedStructSubField(added))
 }

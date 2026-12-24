@@ -101,10 +101,7 @@ func (st *StatsTask) GetTaskState() taskcommon.State {
 	return st.GetState()
 }
 
-// GetTaskResource prices a stats task by the fields its sub job reads
-// (taskresource.StatsInputSize). Without a cached schema the fields cannot be
-// told apart, so the whole segment is charged and the answer is not cached:
-// the schema arriving later must be able to shrink the price.
+// GetTaskResource prices the fields read by the sub-job, or the whole segment for sort.
 func (st *StatsTask) GetTaskResource() taskcommon.Resource {
 	// Liveness can change after the estimate was cached.
 	segment := st.Meta.GetHealthySegment(context.TODO(), st.GetSegmentID())
@@ -116,9 +113,16 @@ func (st *StatsTask) GetTaskResource() taskcommon.Resource {
 		if coll := st.Meta.GetCollection(segment.GetCollectionID()); coll != nil {
 			schema = coll.Schema
 		}
-		size := taskresource.StatsInputSize(segment, schema, st.GetSubJobType())
+		job := st.GetSubJobType()
+		size, _ := taskresource.StatsInputSizes(segment, schema, job)
+		if job == indexpb.StatsSubJob_TextIndexJob || job == indexpb.StatsSubJob_JsonKeyIndexJob {
+			return taskresource.DictionaryBuild(job, size), schema != nil
+		}
 		if size <= 0 {
 			return taskresource.Default(), false
+		}
+		if job == indexpb.StatsSubJob_Sort {
+			return taskresource.SortCompaction(size, schema, Params.CommonCfg.EnabledJSONKeyStats.GetAsBool()), schema != nil
 		}
 		return taskresource.Stats(size), schema != nil
 	})
@@ -184,7 +188,7 @@ func (st *StatsTask) CanCompleteOnCoordinator() bool {
 }
 
 // A failed metadata write leaves the task Init for scheduler retry/backoff.
-func (st *StatsTask) CompleteOnCoordinator(ctx context.Context) globalTask.CoordinatorResult {
+func (st *StatsTask) CompleteOnCoordinator(ctx context.Context, _ session.Cluster) globalTask.CoordinatorResult {
 	return st.retireObsolete(ctx, st.Meta.GetHealthySegment(ctx, st.GetSegmentID()))
 }
 
@@ -656,7 +660,7 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		return nil, merr.Wrap(err, "failed to allocate log IDs")
 	}
 
-	// Create the request
+	_, readBasis := taskresource.StatsInputSizes(segment, collInfo.Schema, st.GetSubJobType())
 	req := &workerpb.CreateStatsRequest{
 		ClusterID:       Params.CommonCfg.ClusterPrefix.GetValue(),
 		TaskID:          st.GetTaskID(),
@@ -669,6 +673,7 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		SubJobType:      st.GetSubJobType(),
 		TargetSegmentID: st.GetTargetSegmentID(),
 		InsertLogs:      segment.GetBinlogs(),
+		ReadBasisBytes:  readBasis,
 		StartLogID:      start,
 		EndLogID:        end,
 		NumRows:         segment.GetNumOfRows(),

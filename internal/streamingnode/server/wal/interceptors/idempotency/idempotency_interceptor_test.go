@@ -306,6 +306,12 @@ func TestTopologyChangeReclaimsReplicatedTxnBuffers(t *testing.T) {
 	txn := message.TxnContext{TxnID: 8, Keepalive: 10}
 	body := newReplicatedTxnBody(t, txn, 100, 0)
 	commit := newKeyedCommit(txn, 1)
+	build := func() *messagespb.IdempotentInsertResult {
+		t.Helper()
+		result, err := impl.txnInsertResultBuffers.BuildIfComplete(t.Context(), commit, 1)
+		require.NoError(t, err)
+		return result
+	}
 	ok := func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		return newTestMessageID(1), nil
 	}
@@ -318,15 +324,17 @@ func TestTopologyChangeReclaimsReplicatedTxnBuffers(t *testing.T) {
 	}
 	_, err = impl.DoAppend(t.Context(), alter(true), ok)
 	require.NoError(t, err)
-	require.NotNil(t, impl.txnInsertResultBuffers.BuildIfComplete(commit, 1))
+	require.NotNil(t, build())
 	_, err = impl.DoAppend(t.Context(), alter(false), func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		return nil, context.Canceled
 	})
 	require.ErrorIs(t, err, context.Canceled)
-	require.NotNil(t, impl.txnInsertResultBuffers.BuildIfComplete(commit, 1))
+	require.Zero(t, impl.topologyGeneration)
+	require.NotNil(t, build())
 	_, err = impl.DoAppend(t.Context(), alter(false), ok)
 	require.NoError(t, err)
-	require.Nil(t, impl.txnInsertResultBuffers.BuildIfComplete(commit, 1))
+	require.Nil(t, build())
+	require.EqualValues(t, 1, impl.topologyGeneration)
 }
 
 // The replicate interceptor rejects a replicated commit whose accepted bodies
@@ -795,69 +803,91 @@ func TestInterceptorMalformedReplicatedInsertForgetsStaleEntry(t *testing.T) {
 // source owns the transaction's lifecycle, so reclamation relies on the
 // txn-active check alone.
 func TestInterceptorRestoresReplicatedTxnBuffersFromTxnBuffer(t *testing.T) {
-	beginCtx := message.TxnContext{TxnID: 13, Keepalive: message.TxnKeepaliveInfinite}
-	bodyCtx := message.TxnContext{TxnID: 13, Keepalive: 10 * time.Second}
-	rh := &message.ReplicateHeader{
-		ClusterID:              "source-cluster",
-		MessageID:              newTestMessageID(1),
-		LastConfirmedMessageID: newTestMessageID(1),
-		TimeTick:               1,
-		VChannel:               "v1",
-	}
-	begin := message.NewBeginTxnMessageBuilderV2().
-		WithVChannel("v1").
-		WithHeader(&message.BeginTxnMessageHeader{}).
-		WithBody(&message.BeginTxnMessageBody{}).
-		MustBuildMutable().
-		WithTxnContext(beginCtx).
-		WithReplicateHeader(rh).
-		WithTimeTick(10).
-		WithLastConfirmed(newTestMessageID(9)).
-		IntoImmutableMessage(newTestMessageID(10))
-	body1 := newReplicatedTxnBody(t, bodyCtx, 700, 0).
-		WithTimeTick(11).
-		WithLastConfirmed(newTestMessageID(9)).
-		IntoImmutableMessage(newTestMessageID(11))
-	txnBuffer := utility.NewTxnBuffer(mlog.With(), metricsutil.NewScanMetrics(types.PChannelInfo{}).NewScannerMetrics())
-	txnBuffer.HandleImmutableMessages([]message.ImmutableMessage{begin, body1}, 11)
+	for _, format := range []string{"insert_v1", "insert_v2", "upsert"} {
+		t.Run(format, func(t *testing.T) {
+			makeBody := func(txnCtx message.TxnContext, pk int64, offset uint32) message.MutableMessage {
+				if format == "insert_v1" {
+					return newReplicatedTxnBody(t, txnCtx, pk, offset)
+				}
+				rows := &message.InsertRows{
+					PrimaryKeys:       &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{pk}}}},
+					RowIdsEncoding:    &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{pk}}},
+					RequestRowMapping: &messagespb.RequestRowMapping{RowOffsets: []uint32{offset}},
+				}
+				partitions := []*message.PartitionSegmentAssignment{{PartitionId: 1, Rows: 1}}
+				var body message.MutableMessage
+				if format == "insert_v2" {
+					body = message.NewInsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, Partitions: partitions}).WithBody(&message.InsertMessageBody{Rows: rows}).MustBuildMutable()
+				} else {
+					body = message.NewUpsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, Partitions: partitions}).WithBody(&message.UpsertMessageBody{Rows: rows}).MustBuildMutable()
+				}
+				return withTestReplicateHeader(body.WithTxnContext(txnCtx))
+			}
+			beginCtx := message.TxnContext{TxnID: 13, Keepalive: message.TxnKeepaliveInfinite}
+			bodyCtx := message.TxnContext{TxnID: 13, Keepalive: 10 * time.Second}
+			rh := &message.ReplicateHeader{
+				ClusterID:              "source-cluster",
+				MessageID:              newTestMessageID(1),
+				LastConfirmedMessageID: newTestMessageID(1),
+				TimeTick:               1,
+				VChannel:               "v1",
+			}
+			begin := message.NewBeginTxnMessageBuilderV2().
+				WithVChannel("v1").
+				WithHeader(&message.BeginTxnMessageHeader{}).
+				WithBody(&message.BeginTxnMessageBody{}).
+				MustBuildMutable().
+				WithTxnContext(beginCtx).
+				WithReplicateHeader(rh).
+				WithTimeTick(10).
+				WithLastConfirmed(newTestMessageID(9)).
+				IntoImmutableMessage(newTestMessageID(10))
+			body1 := makeBody(bodyCtx, 700, 0).
+				WithTimeTick(11).
+				WithLastConfirmed(newTestMessageID(9)).
+				IntoImmutableMessage(newTestMessageID(11))
+			txnBuffer := utility.NewTxnBuffer(mlog.With(), metricsutil.NewScanMetrics(types.PChannelInfo{}).NewScannerMetrics())
+			txnBuffer.HandleImmutableMessages([]message.ImmutableMessage{begin, body1}, 11)
 
-	// The reopened WAL's recovery MVCC is far beyond the body's timetick plus one
-	// source keepalive: without the replicated-body exemption this Restore would
-	// expire the builder it just filled.
-	recoveryTimeTick := tsoutil.AddPhysicalDurationOnTs(11, 2*bodyCtx.Keepalive)
-	mvccManager := mvcc.NewMVCCManager(recoveryTimeTick)
-	mvccManager.ApplyRecoveryBarrier("v1", recoveryTimeTick)
-	paramtable.Init()
-	for _, name := range []string{"legacy", "ordered"} {
-		t.Run(name, func(t *testing.T) {
-			snapshot := &recovery.RecoverySnapshot{TxnBuffer: txnBuffer}
-			if name == "ordered" {
-				snapshot.SummaryRecovery = &idempotencyview.RecoverySnapshot{}
-			}
-			interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
-				MVCCManager: mvccManager, InitialRecoverSnapshot: snapshot,
-			}).(*idempotencyInterceptor)
-			defer interceptor.Close()
-			ok := func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
-				utility.ReplaceAppendResultTimeTick(ctx, 100)
-				utility.ReplaceAppendResultLastConfirmedMessageID(ctx, newTestMessageID(9))
-				return newTestMessageID(20), nil
-			}
-			newCtx := func() context.Context {
-				return utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{})
-			}
-			_, err := interceptor.DoAppend(newCtx(), newReplicatedTxnBody(t, bodyCtx, 700, 0), func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
-				return nil, status.NewIgnoreOperation("already accepted")
-			})
-			require.Error(t, err)
-			_, err = interceptor.DoAppend(newCtx(), newReplicatedTxnBody(t, bodyCtx, 701, 1), ok)
-			require.NoError(t, err)
-			_, err = interceptor.DoAppend(newCtx(), withTestReplicateHeader(newKeyedCommit(bodyCtx, 2)), ok)
-			require.NoError(t, err)
+			// The reopened WAL's recovery MVCC is far beyond the body's timetick plus one
+			// source keepalive: without the replicated-body exemption this Restore would
+			// expire the builder it just filled.
+			recoveryTimeTick := tsoutil.AddPhysicalDurationOnTs(11, 2*bodyCtx.Keepalive)
+			mvccManager := mvcc.NewMVCCManager(recoveryTimeTick)
+			mvccManager.ApplyRecoveryBarrier("v1", recoveryTimeTick)
+			paramtable.Init()
+			for _, name := range []string{"legacy", "ordered"} {
+				t.Run(name, func(t *testing.T) {
+					snapshot := &recovery.RecoverySnapshot{TxnBuffer: txnBuffer}
+					if name == "ordered" {
+						snapshot.SummaryRecovery = &idempotencyview.RecoverySnapshot{}
+					}
+					interceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{
+						Context: t.Context(), MVCCManager: mvccManager, InitialRecoverSnapshot: snapshot,
+					}).(*idempotencyInterceptor)
+					defer interceptor.Close()
+					ok := func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+						utility.ReplaceAppendResultTimeTick(ctx, 100)
+						utility.ReplaceAppendResultLastConfirmedMessageID(ctx, newTestMessageID(9))
+						return newTestMessageID(20), nil
+					}
+					newCtx := func() context.Context {
+						return utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{})
+					}
+					_, err := interceptor.DoAppend(newCtx(), makeBody(bodyCtx, 700, 0), func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+						return nil, status.NewIgnoreOperation("already accepted")
+					})
+					require.Error(t, err)
+					_, err = interceptor.DoAppend(newCtx(), makeBody(bodyCtx, 701, 1), ok)
+					require.NoError(t, err)
+					_, err = interceptor.DoAppend(newCtx(), withTestReplicateHeader(newKeyedCommit(bodyCtx, 2)), ok)
+					require.NoError(t, err)
 
-			entry := testWindow(t, interceptor, "v1").Begin("txn-key", nil)
-			require.Equal(t, BeginDecisionDuplicate, entry.Decision)
-			require.ElementsMatch(t, []int64{700, 701}, entry.Entry.InsertResult.GetIds().GetIntId().GetData())
+					entry := testWindow(t, interceptor, "v1").Begin("txn-key", nil)
+					require.Equal(t, BeginDecisionDuplicate, entry.Decision)
+					require.ElementsMatch(t, []int64{700, 701}, entry.Entry.InsertResult.GetIds().GetIntId().GetData())
+				})
+			}
 		})
 	}
 }
@@ -1664,7 +1694,7 @@ func TestInterceptorClearsExpiredTxnInsertResultsOnIdleChannel(t *testing.T) {
 	mvccManager.ApplyRecoveryBarrier("v1", baseTimeTick)
 	txnManager := txn.NewTxnManager(types.PChannelInfo{Name: "idle-mvcc"}, nil)
 	t.Cleanup(func() {
-		txnManager.FailTxnAtVChannel("")
+		txnManager.FailTxnAtVChannel("", 1)
 		require.NoError(t, txnManager.GracefulClose(context.Background()))
 	})
 	interceptor := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{
@@ -1689,7 +1719,7 @@ func TestInterceptorClearsExpiredTxnInsertResultsOnIdleChannel(t *testing.T) {
 	ctx := utility.WithExtraAppendResult(context.Background(), &utility.ExtraAppendResult{})
 	_, err = interceptor.DoAppend(ctx, body, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
 		require.NoError(t, session.AddNewMessage(ctx, baseTimeTick))
-		session.AddNewMessageDoneAndKeepalive(baseTimeTick, msg.MessageType())
+		session.AddNewMessageDoneAndKeepalive(msg.WithTimeTick(baseTimeTick).WithLastConfirmedUseMessageID().IntoImmutableMessage(newTestMessageID(10)))
 		utility.ReplaceAppendResultTimeTick(ctx, baseTimeTick)
 		return newTestMessageID(10), nil
 	})

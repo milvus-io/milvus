@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -49,6 +50,13 @@ import (
 // one request several times.
 func (node *Proxy) registerRequest(ctx context.Context, info reqregistry.Info) (context.Context, *reqregistry.Entry) {
 	if node.requests == nil {
+		return ctx, nil
+	}
+	if parent := reqregistry.FromContext(ctx); parent != nil &&
+		parent.Type() == reqregistry.TypeExecuteDQL && info.Type == reqregistry.TypeSearch {
+		// A batch's Search attempts share its identity and task linkage. Return
+		// no owned entry: finishing or unregistering a child must not end the
+		// batch, including when that child is about to be retried.
 		return ctx, nil
 	}
 	// The registry names the request itself, from the proxy id, the process
@@ -145,7 +153,7 @@ func clientAddrFromContext(ctx context.Context) string {
 // kvInt64 returns the first of keys present in kvs as an int64, or 0.
 func kvInt64(kvs []*commonpb.KeyValuePair, keys ...string) int64 {
 	for _, key := range keys {
-		if raw, err := funcutil.GetAttrByKeyFromRepeatedKV(key, kvs); err == nil {
+		if raw, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(key, kvs); ok {
 			if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
 				return v
 			}
@@ -241,6 +249,7 @@ func (node *Proxy) ListRunningRequests(ctx context.Context, request *milvuspb.Li
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.ListRunningRequestsResponse{Status: merr.Status(err)}, nil
 	}
+	featureusage.Hit(featureusage.FeatureRunningRequestsList)
 
 	if ownRequestsOnly(ctx) {
 		user, err := restrictToCaller(ctx, request.GetUser(), commonpb.ObjectPrivilege_PrivilegeListRunningRequests)
@@ -290,6 +299,7 @@ func (node *Proxy) CancelRequests(ctx context.Context, request *milvuspb.CancelR
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.CancelRequestsResponse{Status: merr.Status(err)}, nil
 	}
+	featureusage.Hit(featureusage.FeatureRunningRequestsCancel)
 	if len(request.GetRequestIds()) == 0 {
 		return &milvuspb.CancelRequestsResponse{
 			Status: merr.Status(merr.WrapErrParameterMissingMsg("request_ids cannot be empty")),

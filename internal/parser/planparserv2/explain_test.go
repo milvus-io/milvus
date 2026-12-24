@@ -1047,6 +1047,7 @@ func TestExplainPlan_SearchOptions(t *testing.T) {
 		SearchParams:         `{not json`,
 		GroupByFieldIds:      []int64{intID},
 		GroupSize:            3,
+		MaxGroupSize:         9,
 		StrictGroupSize:      true,
 		SearchIteratorV2Info: &planpb.SearchIteratorV2Info{Token: "session-token", BatchSize: 100, LastBound: &lastBound},
 		JsonPath:             "/a/b",
@@ -1060,6 +1061,7 @@ func TestExplainPlan_SearchOptions(t *testing.T) {
 	require.NotNil(t, vs.GroupBy)
 	assert.Equal(t, []string{"Int64Field"}, fieldLabels(vs.GroupBy.Fields))
 	assert.Equal(t, int64(3), vs.GroupBy.GroupSize)
+	assert.Equal(t, int64(9), vs.GroupBy.MaxGroupSize)
 	assert.True(t, vs.GroupBy.StrictGroupSize)
 	require.NotNil(t, vs.Iterator)
 	assert.Equal(t, uint32(100), vs.Iterator.BatchSize)
@@ -1075,7 +1077,8 @@ func TestExplainPlan_SearchOptions(t *testing.T) {
 	assert.Contains(t, string(js), `"last_bound":0.5`)
 	text := got.Text()
 	assert.Contains(t, text, "json_path: \"/a/b\" type=Float strict_cast=true\n")
-	assert.Contains(t, text, "group_by: Int64Field group_size=3 strict=true\n")
+	assert.Contains(t, text, "group_by: Int64Field group_size=3 strict=true max_group_size=9\n")
+	assert.Contains(t, string(js), `"max_group_size":9`)
 	assert.Contains(t, text, "iterator: batch_size=100 last_bound=0.5\n")
 	assert.Contains(t, text, "hints: iterative_filter\n")
 
@@ -1135,7 +1138,6 @@ func TestExplainPlan_QueryOptions(t *testing.T) {
 	q.Aggregates = []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: intID}}
 	q.OrderByFields = []*planpb.OrderByField{{FieldId: strID, Ascending: true, NullsFirst: true}}
 	q.QueryIteratorCursor = &planpb.QueryIteratorCursor{LastIntPk: proto.Int64(42), LastElementOffset: 3}
-	plan.Namespace = proto.String("tenant-a")
 	plan.ScoreOption = &planpb.ScoreOption{BoostMode: planpb.BoostMode_BoostModeSum, FunctionMode: planpb.FunctionMode_FunctionModeSum}
 	plan.OutputFieldIds = []int64{intID, 9999}
 	plan.DynamicFields = []string{"a", "b"}
@@ -1161,14 +1163,12 @@ func TestExplainPlan_QueryOptions(t *testing.T) {
 	assert.Equal(t, int64(42), *got.Query.Cursor.LastIntPK)
 	assert.Nil(t, got.Query.Cursor.LastStrPK)
 	assert.Equal(t, int64(3), got.Query.Cursor.LastElementOffset)
-	require.NotNil(t, got.Namespace)
-	assert.Equal(t, "tenant-a", *got.Namespace)
 	require.NotNil(t, got.ScoreOption)
 	assert.Equal(t, "BoostModeSum", got.ScoreOption.BoostMode)
 	assert.Equal(t, "FunctionModeSum", got.ScoreOption.FunctionMode)
 
 	text := got.Text()
-	assert.Contains(t, text, "plan: query\nnamespace: \"tenant-a\"\n")
+	assert.Contains(t, text, "plan: query\n")
 	assert.Contains(t, text, "query: is_count=true limit=10\n")
 	assert.Contains(t, text, "group_by: Int64Field\n")
 	assert.Contains(t, text, "aggregate: count(Int64Field)\n")
@@ -1193,48 +1193,6 @@ func TestExplainPlan_QueryOptions(t *testing.T) {
 		got, err := ExplainPlan(plan, helper, nil)
 		require.NoError(t, err)
 		assert.Contains(t, got.Text(), "cursor: last_element_offset=5\n")
-	})
-}
-
-// PlanNode.namespace is proto3 optional and segcore keys on its presence
-// (has_namespace_), adding a `$namespace == value` predicate even for "".
-// A present empty namespace is therefore a different plan from an absent
-// one and must not explain the same way.
-func TestExplainPlan_NamespacePresence(t *testing.T) {
-	helper := newTestSchemaHelper(t)
-	plan, err := CreateRetrievePlan(helper, "Int64Field > 1", nil)
-	require.NoError(t, err)
-
-	t.Run("absent", func(t *testing.T) {
-		got, err := ExplainPlan(plan, helper, nil)
-		require.NoError(t, err)
-		assert.Nil(t, got.Namespace)
-		js, err := got.JSON()
-		require.NoError(t, err)
-		assert.NotContains(t, string(js), `"namespace"`)
-		assert.NotContains(t, got.Text(), "namespace:")
-	})
-	t.Run("present but empty", func(t *testing.T) {
-		plan.Namespace = proto.String("")
-		got, err := ExplainPlan(plan, helper, nil)
-		require.NoError(t, err)
-		require.NotNil(t, got.Namespace)
-		assert.Equal(t, "", *got.Namespace)
-		js, err := got.JSON()
-		require.NoError(t, err)
-		assert.Contains(t, string(js), `"namespace":""`)
-		assert.Contains(t, got.Text(), "plan: query\nnamespace: \"\"\n")
-	})
-	t.Run("present", func(t *testing.T) {
-		plan.Namespace = proto.String("tenant-a")
-		got, err := ExplainPlan(plan, helper, nil)
-		require.NoError(t, err)
-		require.NotNil(t, got.Namespace)
-		assert.Equal(t, "tenant-a", *got.Namespace)
-		js, err := got.JSON()
-		require.NoError(t, err)
-		assert.Contains(t, string(js), `"namespace":"tenant-a"`)
-		assert.Contains(t, got.Text(), "plan: query\nnamespace: \"tenant-a\"\n")
 	})
 }
 
@@ -1566,22 +1524,24 @@ func TestExplainPlan_ZeroThresholdsAreKept(t *testing.T) {
 	assert.NotContains(t, string(js), `"distance"`)
 }
 
-// The parser lets NaN and ±Inf through in several places: a scorer weight of
-// "NaN" parses, constant folding turns `(-1.0) ** 0.5` into NaN and
-// `1e308 * 10` into +Inf, and the random_sample and st_dwithin range checks
-// are comparisons that NaN never fails. JSON cannot carry any of them, so the
-// explanation emits a {"non_finite": ...} object rather than failing to
-// marshal. Not a bare string: a JSON field compared with the string "NaN" is a
-// different plan from one compared with the number NaN.
+// Non-finite floats (NaN in hand-constructed plans or scorer weights, and ±Inf
+// from constant folding like `1e308 * 10`) cannot be marshaled directly to
+// JSON, so the explanation emits a {"non_finite": ...} object rather than
+// failing to marshal. Not a bare string: a JSON field compared with the string
+// "NaN" is a different plan from one compared with the number NaN.
 func TestExplainPlan_NonFiniteFloatsStillMarshal(t *testing.T) {
 	helper := newTestSchemaHelper(t)
 	fs := &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{{Params: []*commonpb.KeyValuePair{
 		{Key: rerank.WeightKey, Value: "NaN"},
 		{Key: "reranker", Value: rerank.BoostName},
 	}}}}
-	plan, err := CreateSearchPlan(helper, `DoubleField > (-1.0) ** 0.5 && random_sample((-1.0) ** 0.5)`, "FloatVectorField",
+	plan, err := CreateSearchPlan(helper, `DoubleField > 1.0 && random_sample(0.5)`, "FloatVectorField",
 		&planpb.QueryInfo{Topk: 10, MetricType: "L2", GroupByFieldId: -1}, nil, fs)
 	require.NoError(t, err)
+	rs := plan.GetVectorAnns().GetPredicates().GetRandomSampleExpr()
+	require.NotNil(t, rs)
+	rs.SampleFactor = float32(math.NaN())
+	rs.Predicate.GetUnaryRangeExpr().Value = NewFloat(math.NaN())
 
 	got, err := ExplainPlan(plan, helper, nil)
 	require.NoError(t, err)
@@ -1603,7 +1563,11 @@ func TestExplainPlan_NonFiniteFloatsStillMarshal(t *testing.T) {
 	assert.Contains(t, got.Text(), "scorer[0]: FunctionTypeWeight weight=NaN\n")
 
 	t.Run("numeric NaN is not the string NaN", func(t *testing.T) {
-		numeric := explainRetrieve(t, helper, `JSONField["n"] == (-1.0) ** 0.5`)
+		numericPlan, err := CreateRetrievePlan(helper, `JSONField["n"] == 1.0`, nil)
+		require.NoError(t, err)
+		numericPlan.GetQuery().GetPredicates().GetUnaryRangeExpr().Value = NewFloat(math.NaN())
+		numeric, err := ExplainPlan(numericPlan, helper, nil)
+		require.NoError(t, err)
 		literal := explainRetrieve(t, helper, `JSONField["n"] == "NaN"`)
 		_, isFloat := numeric.Predicates.Value.(Float64)
 		require.True(t, isFloat, "%T", numeric.Predicates.Value)
@@ -1799,6 +1763,7 @@ FunctionChainExplanation.ops
 FunctionChainExplanation.stage
 GroupByExplanation.fields
 GroupByExplanation.group_size
+GroupByExplanation.max_group_size,omitempty
 GroupByExplanation.strict_group_size
 IndexCandidate.covers_subpaths,omitempty
 IndexCandidate.name
@@ -1823,7 +1788,6 @@ OrderByExplanation.nulls_first
 PlanExplanation.detail,omitempty
 PlanExplanation.dynamic_fields
 PlanExplanation.function_chains,omitempty
-PlanExplanation.namespace,omitempty
 PlanExplanation.options,omitempty
 PlanExplanation.output_fields
 PlanExplanation.plan_type

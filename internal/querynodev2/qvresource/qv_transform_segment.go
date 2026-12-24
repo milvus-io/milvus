@@ -15,14 +15,13 @@ import (
 )
 
 type queryViewTransformSegment struct {
-	segment     qvLoadedSegment
+	segment     *segments.LocalSegment
 	vchannel    string
 	startAfter  uint64
 	releaseOnce sync.Once
-	releaseErr  error
 }
 
-func newQueryViewTransformSegment(segment qvLoadedSegment, vchannel string, startAfter uint64) *queryViewTransformSegment {
+func newQueryViewTransformSegment(segment *segments.LocalSegment, vchannel string, startAfter uint64) *queryViewTransformSegment {
 	return &queryViewTransformSegment{
 		segment:    segment,
 		vchannel:   vchannel,
@@ -43,19 +42,11 @@ func (s *queryViewTransformSegment) PartitionID() int64 {
 }
 
 func (s *queryViewTransformSegment) QuerySegment() segments.Segment {
-	readable, ok := s.segment.(qvReadableSegment)
-	if !ok {
-		return nil
-	}
-	return readable.QuerySegment()
+	return s.segment
 }
 
 func (s *queryViewTransformSegment) Collection() *segments.Collection {
-	readable, ok := s.segment.(qvReadableSegment)
-	if !ok {
-		return nil
-	}
-	return readable.Collection()
+	return s.segment.GetCollection()
 }
 
 func (s *queryViewTransformSegment) TransformStartAfterTimeTick() uint64 {
@@ -89,6 +80,7 @@ func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *s
 			return err
 		}
 		originalPKCount := pks.Len()
+		// TODO: Filter keys first and allocate timestamps only for hits. A block has one time tick.
 		timestamps := make([]typeutil.Timestamp, pks.Len())
 		for i := range timestamps {
 			timestamps[i] = entry.GetTimeTick()
@@ -141,14 +133,13 @@ func parseTransformDeletePrimaryKeys(ids *schemapb.IDs) (pks storage.PrimaryKeys
 
 func (s *queryViewTransformSegment) Release(ctx context.Context) error {
 	s.releaseOnce.Do(func() {
-		s.releaseErr = s.segment.Release(ctx)
+		s.segment.Release(ctx)
 	})
-	return s.releaseErr
+	return nil
 }
 
-func filterMaybeHitPrimaryKeys(segment qvLoadedSegment, pks storage.PrimaryKeys, timestamps []typeutil.Timestamp) (storage.PrimaryKeys, []typeutil.Timestamp) {
-	candidate, ok := segment.(qvPKCandidateSegment)
-	if !ok || !candidate.PkCandidateExist() || pks == nil || pks.Len() == 0 || len(timestamps) != pks.Len() {
+func filterMaybeHitPrimaryKeys(segment *segments.LocalSegment, pks storage.PrimaryKeys, timestamps []typeutil.Timestamp) (storage.PrimaryKeys, []typeutil.Timestamp) {
+	if pks == nil || pks.Len() == 0 || len(timestamps) != pks.Len() || !segment.PkCandidateExist() {
 		return pks, timestamps
 	}
 
@@ -156,7 +147,7 @@ func filterMaybeHitPrimaryKeys(segment qvLoadedSegment, pks storage.PrimaryKeys,
 	for i := 0; i < pks.Len(); i++ {
 		raw = append(raw, pks.Get(i))
 	}
-	hits := candidate.BatchPkExist(storage.NewBatchLocationsCache(raw))
+	hits := segment.BatchPkExist(storage.NewBatchLocationsCache(raw))
 	if len(hits) != len(raw) {
 		return pks, timestamps
 	}

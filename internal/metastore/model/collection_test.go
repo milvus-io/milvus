@@ -722,7 +722,6 @@ func TestCollection_ToCollectionSchemaPB(t *testing.T) {
 		StructArrayFields:  []*StructArrayField{structFieldModel},
 		Functions:          []*Function{functionModel},
 		EnableDynamicField: true,
-		EnableNamespace:    true,
 		Properties:         props,
 		SchemaVersion:      7,
 		FileResourceIds:    []int64{11, 22},
@@ -740,7 +739,6 @@ func TestCollection_ToCollectionSchemaPB(t *testing.T) {
 	assert.Equal(t, MarshalStructArrayFieldModels(coll.StructArrayFields), schema.GetStructArrayFields())
 	assert.Equal(t, MarshalFunctionModels(coll.Functions), schema.GetFunctions())
 	assert.True(t, schema.GetEnableDynamicField())
-	assert.True(t, schema.GetEnableNamespace())
 	assert.Equal(t, props, schema.GetProperties())
 	assert.Equal(t, int32(7), schema.GetVersion())
 	assert.Equal(t, []int64{11, 22}, schema.GetFileResourceIds())
@@ -763,7 +761,6 @@ func TestSchemaView_SharesFields(t *testing.T) {
 		StructArrayFields:  []*StructArrayField{structFieldModel.Clone()},
 		Functions:          []*Function{functionModel},
 		EnableDynamicField: true,
-		EnableNamespace:    true,
 		Properties:         []*commonpb.KeyValuePair{{Key: "k", Value: "v"}},
 		SchemaVersion:      7,
 		FileResourceIds:    []int64{11, 22},
@@ -815,4 +812,19 @@ func TestSchemaView_SharesFields(t *testing.T) {
 	schema.StructArrayFields[0].Fields[0].Description = "changed"
 	assert.NotEqual(t, "changed", full.Fields[0].GetDescription())
 	assert.NotEqual(t, "changed", full.StructArrayFields[0].Fields[0].GetDescription())
+}
+
+func TestSplitCollectionRoundTrip(t *testing.T) {
+	image := MarshalCollectionModel(colModel)
+	image.ShardModulus = 7
+	image.ShardInfos[0] = &pb.CollectionShardInfo{State: pb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1, 4}, LastTruncateTimeTick: 2}
+	collection := UnmarshalCollectionModel(image)
+	for _, copy := range []*Collection{collection, collection.ShallowClone(), collection.Clone()} {
+		got := MarshalCollectionModel(copy)
+		require.Equal(t, image.ShardModulus, got.ShardModulus)
+		require.True(t, proto.Equal(image.ShardInfos[0], got.ShardInfos[0]))
+	}
+	clone := collection.Clone()
+	clone.ShardInfos["vch"].Residues[0] = 6
+	require.Equal(t, uint32(1), collection.ShardInfos["vch"].Residues[0])
 }

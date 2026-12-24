@@ -22,16 +22,22 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,6 +45,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -79,19 +86,20 @@ func TestInitRemoteChunkManager(t *testing.T) {
 	assert.NotNil(t, client)
 }
 
-func TestRemoteChunkManagerImplementsCrossBucketCopier(t *testing.T) {
-	var _ CrossBucketCopier = (*RemoteChunkManager)(nil)
+func TestServerObjectStoreInterface(t *testing.T) {
+	var _ objectstore.ObjectStore = (*chunkObjectStore)(nil)
 }
 
 type objectStorageTarget struct {
 	ObjectStorage
 }
 
-func TestRemoteChunkManagerCopyCrossBucket(t *testing.T) {
+func TestServerObjectStoreCopy(t *testing.T) {
 	ctx := context.Background()
 	copyErr := errors.New("copy failed")
 
 	t.Run("copy object across buckets successfully", func(t *testing.T) {
+		defer mockey.Mock((*objectStorageTarget).StatObject).Return(int64(7), nil).Build().UnPatch()
 		client := &objectStorageTarget{}
 		called := false
 		mockCopy := mockey.Mock((*objectStorageTarget).CopyObjectCrossBucket).To(
@@ -107,7 +115,7 @@ func TestRemoteChunkManagerCopyCrossBucket(t *testing.T) {
 		defer mockCopy.UnPatch()
 		mcm := &RemoteChunkManager{client: client}
 
-		err := mcm.CopyCrossBucket(ctx, "src-bucket", "src-object", "dst-bucket", "dst-object")
+		_, err := NewObjectStore(mcm).Copy(ctx, objectstore.CopyRequest{Source: objectstore.Object{Bucket: "src-bucket", Key: "src-object"}, Destination: objectstore.Object{Bucket: "dst-bucket", Key: "dst-object"}})
 		require.NoError(t, err)
 		assert.True(t, called)
 	})
@@ -118,7 +126,7 @@ func TestRemoteChunkManagerCopyCrossBucket(t *testing.T) {
 		defer mockCopy.UnPatch()
 		mcm := &RemoteChunkManager{client: client}
 
-		err := mcm.CopyCrossBucket(ctx, "src-bucket", "src-object", "dst-bucket", "dst-object")
+		_, err := NewObjectStore(mcm).Copy(ctx, objectstore.CopyRequest{Source: objectstore.Object{Bucket: "src-bucket", Key: "src-object"}, Destination: objectstore.Object{Bucket: "dst-bucket", Key: "dst-object"}})
 		require.ErrorIs(t, err, copyErr)
 	})
 }
@@ -682,10 +690,13 @@ func TestMinioChunkManager(t *testing.T) {
 			err = testCM.Copy(ctx, srcKey, dstKey)
 			assert.NoError(t, err)
 
-			// Verify destination exists and has size 0
+			// Verify destination exists, has size 0, and reads back as empty
 			size, err := testCM.Size(ctx, dstKey)
 			assert.NoError(t, err)
 			assert.Equal(t, int64(0), size)
+			dstData, err := testCM.Read(ctx, dstKey)
+			assert.NoError(t, err)
+			assert.Empty(t, dstData)
 		})
 
 		// Test copy with nested path
@@ -1269,10 +1280,13 @@ func TestAzureChunkManager(t *testing.T) {
 			err = testCM.Copy(ctx, srcKey, dstKey)
 			assert.NoError(t, err)
 
-			// Verify destination exists and has size 0
+			// Verify destination exists, has size 0, and reads back as empty
 			size, err := testCM.Size(ctx, dstKey)
 			assert.NoError(t, err)
 			assert.Equal(t, int64(0), size)
+			dstData, err := testCM.Read(ctx, dstKey)
+			assert.NoError(t, err)
+			assert.Empty(t, dstData)
 		})
 
 		// Test copy with nested path
@@ -1306,7 +1320,7 @@ func TestRemoteChunkManagerCanceledMetrics(t *testing.T) {
 		cancelBefore := testutil.ToFloat64(cancelCounter)
 		failBefore := testutil.ToFloat64(failCounter)
 
-		mcm.client = &canceledObjectStorage{getErr: ToMilvusIoError("test/path", context.Canceled)}
+		mcm.client = &canceledObjectStorage{getErr: objectstorage.ToMilvusIoError("test/path", context.Canceled)}
 		_, err := mcm.getObject(context.Background(), "test-bucket", "test/path", 0, 0)
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Equal(t, cancelBefore+1, testutil.ToFloat64(cancelCounter))
@@ -1319,7 +1333,7 @@ func TestRemoteChunkManagerCanceledMetrics(t *testing.T) {
 		cancelBefore := testutil.ToFloat64(cancelCounter)
 		failBefore := testutil.ToFloat64(failCounter)
 
-		mcm.client = &canceledObjectStorage{putErr: ToMilvusIoError("test/path", context.Canceled)}
+		mcm.client = &canceledObjectStorage{putErr: objectstorage.ToMilvusIoError("test/path", context.Canceled)}
 		err := mcm.putObject(context.Background(), "test-bucket", "test/path", nil, 0)
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Equal(t, cancelBefore+1, testutil.ToFloat64(cancelCounter))
@@ -1637,5 +1651,519 @@ func TestRemoteChunkManagerTLSVersion(t *testing.T) {
 		require.NoError(t, err, "NewRemoteChunkManager without TLS version should succeed")
 		require.NotNil(t, cm)
 		t.Logf("NewRemoteChunkManager(SslTLSMinVersion=<empty>, CloudProvider=%s): OK (default)", cloudProvider)
+	})
+}
+
+type sizedObjectStorageTarget struct{ ObjectStorage }
+
+func (*sizedObjectStorageTarget) CopyObjectCrossBucketAndGetSize(context.Context, string, string, string, string) (int64, error) {
+	panic("must be mocked")
+}
+
+func TestServerObjectStoreCopySize(t *testing.T) {
+	t.Run("legacy MinIO stats source once", func(t *testing.T) {
+		var stats int
+		stat := mockey.Mock((*minio.Client).StatObject).To(func(_ *minio.Client, _ context.Context, bucket, key string, _ minio.StatObjectOptions) (minio.ObjectInfo, error) {
+			stats++
+			require.Equal(t, "source", bucket)
+			require.Equal(t, "src", key)
+			return minio.ObjectInfo{Size: 9}, nil
+		}).Build()
+		defer stat.UnPatch()
+		copy := mockey.Mock(minio.Core.CopyObject).Return(minio.ObjectInfo{ETag: "copied"}, nil).Build()
+		defer copy.UnPatch()
+		client := &MinioObjectStorage{Client: &minio.Client{}}
+		_, err := NewObjectStore(&RemoteChunkManager{client: client}).Copy(context.Background(), objectstore.CopyRequest{Source: objectstore.Object{Bucket: "source", Key: "src"}, Destination: objectstore.Object{Bucket: "target", Key: "dst"}})
+		require.NoError(t, err)
+		require.Equal(t, 1, stats)
+	})
+	// Provider routing is exercised by TestMinioObjectStorageCopyObjectCrossBucket;
+	// this boundary must select the sized capability and preserve its result.
+	for _, tc := range []struct {
+		name string
+		size int64
+		err  error
+	}{
+		{name: "success", size: 9},
+		{name: "empty"},
+		{name: "negative", size: -1},
+		{name: "failure", err: context.Canceled},
+	} {
+		t.Run("sized backend/"+tc.name, func(t *testing.T) {
+			copy := mockey.Mock((*sizedObjectStorageTarget).CopyObjectCrossBucketAndGetSize).To(func(_ *sizedObjectStorageTarget, _ context.Context, srcBucket, src, dstBucket, dst string) (int64, error) {
+				require.Equal(t, []string{"source", "src", "target", "dst"}, []string{srcBucket, src, dstBucket, dst})
+				return tc.size, tc.err
+			}).Build()
+			defer copy.UnPatch()
+			result, err := NewObjectStore(&RemoteChunkManager{client: &sizedObjectStorageTarget{}}).Copy(context.Background(), objectstore.CopyRequest{Source: objectstore.Object{Bucket: "source", Key: "src"}, Destination: objectstore.Object{Bucket: "target", Key: "dst"}})
+			size := result
+			if tc.size < 0 {
+				require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			} else {
+				require.ErrorIs(t, err, tc.err)
+			}
+			if err != nil {
+				require.Zero(t, size)
+			} else {
+				require.Equal(t, tc.size, size)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name             string
+		size             int64
+		copyErr, statErr error
+	}{
+		{name: "success", size: 9},
+		{name: "empty"},
+		{name: "copy failure", copyErr: context.Canceled},
+		{name: "stat failure", statErr: context.Canceled},
+		{name: "negative size", size: -1},
+	} {
+		t.Run("backend fallback/"+tc.name, func(t *testing.T) {
+			client := &objectStorageTarget{}
+			var calls, stats int
+			copy := mockey.Mock((*objectStorageTarget).CopyObjectCrossBucket).To(func(context.Context, string, string, string, string) error { calls++; return tc.copyErr }).Build()
+			defer copy.UnPatch()
+			stat := mockey.Mock((*objectStorageTarget).StatObject).To(func(_ *objectStorageTarget, _ context.Context, bucket, key string) (int64, error) {
+				require.Equal(t, 1, calls, "query destination only after copy")
+				require.Equal(t, "target", bucket)
+				require.Equal(t, "dst", key)
+				stats++
+				return tc.size, tc.statErr
+			}).Build()
+			defer stat.UnPatch()
+			result, err := NewObjectStore(&RemoteChunkManager{client: client}).Copy(context.Background(), objectstore.CopyRequest{Source: objectstore.Object{Bucket: "source", Key: "src"}, Destination: objectstore.Object{Bucket: "target", Key: "dst"}})
+			size := result
+			require.Equal(t, 1, calls)
+			if tc.copyErr != nil {
+				require.ErrorIs(t, err, tc.copyErr)
+				require.Zero(t, stats)
+			} else {
+				require.Equal(t, 1, stats)
+				if tc.statErr != nil {
+					require.ErrorIs(t, err, tc.statErr)
+				} else if tc.size < 0 {
+					require.ErrorIs(t, err, merr.ErrDataIntegrity)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, tc.size, size)
+				}
+			}
+			if err != nil {
+				require.Zero(t, size)
+			}
+			var sizeErr *objectstore.CopySizeError
+			require.Equal(t, tc.copyErr == nil && (tc.statErr != nil || tc.size < 0), errors.As(err, &sizeErr))
+		})
+	}
+}
+
+func TestServerObjectStoreLocalAndBucketRouting(t *testing.T) {
+	ctx := context.Background()
+	cm := NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	target := NewObjectStore(cm)
+	src := objectstore.Object{Key: path.Join(cm.RootPath(), "src")}
+	dst := objectstore.Object{Key: path.Join(cm.RootPath(), "dst")}
+	require.NoError(t, target.Write(ctx, src, []byte("snapshot")))
+	data, err := target.Read(ctx, src)
+	require.NoError(t, err)
+	require.Equal(t, []byte("snapshot"), data)
+	size, err := target.Copy(ctx, objectstore.CopyRequest{Source: src, Destination: dst})
+	require.NoError(t, err)
+	require.EqualValues(t, len(data), size)
+	_, err = target.Copy(ctx, objectstore.CopyRequest{Source: objectstore.Object{Bucket: "other", Key: src.Key}, Destination: dst})
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	_, err = target.Copy(ctx, objectstore.CopyRequest{Source: objectstore.Object{Key: src.Key + "missing"}, Destination: dst})
+	require.Error(t, err)
+	_, err = NewObjectStore(nil).Read(ctx, objectstore.Object{Key: "k"})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	err = NewObjectStore(nil).Write(ctx, objectstore.Object{Key: "k"}, []byte("v"))
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	_, err = NewObjectStore(nil).Copy(ctx, objectstore.CopyRequest{})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	stat := mockey.Mock((*LocalChunkManager).Size).Return(int64(0), merr.ErrIoPermissionDenied).Build()
+	_, err = target.Copy(ctx, objectstore.CopyRequest{Source: src, Destination: dst})
+	stat.UnPatch()
+	require.ErrorIs(t, err, merr.ErrIoPermissionDenied)
+	var sizeErr *objectstore.CopySizeError
+	require.ErrorAs(t, err, &sizeErr)
+	require.Contains(t, err.Error(), "copy completed but size unavailable")
+
+	remote := &RemoteChunkManager{bucketName: "original"}
+	var readBucket, writeBucket string
+	defer mockey.Mock((*RemoteChunkManager).Read).To(func(cm *RemoteChunkManager, _ context.Context, key string) ([]byte, error) {
+		readBucket = cm.bucketName
+		require.Equal(t, "key", key)
+		return []byte("remote"), nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*RemoteChunkManager).Write).To(func(cm *RemoteChunkManager, _ context.Context, key string, data []byte) error {
+		writeBucket = cm.bucketName
+		require.Equal(t, "key", key)
+		require.Equal(t, []byte("remote"), data)
+		return nil
+	}).Build().UnPatch()
+	remoteStore := NewObjectStore(remote)
+	data, err = remoteStore.Read(ctx, objectstore.Object{Bucket: "read-bucket", Key: "key"})
+	require.NoError(t, err)
+	require.NoError(t, remoteStore.Write(ctx, objectstore.Object{Bucket: "write-bucket", Key: "key"}, data))
+	require.Equal(t, "read-bucket", readBucket)
+	require.Equal(t, "write-bucket", writeBucket)
+	require.Equal(t, "original", remote.bucketName)
+}
+
+type stubObjectStorage struct {
+	ObjectStorage
+	getObject func(ctx context.Context, bucketName, objectName string, offset, size int64) (FileReader, error)
+}
+
+func (s *stubObjectStorage) GetObject(ctx context.Context, bucketName, objectName string, offset, size int64) (FileReader, error) {
+	return s.getObject(ctx, bucketName, objectName, offset, size)
+}
+
+type stubFileReader struct {
+	data       []byte
+	size       int64
+	sizeErr    error
+	prefetchFn func([]byte) (int, error)
+	readCalls  int
+	sizeCalls  int
+	offset     int
+}
+
+func (r *stubFileReader) Read(p []byte) (int, error) {
+	r.readCalls++
+	if r.readCalls == 1 && r.prefetchFn != nil {
+		return r.prefetchFn(p)
+	}
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func (r *stubFileReader) Close() error { return nil }
+
+func (r *stubFileReader) ReadAt(p []byte, off int64) (int, error) {
+	return 0, io.EOF
+}
+
+func (r *stubFileReader) Seek(offset int64, whence int) (int64, error) {
+	return 0, nil
+}
+
+func (r *stubFileReader) Size() (int64, error) {
+	r.sizeCalls++
+	return r.size, r.sizeErr
+}
+
+func TestRemoteChunkManagerReadZeroByteObject(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("minio-like prefetch EOF on zero-byte object returns empty bytes", func(t *testing.T) {
+		var getCalls int
+		var reader *stubFileReader
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 3,
+			client: &stubObjectStorage{
+				getObject: func(context.Context, string, string, int64, int64) (FileReader, error) {
+					getCalls++
+					reader = &stubFileReader{
+						size:       0,
+						prefetchFn: func([]byte) (int, error) { return 0, io.EOF },
+					}
+					return reader, nil
+				},
+			},
+		}
+
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.NoError(t, err)
+		require.NotNil(t, data)
+		require.Empty(t, data)
+		require.Equal(t, 1, getCalls)
+		require.Equal(t, 1, reader.readCalls)
+		require.Equal(t, 1, reader.sizeCalls)
+	})
+
+	t.Run("nil prefetch error on zero-byte object returns empty bytes", func(t *testing.T) {
+		var reader *stubFileReader
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 3,
+			client: &stubObjectStorage{
+				getObject: func(context.Context, string, string, int64, int64) (FileReader, error) {
+					reader = &stubFileReader{
+						size:       0,
+						prefetchFn: func([]byte) (int, error) { return 0, nil },
+					}
+					return reader, nil
+				},
+			},
+		}
+
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.NoError(t, err)
+		require.NotNil(t, data)
+		require.Empty(t, data)
+		require.Equal(t, 1, reader.readCalls)
+		require.Equal(t, 1, reader.sizeCalls)
+	})
+
+	t.Run("prefetch EOF on non-empty object fails as unexpected EOF", func(t *testing.T) {
+		var getCalls int
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 2,
+			client: &stubObjectStorage{
+				getObject: func(context.Context, string, string, int64, int64) (FileReader, error) {
+					getCalls++
+					return &stubFileReader{
+						size:       16,
+						prefetchFn: func([]byte) (int, error) { return 0, io.EOF },
+					}, nil
+				},
+			},
+		}
+
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.Nil(t, data)
+		require.ErrorIs(t, err, merr.ErrIoUnexpectEOF)
+		require.Equal(t, 2, getCalls)
+	})
+
+	t.Run("wrapped io.EOF transport error does not fall through to Size", func(t *testing.T) {
+		var getCalls int
+		var reader *stubFileReader
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 2,
+			client: &stubObjectStorage{
+				getObject: func(context.Context, string, string, int64, int64) (FileReader, error) {
+					getCalls++
+					reader = &stubFileReader{
+						size: 0,
+						prefetchFn: func([]byte) (int, error) {
+							return 0, &url.Error{Op: "Get", URL: "http://example.invalid/manifests/1.pb", Err: io.EOF}
+						},
+					}
+					return reader, nil
+				},
+			},
+		}
+
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.Nil(t, data)
+		require.ErrorIs(t, err, merr.ErrIoFailed)
+		require.Equal(t, 1, getCalls)
+		require.Equal(t, 0, reader.sizeCalls)
+	})
+
+	t.Run("negative object size fails without panicking", func(t *testing.T) {
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 2,
+			client: &stubObjectStorage{
+				getObject: func(context.Context, string, string, int64, int64) (FileReader, error) {
+					return &stubFileReader{
+						size:       -1,
+						prefetchFn: func([]byte) (int, error) { return 0, nil },
+					}, nil
+				},
+			},
+		}
+
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.Nil(t, data)
+		require.ErrorIs(t, err, merr.ErrIoFailed)
+	})
+
+	t.Run("non-retryable size error after prefetch EOF stops without retry", func(t *testing.T) {
+		var getCalls int
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 3,
+			client: &stubObjectStorage{
+				getObject: func(context.Context, string, string, int64, int64) (FileReader, error) {
+					getCalls++
+					return &stubFileReader{
+						size:       -1,
+						sizeErr:    minio.ErrorResponse{Code: "NoSuchKey"},
+						prefetchFn: func([]byte) (int, error) { return 0, io.EOF },
+					}, nil
+				},
+			},
+		}
+
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.Nil(t, data)
+		require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+		require.Equal(t, 1, getCalls)
+	})
+
+	t.Run("retryable size error after prefetch EOF retries", func(t *testing.T) {
+		var getCalls int
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 2,
+			client: &stubObjectStorage{
+				getObject: func(context.Context, string, string, int64, int64) (FileReader, error) {
+					getCalls++
+					return &stubFileReader{
+						size:       -1,
+						sizeErr:    minio.ErrorResponse{Code: "SlowDown"},
+						prefetchFn: func([]byte) (int, error) { return 0, io.EOF },
+					}, nil
+				},
+			},
+		}
+
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.Nil(t, data)
+		require.ErrorIs(t, err, merr.ErrIoTooManyRequests)
+		require.Equal(t, 2, getCalls)
+	})
+
+	t.Run("non-EOF prefetch error skips Size and stops when non-retryable", func(t *testing.T) {
+		var getCalls int
+		var reader *stubFileReader
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 3,
+			client: &stubObjectStorage{
+				getObject: func(context.Context, string, string, int64, int64) (FileReader, error) {
+					getCalls++
+					reader = &stubFileReader{
+						size:       0,
+						prefetchFn: func([]byte) (int, error) { return 0, minio.ErrorResponse{Code: "NoSuchKey"} },
+					}
+					return reader, nil
+				},
+			},
+		}
+
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.Nil(t, data)
+		require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+		require.Equal(t, 1, getCalls)
+		require.Equal(t, 0, reader.sizeCalls)
+	})
+}
+
+func TestRemoteChunkManagerReadHTTPBackends(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("real MinioObjectStorage reads zero-byte object", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "0")
+			w.Header().Set("ETag", `"d41d8cd98f00b204e9800998ecf8427e"`)
+			w.Header().Set("Last-Modified", "Wed, 23 Sep 2026 00:00:00 GMT")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client, err := minio.New(strings.TrimPrefix(server.URL, "http://"), &minio.Options{
+			Creds:        credentials.NewStaticV4("access", "secret", ""),
+			Region:       "us-east-1",
+			BucketLookup: minio.BucketLookupPath,
+		})
+		require.NoError(t, err)
+
+		mcm := &RemoteChunkManager{
+			client:            &MinioObjectStorage{Client: client, cloudProvider: objectstorage.CloudProviderAWS},
+			bucketName:        "bucket",
+			readRetryAttempts: 1,
+		}
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.NoError(t, err)
+		require.NotNil(t, data)
+		require.Empty(t, data)
+	})
+
+	t.Run("real AzureObjectStorage reads zero-byte object", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "0")
+			w.Header().Set("ETag", `"0x0"`)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		client, err := service.NewClientWithNoCredential(server.URL, &service.ClientOptions{
+			ClientOptions: azcore.ClientOptions{Retry: policy.RetryOptions{MaxRetries: -1}},
+		})
+		require.NoError(t, err)
+
+		mcm := &RemoteChunkManager{
+			client:            &AzureObjectStorage{Client: client},
+			bucketName:        "bucket",
+			readRetryAttempts: 1,
+		}
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.NoError(t, err)
+		require.NotNil(t, data)
+		require.Empty(t, data)
+	})
+
+	t.Run("real AzureObjectStorage connection drop EOF does not return empty bytes", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			conn, _, err := hj.Hijack()
+			require.NoError(t, err)
+			_ = conn.Close()
+		}))
+		defer server.Close()
+
+		client, err := service.NewClientWithNoCredential(server.URL, &service.ClientOptions{
+			ClientOptions: azcore.ClientOptions{Retry: policy.RetryOptions{MaxRetries: -1}},
+		})
+		require.NoError(t, err)
+
+		mcm := &RemoteChunkManager{
+			client:            &AzureObjectStorage{Client: client},
+			bucketName:        "bucket",
+			readRetryAttempts: 1,
+		}
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.Nil(t, data)
+		require.Error(t, err)
+	})
+
+	t.Run("real AzureObjectStorage missing Content-Length fails without panicking", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("chunked"))
+			w.(http.Flusher).Flush()
+		}))
+		defer server.Close()
+
+		client, err := service.NewClientWithNoCredential(server.URL, &service.ClientOptions{
+			ClientOptions: azcore.ClientOptions{Retry: policy.RetryOptions{MaxRetries: -1}},
+		})
+		require.NoError(t, err)
+
+		mcm := &RemoteChunkManager{
+			client:            &AzureObjectStorage{Client: client},
+			bucketName:        "bucket",
+			readRetryAttempts: 1,
+		}
+		data, err := mcm.Read(ctx, "manifests/1.pb")
+		require.Nil(t, data)
+		require.ErrorIs(t, err, merr.ErrIoFailed)
+	})
+
+	t.Run("real AzureObjectStorage BlobReader.Size fails before read", func(t *testing.T) {
+		client, err := service.NewClientWithNoCredential("http://127.0.0.1:1", nil)
+		require.NoError(t, err)
+		store := &AzureObjectStorage{Client: client}
+		reader, err := store.GetObject(ctx, "bucket", "manifests/1.pb", 0, 0)
+		require.NoError(t, err)
+		defer reader.Close()
+		size, err := reader.Size()
+		require.Equal(t, int64(-1), size)
+		require.ErrorIs(t, err, merr.ErrIoFailed)
 	})
 }

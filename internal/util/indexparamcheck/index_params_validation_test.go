@@ -45,8 +45,19 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.NoError(t, err)
+	})
+
+	t.Run("vector autoindex rejects visible=false", func(t *testing.T) {
+		index := &model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: AutoIndex},
+				{Key: common.IndexVisibleKey, Value: "false"},
+			},
+		}
+		err := ValidateIndexParams(index, true)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 
 	t.Run("invalid index param", func(t *testing.T) {
@@ -62,7 +73,7 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
 
@@ -81,7 +92,7 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
 
@@ -98,7 +109,7 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
 
@@ -115,7 +126,7 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
 
@@ -132,9 +143,42 @@ func TestValidateIndexParams(t *testing.T) {
 				},
 			},
 		}
-		err := ValidateIndexParams(index)
+		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
+}
+
+func TestExpandSortBlockParams(t *testing.T) {
+	for _, tc := range []struct {
+		input, key, expected string
+		valid                bool
+	}{
+		{`{"sort_block_bytes":2097152}`, SortBlockBytesKey, "2097152", true},
+		{`{"sort_block_bytes":"2097152"}`, SortBlockBytesKey, "2097152", true},
+		{`{"sort_block_bytes":8388608}`, SortBlockBytesKey, "8388608", true},
+		{`{"sort_block_rows":1000000}`, SortBlockRowsKey, "1000000", true},
+		{`{"sort_block_rows":2147483647}`, SortBlockRowsKey, "2147483647", true},
+		{`{"sort_block_rows":2147483648}`, SortBlockRowsKey, "2147483648", false},
+		{`{"sort_block_bytes":65536.000000000001}`, SortBlockBytesKey, "65536.000000000001", false},
+		{`{"sort_block_rows":1e4}`, SortBlockRowsKey, "1e4", false},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			params, err := ExpandIndexParams([]*commonpb.KeyValuePair{
+				{Key: common.ParamsKey, Value: tc.input},
+				{Key: common.BitmapCardinalityLimitKey, Value: "100"},
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expected, params[tc.key])
+			for _, checker := range []IndexChecker{newSTLSORTChecker(), newHYBRIDChecker()} {
+				err := checker.CheckTrain(schemapb.DataType_Int64, schemapb.DataType_None, params)
+				if tc.valid {
+					assert.NoError(t, err)
+				} else {
+					assert.Error(t, err)
+				}
+			}
+		})
+	}
 }
 
 func TestExpandIndexParams(t *testing.T) {
@@ -286,6 +330,14 @@ func TestElementNullableArrayOfVectorMetrics(t *testing.T) {
 	}
 	assert.ErrorContains(t, ValidateFieldIndexParams(scalar, map[string]string{common.IndexTypeKey: IndexINVERTED}),
 		"indexing element-nullable ARRAY field scores is not supported yet")
+
+	structScalar := &schemapb.FieldSchema{
+		Name: "items[scores]", DataType: schemapb.DataType_Array,
+		ElementType: schemapb.DataType_Int64, ElementNullable: true,
+	}
+	for _, indexType := range []string{IndexINVERTED, IndexBitmap, IndexSTLSORT, AutoIndex} {
+		assert.NoError(t, ValidateFieldIndexParams(structScalar, map[string]string{common.IndexTypeKey: indexType}), indexType)
+	}
 
 	field := &schemapb.FieldSchema{
 		Name: "vectors", DataType: schemapb.DataType_ArrayOfVector,

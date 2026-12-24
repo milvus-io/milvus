@@ -36,11 +36,12 @@ import (
 
 // StructFieldReader reads a specific field from a list<struct> column
 type StructFieldReader struct {
-	columnReader *pqarrow.ColumnReader
-	structName   string
-	field        *schemapb.FieldSchema
-	fieldIndex   int
-	dim          int
+	includedLeaves map[int]bool
+	columnReader   *pqarrow.ColumnReader
+	structName     string
+	field          *schemapb.FieldSchema
+	fieldIndex     int
+	dim            int
 	// shape is set on a reader for a sub-field the file does not carry in a
 	// struct column none of whose children is a current sub-field. Such a
 	// reader takes one leaf of the column from shape only for the list shape
@@ -169,8 +170,9 @@ func NewStructNullElementsReaders(ctx context.Context, fileReader *pqarrow.FileR
 	}
 	readers := make([]*FieldReader, 0, len(fields))
 	for _, field := range fields {
-		reader, err := wrapStructFieldReader(columnIndex, columnReader, structName, field, shape)
+		reader, err := wrapStructFieldReader(columnIndex, columnReader, includedLeaves, structName, field, shape)
 		if err != nil {
+			columnReader.Release()
 			return nil, err
 		}
 		readers = append(readers, reader)
@@ -212,6 +214,8 @@ func (s *structShapeReader) batch(index, count int64) (*arrow.Chunked, error) {
 		b.remaining--
 		if b.remaining == 0 {
 			delete(s.pending, index)
+		} else {
+			b.chunked.Retain()
 		}
 		return b.chunked, nil
 	}
@@ -225,6 +229,7 @@ func (s *structShapeReader) batch(index, count int64) (*arrow.Chunked, error) {
 	}
 	s.nextBatch++
 	if s.consumers > 1 {
+		chunked.Retain()
 		s.pending[index] = &structShapeBatch{chunked: chunked, count: count, remaining: s.consumers - 1}
 	}
 	return chunked, nil
@@ -237,7 +242,11 @@ func newStructFieldReader(ctx context.Context, fileReader *pqarrow.FileReader, c
 	if err != nil {
 		return nil, err
 	}
-	return wrapStructFieldReader(columnIndex, columnReader, structName, field, nil)
+	reader, err := wrapStructFieldReader(columnIndex, columnReader, includedLeaves, structName, field, nil)
+	if err != nil {
+		columnReader.Release()
+	}
+	return reader, err
 }
 
 // newStructColumnReader creates a reader of the given leaves of the struct
@@ -264,7 +273,7 @@ func newStructColumnReader(ctx context.Context, fileReader *pqarrow.FileReader, 
 // wrapStructFieldReader wraps a column reader of a struct column into the
 // reader of one sub-field. A non-nil shape makes it a null-elements reader
 // that takes its batches from the shared shape reader.
-func wrapStructFieldReader(columnIndex int, columnReader *pqarrow.ColumnReader, structName string,
+func wrapStructFieldReader(columnIndex int, columnReader *pqarrow.ColumnReader, includedLeaves map[int]bool, structName string,
 	field *schemapb.FieldSchema, shape *structShapeReader,
 ) (*FieldReader, error) {
 	dim := 0
@@ -284,9 +293,10 @@ func wrapStructFieldReader(columnIndex int, columnReader *pqarrow.ColumnReader, 
 	}
 
 	sfr := &StructFieldReader{
-		columnReader: columnReader,
-		structName:   structName,
-		field:        field,
+		includedLeaves: includedLeaves,
+		columnReader:   columnReader,
+		structName:     structName,
+		field:          field,
 		// Leaf pruning leaves exactly one surviving child under the struct, so
 		// the sub-field always sits at position 0 in the arrow struct this
 		// reader produces.
@@ -319,6 +329,8 @@ func (r *StructFieldReader) Next(count int64) (any, any, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+
+	defer chunked.Release()
 
 	// If no more data, return nil to signal EOF
 	if chunked.Len() == 0 {
@@ -548,20 +560,25 @@ func (r *StructFieldReader) checkStructSlots(structArray *array.Struct, start, e
 // valid_data of the full row length; a legacy sub-field rejects null elements
 // and carries no valid_data.
 func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, error) {
+	return readScalarArrayRows(chunked, r.field, r)
+}
+
+// readScalarArrayRows preserves the list and child validity independently.
+func readScalarArrayRows(chunked *arrow.Chunked, field *schemapb.FieldSchema, parent *StructFieldReader) (any, any, error) {
 	result := make([]*schemapb.ScalarField, 0)
 	var validData []bool
-	if r.field.GetNullable() {
+	if field.GetNullable() {
 		validData = make([]bool, 0)
 	}
-	elementType := r.field.GetElementType()
-	elementNullable := r.field.GetElementNullable()
-	maxCapacity, err := parameterutil.GetMaxCapacity(r.field)
+	elementType := field.GetElementType()
+	elementNullable := field.GetElementNullable()
+	maxCapacity, err := parameterutil.GetMaxCapacity(field)
 	if err != nil {
 		return nil, nil, err
 	}
 	var maxLength int64
 	if typeutil.IsStringType(elementType) {
-		maxLength, err = parameterutil.GetMaxLength(r.field)
+		maxLength, err = parameterutil.GetMaxLength(field)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -578,27 +595,35 @@ func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, er
 	}
 
 	for _, chunk := range chunked.Chunks() {
-		switch listArray := chunk.(type) {
+		switch chunk.(type) {
 		case *array.Null:
-			if !r.field.GetNullable() {
-				return nil, nil, WrapNullRowErr(r.field)
+			if !field.GetNullable() {
+				return nil, nil, WrapNullRowErr(field)
 			}
-			for i := 0; i < listArray.Len(); i++ {
+			for i := 0; i < chunk.Len(); i++ {
 				if err := appendNullRow(); err != nil {
 					return nil, nil, err
 				}
 			}
-		case *array.List:
-			if !r.field.GetNullable() && listArray.NullN() > 0 {
-				return nil, nil, WrapNullRowErr(r.field)
+		case *array.List, *array.FixedSizeList:
+			listArray, err := newListLikeArray(chunk, field)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !field.GetNullable() && chunk.NullN() > 0 {
+				return nil, nil, WrapNullRowErr(field)
 			}
 
-			structArray, ok := listArray.ListValues().(*array.Struct)
-			if !ok {
-				return nil, nil, merr.WrapErrImportFailed("expected struct in list")
+			fieldArray := listArray.ListValues()
+			var structArray *array.Struct
+			if parent != nil {
+				var ok bool
+				structArray, ok = fieldArray.(*array.Struct)
+				if !ok {
+					return nil, nil, merr.WrapErrImportFailed("expected struct in list")
+				}
+				fieldArray = structArray.Field(parent.fieldIndex)
 			}
-
-			fieldArray := structArray.Field(r.fieldIndex)
 			// Only the element types the string data path supports go through the
 			// arena; a null-typed or mistyped child keeps the error from
 			// appendArrowScalar.
@@ -617,10 +642,12 @@ func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, er
 				}
 
 				startIdx, endIdx := listArray.ValueOffsets(i)
-				if err := r.checkStructSlots(structArray, startIdx, endIdx); err != nil {
-					return nil, nil, err
+				if parent != nil {
+					if err := parent.checkStructSlots(structArray, startIdx, endIdx); err != nil {
+						return nil, nil, err
+					}
 				}
-				if err := common.CheckArrayCapacity(int(endIdx-startIdx), maxCapacity, r.field); err != nil {
+				if err := common.CheckArrayCapacity(int(endIdx-startIdx), maxCapacity, field); err != nil {
 					return nil, nil, err
 				}
 
@@ -638,16 +665,16 @@ func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, er
 				for structIdx := startIdx; structIdx < endIdx; structIdx++ {
 					if isArrowNull(fieldArray, int(structIdx)) {
 						if !elementNullable {
-							return nil, nil, WrapNullElementErr(r.field)
+							return nil, nil, WrapNullElementErr(field)
 						}
 						appendZeroScalar(row)
 						elementValid = append(elementValid, false)
 						continue
 					}
 					if strValues != nil {
-						err = arena.appendString(row, r.field, maxLength, strValues, int(structIdx))
+						err = arena.appendString(row, field, maxLength, strValues, int(structIdx))
 					} else {
-						err = appendArrowScalar(row, r.field, elementType, maxLength, fieldArray, int(structIdx))
+						err = appendArrowScalar(row, field, elementType, maxLength, fieldArray, int(structIdx))
 					}
 					if err != nil {
 						return nil, nil, err
@@ -661,7 +688,7 @@ func (r *StructFieldReader) readArrayField(chunked *arrow.Chunked) (any, any, er
 				}
 
 				result = append(result, row)
-				if r.field.GetNullable() {
+				if field.GetNullable() {
 					validData = append(validData, true)
 				}
 			}

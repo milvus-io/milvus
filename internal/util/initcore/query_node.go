@@ -38,6 +38,7 @@ import (
 	"unsafe"
 
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -54,6 +55,16 @@ func InitQueryNode(ctx context.Context) error {
 		err = doInitQueryNodeOnce(ctx)
 	})
 	return err
+}
+
+func warnLegacyAsyncLoadThreads(ctx context.Context, pt *paramtable.ComponentParam) {
+	const key = "queryNode.segcore.load.executorThreads"
+	item := &pt.QueryNodeCfg.AsyncLoadExecutorSize
+	if raw := pt.GetWithDefault(key, ""); raw != "" && raw != "0" && !item.IsSetByUser() {
+		mlog.Warn(ctx, "legacy setting no longer sizes this pool, configure workers per CPU using the replacement key",
+			mlog.String("legacyKey", key), mlog.String("replacementKey", item.Key),
+			mlog.Int("requestedWorkers", item.GetAsInt()))
+	}
 }
 
 // doInitQueryNodeOnce initializes query node once.
@@ -95,7 +106,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	C.SegcoreSetMaxGroupByGroups(cMaxGroupByGroups)
 
 	SyncPreferFieldDataWhenIndexHasRawData(ctx, paramtable.Get())
-	SyncEnableGrowingSourceFlush(ctx, paramtable.Get())
+	SyncAsyncGrowingIndexBuild(ctx, paramtable.Get())
 
 	cKnowhereThreadPoolSize := C.uint32_t(paramtable.Get().QueryNodeCfg.KnowhereThreadPoolSize.GetAsUint32())
 	C.SegcoreSetKnowhereSearchThreadPoolNum(cKnowhereThreadPoolSize)
@@ -129,15 +140,17 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 
 	cCPUNum := C.int(hardware.GetCPUNum())
 	C.InitCpuNum(cCPUNum)
-	UpdateSearchFanoutThreadCoreCoefficient(paramtable.Get().QueryNodeCfg.SearchFanoutPoolSizeRatio.GetAsFloat())
+	pt := paramtable.Get()
+	warnLegacyAsyncLoadThreads(ctx, pt)
+	pt.WatchPoolSize(&pt.QueryNodeCfg.SearchFanoutPoolSize, "querynode.searchfanout.poolsize", updateSearchFanoutThreads)
 
-	knowhereBuildPoolSize := uint32(float32(paramtable.Get().QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat()) * float32(hardware.GetCPUNum()))
-	if knowhereBuildPoolSize < uint32(1) {
-		knowhereBuildPoolSize = uint32(1)
-	}
+	knowhereBuildPoolSize := pt.QueryNodeCfg.KnowhereBuildPoolWorkers()
 	mlog.Info(ctx, "set up knowhere build pool size", mlog.Uint32("pool_size", knowhereBuildPoolSize))
 	cKnowhereBuildPoolSize := C.uint32_t(knowhereBuildPoolSize)
 	C.SegcoreSetKnowhereBuildThreadPoolNum(cKnowhereBuildPoolSize)
+
+	cGrowingBuildPoolRatio := C.float(pt.QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat())
+	C.SegcoreSetGrowingIndexBuildPoolRatio(cGrowingBuildPoolRatio)
 
 	cExprBatchSize := C.int64_t(paramtable.Get().QueryNodeCfg.ExprEvalBatchSize.GetAsInt64())
 	C.SetDefaultExprEvalBatchSize(cExprBatchSize)
@@ -169,12 +182,21 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	cEnableConfigParamTypeCheck := C.bool(paramtable.Get().CommonCfg.EnableConfigParamTypeCheck.GetAsBool())
 	C.SetDefaultConfigParamTypeCheck(cEnableConfigParamTypeCheck)
 
-	cExprResCacheEnabled := C.bool(paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool())
-	C.SetExprResCacheEnable(cExprResCacheEnabled)
-
 	if paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool() {
+		// SetExprResCacheConfig enables the cache after successful setup.
 		UpdateExprResCacheConfig()
+	} else {
+		UpdateExprResCacheEnable(false)
 	}
+	if err := registerExprCacheFlightConfig(ctx, paramtable.Get(), applyExprCacheFlightConfig); err != nil {
+		return err
+	}
+
+	useSequenceQueue := paramtable.Get().QueryNodeCfg.LoadSequenceQueueEnabled.GetAsBool()
+	C.SetLoadSequenceQueueEnabled(C.bool(useSequenceQueue))
+	registerQueryNodeLoadSchedulingWeights(paramtable.Get(), updateLoadSchedulingWeights)
+	mlog.Info(ctx, "Load CPU queue configured (restart required)",
+		mlog.Bool("useSequenceQueue", useSequenceQueue))
 
 	cLoadFieldDataCellTargetSizeBytes := C.int64_t(paramtable.Get().QueryNodeCfg.LoadFieldDataCellTargetSizeBytes.GetAsInt64())
 	C.SetLoadFieldDataCellTargetSizeBytes(cLoadFieldDataCellTargetSizeBytes)
@@ -211,7 +233,14 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
-	err = InitDiskFileWriterConfig(paramtable.Get())
+	factorKey := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeFactor.Key
+	if pt.GetWithDefault("common.diskWriteNumThreads", "") != "" &&
+		pt.GetWithDefault(factorKey, "") == "" {
+		mlog.Warn(ctx, "common.diskWriteNumThreads is ignored, set the local file I/O factor to preserve the previous limit or use 0 to disable the pool",
+			mlog.String("replacementKey", factorKey),
+			mlog.Int("requestedWorkers", pt.QueryNodeCfg.LocalFileIOWorkers()))
+	}
+	err = InitDiskFileWriterConfig(ctx, pt)
 	if err != nil {
 		return err
 	}
@@ -222,6 +251,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
+	InitTraceConfig(paramtable.Get())
 	err = InitStorageV2FileSystem(paramtable.Get())
 	if err != nil {
 		return err
@@ -252,12 +282,6 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 		return err
 	}
 
-	err = InitScanPinPolicy(paramtable.Get())
-	if err != nil {
-		return err
-	}
-
-	InitTraceConfig(paramtable.Get())
 	C.InitExecExpressionFunctionFactory()
 
 	// init paramtable change callback for core related config
@@ -278,15 +302,35 @@ func SyncPreferFieldDataWhenIndexHasRawData(ctx context.Context, params *paramta
 	}
 }
 
-// SyncEnableGrowingSourceFlush pushes the effective growing-source flush switch
-// into segcore so growing segments only retain raw chunks when the Go flush path
-// may later persist them through StorageV3 FlushGrowingSegmentData.
-func SyncEnableGrowingSourceFlush(ctx context.Context, params *paramtable.ComponentParam) {
-	storageV3Enabled := params.CommonCfg.UseLoonFFI.GetAsBool()
-	v := storageV3Enabled && params.CommonCfg.EnableGrowingSourceFlush.GetAsBool()
-	C.SegcoreSetStorageV3Enabled(C.bool(storageV3Enabled))
-	C.SegcoreSetEnableGrowingSourceFlush(C.bool(v))
-	if v {
-		mlog.Info(ctx, "enableGrowingSourceFlush=true: growing segments retain raw field chunks for StorageV3 growing-source flush")
-	}
+// SyncAsyncGrowingIndexBuild pushes the async growing-index first-build switch
+// into segcore and registers hot-update watchers. Each growing segment captures
+// the settings at construction, including for fields staged during schema reopen.
+func SyncAsyncGrowingIndexBuild(ctx context.Context, params *paramtable.ComponentParam) {
+	registerConfigWatcherWithCatchUp(func(syncConfig func()) {
+		params.Watch(params.QueryNodeCfg.InterimIndexAsyncBuild.Key,
+			config.NewHandler("qn.segcore.asyncGrowingBuild", func(evt *config.Event) {
+				syncConfig()
+				mlog.Info(ctx, "asyncGrowingBuild updated, affects growing segments created afterwards",
+					mlog.Bool("value", params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()))
+			}))
+		params.Watch(params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key,
+			config.NewHandler("qn.segcore.asyncGrowingFinalizeBudgetMs", func(evt *config.Event) {
+				syncConfig()
+				mlog.Info(ctx, "asyncGrowingFinalizeBudgetMs updated, affects growing segments created afterwards",
+					mlog.Int64("value", params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()))
+			}))
+		params.Watch(params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key,
+			config.NewHandler("qn.segcore.asyncGrowingCatchupDeadlineMs", func(evt *config.Event) {
+				syncConfig()
+				mlog.Info(ctx, "asyncGrowingCatchupDeadlineMs updated, affects growing segments created afterwards",
+					mlog.Int64("value", params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()))
+			}))
+	}, func() {
+		C.SegcoreSetEnableAsyncGrowingIndexBuild(
+			C.bool(params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()))
+		C.SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(
+			C.int64_t(params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()))
+		C.SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(
+			C.int64_t(params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()))
+	})
 }

@@ -390,29 +390,28 @@ func (s *ForceMergeCompactionPolicySuite) TestTriggerOneCollection_AlignsTargetS
 	policy := NewForceMergeCompactionPolicy(mt, dm.IndexMeta, s.mockAlloc, s.mockHandler)
 	policy.SetTopologyQuerier(s.mockQuerier)
 
-	newSegment := func(id int64, level datapb.SegmentLevel, sorted bool, sortedByNamespace bool, compacting bool) *meta.SegmentInfo {
+	newSegment := func(id int64, level datapb.SegmentLevel, sorted bool, compacting bool) *meta.SegmentInfo {
 		return &meta.SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{
-				ID:                  id,
-				CollectionID:        collectionID,
-				PartitionID:         s.testLabel.PartitionID,
-				InsertChannel:       s.testLabel.Channel,
-				State:               commonpb.SegmentState_Flushed,
-				Level:               level,
-				IsSorted:            sorted,
-				IsSortedByNamespace: sortedByNamespace,
-				Binlogs:             GenTestBinlogs(1, 10*meta.MB),
+				ID:            id,
+				CollectionID:  collectionID,
+				PartitionID:   s.testLabel.PartitionID,
+				InsertChannel: s.testLabel.Channel,
+				State:         commonpb.SegmentState_Flushed,
+				Level:         level,
+				IsSorted:      sorted,
+				Binlogs:       GenTestBinlogs(1, 10*meta.MB),
 			},
 			IsCompacting: compacting,
 		}
 	}
 
 	for _, segment := range []*meta.SegmentInfo{
-		newSegment(10, datapb.SegmentLevel_L1, true, false, false),
-		newSegment(11, datapb.SegmentLevel_L1, false, true, false),
-		newSegment(12, datapb.SegmentLevel_L1, false, false, false),
-		newSegment(13, datapb.SegmentLevel_L2, true, false, false),
-		newSegment(14, datapb.SegmentLevel_L1, true, false, true),
+		newSegment(10, datapb.SegmentLevel_L1, true, false),
+		newSegment(11, datapb.SegmentLevel_L1, true, false),
+		newSegment(12, datapb.SegmentLevel_L1, false, false),
+		newSegment(13, datapb.SegmentLevel_L2, true, false),
+		newSegment(14, datapb.SegmentLevel_L1, true, true),
 	} {
 		mt.Segments.SetSegment(segment.GetID(), segment)
 	}

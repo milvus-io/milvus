@@ -58,7 +58,7 @@ func NewPyUDFExpr(resourceName string, udfParams *schemapb.FunctionParamObject, 
 	// Keep construction independent of runtime configuration and connections so
 	// callers can validate IsRunnable before checking enabled or creating a client.
 	return &PyUDFExpr{
-		BaseExpr:     *NewBaseExpr(PyUDFFuncName, []string{types.StageL2Rerank}),
+		BaseExpr:     *NewBaseExpr(PyUDFFuncName, []string{types.StageL2Rerank, types.StagePostProcess}),
 		resourceName: resourceName,
 		udfParams:    udfParams,
 		client:       client,
@@ -238,5 +238,5 @@ func releasePyUDFOutputs(outputs []*arrow.Chunked) {
 }
 
 func init() {
-	types.MustRegisterFunction(PyUDFFuncName, NewPyUDFExprFromParams)
+	types.MustRegisterFunction(PyUDFFuncName, types.FunctionDefinition{Factory: NewPyUDFExprFromParams})
 }

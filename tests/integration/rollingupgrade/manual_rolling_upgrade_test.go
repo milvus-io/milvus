@@ -30,16 +30,16 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
-	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
@@ -175,17 +175,25 @@ func (s *ManualRollingUpgradeSuite) TestTransfer() {
 	s.Require().NotEmpty(expectedSegments)
 	s.Empty(distribution.GetChannelNames(), "QN no longer hosts channel delegators")
 
-	// Read persisted ASSIGNED state, not the old QN channel distribution. A
-	// successful TransferChannel must have completed this barrier on return.
-	catalog := streamingcatalog.NewCataLog(etcdkv.NewEtcdKV(c.EtcdCli, path.Join(c.RootPath(), "meta")))
-	before, err := catalog.ListPChannel(ctx)
+	// TransferChannel waits for the target writer's session advertisement.
+	session := sessionutil.NewSessionWithEtcd(ctx, path.Join(c.RootPath(), "meta"), c.EtcdCli)
+	writers := func() (discoverer.WALWriters, error) {
+		nodes, _, err := session.GetSessions(ctx, typeutil.StreamingNodeRole)
+		if err != nil {
+			return nil, err
+		}
+		result := make(discoverer.WALWriters)
+		for _, node := range nodes {
+			result.Observe(&node.SessionRaw)
+		}
+		return result, nil
+	}
+	before, err := writers()
 	s.Require().NoError(err)
 	s.Require().NotEmpty(before)
-	terms := make(map[string]int64, len(before))
-	for _, channel := range before {
-		s.Require().Equal(streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED, channel.GetState())
-		s.Require().Equal(sn1.GetNodeID(), channel.GetNode().GetServerId())
-		terms[channel.GetChannel().GetName()] = channel.GetChannel().GetTerm()
+	for _, writer := range before {
+		s.Require().NotNil(writer.Session)
+		s.Require().Equal(sn1.GetNodeID(), writer.Session.ServerID)
 	}
 
 	qn2, sn2 := c.AddQueryNode(), c.AddStreamingNode()
@@ -203,15 +211,15 @@ func (s *ManualRollingUpgradeSuite) TestTransfer() {
 		SourceNodeID: sn1.GetNodeID(), TargetNodeID: sn2.GetNodeID(), TransferAll: true,
 	})
 	s.Require().NoError(merr.CheckRPCCall(status, err))
-	after, err := catalog.ListPChannel(ctx)
+	after, err := writers()
 	s.Require().NoError(err)
 	s.Require().Len(after, len(before))
-	for _, channel := range after {
-		previousTerm, exists := terms[channel.GetChannel().GetName()]
+	for name, writer := range after {
+		previous, exists := before[name]
 		s.Require().True(exists, "migration must preserve the PChannel set")
-		s.Equal(streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED, channel.GetState())
-		s.Equal(sn2.GetNodeID(), channel.GetNode().GetServerId())
-		s.Greater(channel.GetChannel().GetTerm(), previousTerm)
+		s.Require().NotNil(writer.Session)
+		s.Equal(sn2.GetNodeID(), writer.Session.ServerID)
+		s.Greater(writer.Ad.GetWriterTerm(), previous.Ad.GetWriterTerm())
 	}
 
 	status, err = c.MixCoordClient.TransferSegment(ctx, &querypb.TransferSegmentRequest{
@@ -269,16 +277,16 @@ func (s *ManualRollingUpgradeSuite) TestTransfer() {
 	})
 	defer restoreWAL()
 	s.Require().Eventually(func() bool {
-		channels, err := catalog.ListPChannel(ctx)
+		channels, err := writers()
 		if err != nil || len(channels) != len(before) {
 			return false
 		}
 		owners := make(map[int64]int)
-		for _, channel := range channels {
-			if _, ok := terms[channel.GetChannel().GetName()]; !ok || channel.GetState() != streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED {
+		for name, writer := range channels {
+			if _, ok := before[name]; !ok || writer.Session == nil {
 				return false
 			}
-			owners[channel.GetNode().GetServerId()]++
+			owners[writer.Session.ServerID]++
 		}
 		return len(owners) == 2 && owners[sn1.GetNodeID()] > 0 && owners[sn2.GetNodeID()] > 0
 	}, 30*time.Second, 100*time.Millisecond)

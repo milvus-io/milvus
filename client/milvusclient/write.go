@@ -75,6 +75,9 @@ func (c *Client) Insert(ctx context.Context, option InsertOption, callOptions ..
 		}
 		req, err := option.InsertRequest(collection)
 		if err != nil {
+			if errors.Is(err, errWriteConditionUnsupportedForDML) || errors.Is(err, errMixedRowAndColumnOptions) {
+				return collection.UpdateTimestamp, err
+			}
 			// return schema mismatch err to retry with newer schema
 			return collection.UpdateTimestamp, merr.WrapErrCollectionSchemaMisMatch(err)
 		}
@@ -137,6 +140,9 @@ func (c *Client) Delete(ctx context.Context, option DeleteOption, callOptions ..
 type UpsertResult struct {
 	UpsertCount int64
 	IDs         column.Column
+	// For conditional upserts, SuccIndex[i] is the zero-based input row index
+	// for IDs[i]. Skipped rows are omitted. For ordinary upserts it is nil.
+	SuccIndex []uint32
 }
 
 func (c *Client) Upsert(ctx context.Context, option UpsertOption, callOptions ...grpc.CallOption) (UpsertResult, error) {
@@ -151,10 +157,11 @@ func (c *Client) Upsert(ctx context.Context, option UpsertOption, callOptions ..
 		}
 		req, err := option.UpsertRequest(collection)
 		if err != nil {
-			// Only the idempotency-key-on-Upsert rejection short-circuits: it is
-			// a caller mistake no schema refresh can fix. Every other parameter
-			// error falls through to the schema-mismatch retry.
-			if errors.Is(err, errIdempotencyKeyUnsupportedForDML) {
+			// Caller-side option mistakes that no schema refresh can fix
+			// short-circuit with their original ErrParameterInvalid code.
+			if errors.Is(err, errIdempotencyKeyUnsupportedForDML) ||
+				errors.Is(err, errStructSubFieldReplaceUnsupported) ||
+				errors.Is(err, errMixedRowAndColumnOptions) {
 				return collection.UpdateTimestamp, err
 			}
 			// return schema mismatch err to retry with newer schema
@@ -168,6 +175,9 @@ func (c *Client) Upsert(ctx context.Context, option UpsertOption, callOptions ..
 			}
 			c.collCache.UpdateWriteTs(newCollectionCacheKey(db, collectionName), resp.GetTimestamp())
 			result.UpsertCount = resp.GetUpsertCnt()
+			if req.GetWriteCondition() != nil {
+				result.SuccIndex = resp.GetSuccIndex()
+			}
 			result.IDs, err = column.IDColumns(collection.Schema, resp.GetIDs(), 0, -1)
 			if err != nil {
 				return err

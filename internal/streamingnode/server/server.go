@@ -6,11 +6,12 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/registry"
+	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/queryplan"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/service"
-	snviewquery "github.com/milvus-io/milvus/internal/streamingnode/server/viewquery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
@@ -18,6 +19,10 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain/expr"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -29,6 +34,7 @@ import (
 
 // Server is the streamingnode server.
 type Server struct {
+	topologyCatalog *streamingcoord.ReplicaTopologyCatalog
 	// session of current server.
 	session    *sessionutil.Session
 	grpcServer *grpc.Server
@@ -38,7 +44,12 @@ type Server struct {
 	managerService service.ManagerService
 
 	// basic component instances.
-	walManager walmanager.Manager
+	walManager     walmanager.Manager
+	replicaControl *walmanager.ReplicaControl
+	sqScheduler    *sqscheduler.SQScheduler
+
+	// pkindexManager is nil when the primary key index is off.
+	pkindexManager *snpkindex.Manager
 }
 
 // Init initializes the streamingnode server.
@@ -65,11 +76,24 @@ func (s *Server) init() {
 	mlog.Info(context.TODO(), "streamingnode server initialized")
 }
 
+// WaitForWALMigration lets Coord finish moving every local replica before shutdown.
+func (s *Server) WaitForWALMigration(ctx context.Context) error {
+	return s.replicaControl.WaitForMigration(ctx)
+}
+
 // Stop stops the streamingnode server.
 func (s *Server) Stop() {
 	mlog.Info(context.TODO(), "stopping streamingnode server...")
+	if s.sqScheduler != nil {
+		s.sqScheduler.Close()
+	}
 	mlog.Info(context.TODO(), "close wal manager...")
 	s.walManager.Close()
+	// Close the index manager and shared caches after every WAL has stopped.
+	if s.pkindexManager != nil {
+		mlog.Info(context.TODO(), "close primary key index...")
+		s.pkindexManager.Close()
+	}
 	expr.CloseXGBoostModels()
 	fileresource.CloseAnalyzerResourceManager()
 	mlog.Info(context.TODO(), "release streamingnode resources...")
@@ -79,19 +103,18 @@ func (s *Server) Stop() {
 
 // initBasicComponent initialize all underlying dependency for streamingnode.
 func (s *Server) initBasicComponent() {
-	var err error
-	s.walManager, err = walmanager.OpenManager()
+	manager, err := walmanager.OpenManager()
 	if err != nil {
 		panic(fmt.Sprintf("open wal manager failed, %+v", err))
 	}
+	s.walManager = manager
+	s.replicaControl = manager.EnableReplicaControl(s.session, s.topologyCatalog)
 	// Register the wal manager to the local registry.
 	registry.RegisterLocalWALManager(s.walManager)
 }
 
 // initService initializes the grpc service.
 func (s *Server) initService() {
-	writeBufferManager := resource.Resource().WriteBufferManager()
-	registry.RegisterLocalReleaseManualFlushPreparer(service.NewReleaseManualFlushPreparer(s.walManager, writeBufferManager))
 	s.handlerService = service.NewHandlerService(s.walManager)
 	s.managerService = service.NewManagerService(s.walManager)
 	s.registerGRPCService(s.grpcServer)
@@ -101,10 +124,9 @@ func (s *Server) initService() {
 func (s *Server) registerGRPCService(grpcServer *grpc.Server) {
 	streamingpb.RegisterStreamingNodeHandlerServiceServer(grpcServer, s.handlerService)
 	streamingpb.RegisterStreamingNodeManagerServiceServer(grpcServer, s.managerService)
+	streamingpb.RegisterStreamingNodeWALReplicaServiceServer(grpcServer, service.NewWALReplicaService(s.walManager, s.replicaControl))
 	viewpb.RegisterViewSyncServiceServer(grpcServer, snview.NewPChannelViewSyncServer(s.walManager))
-	viewpb.RegisterViewQueryServiceServer(grpcServer, snview.NewPChannelViewQueryServer(
-		s.walManager,
-		snviewquery.NewScheduler(snviewquery.NewDirectSegmentTaskExecutor(paramtable.GetNodeID())),
-	))
+	s.sqScheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSQScheduler)
+	viewpb.RegisterViewQueryServiceServer(grpcServer, viewquery.NewFramework(snview.NewPChannelSegmentProvider(s.walManager), optimizer.NewNoopLocalOptimizer(), s.sqScheduler))
 	viewpb.RegisterQueryPlanServiceServer(grpcServer, queryplan.NewServer(s.walManager))
 }

@@ -61,9 +61,11 @@ func installRetainingManager(t *testing.T, storage *recoveryStorageImpl, retaine
 		_ *vchannel.PChannelRecoveryManager,
 		_ context.Context,
 		retainedMessage message.RetainedImmutableMessage,
-	) {
+	) error {
 		retained.message = retainedMessage.Message()
 		retained.handle = retainedMessage.Clone()
+
+		return nil
 	}).Build()
 	t.Cleanup(func() { mock.UnPatch() })
 }
@@ -78,7 +80,7 @@ func TestDataScannerReleasesOwnerAfterAllModulesObserve(t *testing.T) {
 	storage := newRecoveryStorage(
 		types.PChannelInfo{Name: "test-pchannel"},
 		checkpoint,
-		WithNodeScheduler(scheduler),
+		WithNodeScheduler(scheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	t.Cleanup(storage.metrics.Close)
 	module := &retainingRecoveryModule{}
@@ -108,41 +110,31 @@ func TestBroadcastDataMessageCompletesAfterConsumersAndCoordinatorAck(t *testing
 	t.Cleanup(storage.metrics.Close)
 	module := &retainingRecoveryModule{}
 	installRetainingManager(t, storage, module)
-	scheduler := &recordingAckTaskScheduler{}
-	storage.broadcastAck = newBroadcastAckModule(moduleapi.Runtime{Scheduler: scheduler})
-	attempts := 0
-	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
-		attempts++
-		if attempts == 1 {
-			return errors.New("coordinator unavailable")
+	t.Cleanup(storage.broadcastAck.Close)
+	events := make(chan uint64, 1)
+	release := make(chan struct{})
+	storage.broadcastAck.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+		events <- msg.TimeTick()
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		return nil
 	}
 	msg := newBroadcastAckMessage(t, message.NewCreateCollectionMessageBuilderV1().
 		WithBroadcast([]string{"test-vchannel"}).
 		WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1}).
 		WithBody(&msgpb.CreateCollectionRequest{}))
-
 	storage.observeMessage(context.Background(), msg)
-
 	require.NotNil(t, module.handle)
-	require.Empty(t, scheduler.snapshot())
+	require.Empty(t, events)
 	assert.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
-	assert.Zero(t, attempts)
-
 	module.handle.Release()
+	require.Equal(t, msg.TimeTick(), awaitAckEvent(t, events))
 	assert.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
-	first := scheduler.waitTask(t)
-	require.ErrorIs(t, first.Execute(context.Background()), nodescheduler.ErrDelay)
-	assert.Equal(t, 1, attempts)
-	assert.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
-
-	require.Len(t, scheduler.snapshot(), 1)
-	require.NoError(t, first.Execute(context.Background()))
-	assert.Equal(t, 2, attempts)
-	completed := storage.ackTracker.CompletedPoint()
-	assert.True(t, msg.LastConfirmedMessageID().EQ(completed.MessageID))
-	assert.Equal(t, msg.TimeTick(), completed.TimeTick)
+	close(release)
+	require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == msg.TimeTick() }, time.Second, time.Millisecond)
 }
 
 func TestReplayDoesNotRegressCheckpoint(t *testing.T) {
@@ -166,7 +158,7 @@ func TestPersistRetryKeepsFrozenCheckpointAndSchedulesAckFollowUp(t *testing.T) 
 	storage := newRecoveryStorage(
 		types.PChannelInfo{Name: "test-pchannel"},
 		checkpoint,
-		WithNodeScheduler(scheduler),
+		WithNodeScheduler(scheduler), WithWriterCatalog(testRecoveryWriter{}),
 	)
 	t.Cleanup(storage.metrics.Close)
 	storage.SetLogger(mlog.With())
@@ -294,8 +286,7 @@ func TestBuildRecoverySnapshotBatchesModuleMutations(t *testing.T) {
 	assert.Contains(t, snapshot.RemovedVChannels, "v3")
 	assert.Contains(t, snapshot.SegmentAssignments, int64(1))
 	assert.Equal(t, []int64{2}, snapshot.RemovedSegmentIDs)
-	assert.Equal(t, checkpoint.TimeTick, snapshot.ConsumeCheckpoint.GetTimeTick())
-	assert.Equal(t, checkpoint.Term, snapshot.ConsumeCheckpoint.GetTerm())
+	assert.Nil(t, snapshot.ConsumeCheckpoint)
 }
 
 func TestPersistDirtySnapshotRejectsInvalidPayloadBeforeSave(t *testing.T) {
@@ -336,14 +327,15 @@ func TestPersistDirtySnapshotRejectsInvalidPayloadBeforeSave(t *testing.T) {
 }
 
 func TestRetryOperationWithBackoffStopsOnNonRetryableError(t *testing.T) {
-	attempts := 0
-	expected := merr.WrapErrServiceInternalMsg("invalid recovery snapshot")
-	err := retryOperationWithBackoff(context.Background(), mlog.With(), func(context.Context) error {
-		attempts++
-		return expected
-	})
-	require.ErrorIs(t, err, expected)
-	assert.Equal(t, 1, attempts)
+	for _, expected := range []error{merr.WrapErrServiceInternalMsg("invalid recovery snapshot"), metastore.ErrRecoveryWriterFenced} {
+		attempts := 0
+		err := retryOperationWithBackoff(t.Context(), mlog.With(), func(context.Context) error {
+			attempts++
+			return expected
+		})
+		require.ErrorIs(t, err, expected)
+		assert.Equal(t, 1, attempts)
+	}
 }
 
 func newOrderedDirtySnapshot(
@@ -459,12 +451,14 @@ func TestSummaryCoveragePrecedesVChannelObservation(t *testing.T) {
 	t.Cleanup(storage.metrics.Close)
 	storage.summaryManager = walsummary.NewManager(walsummary.ManagerConfig{})
 	observed := false
-	patch := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, ctx context.Context, retained message.RetainedImmutableMessage) {
+	patch := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, ctx context.Context, retained message.RetainedImmutableMessage) error {
 		batch, err := storage.summaryManager.ReadTransform(ctx, "v1", 0, retained.Message().TimeTick(), walsummary.ReadLimits{MaxRows: 1})
 		require.NoError(t, err)
 		require.Equal(t, retained.Message().TimeTick(), batch.CoveredThrough, "a VChannel task must already see complete Summary coverage")
 		require.Len(t, batch.Entries, 1)
 		observed = true
+
+		return nil
 	}).Build()
 	defer patch.UnPatch()
 	storage.observeMessage(context.Background(), newRecoveryTestDeleteMessage(t, "v1", 20))
@@ -538,8 +532,8 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 			require.NoError(t, err)
 			storage.vchannelManager = manager
 			storage.summaryManager = summary
-			acked := false
-			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { acked = true; return nil }
+			acked := make(chan struct{})
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { close(acked); return nil }
 			raw := newBroadcastAckMessageWith(t, message.NewManualFlushMessageBuilderV2().WithBroadcast([]string{"v1"}).
 				WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}), 1, 20)
 			storage.observeMessage(ctx, raw)
@@ -549,21 +543,23 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 			require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
 			if closeBeforeOutput {
 				storage.closeRecoveryResources()
-				require.False(t, acked)
+				select {
+				case <-acked:
+					t.Fatal("unfinished L0 work was acknowledged")
+				default:
+				}
 				require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
 				require.False(t, storage.broadcastAck.ackTasks[0].exclusive.Load(), "close cannot release the pending L0 handle as success")
 				return
 			}
 			require.NoError(t, l0Task.Execute(ctx))
-			require.False(t, acked)
-			require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick, "Coordinator Ack is still required")
 			select {
-			case ackTask := <-tasks:
-				require.NoError(t, ackTask.Execute(ctx))
+			case <-acked:
 			case <-time.After(time.Second):
 				t.Fatal("L0 completion did not wake BroadcastAck")
 			}
-			require.True(t, acked)
+			require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == 20 }, time.Second, time.Millisecond)
+
 			require.Equal(t, uint64(20), storage.ackTracker.CompletedPoint().TimeTick)
 		})
 	}
@@ -591,15 +587,15 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	require.NoError(t, err)
 	storage.vchannelManager = manager
 	storage.summaryManager = summary
-	acked := false
+	acked := make(chan struct{})
 	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
-		acked = true
+		close(acked)
 		return nil
 	}
 	raw := newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().
 		WithClusterLevelBroadcast(message.ClusterChannels{
 			Channels: []string{storage.channel.Name}, ControlChannel: funcutil.GetControlChannel(storage.channel.Name),
-		}, message.OptBuildBroadcastAckSyncUp()).
+		}, message.OptBuildBroadcastAckMode(message.BroadcastAckModeSyncUp)).
 		WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}), 1, 20)
 	storage.observeMessage(ctx, raw)
 	require.Len(t, tasks, 2, "the control-channel copy must flush every VChannel on its PChannel")
@@ -607,15 +603,19 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	require.NoError(t, first.Execute(ctx))
 	require.False(t, storage.broadcastAck.ackTasks[0].exclusive.Load(), "one unfinished VChannel must block Ack")
 	require.Empty(t, tasks)
-	require.False(t, acked)
+	select {
+	case <-acked:
+		t.Fatal("unfinished L0 work was acknowledged")
+	default:
+	}
 	require.NoError(t, second.Execute(ctx))
 	select {
-	case ackTask := <-tasks:
-		require.NoError(t, ackTask.Execute(ctx))
+	case <-acked:
 	case <-time.After(time.Second):
 		t.Fatal("all VChannel completions did not wake BroadcastAck")
 	}
-	require.True(t, acked)
+	require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == 20 }, time.Second, time.Millisecond)
+
 	require.Equal(t, uint64(10), storage.GetCheckpoint(ctx).TimeTick, "Ack must not wait for global checkpoint publication")
 	batch := storage.consumeDirtySnapshot()
 	require.NotNil(t, batch)
@@ -677,11 +677,8 @@ func TestDeletePinsGlobalCheckpointEvenAfterSummaryPersistence(t *testing.T) {
 }
 
 func TestPersistenceFailureNotifiesWALOwner(t *testing.T) {
-	for _, canceled := range []bool{false, true} {
-		name := "terminal_error"
-		if canceled {
-			name = "close"
-		}
+	for _, name := range []string{"terminal_error", "close", "writer_fenced"} {
+		canceled := name == "close"
 		t.Run(name, func(t *testing.T) {
 			checkpoint := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10}
 			storage := newTestRecoveryStorage(t, checkpoint)
@@ -693,7 +690,10 @@ func TestPersistenceFailureNotifiesWALOwner(t *testing.T) {
 			next.TimeTick = 20
 			snapshot := &dirtyPersistSnapshot{Checkpoint: next, CheckpointDirty: true}
 			storage.pendingPersistSnapshot = snapshot
-			failure := merr.WrapErrServiceInternalMsg("publisher lost ownership")
+			failure := merr.WrapErrServiceInternalMsg("invalid snapshot")
+			if name == "writer_fenced" {
+				failure = metastore.ErrRecoveryWriterFenced
+			}
 			patch := mockey.Mock((*recoveryStorageImpl).saveRecoverySnapshot).To(func(_ *recoveryStorageImpl, ctx context.Context, _ *metastore.WALRecoverySnapshot) error {
 				if canceled {
 					storage.backgroundTaskNotifier.Cancel()
@@ -711,8 +711,8 @@ func TestPersistenceFailureNotifiesWALOwner(t *testing.T) {
 				storage.backgroundTaskNotifier.Cancel()
 				t.Fatal("persistence did not stop")
 			}
-			if canceled {
-				require.Empty(t, reported, "normal close must not report a fatal error")
+			if canceled || name == "writer_fenced" {
+				require.Empty(t, reported)
 			} else {
 				require.Len(t, reported, 1)
 				require.ErrorIs(t, <-reported, failure)
@@ -741,7 +741,9 @@ func TestSummaryFailureNotifiesWALOwner(t *testing.T) {
 			t.Cleanup(recovery.backgroundTaskNotifier.Cancel)
 			reported := make(chan error, 1)
 			WithRecoveryFatalHandler(func(err error) { reported <- err })(recovery)
-			recovery.summaryManager = recovery.newSummaryManager(moduleapi.Runtime{Scheduler: immediateTaskScheduler{}})
+			var err error
+			recovery.summaryManager, err = recovery.newSummaryManager(moduleapi.Runtime{Scheduler: immediateTaskScheduler{}})
+			require.NoError(t, err)
 			recovery.summaryManager.InitLastAcked(10)
 			patch := mockey.Mock((*storage.LocalChunkManager).Write).Return(walsummary.ErrStoreCorrupted).Build()
 			defer patch.UnPatch()
@@ -760,4 +762,48 @@ func TestSummaryFailureNotifiesWALOwner(t *testing.T) {
 			require.Equal(t, uint64(10), recovery.GetCheckpoint(ctx).TimeTick)
 		})
 	}
+}
+
+func TestObservedBroadcastBarrierScopes(t *testing.T) {
+	for _, tc := range []struct {
+		name, channel                    string
+		global, blocksFirst, blocksOther bool
+	}{
+		{"shard", "p_1v0", false, true, false},
+		{"control", funcutil.GetControlChannel("p"), false, false, false},
+		{"physical", funcutil.GetControlChannel("p"), true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
+			t.Cleanup(storage.metrics.Close)
+			t.Cleanup(storage.broadcastAck.Close)
+			module := &retainingRecoveryModule{}
+			installRetainingManager(t, storage, module)
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { return nil }
+			var msg message.ImmutableMessage
+			if tc.global {
+				msg = newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().
+					WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
+					WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p"}, ControlChannel: tc.channel}, message.OptBuildBroadcastAckBarrier()), 1, 20)
+			} else {
+				msg = ackLaneMessage(t, tc.channel, 20, message.OptBuildBroadcastAckBarrier())
+			}
+			require.NoError(t, storage.observeMessage(t.Context(), msg))
+			b := storage.flushBarrier
+			require.True(t, b.Allows("p_1v0", 20))
+			require.Equal(t, !tc.blocksFirst, b.Allows("p_1v0", 21))
+			require.Equal(t, !tc.blocksOther, b.Allows("p_2v0", 21))
+			module.handle.Release()
+			require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == 20 }, time.Second, time.Millisecond)
+			require.True(t, b.Allows("p_1v0", 21))
+			require.True(t, b.Allows("p_2v0", 21))
+		})
+	}
+}
+
+func TestReplicaObservationIncludesIdleConfirmations(t *testing.T) {
+	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
+	t.Cleanup(storage.metrics.Close)
+	require.NoError(t, storage.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 20, 2)))
+	require.EqualValues(t, 20, storage.vchannelManager.ObservedTimeTick())
 }

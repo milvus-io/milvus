@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -18,10 +19,13 @@ import (
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -55,6 +59,7 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	}
 	selection := &viewpb.SegmentSelection{SegmentIds: []int64{100}, Mode: viewpb.SegmentSelection_Exclude}
 	subSelections := []*viewpb.SegmentSelection{{SegmentIds: []int64{101}, Mode: viewpb.SegmentSelection_Include}, {Mode: viewpb.SegmentSelection_All}}
+	planClient.source = &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "by-dev-rootcoord-dml_0", WALReplicaID: 9}}
 	planClient.executionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}
 	planClient.plan.WorkNodes[0].SegmentSelection = selection
 	planClient.plan.WorkNodes[0].SubSelections = subSelections
@@ -82,12 +87,13 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	require.Equal(t, subSelections, queryService.searchReq.GetSubSelections())
 	require.Equal(t, planClient.plan.WorkNodes, shardPlan.Selections)
 	require.True(t, proto.Equal(planClient.executionSummary, shardPlan.ExecutionSummary))
+	require.Equal(t, planClient.source, shardPlan.walReplica)
 	require.True(t, proto.Equal(mvcc, shardPlan.Mvcc))
 	require.True(t, proto.Equal(mvcc, queryService.searchReq.GetMvcc()))
 	require.Equal(t, mvcc.GetTransformingTimetick(), queryService.searchReq.GetLegacyReq().GetMvccTimestamp())
 }
 
-func TestSessionSearchOnPrimaryLetsSNGenerateQueryPlanMVCC(t *testing.T) {
+func TestSessionSearchPreservesGuaranteeForShardPlanning(t *testing.T) {
 	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	planClient := &fakeQueryPlanClient{
@@ -117,7 +123,8 @@ func TestSessionSearchOnPrimaryLetsSNGenerateQueryPlanMVCC(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	require.Equal(t, commonpb.ConsistencyLevel_Strong, planClient.planReq.GetConsistencyLevel())
+	require.Equal(t, commonpb.ConsistencyLevel_Session, planClient.planReq.GetConsistencyLevel())
+	require.EqualValues(t, 999, planClient.planReq.GetLegacySearchRequest().GetGuaranteeTimestamp())
 	require.Nil(t, planClient.planReq.GetQueryPlanMvcc())
 	require.Equal(t, 0, planClient.mvccReqCount)
 }
@@ -160,6 +167,16 @@ func TestStrongSearchAlwaysTargetsPrimary(t *testing.T) {
 	require.Equal(t, 0, planClient.mvccReqCount)
 }
 
+func TestShardStreamsRejectCanceledContextBeforePlanning(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client := newShardViewQueryClient(1, nil, nil)
+	_, _, err := client.SearchStreams(ctx, &ShardSearchRequest{Req: &internalpb.SearchRequest{}}, 1024)
+	require.ErrorIs(t, err, context.Canceled)
+	_, _, err = client.QueryStream(ctx, &ShardQueryRequest{Req: &internalpb.RetrieveRequest{}}, 1024)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
@@ -167,10 +184,10 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	rightNode := qviews.NewQueryNode(12)
 	request := newTestSearchRequest(3)
 	request.PlaceholderGroup = []byte("vectors")
-	request.SerializedExprPlan = []byte("filter plan")
+	request.SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 3})
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
 	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
-	planResponse := &viewpb.GetQueryPlanResponse{Plan: plan}
+	planResponse := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}
 	qviews.OmitUnchangedQueryPayloads(planResponse, &viewpb.GetQueryPlanRequest{
 		Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: request},
 	})
@@ -184,8 +201,10 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 		{chunk: newTestSearchChunk(3, []int64{1}, []float32{0.85})},
 		{chunk: newTestSearchChunk(3, []int64{3}, []float32{0.7})},
 	}}
+	source := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{WALReplicaID: 7}}
 	queryService := &fakeViewQueryServiceClient{
-		searchOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+		searchOnViewStream: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+			assert.Same(t, source, contextutil.QueryWALReplica(ctx))
 			switch node.Key() {
 			case leftNode.Key():
 				return leftStream, nil
@@ -196,12 +215,14 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 			}
 		},
 	}
-	planClient := &fakeQueryPlanClient{plan: plan, clientOptimizeInfo: planResponse.ClientOptimizeInfo}
+	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Primary.ClientOptimizeInfo}
 	client := newShardViewQueryClient(1, planClient, queryService)
 
+	request.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
+	request.GuaranteeTimestamp = 123
 	streams, shardPlan, err := client.SearchStreams(context.Background(), &ShardSearchRequest{
 		VChannel: shardID.VChannel,
-		Req:      request, BarrierMVCC: 123,
+		Req:      request,
 	}, 20)
 
 	require.NoError(t, err)
@@ -245,7 +266,7 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 			{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: rightNode.ID}}},
 		},
 	}
-	planResponse := &viewpb.GetQueryPlanResponse{Plan: plan}
+	planResponse := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}
 	qviews.OmitUnchangedQueryPayloads(planResponse, &viewpb.GetQueryPlanRequest{
 		Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: request},
 	})
@@ -255,8 +276,10 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	rightChunk.FieldsData = append(rightChunk.FieldsData, shardTestField(1, 20, 20, 20))
 	leftStream := &fakeQueryStream{recv: []fakeQueryStreamRecv{{chunk: leftChunk}}}
 	rightStream := &fakeQueryStream{recv: []fakeQueryStreamRecv{{chunk: rightChunk}}}
+	source := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{WALReplicaID: 7}}
 	queryService := &fakeViewQueryServiceClient{
-		queryOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+		queryOnViewStream: func(ctx context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
+			assert.Same(t, source, contextutil.QueryWALReplica(ctx))
 			switch node.Key() {
 			case leftNode.Key():
 				return leftStream, nil
@@ -267,14 +290,16 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 			}
 		},
 	}
-	planClient := &fakeQueryPlanClient{plan: plan, clientOptimizeInfo: planResponse.ClientOptimizeInfo}
+	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Primary.ClientOptimizeInfo}
 	client := newShardViewQueryClient(1, planClient, queryService)
 
 	chunkBytes := 2 * (8 + 8 + 8) // Two rows with int64 PK, value and timestamp.
 
+	request.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
+	request.GuaranteeTimestamp = 123
 	stream, shardPlan, err := client.QueryStream(context.Background(), &ShardQueryRequest{
 		VChannel: shardID.VChannel,
-		Req:      request, BarrierMVCC: 123,
+		Req:      request,
 	}, chunkBytes)
 
 	require.NoError(t, err)
@@ -516,6 +541,7 @@ func TestShardSearchUsesBatchPathForUnsupportedSearch(t *testing.T) {
 }
 
 type fakeQueryPlanClient struct {
+	source *types.PChannelInfoAssigned
 	QueryPlanClient
 	clientOptimizeInfo    *viewpb.QueryPlanClientOptimizeInfo
 	executionSummary      *viewpb.ExecutionSummary
@@ -528,10 +554,11 @@ type fakeQueryPlanClient struct {
 	mvccReqCount          int
 }
 
-func (f *fakeQueryPlanClient) GetQueryPlan(_ context.Context, _ qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, _ qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	contextutil.RecordQueryWALReplica(ctx, f.source)
 	f.planReqCount++
 	f.planReq = proto.Clone(req).(*viewpb.GetQueryPlanRequest)
-	return &viewpb.GetQueryPlanResponse{Plan: f.plan, GrowingInlineResponse: f.growingInlineResponse, ExecutionSummary: f.executionSummary, ClientOptimizeInfo: f.clientOptimizeInfo}, nil
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: f.plan, GrowingInlineResponse: f.growingInlineResponse, ExecutionSummary: f.executionSummary, ClientOptimizeInfo: f.clientOptimizeInfo}}, nil
 }
 
 func (f *fakeQueryPlanClient) GetMVCCTimestamp(_ context.Context, shardID qviews.ShardID, req *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {

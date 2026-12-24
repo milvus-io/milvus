@@ -19,10 +19,13 @@ package storage
 import (
 	"context"
 	"io"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -89,12 +92,7 @@ func TestDeltalogReaderWriter(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Set deltalog format
-			originalFormat := paramtable.Get().DataNodeCfg.DeltalogFormat.GetValue()
-			paramtable.Get().Save(paramtable.Get().DataNodeCfg.DeltalogFormat.Key, tt.format)
-			defer paramtable.Get().Save(paramtable.Get().DataNodeCfg.DeltalogFormat.Key, originalFormat)
-
-			writer, finalizer, err := createDeltalogWriter(testCollectionID, testPartitionID, testSegmentID, tt.pkType, testBatchSize)
+			writer, finalizer, err := createDeltalogWriter(testCollectionID, testPartitionID, testSegmentID, tt.pkType, testBatchSize, tt.format)
 			if tt.wantErr {
 				assert.Error(t, err)
 				return
@@ -149,8 +147,64 @@ func TestDeltalogReaderWriter(t *testing.T) {
 	}
 }
 
+func TestJSONDeltalogSelectedRows(t *testing.T) {
+	// Span multiple Parquet pages and retain the decoded keys past Close.
+	key := func(i int) string {
+		return strconv.Itoa(i) + strings.Repeat("x", 1024)
+	}
+	src, finish, err := createDeltalogWriter(1, 2, 3, schemapb.DataType_VarChar, 256, "json")
+	require.NoError(t, err)
+	for i := range 2500 {
+		require.NoError(t, src.WriteValue(NewDeleteLog(NewVarCharPrimaryKey(key(i)), uint64(i+1))))
+	}
+	require.NoError(t, src.Close())
+	blob, err := finish()
+	require.NoError(t, err)
+	reader, err := newDeltalogOneFieldReader([]*Blob{blob})
+	require.NoError(t, err)
+
+	dst := newDeltalogStreamWriter(1, 2, 4)
+	writer, err := newDeltalogSerializeWriter(dst, 256)
+	require.NoError(t, err)
+	legacy := &LegacyDeltalogWriter{writer: writer, jsonWriter: dst, pkType: schemapb.DataType_VarChar}
+	require.NoError(t, writer.WriteValue(NewDeleteLog(NewVarCharPrimaryKey("first"), 1)))
+
+	input := &deleteLogToRecordReader{reader: reader, pkType: schemapb.DataType_VarChar}
+	err = VisitDeltalog(context.Background(), input, schemapb.DataType_VarChar, func(b *DeleteBatch) error {
+		var rows []int
+		for i, ts := range b.Tss {
+			if ts%2 == 1 {
+				rows = append(rows, i)
+			}
+		}
+		return b.WriteSelected(legacy, rows)
+	})
+	require.NoError(t, err)
+	require.NoError(t, input.Close())
+	require.NoError(t, writer.Close())
+	out, err := dst.Finalize()
+	require.NoError(t, err)
+	require.Equal(t, int64(1251), out.RowNum)
+	// Closing must publish the encoded payload in place.
+	require.Same(t, &dst.buf.Bytes()[dst.buf.Len()-1], &out.Value[len(out.Value)-1])
+	result, err := CreateDeltalogReader([]*Blob{out})
+	require.NoError(t, err)
+	var logs []*DeleteLog
+	for range out.RowNum {
+		entry, err := result.NextValue()
+		require.NoError(t, err)
+		logs = append(logs, *entry)
+	}
+	require.NoError(t, result.Close())
+	require.Equal(t, "first", logs[0].Pk.GetValue())
+	for i, entry := range logs[1:] {
+		require.Equal(t, key(2*i), entry.Pk.GetValue())
+		require.Equal(t, uint64(2*i+1), entry.Ts)
+	}
+}
+
 func makeParquetDeltalogBlob(t *testing.T, startPk int64, numRows int) *Blob {
-	writer, finalizer, err := createDeltalogWriter(1, 2, 3, schemapb.DataType_Int64, 1024)
+	writer, finalizer, err := createDeltalogWriter(1, 2, 3, schemapb.DataType_Int64, 1024, "parquet")
 	require.NoError(t, err)
 	for i := int64(0); i < int64(numRows); i++ {
 		require.NoError(t, writer.WriteValue(NewDeleteLog(NewInt64PrimaryKey(startPk+i), uint64(100+i))))
@@ -306,4 +360,63 @@ func TestLegacyDeltalogWriter_PathUsedInUploader(t *testing.T) {
 	// Verify the uploader received the correct path (not empty)
 	assert.Equal(t, testPath, uploadedPath, "uploader should receive the configured path")
 	assert.NotEmpty(t, uploadedData, "uploader should receive non-empty data")
+}
+
+func TestJSONDeltalogReplay(t *testing.T) {
+	paramtable.Init()
+	path := &paramtable.Get().LocalStorageCfg.Path
+	old := path.SwapTempValue(t.TempDir())
+	defer path.SwapTempValue(old)
+
+	// The spaces distinguish the original bytes from re-encoded JSON.
+	const value = "{ \"pk\": 2, \"ts\": 42, \"pkType\": 5 }"
+	builder := array.NewStringBuilder(memory.DefaultAllocator)
+	defer builder.Release()
+	builder.Append(value)
+	raw := builder.NewStringArray()
+	spill := &OutputSpill{Share: 64}
+	defer spill.Close()
+	var buffer OutputBuffer
+	for i, values := range []*array.String{nil, raw} {
+		batch := DeleteBatch{Pks: []PrimaryKey{NewInt64PrimaryKey(int64(i + 1))}, Tss: []Timestamp{uint64(i + 41)}, raw: values}
+		require.NoError(t, buffer.Append(spill, 24, func() (Record, error) {
+			return batch.SelectRecord([]int{0}, true)
+		}, nil))
+	}
+	raw.Release()
+	require.NoError(t, buffer.Flush(spill, nil))
+	dst := newDeltalogStreamWriter(1, 2, 4)
+	writer, err := newDeltalogSerializeWriter(dst, 256)
+	require.NoError(t, err)
+	legacy := &LegacyDeltalogWriter{writer: writer, jsonWriter: dst, pkType: schemapb.DataType_Int64}
+	err = spill.ReplayWriters(t.Context(), 1, func(r *OutputReplay) error {
+		return r.ForEach(&buffer, func(input OutputBatch) error {
+			from, to, err := input.WriteDeletes(legacy)
+			require.EqualValues(t, 41, from)
+			require.EqualValues(t, 42, to)
+			return err
+		})
+	})
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	blob, err := dst.Finalize()
+	require.NoError(t, err)
+	reader, err := newDeltalogOneFieldReader([]*Blob{blob})
+	require.NoError(t, err)
+	defer reader.Close()
+	var got []string
+	for {
+		rec, err := reader.rr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		values := rec.(*compositeRecord).recs[0].(*array.String)
+		for i := range values.Len() {
+			got = append(got, strings.Clone(values.Value(i)))
+		}
+	}
+	require.Len(t, got, 2)
+	require.Contains(t, got[0], "\"pk\":1")
+	require.Equal(t, value, got[1])
 }

@@ -51,6 +51,14 @@ class SortedIndexLoader final : public IndexLoader {
     DeriveCaps(const Config& index_meta);
 
     /**
+     * @brief Check whether persisted nested metadata matches runtime params
+     * without loading payloads.
+     */
+    static folly::coro::Task<bool>
+    CheckNestedCompatible(const OpenedIndexSource& source,
+                          const Config& params);
+
+    /**
      * @brief Read and retain sorted counts and nesting before payload loading.
      * @param source Opened storage source owned by the resulting loader.
      * @param options Fixed load options without a retained operation context.
@@ -81,14 +89,20 @@ class SortedIndexLoader final : public IndexLoader {
     LoadTyped(milvus::OpContext* context, const IndexCacheConfig& cache);
 
     template <typename T>
+    IndexPtr
+    LoadBlocks(milvus::OpContext* context,
+               const IndexCacheConfig& cache,
+               IndexMetadata metadata);
+
+    template <typename T>
     static folly::coro::Task<std::unique_ptr<SortedIndexStorage<T>>>
     LoadStorage(OpenedIndexSource& source,
                 const storage::LoadOptions& options,
                 const PreparedState& prepared,
                 milvus::OpContext* context);
 
-    template <typename T>
-    static folly::coro::Task<std::unique_ptr<SortedIndexStorage<T>>>
+    template <typename T, typename Cell = SortedIndexStorage<T>>
+    static folly::coro::Task<std::unique_ptr<Cell>>
     FinishPackedStorage(IndexLoadPlan& plan,
                         const storage::LoadOptions& opts,
                         bool use_async);

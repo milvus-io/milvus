@@ -34,19 +34,19 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/mocks/util/searchutil/mock_optimizers"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -246,32 +246,8 @@ func (suite *QueryNodeSuite) TestInit_QueryHook() {
 func (suite *QueryNodeSuite) TestStop() {
 	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.GracefulStopTimeout.Key, "2")
 
-	suite.node.manager = segments.NewManager()
-
-	schema := mock_segcore.GenTestCollectionSchema("test_stop", schemapb.DataType_Int64, true)
-	collection, err := segments.NewCollection(1, schema, nil, &querypb.LoadMetaInfo{
-		LoadType: querypb.LoadType_LoadCollection,
-	})
-	suite.Require().NoError(err)
-	segment, err := segments.NewSegment(
-		context.Background(),
-		collection,
-		suite.node.manager.Segment,
-		segments.SegmentTypeSealed,
-		1,
-		&querypb.SegmentLoadInfo{
-			SegmentID:     100,
-			PartitionID:   10,
-			CollectionID:  1,
-			Level:         datapb.SegmentLevel_Legacy,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", 1),
-		},
-	)
-	suite.NoError(err)
-	suite.node.manager.Segment.Put(context.Background(), segments.SegmentTypeSealed, segment)
-	err = suite.node.Stop()
-	suite.NoError(err)
-	suite.True(suite.node.manager.Segment.Empty())
+	suite.NoError(suite.node.Stop())
+	suite.Equal(commonpb.StateCode_Abnormal, suite.node.lifetime.GetState())
 }
 
 func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
@@ -291,38 +267,36 @@ func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
 	}
 
 	// No other node registered — should return false.
-	hasOther, err := node.hasOtherActiveQueryNode()
+	hasOther, err := node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.False(hasOther)
 
 	// Another active node exists — should return true.
 	suite.putQueryNodeSession(metaRoot, 99999, false, nil)
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.True(hasOther)
 
 	// Only stopping node exists — should return false.
 	suite.putQueryNodeSession(metaRoot, 99999, true, nil)
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.False(hasOther)
 
 	// An active query node embedded in a streaming node means the cluster is still serving.
 	suite.putQueryNodeSession(metaRoot, 99998, false, map[string]string{sessionutil.LabelStreamingNodeEmbeddedQueryNode: "1"})
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.NoError(err)
 	suite.True(hasOther)
 
 	// Context cancellation is an unknown answer, not "no active node".
 	canceledCtx, cancel := context.WithCancel(node.ctx)
 	cancel()
-	node.ctx = canceledCtx
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(canceledCtx)
 	suite.Error(err)
 	suite.False(hasOther)
 
 	// A lookup error is returned at once; the migrate loop retries on its next tick.
-	node.ctx = context.Background()
 	attempts := 0
 	patch := mockey.Mock((*sessionutil.Session).GetSessions).To(func(_ *sessionutil.Session, _ context.Context, _ string) (map[string]*sessionutil.Session, int64, error) {
 		attempts++
@@ -330,7 +304,7 @@ func (suite *QueryNodeSuite) TestHasOtherActiveQueryNode() {
 	}).Build()
 	defer patch.UnPatch()
 
-	hasOther, err = node.hasOtherActiveQueryNode()
+	hasOther, err = node.hasOtherActiveQueryNode(node.ctx)
 	suite.Error(err)
 	suite.False(hasOther)
 	suite.Equal(1, attempts)
@@ -351,9 +325,7 @@ func (suite *QueryNodeSuite) putQueryNodeSession(metaRoot string, serverID int64
 	suite.Require().NoError(err)
 }
 
-// prepareMigratingNode registers suite.node under metaRoot and loads a sealed
-// segment, so Stop enters the migrate data loop and checks for other active
-// query nodes right away. The caller deletes metaRoot from etcd.
+// prepareMigratingNode registers a node whose QueryView migration lasts until cancellation.
 func (suite *QueryNodeSuite) prepareMigratingNode(metaRoot string, gracefulStopTimeout string) {
 	params := paramtable.Get()
 	params.Save(params.QueryNodeCfg.GracefulStopTimeout.Key, gracefulStopTimeout)
@@ -372,35 +344,15 @@ func (suite *QueryNodeSuite) prepareMigratingNode(metaRoot string, gracefulStopT
 	sess.Register()
 	suite.node.session = sess
 	suite.node.serverID = sess.ServerID
-	suite.node.manager = segments.NewManager()
-
-	// Ensure segcore is initialized (needed by NewSegment).
-	initcore.InitLocalChunkManager(suite.T().TempDir())
-	err := initcore.InitMmapManager(paramtable.Get(), 1)
-	suite.Require().NoError(err)
-
-	// Put a sealed segment so the migrate data loop has something to wait for.
-	schema := mock_segcore.GenTestCollectionSchema("test_migrate_stop", schemapb.DataType_Int64, true)
-	collection, err := segments.NewCollection(1, schema, nil, &querypb.LoadMetaInfo{
-		LoadType: querypb.LoadType_LoadCollection,
-	})
-	suite.Require().NoError(err)
-	segment, err := segments.NewSegment(
-		context.Background(),
-		collection,
-		suite.node.manager.Segment,
-		segments.SegmentTypeSealed,
-		1,
-		&querypb.SegmentLoadInfo{
-			SegmentID:     200,
-			PartitionID:   20,
-			CollectionID:  1,
-			Level:         datapb.SegmentLevel_Legacy,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", 1),
-		},
-	)
-	suite.Require().NoError(err)
-	suite.node.manager.Segment.Put(context.Background(), segments.SegmentTypeSealed, segment)
+	scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
+	suite.node.SetQueryViewServices(qnview.NewQNQueryViewHandler(nil), scheduler)
+	patch := mockey.Mock((*qnview.QNQueryViewHandler).Close).To(func(_ *qnview.QNQueryViewHandler, ctx context.Context) error {
+		if ctx.Done() != nil {
+			<-ctx.Done()
+		}
+		return ctx.Err()
+	}).Build()
+	suite.T().Cleanup(func() { patch.UnPatch() })
 }
 
 func (suite *QueryNodeSuite) TestStopWithoutOtherActiveQueryNode() {
@@ -498,7 +450,20 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	pt := paramtable.Get()
 	node := &QueryNode{ctx: t.Context()}
 
+	var workers, bufferSize int
+	updateDiskWriter := mockey.Mock(initcore.InitDiskFileWriterConfig).To(func(_ context.Context, params *paramtable.ComponentParam) error {
+		workers = params.QueryNodeCfg.LocalFileIOWorkers()
+		bufferSize = params.QueryNodeCfg.DiskWriteBufferSizeKb.GetAsInt()
+		return nil
+	}).Build()
+	defer updateDiskWriter.UnPatch()
+	const legacyKey = "common.diskWriteBufferSizeKb"
+	key := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeFactor.Key
+	defer pt.Reset(legacyKey)
+	defer pt.Reset(key)
+	assert.NoError(t, pt.Save(key, "0.5"))
 	assert.NotPanics(t, func() { node.RegisterSegcoreConfigWatcher() })
+	assert.Equal(t, pt.QueryNodeCfg.LocalFileIOWorkers(), workers)
 
 	// verify watchers are triggered by saving config values
 	assert.NotPanics(t, func() {
@@ -524,6 +489,15 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	})
 	pt.Reset(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key)
 
+	assert.NoError(t, pt.Save(legacyKey, "128"))
+	assert.Equal(t, 128, bufferSize)
+	assert.Positive(t, workers)
+	assert.NoError(t, pt.Save(key, "0"))
+	assert.Zero(t, workers)
+	assert.NoError(t, pt.Save(key, "0.5"))
+	assert.Equal(t, pt.QueryNodeCfg.LocalFileIOWorkers(), workers)
+	assert.Positive(t, workers)
+
 	var cellTarget int64
 	updateCellTarget := mockey.Mock(initcore.UpdateLoadFieldDataCellTargetSizeBytes).To(func(bytes int64) {
 		cellTarget = bytes
@@ -536,4 +510,34 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 
 func TestQueryNode(t *testing.T) {
 	suite.Run(t, new(QueryNodeSuite))
+}
+
+func TestInitPropagatesStartupFailures(t *testing.T) {
+	paramtable.Init()
+	autoIndex := &paramtable.Get().AutoIndexConfig.Enable
+	old := autoIndex.SwapTempValue("true")
+	defer autoIndex.SwapTempValue(old)
+	cause := errors.New("query node startup failed")
+	for _, failure := range []string{"session", "query hook", "analyzer", "disk size"} {
+		t.Run(failure, func(t *testing.T) {
+			node := NewQueryNode(t.Context(), dependency.NewDefaultFactory(true))
+			defer node.cancel()
+			var sessionErr, hookErr, analyzerErr error
+			switch failure {
+			case "session":
+				sessionErr = cause
+			case "query hook":
+				hookErr = cause
+			case "analyzer":
+				analyzerErr = cause
+			case "disk size":
+				defer mockey.Mock(segcore.GetLocalUsedSize).Return(int64(0), cause).Build().UnPatch()
+			}
+			defer mockey.Mock((*QueryNode).initSession).Return(sessionErr).Build().UnPatch()
+			defer mockey.Mock((*QueryNode).initHook).Return(hookErr).Build().UnPatch()
+			defer mockey.Mock(analyzer.InitOptions).Return(analyzerErr).Build().UnPatch()
+			require.ErrorIs(t, node.Init(), cause)
+			require.NotEqual(t, commonpb.StateCode_Healthy, node.lifetime.GetState())
+		})
+	}
 }

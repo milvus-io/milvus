@@ -72,7 +72,7 @@ set(CONAN_TARGETS
     abseil::abseil
     mongo::bson_shared
     simde::simde
-    milvus-common::milvus-common
+    milvus-common
     LibLZMA::LibLZMA
     RdKafka::rdkafka++
     googleapis::googleapis
@@ -203,6 +203,10 @@ set(LINK_TARGETS
     ${OpenMP_CXX_FLAGS}
     ${CONAN_TARGETS}
     )
+
+if (BUILD_SERVER_COVERAGE)
+    target_sources(milvus_core PRIVATE coverage/coverage.cpp)
+endif()
 
 target_link_libraries(milvus_core ${LINK_TARGETS})
 milvus_check_aws_runtime(milvus_core)

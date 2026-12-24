@@ -42,7 +42,8 @@ class TantivyGrowingTextIndex final : public IGrowingIndex,
                             const char* analyzer_name,
                             const char* analyzer_params,
                             DataType value_type,
-                            int64_t commit_interval_in_ms);
+                            int64_t commit_interval_in_ms,
+                            Domain domain = Domain::Row);
 
     ~TantivyGrowingTextIndex() override = default;
 
@@ -63,13 +64,13 @@ class TantivyGrowingTextIndex final : public IGrowingIndex,
 
  private:
     struct OwnedBatch {
-        int64_t row_begin{0};
+        int64_t document_begin{0};
         std::vector<std::string> values;
         std::vector<uint8_t> valid;
     };
 
     static OwnedBatch
-    OwnBatch(int64_t row_begin, const TextBatch& batch);
+    OwnBatch(int64_t document_begin, const TextBatch& batch);
 
     void
     AddOwnedBatch(const OwnedBatch& batch);
@@ -87,9 +88,11 @@ class TantivyGrowingTextIndex final : public IGrowingIndex,
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> writer_;
     GrowingCommitPolicy commit_policy_;
     DataType value_type_{DataType::NONE};
+    const Domain domain_;
 
     std::vector<OwnedBatch> uncommitted_;
     SharedValidityBitmap validity_;
+    int64_t document_count_{0};
     int64_t accepted_end_{0};
     int64_t committed_end_{0};
     int64_t published_end_{0};

@@ -30,7 +30,7 @@ func TestPartialAggregationIdentity(t *testing.T) {
 				values, err := r.DecodePartial(fields, 0) // zero accounting does not erase a real row
 				require.NoError(t, err)
 				require.False(t, values.IsEmpty())
-				for _, inputs := range [][]*PartialAggregationResult{{empty, values}, {values, empty}, {empty, values, decoded}} {
+				for _, inputs := range [][]*PartialAggregationResult{{empty, values}, {values, empty}, {empty, values, decoded}, {values, decoded, empty}} {
 					result, err := r.Merge(t.Context(), inputs)
 					require.NoError(t, err)
 					require.False(t, result.IsEmpty())
@@ -39,16 +39,18 @@ func TestPartialAggregationIdentity(t *testing.T) {
 					require.Equal(t, int64(7*(len(inputs)-1)), result.allRetrieveCount)
 				}
 			}
+			_, err = r.Merge(t.Context(), []*PartialAggregationResult{decoded, decoded, nil})
+			require.ErrorContains(t, err, "nil aggregate partial")
 			identity, err := r.Merge(t.Context(), []*PartialAggregationResult{empty, empty})
 			require.NoError(t, err)
 			require.True(t, identity.IsEmpty())
 			result, err := r.Merge(t.Context(), []*PartialAggregationResult{empty, decoded})
 			require.NoError(t, err)
 			require.False(t, result.IsEmpty())
-			final, err := r.Finalize(result)
+			final, err := r.EncodePartial(result)
 			require.NoError(t, err)
 			require.Equal(t, int64(14), final.GetAllRetrieveCount())
-			require.Equal(t, []bool{op == planpb.AggregateOp_count}, typeutil.GetFieldDataValidData(final.GetFieldDatas()[0]))
+			require.Equal(t, []bool{op == planpb.AggregateOp_count}, typeutil.GetFieldDataValidData(final.GetFieldsData()[0]))
 		})
 	}
 }
@@ -75,9 +77,7 @@ func TestPartialAggregationHierarchicalMerge(t *testing.T) {
 		require.True(t, proto.Equal(direct.fieldDatas[i], hierarchical.fieldDatas[i]))
 	}
 	require.Equal(t, int64(6), hierarchical.allRetrieveCount)
-	final, err := r.Finalize(hierarchical)
-	require.NoError(t, err)
-	avg, err := ComputeAvgFromSumAndCount(final.fieldDatas[0], final.fieldDatas[1])
+	avg, err := finalizeTestColumns(NewAvgAggregate(2, "avg(value)"), hierarchical.fieldDatas...)
 	require.NoError(t, err)
 	require.Equal(t, []float64{20}, avg.GetScalars().GetDoubleData().GetData())
 }
@@ -118,11 +118,6 @@ func TestPartialAggregationEmptyGroups(t *testing.T) {
 	for _, field := range wire.FieldsData {
 		require.Empty(t, field.GetScalars().GetLongData().GetData())
 	}
-	final, err := r.Finalize(empty)
-	require.NoError(t, err)
-	for _, field := range final.fieldDatas {
-		require.Empty(t, field.GetScalars().GetLongData().GetData())
-	}
 	// Reusing a reducer across hierarchical merges must not retain old groups.
 	for i := 0; i < 2; i++ {
 		result, err := r.Merge(t.Context(), []*PartialAggregationResult{buildAggResult(0, 1), empty, buildAggResult(0, 1)})
@@ -156,11 +151,11 @@ func TestPartialAggregationScalarLayouts(t *testing.T) {
 			if typ == schemapb.DataType_Timestamptz {
 				require.NotNil(t, wire.FieldsData[0].GetScalars().GetTimestamptzData())
 			}
-			final, err := r.Finalize(partials[0])
+			final, err := finalizeTestColumns(&MinAggregate{fieldID: 2, originalName: "min(value)"}, partials[0].fieldDatas...)
 			require.NoError(t, err)
 			accessor, err := NewFieldAccessor(typ)
 			require.NoError(t, err)
-			accessor.SetVals(final.fieldDatas[0])
+			accessor.SetVals(final)
 			require.Equal(t, 1, accessor.RowCount())
 			require.True(t, accessor.IsNullAt(0))
 		})
@@ -182,13 +177,47 @@ func TestPartialAggregationRejectsInvalidBoundary(t *testing.T) {
 	} {
 		_, err := r.EncodePartial(&PartialAggregationResult{})
 		require.Error(t, err)
-		_, err = r.Finalize(&PartialAggregationResult{})
-		require.Error(t, err)
 	}
 	// Cardinality checks apply to both field-specific and legacy validity.
 	r := NewGroupAggReducer(nil, []*planpb.Aggregate{{Op: planpb.AggregateOp_min, FieldId: 2}}, -1, makeTestSchema())
 	field := genEmptyLongFieldData(schemapb.DataType_Int64, []int64{1})
 	typeutil.SetFieldDataValidData(field, []bool{true, false})
 	_, err = r.DecodePartial([]*schemapb.FieldData{field}, 0)
+	require.Error(t, err)
+}
+
+func TestDecodeLegacyEmptyTimestampKey(t *testing.T) {
+	key := &schemapb.FieldSchema{FieldID: 101, Name: "ts", DataType: schemapb.DataType_Timestamptz}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{key}}
+	r := NewGroupAggReducer([]int64{101}, []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}}, -1, schema)
+
+	// Older workers used the generic empty field generator for group keys.
+	legacy, err := typeutil.GenEmptyFieldData(key)
+	require.NoError(t, err)
+	require.NotNil(t, legacy.GetScalars().GetLongData())
+	count := genEmptyLongFieldData(schemapb.DataType_Int64, nil)
+	wire, err := proto.Marshal(&internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{legacy, count}, AllRetrieveCount: 7})
+	require.NoError(t, err)
+	var decoded internalpb.RetrieveResults
+	require.NoError(t, proto.Unmarshal(wire, &decoded))
+	partials, err := r.DecodeInternalResults([]*internalpb.RetrieveResults{&decoded})
+	require.NoError(t, err)
+	require.True(t, partials[0].IsEmpty())
+	require.Equal(t, int64(7), partials[0].GetAllRetrieveCount())
+	require.NotNil(t, decoded.FieldsData[0].GetScalars().GetLongData())
+
+	_, err = r.DecodePartial([]*schemapb.FieldData{legacy, genEmptyLongFieldData(schemapb.DataType_Int64, []int64{1})}, 0)
+	require.Error(t, err)
+	typeutil.SetFieldDataValidData(legacy, []bool{true})
+	_, err = r.DecodePartial([]*schemapb.FieldData{legacy, count}, 0)
+	require.Error(t, err)
+	typeutil.SetFieldDataValidData(legacy, nil)
+	legacy.GetScalars().GetLongData().Data = []int64{100}
+	_, err = r.DecodePartial([]*schemapb.FieldData{legacy, genEmptyLongFieldData(schemapb.DataType_Int64, []int64{1})}, 0)
+	require.Error(t, err)
+
+	// The exception only applies to grouping keys, never timestamp aggregate states.
+	r = NewGroupAggReducer(nil, []*planpb.Aggregate{{Op: planpb.AggregateOp_min, FieldId: 101}}, -1, schema)
+	_, err = r.DecodePartial([]*schemapb.FieldData{genEmptyLongFieldData(schemapb.DataType_Timestamptz, nil)}, 0)
 	require.Error(t, err)
 }

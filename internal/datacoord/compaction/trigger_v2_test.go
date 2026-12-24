@@ -26,6 +26,8 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -111,7 +113,7 @@ func TestCreateCompactionIDBlockRejectsTooLargeBatch(t *testing.T) {
 	defer pt.Reset(pt.DataCoordCfg.CompactionPreAllocateIDExpansionFactor.Key)
 
 	mockAlloc := allocator.NewMockAllocator(t)
-	_, err := createCompactionIDBlock(mockAlloc, math.MaxUint32/10+1, 1)
+	_, err := createCompactionIDBlock(context.Background(), mockAlloc, math.MaxUint32/10+1, 1)
 	if err == nil {
 		t.Fatal("expected too-large allocation error")
 	}
@@ -128,7 +130,7 @@ func TestCreateCompactionIDBlockUsesIDExpansionFactor(t *testing.T) {
 	mockAlloc := allocator.NewMockAllocator(t)
 	mockAlloc.EXPECT().AllocN(int64(7)).Return(int64(100), int64(107), nil).Once()
 
-	block, err := createCompactionIDBlock(mockAlloc, 3, 1)
+	block, err := createCompactionIDBlock(context.Background(), mockAlloc, 3, 1)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -451,6 +453,42 @@ func (s *CompactionTriggerManagerSuite) TestRequiredGroupSortBypassesTaskBudget(
 			s.triggerManager.handleTicker(context.Background(), SingleTicker)
 		})
 	}
+}
+
+func (s *CompactionTriggerManagerSuite) TestRequiredSchemaTargetBypassesDisabledCleanup() {
+	pt := paramtable.Get()
+	key := Params.DataCoordCfg.BumpSchemaVersionCompactionEnabled.Key
+	previous := Params.DataCoordCfg.BumpSchemaVersionCompactionEnabled.GetValue()
+	s.Require().NoError(pt.Save(key, "false"))
+	s.T().Cleanup(func() { pt.Save(key, previous) })
+	m, err := meta.NewMemoryMeta(s.T())
+	s.Require().NoError(err)
+	collection := &meta.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{Version: 1}}
+	m.AddCollection(collection)
+	target := &schemapb.CollectionSchema{Version: 2}
+	m.PreparationSchema = func(context.Context, int64, *schemapb.CollectionSchema) (*schemapb.CollectionSchema, error) {
+		return target, nil
+	}
+	segment := policy.GenTestSegmentInfo(s.testLabel, 901, datapb.SegmentLevel_L1, commonpb.SegmentState_Flushed)
+	segment.NumOfRows, segment.StorageVersion, segment.IsSorted = 10, storage.StorageV3, true
+	segment.ManifestPath = packed.MarshalManifestPath("/tmp/required-schema/insert_log/1/10", 1)
+	s.Require().NoError(m.AddSegment(s.T().Context(), segment))
+	s.handler.(*meta.NMockHandler).EXPECT().GetCollection(mock.Anything, int64(1)).Return(collection, nil)
+	s.triggerManager = NewCompactionTriggerManager(meta.NewMockAllocator(s.T()), s.handler, s.inspector, m, nil, nil, nil, nil, s.versionManager)
+	s.setIndexMeta(&index.IndexMeta{Indexes: make(map[UniqueID]map[UniqueID]*model.Index)})
+	// A logical ALTER needs no physical cleanup.
+	s.inspector.EXPECT().isFull().Return(false).Once()
+	s.triggerManager.handleTicker(s.T().Context(), BumpSchemaVersionTicker)
+	target.Functions = []*schemapb.FunctionSchema{{OutputFieldIds: []int64{102}}}
+	// A required rewrite waits for capacity and retries on the next tick.
+	s.inspector.EXPECT().isFull().Return(true).Once()
+	s.triggerManager.handleTicker(s.T().Context(), BumpSchemaVersionTicker)
+	s.inspector.EXPECT().isFull().Return(false).Twice()
+	s.inspector.EXPECT().EnqueueCompaction(mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+		return task.GetType() == datapb.CompactionType_BumpSchemaVersionCompaction &&
+			len(task.GetInputSegments()) == 1 && task.GetInputSegments()[0] == 901 && task.GetSchema().GetVersion() == 2
+	})).Return(nil).Once()
+	s.triggerManager.handleTicker(s.T().Context(), BumpSchemaVersionTicker)
 }
 
 // Manual compaction is not capped: it never checks whether the inspector is full.

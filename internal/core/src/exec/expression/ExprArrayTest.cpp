@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <memory>
@@ -419,6 +420,18 @@ AssertSegmentFieldValidDataByOffsets(
             << "segment type " << segment->type() << ", offset index " << i
             << ", offset " << offsets[i];
     }
+    // Applying field validity must not resurrect an existing false bit.
+    for (size_t i = 0; i < offsets.size(); i += 2) {
+        valid_res[i] = false;
+    }
+    segment->ApplyFieldValidDataByOffsets(nullptr,
+                                          field_id,
+                                          offsets.data(),
+                                          offsets.size(),
+                                          TargetBitmapView(valid_res));
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        EXPECT_EQ(valid_res[i], i % 2 != 0 && expected_valid_data[i]);
+    }
 }
 
 // Keep the real sealed loading and expression paths, but count the legacy
@@ -429,7 +442,7 @@ class ArrayEqualityCountingSegment : public ChunkedSegmentSealedImpl {
     mutable int64_t materialized_array_rows = 0;
     mutable int64_t data_resource_reads = 0;
 
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId field_id) const override {
         ++data_resource_reads;
         return ChunkedSegmentSealedImpl::GetDataScanResources(field_id);
@@ -533,6 +546,11 @@ class ArrayEqualityCountingIndex final
     Lookup(int64_t offset) const override {
         AssertInfo(values_ != nullptr, "value reader is unavailable");
         return values_->Lookup(offset);
+    }
+
+    bool
+    HasValueLookup() const override {
+        return values_ != nullptr && values_->HasValueLookup();
     }
 
     void
@@ -2284,6 +2302,32 @@ TEST(Expr, TestArrayLengthExprServedFromChunks) {
 
     auto sealed_segment = CreateSealedWithFieldDataLoaded(schema, raw_data);
 
+    // Dense offsets have no backing array. Check both backends across the
+    // batch boundary with NULL, empty and non-empty arrays.
+    const std::array<const SegmentInternalInterface*, 2> segments = {
+        growing_segment, sealed_segment.get()};
+    for (const auto* segment : segments) {
+        const auto column = segment->GetColumn(long_array_fid);
+        ASSERT_NE(column, nullptr);
+        // -1 marks a NULL row.
+        std::vector<int64_t> lengths;
+        const auto append =
+            [&](const ColumnInterface::ArrayLengthBatch& batch) {
+                EXPECT_EQ(batch.out_pos, static_cast<int64_t>(lengths.size()));
+                for (int64_t i = 0; i < batch.size; ++i) {
+                    lengths.push_back(!batch.validity || batch.validity[i]
+                                          ? batch.lengths[i]
+                                          : -1);
+                }
+            };
+        column->ReadArrayLengths(nullptr, OffsetView::Range(8190, 5), append);
+        EXPECT_EQ(lengths, (std::vector<int64_t>{-1, 0, 1, 2, 3}));
+        const auto missing =
+            OffsetView::From(static_cast<const int32_t*>(nullptr), 1);
+        EXPECT_THROW(column->ReadArrayLengths(nullptr, missing, append),
+                     SegcoreError);
+    }
+
     // Unordered offset input covering NULL, empty and valued rows.
     milvus::exec::OffsetVector offset_input;
     for (int i = N - 1; i >= 0; i -= 3) {
@@ -2323,11 +2367,6 @@ TEST(Expr, TestArrayLengthExprServedFromChunks) {
                                     std::to_string(static_cast<int>(op)) +
                                     " target " + std::to_string(target);
 
-                std::array<const SegmentInternalInterface*, 2> segments = {
-                    static_cast<const SegmentInternalInterface*>(
-                        growing_segment),
-                    static_cast<const SegmentInternalInterface*>(
-                        sealed_segment.get())};
                 for (auto* segment : segments) {
                     auto seg_label =
                         label + " segment " +
@@ -3928,8 +3967,8 @@ TEST(Expr, TestArrayInTerm) {
             {"float_array[0] in [1.23, 124.31]",
              "float",
              [](milvus::Array& array) {
-                 auto val = array.get_data_unchecked<double>(0);
-                 return val == 1.23 || val == 124.31;
+                 auto val = array.get_data_unchecked<float>(0);
+                 return val == 1.23f || val == 124.31f;
              }},
             // term_expr: float_array[0] in [] (empty list)
             {"float_array[0] in []",
@@ -4599,6 +4638,187 @@ TEST(Expr, TestArrayLengthExprAcrossChunks) {
     }
 }
 
+// array_length(field) <op> literal on a nullable and a non-nullable ARRAY
+// field, for every operator and for int64 and double literals: a valid row
+// is `length <op> literal`, a NULL row is FALSE with its validity cleared.
+// Chunks of 5000 and 4301 rows and 1000-row batches put batch, chunk and
+// 64-row word bounds at different rows; offset input jumps across the chunk
+// bound and back.
+TEST(Expr, TestArrayLengthExprOperatorsAndLiterals) {
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField(
+        "fakevec", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto i64_fid = schema->AddDebugField("id", DataType::INT64);
+    auto nullable_fid = schema->AddDebugField(
+        "nullable_array", DataType::ARRAY, DataType::INT64, true);
+    auto plain_fid = schema->AddDebugField(
+        "plain_array", DataType::ARRAY, DataType::INT64, false);
+    schema->set_primary_field_id(i64_fid);
+
+    constexpr int64_t kFirst = 5000;
+    constexpr int64_t kSecond = 4301;
+    constexpr int64_t N = kFirst + kSecond;
+    auto length_of = [](int64_t row) { return row * 7 % 13; };
+    auto is_null = [](int64_t row) { return row % 5 == 3; };
+    auto make_data = [&](int64_t begin, int64_t count, int seed) {
+        auto data = DataGen(schema, count, seed, begin, 1, 2);
+        std::vector<std::optional<std::vector<int64_t>>> nullable_rows(count);
+        std::vector<std::vector<int64_t>> plain_rows(count);
+        for (int64_t i = 0; i < count; ++i) {
+            const auto row = begin + i;
+            plain_rows[i].assign(length_of(row), row);
+            if (!is_null(row)) {
+                nullable_rows[i] = plain_rows[i];
+            }
+        }
+        SetNullableInt64ArrayFieldData(data, nullable_fid, nullable_rows);
+        SetInt64ArrayFieldData(data, plain_fid, plain_rows);
+        return data;
+    };
+    auto first = make_data(0, kFirst, 42);
+    auto second = make_data(kFirst, kSecond, 43);
+    auto sealed = CreateTwoChunkSealed(schema, first, second);
+    ASSERT_EQ(sealed->num_chunk_data(nullable_fid), 2);
+    ASSERT_EQ(sealed->num_chunk_data(plain_fid), 2);
+    auto growing = CreateGrowingSegment(schema, empty_index_meta);
+    for (const auto* data : {&first, &second}) {
+        const auto count = static_cast<int64_t>(data->row_ids_.size());
+        auto offset = growing->PreInsert(count);
+        growing->Insert(offset,
+                        count,
+                        data->row_ids_.data(),
+                        data->timestamps_.data(),
+                        std::make_shared<InsertRecordProto>(*data->raw_));
+    }
+
+    milvus::exec::OffsetVector offset_input{
+        4999, 5000, 3, N - 1, 5001, 0, 4998, 5000, 3, 64, 63};
+    for (int64_t row = 4000; row < 6500; ++row) {
+        offset_input.push_back(row);
+    }
+    offset_input.push_back(8);
+
+    std::vector<proto::plan::GenericValue> literals;
+    for (int64_t value : {int64_t{-1},
+                          int64_t{0},
+                          int64_t{5},
+                          int64_t{12},
+                          int64_t{13},
+                          std::numeric_limits<int64_t>::min(),
+                          std::numeric_limits<int64_t>::max()}) {
+        literals.push_back(Int64Value(value));
+    }
+    for (double value : {5.0,
+                         5.5,
+                         -0.5,
+                         12.5,
+                         13.0,
+                         1e300,
+                         -1e300,
+                         std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()}) {
+        literals.emplace_back().set_float_val(value);
+    }
+    auto compare = [](proto::plan::OpType op,
+                      int64_t length,
+                      const proto::plan::GenericValue& literal) {
+        if (literal.has_int64_val()) {
+            return CompareArrayLength(op, length, literal.int64_val());
+        }
+        const auto value = literal.float_val();
+        switch (op) {
+            case proto::plan::OpType::Equal:
+                return length == value;
+            case proto::plan::OpType::NotEqual:
+                return length != value;
+            case proto::plan::OpType::GreaterThan:
+                return length > value;
+            case proto::plan::OpType::GreaterEqual:
+                return length >= value;
+            case proto::plan::OpType::LessThan:
+                return length < value;
+            case proto::plan::OpType::LessEqual:
+                return length <= value;
+            default:
+                return false;
+        }
+    };
+
+    for (const auto& field :
+         {std::pair{nullable_fid, true}, std::pair{plain_fid, false}}) {
+        const auto fid = field.first;
+        const bool nullable = field.second;
+        for (auto op : kArrayLengthOps) {
+            for (const auto& literal : literals) {
+                auto expr = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+                    expr::ColumnInfo(
+                        fid, DataType::ARRAY, DataType::INT64, {}, nullable),
+                    op,
+                    proto::plan::ArithOpType::ArrayLength,
+                    literal,
+                    Int64Value(0));
+                auto plan = std::make_shared<plan::FilterBitsNode>(
+                    DEFAULT_PLANNODE_ID, expr);
+                auto valid_row = [&](int64_t row) {
+                    return !nullable || !is_null(row);
+                };
+                auto expected = [&](int64_t row) {
+                    return valid_row(row) &&
+                           compare(op, length_of(row), literal);
+                };
+                for (const auto* segment :
+                     {static_cast<const SegmentInternalInterface*>(
+                          sealed.get()),
+                      static_cast<const SegmentInternalInterface*>(
+                          growing.get())}) {
+                    const auto label =
+                        fmt::format("nullable {} op {} literal {} segment {}",
+                                    nullable,
+                                    static_cast<int>(op),
+                                    literal.ShortDebugString(),
+                                    static_cast<int>(segment->type()));
+                    {
+                        milvus::test::ExprBatchSizeGuard batch_size(1000);
+                        auto batched =
+                            milvus::test::EvalExprInBatches(expr, segment, N);
+                        BitsetTypeView bits(batched.result->GetRawData(), N);
+                        BitsetTypeView valid(batched.result->GetValidRawData(),
+                                             N);
+                        for (int64_t i = 0; i < N; ++i) {
+                            ASSERT_EQ(bits[i], expected(i))
+                                << label << ", row " << i;
+                            ASSERT_EQ(valid[i], valid_row(i))
+                                << label << ", row " << i;
+                        }
+                    }
+
+                    auto final =
+                        ExecuteQueryExpr(plan, segment, N, MAX_TIMESTAMP);
+                    ASSERT_EQ(static_cast<int64_t>(final.size()), N) << label;
+                    for (int64_t i = 0; i < N; ++i) {
+                        ASSERT_EQ(final[i], expected(i))
+                            << label << ", row " << i;
+                    }
+
+                    auto col_vec = milvus::test::gen_filter_res(
+                        plan.get(), segment, N, MAX_TIMESTAMP, &offset_input);
+                    ASSERT_EQ(col_vec->size(), offset_input.size()) << label;
+                    BitsetTypeView bits(col_vec->GetRawData(), col_vec->size());
+                    BitsetTypeView valid(col_vec->GetValidRawData(),
+                                         col_vec->size());
+                    for (size_t k = 0; k < offset_input.size(); ++k) {
+                        ASSERT_EQ(bits[k], expected(offset_input[k]))
+                            << label << ", offset row " << offset_input[k];
+                        ASSERT_EQ(valid[k], valid_row(offset_input[k]))
+                            << label << ", offset row " << offset_input[k];
+                    }
+                }
+            }
+        }
+    }
+}
+
 // An ARRAY length predicate on a sealed segment no longer forces the plan
 // out of single-pass execution.
 TEST(Expr, TestArrayLengthExprCanExecuteAllAtOnce) {
@@ -5248,13 +5468,31 @@ RunElementNullableRowFilters(SegmentInternalInterface* segment,
         CheckElementNullExpr(segment, c.expr, c.expected, c.name);
     }
 
-    // Operators outside this scope stay rejected.
+    // "1 in b" requests the legacy ArrayView on both Scan and Take.
+    plan::FilterBitsNode legacy_view_plan(
+        DEFAULT_PLANNODE_ID,
+        std::make_shared<expr::TermFilterExpr>(
+            b,
+            std::vector<proto::plan::GenericValue>{ElementNullInt(1)},
+            true));
+    exec::OffsetVector offsets = {0};
+    for (bool use_offsets : {false, true}) {
+        SCOPED_TRACE(use_offsets ? "1 in b (Take)" : "1 in b (Scan)");
+        try {
+            milvus::test::gen_filter_res(&legacy_view_plan,
+                                         segment,
+                                         kElementNullRows,
+                                         MAX_TIMESTAMP,
+                                         use_offsets ? &offsets : nullptr);
+            ADD_FAILURE() << "expected element-nullable ArrayView rejection";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::NotImplemented)
+                << error.what();
+        }
+    }
+
+    // Other operators outside this scope stay rejected.
     const std::vector<std::pair<std::string, expr::TypedExprPtr>> rejected = {
-        {"1 in b (is_in_field)",
-         std::make_shared<expr::TermFilterExpr>(
-             b,
-             std::vector<proto::plan::GenericValue>{ElementNullInt(1)},
-             true)},
         {"contains(tags, 1)",
          contains(column(data.tags, DataType::INT64),
                   kContains,
@@ -8493,4 +8731,177 @@ TEST(StructSubFieldOutput, GrowingSegmentWrittenBeforeSubFieldsWereAdded) {
     }
     CheckMergedSearchOutput({&sealed_absent, &mixed}, f);
     CheckMergedSearchOutput({&mixed, &absent, &sealed_absent}, f);
+}
+
+TEST(Expr, TestIndexedFloatArrayTermAndBinaryRangePrecision) {
+    auto schema = std::make_shared<Schema>();
+    auto i64_fid = schema->AddDebugField("id", DataType::INT64);
+    auto float_array_fid =
+        schema->AddDebugField("float_array", DataType::ARRAY, DataType::FLOAT);
+    schema->set_primary_field_id(i64_fid);
+
+    auto seg = CreateGrowingSegment(schema, empty_index_meta);
+    constexpr int N = 4;
+    auto raw_data = DataGen(schema, N, 7, 0, 1, 3);
+
+    bool replaced_array_field = false;
+    for (int i = 0; i < raw_data.raw_->fields_data_size(); ++i) {
+        auto* field_data = raw_data.raw_->mutable_fields_data(i);
+        if (field_data->field_id() != float_array_fid.get()) {
+            continue;
+        }
+        auto* arrays =
+            field_data->mutable_scalars()->mutable_array_data()->mutable_data();
+        arrays->Clear();
+
+        arrays->Add()->mutable_float_data()->add_data(0.1f);
+        arrays->Add()->mutable_float_data()->add_data(0.2f);
+        arrays->Add()->mutable_float_data()->add_data(0.3f);
+        arrays->Add();  // empty array: index 0 is out of bounds
+        replaced_array_field = true;
+        break;
+    }
+    ASSERT_TRUE(replaced_array_field);
+
+    seg->PreInsert(N);
+    seg->Insert(0,
+                N,
+                raw_data.row_ids_.data(),
+                raw_data.timestamps_.data(),
+                std::make_shared<InsertRecordProto>(*raw_data.raw_));
+    auto seg_promote = dynamic_cast<SegmentGrowingImpl*>(seg.get());
+    ASSERT_NE(seg_promote, nullptr);
+
+    auto make_double = [](double v) {
+        proto::plan::GenericValue val;
+        val.set_float_val(v);
+        return val;
+    };
+
+    auto eval_expr = [&](const expr::TypedExprPtr& expr) {
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        return ExecuteQueryExpr(plan, seg_promote, N, MAX_TIMESTAMP);
+    };
+
+    auto col0 = expr::ColumnInfo(
+        float_array_fid, DataType::ARRAY, DataType::FLOAT, {"0"});
+    auto col5 = expr::ColumnInfo(
+        float_array_fid, DataType::ARRAY, DataType::FLOAT, {"5"});
+
+    // UnaryRange(Equal, 0.1) OR UnaryRange(Equal, 0.2) must match TermExpr([0.1, 0.2]).
+    auto eq1 = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col0,
+        proto::plan::OpType::Equal,
+        make_double(0.1),
+        std::vector<proto::plan::GenericValue>{});
+    auto eq2 = std::make_shared<expr::UnaryRangeFilterExpr>(
+        col0,
+        proto::plan::OpType::Equal,
+        make_double(0.2),
+        std::vector<proto::plan::GenericValue>{});
+    auto or_eq_expr = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::Or, eq1, eq2);
+    auto term = std::make_shared<expr::TermFilterExpr>(
+        col0,
+        std::vector<proto::plan::GenericValue>{make_double(0.1),
+                                               make_double(0.2)},
+        false);
+
+    auto or_res = eval_expr(or_eq_expr);
+    auto term_res = eval_expr(term);
+    ASSERT_EQ(or_res.size(), N);
+    ASSERT_EQ(term_res.size(), N);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_EQ(term_res[i], or_res[i]) << "row " << i;
+    }
+    EXPECT_TRUE(term_res[0]);
+    EXPECT_TRUE(term_res[1]);
+    EXPECT_FALSE(term_res[2]);
+    EXPECT_FALSE(term_res[3]);
+
+    // 0.1 <= float_array[0] <= 0.1 via BinaryRangeExpr must match float32(0.1).
+    auto bin_range = std::make_shared<expr::BinaryRangeFilterExpr>(
+        col0, make_double(0.1), make_double(0.1), true, true);
+    auto bin_res = eval_expr(bin_range);
+    ASSERT_EQ(bin_res.size(), N);
+    EXPECT_TRUE(bin_res[0]);
+    EXPECT_FALSE(bin_res[1]);
+    EXPECT_FALSE(bin_res[2]);
+    EXPECT_FALSE(bin_res[3]);
+
+    // 0.1 < float_array[0] < 0.2 must exclude both 0.1f and 0.2f.
+    auto strict_range = std::make_shared<expr::BinaryRangeFilterExpr>(
+        col0, make_double(0.1), make_double(0.2), false, false);
+    auto strict_res = eval_expr(strict_range);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_FALSE(strict_res[i]) << "row " << i;
+    }
+
+    // Out-of-bounds element access under NOT must stay UNKNOWN (false).
+    auto oob_term = std::make_shared<expr::TermFilterExpr>(
+        col5,
+        std::vector<proto::plan::GenericValue>{make_double(0.1),
+                                               make_double(0.2)},
+        false);
+    auto not_oob_term = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, oob_term);
+    auto not_oob_term_res = eval_expr(not_oob_term);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_FALSE(not_oob_term_res[i]) << "row " << i;
+    }
+
+    auto oob_range = std::make_shared<expr::BinaryRangeFilterExpr>(
+        col5, make_double(0.1), make_double(0.2), true, true);
+    auto not_oob_range = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, oob_range);
+    auto not_oob_range_res = eval_expr(not_oob_range);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_FALSE(not_oob_range_res[i]) << "row " << i;
+    }
+
+    // BinaryArithOpEvalRangeExpr on ARRAY<FLOAT> must dispatch as float so
+    // float_array[0] + 0.0 == 0.1 agrees with float_array[0] == 0.1.
+    auto arith_add_zero = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+        col0,
+        proto::plan::OpType::Equal,
+        proto::plan::ArithOpType::Add,
+        make_double(0.1),
+        make_double(0.0));
+    auto arith_add_zero_res = eval_expr(arith_add_zero);
+    auto eq1_res = eval_expr(eq1);
+    ASSERT_EQ(arith_add_zero_res.size(), N);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_EQ(arith_add_zero_res[i], eq1_res[i]) << "row " << i;
+    }
+    EXPECT_TRUE(arith_add_zero_res[0]);
+    EXPECT_FALSE(arith_add_zero_res[1]);
+    EXPECT_FALSE(arith_add_zero_res[2]);
+    EXPECT_FALSE(arith_add_zero_res[3]);
+
+    auto arith_add_point_one =
+        std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+            col0,
+            proto::plan::OpType::Equal,
+            proto::plan::ArithOpType::Add,
+            make_double(0.2),
+            make_double(0.1));
+    auto arith_add_point_one_res = eval_expr(arith_add_point_one);
+    EXPECT_TRUE(arith_add_point_one_res[0]);
+    EXPECT_FALSE(arith_add_point_one_res[1]);
+    EXPECT_FALSE(arith_add_point_one_res[2]);
+    EXPECT_FALSE(arith_add_point_one_res[3]);
+
+    auto oob_arith = std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+        col5,
+        proto::plan::OpType::Equal,
+        proto::plan::ArithOpType::Add,
+        make_double(0.1),
+        make_double(0.0));
+    auto not_oob_arith = std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, oob_arith);
+    auto not_oob_arith_res = eval_expr(not_oob_arith);
+    for (int i = 0; i < N; ++i) {
+        EXPECT_FALSE(not_oob_arith_res[i]) << "row " << i;
+    }
 }

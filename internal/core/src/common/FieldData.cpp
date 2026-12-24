@@ -105,7 +105,6 @@ FieldData<ArrayValue>::FillFieldData(
     }
 
     if (this->nullable_) {
-        this->null_count_ += array->null_count();
         return Base::FillFieldData(values.data(),
                                    array->null_bitmap_data(),
                                    element_count,
@@ -191,12 +190,8 @@ FieldDataImpl<Type, is_type_entire_row>::FillFieldData(
         std::copy_n(source_data, count, target_data);
     }
 
-    // Note: if 'nullable == true` and valid_data is nullptr
-    // means null_count == 0, will fill it with 0xFF
-    if (valid_data != nullptr) {
-        bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
-            valid_data, offset, valid_data_.data(), length_, element_count);
-    }
+    // A null valid_data means every row is valid.
+    AppendValidity(valid_data, offset, element_count);
 
     length_ += element_count;
 }
@@ -233,13 +228,24 @@ void
 FieldDataImpl<Type, is_type_entire_row>::FillFieldData(
     const std::shared_ptr<arrow::Array> array) {
     AssertInfo(array != nullptr, "null arrow array");
-    auto element_count = array->length();
-    if (element_count == 0) {
+    if (array->length() == 0) {
         return;
     }
-    if (!(nullable_ && IsVectorDataType(data_type_))) {
+    AppendArrowValues(array);
+    // Nullable data counted its nulls from the validity it stored.
+    // Non-nullable data stores none, so count the nulls of its input once
+    // the rows are in.
+    if (!nullable_) {
+        std::lock_guard lck(tell_mutex_);
         null_count_ += array->null_count();
     }
+}
+
+template <typename Type, bool is_type_entire_row>
+void
+FieldDataImpl<Type, is_type_entire_row>::AppendArrowValues(
+    const std::shared_ptr<arrow::Array>& array) {
+    auto element_count = array->length();
     switch (data_type_) {
         case DataType::BOOL: {
             if (!(array->type()->id() == arrow::Type::type::BOOL)) {
@@ -712,6 +718,39 @@ FieldDataVectorImpl<Type, is_type_entire_row>::FillFieldData(
     const uint8_t* valid_data,
     ssize_t total_element_count,
     ssize_t offset) {
+    auto copy_rows = [](const Type* src, size_t count, Type* dest) {
+        if constexpr (std::is_trivially_copyable_v<Type>) {
+            milvus::fastmem::FastMemcpy(dest, src, count * sizeof(Type));
+        } else {
+            std::copy_n(src, count, dest);
+        }
+    };
+    FillNullableFieldData(
+        field_data, valid_data, total_element_count, offset, copy_rows);
+}
+
+void
+FieldDataSparseVectorImpl::FillFieldData(const void* field_data,
+                                         const uint8_t* valid_data,
+                                         ssize_t element_count,
+                                         ssize_t offset) {
+    auto copy_rows = [this](
+                         const SparseRow* src, size_t count, SparseRow* dest) {
+        CopyRowsAndUpdateDim(src, count, dest);
+    };
+    FillNullableFieldData(
+        field_data, valid_data, element_count, offset, copy_rows);
+}
+
+template <typename Type, bool is_type_entire_row>
+template <typename CopyRows>
+void
+FieldDataVectorImpl<Type, is_type_entire_row>::FillNullableFieldData(
+    const void* field_data,
+    const uint8_t* valid_data,
+    ssize_t total_element_count,
+    ssize_t offset,
+    CopyRows copy_rows) {
     AssertInfo(this->nullable_, "requires nullable to be true");
     if (total_element_count == 0) {
         return;
@@ -756,8 +795,9 @@ FieldDataVectorImpl<Type, is_type_entire_row>::FillFieldData(
     }
 
     std::lock_guard lck(this->tell_mutex_);
+    const auto stored_rows = this->StoredVectorRowsLocked();
     resize_field_data(this->length_ + total_element_count,
-                      this->valid_count_ + valid_count);
+                      stored_rows + valid_count);
 
     if (valid_data) {
         bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
@@ -773,22 +813,16 @@ FieldDataVectorImpl<Type, is_type_entire_row>::FillFieldData(
 
     // update logical to physical offset mapping
     l2p_mapping_.build(this->valid_data_.data(),
-                       this->valid_count_,
+                       stored_rows,
                        this->length_,
                        total_element_count,
                        valid_count);
 
     if (valid_count > 0) {
         auto source_data = static_cast<const Type*>(field_data);
-        auto target_data = this->data_.data() + this->valid_count_ * this->dim_;
+        auto target_data = this->data_.data() + stored_rows * this->dim_;
         auto count = valid_count * this->dim_;
-        if constexpr (std::is_trivially_copyable_v<Type>) {
-            milvus::fastmem::FastMemcpy(
-                target_data, source_data, count * sizeof(Type));
-        } else {
-            std::copy_n(source_data, count, target_data);
-        }
-        this->valid_count_ += valid_count;
+        copy_rows(source_data, count, target_data);
     }
 
     this->null_count_ += total_element_count - valid_count;

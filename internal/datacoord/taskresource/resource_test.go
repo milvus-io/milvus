@@ -17,6 +17,7 @@
 package taskresource
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -38,6 +40,44 @@ const (
 	testMiB = int64(1) << 20
 	testGiB = int64(1) << 30
 )
+
+func TestBumpSchemaVersionBudget(t *testing.T) {
+	paramtable.Init()
+	schema := FixtureSchema()
+	stats := &datapb.Statistics{
+		InsertBinlogSize: 512 * testMiB, DeleteNumRows: 8 << 20,
+		LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+			{FieldIds: []int64{common.RowIDField, common.TimeStampField, 100, 101, 102}, MemorySize: 512 * testMiB},
+		}},
+	}
+	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		NumOfRows: 1 << 20, StorageVersion: storage.StorageV3, ManifestPath: "manifest", Stats: stats,
+	}}
+	charge, basis := BumpSchemaVersion(segment, schema, 128*testMiB)
+	require.Zero(t, basis)
+	require.Equal(t, ClampMemory(0), charge.Memory)
+
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 103, DataType: schemapb.DataType_Int64})
+	charge, basis = BumpSchemaVersion(segment, schema, 128*testMiB)
+	require.Equal(t, 8*testMiB, basis)
+	require.Equal(t, 2*ClampMemory(8*testMiB), charge.Memory)
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 104, DataType: schemapb.DataType_FloatVector,
+		TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "16"}},
+	})
+	charge, basis = BumpSchemaVersion(segment, schema, 128*testMiB)
+	require.Equal(t, 72*testMiB, basis)
+	require.Equal(t, 144*testMiB, charge.Memory)
+
+	// A dropped column or incomplete inventory needs the full delete map.
+	stats.LoadResource.ColumnGroups[0].FieldIds = append(stats.LoadResource.ColumnGroups[0].FieldIds, 105)
+	charge, basis = BumpSchemaVersion(segment, schema, 128*testMiB)
+	require.Equal(t, 128*testMiB, basis)
+	require.Equal(t, 640*testMiB, charge.Memory)
+	stats.LoadResource = nil
+	fallback, _ := BumpSchemaVersion(segment, schema, 128*testMiB)
+	require.Equal(t, charge, fallback)
+}
 
 func TestCompactionReaderMemory(t *testing.T) {
 	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
@@ -58,10 +98,10 @@ func TestCompactionReaderMemory(t *testing.T) {
 	assert.EqualValues(t, 2048*testMiB, CompactionReaderMemory(segment, nil))
 	segment.Binlogs[0].Binlogs[0].MemorySize = 16 * testMiB
 	segment.StorageVersion = storage.StorageV2
-	assert.EqualValues(t, 2*packed.DefaultReadBufferSize, CompactionReaderMemory(segment, nil))
+	assert.EqualValues(t, 0, CompactionReaderMemory(segment, nil))
 	segment.StorageVersion = storage.StorageV1
 	segment.ManifestPath = "manifest"
-	assert.EqualValues(t, 2*packed.DefaultReadBufferSize, CompactionReaderMemory(segment, nil))
+	assert.EqualValues(t, 0, CompactionReaderMemory(segment, nil))
 	segment.ManifestPath = ""
 	segment.Binlogs[0].Binlogs[0].LogSize = 0
 	assert.EqualValues(t, 2048*testMiB, CompactionReaderMemory(segment, nil))
@@ -81,79 +121,99 @@ func testResourceSchema() *schemapb.CollectionSchema {
 	}
 }
 
+func TestCopySegmentMemory(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.DataCoordCfg.TaskResourceCopySegmentMemory.Key
+	t.Cleanup(func() { params.Reset(key) })
+
+	params.Save(key, "2g")
+	assert.EqualValues(t, 2*testGiB, CopySegment().Memory)
+	params.Save(key, "1")
+	assert.Equal(t, params.DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize(), CopySegment().Memory)
+}
+
 func TestTaskResource_Formulas(t *testing.T) {
 	paramtable.Init()
 	defaultCPU := paramtable.Get().DataCoordCfg.TaskResourceDefaultCPU.GetAsInt64()
+	scalarIndexCPU := paramtable.Get().DataCoordCfg.TaskResourceScalarIndexCPU.GetAsInt64()
+	mixCPU := paramtable.Get().DataCoordCfg.TaskResourceMixCompactionCPU.GetAsInt64()
+	l0CPU := paramtable.Get().DataCoordCfg.TaskResourceL0CompactionCPU.GetAsInt64()
+	statsCPU := paramtable.Get().DataCoordCfg.TaskResourceStatsCPU.GetAsInt64()
+	externalRefreshCPU := paramtable.Get().DataCoordCfg.TaskResourceExternalRefreshCPU.GetAsInt64()
 	minMem := paramtable.Get().DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize()
 
 	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * testGiB}, Index(testGiB, true))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * testGiB}, Index(testGiB, false))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * testGiB}, Stats(testGiB))
-	// Sort compaction is the stats formula over the whole segment, same factor.
-	assert.Equal(t, Stats(testGiB), SortCompaction(testGiB))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * testGiB}, L0Compaction(testGiB, 0))
-	// The targets' stats logs are loaded in full on top of the scaled deltas.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2*testGiB + 100*testMiB}, L0Compaction(testGiB, 100*testMiB))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: minMem}, Lightweight())
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 1 << 30}, ExternalRefresh())
+	assert.Equal(t, taskcommon.Resource{CPU: scalarIndexCPU, Memory: 2 * testGiB}, Index(testGiB, false))
+	assert.Equal(t, taskcommon.Resource{CPU: statsCPU, Memory: 2 * testGiB}, Stats(testGiB))
+	assert.Equal(t, taskcommon.Resource{CPU: 4, Memory: 2 * testGiB}, SortCompaction(testGiB, nil, false))
+	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2 * testGiB}, L0Compaction(testGiB, 0))
+	// Both the deletes and the target filters count toward the basis.
+	assert.Equal(t, taskcommon.Resource{CPU: l0CPU, Memory: 2 * (testGiB + 100*testMiB)}, L0Compaction(testGiB, 100*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: testGiB}, CopySegment())
+	assert.Equal(t, taskcommon.Resource{CPU: externalRefreshCPU, Memory: 1 << 30}, ExternalRefresh())
 	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: minMem}, Default())
 
-	// Mix compaction streams: its input, bounded by one output segment; an
-	// unknown input is priced at the bound.
-	maxSegment := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * testMiB
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 300 * testMiB}, MixCompaction(300*testMiB, 0, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: maxSegment}, MixCompaction(5*testGiB, 0, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: maxSegment}, MixCompaction(0, 0, 0))
-	// Delete maps are not streamed: they come on top of the streaming cap.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: maxSegment + 2*testGiB}, MixCompaction(5*testGiB, 0, 2*testGiB))
-	// Merge-sort's simultaneous reader windows are not bounded by one output
-	// segment, and its delete maps are retained on top of both budgets.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: maxSegment + 3*testGiB + 128*testMiB},
-		MixCompaction(10*testGiB, 3*testGiB, 128*testMiB))
+	// Above the floor, Mix and Import/Reshard reserve twice the bounded input,
+	// falling back to SegmentMaxSizeBytes() when outputSegmentSize <= 0 and 2 * bound when input is unknown.
+	maxSegment := SegmentMaxSizeBytes()
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 600 * testMiB}, MixCompaction(300*testMiB, 106*testMiB, 0, nil, false))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(5*testGiB, 0, 0, nil, false))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 2 * maxSegment}, MixCompaction(0, 0, 0, nil, false))
+	assert.Equal(t, taskcommon.Resource{CPU: mixCPU, Memory: 4 * testGiB}, MixCompaction(5*testGiB, 0, 2*testGiB, nil, false))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * 300 * testMiB}, ImportV3(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * maxSegment}, ImportV3(5*testGiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 2 * maxSegment}, ImportV3(0, 0))
 
-	// Clustering: its input, bounded by nothing else.
-	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 10 * testGiB}, ClusteringCompaction(10*testGiB))
+	scalar := &schemapb.FieldSchema{DataType: schemapb.DataType_Int64}
+	vector := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 600 * testMiB}, ClusteringCompaction(300*testMiB, 2*testGiB, scalar))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 10 * testGiB}, ClusteringCompaction(5*testGiB, testGiB, scalar))
+	assert.Equal(t, ClampMemory(2*testGiB), ClusteringCompaction(0, testGiB, scalar).Memory)
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 600 * testMiB}, ClusteringCompaction(300*testMiB, 2*testGiB, vector))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * testGiB}, ClusteringCompaction(5*testGiB, testGiB, vector))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * maxSegment}, ClusteringCompaction(0, 0, vector))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 4 * testGiB}, ClusteringCompaction(0, 2*testGiB, vector))
 
 	// Analyze: raw vectors times the factor.
 	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 2 * testGiB}, Analyze(testGiB))
 
-	// Import: what its read buffers hold, times the factor; fixed reservations
+	// Snapshot imports use the V2 factor for row data. Fixed reservations
 	// such as delete budgets are added once, not scaled.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2 * 300 * testMiB}, Import(300*testMiB, 0))
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 2*300*testMiB + 128*testMiB}, Import(300*testMiB, 128*testMiB))
-	// Pre-import: the same buffers, nothing in flight.
-	assert.Equal(t, taskcommon.Resource{CPU: defaultCPU, Memory: 300 * testMiB}, PreImport(300*testMiB))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3 * 300 * testMiB}, ImportV2(300*testMiB, 0))
+	assert.Equal(t, taskcommon.Resource{CPU: 8, Memory: 3*300*testMiB + 128*testMiB}, ImportV2(300*testMiB, 128*testMiB))
+	// Parquet metadata uses the footer size before the task minimum.
+	assert.Equal(t, taskcommon.Resource{CPU: 1, Memory: 300 * testMiB}, PreImportV3Metadata(150*testMiB))
 
-	// Nothing is ever priced below the floor: a 0-byte input still costs minTaskMemory.
-	assert.Equal(t, minMem, Index(0, true).Memory)
-	assert.Equal(t, minMem, Stats(0).Memory)
-	assert.Equal(t, minMem, L0Compaction(0, 0).Memory)
-	assert.Equal(t, minMem, Analyze(0).Memory)
-	assert.Equal(t, minMem, ClusteringCompaction(0).Memory)
-	assert.Equal(t, minMem, Import(0, 0).Memory)
-	assert.Equal(t, minMem, PreImport(0).Memory)
+	// Metadata with no data buffers only needs the task minimum.
+	assert.Equal(t, minMem, PreImportV3Metadata(0).Memory)
 }
 
-// TestImportBufferedBytes: a buffer never fills beyond the file it reads, so a
-// task of many small files holds their bytes, not one whole buffer each.
-func TestImportBufferedBytes(t *testing.T) {
+func TestTaskResource_WorkingSetFloor(t *testing.T) {
 	paramtable.Init()
-	const buffer = 16 * testMiB
-
-	// No files listed yet: one buffer.
-	assert.Equal(t, buffer, ImportBufferedBytes(nil, buffer))
-
-	// 100 files of 1MiB each: 100MiB, not 100 buffers.
-	small := make([]*datapb.ImportFileStats, 0, 100)
-	for i := 0; i < 100; i++ {
-		small = append(small, &datapb.ImportFileStats{TotalMemorySize: testMiB})
+	minimum := paramtable.Get().DataCoordCfg.TaskResourceMinTaskMemory.GetAsSize()
+	scalar := &schemapb.FieldSchema{DataType: schemapb.DataType_Int64}
+	vector := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}
+	for _, size := range []int64{1, minimum - 1, minimum, minimum + 1} {
+		want := 2 * max(size, minimum)
+		assert.Equal(t, want, Index(size, false).Memory)
+		assert.Equal(t, want, Index(size, true).Memory)
+		assert.Equal(t, want, Stats(size).Memory)
+		assert.Equal(t, want, SortCompaction(size, nil, false).Memory)
+		assert.Equal(t, want, Analyze(size).Memory)
+		assert.Equal(t, want, L0Compaction(size-1, 1).Memory)
+		assert.Equal(t, want, MixCompaction(size, 0, testGiB, nil, false).Memory)
+		assert.Equal(t, want, ClusteringCompaction(size, testGiB, scalar).Memory)
+		assert.Equal(t, want, ClusteringCompaction(size, testGiB, vector).Memory)
+		assert.Equal(t, want, ImportV3(size, testGiB).Memory)
+		assert.Equal(t, want, PreImportV3Scan(size).Memory)
+		assert.Equal(t, 3*max(size, minimum)+testMiB, ImportV2(size, testMiB).Memory)
+		assert.Equal(t, size, BoundedSegmentBasis(size, testGiB))
 	}
-	assert.Equal(t, 100*testMiB, ImportBufferedBytes(small, buffer))
-
-	// Files larger than the buffer are charged one buffer each; a file whose
-	// size is unknown is charged a whole buffer too.
-	big := []*datapb.ImportFileStats{{TotalMemorySize: buffer * 10}, {TotalMemorySize: 0}, {TotalMemorySize: testMiB}}
-	assert.Equal(t, 2*buffer+testMiB, ImportBufferedBytes(big, buffer))
+	assert.Equal(t, 2*minimum, Index(0, false).Memory)
+	assert.Equal(t, 3*minimum, ImportV2(0, 0).Memory)
+	assert.Equal(t, minimum+testGiB, MixCompaction(1, testGiB, testGiB, nil, false).Memory)
+	assert.EqualValues(t, math.MaxInt64, ImportV2(math.MaxInt64, 1).Memory)
 }
 
 func TestStatsTargetFields(t *testing.T) {
@@ -169,11 +229,22 @@ func TestStatsTargetFields(t *testing.T) {
 			{FieldID: 105, Name: "json2", DataType: schemapb.DataType_JSON},
 			{FieldID: 106, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},
 		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 107, Name: "reviews", Fields: []*schemapb.FieldSchema{{
+				FieldID: 108, Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: "enable_analyzer", Value: "true"},
+					{Key: "enable_match", Value: "true"},
+					{Key: common.ArrayTextMatchKey, Value: "true"},
+					{Key: common.StructSubFieldAddedKey, Value: "true"},
+				},
+			}},
+		}},
 		Functions: []*schemapb.FunctionSchema{{
 			Name: "bm25", Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{102}, OutputFieldIds: []int64{106},
 		}},
 	}
-	assert.Equal(t, []int64{102}, StatsTargetFields(schema, indexpb.StatsSubJob_TextIndexJob))
+	assert.Equal(t, []int64{102, 108}, StatsTargetFields(schema, indexpb.StatsSubJob_TextIndexJob))
 	// Every JSON field gets json key stats, so both are read.
 	assert.Equal(t, []int64{104, 105}, StatsTargetFields(schema, indexpb.StatsSubJob_JsonKeyIndexJob))
 	assert.Equal(t, []int64{106}, StatsTargetFields(schema, indexpb.StatsSubJob_BM25Job))
@@ -184,21 +255,28 @@ func TestStatsTargetFields(t *testing.T) {
 	noMatch := &schemapb.CollectionSchema{Fields: schema.Fields[:2]}
 	assert.Nil(t, StatsTargetFields(noMatch, indexpb.StatsSubJob_TextIndexJob))
 
-	// statsInputSize: the targeted fields' bytes when known, else the segment.
+	// Use the selected fields when known and the segment otherwise.
 	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 		ID: 1, NumOfRows: 1000,
 		Binlogs: []*datapb.FieldBinlog{
 			{FieldID: 102, Binlogs: []*datapb.Binlog{{MemorySize: 7000}}},
+			{FieldID: 108, Binlogs: []*datapb.Binlog{{MemorySize: 2000}}},
 			{FieldID: 104, Binlogs: []*datapb.Binlog{{MemorySize: 9000}}},
 			{FieldID: 105, Binlogs: []*datapb.Binlog{{MemorySize: 1000}}},
 		},
 		Stats: &datapb.Statistics{InsertBinlogSize: 100000},
 	}}
-	assert.Equal(t, int64(7000), StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
-	assert.Equal(t, int64(10000), StatsInputSize(segment, schema, indexpb.StatsSubJob_JsonKeyIndexJob))
-	assert.Equal(t, int64(100000), StatsInputSize(segment, schema, indexpb.StatsSubJob_Sort))
-	assert.Equal(t, int64(100000), StatsInputSize(segment, nil, indexpb.StatsSubJob_TextIndexJob))
-	assert.Equal(t, int64(100000), StatsInputSize(segment, noMatch, indexpb.StatsSubJob_TextIndexJob))
+	check := func(schema *schemapb.CollectionSchema, job indexpb.StatsSubJob, want int64) {
+		t.Helper()
+		input, readBasis := StatsInputSizes(segment, schema, job)
+		assert.Equal(t, want, input)
+		assert.Equal(t, want, readBasis)
+	}
+	check(schema, indexpb.StatsSubJob_TextIndexJob, 9000)
+	check(schema, indexpb.StatsSubJob_JsonKeyIndexJob, 10000)
+	check(schema, indexpb.StatsSubJob_Sort, 100000)
+	check(nil, indexpb.StatsSubJob_TextIndexJob, 100000)
+	check(noMatch, indexpb.StatsSubJob_TextIndexJob, 100000)
 }
 
 func TestTaskResource_ConfigOverride(t *testing.T) {
@@ -210,6 +288,95 @@ func TestTaskResource_ConfigOverride(t *testing.T) {
 	defer pt.Reset(paramtable.Get().DataCoordCfg.TaskResourceIndexMemoryFactor.Key)
 
 	assert.Equal(t, taskcommon.Resource{CPU: 4, Memory: 3 * testGiB}, Index(testGiB, true))
+	assert.Equal(t, 2*ClampMemory(0), Index(1, false).Memory)
+}
+
+func TestDictionaryBuildMemory(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().DataCoordCfg
+	old := cfg.TaskResourceJSONKeyStatsMemoryFactor.SwapTempValue("3")
+	t.Cleanup(func() { cfg.TaskResourceJSONKeyStatsMemoryFactor.SwapTempValue(old) })
+
+	for _, size := range []int64{0, 128 * testMiB, 512 * testMiB, 768 * testMiB} {
+		basis := max(size, 512*testMiB)
+		assert.Equal(t, 2*basis, DictionaryBuild(indexpb.StatsSubJob_TextIndexJob, size).Memory)
+		assert.Equal(t, 3*basis, DictionaryBuild(indexpb.StatsSubJob_JsonKeyIndexJob, size).Memory)
+	}
+	assert.EqualValues(t, math.MaxInt64, DictionaryBuild(indexpb.StatsSubJob_TextIndexJob, math.MaxInt64).Memory)
+}
+
+func TestTaskCPURequestsAreIndependent(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().DataCoordCfg
+	for item, value := range map[*paramtable.ParamItem]string{
+		&cfg.TaskResourceStatsCPU:               "2",
+		&cfg.TaskResourceTextStatsCPU:           "3",
+		&cfg.TaskResourceJSONKeyStatsCPU:        "4",
+		&cfg.TaskResourceSortCPU:                "5",
+		&cfg.TaskResourcePreImportV2CPU:         "6",
+		&cfg.TaskResourceImportV2CPU:            "7",
+		&cfg.TaskResourcePreImportV3CPU:         "8",
+		&cfg.TaskResourcePreImportV3MetadataCPU: "9",
+		&cfg.TaskResourceReshardCPU:             "10",
+		&cfg.TaskResourceImportV3CPU:            "11",
+	} {
+		old := item.SwapTempValue(value)
+		t.Cleanup(func() { item.SwapTempValue(old) })
+	}
+
+	assert.EqualValues(t, 2, Stats(testGiB).CPU)
+	assert.EqualValues(t, 3, DictionaryBuild(indexpb.StatsSubJob_TextIndexJob, testGiB).CPU)
+	assert.EqualValues(t, 4, DictionaryBuild(indexpb.StatsSubJob_JsonKeyIndexJob, testGiB).CPU)
+	assert.EqualValues(t, 5, SortCompaction(testGiB, nil, false).CPU)
+	assert.EqualValues(t, 6, PreImportV2(testGiB, 0).CPU)
+	assert.EqualValues(t, 7, ImportV2(testGiB, 0).CPU)
+	assert.EqualValues(t, 8, PreImportV3Scan(testGiB).CPU)
+	assert.EqualValues(t, 9, PreImportV3Metadata(0).CPU)
+	assert.EqualValues(t, 10, Reshard(testGiB, testGiB).CPU)
+	assert.EqualValues(t, 11, ImportV3(testGiB, testGiB).CPU)
+}
+
+func TestImportMemoryFactorsAreIndependent(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().DataCoordCfg
+	for item, value := range map[*paramtable.ParamItem]string{
+		&cfg.TaskResourcePreImportV2MemoryFactor:         "1.5",
+		&cfg.TaskResourceImportV2MemoryFactor:            "4",
+		&cfg.TaskResourcePreImportV3MemoryFactor:         "2.5",
+		&cfg.TaskResourcePreImportV3MetadataMemoryFactor: "3",
+		&cfg.TaskResourceReshardMemoryFactor:             "5",
+		&cfg.TaskResourceImportV3MemoryFactor:            "6",
+	} {
+		old := item.SwapTempValue(value)
+		t.Cleanup(func() { item.SwapTempValue(old) })
+	}
+
+	const basis = 128 * testMiB
+	assert.Equal(t, 193*testMiB, PreImportV2(basis, testMiB).Memory)
+	assert.Equal(t, 513*testMiB, ImportV2(basis, testMiB).Memory)
+	assert.Equal(t, 320*testMiB, PreImportV3Scan(basis).Memory)
+	assert.Equal(t, 384*testMiB, PreImportV3Metadata(basis).Memory)
+	assert.Equal(t, 640*testMiB, Reshard(testGiB, basis).Memory)
+	assert.Equal(t, 768*testMiB, ImportV3(testGiB, basis).Memory)
+	assert.Equal(t, basis, BoundedSegmentBasis(testGiB, basis))
+}
+
+func TestCompactionMemoryFactorsAreIndependent(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().DataCoordCfg
+	defer cfg.TaskResourceSortMemoryFactor.SwapTempValue(cfg.TaskResourceSortMemoryFactor.SwapTempValue("3"))
+	defer cfg.TaskResourceMergeSortMemoryFactor.SwapTempValue(cfg.TaskResourceMergeSortMemoryFactor.SwapTempValue("4"))
+	defer cfg.TaskResourceScalarClusteringMemoryFactor.SwapTempValue(cfg.TaskResourceScalarClusteringMemoryFactor.SwapTempValue("5"))
+
+	assert.Equal(t, 3*testGiB, SortCompaction(testGiB, nil, false).Memory)
+	assert.Equal(t, 2*testGiB, Stats(testGiB).Memory)
+	// The second GiB of resident readers is added exactly once.
+	assert.Equal(t, 5*testGiB, MixCompaction(testGiB, 2*testGiB, testGiB, nil, true).Memory)
+	assert.Equal(t, 3*testGiB, MixCompaction(testGiB, 2*testGiB, testGiB, nil, false).Memory)
+	scalar := &schemapb.FieldSchema{DataType: schemapb.DataType_Int64}
+	vector := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}
+	assert.Equal(t, 5*testGiB, ClusteringCompaction(testGiB, testGiB, scalar).Memory)
+	assert.Equal(t, 2*testGiB, ClusteringCompaction(testGiB, testGiB, vector).Memory)
 }
 
 // TestTaskResource_ConfigFloors pins the "never zero" invariant against a
@@ -229,12 +396,12 @@ func TestTaskResource_ConfigFloors(t *testing.T) {
 	}
 
 	assert.Equal(t, int64(1), Default().Memory)
-	assert.Equal(t, int64(1), PreImport(0).Memory)
-	assert.Equal(t, int64(32), PreImport(32).Memory)
+	assert.Equal(t, int64(1), PreImportV3Metadata(0).Memory)
+	assert.Equal(t, int64(32), PreImportV3Metadata(16).Memory)
 	assert.Equal(t, int64(1), Default().CPU)
 	assert.Equal(t, int64(1), Index(testGiB, true).CPU)
 	assert.Equal(t, int64(1), Analyze(testGiB).CPU)
-	assert.Equal(t, int64(1), ClusteringCompaction(testGiB).CPU)
+	assert.Equal(t, int64(1), ClusteringCompaction(0, 0, nil).CPU)
 }
 
 func TestEstimateSegmentSize(t *testing.T) {
@@ -422,6 +589,219 @@ func TestEstimateFieldSize(t *testing.T) {
 	assert.Equal(t, total, EstimateFieldSize(v3, unsizable, 102))
 }
 
+func TestEstimateUnknownTextFieldSize(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name     string
+		rows     int64
+		recorded int64
+		want     int64
+	}{
+		{"references omit LOB bodies", 100_000, 24 * 100_000, 6_553_600_000},
+		{"recorded payload exceeds row estimate", 10, 2 << 20, 2 << 20},
+		{"no recorded field size", 100_000, 0, 6_553_600_000},
+		{"row multiplication saturates", math.MaxInt64, 24, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+				ID: 3, NumOfRows: tc.rows, StorageVersion: storage.StorageV3,
+				Level: datapb.SegmentLevel_L1, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
+				Stats: &datapb.Statistics{
+					InsertBinlogSize: 256,
+					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{102}, MemorySize: tc.recorded},
+					}},
+				},
+			}}
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 102, DataType: schemapb.DataType_Text}}}
+			assert.Equal(t, tc.want, EstimateFieldSize(segment, schema, 102))
+			fieldSize, basis := IndexFieldSizes(segment, schema, schema.Fields[0])
+			assert.Equal(t, segment.GetFieldBinlogSize(102), fieldSize)
+			assert.Equal(t, fieldSize, basis)
+		})
+	}
+}
+
+func TestTextFieldSizeUsesLogicalStatsWhenAvailable(t *testing.T) {
+	paramtable.Init()
+	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 3, NumOfRows: 10, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
+		ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
+		Stats:        &datapb.Statistics{InsertBinlogSize: 256},
+	}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 102, DataType: schemapb.DataType_Text}}}
+	assert.EqualValues(t, 655_360, EstimateFieldSize(segment, schema, 102))
+	segment.FieldLogicalSizesManifest = segment.ManifestPath
+	segment.Stats.FieldLogicalSizes = &datapb.FieldLogicalSizes{
+		Version: storage.FieldLogicalSizeVersion, RowCount: 10,
+		Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: 500}},
+	}
+	assert.EqualValues(t, 500, EstimateFieldSize(segment, schema, 102), "a valid logical total replaces the fallback")
+	fieldSize, basis := IndexFieldSizes(segment, schema, schema.Fields[0])
+	assert.EqualValues(t, 256, fieldSize)
+	assert.EqualValues(t, 500, basis)
+}
+
+func TestEstimateFieldSizeLogicalSizes(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name   string
+		change func(*meta.SegmentInfo, *schemapb.CollectionSchema)
+		want   int64
+	}{
+		{name: "payload exceeds encoded group and segment", want: 1000},
+		{name: "known zero", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
+			segment.Stats.FieldLogicalSizes.Fields[102].PayloadBytes = 0
+		}, want: 0},
+		{name: "unsigned payload saturates the resource budget", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
+			segment.Stats.FieldLogicalSizes.Fields[102].PayloadBytes = math.MaxUint64
+		}, want: math.MaxInt64},
+		{name: "nullable bitmap", change: func(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema) {
+			schema.Fields[0].Nullable = true
+			segment.Stats.FieldLogicalSizes.Fields[102].ValidityBits = 9
+		}, want: 1002},
+		{name: "unmeasured field", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
+			delete(segment.Stats.FieldLogicalSizes.Fields, 102)
+		}, want: 9 * 64 * 1024},
+		{name: "legacy segment", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
+			segment.Stats.FieldLogicalSizes = nil
+			segment.FieldLogicalSizesManifest = ""
+		}, want: 9 * 64 * 1024},
+		{name: "replaced manifest", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
+			segment.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/3", 2)
+		}, want: 9 * 64 * 1024},
+		{name: "changed row count", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
+			segment.NumOfRows++
+		}, want: 10 * 64 * 1024},
+		{name: "unknown statistics version", change: func(segment *meta.SegmentInfo, _ *schemapb.CollectionSchema) {
+			segment.Stats.FieldLogicalSizes.Version++
+		}, want: 9 * 64 * 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+				ID: 3, NumOfRows: 9, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
+				ManifestPath: manifest, FieldLogicalSizesManifest: manifest,
+				Stats: &datapb.Statistics{
+					InsertBinlogSize: 256,
+					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{102, 103}, MemorySize: 64},
+					}},
+					FieldLogicalSizes: &datapb.FieldLogicalSizes{
+						Version: storage.FieldLogicalSizeVersion, RowCount: 9,
+						Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: 1000}},
+					},
+				},
+			}}
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 102, DataType: schemapb.DataType_Text},
+				{FieldID: 103, DataType: schemapb.DataType_Text},
+			}}
+			if tc.change != nil {
+				tc.change(segment, schema)
+			}
+			size := EstimateFieldSize(segment, schema, 102)
+			assert.Equal(t, tc.want, size)
+			if tc.want == math.MaxInt64 {
+				assert.EqualValues(t, math.MaxInt64, Index(size, false).Memory)
+			}
+		})
+	}
+}
+
+func TestStatsInputSizeUnknownTextSharedGroup(t *testing.T) {
+	paramtable.Init()
+	for _, cachedBinlogs := range []bool{false, true} {
+		segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 3, NumOfRows: 10, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
+			Stats: &datapb.Statistics{
+				InsertBinlogSize: 256,
+				LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 0, FieldIds: []int64{102, 103, 104}, MemorySize: 64},
+				}},
+			},
+		}}
+		if cachedBinlogs {
+			segment.Binlogs = []*datapb.FieldBinlog{{FieldID: 0, ChildFields: []int64{102, 103, 104}, Binlogs: []*datapb.Binlog{{MemorySize: 64}}}}
+		}
+		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{FieldID: 102, DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}}},
+			{FieldID: 103, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
+			{FieldID: 104, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
+		}}
+		// TEXT bypasses the encoded cap; the two VARCHAR fields still share
+		// one group charge, even when binlogs and persistent stats both exist.
+		input, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+		assert.EqualValues(t, 655_424, input)
+		assert.EqualValues(t, 64, readBasis)
+		segment.NumOfRows = math.MaxInt64
+		// All selected TEXT fields are charged before group caps, saturating
+		// rather than wrapping the aggregate back to a small budget.
+		schema.Fields = schema.Fields[:1]
+		input, readBasis = StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+		assert.EqualValues(t, math.MaxInt64, input)
+		assert.EqualValues(t, 64, readBasis)
+	}
+}
+
+func TestStatsInputSizeLogicalSizes(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name           string
+		fields         map[int64]*datapb.FieldLogicalSize
+		want, wantRead int64
+	}{
+		// Round the selected fields' validity bits after aggregation: six bits
+		// need one byte. Neither the group nor segment size caps known payloads.
+		{"known fields exceed reference group", map[int64]*datapb.FieldLogicalSize{
+			102: {PayloadBytes: 1000, ValidityBits: 3}, 103: {PayloadBytes: 2000, ValidityBits: 3},
+		}, 3001, 3001},
+		{"known and unmeasured fields share a group", map[int64]*datapb.FieldLogicalSize{
+			102: {PayloadBytes: 1000, ValidityBits: 3},
+		}, 1001 + 3*64*1024, 1001 + 64},
+		{"known nulls", map[int64]*datapb.FieldLogicalSize{
+			102: {ValidityBits: 3}, 103: {ValidityBits: 3},
+		}, 1, 1},
+		{"unmeasured TEXT fields charged independently", nil, 2 * 3 * 64 * 1024, 64},
+		{"unsigned payload and unmeasured field saturate the resource budget", map[int64]*datapb.FieldLogicalSize{
+			102: {PayloadBytes: math.MaxUint64, ValidityBits: 3},
+		}, math.MaxInt64, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+				ID: 3, NumOfRows: 3, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
+				ManifestPath: manifest, FieldLogicalSizesManifest: manifest,
+				Stats: &datapb.Statistics{
+					InsertBinlogSize: 256,
+					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{102, 103}, MemorySize: 64},
+					}},
+					FieldLogicalSizes: &datapb.FieldLogicalSizes{
+						Version: storage.FieldLogicalSizeVersion, RowCount: 3, Fields: tc.fields,
+					},
+				},
+			}}
+			schema := &schemapb.CollectionSchema{}
+			for _, id := range []int64{102, 103} {
+				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+					FieldID: id, DataType: schemapb.DataType_Text, Nullable: true,
+					TypeParams: []*commonpb.KeyValuePair{
+						{Key: "enable_match", Value: "true"}, {Key: "enable_analyzer", Value: "true"},
+					},
+				})
+			}
+			size, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+			assert.Equal(t, tc.want, size)
+			assert.Equal(t, tc.wantRead, readBasis)
+			if tc.want == math.MaxInt64 {
+				assert.EqualValues(t, math.MaxInt64, Stats(size).Memory)
+			}
+		})
+	}
+}
+
 // The schema bound of a varchar(65535) or a JSON field is rows x the per-value
 // limit -- orders of magnitude above the data. Uncapped, a task priced on it
 // exceeds every worker, is dispatched as oversized, and the worker books the
@@ -513,12 +893,7 @@ func TestImportNodeMemoryShare(t *testing.T) {
 	paramtable.Get().Save(key, "120")
 	assert.InDelta(t, 0.1, ImportNodeMemoryShare(), 1e-9)
 
-	// An import task also holds the hashed copies waiting for sync, so its
-	// bound carries the same factor its estimate applies to the buffers.
-	factorKey := paramtable.Get().DataCoordCfg.TaskResourceImportMemoryFactor.Key
-	defer paramtable.Get().Reset(factorKey)
-	assert.InDelta(t, 0.2, ImportTaskNodeMemoryShare(), 1e-9, "10% x default factor 2")
-	paramtable.Get().Save(factorKey, "3")
+	// Snapshot admission applies the same V2 multiplier to the allocator share.
 	assert.InDelta(t, 0.3, ImportTaskNodeMemoryShare(), 1e-9)
 }
 
@@ -530,23 +905,23 @@ func TestCompactionReaderMemoryStreamingBatches(t *testing.T) {
 		if version == storage.StorageV3 {
 			segment.ManifestPath = "manifest"
 		}
-		assert.EqualValues(t, 2*packed.DefaultReadBufferSize, CompactionReaderMemory(segment, nil))
+		assert.EqualValues(t, 0, CompactionReaderMemory(segment, nil))
 		segment.Stats.InsertBinlogSize = testMiB
-		assert.EqualValues(t, 2*testMiB, CompactionReaderMemory(segment, nil))
+		assert.EqualValues(t, 0, CompactionReaderMemory(segment, nil))
 	}
-	// Missing size statistics still reserve the nominal reader budget.
+	// Packed readers share the task budget even without size statistics.
 	unknown := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 		StorageVersion: storage.StorageV3, ManifestPath: "manifest",
 	}}
-	assert.EqualValues(t, 2*packed.DefaultReadBufferSize, CompactionReaderMemory(unknown, nil))
+	assert.EqualValues(t, 0, CompactionReaderMemory(unknown, nil))
 }
 
 func TestStatsInputSizeDeduplicatesColumnGroups(t *testing.T) {
 	paramtable.Init()
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{FieldID: 100, DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}}},
-		{FieldID: 101, DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}}},
-		{FieldID: 102, DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}}},
+		{FieldID: 100, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
+		{FieldID: 101, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
+		{FieldID: 102, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: "enable_match", Value: "true"}, {Key: "max_length", Value: "64"}}},
 	}}
 	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 		StorageVersion: storage.StorageV2, NumOfRows: 100,
@@ -555,7 +930,13 @@ func TestStatsInputSizeDeduplicatesColumnGroups(t *testing.T) {
 			{FieldID: 1, ChildFields: []int64{102}, Binlogs: []*datapb.Binlog{{MemorySize: 2000}}},
 		},
 	}}
-	assert.EqualValues(t, 3000, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	check := func(want int64) {
+		t.Helper()
+		input, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+		assert.Equal(t, want, input)
+		assert.Equal(t, want, readBasis)
+	}
+	check(3000)
 	// Catalog-reloaded V3 segments have only persistent group statistics.
 	segment.StorageVersion = storage.StorageV3
 	segment.ManifestPath = "manifest"
@@ -564,9 +945,9 @@ func TestStatsInputSizeDeduplicatesColumnGroups(t *testing.T) {
 		{GroupId: 0, FieldIds: []int64{100, 101}, MemorySize: 1000},
 		{GroupId: 102, MemorySize: 2000},
 	}}}
-	assert.EqualValues(t, 3000, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	check(3000)
 	// Unknown group sizes leave field-level estimation in charge.
 	segment.Stats.LoadResource.ColumnGroups[0].MemorySize = 0
 	segment.Stats.InsertBinlogSize = 5000
-	assert.EqualValues(t, 12000, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	check(12000)
 }

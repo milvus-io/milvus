@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
@@ -50,18 +51,19 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -313,6 +315,8 @@ func TestBroadcastSnapshotImportNormalizesEZK(t *testing.T) {
 			name, suppliedEZK = "encrypted", bulkimport.SnapshotImportTestEZK(10)
 		}
 		t.Run(name, func(t *testing.T) {
+			cipherEnabled := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(encrypted).Build()
+			defer cipherEnabled.UnPatch()
 			snapshot := bulkimport.SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
 			if encrypted {
 				snapshot.Collection.Schema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "10"}}
@@ -354,6 +358,84 @@ func TestBroadcastSnapshotImportNormalizesEZK(t *testing.T) {
 			require.Equal(t, suppliedEZK, ezk, "the original request must not be mutated")
 		})
 	}
+}
+
+func TestBroadcastImportRejectsEZKWithoutCipherPlugin(t *testing.T) {
+	patchSnapshotImportWAL(t)
+	bulkimport.PatchSnapshotImportInstance(t)
+	ctx := context.Background()
+	validation := mockey.Mock((*ddl.Callbacks).ValidateImportRequest).Return(nil).Build()
+	defer validation.UnPatch()
+	replication := mockey.Mock((*ddl.Callbacks).ValidateImportReplication).Return(nil).Build()
+	defer replication.UnPatch()
+	fileValidation := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).Return(nil).Build()
+	defer fileValidation.UnPatch()
+	api := meta.NewMockBroadcastAPIImpl()
+	start := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(api, nil).Build()
+	defer start.UnPatch()
+	server := seedCollections(&Server{meta: &meta.Meta{ChunkManager: storage.NewLocalChunkManager()}},
+		&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: bulkimport.SnapshotImportTestSchema()})
+
+	t.Run("ordinary backup with ezk rejected when cipher disabled", func(t *testing.T) {
+		cipherEnabled := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(false).Build()
+		defer cipherEnabled.UnPatch()
+		transport := mockey.Mock((*meta.MockBroadcastAPIImpl).Broadcast).Return(&types.BroadcastAppendResult{}, nil).Build()
+		defer transport.UnPatch()
+
+		options := []*commonpb.KeyValuePair{
+			{Key: importutilv2.BackupFlag, Value: "true"},
+			{Key: importutilv2.EZK, Value: bulkimport.SnapshotImportTestEZK(10)},
+		}
+		_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
+			[]*internalpb.ImportFile{{Id: 1, Paths: []string{"backup/insert_log"}}},
+			options, 1000, []string{"target_v1"}, "",
+			internalpb.ImportVersion_ImportVersionV2)
+		require.ErrorIs(t, err, merr.ErrOperationNotSupported)
+		require.False(t, merr.IsRetryableErr(err))
+		require.Zero(t, transport.Times(), "rejected ezk import must not reach the WAL")
+	})
+
+	t.Run("ordinary backup with ezk allowed when cipher enabled", func(t *testing.T) {
+		cipherEnabled := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(true).Build()
+		defer cipherEnabled.UnPatch()
+		transport := mockey.Mock((*meta.MockBroadcastAPIImpl).Broadcast).Return(&types.BroadcastAppendResult{}, nil).Build()
+		defer transport.UnPatch()
+
+		options := []*commonpb.KeyValuePair{
+			{Key: importutilv2.BackupFlag, Value: "true"},
+			{Key: importutilv2.EZK, Value: bulkimport.SnapshotImportTestEZK(10)},
+		}
+		_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
+			[]*internalpb.ImportFile{{Id: 1, Paths: []string{"backup/insert_log"}}},
+			options, 1000, []string{"target_v1"}, "",
+			internalpb.ImportVersion_ImportVersionV2)
+		require.NoError(t, err)
+		require.Equal(t, 1, transport.Times())
+	})
+
+	t.Run("encrypted snapshot with ezk rejected when cipher disabled", func(t *testing.T) {
+		cipherEnabled := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(false).Build()
+		defer cipherEnabled.UnPatch()
+		snapshot := bulkimport.SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
+		snapshot.Collection.Schema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "10"}}
+		read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadMetadata).Return(&datapb.SnapshotMetadata{
+			FormatVersion: int32(snapshotstorage.SnapshotFormatVersion), SnapshotInfo: snapshot.SnapshotInfo,
+			Collection: snapshot.Collection, Layout: snapshot.Layout,
+		}, nil).Build()
+		defer read.UnPatch()
+		transport := mockey.Mock((*meta.MockBroadcastAPIImpl).Broadcast).Return(&types.BroadcastAppendResult{}, nil).Build()
+		defer transport.UnPatch()
+
+		options := append(bulkimport.SnapshotImportTestOptions(),
+			&commonpb.KeyValuePair{Key: importutilv2.EZK, Value: bulkimport.SnapshotImportTestEZK(10)})
+		_, _, err := newDDLCallbacks(server).BroadcastImport(ctx, 100, []int64{10},
+			[]*internalpb.ImportFile{{Paths: []string{"s3://source/root/snapshots/1/metadata/2.json"}}},
+			options, 1000, []string{"target_v1"}, "",
+			internalpb.ImportVersion_ImportVersionV2)
+		require.ErrorIs(t, err, merr.ErrOperationNotSupported)
+		require.False(t, merr.IsRetryableErr(err))
+		require.Zero(t, transport.Times(), "rejected encrypted snapshot import must not reach the WAL")
+	})
 }
 
 type ImportCallbacksSuite struct {
@@ -929,17 +1011,17 @@ func (m *mockBalancerImpl) GetLatestChannelAssignment() (*channel.WatchChannelAs
 	return result, nil
 }
 
-func newTestImportMeta(t *testing.T) (bulkimport.ImportMeta, *mocks.DataCoordCatalog) {
-	publication := mockey.Mock((*Server).RefreshDataView).Return(&viewpb.DataVersion{StreamingVersion: 1}, nil).Build()
+func newTestImportMeta(t *testing.T) (bulkimport.ImportMeta, *mocks.GenericCatalog) {
+	publication := mockey.Mock((*Server).refreshImportDataView).Return(nil, nil).Build()
 	t.Cleanup(func() { publication.UnPatch() })
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListReshardTasks(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportJobs(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().ListPreImportTasksV3(mock.Anything).Return(nil, nil).Maybe()
-	catalog.EXPECT().ListImportTasks(mock.Anything).Return(nil, nil)
-	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.ReshardTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().List(mock.Anything, metastore.PreImportTaskV3Type, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, metastore.ImportTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ImportJobType)).Return(nil).Maybe()
 
 	alloc := allocator.NewMockAllocator(t)
 	importMeta, err := bulkimport.NewImportMeta(context.Background(), catalog, alloc, nil)
@@ -981,7 +1063,6 @@ func TestCommitImportCallback_UncommittedToCompleted(t *testing.T) {
 			State:      internalpb.ImportJobState_Uncommitted,
 			AutoCommit: false,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1005,7 +1086,6 @@ func TestCommitImportCallback_BeforeUncommitted_Retry(t *testing.T) {
 			State:      internalpb.ImportJobState_Importing,
 			AutoCommit: false,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1085,7 +1165,6 @@ func TestCommitImportCallback_MissingJob_SecondaryRetries(t *testing.T) {
 			State:      internalpb.ImportJobState_Uncommitted,
 			AutoCommit: false,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err = importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1108,7 +1187,6 @@ func TestCommitImportCallback_RetryAfterUncommitted(t *testing.T) {
 			State:      internalpb.ImportJobState_Importing,
 			AutoCommit: false,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1139,7 +1217,6 @@ func TestRollbackImportCallback_TransitionToFailed(t *testing.T) {
 			AutoCommit:        false,
 			RequestedDiskSize: 1024 * 1024, // nonzero so we can observe release
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1171,7 +1248,6 @@ func TestCommitImportCallback_AfterAbort_NoOp(t *testing.T) {
 			JobID: 3,
 			State: internalpb.ImportJobState_Failed,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1196,7 +1272,6 @@ func TestRollbackImportCallback_AfterCommit_NoOp(t *testing.T) {
 			JobID: 4,
 			State: internalpb.ImportJobState_Committing,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
@@ -1216,7 +1291,6 @@ func TestRollbackImportCallback_AfterBroadcastStarted_NoOp(t *testing.T) {
 	imports, _ := newTestImportMeta(t)
 	require.NoError(t, imports.AddJob(ctx, &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{JobID: 5, State: internalpb.ImportJobState_Uncommitted, CommitBroadcastStarted: true},
-		Tr:        timerecord.NewTimeRecorder("test"),
 	}))
 	callbacks := newDDLCallbacks(&Server{importMeta: imports})
 	require.NoError(t, callbacks.RollbackImportV2AckCallback(ctx, buildRollbackImportBroadcastResult(5)))
@@ -1245,7 +1319,6 @@ func TestImportAckCallbacks_CommitVsAbort_Race(t *testing.T) {
 					State:      internalpb.ImportJobState_Uncommitted,
 					AutoCommit: false,
 				},
-				Tr: timerecord.NewTimeRecorder("race"),
 			})
 			assert.NoError(t, err)
 
@@ -1316,7 +1389,6 @@ func testBroadcastTargetsDataVchannels(t *testing.T, broadcastFn func(*Server, c
 			Vchannels:    wantVchannels,
 			State:        internalpb.ImportJobState_Uncommitted,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	server := newBroadcastImportTestServer(t, job)
 
@@ -1325,7 +1397,7 @@ func testBroadcastTargetsDataVchannels(t *testing.T, broadcastFn func(*Server, c
 	require.NotNil(t, capture.Captured, "Broadcast must have been called")
 	assert.ElementsMatch(t, wantVchannels, capture.Captured.BroadcastHeader().VChannels,
 		"broadcast must target the job's data vchannels; the broadcaster adds the control channel")
-	assert.False(t, capture.Captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, capture.Captured.BroadcastHeader().AckMode)
 }
 
 // CommitImport targets business channels and CChannel for the unified callback.
@@ -1356,7 +1428,11 @@ func TestBroadcastCommitImportMessagePreservesJobProtocol(t *testing.T) {
 				require.NotNil(t, capture.Captured)
 				msg := message.MustAsSpecializedBroadcastMessage[*message.CommitImportMessageHeader, *message.CommitImportMessageBody](capture.Captured)
 				assert.Equal(t, coordinator, msg.Header().GetCommitByCoordinator())
-				assert.Equal(t, coordinator, msg.BroadcastHeader().AckSyncUp,
+				expectedMode := message.BroadcastAckModeNone
+				if coordinator {
+					expectedMode = message.BroadcastAckModeSyncUp
+				}
+				assert.Equal(t, expectedMode, msg.BroadcastHeader().AckMode,
 					"coordinator commits wait for query MVCC publication; legacy commits retain FastAck")
 			}
 		})
@@ -1396,7 +1472,7 @@ func TestBroadcastCommitImportMarksStartedAfterPreparation(t *testing.T) {
 		return nil
 	}).Build()
 	defer prepare.UnPatch()
-	server := &Server{importMeta: imports}
+	server := &Server{meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}), importMeta: imports}
 	server.ddl = newDDLCallbacks(server)
 	require.ErrorIs(t, server.broadcastCommitImportMessage(ctx, job), merr.ErrServiceUnavailable)
 	require.False(t, imports.GetJob(ctx, 7).GetCommitBroadcastStarted())
@@ -1435,6 +1511,140 @@ func TestBroadcastCommitImportClearsOnlyProvenUnsentFence(t *testing.T) {
 	}
 }
 
+func droppingCollection(id int64) *meta.CollectionInfo {
+	return &meta.CollectionInfo{ID: id, Schema: readinessVectorSchema(), State: etcdpb.CollectionState_CollectionDropping}
+}
+
+// DropCollection releases the collection lock only after marking the
+// collection Dropping. A commit that acquires the lock afterwards goes on only
+// if it may already be durable (commit fence, Committing, Completed); any
+// other job is rejected without broadcasting.
+func TestBroadcastCommitImportRejectsDroppedCollection(t *testing.T) {
+	previous := streaming.WAL()
+	streaming.SetupNoopWALForTest()
+	defer streaming.SetWALForTest(previous)
+	for _, enabled := range []string{"false", "true"} {
+		for _, tc := range []struct {
+			name         string
+			droppedFirst bool // the collection is Dropping before the commit starts
+			dropOnLock   bool // DropCollection finishes while the commit waits for the lock
+			fence        bool
+			// stateOnLock, if set, is the job state another actor writes
+			// while the commit waits for the lock.
+			stateOnLock internalpb.ImportJobState
+			wantErr     bool
+		}{
+			{name: "created"},
+			{name: "dropping", droppedFirst: true, wantErr: true},
+			{name: "dropped_while_waiting_for_lock", dropOnLock: true, wantErr: true},
+			{name: "failed_while_waiting_for_lock", dropOnLock: true, stateOnLock: internalpb.ImportJobState_Failed, wantErr: true},
+			{name: "completed_while_waiting_for_lock", dropOnLock: true, stateOnLock: internalpb.ImportJobState_Completed},
+			{name: "fenced_job_keeps_retrying", droppedFirst: true, fence: true},
+		} {
+			t.Run("segment_change_"+enabled+"/"+tc.name, func(t *testing.T) {
+				setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, enabled)
+				job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+					JobID: 7, CollectionID: 7, Vchannels: []string{"v1"},
+					State: internalpb.ImportJobState_Uncommitted, CommitBroadcastStarted: tc.fence,
+				}}
+				server := newBroadcastImportTestServer(t, job)
+				if tc.droppedFirst {
+					server.meta.AddCollection(droppingCollection(7))
+				}
+				capture := &captureBroadcastAPI{}
+				patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+					func(ctx context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+						if tc.dropOnLock {
+							server.meta.AddCollection(droppingCollection(7))
+						}
+						if tc.stateOnLock != internalpb.ImportJobState_None {
+							require.NoError(t, server.importMeta.UpdateJob(ctx, 7, bulkimport.UpdateJobState(tc.stateOnLock)))
+						}
+						return capture, nil
+					}).Build()
+				defer patch.UnPatch()
+
+				err := server.broadcastCommitImportMessage(t.Context(), job)
+				if !tc.wantErr {
+					require.NoError(t, err)
+					if tc.stateOnLock == internalpb.ImportJobState_None {
+						require.NotNil(t, capture.captured)
+					}
+					return
+				}
+				require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+				require.Nil(t, capture.captured)
+				current := server.importMeta.GetJob(t.Context(), 7)
+				wantState := internalpb.ImportJobState_Uncommitted
+				if tc.stateOnLock != internalpb.ImportJobState_None {
+					wantState = tc.stateOnLock
+				}
+				require.Equal(t, wantState, current.GetState())
+				require.False(t, current.GetCommitBroadcastStarted())
+			})
+		}
+	}
+}
+
+// A 2PC job waits in Uncommitted, the user drops its collection, and then the
+// platform (manual) or the import checker (auto) commits it. The commit must
+// fail instead of reporting Completed for data no collection exposes, and the
+// checker then fails the job.
+func TestCommitImportAfterCollectionDrop(t *testing.T) {
+	previous := streaming.WAL()
+	streaming.SetupNoopWALForTest()
+	defer streaming.SetWALForTest(previous)
+	capture := &captureBroadcastAPI{}
+	patch := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+		func(context.Context, ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			return capture, nil
+		}).Build()
+	defer patch.UnPatch()
+
+	for _, autoCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auto_commit_%t", autoCommit), func(t *testing.T) {
+			capture.captured = nil
+			job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+				JobID: 7, CollectionID: 7, Vchannels: []string{"v1"},
+				State: internalpb.ImportJobState_Uncommitted, AutoCommit: autoCommit,
+			}}
+			server := newBroadcastImportTestServer(t, job)
+			server.importJobLock = lock.NewKeyLock[int64]()
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			server.meta.AddCollection(droppingCollection(7))
+			var hookErr error
+			hookCalled := false
+			checker := &bulkimport.Checker{
+				Ctx:        t.Context(),
+				Meta:       server.meta,
+				ImportMeta: server.importMeta,
+				Hooks: bulkimport.ImportCheckerHooks{CommitImport: func(ctx context.Context, job bulkimport.ImportJob) error {
+					hookCalled = true
+					hookErr = server.broadcastCommitImportMessage(ctx, job)
+					return hookErr
+				}},
+			}
+
+			if autoCommit {
+				checker.CheckUncommittedJob(server.importMeta.GetJob(t.Context(), 7))
+				require.True(t, hookCalled, "the checker must attempt the auto-commit")
+				require.ErrorIs(t, hookErr, merr.ErrCollectionNotFound)
+			} else {
+				resp, err := server.CommitImport(t.Context(), &datapb.CommitImportRequest{JobId: 7})
+				require.NoError(t, err)
+				require.ErrorIs(t, merr.Error(resp), merr.ErrCollectionNotFound)
+			}
+			require.Nil(t, capture.captured)
+			require.Equal(t, internalpb.ImportJobState_Uncommitted, server.importMeta.GetJob(t.Context(), 7).GetState())
+
+			checker.CheckCollection(7, server.importMeta.GetJobBy(t.Context()))
+			failed := server.importMeta.GetJob(t.Context(), 7)
+			require.Equal(t, internalpb.ImportJobState_Failed, failed.GetState())
+			require.Equal(t, "collection 7 dropped", failed.GetReason())
+		})
+	}
+}
+
 // TestBroadcastRollbackImportMessage_TargetsDataVchannels asserts that the
 // RollbackImport WAL message is broadcast to the job's data vchannels and CChannel,
 // matching the CommitImport routing.
@@ -1450,7 +1660,6 @@ func testBroadcastRequiresVchannels(t *testing.T, broadcastFn func(*Server, cont
 			JobID:        7,
 			CollectionID: 7,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 
 	err := broadcastFn(server, ctx, job)
@@ -1497,7 +1706,6 @@ func newIDRangeTestJob(jobID int64, state internalpb.ImportJobState) *bulkimport
 				{Id: 102, Paths: []string{"b.parquet"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 }
 
@@ -1715,7 +1923,6 @@ func TestUpdateImportAckCallback_UncommittedWithoutRangesFailsJob(t *testing.T) 
 				{Id: 102, Paths: []string{"b.parquet"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	require.NoError(t, importMeta.AddJob(ctx, job))
 
@@ -1762,7 +1969,6 @@ func TestAssignAndBroadcastUpdateImport_MessageShape(t *testing.T) {
 				{Id: 103, Paths: []string{"c.parquet"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 
 	// fileRows aligned with job.GetFiles(): 10 rows, 0 rows (empty file), 5 rows.
@@ -1810,7 +2016,6 @@ func TestAssignAndBroadcastUpdateImport_ErrorPaths(t *testing.T) {
 			JobID: 9, CollectionID: 7, Vchannels: []string{"v0"},
 			Files: []*internalpb.ImportFile{{Id: 101}},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := server.broadcastUpdateImportMessage(ctx, job, []int64{10})
 	assert.Error(t, err)
@@ -1827,7 +2032,6 @@ func TestAssignAndBroadcastUpdateImport_ErrorPaths(t *testing.T) {
 			JobID: 9, CollectionID: 7,
 			Files: []*internalpb.ImportFile{{Id: 101}},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err = server.broadcastUpdateImportMessage(ctx, noVchannelJob, []int64{10})
 	assert.Error(t, err)
@@ -1928,7 +2132,6 @@ func TestUpdateImportAckCallback_V3JobUncommittedWithoutRangesFailsJob(t *testin
 				{Id: 102, Paths: []string{"b.parquet"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	require.NoError(t, importMeta.AddJob(ctx, job))
 

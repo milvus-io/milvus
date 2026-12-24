@@ -27,7 +27,7 @@
 
 #include "index/IndexTypeAdapter.h"
 #include "index/PackedIndexLoad.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "folly/coro/BlockingWait.h"
 #include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/RemoteInputStream.h"
@@ -102,10 +102,8 @@ OpenFromSource(const ReaderBackend& backend,
         options.mmap_dir_path = std::filesystem::temp_directory_path().string();
     }
     options.params = backend.LoadParams(metadata);
-    if (family != families::kJsonFlat) {
-        options.params = AnnotateJsonProjectionCompleteness(
-            std::move(options.params), source);
-    }
+    options.params =
+        AnnotateJsonProjectionCompleteness(std::move(options.params), source);
     const auto expected_caps = loader_entry.derive_caps(options.params);
     auto reader = loader_entry
                       .Load({OpenedIndexSource{LegacyIndexSource{
@@ -140,7 +138,8 @@ OpenV3(const ReaderBackend& backend,
        const TestArtifactData& artifact,
        const BackendCaseMetadata& metadata = {},
        bool use_async = false,
-       milvus::OpContext* context = nullptr) {
+       milvus::OpContext* context = nullptr,
+       std::optional<int32_t> scalar_version = std::nullopt) {
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(
             MakePackedArtifactBuffer(artifact)));
@@ -152,12 +151,11 @@ OpenV3(const ReaderBackend& backend,
         options.mmap_dir_path = std::filesystem::temp_directory_path().string();
     }
     options.params = backend.LoadParams(metadata);
-    if (backend.Family() != families::kJsonFlat) {
-        options.params =
-            AnnotateJsonProjectionCompleteness(std::move(options.params),
-                                               source->Directory(),
-                                               source->IndexMeta());
+    if (scalar_version) {
+        options.params[SCALAR_INDEX_ENGINE_VERSION] = *scalar_version;
     }
+    options.params = AnnotateJsonProjectionCompleteness(
+        std::move(options.params), source->Directory(), source->IndexMeta());
     const auto family = ResolvePackedLoadFamily(
         backend.Family(), source->IndexMeta(), options.params);
     const auto loader_entry = LoaderRegistry::Instance().Lookup(family);
@@ -171,7 +169,7 @@ OpenV3(const ReaderBackend& backend,
         const auto priority = proto::common::LoadPriority::HIGH;
         auto async_source =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor({}, priority),
+                storage::ResolveLoadExecutor({}, priority),
                 storage::AsyncIndexEntryReader::Open(input, 0, priority)));
         reader = loader_entry
                      .Load({OpenedIndexSource{PackedIndexSource{

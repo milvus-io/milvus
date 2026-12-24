@@ -2,6 +2,7 @@ package cache
 
 import (
 	"encoding/binary"
+	"iter"
 
 	iradix "github.com/hashicorp/go-immutable-radix"
 
@@ -59,6 +60,18 @@ func (i immutableIndex[T]) each(fn func(T) bool) {
 	}
 }
 
+// RangeReplicaShards walks the replica prefix of the immutable resident shard index.
+func (c *CollectionEntry) RangeReplicaShards(replica int64) iter.Seq[qviews.ShardID] {
+	return func(yield func(qviews.ShardID) bool) {
+		key := idKey(replica)
+		if c.shards.tree != nil {
+			c.shards.tree.Root().WalkPrefix(key[:], func(_ []byte, value interface{}) bool {
+				return !yield(value.(*ShardEntry).id)
+			})
+		}
+	}
+}
+
 func (i immutableIndex[T]) len() int {
 	if i.tree == nil {
 		return 0
@@ -73,6 +86,15 @@ func idKey(id int64) [8]byte {
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], uint64(id))
 	return key
+}
+
+// groupCollectionKey spreads creation-ordered IDs across scale-out batches.
+// SplitMix64 permutes all 64 bits, so distinct collections never share a key.
+func groupCollectionKey(id int64) [8]byte {
+	x := uint64(id) + 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return idKey(int64(x ^ (x >> 31)))
 }
 
 func shardKey(id qviews.ShardID) []byte {

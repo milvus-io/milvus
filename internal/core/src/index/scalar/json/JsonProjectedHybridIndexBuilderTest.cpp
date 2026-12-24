@@ -34,6 +34,7 @@
 #include "index/Meta.h"
 #include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "indexbuilder/BuildInputMaterializer.h"
 #include "knowhere/build_scheduler.h"
@@ -74,6 +75,9 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
         {SCALAR_INDEX_ENGINE_VERSION, engine_version},
         {ENABLE_ARRAY_SORT_INDEX, true},
     };
+    if (engine_version >= sort_format::kMinBlockedEngineVersion) {
+        params["sort_block_strategy"] = "rows";
+    }
     if (index_type == HYBRID_INDEX_TYPE) {
         params[BITMAP_INDEX_CARDINALITY_LIMIT] = cardinality_limit;
         params[HYBRID_LOW_CARDINALITY_INDEX_TYPE] = BITMAP_INDEX_TYPE;
@@ -168,6 +172,42 @@ TEST(JsonProjectedHybridIndexBuilderTest, HighCardinalityNumbersSelectSorted) {
 }
 
 TEST(JsonProjectedHybridIndexBuilderTest,
+     BlockedSortedProjectionUsesSegmentWideExistenceOffsets) {
+    const size_t rows = sort_format::kRowsPerBlock + 3;
+    std::vector<std::string> raw(rows, R"({"n":1})");
+    raw[1] = "{}";
+    raw[rows - 3] = R"({"n":2})";
+    raw[rows - 2] = R"({"n":"invalid"})";
+    raw.back() = "{}";
+    const auto persisted =
+        BuildProjectedIndex(raw, DataType::DOUBLE, "DOUBLE", "/n", 1, 7);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectSelector(persisted, ScalarIndexType::STLSORT));
+    const auto& backend =
+        ScalarReaderBackends().Get<double>("JsonProjectedHybridDouble");
+    auto reader = OpenV3(backend,
+                         persisted,
+                         {.row_count = rows, .values = {{JSON_PATH, "/n"}}},
+                         true,
+                         nullptr,
+                         7);
+    ASSERT_NE(reader, nullptr);
+    const auto& json = dynamic_cast<const IJsonIndexReader&>(*reader);
+    const auto exists = json.Exists("/n");
+    ASSERT_EQ(exists.size(), rows);
+    EXPECT_EQ(exists.count(), rows - 2);
+    EXPECT_FALSE(exists[1]);
+    EXPECT_FALSE(exists[rows - 1]);
+    EXPECT_TRUE(exists[rows - 2]);
+    auto resolved = json.Resolve("/n", JsonCastType::FromString("DOUBLE"));
+    ASSERT_TRUE(static_cast<bool>(resolved));
+    const auto& predicate =
+        dynamic_cast<const IScalarPredicateReader<double>&>(*resolved.get());
+    const double key = 2;
+    ExpectHits(predicate.In(1, &key), rows, {rows - 3});
+}
+
+TEST(JsonProjectedHybridIndexBuilderTest,
      MissingAndCastInvalidRowsDoNotRaiseCardinality) {
     std::vector<std::string> raw;
     raw.reserve(110);
@@ -219,8 +259,8 @@ CheckProjectedArrayIndexes(std::string_view type_name,
           std::pair{HYBRID_INDEX_TYPE, 16},
           std::pair{ASCENDING_SORT, 1}}) {
         const bool hybrid = std::string_view(index_type) == HYBRID_INDEX_TYPE;
-        for (const int engine_version :
-             hybrid ? std::vector<int>{3, 4, 5} : std::vector<int>{5}) {
+        for (const int engine_version : hybrid ? std::vector<int>{3, 4, 5, 6, 7}
+                                               : std::vector<int>{5, 6, 7}) {
             const auto persisted = BuildProjectedIndex(raw,
                                                        value_type,
                                                        cast,
@@ -251,7 +291,9 @@ CheckProjectedArrayIndexes(std::string_view type_name,
                     auto reader = OpenV3(backend,
                                          persisted,
                                          {.row_count = raw.size()},
-                                         use_async);
+                                         use_async,
+                                         nullptr,
+                                         engine_version);
                     const auto* json =
                         dynamic_cast<const IJsonIndexReader*>(reader.get());
                     ASSERT_NE(json, nullptr);
@@ -374,13 +416,11 @@ TEST(JsonProjectedHybridIndexBuilderTest,
     }
 }
 
-TEST(JsonProjectedHybridIndexBuilderTest, FullJsonKeepsInvertedFamily) {
-    const auto adapted =
-        AdaptIndexType({.index_type = INVERTED_INDEX_TYPE,
-                        .field_type = DataType::JSON,
-                        .params = {{JSON_PATH, ""}, {JSON_CAST_TYPE, "JSON"}}});
-    EXPECT_EQ(adapted.family, families::kJsonFlat);
-    for (const auto& index_type : {HYBRID_INDEX_TYPE, ASCENDING_SORT}) {
+TEST(JsonProjectedHybridIndexBuilderTest, FullJsonHasNoPhysicalIndex) {
+    for (const auto& index_type : {INVERTED_INDEX_TYPE,
+                                   NGRAM_INDEX_TYPE,
+                                   HYBRID_INDEX_TYPE,
+                                   ASCENDING_SORT}) {
         ExpectSegcoreError(ErrorCode::Unsupported, [&] {
             static_cast<void>(AdaptIndexType(
                 {.index_type = index_type,

@@ -50,7 +50,8 @@ class PhyExistsFilterExpr : public SegmentExpr {
         int64_t active_count,
         int64_t batch_size,
         int32_t consistency_level,
-        const query::PlanOptions& plan_options = {})
+        const query::PlanOptions& plan_options = {},
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -63,13 +64,18 @@ class PhyExistsFilterExpr : public SegmentExpr {
                       consistency_level,
                       true,
                       false,
-                      plan_options),
+                      plan_options,
+                      snapshot),
           expr_(expr) {
         // DetermineExecPath();
     }
 
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
+
+    void
+    PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+                          const std::string& pointer) const override;
 
     bool
     SupportsRawExprCache() const override {
@@ -97,6 +103,15 @@ class PhyExistsFilterExpr : public SegmentExpr {
     }
 
     void
+    SetFilterNegated(bool negated) override {
+        filter_negated_ = negated;
+        // Negated EXISTS may repair legacy stats. Bypass result caching for
+        // stats-capable paths rather than maintaining a separate cache key.
+        SetResultCacheAllowed(expr_->IsResultCacheAllowed() &&
+                              !(negated && CanUseJsonStatsAtInit()));
+    }
+
+    void
     DetermineExecPath() override;
 
  private:
@@ -109,7 +124,11 @@ class PhyExistsFilterExpr : public SegmentExpr {
     VectorPtr
     EvalJsonExistsForDataSegmentByStats();
 
+    void
+    RecheckLegacyJsonStatsExists(TargetBitmapView result);
+
  private:
+    bool filter_negated_{false};
     std::shared_ptr<const milvus::expr::ExistsExpr> expr_;
     PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
 };

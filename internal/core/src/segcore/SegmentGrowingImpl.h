@@ -40,6 +40,7 @@
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
+#include "common/type_c.h"
 #include "segcore/TextLobSpillover.h"
 #include "common/StructElementOffsets.h"
 #include "common/BitsetView.h"
@@ -63,6 +64,7 @@
 #include "common/VectorTrait.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"
+#include "folly/Executor.h"
 #include "folly/FBVector.h"
 #include "geos_c.h"
 #include "google/protobuf/message.h"
@@ -97,7 +99,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
            std::shared_ptr<InsertRecordProto> insert_record_proto) override;
 
     bool
-    Contain(const PkType& pk) const override {
+    Contain(const PkType& pk,
+            milvus::OpContext* op_ctx = nullptr) const override {
         return insert_record_.contain(pk);
     }
 
@@ -132,10 +135,14 @@ class SegmentGrowingImpl : public SegmentGrowing {
                     milvus::OpContext* op_ctx = nullptr) override;
 
     void
-    load_field_data_internal(const LoadFieldDataInfo& load_info);
+    load_field_data_internal(const LoadFieldDataInfo& load_info,
+                             milvus::OpContext* op_ctx);
 
     void
-    load_column_group_data_internal(const LoadFieldDataInfo& load_info);
+    load_column_group_data_internal(const LoadFieldDataInfo& load_info,
+                                    milvus::OpContext* op_ctx);
+
+    enum class FieldDataSource { Binlog, Manifest };
 
     void
     // `reserved_offset` is the logical offset PreInsert reserved for this
@@ -147,7 +154,15 @@ class SegmentGrowingImpl : public SegmentGrowing {
                            const std::vector<FieldDataPtr>& field_data,
                            FieldId primary_field_id,
                            size_t num_rows,
-                           bool text_is_remote_lob_ref = false);
+                           FieldDataSource source = FieldDataSource::Binlog);
+
+    void
+    SetLoadColumnGroups(
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups,
+        bool sizes_complete) {
+        load_column_groups_ = std::move(groups);
+        manifest_sizes_complete_ = sizes_complete;
+    }
 
     // Test-only: inject TEXT LOB base path.
     void
@@ -216,20 +231,10 @@ class SegmentGrowingImpl : public SegmentGrowing {
         return std::atomic_load_explicit(&schema_, std::memory_order_acquire);
     }
 
-    FieldId
-    get_primary_key_field_id() const {
-        return primary_key_field_id_;
-    }
-
-    DataType
-    get_primary_key_data_type() const {
-        return primary_key_data_type_;
-    }
-
     // count of chunk that has raw data
     int64_t
     num_chunk_data(FieldId field_id, OpContext* = nullptr) const final {
-        auto size = get_insert_record().ack_responder_.GetAck();
+        auto size = get_insert_record().row_count();
         return upper_div(size, segcore_config_.get_chunk_rows());
     }
 
@@ -279,9 +284,15 @@ class SegmentGrowingImpl : public SegmentGrowing {
         return stats_.mem_size.load() + deleted_record_.mem_size();
     }
 
+    // Returns the index of the first unknown field, or field_count.
+    int64_t
+    GetFieldLogicalSizes(const int64_t* fields,
+                         int64_t field_count,
+                         CFieldLogicalSize* sizes) const;
+
     int64_t
     get_row_count() const override {
-        return insert_record_.ack_responder_.GetAck();
+        return insert_record_.row_count();
     }
 
     int64_t
@@ -416,14 +427,9 @@ class SegmentGrowingImpl : public SegmentGrowing {
         : mmap_descriptor_(storage::MmapManager::GetInstance()
                                .GetMmapChunkManager()
                                ->Register()),
+          resource_refund_guard_{segment_id, &tracked_resource_},
           segcore_config_(segcore_config),
           schema_(std::move(schema)),
-          primary_key_field_id_(schema_->get_primary_field_id().value_or(
-              FieldId(INVALID_FIELD_ID))),
-          primary_key_data_type_(
-              primary_key_field_id_.get() == INVALID_FIELD_ID
-                  ? DataType::NONE
-                  : schema_->operator[](primary_key_field_id_).get_data_type()),
           index_meta_(indexMeta),
           insert_record_(
               *schema_, segcore_config.get_chunk_rows(), mmap_descriptor_),
@@ -455,21 +461,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
             milvus::exec::SimpleGeometryCacheManager::Instance();
         cache_manager.RemoveSegmentCaches(segment_instance_uid(),
                                           get_segment_id());
-
-        // Original mmap cleanup logic
-        if (mmap_descriptor_ != nullptr) {
-            auto mcm =
-                storage::MmapManager::GetInstance().GetMmapChunkManager();
-            mcm->UnRegister(mmap_descriptor_);
-        }
-
-        // Refund any tracked resources before destruction
-        // No lock needed - destructor implies exclusive access
-        if (tracked_resource_.AnyGTZero()) {
-            Manager::GetInstance().RefundLoadedResource(
-                tracked_resource_,
-                fmt::format("growing_segment_{}_destructor", id_));
-        }
     }
 
     void
@@ -499,7 +490,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const override;
+               milvus::OpContext* op_ctx = nullptr,
+               const SegmentReadSnapshot* = nullptr) const override;
 
     bool
     HasIndex(FieldId field_id) const override {
@@ -512,7 +504,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     FieldIndexCapability
     ResolveIndexCapability(milvus::OpContext*,
-                           FieldId field_id) const override {
+                           FieldId field_id,
+                           CapabilityResolveOption = {}) const override {
         return growing_indexes_.Capability(field_id);
     }
 
@@ -536,6 +529,21 @@ class SegmentGrowingImpl : public SegmentGrowing {
     PinGrowingIndex(milvus::OpContext* op_ctx,
                     FieldId field_id) const override {
         return growing_indexes_.PinSnapshot(op_ctx, field_id);
+    }
+
+    std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId field_id) const override {
+        if (SystemProperty::Instance().IsSystem(field_id)) {
+            return nullptr;  // timestamps and row IDs use their dedicated vectors
+        }
+        auto column = insert_record_.get_column(field_id);
+        // Recovery can allocate a function-output field without replaying any
+        // values. A segment-wide ACK alone does not make that field readable.
+        if (column && insert_record_.row_count() && column->Storage().empty() &&
+            (!column->Validity() || column->Validity()->empty())) {
+            return nullptr;
+        }
+        return column;
     }
 
     bool
@@ -594,6 +602,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
         return reader != nullptr && reader->HasRawData();
     }
 
+    const storage::MmapChunkDescriptorPtr&
+    get_mmap_descriptor() const {
+        return mmap_descriptor_;
+    }
+
     bool
     HasFieldIndexMeta(FieldId field_id) const {
         return index_meta_ != nullptr && index_meta_->HasField(field_id);
@@ -631,7 +644,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const override {
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* = nullptr) const override {
         insert_record_.search_pk_range(pk, op, bitset);
     }
 
@@ -643,17 +657,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     /**
-     * @brief Check if a TEXT field has spillover enabled
-     */
-    bool
-    HasTextLobSpillover(FieldId field_id) const {
-        std::shared_lock lock(text_lob_mutex_);
-        return text_lob_spillovers_.find(field_id) !=
-               text_lob_spillovers_.end();
-    }
-
-    /**
-     * @brief Get TextLobSpillover for a TEXT field (for query/flush paths)
+     * @brief Get TextLobSpillover for a TEXT field
      * @return Pointer to TextLobSpillover, or nullptr if not found
      */
     TextLobSpillover*
@@ -721,18 +725,22 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         TargetBitmapView valid_result) const override;
 
     void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
     void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
  protected:
     int64_t
@@ -804,6 +812,14 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     void
     fill_empty_field(const FieldMeta& field_meta, int64_t total_row_num);
+
+    void
+    FillEmptyFieldRange(const FieldMeta& field_meta,
+                        int64_t begin,
+                        int64_t end,
+                        int64_t backfill_end,
+                        bool record_size,
+                        bool record_stats);
 
     void
     EnsureStructElementOffsetsForField(const FieldMeta& field_meta,
@@ -904,9 +920,10 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * and loads each column group into the growing segment.
      *
      * @param manifest_path JSON string containing base_path and version fields
+     * @param op_ctx Operation context; null starts a new load sequence.
      */
     void
-    LoadColumnsGroups(std::string manifest_path);
+    LoadColumnsGroups(std::string manifest_path, milvus::OpContext* op_ctx);
 
     /**
      * @brief Load a single column group and return field data
@@ -919,6 +936,9 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * @param index Index of the column group to load
      * @param row_limit Number of rows covered by the recovery checkpoint
      * @param enable_async_load Use coroutine windows instead of HIGH-pool reads
+     * @param load_priority Resolved operation priority for async reads and admission
+     * @param load_executor Bound executor for async reads
+     * @param op_ctx Optional operation context for cooperative cancellation
      * @note Borrows the segment and arguments until the task completes.
      * @return Map of field IDs to their corresponding field data vectors
      */
@@ -929,17 +949,39 @@ class SegmentGrowingImpl : public SegmentGrowing {
             properties,
         int64_t index,
         int64_t row_limit,
-        bool enable_async_load);
+        bool enable_async_load,
+        proto::common::LoadPriority load_priority,
+        folly::Executor::KeepAlive<> load_executor,
+        milvus::OpContext* op_ctx = nullptr);
 
     void
     InitializeStructElementOffsets();
 
  private:
+    struct ResourceRefundGuard {
+        int64_t segment_id;
+        ResourceUsage* resource;
+
+        ~ResourceRefundGuard() {
+            if (resource != nullptr && resource->AnyGTZero()) {
+                Manager::GetInstance().RefundLoadedResource(
+                    *resource,
+                    fmt::format("growing_segment_{}_destructor", segment_id));
+            }
+        }
+    };
+
+    // Keep mmap_descriptor_ first so it is destroyed last. Its custom deleter
+    // unregisters the segment's mmap blocks only after growing_indexes_ has
+    // joined any async build and insert_record_ has released all chunk objects.
     storage::MmapChunkDescriptorPtr mmap_descriptor_ = nullptr;
+    // Tracked resource usage for refund-then-charge pattern; refunded only
+    // after growing_indexes_ joins in-flight builds and insert_record_ frees
+    // raw chunks.
+    ResourceUsage tracked_resource_{};
+    ResourceRefundGuard resource_refund_guard_;
     SegcoreConfig segcore_config_;
     SchemaPtr schema_;
-    FieldId primary_key_field_id_{INVALID_FIELD_ID};
-    DataType primary_key_data_type_{DataType::NONE};
     IndexMetaPtr index_meta_;
 
     // inserted fields data and row_ids, timestamps
@@ -991,6 +1033,33 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     SegmentStats stats_{};
 
+    void
+    RecordFieldLogicalSize(FieldId field_id,
+                           int64_t begin,
+                           int64_t rows,
+                           std::optional<CFieldLogicalSize> size);
+
+    struct FieldLogicalUsage {
+        struct Range {
+            int64_t end;
+            std::optional<CFieldLogicalSize> size;
+        };
+        using Ranges = std::map<int64_t, Range>;
+        Range published{0, CFieldLogicalSize{}};
+        Ranges pending;
+
+        void
+        PublishThrough(int64_t visible_end);
+
+        int64_t
+        RecordedEnd() const;
+    };
+    mutable std::mutex field_usage_mutex_;
+    std::unordered_map<FieldId, FieldLogicalUsage> field_usage_;
+
+    std::shared_ptr<milvus_storage::api::ColumnGroups> load_column_groups_;
+    bool manifest_sizes_complete_{false};
+
     // milvus storage internal api reader instance
     std::unique_ptr<milvus_storage::api::Reader> reader_;
 
@@ -1005,9 +1074,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     mutable std::shared_mutex struct_element_offsets_map_mutex_;
 
-    // Tracked resource usage for refund-then-charge pattern
-    // This stores the last estimated resource usage that was charged to the cache manager
-    ResourceUsage tracked_resource_{};
     // Mutex to protect tracked_resource_ updates (refund-then-charge must be atomic)
     mutable std::mutex resource_tracking_mutex_;
 

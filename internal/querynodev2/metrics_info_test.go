@@ -33,12 +33,10 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
-	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
-	"github.com/milvus-io/milvus/internal/querynodev2/pipeline"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgdispatcher"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -47,53 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-func TestGetPipelineJSON(t *testing.T) {
-	paramtable.Init()
-
-	ch := "ch"
-	delegators := typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()
-	d := delegator.NewMockShardDelegator(t)
-	d.EXPECT().GetTSafe().Return(0)
-	delegators.Insert(ch, d)
-	msgDispatcher := msgdispatcher.NewMockClient(t)
-
-	collectionManager := segments.NewMockCollectionManager(t)
-	segmentManager := segments.NewMockSegmentManager(t)
-	collectionManager.EXPECT().Get(mock.Anything).Return(segments.NewTestCollection(1, querypb.LoadType_UnKnownType, &schemapb.CollectionSchema{}))
-	manager := &segments.Manager{
-		Collection: collectionManager,
-		Segment:    segmentManager,
-	}
-
-	pipelineManager := pipeline.NewManager(manager, msgDispatcher, delegators)
-
-	_, err := pipelineManager.Add(1, ch)
-	assert.NoError(t, err)
-	assert.Equal(t, 1, pipelineManager.Num())
-
-	stats := pipelineManager.GetChannelStats(0)
-	expectedStats := []*metricsinfo.Channel{
-		{
-			Name:           ch,
-			WatchState:     "Healthy",
-			LatestTimeTick: tsoutil.PhysicalTimeFormat(0),
-			NodeID:         paramtable.GetNodeID(),
-			CollectionID:   1,
-		},
-	}
-	assert.Equal(t, expectedStats, stats)
-
-	JSONStr := getChannelJSON(&QueryNode{pipelineManager: pipelineManager}, 0)
-	assert.NotEmpty(t, JSONStr)
-
-	var actualStats []*metricsinfo.Channel
-	err = json.Unmarshal([]byte(JSONStr), &actualStats)
-	assert.NoError(t, err)
-	assert.Equal(t, expectedStats, actualStats)
-}
 
 func TestGetSegmentJSON(t *testing.T) {
 	segment := segments.NewMockSegment(t)
@@ -263,12 +215,9 @@ func newEntityMetricsTestNode(t *testing.T, afterSealedScan func()) *QueryNode {
 		Collection: collectionManager,
 		Segment:    segmentManager,
 	}
-	delegators := typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()
 	return &QueryNode{
-		manager:         manager,
-		pipelineManager: pipeline.NewManager(manager, nil, delegators),
-		delegators:      delegators,
-		serverID:        7,
+		manager:  manager,
+		serverID: 7,
 	}
 }
 
@@ -361,16 +310,17 @@ func TestGetLocalStorageMetrics(t *testing.T) {
 	})
 
 	const gib = int64(1024 * 1024 * 1024)
-	loader := segments.NewMockLoader(t)
-	loader.EXPECT().GetLocalDiskUsage().Return(2*gib, nil).Once()
+	loader := &segmentload.Loader{}
+	sample := mockey.Mock((*segmentload.Loader).GetLocalDiskUsage).Return(2*gib, nil).Build()
+	defer sample.UnPatch()
 	metrics := getLocalStorageMetrics(loader)
 	require.NotNil(t, metrics)
 	require.Equal(t, int64(1600)*gib, metrics.CapacityBytes)
 	require.Equal(t, int64(2)*gib, metrics.UsedBytes)
 
-	missingLoader := segments.NewMockLoader(t)
-	missingLoader.EXPECT().GetLocalDiskUsage().Return(0, errors.New("disk usage unavailable")).Once()
-	require.Nil(t, getLocalStorageMetrics(missingLoader))
+	sample.Return(int64(0), errors.New("disk usage unavailable"))
+	require.Nil(t, getLocalStorageMetrics(loader))
+	require.Nil(t, getLocalStorageMetrics(nil))
 }
 
 func TestGetQuotaMetricsReportsQueryViewCollections(t *testing.T) {
@@ -388,12 +338,9 @@ func TestGetQuotaMetricsReportsQueryViewCollections(t *testing.T) {
 		Collection: collectionManager,
 		Segment:    segmentManager,
 	}
-	delegators := typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()
 	node := &QueryNode{
-		manager:         manager,
-		pipelineManager: pipeline.NewManager(manager, nil, delegators),
-		delegators:      delegators,
-		serverID:        7,
+		manager:  manager,
+		serverID: 7,
 	}
 
 	wal := mock_streaming.NewMockWALAccesser(t)
@@ -410,4 +357,47 @@ func TestGetQuotaMetricsReportsQueryViewCollections(t *testing.T) {
 	quotaMetrics, err := getQuotaMetrics(node)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []int64{1, 2, 3, 5}, quotaMetrics.Effect.CollectionIDs)
+}
+
+func TestCollectPoolStats(t *testing.T) {
+	paramtable.Init()
+	var names []string
+	for _, pool := range collectPoolStats() {
+		names = append(names, pool.Name)
+		assert.Positive(t, pool.Cap)
+	}
+	assert.ElementsMatch(t, []string{"SQPool", "LoadPool", "ChainPool", "DynamicPool", "MutatePool"}, names)
+}
+
+func TestLoadPoolFactorResize(t *testing.T) {
+	params := paramtable.Get()
+	pool := segmentload.GetLoadPool()
+	factor := params.QueryNodeCfg.LoadPoolSize.Key
+	legacy := params.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key
+	oldFactor := params.GetWithDefault(factor, params.QueryNodeCfg.LoadPoolSize.DefaultValue)
+	oldLegacy := params.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetValue()
+	t.Cleanup(func() {
+		require.NoError(t, params.Save(legacy, oldLegacy))
+		require.NoError(t, params.Save(factor, oldFactor))
+	})
+	checkLimit := func(want int) {
+		t.Helper()
+		require.Equal(t, want, pool.Cap())
+		for _, stats := range collectPoolStats() {
+			if stats.Name == "LoadPool" {
+				require.Equal(t, want, stats.Cap)
+				return
+			}
+		}
+		t.Fatal("missing LoadPool metrics")
+	}
+	cpu := hardware.GetCPUNum()
+	require.NoError(t, params.Save(factor, "0.5"))
+	checkLimit((cpu + 1) / 2)
+	require.NoError(t, params.Save(legacy, "2"))
+	checkLimit((cpu + 1) / 2)
+	require.NoError(t, params.Save(factor, "4096"))
+	checkLimit(min(1024, 5*cpu))
+	require.NoError(t, params.Remove(factor))
+	checkLimit(params.QueryNodeCfg.LoadPoolSize.GetAsInt())
 }

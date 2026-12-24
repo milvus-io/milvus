@@ -49,11 +49,7 @@ func TestPartitionKey(t *testing.T) {
 	mockTest(t, (*metacache.MetaCache).GetPartitions, defaultPartitions, nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitionID, int64(2000), nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitionInfo, &metacache.PartitionInfo{Name: "_default", PartitionID: 2000, IsDefault: true}, nil)
-	mockTest(t, (*metacache.MetaCache).GetPartitionInfos, &metacache.PartitionInfos{
-		PartitionInfos: nil,
-		Name2Info:      map[string]*metacache.PartitionInfo{},
-		Name2ID:        map[string]int64{},
-	}, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitionInfos, &metacache.PartitionInfos{}, nil)
 
 	prefix := "TestInsertTaskWithPartitionKey"
 	collectionName := prefix + funcutil.GenRandomStr()
@@ -77,9 +73,8 @@ func TestPartitionKey(t *testing.T) {
 	assert.NoError(t, err)
 
 	chMgr := channelmgr.NewMockChannelsMgr(t)
-	chMgr.EXPECT().GetChannels(mock.Anything).Return([]string{"test-channel"}, nil).Maybe()
 	chMgr.EXPECT().GetVChannels(mock.Anything).Return([]string{"test-channel"}, nil).Maybe()
-	_, err = chMgr.GetChannels(collectionID)
+	_, err = chMgr.GetVChannels(collectionID)
 	assert.NoError(t, err)
 
 	idAllocator, err := allocator.NewIDAllocator(ctx, qc, paramtable.GetNodeID())
@@ -136,7 +131,6 @@ func TestPartitionKey(t *testing.T) {
 			idAllocator: idAllocator,
 			chMgr:       chMgr,
 			vChannels:   nil,
-			pChannels:   nil,
 			schema:      nil,
 		}
 
@@ -239,11 +233,7 @@ func TestDefaultPartition(t *testing.T) {
 	mockTest(t, (*metacache.MetaCache).GetPartitions, defaultPartitions, nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitionID, int64(2000), nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitionInfo, &metacache.PartitionInfo{Name: "_default", PartitionID: 2000, IsDefault: true}, nil)
-	mockTest(t, (*metacache.MetaCache).GetPartitionInfos, &metacache.PartitionInfos{
-		PartitionInfos: nil,
-		Name2Info:      map[string]*metacache.PartitionInfo{},
-		Name2ID:        map[string]int64{},
-	}, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitionInfos, &metacache.PartitionInfos{}, nil)
 
 	prefix := "TestInsertTaskWithPartitionKey"
 	collectionName := prefix + funcutil.GenRandomStr()
@@ -259,10 +249,9 @@ func TestDefaultPartition(t *testing.T) {
 	assert.NoError(t, err)
 
 	chMgr := channelmgr.NewMockChannelsMgr(t)
-	chMgr.EXPECT().GetChannels(mock.Anything).Return([]string{"test-channel"}, nil).Maybe()
 	chMgr.EXPECT().GetVChannels(mock.Anything).Return([]string{"test-channel"}, nil).Maybe()
 
-	_, err = chMgr.GetChannels(collectionID)
+	_, err = chMgr.GetVChannels(collectionID)
 	assert.NoError(t, err)
 
 	idAllocator, err := allocator.NewIDAllocator(ctx, qc, paramtable.GetNodeID())
@@ -315,7 +304,6 @@ func TestDefaultPartition(t *testing.T) {
 			idAllocator: idAllocator,
 			chMgr:       chMgr,
 			vChannels:   nil,
-			pChannels:   nil,
 			schema:      nil,
 		}
 

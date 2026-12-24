@@ -53,6 +53,12 @@ func TestMarshalCollectionSchemaNormalizesHistoricalSpec(t *testing.T) {
 	_, err = MarshalCollectionSchema(schema)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 
+	// A persisted spec that sets one key twice is not sent to native code.
+	schema.ExternalSpec = `{"format":"paimon-table","Format":"parquet"}`
+	_, err = MarshalCollectionSchema(schema)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, `external spec keys "format" and "Format" differ only in case`)
+
 	schema.ExternalSpec = ""
 	blob, err = MarshalCollectionSchema(schema)
 	require.NoError(t, err)
@@ -63,6 +69,26 @@ func TestMarshalCollectionSchemaNormalizesHistoricalSpec(t *testing.T) {
 func TestValidateSourceAndSpecLegacyKeys(t *testing.T) {
 	require.NoError(t, ValidateSourceAndSpec("s3://bucket/table",
 		`{"Format":"paimon-table","SNAPSHOT_ID":"7","Scan_Mode":"data-split","EXTFS":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`))
+}
+
+// Create in Proxy and RootCoord, Proxy refresh and DataCoord refresh
+// revalidation all call ValidateSourceAndSpec.
+func TestValidateSourceAndSpecRejectsCollidingKeys(t *testing.T) {
+	const extfs = `{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}`
+	require.NoError(t, ValidateSourceAndSpec("s3://bucket/table", `{"format":"parquet","extfs":`+extfs+`}`))
+	for _, tc := range []struct{ spec, wantErr string }{
+		{`{"extfs":` + extfs + `,"Extfs":{"role_arn":"arn:aws:iam::123456789012:role/other"}}`, `external spec keys "extfs" and "Extfs" differ only in case`},
+		{`{"EXTFS":` + extfs + `,"Extfs":{"role_arn":"arn:aws:iam::123456789012:role/other"}}`, `external spec keys "EXTFS" and "Extfs" differ only in case`},
+		{`{"format":"parquet","Format":"vortex","extfs":` + extfs + `}`, `external spec keys "format" and "Format" differ only in case`},
+		{`{"cloud_extra":{},"Cloud_Extra":{},"extfs":` + extfs + `}`, `external spec keys "cloud_extra" and "Cloud_Extra" differ only in case`},
+		{`{"extfs":` + extfs + `,"extfs":` + extfs + `}`, `external spec key "extfs" appears more than once`},
+		{`{"extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true","Region":"eu-west-1"}}`, `extfs keys "region" and "Region" differ only in case`},
+		{`{"extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true","region":"eu-west-1"}}`, `extfs key "region" appears more than once`},
+	} {
+		err := ValidateSourceAndSpec("s3://bucket/table", tc.spec)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, tc.spec)
+		require.ErrorContains(t, err, tc.wantErr, tc.spec)
+	}
 }
 
 func TestParseExternalSpec_Empty(t *testing.T) {
@@ -228,6 +254,15 @@ func TestRedactExternalSource(t *testing.T) {
 
 // minimalValidSpec returns an extfs block that ValidateExtfsComplete accepts
 // for AWS-family schemes: AK/SK pair + region.
+// serverIdentityPolicy is the policy of a deployment that sets
+// common.security.allowExternalTableServerIdentity=true.
+func serverIdentityPolicy(t *testing.T) *specutil.BrokerPolicy {
+	t.Helper()
+	policy, err := specutil.NewBrokerPolicy(nil)
+	require.NoError(t, err)
+	return policy.WithServerIdentity(true)
+}
+
 func minimalValidSpec() string {
 	return `{"format":"parquet","extfs":{"access_key_id":"AK","access_key_value":"SK","region":"us-east-1","cloud_provider":"aws"}}`
 }
@@ -360,13 +395,13 @@ func TestValidateSourceAndSpec(t *testing.T) {
 
 	t.Run("role_arn_mode", func(t *testing.T) {
 		err := ValidateSourceAndSpec("s3://bucket/prefix",
-			`{"format":"parquet","extfs":{"role_arn":"arn:aws:iam::1:role/r","region":"us-east-1","cloud_provider":"aws"}}`)
+			`{"format":"parquet","extfs":{"role_arn":"arn:aws:iam::1:role/r","region":"us-east-1","cloud_provider":"aws"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
 	t.Run("use_iam_alone_mode", func(t *testing.T) {
 		err := ValidateSourceAndSpec("s3://bucket/prefix",
-			`{"format":"parquet","extfs":{"use_iam":"true","region":"us-east-1","cloud_provider":"aws"}}`)
+			`{"format":"parquet","extfs":{"use_iam":"true","region":"us-east-1","cloud_provider":"aws"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
@@ -394,15 +429,30 @@ func TestValidateSourceAndSpec(t *testing.T) {
 		requireParameterInvalid(t, err)
 	})
 
+	// Credential mode errors suggest access keys or a Broker. They do not
+	// suggest anonymous=true, which native readers do not accept yet.
+	t.Run("credential_mode_errors_suggest_keys_or_broker", func(t *testing.T) {
+		for _, extfs := range []string{
+			`{"region":"us-east-1","cloud_provider":"aws"}`,
+			`{"anonymous":"true","access_key_id":"AK","access_key_value":"SK","region":"us-east-1","cloud_provider":"aws"}`,
+		} {
+			err := ValidateSourceAndSpec("s3://bucket/prefix", `{"format":"parquet","extfs":`+extfs+`}`)
+			requireParameterInvalid(t, err)
+			assert.Contains(t, err.Error(), "access keys", extfs)
+			assert.Contains(t, err.Error(), "credential broker", extfs)
+			assert.NotContains(t, err.Error(), "anonymous", extfs)
+		}
+	})
+
 	t.Run("gcp_impersonation_mode", func(t *testing.T) {
 		err := ValidateSourceAndSpec("gs://bucket/prefix",
-			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`)
+			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
 	t.Run("gcp_impersonation_with_gcs_scheme", func(t *testing.T) {
 		err := ValidateSourceAndSpec("gcs://bucket/prefix",
-			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`)
+			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
@@ -435,6 +485,41 @@ func TestValidateSourceAndSpec(t *testing.T) {
 			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","anonymous":"true","cloud_provider":"gcp"}}`)
 		requireParameterInvalid(t, err)
 	})
+}
+
+func TestValidateSourceAndSpec_StorageType(t *testing.T) {
+	const source = "s3://bucket/prefix"
+	spec := func(storageType string) string {
+		return fmt.Sprintf(`{"format":"parquet","extfs":{"access_key_id":"AK","access_key_value":"SK","region":"us-east-1","cloud_provider":"aws","storage_type":%q}}`, storageType)
+	}
+	for _, storageType := range []string{"", "remote"} {
+		require.NoError(t, ValidateSourceAndSpec(source, spec(storageType)), storageType)
+	}
+	for _, storageType := range []string{"local", "LOCAL", "Remote", " remote", "minio", "opendal"} {
+		err := ValidateSourceAndSpec(source, spec(storageType))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, storageType)
+		require.ErrorContains(t, err, `extfs.storage_type must be "remote"`, storageType)
+	}
+}
+
+func TestValidateSourceAndSpec_ServerIdentity(t *testing.T) {
+	allowed := serverIdentityPolicy(t)
+	for _, tc := range []struct{ source, spec string }{
+		{"s3://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"}}`},
+		{"s3://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","role_arn":"arn:aws:iam::123456789012:role/reader"}}`},
+		{"gs://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"gcp","use_iam":"true"}}`},
+		{"gs://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"gcp","gcp_target_service_account":"reader@project.iam.gserviceaccount.com"}}`},
+		{"azure://account.blob.core.windows.net/container/prefix", `{"format":"parquet","extfs":{"cloud_provider":"azure","use_iam":"true","access_key_id":"account"}}`},
+	} {
+		err := ValidateSourceAndSpec(tc.source, tc.spec)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, tc.spec)
+		require.ErrorContains(t, err, "common.security.allowExternalTableServerIdentity", tc.spec)
+		require.NoError(t, ValidateSourceAndSpec(tc.source, tc.spec, allowed), tc.spec)
+	}
+	// Explicit keys and anonymous access do not depend on the policy.
+	require.NoError(t, ValidateSourceAndSpec("s3://bucket/prefix", minimalValidSpec()))
+	require.NoError(t, ValidateSourceAndSpec("s3://bucket/prefix",
+		`{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`))
 }
 
 func TestValidateEndpointURL(t *testing.T) {
@@ -638,6 +723,22 @@ func TestRedactExternalSpec(t *testing.T) {
 	t.Run("invalid_snapshot_id_returns_placeholder", func(t *testing.T) {
 		assert.Equal(t, "<invalid spec>", RedactExternalSpec(`{"format":"iceberg-table","snapshot_id":"abc"}`))
 		assert.Equal(t, "<invalid spec>", RedactExternalSpec(`{"format":"iceberg-table","snapshot_id":{}}`))
+	})
+
+	t.Run("lone_key_spelling_redacted_under_canonical_name", func(t *testing.T) {
+		out := RedactExternalSpec(`{"Format":"parquet","EXTFS":{"region":"us-east-1","access_key_value":"SEC"},"Snapshot_Id":7}`)
+		assert.NotContains(t, out, "SEC")
+		assert.JSONEq(t, `{"format":"parquet","extfs":{"region":"us-east-1","access_key_value":"***"},"snapshot_id":"7"}`, out)
+	})
+
+	t.Run("key_set_twice_returns_placeholder", func(t *testing.T) {
+		for _, spec := range []string{
+			`{"format":"parquet","extfs":{"access_key_value":"SEC"},"Extfs":{"access_key_value":"SEC2"}}`,
+			`{"format":"parquet","extfs":{"access_key_value":"SEC"},"extfs":{}}`,
+			`{"format":"parquet","extfs":{"access_key_value":"SEC","Access_Key_Value":"SEC2"}}`,
+		} {
+			assert.Equal(t, "<invalid spec>", RedactExternalSpec(spec), spec)
+		}
 	})
 
 	t.Run("preserves_unknown_top_level_fields", func(t *testing.T) {
@@ -1130,7 +1231,8 @@ func TestValidateSourceAndSpec_AzureWorkloadIdentity(t *testing.T) {
 			} {
 				t.Run(source, func(t *testing.T) {
 					spec := `{"format":"` + format + `","extfs":{"cloud_provider":"azure","region":"public","use_iam":"true","access_key_id":"mystorageacct"}}`
-					require.NoError(t, ValidateSourceAndSpec(source, spec))
+					require.NoError(t, ValidateSourceAndSpec(source, spec, serverIdentityPolicy(t)))
+					require.ErrorContains(t, ValidateSourceAndSpec(source, spec), "allowExternalTableServerIdentity")
 				})
 			}
 		})

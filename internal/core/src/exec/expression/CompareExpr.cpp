@@ -168,162 +168,6 @@ PhyCompareFilterExpr::GetNextBatchSize() {
 
 template <typename OpType>
 VectorPtr
-PhyCompareFilterExpr::ExecCompareExprDispatcher(OpType op, EvalCtx& context) {
-    if (is_left_indexed_ || is_right_indexed_) {
-        return ExecCompareWithValueLookup(op, context);
-    }
-
-    // take offsets as input
-    auto input = context.get_offset_input();
-    if (has_offset_input_) {
-        auto real_batch_size = input->size();
-        if (real_batch_size == 0) {
-            return nullptr;
-        }
-
-        auto res_vec =
-            std::make_shared<ColumnVector>(TargetBitmap(real_batch_size, false),
-                                           TargetBitmap(real_batch_size, true));
-        TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
-        TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
-
-        // Consecutive offsets frequently fall in the same left/right chunk;
-        // keep each column's data accessor (which pins its chunk) across
-        // iterations and rebuild it only when that column's chunk id changes.
-        // Growing data and validity have stable per-chunk buffers.
-        int64_t cached_left_chunk_id = -1;
-        int64_t cached_right_chunk_id = -1;
-        segcore::ChunkDataAccessor left;
-        segcore::ChunkDataAccessor right;
-        AssertInfo(segment_->type() == SegmentType::Growing,
-                   "sealed compare requires Column Scan/Take");
-        for (auto i = 0; i < real_batch_size; ++i) {
-            auto offset = (*input)[i];
-            auto read = [&](FieldId field,
-                            DataType type,
-                            int64_t& cached_chunk_id,
-                            segcore::ChunkDataAccessor& accessor) {
-                const auto chunk_size = segment_chunk_reader_.SizePerChunk();
-                const auto chunk_id = offset / chunk_size;
-                const auto chunk_offset = offset % chunk_size;
-                if (chunk_id != cached_chunk_id) {
-                    accessor = segment_chunk_reader_.GetChunkDataAccessor(
-                        type, field, chunk_id);
-                    cached_chunk_id = chunk_id;
-                }
-                return accessor(chunk_offset);
-            };
-            auto left_opt = read(left_field_,
-                                 expr_->left_data_type_,
-                                 cached_left_chunk_id,
-                                 left);
-            auto right_opt = read(right_field_,
-                                  expr_->right_data_type_,
-                                  cached_right_chunk_id,
-                                  right);
-            if (!left_opt.has_value() || !right_opt.has_value()) {
-                res[i] = false;
-                valid_res[i] = false;
-            } else {
-                res[i] = boost::apply_visitor(
-                    milvus::query::Relational<decltype(op)>{},
-                    left_opt.value(),
-                    right_opt.value());
-            }
-        }
-        return res_vec;
-    }
-
-    // normal path
-    if (segment_->is_chunked()) {
-        auto real_batch_size = GetNextBatchSize();
-        if (real_batch_size == 0) {
-            return nullptr;
-        }
-
-        auto res_vec = std::make_shared<ColumnVector>(
-            TargetBitmap(real_batch_size), TargetBitmap(real_batch_size));
-        TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
-        TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
-        valid_res.set();
-
-        auto left = segment_chunk_reader_.GetMultipleChunkDataAccessor(
-            expr_->left_data_type_,
-            expr_->left_field_id_,
-            left_current_chunk_id_,
-            left_current_chunk_pos_);
-        auto right = segment_chunk_reader_.GetMultipleChunkDataAccessor(
-            expr_->right_data_type_,
-            expr_->right_field_id_,
-            right_current_chunk_id_,
-            right_current_chunk_pos_);
-        for (int i = 0; i < real_batch_size; ++i) {
-            auto left_value = left(), right_value = right();
-            if (!left_value.has_value() || !right_value.has_value()) {
-                res[i] = false;
-                valid_res[i] = false;
-                continue;
-            }
-            res[i] =
-                boost::apply_visitor(milvus::query::Relational<decltype(op)>{},
-                                     left_value.value(),
-                                     right_value.value());
-        }
-        return res_vec;
-    } else {
-        auto real_batch_size = GetNextBatchSize();
-        if (real_batch_size == 0) {
-            return nullptr;
-        }
-
-        auto res_vec = std::make_shared<ColumnVector>(
-            TargetBitmap(real_batch_size), TargetBitmap(real_batch_size));
-        TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
-        TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
-        valid_res.set();
-
-        int64_t processed_rows = 0;
-        for (int64_t chunk_id = current_chunk_id_; chunk_id < num_chunk_;
-             ++chunk_id) {
-            auto chunk_size =
-                chunk_id == num_chunk_ - 1
-                    ? active_count_ -
-                          chunk_id * segment_chunk_reader_.SizePerChunk()
-                    : segment_chunk_reader_.SizePerChunk();
-            auto left = segment_chunk_reader_.GetChunkDataAccessor(
-                expr_->left_data_type_, expr_->left_field_id_, chunk_id);
-            auto right = segment_chunk_reader_.GetChunkDataAccessor(
-                expr_->right_data_type_, expr_->right_field_id_, chunk_id);
-
-            for (int i = chunk_id == current_chunk_id_ ? current_chunk_pos_ : 0;
-                 i < chunk_size;
-                 ++i) {
-                auto left_opt = left(i);
-                auto right_opt = right(i);
-                if (!left_opt.has_value() || !right_opt.has_value()) {
-                    res[processed_rows] = false;
-                    valid_res[processed_rows] = false;
-                } else {
-                    res[processed_rows] = boost::apply_visitor(
-                        milvus::query::Relational<decltype(op)>{},
-                        left_opt.value(),
-                        right_opt.value());
-                }
-                processed_rows++;
-
-                if (processed_rows >= batch_size_) {
-                    current_chunk_id_ = chunk_id;
-                    current_chunk_pos_ = i + 1;
-                    return res_vec;
-                }
-            }
-        }
-        return res_vec;
-    }
-}
-
-template <typename OpType>
-VectorPtr
 PhyCompareFilterExpr::ExecCompareWithValueLookup(OpType, EvalCtx& context) {
     auto* input = context.get_offset_input();
     const auto real_batch_size = input != nullptr
@@ -357,7 +201,7 @@ PhyCompareFilterExpr::ExecCompareWithValueLookup(OpType, EvalCtx& context) {
     const auto take_column = [&](const ColumnVectorPtr& gathered,
                                  FieldId field_id,
                                  DataType data_type) -> TakeResultPtr {
-        if (gathered || segment_->type() != SegmentType::Sealed) {
+        if (gathered) {
             return nullptr;
         }
         const auto column = CaptureDataColumn(field_id);
@@ -379,53 +223,19 @@ PhyCompareFilterExpr::ExecCompareWithValueLookup(OpType, EvalCtx& context) {
         take_column(right_values, right_field_, expr_->right_data_type_);
 
     const auto read_values = [&]<typename T>(const ColumnVectorPtr& gathered,
-                                             const TakeResultPtr& take,
-                                             FieldId field_id,
-                                             DataType data_type) {
+                                             const TakeResultPtr& take) {
         const auto* data =
             gathered ? gathered->RawAsValues<index::owned_t<T>>() : nullptr;
         auto items = take ? std::make_optional(take->template Access<T>())
                           : std::nullopt;
-        return [&,
-                data,
-                values = gathered.get(),
-                items,
-                field_id,
-                data_type,
-                cached_chunk_id = int64_t{-1},
-                accessor = segcore::ChunkDataAccessor{},
-                raw = segcore::data_access_type{}](
-                   int64_t i) mutable -> std::optional<T> {
+        return [data, values = gathered.get(), items](
+                   int64_t i) -> std::optional<T> {
             if (values) {
                 return values->ValidAt(i) ? std::optional<T>(data[i])
                                           : std::nullopt;
             }
-            if (items) {
-                const auto item = (*items)[i];
-                return item.is_valid ? std::optional<T>(*item.value)
-                                     : std::nullopt;
-            }
-            // Only Growing retains the legacy getter and its current-Chunk cache.
-            const auto chunk_size = segment_chunk_reader_.SizePerChunk();
-            const auto offset = offsets[i];
-            const auto chunk_id = offset / chunk_size;
-            if (chunk_id != cached_chunk_id) {
-                accessor = segment_chunk_reader_.GetChunkDataAccessor(
-                    data_type, field_id, chunk_id);
-                cached_chunk_id = chunk_id;
-            }
-            raw = accessor(offset % chunk_size);
-            if (!raw) {
-                return std::nullopt;
-            }
-            if constexpr (std::is_same_v<T, std::string_view>) {
-                // A legacy getter may return an owning string; retain it until
-                // this side is read again, rather than borrowing a temporary.
-                if (const auto* owned = boost::get<std::string>(&raw.value())) {
-                    return std::string_view(*owned);
-                }
-            }
-            return segcore::get_from_variant<T>(raw);
+            const auto item = (*items)[i];
+            return item.value;
         };
     };
 
@@ -436,14 +246,10 @@ PhyCompareFilterExpr::ExecCompareWithValueLookup(OpType, EvalCtx& context) {
     TargetBitmapView valid(result->GetValidRawData(), real_batch_size);
     // Only the typed read/compare loop participates in the type cross-product.
     DispatchCompareType(expr_->left_data_type_, [&]<typename T>() {
-        auto left = read_values.template operator()<T>(
-            left_values, left_take, left_field_, expr_->left_data_type_);
+        auto left = read_values.template operator()<T>(left_values, left_take);
         DispatchCompareType(expr_->right_data_type_, [&]<typename U>() {
             auto right =
-                read_values.template operator()<U>(right_values,
-                                                   right_take,
-                                                   right_field_,
-                                                   expr_->right_data_type_);
+                read_values.template operator()<U>(right_values, right_take);
             for (int64_t i = 0; i < real_batch_size; ++i) {
                 const auto l = left(i);
                 const auto r = right(i);
@@ -490,25 +296,25 @@ PhyCompareFilterExpr::ExecCompareExprDispatcherForHybridSegment(
     EvalCtx& context) {
     switch (expr_->op_type_) {
         case OpType::Equal: {
-            return ExecCompareExprDispatcher(std::equal_to<>{}, context);
+            return ExecCompareWithValueLookup(std::equal_to<>{}, context);
         }
         case OpType::NotEqual: {
-            return ExecCompareExprDispatcher(std::not_equal_to<>{}, context);
+            return ExecCompareWithValueLookup(std::not_equal_to<>{}, context);
         }
         case OpType::GreaterEqual: {
-            return ExecCompareExprDispatcher(std::greater_equal<>{}, context);
+            return ExecCompareWithValueLookup(std::greater_equal<>{}, context);
         }
         case OpType::GreaterThan: {
-            return ExecCompareExprDispatcher(std::greater<>{}, context);
+            return ExecCompareWithValueLookup(std::greater<>{}, context);
         }
         case OpType::LessEqual: {
-            return ExecCompareExprDispatcher(std::less_equal<>{}, context);
+            return ExecCompareWithValueLookup(std::less_equal<>{}, context);
         }
         case OpType::LessThan: {
-            return ExecCompareExprDispatcher(std::less<>{}, context);
+            return ExecCompareWithValueLookup(std::less<>{}, context);
         }
         case OpType::PrefixMatch: {
-            return ExecCompareExprDispatcher(
+            return ExecCompareWithValueLookup(
                 milvus::query::MatchOp<OpType::PrefixMatch>{}, context);
         }
             // case OpType::PostfixMatch: {
@@ -731,7 +537,7 @@ PhyCompareFilterExpr::ExecCompareRightType(EvalCtx& context) {
     };
     int64_t processed_size;
     if (has_offset_input_) {
-        processed_size = ProcessBothDataByOffsets<T, U>(
+        processed_size = ProcessBothDataByOffsetsByTake<T, U>(
             execute_sub_batch, input, res, valid_res);
     } else {
         processed_size = TryProcessBothDataByScan<T, U>(execute_sub_batch,
@@ -739,27 +545,12 @@ PhyCompareFilterExpr::ExecCompareRightType(EvalCtx& context) {
                                                         res,
                                                         valid_res,
                                                         processed_cursor);
-        if (processed_size < 0) {
-            if constexpr (IsCompareStringViewType<T> ||
-                          IsCompareStringViewType<U>) {
-                ThrowInfo(
-                    UnexpectedError,
-                    "sealed string compare Column Scan is unavailable for "
-                    "fields {} and {}",
-                    left_field_.get(),
-                    right_field_.get());
-            } else {
-                AssertInfo(
-                    segment_->type() == SegmentType::Growing,
-                    "sealed compare Column Scan is unavailable for fields {} "
-                    "and {}",
-                    left_field_.get(),
-                    right_field_.get());
-                processed_size = ProcessBothDataChunks<T, U>(
-                    execute_sub_batch, res, valid_res);
-            }
-        }
     }
+    AssertInfo(processed_size >= 0,
+               "Compare Column {} unavailable for fields {} and {}",
+               has_offset_input_ ? "Take" : "Scan",
+               left_field_.get(),
+               right_field_.get());
     AssertInfo(processed_size == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",

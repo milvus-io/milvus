@@ -59,19 +59,19 @@ const (
 )
 
 type rwOptions struct {
-	version             int64
-	op                  rwOp
-	bufferSize          int64
-	parallelChunkRead   ParallelChunkRead
-	downloader          downloaderFn
-	uploader            uploaderFn
-	multiPartUploadSize int64
-	columnGroups        []storagecommon.ColumnGroup
-	collectionID        int64
-	storageConfig       *indexpb.StorageConfig
-	neededFields        typeutil.Set[int64]
-	useLoonFFI          bool
-	pluginContext       *indexcgopb.StoragePluginContext
+	version              int64
+	op                   rwOp
+	bufferSize           int64
+	chunkReadConcurrency int
+	downloader           downloaderFn
+	uploader             uploaderFn
+	multiPartUploadSize  int64
+	columnGroups         []storagecommon.ColumnGroup
+	collectionID         int64
+	storageConfig        *indexpb.StorageConfig
+	neededFields         typeutil.Set[int64]
+	useLoonFFI           bool
+	pluginContext        *indexcgopb.StoragePluginContext
 	// pluginContextSet distinguishes an explicit plaintext source from
 	// destination-schema fallback.
 	pluginContextSet  bool
@@ -81,6 +81,7 @@ type rwOptions struct {
 	externalReader    packed.ExternalReaderContext
 	writerFormat      string
 	presentFields     map[FieldID]struct{} // reader: caller-known physically-present field IDs, skips a manifest re-read
+	uniformFields     map[FieldID]struct{} // reader: extra field IDs that must appear at the same column position in every file of their column group
 	pkStatsConfig     *PkStatsConfig
 }
 
@@ -139,35 +140,13 @@ func WithBufferSize(bufferSize int64) RwOption {
 	}
 }
 
-// ParallelChunkRead configures WithParallelChunkRead.
-type ParallelChunkRead struct {
-	// Concurrency is how many chunks are read at once. <= 1 keeps the serial
-	// reader, with the buffer size of WithBufferSize, exactly as without this
-	// option.
-	Concurrency int
-	// BufferSize is the size of one read round of a chunk. It applies only to
-	// the parallel reader. <= 0 means packed.DefaultReadBufferSize: the packed
-	// reader treats a non-positive size as unlimited, which would make one
-	// round the whole chunk.
-	BufferSize int64
-}
-
-// WithParallelChunkRead makes a StorageV2/V3 binlog reader read up to
-// Concurrency chunks at once, still delivering records in order.
-//
-// Memory, on top of what the caller keeps:
-//   - Decoded records: the reader does not wait for the caller, so up to the
-//     whole input may be decoded before the first record is consumed. Use this
-//     option only when the caller materializes its input anyway, such as a sort.
-//   - Raw file bytes: each in-flight chunk holds one read round, at most
-//     BufferSize, until the round is replaced or the chunk is closed. The total
-//     is up to Concurrency * BufferSize, and never more than the raw input.
-//
-// Only the binlog reader of NewBinlogRecordReader uses this option. Readers of
-// StorageV1 data and manifest readers ignore it, including its BufferSize.
-func WithParallelChunkRead(p ParallelChunkRead) RwOption {
+// WithParallelChunkRead reads packed chunks concurrently in source order.
+// Workers share WithBufferSize and hand off one whole chunk each. Only
+// materializing callers such as Sort can retain an indivisible chunk.
+// Manifest and V1 readers ignore this option.
+func WithParallelChunkRead(concurrency int) RwOption {
 	return func(options *rwOptions) {
-		options.parallelChunkRead = p
+		options.chunkReadConcurrency = concurrency
 	}
 }
 
@@ -228,6 +207,15 @@ func WithExternalReaderContext(externalReader packed.ExternalReaderContext) RwOp
 func WithPresentFields(present map[FieldID]struct{}) RwOption {
 	return func(options *rwOptions) {
 		options.presentFields = present
+	}
+}
+
+// WithUniformFields marks extra field IDs that must appear at the same column
+// position in every file of their column group (or in none) when scanning
+// packed binlog footers.
+func WithUniformFields(fields map[FieldID]struct{}) RwOption {
+	return func(options *rwOptions) {
+		options.uniformFields = fields
 	}
 }
 
@@ -431,7 +419,7 @@ func NewBinlogRecordReader(ctx context.Context, binlogs []*datapb.FieldBinlog, s
 		}
 		present := rwOptions.presentFields
 		if present == nil {
-			present, err = packedBinlogPresentFields(ctx, binlogs, schema, rwOptions.storageConfig, pluginContext)
+			present, err = packedBinlogPresentFields(ctx, binlogs, schema, rwOptions, pluginContext)
 			if err != nil {
 				return nil, err
 			}
@@ -476,7 +464,7 @@ func NewManifestRecordReader(ctx context.Context, manifestPath string, neededSch
 	// been resolved, including an explicit nil for a plaintext source, so target
 	// CMEK properties are never reused to read the source. Destination encryption
 	// is applied independently by the import write path.
-	if hookutil.IsClusterEncryptionEnabled() && !rwOptions.resolveTextLob {
+	if !rwOptions.resolveTextLob && (rwOptions.pluginContextSet || hookutil.IsClusterEncryptionEnabled()) {
 		if rwOptions.pluginContextSet {
 			pluginContext = rwOptions.pluginContext
 		} else {
@@ -598,30 +586,26 @@ func filterSchemaToPresentFields(schema *schemapb.CollectionSchema, present map[
 // binlogReaderEncryption returns the decryption options of a binlog reader:
 // the V1 blob reader options and the plugin context of the packed readers.
 func binlogReaderEncryption(schema *schemapb.CollectionSchema, rwOptions *rwOptions) ([]BinlogReaderOption, *indexcgopb.StoragePluginContext) {
-	binlogReaderOpts := []BinlogReaderOption{}
-	pluginContext := rwOptions.pluginContext
-	if hookutil.IsClusterEncryptionEnabled() {
-		// Import resolves the source independently of the target schema,
-		// including an explicit nil context for plaintext input.
-		if rwOptions.pluginContextSet {
-			pluginContext = rwOptions.pluginContext
-		} else {
-			ez := hookutil.GetEzByCollProperties(schema.GetProperties(), rwOptions.collectionID)
-			if ez != nil {
-				binlogReaderOpts = append(binlogReaderOpts, WithReaderDecryptionContext(ez.EzID, ez.CollectionID))
-
-				unsafe := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
-				if len(unsafe) > 0 {
-					pluginContext = &indexcgopb.StoragePluginContext{
-						EncryptionZoneId: ez.EzID,
-						CollectionId:     ez.CollectionID,
-						EncryptionKey:    base64.StdEncoding.EncodeToString(unsafe),
-					}
-				}
-			}
-		}
+	if rwOptions.pluginContextSet {
+		return nil, rwOptions.pluginContext
 	}
-	return binlogReaderOpts, pluginContext
+	if !hookutil.IsClusterEncryptionEnabled() {
+		return nil, nil
+	}
+	ez := hookutil.GetEzByCollProperties(schema.GetProperties(), rwOptions.collectionID)
+	if ez == nil {
+		return nil, nil
+	}
+	blobOptions := []BinlogReaderOption{WithReaderDecryptionContext(ez.EzID, ez.CollectionID)}
+	key := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
+	if len(key) == 0 {
+		return blobOptions, nil
+	}
+	return blobOptions, &indexcgopb.StoragePluginContext{
+		EncryptionZoneId: ez.EzID,
+		CollectionId:     ez.CollectionID,
+		EncryptionKey:    base64.StdEncoding.EncodeToString(key),
+	}
 }
 
 // PackedBinlogPresentFields returns the field IDs physically stored in the
@@ -633,7 +617,7 @@ func PackedBinlogPresentFields(ctx context.Context, binlogs []*datapb.FieldBinlo
 		opt(rwOptions)
 	}
 	_, pluginContext := binlogReaderEncryption(schema, rwOptions)
-	return packedBinlogPresentFields(ctx, binlogs, schema, rwOptions.storageConfig, pluginContext)
+	return packedBinlogPresentFields(ctx, binlogs, schema, rwOptions, pluginContext)
 }
 
 // packedBinlogPresentFields returns the field IDs physically stored in the
@@ -647,21 +631,30 @@ func PackedBinlogPresentFields(ctx context.Context, binlogs []*datapb.FieldBinlo
 // sub-field into null rows, so such a sub-field must be in every file of its
 // group or in none.
 func packedBinlogPresentFields(ctx context.Context, binlogs []*datapb.FieldBinlog, schema *schemapb.CollectionSchema,
-	storageConfig *indexpb.StorageConfig, pluginContext *indexcgopb.StoragePluginContext,
+	options *rwOptions, pluginContext *indexcgopb.StoragePluginContext,
 ) (map[FieldID]struct{}, error) {
 	if present, ok := binlogFieldIDSet(binlogs); ok {
 		return present, nil
 	}
-	elementNullable := make(map[FieldID]struct{})
+	uniformFields := make(map[FieldID]struct{}, len(options.uniformFields))
 	for _, st := range schema.GetStructArrayFields() {
 		for _, child := range st.GetFields() {
 			if child.GetElementNullable() {
-				elementNullable[child.GetFieldID()] = struct{}{}
+				uniformFields[child.GetFieldID()] = struct{}{}
 			}
 		}
 	}
+	for fieldID := range options.uniformFields {
+		uniformFields[fieldID] = struct{}{}
+	}
 	present := make(map[FieldID]struct{})
 	for _, fb := range binlogs {
+		if children := fb.GetChildFields(); len(children) > 0 {
+			for _, child := range children {
+				present[child] = struct{}{}
+			}
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -671,21 +664,46 @@ func packedBinlogPresentFields(ctx context.Context, binlogs []*datapb.FieldBinlo
 		if len(paths) == 0 {
 			continue
 		}
-		perFile, err := packed.GetPackedFileFieldIDs(paths, storageConfig, pluginContext)
+		perFile, err := packed.GetPackedFileFieldIDs(paths, options.storageConfig, pluginContext)
 		if err != nil {
 			return nil, merr.Wrapf(err, "read field ids from packed binlog footers of column group %d", fb.GetFieldID())
 		}
+		if len(perFile) != len(paths) {
+			return nil, merr.WrapErrDataIntegrityMsg(
+				"packed binlog footer scan returned %d field inventories for %d files of column group %d",
+				len(perFile), len(paths), fb.GetFieldID())
+		}
 		files := make(map[FieldID]int)
-		for _, fieldIDs := range perFile {
-			for _, fieldID := range fieldIDs {
+		positions := make(map[FieldID]int)
+		for fileIdx, fieldIDs := range perFile {
+			if len(fieldIDs) == 0 {
+				return nil, merr.WrapErrDataIntegrityMsg(
+					"packed binlog file %s in column group %d contains no physical fields", paths[fileIdx], fb.GetFieldID())
+			}
+			seen := make(map[FieldID]struct{}, len(fieldIDs))
+			for colIdx, fieldID := range fieldIDs {
+				if _, dup := seen[fieldID]; dup {
+					return nil, merr.WrapErrDataIntegrityMsg(
+						"packed binlog file %s in column group %d contains duplicate field %d",
+						paths[fileIdx], fb.GetFieldID(), fieldID)
+				}
+				seen[fieldID] = struct{}{}
 				present[fieldID] = struct{}{}
 				files[fieldID]++
+				if _, uniform := options.uniformFields[fieldID]; uniform {
+					if prev, ok := positions[fieldID]; ok && prev != colIdx {
+						return nil, merr.WrapErrDataIntegrityMsg(
+							"field %d is at column %d in %s but column %d in an earlier file of column group %d",
+							fieldID, colIdx, paths[fileIdx], prev, fb.GetFieldID())
+					}
+					positions[fieldID] = colIdx
+				}
 			}
 		}
 		for fieldID, count := range files {
-			if _, ok := elementNullable[fieldID]; ok && count != len(paths) {
+			if _, ok := uniformFields[fieldID]; ok && count != len(paths) {
 				return nil, merr.WrapErrDataIntegrityMsg(
-					"element-nullable struct sub-field %d is stored in %d of %d files of column group %d",
+					"field %d is stored in %d of %d files of column group %d",
 					fieldID, count, len(paths), fb.GetFieldID())
 			}
 		}
@@ -835,10 +853,10 @@ func NewDeltalogWriter(
 			},
 		}
 		bucketName := rwOptions.storageConfig.BucketName
-		return NewPackedRecordWriter(bucketName, []string{path}, schema,
+		return NewPackedRecordWriterWithFieldIDNames(bucketName, []string{path}, schema,
 			rwOptions.bufferSize, rwOptions.multiPartUploadSize,
 			[]storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1}, Fields: []int64{0, common.TimeStampField}}},
-			rwOptions.storageConfig, nil)
+			rwOptions.storageConfig, rwOptions.pluginContext)
 	default:
 		return nil, merr.WrapErrServiceInternalMsg("unsupported storage version %d", rwOptions.version)
 	}
@@ -891,7 +909,8 @@ func NewDeltalogReader(
 				}
 				path := paths[pathPos]
 				pathPos++
-				return newPackedRecordReader([]string{path}, schema, rwOptions.bufferSize, rwOptions.storageConfig, nil, rwOptions.externalReader)
+				return newPackedRecordReader([]string{path}, schema, rwOptions.bufferSize, rwOptions.storageConfig,
+					rwOptions.pluginContext, rwOptions.externalReader)
 			},
 		}, nil
 	default:
@@ -964,7 +983,7 @@ func NewDeltalogReaderFromBinlogs(
 			schema,
 			rwOptions.bufferSize,
 			rwOptions.storageConfig,
-			nil,
+			rwOptions.pluginContext,
 			rwOptions.externalReader,
 		)
 	default:
@@ -974,7 +993,6 @@ func NewDeltalogReaderFromBinlogs(
 
 func buildDeltalogFragmentsFromBinlogs(binlogs []*datapb.Binlog) ([]packed.Fragment, error) {
 	fragments := make([]packed.Fragment, 0, len(binlogs))
-	var offset int64
 	for _, binlog := range binlogs {
 		if binlog == nil {
 			continue
@@ -987,14 +1005,12 @@ func buildDeltalogFragmentsFromBinlogs(binlogs []*datapb.Binlog) ([]packed.Fragm
 		if entriesNum <= 0 {
 			return nil, merr.WrapErrServiceInternal(fmt.Sprintf("deltalog %s has non-positive entries num %d", path, entriesNum))
 		}
-		end := offset + entriesNum
 		fragments = append(fragments, packed.Fragment{
 			FilePath: path,
-			StartRow: offset,
-			EndRow:   end,
+			StartRow: 0,
+			EndRow:   entriesNum,
 			RowCount: entriesNum,
 		})
-		offset = end
 	}
 	return fragments, nil
 }

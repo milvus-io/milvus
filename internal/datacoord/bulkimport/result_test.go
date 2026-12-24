@@ -23,10 +23,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestValidateImportResults(t *testing.T) {
@@ -48,7 +50,7 @@ func TestApplyImportResultToPreallocatedSegment(t *testing.T) {
 	results := []*datapb.ImportTaskV3Result{{
 		Rows: 10, Statistics: &datapb.Statistics{TimestampFrom: 1, TimestampTo: 100},
 	}}
-	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, results))
+	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, results))
 
 	segment := mt.GetSegment(ctx, 100)
 	require.Equal(t, commonpb.SegmentState_Flushed, segment.GetState())
@@ -70,11 +72,11 @@ func TestApplyImportResultsZeroRowDropsPlaceholderAtAcceptance(t *testing.T) {
 	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 100).GetState())
 
 	results := []*datapb.ImportTaskV3Result{{Rows: 0}}
-	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, results))
+	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, results))
 	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 100).GetState())
 
 	// Replay: already-Dropped passes validation and the drop is skipped.
-	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, results))
+	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, results))
 	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 100).GetState())
 }
 
@@ -99,7 +101,7 @@ func TestApplyImportResultsCompressesStorageV2Binlogs(t *testing.T) {
 			LogPath: "files/stats_log/2/3/100/100/666", EntriesNum: 10,
 		}}},
 	}}
-	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, results))
+	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, results))
 
 	segment := mt.GetSegment(ctx, 100)
 	require.Equal(t, commonpb.SegmentState_Flushed, segment.GetState())
@@ -140,7 +142,7 @@ func TestApplyImportResultsRejectsInvalidSegmentStates(t *testing.T) {
 		_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
 		require.NoError(t, err)
 		require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateIsImporting(100, false)))
-		err = applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, newResult())
+		err = applyImportResults(ctx, mt, 2, 4, []int64{100}, true, newResult())
 		require.ErrorContains(t, err, "is not importing")
 	})
 
@@ -149,7 +151,7 @@ func TestApplyImportResultsRejectsInvalidSegmentStates(t *testing.T) {
 		require.NoError(t, err)
 		_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
 		require.NoError(t, err)
-		err = applyImportResults(ctx, mt, 999, 4, []int64{100}, true, false, newResult())
+		err = applyImportResults(ctx, mt, 999, 4, []int64{100}, true, newResult())
 		require.ErrorContains(t, err, "collection mismatch")
 		// The failed operator aborts the batch: nothing was persisted.
 		require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 100).GetState())
@@ -161,7 +163,7 @@ func TestApplyImportResultsRejectsInvalidSegmentStates(t *testing.T) {
 		_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
 		require.NoError(t, err)
 		require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateImportedRows(100, 5)))
-		err = applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, newResult())
+		err = applyImportResults(ctx, mt, 2, 4, []int64{100}, true, newResult())
 		require.ErrorContains(t, err, "contains unaccepted output")
 	})
 }
@@ -178,15 +180,15 @@ func TestApplyImportResultsRejectsReplayConflict(t *testing.T) {
 	require.NoError(t, err)
 
 	accepted := []*datapb.ImportTaskV3Result{{Rows: 10, Statistics: &datapb.Statistics{TimestampFrom: 1, TimestampTo: 100}}}
-	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, accepted))
+	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, accepted))
 
 	// Identical replay: acceptedImportSegmentMatches holds, nothing changes.
-	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, accepted))
+	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, accepted))
 	require.Equal(t, int64(10), mt.GetSegment(ctx, 100).GetNumOfRows())
 
 	// A different non-zero result conflicts with the accepted projection.
 	conflict := []*datapb.ImportTaskV3Result{{Rows: 20, Statistics: &datapb.Statistics{TimestampFrom: 1, TimestampTo: 200}}}
-	require.ErrorContains(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, conflict), "conflicts with segment")
+	require.ErrorContains(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, conflict), "conflicts with segment")
 	require.Equal(t, int64(10), mt.GetSegment(ctx, 100).GetNumOfRows())
 }
 
@@ -204,7 +206,7 @@ func TestImportV3FieldLogicalSizes(t *testing.T) {
 	results[0].ManifestPath = `{"base_path":"files/insert_log/2/3/100","ver":1}`
 	sizes.RowCount = 9
 	require.Error(t, validateImportResults(results, 1))
-	apply := func() error { return applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, results) }
+	apply := func() error { return applyImportResults(ctx, mt, 2, 4, []int64{100}, true, results) }
 	require.Error(t, apply())
 	require.Equal(t, int64(0), mt.GetSegment(ctx, 100).GetNumOfRows())
 	sizes.RowCount = 10
@@ -220,13 +222,49 @@ func TestImportV3FieldLogicalSizes(t *testing.T) {
 	require.True(t, importV3SegmentStatsNonZero(&datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{}}))
 }
 
-func TestValidateReshardManifest(t *testing.T) {
-	manifest := &importv3pb.ReshardManifest{Fragments: []*importv3pb.FragmentDescriptor{{
-		Path: "fragment.parquet", Rows: 10, LogicalBytes: 100, PartitionId: 3,
+// TestApplyImportResultsReplayKeepsNullCounts pins that the coord keeps the
+// null counts of an importing segment, so a replayed result that carries the
+// zero count of a not-nullable field still matches the accepted segment. The
+// commit that clears IsImporting prunes them.
+func TestApplyImportResultsReplayKeepsNullCounts(t *testing.T) {
+	ctx := context.Background()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	mt.AddCollection(&meta.CollectionInfo{ID: 2, Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "n", DataType: schemapb.DataType_VarChar, Nullable: true},
+	}}})
+	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV2, 4)
+	require.NoError(t, err)
+
+	accepted := []*datapb.ImportTaskV3Result{{Rows: 10, Statistics: &datapb.Statistics{
+		TimestampFrom: 1, TimestampTo: 100, NullCounts: map[int64]int64{100: 0, 101: 3},
 	}}}
-	require.NoError(t, validateReshardManifest(manifest))
+	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, accepted))
+	require.Equal(t, map[int64]int64{100: 0, 101: 3}, mt.GetSegment(ctx, 100).GetStats().GetNullCounts())
+
+	// Replay of the same result, as after a restart before the task completes.
+	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, accepted))
+
+	require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateIsImporting(100, false)))
+	require.Equal(t, map[int64]int64{101: 3}, mt.GetSegment(ctx, 100).GetStats().GetNullCounts())
+}
+
+func TestValidateReshardManifest(t *testing.T) {
+	manifest := &importv3pb.ReshardManifest{
+		RunId: 3,
+		Fragments: []*importv3pb.FragmentDescriptor{{
+			Path: "fragment.parquet", Rows: 10, LogicalBytes: 100, PartitionId: 3,
+		}},
+	}
+	require.NoError(t, validateReshardManifest(manifest, 3))
+	// Older manifests omit run_id (0) and remain valid across upgrades, including empty ones.
+	require.NoError(t, validateReshardManifest(&importv3pb.ReshardManifest{}, 3))
+	require.NoError(t, validateReshardManifest(&importv3pb.ReshardManifest{RunId: 3}, 3))
+	require.ErrorIs(t, validateReshardManifest(&importv3pb.ReshardManifest{RunId: 4}, 3), merr.ErrDataIntegrity)
+	require.ErrorIs(t, validateReshardManifest(&importv3pb.ReshardManifest{RunId: -1}, 3), merr.ErrDataIntegrity)
 	manifest.Fragments = append(manifest.Fragments, manifest.Fragments[0])
-	require.Error(t, validateReshardManifest(manifest))
+	require.ErrorIs(t, validateReshardManifest(manifest, 3), merr.ErrDataIntegrity)
 }
 
 // TestApplyImportResultsRejectsStorageVersionMismatch pins the post-validation:
@@ -247,7 +285,7 @@ func TestApplyImportResultsRejectsStorageVersionMismatch(t *testing.T) {
 		Rows: 10, Statistics: &datapb.Statistics{TimestampFrom: 1, TimestampTo: 100},
 		ManifestPath: "import_v3/manifest/manifest.pb",
 	}}
-	require.Error(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, importV3Result))
+	require.Error(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, importV3Result))
 	// The failed operator aborts the whole update batch: nothing persisted.
 	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 100).GetState())
 
@@ -260,7 +298,7 @@ func TestApplyImportResultsRejectsStorageVersionMismatch(t *testing.T) {
 			LogPath: "files/insert_log/2/3/200/0/555", EntriesNum: 10,
 		}}}},
 	}}
-	require.Error(t, applyImportResults(ctx, mt, 2, 4, []int64{200}, true, false, importV2Result))
+	require.Error(t, applyImportResults(ctx, mt, 2, 4, []int64{200}, true, importV2Result))
 }
 
 // TestApplyImportResultsV3FieldSizeFromLoadResource reproduces the index-slot
@@ -293,7 +331,7 @@ func TestApplyImportResultsV3FieldSizeFromLoadResource(t *testing.T) {
 			},
 		},
 	}}
-	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, false, results))
+	require.NoError(t, applyImportResults(ctx, mt, 2, 4, []int64{100}, true, results))
 
 	segment := mt.GetSegment(ctx, 100)
 	require.Equal(t, commonpb.SegmentState_Flushed, segment.GetState())

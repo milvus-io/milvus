@@ -14,8 +14,10 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -30,6 +32,43 @@ func newMockBalancerForTest(t *testing.T) *mock_balancer.MockBalancer {
 	return mb
 }
 
+func TestBroadcastCanceledBeforeBalancerRegistration(t *testing.T) {
+	balance.ResetBalancer()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	api, err := StartBroadcastWithResourceKeys(ctx)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, api)
+	api, err = StartUnreplicableBroadcastWithResourceKeys(ctx)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, api)
+}
+
+func TestStartUnreplicableBroadcastWithResourceKeys(t *testing.T) {
+	paramtable.Init()
+	snmanager.ResetDoNothingStreamingNodeManager(t)
+	ResetBroadcaster()
+	bc := mock_broadcaster.NewMockBroadcaster(t)
+	bc.EXPECT().Close().Return()
+	Register(bc)
+	t.Cleanup(ResetBroadcaster)
+
+	key := message.NewExclusiveClusterResourceKey()
+	shutdown := status.NewOnShutdownError("broadcaster is closing")
+	bc.EXPECT().WithUnreplicableResourceKeys(mock.Anything, key).Return(nil, shutdown).Once()
+	api, err := StartUnreplicableBroadcastWithResourceKeys(t.Context(), key)
+	assert.Nil(t, api)
+	assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	assert.ErrorIs(t, err, shutdown)
+	assert.True(t, merr.Status(err).GetRetriable())
+
+	bc.EXPECT().WithUnreplicableResourceKeys(mock.Anything, key).Return(nil, context.Canceled).Once()
+	api, err = StartUnreplicableBroadcastWithResourceKeys(t.Context(), key)
+	assert.Nil(t, api)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, merr.Status(err).GetRetriable())
+}
+
 func TestStartBroadcastWithSecondaryClusterResourceKey(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		paramtable.Init()
@@ -38,7 +77,6 @@ func TestStartBroadcastWithSecondaryClusterResourceKey(t *testing.T) {
 
 		mb := newMockBalancerForTest(t)
 
-		mb.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 		balance.Register(mb)
 
 		mba := mock_broadcaster.NewMockBroadcastAPI(t)
@@ -62,7 +100,6 @@ func TestStartBroadcastWithSecondaryClusterResourceKey(t *testing.T) {
 
 		mb := newMockBalancerForTest(t)
 
-		mb.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 		balance.Register(mb)
 
 		mbc := mock_broadcaster.NewMockBroadcaster(t)
@@ -75,26 +112,6 @@ func TestStartBroadcastWithSecondaryClusterResourceKey(t *testing.T) {
 		assert.True(t, errors.Is(err, ErrNotSecondary))
 		assert.Nil(t, api)
 	})
-
-	t.Run("balance_error", func(t *testing.T) {
-		paramtable.Init()
-		ResetBroadcaster()
-		snmanager.ResetStreamingNodeManager()
-
-		mb := newMockBalancerForTest(t)
-
-		mb.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(errors.New("balance error")).Maybe()
-		balance.Register(mb)
-
-		mbc := mock_broadcaster.NewMockBroadcaster(t)
-		mbc.EXPECT().Close().Return().Maybe()
-		Register(mbc)
-
-		api, err := StartBroadcastWithSecondaryClusterResourceKey(context.Background())
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to wait until WAL based DDL ready")
-		assert.Nil(t, api)
-	})
 }
 
 func TestStartBroadcastWithResourceKeys(t *testing.T) {
@@ -105,7 +122,6 @@ func TestStartBroadcastWithResourceKeys(t *testing.T) {
 
 		mb := newMockBalancerForTest(t)
 
-		mb.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 		balance.Register(mb)
 
 		mba := mock_broadcaster.NewMockBroadcastAPI(t)
@@ -129,7 +145,6 @@ func TestStartBroadcastWithResourceKeys(t *testing.T) {
 
 		mb := newMockBalancerForTest(t)
 
-		mb.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 		balance.Register(mb)
 
 		mbc := mock_broadcaster.NewMockBroadcaster(t)

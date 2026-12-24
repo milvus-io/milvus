@@ -12,10 +12,7 @@
 #include "common/FieldMeta.h"
 
 #include <boost/lexical_cast.hpp>
-#include <ctype.h>
-#include <algorithm>
 #include <atomic>
-#include <istream>
 #include <optional>
 
 #include "Consts.h"
@@ -23,6 +20,7 @@
 #include "boost/cstdint.hpp"
 #include "common/Common.h"
 #include "common/SystemProperty.h"
+#include "common/Utils.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
 #include "fmt/core.h"
@@ -160,8 +158,40 @@ ParseTokenizerParams(const TypeParams& params) {
     return iter->second;
 }
 
+namespace {
+bool
+TextFlag(const TypeParams& params, const char* key) {
+    auto it = params.find(key);
+    if (it == params.end()) {
+        return false;
+    }
+    return IsGoBoolTrue(it->second);
+}
+}  // namespace
+
+bool
+FieldMeta::is_struct_varchar() const {
+    return data_->type_ == DataType::ARRAY &&
+           data_->element_type_ == DataType::VARCHAR &&
+           IsStructSubField(data_->name_.get());
+}
+
+bool
+FieldMeta::is_array_text_field() const {
+    return is_struct_varchar();
+}
+
+bool
+FieldMeta::uses_element_text_domain() const {
+    return is_struct_varchar();
+}
+
 bool
 FieldMeta::enable_match() const {
+    if (is_array_text_field()) {
+        return enable_analyzer() &&
+               TextFlag(data_->array_type_params_, "enable_match");
+    }
     if (!IsStringDataType(data_->type_)) {
         return false;
     }
@@ -173,6 +203,12 @@ FieldMeta::enable_match() const {
 
 bool
 FieldMeta::enable_analyzer() const {
+    if (is_array_text_field()) {
+        const auto& params = data_->array_type_params_;
+        const auto marker = params.find("__array_text_match__");
+        return marker != params.end() && marker->second == "true" &&
+               TextFlag(params, "enable_analyzer");
+    }
     if (!IsStringDataType(data_->type_)) {
         return false;
     }
@@ -189,8 +225,9 @@ FieldMeta::get_analyzer_params() const {
             Unsupported,
             fmt::format("unsupported text index when not enable analyzer"));
     }
-    auto params = data_->string_info_->params;
-    return ParseTokenizerParams(params);
+    return ParseTokenizerParams(is_array_text_field()
+                                    ? data_->array_type_params_
+                                    : data_->string_info_->params);
 }
 
 milvus::proto::schema::FieldSchema
@@ -227,6 +264,9 @@ FieldMeta::ToProto() const {
     };
 
     if (data_->type_ == DataType::VECTOR_ARRAY) {
+        if (is_added_struct_sub_field()) {
+            add_type_param(kAddedStructSubFieldKey, "true");
+        }
         add_type_param("dim", std::to_string(get_dim()));
         if (auto metric = get_metric_type(); metric.has_value()) {
             add_index_param("metric_type", metric.value());
@@ -332,7 +372,8 @@ FieldMeta::ParseFrom(const milvus::proto::schema::FieldSchema& schema_proto) {
                          nullable,
                          schema_proto.element_nullable(),
                          external_field_mapping,
-                         local_format()};
+                         local_format(),
+                         type_map.count(kAddedStructSubFieldKey) != 0};
     }
 
     if (IsVectorDataType(data_type)) {
@@ -378,23 +419,8 @@ FieldMeta::ParseFrom(const milvus::proto::schema::FieldSchema& schema_proto) {
                        "max_length not found for non-Text string field");
         }
 
-        auto get_bool_value = [&](const std::string& key) -> bool {
-            if (!type_map.count(key)) {
-                return false;
-            }
-            auto param_str = type_map.at(key);
-            std::transform(param_str.begin(),
-                           param_str.end(),
-                           param_str.begin(),
-                           ::tolower);
-            std::istringstream ss(param_str);
-            bool b;
-            ss >> std::boolalpha >> b;
-            return b;
-        };
-
-        bool enable_analyzer = get_bool_value("enable_analyzer");
-        bool enable_match = get_bool_value("enable_match");
+        bool enable_analyzer = TextFlag(type_map, "enable_analyzer");
+        bool enable_match = TextFlag(type_map, "enable_match");
         auto string_params = type_map;
         string_params.erase(LOCAL_FORMAT_KEY);
 

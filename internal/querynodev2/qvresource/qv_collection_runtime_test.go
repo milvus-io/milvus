@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
@@ -16,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -64,6 +66,10 @@ func TestQueryViewCollectionRuntimeManager_AcquireRefsCollectionAndReleaseUnrefs
 	assert.Empty(t, collection.putLoadMeta.GetPartitionIDs())
 	assert.Empty(t, collection.putLoadMeta.GetLoadFields())
 
+	guard.Retain()
+	guard.Release()
+	assert.Zero(t, collection.unrefCount)
+	assert.Equal(t, localCollection.ID(), guard.Collection().ID())
 	guard.Release()
 	assert.Equal(t, int64(1), collection.unrefCollection)
 	assert.Equal(t, uint32(1), collection.unrefCount)
@@ -202,14 +208,14 @@ func TestQueryViewCollectionRuntimeClassifiesStreamingErrors(t *testing.T) {
 }
 
 func newTestQueryViewCollectionRuntimeManager(meta qnview.QueryViewLoadMetadataProvider, collection qvCollectionManager, schemas streaming.SchemaClient) *queryViewCollectionRuntimeManager {
-	manager := newQueryViewCollectionRuntimeManager(meta, schemas)
+	manager := NewCollectionRuntimeManager(meta, schemas)
 	manager.newCollections = func() qvCollectionManager { return collection }
 	return manager
 }
 
 func TestQueryViewCollectionRuntimeIsolatesReadGenerations(t *testing.T) {
 	paramtable.Init()
-	manager := newQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, mockQueryViewSchemaClient(t))
+	manager := NewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, mockQueryViewSchemaClient(t))
 	acquire := func(schema int32, load uint64) qnview.CollectionRuntimeGuard {
 		view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{
 			CollectionId: 1, Vchannel: "p_1v0", SchemaVersion: schema, LoadInfoVersion: load,
@@ -246,7 +252,7 @@ func TestQueryViewCollectionRuntimeIgnoresPerChannelSchemaTicks(t *testing.T) {
 			}, nil
 		}).Build()
 	defer patch.UnPatch()
-	manager := newQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, &queryViewSchemaClient{})
+	manager := NewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, &queryViewSchemaClient{})
 	var first qnview.CollectionRuntimeGuard
 	for _, channel := range []string{"p_1v0", "p_1v1", "p_1v0"} {
 		view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{CollectionId: 1, Vchannel: channel, SchemaVersion: 2, LoadInfoVersion: 7}, &viewpb.QueryViewOfQueryNode{NodeId: 1}).(*qviews.QueryViewAtQueryNode)
@@ -295,7 +301,7 @@ func TestCollectionRuntimeRejectsMismatchedLoadIdentity(t *testing.T) {
 			provider := &fakeQVLoadMetadataProvider{}
 			patch := mockey.Mock((*fakeQVLoadMetadataProvider).GetQueryViewLoadInfo).Return(info, nil).Build()
 			defer patch.UnPatch()
-			manager := newQueryViewCollectionRuntimeManager(provider, nil)
+			manager := NewCollectionRuntimeManager(provider, nil)
 			_, err := manager.loadInfo(context.Background(), &viewpb.QueryViewMeta{CollectionId: 1, LoadInfoVersion: 7})
 			require.ErrorIs(t, err, merr.ErrServiceNotReady)
 			require.True(t, isRetryableCollectionRuntimeError(err))
@@ -308,7 +314,7 @@ func TestCollectionRuntimePreservesEmptyRequiredFields(t *testing.T) {
 		CollectionID: 1, Version: 7,
 	}, nil).Build()
 	defer patch.UnPatch()
-	manager := newQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, nil)
+	manager := NewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, nil)
 	info, err := manager.loadInfo(t.Context(), &viewpb.QueryViewMeta{CollectionId: 1, LoadInfoVersion: 7})
 	require.NoError(t, err)
 	require.Empty(t, info.RequiredFields)
@@ -327,4 +333,37 @@ func TestCollectionRuntimePreservesEmptySnapshotPartitions(t *testing.T) {
 	require.False(t, retryable)
 	defer guard.Release()
 	require.Empty(t, guard.Collection().GetPartitions(), "the snapshot is authoritative; do not infer scope from a node's View")
+}
+
+func TestQueryViewCollectionRuntimeRetainsFlatReferenceWithoutPhysicalBinding(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Name: "coll", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON},
+	}}
+	schemaPatch := mockey.Mock((*queryViewSchemaClient).GetSchemaVersion).Return(&schemautil.SchemaInfo{CollectionSchema: schema}, nil).Build()
+	defer schemaPatch.UnPatch()
+	info := qnview.QueryViewLoadInfo{
+		CollectionID: 1, Version: 7,
+		RequiredFields: []*viewpb.LoadFieldConfig{{FieldId: 101, IndexIds: []int64{10, 11}}},
+		IndexInfos: []*indexpb.IndexInfo{
+			{IndexID: 10, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: "json_cast_type", Value: "JSON"}}},
+			{IndexID: 11, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: "json_cast_type", Value: "DOUBLE"}}},
+		},
+	}
+	loadPatch := mockey.Mock((*fakeQVLoadMetadataProvider).GetQueryViewLoadInfo).Return(info, nil).Build()
+	defer loadPatch.UnPatch()
+	collection := &fakeQVCollectionManager{}
+	manager := newTestQueryViewCollectionRuntimeManager(&fakeQVLoadMetadataProvider{}, collection, &queryViewSchemaClient{})
+	view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{CollectionId: 1, LoadInfoVersion: 7}, &viewpb.QueryViewOfQueryNode{}).(*qviews.QueryViewAtQueryNode)
+	guard, retryable, err := manager.Acquire(t.Context(), view)
+	require.NoError(t, err)
+	require.False(t, retryable)
+	defer guard.Release()
+	require.Len(t, guard.IndexInfos(), 1)
+	require.EqualValues(t, 11, guard.IndexInfos()[0].IndexID)
+	require.Len(t, collection.putIndexMeta.IndexMetas, 1)
+	require.EqualValues(t, 11, collection.putIndexMeta.IndexMetas[0].IndexId)
+	require.Equal(t, []int64{10, 11}, info.RequiredFields[0].IndexIds)
+	require.Len(t, info.IndexInfos, 2, "resolved historical metadata must remain owned by its provider")
 }

@@ -92,8 +92,11 @@ internal index. `LoadUnifiedAsync` is a private implementation of `LoadUnified`.
 
 ![Packed scalar index architecture](../assets/graphs/async-packed-scalar-index/packed-architecture.svg)
 
-The synchronous path keeps `IndexEntryReader` and its HIGH/LOW scheduling. The
-async path uses `AsyncIndexEntryReader` for both directory and entry reads. Both
+The synchronous path keeps `IndexEntryReader` and its HIGH/LOW worker pools.
+Queued stream slices use the operation's Urgent, High or Low admission class
+and sequence ID. The reader copies these values and the merged cancellation
+token for each load and clears them before reuse. The async path uses
+`AsyncIndexEntryReader` for both directory and entry reads. Both
 readers reuse pure footer validation and directory parsing in `IndexEntryFormat`,
 which directly constructs `IndexEntryDirectory` during `Open`. Each `EntryMeta`
 describes a source entry, including absolute file offsets, plaintext sizes,
@@ -136,8 +139,9 @@ executor.
 | Write Bitmap's derived frozen file and release file-backed staging resources | `LocalFileIOPool` |
 
 The shared executor lives in `storage/AsyncLoadExecutor`, alongside admission and
-local file I/O. Its existing thread-count setting is
-`queryNode.segcore.load.executorThreads`. HIGH and LOW are priority
+local file I/O. A positive `queryNode.segcore.load.executorPoolSizeFactor`
+sets workers per CPU, rounded up. Requests above 1,024 workers fall back to
+the default of 2 workers per CPU, capped at 1,024. HIGH and LOW are priority
 views of that executor on the async path; both use Linux workers with nice 19,
 including workers added during resizing. CPU contention can therefore slow
 foreground loads as well as warmup. There is no second async executor or
@@ -244,14 +248,14 @@ admission, and target lifetime:
 Admission limits temporary bytes and task slots across field and index loads.
 `queryNode.segcore.load.admission.transientBudgetBytes` and `queryNode.segcore.load.admission.slots` are
 refreshable. With async enabled and no explicit overrides, the existing defaults
-are 2 GiB and ten times the initialized CPU count. Zero disables the respective limit.
+are 2 GiB and 20 times the initialized CPU count. Zero disables the respective limit.
 
 The effective `queryNode.segcore.load.admission.slots` value depends on whether it is explicitly
 configured:
 
 | Slot configuration | Synchronous loading | Asynchronous loading |
 | --- | --- | --- |
-| Unset | 0 (unlimited) | Ten times the CPU count reported by Milvus at initialization |
+| Unset | 0 (unlimited) | 20 times the CPU count reported by Milvus at initialization |
 | Explicit positive N | N | N |
 | Explicit 0 | Unlimited | Unlimited |
 
@@ -323,11 +327,12 @@ new admissions and keeps accounting for already active work until it drains.
 Each resource dimension uses one overhead group. Synchronous mode uses HIGH +
 LOW thread-pool workers as its concurrency limit; asynchronous mode uses
 admission slots and, for memory, the configured byte budget. Only the active
-mode's configuration updates the group. Async executor resizing does not affect
-these limits. Mode changes require quiescent loading and configuration updates,
-and rebuilding readers that captured the old mode before loading resumes. The
-policy changes without changing the group's identity; mixed-mode live rollout
-is unsupported.
+mode's configuration updates the group. During live synchronous pool resizing,
+both groups update their worker limits before expansion and after shrinking.
+Async executor resizing does not affect these limits. Mode changes require
+quiescent loading and configuration updates. Rebuild readers that captured the
+old mode before loading resumes. The group keeps its identity across policy
+changes. Mixed-mode live rollout is unsupported.
 
 The legacy Storage V2 field loader always uses synchronous workers and keeps
 request-local overhead in async mode. Synchronous ordered scalar prefetch retains

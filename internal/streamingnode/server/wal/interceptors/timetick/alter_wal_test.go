@@ -12,7 +12,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/ack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/wab"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -79,21 +78,11 @@ func TestAlterWALPublishesPrefixAndResetsNativeIDs(t *testing.T) {
 	}
 }
 
-type capabilityStorage struct{ recovery.RecoveryStorage }
-
-func (*capabilityStorage) EnableWALSwitch(context.Context) error { panic("mockey") }
-
 func TestAlterWALStopsBeforeUnsafeProgress(t *testing.T) {
-	for _, failure := range []string{"capability", "timestamp", "append"} {
+	for _, failure := range []string{"timestamp", "append"} {
 		t.Run(failure, func(t *testing.T) {
 			mockey.PatchConvey("failure does not publish a new WAL boundary", t, func() {
 				impl := newTestTimeTickAppendInterceptor(t)
-				impl.operator.interceptorBuildParam.RecoveryStorage = &capabilityStorage{}
-				gateError := error(nil)
-				if failure == "capability" {
-					gateError = context.DeadlineExceeded
-				}
-				mockey.Mock((*capabilityStorage).EnableWALSwitch).Return(gateError).Build()
 				if failure == "timestamp" {
 					mockey.Mock((*ack.AckManager).AllocateForAppend).Return(nil, context.DeadlineExceeded).Build()
 				}

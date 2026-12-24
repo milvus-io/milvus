@@ -23,6 +23,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -247,6 +248,25 @@ func (t *segmentTable) copyLocked(ids map[int64]struct{}, into map[int64]*datapb
 	}
 }
 
+// has reports whether the collection has a segment, in partitionID unless
+// that is common.AllPartitionsID.
+func (t *segmentTable) has(collectionID, partitionID int64) bool {
+	shard := t.rlockShard(collectionID)
+	if shard == nil {
+		return false
+	}
+	defer shard.mu.RUnlock()
+	if partitionID == common.AllPartitionsID {
+		return len(shard.ids) > 0
+	}
+	for id := range shard.ids {
+		if segment, ok := t.segments.Get(id); ok && segment.GetPartitionID() == partitionID {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *segmentTable) collection(collectionID int64) map[int64]*datapb.SegmentInfo {
 	shard := t.rlockShard(collectionID)
 	if shard == nil {
@@ -337,12 +357,37 @@ func (t *segmentTable) all() map[int64]*datapb.SegmentInfo {
 	return result
 }
 
+// rangeAll visits every segment with the same per-collection atomicity as
+// all(), without allocating a cluster-wide segment map. fn must not mutate the
+// store.
+func (t *segmentTable) rangeAll(fn func(segment *datapb.SegmentInfo) bool) {
+	for _, collectionID := range t.shards.Keys() {
+		shard := t.rlockShard(collectionID)
+		if shard == nil {
+			continue
+		}
+		stop := false
+		for id := range shard.ids {
+			if segment, ok := t.segments.Get(id); ok {
+				if !fn(segment) {
+					stop = true
+					break
+				}
+			}
+		}
+		shard.mu.RUnlock()
+		if stop {
+			return
+		}
+	}
+}
+
 func (t *segmentTable) len() int {
 	return t.segments.Len()
 }
 
-// rangeAll visits every segment without a lock, for metrics.
-func (t *segmentTable) rangeAll(fn func(segment *datapb.SegmentInfo)) {
+// rangeAllUnlocked visits every segment without shard locks, for metrics.
+func (t *segmentTable) rangeAllUnlocked(fn func(segment *datapb.SegmentInfo)) {
 	t.segments.Range(func(_ int64, segment *datapb.SegmentInfo) bool {
 		fn(segment)
 		return true

@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
@@ -55,7 +56,7 @@ const (
 //
 // Plain query:
 //
-//	input -> [sort_and_check_pk_page] -> [complement_fields] -> output
+//	input -> [sort_and_check_pk_page] -> [complement_fields] -> [optional post_process] -> output
 //
 // ORDER BY (no aggregation):
 //
@@ -63,7 +64,8 @@ const (
 //
 // GROUP BY (no ORDER BY):
 //
-//	input -> [reduce_by_groups] -> [slice] -> output
+//	input -> [reduce_by_groups] -> output (unlimited)
+//	input -> [reduce_by_groups(raw)] -> [slice] -> [agg_remap] -> output (paginated)
 //
 // GROUP BY + ORDER BY:
 //
@@ -85,20 +87,36 @@ func NewQueryPipeline(
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
 	outputFieldIDs []int64,
+	rescan agg.AggregateRescan,
+	postProcessPlan *chain.QueryPostProcessPlan,
 ) (*QueryPipeline, error) {
 	hasAggregation := len(groupByFieldIDs) > 0 || len(aggregates) > 0
 	hasOrderBy := len(orderByFields) > 0
+	hasPostProcess := postProcessPlan != nil
+	if hasPostProcess && (hasAggregation || hasOrderBy) {
+		return nil, merr.WrapErrServiceInternalMsg("PostProcess requires a plain Query pipeline")
+	}
 
 	var p *queryutil.Pipeline
 	var err error
-	if hasAggregation && hasOrderBy {
+	// Direct reduction validates its own bindings in ReduceAndFinalize.
+	// Check other paths before selection changes the physical column layout.
+	deferred := hasAggregation && agg.RequiresSelection(aggregates)
+	if hasAggregation && outputMap != nil && (deferred || hasOrderBy || limit != typeutil.Unlimited || offset != 0) {
+		if err := outputMap.ValidateLayout(len(groupByFieldIDs), aggregates); err != nil {
+			return nil, err
+		}
+	}
+	if deferred {
+		p, err = buildDeferredPipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap, rescan)
+	} else if hasAggregation && hasOrderBy {
 		p, err = buildGroupByOrderByPipeline(schema, limit, offset, orderByFields, groupByFieldIDs, aggregates, outputMap)
 	} else if hasAggregation {
 		p = buildGroupByPipeline(schema, limit, offset, groupByFieldIDs, aggregates, outputMap)
 	} else if hasOrderBy {
 		p = buildOrderByPipeline(schema, limit, offset, orderByFields, outputFieldIDs)
 	} else {
-		p = buildPlainQueryPipeline(schema, limit, offset, reduceType)
+		p = buildPlainQueryPipeline(schema, limit, offset, reduceType, postProcessPlan)
 	}
 	if err != nil {
 		return nil, err
@@ -111,15 +129,48 @@ func NewQueryPipeline(
 	}, nil
 }
 
-// buildPlainQueryPipeline: sort_and_check_pk_page -> complement_fields -> output
+func buildDeferredPipeline(
+	schema *schemapb.CollectionSchema,
+	limit, offset int64,
+	orderByFields []*orderby.OrderByField,
+	groupByFieldIDs []int64,
+	aggregates []*planpb.Aggregate,
+	outputMap *agg.AggregationFieldMap,
+	rescan agg.AggregateRescan,
+) (*queryutil.Pipeline, error) {
+	var positions []int
+	if len(orderByFields) > 0 {
+		var err error
+		positions, err = queryutil.ComputeGroupByOrderPositions(orderByFields, groupByFieldIDs, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	builder := queryutil.NewPipelineBuilder("proxy-query-percentile")
+	builder.Add(
+		queryutil.OpReduceByGroups,
+		in(),
+		out(),
+		newDeferredReduceOperator(schema, limit, offset, orderByFields, positions, groupByFieldIDs, aggregates, outputMap, rescan),
+	)
+	return builder.Build(), nil
+}
+
+// buildPlainQueryPipeline adds PostProcess after pagination and field completion.
 func buildPlainQueryPipeline(
 	schema *schemapb.CollectionSchema,
 	limit, offset int64,
 	reduceType reduce.IReduceType,
+	postProcessPlan *chain.QueryPostProcessPlan,
 ) *queryutil.Pipeline {
 	b := queryutil.NewPipelineBuilder("proxy-query-plain")
 	b.Add(queryutil.OpReduceByPK, in(), ch(chanSliced), queryutil.NewSortAndCheckPKPageOperator(reduceType, schema, limit, offset))
-	b.Add("complement_fields", ch(chanSliced), out(), newComplementFieldOperator(schema))
+	if postProcessPlan == nil {
+		b.Add("complement_fields", ch(chanSliced), out(), newComplementFieldOperator(schema))
+	} else {
+		b.Add("complement_fields", ch(chanSliced), ch("complemented"), newComplementFieldOperator(schema))
+		b.Add("post_process", ch("complemented"), out(), newPostProcessOperator(postProcessPlan))
+	}
 	return b.Build()
 }
 
@@ -143,7 +194,7 @@ func buildOrderByPipeline(
 	return b.Build()
 }
 
-// buildGroupByPipeline: reduce_by_groups -> slice -> output
+// Paginated queries slice the physical states before expanding logical results.
 func buildGroupByPipeline(
 	schema *schemapb.CollectionSchema,
 	limit, offset int64,
@@ -152,8 +203,13 @@ func buildGroupByPipeline(
 	outputMap *agg.AggregationFieldMap,
 ) *queryutil.Pipeline {
 	b := queryutil.NewPipelineBuilder("proxy-query-groupby")
-	b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newReduceByGroupsOperator(schema, groupByFieldIDs, aggregates, outputMap))
-	b.Add(queryutil.OpSlice, ch(chanReduced), out(), queryutil.NewSliceOperator(limit, offset))
+	if limit == typeutil.Unlimited && offset == 0 {
+		b.Add(queryutil.OpReduceByGroups, in(), out(), newReduceByGroupsOperator(schema, groupByFieldIDs, aggregates, outputMap))
+	} else {
+		b.Add(queryutil.OpReduceByGroups, in(), ch(chanReduced), newRawReduceByGroupsOperator(schema, groupByFieldIDs, aggregates))
+		b.Add(queryutil.OpSlice, ch(chanReduced), ch(chanSliced), queryutil.NewSliceOperator(limit, offset))
+		b.Add(queryutil.OpRemap, ch(chanSliced), out(), newAggRemapOperator(outputMap))
+	}
 	return b.Build()
 }
 
@@ -187,7 +243,7 @@ func ch(name string) []string { return []string{name} }
 
 // Execute runs the pipeline on input results.
 func (p *QueryPipeline) Execute(ctx context.Context, results []*internalpb.RetrieveResults) (*milvuspb.QueryResults, error) {
-	_, span := otel.Tracer(typeutil.ProxyRole).Start(ctx, "QueryPipeline.Execute")
+	ctx, span := otel.Tracer(typeutil.ProxyRole).Start(ctx, "QueryPipeline.Execute")
 	defer span.End()
 
 	msg := queryutil.OpMsg{chanInput: results}
@@ -264,6 +320,77 @@ func newComplementFieldOperator(schema *schemapb.CollectionSchema) queryutil.Ope
 	})
 }
 
+func newDeferredReduceOperator(
+	schema *schemapb.CollectionSchema,
+	limit, offset int64,
+	orderByFields []*orderby.OrderByField,
+	orderPositions []int,
+	groupByFieldIDs []int64,
+	aggregates []*planpb.Aggregate,
+	outputMap *agg.AggregationFieldMap,
+	rescan agg.AggregateRescan,
+) queryutil.Operator {
+	return queryutil.NewLambdaOperator(queryutil.OpReduceByGroups, func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
+		results := inputs[0].([]*internalpb.RetrieveResults)
+		reducer := agg.NewGroupAggReducer(groupByFieldIDs, aggregates, -1, schema)
+		partials, err := reducer.DecodeInternalResults(results)
+		if err != nil {
+			return nil, err
+		}
+		reduced, err := reducer.ReduceForFinal(ctx, partials)
+		if err != nil {
+			return nil, err
+		}
+
+		rowCount, err := reduced.GetRowCount()
+		if err != nil {
+			return nil, err
+		}
+		indices := make([]int, rowCount)
+		for index := range indices {
+			indices[index] = index
+		}
+		if len(orderByFields) > 0 {
+			topK := limit
+			if limit > 0 {
+				topK = offset + limit
+			}
+			indices, err = queryutil.SelectTopKRowIndices(
+				ctx,
+				&internalpb.RetrieveResults{FieldsData: reduced.GetFieldDatas()},
+				orderByFields,
+				orderPositions,
+				topK,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		start := offset
+		if start > int64(len(indices)) {
+			start = int64(len(indices))
+		}
+		end := int64(len(indices))
+		if limit >= 0 && start+limit < end {
+			end = start + limit
+		}
+		selected, err := reduced.SelectRows(indices[int(start):int(end)])
+		if err != nil {
+			return nil, err
+		}
+		rawFields, err := outputMap.FinalizeBatch(ctx, selected, rescan)
+		if err != nil {
+			return nil, err
+		}
+		fields, err := outputMap.Finalize(rawFields)
+		if err != nil {
+			return nil, err
+		}
+		return []any{&internalpb.RetrieveResults{FieldsData: fields}}, nil
+	})
+}
+
 // newReduceByGroupsOperator aggregates results and reorganizes output by
 // outputMap to match the user's output_fields order.
 // Used for GROUP BY queries without ORDER BY.
@@ -281,36 +408,9 @@ func newReduceByGroupsOperator(
 		if err != nil {
 			return nil, err
 		}
-		merged, err := reducer.Merge(ctx, partials)
+		reOrganizedFieldDatas, err := reducer.ReduceAndFinalize(ctx, partials, outputMap)
 		if err != nil {
 			return nil, err
-		}
-		reducedRes, err := reducer.Finalize(merged)
-		if err != nil {
-			return nil, err
-		}
-
-		reducedFieldDatas := reducedRes.GetFieldDatas()
-		fieldCount := outputMap.Count()
-		reOrganizedFieldDatas := make([]*schemapb.FieldData, fieldCount)
-
-		for i := 0; i < fieldCount; i++ {
-			indices := outputMap.IndexesAt(i)
-			if len(indices) == 0 {
-				return nil, merr.WrapErrParameterInvalidMsg("no indices found for output field '%s'", outputMap.NameAt(i))
-			} else if len(indices) == 1 {
-				reOrganizedFieldDatas[i] = reducedFieldDatas[indices[0]]
-				reOrganizedFieldDatas[i].FieldName = outputMap.NameAt(i)
-			} else if len(indices) == 2 {
-				sumFieldData := reducedFieldDatas[indices[0]]
-				countFieldData := reducedFieldDatas[indices[1]]
-				avgFieldData, err := agg.ComputeAvgFromSumAndCount(sumFieldData, countFieldData)
-				if err != nil {
-					return nil, err
-				}
-				avgFieldData.FieldName = outputMap.NameAt(i)
-				reOrganizedFieldDatas[i] = avgFieldData
-			}
 		}
 
 		return []any{&internalpb.RetrieveResults{
@@ -321,8 +421,7 @@ func newReduceByGroupsOperator(
 
 // newRawReduceByGroupsOperator aggregates results and outputs the
 // GroupAggReducer's raw layout [group_cols..., agg_cols...] without
-// reorganization. Used for GROUP BY + ORDER BY where downstream operators
-// need predictable field positions.
+// reorganization. Sorting and pagination operate on this layout.
 func newRawReduceByGroupsOperator(
 	schema *schemapb.CollectionSchema,
 	groupByFieldIDs []int64,
@@ -340,20 +439,20 @@ func newRawReduceByGroupsOperator(
 		if err != nil {
 			return nil, err
 		}
-		reducedRes, err := reducer.Finalize(merged)
+		reducedRes, err := reducer.EncodePartial(merged)
 		if err != nil {
 			return nil, err
 		}
 
 		return []any{&internalpb.RetrieveResults{
-			FieldsData: reducedRes.GetFieldDatas(),
+			FieldsData: reducedRes.GetFieldsData(),
 		}}, nil
 	})
 }
 
 // newAggRemapOperator reorganizes fields from the GroupAggReducer's raw layout
-// to the user's output_fields order, computing avg from sum+count where needed.
-// Used after ORDER BY + slice in the GROUP BY + ORDER BY pipeline.
+// to the user's output_fields order, computing avg and variance results where needed.
+// Runs after pagination with or without ORDER BY.
 func newAggRemapOperator(outputMap *agg.AggregationFieldMap) queryutil.Operator {
 	return queryutil.NewLambdaOperator(queryutil.OpRemap, func(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
 		result := inputs[0].(*internalpb.RetrieveResults)
@@ -361,25 +460,9 @@ func newAggRemapOperator(outputMap *agg.AggregationFieldMap) queryutil.Operator 
 			return []any{result}, nil
 		}
 
-		rawFields := result.GetFieldsData()
-		fieldCount := outputMap.Count()
-		remapped := make([]*schemapb.FieldData, fieldCount)
-
-		for i := 0; i < fieldCount; i++ {
-			indices := outputMap.IndexesAt(i)
-			if len(indices) == 0 {
-				return nil, merr.WrapErrParameterInvalidMsg("no indices found for output field '%s'", outputMap.NameAt(i))
-			} else if len(indices) == 1 {
-				remapped[i] = rawFields[indices[0]]
-				remapped[i].FieldName = outputMap.NameAt(i)
-			} else if len(indices) == 2 {
-				avgFieldData, err := agg.ComputeAvgFromSumAndCount(rawFields[indices[0]], rawFields[indices[1]])
-				if err != nil {
-					return nil, err
-				}
-				avgFieldData.FieldName = outputMap.NameAt(i)
-				remapped[i] = avgFieldData
-			}
+		remapped, err := outputMap.Finalize(result.GetFieldsData())
+		if err != nil {
+			return nil, err
 		}
 
 		return []any{&internalpb.RetrieveResults{

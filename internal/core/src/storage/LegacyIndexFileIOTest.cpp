@@ -6,6 +6,7 @@
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
+#include "storage/AsyncLoadExecutor.h"
 #include "storage/LegacyIndexFileIO.h"
 #include "arrow/filesystem/localfs.h"
 #include "common/Slice.h"
@@ -33,6 +34,9 @@
 #include <optional>
 
 namespace milvus::storage {
+using cachinglayer::LoadAdmissionController;
+using cachinglayer::LoadAdmissionLease;
+
 namespace {
 constexpr auto kPriority = proto::common::LoadPriority::HIGH;
 
@@ -96,7 +100,7 @@ class LegacyIndexFileIOTest : public ::testing::Test {
     TearDown() override {
         budget_.SetCapacitySlots(1);
         const bool acquired =
-            budget_.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+            budget_.TryAcquire({1, 1}, LoadSchedulingPriority::High);
         EXPECT_TRUE(acquired);
         if (acquired) {
             budget_.Release({1, 1});
@@ -107,7 +111,7 @@ class LegacyIndexFileIOTest : public ::testing::Test {
     void
     ExpectReserved() {
         const bool acquired =
-            budget_.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+            budget_.TryAcquire({1, 1}, LoadSchedulingPriority::High);
         if (acquired) {
             budget_.Release({1, 1});
         }
@@ -118,7 +122,7 @@ class LegacyIndexFileIOTest : public ::testing::Test {
     Run(folly::coro::Task<T> task,
         proto::common::LoadPriority priority = kPriority) {
         return folly::coro::blockingWait(folly::coro::co_withExecutor(
-            ResolveAsyncLoadExecutor({}, priority), std::move(task)));
+            ResolveLoadExecutor({}, priority), std::move(task)));
     }
     std::shared_ptr<RemoteInputStream>
     Open(std::vector<uint8_t> content) {
@@ -278,7 +282,7 @@ TEST_F(LegacyIndexFileIOTest, PayloadAdmissionRemainsCancellable) {
         MemoryEntryTarget{nullptr, output.data(), output.size()};
     auto lease = Run([&]() -> folly::coro::Task<LoadAdmissionLease> {
         co_return co_await budget_.AcquireAsync({1, 1},
-                                                LoadAdmissionPriority::High);
+                                                LoadSchedulingPriority::High);
     }());
     folly::CancellationSource cancel;
     auto task = std::async(std::launch::async, [&] {
@@ -295,7 +299,7 @@ TEST_F(LegacyIndexFileIOTest, PayloadAdmissionRemainsCancellable) {
 TEST_F(LegacyIndexFileIOTest, SmallMetadataUsesSlotWithoutChargingBytes) {
     auto lease = Run([&]() -> folly::coro::Task<LoadAdmissionLease> {
         co_return co_await budget_.AcquireAsync({budget_.CapacityBytes(), 0},
-                                                LoadAdmissionPriority::High);
+                                                LoadSchedulingPriority::High);
     }());
     auto input = Open(Encode({1, 2, 3}));
     const auto info = Run(InspectLegacyIndexFileAsync(*input, kPriority));
@@ -410,7 +414,7 @@ TEST_F(LegacyIndexFileIOTest, AwaitableSyncMetadataInheritsCancellation) {
         SCOPED_TRACE(operation);
         auto held = Run([&]() -> folly::coro::Task<LoadAdmissionLease> {
             co_return co_await budget_.AcquireAsync(
-                {budget_.CapacityBytes(), 0}, LoadAdmissionPriority::High);
+                {budget_.CapacityBytes(), 0}, LoadSchedulingPriority::High);
         }());
         folly::CancellationSource cancel;
         std::promise<void> entered;
@@ -454,7 +458,7 @@ TEST_F(LegacyIndexFileIOTest, AwaitableSyncMetadataInheritsCancellation) {
 TEST_F(LegacyIndexFileIOTest, LargeDescriptorWaitIsCancellable) {
     auto lease = Run([&]() -> folly::coro::Task<LoadAdmissionLease> {
         co_return co_await budget_.AcquireAsync({budget_.CapacityBytes(), 0},
-                                                LoadAdmissionPriority::High);
+                                                LoadSchedulingPriority::High);
     }());
     auto input = Open(EncodeLargeDescriptor());
     folly::CancellationSource cancel;
@@ -627,11 +631,12 @@ TEST_F(LegacyIndexFileIOTest,
        UnalignedConcatenationUsesExplicitBufferedTarget) {
     test::TmpPath directory;
     const auto previous_mode = FileWriter::GetMode();
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     LocalFileIOPool::GetInstance().Configure(1);
     auto restore = folly::makeGuard([&] {
         LocalFileIOPool::GetInstance().Configure(0);
-        FileWriter::SetMode(previous_mode);
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
     });
     auto manager =
         std::make_shared<LocalChunkManager>(directory.get().string());
@@ -669,8 +674,8 @@ class CheckingLocalChunkManager : public LocalChunkManager {
     using LocalChunkManager::LocalChunkManager;
     uint64_t
     Size(const std::string& path) override {
-        EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "MILVUS_LF_IO_"));
+        EXPECT_TRUE(
+            folly::getCurrentThreadName().value_or("").starts_with("SEGC_IO_"));
         return LocalChunkManager::Size(path);
     }
     uint64_t
@@ -678,8 +683,8 @@ class CheckingLocalChunkManager : public LocalChunkManager {
          uint64_t offset,
          void* data,
          uint64_t bytes) override {
-        EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "MILVUS_LF_IO_"));
+        EXPECT_TRUE(
+            folly::getCurrentThreadName().value_or("").starts_with("SEGC_IO_"));
         return LocalChunkManager::Read(path, offset, data, bytes);
     }
 };

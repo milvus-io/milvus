@@ -106,7 +106,7 @@ func TestAddFieldSharesExistingStatisticsAndReclaimsLastOwner(t *testing.T) {
 		second := bind(ordinary, 20)
 		require.Same(t, old, second.fields[0])
 		require.Equal(t, 1, reads[int64(102)])
-		r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4, 11)})
+		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4, 11)}))
 		require.EqualValues(t, 2, old.oracle.currentStats[102].NumRow(), "multiple View owners must not duplicate a WAL insert")
 		third := bind(fieldTestSchema(3, 102, 104), 30)
 		require.Same(t, old, third.fields[0])
@@ -184,13 +184,14 @@ func TestFieldPreparationCancellationUnblocksFullEventQueue(t *testing.T) {
 	}
 	event := walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: 20, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 11}}}
 	for i := 0; i < 1024; i++ {
-		r.ApplyLiveEvent(t.Context(), event)
+		require.NoError(t, r.ApplyLiveEvent(t.Context(), event))
 	}
-	observed := make(chan struct{})
-	go func() { r.ApplyLiveEvent(t.Context(), event); close(observed) }()
+	observed := make(chan error, 1)
+	go func() { observed <- r.ApplyLiveEvent(t.Context(), event) }()
 	cancel()
 	select {
-	case <-observed:
+	case err := <-observed:
+		require.NoError(t, err)
 	case <-time.After(time.Second):
 		t.Fatal("canceled preparation blocked WAL")
 	}
@@ -204,8 +205,8 @@ func TestFieldPreparationUsesSnapshotTailWithoutDuplication(t *testing.T) {
 	defer r.Close()
 	view := walview.VChannelWALView{CollectionID: 1, Schema: fieldTestSchema(1, 102), BaseGrowingTimeTick: 10, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}, Segments: []walview.VisibleSegment{{SegmentID: 20, PartitionID: 10, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{bm25Insert(t, 20, 4)}}}}}}
 	patch := mockey.Mock((*Provider).getSealedBM25Resources).To(func(*Provider, context.Context, int64, string, qviews.DataVersion, []int64, uint64) ([]*datapb.StreamingNodeBM25Resource, error) {
-		r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)})
-		r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 6, 11)})
+		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)}))
+		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 6, 11)}))
 		return nil, nil
 	}).Build()
 	defer patch.UnPatch()
@@ -213,7 +214,7 @@ func TestFieldPreparationUsesSnapshotTailWithoutDuplication(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, binding.fields[0].oracle.currentStats[102].NumRow())
 	// The dispatcher can also deliver snapshot-covered events after publication.
-	r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)})
+	require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)}))
 	require.EqualValues(t, 2, binding.fields[0].oracle.currentStats[102].NumRow())
 	binding.Release()
 }
@@ -252,7 +253,7 @@ func TestNewFieldWaitsForSharedFieldSnapshotPrefix(t *testing.T) {
 		require.Zero(t, first.fields[0].oracle.currentStats[102].NumRow())
 		require.EqualValues(t, 1, binding.fields[1].oracle.currentStats[104].NumRow())
 		// Deliver the delayed event to the old field. The new field already covered it.
-		r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: event})
+		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: event}))
 		return nil
 	}
 	require.NoError(t, binding.Prepare(t.Context(), nil))
@@ -334,4 +335,37 @@ func TestEmptyRequiredFieldsDoNotCreateBM25Resources(t *testing.T) {
 	defer binding.Release()
 	require.Empty(t, binding.fields)
 	require.Empty(t, r.fields)
+}
+
+func TestFieldPreparationCancellationDuringCatchup(t *testing.T) {
+	r := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	defer r.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source := bm25Insert(t, 20, 2, 11)
+	msg := message.NewInsertMessageBuilderV2().WithVChannel("v1").WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, Partitions: message.MustAsImmutableInsertMessageV1(source).Header().Partitions}).WithBody(&message.InsertMessageBody{}).MustBuildMutable().WithTimeTick(11).WithLastConfirmedUseMessageID().IntoImmutableMessage(source.MessageID())
+	view := walview.VChannelWALView{CollectionID: 1, Schema: fieldTestSchema(1, 102), BaseGrowingTimeTick: 10, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}}
+	resources := mockey.Mock((*Provider).getSealedBM25Resources).To(func(*Provider, context.Context, int64, string, qviews.DataVersion, []int64, uint64) ([]*datapb.StreamingNodeBM25Resource, error) {
+		require.NoError(t, r.ApplyLiveEvent(t.Context(), walview.VChannelResourceEvent{Message: msg}))
+		return nil, nil
+	}).Build()
+	defer resources.UnPatch()
+	var apply func(*oracleRuntime, context.Context, message.ImmutableMessage) error
+	var staged *oracleRuntime
+	application := mockey.Mock((*oracleRuntime).applyLiveMessage).Origin(&apply).To(func(next *oracleRuntime, ctx context.Context, msg message.ImmutableMessage) error {
+		staged = next
+		cancel()
+		return apply(next, ctx, msg)
+	}).Build()
+	defer application.UnPatch()
+	view.RequiredFields = testRequiredFields(view.Schema)
+	view.CaptureQueryView = func(_ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) bool { install(view); return true }
+	require.NoError(t, r.Prepare(t.Context(), view))
+	binding := r.BindView(&viewpb.QueryViewMeta{SchemaVersion: 1, Version: &viewpb.QueryViewVersion{DataVersion: view.SegmentSnapshot.DataVersion.IntoProto()}}).(*viewBinding)
+	defer binding.Release()
+	require.ErrorIs(t, binding.Prepare(ctx, nil), context.Canceled)
+	require.NotNil(t, staged)
+	require.True(t, staged.closed)
+	require.Nil(t, binding.fields[0].oracle)
+	require.Nil(t, r.refresh)
 }

@@ -45,6 +45,10 @@ const (
 	StatusLabelName                       = statusLabelName
 	StreamingNodeLabelName                = "streaming_node"
 	NodeIDLabelName                       = nodeIDLabelName
+	pkIndexProbeResultLabelName           = "result"
+	pkIndexHandoverTriggerLabelName       = "trigger"
+	pkIndexHandoverStageLabelName         = "stage"
+	pkIndexHandoverReasonLabelName        = "reason"
 )
 
 var (
@@ -54,6 +58,8 @@ var (
 	messageBytesBuckets = prometheus.ExponentialBucketsRange(64, 8388608, 10)
 	// from 1ms to 5s
 	secondsBuckets = prometheus.ExponentialBucketsRange(0.001, 5, 10)
+	// from 5ms to 60s
+	handoverDurationBuckets = prometheus.ExponentialBucketsRange(0.005, 60, 12)
 
 	// Streaming Service Client Producer Metrics.
 	StreamingServiceClientResumingProducerTotal = newStreamingServiceClientGaugeVec(prometheus.GaugeOpts{
@@ -209,6 +215,93 @@ var (
 		Help: "Committed writes with primary keys omitted because the partial update version index budget was exhausted",
 	})
 
+	StreamingNodePKIndexProbedKeysTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_probed_keys_total",
+		Help: "Primary keys of autocommit row writes probed in the primary key index on the write path, by result",
+	}, pkIndexProbeResultLabelName)
+
+	StreamingNodePKIndexCompanionDeleteKeysTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_companion_delete_keys_total",
+		Help: "Primary keys added to all-partitions delete effects derived by the primary key index",
+	})
+
+	StreamingNodePKIndexDecideDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
+		Name:    "pkindex_decide_duration_seconds",
+		Help:    "Duration of one primary key index write path decision, lock wait included",
+		Buckets: secondsBuckets,
+	})
+
+	StreamingNodePKIndexLockWaitDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
+		Name:    "pkindex_lock_wait_duration_seconds",
+		Help:    "Time one primary key index decision waited for the earlier writes of the same keys",
+		Buckets: secondsBuckets,
+	})
+
+	StreamingNodePKIndexHandoverTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_handover_total",
+		Help: "Primary key index handovers that finished, by trigger",
+	}, pkIndexHandoverTriggerLabelName)
+
+	StreamingNodePKIndexHandoverFailuresTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_handover_failures_total",
+		Help: "Primary key index handover failures, by stage and reason",
+	}, pkIndexHandoverStageLabelName, pkIndexHandoverReasonLabelName)
+
+	StreamingNodePKIndexHandoverDurationSeconds = newStreamingNodeHistogramVec(prometheus.HistogramOpts{
+		Name:    "pkindex_handover_duration_seconds",
+		Help:    "Duration of primary key index handover stages in seconds",
+		Buckets: handoverDurationBuckets,
+	}, pkIndexHandoverStageLabelName)
+
+	StreamingNodePKIndexHandoverUploadedBytesTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_handover_uploaded_bytes_total",
+		Help: "Total bytes of primary key index SSTs uploaded to object storage",
+	})
+
+	StreamingNodePKIndexHandoverUploadedSSTsTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_handover_uploaded_ssts_total",
+		Help: "Total number of primary key index SSTs uploaded to object storage",
+	})
+
+	StreamingNodePKIndexCheckpointStallSeconds = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_checkpoint_stall_seconds",
+		Help: "Duration in observed time that the primary key index has held back the WAL checkpoint on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexCheckpointLagSeconds = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_checkpoint_lag_seconds",
+		Help: "Physical time gap between lastObserved and LastAcked on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexDirtyIndexes = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_dirty_indexes",
+		Help: "Number of dirty vchannel primary key indexes on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexPendingHandovers = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_pending_handovers",
+		Help: "Number of vchannel primary key indexes with an uncommitted pending handover on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexFrozenGenerations = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_frozen_generations",
+		Help: "Total frozen generations across dirty vchannel primary key indexes on a pchannel",
+	}, WALChannelLabelName)
+
+	StreamingNodePKIndexActiveBytes = newStreamingNodeGaugeVec(prometheus.GaugeOpts{
+		Name: "pkindex_active_bytes",
+		Help: "Total logical active bytes across dirty vchannel primary key indexes on a pchannel",
+	}, WALChannelLabelName)
+
+	// StreamingNodePKIndexFatalTotal counts the failures of the primary key
+	// index that make a WAL unavailable, by the class of the error: io,
+	// corrupted, unavailable or other. The log line of the failure names the
+	// pchannel and the vchannel.
+	StreamingNodePKIndexFatalTotal = newStreamingNodeCounterVec(prometheus.CounterOpts{
+		Name: "pkindex_fatal_total",
+		Help: "Primary key index failures that made the WAL unavailable, by error class",
+	}, "class")
+
 	// WAL WAL metrics
 	WALInfo = newWALGaugeVec(prometheus.GaugeOpts{
 		Name: "info",
@@ -268,20 +361,20 @@ var (
 		Buckets: secondsBuckets,
 	}, WALChannelLabelName, WALTxnStateLabelName)
 
-	// Rows level counter.
-	WALInsertRowsTotal = newWALGaugeVec(prometheus.GaugeOpts{
+	// DML counters are scoped to a WAL channel ownership interval.
+	WALInsertRowsTotal = newWALCounterVec(prometheus.CounterOpts{
 		Name: "insert_rows_total",
-		Help: "Rows of growing insert on wal",
+		Help: "Insert rows counted on successful segment assignment",
 	}, WALChannelLabelName)
 
-	WALInsertBytes = newWALGaugeVec(prometheus.GaugeOpts{
-		Name: "insert_bytes",
-		Help: "Bytes of growing insert on wal",
+	WALInsertBytesTotal = newWALCounterVec(prometheus.CounterOpts{
+		Name: "insert_bytes_total",
+		Help: "Insert payload bytes counted on successful segment assignment",
 	}, WALChannelLabelName)
 
-	WALDeleteRowsTotal = newWALGaugeVec(prometheus.GaugeOpts{
+	WALDeleteRowsTotal = newWALCounterVec(prometheus.CounterOpts{
 		Name: "delete_rows_total",
-		Help: "Rows of growing delete on wal",
+		Help: "Rows declared in delete messages processed by the WAL shard interceptor",
 	}, WALChannelLabelName)
 
 	// Segment related metrics
@@ -680,6 +773,9 @@ func registerStreamingCoord(registry *prometheus.Registry) {
 
 // RegisterStreamingNode registers streaming node metrics
 func RegisterStreamingNode(registry *prometheus.Registry) {
+	StreamingNodeSQScheduler.register(registry)
+	registry.MustRegister(QVHandoffPlans)
+	registry.MustRegister(QVHandoffWindows)
 	registry.MustRegister(StreamingNodeProducerTotal)
 	registry.MustRegister(StreamingNodeProduceInflightTotal)
 	registry.MustRegister(StreamingNodeConsumerTotal)
@@ -688,6 +784,22 @@ func RegisterStreamingNode(registry *prometheus.Registry) {
 	registry.MustRegister(StreamingNodePartialUpdateVersionIndexBytes)
 	registry.MustRegister(StreamingNodePartialUpdateVersionIndexMaxBytes)
 	registry.MustRegister(StreamingNodePartialUpdateVersionIndexMissedWrites)
+	registry.MustRegister(StreamingNodePKIndexProbedKeysTotal)
+	registry.MustRegister(StreamingNodePKIndexCompanionDeleteKeysTotal)
+	registry.MustRegister(StreamingNodePKIndexDecideDurationSeconds)
+	registry.MustRegister(StreamingNodePKIndexLockWaitDurationSeconds)
+	registry.MustRegister(StreamingNodePKIndexHandoverTotal)
+	registry.MustRegister(StreamingNodePKIndexHandoverFailuresTotal)
+	registry.MustRegister(StreamingNodePKIndexHandoverDurationSeconds)
+	registry.MustRegister(StreamingNodePKIndexHandoverUploadedBytesTotal)
+	registry.MustRegister(StreamingNodePKIndexHandoverUploadedSSTsTotal)
+	registry.MustRegister(StreamingNodePKIndexCheckpointStallSeconds)
+	registry.MustRegister(StreamingNodePKIndexCheckpointLagSeconds)
+	registry.MustRegister(StreamingNodePKIndexDirtyIndexes)
+	registry.MustRegister(StreamingNodePKIndexPendingHandovers)
+	registry.MustRegister(StreamingNodePKIndexFrozenGenerations)
+	registry.MustRegister(StreamingNodePKIndexActiveBytes)
+	registry.MustRegister(StreamingNodePKIndexFatalTotal)
 
 	registerWAL(registry)
 	RegisterLoggingMetrics(registry)
@@ -711,7 +823,7 @@ func registerWAL(registry *prometheus.Registry) {
 	registry.MustRegister(WALInflightTxn)
 	registry.MustRegister(WALTxnDurationSeconds)
 	registry.MustRegister(WALInsertRowsTotal)
-	registry.MustRegister(WALInsertBytes)
+	registry.MustRegister(WALInsertBytesTotal)
 	registry.MustRegister(WALDeleteRowsTotal)
 	registry.MustRegister(WALGrowingSegmentBytes)
 	registry.MustRegister(WALGrowingSegmentFlushPressureBytes)

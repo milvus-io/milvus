@@ -23,10 +23,13 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 )
 
 func TestTranslateOutputFields(t *testing.T) {
@@ -242,6 +245,37 @@ func TestTranslateOutputFields(t *testing.T) {
 	})
 }
 
+// TestTranslateOutputFieldsDedupesAggregates plans a repeated aggregate
+// expression once, and both output fields read the same state columns.
+func TestTranslateOutputFieldsDedupesAggregates(t *testing.T) {
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{Name: "id", FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{Name: "val", FieldID: 101, DataType: schemapb.DataType_Double},
+	}})
+	fields := []string{"var_pop(val)", "avg(val)", "var_pop(val)", "avg(val)"}
+	_, _, _, aggregates, _, err := translateOutputFields(fields, schema, false)
+	assert.NoError(t, err)
+	assert.Len(t, aggregates, 2)
+	compiled, err := agg.CompileAggregationPlan(aggregates)
+	assert.NoError(t, err)
+	assert.Len(t, compiled.Physical, 4)
+	fieldMap, err := agg.NewAggregationFieldMap(fields, nil, aggregates)
+	assert.NoError(t, err)
+	results, err := fieldMap.Finalize([]*schemapb.FieldData{
+		testutils.NewDoubleFieldDataWithValue("mean", []float64{3}),
+		makeTestInt64Field(101, "count", []int64{2}),
+		testutils.NewDoubleFieldDataWithValue("m2", []float64{2}),
+		testutils.NewDoubleFieldDataWithValue("sum", []float64{6}),
+	})
+	if !assert.NoError(t, err) || !assert.Len(t, results, 4) {
+		return
+	}
+	for i, want := range []float64{1, 3, 1, 3} {
+		assert.Equal(t, fields[i], results[i].GetFieldName())
+		assert.Equal(t, []float64{want}, results[i].GetScalars().GetDoubleData().GetData())
+	}
+}
+
 func TestTranslateOutputFields_StructArrayField(t *testing.T) {
 	const (
 		idFieldName                = "id"
@@ -309,6 +343,26 @@ func Test_MaxQueryResultWindow(t *testing.T) {
 	assert.Nil(t, validateMaxQueryResultWindow(0, 16385, true))
 	assert.Nil(t, validateMaxQueryResultWindow(0, 1000000, true))
 	assert.Error(t, validateMaxQueryResultWindow(0, 1000001, true))
+}
+
+func TestQueryOutputFieldsPreserveProjection(t *testing.T) {
+	result := &milvuspb.QueryResults{
+		OutputFields: []string{"views"},
+		FieldsData: []*schemapb.FieldData{
+			{FieldId: 100, FieldName: "pk"},
+			{FieldId: 101, FieldName: "$meta", IsDynamic: true},
+			{FieldName: "total"},
+		},
+	}
+	reconstructStructFieldDataForQuery(result, testSchema())
+	assert.ElementsMatch(t, []string{"views", "total"}, result.OutputFields)
+
+	aggregate := &milvuspb.QueryResults{
+		OutputFields: []string{"pk", "count(*)"},
+		FieldsData:   []*schemapb.FieldData{{FieldId: 100, FieldName: "pk"}, {FieldName: "count(*)"}},
+	}
+	reconstructStructFieldDataForQuery(aggregate, testSchema())
+	assert.ElementsMatch(t, []string{"pk", "count(*)"}, aggregate.OutputFields)
 }
 
 func Test_reconstructStructFieldData(t *testing.T) {

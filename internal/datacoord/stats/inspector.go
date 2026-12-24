@@ -296,15 +296,16 @@ var statsSubJobs = []indexpb.StatsSubJob{indexpb.StatsSubJob_TextIndexJob, index
 
 // statsFields lists the fields of a collection that need text or JSON key stats.
 type statsFields struct {
+	pk         meta.PKLookupPolicy
 	text, json []UniqueID
 	external   bool
 	staged     typeutil.UniqueSet
 }
 
 func getStatsFields(collection *meta.CollectionInfo) statsFields {
-	fields := statsFields{external: collection.IsExternal()}
+	fields := statsFields{external: collection.IsExternal(), pk: meta.NewPKLookupPolicy(collection)}
 	jsonEnabled := Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() && !jsonShreddingDisabledByDeprecatedConfig()
-	for _, field := range collection.Schema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		switch {
 		case typeutil.IsTextMatchEnabled(field):
 			fields.text = append(fields.text, field.GetFieldID())
@@ -318,7 +319,7 @@ func getStatsFields(collection *meta.CollectionInfo) statsFields {
 // segmentNeedsStats reports whether the segment itself lacks the stats of
 // subJobType. It reads only the segment, not the stats task meta.
 func segmentNeedsStats(segment *meta.SegmentInfo, fields statsFields, subJobType indexpb.StatsSubJob) bool {
-	allowUnsorted := fields.external || (!meta.EnableSortCompaction() && fields.staged.Contain(segment.GetID()))
+	allowUnsorted := fields.external || fields.pk.Builds(segment) || (!meta.EnableSortCompaction() && fields.staged.Contain(segment.GetID()))
 	switch subJobType {
 	case indexpb.StatsSubJob_TextIndexJob:
 		return meta.NeedDoTextIndex(segment, fields.text, allowUnsorted)
@@ -608,7 +609,7 @@ func statsTaskFieldIDs(schema *schemapb.CollectionSchema, subJobType indexpb.Sta
 	}
 
 	fieldIDs := make([]int64, 0)
-	for _, field := range schema.GetFields() {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		if predicate(field) {
 			fieldIDs = append(fieldIDs, field.GetFieldID())
 		}

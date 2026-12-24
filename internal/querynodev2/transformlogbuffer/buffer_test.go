@@ -581,6 +581,42 @@ func TestBufferAcquireReusesVChannelSubscriptionAndRegistersFromLocalBuffer(t *t
 	}
 }
 
+func TestRegistrationAppliedTimeTick(t *testing.T) {
+	streams := newFakeStreamManager()
+	buffer := New(streams, 1)
+	defer buffer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	guard, err := buffer.Acquire(ctx, newTestQueryView("v1", 40))
+	require.NoError(t, err)
+	defer guard.Release()
+	segment := &fakeSegment{id: 10, vchannel: "v1", startAfter: 50}
+	reg, err := buffer.RegisterSegment(ctx, segment)
+	require.NoError(t, err)
+	defer reg.Unregister()
+	require.EqualValues(t, 50, reg.AppliedTimeTick())
+
+	stream := streams.stream("v1")
+	stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", Entry: &streamingpb.TransformLogEntry{TimeTick: 60}})
+	stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", SyncUp: &wal.TransformLogSyncUp{TimeTick: 70}})
+	require.NoError(t, reg.WaitCatchup(ctx))
+	require.EqualValues(t, 70, reg.AppliedTimeTick())
+	// Catch-up may finish before the worker moves the registration to live.
+	require.Eventually(t, func() bool {
+		b := reg.(*registration).buffer
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.live) == 1
+	}, time.Second, time.Millisecond)
+	stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", Entry: &streamingpb.TransformLogEntry{TimeTick: 80}})
+	require.Equal(t, []uint64{60, 80}, segment.appliedTicks())
+	require.EqualValues(t, 80, reg.AppliedTimeTick())
+	stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", SyncUp: &wal.TransformLogSyncUp{TimeTick: 90}})
+	require.EqualValues(t, 90, reg.AppliedTimeTick())
+	stream.failStream(handler.ErrClientClosed)
+	require.Zero(t, reg.AppliedTimeTick())
+}
+
 func TestBufferRegistrationKeepsApplyingLiveEntriesAfterSyncUp(t *testing.T) {
 	streams := newFakeStreamManager()
 	buffer := New(streams, 4)
@@ -857,7 +893,7 @@ func TestTrimReleasesPayloadsButRetainsViewRange(t *testing.T) {
 	}
 	backing := b.entries[:cap(b.entries)]
 	b.trimLocked()
-	require.Equal(t, uint64(2), b.retentionStart)
+	require.Equal(t, uint64(2), b.retentionStart.Load())
 	require.Len(t, b.entries, 6)
 	for _, entry := range backing[len(b.entries):] {
 		require.Nil(t, entry, "expired payload must not remain in unused capacity")
@@ -867,11 +903,11 @@ func TestTrimReleasesPayloadsButRetainsViewRange(t *testing.T) {
 	b.pending[reg] = reg
 	delete(b.guards, 2)
 	b.trimLocked()
-	require.Equal(t, uint64(3), b.retentionStart)
+	require.Equal(t, uint64(3), b.retentionStart.Load())
 	require.Len(t, b.entries, 5)
 	delete(b.pending, reg)
 	b.trimLocked()
-	require.Equal(t, uint64(6), b.retentionStart)
+	require.Equal(t, uint64(6), b.retentionStart.Load())
 	require.Len(t, b.entries, 2)
 	require.Equal(t, uint64(7), b.entries[0].GetTimeTick())
 	for _, entry := range backing[len(b.entries):] {

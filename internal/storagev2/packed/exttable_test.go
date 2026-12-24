@@ -32,6 +32,7 @@ import (
 	"github.com/apache/arrow/go/v17/parquet"
 	"github.com/apache/arrow/go/v17/parquet/pqarrow"
 	"github.com/bytedance/mockey"
+	"github.com/iskorotkov/avro/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -39,10 +40,11 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/snapshotio"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -405,33 +407,22 @@ func TestColumnsToAppend_DeduplicatesDuplicateRequestedMissingColumns(t *testing
 	assert.Equal(t, []string{"score", "id"}, columns)
 }
 
-func TestAppendSegmentManifestColumnsUsesCommitManifestUpdates(t *testing.T) {
-	ctx := context.Background()
-	config := &indexpb.StorageConfig{StorageType: "local"}
-	oldManifestPath := MarshalManifestPath("segment", 3)
-	fragments := []Fragment{{FilePath: "a.parquet", StartRow: 0, EndRow: 10, RowCount: 10}}
-
-	mockRead := mockey.Mock(readColumnGroupsFromManifest).Return(nil, nil).Build()
-	defer mockRead.UnPatch()
-
-	var gotBaseManifest string
-	var gotAddNewColumnGroups bool
-	mockCommit := mockey.Mock(CommitManifestUpdates).
-		To(func(baseManifest string, storageConfig *indexpb.StorageConfig, updates *ManifestUpdates) (string, error) {
-			gotBaseManifest = baseManifest
-			cgs, ok := updates.NewFiles.(*ColumnGroups)
-			require.True(t, ok)
-			require.NotNil(t, cgs.cColumnGroups)
-			gotAddNewColumnGroups = cgs.addNewColumnGroups
-			return MarshalManifestPath("segment", 4), nil
-		}).Build()
-	defer mockCommit.UnPatch()
-
-	got, err := AppendSegmentManifestColumns(ctx, oldManifestPath, "parquet", []string{"score"}, fragments, config)
+func TestAppendSegmentManifestColumnsPreservesExistingColumnGroup(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	base := filepath.Join(config.RootPath, "segment")
+	fragments := []Fragment{{FilePath: filepath.Join(config.RootPath, "a.parquet"), EndRow: 10, RowCount: 10}}
+	initial, err := CreateManifestForSegment(base, []string{"id"}, "parquet", fragments, config)
 	require.NoError(t, err)
-	assert.Equal(t, MarshalManifestPath("segment", 4), got)
-	assert.Equal(t, oldManifestPath, gotBaseManifest)
-	assert.True(t, gotAddNewColumnGroups)
+
+	next, err := AppendSegmentManifestColumns(t.Context(), initial, "parquet", []string{"score"}, fragments, config)
+	require.NoError(t, err)
+	require.Equal(t, MarshalManifestPath(base, 2), next)
+	groups, err := readColumnGroupsFromManifest(next, config)
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	require.Equal(t, []string{"id"}, groups[0].Columns)
+	require.Equal(t, []string{"score"}, groups[1].Columns)
+	require.Equal(t, groups[0].Fragments, groups[1].Fragments)
 }
 
 func TestAppendSegmentManifestColumnsValidationPaths(t *testing.T) {
@@ -1304,9 +1295,7 @@ func TestMakePropertiesFromStorageConfig_Talon(t *testing.T) {
 					assert.Equal(t, tc.wantExternalMode, loonPropertyString(props, "extfs.42.talon.mode"))
 					assert.Equal(t, "127.0.0.1:7000", loonPropertyString(props, "extfs.42.talon.coordinator"))
 					assert.Equal(t, "request-namespace", loonPropertyString(props, "extfs.42.talon.namespace"))
-					require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", `{"format":"parquet","extfs":{"storage_type":"local"}}`))
-					assert.Empty(t, loonPropertyString(props, "extfs.42.talon.mode"))
-					assert.Empty(t, loonPropertyString(props, "extfs.42.talon.namespace"))
+					require.ErrorIs(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", `{"format":"parquet","extfs":{"storage_type":"local"}}`), ErrLoonPermanent)
 				})
 			}
 		})
@@ -1510,6 +1499,334 @@ func TestMilvusTableSourceIngestion_EqualHostAndBucket(t *testing.T) {
 	assert.Equal(t, metadata.GetManifestList(), gotMetadata.GetManifestList())
 	assert.Equal(t, []externalPathForm{externalPathSource, externalPathResolved, externalPathSource}, forms)
 	assert.Equal(t, []string{"minio/metadata/v1.json", "minio/metadata/10.avro", "minio/metadata/v1.json"}, keys)
+}
+
+func TestMilvusTableSourceIngestion_RewrittenV5Snapshot(t *testing.T) {
+	for _, move := range []string{"unchanged", "sibling", "nested"} {
+		t.Run(move, func(t *testing.T) {
+			root := t.TempDir()
+			bundle := filepath.Join(root, "exported")
+			metadataPath := filepath.Join(bundle, "snapshots/100/metadata/1.json")
+			metadata := &datapb.SnapshotMetadata{
+				FormatVersion: 5, Layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+				SnapshotInfo:          &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: metadataPath},
+				ManifestList:          []string{filepath.Join(bundle, "snapshots/100/manifests/1/10.avro"), filepath.Join(bundle, "snapshots/100/manifests/1/11.avro")},
+				Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 10, Manifest: MarshalManifestPath(filepath.Join(bundle, "files/insert_log/10"), 2)}},
+			}
+			schema, err := snapshotio.ManifestSchemaByVersion(5)
+			require.NoError(t, err)
+			segments := []*datapb.SegmentDescription{
+				{SegmentId: 10, NumOfRows: 100, StorageVersion: 3, SegmentLevel: datapb.SegmentLevel_L1},
+				{SegmentId: 11, SegmentLevel: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: filepath.Join(bundle, "files/delta_log/11/1"), LogID: 1}}}}},
+			}
+			files := make(map[string][]byte)
+			for _, segment := range segments {
+				data, err := avro.Marshal(schema, snapshotio.SegmentToManifestEntry(segment))
+				require.NoError(t, err)
+				files[fmt.Sprintf("snapshots/100/manifests/1/%d.avro", segment.GetSegmentId())] = data
+			}
+			data, err := protojson.Marshal(metadata)
+			require.NoError(t, err)
+			files["snapshots/100/metadata/1.json"] = data
+			files["files/delta_log/11/1"] = []byte("delta")
+			for key, data := range files {
+				file := filepath.Join(bundle, key)
+				require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+				require.NoError(t, os.WriteFile(file, data, 0o600))
+			}
+			moved := bundle
+			if move != "unchanged" {
+				moved = filepath.Join(root, "moved")
+				require.NoError(t, os.Rename(bundle, moved))
+				if move == "nested" {
+					require.NoError(t, os.MkdirAll(bundle, 0o755))
+					nested := filepath.Join(bundle, "nested")
+					require.NoError(t, os.Rename(moved, nested))
+					moved = nested
+				}
+				for key := range files {
+					_, err := os.Stat(filepath.Join(bundle, key))
+					require.True(t, os.IsNotExist(err), "old object must be unavailable: %s", key)
+				}
+			}
+			metadataPath = filepath.Join(moved, "snapshots/100/metadata/1.json")
+			config := &indexpb.StorageConfig{StorageType: "local", BucketName: root, RootPath: root}
+			infos, _, err := ExploreFilesReturnManifestPath(nil, "milvus-table", root, metadataPath, config, ExternalSpecContext{Spec: `{"format":"milvus-table"}`})
+			require.NoError(t, err)
+			require.Len(t, infos, 1)
+			require.Equal(t, MarshalManifestPath(filepath.Join(moved, "files/insert_log/10"), 2), infos[0].FilePath)
+			require.EqualValues(t, 100, infos[0].NumRows)
+			require.Equal(t, filepath.Join(moved, "files/delta_log/11/1"), infos[0].Deltalogs[0].GetBinlogs()[0].GetLogPath())
+			for key, original := range files {
+				data, err := os.ReadFile(filepath.Join(moved, key))
+				require.NoError(t, err)
+				require.Equal(t, original, data, "relocation must not rewrite the bundle")
+			}
+		})
+	}
+}
+
+func TestMilvusTableSourceIngestion_RelocatedRemoteV6Snapshot(t *testing.T) {
+	root := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", BucketName: root, RootPath: root}
+	extfs := ExternalSpecContext{
+		CollectionID: 42,
+		Source:       "s3://new-bucket/new/snapshots/100/metadata/1.json",
+		Spec:         `{"format":"milvus-table","extfs":{"endpoint_url":"http://minio","region":"us-east-1","access_key_id":"ak","access_key_value":"sk"}}`,
+	}
+	metadataBytes, err := protojson.Marshal(&datapb.SnapshotMetadata{
+		FormatVersion: snapshotio.SnapshotFormatVersion, Layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+		SnapshotInfo:          &datapb.SnapshotInfo{S3Location: "s3://old-bucket/old/snapshots/100/metadata/1.json"},
+		ManifestList:          []string{"s3://old-bucket/old/snapshots/100/manifests/1/10.avro", "old/snapshots/100/manifests/1/11.avro"},
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 10, Manifest: MarshalManifestPath("s3://old-bucket/old/files/insert_log/10", 2)}},
+	})
+	require.NoError(t, err)
+	segmentBytes, err := snapshotio.MarshalSegmentManifest(&datapb.SegmentDescription{SegmentId: 10, SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 100})
+	require.NoError(t, err)
+	deltaBytes, err := snapshotio.MarshalSegmentManifest(&datapb.SegmentDescription{
+		SegmentId: 11, SegmentLevel: datapb.SegmentLevel_L0,
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "s3://old-bucket/old/files/delta_log/11/1"}}}},
+	})
+	require.NoError(t, err)
+	props, err := MakePropertiesFromStorageConfig(config, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	require.NoError(t, injectExternalSpecProperties(props, extfs.CollectionID, extfs.Source, extfs.Spec))
+	var keys []string
+	defer mockey.Mock(readFileWithExternalSpec).To(func(_ *indexpb.StorageConfig, path string, context ExternalSpecContext, form externalPathForm) ([]byte, error) {
+		lookupPath, key, err := normalizeExternalPathForFilesystemForm(path, props, context, form)
+		require.NoError(t, err)
+		assert.Equal(t, "s3://minio/new-bucket/"+key, lookupPath)
+		keys = append(keys, key)
+		switch key {
+		case "new/snapshots/100/metadata/1.json":
+			return metadataBytes, nil
+		case "new/snapshots/100/manifests/1/10.avro":
+			return segmentBytes, nil
+		case "new/snapshots/100/manifests/1/11.avro":
+			return deltaBytes, nil
+		default:
+			return nil, merr.WrapErrIoKeyNotFound(key)
+		}
+	}).Build().UnPatch()
+	infos, _, err := ExploreFilesReturnManifestPath(nil, "milvus-table", root, extfs.Source, config, extfs)
+	require.NoError(t, err)
+	require.Len(t, infos, 1)
+	assert.Equal(t, MarshalManifestPath("s3://minio/new-bucket/new/files/insert_log/10", 2), infos[0].FilePath)
+	assert.Equal(t, "s3://minio/new-bucket/new/files/delta_log/11/1", infos[0].Deltalogs[0].GetBinlogs()[0].GetLogPath())
+	assert.Equal(t, []string{"new/snapshots/100/metadata/1.json", "new/snapshots/100/manifests/1/10.avro", "new/snapshots/100/manifests/1/11.avro"}, keys)
+}
+
+func TestMilvusTableSourceIngestion_EndpointURLBucketInHostSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		source         string
+		s3Location     string
+		manifestList   []string
+		storageBase    string
+		deltaLog       string
+		wantSchemeHost string
+		wantPrefix     string
+	}{
+		{
+			name:           "minio_endpoint_url_unchanged",
+			source:         "minio://bucket/bundle/snapshots/100/metadata/1.json",
+			s3Location:     "minio://host:9000/bucket/bundle/snapshots/100/metadata/1.json",
+			manifestList:   []string{"bundle/snapshots/100/manifests/1/10.avro", "bundle/snapshots/100/manifests/1/11.avro"},
+			storageBase:    "bundle/files/insert_log/10",
+			deltaLog:       "bundle/files/delta_log/11/1",
+			wantSchemeHost: "minio://host:9000/bucket/",
+			wantPrefix:     "bundle/",
+		},
+		{
+			name:           "minio_endpoint_url_relocated",
+			source:         "minio://new-bucket/moved/snapshots/100/metadata/1.json",
+			s3Location:     "minio://old-host:9000/old-bucket/bundle/snapshots/100/metadata/1.json",
+			manifestList:   []string{"minio://old-host:9000/old-bucket/bundle/snapshots/100/manifests/1/10.avro", "bundle/snapshots/100/manifests/1/11.avro"},
+			storageBase:    "bundle/files/insert_log/10",
+			deltaLog:       "bundle/files/delta_log/11/1",
+			wantSchemeHost: "minio://host:9000/new-bucket/",
+			wantPrefix:     "moved/",
+		},
+		{
+			name:           "minio_endpoint_url_bucket_root",
+			source:         "minio://bucket/snapshots/100/metadata/1.json",
+			s3Location:     "minio://host:9000/bucket/snapshots/100/metadata/1.json",
+			manifestList:   []string{"snapshots/100/manifests/1/10.avro", "snapshots/100/manifests/1/11.avro"},
+			storageBase:    "files/insert_log/10",
+			deltaLog:       "files/delta_log/11/1",
+			wantSchemeHost: "minio://host:9000/bucket/",
+			wantPrefix:     "",
+		},
+		{
+			name:           "s3a_endpoint_url_unchanged",
+			source:         "s3a://bucket/bundle/snapshots/100/metadata/1.json",
+			s3Location:     "s3://bucket/bundle/snapshots/100/metadata/1.json",
+			manifestList:   []string{"bundle/snapshots/100/manifests/1/10.avro", "bundle/snapshots/100/manifests/1/11.avro"},
+			storageBase:    "bundle/files/insert_log/10",
+			deltaLog:       "bundle/files/delta_log/11/1",
+			wantSchemeHost: "s3a://host:9000/bucket/",
+			wantPrefix:     "bundle/",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			config := &indexpb.StorageConfig{StorageType: "local", BucketName: root, RootPath: root}
+			extfs := ExternalSpecContext{
+				CollectionID: 42,
+				Source:       tc.source,
+				Spec:         `{"format":"milvus-table","extfs":{"endpoint_url":"http://host:9000","region":"us-east-1","access_key_id":"ak","access_key_value":"sk"}}`,
+			}
+			metadataBytes, err := protojson.Marshal(&datapb.SnapshotMetadata{
+				FormatVersion:         snapshotio.SnapshotFormatVersion,
+				Layout:                datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+				SnapshotInfo:          &datapb.SnapshotInfo{S3Location: tc.s3Location},
+				ManifestList:          tc.manifestList,
+				Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 10, Manifest: MarshalManifestPath(tc.storageBase, 2)}},
+			})
+			require.NoError(t, err)
+			segmentBytes, err := snapshotio.MarshalSegmentManifest(&datapb.SegmentDescription{SegmentId: 10, SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 100})
+			require.NoError(t, err)
+			deltaBytes, err := snapshotio.MarshalSegmentManifest(&datapb.SegmentDescription{
+				SegmentId: 11, SegmentLevel: datapb.SegmentLevel_L0,
+				Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: tc.deltaLog}}}},
+			})
+			require.NoError(t, err)
+			props, err := MakePropertiesFromStorageConfig(config, nil)
+			require.NoError(t, err)
+			defer FreeProperties(props)
+			require.NoError(t, injectExternalSpecProperties(props, extfs.CollectionID, extfs.Source, extfs.Spec))
+			var keys []string
+			defer mockey.Mock(readFileWithExternalSpec).To(func(_ *indexpb.StorageConfig, filePath string, ctx ExternalSpecContext, form externalPathForm) ([]byte, error) {
+				lookupPath, key, normErr := normalizeExternalPathForFilesystemForm(filePath, props, ctx, form)
+				require.NoError(t, normErr)
+				assert.Equal(t, tc.wantSchemeHost+key, lookupPath)
+				keys = append(keys, key)
+				switch key {
+				case tc.wantPrefix + "snapshots/100/metadata/1.json":
+					return metadataBytes, nil
+				case tc.wantPrefix + "snapshots/100/manifests/1/10.avro":
+					return segmentBytes, nil
+				case tc.wantPrefix + "snapshots/100/manifests/1/11.avro":
+					return deltaBytes, nil
+				default:
+					return nil, merr.WrapErrIoKeyNotFound(key)
+				}
+			}).Build().UnPatch()
+			infos, _, err := ExploreFilesReturnManifestPath(nil, "milvus-table", root, extfs.Source, config, extfs)
+			require.NoError(t, err)
+			require.Len(t, infos, 1)
+			assert.Equal(t, MarshalManifestPath(tc.wantSchemeHost+tc.wantPrefix+"files/insert_log/10", 2), infos[0].FilePath)
+			assert.Equal(t, tc.wantSchemeHost+tc.wantPrefix+"files/delta_log/11/1", infos[0].Deltalogs[0].GetBinlogs()[0].GetLogPath())
+			assert.Equal(t, []string{
+				tc.wantPrefix + "snapshots/100/metadata/1.json",
+				tc.wantPrefix + "snapshots/100/manifests/1/10.avro",
+				tc.wantPrefix + "snapshots/100/manifests/1/11.avro",
+			}, keys)
+		})
+	}
+}
+
+func TestMilvusTableSourceIngestion_RejectsInvalidBundleReferences(t *testing.T) {
+	for _, invalid := range []string{"metadata_anchor", "avro", "native_manifest", "l0_delta"} {
+		t.Run(invalid, func(t *testing.T) {
+			root := t.TempDir()
+			actual := filepath.Join(root, "new/snapshots/100/metadata/1.json")
+			if invalid == "metadata_anchor" {
+				actual = filepath.Join(root, "metadata.json")
+			}
+			metadata := &datapb.SnapshotMetadata{
+				FormatVersion: 5, Layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+				SnapshotInfo:          &datapb.SnapshotInfo{S3Location: filepath.Join(root, "old/snapshots/100/metadata/1.json")},
+				ManifestList:          []string{filepath.Join(root, "old/snapshots/100/manifests/1/10.avro")},
+				Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 10, Manifest: MarshalManifestPath(filepath.Join(root, "old/files/insert_log/10"), 2)}},
+			}
+			segment := &datapb.SegmentDescription{SegmentId: 10, SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 100}
+			switch invalid {
+			case "avro":
+				metadata.ManifestList[0] = filepath.Join(root, "outside/10.avro")
+			case "native_manifest":
+				metadata.Storagev2ManifestList[0].Manifest = MarshalManifestPath(filepath.Join(root, "outside/insert_log/10"), 2)
+			case "l0_delta":
+				segment.SegmentLevel = datapb.SegmentLevel_L0
+				segment.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: filepath.Join(root, "outside/delta_log/10/1")}}}}
+			}
+			metadataBytes, err := protojson.Marshal(metadata)
+			require.NoError(t, err)
+			segmentBytes, err := snapshotio.MarshalSegmentManifest(segment)
+			require.NoError(t, err)
+			defer mockey.Mock(readFileWithExternalSpec).To(func(_ *indexpb.StorageConfig, path string, _ ExternalSpecContext, _ externalPathForm) ([]byte, error) {
+				switch path {
+				case actual:
+					return metadataBytes, nil
+				case filepath.Join(root, "new/snapshots/100/manifests/1/10.avro"):
+					return segmentBytes, nil
+				default:
+					t.Fatalf("invalid reference must be rejected before reading: %s", path)
+					return nil, nil
+				}
+			}).Build().UnPatch()
+			_, manifest, err := ExploreFilesReturnManifestPath(nil, "milvus-table", root, actual,
+				&indexpb.StorageConfig{StorageType: "local", BucketName: root, RootPath: root}, ExternalSpecContext{Spec: `{"format":"milvus-table"}`})
+			require.Error(t, err)
+			assert.Equal(t, merr.Code(merr.ErrDataIntegrity), merr.Code(err))
+			assert.Empty(t, manifest, "invalid references must not publish an explore result")
+		})
+	}
+}
+
+func TestMilvusTableSnapshotRootRebaser(t *testing.T) {
+	for _, tc := range []struct {
+		name, location, actual, src, want string
+		layout                            datapb.SnapshotLayout
+		wantErr                           bool
+	}{
+		{name: "self_contained_uri", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/old/snapshots/100/metadata/1.json", actual: "s3://new-bucket/new/snapshots/100/metadata/1.json", src: "s3://old-bucket/old/files/data", want: "new/files/data"},
+		{name: "same_key_new_bucket", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/old/snapshots/100/metadata/1.json", actual: "s3://new-bucket/old/snapshots/100/metadata/1.json", src: "s3://old-bucket/old/files/data", want: "old/files/data"},
+		{name: "bucket_root", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/snapshots/100/metadata/1.json", actual: "s3://new-bucket/new/snapshots/100/metadata/1.json", src: "files/data", want: "new/files/data"},
+		{name: "bucket_root_same_bucket_uri", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/snapshots/100/metadata/1.json", actual: "s3://new-bucket/new/snapshots/100/metadata/1.json", src: "s3://old-bucket/files/data", want: "new/files/data"},
+		{name: "prefix_to_bucket_root", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/old/snapshots/100/metadata/1.json", actual: "s3://new-bucket/snapshots/100/metadata/1.json", src: "old/files/data", want: "files/data"},
+		{name: "bucket_root_leading_slash", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/snapshots/100/metadata/1.json", actual: "s3://new-bucket/snapshots/100/metadata/1.json", src: "/etc/hosts", wantErr: true},
+		{name: "prefix_to_bucket_root_double_slash", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/old/snapshots/100/metadata/1.json", actual: "s3://new-bucket/snapshots/100/metadata/1.json", src: "old//etc/hosts", wantErr: true},
+		{name: "exact_old_root_rejected", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/old/snapshots/100/metadata/1.json", actual: "s3://new-bucket/snapshots/100/metadata/1.json", src: "old", wantErr: true},
+		{name: "trailing_slash_old_root_rejected", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/old/snapshots/100/metadata/1.json", actual: "s3://new-bucket/snapshots/100/metadata/1.json", src: "old/", wantErr: true},
+		{name: "exact_old_root_uri_rejected", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/old/snapshots/100/metadata/1.json", actual: "s3://new-bucket/snapshots/100/metadata/1.json", src: "s3://old-bucket/old", wantErr: true},
+		{name: "bucket_root_other_bucket_uri", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/snapshots/100/metadata/1.json", actual: "s3://new-bucket/new/snapshots/100/metadata/1.json", src: "s3://other-bucket/files/data", wantErr: true},
+		{name: "prefix_other_bucket_uri", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://old-bucket/old/snapshots/100/metadata/1.json", actual: "s3://new-bucket/new/snapshots/100/metadata/1.json", src: "s3://other-bucket/old/files/data", wantErr: true},
+		{name: "other_endpoint_uri", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "https://s3.us-east-1.amazonaws.com/old-bucket/old/snapshots/100/metadata/1.json", actual: "https://s3.us-east-1.amazonaws.com/new-bucket/new/snapshots/100/metadata/1.json", src: "https://s3.us-west-2.amazonaws.com/old-bucket/old/files/data", wantErr: true},
+		{name: "bare_location_rejects_remote_uri", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "old/snapshots/100/metadata/1.json", actual: "new/snapshots/100/metadata/1.json", src: "s3://other-bucket/old/files/data", wantErr: true},
+		{name: "missing_old_anchor", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, actual: "new/snapshots/100/metadata/1.json", src: "new/files/data", want: "new/files/data"},
+		{name: "missing_old_anchor_same_bucket_uri", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, actual: "s3://new-bucket/new/snapshots/100/metadata/1.json", src: "s3://new-bucket/new/files/data", want: "new/files/data"},
+		{name: "missing_old_anchor_other_bucket_uri", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, actual: "s3://new-bucket/new/snapshots/100/metadata/1.json", src: "s3://other-bucket/new/files/data", wantErr: true},
+		{name: "canonical_scheme_alias", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "gcs://old-bucket/old/snapshots/100/metadata/1.json", actual: "gs://new-bucket/new/snapshots/100/metadata/1.json", src: "gs://old-bucket/old/files/data", want: "new/files/data"},
+		{name: "empty_optional_path", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "old/snapshots/100/metadata/1.json", actual: "new/snapshots/100/metadata/1.json"},
+		{name: "outside_bundle", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "old/snapshots/100/metadata/1.json", actual: "new/snapshots/100/metadata/1.json", src: "older/files/data", wantErr: true},
+		{name: "malformed_object_path", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "old/snapshots/100/metadata/1.json", actual: "new/snapshots/100/metadata/1.json", src: "old/../data", wantErr: true},
+		{name: "malformed_actual_path", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, actual: "s3://%zz/key", wantErr: true},
+		{name: "missing_actual_anchor", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, actual: "new/metadata.json", wantErr: true},
+		{name: "malformed_old_path", layout: datapb.SnapshotLayout_SnapshotLayoutSelfContained, location: "s3://%zz/key", actual: "new/snapshots/100/metadata/1.json", wantErr: true},
+		{name: "referenced_unchanged", layout: datapb.SnapshotLayout_SnapshotLayoutReferenced, location: "old/snapshots/100/metadata/1.json", actual: "new/snapshots/100/metadata/1.json", src: "s3://old-bucket/old/files/data", want: "s3://old-bucket/old/files/data"},
+		{name: "legacy_unchanged", src: "old/files/data", want: "old/files/data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := protojson.Marshal(&datapb.SnapshotMetadata{FormatVersion: 5, Layout: tc.layout, SnapshotInfo: &datapb.SnapshotInfo{S3Location: tc.location}})
+			require.NoError(t, err)
+			rebaser, err := newMilvusTableSnapshotRootRebaser(data, tc.actual)
+			var got string
+			if err == nil {
+				got, err = rebaser.rebasePath(tc.src)
+			}
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Equal(t, merr.Code(merr.ErrDataIntegrity), merr.Code(err))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+	_, err := newMilvusTableSnapshotRootRebaser([]byte("{"), "new/snapshots/100/metadata/1.json")
+	require.Error(t, err)
 }
 
 func TestNormalizeExternalSourcePath_InputBoundaries(t *testing.T) {
@@ -1767,7 +2084,7 @@ func TestInjectExternalSpecProperties_PaimonScanMode(t *testing.T) {
 		{name: "invalid_type", field: `,"scan_mode":true`, wantErr: merr.ErrParameterInvalid},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			spec := fmt.Sprintf(`{"format":"paimon-table","extfs":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"}%s}`, test.field)
+			spec := fmt.Sprintf(`{"format":"paimon-table","extfs":{"cloud_provider":"aws","region":"us-east-1","access_key_id":"ak","access_key_value":"sk"}%s}`, test.field)
 			validationErr := externalspec.ValidateSourceAndSpec(source, spec)
 			config := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
 			props, err := MakePropertiesFromStorageConfig(config, nil)
@@ -1792,11 +2109,35 @@ func TestInjectExternalSpecProperties_LegacyKeys(t *testing.T) {
 	props, err := MakePropertiesFromStorageConfig(config, nil)
 	require.NoError(t, err)
 	defer FreeProperties(props)
-	const spec = `{"FORMAT":"paimon-table","Snapshot_Id":9007199254740993,"SCAN_MODE":"auto","scan_mode":"data-split","EXTFS":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"}}`
+	const spec = `{"FORMAT":"paimon-table","Snapshot_Id":9007199254740993,"SCAN_MODE":"data-split","EXTFS":{"cloud_provider":"aws","region":"us-east-1","access_key_id":"ak","access_key_value":"sk"}}`
 	require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/table", spec))
 	require.Equal(t, "data-split", loonPropertyString(props, "paimon.scan_mode"))
 	require.Equal(t, "9007199254740993", loonPropertyString(props, "reader.exttable.snapshot_id"))
 	require.Equal(t, "us-east-1", loonPropertyString(props, ExtfsPrefixForCollection(42)+"region"))
+}
+
+// A persisted spec that sets one key twice stops at the Go boundary instead of
+// reaching native code as a merge of both values.
+func TestInjectExternalSpecProperties_RejectsCollidingKeys(t *testing.T) {
+	paramtable.Init()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	props, err := MakePropertiesFromStorageConfig(config, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	for _, tc := range []struct{ spec, wantErr string }{
+		{`{"FORMAT":"paimon-table","SCAN_MODE":"auto","scan_mode":"data-split"}`, `external spec keys "SCAN_MODE" and "scan_mode" differ only in case`},
+		{`{"extfs":{"cloud_provider":"gcp","use_iam":"true"},"Extfs":{"gcp_target_service_account":"other@project.iam.gserviceaccount.com"}}`, `external spec keys "extfs" and "Extfs" differ only in case`},
+		{`{"extfs":{"cloud_provider":"aws","region":"us-east-1","region":"eu-west-1"}}`, `extfs key "region" appears more than once`},
+	} {
+		err := injectExternalSpecProperties(props, 42, "s3://bucket/table", tc.spec)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, tc.spec)
+		require.ErrorContains(t, err, tc.wantErr, tc.spec)
+		source, cSpec, cleanup, err := newCExternalContext("s3://bucket/table", tc.spec)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, tc.spec)
+		require.Nil(t, source)
+		require.Nil(t, cSpec)
+		require.Nil(t, cleanup)
+	}
 }
 
 func TestNewCExternalContextRejectsMalformedSpec(t *testing.T) {
@@ -2782,6 +3123,8 @@ func TestMakePropertiesFromStorageConfig_LocalType(t *testing.T) {
 }
 
 func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
+	defer mockey.Mock(initcore.S3CRTQueueSizes).Return(uint32(250)).Build().UnPatch()
+
 	config := &indexpb.StorageConfig{
 		Address:           "localhost:9000",
 		BucketName:        "test-bucket",
@@ -2806,9 +3149,44 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, props)
 	defer FreeProperties(props)
-	assert.Equal(t, "237", loonPropertyString(props, PropertyFSMaxConnections))
-	assert.Equal(t, "1.3", loonPropertyString(props, PropertyFSTLSMinVersion))
-	assert.Equal(t, "true", loonPropertyString(props, PropertyFSUseCRC32CChecksum))
+	for key, want := range map[string]string{
+		PropertyFSAddress: "localhost:9000", PropertyFSBucketName: "test-bucket",
+		PropertyFSAccessKeyID: "access-key", PropertyFSAccessKeyValue: "secret-key",
+		PropertyFSRootPath: "/data", PropertyFSStorageType: "minio",
+		PropertyFSCloudProvider: "aws", PropertyFSIAMEndpoint: "http://iam.example.com",
+		PropertyFSRegion: "us-east-1", PropertyFSSSLCACert: "cert-content",
+		PropertyFSGCPCredentialJSON: `{"type":"service_account"}`,
+		PropertyFSUseSSL:            "true", PropertyFSUseIAM: "true", PropertyFSUseVirtualHost: "true",
+		PropertyFSRequestTimeoutMS: "5000", PropertyFSMaxConnections: "237",
+		"fs.s3.crt_queue_sizes": "250",
+		PropertyFSTLSMinVersion: "1.3", PropertyFSUseCRC32CChecksum: "true",
+		PropertyFSS3UseCRT:            "",
+		PropertyFSUseCustomPartUpload: "true", PropertyFSLogLevel: "warn",
+		PropertyFSAzureForceFlatNamespace: "false",
+	} {
+		assert.Equal(t, want, loonPropertyString(props, key), key)
+	}
+
+	require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", ""))
+	assert.Equal(t, "250", loonPropertyString(props, "extfs.42.s3.crt_queue_sizes"))
+}
+
+func TestMakePropertiesFromStorageConfig_AzureForceFlatNamespace(t *testing.T) {
+	params := paramtable.Get()
+	params.Save(params.MinioCfg.AzureForceFlatNamespace.Key, "true")
+	defer params.Reset(params.MinioCfg.AzureForceFlatNamespace.Key)
+
+	props, err := MakePropertiesFromStorageConfig(&indexpb.StorageConfig{
+		Address:       "core.windows.net",
+		AccessKeyID:   "account",
+		BucketName:    "container",
+		RootPath:      "files",
+		StorageType:   "remote",
+		CloudProvider: "azure",
+	}, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	assert.Equal(t, "true", loonPropertyString(props, PropertyFSAzureForceFlatNamespace))
 }
 
 // An unset MaxConnections must leave the key absent, not emit "0".
@@ -2818,6 +3196,8 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 // It also feeds ArrowFileSystemConfig's cache key, so a "0" producer and a
 // "100" producer would resolve to two different cached filesystems.
 func TestMakePropertiesFromStorageConfig_MaxConnectionsUnsetOmitsKey(t *testing.T) {
+	defer mockey.Mock(initcore.S3CRTQueueSizes).Return(uint32(0)).Build().UnPatch()
+
 	config := &indexpb.StorageConfig{
 		Address:          "localhost:9000",
 		BucketName:       "test-bucket",
@@ -2832,6 +3212,7 @@ func TestMakePropertiesFromStorageConfig_MaxConnectionsUnsetOmitsKey(t *testing.
 
 	assert.Empty(t, loonPropertyString(props, PropertyFSMaxConnections),
 		"unset MaxConnections must not be emitted as \"0\"")
+	assert.Empty(t, loonPropertyString(props, "fs.s3.crt_queue_sizes"))
 	// The neighboring integer field is still emitted, so this is a targeted
 	// guard rather than the whole block going missing.
 	assert.Equal(t, "5000", loonPropertyString(props, PropertyFSRequestTimeoutMS))
@@ -3696,6 +4077,61 @@ func TestSampleExternalFieldSizesHistoricalStruct(t *testing.T) {
 			}
 			_, err = SampleExternalFieldSizes(manifest, 3, 42, "", schema.ExternalSpec, schema, cfg)
 			require.ErrorContains(t, err, "not found in schema")
+		})
+	}
+}
+
+func TestMilvusTableInlineV3RowsAndDeletes(t *testing.T) {
+	metadata := &datapb.SnapshotMetadata{FormatVersion: 6, Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{
+		{SegmentId: 3, Manifest: MarshalManifestPath("source/3", 4), SegmentMeta: &datapb.SnapshotSegmentMeta{NumOfRows: 42}},
+	}}
+	raw, err := protojson.Marshal(metadata)
+	require.NoError(t, err)
+	files, err := buildMilvusTableFileInfosFromSnapshotMetadata(raw, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []FileInfo{{SourceSegmentID: 3, NumRows: 42, FilePath: metadata.Storagev2ManifestList[0].Manifest}}, files)
+	metadata.ManifestList = []string{"delete.avro"}
+	metadata.SegmentIds = []int64{1, 3}
+	raw, err = protojson.Marshal(metadata)
+	require.NoError(t, err)
+	l0 := &datapb.SegmentDescription{SegmentId: 1, SegmentLevel: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{{FieldID: 1}}}
+	read := func(string, int32) (*datapb.SegmentDescription, error) { return l0, nil }
+	files, err = buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+	require.NoError(t, err)
+	require.Equal(t, l0.Deltalogs, files[0].Deltalogs)
+	l0.SegmentId = 3
+	_, err = buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestBuildMilvusTableFileInfosFromSnapshotMetadata_SegmentIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  []int64
+		want string
+	}{
+		{"extra inline segment", []int64{1, 2}, "unexpected segment 3"},
+		{"missing declared segment", []int64{1, 2, 3, 4}, "missing segment 4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := protojson.Marshal(&datapb.SnapshotMetadata{
+				FormatVersion: 6, SegmentIds: tc.ids, ManifestList: []string{"delete.avro", "data.avro"},
+				Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{
+					{SegmentId: 2, Manifest: MarshalManifestPath("source/2", 1)},
+					{SegmentId: 3, Manifest: MarshalManifestPath("source/3", 4), SegmentMeta: &datapb.SnapshotSegmentMeta{NumOfRows: 42}},
+				},
+			})
+			require.NoError(t, err)
+			read := func(path string, _ int32) (*datapb.SegmentDescription, error) {
+				if path == "delete.avro" {
+					return &datapb.SegmentDescription{SegmentId: 1, SegmentLevel: datapb.SegmentLevel_L0}, nil
+				}
+				return &datapb.SegmentDescription{SegmentId: 2, NumOfRows: 21}, nil
+			}
+			files, err := buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, files)
 		})
 	}
 }

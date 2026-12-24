@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -39,27 +40,31 @@ func TestQueryViewLoadPreparesPrivateInfoBeforeConstruction(t *testing.T) {
 
 	info := diskANNLoadInfo()
 	original := proto.Clone(info)
-	loader := &fakeQVLoader{segment: &fakeQVSegment{id: 10, partitionID: 100}}
+	runtime := preparedQVRuntime()
 	var constructed *querypb.SegmentLoadInfo
-	patch := mockey.Mock((*fakeQVLoader).NewSegment).To(func(_ *fakeQVLoader, _ context.Context, _ qnview.CollectionRuntime, prepared *querypb.SegmentLoadInfo) (qvLoadedSegment, error) {
+	patch := mockey.Mock(segments.NewSegment).To(func(_ context.Context, _ *segments.Collection, _ segments.SegmentManager, _ segments.SegmentType, _ int64, prepared *querypb.SegmentLoadInfo) (*segments.LocalSegment, error) {
 		require.NotSame(t, info, prepared)
-		constructed = proto.Clone(prepared).(*querypb.SegmentLoadInfo)
-		return loader.segment, nil
+		constructed = prepared
+		return &segments.LocalSegment{}, nil
 	}).Build()
-	t.Cleanup(func() { patch.UnPatch() })
-	physical := newQueryViewPhysicalSegmentLoader(nil, loader)
-	_, err := physical.Load(context.Background(), info, fakeQVCollectionRuntime{})
+	defer patch.UnPatch()
+	plan := mockey.Mock((*segmentload.Loader).PrepareBase).To(func(_ *segmentload.Loader, _ context.Context, _ *segments.LocalSegment, prepared *querypb.SegmentLoadInfo) (*segmentload.Plan, error) {
+		require.Same(t, constructed, prepared)
+		return &segmentload.Plan{}, nil
+	}).Build()
+	defer plan.UnPatch()
+	release := mockey.Mock((*segments.LocalSegment).Release).Return().Build()
+	defer release.UnPatch()
+	task, err := (physicalSegmentLoader{}).PrepareLoad(t.Context(), qnview.LoadRequest{Collection: runtime, LoadInfo: info}, &qnview.LoadResult{})
 	require.NoError(t, err)
+	defer task.Close()
+	require.Same(t, constructed, task.(*physicalLoadPlan).info)
 	require.NotNil(t, constructed)
 	require.True(t, constructed.GetUseTakeForOutput())
 	params := funcutil.KeyValuePair2Map(constructed.GetIndexInfos()[0].GetIndexParams())
 	require.NotEmpty(t, params[indexparams.NumLoadThreadKey])
 	require.NotEmpty(t, params[indexparams.SearchCacheBudgetKey])
 	require.True(t, proto.Equal(original, info), "watch snapshot must stay immutable")
-	require.Len(t, loader.infos, 3)
-	for _, loadedInfo := range loader.infos {
-		require.True(t, proto.Equal(constructed, loadedInfo), "constructor and physical loads must use the same prepared metadata")
-	}
 }
 
 func TestQueryViewLoadPreparationFailurePreservesSnapshot(t *testing.T) {
@@ -67,65 +72,35 @@ func TestQueryViewLoadPreparationFailurePreservesSnapshot(t *testing.T) {
 	info := diskANNLoadInfo()
 	info.IndexInfos[0].IndexParams = info.IndexInfos[0].IndexParams[:1] // Missing required dimension.
 	original := proto.Clone(info)
-	loader := &fakeQVLoader{}
-	physical := newQueryViewPhysicalSegmentLoader(nil, loader)
-	_, err := physical.Load(context.Background(), info, fakeQVCollectionRuntime{})
+	constructor := mockey.Mock(segments.NewSegment).Return(nil, assert.AnError).Build()
+	defer constructor.UnPatch()
+	_, err := (physicalSegmentLoader{}).PrepareLoad(t.Context(), qnview.LoadRequest{Collection: preparedQVRuntime(), LoadInfo: info}, &qnview.LoadResult{})
 	require.Error(t, err)
-	require.False(t, loader.newCalled)
+	require.Zero(t, constructor.Times())
 	require.True(t, proto.Equal(original, info))
 }
 
-func TestQueryViewPhysicalLoadFailureReleasesSegment(t *testing.T) {
-	paramtable.Init()
-	for _, tc := range []struct {
-		name   string
-		method any
-	}{
-		{"data", (*fakeQVLoader).LoadSegment},
-		{"delta", (*fakeQVLoader).LoadDeltaLogs},
-		{"bloom_filter", (*fakeQVLoader).LoadPKCandidate},
-		{"finalize", (*fakeQVLoader).FinalizeLoad},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			patch := mockey.Mock(tc.method).Return(assert.AnError).Build()
-			t.Cleanup(func() { patch.UnPatch() })
-			segment := &fakeQVSegment{id: 10}
-			physical := newQueryViewPhysicalSegmentLoader(nil, &fakeQVLoader{segment: segment})
-			loaded, err := physical.Load(context.Background(), diskANNLoadInfo(), fakeQVCollectionRuntime{})
-			require.ErrorIs(t, err, assert.AnError)
-			require.Nil(t, loaded)
-			require.Equal(t, 1, segment.releaseCount)
-		})
-	}
-}
-
-func TestQueryViewReadPreparationOwnsMetadataAndAppliesHistoricalDeletes(t *testing.T) {
-	mockey.PatchConvey("private preparation uses exact runtime after applying deltalogs", t, func() {
+func TestQueryViewReadPreparationOwnsMetadata(t *testing.T) {
+	mockey.PatchConvey("existing base prepares a private plan even without a reusable read", t, func() {
 		paramtable.Init()
 		info := diskANNLoadInfo()
 		original := proto.Clone(info)
-		loader := &fakeQVLoader{}
-		physical := newQueryViewPhysicalSegmentLoader(nil, loader)
-		base := newQueryViewTransformSegment(&qvLocalSegment{segment: &segments.LocalSegment{}}, "v1", 50)
+		physical := physicalSegmentLoader{}
+		base := newQueryViewTransformSegment(&segments.LocalSegment{}, "v1", 50)
 		wrapper := &testTransformSegmentWrapper{TransformSegment: base}
 		var calls int
-		mockey.Mock((*segments.LocalSegment).PrepareReadState).To(func(_ *segments.LocalSegment, _ context.Context, _ segments.ReadState, prepared *querypb.SegmentLoadInfo, _ *segments.Collection) (segments.ReadState, error) {
+		mockey.Mock((*segmentload.Loader).PrepareRead).To(func(_ *segmentload.Loader, _ context.Context, _ *segments.LocalSegment, reuse segments.ReadState, prepared *querypb.SegmentLoadInfo, _ *segments.Collection) (*segmentload.Plan, error) {
 			calls++
-			require.True(t, loader.deltaCalled)
+			require.Nil(t, reuse)
 			require.NotSame(t, info, prepared)
 			require.NotEmpty(t, funcutil.KeyValuePair2Map(prepared.IndexInfos[0].IndexParams)[indexparams.NumLoadThreadKey])
 			prepared.IndexInfos[0].IndexParams = nil
-			return nil, nil
+			return &segmentload.Plan{}, nil
 		}).Build()
-		_, err := physical.PrepareReadState(t.Context(), wrapper, nil, fakeQVCollectionRuntime{}, qnview.SegmentLoadInfoSnapshot{LoadInfo: info})
+		task, err := physical.PrepareLoad(t.Context(), qnview.LoadRequest{Collection: preparedQVRuntime(), Base: wrapper, LoadInfo: info}, &qnview.LoadResult{})
 		require.NoError(t, err)
+		task.Close()
 		require.Equal(t, 1, calls)
 		require.True(t, proto.Equal(original, info))
-		failure := mockey.Mock((*fakeQVLoader).LoadDeltaLogs).Return(assert.AnError).Build()
-		_, err = physical.PrepareReadState(t.Context(), wrapper, nil, fakeQVCollectionRuntime{}, qnview.SegmentLoadInfoSnapshot{LoadInfo: info})
-		require.ErrorIs(t, err, assert.AnError)
-		require.Equal(t, 1, calls, "failed deltalog preparation must not publish a read state")
-		require.True(t, proto.Equal(original, info))
-		failure.UnPatch()
 	})
 }

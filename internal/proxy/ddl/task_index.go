@@ -205,6 +205,10 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		mlog.Warn(ctx, "Invalid warmup params", mlog.Err(err))
 		return merr.WrapErrParameterInvalidMsg("invalid warmup params: %s", err.Error())
 	}
+	if err := indexparamcheck.ValidateVisibleIndexParams(isVecIndex, indexParamsMap); err != nil {
+		mlog.Warn(ctx, "Invalid visible params", mlog.Err(err))
+		return err
+	}
 
 	if !isVecIndex {
 		specifyIndexType, exist := indexParamsMap[common.IndexTypeKey]
@@ -244,8 +248,8 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 			}
 
 			if typeutil.IsJSONType(cit.fieldSchema.DataType) && indexType == indexparamcheck.IndexHybrid {
-				// Full JSON cast is only implemented by the inverted JSON
-				// index; HYBRID supports typed JSON path indexes.
+				// Keep logical JSON flat definitions normalized to INVERTED;
+				// HYBRID represents physical typed JSON path indexes.
 				if castType, ok := indexParamsMap[common.JSONCastTypeKey]; ok && strings.EqualFold(castType, "JSON") {
 					indexType = indexparamcheck.IndexINVERTED
 				}
@@ -518,9 +522,8 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		if _, ok := indexParamsMap[k]; ok {
 			continue
 		}
-		// The struct sub-field origin marker is a schema-internal key; keep it
-		// out of index meta, DescribeIndex and the index build parameters.
-		if k == common.StructSubFieldAddedKey {
+		// Keep schema-internal markers out of index metadata and parameters.
+		if k == common.StructSubFieldAddedKey || k == common.ArrayTextMatchKey {
 			continue
 		}
 		cit.newTypeParams = append(cit.newTypeParams, &commonpb.KeyValuePair{Key: k, Value: v})
@@ -737,6 +740,9 @@ func (t *AlterIndexTask) PreExecute(ctx context.Context) error {
 		if err := indexparamcheck.ValidateWarmupIndexParams(indexParamsMap); err != nil {
 			return merr.WrapErrParameterInvalidMsg("invalid warmup params: %s", err.Error())
 		}
+		if err := indexparamcheck.ValidateVisibleIndexParams(false, indexParamsMap); err != nil {
+			return err
+		}
 	} else if len(t.req.GetDeleteKeys()) > 0 {
 		for _, param := range t.req.GetDeleteKeys() {
 			if !indexparams.IsConfigableIndexParam(param) {
@@ -757,18 +763,14 @@ func (t *AlterIndexTask) PreExecute(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("index name is empty")
 	}
 
-	// TODO fubang should implement it when the alter index is reconstructed
-	// typeParams := funcutil.KeyValuePair2Map(t.req.GetExtraParams())
-	// if err = ValidateAutoIndexMmapConfig(typeParams); err != nil {
-	// 	return err
-	// }
-
-	loaded, err := isCollectionLoaded(ctx, t.mixCoord, collection)
-	if err != nil {
-		return err
-	}
-	if loaded {
-		return merr.WrapErrCollectionLoaded(collName, "can't alter index on loaded collection, please release the collection first")
+	if !indexparams.OnlyHotReloadableIndexParams(t.req.GetExtraParams(), t.req.GetDeleteKeys()) {
+		loaded, err := isCollectionLoaded(ctx, t.mixCoord, collection)
+		if err != nil {
+			return err
+		}
+		if loaded {
+			return merr.WrapErrCollectionLoaded(collName, "can't alter index on loaded collection, please release the collection first")
+		}
 	}
 
 	return nil
@@ -872,13 +874,30 @@ func (dit *DescribeIndexTask) Execute(ctx context.Context) error {
 		return merr.Wrap(err, "failed to get collection schema")
 	}
 
-	resp, err := dit.mixCoord.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{CollectionID: dit.collectionID, IndexName: dit.IndexName, Timestamp: dit.Timestamp})
+	fieldName := dit.GetFieldName()
+	var targetField *schemapb.FieldSchema
+	var targetNestedPath string
+	if fieldName != "" {
+		targetField, targetNestedPath, err = resolveTargetField(schema.SchemaHelper, dit.GetCollectionName(), fieldName)
+		if err != nil {
+			dit.result = &milvuspb.DescribeIndexResponse{Status: merr.Status(err)}
+			return err
+		}
+	}
+
+	// FieldName is a public-API filter applied to the response below.
+	resp, err := dit.mixCoord.DescribeIndex(ctx, &indexpb.DescribeIndexRequest{
+		CollectionID: dit.collectionID,
+		IndexName:    dit.IndexName,
+		Timestamp:    dit.Timestamp,
+	})
 	if err != nil {
 		return err
 	}
 
 	dit.result = &milvuspb.DescribeIndexResponse{}
 	dit.result.Status = resp.GetStatus()
+
 	err = merr.Error(resp.GetStatus())
 	if err != nil {
 		if errors.Is(err, merr.ErrIndexNotFound) && len(dit.GetIndexName()) == 0 {
@@ -887,6 +906,25 @@ func (dit *DescribeIndexTask) Execute(ctx context.Context) error {
 		}
 		return err
 	}
+
+	// Filter to the requested field here so both gRPC and RESTful callers share the same logic.
+	if targetField != nil {
+		filtered := filterIndexInfosByField(resp.GetIndexInfos(), targetField, targetNestedPath, true)
+		if len(filtered) == 0 {
+			if len(dit.GetIndexName()) > 0 {
+				err = merr.WrapErrIndexNotFound(dit.GetIndexName())
+				dit.result.Status = merr.Status(err)
+				return err
+			}
+			// Only field_name was specified: return an empty list so callers such as
+			// ListIndexes(WithFieldName(...)) see no error when other fields have indexes.
+			return nil
+		}
+		// narrow the list the enrichment below walks, so the per-index field/params
+		// decoration only runs over this field's indexes
+		resp.IndexInfos = filtered
+	}
+
 	for _, indexInfo := range resp.IndexInfos {
 		field, err := schema.SchemaHelper.GetFieldFromID(indexInfo.FieldID)
 		if err != nil {
@@ -902,21 +940,10 @@ func (dit *DescribeIndexTask) Execute(ctx context.Context) error {
 		}
 		fieldName := field.Name
 		if field.IsDynamic {
-			jsonPath, err := funcutil.GetAttrByKeyFromRepeatedKV(common.JSONPathKey, indexInfo.GetIndexParams())
-			if err != nil {
+			if _, err := funcutil.GetAttrByKeyFromRepeatedKV(common.JSONPathKey, indexInfo.GetIndexParams()); err != nil {
 				mlog.Warn(ctx, "failed to get json path for dynamic field", mlog.Err(err))
-			} else if jsonPath != "" {
-				// Skip leading "/" and find next "/" to get first path segment
-				trimmedPath := strings.TrimPrefix(jsonPath, "/")
-				slashIndex := strings.Index(trimmedPath, "/")
-				if slashIndex == -1 {
-					fieldName = trimmedPath // Use full remaining path if no more "/"
-				} else {
-					fieldName = trimmedPath[:slashIndex]
-				}
-				// Unescape JSON Pointer path: ~1 -> / and ~0 -> ~
-				fieldName = strings.ReplaceAll(fieldName, "~1", "/")
-				fieldName = strings.ReplaceAll(fieldName, "~0", "~")
+			} else {
+				fieldName = dynamicIndexFieldName(field.Name, indexInfo.GetIndexParams())
 			}
 		}
 		desc := &milvuspb.IndexDescription{
@@ -1122,11 +1149,24 @@ func (dit *DropIndexTask) Execute(ctx context.Context) error {
 		mlog.String("db_name", dit.DbName),
 	)
 
-	var err error
+	indexName, noop, err := resolveIndexName(
+		ctx, dit.GetMetaCache(), dit.mixCoord,
+		dit.GetDbName(), dit.GetCollectionName(), dit.collectionID,
+		dit.GetIndexName(), dit.GetFieldName(), true,
+	)
+	if err != nil {
+		dit.result = merr.Status(err)
+		return err
+	}
+	if noop {
+		dit.result = merr.Success()
+		return nil
+	}
+
 	dit.result, err = dit.mixCoord.DropIndex(ctx, &indexpb.DropIndexRequest{
 		CollectionID: dit.collectionID,
 		PartitionIDs: nil,
-		IndexName:    dit.IndexName,
+		IndexName:    indexName,
 		DropAll:      false,
 	})
 	if err = merr.CheckRPCCall(dit.result, err); err != nil {
@@ -1207,9 +1247,19 @@ func (gibpt *GetIndexBuildProgressTask) Execute(ctx context.Context) error {
 	}
 	gibpt.collectionID = collectionID
 
+	indexName, _, err := resolveIndexName(
+		ctx, gibpt.GetMetaCache(), gibpt.mixCoord,
+		gibpt.GetDbName(), collectionName, collectionID,
+		gibpt.GetIndexName(), gibpt.GetFieldName(), false,
+	)
+	if err != nil {
+		gibpt.result = &milvuspb.GetIndexBuildProgressResponse{Status: merr.Status(err)}
+		return err
+	}
+
 	resp, err := gibpt.mixCoord.GetIndexBuildProgress(ctx, &indexpb.GetIndexBuildProgressRequest{
 		CollectionID: collectionID,
-		IndexName:    gibpt.IndexName,
+		IndexName:    indexName,
 	})
 	if err = merr.CheckRPCCall(resp, err); err != nil {
 		return err
@@ -1293,9 +1343,19 @@ func (gist *GetIndexStateTask) Execute(ctx context.Context) error {
 		return err
 	}
 
+	indexName, _, err := resolveIndexName(
+		ctx, gist.GetMetaCache(), gist.mixCoord,
+		gist.GetDbName(), gist.CollectionName, collectionID,
+		gist.GetIndexName(), gist.GetFieldName(), false,
+	)
+	if err != nil {
+		gist.result = &milvuspb.GetIndexStateResponse{Status: merr.Status(err)}
+		return err
+	}
+
 	state, err := gist.mixCoord.GetIndexState(ctx, &indexpb.GetIndexStateRequest{
 		CollectionID: collectionID,
-		IndexName:    gist.IndexName,
+		IndexName:    indexName,
 	})
 	if err = merr.CheckRPCCall(state, err); err != nil {
 		return err

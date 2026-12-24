@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -39,14 +40,14 @@ func TestManifestIndexBackfillGCRechecksLegacyObservation(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
 	index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	observed := m.GetSegment(ctx, meta.RestartSegID)
 	record, _ := m.IndexCatalog.(*index.IndexMeta).GetIndexJob(meta.RestartBuildID)
 	gc := NewGarbageCollector(m, nil, GcOption{Cli: m.ChunkManager, IndexMeta: m.IndexCatalog.(*index.IndexMeta)})
 	t.Cleanup(gc.Close)
-	item := segmentIndexGCItem{segIdx: record, files: gc.GetAllIndexFilesOfIndex(record)}
+	item := segmentIndexGCItem{summary: model.SummarizeSegmentIndex(record), files: gc.GetAllIndexFilesOfIndex(record)}
 	for file := range item.files {
 		require.NoError(t, m.ChunkManager.Write(ctx, file, []byte("artifact")))
 		t.Cleanup(func() { _ = m.ChunkManager.Remove(ctx, file) })
@@ -55,15 +56,16 @@ func TestManifestIndexBackfillGCRechecksLegacyObservation(t *testing.T) {
 	require.NoError(t, index.NewMigrationBackfillInspector(ctx, m).BackfillIndexesForTest(ctx, meta.RestartSegID, meta.RestartBuildID))
 	require.NoError(t, m.IndexCatalog.(*index.IndexMeta).MarkIndexAsDeleted(ctx, meta.RestartCollID, []int64{meta.RestartIndexID}))
 	gc.recycleRecordOnlySegmentIndex(ctx, observed, item)
-	_, exists := m.IndexCatalog.(*index.IndexMeta).GetIndexJob(meta.RestartBuildID)
+	summary, exists := m.IndexCatalog.(*index.IndexMeta).GetSegmentIndexSummary(meta.RestartSegID, meta.RestartBuildID)
 	require.True(t, exists, "stale GC must preserve the driver of manifest retraction")
+	require.True(t, summary.HasArtifact)
 	for file := range item.files {
 		present, err := m.ChunkManager.Exist(ctx, file)
 		require.NoError(t, err)
 		assert.True(t, present, "recheck precedes deletion")
 	}
 	gc.RecycleUnusedSegIndexes(ctx, nil)
-	_, exists = m.IndexCatalog.(*index.IndexMeta).GetIndexJob(meta.RestartBuildID)
+	_, exists = m.IndexCatalog.(*index.IndexMeta).GetSegmentIndexSummary(meta.RestartSegID, meta.RestartBuildID)
 	assert.False(t, exists)
 	published := m.GetSegment(ctx, meta.RestartSegID)
 	assert.Empty(t, store.BackfillEntriesAt(published.GetManifestPath()))
@@ -76,8 +78,7 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 		indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
 	} {
 		t.Run(layout.String(), func(t *testing.T) {
-			meta.WithSegmentIndexManifestWrites(t, false)
-			index.WithManifestIndexBackfillEnabled(t, true)
+			meta.WithSegmentIndexManifestWrites(t, true)
 			ctx := context.TODO()
 			root := t.TempDir()
 			for item, value := range map[*paramtable.ParamItem]string{
@@ -88,7 +89,7 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 				Params.Save(item.Key, value)
 				t.Cleanup(func() { Params.Save(item.Key, previous) })
 			}
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			boot := func() *meta.Meta {
 				b := broker.NewMockBroker(t)
 				m, err := meta.NewMeta(ctx, catalog, index.MigrationServerCopyFixture(t, root), meta.NewMetaStoreWithCollections(catalog, meta.RestartCollID), b, index.LoadIndexTestMetas(catalog, &index.IndexTestMetas{}))
@@ -129,6 +130,7 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 				}
 			}
 			meta.WithSegmentIndexManifestWrites(t, true)
+			index.SetMigrationTestParam(t, &paramtable.Get().DataCoordCfg.ManifestIndexBackfillEnabled, "true")
 			inspector := index.NewMigrationBackfillInspector(ctx, m)
 			inspector.RunOnceForTest(ctx)
 			published := m.GetSegment(ctx, meta.RestartSegID).GetManifestPath()
@@ -153,19 +155,29 @@ func TestManifestIndexBackfillRealManifestRestart(t *testing.T) {
 			stats, err := packed.GetManifestStats(published, cfg)
 			require.NoError(t, err)
 			assert.Contains(t, stats, "bloom_filter.100", "migration must preserve unrelated manifest sections")
-			rows, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			rows, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			require.Empty(t, rows)
 			inspector.RunOnceForTest(ctx)
 			assert.Equal(t, published, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
 			meta.WithSegmentIndexManifestWrites(t, false)
 			restarted := boot()
+
+			segment := restarted.GetSegment(ctx, meta.RestartSegID)
+
+			definitions := map[int64]*indexpb.IndexInfo{
+				first.IndexID:  {FieldID: meta.RestartFieldID},
+				second.IndexID: {FieldID: meta.RestartFieldID},
+			}
+			inventory, err := restarted.ResolveSegmentIndexes(ctx, segment.SegmentInfo, nil, definitions)
+			require.NoError(t, err)
 			for _, record := range []*model.SegmentIndex{first, second} {
-				recovered, ok := restarted.IndexCatalog.(*index.IndexMeta).GetIndexJob(record.BuildID)
-				require.True(t, ok)
+				recovered := inventory[record.IndexID]
+				require.NotNil(t, recovered)
+				require.Equal(t, record.BuildID, recovered.BuildID)
 				assert.Equal(t, record.IndexFileKeys, recovered.IndexFileKeys)
 				assert.Equal(t, indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED, recovered.IndexStorePathVersion)
-				assert.True(t, index.IndexManifestPublished(t, restarted.IndexCatalog.(*index.IndexMeta), record.BuildID))
+				assert.False(t, restarted.IndexCatalog.HasBuildInfo(record.BuildID))
 			}
 			_, pending := index.NewMigrationBackfillInspector(ctx, restarted).ScanForTest(ctx)
 			assert.Zero(t, pending)
