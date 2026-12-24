@@ -993,6 +993,55 @@ func TestCollectionCacheAbandonedFetch(t *testing.T) {
 	})
 }
 
+// A late return must not remove an in-flight replacement from singleflight.
+func TestCollectionCacheAbandonedFetchDuringReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := newCollectionCacheKey("db", "books")
+		releaseOld := make(chan struct{})
+		releaseFresh := make(chan struct{})
+		var loads atomic.Int32
+		cc := newCollectionCache(func(ctx context.Context, _, name string) (*entity.Collection, error) {
+			if loads.Add(1) == 1 {
+				<-ctx.Done()
+				<-releaseOld
+				return &entity.Collection{Name: "stale"}, nil
+			}
+			<-releaseFresh
+			return &entity.Collection{Name: name}, nil
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			_, err := cc.GetCollection(ctx, key, false)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("expected cancellation, got %v", err)
+			}
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+
+		fetch := func() {
+			coll, err := cc.GetCollection(context.Background(), key, false)
+			if err != nil || coll == nil || coll.Name != "books" {
+				t.Errorf("expected fresh collection, got %v, %v", coll, err)
+			}
+		}
+		go fetch()
+		synctest.Wait()
+		close(releaseOld)
+		synctest.Wait()
+		// The third caller must join the replacement while it is still blocked.
+		go fetch()
+		synctest.Wait()
+		close(releaseFresh)
+		synctest.Wait()
+		if got := loads.Load(); got != 2 {
+			t.Errorf("expected two fetches, got %d", got)
+		}
+	})
+}
+
 // TestCollectionCacheConcurrentSchemaFetch verifies that concurrent cache
 // misses on the same key are coalesced by the singleflight: only one fetcher
 // call runs and every caller shares the same cached schema instance.
