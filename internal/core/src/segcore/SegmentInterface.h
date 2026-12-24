@@ -106,6 +106,12 @@ class SegmentReadSnapshot {
 
     // Choose the data source and open it against this same generation.
     // The returned metadata is borrowed for the lifetime of this snapshot.
+    virtual bool
+    HasIndex(FieldId field_id) const = 0;
+
+    virtual std::vector<IndexRegistration>
+    IndexRegistrations(FieldId field_id) const = 0;
+
     virtual const FieldMeta&
     GetFieldMeta(FieldId field_id) const = 0;
 
@@ -492,19 +498,23 @@ class SegmentInternalInterface : public SegmentInterface {
 
     // Applies validity for a contiguous segment-level logical-row range.
     virtual void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const = 0;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     // Offsets are segment-level row offsets. valid_result must have count bits.
     virtual void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const = 0;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     virtual std::shared_ptr<ColumnInterface>
     GetColumn(FieldId field_id) const {
@@ -927,7 +937,8 @@ class SegmentInternalInterface : public SegmentInterface {
     virtual void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const = 0;
+               milvus::OpContext* op_ctx = nullptr,
+               const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     /**
      * Sort all candidates in ascending order, and then return the limit smallest.
@@ -1125,15 +1136,18 @@ class SegmentInternalInterface : public SegmentInterface {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const = 0;
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     virtual void
-    pk_binary_range(milvus::OpContext* op_ctx,
-                    const PkType& lower_pk,
-                    bool lower_inclusive,
-                    const PkType& upper_pk,
-                    bool upper_inclusive,
-                    BitsetTypeView& bitset) const = 0;
+    pk_binary_range(
+        milvus::OpContext* op_ctx,
+        const PkType& lower_pk,
+        bool lower_inclusive,
+        const PkType& upper_pk,
+        bool upper_inclusive,
+        BitsetTypeView& bitset,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
  protected:
     // mutex protecting rw options on schema_

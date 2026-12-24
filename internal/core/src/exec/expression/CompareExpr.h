@@ -38,6 +38,7 @@
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "common/type_c.h"
+#include "exec/expression/ActiveRows.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/ValueLookupSource.h"
@@ -109,12 +110,9 @@ struct CompareElementFunc {
         }
 
         if (!bitmap_input.empty()) {
-            for (int i = 0; i < size; ++i) {
-                if (!bitmap_input[start_cursor + i]) {
-                    continue;
-                }
+            ForEachActiveRow(bitmap_input, start_cursor, size, [&](int i) {
                 res[i] = CompareColumnValues<T, U, op>(left[i], right[i]);
-            }
+            });
             return;
         }
 

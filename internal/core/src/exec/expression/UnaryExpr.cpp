@@ -383,30 +383,26 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
             processed_cursor += size;
             return;
         }
-        const bool has_bitmap_input = !bitmap_input.empty();
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = offsets ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
+                return;
             }
 
             auto number = ExtractJsonNumberWithUint64DoubleFallback(
                 data[offset], pointer);
             if (!number.has_value()) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
             auto comparison = CompareExtractedJsonNumberToBound(*number, bound);
             res[i] = comparison.has_value() &&
                      JsonNumberMatchesOp(*comparison, op_type);
-        }
+        });
         processed_cursor += size;
     };
 
@@ -917,195 +913,111 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
             processed_cursor += size;
             return;
         }
-        bool has_bitmap_input = !bitmap_input.empty();
+        auto for_each_valid_row = [&](auto&& func) {
+            ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
+                auto offset = i;
+                if constexpr (filter_type == FilterType::random) {
+                    offset = (offsets) ? offsets[i] : i;
+                }
+                if (valid_data && !valid_data[offset]) {
+                    res[i] = valid_res[i] = false;
+                    return;
+                }
+                func(i, offset);
+            });
+        };
         switch (op_type) {
             case proto::plan::GreaterThan: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(value > val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::GreaterEqual: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(value >= val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::LessThan: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(value < val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::LessEqual: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(value <= val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::Equal: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         auto doc = data[offset].doc();
                         auto array = doc.at_pointer(pointer).get_array();
                         if (array.error()) {
                             res[i] = valid_res[i] = false;
-                            continue;
+                            return;
                         }
                         res[i] = CompareTwoJsonArray(array, val);
                     } else {
                         UnaryRangeJSONCompare(value == val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::NotEqual: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         auto doc = data[offset].doc();
                         auto array = doc.at_pointer(pointer).get_array();
                         if (array.error()) {
                             res[i] = valid_res[i] = false;
-                            continue;
+                            return;
                         }
                         res[i] = !CompareTwoJsonArray(array, val);
                     } else {
                         UnaryRangeJSONCompare(value != val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::InnerMatch:
             case proto::plan::PostfixMatch:
             case proto::plan::PrefixMatch: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(
                             milvus::query::Match(value, val, op_type));
                     }
-                }
+                });
                 break;
             }
             case proto::plan::Match: {
                 if constexpr (std::is_same_v<ExprValueType, std::string>) {
                     LikePatternMatcher matcher(val);
-                    for (size_t i = 0; i < size; ++i) {
-                        auto offset = i;
-                        if constexpr (filter_type == FilterType::random) {
-                            offset = (offsets) ? offsets[i] : i;
-                        }
-                        if (valid_data && !valid_data[offset]) {
-                            res[i] = valid_res[i] = false;
-                            continue;
-                        }
-                        if (has_bitmap_input &&
-                            !bitmap_input[i + processed_cursor]) {
-                            continue;
-                        }
+                    for_each_valid_row([&](int i, int offset) {
                         UnaryRangeJSONCompare(matcher(value));
-                    }
+                    });
                 } else {
                     ThrowInfo(OpTypeInvalid,
                               "Match operation only supports string type");
@@ -1115,21 +1027,9 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
             case proto::plan::RegexMatch: {
                 if constexpr (std::is_same_v<ExprValueType, std::string>) {
                     PartialRegexMatcher matcher(val);
-                    for (size_t i = 0; i < size; ++i) {
-                        auto offset = i;
-                        if constexpr (filter_type == FilterType::random) {
-                            offset = (offsets) ? offsets[i] : i;
-                        }
-                        if (valid_data && !valid_data[offset]) {
-                            res[i] = valid_res[i] = false;
-                            continue;
-                        }
-                        if (has_bitmap_input &&
-                            !bitmap_input[i + processed_cursor]) {
-                            continue;
-                        }
+                    for_each_valid_row([&](int i, int offset) {
                         UnaryRangeJSONCompare(matcher(value));
-                    }
+                    });
                 } else {
                     ThrowInfo(OpTypeInvalid,
                               "RegexMatch operation only supports string type");
@@ -1575,10 +1475,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
         auto op_type = expr_->op_type_;
         PkType pk = value_arg_.GetValue<IndexInnerType>();
         if (op_type == proto::plan::NotEqual) {
-            segment_->pk_range(op_ctx_, proto::plan::Equal, pk, cache_view);
+            segment_->pk_range(
+                op_ctx_, proto::plan::Equal, pk, cache_view, snapshot_);
             cache_view.flip();
         } else {
-            segment_->pk_range(op_ctx_, op_type, pk, cache_view);
+            segment_->pk_range(op_ctx_, op_type, pk, cache_view, snapshot_);
         }
     }
 
@@ -1950,29 +1851,21 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForData(EvalCtx& context) {
         // so not divide data again for the reason that it may reduce performance if the null distribution is scattered
         // but to mask res with valid_data after the batch operation.
         if constexpr (filter_type == FilterType::sequential) {
-            if (bitmap_input.empty()) {
-                ApplyValidMask(valid_data, res, valid_res, size);
-            } else if (valid_data) {
-                for (int i = 0; i < size; i++) {
-                    if (!bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
-                    if (!valid_data[i]) {
-                        res[i] = valid_res[i] = false;
-                    }
-                }
+            if (valid_data) {
+                ApplyValidMaskForCandidates(valid_data,
+                                            res,
+                                            valid_res,
+                                            size,
+                                            &bitmap_input,
+                                            processed_cursor);
             }
         } else if (valid_data) {
-            for (int i = 0; i < size; i++) {
-                if (!bitmap_input.empty() &&
-                    !bitmap_input[i + processed_cursor]) {
-                    continue;
-                }
+            ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
                 auto offset = (offsets) ? offsets[i] : i;
                 if (!valid_data[offset]) {
                     res[i] = valid_res[i] = false;
                 }
-            }
+            });
         }
         processed_cursor += size;
     };
@@ -2659,11 +2552,10 @@ PhyUnaryRangeFilterExpr::ExecFMPatternCandidates(EvalCtx& context) {
 
         OffsetVector offsets;
         offsets.reserve(batch_candidates.count());
-        for (int64_t i = 0; i < real_batch_size; ++i) {
-            if (batch_candidates[i]) {
+        ForEachActiveRow(
+            batch_candidates.view(), 0, real_batch_size, [&](int64_t i) {
                 offsets.push_back(static_cast<int32_t>(segment_offset + i));
-            }
-        }
+            });
 
         TargetBitmap compact(offsets.size(), false);
         TargetBitmap compact_valid(offsets.size(), true);

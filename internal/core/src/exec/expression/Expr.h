@@ -972,7 +972,8 @@ class SegmentExpr : public Expr {
             }
             if (UseIndexCursor()) {
                 MoveCursorForIndex();
-                if (segment_->HasFieldData(field_id_)) {
+                if (snapshot_ ? snapshot_->HasFieldData(field_id_)
+                              : segment_->HasFieldData(field_id_)) {
                     MoveCursorForData();
                 }
             } else if (exec_path_ == ExprExecPath::JsonStats) {
@@ -1810,11 +1811,29 @@ class SegmentExpr : public Expr {
                            FixedVector<bool>,
                            std::vector<ElementType>>;
 
+    // Evaluate the elements that VisitArrayElementRun has left in value_buffer.
+    template <typename Buffer, typename Consumer>
+    static void
+    FlushElements(Buffer& value_buffer, Consumer&& consume) {
+        if (!value_buffer.empty()) {
+            consume(value_buffer.data(),
+                    ValidityView{},
+                    static_cast<int>(value_buffer.size()));
+            value_buffer.clear();
+        }
+    }
+
     // Normalize one physical ARRAY row into batches of logical ElementType.
     // Scalar ARRAY rows expose their leaf payload, while recursive ARRAY rows
     // expose their child ArrayValueView values. The caller only sees the
     // uniform (data, valid_data, size) batch contract. A null element is
     // reported through valid_data; its value slot is a default value.
+    //
+    // Rows are often short, and one consume call per row costs more than a
+    // cheap predicate. Scalar elements that cannot be null are therefore
+    // collected in value_buffer across rows. Call FlushElements before
+    // evaluating anything else, and after the last row while the rows are
+    // still readable.
     template <typename ElementType, typename RowType, typename Consumer>
     static void
     VisitArrayElementRun(const RowType& row,
@@ -1873,7 +1892,6 @@ class SegmentExpr : public Expr {
                              std::is_same_v<ElementType, ArrayValueView>) {
             // Recursive ARRAY: each element is an inner Array, null when the
             // inner Array itself is NULL.
-            value_buffer.clear();
             value_buffer.reserve(static_cast<size_t>(length));
             for (int32_t i = 0; i < length; ++i) {
                 value_buffer.push_back(row.array_at(first_element + i));
@@ -1882,10 +1900,10 @@ class SegmentExpr : public Expr {
                 return !value_buffer[j - first_element].is_null();
             });
             consume(value_buffer.data(), validity(has_null), length);
+            value_buffer.clear();
         } else if constexpr (std::is_same_v<Row, ArrayValueView>) {
             // Element-nullable scalar ARRAY: null leaves keep their logical
             // slot and are reported invalid.
-            value_buffer.clear();
             value_buffer.reserve(static_cast<size_t>(length));
             const bool has_null =
                 collect_validity([&](int32_t j) { return row.is_valid(j); });
@@ -1897,22 +1915,32 @@ class SegmentExpr : public Expr {
                         : ElementType{});
             }
             consume(value_buffer.data(), validity(has_null), length);
+            value_buffer.clear();
         } else if constexpr (std::is_same_v<ElementType, std::string_view> ||
                              std::is_same_v<ElementType, std::string> ||
                              std::is_same_v<ElementType, int8_t> ||
                              std::is_same_v<ElementType, int16_t>) {
             // String elements are not contiguous values, and INT8/INT16 are
-            // physically stored as INT32. Normalize them one at a time.
+            // physically stored as INT32: copy them.
             for (int32_t i = 0; i < length; ++i) {
-                auto value = row.template get_data_unchecked<ElementType>(
-                    first_element + i);
-                consume(&value, ValidityView{}, 1);
+                value_buffer.push_back(
+                    row.template get_data_unchecked<ElementType>(first_element +
+                                                                 i));
             }
         } else {
             const auto* data =
                 reinterpret_cast<const ElementType*>(row.data()) +
                 first_element;
-            consume(data, ValidityView{}, length);
+            if (length >= 256) {
+                // Copying a long row costs more than a call of its own.
+                FlushElements(value_buffer, consume);
+                consume(data, ValidityView{}, length);
+            } else {
+                value_buffer.insert(value_buffer.end(), data, data + length);
+            }
+        }
+        if (value_buffer.size() >= 1024) {
+            FlushElements(value_buffer, consume);
         }
     }
 
@@ -1943,6 +1971,18 @@ class SegmentExpr : public Expr {
 
         EnsureRawDataPrefetched();
 
+        const auto evaluate = [&](const ElementType* data,
+                                  ValidityView valid_data,
+                                  int batch_size) {
+            evaluate_batch(data,
+                           valid_data,
+                           nullptr,
+                           batch_size,
+                           res + processed_elems,
+                           valid_res + processed_elems,
+                           values...);
+            processed_elems += batch_size;
+        };
         // A null row contributes no elements, matching StructElementOffsets.
         auto emit_rows =
             [&](const auto* rows, ValidityView valid_data, int64_t count) {
@@ -1958,19 +1998,9 @@ class SegmentExpr : public Expr {
                         static_cast<int32_t>(row_size),
                         value_buffer,
                         valid_buffer,
-                        [&](const ElementType* data,
-                            ValidityView valid_data,
-                            int batch_size) {
-                            evaluate_batch(data,
-                                           valid_data,
-                                           nullptr,
-                                           batch_size,
-                                           res + processed_elems,
-                                           valid_res + processed_elems,
-                                           values...);
-                            processed_elems += batch_size;
-                        });
+                        evaluate);
                 }
+                FlushElements(value_buffer, evaluate);
             };
 
         const auto window_start = current_data_global_pos_;
@@ -1992,14 +2022,7 @@ class SegmentExpr : public Expr {
             // payload exists. Advance the evaluator in logical element space.
             const auto count = elements_until(row_end) - processed_elems;
             if (count > 0) {
-                evaluate_batch(nullptr,
-                               ValidityView{},
-                               nullptr,
-                               count,
-                               res + processed_elems,
-                               valid_res + processed_elems,
-                               values...);
-                processed_elems += count;
+                evaluate(nullptr, ValidityView{}, count);
             }
         };
 
@@ -2271,30 +2294,29 @@ class SegmentExpr : public Expr {
                 row.row_id, row.element_index, static_cast<int32_t>(run_len)};
         };
 
+        const auto evaluate =
+            [&](const ElementType* data, ValidityView valid_data, int size) {
+                evaluate_batch.template operator()<FilterType::random>(
+                    data,
+                    valid_data,
+                    nullptr,
+                    size,
+                    res + processed_size,
+                    valid_res + processed_size,
+                    values...);
+                processed_size += static_cast<size_t>(size);
+            };
         auto emit_row = [&](const auto& row, bool row_valid, size_t i) {
             AssertInfo(row_valid,
                        "StructElementOffsets references an element in null "
                        "ARRAY row {}",
                        offsets[i]);
-            VisitArrayElementRun<ElementType>(
-                row,
-                first_elem_indices[i],
-                run_lengths[i],
-                value_buffer,
-                valid_buffer,
-                [&](const ElementType* data,
-                    ValidityView valid_data,
-                    int size) {
-                    evaluate_batch.template operator()<FilterType::random>(
-                        data,
-                        valid_data,
-                        nullptr,
-                        size,
-                        res + processed_size,
-                        valid_res + processed_size,
-                        values...);
-                    processed_size += static_cast<size_t>(size);
-                });
+            VisitArrayElementRun<ElementType>(row,
+                                              first_elem_indices[i],
+                                              run_lengths[i],
+                                              value_buffer,
+                                              valid_buffer,
+                                              evaluate);
         };
         // Logical element runs stay in input order. Column owns physical
         // grouping, so one bounded request can span any number of Cells.
@@ -2332,19 +2354,12 @@ class SegmentExpr : public Expr {
                 const auto* rows = batch.values.template data_as<Row>();
                 for (int64_t j = 0; j < batch.size;) {
                     if (batch.data_skipped && batch.data_skipped[j]) {
+                        FlushElements(value_buffer, evaluate);
                         int skipped_elements = 0;
                         do {
                             skipped_elements += run_lengths[row_pos + j++];
                         } while (j < batch.size && batch.data_skipped[j]);
-                        evaluate_batch.template operator()<FilterType::random>(
-                            nullptr,
-                            ValidityView{},
-                            nullptr,
-                            skipped_elements,
-                            res + processed_size,
-                            valid_res + processed_size,
-                            values...);
-                        processed_size += skipped_elements;
+                        evaluate(nullptr, ValidityView{}, skipped_elements);
                     } else {
                         emit_row(rows[j],
                                  !batch.validity || batch.validity[j],
@@ -2352,6 +2367,7 @@ class SegmentExpr : public Expr {
                         ++j;
                     }
                 }
+                FlushElements(value_buffer, evaluate);
                 row_pos += batch.size;
             }
             AssertInfo(row_pos == offsets.size() &&
@@ -2768,7 +2784,10 @@ class SegmentExpr : public Expr {
                 // NOT ScalarIndex<ArrayView>
                 if constexpr (std::is_same_v<T, ArrayView>) {
                     auto element_type =
-                        segment_->get_field_meta(field_id_).get_element_type();
+                        snapshot_ ? snapshot_->GetFieldMeta(field_id_)
+                                        .get_element_type()
+                                  : segment_->get_field_meta(field_id_)
+                                        .get_element_type();
                     switch (element_type) {
                         case DataType::BOOL: {
                             return ProcessIndexChunksForValid<bool>();
@@ -2853,7 +2872,10 @@ class SegmentExpr : public Expr {
                 // NOT ScalarIndex<ArrayView>
                 if constexpr (std::is_same_v<T, ArrayView>) {
                     auto element_type =
-                        segment_->get_field_meta(field_id_).get_element_type();
+                        snapshot_ ? snapshot_->GetFieldMeta(field_id_)
+                                        .get_element_type()
+                                  : segment_->get_field_meta(field_id_)
+                                        .get_element_type();
                     switch (element_type) {
                         case DataType::BOOL: {
                             return ProcessChunksForValidByOffsets<bool>(
@@ -3144,10 +3166,13 @@ class SegmentExpr : public Expr {
                              ? std::optional<std::string_view>(req.json_path)
                              : std::nullopt,
         };
-        auto capabilities = segment_->ResolveIndexCapability(
-            path_resolution_ctx_ ? path_resolution_ctx_ : op_ctx_,
-            field_id_,
-            resolve_option);
+        auto* resolve_ctx =
+            path_resolution_ctx_ ? path_resolution_ctx_ : op_ctx_;
+        auto capabilities = snapshot_
+                                ? snapshot_->ResolveIndexCapability(
+                                      resolve_ctx, field_id_, resolve_option)
+                                : segment_->ResolveIndexCapability(
+                                      resolve_ctx, field_id_, resolve_option);
         auto decision = exec::DetermineExecPath(req, capabilities);
         exec_path_ = decision.path;
         if (!decision.key.has_value()) {
@@ -3178,8 +3203,12 @@ class SegmentExpr : public Expr {
             // speculative isolation, then bind the long-lived reader to
             // op_ctx_ for demand and retries.
             if (path_resolution_ctx_ && path_resolution_ctx_->speculative) {
-                if (!segment_->CreateIndexReader(path_resolution_ctx_,
-                                                 *decision.key)) {
+                auto probe = snapshot_
+                                 ? snapshot_->CreateIndexReader(
+                                       path_resolution_ctx_, *decision.key)
+                                 : segment_->CreateIndexReader(
+                                       path_resolution_ctx_, *decision.key);
+                if (!probe) {
                     ClearSelectedIndex();
                     exec_path_ = ExprExecPath::RawData;
                     return false;
@@ -3188,7 +3217,8 @@ class SegmentExpr : public Expr {
             // The reader outlives path selection. Bind the request for demand
             // (including retries), and lend it a context only for Prefetch.
             selected_index_reader_ =
-                segment_->CreateIndexReader(op_ctx_, *decision.key);
+                snapshot_ ? snapshot_->CreateIndexReader(op_ctx_, *decision.key)
+                          : segment_->CreateIndexReader(op_ctx_, *decision.key);
             if (!selected_index_reader_) {
                 ClearSelectedIndex();
                 exec_path_ = ExprExecPath::RawData;
@@ -3403,8 +3433,12 @@ class SegmentExpr : public Expr {
         if (pattern_reader_ && path_resolution_ctx_ &&
             path_resolution_ctx_->speculative &&
             selected_index_entry_->family == index::families::kFmIndex) {
-            auto probe = segment_->CreateIndexReader(
-                path_resolution_ctx_, selected_index_entry_->key);
+            auto probe =
+                snapshot_
+                    ? snapshot_->CreateIndexReader(path_resolution_ctx_,
+                                                   selected_index_entry_->key)
+                    : segment_->CreateIndexReader(path_resolution_ctx_,
+                                                  selected_index_entry_->key);
             const auto* guard =
                 dynamic_cast<const index::IPatternMatchReader*>(probe.get());
             AssertInfo(guard, "FM cost probe requires a pattern reader");
@@ -3599,7 +3633,9 @@ class SegmentExpr : public Expr {
     // resolving lazy metadata. JSON indexes must cover this expression's path.
     bool
     HasIndexForThisPath() const {
-        const auto registrations = segment_->IndexRegistrations(field_id_);
+        const auto registrations =
+            snapshot_ ? snapshot_->IndexRegistrations(field_id_)
+                      : segment_->IndexRegistrations(field_id_);
         const auto path = field_type_ == DataType::JSON
                               ? milvus::Json::pointer(nested_path_)
                               : std::string{};

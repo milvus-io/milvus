@@ -605,7 +605,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const override;
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     void
     search_sorted_pk_range(
@@ -616,12 +617,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<const PublishedSegmentState>& snapshot) const;
 
     void
-    pk_binary_range(milvus::OpContext* op_ctx,
-                    const PkType& lower_pk,
-                    bool lower_inclusive,
-                    const PkType& upper_pk,
-                    bool upper_inclusive,
-                    BitsetTypeView& bitset) const override;
+    pk_binary_range(
+        milvus::OpContext* op_ctx,
+        const PkType& lower_pk,
+        bool lower_inclusive,
+        const PkType& upper_pk,
+        bool upper_inclusive,
+        BitsetTypeView& bitset,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     std::unique_ptr<DataArray>
     get_vector(milvus::OpContext* op_ctx,
@@ -651,7 +654,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     search_pks(BitsetType& bitset,
                const std::vector<PkType>& pks,
-               milvus::OpContext* op_ctx) const;
+               milvus::OpContext* op_ctx,
+               const SegmentReadSnapshot* read_snapshot = nullptr) const;
 
     void
     search_batch_pks(
@@ -782,6 +786,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // and avoiding a second reference to the published state. Returns nullptr
     // when the snapshot is null; callers then fall back to
     // CapturePublishedState().
+    std::shared_ptr<const PublishedSegmentState>
+    StateForRead(const SegmentReadSnapshot* snapshot) const;
+
     static std::shared_ptr<const PublishedSegmentState>
     ToPublishedState(
         const std::shared_ptr<const SegmentReadSnapshot>& snapshot);
@@ -882,18 +889,22 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                         TargetBitmapView valid_result) const override;
 
     void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     std::shared_ptr<ColumnInterface>
     GetColumn(FieldId field_id) const override {
@@ -1654,9 +1665,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                      Timestamp timestamp) const override;
 
     void
-    search_ids(BitsetType& bitset,
-               const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const override;
+    search_ids(
+        BitsetType& bitset,
+        const IdArray& id_array,
+        milvus::OpContext* op_ctx = nullptr,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     class StagedStateCommitter;
 
@@ -2101,9 +2114,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to end
     // instead of re-capturing the published state per helper. Public entry
     // points keep their frozen signatures and delegate with a fresh capture.
-    bool
-    HasIndexFromState(const PublishedSegmentState& state,
-                      FieldId field_id) const;
+    static bool
+    HasIndexFromState(const PublishedSegmentState& state, FieldId field_id);
 
     static bool
     HasFieldDataFromState(const PublishedSegmentState& state, FieldId field_id);
