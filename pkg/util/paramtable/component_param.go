@@ -10728,8 +10728,8 @@ If the wal implementation is woodpecker, the minimum threshold is 3s`,
 		Key:       "streaming.pkindex.enabled",
 		Version:   "3.0.0",
 		Forbidden: true,
-		Doc: `Experimental. Whether the streaming node maintains a primary key index on the write path,
-so that a row write of an existing primary key carries an all-partitions delete effect for the old row. Off by default.`,
+		Doc: `Experimental. Whether creating new primary key indexes (index_type="KV", unique=true) is allowed.
+Existing primary key indexes keep recovering and deduplicating on streaming nodes regardless of this switch. Off by default.`,
 		DefaultValue: "false",
 		Export:       false,
 	}

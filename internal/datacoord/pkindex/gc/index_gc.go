@@ -194,8 +194,14 @@ func (g *GC) runIndexes(ctx context.Context, pointerKeys []string) error {
 }
 
 // dropIndex removes the pointers of an index on vchannels, then every object
-// of the index.
+// of the index. It rechecks CollectionPaused before both destructive steps so a
+// pause arriving after the decision loop stops further deletion.
 func (g *GC) dropIndex(ctx context.Context, ref indexRef, vchannels []string) error {
+	if g.indexDeps.CollectionPaused(ref.collectionID) {
+		mlog.Info(ctx, "pkindex gc skips dropping index, gc is paused",
+			mlog.FieldCollectionID(ref.collectionID), mlog.Int64("indexID", ref.indexID))
+		return nil
+	}
 	if len(vchannels) > 0 {
 		if err := g.dropper.DropIndex(ctx, ref.collectionID, ref.indexID, vchannels); err != nil {
 			return err
@@ -210,6 +216,11 @@ func (g *GC) dropIndex(ctx context.Context, ref indexRef, vchannels []string) er
 		return markUnavailable(err, "walk the objects of index %d", ref.indexID)
 	}
 	if len(keys) > 0 {
+		if g.indexDeps.CollectionPaused(ref.collectionID) {
+			mlog.Info(ctx, "pkindex gc skips removing objects of dropped index, gc is paused",
+				mlog.FieldCollectionID(ref.collectionID), mlog.Int64("indexID", ref.indexID))
+			return nil
+		}
 		if err := g.store.MultiRemove(ctx, keys); err != nil {
 			return markUnavailable(err, "remove %d objects of index %d", len(keys), ref.indexID)
 		}

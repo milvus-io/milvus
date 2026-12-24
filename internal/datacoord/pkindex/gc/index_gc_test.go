@@ -152,6 +152,45 @@ func TestIndexGCSkipsAPausedCollection(t *testing.T) {
 	e.requireKept(t)
 }
 
+func TestIndexGCRechecksPauseBeforeDropAndRemove(t *testing.T) {
+	t.Run("pause arrives before DropIndex", func(t *testing.T) {
+		e := newIndexEnv(t)
+		e.presence = IndexMissing
+		e.now = e.now.Add(100 * time.Hour)
+		// Decision loop sees paused=false, then pause turns on before dropIndex runs.
+		calls := 0
+		e.gc.EnableDroppedIndexGC(IndexDeps{
+			IndexPresence: func(collectionID, indexID int64) IndexPresence { return e.presence },
+			HasCollection: func(ctx context.Context, collectionID int64) (bool, error) { return true, nil },
+			CollectionPaused: func(collectionID int64) bool {
+				calls++
+				return calls > 1
+			},
+		}, e.mgr)
+		require.NoError(t, e.gc.RunOnce(context.Background()))
+		e.requireKept(t)
+	})
+
+	t.Run("pause arrives between DropIndex and MultiRemove", func(t *testing.T) {
+		e := newIndexEnv(t)
+		e.presence = IndexMissing
+		e.now = e.now.Add(100 * time.Hour)
+		// Calls: (1) decision loop -> false, (2) before DropIndex -> false, (3) before MultiRemove -> true.
+		calls := 0
+		e.gc.EnableDroppedIndexGC(IndexDeps{
+			IndexPresence: func(collectionID, indexID int64) IndexPresence { return e.presence },
+			HasCollection: func(ctx context.Context, collectionID int64) (bool, error) { return true, nil },
+			CollectionPaused: func(collectionID int64) bool {
+				calls++
+				return calls > 2
+			},
+		}, e.mgr)
+		require.NoError(t, e.gc.RunOnce(context.Background()))
+		assert.False(t, e.hasPointer(t), "pointer was dropped before pause arrived")
+		assert.NotZero(t, e.objects(t), "objects must not be removed once collection is paused")
+	})
+}
+
 // A crash after the pointers were removed leaves objects without a pointer.
 // The next round removes them.
 func TestIndexGCRemovesTheObjectsLeftByAFailedRound(t *testing.T) {

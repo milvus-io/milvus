@@ -619,10 +619,7 @@ A failed task never deletes its outputs. The GC is the only delete path.
   operating limit when disabling GC. It does not affect query correctness,
   but compaction targets for those vchannels are not enforced. There is no
   independent startup scan.
-- **Collection cleanup.** Nothing on this branch deletes a manifest pointer.
-  A dropped collection keeps its manifest, and the inspector keeps planning
-  for it. The cleanup of the primary key index after a collection drop is
-  follow-up work.
+- **Collection and dropped-index cleanup.** Dropped-index GC (`internal/datacoord/pkindex/gc/index_gc.go`) removes manifest pointers and objects of dropped collections/indexes after their tolerance window and notifies `ManifestDropped` so the inspector drops the target's summary, dirty flag, and cooldown.
 - **Larger ID range after exhaustion.** A task that runs out of output IDs
   fails. The next plan uses the same range formula.
 

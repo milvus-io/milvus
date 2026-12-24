@@ -167,11 +167,78 @@ func (s *WriteDedupSuite) TestDedupSurvivesStreamingNodeRestart() {
 		"the row written after the restart is the one that survives")
 }
 
+// TestSinglePartitionDeleteMultiPartition exercises the single-partition Delete
+// verification path end-to-end across multiple partitions and multiple shards:
+// wrong-partition 0-match deletes (IgnoreOperation + post-append TSO), partial
+// match filtering (WithFilteredDeleteBody), intra-batch duplicate PKs, and
+// survival across a StreamingNode restart.
+func (s *WriteDedupSuite) TestSinglePartitionDeleteMultiPartition() {
+	ctx, cancel := context.WithCancel(s.Cluster.GetContext())
+	defer cancel()
+
+	collectionName := "TestWriteDedupSinglePartDelete" + funcutil.GenRandomStr()
+	s.createAndLoadCollectionWithShards(ctx, collectionName, 2, []string{"p1", "p2"})
+
+	// Insert [0..19] (tag=1) into p1 and [20..39] (tag=2) into p2 across 2 shards.
+	s.insertToPartition(ctx, collectionName, "p1", 0, 20, 1)
+	s.insertToPartition(ctx, collectionName, "p2", 20, 20, 2)
+	s.Equal(int64(40), s.queryCount(ctx, collectionName))
+
+	// 1. Wrong-partition 0-match delete (IgnoreOperation on every shard):
+	//    keys live in p2, deleting from p1 must leave all 40 rows intact.
+	s.deleteFromPartition(ctx, collectionName, "p1", []int64{20, 21, 22, 23})
+	s.Equal(int64(40), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{20: 2, 21: 2, 22: 2, 23: 2}, s.queryTags(ctx, collectionName, []int64{20, 21, 22, 23}))
+
+	// 2. Partial-match + intra-batch duplicate PKs (WithFilteredDeleteBody):
+	//    p1 owns [1, 2] (with duplicate 1 in batch), p2 owns [20, 21], 999 is absent.
+	//    Only [1, 2] must be deleted; [20, 21] in p2 must remain intact.
+	s.deleteFromPartition(ctx, collectionName, "p1", []int64{1, 1, 2, 20, 21, 999})
+	s.Equal(int64(38), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{0: 1, 3: 1, 20: 2, 21: 2}, s.queryTags(ctx, collectionName, []int64{0, 1, 2, 3, 20, 21}))
+
+	// 3. Re-deleting already-deleted keys in p1 hits 0-match IgnoreOperation and
+	//    must still return a post-append TSO covering the earlier delete.
+	s.deleteFromPartition(ctx, collectionName, "p1", []int64{1, 2})
+	s.Equal(int64(38), s.queryCount(ctx, collectionName))
+	s.Empty(s.queryTags(ctx, collectionName, []int64{1, 2}))
+
+	// 4. Flush, wait for manifests on both shards, restart StreamingNode, and
+	//    verify single-partition delete verification survives recovery.
+	s.flush(ctx, collectionName)
+	s.waitForManifest(ctx, collectionName)
+
+	for _, sn := range s.Cluster.GetAllStreamingNodes() {
+		_ = sn.Stop()
+	}
+	s.Cluster.AddStreamingNode()
+	s.waitUntilQueryable(ctx, collectionName)
+
+	// Wrong-partition delete after restart: [25, 26] live in p2, not p1.
+	s.deleteFromPartition(ctx, collectionName, "p1", []int64{25, 26})
+	s.Equal(int64(38), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{25: 2, 26: 2}, s.queryTags(ctx, collectionName, []int64{25, 26}))
+
+	// Partial-match delete after restart: delete [3, 25, 26] from p2 -> only [25, 26] deleted, [3] in p1 survives.
+	s.deleteFromPartition(ctx, collectionName, "p2", []int64{3, 25, 25, 26})
+	s.Equal(int64(36), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{3: 1}, s.queryTags(ctx, collectionName, []int64{3, 25, 26}))
+
+	// Re-inserting a deleted key into another partition succeeds and is visible.
+	s.insertToPartition(ctx, collectionName, "p2", 1, 1, 9)
+	s.Equal(int64(37), s.queryCount(ctx, collectionName))
+	s.Equal(map[int64]int64{1: 9}, s.queryTags(ctx, collectionName, []int64{1}))
+}
+
 // createAndLoadCollection creates a collection with one user provided int64
 // primary key, one float vector and one int64 tag, on a single shard, creates
 // the primary key index on the primary key while the collection is empty, and
 // loads it.
 func (s *WriteDedupSuite) createAndLoadCollection(ctx context.Context, collectionName string) {
+	s.createAndLoadCollectionWithShards(ctx, collectionName, 1, nil)
+}
+
+func (s *WriteDedupSuite) createAndLoadCollectionWithShards(ctx context.Context, collectionName string, shardsNum int32, extraPartitions []string) {
 	schema := integration.ConstructSchema(collectionName, dedupDim, false,
 		&schemapb.FieldSchema{
 			FieldID:      100,
@@ -199,10 +266,19 @@ func (s *WriteDedupSuite) createAndLoadCollection(ctx context.Context, collectio
 	createResp, err := s.Cluster.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
 		CollectionName: collectionName,
 		Schema:         marshaledSchema,
-		ShardsNum:      1,
+		ShardsNum:      shardsNum,
 	})
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(createResp), createResp.GetReason())
+
+	for _, partName := range extraPartitions {
+		partResp, err := s.Cluster.MilvusClient.CreatePartition(ctx, &milvuspb.CreatePartitionRequest{
+			CollectionName: collectionName,
+			PartitionName:  partName,
+		})
+		s.Require().NoError(err)
+		s.Require().True(merr.Ok(partResp), partResp.GetReason())
+	}
 
 	pkIndexResp, err := s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
 		CollectionName: collectionName,
@@ -237,8 +313,13 @@ func (s *WriteDedupSuite) createAndLoadCollection(ctx context.Context, collectio
 
 // insert writes rowNum rows whose primary keys start at startPK, all tagged with tag.
 func (s *WriteDedupSuite) insert(ctx context.Context, collectionName string, startPK int64, rowNum int, tag int64) {
+	s.insertToPartition(ctx, collectionName, "", startPK, rowNum, tag)
+}
+
+func (s *WriteDedupSuite) insertToPartition(ctx context.Context, collectionName, partitionName string, startPK int64, rowNum int, tag int64) {
 	insertResp, err := s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
 		CollectionName: collectionName,
+		PartitionName:  partitionName,
 		FieldsData: []*schemapb.FieldData{
 			integration.NewInt64FieldDataWithStart(dedupPKField, rowNum, startPK),
 			integration.NewFloatVectorFieldData(integration.FloatVecField, rowNum, dedupDim),
@@ -250,6 +331,20 @@ func (s *WriteDedupSuite) insert(ctx context.Context, collectionName string, sta
 	s.Require().NoError(err)
 	s.Require().True(merr.Ok(insertResp.GetStatus()), insertResp.GetStatus().GetReason())
 	s.Require().EqualValues(rowNum, insertResp.GetInsertCnt())
+}
+
+func (s *WriteDedupSuite) deleteFromPartition(ctx context.Context, collectionName, partitionName string, pks []int64) {
+	values := make([]string, 0, len(pks))
+	for _, pk := range pks {
+		values = append(values, strconv.FormatInt(pk, 10))
+	}
+	deleteResp, err := s.Cluster.MilvusClient.Delete(ctx, &milvuspb.DeleteRequest{
+		CollectionName: collectionName,
+		PartitionName:  partitionName,
+		Expr:           fmt.Sprintf("%s in [%s]", dedupPKField, strings.Join(values, ", ")),
+	})
+	s.Require().NoError(err)
+	s.Require().True(merr.Ok(deleteResp.GetStatus()), deleteResp.GetStatus().GetReason())
 }
 
 func (s *WriteDedupSuite) flush(ctx context.Context, collectionName string) {

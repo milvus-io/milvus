@@ -308,6 +308,12 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 	}
 
 	local := make(map[sst.ID]string)
+	published := false
+	defer func() {
+		if !published {
+			idx.sstStore.removeLinks(ctx, local)
+		}
+	}()
 	var refs []sst.Info
 	for _, g := range p.gens {
 		staged, err := idx.eng.StageFrozen(ctx, g)
@@ -321,6 +327,10 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 		for _, s := range staged {
 			path, err := idx.sstStore.linkStaged(s)
 			if err != nil {
+				if idx.resetSince(epoch) {
+					idx.pending.CompareAndSwap(p, nil)
+					return nil, nil
+				}
 				return nil, wrapStageErr(stagePrepare, err)
 			}
 			local[s.Info.ID] = path
@@ -353,12 +363,11 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 	idx.sstStore.mu.Lock()
 	stale := idx.sstStore.resetEpoch != epoch
 	if !stale {
-		idx.pending.CompareAndSwap(p, next)
+		published = idx.pending.CompareAndSwap(p, next)
 	}
 	idx.sstStore.mu.Unlock()
 	if stale {
 		idx.pending.CompareAndSwap(p, nil)
-		idx.sstStore.removeLinks(ctx, next.local)
 		return nil, nil
 	}
 	return next, nil

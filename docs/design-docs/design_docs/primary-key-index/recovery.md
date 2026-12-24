@@ -148,10 +148,11 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
      For `Upsert V2`, only `DeleteEffects` with `Scope == AllPartitions`
      produce tombstones (`PartitionId`-scoped effects are skipped).
    - **Legacy Insert V1**: retained for historical WAL replay compatibility.
-   - **Delete**: writes tombstones only when `PartitionID == common.AllPartitionsID`.
-     Single-partition deletes are skipped so a delete in one partition
-     cannot remove a key still alive in another partition, preserving the
-     invariant that the index is a superset of live primary keys.
+   - **Delete**: writes tombstones for all post-enable `Delete` messages
+     (both `AllPartitions` deletes and write-path-verified single-partition
+     deletes, whose surviving keys were already matched against their stored
+     `PartitionID` on the write path). Pre-enable / pre-checkpoint messages are
+     skipped before `writeOf`.
    - **Transactions (`MessageTypeTxn`)**: preserved for oversized split
      deletes and historical WAL replay; all bodies are merged into a single
      `pkindex.Write` at `Commit().TimeTick()`, applied in one engine batch
@@ -161,28 +162,31 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
    - **TimeTick, MVCCBarrier, AlterWAL & RecoveryBarrier**: persisted
      TimeTicks, `MVCCBarrier`, `RecoveryBarrier`, and linked `WALSwitch`
      (`AlterWAL`) messages call `ObserveTimeTick(tt, tail)` (advancing
-     `lastObserved`, retiring in-doubt entries on every `Decider`, and
-     evaluating handover triggers); `AlterWAL` also calls `RequestFlushAll`.
-     Non-persisted TimeTick confirmation barriers (`message.IsTimeTickConfirmBarrier`,
-     covering both `TimeTick` and `MVCCBarrier`) call
-     `ObserveVolatileTimeTick(tt)`, which only calls `Decider.Observe(tt, nil)`
-     to release `WaitUntil` waiters without moving `lastObserved` or `LastAcked`.
+     persisted `lastObserved` and `observedTT`, waking `WaitObserved` and
+     `Decider.Observe`, and evaluating handover triggers); `AlterWAL` also
+     calls `RequestFlushAll`. Non-persisted TimeTick confirmation barriers
+     (`message.IsTimeTickConfirmBarrier`, covering both `TimeTick` and
+     `MVCCBarrier`) call `ObserveVolatileTimeTick(tt)`, which advances
+     `observedTT` (waking `WaitObserved`) and calls `Decider.Observe(tt, nil)`
+     to release `WaitUntil` waiters without moving persisted `lastObserved` or
+     `LastAcked`.
    - **CDC secondary promotion**: when `AlterReplicateConfig` transitions a
      cluster from secondary to primary, `ReplicateManager` invokes
-     `Recovery.WaitUntilAll(promotionTT)` so native writes wait for live
-     observe to apply all previously replicated writes before deciding.
+     `pkIndexWALAdapter.OnPromote(promotionTT)` (pchannel-wide `WaitObserved`
+     barrier) so native writes wait for live observe to process all previously
+     replicated DDL and DML messages up to promotion before deciding.
    - **ManualFlush & FlushAll**: call `RequestFlush` / `RequestFlushAll`.
    - **CreateIndex / DropIndex / TruncateCollection / DropCollection**:
-     `CreateIndex(KV)` on a data vchannel opens the index on the
-     append path (`pkIndexWALAdapter.OnCreateIndexAppended`) when `ever_written == NEVER`
-     and no earlier dropped index is still attached, or marks the vchannel
-     pending so concurrent writes wait outside the WAL lock via
-     `*redo.WaitRequiredError` (`WaitObserved`). In observe, `vchannel` decides
+     `CreateIndex(KV)` on a data vchannel marks the vchannel pending on the
+     append path (`pkIndexWALAdapter.OnCreateIndexPending`) so concurrent
+     writes wait outside the WAL lock via `*redo.WaitRequiredError`
+     (`WaitObserved`) until observe decides. In observe, `vchannel` decides
      whether `ever_written == NEVER` and sets `pk_index`, after which
-     `observeCreateIndex` opens/adopts the index or drops a speculatively opened
-     index. `DropIndex(KV)` hides the index on append and detaches it
-     in observe (`observeDropIndex`), returning an `after` closure to close the
-     index and remove `<root>/<vchannel>/<indexID>` outside `r.mu`.
+     `observeCreateIndex` opens the `Index` and marks it ready. `DropIndex(KV)`
+     records a drop barrier on append (`OnDropIndexAppended`) so writes stop
+     using the dropped index immediately, and observe detaches it
+     (`observeDropIndex`), returning an `after` closure to close the index and
+     remove `<root>/<vchannel>/<indexID>` outside `r.mu`.
      `TruncateCollection` resets the open index in place via `ResetIndex` (see
      [ddl.md](ddl.md) and [lifecycle.md](lifecycle.md)). `DropCollection`
      detaches any index on the vchannel and removes `<root>/<vchannel>` in the

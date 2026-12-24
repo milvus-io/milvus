@@ -19,6 +19,8 @@ package pkindex
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,6 +135,109 @@ func TestResetDuringInFlightHandoverDiscardsStaleCommit(t *testing.T) {
 	assert.True(t, committed)
 	assert.EqualValues(t, 20, idx.LastCommittedTimeTick())
 	assert.Empty(t, env.client.manifest("v0").SSTs)
+}
+
+func TestPrepareCleansLocalLinksOnConcurrentReset(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ErrNotFrozen on later generation cleans already-linked SSTs", func(t *testing.T) {
+		var bumpOnAlloc atomic.Bool
+		var targetIdx *Index
+		env := newTestEnv(t, syncScheduler{})
+		origAlloc := env.mgr.cfg.AllocID
+		env.mgr.cfg.AllocID = func(ctx context.Context) (int64, error) {
+			if bumpOnAlloc.CompareAndSwap(true, false) && targetIdx != nil {
+				targetIdx.sstStore.mu.Lock()
+				targetIdx.sstStore.resetEpoch++
+				targetIdx.sstStore.mu.Unlock()
+			}
+			return origAlloc(ctx)
+		}
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		targetIdx = idx
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 10}))
+		ch.ObserveTimeTick(10, WALTailSnapshot{})
+		_, err := idx.eng.RotateGeneration(ctx)
+		require.NoError(t, err)
+		gens := idx.eng.FrozenGenerations()
+		require.Len(t, gens, 1)
+
+		// Seed pending with a real frozen gen followed by a gen dropped by Reset.
+		// resetEpoch advances inside StageFrozen(gens[0]), so gens[0] gets hard-linked
+		// into local before gens[1] hits engine.ErrNotFrozen.
+		p := &pendingHandover{
+			gens:    []engine.Generation{gens[0], gens[0] + 100},
+			covered: 10,
+			epoch:   idx.resetEpoch(),
+		}
+		idx.pending.Store(p)
+		bumpOnAlloc.Store(true)
+
+		next, err := idx.prepare(ctx)
+		require.NoError(t, err)
+		assert.Nil(t, next)
+		assert.Nil(t, idx.pending.Load())
+		entries, err := os.ReadDir(idx.sstStore.dir)
+		if !os.IsNotExist(err) {
+			require.NoError(t, err)
+			assert.Empty(t, entries, "already-linked SSTs from earlier generation must be removed on reset")
+		}
+	})
+
+	t.Run("linkStaged error after concurrent Reset cancels cleanly and cleans local links", func(t *testing.T) {
+		var allocCalls atomic.Int32
+		var targetIdx *Index
+		blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+		require.NoError(t, os.WriteFile(blockerFile, []byte("x"), 0o644))
+
+		env := newTestEnv(t, syncScheduler{})
+		origAlloc := env.mgr.cfg.AllocID
+		env.mgr.cfg.AllocID = func(ctx context.Context) (int64, error) {
+			n := allocCalls.Add(1)
+			if n == 2 && targetIdx != nil {
+				// Simulate Reset advancing resetEpoch and invalidating staging/link target
+				// after gen 1 has already been linked into local.
+				targetIdx.sstStore.mu.Lock()
+				targetIdx.sstStore.resetEpoch++
+				targetIdx.sstStore.mu.Unlock()
+				targetIdx.sstStore.dir = filepath.Join(blockerFile, "sst")
+			}
+			return origAlloc(ctx)
+		}
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		targetIdx = idx
+		origDir := idx.sstStore.dir
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 10}))
+		_, err := idx.eng.RotateGeneration(ctx)
+		require.NoError(t, err)
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 2), TimeTick: 11}))
+		_, err = idx.eng.RotateGeneration(ctx)
+		require.NoError(t, err)
+		ch.ObserveTimeTick(11, WALTailSnapshot{})
+		gens := idx.eng.FrozenGenerations()
+		require.Len(t, gens, 2)
+
+		p := &pendingHandover{
+			gens:    gens,
+			covered: 11,
+			epoch:   idx.resetEpoch(),
+		}
+		idx.pending.Store(p)
+
+		next, err := idx.prepare(ctx)
+		require.NoError(t, err, "linkStaged error caused by concurrent Reset must cancel cleanly without error")
+		assert.Nil(t, next)
+		assert.Nil(t, idx.pending.Load())
+		entries, err := os.ReadDir(origDir)
+		if !os.IsNotExist(err) {
+			require.NoError(t, err)
+			assert.Empty(t, entries, "already-linked SST from first generation must be removed when linkStaged fails on reset")
+		}
+	})
 }
 
 func TestWaitObservedWakesOnTimeTickOpenOrClose(t *testing.T) {

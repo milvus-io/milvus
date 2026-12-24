@@ -125,13 +125,11 @@ DataCoord:  under the collection lock of the broadcast
                │
                ▼ on each data vchannel
 StreamingNode append (`wal/interceptors/shard` + `wal/adaptor`):
-              write history read before the append is NEVER and no earlier dropped index is still attached → open the Index
-              otherwise → mark pending; writes wait outside the WAL lock via `*redo.WaitRequiredError` until observe decides
+              mark the vchannel pending (`OnCreateIndexPending`); concurrent writes wait outside the WAL lock via `*redo.WaitRequiredError` (`WaitObserved`) until observe decides
 StreamingNode observe (WAL recovery, at the time tick X of the CreateIndex):
               vchannel module: ever_written == NEVER → pk_index = {index_id, field_id, X}
-              primary key index: pk_index names this index at X → open or keep the Index
-                                 otherwise → drop the Index that the append opened
-              broadcast ack: CreateIndexAckResult{ENABLED | NOT_EMPTY | DISABLED}
+              primary key index: pk_index names this index at X → open the Index and mark ready
+              broadcast ack: CreateIndexAckResult{ENABLED | NOT_EMPTY}
                │
                ▼ after every vchannel acked
 DataCoord ack callback (the only writer of the index meta):
@@ -215,7 +213,6 @@ so a retry of the ack sends the same extra.
 |---|---|
 | `ENABLED` | `pk_index` of the vchannel names this index ID with the time tick of this message |
 | `NOT_EMPTY` | Otherwise: rows were written before the CreateIndex, the write history is UNKNOWN, or no vchannel state exists |
-| `DISABLED` | `streaming.pkindex.enabled` is false on the node |
 
 The callback (`pkIndexStateOf`, `internal/datacoord/pkindex_ddl.go`) skips the
 control channel. A data vchannel with no extra, an extra of another type, or an
@@ -299,29 +296,14 @@ blocks another create of the same collection.
 
 The write path (`wal/interceptors/shard/pkindex.go` and
 `wal/adaptor/pkindex_adapter.go`) handles a CreateIndex of type `KV` on
-a data vchannel that is not replicated:
+a data vchannel (both native and replicated):
 
-1. It reads the vchannel write history before the append. The CreateIndex holds
-   the exclusive lock of the vchannel, so no write of the vchannel is appended
-   until the call returns.
-2. If the append fails after it got a time tick (and not with `redo.ErrRedo`),
-   the message can be in the WAL. The adapter marks the enable as pending at
-   that time tick.
-3. If the write history is NEVER and no earlier dropped index is still attached
-   on the vchannel, the adapter opens the Index immediately. A failed open after
-   a successful append calls `OnFatal`: the WAL becomes unavailable, and its
-   reopen enables the index through the observe.
-4. If the write history is not NEVER (or an earlier dropped index has not yet
-   been detached by observe), the adapter marks the enable as pending.
-
-The observe can lag the append by about one tick. So the write history that
-the append reads can be wrong in two directions:
-
-- It can say NEVER for a vchannel that has a write in the lag. The observe
-  decides again at the CreateIndex position and drops the wrong Index.
-- It can say UNKNOWN when the observe has not built the vchannel state yet,
-  for example right after the CreateCollection. This is why "not NEVER" leaves
-  the decision to the observe and does not pass the writes through.
+1. The CreateIndex holds the exclusive lock of the vchannel, so no write of the
+   vchannel is appended until `handleCreateIndex` returns.
+2. After `appendOp(ctx, msg)` succeeds, the adapter marks the vchannel pending
+   at the message's `TimeTick` (`OnCreateIndexPending(vchannel, indexID, tt)`).
+   It never speculatively opens the `Index` on the append path; WAL observe is
+   the single creator of the `Index`.
 
 While the enable is pending, `PKIndexGuard.Acquire` converts the adapter's
 pending-enable wait error into `*redo.WaitRequiredError` calling
@@ -329,19 +311,17 @@ pending-enable wait error into `*redo.WaitRequiredError` calling
 waits outside the WAL lock and retries automatically. The pending state ends in
 one of two ways:
 
-- The observe opens the Index (with `EnableTimeTick >= tt`). The next write
-  adopts it.
-- The observe passes the time tick of the CreateIndex without an Index. The
-  write passes through.
-
-A replicated CreateIndex passes through the write path. The observe opens its
-Index, and the next write adopts it.
+- The observe opens the Index (with matching `IndexID` or `EnableTimeTick >= tt`).
+  The next write adopts it.
+- The observe advances `observedTT` past `tt` without opening an Index (e.g.
+  `ever_written != NEVER`). The write passes through.
 
 A DropIndex that names the open index, or names no index, and a DropCollection
-record the dropped index in the adapter after the append so writes stop using it
-immediately. The Index stays open in `PChannelIndexManager` until the observe
-reaches the drop, because a write before the drop in WAL order reaches the
-observe after the append of the drop. No write adopts that Index again.
+record the dropped index in the adapter after the append (`OnDropIndexAppended`)
+so writes stop using it immediately, and lazily prune the drop barrier once
+`observedTT > dropTT`. The Index stays open in `PChannelIndexManager` until the
+observe reaches the drop, because a write before the drop in WAL order reaches
+the observe after the append of the drop. No write adopts that Index again.
 
 ### Observe side
 
@@ -351,10 +331,9 @@ table above says. The primary key index observe
 message, so it reads the state at that message:
 
 - CreateIndex of the primary key index: if `pk_index` names this index at this
-  time tick, it opens the Index, or keeps the Index that the append or the
-  recovery opened. An Index that the observe opens is ready at once: an index
-  enabled after the checkpoint of the pchannel has no manifest. Otherwise it
-  drops an Index of this index ID.
+  time tick, it opens the Index (or keeps it if already open from recovery) and
+  marks it ready at once: an index enabled after the checkpoint of the pchannel
+  has no manifest. Otherwise it does nothing.
 - A CreateIndex or DropIndex at or before the enable time tick of the open
   Index is the replay of an earlier index. It does nothing.
 - DropIndex that names the index, or names no index: it drops the Index.
@@ -521,21 +500,18 @@ Streaming node (`wal/vchannel`, `wal/recovery`, `wal/interceptors/shard`,
   replay, and a write before a persisted truncate is skipped. The state getter
   returns a copy.
 - The ack result is ENABLED on an empty vchannel, NOT_EMPTY after a write or
-  when another CreateIndex enabled the index, DISABLED when the switch is off,
-  and absent for other messages. The broadcast ack module sends the same extra
-  on a retry.
-- The interceptor enables the index on an empty vchannel. On a written or
-  UNKNOWN vchannel the writes wait, and adopt the Index that the observe opens
-  or pass through after the observe passes the time tick. An append with an
-  unknown result works the same way. An append failure without a time tick
-  leaves no pending state. A failed open marks the WAL unavailable. Other index
-  types, the control channel and a replicated message pass through. A DropIndex
-  forgets the target. A CreateIndex after a DropIndex builds a new Index.
-- The observe opens an Index only when the vchannel state names it, drops the
-  Index of the append on a vchannel that is not empty, closes only the named
-  index at a DropIndex, and keeps a later index at the replay of an earlier one.
-  The close of a dropped index does not close the Index of a later CreateIndex.
-  The recovery opens only the vchannels with `pk_index`.
+  when another CreateIndex enabled the index, and absent for other messages.
+  The broadcast ack module sends the same extra on a retry.
+- The interceptor marks `CreateIndex(KV)` pending on append (`OnCreateIndexPending`)
+  so concurrent writes wait outside the WAL lock (`WaitObserved`), adopting the
+  Index once observe opens it or passing through once observe passes `tt`. Other
+  index types and the control channel pass through. A DropIndex records a drop
+  barrier (`OnDropIndexAppended`) so writes stop using the dropped index
+  immediately. A CreateIndex after a DropIndex builds a new Index.
+- The observe opens an Index only when the vchannel state names it, closes only
+  the named index at a DropIndex, and keeps a later index at the replay of an
+  earlier one. The close of a dropped index does not close the Index of a later
+  CreateIndex. The recovery opens only the vchannels with `pk_index`.
 - Two indexes of one vchannel use separate directories. `Apply` skips the
   writes before the enable time tick. An open of another index ID fails.
 
