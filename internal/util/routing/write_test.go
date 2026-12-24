@@ -69,4 +69,26 @@ func TestWriteRouteSamplingUsesTheRarestRequestedOwner(t *testing.T) {
 	if err != nil || len(indexes) != 2 || indexes[0] != 0 {
 		t.Fatal(indexes, err)
 	}
+	if route.TargetCount(nil) != 3 || legacy.TargetCount([]string{"a", "b"}) != 2 {
+		t.Fatal("target count")
+	}
+	if route.TargetForOffset(1, 0) != 0 || route.TargetForOffset(0, 0) != 1 || route.TargetForOffset(2, 0) != 2 || legacy.TargetForOffset(3, 2) != 1 {
+		t.Fatal("target for offset")
+	}
+	// Target 0 ("u") owns 2/4 residues -> ceil(3*4/2)=6; Target 1 ("a") owns 1/4 -> ceil(1*4/1)=4.
+	if got := route.TopUpAllocationCount([]int{3, 0, 0}); got != 6 {
+		t.Fatalf("expected weighted top-up 6, got %d", got)
+	}
+	if got := route.TopUpAllocationCount([]int{0, 1, 0}); got != 4 {
+		t.Fatalf("expected weighted top-up 4, got %d", got)
+	}
+	if got := route.TopUpAllocationCount([]int{0, 0, 0}); got != 0 {
+		t.Fatalf("expected 0 when no shortage, got %d", got)
+	}
+	if got := legacy.TopUpAllocationCount([]int{2, 0, 1}); got != 9 {
+		t.Fatalf("expected legacy top-up 9, got %d", got)
+	}
+	if got := legacy.TopUpAllocationCount([]int{0, 0}); got != 0 {
+		t.Fatalf("expected legacy 0 when no shortage, got %d", got)
+	}
 }

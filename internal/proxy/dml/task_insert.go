@@ -51,8 +51,10 @@ type InsertTask struct {
 	meterWriteUsage bool
 	writeBytes      int64
 
-	idempotencyEnabled bool
-	idempotencyKey     string
+	idempotencyEnabled   bool
+	idempotencyKey       string
+	excludeAutoIDPrimary bool
+	primaryFieldSchema   *schemapb.FieldSchema
 }
 
 // NewInsertTask constructs an insert task. It takes the host node and the
@@ -256,6 +258,8 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 	}
 	excludeAutoIDPrimary := primaryFieldSchema.GetAutoID() &&
 		!typeutil.IsPrimaryFieldDataExist(it.insertMsg.GetFieldsData(), primaryFieldSchema)
+	it.primaryFieldSchema = primaryFieldSchema
+	it.excludeAutoIDPrimary = excludeAutoIDPrimary
 	if err := it.prepareIdempotencyKey(colInfo.Properties); err != nil {
 		return err
 	}
