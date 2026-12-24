@@ -143,3 +143,13 @@ func (next *RowRanges) Append(start, end int64) error {
 	*next = RowRanges(end)
 	return nil
 }
+
+// FLAT completes without an artifact even at or above the training threshold.
+// Match the collection schema and DescribeIndex independently of the manifest.
+func CheckFlatSummary(flat *datapb.SegmentIndexSummary, field, index, rows int64) error {
+	if flat == nil || flat.GetFieldId() != field || flat.GetIndexId() != index || flat.GetBuildId() <= 0 ||
+		flat.GetIndexType() != "FLAT" || flat.GetHasArtifact() || flat.GetNumRows() != rows {
+		return merr.WrapErrServiceInternalMsg("expected metadata-only FLAT field=%d index=%d rows=%d, got %v", field, index, rows, flat)
+	}
+	return nil
+}

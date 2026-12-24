@@ -59,6 +59,7 @@ type readCase struct {
 	lexical           bool
 	growingID         int64
 	pkField           int64
+	flatField, flatID int64
 	omitTen, restored bool
 	pk                schemapb.DataType
 	rows              int

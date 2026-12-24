@@ -111,8 +111,9 @@ summary. Check the serialized size against actual file sizes. When a user
 index is present these checks apply to both indexes. The previously published
 peer must retain its build ID, version, file paths and SHA-256 digests across
 publication. Retain all stats metadata, paths and object digests, permitting
-only the selected addition. For tiny segments, wait for the metadata-only FLAT summary before
-releasing the lookup. Compare the complete summary inventory, including
+only the selected addition. For unsorted manifest-backed reads with a FLAT index,
+wait for its metadata-only summary regardless of row count and check it against
+the schema field ID, public index ID and physical row count. Compare the complete summary inventory, including
 peers with no physical files, across publication and reload.
 
 ## Upsert and delete during publication

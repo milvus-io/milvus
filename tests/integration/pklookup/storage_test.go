@@ -121,6 +121,9 @@ func (s *dispatchSuite) verifyManifest(ctx context.Context, seg *datapb.SegmentI
 
 func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg *datapb.SegmentInfo, ids []int64, hit *pklookupfixture.Receipt, userIDs ...int64) physicalData {
 	s.Require().False(seg.GetIsSorted())
+	if r.flatID != 0 {
+		s.Require().NoError(observation.CheckFlatSummary(summary(seg, r.flatID), r.flatField, r.flatID, int64(len(ids))))
+	}
 	var expected []int64
 	for _, id := range append([]int64{-pk}, userIDs...) {
 		if id != 0 && (hit == nil || hit.IndexID != id) {

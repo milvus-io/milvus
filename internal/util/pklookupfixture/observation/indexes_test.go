@@ -194,3 +194,24 @@ func TestPublicationPreservesMetadataOnlyPeer(t *testing.T) {
 	seg.IndexSummaries = []*datapb.SegmentIndexSummary{pk}
 	require.Error(t, CheckSummaryPublication(before, CaptureSummaries(seg), -100))
 }
+
+func TestFlatSummaryAcrossBuildThreshold(t *testing.T) {
+	for _, rows := range []int64{1, 3, 1023, 1024, 1025, 4096} {
+		const field, index = 101, 43
+		flat := &datapb.SegmentIndexSummary{FieldId: field, IndexId: index, IndexType: "FLAT", BuildId: 7, NumRows: &rows}
+		check := func() error { return CheckFlatSummary(flat, field, index, rows) }
+		require.NoError(t, check())
+		require.Error(t, CheckFlatSummary(nil, field, index, rows))
+		require.Error(t, CheckFlatSummary(flat, 999, index, rows))
+		require.Error(t, CheckFlatSummary(flat, field, index+1, rows))
+		require.Error(t, CheckFlatSummary(flat, field, index, rows+1))
+		flat.HasArtifact = true
+		require.Error(t, check())
+		flat.HasArtifact = false
+		flat.IndexType = "HNSW"
+		require.Error(t, check())
+		flat.IndexType = "FLAT"
+		flat.BuildId = 0
+		require.Error(t, check())
+	}
+}

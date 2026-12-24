@@ -208,7 +208,11 @@ func (s *dispatchSuite) mutate(ctx context.Context, name string, r *readCase) ma
 	return times
 }
 
-func (s *dispatchSuite) waitLookup(ctx context.Context, name string, pk, exclude int64) *datapb.SegmentInfo {
+func (r *readCase) flatReady(seg *datapb.SegmentInfo) bool {
+	return r.flatID == 0 || summary(seg, r.flatID) != nil
+}
+
+func (s *dispatchSuite) waitLookup(ctx context.Context, name string, r *readCase, exclude int64) *datapb.SegmentInfo {
 	var match *datapb.SegmentInfo
 	s.Require().Eventually(func() bool {
 		if ctx.Err() != nil {
@@ -219,7 +223,7 @@ func (s *dispatchSuite) waitLookup(ctx context.Context, name string, pk, exclude
 			return false
 		}
 		for _, seg := range segs {
-			if seg.GetID() != exclude && seg.GetLevel() == datapb.SegmentLevel_L1 && summary(seg, -pk).GetHasArtifact() {
+			if seg.GetID() != exclude && seg.GetLevel() == datapb.SegmentLevel_L1 && summary(seg, -r.pkField).GetHasArtifact() && r.flatReady(seg) {
 				match = seg
 				return true
 			}
@@ -238,7 +242,7 @@ func (s *dispatchSuite) exerciseMutation(ctx, heldCtx context.Context, name stri
 	// The old segment alone can still be reported while the second flush is
 	// changing the shard view. Wait for both IDs in one coordinator response.
 	// The new lookup must publish independently of the held build.
-	next := s.waitLookup(heldCtx, name, pk, id)
+	next := s.waitLookup(heldCtx, name, r, id)
 	s.Require().Contains(live, next.GetID())
 	replacementBefore := s.verifyL1(heldCtx, r, pk, next, []int64{10}, nil)
 	if target != nil {
@@ -404,7 +408,7 @@ func (s *dispatchSuite) verifyReassignedChannel(ctx context.Context, name string
 	var published *datapb.SegmentInfo
 	s.Require().Eventually(func() bool {
 		published = s.segment(name, seg.GetID())
-		return summary(published, -r.pkField).GetHasArtifact()
+		return summary(published, -r.pkField).GetHasArtifact() && r.flatReady(published)
 	}, remaining(ctx, time.Minute), 200*time.Millisecond, "missing lookup after SN restart for %d", seg.GetID())
 	s.verifyL1(ctx, r, r.pkField, published, []int64{20}, nil)
 	s.verifyRead(ctx, name, r, old, "ReplaySealed", "system_reader", next, published)

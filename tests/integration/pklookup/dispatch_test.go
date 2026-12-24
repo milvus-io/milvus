@@ -161,16 +161,31 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	desc, err := c.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: name})
 	s.Require().NoError(merr.CheckRPCCall(desc, err))
-	var pk int64
+	var pk, vectorField int64
 	for _, field := range desc.GetSchema().GetFields() {
 		if field.GetIsPrimaryKey() {
 			pk = field.GetFieldID()
+		}
+		if field.GetName() == integration.FloatVecField {
+			vectorField = field.GetFieldID()
 		}
 	}
 	s.Require().Positive(pk)
 	if tc.read != nil {
 		tc.read.pkField = pk
 		s.setupRead(ctx, name)
+		// Use the write mode at dispatch, even if the coordinator later restarts
+		// in the other mode. Catalog-only builds do not publish a summary.
+		if s.config[writeModeKey] == "true" {
+			indexes, err := c.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: name, IndexName: "vec_flat"})
+			s.Require().NoError(merr.CheckRPCCall(indexes, err))
+			s.Require().Len(indexes.GetIndexDescriptions(), 1)
+			flat := indexes.GetIndexDescriptions()[0]
+			s.Require().Equal(integration.FloatVecField, flat.GetFieldName())
+			s.Require().Positive(vectorField)
+			s.Require().Positive(flat.GetIndexID())
+			tc.read.flatField, tc.read.flatID = vectorField, flat.GetIndexID()
+		}
 	}
 	var userID int64
 	if withUser {
@@ -267,7 +282,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	}
 	ids := reader.orderedIDs()
 	if tc.baseline {
-		original := s.waitLookup(ctx, name, pk, 0)
+		original := s.waitLookup(ctx, name, reader, 0)
 		s.verifyRead(ctx, name, tc.read, original, "Baseline", "system_reader")
 		if tc.mutation {
 			s.exerciseMutation(ctx, ctx, name, pk, tc.read, original, nil, nil)
@@ -309,16 +324,6 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 
 	// Observe actual persisted summaries rather than user-facing DescribeIndex.
 	// Keep the peer's BuildID to ensure releasing the target preserves it.
-	// The tiny FLAT peer is completed without files. Wait for its durable
-	// summary before taking the pre-publication inventory.
-	var flatID int64
-	if tc.read != nil && rows < 1024 && s.config[writeModeKey] == "true" {
-		indexes, err := c.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{CollectionName: name, IndexName: "vec_flat"})
-		s.Require().NoError(merr.CheckRPCCall(indexes, err))
-		s.Require().Len(indexes.GetIndexDescriptions(), 1)
-		flatID = indexes.GetIndexDescriptions()[0].GetIndexID()
-		s.Require().Positive(flatID)
-	}
 	var peerBuild int64
 	s.Require().Eventually(func() bool {
 		segment := s.segment(name, hit.SegmentID)
@@ -326,7 +331,7 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 			return false
 		}
 		peer := summary(segment, other)
-		if (withUser && !peer.GetHasArtifact()) || (flatID != 0 && summary(segment, flatID) == nil) {
+		if (withUser && !peer.GetHasArtifact()) || !reader.flatReady(segment) {
 			return false
 		}
 		peerBuild = peer.GetBuildId()
@@ -340,13 +345,6 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	s.Require().EqualValues(rows, before.GetNumOfRows())
 	s.Require().Equal(datapb.SegmentLevel_L1, before.GetLevel())
 	s.Require().Nil(summary(before, selected))
-	if flatID != 0 {
-		flat := summary(before, flatID)
-		s.Require().Positive(flat.GetBuildId())
-		s.Require().Equal("FLAT", flat.GetIndexType())
-		s.Require().False(flat.GetHasArtifact())
-		s.Require().EqualValues(rows, flat.GetNumRows())
-	}
 	if withUser {
 		s.Require().Positive(peerBuild)
 		s.Require().NotEqual(hit.BuildID, peerBuild)
