@@ -14,6 +14,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -35,6 +39,31 @@ class ThreadPoolTest : public testing::Test {
         SetThreadPoolMaxThreadsSize(16);
     }
 };
+
+#ifdef __linux__
+TEST_F(ThreadPoolTest, NiceAppliesToInitialAndAdditionalWorkers) {
+    const int caller = getpriority(PRIO_PROCESS, 0);
+    const int target = std::max(10, caller);
+    ThreadPool pool(0.25, "nice_test", target);
+    std::promise<int> started;
+    std::promise<void> release;
+    auto wait = release.get_future();
+    auto first = pool.Submit([&]() {
+        started.set_value(getpriority(PRIO_PROCESS, 0));
+        wait.wait();
+    });
+    EXPECT_EQ(started.get_future().get(), target);
+
+    pool.Resize(2);
+    auto second = pool.Submit([]() { return getpriority(PRIO_PROCESS, 0); });
+    auto status = second.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    first.get();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(second.get(), target);
+    EXPECT_EQ(getpriority(PRIO_PROCESS, 0), caller);
+}
+#endif
 
 TEST_F(ThreadPoolTest, ResizeWithinBounds) {
     ThreadPool pool(1.0, "test_pool");

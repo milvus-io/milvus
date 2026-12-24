@@ -487,6 +487,7 @@ queryCoord:
   autoBalanceInterval: 3000 # the interval for triggerauto balance
   checkIndexInterval: 10000
   channelTaskTimeout: 120000 # 2 minutes
+  defaultLoadPriority: HIGH # Default priority for LoadCollection requests that omit priority. Options are HIGH (default) and LOW.
   segmentTaskTimeout: 300000 # 5 minutes
   distPullInterval: 500
   dispatchInterval: 500

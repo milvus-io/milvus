@@ -24,6 +24,7 @@
 #include "common/Types.h"
 #include "simdjson/padded_string.h"
 #include "storage/FileWriter.h"
+#include "storage/MmapManager.h"
 
 namespace milvus {
 
@@ -761,6 +762,15 @@ make_chunk(const FieldMeta& field_meta,
     }
 }
 
+// Both single-field and grouped mmap writes use the process-wide startup
+// configuration. In-memory chunks and index downloads bypass this path.
+static MmapChunkWritebackMode
+GetMmapChunkWritebackMode() {
+    return storage::MmapManager::GetInstance().IsWritebackEnabled()
+               ? MmapChunkWritebackMode::FdatasyncOnFinish
+               : MmapChunkWritebackMode::Disabled;
+}
+
 ChunkBuffer
 create_chunk_buffer(const FieldMeta& field_meta,
                     const arrow::ArrayVector& array_vec,
@@ -772,12 +782,18 @@ create_chunk_buffer(const FieldMeta& field_meta,
     size_t aligned_size = (size + ChunkTarget::ALIGNED_SIZE - 1) &
                           ~(ChunkTarget::ALIGNED_SIZE - 1);
     std::shared_ptr<ChunkTarget> target;
+    std::shared_ptr<MmapChunkTarget> mmap_target;
     if (file_path.empty()) {
         target = std::make_shared<MemChunkTarget>(aligned_size, mmap_populate);
     } else {
         auto io_prio = storage::io::GetPriorityFromLoadPriority(load_priority);
-        target = std::make_shared<MmapChunkTarget>(
-            file_path, mmap_populate, aligned_size, io_prio);
+        mmap_target =
+            std::make_shared<MmapChunkTarget>(file_path,
+                                              mmap_populate,
+                                              aligned_size,
+                                              io_prio,
+                                              GetMmapChunkWritebackMode());
+        target = mmap_target;
     }
     cw->write_to_target(array_vec, target);
     auto data = target->release();
@@ -785,6 +801,7 @@ create_chunk_buffer(const FieldMeta& field_meta,
     if (!file_path.empty()) {
         chunk_mmap_guard =
             std::make_shared<ChunkMmapGuard>(data, size, file_path);
+        mmap_target->TransferOwnership();
     } else {
         chunk_mmap_guard = std::make_shared<ChunkMmapGuard>(data, size, "");
     }
@@ -856,15 +873,18 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
         }
     }
     std::shared_ptr<ChunkTarget> target;
+    std::shared_ptr<MmapChunkTarget> mmap_target;
     if (file_path.empty()) {
         target =
             std::make_shared<MemChunkTarget>(total_aligned_size, mmap_populate);
     } else {
-        target = std::make_shared<MmapChunkTarget>(
+        mmap_target = std::make_shared<MmapChunkTarget>(
             file_path,
             mmap_populate,
             total_aligned_size,
-            storage::io::GetPriorityFromLoadPriority(load_priority));
+            storage::io::GetPriorityFromLoadPriority(load_priority),
+            GetMmapChunkWritebackMode());
+        target = mmap_target;
     }
     for (size_t i = 0; i < field_ids.size(); i++) {
         auto start_off = target->tell();
@@ -898,6 +918,7 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
     if (!file_path.empty()) {
         chunk_mmap_guard = std::make_shared<ChunkMmapGuard>(
             data, total_aligned_size, file_path);
+        mmap_target->TransferOwnership();
     } else {
         chunk_mmap_guard =
             std::make_shared<ChunkMmapGuard>(data, total_aligned_size, "");

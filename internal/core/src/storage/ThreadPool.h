@@ -72,8 +72,10 @@ SetThreadPoolMaxThreadsSize(const int size);
 
 class ThreadPool {
  public:
-    explicit ThreadPool(const float thread_core_coefficient, std::string name)
-        : shutdown_(false), name_(std::move(name)) {
+    explicit ThreadPool(const float thread_core_coefficient,
+                        std::string name,
+                        int nice_value = -1)
+        : shutdown_(false), name_(std::move(name)), nice_value_(nice_value) {
         idle_threads_size_ = 0;
         current_threads_size_ = 0;
         min_threads_size_ = 1;
@@ -245,6 +247,8 @@ class ThreadPool {
     prometheus::Counter* metric_completed_{nullptr};
 
  private:
+    const int nice_value_;
+
     friend class ThreadPoolTest_WorkerSpawnFailureDoesNotFailQueuedTask_Test;
 
     // Deterministic test seam for worker-spawn failure coverage.

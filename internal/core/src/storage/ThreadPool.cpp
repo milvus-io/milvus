@@ -16,6 +16,11 @@
 
 #include "ThreadPool.h"
 
+#ifdef __linux__
+#include <sys/resource.h>
+#include <cerrno>
+#endif
+
 #include <algorithm>
 
 #include "log/Log.h"
@@ -113,6 +118,16 @@ void
 ThreadPool::Worker() {
     std::function<void()> func;
     bool dequeue;
+#ifdef __linux__
+    // Linux applies PRIO_PROCESS with id 0 to the calling thread only.
+    if (nice_value_ >= 0 && setpriority(PRIO_PROCESS, 0, nice_value_) != 0) {
+        const int error = errno;
+        LOG_WARN("Failed to set nice {} for {} worker, errno {}",
+                 nice_value_,
+                 name_,
+                 error);
+    }
+#endif
     SetThreadName(name_);
     while (!shutdown_) {
         std::unique_lock<std::mutex> lock(mutex_);

@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
@@ -36,6 +37,8 @@
 #include "pb/common.pb.h"
 
 namespace milvus::storage {
+
+class FileWriterTestAccessor;
 
 namespace io {
 enum class Priority { HIGH = 0, MIDDLE = 1, LOW = 2, NR_PRIORITY = 3 };
@@ -232,6 +235,9 @@ class FileWriter {
     ~FileWriter();
 
     void
+    SetFdatasyncOnFinish();
+
+    void
     Write(const void* data, size_t size);
 
     size_t
@@ -251,8 +257,13 @@ class FileWriter {
     GetBufferSize();
 
  private:
+    friend class FileWriterTestAccessor;
+
     void
     WriteInternal(const void* data, size_t nbyte);
+
+    void
+    SyncFileData();
 
     void
     FlushWithDirectIO();
@@ -285,6 +296,9 @@ class FileWriter {
     // set when a write or truncate failed: the file's contents are no longer
     // what the caller wrote, so Finish() must not report success
     bool write_failed_{false};
+    bool fdatasync_on_finish_{false};
+    // Used by FileWriterTestAccessor to block the sync point deterministically.
+    std::function<void()> sync_file_data_hook_for_test_;
 
     // for global configuration
     static WriteMode

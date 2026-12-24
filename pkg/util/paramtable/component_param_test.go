@@ -30,6 +30,27 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/util/hardware"
 )
 
+func TestStoragePoolNice(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	cfg := &params.CommonCfg
+	for key, item := range map[string]*ParamItem{
+		"highPriorityNice":   &cfg.HighPriorityNice,
+		"middlePriorityNice": &cfg.MiddlePriorityNice,
+		"lowPriorityNice":    &cfg.LowPriorityNice,
+	} {
+		require.Equal(t, "common.threadCoreCoefficient."+key, item.Key)
+		require.False(t, item.Export)
+		require.Equal(t, 10, item.GetAsInt())
+		for value, want := range map[string]int{"0": 0, "19": 19, "7": 7, "-1": 10, "20": 10, "bad": 10} {
+			require.NoError(t, params.Save(item.Key, value))
+			require.Equal(t, want, item.GetAsInt(), "%s=%s", key, value)
+		}
+	}
+}
+
 func TestRequeryPoolSettings(t *testing.T) {
 	params := &ComponentParam{}
 	base := NewBaseTable(SkipRemote(true))
@@ -160,6 +181,20 @@ func TestComponentParam(t *testing.T) {
 
 	t.Run("query node zero copy config key", func(t *testing.T) {
 		assert.Equal(t, "queryNode.search.enableResultZeroCopy", params.QueryNodeCfg.EnableResultZeroCopy.Key)
+	})
+
+	t.Run("query node mmap writeback config", func(t *testing.T) {
+		item := &params.QueryNodeCfg.MmapWriteback
+		t.Cleanup(func() {
+			params.Reset(item.Key)
+		})
+
+		assert.Equal(t, "queryNode.mmap.writeback", item.Key)
+		assert.False(t, item.Export)
+		assert.False(t, item.GetAsBool())
+
+		params.Save(item.Key, "true")
+		assert.True(t, item.GetAsBool())
 	})
 
 	t.Run("test commonConfig", func(t *testing.T) {

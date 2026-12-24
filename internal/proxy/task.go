@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -2355,12 +2356,14 @@ func (t *loadCollectionTask) PreExecute(ctx context.Context) error {
 }
 
 func (t *loadCollectionTask) GetLoadPriority() commonpb.LoadPriority {
-	loadPriority := commonpb.LoadPriority_HIGH
-	loadPriorityStr, ok := t.LoadParams[LoadPriorityName]
-	if ok && loadPriorityStr == "low" {
-		loadPriority = commonpb.LoadPriority_LOW
+	priority := t.LoadParams[LoadPriorityName]
+	if priority == "" {
+		priority = strings.ToLower(strings.TrimSpace(paramtable.Get().QueryCoordCfg.DefaultLoadPriority.GetValue()))
 	}
-	return loadPriority
+	if priority == "low" {
+		return commonpb.LoadPriority_LOW
+	}
+	return commonpb.LoadPriority_HIGH
 }
 
 func (t *loadCollectionTask) Execute(ctx context.Context) (err error) {
