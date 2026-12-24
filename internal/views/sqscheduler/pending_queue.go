@@ -110,35 +110,37 @@ func firstLane(heap typeutil.IndexedHeap[*handleLane]) *handleLane {
 	return heap.Peek()
 }
 
-// A later narrow handle can pass only a started wide head of this resource.
-func peekResource(narrow, wide *handleLane, allowYield bool) *handleLane {
-	if narrow == nil {
-		return wide
+// Keep the first lane on ties so a handle's CPU work precedes its GPU work.
+func olderLane(a, b *handleLane) *handleLane {
+	if a == nil || (b != nil && b.owner.rank < a.owner.rank) {
+		return b
 	}
-	if wide == nil || narrow.owner.rank < wide.owner.rank || (allowYield && wide.owner.started) {
-		return narrow
-	}
-	return wide
+	return a
 }
 
-// Compare the two resource candidates by submission rank. CPU wins a tie.
-func olderTask(cpu, gpu *handleLane) *stageTask {
-	if gpu != nil && (cpu == nil || gpu.owner.rank < cpu.owner.rank) {
-		return gpu.head()
+func peekResource(oldest, narrow *handleLane, allowYield bool) *stageTask {
+	if oldest == nil {
+		return nil
 	}
-	if cpu != nil {
-		return cpu.head()
+	if allowYield && narrow != nil && !oldest.owner.narrow && oldest.owner.started {
+		return narrow.head()
 	}
-	return nil
+	return oldest.head()
 }
 
 func (q *handlePendingQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask {
-	cpu := peekResource(firstLane(q.narrowCPU), firstLane(q.wideCPU), allowCPUNarrowYield)
-	var gpu *handleLane
+	// Choose the resource by its oldest rank before a yield can replace the
+	// wide head with a younger narrow handle and lower its priority.
+	narrowCPU := firstLane(q.narrowCPU)
+	cpu := olderLane(narrowCPU, firstLane(q.wideCPU))
 	if gpuAvailable {
-		gpu = peekResource(firstLane(q.narrowGPU), firstLane(q.wideGPU), allowGPUNarrowYield)
+		narrowGPU := firstLane(q.narrowGPU)
+		gpu := olderLane(narrowGPU, firstLane(q.wideGPU))
+		if gpu != nil && olderLane(cpu, gpu) == gpu {
+			return peekResource(gpu, narrowGPU, allowGPUNarrowYield)
+		}
 	}
-	return olderTask(cpu, gpu)
+	return peekResource(cpu, narrowCPU, allowCPUNarrowYield)
 }
 
 func (q *handlePendingQueue) passedStartedWide(gpu bool, rank uint64) bool {

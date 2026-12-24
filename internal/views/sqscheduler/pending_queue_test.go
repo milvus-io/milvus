@@ -63,25 +63,21 @@ func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 		}
 	}
 
-	// Scan in FIFO order per resource, then apply its yield exception.
-	candidate := func(gpu, allowYield bool) (int, bool) {
-		best, narrow := -1, -1
+	// Find the oldest eligible task across the entire flat queue, then look
+	// for a narrow request on that task's resource only.
+	oldest := func(gpuAvailable bool) int {
+		best := -1
 		for i, task := range flat {
 			r := task.request
-			if r.gpu != gpu {
+			if r.gpu && !gpuAvailable {
 				continue
 			}
-			if best == -1 || r.owner.rank < flat[best].request.owner.rank {
+			if best == -1 || r.owner.rank < flat[best].request.owner.rank ||
+				(r.owner == flat[best].request.owner && !r.gpu && flat[best].request.gpu) {
 				best = i
 			}
-			if r.owner.narrow && (narrow == -1 || r.owner.rank < flat[narrow].request.owner.rank) {
-				narrow = i
-			}
 		}
-		if allowYield && narrow >= 0 && best != narrow && flat[best].request.owner.started {
-			return narrow, true
-		}
-		return best, false
+		return best
 	}
 	for step := 0; len(flat) > 0; step++ {
 		if len(flat) > 1 && step%4 == 0 {
@@ -91,18 +87,23 @@ func TestSQSchedulerGroupedQueueMatchesIndividualTasks(t *testing.T) {
 		}
 		gpuAvailable := step%3 == 0
 		allowCPU, allowGPU := step%2 == 0, step%5 < 2
-		best, yielded := candidate(false, allowCPU)
-		if gpuAvailable {
-			gpu, passed := candidate(true, allowGPU)
-			if gpu >= 0 && (best == -1 || flat[gpu].request.owner.rank < flat[best].request.owner.rank) {
-				best, yielded = gpu, passed
-			}
-		}
 		require.Equal(t, len(flat), q.len())
 		task := q.peek(gpuAvailable, allowCPU, allowGPU)
+		best := oldest(gpuAvailable)
 		if best == -1 {
 			require.Nil(t, task)
 			continue
+		}
+		head := flat[best].request
+		allowYield := (!head.gpu && allowCPU) || (head.gpu && allowGPU)
+		yielded := false
+		if allowYield && !head.owner.narrow && head.owner.started {
+			for i, entry := range flat {
+				r := entry.request
+				if r.gpu == head.gpu && r.owner.narrow && (!yielded || r.owner.rank < flat[best].request.owner.rank) {
+					best, yielded = i, true
+				}
+			}
 		}
 		require.Same(t, flat[best], task, "dispatch at step %d", step)
 		if r := task.request; r.owner.narrow {

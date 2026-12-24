@@ -212,6 +212,45 @@ func TestSQDispatchWideFIFO(t *testing.T) {
 	}
 }
 
+func TestSQDispatchResourcePriorityBeforeYield(t *testing.T) {
+	setExecutionSlots(t, "1")
+	for _, tc := range []struct {
+		name string
+		gpu  bool
+	}{
+		{"oldest GPU", true},
+		{"oldest CPU", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSQScheduler(760, metrics.QueryNodeSQScheduler)
+			t.Cleanup(s.Close)
+			d := newDispatchSteps(t)
+			submit := func(label string, width int, gpu bool) *SQHandle {
+				h := newPollHandle(t, s)
+				r := d.stage(h, label, width)
+				r.gpu = gpu
+				require.NoError(t, h.submit([]*stageRequest{r}))
+				return h
+			}
+			wide := submit("wide", 2, tc.gpu)
+			require.Equal(t, "wide", receive(t, d.started))
+			other := submit("other", 2, !tc.gpu)
+			narrow := submit("narrow", 1, tc.gpu)
+
+			// The oldest resource keeps the slot even when it yields to rank 3.
+			d.next(t, "narrow")
+			d.next(t, "wide")
+			d.next(t, "other")
+			d.next(t, "other")
+			d.resume <- struct{}{}
+			for _, h := range []*SQHandle{wide, other, narrow} {
+				receive(t, h.run.done)
+				require.NoError(t, h.run.err)
+			}
+		})
+	}
+}
+
 func TestSQDispatchGPUAfterCPUService(t *testing.T) {
 	setExecutionSlots(t, "2")
 	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxGpuReadConcurrency, "1")
@@ -228,7 +267,8 @@ func TestSQDispatchGPUAfterCPUService(t *testing.T) {
 	short.gpu = true
 	require.NoError(t, fresh.submit([]*stageRequest{short}))
 
-	// Spend a CPU yield while the only GPU slot is busy.
+	// Both older GPU handles are ineligible while the only GPU slot is busy.
+	// The CPU head can still yield to a later CPU request.
 	wide, narrow := newPollHandle(t, s), newPollHandle(t, s)
 	entered, gate := make(chan int, 64), make(chan struct{})
 	require.NoError(t, wide.submit([]*stageRequest{blockingRead(wide.ctx, "query", 64, entered, gate)}))
@@ -236,6 +276,12 @@ func TestSQDispatchGPUAfterCPUService(t *testing.T) {
 	require.NoError(t, narrow.submit([]*stageRequest{cpu.stage(narrow, "narrow", 1)}))
 	gate <- struct{}{}
 	require.Equal(t, "narrow", receive(t, cpu.started))
+	s.mu.Lock()
+	available, cpuTurns, gpuTurns := s.slots.gpuAvailable(), s.cpuNarrowTurns, s.gpuNarrowTurns
+	s.mu.Unlock()
+	require.False(t, available)
+	require.Zero(t, cpuTurns)
+	require.Equal(t, narrowYieldTurns, gpuTurns)
 	gpu.next(t, "new")
 	close(gate)
 	cpu.resume <- struct{}{}

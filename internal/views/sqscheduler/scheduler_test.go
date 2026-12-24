@@ -336,8 +336,8 @@ func (q *narrowFirstQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarro
 	if gpuAvailable {
 		gpu = firstLane(q.narrowGPU)
 	}
-	if task := olderTask(firstLane(q.narrowCPU), gpu); task != nil {
-		return task
+	if lane := olderLane(firstLane(q.narrowCPU), gpu); lane != nil {
+		return lane.head()
 	}
 	return q.handlePendingQueue.peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield)
 }
