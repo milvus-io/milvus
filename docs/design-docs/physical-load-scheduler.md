@@ -412,9 +412,11 @@ M but exceeds W. This check does not increment the refusal counter.
 
 A failed snapshot, unavailable capacity or sample taking over 250 ms resets
 the consecutive sample counts. A gap over 375 ms also discards the interval.
+If a container capacity lookup fails, the controller keeps the previous M.
 After more than two seconds without a valid sample, the next limit check
-falls back to M. Changing modes or raising M resets W to M. Lowering M
-clamps W.
+falls back to that M. Changing modes or confirming a larger M resets W to M.
+Lowering M clamps W. Static admission in `observe` and `disabled` retains
+the existing host-memory fallback.
 
 Start with `observe` and compare the [in-flight metrics](#in-flight-bytes)
 with queue wait, load duration and search latency at a fixed request rate.

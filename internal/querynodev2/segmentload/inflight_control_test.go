@@ -18,6 +18,7 @@ package segmentload
 
 import (
 	"context"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,6 +37,8 @@ import (
 func newControlledLoader(t *testing.T, tiered bool, mode string) *Loader {
 	t.Helper()
 	l := newResourceTestLoader(t, tiered)
+	capacity := mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(1000), true).Build()
+	t.Cleanup(func() { capacity.UnPatch() })
 	setInflightRatio(t, "131072") // The test loader reports 1,000 bytes of physical memory, giving a 125 MiB ceiling.
 	cfg := paramtable.Get()
 	key := cfg.QueryNodeCfg.LoadDynamicInflightMode.Key
@@ -263,7 +266,7 @@ func TestInflightSampleRejectsOldAndMissingCapacity(t *testing.T) {
 	p.window.target = 20
 	defer mockey.Mock(loadresource.LoadAdmissionPressure).Return(1.0, time.Second, true).Build().UnPatch()
 	capacity := uint64(100)
-	defer mockey.Mock(hardware.GetMemoryCount).To(func() uint64 { return capacity }).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCountWithStatus).To(func() (uint64, bool) { return capacity, capacity != 0 }).Build().UnPatch()
 	require.EqualValues(t, 20, p.currentLimit(80, 1))
 	require.Zero(t, p.sampleInflight("enforce", 1, 100))
 	require.EqualValues(t, 20, p.window.target)
@@ -283,6 +286,35 @@ func TestInflightSampleRejectsOldAndMissingCapacity(t *testing.T) {
 	p.currentLimit(80, 1)
 	p.window.target = 20
 	require.EqualValues(t, 100, p.currentLimit(100, 1), "a failed resample cannot alter static admission")
+}
+
+func TestInflightFallbackMemoryCannotConfirmGrowth(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("MEM_LIMIT is read on Linux")
+	}
+	paramtable.Init()
+	setInflightRatio(t, "1")
+	cfg := paramtable.Get()
+	key := cfg.QueryNodeCfg.LoadDynamicInflightMode.Key
+	require.NoError(t, cfg.Save(key, "enforce"))
+	t.Cleanup(func() { require.NoError(t, cfg.Reset(key)) })
+	defer mockey.Mock(loadresource.LoadAdmissionPressure).Return(0.0, time.Duration(0), true).Build().UnPatch()
+
+	t.Setenv("MEM_LIMIT", "128Mi")
+	var p segmentLoadPacer
+	p.currentLimit(hardware.GetMemoryCount(), 1)
+	p.window.target = 48 << 20
+	p.window.sampledAt = time.Now()
+	t.Setenv("MEM_LIMIT", "invalid")
+	host := hardware.GetMemoryCount()
+	require.Greater(t, host, p.window.ceiling)
+	require.Zero(t, p.sampleInflight("enforce", 1, p.window.ceiling))
+	require.EqualValues(t, 48<<20, p.currentLimit(host, 1))
+	p.window.sampledAt = time.Now().Add(-inflightStaleAfter - time.Second)
+	require.EqualValues(t, 128<<20, p.currentLimit(host, 1), "fall back to the last confirmed ceiling")
+	require.EqualValues(t, 128<<20, p.currentLimit(host, 1), "a second failed lookup still cannot raise the ceiling")
+	t.Setenv("MEM_LIMIT", "256Mi")
+	require.EqualValues(t, 256<<20, p.currentLimit(hardware.GetMemoryCount(), 1))
 }
 
 func TestInflightWindowIgnoresZeroWeightAndMissedSamples(t *testing.T) {

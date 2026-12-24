@@ -15,6 +15,7 @@ import (
 	"context"
 	"math"
 	"os"
+	"runtime"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -70,7 +71,9 @@ func TestGetMemoryCountWarnings(t *testing.T) {
 			}).Build()
 			t.Cleanup(func() { warnMock.UnPatch() })
 
-			assert.Equal(t, hostMemory, GetMemoryCount())
+			total, confirmed := GetMemoryCountWithStatus()
+			assert.Equal(t, hostMemory, total)
+			assert.Equal(t, tc.err == nil || runtime.GOOS != "linux", confirmed)
 			if tc.err == nil {
 				assert.Empty(t, warnings)
 			} else {
