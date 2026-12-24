@@ -411,6 +411,59 @@ func TestResolveAutoIndexParams(t *testing.T) {
 		assert.Error(t, err)
 	})
 
+	t.Run("autoindex default with_mrl_refine=true distinguishes inherited vs explicit false", func(t *testing.T) {
+		refineDefaultCfg := map[string]string{
+			common.IndexTypeKey:     "HNSW",
+			common.MetricTypeKey:    "L2",
+			common.WithMRLRefineKey: "true",
+		}
+
+		// Omitting with_mrl_refine inherits true into both resolved build and user params.
+		inheritedBuild, inheritedUser, _, err := ResolveAutoIndexParams(map[string]string{
+			common.IndexTypeKey:  common.AutoIndexName,
+			common.MetricTypeKey: "L2",
+			common.MRLDimKey:     "64",
+		}, refineDefaultCfg)
+		assert.NoError(t, err)
+		assert.Equal(t, "64", inheritedBuild[common.MRLDimKey])
+		assert.Equal(t, "true", inheritedBuild[common.WithMRLRefineKey])
+		assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+			{Key: common.MetricTypeKey, Value: "L2"},
+			{Key: common.MRLDimKey, Value: "64"},
+			{Key: common.WithMRLRefineKey, Value: "true"},
+		}, inheritedUser)
+
+		// Explicit with_mrl_refine=false overrides the default and differs from inheritedUser.
+		explicitFalseBuild, explicitFalseUser, _, err := ResolveAutoIndexParams(map[string]string{
+			common.IndexTypeKey:     common.AutoIndexName,
+			common.MetricTypeKey:    "L2",
+			common.MRLDimKey:        "64",
+			common.WithMRLRefineKey: "false",
+		}, refineDefaultCfg)
+		assert.NoError(t, err)
+		assert.Equal(t, "64", explicitFalseBuild[common.MRLDimKey])
+		assert.NotContains(t, explicitFalseBuild, common.WithMRLRefineKey)
+		assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+			{Key: common.MetricTypeKey, Value: "L2"},
+			{Key: common.MRLDimKey, Value: "64"},
+		}, explicitFalseUser)
+
+		// Non-MRL request strips config-only with_mrl_refine default.
+		plainBuild, plainUser, _, err := ResolveAutoIndexParams(map[string]string{
+			common.IndexTypeKey:  common.AutoIndexName,
+			common.MetricTypeKey: "L2",
+		}, refineDefaultCfg)
+		assert.NoError(t, err)
+		assert.NotContains(t, plainBuild, common.MRLDimKey)
+		assert.NotContains(t, plainBuild, common.WithMRLRefineKey)
+		assert.ElementsMatch(t, []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+			{Key: common.MetricTypeKey, Value: "L2"},
+		}, plainUser)
+	})
+
 	t.Run("reject unsupported user param", func(t *testing.T) {
 		_, _, _, err := ResolveAutoIndexParams(map[string]string{"nlist": "1024"}, autoIndexConfig)
 		assert.ErrorContains(t, err, "only metric type can be passed when use AutoIndex")
