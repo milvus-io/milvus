@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,118 @@ func getCipher() (hook.Cipher, error) {
 	return nil, merr.WrapErrServiceInternalMsg("cipher not registered")
 }
 
+// HasCipher reports whether a non-nil cipher plugin is registered.
+func HasCipher() bool {
+	c, err := getCipher()
+	return err == nil && c != nil
+}
+
+// HasCipherHeader reports whether msg carries an encrypted WAL cipher header (_ch).
+func HasCipherHeader(msg BasicMessage) bool {
+	return msg != nil && msg.Properties().Exist(messageCipherHeader)
+}
+
+// HasCipherExpected reports whether msg carries a WAL-boundary cipher marker (_ce).
+func HasCipherExpected(msg BasicMessage) bool {
+	return msg != nil && msg.Properties().Exist(messageCipherExpected)
+}
+
+// CipherExpectedEzID parses the positive encryption zone ID from _ce if present.
+func CipherExpectedEzID(msg BasicMessage) (int64, bool, error) {
+	if msg == nil {
+		return 0, false, nil
+	}
+	raw, ok := msg.Properties().Get(messageCipherExpected)
+	if !ok {
+		return 0, false, nil
+	}
+	ezID, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ezID <= 0 {
+		return 0, true, merr.WrapErrServiceInternalMsg("invalid cipher expected ezID %q", raw)
+	}
+	return ezID, true, nil
+}
+
+// IsKmsKeyInvalidError reports whether err represents a revoked or invalid KMS key.
+func IsKmsKeyInvalidError(err error) bool {
+	return isKmsKeyInvalidError(err)
+}
+
+// PreparedCipher holds a pre-validated KMS encryptor and safe key acquired
+// before shard accounting mutations so WAL-boundary encryption runs purely in memory.
+type PreparedCipher struct {
+	EzID         int64
+	CollectionID int64
+	Encryptor    hook.Encryptor
+	SafeKey      []byte
+}
+
+// PrepareCipher acquires and validates a KMS encryptor for (ezID, collectionID).
+func PrepareCipher(ezID, collectionID int64) (*PreparedCipher, error) {
+	if ezID <= 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid encryption zone id %d", ezID)
+	}
+	c, err := getCipher()
+	if err != nil {
+		return nil, err
+	}
+	encryptor, safeKey, err := c.GetEncryptor(ezID, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedCipher{
+		EzID:         ezID,
+		CollectionID: collectionID,
+		Encryptor:    encryptor,
+		SafeKey:      safeKey,
+	}, nil
+}
+
+// EncryptMutableMessageForWAL encrypts the body of msg using a pre-acquired
+// encryptor and returns a shallow-cloned outbound message carrying _ch without _ce.
+// The original msg remains plaintext and unmodified so WAB can retain plaintext.
+func EncryptMutableMessageForWAL(msg MutableMessage, prepared *PreparedCipher) (MutableMessage, error) {
+	if msg == nil {
+		return nil, merr.WrapErrServiceInternalMsg("nil message for WAL encryption")
+	}
+	if prepared == nil || prepared.Encryptor == nil {
+		return nil, merr.WrapErrServiceInternalMsg("prepared cipher is nil")
+	}
+	if !msg.MessageType().CanEnableCipher() {
+		return nil, merr.WrapErrServiceInternalMsg("message type %s cannot enable cipher", msg.MessageType())
+	}
+	m := messageParts(msg)
+	if err := ValidateMessageFrame(m); err != nil {
+		return nil, err
+	}
+	if m.properties.Exist(messageCipherHeader) {
+		return nil, merr.WrapErrServiceInternalMsg("message already carries cipher header")
+	}
+
+	plaintextLen := len(m.bodyBytes)
+	ciphertext, err := prepared.Encryptor.Encrypt(m.bodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	ch, err := EncodeProto(&messagespb.CipherHeader{
+		EzId:         prepared.EzID,
+		CollectionId: prepared.CollectionID,
+		SafeKey:      prepared.SafeKey,
+		PayloadBytes: int64(plaintextLen),
+	})
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to encode cipher header")
+	}
+
+	outbound := m.cloneParts()
+	outbound.properties.Delete(messageCipherExpected)
+	outbound.properties.Set(messageCipherHeader, ch)
+	outbound.bodyBytes = ciphertext
+	outbound.wirePayload = nil
+	outbound.sharedWire = false
+	return &outbound, nil
+}
+
 // ErrKmsKeyInvalid is the error returned when a KMS key is invalid or revoked.
 // This error is also defined in the milvus-cloud-plugin. It is checked using `errors.Is`
 // to allow for proper error wrapping and reliable error handling.
@@ -71,13 +184,34 @@ func isKmsKeyInvalidError(err error) bool {
 // TryDecryptPayload makes one decryption attempt, leaving retries to the caller.
 // Terminal cipher failures panic as in Payload.
 func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
-	m := messageParts(msg)
-	if err := ValidateMessageFrame(m); err != nil {
+	if err := ValidateMessageFrame(msg); err != nil {
 		return nil, err
+	}
+	var cs *immutableCipherState
+	var m *messageImpl
+	if im, ok := msg.(interface{ immutableMessage() *immutableMessageImpl }); ok {
+		imm := im.immutableMessage()
+		m = &imm.messageImpl
+		cs = imm.cipherState
+	} else {
+		m = messageParts(msg)
 	}
 	header, ok := m.properties[messageCipherHeader]
 	if !ok {
 		return m.bodyBytes, nil
+	}
+	var rawBody []byte
+	if cs != nil {
+		cs.mu.Lock()
+		if cs.decrypted {
+			plain := cs.bodyBytes
+			cs.mu.Unlock()
+			return plain, nil
+		}
+		rawBody = cs.bodyBytes
+		cs.mu.Unlock()
+	} else {
+		rawBody = m.bodyBytes
 	}
 	ch := &messagespb.CipherHeader{}
 	if err := DecodeProto(header, ch); err != nil {
@@ -89,7 +223,7 @@ func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
 		var decryptor hook.Decryptor
 		decryptor, err = c.GetDecryptor(ch.EzId, ch.CollectionId, ch.SafeKey)
 		if err == nil {
-			payload, err = decryptor.Decrypt(m.bodyBytes)
+			payload, err = decryptor.Decrypt(rawBody)
 		}
 	}
 	if err != nil {
@@ -100,6 +234,16 @@ func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
 			return nil, err
 		}
 		panic(fmt.Sprintf("can not decode message payload: %s", err))
+	}
+	if cs != nil {
+		cs.mu.Lock()
+		if !cs.decrypted {
+			cs.bodyBytes = payload
+			cs.wirePayload = nil
+			cs.decrypted = true
+		}
+		payload = cs.bodyBytes
+		cs.mu.Unlock()
 	}
 	return payload, nil
 }
@@ -201,4 +345,187 @@ type CipherConfig struct {
 
 	// Collection ID
 	CollectionID int64
+
+	// DeferToWALBoundary instructs producers to emit _ce instead of encrypting
+	// the body on the client/proxy side.
+	DeferToWALBoundary bool
+}
+
+// immutableCipherState coordinates Lazy-Once decryption on an encrypted
+// immutableMessageImpl without mutating read-only properties or pinning the
+// original ciphertext backing array after decryption succeeds.
+//
+// Concurrent first-time readers share one decryption attempt while isolating
+// individual caller context cancellations (matching bodyCacheManager.get).
+type immutableCipherState struct {
+	mu            sync.Mutex
+	wirePayload   []byte // original wire bytes while encrypted; cleared once decrypted.
+	bodyBytes     []byte // ciphertext while !decrypted; plaintext once decrypted.
+	decrypted     bool
+	loading       *decryptAttempt
+	cipherBodyLen int // immutable ciphertext body length for lock-free wireSize/logging.
+}
+
+type decryptAttempt struct {
+	done     chan struct{}
+	payload  []byte
+	err      error
+	canceled bool
+}
+
+// newImmutableCipherState detaches ciphertext ownership from m into a shared
+// Lazy-Once state when m is a complete encrypted message.
+// Raw chunks keep their original wire bytes untouched for ChunkAssembler.
+func newImmutableCipherState(m *messageImpl) *immutableCipherState {
+	if !m.properties.Exist(messageCipherHeader) || IsChunkedPayload(m) {
+		return nil
+	}
+	// Detach headerBytes from the raw ciphertext wire backing array so GC can
+	// reclaim the ciphertext buffer immediately after Lazy-Once decryption,
+	// including when headerBytes is a zero-length subslice of raw.
+	if m.framed {
+		if len(m.headerBytes) > 0 {
+			hdr := make([]byte, len(m.headerBytes))
+			copy(hdr, m.headerBytes)
+			m.headerBytes = hdr
+		} else {
+			m.headerBytes = nil
+		}
+	}
+	cs := &immutableCipherState{
+		wirePayload:   m.wirePayload,
+		bodyBytes:     m.bodyBytes,
+		cipherBodyLen: len(m.bodyBytes),
+	}
+	m.wirePayload = nil
+	m.bodyBytes = nil
+	return cs
+}
+
+func (cs *immutableCipherState) decryptOnce(
+	ctx context.Context,
+	decodeHeader func() (*messagespb.CipherHeader, error),
+) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cs.mu.Lock()
+		if cs.decrypted {
+			plain := cs.bodyBytes
+			cs.mu.Unlock()
+			return plain, nil
+		}
+		attempt := cs.loading
+		if attempt == nil {
+			ch, err := decodeHeader()
+			if err != nil {
+				cs.mu.Unlock()
+				return nil, err
+			}
+			if ch == nil {
+				plain := cs.bodyBytes
+				cs.mu.Unlock()
+				return plain, nil
+			}
+			ciphertext := cs.bodyBytes
+			attempt = &decryptAttempt{done: make(chan struct{})}
+			cs.loading = attempt
+			cs.mu.Unlock()
+
+			return cs.runDecryptAttempt(ctx, attempt, ch, ciphertext)
+		}
+		cs.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-attempt.done:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if attempt.canceled {
+				// The loader's cancellation must not fail independent waiters.
+				continue
+			}
+			return attempt.payload, attempt.err
+		}
+	}
+}
+
+func (cs *immutableCipherState) runDecryptAttempt(
+	ctx context.Context,
+	attempt *decryptAttempt,
+	ch *messagespb.CipherHeader,
+	ciphertext []byte,
+) ([]byte, error) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		// Unblock waiters if the external cipher plugin panics.
+		cs.mu.Lock()
+		attempt.canceled = true
+		cs.loading = nil
+		close(attempt.done)
+		cs.mu.Unlock()
+	}()
+
+	plaintext, err := decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, ciphertext)
+
+	cs.mu.Lock()
+	if cs.decrypted {
+		// A concurrent TryDecryptPayload already published plaintext.
+		plaintext = cs.bodyBytes
+		err = nil
+	} else if err == nil {
+		cs.bodyBytes = plaintext
+		cs.wirePayload = nil
+		cs.decrypted = true
+	} else {
+		plaintext = nil
+	}
+	attempt.payload, attempt.err = plaintext, err
+	attempt.canceled = err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err())
+	cs.loading = nil
+	close(attempt.done)
+	completed = true
+	cs.mu.Unlock()
+	return plaintext, err
+}
+
+// wireSnapshot returns a mutually consistent (payload, properties) pair without
+// mutating m.properties in place: ciphertext paired with _ch before decryption,
+// or plaintext without _ch after Lazy-Once decryption has replaced the body.
+// Both branches return a caller-owned clone of properties.
+func (cs *immutableCipherState) wireSnapshot(m *messageImpl) ([]byte, map[string]string) {
+	cs.mu.Lock()
+	decrypted := cs.decrypted
+	wire := cs.wirePayload
+	body := cs.bodyBytes
+	cs.mu.Unlock()
+
+	props := m.properties.Clone()
+	if !decrypted {
+		if wire != nil {
+			return wire, props.ToRawMap()
+		}
+		return serializeBodyWithFrame(body, m.headerBytes, m.framed), props.ToRawMap()
+	}
+
+	props.Delete(messageCipherHeader)
+	return serializeBodyWithFrame(body, m.headerBytes, m.framed), props.ToRawMap()
+}
+
+func serializeBodyWithFrame(body, header []byte, framed bool) []byte {
+	if !framed {
+		return body
+	}
+	buf := make([]byte, len(body), len(body)+len(header)+frameTrailerSize)
+	copy(buf, body)
+	return appendHeaderTrailer(buf, header)
 }
