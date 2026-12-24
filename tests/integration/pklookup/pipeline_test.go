@@ -206,6 +206,7 @@ func (s *pipelineSuite) TestStatsCoexistence() {
 			s.verifyRead(ctx, table.name, table.reader, after, "StatsPublished", "system_reader")
 			s.checkStatsQuery(ctx, table)
 			s.verifyStaticReload(ctx, table.name, table.reader, table.pk, after, table.reader.orderedIDs(), published)
+			s.checkStats(ctx, table, s.segment(table.name, after.GetID()), hit, true)
 			s.checkStatsQuery(ctx, table)
 		})
 	}
@@ -249,11 +250,11 @@ func (s *dispatchSuite) checkStats(ctx context.Context, t pipelineTable, seg *da
 		if hit.Field == item.field {
 			s.Require().Equal(hit.Build, item.build)
 		}
-		s.Require().Equal(strconv.FormatInt(item.build, 10), entry.Metadata["build_id"])
-		s.Require().NotEmpty(entry.Paths)
+		var size int64
 		for _, file := range entry.Paths {
-			s.objectSize(ctx, file)
+			size += s.objectSize(ctx, file)
 		}
+		s.Require().NoError(observation.CheckStats(seg, item.prefix, item.field, entry.Metadata, entry.Paths, size))
 	}
 }
 
@@ -650,6 +651,7 @@ func (s *pipelineSuite) TestMixPrerequisites() {
 			s.verifyRead(ctx, table.name, r, after, "MixPublished", "system_reader")
 			s.checkStatsQuery(ctx, table)
 			s.verifyStaticReload(ctx, table.name, r, table.pk, after, r.orderedIDs(), published)
+			s.checkStats(ctx, table, s.segment(table.name, after.GetID()), stats, true)
 			s.checkStatsQuery(ctx, table)
 		})
 	}

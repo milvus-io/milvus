@@ -209,8 +209,16 @@ same-segment comparison.
   After dropping the function, check the rewritten segment for stale references
   to the output and verify reader takeover before reloading.
 - `TestStatsCoexistence` delays text or JSON statistics while the peer job
-  publishes. It checks the stored build IDs, manifest references and objects,
-  then verifies the PK reader and text or JSON predicates before and after reload.
+  publishes. Both this test and the Mix prerequisite cases compare the
+  catalog with the text and JSON manifest entries before and after reload.
+  Check field and build IDs, versions, log and memory sizes, scalar engine
+  version or JSON format and file paths. Compare each object's size to the
+  bytes read and retain its digest. Text log size must match the total bytes.
+  JSON log size includes uncompressed Arrow array sizes for shredded columns,
+  so compare it between catalog and manifest independently. The catalog
+  stores text basenames and JSON paths relative to the field directory.
+  Inline text builds may use version zero. Verify the PK reader and text or
+  JSON predicates as well.
 - `TestMixPublication` exercises explicit compaction with ordinary, staged
   and sorted input cases. The replacement must reference the original inputs.
   Ordinary and staged cases also delete and reinsert a key while the lookup
@@ -246,7 +254,9 @@ The default `auto` tier uses the merge base with `PULL_BASE_SHA` or
 worker, loading or fixture paths select `related`, including worker recovery.
 This also covers post-flush scheduling, the growing offset map, the sealed
 offset map built by `SystemIndexTranslator`, the V3 manifest writer, segment
-index summary, manifest storage API and packed index bindings.
+index summary, manifest storage API and packed index bindings. The QueryView
+physical segment loader and DataCoord's sort and stats readiness helpers
+also select this tier.
 The selector checks both sides of a rename, including moves out of these paths.
 An unavailable base also selects `related`. Other changes select `basic`.
 

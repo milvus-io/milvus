@@ -207,7 +207,7 @@ func (s *dispatchSuite) verifyPhysicalL1(ctx context.Context, r *readCase, pk in
 			s.Require().NotContains(files, file)
 			data, err := s.Cluster.ChunkManager.Read(ctx, file)
 			s.Require().NoError(err, file)
-			s.Require().NotEmpty(data, file)
+			s.Require().EqualValues(s.objectSize(ctx, file), len(data), file)
 			files[file] = sha256.Sum256(data)
 		}
 		refs[key] = statsSnapshot{entry: entry, files: files}

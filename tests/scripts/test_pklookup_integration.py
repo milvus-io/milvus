@@ -37,6 +37,8 @@ runner = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/run_p
         ("internal/core/src/segcore/storagev2translator/SystemIndexTranslator.h", "related"),
         ("internal/core/src/segcore/InsertRecord.h", "related"),
         ("internal/datacoord/server.go", "related"),
+        ("internal/datacoord/meta/helpers.go", "related"),
+        ("internal/querynodev2/qvresource/qv_physical_segment_loader.go", "related"),
         ("internal/datanode/services.go", "related"),
         ("tests/integration/failpoint/fixture.go", "related"),
         ("tests/integration/pklookup/mode_test.go", "related"),
