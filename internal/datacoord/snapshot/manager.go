@@ -391,7 +391,7 @@ type Manager struct {
 
 	// Concurrency control
 	// Serialize snapshot creation within each collection through pin publication.
-	createSnapshotLocks *lock.KeyLock[int64]
+	createSnapshotLocks *ctxKeyLock
 
 	// Remember allocated IDs for legacy pre-upgrade CreateSnapshot WAL messages
 	// (which lack a pre-allocated header snapshot_id) across retries after an
@@ -448,7 +448,7 @@ func NewSnapshotManager(
 		Broker:                    broker,
 		getChannelsByCollectionID: getChannelsFunc,
 		IndexEngineVersionManager: ievm,
-		createSnapshotLocks:       lock.NewKeyLock[int64](),
+		createSnapshotLocks:       newCtxKeyLock(),
 	}
 }
 
@@ -497,7 +497,9 @@ func (sm *Manager) CreateSnapshotIdempotent(
 // committed in the durable catalog, adopting it into memory or releasing its
 // tentative pending protection and MetaKV budget when proven absent.
 func (sm *Manager) ReconcileCommittedSnapshot(ctx context.Context, collectionID, snapshotID int64) (bool, error) {
-	sm.createSnapshotLocks.Lock(collectionID)
+	if err := sm.createSnapshotLocks.LockContext(ctx, collectionID); err != nil {
+		return false, err
+	}
 	defer sm.createSnapshotLocks.Unlock(collectionID)
 	return sm.snapshotMeta.ReconcileCommittedSnapshot(ctx, collectionID, snapshotID)
 }
@@ -517,11 +519,10 @@ func (sm *Manager) createSnapshot(
 	idempotent bool,
 ) (int64, error) {
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
-	sm.createSnapshotLocks.Lock(collectionID)
-	defer sm.createSnapshotLocks.Unlock(collectionID)
-	if err := ctx.Err(); err != nil {
+	if err := sm.createSnapshotLocks.LockContext(ctx, collectionID); err != nil {
 		return 0, err
 	}
+	defer sm.createSnapshotLocks.Unlock(collectionID)
 
 	log := mlog.With(
 		mlog.FieldCollectionID(collectionID),

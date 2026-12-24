@@ -37,10 +37,106 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
-	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+type ctxKeyLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
+// ctxKeyLock provides per-key mutual exclusion with context-cancellable waits
+// and non-blocking TryLock, avoiding indefinite stalls during shutdown or
+// bounded reconciliation deadlines.
+type ctxKeyLock struct {
+	mu      sync.Mutex
+	entries map[int64]*ctxKeyLockEntry
+}
+
+func newCtxKeyLock() *ctxKeyLock {
+	return &ctxKeyLock{
+		entries: make(map[int64]*ctxKeyLockEntry),
+	}
+}
+
+func (l *ctxKeyLock) Lock(key int64) {
+	_ = l.LockContext(context.Background(), key)
+}
+
+func (l *ctxKeyLock) TryLock(key int64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.entries == nil {
+		l.entries = make(map[int64]*ctxKeyLockEntry)
+	}
+	e, ok := l.entries[key]
+	if !ok {
+		l.entries[key] = &ctxKeyLockEntry{ch: make(chan struct{}, 1), refs: 1}
+		return true
+	}
+	select {
+	case <-e.ch:
+		e.refs++
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *ctxKeyLock) LockContext(ctx context.Context, key int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	if l.entries == nil {
+		l.entries = make(map[int64]*ctxKeyLockEntry)
+	}
+	e, ok := l.entries[key]
+	if !ok {
+		l.entries[key] = &ctxKeyLockEntry{ch: make(chan struct{}, 1), refs: 1}
+		l.mu.Unlock()
+		return nil
+	}
+	select {
+	case <-e.ch:
+		e.refs++
+		l.mu.Unlock()
+		return nil
+	default:
+	}
+	e.refs++
+	l.mu.Unlock()
+
+	select {
+	case <-e.ch:
+		return nil
+	case <-ctx.Done():
+		l.mu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(l.entries, key)
+		}
+		l.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (l *ctxKeyLock) Unlock(key int64) {
+	l.mu.Lock()
+	e := l.entries[key]
+	if e == nil {
+		l.mu.Unlock()
+		panic(fmt.Sprintf("ctxKeyLock: unlock of unlocked key %d", key))
+	}
+	e.refs--
+	if e.refs == 0 {
+		delete(l.entries, key)
+	} else {
+		e.ch <- struct{}{}
+	}
+	l.mu.Unlock()
+}
 
 // snapshotPayloadCatalog is the optional MetaKV capability implemented by
 // kv/datacoord.Catalog. Legacy or mock catalogs that do not implement it
@@ -102,7 +198,7 @@ type hybridSnapshotStore struct {
 	pendingOrphans []snapshotKey
 
 	// SnapshotMeta holds this lock across save, adoption, drop and GC for one ID.
-	opLocks *lock.KeyLock[int64]
+	opLocks *ctxKeyLock
 
 	gateMu sync.Mutex
 	gates  map[int64]*materializeGate
@@ -120,7 +216,7 @@ func newHybridSnapshotStore(catalog metastore.GenericCatalog, cm storage.ChunkMa
 		cm:             cm,
 		reader:         reader,
 		writer:         writer,
-		opLocks:        lock.NewKeyLock[int64](),
+		opLocks:        newCtxKeyLock(),
 		gates:          make(map[int64]*materializeGate),
 		charged:        make(map[int64]int64),
 	}
@@ -288,9 +384,9 @@ func (s *hybridSnapshotStore) adoptCommittedFromCatalog(
 	ctx context.Context,
 	collectionID, snapshotID int64,
 	data *snapshotstorage.SnapshotData,
-) (persisted *datapb.SnapshotInfo, exists bool, adopted bool, err error) {
+) (persisted *datapb.SnapshotInfo, exists bool, adopted bool, refsLoaded bool, err error) {
 	if s.payloadCatalog == nil || snapshotID <= 0 {
-		return nil, false, false, nil
+		return nil, false, false, false, nil
 	}
 	reconcileCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -300,34 +396,38 @@ func (s *hybridSnapshotStore) adoptCommittedFromCatalog(
 	}
 	persisted, exists, readErr := s.payloadCatalog.LoadSnapshot(reconcileCtx, collectionID, snapshotID)
 	if readErr != nil {
-		return nil, false, false, readErr
+		return nil, false, false, false, readErr
 	}
 	if !exists || persisted.GetState() != datapb.SnapshotState_SnapshotStateCommitted {
-		return persisted, exists, false, nil
+		return persisted, exists, false, false, nil
 	}
 	if persisted.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV {
 		payload, payloadErr := s.loadPayload(reconcileCtx, persisted)
 		if payloadErr != nil {
-			return persisted, true, false, merr.Wrap(payloadErr, "failed to load reconciled snapshot payload")
+			return persisted, true, false, false, merr.Wrap(payloadErr, "failed to load reconciled snapshot payload")
 		}
 		if idErr := verifySnapshotPayloadIdentity(persisted, payload); idErr != nil {
-			return persisted, true, false, idErr
+			return persisted, true, false, false, idErr
 		}
 		data.SegmentIDs = payload.GetSegmentIds()
 		data.BuildIDs = payload.GetBuildIds()
 		s.setChargedExact(snapshotID, persisted.GetMetakvPayloadBytes())
-	} else {
-		if persisted.GetS3Location() != "" {
-			refData, refErr := s.reader.ReadSnapshot(reconcileCtx, persisted.GetS3Location(), false)
-			if refErr != nil {
-				return persisted, true, false, merr.Wrap(refErr, "failed to load reconciled object snapshot metadata")
-			}
-			data.SegmentIDs = refData.SegmentIDs
-			data.BuildIDs = refData.BuildIDs
-		}
-		s.release(snapshotID)
+		return persisted, true, true, true, nil
 	}
-	return persisted, true, true, nil
+	s.release(snapshotID)
+	if persisted.GetS3Location() != "" {
+		refData, refErr := s.reader.ReadSnapshot(reconcileCtx, persisted.GetS3Location(), false)
+		if refErr != nil {
+			mlog.Warn(reconcileCtx, "committed object snapshot metadata unreadable during reconcile; adopting with unloaded RefIndex",
+				mlog.Int64("collectionID", collectionID),
+				mlog.Int64("snapshotID", snapshotID),
+				mlog.Err(refErr))
+			return persisted, true, true, false, nil
+		}
+		data.SegmentIDs = refData.SegmentIDs
+		data.BuildIDs = refData.BuildIDs
+	}
+	return persisted, true, true, true, nil
 }
 
 // fenceAndReconcileSnapshot resolves an ambiguous snapshotID before the caller
@@ -339,21 +439,21 @@ func (s *hybridSnapshotStore) fenceAndReconcileSnapshot(
 	ctx context.Context,
 	collectionID, snapshotID int64,
 	data *snapshotstorage.SnapshotData,
-) (*datapb.SnapshotInfo, bool, error) {
+) (*datapb.SnapshotInfo, bool, bool, error) {
 	if s.payloadCatalog == nil || snapshotID <= 0 {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	for range 3 {
-		persisted, exists, adopted, err := s.adoptCommittedFromCatalog(ctx, collectionID, snapshotID, data)
+		persisted, exists, adopted, refsLoaded, err := s.adoptCommittedFromCatalog(ctx, collectionID, snapshotID, data)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 		if adopted {
-			return persisted, true, nil
+			return persisted, true, refsLoaded, nil
 		}
 		if exists {
 			if persisted.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
-				return persisted, false, nil
+				return persisted, false, false, nil
 			}
 			if persisted.GetState() == datapb.SnapshotState_SnapshotStatePending {
 				deleting := cloneSnapshotInfo(persisted)
@@ -362,11 +462,11 @@ func (s *hybridSnapshotStore) fenceAndReconcileSnapshot(
 					if errors.Is(casErr, predicates.ErrNotMet) {
 						continue
 					}
-					return nil, false, casErr
+					return nil, false, false, casErr
 				}
-				return deleting, false, nil
+				return deleting, false, false, nil
 			}
-			return nil, false, merr.WrapErrServiceUnavailableMsg(
+			return nil, false, false, merr.WrapErrServiceUnavailableMsg(
 				"unexpected snapshot state %s while fencing ambiguous snapshot %d",
 				persisted.GetState().String(), snapshotID)
 		}
@@ -385,18 +485,18 @@ func (s *hybridSnapshotStore) fenceAndReconcileSnapshot(
 			if errors.Is(casErr, predicates.ErrNotMet) {
 				continue
 			}
-			return nil, false, casErr
+			return nil, false, false, casErr
 		}
-		return tombstone, false, nil
+		return tombstone, false, false, nil
 	}
-	return nil, false, merr.WrapErrServiceUnavailableMsg(
+	return nil, false, false, merr.WrapErrServiceUnavailableMsg(
 		"exceeded fencing attempts for ambiguous snapshot %d", snapshotID)
 }
 
 // Save persists the candidate and replaces its reference IDs when a prior
 // commit won. An ambiguous error requires protection until the next retry.
 // The caller holds opLocks through publication of the committed references.
-func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.SnapshotData) (committed *datapb.SnapshotInfo, ambiguous bool, err error) {
+func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.SnapshotData) (committed *datapb.SnapshotInfo, refsLoaded bool, ambiguous bool, err error) {
 	cfg := &paramtable.Get().DataCoordCfg
 	if s.payloadCatalog != nil && cfg.SnapshotEnableSmallSnapshotOptimize.GetAsBool() {
 		maxBytes := cfg.SnapshotSmallSnapshotMaxBytes.GetAsInt64()
@@ -409,12 +509,12 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 
 		payload, fits, err := s.writer.PrepareSnapshotPayload(ctx, &prepared, maxBytes)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 		if fits {
 			encoded, err := proto.Marshal(payload)
 			if err != nil {
-				return nil, false, merr.Wrap(err, "encode inline snapshot payload")
+				return nil, false, false, merr.Wrap(err, "encode inline snapshot payload")
 			}
 			info := cloneSnapshotInfo(data.SnapshotInfo)
 			info.State = datapb.SnapshotState_SnapshotStateCommitted
@@ -429,10 +529,10 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 			if txnBytes <= maxMetaKVSnapshotTxnBytes && s.reserve(info.GetId(), int64(len(encoded))) {
 				if err := s.payloadCatalog.SaveSnapshotWithPayload(ctx, info, encoded); err != nil {
 					rbCtx, rbCancel := saveReadbackContext(ctx)
-					persisted, exists, adopted, recErr := s.adoptCommittedFromCatalog(rbCtx, info.GetCollectionId(), info.GetId(), data)
+					persisted, exists, adopted, loaded, recErr := s.adoptCommittedFromCatalog(rbCtx, info.GetCollectionId(), info.GetId(), data)
 					rbCancel()
 					if adopted {
-						return persisted, false, nil
+						return persisted, loaded, false, nil
 					}
 					if recErr == nil && exists && persisted.GetState() == datapb.SnapshotState_SnapshotStatePending {
 						// An earlier attempt already persisted an ObjectStorage PENDING
@@ -450,13 +550,13 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 							ambiguous = true
 						}
 						if recErr != nil && exists {
-							return nil, ambiguous, recErr
+							return nil, false, ambiguous, recErr
 						}
-						return nil, ambiguous, merr.Wrap(err, "failed to save small snapshot to MetaKV")
+						return nil, false, ambiguous, merr.Wrap(err, "failed to save small snapshot to MetaKV")
 					}
 				} else {
 					s.setChargedExact(info.GetId(), int64(len(encoded)))
-					return info, false, nil
+					return info, true, false, nil
 				}
 			}
 		}
@@ -482,17 +582,17 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 	}
 	if phase1Err != nil {
 		rbCtx, rbCancel := saveReadbackContext(ctx)
-		persisted, exists, adopted, recErr := s.adoptCommittedFromCatalog(rbCtx, info.GetCollectionId(), info.GetId(), data)
+		persisted, exists, adopted, loaded, recErr := s.adoptCommittedFromCatalog(rbCtx, info.GetCollectionId(), info.GetId(), data)
 		rbCancel()
 		if adopted {
-			return persisted, false, nil
+			return persisted, loaded, false, nil
 		}
 		if recErr != nil && exists {
-			return nil, false, recErr
+			return nil, false, false, recErr
 		}
 		if recErr != nil || !exists || persisted.GetState() != datapb.SnapshotState_SnapshotStatePending {
 			mlog.Error(ctx, "failed to save pending snapshot to catalog", mlog.Err(phase1Err))
-			return nil, false, merr.Wrap(phase1Err, "failed to save pending snapshot to catalog")
+			return nil, false, false, merr.Wrap(phase1Err, "failed to save pending snapshot to catalog")
 		}
 		// Fence a delayed Phase 2 before overwriting deterministic S3 keys.
 		// Only one of the original commit and this refresh can match persisted.
@@ -501,16 +601,16 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 		if err := s.payloadCatalog.SaveSnapshotCAS(ctx, persisted, refreshed); err != nil {
 			if errors.Is(err, predicates.ErrNotMet) {
 				rbCtx2, rbCancel2 := saveReadbackContext(ctx)
-				winner, _, adopted, readErr := s.adoptCommittedFromCatalog(rbCtx2, info.GetCollectionId(), info.GetId(), data)
+				winner, _, adopted, loaded, readErr := s.adoptCommittedFromCatalog(rbCtx2, info.GetCollectionId(), info.GetId(), data)
 				rbCancel2()
 				if readErr != nil {
-					return nil, false, readErr
+					return nil, false, false, readErr
 				}
 				if adopted {
-					return winner, false, nil
+					return winner, loaded, false, nil
 				}
 			}
-			return nil, false, merr.Wrap(err, "failed to refresh pending snapshot")
+			return nil, false, false, merr.Wrap(err, "failed to refresh pending snapshot")
 		}
 		pendingRecord = refreshed
 		data.SnapshotInfo = cloneSnapshotInfo(refreshed)
@@ -520,7 +620,7 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 	metadataFilePath, err := s.writer.Save(ctx, data)
 	if err != nil {
 		mlog.Error(ctx, "failed to save snapshot to S3, pending record left for GC cleanup", mlog.Err(err))
-		return nil, false, merr.Wrap(err, "failed to save snapshot to S3")
+		return nil, false, false, merr.Wrap(err, "failed to save snapshot to S3")
 	}
 	committed = cloneSnapshotInfo(pendingRecord)
 	committed.S3Location = metadataFilePath
@@ -537,19 +637,19 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 	}
 	if phase2Err != nil {
 		rbCtx, rbCancel := saveReadbackContext(ctx)
-		persisted, exists, adopted, recErr := s.adoptCommittedFromCatalog(rbCtx, committed.GetCollectionId(), committed.GetId(), data)
+		persisted, exists, adopted, loaded, recErr := s.adoptCommittedFromCatalog(rbCtx, committed.GetCollectionId(), committed.GetId(), data)
 		rbCancel()
 		if adopted {
-			return persisted, false, nil
+			return persisted, loaded, false, nil
 		}
 		ambiguous = recErr != nil || (exists && persisted.GetState() == datapb.SnapshotState_SnapshotStatePending && !errors.Is(phase2Err, predicates.ErrNotMet))
 		if recErr != nil && exists {
-			return nil, ambiguous, recErr
+			return nil, false, ambiguous, recErr
 		}
 		mlog.Error(ctx, "failed to update snapshot to committed state, pending record left for GC cleanup", mlog.Err(phase2Err))
-		return nil, ambiguous, merr.Wrap(phase2Err, "failed to update snapshot to committed state")
+		return nil, false, ambiguous, merr.Wrap(phase2Err, "failed to update snapshot to committed state")
 	}
-	return committed, false, nil
+	return committed, true, false, nil
 }
 
 func decodeSnapshotPayload(info *datapb.SnapshotInfo, encoded []byte) (*datapb.SnapshotMetaKVPayload, error) {

@@ -70,32 +70,32 @@ type batchCollKey struct {
 
 type BatchSnapshotManager struct {
 	*BatchSnapshotMeta
-	collections             *meta.Meta
-	snapshots               SnapshotManager
-	Checkpoints             PChannelCheckpointReader
-	wake                    chan struct{}
-	ctx                     context.Context
-	cancel                  context.CancelFunc
-	startOnce               sync.Once
-	wg                      sync.WaitGroup
-	pendingMu               sync.Mutex
-	pendingIDs              map[batchCollKey]int64
-	ambiguousIDs            map[batchCollKey]bool
-	persistedPartialAdopted map[batchCollKey]bool
+	collections       *meta.Meta
+	snapshots         SnapshotManager
+	Checkpoints       PChannelCheckpointReader
+	wake              chan struct{}
+	ctx               context.Context
+	cancel            context.CancelFunc
+	startOnce         sync.Once
+	wg                sync.WaitGroup
+	pendingMu         sync.Mutex
+	pendingIDs        map[batchCollKey]int64
+	ambiguousIDs      map[batchCollKey]bool
+	reconciledAdopted map[batchCollKey]bool
 }
 
 func NewBatchSnapshotManager(ctx context.Context, jobs *BatchSnapshotMeta, collections *meta.Meta, snapshots SnapshotManager) *BatchSnapshotManager {
 	ctx, cancel := context.WithCancel(ctx)
 	return &BatchSnapshotManager{
-		BatchSnapshotMeta:       jobs,
-		collections:             collections,
-		snapshots:               snapshots,
-		wake:                    make(chan struct{}, 1),
-		ctx:                     ctx,
-		cancel:                  cancel,
-		pendingIDs:              make(map[batchCollKey]int64),
-		ambiguousIDs:            make(map[batchCollKey]bool),
-		persistedPartialAdopted: make(map[batchCollKey]bool),
+		BatchSnapshotMeta: jobs,
+		collections:       collections,
+		snapshots:         snapshots,
+		wake:              make(chan struct{}, 1),
+		ctx:               ctx,
+		cancel:            cancel,
+		pendingIDs:        make(map[batchCollKey]int64),
+		ambiguousIDs:      make(map[batchCollKey]bool),
+		reconciledAdopted: make(map[batchCollKey]bool),
 	}
 }
 
@@ -132,20 +132,20 @@ func (m *BatchSnapshotManager) setPendingAmbiguous(jobID, collID int64) {
 	m.ambiguousIDs[batchCollKey{jobID: jobID, collID: collID}] = true
 }
 
-func (m *BatchSnapshotManager) markPersistedPartialAdopted(jobID, collID int64) {
+func (m *BatchSnapshotManager) markReconciledAdopted(jobID, collID int64) {
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
-	if m.persistedPartialAdopted == nil {
-		m.persistedPartialAdopted = make(map[batchCollKey]bool)
+	if m.reconciledAdopted == nil {
+		m.reconciledAdopted = make(map[batchCollKey]bool)
 	}
-	m.persistedPartialAdopted[batchCollKey{jobID: jobID, collID: collID}] = true
+	m.reconciledAdopted[batchCollKey{jobID: jobID, collID: collID}] = true
 }
 
-func (m *BatchSnapshotManager) listPersistedPartialAdopted(jobID int64) map[int64]struct{} {
+func (m *BatchSnapshotManager) listReconciledAdopted(jobID int64) map[int64]struct{} {
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
 	out := make(map[int64]struct{})
-	for k := range m.persistedPartialAdopted {
+	for k := range m.reconciledAdopted {
 		if k.jobID == jobID {
 			out[k.collID] = struct{}{}
 		}
@@ -186,9 +186,9 @@ func (m *BatchSnapshotManager) clearJobPendingIDs(jobID int64) {
 			delete(m.ambiguousIDs, k)
 		}
 	}
-	for k := range m.persistedPartialAdopted {
+	for k := range m.reconciledAdopted {
 		if k.jobID == jobID {
-			delete(m.persistedPartialAdopted, k)
+			delete(m.reconciledAdopted, k)
 		}
 	}
 }
@@ -350,27 +350,29 @@ func (m *BatchSnapshotManager) collectionFencesReady(collID int64, fences map[st
 
 // reconcileJobAmbiguousIDs resolves all remaining ambiguous snapshot IDs for
 // jobID before the job can transition to a terminal state and release its name
-// reservation. Confirmed-absent (fenced) IDs are cleared immediately, while
-// adopted collection IDs are returned so the caller only clears them after
-// persisting their SucceededCollections increment.
-func (m *BatchSnapshotManager) reconcileJobAmbiguousIDs(job *datapb.BatchSnapshotJob) ([]int64, error) {
+// reservation. Both confirmed-absent (fenced) and adopted-committed IDs are
+// cleared from ambiguousIDs immediately once durable in SnapshotMeta; adopted
+// collection IDs are recorded in reconciledAdopted (and backed durably by
+// SnapshotMeta under the job's reserved snapshot name) so persisted
+// SucceededCollections is never mutated ahead of CursorCollectionId before the
+// single terminal save.
+func (m *BatchSnapshotManager) reconcileJobAmbiguousIDs(job *datapb.BatchSnapshotJob) error {
 	remaining := m.listJobAmbiguousIDs(job.JobId)
 	if len(remaining) == 0 {
-		return nil, nil
+		return nil
 	}
 	reconciler, ok := m.snapshots.(ambiguousSnapshotReconciler)
 	if !ok {
 		for collID := range remaining {
 			m.clearPendingID(job.JobId, collID)
 		}
-		return nil, nil
+		return nil
 	}
 	// Derive from m.ctx so Close() interrupts reconciliation promptly, while
 	// sharing one total batchAmbiguousReconcileTimeout deadline across all IDs.
 	reconcileCtx, cancel := context.WithTimeout(m.ctx, batchAmbiguousReconcileTimeout)
 	defer cancel()
 
-	var adoptedCollIDs []int64
 	var firstErr error
 	for collID, snapshotID := range remaining {
 		if err := reconcileCtx.Err(); err != nil {
@@ -396,71 +398,42 @@ func (m *BatchSnapshotManager) reconcileJobAmbiguousIDs(job *datapb.BatchSnapsho
 			continue
 		}
 		if adopted {
-			adoptedCollIDs = append(adoptedCollIDs, collID)
-		} else {
-			m.clearPendingID(job.JobId, collID)
+			m.markReconciledAdopted(job.JobId, collID)
 		}
-	}
-	return adoptedCollIDs, firstErr
-}
-
-// checkpointPartialAdoptions persists newly adopted counts when some other
-// ambiguous ID still failed reconciliation, clearing only after the save commits.
-func (m *BatchSnapshotManager) checkpointPartialAdoptions(job *datapb.BatchSnapshotJob, adoptedCollIDs []int64) {
-	if len(adoptedCollIDs) == 0 {
-		return
-	}
-	job.SucceededCollections += int64(len(adoptedCollIDs))
-	if err := m.save(m.ctx, job, false); err != nil {
-		// Revert in-memory counter; IDs remain in ambiguousIDs for the next retry.
-		job.SucceededCollections -= int64(len(adoptedCollIDs))
-		return
-	}
-	for _, collID := range adoptedCollIDs {
-		m.markPersistedPartialAdopted(job.JobId, collID)
 		m.clearPendingID(job.JobId, collID)
 	}
+	return firstErr
 }
 
-// countUncheckpointedCommitted counts snapshots already committed under the
-// job's exclusively reserved snapshot name at or above CursorCollectionId that
-// are not yet accounted for by in-memory outOfOrderDone, adoptedCollIDs, or a
-// prior partial-adoption checkpoint (e.g. out-of-order completions before a
-// restart across the job deadline).
-func (m *BatchSnapshotManager) countUncheckpointedCommitted(
+// countPostCursorSucceeded returns the deduplicated count of succeeded
+// collections at or above job.CursorCollectionId across in-memory
+// outOfOrderDone, reconciled adoptions, and durably committed snapshots under
+// the job's exclusively reserved snapshot name. Persisted SucceededCollections
+// strictly tracks collections below CursorCollectionId until the single
+// terminal save, so restarts after partial reconciliation never double-count.
+func (m *BatchSnapshotManager) countPostCursorSucceeded(
 	job *datapb.BatchSnapshotJob,
-	outOfOrderDone map[int64]batchCollOutcome,
-	adoptedCollIDs []int64,
+	outOfOrderDone map[int64]batchCollResult,
 ) int64 {
-	lister, ok := m.snapshots.(committedSnapshotNameLister)
-	if !ok || job.GetSnapshotName() == "" {
-		return 0
-	}
-	counted := m.listPersistedPartialAdopted(job.JobId)
-	for _, collID := range adoptedCollIDs {
-		counted[collID] = struct{}{}
-	}
-	for collID, outcome := range outOfOrderDone {
-		if outcome == batchOutcomeSucceeded {
-			counted[collID] = struct{}{}
+	succeeded := make(map[int64]struct{})
+	for collID, res := range outOfOrderDone {
+		if collID >= job.CursorCollectionId && res.outcome == batchOutcomeSucceeded {
+			succeeded[collID] = struct{}{}
 		}
 	}
-	var extra int64
-	seen := make(map[int64]struct{})
-	for _, collID := range lister.ListCollectionIDsBySnapshotName(job.GetSnapshotName()) {
-		if collID < job.CursorCollectionId {
-			continue
+	for collID := range m.listReconciledAdopted(job.JobId) {
+		if collID >= job.CursorCollectionId {
+			succeeded[collID] = struct{}{}
 		}
-		if _, dup := seen[collID]; dup {
-			continue
-		}
-		seen[collID] = struct{}{}
-		if _, already := counted[collID]; already {
-			continue
-		}
-		extra++
 	}
-	return extra
+	if lister, ok := m.snapshots.(committedSnapshotNameLister); ok && job.GetSnapshotName() != "" {
+		for _, collID := range lister.ListCollectionIDsBySnapshotName(job.GetSnapshotName()) {
+			if collID >= job.CursorCollectionId {
+				succeeded[collID] = struct{}{}
+			}
+		}
+	}
+	return int64(len(succeeded))
 }
 
 type batchCollOutcome uint8
@@ -471,14 +444,22 @@ const (
 	batchOutcomeFailed
 )
 
-func applyBatchOutcome(job *datapb.BatchSnapshotJob, outcome batchCollOutcome) {
-	switch outcome {
+type batchCollResult struct {
+	outcome batchCollOutcome
+	reason  string
+}
+
+func applyBatchResult(job *datapb.BatchSnapshotJob, res batchCollResult) {
+	switch res.outcome {
 	case batchOutcomeSucceeded:
 		job.SucceededCollections++
 	case batchOutcomeSkipped:
 		job.SkippedCollections++
 	case batchOutcomeFailed:
 		job.FailedCollections++
+		if job.Reason == "" && res.reason != "" {
+			job.Reason = res.reason
+		}
 	}
 }
 
@@ -495,12 +476,10 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 	if timedOut {
 		// Deadline already passed: reconcile any remaining ambiguous commits
 		// without re-enumerating all collections before releasing the snapshot name.
-		adoptedIDs, recErr := m.reconcileJobAmbiguousIDs(job)
-		if recErr != nil {
-			m.checkpointPartialAdoptions(job, adoptedIDs)
+		if recErr := m.reconcileJobAmbiguousIDs(job); recErr != nil {
 			return recErr
 		}
-		job.SucceededCollections += int64(len(adoptedIDs)) + m.countUncheckpointedCommitted(job, nil, adoptedIDs)
+		job.SucceededCollections += m.countPostCursorSucceeded(job, nil)
 		job.EndTime = uint64(time.Now().UnixMilli())
 		job.State = batchFailed
 		if job.Reason == "" {
@@ -548,7 +527,7 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 	// in memory and fold them into persisted job counts only once CursorCollectionId
 	// advances past them (or at terminal save). This guarantees a restart after a
 	// partial out-of-order checkpoint never double-counts re-enumerated collections.
-	outOfOrderDone := make(map[int64]batchCollOutcome)
+	outOfOrderDone := make(map[int64]batchCollResult)
 	var deferred []int64
 	deferredWait := 200 * time.Millisecond
 	for (len(ids) > 0 || len(deferred) > 0) && ctx.Err() == nil {
@@ -599,26 +578,25 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 			}))
 		}
 		var ambiguousErr error
-		chunkOutcomes := make(map[int64]batchCollOutcome, len(chunk))
-		chunkReason := job.Reason
+		chunkOutcomes := make(map[int64]batchCollResult, len(chunk))
 		for idx, future := range futures {
 			id := chunk[idx]
 			res, outcome := future.Await()
 			switch {
 			case outcome == nil:
-				chunkOutcomes[id] = batchOutcomeSucceeded
+				chunkOutcomes[id] = batchCollResult{outcome: batchOutcomeSucceeded}
 			case res.ambiguous:
 				if ambiguousErr == nil {
 					ambiguousErr = outcome
 				}
 			case errors.Is(outcome, merr.ErrCollectionNotFound):
-				chunkOutcomes[id] = batchOutcomeSkipped
+				chunkOutcomes[id] = batchCollResult{outcome: batchOutcomeSkipped}
 			case ctx.Err() != nil && m.ctx.Err() == nil && errors.Is(outcome, context.DeadlineExceeded):
 				timedOut = true
 			default:
-				chunkOutcomes[id] = batchOutcomeFailed
-				if chunkReason == "" {
-					chunkReason = limitBatchReason(outcome.Error())
+				chunkOutcomes[id] = batchCollResult{
+					outcome: batchOutcomeFailed,
+					reason:  limitBatchReason(outcome.Error()),
 				}
 			}
 		}
@@ -626,10 +604,9 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 			return m.ctx.Err()
 		}
 		if ctx.Err() != nil {
-			for id, outcome := range chunkOutcomes {
-				outOfOrderDone[id] = outcome
+			for id, res := range chunkOutcomes {
+				outOfOrderDone[id] = res
 			}
-			job.Reason = chunkReason
 			timedOut = true
 			break
 		}
@@ -641,7 +618,6 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 			// before the job can finish or release its snapshot name.
 			return ambiguousErr
 		}
-		job.Reason = chunkReason
 		// Compute the highest contiguous cursor strictly below any remaining
 		// unready (deferred) or unvisited (ids) collection so restarts never
 		// skip unvisited collections or double-count out-of-order completions.
@@ -655,8 +631,8 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 		if nextCursor < job.CursorCollectionId {
 			nextCursor = job.CursorCollectionId
 		}
-		for id, outcome := range chunkOutcomes {
-			outOfOrderDone[id] = outcome
+		for id, res := range chunkOutcomes {
+			outOfOrderDone[id] = res
 		}
 		// When both deferred and remaining ids are empty, every out-of-order
 		// completion is now part of the contiguous finished prefix.
@@ -667,11 +643,16 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 				}
 			}
 		}
-		for id, outcome := range outOfOrderDone {
+		var foldIDs []int64
+		for id := range outOfOrderDone {
 			if id < nextCursor {
-				applyBatchOutcome(job, outcome)
-				delete(outOfOrderDone, id)
+				foldIDs = append(foldIDs, id)
 			}
+		}
+		slices.Sort(foldIDs)
+		for _, id := range foldIDs {
+			applyBatchResult(job, outOfOrderDone[id])
+			delete(outOfOrderDone, id)
 		}
 		cursorAdvanced := nextCursor > job.CursorCollectionId
 		if cursorAdvanced {
@@ -700,15 +681,20 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 	// Before entering any terminal state and releasing the snapshot name,
 	// reconcile all remaining ambiguous commits so pendingProtections, MetaKV
 	// budget, and (collectionID, name) uniqueness converge.
-	adoptedIDs, recErr := m.reconcileJobAmbiguousIDs(job)
-	if recErr != nil {
-		m.checkpointPartialAdoptions(job, adoptedIDs)
+	if recErr := m.reconcileJobAmbiguousIDs(job); recErr != nil {
 		return recErr
 	}
-	for _, outcome := range outOfOrderDone {
-		applyBatchOutcome(job, outcome)
+	var remainingDoneIDs []int64
+	for id, res := range outOfOrderDone {
+		if res.outcome != batchOutcomeSucceeded {
+			remainingDoneIDs = append(remainingDoneIDs, id)
+		}
 	}
-	job.SucceededCollections += int64(len(adoptedIDs)) + m.countUncheckpointedCommitted(job, outOfOrderDone, adoptedIDs)
+	slices.Sort(remainingDoneIDs)
+	for _, id := range remainingDoneIDs {
+		applyBatchResult(job, outOfOrderDone[id])
+	}
+	job.SucceededCollections += m.countPostCursorSucceeded(job, outOfOrderDone)
 	job.EndTime = uint64(time.Now().UnixMilli())
 	switch {
 	case timedOut || ((len(ids) > 0 || len(deferred) > 0) && ctx.Err() != nil):
@@ -722,6 +708,7 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 			job.State = batchFailed
 		} else {
 			job.State = batchCompleted
+			job.Reason = ""
 			job.Progress = 100
 		}
 	}

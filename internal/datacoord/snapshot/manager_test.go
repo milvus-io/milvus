@@ -10578,13 +10578,16 @@ func TestBatchSnapshotTimeoutReconcilePartialAdoptionAndSaveFailurePreservesCoun
 	defer savePatch.UnPatch()
 
 	require.ErrorIs(t, batchMgr.execute(jobs.GetJob(600)), merr.ErrServiceUnavailable)
-	require.Len(t, batchMgr.listJobAmbiguousIDs(600), 2, "adopted ID must stay pending when checkpoint save fails")
-	require.Zero(t, jobs.GetJob(600).SucceededCollections)
+	require.Len(t, batchMgr.listJobAmbiguousIDs(600), 1, "reconciled ID 10 clears from ambiguousIDs while 20 stays pending")
+	require.Contains(t, batchMgr.listReconciledAdopted(600), int64(10))
+	require.Zero(t, jobs.GetJob(600).SucceededCollections, "partial reconciliation must not mutate persisted SucceededCollections ahead of CursorCollectionId")
 
 	// Attempt 2: both reconcile, but final terminal save still fails.
 	fail20.Store(false)
 	require.ErrorIs(t, batchMgr.execute(jobs.GetJob(600)), merr.ErrServiceUnavailable)
-	require.Len(t, batchMgr.listJobAmbiguousIDs(600), 2, "adopted IDs must stay pending when terminal save fails")
+	require.Empty(t, batchMgr.listJobAmbiguousIDs(600))
+	require.Len(t, batchMgr.listReconciledAdopted(600), 2, "adopted IDs stay tracked until terminal save commits")
+	require.Zero(t, jobs.GetJob(600).SucceededCollections)
 
 	// Attempt 3: catalog recovers; both adoptions persist cleanly with exact count 2.
 	failSave.Store(false)
@@ -10593,6 +10596,7 @@ func TestBatchSnapshotTimeoutReconcilePartialAdoptionAndSaveFailurePreservesCoun
 	require.Equal(t, batchFailed, final.State)
 	require.EqualValues(t, 2, final.SucceededCollections)
 	require.Empty(t, batchMgr.listJobAmbiguousIDs(600))
+	require.Empty(t, batchMgr.listReconciledAdopted(600))
 }
 
 func TestBatchSnapshotReconcileSharesDeadlineAndRespectsClose(t *testing.T) {
@@ -10813,4 +10817,342 @@ func TestBatchSnapshotRestartAcrossDeadlineAndSaveFailureCountsCommittedOnce(t *
 	final := jobs.GetJob(701)
 	require.Equal(t, batchFailed, final.State)
 	require.EqualValues(t, 1, final.SucceededCollections, "restart across deadline and terminal save retry must count committed out-of-order snapshot exactly once")
+}
+
+func TestReconcileRepeatedAdoptionPreservesConcurrentPinAndBlocksDrop(t *testing.T) {
+	paramtable.Init()
+	oldOpt := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldOpt)
+
+	ctx := t.Context()
+	snapCat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	smMeta, err := NewSnapshotMeta(ctx, snapCat, cm)
+	require.NoError(t, err)
+	defer smMeta.Close()
+
+	// Persist an object-storage snapshot and verify it is adopted into memory.
+	snapData := newTestSmallSnapshotData(10, 5101, "daily")
+	require.NoError(t, smMeta.SaveSnapshot(ctx, snapData))
+
+	// Simulate repeated ReconcileCommittedSnapshot (e.g. after a terminal batch
+	// job save failure): LoadSnapshot reads the unpinned catalog entry, then
+	// a concurrent PinSnapshot completes before ReadSnapshot returns.
+	var origRead func(*snapshotstorage.SnapshotReader, context.Context, string, bool) (*snapshotstorage.SnapshotData, error)
+	var pinnedOnce atomic.Bool
+	var pinID int64
+	readPatch := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Origin(&origRead).
+		To(func(r *snapshotstorage.SnapshotReader, callCtx context.Context, loc string, includeSegments bool) (*snapshotstorage.SnapshotData, error) {
+			if pinnedOnce.CompareAndSwap(false, true) {
+				var pinErr error
+				pinID, _, pinErr = smMeta.PinSnapshot(ctx, 10, "daily", 3600)
+				require.NoError(t, pinErr)
+			}
+			return origRead(r, callCtx, loc, includeSegments)
+		}).Build()
+	defer readPatch.UnPatch()
+
+	adopted, err := smMeta.ReconcileCommittedSnapshot(ctx, 10, 5101)
+	require.NoError(t, err)
+	require.True(t, adopted)
+	require.NotZero(t, pinID)
+
+	// Repeated adoption must preserve the live pinned SnapshotInfo so DropSnapshot is rejected.
+	live, err := smMeta.GetSnapshot(ctx, 10, "daily")
+	require.NoError(t, err)
+	require.Contains(t, live.GetPinIds(), pinID)
+	require.ErrorIs(t, smMeta.DropSnapshot(ctx, 10, "daily"), merr.ErrSnapshotPinned)
+
+	persisted, exists, err := snapCat.LoadSnapshot(ctx, 10, 5101)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, persisted.GetState())
+}
+
+func TestBatchSnapshotRestartAfterPartialReconcileCountsExactCommitted(t *testing.T) {
+	ctx := t.Context()
+	snapCat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	smMeta, err := NewSnapshotMeta(ctx, snapCat, cm)
+	require.NoError(t, err)
+	defer smMeta.Close()
+
+	// Both collections 10 and 20 already committed durably in catalog under "daily".
+	require.NoError(t, smMeta.SaveSnapshot(ctx, newTestSmallSnapshotData(10, 8201, "daily")))
+	require.NoError(t, smMeta.SaveSnapshot(ctx, newTestSmallSnapshotData(20, 8202, "daily")))
+
+	jobCat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+	require.NoError(t, err)
+	smMeta.BatchJobs = jobs
+	mt := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+	)
+	realMgr := NewSnapshotManager(nil, smMeta, nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, realMgr)
+	defer batchMgr.Close()
+
+	job := &datapb.BatchSnapshotJob{
+		JobId:                702,
+		SnapshotName:         "daily",
+		State:                batchExecuting,
+		CchannelFreezeTs:     100,
+		CursorCollectionId:   10,
+		TotalCollections:     2,
+		SucceededCollections: 0,
+		DeadlineTime:         uint64(time.Now().Add(-time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+	batchMgr.setPendingID(702, 10, 8201)
+	batchMgr.setPendingAmbiguous(702, 10)
+	batchMgr.setPendingID(702, 20, 8202)
+	batchMgr.setPendingAmbiguous(702, 20)
+
+	// Attempt 1: collection 10 reconciles cleanly, collection 20 hits catalog read failure.
+	var origLoad func(*memSnapshotCatalog, context.Context, int64, int64) (*datapb.SnapshotInfo, bool, error)
+	failLoad20 := mockey.Mock((*memSnapshotCatalog).LoadSnapshot).Origin(&origLoad).
+		To(func(c *memSnapshotCatalog, callCtx context.Context, collID, snapID int64) (*datapb.SnapshotInfo, bool, error) {
+			if collID == 20 {
+				return nil, false, merr.ErrServiceUnavailable
+			}
+			return origLoad(c, callCtx, collID, snapID)
+		}).Build()
+	require.ErrorIs(t, batchMgr.execute(jobs.GetJob(702)), merr.ErrServiceUnavailable)
+	failLoad20.UnPatch()
+	require.Zero(t, jobs.GetJob(702).SucceededCollections, "persisted SucceededCollections must remain 0 until cursor advances or terminal save")
+
+	// Simulate DataCoord restart: reload SnapshotMeta and BatchSnapshotMeta from catalogs.
+	restartedMeta, err := NewSnapshotMeta(ctx, snapCat, cm)
+	require.NoError(t, err)
+	defer restartedMeta.Close()
+	restartedJobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+	require.NoError(t, err)
+	restartedMeta.BatchJobs = restartedJobs
+	restartedMgr := NewSnapshotManager(nil, restartedMeta, nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+	restartedBatch := NewBatchSnapshotManager(ctx, restartedJobs, mt, restartedMgr)
+	defer restartedBatch.Close()
+
+	require.NoError(t, restartedBatch.execute(restartedJobs.GetJob(702)))
+	final := restartedJobs.GetJob(702)
+	require.Equal(t, batchFailed, final.State)
+	require.EqualValues(t, 2, final.SucceededCollections, "restart after partial reconcile must count exact 2 committed snapshots, never > TotalCollections")
+	require.EqualValues(t, 2, final.TotalCollections)
+}
+
+func TestBatchSnapshotTimeoutAdoptsCommittedObjectSnapshotWithUnreadableS3Metadata(t *testing.T) {
+	paramtable.Init()
+	oldOpt := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldOpt)
+
+	ctx := t.Context()
+	snapCat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	smMeta, err := NewSnapshotMeta(ctx, snapCat, cm)
+	require.NoError(t, err)
+	defer smMeta.Close()
+
+	// Seed a committed object-storage snapshot in catalog whose S3 metadata file
+	// is missing / persistently unreadable (simulating Phase-2 commit with timeout
+	// followed by persistent S3 read error).
+	committedInfo := &datapb.SnapshotInfo{
+		Id:                   8301,
+		CollectionId:         10,
+		Name:                 "daily",
+		State:                datapb.SnapshotState_SnapshotStateCommitted,
+		StorageMode:          datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage,
+		S3Location:           "/nonexistent/snapshots/10/metadata/8301.json",
+		CompactionExpireTime: uint64(time.Now().Add(time.Hour).Unix()),
+	}
+	require.NoError(t, snapCat.SaveSnapshot(ctx, committedInfo))
+
+	jobCat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+	require.NoError(t, err)
+	smMeta.BatchJobs = jobs
+	mt := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+	)
+	realMgr := NewSnapshotManager(nil, smMeta, nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, realMgr)
+	defer batchMgr.Close()
+
+	job := &datapb.BatchSnapshotJob{
+		JobId:              703,
+		SnapshotName:       "daily",
+		State:              batchExecuting,
+		CchannelFreezeTs:   100,
+		CursorCollectionId: 10,
+		TotalCollections:   2,
+		DeadlineTime:       uint64(time.Now().Add(-time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+	batchMgr.setPendingID(703, 10, 8301)
+	batchMgr.setPendingAmbiguous(703, 10)
+
+	// Job must terminate cleanly instead of stalling concurrency slot & cluster barrier forever.
+	require.NoError(t, batchMgr.execute(jobs.GetJob(703)))
+	final := jobs.GetJob(703)
+	require.Equal(t, batchFailed, final.State)
+	require.EqualValues(t, 1, final.SucceededCollections)
+	require.Zero(t, jobs.ActiveCount(), "terminal job must release concurrency slot")
+	require.False(t, smMeta.IsCollectionCompactionBlocked(20), "unrelated collection 20 must no longer be blocked by finished batch job")
+
+	// Collection 10 must retain fail-closed collection-level GC & compaction protection
+	// via unloaded RefIndex until refIndexLoaderLoop succeeds.
+	got, err := smMeta.GetSnapshot(ctx, 10, "daily")
+	require.NoError(t, err)
+	require.Equal(t, int64(8301), got.GetId())
+	refIdx, ok := smMeta.SnapshotID2RefIndex.Get(8301)
+	require.True(t, ok)
+	require.False(t, refIdx.IsLoaded())
+	require.True(t, smMeta.IsSegmentGCBlocked(10, 999999))
+	require.True(t, smMeta.IsCollectionCompactionBlocked(10))
+}
+
+func TestBatchSnapshotReconcileAndCloseInterruptRealLockContention(t *testing.T) {
+	ctx := t.Context()
+	snapCat := newMemSnapshotCatalog()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	smMeta, err := NewSnapshotMeta(ctx, snapCat, cm)
+	require.NoError(t, err)
+	defer smMeta.Close()
+
+	realMgr := NewSnapshotManager(nil, smMeta, nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+
+	// Subcase 1: createSnapshotLocks contended by another operation on same collectionID.
+	realMgr.createSnapshotLocks.Lock(10)
+	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	start := time.Now()
+	_, err = realMgr.ReconcileCommittedSnapshot(shortCtx, 10, 8401)
+	cancel()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), time.Second, "createSnapshotLocks wait must respect ctx deadline")
+
+	// Also verify BatchSnapshotManager.Close() interrupts real lock contention promptly.
+	jobCat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+	require.NoError(t, err)
+	mt := meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated})
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, realMgr)
+	job := &datapb.BatchSnapshotJob{
+		JobId:            704,
+		SnapshotName:     "daily",
+		State:            batchExecuting,
+		CchannelFreezeTs: 100,
+		TotalCollections: 1,
+		DeadlineTime:     uint64(time.Now().Add(-time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+	batchMgr.setPendingID(704, 10, 8401)
+	batchMgr.setPendingAmbiguous(704, 10)
+
+	execDone := make(chan error, 1)
+	go func() {
+		execDone <- batchMgr.execute(jobs.GetJob(704))
+	}()
+	time.Sleep(30 * time.Millisecond)
+	closeStart := time.Now()
+	batchMgr.Close()
+	require.ErrorIs(t, <-execDone, context.Canceled)
+	require.Less(t, time.Since(closeStart), time.Second, "Close must interrupt createSnapshotLocks wait")
+	realMgr.createSnapshotLocks.Unlock(10)
+
+	// Subcase 2: store.opLocks contended on same snapshotID respects ctx cancellation.
+	smMeta.getStore().opLocks.Lock(8402)
+	shortCtx2, cancel2 := context.WithTimeout(ctx, 50*time.Millisecond)
+	start2 := time.Now()
+	_, err = realMgr.ReconcileCommittedSnapshot(shortCtx2, 10, 8402)
+	cancel2()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start2), time.Second, "opLocks wait must respect ctx deadline")
+	smMeta.getStore().opLocks.Unlock(8402)
+
+	// Lock must be cleanly acquirable after contention ends (no leaked lock state).
+	adopted, err := realMgr.ReconcileCommittedSnapshot(ctx, 10, 8402)
+	require.NoError(t, err)
+	require.False(t, adopted)
+}
+
+func TestBatchSnapshotOutOfOrderFailureThenRestartSuccessClearsReason(t *testing.T) {
+	ctx := t.Context()
+	jobCat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+	require.NoError(t, err)
+	mt := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 5, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p1_5v0"}},
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p0_10v0"}},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p1_20v0"}},
+	)
+
+	job := &datapb.BatchSnapshotJob{
+		JobId:            705,
+		SnapshotName:     "daily",
+		State:            batchPending,
+		CchannelFreezeTs: 100,
+		TotalCollections: 3,
+		PchannelFences: []*datapb.BatchSnapshotPChannelFence{
+			{Pchannel: "p0", TimeTick: 150},
+			{Pchannel: "p1", TimeTick: 150},
+		},
+		DeadlineTime: uint64(time.Now().Add(10 * time.Second).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+
+	// Run 1: p0 (coll 10) stays lagging, p1 (colls 5 & 20) is ready.
+	// Coll 5 succeeds (cursor advances to 10), coll 20 fails out-of-order,
+	// then manager shuts down before coll 10 becomes ready.
+	cps := &fakePChannelCheckpoints{
+		cps: map[string]*streamingpb.WALCheckpoint{
+			"p0": {RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 50},
+			"p1": {RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 200},
+		},
+	}
+	var batchMgr1 *BatchSnapshotManager
+	snaps1 := &testBatchSnapshotService{
+		create: func(_ context.Context, _ int64, collID int64, _ string, _ []*msgpb.MsgPosition) (int64, error) {
+			if collID == 20 {
+				return 0, merr.WrapErrParameterInvalidMsg("transient schema mismatch on 20")
+			}
+			return collID + 1000, nil
+		},
+	}
+	batchMgr1 = NewBatchSnapshotManager(ctx, jobs, mt, snaps1)
+	batchMgr1.Checkpoints = cps
+	go func() {
+		require.Eventually(t, func() bool {
+			cur := jobs.GetJob(705)
+			return cur != nil && cur.CursorCollectionId == 10
+		}, 5*time.Second, 20*time.Millisecond)
+		batchMgr1.Close()
+	}()
+	require.ErrorIs(t, batchMgr1.execute(jobs.GetJob(705)), context.Canceled)
+
+	checkpointed := jobs.GetJob(705)
+	require.EqualValues(t, 10, checkpointed.CursorCollectionId)
+	require.EqualValues(t, 1, checkpointed.SucceededCollections)
+	require.Zero(t, checkpointed.FailedCollections)
+	require.Empty(t, checkpointed.Reason, "out-of-order failure ahead of cursor must not leak into persisted Reason")
+
+	// Run 2 (after restart): p0 catches up, colls 10 & 20 both succeed.
+	// Also verify Completed clears any pre-existing stale Reason.
+	cps.set("p0", 200)
+	restartedJobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+	require.NoError(t, err)
+	snaps2 := &testBatchSnapshotService{
+		create: func(_ context.Context, _ int64, collID int64, _ string, _ []*msgpb.MsgPosition) (int64, error) {
+			return collID + 2000, nil
+		},
+	}
+	batchMgr2 := NewBatchSnapshotManager(ctx, restartedJobs, mt, snaps2)
+	batchMgr2.Checkpoints = cps
+	defer batchMgr2.Close()
+
+	require.NoError(t, batchMgr2.execute(restartedJobs.GetJob(705)))
+	final := restartedJobs.GetJob(705)
+	require.Equal(t, batchCompleted, final.State)
+	require.EqualValues(t, 3, final.SucceededCollections)
+	require.Zero(t, final.FailedCollections)
+	require.Empty(t, final.Reason, "completed batch job must carry empty Reason")
 }
