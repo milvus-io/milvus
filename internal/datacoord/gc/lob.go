@@ -338,7 +338,10 @@ func (lobCtx *lobGCContext) scanOrphanLOBFiles(ctx context.Context, usedFiles ty
 	return orphanFiles
 }
 
-// removeOrphanLOBFiles deletes orphan LOB files from storage
+const lobRemoveBatchSize = 64
+
+// removeOrphanLOBFiles deletes orphan LOB files from storage in bounded
+// per-collection batches so DataView convergence is checked once per batch.
 func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFiles []*storage.ChunkObjectInfo) {
 	logger := mlog.With(mlog.Int("orphanCount", len(orphanFiles)))
 	logger.Info(ctx, "removing orphan LOB files...")
@@ -346,34 +349,56 @@ func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFile
 	removed := atomic.NewInt32(0)
 	failed := atomic.NewInt32(0)
 
-	futures := make([]*conc.Future[struct{}], 0, len(orphanFiles))
+	rootPath := lobCtx.gc.Option.Cli.RootPath()
+	byCollection := make(map[int64][]string)
+	collectionOrder := make([]int64, 0)
 	for _, file := range orphanFiles {
-		filePath := file.FilePath
-		future := lobCtx.gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			collectionID := lobCollectionID(lobCtx.gc.Option.Cli.RootPath(), filePath)
-			release, ok := lobCtx.gc.guardIndexGC(collectionID)
-			if !ok {
-				return struct{}{}, nil
-			}
-			defer release()
-			if lobCtx.gc.dataViewHasLaggingManifest(ctx, collectionID) {
-				return struct{}{}, nil
-			}
-			if sm := lobCtx.gc.Option.SnapshotMeta; sm != nil && !sm.ManifestGenerationMatches(lobCtx.snapshotGeneration) {
-				return struct{}{}, nil
-			}
-			if err := lobCtx.gc.Option.Cli.Remove(ctx, filePath); err != nil {
-				mlog.Warn(ctx, "failed to remove orphan LOB file",
-					mlog.String("filePath", filePath),
-					mlog.Err(err))
-				failed.Inc()
-				return struct{}{}, err
-			}
-			mlog.Info(ctx, "removed orphan LOB file", mlog.String("filePath", filePath))
-			removed.Inc()
-			return struct{}{}, nil
-		})
-		futures = append(futures, future)
+		collectionID := lobCollectionID(rootPath, file.FilePath)
+		if _, exists := byCollection[collectionID]; !exists {
+			collectionOrder = append(collectionOrder, collectionID)
+		}
+		byCollection[collectionID] = append(byCollection[collectionID], file.FilePath)
+	}
+
+	futures := make([]*conc.Future[struct{}], 0, len(collectionOrder))
+	for _, collectionID := range collectionOrder {
+		files := byCollection[collectionID]
+		for start := 0; start < len(files); start += lobRemoveBatchSize {
+			end := min(start+lobRemoveBatchSize, len(files))
+			cid := collectionID
+			batch := files[start:end]
+			future := lobCtx.gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
+				release, ok := lobCtx.gc.guardIndexGC(cid)
+				if !ok {
+					return struct{}{}, nil
+				}
+				defer release()
+				if lobCtx.gc.dataViewHasLaggingManifest(ctx, cid) {
+					return struct{}{}, nil
+				}
+				if sm := lobCtx.gc.Option.SnapshotMeta; sm != nil && !sm.ManifestGenerationMatches(lobCtx.snapshotGeneration) {
+					return struct{}{}, nil
+				}
+				var lastErr error
+				for _, filePath := range batch {
+					if ctx.Err() != nil {
+						return struct{}{}, ctx.Err()
+					}
+					if err := lobCtx.gc.Option.Cli.Remove(ctx, filePath); err != nil {
+						mlog.Warn(ctx, "failed to remove orphan LOB file",
+							mlog.String("filePath", filePath),
+							mlog.Err(err))
+						failed.Inc()
+						lastErr = err
+						continue
+					}
+					mlog.Info(ctx, "removed orphan LOB file", mlog.String("filePath", filePath))
+					removed.Inc()
+				}
+				return struct{}{}, lastErr
+			})
+			futures = append(futures, future)
+		}
 	}
 
 	// wait for all deletions to complete

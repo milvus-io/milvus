@@ -2455,6 +2455,8 @@ func (gc *GarbageCollector) RecycleUnusedIndexFilesV0(ctx context.Context) {
 	log.Info(ctx, "recycleUnusedIndexFilesV0 done")
 }
 
+const v0OrphanRemoveBatchSize = 64
+
 // Once the workset is frozen, read owners in handoff order: Copy claims,
 // installed catalog rows, then published summaries. New builds reserve fresh
 // IDs before writing. A retired row's summary is visible before the row can
@@ -2476,7 +2478,20 @@ func (gc *GarbageCollector) recycleV0Orphans(ctx context.Context, rootPrefix str
 		builds[buildID] = struct{}{}
 	}
 	publishedVersions := gc.v0SummaryVersions(ctx, builds)
-	checkedViews := false
+
+	// Reclaim each classified directory before listing the next to keep memory
+	// bounded, while sharing one guardIndexGC + DataView convergence check per
+	// batch of v0OrphanRemoveBatchSize deletions.
+	var releaseGuard func()
+	release := func() {
+		if releaseGuard != nil {
+			releaseGuard()
+			releaseGuard = nil
+		}
+	}
+	defer release()
+	inBatch := 0
+
 	for prefix, buildID := range candidates {
 		if ctx.Err() != nil {
 			return
@@ -2502,47 +2517,39 @@ func (gc *GarbageCollector) recycleV0Orphans(ctx context.Context, rootPrefix str
 				continue
 			}
 		}
-		// Defer the cluster-wide check until there is actual deletion work.
-		if !checkedViews {
+		if gc.Option.IndexMeta.HasBuildInfo(buildID) {
+			continue
+		}
+		if releaseGuard == nil {
+			var ok bool
+			releaseGuard, ok = gc.guardIndexGC(-1)
+			if !ok {
+				return
+			}
 			if gc.dataViewHasLaggingManifest(ctx, -1) {
 				return
 			}
-			checkedViews = true
+			inBatch = 0
 		}
-		gc.removeV0Orphan(ctx, prefix, buildID, files)
-	}
-}
-
-func (gc *GarbageCollector) removeV0Orphan(ctx context.Context, prefix string, buildID int64, files []string) {
-	if gc.Option.IndexMeta.HasBuildInfo(buildID) {
-		return
-	}
-	// A row may have been retired after a snapshot captured its files.
-	// Without collection context, pending snapshots and unloaded ref indexes
-	// anywhere block deletion.
-	release, ok := gc.guardIndexGC(-1)
-	if !ok {
-		return
-	}
-	defer release()
-	if sm := gc.Option.SnapshotMeta; sm != nil && sm.IsBuildIDGCBlocked(-1, buildID) {
-		return
-	}
-	if gc.dataViewHasLaggingManifest(ctx, -1) {
-		return
-	}
-	if ctx.Err() != nil {
-		return
-	}
-
-	var err error
-	if files == nil {
-		err = gc.Option.Cli.RemoveWithPrefix(ctx, prefix)
-	} else {
-		err = gc.Option.Cli.MultiRemove(ctx, files)
-	}
-	if err != nil {
-		mlog.Warn(ctx, "failed to remove orphan V0 index files", mlog.String("prefix", prefix), mlog.Err(err))
+		if sm := gc.Option.SnapshotMeta; sm != nil && sm.IsBuildIDGCBlocked(-1, buildID) {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		var err error
+		if files == nil {
+			err = gc.Option.Cli.RemoveWithPrefix(ctx, prefix)
+		} else {
+			err = gc.Option.Cli.MultiRemove(ctx, files)
+		}
+		if err != nil {
+			mlog.Warn(ctx, "failed to remove orphan V0 index files", mlog.String("prefix", prefix), mlog.Err(err))
+		}
+		inBatch++
+		if inBatch >= v0OrphanRemoveBatchSize {
+			release()
+		}
 	}
 }
 

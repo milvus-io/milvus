@@ -18,6 +18,7 @@ package gc
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"testing"
 	"time"
@@ -30,7 +31,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -518,4 +521,33 @@ func TestLOBGCCollectionIsolation(t *testing.T) {
 	for _, file := range []string{"other/insert_log/1/2/lobs/a.vx", "root/insert_log/x/2/lobs/a.vx", "root/insert_log/1/x/lobs/a.vx"} {
 		require.EqualValues(t, -1, lobCollectionID("root", file))
 	}
+}
+
+func TestLOBGCRemovesOrphansInPerCollectionBatches(t *testing.T) {
+	ctx := t.Context()
+	gc, _ := gcViewFixture(t)
+	lobCtx := newLOBGCContext(gc)
+	if gc.Option.SnapshotMeta != nil {
+		_, gen, _ := gc.Option.SnapshotMeta.RetainedManifests()
+		lobCtx.snapshotGeneration = gen
+	}
+
+	orphans := make([]*storage.ChunkObjectInfo, 0, 10)
+	paths := make([]string, 0, 10)
+	for i := 0; i < 10; i++ {
+		file := path.Join(gc.Option.Cli.RootPath(), common.SegmentInsertLogPath, "1/2/lobs/100/_data", fmt.Sprintf("batch_%d.vx", i))
+		require.NoError(t, gc.Option.Cli.Write(ctx, file, []byte("orphan")))
+		orphans = append(orphans, &storage.ChunkObjectInfo{FilePath: file})
+		paths = append(paths, file)
+	}
+
+	var origin func(*GarbageCollector, context.Context, int64) bool
+	check := mockey.Mock((*GarbageCollector).dataViewHasLaggingManifest).Origin(&origin).To(func(gc *GarbageCollector, ctx context.Context, collectionID int64) bool {
+		return origin(gc, ctx, collectionID)
+	}).Build()
+	defer check.UnPatch()
+
+	lobCtx.removeOrphanLOBFiles(ctx, orphans)
+	require.Equal(t, 1, check.Times())
+	assertGCFiles(t, gc, false, paths...)
 }

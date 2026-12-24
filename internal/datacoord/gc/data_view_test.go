@@ -18,6 +18,7 @@ package gc
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"sync"
 	"sync/atomic"
@@ -644,4 +645,29 @@ func TestV0OrphanChecksLagOnlyAfterOwnerFiltering(t *testing.T) {
 	require.Equal(t, 1, patch.Times())
 	require.Zero(t, reads.Times())
 	assertGCFiles(t, gc, true, file)
+}
+
+func TestV0OrphansBatchLagCheck(t *testing.T) {
+	ctx := t.Context()
+	gc, _ := gcViewFixture(t)
+	root := path.Join(gc.Option.Cli.RootPath(), common.SegmentIndexV0Path) + "/"
+	candidates := make(map[string]int64, 5)
+	files := make([]string, 0, 5)
+	for i := int64(10); i < 15; i++ {
+		prefix := fmt.Sprintf("%s%d/", root, i)
+		file := prefix + "1/2/3/key"
+		require.NoError(t, gc.Option.Cli.Write(ctx, file, []byte("orphan")))
+		candidates[prefix] = i
+		files = append(files, file)
+	}
+
+	var origin func(*GarbageCollector, context.Context, int64) bool
+	check := mockey.Mock((*GarbageCollector).dataViewHasLaggingManifest).Origin(&origin).To(func(gc *GarbageCollector, ctx context.Context, collectionID int64) bool {
+		return origin(gc, ctx, collectionID)
+	}).Build()
+	defer check.UnPatch()
+
+	gc.recycleV0Orphans(ctx, root, candidates)
+	require.Equal(t, 1, check.Times())
+	assertGCFiles(t, gc, false, files...)
 }
