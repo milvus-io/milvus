@@ -495,6 +495,14 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		return merr.WrapErrParameterInvalid("valid index params", "invalid index params", err.Error())
 	}
 
+	if _, hasMRL := indexParamsMap[common.MRLDimKey]; hasMRL {
+		if iso, err := common.IsPartitionKeyIsolationKvEnabled(cit.collectionProperties...); err != nil {
+			return err
+		} else if iso {
+			return merr.WrapErrParameterInvalidMsg("MRL does not support partition key isolation")
+		}
+	}
+
 	typeParams := cit.fieldSchema.GetTypeParams()
 	typeParamsMap := make(map[string]string)
 	for _, pair := range typeParams {

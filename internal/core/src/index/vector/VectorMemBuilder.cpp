@@ -495,6 +495,11 @@ VectorMemBuilder<T>::Build(VectorBuildInput<T>&& input) && {
         AssertInfo(input.physical_rows > 0,
                    "non-empty memory vector input has no physical vectors");
         auto scalar_info = CopyScalarInfo(input);
+        if (engine.IsMRLEnabled() && !scalar_info.empty()) {
+            ThrowInfo(Unsupported,
+                      "MRL does not support partition key isolation or "
+                      "additional scalar info");
+        }
         knowhere::DataSetPtr dataset;
         if (auto tensor = std::move(input).TakeOwnedTensor()) {
             dataset = knowhere::GenDataSet(

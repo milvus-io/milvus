@@ -408,6 +408,10 @@ ConfigureMRL(KnowhereEngine& engine,
     if (!mrl.enabled) {
         return false;
     }
+    if (GetValueFromConfig<bool>(params, PARTITION_KEY_ISOLATION_KEY)
+            .value_or(false)) {
+        ThrowInfo(Unsupported, "MRL does not support partition key isolation");
+    }
 
     knowhere::DataFormatEnum data_type;
     switch (engine.PhysicalType()) {

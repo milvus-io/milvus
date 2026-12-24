@@ -2373,6 +2373,39 @@ func Test_parseIndexParams_AutoIndex(t *testing.T) {
 		}
 	})
 
+	t.Run("case 3c, MRL rejects partition key isolation while disabled MRL is allowed", func(t *testing.T) {
+		isolationProps := []*commonpb.KeyValuePair{
+			{Key: common.PartitionKeyIsolationKey, Value: "true"},
+		}
+		mrlTask := &CreateIndexTask{
+			fieldSchema:          fieldSchema,
+			collectionProperties: isolationProps,
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: AutoIndexName},
+					{Key: common.MetricTypeKey, Value: "L2"},
+					{Key: common.MRLDimKey, Value: "4"},
+				},
+			},
+		}
+		err := mrlTask.parseIndexParams(context.TODO())
+		assert.Error(t, err)
+		assert.ErrorContains(t, err, "partition key isolation")
+
+		disabledMRLTask := &CreateIndexTask{
+			fieldSchema:          fieldSchema,
+			collectionProperties: isolationProps,
+			req: &milvuspb.CreateIndexRequest{
+				ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: AutoIndexName},
+					{Key: common.MetricTypeKey, Value: "L2"},
+					{Key: common.MRLDimKey, Value: "-1"},
+				},
+			},
+		}
+		assert.NoError(t, disabledMRLTask.parseIndexParams(context.TODO()))
+	})
+
 	t.Run("case 4, duplicate and useless parameters passed", func(t *testing.T) {
 		task := &CreateIndexTask{
 			fieldSchema: fieldSchema,

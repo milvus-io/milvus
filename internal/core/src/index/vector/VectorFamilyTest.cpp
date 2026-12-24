@@ -42,6 +42,7 @@
 #include "index/contracts/build/VectorBuildInput.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "index/test_utils/TestArtifactIO.h"
+#include "index/test_utils/VectorSideInputFixture.h"
 #include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorMemBuilder.h"
 #include "knowhere/build_scheduler.h"
@@ -1009,6 +1010,49 @@ TEST(VectorFamilyEdgeTest, MRLIvfPqUsesMrlDimForReserveBuildAndLoad) {
             EXPECT_EQ(result.seg_offsets_[0], 0);
             EXPECT_FLOAT_EQ(result.distances_[0], 0.0F);
         }
+    }
+}
+
+TEST_F(VectorSideInputFixture, MRLRejectsPartitionKeyIsolationWithTwoGroups) {
+    // Requesting partition_key_isolation=true on an active MRL HNSW index
+    // must be rejected at builder creation rather than silently dropping
+    // SCALAR_INFO inside Knowhere.
+    auto isolated = AdaptedParams(knowhere::IndexEnum::INDEX_HNSW);
+    isolated.params[MRL_DIM_KEY] = 2;
+    try {
+        auto builder =
+            BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+                isolated.family, isolated.params);
+        FAIL() << "MRL builder accepted partition_key_isolation=true";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::Unsupported);
+    }
+
+    // Passing two qualifying partition groups via scalar_fields into an MRL
+    // memory builder must also be rejected instead of building an un-isolated
+    // HNSW graph.
+    auto non_isolated = AdaptedParams(knowhere::IndexEnum::INDEX_HNSW);
+    non_isolated.params[PARTITION_KEY_ISOLATION_KEY] = false;
+    non_isolated.params[MRL_DIM_KEY] = 2;
+    auto builder = BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+        non_isolated.family, non_isolated.params);
+    ASSERT_NE(builder, nullptr);
+
+    const PhysicalInput physical;
+    const auto categories = physical.CategoryViews();
+    const std::array<VectorScalarFieldGroups, 1> scalar_fields{
+        VectorScalarFieldGroups{FieldId(kFieldId), categories}};
+    try {
+        static_cast<void>(std::move(*builder).Build(VectorBuildInput<float>{
+            .physical_values = physical.values,
+            .logical_rows = kRows,
+            .physical_rows = kRows,
+            .dim = kDim,
+            .scalar_fields = scalar_fields,
+        }));
+        FAIL() << "MRL build accepted scalar_fields for partition groups";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::Unsupported);
     }
 }
 
