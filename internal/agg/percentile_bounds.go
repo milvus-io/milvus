@@ -22,11 +22,26 @@ type (
 	}
 )
 
-// Each source contributes its own CDF. The maximum of a bucket contributes its
-// count to L, and the preceding maximum contributes the same count to U.
-func readBounds(sources percentileSources) (percentileBounds, error) {
-	var b percentileBounds
-	counts := make(map[int64]bucketBoundary)
+// A merger is local to one finalization. The next group reuses the previous
+// group's boundary storage after its rank targets have been copied out.
+type percentileMerger struct {
+	runs   [][]int64
+	heads  typeutil.IndexedHeap[int]
+	points []bucketBoundary
+}
+
+func newPercentileMerger() *percentileMerger {
+	m := &percentileMerger{}
+	m.heads = typeutil.NewIndexedHeap(func(i, j int) bool {
+		return m.runs[i][0] < m.runs[j][0]
+	}, nil)
+	return m
+}
+
+func (m *percentileMerger) readBounds(sources percentileSources) (percentileBounds, error) {
+	b := percentileBounds{points: m.points[:0]}
+	m.runs = m.runs[:0]
+	// One source may concatenate several independently sorted segment summaries.
 	for _, words := range sources {
 		for len(words) > 0 {
 			if len(words) < 3 || words[0] <= 0 || words[2] <= 0 || words[2] > int64((len(words)-3)/2) {
@@ -40,46 +55,51 @@ func readBounds(sources percentileSources) (percentileBounds, error) {
 				b.min = minimum
 			}
 			b.n += n
-			words = words[3:]
-			var prev int64
+			buckets := words[3 : 3+2*k]
+			words = words[3+2*k:]
 			var recordCount int64
-			for j := 0; j < k; j++ {
-				v, c := words[0], words[1]
-				words = words[2:]
-				if c <= 0 || recordCount > n-c {
+			for i := 0; i < len(buckets); i += 2 {
+				c := buckets[i+1]
+				if c <= 0 || recordCount > n-c || (i > 0 && buckets[i] < buckets[i-2]) {
 					return b, merr.WrapErrDataIntegrityMsg("invalid percentile summary")
 				}
 				recordCount += c
-				point := counts[v]
-				point.word = v
-				point.lower += c
-				counts[v] = point
-				if j == 0 {
-					b.initialUpper += c
-				} else {
-					point = counts[prev]
-					point.upper += c
-					counts[prev] = point
-				}
-				prev = v
 			}
 			if recordCount != n {
 				return b, merr.WrapErrDataIntegrityMsg("invalid percentile summary")
 			}
+			b.initialUpper += buckets[1] - 1
+			m.runs = append(m.runs, buckets)
+			m.heads.Push(len(m.runs) - 1)
 		}
 	}
-	for _, p := range counts {
-		b.points = append(b.points, p)
-	}
-	sort.Slice(b.points, func(i, j int) bool { return b.points[i].word < b.points[j].word })
+
 	var lower int64
 	upper := b.initialUpper
-	for i, p := range b.points {
-		lower += p.lower
-		upper += p.upper
-		b.points[i].lower = lower
-		b.points[i].upper = upper
+	for m.heads.Len() > 0 {
+		i := m.heads.Peek()
+		run := m.runs[i]
+		word := run[0]
+		// At this maximum L gains the entire bucket. U gains the maximum
+		// itself and all but the maximum of the next bucket in this run.
+		lower += run[1]
+		upper++
+		run = run[2:]
+		if len(run) == 0 {
+			m.heads.Pop()
+		} else {
+			upper += run[1] - 1
+			m.runs[i] = run
+			m.heads.Fix(0)
+		}
+		point := bucketBoundary{word: word, lower: lower, upper: upper}
+		if last := len(b.points) - 1; last >= 0 && b.points[last].word == word {
+			b.points[last] = point
+		} else {
+			b.points = append(b.points, point)
+		}
 	}
+	m.points = b.points
 	return b, nil
 }
 
@@ -96,7 +116,7 @@ func (b percentileBounds) target(p *PercentileAggregate) rankTarget {
 	if p.p == 1 {
 		return rankTarget{lo: b.points[len(b.points)-1].word, resolved: true}
 	}
-	t := rankTarget{lo: b.min}
+	var t rankTarget
 	if p.continuous {
 		position := float64(p.p * float64(b.n-1)) //nolint:gocritic // Force rounding before subtracting the integer part.
 		lower := math.Floor(position)
@@ -106,14 +126,24 @@ func (b percentileBounds) target(p *PercentileAggregate) rankTarget {
 		t.k = max(int64(1), int64(math.Ceil(p.p*float64(b.n))))
 		t.j = t.k
 	}
-	if t.k > b.initialUpper {
-		i := sort.Search(len(b.points), func(i int) bool { return b.points[i].upper >= t.k })
-		t.lo = b.points[i].word
-	}
-	i := sort.Search(len(b.points), func(i int) bool { return b.points[i].lower >= t.j })
-	t.hi = b.points[i].word
-	t.resolved = p.approximate || t.lo == t.hi
+	t.lo, t.hi = b.floor(t.k), b.ceil(t.j)
+	// The summaries determine the value at a rank when its bounds meet.
+	t.resolved = p.approximate || (t.lo == b.ceil(t.k) && t.hi == b.floor(t.j))
 	return t
+}
+
+// floor and ceil are the tightest bounds on the value at a rank.
+func (b percentileBounds) floor(rank int64) int64 {
+	if rank <= b.initialUpper {
+		return b.min
+	}
+	i := sort.Search(len(b.points), func(i int) bool { return b.points[i].upper >= rank })
+	return b.points[i].word
+}
+
+func (b percentileBounds) ceil(rank int64) int64 {
+	i := sort.Search(len(b.points), func(i int) bool { return b.points[i].lower >= rank })
+	return b.points[i].word
 }
 
 // Candidate requests retain shared endpoints even where two intervals touch.
@@ -385,6 +415,7 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 	}
 	var planned []fieldTargets
 	var scans []*planpb.Aggregate
+	merger := newPercentileMerger()
 	for slot, projections := range bySlot {
 		f := fieldTargets{projections: projections, rows: make([]rowTargets, rows)}
 		scan := &planpb.PercentileScan{}
@@ -396,7 +427,7 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			b, err := readBounds(sources)
+			b, err := merger.readBounds(sources)
 			if err != nil {
 				return nil, err
 			}
@@ -481,7 +512,7 @@ func (rank rankTarget) value(p *PercentileAggregate, count int64, scan *planpb.P
 	if count == 0 {
 		return 0, nil
 	}
-	lo, hi := rank.lo, rank.lo
+	lo, hi := rank.lo, rank.hi
 	if !rank.resolved {
 		var err error
 		lo, err = candidateAt(scan.Edges, edges, rank.k)

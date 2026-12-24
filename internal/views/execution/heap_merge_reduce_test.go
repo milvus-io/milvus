@@ -566,6 +566,65 @@ func TestHeapMergeReduce_CloseScores(t *testing.T) {
 	}
 }
 
+func TestHeapMergeReduce_EqualScoreElementIndexTieBreak(t *testing.T) {
+	pool := memory.NewGoAllocator()
+	low := float32(0.042794593)
+	high := math.Nextafter32(low, float32(math.Inf(1)))
+
+	for _, stringPK := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stringPK=%v", stringPK), func(t *testing.T) {
+			var dfs []*chain.DataFrame
+			if stringPK {
+				dfs = []*chain.DataFrame{
+					buildTestDFWithStringPKAndElementIndices(
+						pool,
+						[][]string{{"0005", "0005", "0005"}},
+						[][]float32{{high, low, low}},
+						[][]int32{{4, 1, 3}},
+					),
+					buildTestDFWithStringPKAndElementIndices(
+						pool,
+						[][]string{{"0005", "0005"}},
+						[][]float32{{low, low}},
+						[][]int32{{0, 2}},
+					),
+				}
+			} else {
+				dfs = []*chain.DataFrame{
+					buildTestDFWithElementIndices(
+						pool,
+						[][]int64{{5, 5, 5}},
+						[][]float32{{high, low, low}},
+						[][]int32{{4, 1, 3}},
+					),
+					buildTestDFWithElementIndices(
+						pool,
+						[][]int64{{5, 5}},
+						[][]float32{{low, low}},
+						[][]int32{{0, 2}},
+					),
+				}
+			}
+			defer func() {
+				for _, df := range dfs {
+					df.Release()
+				}
+			}()
+
+			// Higher close score (elem 4) must stay first; exact-score ties
+			// sharing the same PK must be ordered by element_index ASC (0, 1, 2, 3).
+			result, err := heapMergeReduce(pool, dfs, 5, nil)
+			require.NoError(t, err)
+			defer result.DF.Release()
+
+			scores := result.DF.Column(scoreFieldName).Chunk(0).(*array.Float32)
+			eiCol := result.DF.Column(elementIndicesCol).Chunk(0).(*array.Int32)
+			require.Equal(t, []float32{high, low, low, low, low}, scores.Float32Values())
+			require.Equal(t, []int32{4, 0, 1, 2, 3}, eiCol.Int32Values())
+		})
+	}
+}
+
 // TestHeapMergeReduce_SamePKEqualScore verifies that when the same PK appears
 // in multiple segments with equal scores, dedup deterministically keeps one
 // entry. With PK ASC tie-breaking, the "first seen" pop picks the sole row,

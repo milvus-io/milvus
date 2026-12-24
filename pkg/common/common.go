@@ -444,9 +444,10 @@ const (
 
 // Doc-in-doc-out
 const (
-	EnableAnalyzerKey = `enable_analyzer`
-	AnalyzerParamKey  = `analyzer_params`
-	EnableMatchKey    = `enable_match`
+	EnableAnalyzerKey     = `enable_analyzer`
+	AnalyzerParamKey      = `analyzer_params`
+	MultiAnalyzerParamKey = `multi_analyzer_params`
+	EnableMatchKey        = `enable_match`
 )
 
 //  Collection properties key

@@ -311,8 +311,7 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
 
     // Set op context to query context
     auto op_context = milvus::OpContext(cancel_token_);
-    op_context.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    op_context.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     query_context->set_op_context(&op_context);
 
     // Do task execution
@@ -508,7 +507,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
             auto op_context = milvus::OpContext(cancel_token_);
             op_context.runtime_load_priority =
-                milvus::kUrgentRuntimeLoadPriority;
+                milvus::LoadSchedulingPriority::Urgent;
             op_context.trace_span = trace_span_;
             query_context->set_op_context(&op_context);
 
@@ -578,7 +577,7 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
 
     // Set op context to query context
     auto op_context = milvus::OpContext(cancel_token_);
-    op_context.runtime_load_priority = milvus::kUrgentRuntimeLoadPriority;
+    op_context.runtime_load_priority = milvus::LoadSchedulingPriority::Urgent;
     op_context.trace_span = trace_span_;
     query_context->set_op_context(&op_context);
 

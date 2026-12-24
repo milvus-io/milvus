@@ -65,3 +65,11 @@ func (s *ScalarIndexV3Suite) TestScalarRTREEV3() {
 func (s *ScalarIndexV3Suite) TestScalarTextMatchV3() {
 	s.runCell(textMatchCell())
 }
+
+func (s *ScalarIndexV3Suite) TestScalarArrayBitmapV3() {
+	s.runCell(arrayBitmapCell())
+}
+
+func (s *ScalarIndexV3Suite) TestScalarTimestamptzV3() {
+	s.runCell(timestamptzCell())
+}

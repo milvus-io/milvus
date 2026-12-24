@@ -14,11 +14,13 @@
 #include "folly/ScopeGuard.h"
 #include "index/LoadResource.h"
 #include "index/Meta.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/PluginLoader.h"
 #include "test_utils/PlannerCipherPlugin.h"
 
 namespace milvus::storage {
+using cachinglayer::LoadAdmissionController;
+
 namespace {
 
 TEST(ScalarLoadAdmissionTest,

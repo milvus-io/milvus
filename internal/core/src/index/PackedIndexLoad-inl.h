@@ -69,13 +69,9 @@ RunPackedIndexLoad(PackedIndexSource& source,
         // Keep planning and finalization on the synchronous caller. Stream
         // tasks consume their slices on the existing HIGH/LOW executor.
         auto& entry_reader = **sync;
-        entry_reader.SetLoadContext(
-            priority == proto::common::LoadPriority::HIGH
-                ? ThreadPoolPriority::HIGH
-                : ThreadPoolPriority::LOW,
-            token);
-        auto reset = folly::makeGuard(
-            [&] { entry_reader.SetLoadContext(ThreadPoolPriority::HIGH, {}); });
+        entry_reader.SetLoadContext(context, token);
+        auto reset =
+            folly::makeGuard([&] { entry_reader.SetLoadContext(nullptr, {}); });
         storage::ThrowIfCancelled(token, "plan packed index");
         auto plan = make_plan(
             entry_reader.Directory(), entry_reader.IndexMeta(), options);
@@ -84,8 +80,8 @@ RunPackedIndexLoad(PackedIndexSource& source,
             file->Prepare(storage::io::GetPriorityFromLoadPriority(priority));
         }
         const bool combined =
-            plan.coalesce && co_await entry_reader.TryReadContiguousAsync(
-                                 plan.entries, priority, token);
+            plan.coalesce &&
+            co_await entry_reader.TryReadContiguousAsync(plan.entries);
         const auto remaining =
             combined ? std::span<const storage::EntryLoadPlan>{}
                      : std::span<const storage::EntryLoadPlan>(plan.entries);

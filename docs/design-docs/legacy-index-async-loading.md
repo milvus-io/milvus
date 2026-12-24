@@ -15,8 +15,8 @@ Legacy TextMatch uses the same loader entry and pinned mode as packed TextMatch.
 JSON stats preparation also follows the pinned mode for `meta.json`, Parquet
 footer inspection and projected-reader opening; see the
 [field-loading design](design_docs/20260811-async-storage-v3-field-data-loading.md#json-stats-preparation).
-Old storage V1/V2 raw-field loading and native Knowhere internal reads remain
-outside this rollout.
+Old storage V1/V2 raw-field loading remains outside this rollout. Native
+Knowhere backends control their own I/O.
 
 Translator construction borrows the loading request's `OpContext` for metadata
 inspection and file-aware estimates, including cancellation and runtime priority.
@@ -92,12 +92,11 @@ FileSource and a transport choice. Vector loaders retain only a legacy source,
 and FM loaders retain only a packed source. Other families retain the explicit
 source variant they support.
 
-`LoaderEntry.cpp` implements the complete load operation: open the storage,
-construct the concrete family's metadata state, detach the source context on
-both success and failure, then materialize the reader. `OpenIndexSource`,
-`CreateIndexLoader` and `LoadIndexAsync` are private implementation steps.
-`LoaderEntry::Load` is the single format-independent entry point used by the
-cache boundary.
+`LoaderEntry::Load` is the format-independent entry point used by the cache
+boundary. `CreateIndexLoader` combines operation and coroutine cancellation
+once for both `OpenIndexSource` and the family factory. It detaches the source
+context on success and failure. The resulting loader receives the caller's
+context separately when it materializes the reader.
 
 `PackedIndexLoad` and `LegacyIndexLoad` execute format-specific loading and
 cleanup with per-call context. Concrete family loaders own their fixed options
@@ -216,9 +215,14 @@ artifacts retain their metadata-only handling.
 Disk vector loading probes `LoadIndexWithStream` before preparing engine files.
 A native stream backend prepares only validity/empty-list sidecars; neither the
 resource inspector nor FileSource eagerly inspects its engine objects. Other
-backends stream engine files into their existing local directory. Native
-Knowhere deserialization and its internal remote reads remain synchronous;
-this change does not make Knowhere's internals coroutine-based.
+backends stream engine files into their existing local directory.
+
+Memory, mmap and disk loaders set Knowhere's `enable_async_load` to the
+read mode pinned by the source. This runtime setting takes precedence over
+index parameters and stays the same across warmup and reloads. Milvus waits
+for `Deserialize` or `DeserializeFromFile` to finish and lends Knowhere the
+operation's `OpContext` for the duration of the call. Backends that use shared
+admission can inherit the runtime priority, sequence and cancellation token.
 
 ## Lifetime and failure
 
