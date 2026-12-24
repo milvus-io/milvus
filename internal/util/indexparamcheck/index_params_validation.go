@@ -205,14 +205,35 @@ func ResolveAutoIndexParams(userParams, autoIndexConfig map[string]string) (map[
 		} else {
 			dimStr := strconv.FormatInt(mrlDim, 10)
 			resolvedAutoIndexParams[common.MRLDimKey] = dimStr
-			resolvedUserParams = append(resolvedUserParams, &commonpb.KeyValuePair{Key: common.MRLDimKey, Value: dimStr})
 			if withRefine {
 				resolvedAutoIndexParams[common.WithMRLRefineKey] = "true"
-				resolvedUserParams = append(resolvedUserParams, &commonpb.KeyValuePair{Key: common.WithMRLRefineKey, Value: "true"})
 			} else if hasWithRefine {
 				delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
 			}
 		}
+	}
+	if _, hasResolvedMRL := resolvedAutoIndexParams[common.MRLDimKey]; hasResolvedMRL {
+		mrlDim, withRefine, enabled, err := parseMRLParams(resolvedAutoIndexParams)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if !enabled {
+			delete(resolvedAutoIndexParams, common.MRLDimKey)
+			delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
+		} else {
+			dimStr := strconv.FormatInt(mrlDim, 10)
+			resolvedAutoIndexParams[common.MRLDimKey] = dimStr
+			resolvedUserParams = append(resolvedUserParams, &commonpb.KeyValuePair{Key: common.MRLDimKey, Value: dimStr})
+			if withRefine {
+				resolvedAutoIndexParams[common.WithMRLRefineKey] = "true"
+				resolvedUserParams = append(resolvedUserParams, &commonpb.KeyValuePair{Key: common.WithMRLRefineKey, Value: "true"})
+			} else {
+				delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
+			}
+		}
+	} else {
+		// Do not leak a config-only default with_mrl_refine onto non-MRL requests.
+		delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
 	}
 
 	return resolvedAutoIndexParams, resolvedUserParams, userMetricTypeSpecified, nil

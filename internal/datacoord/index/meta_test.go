@@ -767,6 +767,155 @@ func TestMeta_PlanCreateIndex_MRLIdempotencyAndConflict(t *testing.T) {
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.ErrorContains(t, err, "creating multiple indexes on a vector field is not supported")
 	})
+
+	t.Run("autoindex inherited with_mrl_refine=true conflicts with explicit false", func(t *testing.T) {
+		// Stored AutoIndex inherited with_mrl_refine=true in resolved IndexParams
+		// (even if UserIndexParams omitted it, e.g. Cloud AutoIndex).
+		m := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				collID: {
+					indexID: {
+						CollectionID: collID,
+						FieldID:      fieldID,
+						IndexID:      indexID,
+						IndexName:    indexName,
+						TypeParams:   typeParams,
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: "HNSW"},
+							{Key: common.MetricTypeKey, Value: "L2"},
+							{Key: common.MRLDimKey, Value: "64"},
+							{Key: common.WithMRLRefineKey, Value: "true"},
+						},
+						IsAutoIndex: true,
+						UserIndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+							{Key: common.MetricTypeKey, Value: "L2"},
+							{Key: common.MRLDimKey, Value: "64"},
+						},
+					},
+				},
+			},
+		}
+
+		// Retry with explicit with_mrl_refine=false resolved to unrefined IndexParams.
+		_, _, err := m.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexName:    indexName,
+			TypeParams:   typeParams,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "64"},
+			},
+			IsAutoIndex: true,
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "64"},
+				{Key: common.WithMRLRefineKey, Value: "false"},
+			},
+			UserAutoindexMetricTypeSpecified: true,
+		}, "vec", true, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorContains(t, err, "creating multiple indexes on a vector field is not supported")
+	})
+
+	t.Run("non-canonical enabled MRL spellings are idempotent across top-level and params JSON", func(t *testing.T) {
+		// Explicit HNSW index created with non-canonical spellings in UserIndexParams.
+		mTopLevel := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				collID: {
+					indexID: {
+						CollectionID: collID,
+						FieldID:      fieldID,
+						IndexID:      indexID,
+						IndexName:    indexName,
+						TypeParams:   typeParams,
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: "HNSW"},
+							{Key: common.MetricTypeKey, Value: "L2"},
+							{Key: common.MRLDimKey, Value: "64"},
+							{Key: common.WithMRLRefineKey, Value: "true"},
+						},
+						UserIndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: "HNSW"},
+							{Key: common.MetricTypeKey, Value: "L2"},
+							{Key: common.MRLDimKey, Value: "+64"},
+							{Key: common.WithMRLRefineKey, Value: "True"},
+						},
+					},
+				},
+			},
+		}
+		gotID, gotName, err := mTopLevel.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexName:    indexName,
+			TypeParams:   typeParams,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "64"},
+				{Key: common.WithMRLRefineKey, Value: "true"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "64"},
+				{Key: common.WithMRLRefineKey, Value: "true"},
+			},
+		}, "vec", true, false)
+		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, indexID, gotID)
+		assert.Equal(t, indexName, gotName)
+
+		// Nested params JSON with alternate spellings and JSON types.
+		mNested := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				collID: {
+					indexID: {
+						CollectionID: collID,
+						FieldID:      fieldID,
+						IndexID:      indexID,
+						IndexName:    indexName,
+						TypeParams:   typeParams,
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: "HNSW"},
+							{Key: common.MetricTypeKey, Value: "L2"},
+							{Key: common.MRLDimKey, Value: "64"},
+							{Key: common.WithMRLRefineKey, Value: "true"},
+						},
+						UserIndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: "HNSW"},
+							{Key: common.MetricTypeKey, Value: "L2"},
+							{Key: common.ParamsKey, Value: `{"M":16,"mrl_dim":"+64","with_mrl_refine":"True"}`},
+						},
+					},
+				},
+			},
+		}
+		gotID, gotName, err = mNested.PlanCreateIndex(ctx, &indexpb.CreateIndexRequest{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexName:    indexName,
+			TypeParams:   typeParams,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.MRLDimKey, Value: "64"},
+				{Key: common.WithMRLRefineKey, Value: "true"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.ParamsKey, Value: `{"M":16,"mrl_dim":64,"with_mrl_refine":true}`},
+			},
+		}, "vec", true, false)
+		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, indexID, gotID)
+		assert.Equal(t, indexName, gotName)
+	})
 }
 
 func TestMeta_PlanCreateIndex_NameUniqueness(t *testing.T) {
