@@ -2,6 +2,8 @@ package paramtable
 
 import (
 	"encoding/json"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -335,5 +337,105 @@ func TestKnowhereConfig_UpdateIndexParams_WithOverride(t *testing.T) {
 				assert.Equal(t, expectedValue, GetKeyFromSlice(result, key), "The value for key %s should match the expected value", key)
 			}
 		})
+	}
+}
+
+func TestKnowhereConfig_CacheInvalidationAndIsolation(t *testing.T) {
+	bt := NewBaseTable(SkipRemote(true))
+	cfg := &knowhereConfig{}
+	cfg.init(bt)
+
+	// Initially empty
+	assert.False(t, cfg.HasIndexParams("HNSW", SearchStage))
+
+	// Save populates cache and invalidates previous empty snapshot
+	assert.NoError(t, bt.Save("knowhere.HNSW.search.ef", "64"))
+	assert.True(t, cfg.HasIndexParams("HNSW", SearchStage))
+	got := cfg.getIndexParam("HNSW", SearchStage)
+	assert.Equal(t, map[string]string{"ef": "64"}, got)
+
+	// Mutating returned maps from getIndexParam and ParamGroup.GetValue must not pollute cache
+	got["ef"] = "999"
+	got["injected"] = "1"
+	groupVals := cfg.IndexParam.GetValue()
+	groupVals["HNSW.search.ef"] = "888"
+	assert.Equal(t, map[string]string{"ef": "64"}, cfg.getIndexParam("HNSW", SearchStage))
+	assert.Equal(t, "64", cfg.IndexParam.GetValue()["HNSW.search.ef"])
+
+	// Update via Save invalidates cache
+	assert.NoError(t, bt.Save("knowhere.HNSW.search.ef", "128"))
+	assert.Equal(t, map[string]string{"ef": "128"}, cfg.getIndexParam("HNSW", SearchStage))
+
+	// Direct Manager mutations (SetMapConfig / DeleteConfig / ResetConfig) also invalidate cache
+	bt.mgr.SetMapConfig("knowhere.TEST_INDEX.search.search_list", "100")
+	assert.True(t, cfg.HasIndexParams("TEST_INDEX", SearchStage))
+	assert.Equal(t, map[string]string{"search_list": "100"}, cfg.getIndexParam("TEST_INDEX", SearchStage))
+
+	bt.mgr.DeleteConfig("knowhere.TEST_INDEX.search.search_list")
+	assert.False(t, cfg.HasIndexParams("TEST_INDEX", SearchStage))
+
+	// Override a file-backed key and verify direct Manager.ResetConfig restores the underlying source value
+	origDiskAnn := cfg.getIndexParam("DISKANN", SearchStage)["beam_width_ratio"]
+	if origDiskAnn != "" {
+		bt.mgr.SetConfig("knowhere.DISKANN.search.beam_width_ratio", "16")
+		assert.Equal(t, "16", cfg.getIndexParam("DISKANN", SearchStage)["beam_width_ratio"])
+		bt.mgr.ResetConfig("knowhere.DISKANN.search.beam_width_ratio")
+		assert.Equal(t, origDiskAnn, cfg.getIndexParam("DISKANN", SearchStage)["beam_width_ratio"])
+	}
+
+	// Remove clears HNSW search param
+	assert.NoError(t, bt.Remove("knowhere.HNSW.search.ef"))
+	assert.False(t, cfg.HasIndexParams("HNSW", SearchStage))
+
+	// Uninitialized knowhereConfig (nil manager, nil GetFunc) returns false safely
+	var uninit knowhereConfig
+	assert.False(t, uninit.HasIndexParams("HNSW", SearchStage))
+	assert.Empty(t, uninit.getIndexParam("HNSW", SearchStage))
+}
+
+func TestKnowhereConfig_ConcurrentReadWrite(t *testing.T) {
+	bt := NewBaseTable(SkipRemote(true))
+	cfg := &knowhereConfig{}
+	cfg.init(bt)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = cfg.HasIndexParams("HNSW", SearchStage)
+					_ = cfg.getIndexParam("HNSW", SearchStage)
+					params := map[string]any{common.SearchParamKey: `{"nprobe":16}`}
+					_ = cfg.MergeIndexParamsJSON("HNSW", SearchStage, params)
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 50; i++ {
+		assert.NoError(t, bt.Save("knowhere.HNSW.search.ef", fmt.Sprintf("%d", 32+i)))
+		assert.NoError(t, bt.Reset("knowhere.HNSW.search.ef"))
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func BenchmarkKnowhereConfig_HasIndexParams(b *testing.B) {
+	bt := NewBaseTable(SkipRemote(true))
+	cfg := &knowhereConfig{}
+	cfg.init(bt)
+	// Warm cache once
+	_ = cfg.HasIndexParams("AUTOINDEX", SearchStage)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = cfg.HasIndexParams("AUTOINDEX", SearchStage)
 	}
 }

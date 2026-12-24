@@ -23,7 +23,8 @@ type (
 )
 
 // Each source contributes its own CDF. The maximum of a bucket contributes its
-// count to L, and the preceding maximum contributes the same count to U.
+// count to L. It is itself a sample, so U counts it at its own value and only
+// the rest of the bucket from the preceding maximum.
 func readBounds(sources percentileSources) (percentileBounds, error) {
 	var b percentileBounds
 	counts := make(map[int64]bucketBoundary)
@@ -53,12 +54,13 @@ func readBounds(sources percentileSources) (percentileBounds, error) {
 				point := counts[v]
 				point.word = v
 				point.lower += c
+				point.upper++
 				counts[v] = point
 				if j == 0 {
-					b.initialUpper += c
+					b.initialUpper += c - 1
 				} else {
 					point = counts[prev]
-					point.upper += c
+					point.upper += c - 1
 					counts[prev] = point
 				}
 				prev = v
@@ -96,7 +98,7 @@ func (b percentileBounds) target(p *PercentileAggregate) rankTarget {
 	if p.p == 1 {
 		return rankTarget{lo: b.points[len(b.points)-1].word, resolved: true}
 	}
-	t := rankTarget{lo: b.min}
+	var t rankTarget
 	if p.continuous {
 		position := float64(p.p * float64(b.n-1)) //nolint:gocritic // Force rounding before subtracting the integer part.
 		lower := math.Floor(position)
@@ -106,14 +108,24 @@ func (b percentileBounds) target(p *PercentileAggregate) rankTarget {
 		t.k = max(int64(1), int64(math.Ceil(p.p*float64(b.n))))
 		t.j = t.k
 	}
-	if t.k > b.initialUpper {
-		i := sort.Search(len(b.points), func(i int) bool { return b.points[i].upper >= t.k })
-		t.lo = b.points[i].word
-	}
-	i := sort.Search(len(b.points), func(i int) bool { return b.points[i].lower >= t.j })
-	t.hi = b.points[i].word
-	t.resolved = p.approximate || t.lo == t.hi
+	t.lo, t.hi = b.floor(t.k), b.ceil(t.j)
+	// The summaries determine the value at a rank when its bounds meet.
+	t.resolved = p.approximate || (t.lo == b.ceil(t.k) && t.hi == b.floor(t.j))
 	return t
+}
+
+// floor and ceil are the tightest bounds on the value at a rank.
+func (b percentileBounds) floor(rank int64) int64 {
+	if rank <= b.initialUpper {
+		return b.min
+	}
+	i := sort.Search(len(b.points), func(i int) bool { return b.points[i].upper >= rank })
+	return b.points[i].word
+}
+
+func (b percentileBounds) ceil(rank int64) int64 {
+	i := sort.Search(len(b.points), func(i int) bool { return b.points[i].lower >= rank })
+	return b.points[i].word
 }
 
 // Candidate requests retain shared endpoints even where two intervals touch.
@@ -481,7 +493,7 @@ func (rank rankTarget) value(p *PercentileAggregate, count int64, scan *planpb.P
 	if count == 0 {
 		return 0, nil
 	}
-	lo, hi := rank.lo, rank.lo
+	lo, hi := rank.lo, rank.hi
 	if !rank.resolved {
 		var err error
 		lo, err = candidateAt(scan.Edges, edges, rank.k)

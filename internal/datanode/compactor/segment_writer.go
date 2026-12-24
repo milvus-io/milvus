@@ -19,6 +19,7 @@ package compactor
 import (
 	"context"
 	"slices"
+	"sort"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -361,10 +362,10 @@ func (w *MultiSegmentWriter) Write(r storage.Record) error {
 type onSegmentWrite func(segmentID int64, record storage.Record, offset int)
 
 func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) error {
-	// A record is a whole batch, which for narrow rows is hundreds of
-	// thousands of rows. Under a row cap the batch that crosses the cap is
-	// split, so that a segment ends at segmentMaxRows rows and not one batch
-	// later.
+	// A record is a whole batch: MergeSort accumulates up to BinLogMaxSize
+	// bytes, which for narrow rows is hundreds of thousands of rows. The batch
+	// that crosses the row cap or the segment size is split, so that a segment
+	// ends at its limit and not one batch later.
 	for start := 0; ; {
 		if w.textIndexes != nil {
 			if err := w.ctx.Err(); err != nil {
@@ -380,6 +381,7 @@ func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) e
 		if room := w.segmentMaxRows - w.currentRows; w.segmentMaxRows > 0 && room > 0 && int64(end-start) > room {
 			end = start + int(room)
 		}
+		end = w.cutAtSegmentSize(r, start, end)
 		if start == 0 && end == r.Len() {
 			if err := w.writeRecord(r, start, onWritten); err != nil {
 				return err
@@ -393,6 +395,32 @@ func (w *MultiSegmentWriter) write(r storage.Record, onWritten onSegmentWrite) e
 		}
 		start = end
 	}
+}
+
+// cutAtSegmentSize returns the end of the longest prefix of rows [start, end)
+// of r that the current segment takes: up to and including the row that
+// reaches segmentSize, or all of them when they stay below it. The row that
+// reaches the size stays in the segment, as it does on the WriteValue path,
+// where the size is checked before each row. So a segment exceeds the size by
+// less than its last row, whatever the distribution of the row sizes.
+func (w *MultiSegmentWriter) cutAtSegmentSize(r storage.Record, start, end int) int {
+	if w.segmentSize <= 0 || end-start <= 1 || w.allocator.isSegmentIDBudgetExhausted() {
+		return end
+	}
+	size, done := uint64(w.segmentSize), w.writer.GetWrittenUncompressed()
+	if done >= size {
+		return end
+	}
+	remaining := size - done
+	if storage.RecordRangeSize(w.schema, r, start, end) < remaining {
+		return end
+	}
+	// The size of a range does not decrease when the range grows. Find the
+	// smallest number of rows that reaches the remaining size.
+	rows := 1 + sort.Search(end-start-1, func(i int) bool {
+		return storage.RecordRangeSize(w.schema, r, start, start+i+1) >= remaining
+	})
+	return start + rows
 }
 
 // writeSlice writes rows [start, end) of r to the current segment.

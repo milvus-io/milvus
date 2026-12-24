@@ -53,6 +53,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -106,7 +107,7 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 	}
 	defer bc.Close()
 
-	flushResult, err := s.flushCollection(ctx, req.GetCollectionID(), bc)
+	flushResult, err := s.flushCollection(ctx, req, bc)
 	if err != nil {
 		return &datapb.FlushResponse{Status: merr.Status(err)}, nil
 	}
@@ -124,18 +125,31 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 }
 
 // broadcastManualFlush waits for L1 and L0 completion on every collection VChannel.
-func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *meta.CollectionInfo) error {
+func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *meta.CollectionInfo, msgID int64) error {
+	// Proxy assigns one ID per Flush task. Direct calls without an ID must
+	// remain independent even when they target the same collection.
+	var key message.IdempotencyKey
+	if msgID != 0 {
+		key = message.NewCollectionScopedIdempotencyKey(coll.ID, strconv.FormatInt(msgID, 10))
+	}
 	msg := message.NewManualFlushMessageBuilderV2().
 		WithUnreplicable().
+		WithIdempotencyKey(key).
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: coll.ID}).
 		WithBody(&message.ManualFlushMessageBody{}).
 		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err := bc.Broadcast(ctx, msg)
+	// Without a key, retry only if the broadcaster never registered the task.
+	// Skip re-wrapping if Broadcast already classified a pre-registration shutdown.
+	if err != nil && !errors.Is(err, merr.ErrServiceUnavailable) && status.AsStreamingError(err).IsOnShutdown() && (key != "" || broadcaster.IsBroadcastTaskNotCreated(err)) {
+		return merr.WrapErrServiceUnavailableErr(err, "manual flush interrupted by broadcaster shutdown")
+	}
 	return err
 }
 
-func (s *Server) flushCollection(ctx context.Context, collectionID UniqueID, bc broadcaster.BroadcastAPI) (*datapb.FlushResult, error) {
+func (s *Server) flushCollection(ctx context.Context, req *datapb.FlushRequest, bc broadcaster.BroadcastAPI) (*datapb.FlushResult, error) {
+	collectionID := req.GetCollectionID()
 	channelCPs := make(map[string]*msgpb.MsgPosition, 0)
 	coll, err := s.handler.GetCollection(ctx, collectionID)
 	if err != nil {
@@ -156,7 +170,7 @@ func (s *Server) flushCollection(ctx context.Context, collectionID UniqueID, bc 
 	// AckSyncUp proves completion directly. The response therefore carries no
 	// flush timestamp: zero tells GetFlushState that no independently reported
 	// channel checkpoint needs to be checked.
-	if err := s.broadcastManualFlush(ctx, bc, coll); err != nil {
+	if err := s.broadcastManualFlush(ctx, bc, coll, req.GetBase().GetMsgID()); err != nil {
 		return nil, err
 	}
 
@@ -2359,15 +2373,27 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		return merr.Status(err), nil
 	}
 
+	// Pre-allocate a stable snapshot ID before broadcasting so WAL ACK retries
+	// and post-restart replays converge idempotently on the exact same catalog key
+	// under KeyNotExist CAS.
+	var snapshotID int64
+	if s.allocator != nil {
+		snapshotID, err = s.allocator.AllocID(ctx)
+		if err != nil {
+			mlog.Warn(ctx, "CreateSnapshot failed to allocate snapshot ID", mlog.Err(err))
+			return merr.Status(err), nil
+		}
+	}
+
 	// Business-channel Acks prove L1/L0 persistence through each snapshot fence.
-	// Broadcast CreateSnapshot message via DDL framework
-	// Snapshot ID is allocated in the callback
+	// Broadcast CreateSnapshot message via DDL framework.
 	if _, err := broadcaster.Broadcast(ctx, message.NewCreateSnapshotMessageBuilderV2().
 		WithHeader(&message.CreateSnapshotMessageHeader{
 			CollectionId:                req.GetCollectionId(),
 			Name:                        req.GetName(),
 			Description:                 req.GetDescription(),
 			CompactionProtectionSeconds: req.GetCompactionProtectionSeconds(),
+			SnapshotId:                  snapshotID,
 		}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
 		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
@@ -2543,27 +2569,48 @@ func (s *Server) DescribeSnapshot(ctx context.Context, req *datapb.DescribeSnaps
 			Status: merr.Status(err),
 		}, nil
 	}
-	mlog.Info(context.TODO(), "receive DescribeSnapshot request")
+	mlog.Info(ctx, "receive DescribeSnapshot request",
+		mlog.Int64("collectionID", req.GetCollectionId()),
+		mlog.String("snapshotName", req.GetName()))
 
-	// Delegate to SnapshotManager
-	snapshotData, err := s.snapshotManager.DescribeSnapshot(ctx, req.GetCollectionId(), req.GetName())
-	if err != nil {
-		mlog.Error(context.TODO(), "failed to describe snapshot", mlog.Err(err))
-		return &datapb.DescribeSnapshotResponse{
-			Status: merr.Status(err),
-		}, nil
-	}
-	if snapshotData == nil || snapshotData.SnapshotInfo == nil {
-		err := merr.WrapErrDataIntegrityMsg("snapshot info cannot be nil")
-		return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
-	}
-	snapshotInfo := proto.Clone(snapshotData.SnapshotInfo).(*datapb.SnapshotInfo)
-	snapshotInfo.S3Location, err = snapshotstorage.BuildInstanceSnapshotURI(
-		snapshotstorage.InstanceConfigFromParamtable(Params),
-		snapshotInfo.GetS3Location(),
-	)
+	info, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName())
 	if err != nil {
 		return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+	}
+	if info == nil {
+		return &datapb.DescribeSnapshotResponse{Status: merr.Status(merr.WrapErrDataIntegrityMsg("snapshot info cannot be nil"))}, nil
+	}
+	// Public routing comes from catalog metadata, never from the frozen JSON's
+	// future object path. Clone it before projecting a provider-specific URI.
+	snapshotInfo := proto.Clone(info).(*datapb.SnapshotInfo)
+	var snapshotData *snapshotstorage.SnapshotData
+	if req.GetIncludeCollectionInfo() {
+		snapshotData, err = s.snapshotManager.DescribeSnapshot(ctx, req.GetCollectionId(), req.GetName())
+		if err != nil {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+		}
+		if snapshotData == nil || snapshotData.SnapshotInfo == nil {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(merr.WrapErrDataIntegrityMsg("snapshot content has no identity"))}, nil
+		}
+		if snapshotData.SnapshotInfo.GetId() != info.GetId() {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(merr.WrapErrServiceUnavailableMsg("snapshot changed while describing it"))}, nil
+		}
+	}
+	if snapshotInfo.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV {
+		snapshotInfo.S3Location = ""
+		if Params.DataCoordCfg.SnapshotMaterializeOnDescribe.GetAsBool() {
+			snapshotInfo.S3Location, err = s.snapshotManager.MaterializeSnapshot(ctx, info)
+			if err != nil {
+				return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+			}
+			snapshotInfo.S3Materialized = true
+		}
+	}
+	if snapshotInfo.GetS3Location() != "" {
+		snapshotInfo.S3Location, err = snapshotstorage.BuildInstanceSnapshotURI(snapshotstorage.InstanceConfigFromParamtable(Params), snapshotInfo.GetS3Location())
+		if err != nil {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+		}
 	}
 
 	resp := &datapb.DescribeSnapshotResponse{

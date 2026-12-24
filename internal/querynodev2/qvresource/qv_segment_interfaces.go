@@ -47,5 +47,5 @@ type qvSegmentLoader interface {
 	LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, startPK func(lazy bool)) (segments.LoadResourceReservation, error)
 	LoadDeltaLogs(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error
 	LoadPKCandidate(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, lazy bool) error
-	FinalizeLoad(segment qvLoadedSegment) error
+	FinalizeLoad(ctx context.Context, segment qvLoadedSegment) error
 }

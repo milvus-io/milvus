@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -202,10 +203,13 @@ class CachedSearchIterator {
             const std::optional<float>& radius,
             const std::optional<float>& range_filter) {
         const float dist = result.first;
+        if (std::isnan(dist)) {
+            return false;
+        }
         bool is_valid = true;
         if (last_bound.has_value()) {
-            if (dist < last_bound.value()) {
-                is_valid = false;
+            if (dist > last_bound.value()) {
+                is_valid = true;
             } else if (dist == last_bound.value()) {
                 // Rows/elements tied at the page boundary distance: keep only
                 // items whose (pk[, elem_idx]) is greater than the cursor's, so
@@ -220,6 +224,8 @@ class CachedSearchIterator {
                     is_valid = key.has_value() &&
                                CompareTieBreakKey(*key, *last_key) > 0;
                 }
+            } else {
+                is_valid = false;
             }
         }
 

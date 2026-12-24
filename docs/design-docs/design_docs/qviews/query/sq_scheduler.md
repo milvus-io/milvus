@@ -83,8 +83,25 @@ Only the last return from a stage publishes its successor. Any tasks left after 
 | --- | --- | --- |
 | In-flight RPCs per worker | `queryNode.scheduler.unsolvedQueueSize = 1024` | All five Phase 2 entry points share the counter. At the limit, admission immediately returns `TooManyRequests`. A nonpositive value disables this limit. A Hybrid Search counts once. Lowering the limit lets admitted RPCs finish. |
 | Pending work | One logical task per segment in an initial scan | An admitted RPC can enqueue a batch of any width atomically. The queue has no separate length limit. Unary Hybrid Search prepares all executable subqueries before submitting them with one enqueue timestamp. |
-| Execution slots | `queryNode.segcore.cgoPoolSizeRatio = 2.0` | SQScheduler follows the existing search execution pool capacity used by the Go SQPool and native executor. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
+| Execution slots | `queryNode.search.poolSizeFactor = auto` | The scheduler, Go SQPool and C++ search executor share the same size. A numeric factor sets workers per CPU, rounded up. Invalid factors and sizes over 1,024 use the default, capped at 1,024. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
 | GPU slots | `queryNode.scheduler.maxGpuReadConcurrency = 6` | Vector scans and index-based refinement on GPU-indexed collections occupy one execution slot and one GPU slot. Count-only scans, reduction, reranking and field reads use the shared execution slots. The effective GPU limit is at least one. |
+
+The shared CGO call limit takes the search pool size once when the CGO
+future wrapper initializes. Resizing search workers leaves this limit
+unchanged, including for load submissions and future cleanup.
+
+The C++ search fanout and driver prefetch pools have their own factors,
+`queryNode.segcore.search.fanoutPoolSizeFactor` and
+`queryNode.segcore.search.prefetchPoolSizeFactor`. Both default to 2 workers
+per CPU. Resizing either pool leaves execution slots unchanged.
+
+With `auto`, search and prefetch independently use the old settings. Milvus
+truncates `CPU × queryNode.scheduler.maxReadConcurrentRatio` (default 1),
+clamps it to the range 1 through `100 × CPU`, then multiplies by
+`queryNode.segcore.cgoPoolSizeRatio` (default 2) and rounds up. Fanout in
+`auto` mode uses `queryNode.segcore.searchFanoutPoolSizeRatio` and rounds
+to the nearest worker. Setting a numeric factor overrides the old settings
+for that pool alone. Switching back to `auto` restores the old settings.
 
 Each QN and SN scheduler applies its own slot limit. In standalone mode the two roles share the process's native query pool. A pure Go reduction occupies only an SQ slot on its own worker.
 

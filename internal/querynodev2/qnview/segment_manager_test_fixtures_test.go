@@ -4,7 +4,9 @@ package qnview
 
 import (
 	"context"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -67,10 +69,11 @@ func (s *fakeReadableTransformSegment) Collection() *segments.Collection {
 }
 
 type fakeTransformRegistration struct {
-	waitCh       chan struct{}
-	waitErr      error
-	unregistered bool
-	onFailure    func(error)
+	appliedTimeTick atomic.Uint64
+	waitCh          chan struct{}
+	waitErr         error
+	unregistered    bool
+	onFailure       func(error)
 }
 
 func newFakeTransformRegistration() *fakeTransformRegistration {
@@ -85,6 +88,8 @@ func (r *fakeTransformRegistration) WaitCatchup(ctx context.Context) error {
 		return r.waitErr
 	}
 }
+
+func (r *fakeTransformRegistration) AppliedTimeTick() uint64 { return r.appliedTimeTick.Load() }
 
 func (r *fakeTransformRegistration) Unregister() {
 	r.unregistered = true
@@ -230,6 +235,8 @@ type instantTransformRegistration struct{}
 func (instantTransformRegistration) WaitCatchup(context.Context) error {
 	return nil
 }
+
+func (instantTransformRegistration) AppliedTimeTick() uint64 { return math.MaxUint64 }
 
 func (instantTransformRegistration) Unregister() {}
 

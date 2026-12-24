@@ -28,7 +28,6 @@ import "C"
 
 import (
 	"context"
-	"math"
 	"runtime"
 	"sync"
 
@@ -38,7 +37,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -71,39 +69,40 @@ var (
 	cgoTagMutate  = C.CString("CGO_MUTATE")
 )
 
-// initSQPool initialize
 func initSQPool() {
 	sqOnce.Do(func() {
 		pt := paramtable.Get()
-		initPoolSize := int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
-		pool := conc.NewPool[any](
-			initPoolSize,
-			conc.WithPreAlloc(false), // pre alloc must be false to resize pool dynamically, use warmup to alloc worker here
-			conc.WithDisablePurge(true),
-		)
-		conc.WarmupPool(pool, func() {
+		warmup := func() {
 			runtime.LockOSThread()
 			C.SetThreadName(cgoTagSQ)
+		}
+		var pool *conc.Pool[any]
+		pt.WatchPoolSize(&pt.QueryNodeCfg.SearchPoolSize, "qn.sqpool", func(n int) {
+			if pool == nil {
+				pool = conc.NewPool[any](n, conc.WithPreAlloc(false), conc.WithDisablePurge(true))
+				conc.WarmupPool(pool, warmup)
+				return
+			}
+			previous := pool.Cap()
+			if n != previous {
+				resizePool(pool, n, "SQPool")
+				if pool.Cap() > previous {
+					conc.WarmupPool(pool, warmup)
+				}
+			}
 		})
 		sqp.Store(pool)
-
-		pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, config.NewHandler("qn.sqpool.maxconc", ResizeSQPool))
-		pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, config.NewHandler("qn.sqpool.cgopoolratio", ResizeSQPool))
-		mlog.Info(context.TODO(), "init SQPool done", mlog.Int("size", initPoolSize))
+		mlog.Info(context.TODO(), "init SQPool done", mlog.Int("size", pool.Cap()))
 	})
 }
 
 // ChainPool bounds heavy native function-chain execution across requests.
 // Submit only at the native operator boundary, never both around a chain and
 // inside its operators: nested submissions to the same pool can deadlock.
-func chainPoolSize() int {
-	return max(1, hardware.GetCPUNum()*max(1, paramtable.Get().QueryNodeCfg.ChainPoolSizeFactor.GetAsInt()))
-}
-
 func initChainPool() {
 	chainOnce.Do(func() {
 		pt := paramtable.Get()
-		size := chainPoolSize()
+		size := pt.QueryNodeCfg.ChainPoolWorkers()
 		pool := conc.NewPool[any](size,
 			conc.WithPreAlloc(false),
 			conc.WithDisablePurge(false),
@@ -127,22 +126,14 @@ func GetChainPool() *conc.Pool[any] {
 
 func ResizeChainPool(evt *config.Event) {
 	if evt.HasUpdated {
-		resizePool(GetChainPool(), chainPoolSize(), "ChainPool")
+		resizePool(GetChainPool(), paramtable.Get().QueryNodeCfg.ChainPoolWorkers(), "ChainPool")
 	}
-}
-
-func dynamicPoolSize() int {
-	size := hardware.GetCPUNum() * paramtable.Get().QueryNodeCfg.DynamicPoolSizeFactor.GetAsInt()
-	if size < 1 {
-		size = hardware.GetCPUNum()
-	}
-	return size
 }
 
 func initDynamicPool() {
 	dynOnce.Do(func() {
 		pt := paramtable.Get()
-		size := dynamicPoolSize()
+		size := pt.QueryNodeCfg.DynamicPoolWorkers()
 		pool := conc.NewPool[any](
 			size,
 			conc.WithPreAlloc(false),
@@ -162,7 +153,7 @@ func initDynamicPool() {
 func initLoadPool() {
 	loadOnce.Do(func() {
 		pt := paramtable.Get()
-		poolSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
+		poolSize := pt.QueryNodeCfg.LoadPoolSize.GetAsInt()
 		pool := conc.NewPool[any](
 			poolSize,
 			conc.WithPreAlloc(false),
@@ -173,25 +164,20 @@ func initLoadPool() {
 			}), // lock os thread for cgo thread disposal
 		)
 
+		pt.WatchPoolSize(&pt.QueryNodeCfg.LoadPoolSize, "qn.loadpool", func(n int) {
+			if n != pool.Cap() {
+				resizePool(pool, n, "LoadPool")
+			}
+		})
 		loadPool.Store(pool)
-
-		pt.Watch(pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.Key, config.NewHandler("qn.loadpool.middlepriority", ResizeLoadPool))
-		mlog.Info(context.TODO(), "init loadPool done", mlog.Int("size", poolSize))
+		mlog.Info(context.TODO(), "init loadPool done", mlog.Int("size", pool.Cap()))
 	})
-}
-
-func mutatePoolSize() int {
-	size := hardware.GetCPUNum() * paramtable.Get().QueryNodeCfg.MutatePoolSizeFactor.GetAsInt()
-	if size < 1 {
-		size = hardware.GetCPUNum()
-	}
-	return size
 }
 
 func initMutatePool() {
 	mutatePoolOnce.Do(func() {
 		pt := paramtable.Get()
-		size := mutatePoolSize()
+		size := pt.QueryNodeCfg.MutatePoolWorkers()
 		pool := conc.NewPool[any](
 			size,
 			conc.WithPreAlloc(false),
@@ -232,33 +218,15 @@ func GetMutatePool() *conc.Pool[any] {
 	return mutatePool.Load()
 }
 
-func ResizeSQPool(evt *config.Event) {
-	if evt.HasUpdated {
-		pt := paramtable.Get()
-		newSize := int(math.Ceil(pt.QueryNodeCfg.MaxReadConcurrency.GetAsFloat() * pt.QueryNodeCfg.CGOPoolSizeRatio.GetAsFloat()))
-		pool := GetSQPool()
-		resizePool(pool, newSize, "SQPool")
-		conc.WarmupPool(pool, runtime.LockOSThread)
-	}
-}
-
-func ResizeLoadPool(evt *config.Event) {
-	if evt.HasUpdated {
-		pt := paramtable.Get()
-		newSize := hardware.GetCPUNum() * pt.CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsInt()
-		resizePool(GetLoadPool(), newSize, "LoadPool")
-	}
-}
-
 func ResizeMutatePool(evt *config.Event) {
 	if evt.HasUpdated {
-		resizePool(GetMutatePool(), mutatePoolSize(), "MutatePool")
+		resizePool(GetMutatePool(), paramtable.Get().QueryNodeCfg.MutatePoolWorkers(), "MutatePool")
 	}
 }
 
 func ResizeDynamicPool(evt *config.Event) {
 	if evt.HasUpdated {
-		resizePool(GetDynamicPool(), dynamicPoolSize(), "DynamicPool")
+		resizePool(GetDynamicPool(), paramtable.Get().QueryNodeCfg.DynamicPoolWorkers(), "DynamicPool")
 	}
 }
 

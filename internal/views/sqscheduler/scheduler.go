@@ -20,7 +20,7 @@ import (
 type SQScheduler struct {
 	mu            sync.Mutex
 	changed       *sync.Cond
-	resizeWatcher config.EventHandler
+	unwatchResize func()
 	sequence      uint64 // admission order under mu
 	queue         pendingQueue
 	handles       map[*SQHandle]struct{}
@@ -59,15 +59,25 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSch
 		metrics:  observers,
 	}
 	s.changed = sync.NewCond(&s.mu)
-	s.resizeWatcher = config.NewHandler(fmt.Sprintf("sqscheduler.resize.%p", s), func(_ *config.Event) {
+	pt := paramtable.Get()
+	name := fmt.Sprintf("sqscheduler.resize.%p", s)
+	stopSearch := pt.WatchPoolSize(&pt.QueryNodeCfg.SearchPoolSize, name, func(limit int) {
+		s.mu.Lock()
+		s.slots.limit = limit
+		s.changed.Signal()
+		s.mu.Unlock()
+	})
+	gpuKey := pt.QueryNodeCfg.MaxGpuReadConcurrency.Key
+	gpuWatcher := config.NewHandler(name, func(_ *config.Event) {
 		s.mu.Lock()
 		s.changed.Signal()
 		s.mu.Unlock()
 	})
-	pt := paramtable.Get()
-	pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
-	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
-	pt.Watch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
+	pt.Watch(gpuKey, gpuWatcher)
+	s.unwatchResize = func() {
+		stopSearch()
+		pt.Unwatch(gpuKey, gpuWatcher)
+	}
 	s.wg.Add(2)
 	go s.cancelLoop()
 	go s.dispatchLoop()
@@ -235,10 +245,7 @@ func (t *physicalTask) claim(e *stageTask) {
 
 func (s *SQScheduler) Close() {
 	// Unregister outside the scheduler lock: a config callback can be acquiring it.
-	pt := paramtable.Get()
-	pt.Unwatch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
-	pt.Unwatch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
-	pt.Unwatch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
+	s.unwatchResize()
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
