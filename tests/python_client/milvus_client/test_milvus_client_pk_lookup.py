@@ -19,6 +19,7 @@ from common.pk_lookup_oracle import (
     query_window,
     reload_collection,
     wait_for_lifecycle_indexes,
+    wait_for_user_pk_coverage,
 )
 from pymilvus import DataType, MilvusException
 
@@ -184,9 +185,12 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         check_mutations()
         client.flush(name)
         # Upsert adds a physical row. The two tombstones do not shrink the original L1.
-        flushed = wait_for_lifecycle_indexes(client, name, len(rows) + 1, original)
+        physical_rows = len(rows) + 1
+        flushed = wait_for_lifecycle_indexes(client, name, physical_rows, original)
+        wait_for_user_pk_coverage(client, name, kind, physical_rows)
         reload_collection(client, name)
         check_indexes(True)
+        assert_index_coverage(client.describe_index(name, "user_pk"), "id", kind, physical_rows)
         check_mutations()
         client.release_collection(name)
         assert_lifecycle_indexes_preserved(flushed)

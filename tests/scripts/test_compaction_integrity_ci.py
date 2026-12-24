@@ -322,6 +322,10 @@ def test_helm_mixcoord_endpoint(cluster, override, expected):
 @pytest.mark.parametrize(
     "service,cluster,mix_port,override",
     [
+        ("ClusterIP", True, "", False),
+        ("ClusterIP", True, "broken", False),
+        ("ClusterIP", True, "desktop", False),
+        ("ClusterIP", True, "direct", False),
         ("NodePort", True, "32091", False),
         ("NodePort", True, "", False),
         ("NodePort", False, "", False),
@@ -342,17 +346,37 @@ def test_kind_management_uris(tmp_path, service, cluster, mix_port, override):
         assert environment[key] == "${" + key + ":-}"
     assert environment["MILVUS_EXPECTED_PK_POLICY"] == "${MILVUS_EXPECTED_PK_POLICY-either}"
     commands = {
+        "uname": 'if [[ "$TEST_MIX_PORT" == desktop ]]; then echo Darwin; else echo Linux; fi',
         "kubectl": """case "$*" in
+        *port-forward*)
+            address=172.19.0.1
+            if [[ "$TEST_MIX_PORT" == desktop ]]; then address=127.0.0.1; fi
+            [[ "$*" == *"--address $address"* ]] || exit 1
+            if [[ "$TEST_MIX_PORT" == broken && "$*" == *service/mixcoord* ]]; then exit 2; fi
+            case "$*" in
+                *service/mixcoord*:9091) port=48123 ;;
+                *service/proxy*:9091) port=48124 ;;
+                *service/proxy*:19530) port=48125 ;;
+                *) exit 2 ;;
+            esac
+            echo "$$" >> "$TEST_PIDS"
+            echo "Forwarding from $address:$port -> ${!#}"
+            exec sleep 30 ;;
+        *mixcoord*metadata.name*) echo mixcoord ;;
+        *metadata.name*) echo proxy ;;
+        *mixcoord*clusterIP*) echo 10.0.0.5 ;;
+        *clusterIP*) echo 10.0.0.4 ;;
         *spec.type*) echo "$TEST_SERVICE" ;;
         *loadBalancer*) echo 10.0.0.3 ;;
         *addresses*) echo 10.0.0.2 ;;
-        *mixcoord*9091*) echo "$TEST_MIX_PORT" ;;
+        *mixcoord*9091*) if [[ "$TEST_MIX_PORT" == 32091 ]]; then echo "$TEST_MIX_PORT"; fi ;;
         *ports*0*.port*) echo 19530 ;;
         *9091*) echo 31091 ;;
         *nodePort*) echo 31530 ;;
         *) exit 1 ;;
         esac""",
-        "docker": 'echo "$MILVUS_SERVICE_PORT $MILVUS_MANAGEMENT_URI $MILVUS_MIXCOORD_MANAGEMENT_URI $MILVUS_EXPECTED_PK_POLICY"',
+        "docker": """if [[ "$1 $2" == "network inspect" ]]; then echo 172.19.0.1;exit;fi
+        echo "$MILVUS_SERVICE_IP $MILVUS_SERVICE_PORT $MILVUS_MANAGEMENT_URI $MILVUS_MIXCOORD_MANAGEMENT_URI $MILVUS_EXPECTED_PK_POLICY" """,
     }
     for name, script in commands.items():
         command = tmp_path / name
@@ -363,7 +387,10 @@ def test_kind_management_uris(tmp_path, service, cluster, mix_port, override):
         PATH=f"{tmp_path}:{os.environ['PATH']}",
         TEST_ENV="kind",
         TEST_SERVICE=service,
-        TEST_MIX_PORT=mix_port,
+        TEST_MIX_PORT="" if mix_port == "direct" else mix_port,
+        TEST_PIDS=str(tmp_path / "pids"),
+        DISABLE_KIND="1" if mix_port == "direct" else "",
+        MANUAL="false",
         MILVUS_CLUSTER_ENABLED=str(cluster).lower(),
     )
     env.update(dict.fromkeys(keys, ""))
@@ -371,14 +398,36 @@ def test_kind_management_uris(tmp_path, service, cluster, mix_port, override):
     if override:
         env.update(MILVUS_MANAGEMENT_URI="http://proxy:9091", MILVUS_MIXCOORD_MANAGEMENT_URI="http://mix:9091")
     result = subprocess.run(
-        ["bash", ROOT / "tests/scripts/e2e.sh"], env=env, check=True, capture_output=True, text=True
+        ["bash", ROOT / "tests/scripts/e2e.sh"], env=env, check=False, capture_output=True, text=True, timeout=20
     )
-    port, proxy = ("31530", "http://10.0.0.2:31091") if service == "NodePort" else ("19530", "")
+    pids = tmp_path / "pids"
+    assert pids.exists() == (cluster and mix_port not in ("direct", "32091") and not override)
+    if pids.exists():
+        for pid in pids.read_text().splitlines():
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(pid), 0)
+    if mix_port == "broken":
+        assert result.returncode != 0
+        assert "Failed to forward mixcoord:9091" in result.stderr
+        assert "docker compose run" not in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    host, port, proxy = "10.0.0.3", "19530", ""
     mix = f"http://10.0.0.2:{mix_port}" if mix_port else ""
+    if service == "NodePort":
+        host, port, proxy = "10.0.0.2", "31530", "http://10.0.0.2:31091"
+    if mix_port == "direct":
+        host, mix = "10.0.0.4", "http://10.0.0.5:9091"
+    elif mix_port == "desktop":
+        host, port = "host.docker.internal", "48125"
+        proxy, mix = f"http://{host}:48124", f"http://{host}:48123"
+    elif cluster and not mix_port:
+        mix = "http://172.19.0.1:48123"
+        if service == "ClusterIP":
+            host, port, proxy = "172.19.0.1", "48125", "http://172.19.0.1:48124"
     if override:
         proxy, mix = "http://proxy:9091", "http://mix:9091"
-    assert f"{port} {proxy} {mix} pk_indexed" in result.stdout
-    assert ("forward MixCoord port 9091" in result.stderr) == (cluster and not mix)
+    assert f"{host} {port} {proxy} {mix} pk_indexed" in result.stdout
 
 
 @pytest.mark.parametrize(

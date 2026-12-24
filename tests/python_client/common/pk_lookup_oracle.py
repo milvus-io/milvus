@@ -132,6 +132,27 @@ def assert_index_coverage(index, field, kind, rows):
     assert index["total_rows"] == index["indexed_rows"] == rows and index["pending_index_rows"] == 0, index
 
 
+def wait_for_user_pk_coverage(client, name, kind, rows, timeout=180):
+    """Finished alone need not include segments flushed after CreateIndex."""
+    deadline = time.monotonic() + timeout
+    index = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        index = client.describe_index(name, "user_pk", timeout=min(10, remaining))
+        assert index and (index["field_name"], index["index_type"]) == ("id", kind), index
+        assert index["state"] != "Failed", f"user_pk build failed: {index}"
+        if (
+            index["state"] == "Finished"
+            and index["total_rows"] == index["indexed_rows"] == rows
+            and index["pending_index_rows"] == 0
+        ):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1, remaining))
+    raise AssertionError(f"user_pk did not cover {rows} physical rows: {index}")
+
+
 def wait_for_lifecycle_indexes(client, name, physical_rows, previous=None):
     """Record the flushed L1s for this fixture with automatic compaction disabled."""
     if expected_pk_policy() != "pk_indexed":

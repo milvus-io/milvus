@@ -107,7 +107,7 @@ while (( "$#" )); do
       shift
     ;;
     --disable-kind)
-      DISABLE_KIND=true
+      export DISABLE_KIND=true
       shift
     ;;
     --manual)
@@ -378,7 +378,7 @@ if [[ -z "${SKIP_TEST:-}" ]]; then
 fi
 
 # Check if the user is running the clusters in manual mode.
-if [[ -n "${MANUAL:-}" ]]; then
+if [[ -n "${MANUAL:-}" && -n "${SKIP_TEST:-}" ]]; then
   echo "Running cluster(s) in manual mode. Press any key to shutdown and exit..."
   read -rsn1
   exit 0

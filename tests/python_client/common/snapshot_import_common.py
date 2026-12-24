@@ -1822,7 +1822,9 @@ def _index_objects(base, entry, segment, index_root, collection_id, direct_paths
 
 def _owned_pk_files(store, bucket, base, manifest, segment, pk, index_root, collection_id, required):
     """Only a packed manifest entry can prove publication of a system build."""
-    entries = [item for item in manifest.get("indexes", []) if int(item["index_id"]) < 0]
+    # FN-17 creates only a user vector index. A positive ID on the PK
+    # field is unexpected even when system publication is optional.
+    entries = [item for item in manifest.get("indexes", []) if int(item["index_id"]) < 0 or int(item["field_id"]) == pk]
     if not entries:
         if required and segment["num_of_rows"] > 0:
             raise IndexEvidencePending(f"FN-17 missing system PK index for segment {segment['segment_id']}")
@@ -1831,12 +1833,13 @@ def _owned_pk_files(store, bucket, base, manifest, segment, pk, index_root, coll
     entry = entries[0]
     assert (int(entry["index_id"]), int(entry["field_id"]), entry["index_type"]) == (-pk, pk, "STL_SORT"), entry
     assert int(entry["num_rows"]) == segment["num_of_rows"]
-    assert entry.get("index_name") and entry.get("mem_size", -1) >= 0, entry
-    if required:
-        # Only fresh V3 targets captured with manifest publication enabled require this layout.
+    assert entry.get("index_name") == "__milvus_pk_lookup" and entry.get("mem_size", -1) >= 0, entry
+    if required or "manifest_has_index" in segment:
         assert segment.get("manifest_has_index") is True, (
             f"FN-17 missing manifest_has_index for {segment['segment_id']}"
         )
+    if required:
+        # Only fresh V3 targets captured with manifest publication enabled require this layout.
         assert int(entry["index_version"]) > 0, f"FN-17 invalid system PK dispatch version: {entry}"
         assert int(entry["index_store_path_version"]) == 2, f"expected segment-rooted PK index: {entry}"
     keys = _index_objects(base, entry, segment, index_root, collection_id)

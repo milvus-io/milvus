@@ -648,6 +648,44 @@ def test_user_pk_index_requires_complete_coverage(bad):
         assert_index_coverage(info | bad, "id", "STL_SORT", 4096)
 
 
+@pytest.mark.parametrize("pending", [0, 1, 4097])
+def test_user_pk_coverage_after_upsert(monkeypatch, pending):
+    from common import pk_lookup_oracle as oracle
+
+    client = Mock()
+    ready = dict(
+        field_name="id", index_type="TRIE", state="Finished", indexed_rows=4097, total_rows=4097, pending_index_rows=0
+    )
+    stale = dict(ready, indexed_rows=4097 - pending, pending_index_rows=pending)
+    if not pending:
+        stale.update(total_rows=4096, indexed_rows=4096)
+    client.describe_index.side_effect = [stale, ready]
+    monkeypatch.setattr(oracle.time, "sleep", Mock())
+    oracle.wait_for_user_pk_coverage(client, "c", "TRIE", 4097)
+    assert client.describe_index.call_count == 2
+    with pytest.raises(AssertionError):
+        oracle.assert_index_coverage(stale, "id", "TRIE", 4097)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_user_pk_coverage_fails_closed(monkeypatch, failed):
+    from common import pk_lookup_oracle as oracle
+
+    client = Mock()
+    client.describe_index.return_value = dict(
+        field_name="id",
+        index_type="TRIE",
+        state="Failed" if failed else "Finished",
+        indexed_rows=4096,
+        total_rows=4097,
+        pending_index_rows=1,
+    )
+    monkeypatch.setattr(oracle, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 3])))
+    with pytest.raises(AssertionError, match="user_pk"):
+        oracle.wait_for_user_pk_coverage(client, "c", "TRIE", 4097, timeout=2)
+    assert client.describe_index.call_count == 1
+
+
 @pytest.mark.parametrize("strict", [True, False])
 def test_import_checks_exact_pk_ids_even_if_sorted(monkeypatch, strict):
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed" if strict else "either")
@@ -889,6 +927,10 @@ def test_snapshot_manifest_mode_from_mixcoord(monkeypatch, value, expected):
         "build_id",
         "index_version",
         "zero_version_and_path",
+        "flipped_id",
+        "extra_user",
+        "wrong_name",
+        "optional_marker_false",
         "marker_false",
         "marker_absent",
         "legacy_v1",
@@ -924,7 +966,18 @@ def test_snapshot_pk_manifest_ownership(fault):
     def inspect(required=True):
         return _owned_pk_files(store, "bucket", base, manifest, segment, 100, "root", 3, required)
 
-    if fault == "missing":
+    if fault in ("flipped_id", "extra_user", "wrong_name", "optional_marker_false"):
+        if fault == "flipped_id":
+            entry["index_id"] = 100
+        elif fault == "extra_user":
+            manifest["indexes"].append(dict(entry, index_id=100, index_file_keys=["missing"]))
+        elif fault == "wrong_name":
+            entry["index_name"] = "user_sort"
+        else:
+            segment["manifest_has_index"] = False
+        with pytest.raises(AssertionError):
+            inspect(required=fault in ("extra_user", "wrong_name"))
+    elif fault == "missing":
         manifest["indexes"] = []
         assert inspect(False) == []
         with pytest.raises(IndexEvidencePending):
