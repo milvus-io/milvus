@@ -155,6 +155,51 @@ func TestAppendFinalSearchChunkRejectsMalformedShape(t *testing.T) {
 	}
 }
 
+func TestSearchHitSingleInputValidatesAfterDecode(t *testing.T) {
+	for _, encoded := range []bool{false, true} {
+		t.Run(map[bool]string{false: "decoded", true: "encoded"}[encoded], func(t *testing.T) {
+			input := newFinalSearchChunk([]int64{10}, []float32{9}, "v1")
+			input.HitLocations = &internalpb.SearchHitLocations{SegmentIds: []int64{1}, SegmentOffsets: []int64{-1}}
+			if encoded {
+				blob, err := proto.Marshal(input.ResultData)
+				require.NoError(t, err)
+				input.SlicedBlob, input.ResultData = blob, nil
+			}
+			hits := queryclient.NewSearchHitMaterialization(&offsetTestReader{})
+			_, err := reduceResults(t.Context(), []*internalpb.SearchResults{input}, 1, 1, 0, metric.IP,
+				schemapb.DataType_Int64, &planpb.QueryInfo{}, false, false, 1, nil, false, hits)
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+			require.ErrorContains(t, err, "negative Search hit offset")
+		})
+	}
+}
+
+func TestSearchHitStreamChecksLaterChunks(t *testing.T) {
+	for _, malformed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "missing", true: "malformed"}[malformed], func(t *testing.T) {
+			task := &SearchTask{physicalHits: queryclient.NewSearchHitMaterialization(&offsetTestReader{})}
+			first := newFinalSearchChunk([]int64{10}, []float32{9}, "v1")
+			first.HitLocations = &internalpb.SearchHitLocations{SegmentIds: []int64{1}, SegmentOffsets: []int64{3}, SourceIndices: []uint32{0}}
+			last := newFinalSearchChunk([]int64{11}, []float32{8}, "v1")
+			if malformed {
+				last.HitLocations = &internalpb.SearchHitLocations{SegmentIds: []int64{2}}
+			}
+			stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{first, last}}
+			req := &internalpb.SearchRequest{Nq: 1, Topk: 2}
+			result, _, err := task.consumeSearchResultStream(stream, req, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
+			if malformed {
+				require.ErrorIs(t, err, merr.ErrServiceInternal)
+				require.ErrorContains(t, err, "Search hit location count")
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, task.physicalHits.HasMissingLocations())
+			_, err = task.physicalHits.Locations(result.Results)
+			require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+		})
+	}
+}
+
 func TestConsumeResultStreamStopsAtLastVectorWindow(t *testing.T) {
 	request := &internalpb.SearchRequest{Nq: 2, Topk: 3, Offset: 1}
 	first := newFinalSearchChunk([]int64{10, 11, 20}, []float32{9, 8, 7}, "v1")
