@@ -1153,7 +1153,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
                                   expr_->lower_inclusive_,
                                   upper_pk,
                                   expr_->upper_inclusive_,
-                                  cache_view);
+                                  cache_view,
+                                  snapshot_);
     }
 
     auto res = MoveOrSliceBitmap(

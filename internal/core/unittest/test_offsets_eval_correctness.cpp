@@ -111,6 +111,16 @@ class SkipProbeSnapshot final : public SegmentReadSnapshot {
         return schema_->get_primary_field_id() == field_id;
     }
 
+    bool
+    HasIndex(FieldId field_id) const override {
+        return segment_.HasIndex(field_id);
+    }
+
+    std::vector<segcore::IndexRegistration>
+    IndexRegistrations(FieldId field_id) const override {
+        return segment_.IndexRegistrations(field_id);
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return (*schema_)[field_id];
