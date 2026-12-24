@@ -26,7 +26,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -122,22 +121,41 @@ func TestShardSplitPrewarmSwitchDrainAndRetention(t *testing.T) {
 	require.Contains(t, shardA.GetPartitions()[0].GetSegmentIds(), int64(33))
 	require.EqualValues(t, 60, shardA.GetSplitSource().GetGrowingStartAfterTimetick())
 
-	// Switch readiness requires both channel checkpoint >= 60 and VChannelBase coverage >= 60.
-	ready, err := m.ShardSplitSwitchReady(ctx, draining)
-	require.NoError(t, err)
-	require.False(t, ready)
-	require.NoError(t, m.UpdateChannelCheckpoint(ctx, "s", &msgpb.MsgPosition{ChannelName: "s", MsgID: []byte{1}, Timestamp: 60}))
+	// Switch readiness uses StreamingNode VChannelMeta (CheckpointTimeTick &
+	// TransformMaterializedTimeTick >= 60) without requiring legacy DataCoord
+	// UpdateChannelCheckpoint updates, while still rejecting dropped channel checkpoints.
 	wal := mock_metastore.NewMockStreamingNodeCataLog(t)
 	m.StreamingNodeCatalog = wal
-	local := &streamingpb.VChannelMeta{Split: &streamingpb.VChannelSplitState{SplitTaskId: draining.TaskId, SwitchTimeTick: 60}, TransformMaterializedTimeTick: 59}
+	local := &streamingpb.VChannelMeta{
+		Split:                         &streamingpb.VChannelSplitState{SplitTaskId: draining.TaskId, SwitchTimeTick: 60},
+		CheckpointTimeTick:            59,
+		TransformMaterializedTimeTick: 60,
+	}
+	wal.EXPECT().GetVChannelBase(ctx, "s", "s").Return(nil, merr.ErrServiceUnavailable).Once()
+	ready, err := m.ShardSplitSwitchReady(ctx, draining)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.False(t, ready)
+
 	wal.EXPECT().GetVChannelBase(ctx, "s", "s").Return(local, nil)
 	ready, err = m.ShardSplitSwitchReady(ctx, draining)
 	require.NoError(t, err)
-	require.False(t, ready)
+	require.False(t, ready, "CheckpointTimeTick < SwitchTimeTick must block")
+
+	local.CheckpointTimeTick = 60
+	local.TransformMaterializedTimeTick = 59
+	ready, err = m.ShardSplitSwitchReady(ctx, draining)
+	require.NoError(t, err)
+	require.False(t, ready, "TransformMaterializedTimeTick < SwitchTimeTick must block")
+
 	local.TransformMaterializedTimeTick = 60
 	ready, err = m.ShardSplitSwitchReady(ctx, draining)
 	require.NoError(t, err)
-	require.True(t, ready)
+	require.True(t, ready, "must succeed without DataCoord UpdateChannelCheckpoint")
+
+	require.NoError(t, m.MarkChannelCheckpointDropped(ctx, "s"))
+	ready, err = m.ShardSplitSwitchReady(ctx, draining)
+	require.NoError(t, err)
+	require.False(t, ready, "dropped channel checkpoint must reject readiness")
 
 	// Empty-L0 fast local cursor advancement moves all source segments to 60.
 	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, draining))

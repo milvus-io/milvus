@@ -29,7 +29,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
@@ -248,9 +247,10 @@ func TestShardSplitReplicaPrepareAndActivate(t *testing.T) {
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, active.State)
 	require.EqualValues(t, 20, active.SwitchTimeTick)
 
-	// Drain completes once checkpoint & L0 materialization cover SwitchTimeTick.
+	// Drain completes once VChannelBase checkpoint & L0 materialization cover SwitchTimeTick
+	// without needing DataCoord UpdateChannelCheckpoint.
+	wal.base.CheckpointTimeTick = 20
 	wal.base.TransformMaterializedTimeTick = 20
-	require.NoError(t, s.meta.UpdateChannelCheckpoint(ctx, src, &msgpb.MsgPosition{ChannelName: src, Timestamp: 20, MsgID: []byte{1}}))
 	require.NoError(t, s.stepShardSplit(ctx, active, false, true))
 	require.Equal(t, []string{src}, views.released)
 	active, err = s.meta.ActiveShardSplit(ctx, 31)
@@ -308,17 +308,17 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	task.SwitchTimeTick = 20
 	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
 
-	// Not ready until checkpoint and VChannelBase reach SwitchTimeTick.
+	// Not ready until VChannelBase CheckpointTimeTick and TransformMaterializedTimeTick reach SwitchTimeTick.
 	done, err = s.drainSplitSource(ctx, task)
 	require.NoError(t, err)
 	require.False(t, done)
-	require.NoError(t, s.meta.UpdateChannelCheckpoint(ctx, src, &msgpb.MsgPosition{ChannelName: src, Timestamp: 20, MsgID: []byte{1}}))
-	done, err = s.drainSplitSource(ctx, task)
-	require.NoError(t, err)
-	require.False(t, done) // TransformMaterializedTimeTick still 12
 
 	wal := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
 	wal.Split = &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, SwitchTimeTick: 20}
+	wal.CheckpointTimeTick = 20
+	done, err = s.drainSplitSource(ctx, task)
+	require.NoError(t, err)
+	require.False(t, done) // TransformMaterializedTimeTick still 12
 	wal.TransformMaterializedTimeTick = 20
 
 	// Active import blocks draining until finished.

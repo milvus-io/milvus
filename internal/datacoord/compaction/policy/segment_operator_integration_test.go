@@ -35,7 +35,8 @@ import (
 // Complete data positions must survive a later position-free final commit.
 // A newer growing segment must block only the Deletes that can affect its rows.
 func TestGrowingDataPositionsProtectL0AndSurviveFinalCommit(t *testing.T) {
-	m := &meta.Meta{Ctx: context.Background(), Segments: meta.NewSegmentsInfo(metacache.NewMetaStore(nil))}
+	store := metacache.NewMetaStore(nil)
+	m := &meta.Meta{Ctx: context.Background(), MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
 	segment := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 1, CollectionID: 1, PartitionID: 1, InsertChannel: "ch",
 		State: commonpb.SegmentState_Growing, Level: datapb.SegmentLevel_L1,

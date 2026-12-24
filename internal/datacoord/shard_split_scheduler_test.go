@@ -28,7 +28,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
@@ -401,8 +400,8 @@ func TestShardSplitActivationAndDrainRetries(t *testing.T) {
 	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
 	wal := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
 	wal.State = streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED
+	wal.CheckpointTimeTick = 10
 	wal.Split = &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, SwitchTimeTick: 10}
-	require.NoError(t, s.meta.UpdateChannelCheckpoint(ctx, task.SourceVchannel, &msgpb.MsgPosition{ChannelName: task.SourceVchannel, Timestamp: 10, MsgID: []byte{1}}))
 	current := func() *datapb.ShardSplitTaskInfo { return activeSplitTask(t, s, task.CollectionId) }
 	step := func(primary bool) error { return s.stepShardSplit(ctx, current(), primary, false) }
 

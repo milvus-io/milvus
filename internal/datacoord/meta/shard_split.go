@@ -351,14 +351,15 @@ func (m *Meta) ShardSplitViewSwitched(ctx context.Context, t *datapb.ShardSplitT
 	return foundTargets == len(t.GetTargetVchannels()), nil
 }
 
-// ShardSplitSwitchReady verifies independent persisted proofs that source S's
-// residual WAL prefix <= SwitchTimeTick has finished flushing (channel
-// checkpoint >= SwitchTimeTick) and materializing L0 deletes
-// (TransformMaterializedTimeTick >= SwitchTimeTick).
+// ShardSplitSwitchReady verifies independent persisted proofs in StreamingNode
+// recovery metadata that source S's residual WAL prefix <= SwitchTimeTick has
+// finished final DataCoord L1 flush publication and L0 delete materialization
+// (TransformMaterializedTimeTick >= SwitchTimeTick, gated on
+// earlierSegmentsFlushed(SwitchTimeTick), and CheckpointTimeTick >= SwitchTimeTick).
 func (m *Meta) ShardSplitSwitchReady(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
 	tick, channel := t.GetSwitchTimeTick(), t.GetSourceVchannel()
 	cp := m.GetChannelCheckpoint(channel)
-	if tick == 0 || cp.GetTimestamp() < tick || funcutil.IsDroppedChannelCheckpoint(cp) {
+	if tick == 0 || funcutil.IsDroppedChannelCheckpoint(cp) {
 		return false, nil
 	}
 	base, err := m.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(channel), channel)
@@ -366,7 +367,10 @@ func (m *Meta) ShardSplitSwitchReady(ctx context.Context, t *datapb.ShardSplitTa
 		return false, err
 	}
 	split := base.GetSplit()
-	return split.GetSplitTaskId() == t.GetTaskId() && split.GetSwitchTimeTick() == tick && base.GetTransformMaterializedTimeTick() >= tick, nil
+	return split.GetSplitTaskId() == t.GetTaskId() &&
+		split.GetSwitchTimeTick() == tick &&
+		base.GetCheckpointTimeTick() >= tick &&
+		base.GetTransformMaterializedTimeTick() >= tick, nil
 }
 
 // AdvanceSplitSourceTransformStart locally advances TransformStartAfterTimetick
