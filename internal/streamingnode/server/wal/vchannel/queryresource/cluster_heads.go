@@ -74,6 +74,7 @@ type HeadSnapshotBinding struct {
 	Topology      *clusterutil.VectorTopology
 	KnownClusters map[int64]map[int32]struct{}
 	Head          *clusteringindex.Index
+	sample        []byte // Optional compressed scalar projection shared across prepared views.
 	Bytes         int64
 
 	// Protected by headSnapshotCache.mu:
@@ -383,6 +384,7 @@ func (c *headSnapshotCache) loadBinding(
 	if err != nil {
 		return nil, err
 	}
+	sample := readScalarSample(loadCtx, c.cm, vec)
 	topoBytes := int64(len(gids)*8 + len(cids)*4)
 	return &HeadSnapshotBinding{
 		key:           key,
@@ -390,7 +392,8 @@ func (c *headSnapshotCache) loadBinding(
 		Topology:      topo,
 		KnownClusters: knownClusters,
 		Head:          headIdx,
-		Bytes:         headIdx.ByteSize() + topoBytes,
+		sample:        sample,
+		Bytes:         headIdx.ByteSize() + topoBytes + int64(len(sample)),
 	}, nil
 }
 

@@ -270,6 +270,9 @@ func buildInitialVectorClusterSnapshot(
 		return nil, "", err
 	}
 	md.GetVector().HeadIndexFiles = headFiles
+	if err := writeInitialScalarSample(ctx, cm, req, md, artifactPrefix); err != nil {
+		return nil, "", merr.Wrap(err, "sample scalar rows for initial vector cluster snapshot")
+	}
 
 	if err := clusterutil.ValidatePublicationArtifacts(md, nil, candidate, root); err != nil {
 		return nil, "", err

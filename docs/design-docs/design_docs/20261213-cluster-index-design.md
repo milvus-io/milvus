@@ -357,6 +357,87 @@ frozen `sealed_batch` and `DataViewRef` segment set:
 | **Step 3: Balance Topology** | **3.1** Disable low-row unprotected groups (`< 0.10 * R_max_seg`) or adjacent-merge scalar pairs; **3.2** disable low-row unprotected centroids (`< 0.05 * L_target`, keeping `>= 1` writable centroid per active group); **3.3** split hot centroids (`> 5.0 * L_target` via full-segment live vector read + multi-way K-Means, marking `unsplittable_hotkey` on coincident points and auto-resetting when `<= 5.0 * L_target`); **3.4** split hot groups (`> groupSplitSizeMultiplier * R_max_seg`). | Strictly obeys `activeGroups <= maxActiveGroups` (`384`) and `totalGroups <= 400`; all minted group IDs stay within DataCoord's pre-allocated `401`-ID window. |
 | **Step 4: Score & Publish** | Order each active normal vector group's visible L2 segments by **`NumOfRows DESC, SegmentID ASC`**, allocate `min(1024, totalRows)` proportional quotas via largest-remainder, and draw uniformly strided live non-null samples (`stride = max(1, segRows / quota)`, carrying deficits forward across filtered/404 segments) against `HeadIndex.SearchMasked` to compute `cross_group_ratio` and `cross_cluster_ratio`, then write `V + 1` artifacts. | Eliminates boundary-fragment drift bias and skips S3 GETs on 0-quota micro-fragments; disabled groups (`disable_version > 0`) receive `(1.0, 1.0)` with zero I/O; active groups fold in exact `disabled_rows / group_total_rows` floors. |
 
+### Scalar sampling for filter selectivity at Init and Refresh
+
+The scope-wide candidate budget is
+`min(scalarSampleRows, 8192, ceil(physicalRows * scalarSampleRatio))`.
+A zero row budget or a ratio outside (0, 1] disables sampling on the next
+Init or Refresh. Existing snapshots retain their sample.
+
+- **Init** uses the L1 segments dispatched for vector training. DataCoord sends
+  their read descriptors and the collection TTL with the Analyze request.
+  DataNode takes physical row counts from `SegmentStats`, including for
+  manifest-only V3 inputs. No L2 group counts exist yet, so it samples the
+  entire range with a seed derived from the analyze version.
+- **Refresh** uses the pinned L2 inputs of active, non-empty normal vector
+  groups after scoring. Allocate quotas across groups in proportion to
+  physical rows using largest remainders. Seed each group using the
+  snapshot version and group ID.
+
+Within each range, order segments by ID and split their combined rows into
+equal-width strata (up to rounding). Choose one random offset per stratum.
+This preserves row correlations and makes offset selection reproducible
+across retries with identical inputs.
+
+Use the same deletion rules, TTL cutoff and commit timestamp handling as vector
+scoring. Discard expired or deleted candidates without borrowing rows from
+other segments. Read projected columns from touched V1 chunks, sparse V2
+Parquet row groups, or V3 manifest Take batches. Use a projected stream for
+older layouts without chunk counts and for V2 layouts that need schema filling.
+The sample contains primary keys and supported top-level scalar columns,
+including JSON, scalar arrays and validity bits. Exclude system fields, vectors,
+struct arrays, TEXT LOB references and types without a scalar Arrow converter.
+
+Store aligned columns in a zstd-compressed `segcorepb.InsertRecord` under
+`scalar_sample.binpb.zst`. Bound the serialized record and compressed file to
+`scalarSampleMaxBytes` (default 4 MiB, capped at 64 MiB; `0` disables sampling),
+retaining the maximum surviving row prefix that fits within the byte budget. If
+the sample is empty or even a single row exceeds the budget, omit all three
+fields in `VectorClusterSpec`. Otherwise write the file first and set
+`scalar_sample_file`, `scalar_sample_file_size` (compressed bytes) and
+`scalar_sample_rows` (surviving rows). Read, conversion and write errors abort
+publication. A new attempt always owns its own artifacts.
+
+The descriptor format version stays at 1. Older vector Init requests without
+segment descriptors and scalar scopes omit the sample. Existing snapshots
+without a sample remain readable. DataCoord protects referenced files during
+snapshot GC. Upgrade GC before enabling sample producers in a mixed-version
+deployment. As the sample contains actual field values, apply the source
+collection's storage access controls and snapshot retention policy.
+
+StreamingNode loads the compressed sample with the head snapshot. On the
+first eligible filter in a pinned view epoch, it projects the scalar columns
+into a private growing segment. A two-dimensional zero vector satisfies
+the ANN plan contract. Segcore executes the original predicate in
+`FilterOnly` mode and reports `ValidCount`. The epoch caches up to 4096
+estimates by predicate digest and releases the segment on drain. An absent
+or incompatible sample, unsupported predicate, filter error or missing
+field gives `passRatio = 1`. Otherwise use `max(1, ValidCount) / sampleRows`.
+When `scalarFallbackPassRatio > 0` (default `0.01`) and an estimated
+`passRatio < scalarFallbackPassRatio`, vector routing skips `headTopK`
+evaluation, `HeadIndex` probing and segment pruning for that scope, falling
+back to unpruned filtered ANN search. QueryNode still evaluates the full filter
+over the real segments.
+
+The scope supplies the built-in formula inputs `__topk`, `__nq`,
+`__active_centroids`, `__total_rows` and `__pass_ratio` after sampling.
+The single `dataCoord.clusterIndex.vector.headTopK` setting accepts an expression
+or an assignment to `__head_topk`. For example, a test can set
+`__head_topk = 32 + 6 * sqrt(__topk / __pass_ratio)`.
+
+The default uses `24 + 4 * sqrt(k)`, where `k = topK / passRatio`. For a known row count it caps
+`k` at the visible rows and applies a floor of
+`k / max(1, visibleRows / activeCentroids)`. The function `cap(x, limit)`
+returns x for an unknown limit (zero). The router rounds up and clamps
+the result to the number of active centroids. The original K is preserved.
+
+A request pins the compiled formula for all of its scopes. An invalid
+configuration keeps the last valid policy. An invalid result for a
+particular scope falls back to the built-in expression. AutoIndex can
+supply a budget through `ClusterHeadHook` before the search, with the
+configured formula as fallback. The segment planner receives the resulting
+probe count, the original K and the scope pass ratio.
+
 ---
 
 ## DataCoord Control Plane, Double-Buffer Ledger & GC
@@ -514,8 +595,8 @@ During `QueryView` `Preparing -> Up`, `clusterViewModule` prepares an immutable
 | `dataCoord.clusterIndex.enable` | `false` | Yes | Master switch for Cluster Index tasks (`Init`, `Shuffle`, `Refresh`) |
 | `dataCoord.clusterIndex.autoEnable` | `false` | Yes | Enable automatic background `Init`, `Refresh`, and `Shuffle` patrol |
 | `dataCoord.clusterIndex.initDataSizeMultiplierLimit` | `10` | Yes | Mandatory minimum sorted L1 footprint (`10 * max_segment_size`) checked at `Init` admission for automatic and manual triggers |
-| `dataCoord.clusterIndex.preferSegmentSizeRatio` | `0.8` | Yes | Preferred target segment size ratio relative to `max_segment_size` |
-| `dataCoord.clusterIndex.groupSplitSizeMultiplier` | `1.5` | Yes | Multiplier on `maxSegmentRows` defining `R_max_group` for online group splits |
+| `dataCoord.clusterIndex.preferSegmentSizeRatio` | `0.9` | Yes | Preferred target segment size ratio relative to `max_segment_size` |
+| `dataCoord.clusterIndex.groupSplitSizeMultiplier` | `2.0` | Yes | Multiplier on `maxSegmentRows` defining `R_max_group` for online group splits |
 | `dataCoord.clusterIndex.groupDeleteRatio` | `0.10` | Yes | Fraction of `R_max_seg` below which lineage-free groups shrink or merge |
 | `dataCoord.clusterIndex.maxActiveGroups` | `384` | Yes | Maximum active writable groups per scope (hard ceiling `384`; total ceiling `400` with `16` turnover slots) |
 | `dataCoord.clusterIndex.shuffleL1Ratio` | `0.10` | Yes | Pending sorted L1 row ratio `pendingL1 / (pendingL1 + currentL2)` triggering `L1 Shuffle` |
@@ -532,6 +613,10 @@ During `QueryView` `Preparing -> Up`, `clusterViewModule` prepares an immutable
 | `dataCoord.clusterIndex.maxPendingDeltaFiles` | `512` | Yes | Ungated `open_batch` delta-file escape valve triggering `ClusterStatsRefresh` |
 | `dataCoord.clusterIndex.snapshotGCRetainVersions` | `2` | Yes | Historical `ClusterStatsSnapshot` versions retained per scope beyond active views |
 | `dataCoord.clusterIndex.snapshotGCRetainDuration` | `600` | Yes | Retention duration in seconds (`10m`) for unreferenced snapshot directories |
+| `dataCoord.clusterIndex.vector.scalarSampleRows` | `512` | Yes | Maximum candidate rows per vector Init or Refresh scope, capped at 8192. Zero disables sampling |
+| `dataCoord.clusterIndex.vector.scalarSampleRatio` | `1.0` | Yes | Fraction of physical input rows before the candidate cap, in [0, 1] |
+| `dataCoord.clusterIndex.vector.scalarSampleMaxBytes` | `4194304` | Yes | Maximum serialized or compressed scalar sample size in bytes (default `4 MiB`, capped at `64 MiB`; `0` disables sampling) |
+| `dataCoord.clusterIndex.vector.scalarFallbackPassRatio` | `0.01` | Yes | Minimum estimated filter pass ratio below which vector routing skips `headTopK` probing and segment pruning (`0` disables fallback) |
 | `dataCoord.clusterIndex.vector.trainSampleRatio` | `0.10` | Yes | Fraction of eligible sorted L1 rows sampled during `Init` K-Means training |
 | `dataCoord.clusterIndex.vector.centroidGrowthExponent` | `0.301` | Yes | Power-law exponent `k` in target centroid curve `K*(N) = clamp(100K * (N / 100M)^k, K_min, K_max)` |
 | `dataCoord.clusterIndex.vector.minCentroids` | `1000` | Yes | Minimum target vector centroids `K_min` |

@@ -1072,8 +1072,8 @@ dataCoord:
     autoEnable: false # Enable automatic Cluster Index background patrol and scheduling.
     initDataSizeMultiplierLimit: 10 # Minimum sorted L1 data size (multiplier of max segment size) required at ClusterStatsInit admission.
     analyzeMaxMemoryRatio: 0.5 # Maximum fraction of worker Pod memory (hardware.GetMemoryCount) allowed for sampled training input in Cluster Index Analyze, in (0, 1].
-    preferSegmentSizeRatio: 0.8 # Preferred target segment size ratio relative to max segment size for initial cluster grouping.
-    groupSplitSizeMultiplier: 1.5 # Multiplier on maxSegmentRows defining R_max_group for online Group Split.
+    preferSegmentSizeRatio: 0.9 # Preferred target segment size ratio relative to max segment size for initial cluster grouping.
+    groupSplitSizeMultiplier: 2 # Multiplier on maxSegmentRows defining R_max_group for online Group Split.
     groupDeleteRatio: 0.1 # Fraction of R_max_seg below which lineage-free groups shrink or merge.
     maxActiveGroups: 384 # Maximum active writable groups per ClusterScope (plus 16 reserved turnover slots, 400 total).
     shuffleL1Ratio: 0.1 # Minimum pending sorted L1 row ratio pendingL1 / (pendingL1 + currentL2) to trigger L1 Shuffle.
@@ -1093,13 +1093,17 @@ dataCoord:
     vector:
       type: KMEANS # clustering implementation registered in Knowhere
       trainSampleRatio: 0.1 # Fraction of input rows sampled for initial K-Means training, in (0, 1].
+      scalarSampleRows: 512 # Maximum scalar candidates per vector Init or Refresh snapshot (0 disables sampling, capped at 8192).
+      scalarSampleRatio: 1 # Fraction of physical rows sampled before applying scalarSampleRows, in [0, 1].
+      scalarSampleMaxBytes: 4194304 # Maximum uncompressed or compressed scalar sample size in bytes per vector Init or Refresh snapshot (default 4 MiB, 0 disables sampling, capped at 64 MiB).
+      scalarFallbackPassRatio: 0.01 # Minimum estimated scalar filter pass ratio below which vector routing skips headTopK probing and segment pruning (default 0.01, 0 disables fallback).
       centroidGrowthExponent: 0.301 # Power-law exponent k in target centroid curve K*(N) = clamp(100K * (N / 100M)^k, minCentroids, maxCentroids).
       minCentroids: 1000 # Minimum target centroids K_min for Vector Cluster Index.
       maxCentroids: 1000000 # Maximum target centroids K_max for Vector Cluster Index.
       centroidSplitRatio: 5 # Overload multiplier L_split = 5.0 * L_target above which writable centroids split.
       centroidDeleteRatio: 0.05 # Residual shrink multiplier L_del = 0.05 * L_target below which unprotected centroids are disabled.
       enableRouting: true # Control whether vector queries use Cluster Index routing.
-      headTopK: 0 # Head probe formula evaluated per scope. A positive integer fixes manual probes. Zero selects the default formula.
+      headTopK: __head_topk = max(min(__topk / __pass_ratio, __total_rows) / max(1, __total_rows / __active_centroids), 24 + 4 * sqrt(cap(__topk / __pass_ratio, __total_rows))) # Head probe formula evaluated per scope. A positive integer fixes manual probes. Zero selects the default formula.
       indexType: HNSW # Index type for the snapshot cluster head index (automatically falls back to FLAT when num_centroids == 1).
       indexParams: {} # JSON object of extra Knowhere head index build parameters (e.g. {"M": 16, "efConstruction": 200}).
       analyzeParams: {} # JSON object of extra Knowhere clustering training parameters (e.g. {"max_iter": 20}).

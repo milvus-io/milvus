@@ -30,6 +30,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -37,7 +40,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-const maxHintEntries = 4 << 20
+const (
+	maxHintEntries                 = 4 << 20
+	maxSamplePredicateBytes        = 64 << 10
+	DefaultScalarFallbackPassRatio = 0.01
+)
 
 // HeadSearcher probes the centroid HeadIndex with an optional EmptyClusterBitset
 // (bit 1 = provably 0-row slot masked inside HNSW traversal).
@@ -46,16 +53,20 @@ type HeadSearcher interface {
 }
 
 // Binding is an immutable, synchronous Preparing->Up partition cluster view owned by a QueryView.
+// Routing reads pinned data in memory. The optional estimator synchronizes access to its segment and cache.
 type Binding struct {
+	// EstimatePassRatio evaluates a serialized predicate against this scope's
+	// pinned scalar sample. A missing or unavailable estimate leaves k unchanged.
+	EstimatePassRatio  func(context.Context, string) (float64, bool)
 	Snapshot           *clusteringpb.ClusterStatsSnapshot
 	Topology           *clusterutil.VectorTopology
 	Head               HeadSearcher
-	ViewMCCC           map[int64]map[int32]int64
-	NonZeroClusters    int64
-	TotalVisibleRows   int64
-	SegmentMCCC        map[int64]map[int32]int64
-	EmptyClusterBitset []byte
-	FallbackGroups     map[int64]bool
+	ViewMCCC           map[int64]map[int32]int64 // groupID -> clusterID -> total visible rows
+	NonZeroClusters    int64                     // number of non-empty clusters across non-fallback groups
+	TotalVisibleRows   int64                     // precomputed visible rows across the partition scope
+	SegmentMCCC        map[int64]map[int32]int64 // segmentID -> clusterID -> segment rows (2nd-level pruning)
+	EmptyClusterBitset []byte                    // bit slot=1 iff ViewMCCC[gid][cid]==0 && !FallbackGroups[gid]
+	FallbackGroups     map[int64]bool            // groups with corrupt/missing/unknown-cid MCLV (Fail-Open)
 
 	once          sync.Once
 	groups        map[int64]struct{}
@@ -64,7 +75,10 @@ type Binding struct {
 
 func (b *Binding) initMeta() {
 	b.once.Do(func() {
-		if b == nil || clusterutil.ValidateSnapshot(b.Snapshot) != nil || b.Snapshot.GetVector() == nil {
+		if b == nil || clusterutil.ValidateSnapshot(b.Snapshot) != nil {
+			return
+		}
+		if b.Snapshot.GetVector() == nil {
 			return
 		}
 		b.groups = clusterutil.SnapshotGroupDomain(b.Snapshot)
@@ -89,12 +103,44 @@ func (b *Binding) specialGroupSet() map[int64]bool {
 	return b.specialGroups
 }
 
+func (b *Binding) effectiveTotalRows(scopeSegs []Segment) int64 {
+	if b != nil && b.TotalVisibleRows > 0 {
+		return b.TotalVisibleRows
+	}
+	var sum int64
+	if b != nil && b.ViewMCCC != nil {
+		for gid, counts := range b.ViewMCCC {
+			if b.FallbackGroups[gid] {
+				continue
+			}
+			for _, cnt := range counts {
+				if cnt > 0 {
+					sum += cnt
+				}
+			}
+		}
+	}
+	if sum > 0 {
+		return sum
+	}
+	for _, seg := range scopeSegs {
+		if seg.Rows > 0 {
+			sum += seg.Rows
+		}
+	}
+	return sum
+}
+
 // Segment describes one visible clustered L2 segment in a QueryView.
 type Segment struct {
 	ID, Partition, Group, Rows int64
 	IndexType                  string
 }
 
+// BuildEmptyClusterBitset builds a Knowhere BitsetView mask of length ceil(K/8) where
+// bit slot = 1 iff ViewMCCC[gid][cid] == 0 AND !FallbackGroups[gid].
+// Any group present in the snapshot with 0 visible segments has 0 rows across all its slots,
+// so all its slots receive bit = 1. Returns (nil, K) when all K slots are unmasked.
 func BuildEmptyClusterBitset(
 	topo *clusterutil.VectorTopology,
 	viewMCCC map[int64]map[int32]int64,
@@ -127,6 +173,7 @@ func BuildEmptyClusterBitset(
 	return bitset, unmasked
 }
 
+// CountSetBits counts masked bits in [0, numBits).
 func CountSetBits(bitset []byte, numBits int) int {
 	if len(bitset) == 0 || numBits <= 0 {
 		return 0
@@ -145,22 +192,40 @@ func CountSetBits(bitset []byte, numBits int) int {
 }
 
 type queryRoutingConfig struct {
-	enableRouting bool
-	fixedHeadTopK int64
+	enableRouting           bool
+	policy                  headPolicy
+	scalarFallbackPassRatio float64
 }
 
 func runtimeRoutingConfig() queryRoutingConfig {
-	cfg := queryRoutingConfig{enableRouting: true}
+	cfg := queryRoutingConfig{
+		enableRouting:           true,
+		scalarFallbackPassRatio: DefaultScalarFallbackPassRatio,
+	}
 	if p := paramtable.GetIfInitialized(); p != nil {
 		dc := &p.DataCoordCfg
 		if dc.ClusterIndexVectorEnableRouting.GetValue() != "" {
 			cfg.enableRouting = dc.ClusterIndexVectorEnableRouting.GetAsBool()
 		}
-		if fixed, err := strconv.ParseInt(strings.TrimSpace(dc.ClusterIndexVectorHeadTopK.GetValue()), 10, 64); err == nil && fixed > 0 {
-			cfg.fixedHeadTopK = fixed
+		cfg.policy = loadHeadPolicy(dc.ClusterIndexVectorHeadTopK.GetValue())
+		if dc.ClusterIndexVectorScalarFallbackPassRatio.GetValue() != "" {
+			v := dc.ClusterIndexVectorScalarFallbackPassRatio.GetAsFloat()
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				v = DefaultScalarFallbackPassRatio
+			} else if v > 1 {
+				v = 1
+			}
+			cfg.scalarFallbackPassRatio = v
 		}
 	}
 	return cfg
+}
+
+func activeRouteHook() extension.ClusterRouteHook {
+	if p := paramtable.GetIfInitialized(); p == nil || !p.AutoIndexConfig.Enable.GetAsBool() {
+		return nil
+	}
+	return optimizers.ActiveClusterRouteHook()
 }
 
 func SupportsRequest(req *internalpb.SearchRequest) bool {
@@ -168,21 +233,16 @@ func SupportsRequest(req *internalpb.SearchRequest) bool {
 	return ok
 }
 
+// ProbeShape captures the comparable request properties that determine how HeadIndex is probed
+// and how per-segment topk is allocated. Local optimizer changes to this shape on QueryNode invalidate routed hints.
 type ProbeShape struct {
-	metric          string
-	field, nq, topk int64
-	fixedHeadTopK   int64
-}
-
-func (s ProbeShape) probeCount(active int) int64 {
-	if active <= 0 {
-		return 0
-	}
-	if s.fixedHeadTopK > 0 {
-		return min(s.fixedHeadTopK, int64(active))
-	}
-	adaptive := int64(math.Ceil(24.0 + 4.0*math.Sqrt(float64(max(int64(1), s.topk)))))
-	return min(adaptive, int64(active))
+	metric                  string
+	field, nq, topk         int64
+	policy                  headPolicy
+	scalarFallbackPassRatio float64
+	predicate               string
+	useRouteHook            bool
+	rawSearchParams         string
 }
 
 func parseParamPositiveInt64(raw any) (int64, bool) {
@@ -249,23 +309,90 @@ func RequestProbeShape(req *internalpb.SearchRequest) (ProbeShape, bool) {
 	if idxType, ok := params["index_type"].(string); ok && strings.TrimSpace(idxType) != "" && !IsClusterSupportedVectorIndexType(idxType) {
 		return ProbeShape{}, false
 	}
+
+	useHook := activeRouteHook() != nil
 	shape := ProbeShape{
-		metric:        metric,
-		field:         req.GetFieldId(),
-		nq:            req.GetNq(),
-		topk:          effectiveTopK,
-		fixedHeadTopK: cfg.fixedHeadTopK,
+		metric:                  metric,
+		field:                   req.GetFieldId(),
+		nq:                      req.GetNq(),
+		topk:                    effectiveTopK,
+		policy:                  cfg.policy,
+		scalarFallbackPassRatio: cfg.scalarFallbackPassRatio,
+		useRouteHook:            useHook,
 	}
-	if raw, present := params["head_topk"]; present {
+	if useHook {
+		// Pass raw search_params through untouched to the active route hook and
+		// ignore built-in head_topk request overrides.
+		shape.rawSearchParams = rawSearchParams
+		shape.policy.fixed = 0
+	} else if raw, present := params["head_topk"]; present {
 		htk, ok := parseParamPositiveInt64(raw)
 		if !ok {
 			return ProbeShape{}, false
 		}
-		shape.fixedHeadTopK = htk
+		shape.policy.fixed = htk
+	}
+	if shape.policy.fixed == 0 || shape.scalarFallbackPassRatio > 0 {
+		if pred := plan.GetVectorAnns().GetPredicates(); pred != nil && pred.GetAlwaysTrueExpr() == nil && proto.Size(pred) <= maxSamplePredicateBytes {
+			if raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(pred); err == nil {
+				shape.predicate = string(raw)
+			}
+		}
 	}
 	return shape, true
 }
 
+// planHead runs before SearchMasked, when the filter sample and unmasked
+// centroid count are known. The segment planner receives the actual count
+// even if the head hook was absent, failed, or exceeded the scope size.
+func (s ProbeShape) planHead(ctx context.Context, hook extension.ClusterRouteHook, collectionID int64,
+	active int, rows int64, passRatio float64,
+) (int64, map[string]any) {
+	if hook == nil {
+		return s.probeCount(active, rows, passRatio), nil
+	}
+	params := map[string]any{
+		extension.ClusterRouteCollectionIDKey:    collectionID,
+		extension.ClusterRouteMetricTypeKey:      s.metric,
+		extension.ClusterRouteSearchParamsKey:    s.rawSearchParams,
+		extension.ClusterRouteGlobalTopKKey:      s.topk,
+		extension.ClusterRouteNQKey:              s.nq,
+		extension.ClusterRouteTotalRowsKey:       rows,
+		extension.ClusterRouteActiveCentroidsKey: int64(active),
+		extension.ClusterRoutePassRatioKey:       passRatio,
+	}
+	var count int64
+	if planner, ok := hook.(extension.ClusterHeadHook); ok {
+		requested, err := planner.PlanClusterHeadTopK(params)
+		if err == nil && requested > 0 {
+			count = min(requested, int64(active))
+		} else {
+			mlog.RatedWarn(ctx, 1, "Invalid cluster head budget, using built-in policy", mlog.Int64("requested", requested), mlog.Err(err))
+		}
+	}
+	if count == 0 {
+		count = s.probeCount(active, rows, passRatio)
+	}
+	params[extension.ClusterRouteHeadTopKKey] = count
+	return count, params
+}
+
+func clampGlobalTopKInt32(topK int64) int32 {
+	if topK <= 0 {
+		return 0
+	}
+	if topK > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(topK)
+}
+
+// Route probes each scoped head in a batch with EmptyClusterBitset masking,
+// preserves distance-first ordering of cluster_ids, performs deterministic non-zero
+// SegmentMCCC pruning by default (or delegates policy pruning and per-query
+// per-segment topK / search_budget allocation to ClusterRouteHook when active),
+// and emits Sparse Active-Query CSR VectorSegmentSearchHints.
+// Failure falls back to ordinary search, never to a false empty result.
 func Route(ctx context.Context, bindings []*Binding, req *internalpb.SearchRequest, visible []Segment) map[int64]*clusteringpb.VectorSegmentSearchHints {
 	budget := maxHintEntries
 	return routeWithBudget(ctx, bindings, req, visible, &budget)
@@ -417,6 +544,12 @@ func routeDecodedWithBudget(
 		return nil
 	}
 	nq := int(req.GetNq())
+	globalTopK32 := clampGlobalTopKInt32(shape.topk)
+
+	var routeHook extension.ClusterRouteHook
+	if shape.useRouteHook {
+		routeHook = activeRouteHook()
+	}
 
 	result := make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 	entries := 0
@@ -495,9 +628,33 @@ func routeDecodedWithBudget(
 		}
 
 		canProbe := hasNormalProbeTarget && unmaskedSlots > 0 && binding.Head != nil
+		var routeParams map[string]any
 		var headTopK int64
 		if canProbe {
-			headTopK = shape.probeCount(unmaskedSlots)
+			passRatio := 1.0
+			hasPassRatioEstimate := false
+			if shape.predicate != "" && binding.EstimatePassRatio != nil {
+				if ratio, ok := binding.EstimatePassRatio(ctx, shape.predicate); ok && ratio > 0 && ratio <= 1 {
+					passRatio = ratio
+					hasPassRatioEstimate = true
+				}
+			}
+			if hasPassRatioEstimate && shape.scalarFallbackPassRatio > 0 && passRatio < shape.scalarFallbackPassRatio {
+				mlog.RatedInfo(ctx, 1, "cluster filter pass ratio below fallback threshold, skipping head probe and pruning",
+					mlog.FieldCollectionID(req.GetCollectionID()),
+					mlog.Int64("partitionID", stats.GetScope().GetPartitionId()),
+					mlog.Int64("snapshotVersion", stats.GetVersion()),
+					mlog.Float64("passRatio", passRatio),
+					mlog.Float64("fallbackThreshold", shape.scalarFallbackPassRatio))
+				continue
+			}
+			headTopK, routeParams = shape.planHead(ctx, routeHook, req.GetCollectionID(), unmaskedSlots, binding.effectiveTotalRows(scopeSegs), passRatio)
+			if passRatio < 1 {
+				mlog.RatedInfo(ctx, 1, "cluster filter adjusted head probes", mlog.FieldCollectionID(req.GetCollectionID()),
+					mlog.Int64("partitionID", stats.GetScope().GetPartitionId()), mlog.Int64("snapshotVersion", stats.GetVersion()),
+					mlog.Int64("topK", shape.topk), mlog.Float64("passRatio", passRatio), mlog.Int64("headTopK", headTopK))
+			}
+
 			if req.GetNq() > int64(limit-entries)/max(int64(1), headTopK) {
 				if len(result) == 0 {
 					return nil
@@ -570,6 +727,7 @@ func routeDecodedWithBudget(
 				scopeHints[seg.ID] = newUnconstrainedFallbackSegmentHints(stats.GetVersion(), seg.Group, req.GetFieldId(), seg.Rows, nq)
 				continue
 			}
+			// Normal routable segments start empty (every query implicitly PRUNED_EMPTY in O(1)).
 			scopeHints[seg.ID] = newPrunedEmptySegmentHints(stats.GetVersion(), seg.Group, req.GetFieldId(), seg.Rows, nq)
 		}
 
@@ -581,6 +739,7 @@ func routeDecodedWithBudget(
 		scopeEntries := 0
 		budgetExceeded := false
 		routedAnyQuery := len(validOrigIndices) == 0 && hasSpecialSeg
+		emitHookBudgets := routeHook != nil
 
 		recordFallbackOnNormals := func(q int) {
 			uq := uint32(q)
@@ -588,10 +747,14 @@ func routeDecodedWithBudget(
 				h := scopeHints[seg.ID]
 				h.QueryIndices = append(h.QueryIndices, uq)
 				h.ClusterCounts = append(h.ClusterCounts, 0)
+				if emitHookBudgets {
+					h.Topks = append(h.Topks, 0)
+					h.SearchBudgets = append(h.SearchBudgets, 0)
+				}
 			}
 		}
 
-		recordHit := func(id int64, q int, cids []int32) bool {
+		recordHit := func(id int64, q int, cids []int32, topK int32, searchBudget int32) bool {
 			scopeEntries += len(cids)
 			if entries+scopeEntries > limit {
 				return false
@@ -600,6 +763,10 @@ func routeDecodedWithBudget(
 			h.QueryIndices = append(h.QueryIndices, uint32(q))
 			h.ClusterCounts = append(h.ClusterCounts, uint32(len(cids)))
 			h.ClusterIds = append(h.ClusterIds, cids...)
+			if emitHookBudgets {
+				h.Topks = append(h.Topks, topK)
+				h.SearchBudgets = append(h.SearchBudgets, searchBudget)
+			}
 			return true
 		}
 
@@ -612,6 +779,10 @@ func routeDecodedWithBudget(
 
 			var probedGroupOrder []int64
 			probedByGroup := make(map[int64][]int32)
+			var probedList []extension.ClusterProbedCentroid
+			if routeHook != nil {
+				probedList = make([]extension.ClusterProbedCentroid, 0, int(headTopK))
+			}
 			seenKeys := make(map[groupClusterKey]struct{}, int(headTopK))
 			rowInvalid := false
 
@@ -643,6 +814,13 @@ func routeDecodedWithBudget(
 					probedGroupOrder = append(probedGroupOrder, gid)
 				}
 				probedByGroup[gid] = append(probedByGroup[gid], cid)
+				if routeHook != nil {
+					probedList = append(probedList, extension.ClusterProbedCentroid{
+						GroupID:   gid,
+						ClusterID: cid,
+						Distance:  dist,
+					})
+				}
 			}
 
 			if rowInvalid || len(seenKeys) == 0 {
@@ -651,11 +829,18 @@ func routeDecodedWithBudget(
 			}
 			routedAnyQuery = true
 
+			var hookCands []extension.ClusterSegmentMCCC
+			var defaultHitCIDs map[int64][]int32
+			if routeHook != nil {
+				defaultHitCIDs = make(map[int64][]int32)
+			}
+
 			for _, gid := range probedGroupOrder {
 				groupHits := probedByGroup[gid]
 				for _, seg := range normalSegsByGroup[gid] {
+					// Without a segment histogram only group-level pruning is safe.
 					if binding.SegmentMCCC == nil {
-						if !recordHit(seg.ID, origQ, groupHits) {
+						if !recordHit(seg.ID, origQ, groupHits, globalTopK32, 0) {
 							budgetExceeded = true
 							break
 						}
@@ -666,6 +851,10 @@ func routeDecodedWithBudget(
 						h := scopeHints[seg.ID]
 						h.QueryIndices = append(h.QueryIndices, uint32(origQ))
 						h.ClusterCounts = append(h.ClusterCounts, 0)
+						if emitHookBudgets {
+							h.Topks = append(h.Topks, 0)
+							h.SearchBudgets = append(h.SearchBudgets, 0)
+						}
 						continue
 					}
 					var matches []int32
@@ -677,12 +866,51 @@ func routeDecodedWithBudget(
 					if len(matches) == 0 {
 						continue
 					}
-					if !recordHit(seg.ID, origQ, matches) {
-						budgetExceeded = true
-						break
+					if routeHook == nil {
+						if !recordHit(seg.ID, origQ, matches, 0, 0) {
+							budgetExceeded = true
+							break
+						}
+						continue
 					}
+					hookCands = append(hookCands, extension.ClusterSegmentMCCC{
+						SegmentID:  seg.ID,
+						GroupID:    gid,
+						NumRows:    seg.Rows,
+						IndexType:  seg.IndexType,
+						CountsByID: segCounts,
+					})
+					defaultHitCIDs[seg.ID] = matches
 				}
 				if budgetExceeded {
+					break
+				}
+			}
+			if budgetExceeded {
+				break
+			}
+			if len(hookCands) == 0 {
+				continue
+			}
+
+			decisions, err := routeHook.PlanClusterSegments(routeParams, probedList, hookCands)
+			var accepted map[int64]extension.ClusterRoutedSegmentDecision
+			if err == nil {
+				accepted = validateSegmentDecisions(decisions, defaultHitCIDs, globalTopK32)
+			}
+			for _, cand := range hookCands {
+				id := cand.SegmentID
+				decision, keep := accepted[id]
+				if len(accepted) == 0 {
+					// An error or all-invalid output cannot prune the entire query.
+					decision.ClusterIDs = defaultHitCIDs[id]
+					decision.SegmentTopK = globalTopK32
+					decision.SearchBudget = 0
+				} else if !keep {
+					continue
+				}
+				if !recordHit(id, origQ, decision.ClusterIDs, decision.SegmentTopK, decision.SearchBudget) {
+					budgetExceeded = true
 					break
 				}
 			}
@@ -709,6 +937,42 @@ func routeDecodedWithBudget(
 		*remainingBudget = max(0, limit-entries)
 	}
 	return result
+}
+
+// validateSegmentDecisions confines a plugin to the non-zero candidates of
+// this query. An empty result requests deterministic fallback for the row.
+func validateSegmentDecisions(
+	decisions []extension.ClusterRoutedSegmentDecision,
+	matches map[int64][]int32,
+	globalTopK int32,
+) map[int64]extension.ClusterRoutedSegmentDecision {
+	accepted := make(map[int64]extension.ClusterRoutedSegmentDecision, min(len(decisions), len(matches)))
+	for _, d := range decisions {
+		cids := matches[d.SegmentID]
+		if len(cids) == 0 || d.SegmentTopK <= 0 || d.SearchBudget < 0 {
+			continue
+		}
+		if len(d.ClusterIDs) > 0 {
+			// Intersect in HeadIndex order, ignoring duplicates and unknown IDs.
+			selected := make(map[int32]struct{}, len(d.ClusterIDs))
+			for _, id := range d.ClusterIDs {
+				selected[id] = struct{}{}
+			}
+			var subset []int32
+			for _, id := range cids {
+				if _, ok := selected[id]; ok {
+					subset = append(subset, id)
+				}
+			}
+			if len(subset) > 0 {
+				cids = subset
+			}
+		}
+		d.ClusterIDs = cids
+		d.SegmentTopK = min(globalTopK, d.SegmentTopK)
+		accepted[d.SegmentID] = d
+	}
+	return accepted
 }
 
 func vectorLayout(dtype schemapb.DataType) (int, commonpb.PlaceholderType) {

@@ -32,8 +32,9 @@ const SnapshotFormatVersion = 1
 
 // Bound both the serialized InsertRecord and the compressed snapshot artifact.
 const (
-	MaxScalarSampleRows  = 8192 // Stable read limit, independent of the current writer budget.
-	MaxScalarSampleBytes = 4 << 20
+	MaxScalarSampleRows      = 8192     // Stable read limit, independent of the current writer budget.
+	DefaultScalarSampleBytes = 4 << 20  // Default writer byte budget (4 MiB).
+	MaxScalarSampleBytes     = 64 << 20 // Stable protocol/reader byte ceiling, independent of the current writer budget.
 )
 
 // ClusterKey uniquely identifies a vector centroid within a scope.
