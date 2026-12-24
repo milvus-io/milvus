@@ -1777,7 +1777,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     prewarm_chunks(milvus::OpContext* op_ctx,
                    FieldId field_id,
-                   const ChunkStorage& column) const;
+                   const ColumnInterface& field) const;
 
     void
     fill_empty_field(const FieldMeta& field_meta,

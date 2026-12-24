@@ -4132,20 +4132,30 @@ ChunkedSegmentSealedImpl::PrefetchTimestamps(milvus::OpContext* op_ctx) const {
 void
 ChunkedSegmentSealedImpl::prewarm_chunks(milvus::OpContext* op_ctx,
                                          FieldId field_id,
-                                         const ChunkStorage& column) const {
+                                         const ColumnInterface& field) const {
+    const auto* column = dynamic_cast<const ChunkStorage*>(&field);
+    if (column == nullptr) {
+        if (field.NumRows() != 0) {
+            auto options = ScanOptions::ForData(0, TargetType::None);
+            options.prefetch = true;
+            std::shared_lock lck(mutex_);
+            field.Scan(op_ctx, options);
+        }
+        return;
+    }
     const int64_t chunks_per_run =
         std::max<int64_t>(1,
                           FieldDataLoadBatchSplitTargetBytes() /
                               storagev2translator::GetCellTargetSizeBytes());
-    column.Prepare(op_ctx);
-    const auto num_chunks = column.num_chunks();
+    column->Prepare(op_ctx);
+    const auto num_chunks = column->num_chunks();
     for (int64_t begin = 0; begin < num_chunks; begin += chunks_per_run) {
         CheckCancellation(op_ctx, id_, field_id.get(), "Prewarm");
         std::vector<int64_t> chunk_ids(
             std::min(chunks_per_run, num_chunks - begin));
         std::iota(chunk_ids.begin(), chunk_ids.end(), begin);
         std::shared_lock lck(mutex_);
-        column.PrefetchChunks(op_ctx, chunk_ids);
+        column->PrefetchChunks(op_ctx, chunk_ids);
     }
 }
 
