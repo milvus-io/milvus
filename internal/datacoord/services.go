@@ -141,7 +141,8 @@ func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.Broadc
 		MustBuildBroadcast()
 	_, err := bc.Broadcast(ctx, msg)
 	// Without a key, retry only if the broadcaster never registered the task.
-	if err != nil && status.AsStreamingError(err).IsOnShutdown() && (key != "" || broadcaster.IsBroadcastTaskNotCreated(err)) {
+	// Skip re-wrapping if Broadcast already classified a pre-registration shutdown.
+	if err != nil && !errors.Is(err, merr.ErrServiceUnavailable) && status.AsStreamingError(err).IsOnShutdown() && (key != "" || broadcaster.IsBroadcastTaskNotCreated(err)) {
 		return merr.WrapErrServiceUnavailableErr(err, "manual flush interrupted by broadcaster shutdown")
 	}
 	return err

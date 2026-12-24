@@ -502,9 +502,12 @@ StringScanPays(size_t count, size_t postings, size_t rows, size_t scans = 1) {
                scans * (count / kStringScanDivisor);
 }
 
-// The row -> position map preserves value order, so the rows holding values
-// at positions [lo, hi) are exactly the rows r with lo <= positions[r] < hi.
-// Null rows map to -1 and never match.
+// The row -> position map preserves value order, so the valid rows holding
+// values at positions [lo, hi) are exactly the valid rows r with
+// lo <= positions[r] < hi. The scan does not read validity: a null row
+// matches when its stored position falls in [lo, hi). The current builders
+// store -1, which never matches, and so do heap maps from older numeric
+// builders once loaded; a mapped one may not (see MaskNullPositions).
 TargetBitmap
 ScanPositions(const int32_t* positions, size_t count, size_t lo, size_t hi) {
     TargetBitmap result(count, false);
@@ -554,6 +557,20 @@ ScanPositionRangesComplement(const int32_t* positions,
     result.flip();
     result &= validity;
     return result;
+}
+
+// Keep the valid rows of a positive position scan. Only a map flagged
+// SortedReaderState::nulls_hold_positions has null rows that such a scan can
+// match. Complement scans already AND with validity, and rows written from
+// the sorted entries are valid, so neither needs this.
+TargetBitmap
+MaskNullPositions(TargetBitmap scanned,
+                  const TargetBitmap& validity,
+                  bool nulls_hold_positions) {
+    if (nulls_hold_positions) {
+        scanned &= validity;
+    }
+    return scanned;
 }
 
 }  // namespace
@@ -728,6 +745,7 @@ TargetBitmap
 SortedStorageView<T>::Membership(size_t count,
                                  const TargetBitmap& validity,
                                  const int32_t* positions,
+                                 bool nulls_hold_positions,
                                  size_t n,
                                  const T* values,
                                  bool match) const {
@@ -748,7 +766,10 @@ SortedStorageView<T>::Membership(size_t count,
         matched += hi - lo;
     }
     if (NumericScanPays(count, matched, ranges.size())) {
-        return match ? ScanPositionRanges(positions, count, ranges)
+        return match ? MaskNullPositions(
+                           ScanPositionRanges(positions, count, ranges),
+                           validity,
+                           nulls_hold_positions)
                      : ScanPositionRangesComplement(
                            positions, count, validity, ranges);
     }
@@ -859,6 +880,7 @@ TargetBitmap
 SortedStorageView<T>::Range(size_t count,
                             const TargetBitmap& validity,
                             const int32_t* positions,
+                            bool nulls_hold_positions,
                             const T& value,
                             CompareOp op) const {
     if (op == CompareOp::Equal || op == CompareOp::NotEqual) {
@@ -878,7 +900,10 @@ SortedStorageView<T>::Range(size_t count,
         if (positions != nullptr && matched > count / kNumericScanDivisor) {
             const auto lo = static_cast<size_t>(first - begin);
             const auto hi = static_cast<size_t>(last - begin);
-            return equal ? ScanPositions(positions, count, lo, hi)
+            return equal ? MaskNullPositions(
+                               ScanPositions(positions, count, lo, hi),
+                               validity,
+                               nulls_hold_positions)
                          : ScanPositionsComplement(
                                positions, count, validity, lo, hi);
         }
@@ -926,7 +951,8 @@ SortedStorageView<T>::Range(size_t count,
         case CompareOp::NotEqual:
             break;
     }
-    return SelectPositions(count, validity, positions, first, last);
+    return SelectPositions(
+        count, validity, positions, nulls_hold_positions, first, last);
 }
 
 template <typename T>
@@ -934,6 +960,7 @@ TargetBitmap
 SortedStorageView<T>::Range(size_t count,
                             const TargetBitmap& validity,
                             const int32_t* positions,
+                            bool nulls_hold_positions,
                             const T& lo,
                             bool lo_inc,
                             const T& hi,
@@ -955,7 +982,8 @@ SortedStorageView<T>::Range(size_t count,
     const auto last = hi_inc
                           ? std::upper_bound(begin, end, IndexStructure<T>(hi))
                           : std::lower_bound(begin, end, IndexStructure<T>(hi));
-    return SelectPositions(count, validity, positions, first, last);
+    return SelectPositions(
+        count, validity, positions, nulls_hold_positions, first, last);
 }
 
 template <typename T>
@@ -963,6 +991,7 @@ TargetBitmap
 SortedStorageView<T>::SelectPositions(size_t count,
                                       const TargetBitmap& validity,
                                       const int32_t* positions,
+                                      bool nulls_hold_positions,
                                       const IndexStructure<T>* first,
                                       const IndexStructure<T>* last) const {
     const auto* begin = data_.data;
@@ -973,10 +1002,13 @@ SortedStorageView<T>::SelectPositions(size_t count,
     const bool complement = positions != nullptr && matched > count / 2;
     const auto written = complement ? data_.size - matched : matched;
     if (positions != nullptr && written > count / kNumericScanDivisor) {
-        return ScanPositions(positions,
-                             count,
-                             static_cast<size_t>(first - begin),
-                             static_cast<size_t>(last - begin));
+        return MaskNullPositions(
+            ScanPositions(positions,
+                          count,
+                          static_cast<size_t>(first - begin),
+                          static_cast<size_t>(last - begin)),
+            validity,
+            nulls_hold_positions);
     }
     if (complement) {
         auto result = validity.clone();
@@ -1269,6 +1301,7 @@ SortedIndexReader<T>::In(size_t n, const T* values) const {
     return storage->values.Membership(storage->state.total_num_rows,
                                       *storage->state.valid_bitset,
                                       RowPositions(storage->state),
+                                      storage->state.nulls_hold_positions,
                                       n,
                                       values,
                                       true);
@@ -1283,6 +1316,7 @@ SortedIndexReader<T>::NotIn(size_t n, const T* values) const {
     return storage->values.Membership(storage->state.total_num_rows,
                                       *storage->state.valid_bitset,
                                       RowPositions(storage->state),
+                                      storage->state.nulls_hold_positions,
                                       n,
                                       values,
                                       false);
@@ -1295,6 +1329,7 @@ SortedIndexReader<T>::Range(const T& value, CompareOp op) const {
     return storage->values.Range(storage->state.total_num_rows,
                                  *storage->state.valid_bitset,
                                  RowPositions(storage->state),
+                                 storage->state.nulls_hold_positions,
                                  value,
                                  op);
 }
@@ -1309,6 +1344,7 @@ SortedIndexReader<T>::Range(const T& lo,
     return storage->values.Range(storage->state.total_num_rows,
                                  *storage->state.valid_bitset,
                                  RowPositions(storage->state),
+                                 storage->state.nulls_hold_positions,
                                  lo,
                                  lo_inc,
                                  hi,
@@ -1448,6 +1484,7 @@ TargetBitmap
 SortedStorageView<std::string_view>::Membership(size_t count,
                                                 const TargetBitmap& validity,
                                                 const int32_t* positions,
+                                                bool,
                                                 size_t n,
                                                 const std::string_view* values,
                                                 bool match) const {
@@ -1533,6 +1570,7 @@ TargetBitmap
 SortedStorageView<std::string_view>::Range(size_t count,
                                            const TargetBitmap& validity,
                                            const int32_t* positions,
+                                           bool,
                                            const std::string_view& value,
                                            CompareOp op) const {
     if (op == CompareOp::Equal || op == CompareOp::NotEqual) {
@@ -1581,6 +1619,7 @@ TargetBitmap
 SortedStorageView<std::string_view>::Range(size_t count,
                                            const TargetBitmap&,
                                            const int32_t* positions,
+                                           bool,
                                            const std::string_view& lo,
                                            bool lo_inc,
                                            const std::string_view& hi,
