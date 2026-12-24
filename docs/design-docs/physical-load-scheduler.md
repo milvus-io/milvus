@@ -16,7 +16,7 @@ owns each reservation independently of the native plan lifetime.
 | `queryNode.load.scheduler.maxPendingPlans` | Plans being prepared or waiting to start execution. Unlimited by default. |
 | `queryNode.load.poolSizeFactor` | Concurrent admissions and executions sharing Go LoadPool slots. It also sizes the C++ LoadCPUExecutor. |
 | `queryNode.load.scheduler.maxInflightRatio` | Optional limit on estimated added bytes of provisional and admitted loads. Disabled by default (`0`). |
-| `queryNode.load.scheduler.dynamicInflightMode` | Optionally observe or enforce a lower limit under sustained native queue pressure. Defaults to `disabled`. See [Dynamic inflight bytes](dynamic-inflight.md). |
+| `queryNode.load.scheduler.dynamicInflightMode` | [Dynamic inflight limit](#dynamic-inflight-limit) under sustained native queue pressure. Defaults to `disabled`. |
 | Pacer's `reserved` | Memory and disk demand of admitted loads, including capped shared overhead. The pacer combines this with measured usage for resource checks. |
 
 ## Execution and ownership
@@ -307,6 +307,20 @@ duration. Priority-band histograms report completed waiting intervals, not the
 current number of high-priority queued tasks. Existing QV readiness and catchup
 measurements remain necessary to explain user-visible readiness.
 
+### In-flight bytes
+
+The [dynamic inflight limit](#dynamic-inflight-limit) exposes two metrics
+per QueryNode, both labeled by `node_id`.
+
+* `milvus_querynode_load_inflight_bytes` reports charged bytes
+  (`kind="used"`), the proposed limit (`target`) and the applied limit
+  (`limit`). Gauges return to zero when sampling becomes idle or disabled.
+* `milvus_querynode_load_inflight_events_total` counts adjustments
+  (`event="increase"` or `decrease`), unavailable or slow samples (`missed`)
+  and additional byte refusals predicted in `observe` (`would_block`).
+  The two checks of one tiered attempt count at most once. Retries are
+  separate attempts.
+
 ## Shared added-byte admission
 
 `queryNode.load.scheduler.maxInflightRatio` defaults to `0`. The shared pacer
@@ -334,9 +348,82 @@ When only the delete count is known, the 24-byte VarChar row estimate covers
 the timestamp and string header but omits the key contents. These cases can
 underestimate both peak memory and in-flight bytes.
 
+### Dynamic inflight limit
+
+The static ceiling **M** can still admit many loads while the native cache
+layer has a queue. The pacer can reduce the byte limit for new admissions
+until the queue clears. Worker counts, task priorities and existing
+reservations stay unchanged.
+
+`queryNode.load.scheduler.dynamicInflightMode` is refreshable. Both active
+modes require a positive `maxInflightRatio`. The target **W** starts at M.
+
+| Mode | Byte limit | Native sampling |
+| --- | --- | --- |
+| `disabled` (default, also used for invalid values) | M | Off |
+| `observe` | M | Compute W and count additional byte refusals |
+| `enforce` | W | Apply W to new admissions and retries |
+
+For example, with M = 128 MiB, two loads of 40 and 24 MiB can run together.
+Three busy samples reduce W to 48 MiB. Both loads continue. When the 24 MiB
+load finishes, a replacement would bring the total back to 64 MiB. In
+`observe` it passes the byte check. In `enforce` it waits. If the 40 MiB
+load stays active and the native queue stays healthy, W rises to 64 MiB
+after about five seconds and the scheduler can retry the waiting load.
+
+#### Measuring native queue pressure
+
+One sampling goroutine runs every 250 ms for the lifetime of the QueryNode
+scheduler. It skips native calls when disabled or idle. The pacer tracks peak
+added bytes and overlapping positive charges within each interval, including
+provisional reservations and loads that start and finish between ticks.
+
+The sampler calls the native load admission controller outside the scheduler
+and pacer locks. Utilization is the larger of the reserved fractions of the
+native byte and slot budgets. A zero capacity contributes zero. Queue age is
+the oldest pending wait across urgent, high and low priorities. Other users
+of the same controller can contribute to both measurements.
+
+The C++ bridge refreshes the admission gauges as one snapshot. If a metrics
+scrape holds the lock, the sampler skips that sample. Refreshing queue ages
+walks pending requests under the native controller lock, so the cost grows
+with queue length.
+
+#### Adjusting the limit
+
+The controller waits at least five seconds between adjustments.
+
+* **Decrease** after three consecutive samples with utilization at least 85%,
+  queue age at least 150 ms and at least two positive charges overlapping
+  in each interval. Let P be the largest of the three interval peaks.
+  Set W to 75% of `min(W, P)`, rounded down in bytes, with a floor of
+  `min(M, 32 MiB)`. Using P lets a small workload respond even when M is large.
+* **Increase** after at least 20 consecutive samples with utilization below
+  70% and queue age below 5 ms, if a byte refusal occurred and usage peaked
+  at 80% of W or higher. Add `max(16 MiB, M / 64)`, capped at M. Predicted
+  extra byte refusals count in `observe`.
+* **Probe** when two loads cannot fit together and usage stays below 80%.
+  Six consecutive, non-overlapping healthy windows, each with a byte refusal,
+  allow the same increase after about 30 seconds. A window without a refusal
+  resets this count. Rechecking an oversized load while other tasks drain
+  does not count as another refusal.
+
+A failed snapshot, unavailable capacity or sample taking over 250 ms resets
+the consecutive sample counts. A gap over 375 ms also discards the interval.
+After more than two seconds without a valid sample, the next limit check
+falls back to M. Changing modes or raising M resets W to M. Lowering M
+clamps W.
+
+Start with `observe` and compare the [in-flight metrics](#in-flight-bytes)
+with queue wait, load duration and search latency at a fixed request rate.
+Only `enforce` changes which loads run together, so repeat the workload in
+that mode to measure the effect on throughput and latency.
+
 ### Resource checks
 
 The pacer counts added bytes for admitted loads and provisional cache requests.
+Each byte check uses the current limit, including the check after synchronous
+cache eviction. A smaller limit never cancels a running load.
 Plans in `waiting` or `delayed` retain metadata but do not count against
 either pacer limit.
 Only admitted loads contribute to `reserved`. For each of memory and disk, the
