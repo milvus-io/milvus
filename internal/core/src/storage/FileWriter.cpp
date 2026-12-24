@@ -207,15 +207,18 @@ FileWriter::PositionedWriteWithCheck(const void* data,
 
 void
 FileWriter::SyncFileData() {
-    if (sync_file_data_hook_for_test_) {
-        sync_file_data_hook_for_test_();
-        return;
-    }
+    int ret;
+    do {
+        if (sync_file_data_hook_for_test_) {
+            ret = sync_file_data_hook_for_test_();
+        } else {
 #ifdef __APPLE__
-    auto ret = fsync(fd_);
+            ret = fsync(fd_);
 #else
-    auto ret = fdatasync(fd_);
+            ret = fdatasync(fd_);
 #endif
+        }
+    } while (ret == -1 && errno == EINTR);
     if (ret != 0) {
         auto saved_errno = errno;
         write_failed_ = true;

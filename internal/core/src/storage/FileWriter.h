@@ -298,7 +298,7 @@ class FileWriter {
     bool write_failed_{false};
     bool fdatasync_on_finish_{false};
     // Used by FileWriterTestAccessor to block the sync point deterministically.
-    std::function<void()> sync_file_data_hook_for_test_;
+    std::function<int()> sync_file_data_hook_for_test_;
 
     // for global configuration
     static WriteMode
@@ -382,22 +382,31 @@ class FileWriteWorkerPool {
                 std::thread::hardware_concurrency());
             nr_worker = std::thread::hardware_concurrency();
         }
-        std::shared_ptr<folly::CPUThreadPoolExecutor> old_executor = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(executor_mutex_);
-            old_executor = executor_;
-            if (nr_worker > 0) {
-                executor_ = std::make_shared<folly::CPUThreadPoolExecutor>(
-                    nr_worker,
-                    std::make_shared<folly::NamedThreadFactory>(
-                        "MILVUS_FL_WR_"));
-            } else {
-                executor_ = nullptr;
+        // Serialize configuration changes, but do not block submissions
+        // while Folly waits for workers to retire.
+        std::lock_guard configure_lock(configure_mutex_);
+        const auto threads = static_cast<size_t>(nr_worker);
+        if (threads == 0) {
+            std::unique_ptr<folly::CPUThreadPoolExecutor> retired;
+            {
+                std::lock_guard lock(executor_mutex_);
+                retired = std::move(executor_);
             }
-        }
-        if (old_executor != nullptr) {
-            old_executor->stop();
-            old_executor->join();
+            if (retired) {
+                retired->join();
+            }
+        } else if (!executor_) {
+            auto next = std::make_unique<folly::CPUThreadPoolExecutor>(
+                threads,
+                std::make_shared<folly::NamedThreadFactory>("MILVUS_FL_WR_"));
+            std::lock_guard lock(executor_mutex_);
+            executor_ = std::move(next);
+        } else {
+            // Keep one queue across resizes, including pending writes.
+            if (executor_->numThreads() == threads) {
+                return;
+            }
+            executor_->setNumThreads(threads);
         }
         LOG_INFO("Set the number of write worker to {}", nr_worker);
     }
@@ -414,23 +423,20 @@ class FileWriteWorkerPool {
 
     bool
     HasPool() const {
-        // no lock here, so it's not thread-safe
-        // but it's ok because we still can write without the pool
+        std::lock_guard<std::mutex> lock(executor_mutex_);
         return executor_ != nullptr;
     }
 
     ~FileWriteWorkerPool() {
-        std::lock_guard<std::mutex> lock(executor_mutex_);
-        if (executor_ != nullptr) {
-            executor_->stop();
+        if (executor_) {
             executor_->join();
-            executor_ = nullptr;
         }
     }
 
  private:
-    std::shared_ptr<folly::CPUThreadPoolExecutor> executor_{nullptr};
-    std::mutex executor_mutex_{};
+    std::unique_ptr<folly::CPUThreadPoolExecutor> executor_;
+    std::mutex configure_mutex_;
+    mutable std::mutex executor_mutex_;
 };
 
 }  // namespace milvus::storage
