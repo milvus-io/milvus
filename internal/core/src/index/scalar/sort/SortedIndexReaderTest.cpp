@@ -30,6 +30,8 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -821,6 +823,448 @@ TEST(SortedIndexReaderTest, PackedStringSectionOver4GiBReadsWrappedOffsets) {
         EXPECT_EQ(rows(nulls->IsNull()), (Rows{6}));
     }
     EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+// Forwards every call to another layout. String queries cannot resolve it to
+// a layout type the reader knows, so they read it through the virtual
+// interface.
+class ForwardingStringLayout final : public SortedStringLayout {
+ public:
+    explicit ForwardingStringLayout(
+        std::shared_ptr<const SortedStringLayout> inner)
+        : inner_(std::move(inner)) {
+    }
+
+    size_t
+    UniqueCount() const override {
+        return inner_->UniqueCount();
+    }
+
+    std::string_view
+    Value(size_t index) const override {
+        return inner_->Value(index);
+    }
+
+    SortedStringPostingView
+    Posting(size_t index) const override {
+        return inner_->Posting(index);
+    }
+
+    int64_t
+    MemoryUsage() const override {
+        return inner_->MemoryUsage();
+    }
+
+    int64_t
+    FileUsage() const override {
+        return inner_->FileUsage();
+    }
+
+ private:
+    std::shared_ptr<const SortedStringLayout> inner_;
+};
+
+// Without the row -> position map every query writes posting rows.
+IIndexReaderBasePtr
+OpenStringReader(std::shared_ptr<const SortedStringLayout> layout,
+                 const TargetBitmap& validity,
+                 bool positions) {
+    SortedIndexStorage<std::string_view>::OpenArgs args;
+    args.state.valid_bitset = std::make_shared<TargetBitmap>(validity.clone());
+    args.state.total_num_rows = validity.size();
+    args.state.value_lookup = positions;
+    if (positions) {
+        auto offsets = std::make_shared<const std::vector<int32_t>>(
+            layout->BuildOffsets(validity.size()));
+        args.state.idx_to_offsets = offsets->data();
+        args.state.idx_to_offsets_size = offsets->size();
+        args.state.idx_to_offsets_owner = std::move(offsets);
+    }
+    args.storage.layout = std::move(layout);
+    return std::make_shared<SortedIndex<std::string_view>>(std::move(args))
+        ->CreateReader(nullptr);
+}
+
+// String queries run on the concrete layout. Check every query on the packed
+// layout that loading creates, the heap layout that building creates and a
+// layout of another type, with and without the row -> position map.
+TEST(SortedIndexReaderTest, StringQueriesAgreeAcrossLayouts) {
+    constexpr size_t kRows = 256;
+    std::vector<std::string> values;
+    for (size_t row = 0; row < kRows; ++row) {
+        values.push_back(fmt::format("k{:02}", row * 7 % 12 * 3));
+    }
+    ScalarTestData<std::string_view> data(values);
+    for (size_t row = 9; row < kRows; row += 10) {
+        data.validity.reset(row);
+    }
+    std::map<std::string, SortedStringPostingList> postings;
+    for (size_t row = 0; row < kRows; ++row) {
+        if (data.validity[row]) {
+            postings[values[row]].push_back(static_cast<uint32_t>(row));
+        }
+    }
+    std::vector<std::string> heap_values;
+    std::vector<SortedStringPostingList> heap_postings;
+    for (const auto& [value, rows] : postings) {
+        heap_values.push_back(value);
+        heap_postings.push_back(rows);
+    }
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar");
+    const ScalarTestInput<std::string_view> input(data);
+    const auto persisted = SerializeV3(*backend.Build(input.View()));
+    const auto packed = SortedStringLayout::FromPackedHeap(
+        persisted.entries.at(std::string(sort_format::kIndexData)));
+    const std::pair<const char*, std::shared_ptr<const SortedStringLayout>>
+        layouts[] = {
+            {"packed", packed},
+            {"heap",
+             SortedStringLayout::FromHeap(
+                 std::move(heap_values), std::move(heap_postings), kRows)},
+            {"other", std::make_shared<ForwardingStringLayout>(packed)}};
+
+    for (const auto& [name, layout] : layouts) {
+        for (bool positions : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << name << (positions ? ":positions" : ""));
+            auto reader = OpenStringReader(layout, data.validity, positions);
+            const auto* predicate =
+                dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                    reader.get());
+            const auto* pattern =
+                dynamic_cast<const IPatternMatchReader*>(reader.get());
+            const auto* pk =
+                dynamic_cast<const IPkLookupReader<std::string_view>*>(
+                    reader.get());
+            ASSERT_NE(predicate, nullptr);
+            ASSERT_NE(pattern, nullptr);
+            ASSERT_NE(pk, nullptr);
+            const auto expect = [&](const TargetBitmap& actual, auto hit) {
+                ASSERT_EQ(actual.size(), kRows);
+                for (size_t row = 0; row < kRows; ++row) {
+                    ASSERT_EQ(actual[row],
+                              data.validity[row] &&
+                                  hit(std::string_view(values[row])))
+                        << row;
+                }
+            };
+
+            const std::vector<std::string_view> set{
+                "k33", "k03", "missing", "k15"};
+            const auto in_set = [&](std::string_view value) {
+                return std::find(set.begin(), set.end(), value) != set.end();
+            };
+            expect(predicate->In(set.size(), set.data()), in_set);
+            expect(predicate->NotIn(set.size(), set.data()),
+                   [&](std::string_view value) { return !in_set(value); });
+            for (const std::string_view pivot : {"a", "k00", "k15", "k33"}) {
+                SCOPED_TRACE(pivot);
+                expect(predicate->Range(pivot, CompareOp::Equal),
+                       [&](std::string_view value) { return value == pivot; });
+                expect(predicate->Range(pivot, CompareOp::NotEqual),
+                       [&](std::string_view value) { return value != pivot; });
+                expect(predicate->Range(pivot, CompareOp::LessThan),
+                       [&](std::string_view value) { return value < pivot; });
+                expect(predicate->Range(pivot, CompareOp::LessEqual),
+                       [&](std::string_view value) { return value <= pivot; });
+                expect(predicate->Range(pivot, CompareOp::GreaterThan),
+                       [&](std::string_view value) { return value > pivot; });
+                expect(predicate->Range(pivot, CompareOp::GreaterEqual),
+                       [&](std::string_view value) { return value >= pivot; });
+            }
+            expect(predicate->Range("k03", true, "k21", false),
+                   [](std::string_view value) {
+                       return "k03" <= value && value < "k21";
+                   });
+            expect(pattern->PatternMatch("k1", PatternOp::PrefixMatch),
+                   [](std::string_view value) {
+                       return value.substr(0, 2) == "k1";
+                   });
+            expect(pattern->PatternMatch("k%5", PatternOp::Match),
+                   [](std::string_view value) { return value.back() == '5'; });
+            expect(pattern->PatternMatch("[12]", PatternOp::RegexMatch),
+                   [](std::string_view value) {
+                       return value.find_first_of("12") !=
+                              std::string_view::npos;
+                   });
+            expect(pattern->PatternMatch("3", PatternOp::PostfixMatch),
+                   [](std::string_view value) { return value.back() == '3'; });
+            expect(pattern->PatternMatch("0", PatternOp::InnerMatch),
+                   [](std::string_view value) {
+                       return value.find('0') != std::string_view::npos;
+                   });
+            ExpectSegcoreError(ErrorCode::OpTypeInvalid, [&] {
+                static_cast<void>(
+                    pattern->PatternMatch("k1", static_cast<PatternOp>(-1)));
+            });
+            EXPECT_TRUE(pk->Contain("k15"));
+            EXPECT_FALSE(pk->Contain("k16"));
+
+            // One offset per value in value order: the largest row of the
+            // value that the bitset does not filter out.
+            TargetBitmap filtered(kRows, false);
+            std::map<std::string_view, int64_t> latest;
+            for (size_t row = 0; row < kRows; ++row) {
+                if (row % 3 == 0) {
+                    filtered.set(row);
+                } else if (data.validity[row]) {
+                    latest[values[row]] = static_cast<int64_t>(row);
+                }
+            }
+            std::vector<int64_t> expected;
+            for (const auto& [value, row] : latest) {
+                expected.push_back(row);
+            }
+            ASSERT_GT(expected.size(), 5);
+            expected.resize(5);
+            const auto [offsets, more] = pk->FindFirstN(5, filtered.view());
+            EXPECT_EQ(offsets, expected);
+            EXPECT_TRUE(more);
+
+            // Rows past the end of the bitset are skipped.
+            const TargetBitmap head(kRows / 2, false);
+            std::map<std::string_view, int64_t> head_latest;
+            for (size_t row = 0; row < head.size(); ++row) {
+                if (data.validity[row]) {
+                    head_latest[values[row]] = static_cast<int64_t>(row);
+                }
+            }
+            std::vector<int64_t> head_expected;
+            for (const auto& [value, row] : head_latest) {
+                head_expected.push_back(row);
+            }
+            const auto [head_offsets, head_more] =
+                pk->FindFirstN(-1, head.view());
+            EXPECT_EQ(head_offsets, head_expected);
+            EXPECT_FALSE(head_more);
+        }
+    }
+}
+
+// Partial loading calls these methods once per pinned dictionary block, with
+// a result that covers every row of the segment. Each call may change only the
+// rows of the postings it addresses. Check them on the packed layout that
+// loading creates, the heap layout and a layout of another type.
+TEST(SortedIndexReaderTest, StringBlockOperationsAgreeAcrossLayouts) {
+    constexpr size_t kRows = 300;
+    constexpr size_t kValues = 20;
+    constexpr size_t kPeriod = 23;
+    // Value i holds the rows r with r % kPeriod == i. The other rows are null.
+    std::vector<std::string> sorted;
+    for (size_t i = 0; i < kValues; ++i) {
+        sorted.push_back(fmt::format("b{:02}", i * 5));
+    }
+    std::vector<std::string> values;
+    std::vector<SortedStringPostingList> postings(kValues);
+    for (size_t row = 0; row < kRows; ++row) {
+        const auto i = row % kPeriod;
+        values.push_back(i < kValues ? sorted[i] : std::string("null"));
+        if (i < kValues) {
+            postings[i].push_back(static_cast<uint32_t>(row));
+        }
+    }
+    ScalarTestData<std::string_view> data(values);
+    for (size_t row = 0; row < kRows; ++row) {
+        if (row % kPeriod >= kValues) {
+            data.validity.reset(row);
+        }
+    }
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar");
+    const ScalarTestInput<std::string_view> input(data);
+    const auto persisted = SerializeV3(*backend.Build(input.View()));
+    const auto packed = SortedStringLayout::FromPackedHeap(
+        persisted.entries.at(std::string(sort_format::kIndexData)));
+    ASSERT_EQ(packed->UniqueCount(), kValues);
+    const std::pair<const char*, std::shared_ptr<const SortedStringLayout>>
+        layouts[] = {
+            {"packed", packed},
+            {"heap", SortedStringLayout::FromHeap(sorted, postings, kRows)},
+            {"other", std::make_shared<ForwardingStringLayout>(packed)}};
+
+    // Rows holding a value whose ordinal satisfies `hit`.
+    const auto rows_of = [&](auto hit) {
+        TargetBitmap rows(kRows, false);
+        for (size_t i = 0; i < kValues; ++i) {
+            if (hit(i)) {
+                for (size_t j = 0; j < postings[i].size(); ++j) {
+                    rows.set(postings[i][j]);
+                }
+            }
+        }
+        return rows;
+    };
+    // Every call starts from rows that no posting decides alone.
+    TargetBitmap initial(kRows, false);
+    for (size_t row = 0; row < kRows; row += 7) {
+        initial.set(row);
+    }
+    const auto expect_marked =
+        [&](const TargetBitmap& actual, const TargetBitmap& rows, bool set) {
+            ASSERT_EQ(actual.size(), kRows);
+            for (size_t row = 0; row < kRows; ++row) {
+                const bool expected = set ? initial[row] || rows[row]
+                                          : initial[row] && !rows[row];
+                ASSERT_EQ(actual[row], expected) << row;
+            }
+        };
+
+    struct PatternCase {
+        std::string_view pattern;
+        PatternOp op;
+        bool (*hit)(std::string_view);
+    };
+    const PatternCase patterns[] = {
+        {"b1",
+         PatternOp::PrefixMatch,
+         [](std::string_view v) { return v.substr(0, 2) == "b1"; }},
+        {"", PatternOp::PrefixMatch, [](std::string_view) { return true; }},
+        {"c", PatternOp::PrefixMatch, [](std::string_view) { return false; }},
+        {"b%5",
+         PatternOp::Match,
+         [](std::string_view v) { return v.back() == '5'; }},
+        {"b_0",
+         PatternOp::Match,
+         [](std::string_view v) { return v[2] == '0'; }},
+        {"[13]5",
+         PatternOp::RegexMatch,
+         [](std::string_view v) { return v == "b15" || v == "b35"; }},
+        {"5",
+         PatternOp::PostfixMatch,
+         [](std::string_view v) { return v.back() == '5'; }},
+        {"9",
+         PatternOp::InnerMatch,
+         [](std::string_view v) {
+             return v.find('9') != std::string_view::npos;
+         }},
+    };
+
+    for (const auto& [name, layout] : layouts) {
+        SCOPED_TRACE(name);
+        const sorted_reader_detail::SortedStorageView<std::string_view> view(
+            sorted_reader_detail::SortedStorageView<std::string_view>::OpenArgs{
+                layout});
+
+        for (const auto& c : patterns) {
+            SCOPED_TRACE(c.pattern);
+            auto result = initial.clone();
+            view.MarkPattern(result, c.pattern, c.op);
+            expect_marked(result,
+                          rows_of([&](size_t i) { return c.hit(sorted[i]); }),
+                          true);
+        }
+        ExpectSegcoreError(ErrorCode::OpTypeInvalid, [&] {
+            auto result = initial.clone();
+            view.MarkPattern(result, "b1", static_cast<PatternOp>(-1));
+        });
+
+        // Duplicate and missing keys; ordinals 0, 9 and 19 match.
+        const std::vector<std::string_view> keys{
+            "b45", "b00", "missing", "b45", "b95", ""};
+        const auto key_rows =
+            rows_of([](size_t i) { return i == 0 || i == 9 || i == 19; });
+        for (bool match : {true, false}) {
+            SCOPED_TRACE(match);
+            auto result = initial.clone();
+            view.MarkMembership(result, keys.size(), keys.data(), match);
+            expect_marked(result, key_rows, match);
+        }
+
+        const std::pair<size_t, size_t> ranges[] = {
+            {0, kValues}, {0, 1}, {kValues - 1, kValues}, {5, 12}, {7, 7}};
+        for (const auto& range : ranges) {
+            for (bool set : {true, false}) {
+                SCOPED_TRACE(::testing::Message()
+                             << range.first << "," << range.second << set);
+                auto result = initial.clone();
+                view.MarkRange(result, range.first, range.second, set);
+                expect_marked(result,
+                              rows_of([&](size_t i) {
+                                  return range.first <= i && i < range.second;
+                              }),
+                              set);
+            }
+        }
+
+        for (const std::string_view key :
+             {"", "a", "b00", "b02", "b45", "b95", "b96", "c"}) {
+            SCOPED_TRACE(key);
+            const auto lower = static_cast<size_t>(
+                std::lower_bound(sorted.begin(), sorted.end(), key) -
+                sorted.begin());
+            const auto upper = static_cast<size_t>(
+                std::upper_bound(sorted.begin(), sorted.end(), key) -
+                sorted.begin());
+            EXPECT_EQ(view.Bound(key, false), lower);
+            EXPECT_EQ(view.Bound(key, true), upper);
+            EXPECT_EQ(view.Contain(key), lower != upper);
+        }
+
+        // Row 299 belongs to ordinal 0 and is past a result of 299 rows.
+        // Every write path rejects it; postings within the result still
+        // write.
+        static_assert((kRows - 1) % kPeriod == 0);
+        const std::string_view first = sorted.front();
+        ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+            TargetBitmap result(kRows - 1, false);
+            view.MarkRange(result, 0, 1, true);
+        });
+        ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+            TargetBitmap result(kRows - 1, true);
+            view.MarkMembership(result, 1, &first, false);
+        });
+        ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+            TargetBitmap result(kRows - 1, false);
+            view.MarkPattern(result, first, PatternOp::PrefixMatch);
+        });
+        TargetBitmap short_result(kRows - 1, false);
+        view.MarkRange(short_result, 1, kValues, true);
+        EXPECT_EQ(short_result.count(),
+                  rows_of([](size_t i) { return i != 0; }).count());
+
+        // An earlier block already emitted one offset. Each value appends the
+        // largest row that the mask passes, until `cap` offsets.
+        TargetBitmap filtered(kRows, false);
+        for (size_t row = 0; row < kRows; row += 3) {
+            filtered.set(row);
+        }
+        for (size_t mask_size : {kRows, size_t{150}}) {
+            std::vector<int64_t> latest;
+            for (size_t i = 0; i < kValues; ++i) {
+                int64_t row = -1;
+                for (size_t j = 0; j < postings[i].size(); ++j) {
+                    const auto candidate = postings[i][j];
+                    if (candidate < mask_size && !filtered[candidate]) {
+                        row = std::max<int64_t>(row, candidate);
+                    }
+                }
+                if (row >= 0) {
+                    latest.push_back(row);
+                }
+            }
+            ASSERT_GT(latest.size(), 5);
+            for (size_t cap : {size_t{1},
+                               size_t{2},
+                               size_t{6},
+                               latest.size(),
+                               latest.size() + 1,
+                               latest.size() + 2,
+                               SIZE_MAX}) {
+                SCOPED_TRACE(::testing::Message() << mask_size << "/" << cap);
+                std::vector<int64_t> rows{7};
+                std::optional<std::string> tail;
+                const bool more = view.AppendPkOffsets(
+                    filtered.view(0, mask_size), cap, rows, tail);
+                const auto taken = std::min(cap - 1, latest.size());
+                std::vector<int64_t> expected{7};
+                expected.insert(
+                    expected.end(), latest.begin(), latest.begin() + taken);
+                EXPECT_EQ(rows, expected);
+                EXPECT_EQ(more, taken < latest.size());
+            }
+        }
+    }
 }
 
 TEST(SortedIndexReaderTest, PkLookupContainIsPointMembership) {
