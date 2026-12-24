@@ -2,7 +2,6 @@ package coordview
 
 import (
 	"context"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -21,13 +20,9 @@ import (
 type DataViewRefProvider = qviews.DataViewRefProvider
 
 // LoadInfoRefProvider protects immutable requirements until final durable View
-// removal and exposes the authoritative live requirements version. Acquisition
-// may perform synchronization and runs outside manager locks; GetConfigVersion
-// is an O(1) read of the store's leaf RWMutex (never acquiring collectionLocks,
-// referenceLocks, or calling back into coordview) so it is safe under m.mu.
+// removal. Acquisition may perform synchronization and runs outside manager locks.
 type LoadInfoRefProvider interface {
 	AcquireLoadInfo(context.Context, int64, uint64) (func(), error)
-	GetConfigVersion(int64) uint64
 }
 
 // ShardViewManager manages multiple QueryViews for a single shard (vchannel)
@@ -487,11 +482,10 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 	view := builder.Build()
 	m.mu.Lock()
 	err := m.validateManualPreparationLocked(view, source, preparation)
+	m.mu.Unlock()
 	if err != nil {
-		m.releaseEmptyAfterFailedPrepareLocked()
 		return err
 	}
-	m.mu.Unlock()
 
 	// Get pins the exact version against GC, but may wait for collection I/O.
 	// Keep both construction and acquisition outside the manager lock so node
@@ -1127,141 +1121,6 @@ func (m *ShardViewManager) releaseEmptyAfterFailedPrepareLocked() {
 	if empty && onEmpty != nil {
 		onEmpty(m.shardID, m)
 	}
-}
-
-// activeViewPartitionCheck returns the distinct non-zero LoadInfoVersions of
-// views on this shard whose StreamingNode serving has not yet been confirmed
-// stopped, and reports whether any legacy version-0 such view directly
-// references any partition in partitionIDs. Callers resolve version partition
-// membership after m.mu is released to avoid lock nesting with LoadConfigStore.
-//
-// A view is excluded only when:
-//   - it has reached Dropped (all nodes, including SN, confirmed Dropped), or
-//   - it is Down or Dropping AND StreamingNode has already confirmed Down or
-//     Dropped (sm.snConfirmedStopped, reset to false on Coord recovery).
-//
-// When limitVersion is true, non-zero LoadInfoVersions >= beforeVersion are
-// ignored so ReleasePartitions waiting on targetVersion cannot be blocked by a
-// subsequent LoadPartitions publishing a higher LoadInfoVersion.
-func (m *ShardViewManager) activeViewPartitionCheck(partitionIDs []int64, beforeVersion uint64, limitVersion bool) (versions []uint64, legacyMatch bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	for _, sm := range m.views {
-		switch sm.State() {
-		case qviews.QueryViewStateDropped:
-			continue
-		case qviews.QueryViewStateDown, qviews.QueryViewStateDropping:
-			if sm.snConfirmedStopped {
-				continue
-			}
-		case qviews.QueryViewStatePreparing, qviews.QueryViewStateReady, qviews.QueryViewStateUp, qviews.QueryViewStateUnrecoverable:
-		default:
-			continue
-		}
-		version := sm.View().GetMeta().GetLoadInfoVersion()
-		if limitVersion && version != 0 && version >= beforeVersion {
-			continue
-		}
-		if version != 0 {
-			if !slices.Contains(versions, version) {
-				versions = append(versions, version)
-			}
-			continue
-		}
-		for _, node := range sm.View().GetQueryNode() {
-			for _, part := range node.GetPartitions() {
-				if slices.Contains(partitionIDs, part.GetPartitionId()) {
-					return versions, true
-				}
-			}
-		}
-	}
-	return versions, false
-}
-
-type preemptDownCandidate struct {
-	version         qviews.QueryViewVersion
-	loadInfoVersion uint64
-	legacyMatch     bool
-}
-
-// collectPreemptableDownCandidates returns already-Down views on this shard
-// that have not yet received SN stop confirmation or PreemptServingLease
-// control and whose LoadInfoVersion precedes beforeVersion (or is legacy 0).
-func (m *ShardViewManager) collectPreemptableDownCandidates(partitionIDs []int64, beforeVersion uint64) []preemptDownCandidate {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	var candidates []preemptDownCandidate
-	for ver, sm := range m.views {
-		if sm.State() != qviews.QueryViewStateDown || sm.snConfirmedStopped {
-			continue
-		}
-		meta := sm.View().GetMeta()
-		if meta.GetControl().GetPreemptServingLease() {
-			continue
-		}
-		loadVer := meta.GetLoadInfoVersion()
-		if loadVer != 0 && loadVer >= beforeVersion {
-			continue
-		}
-		if loadVer != 0 {
-			candidates = append(candidates, preemptDownCandidate{version: ver, loadInfoVersion: loadVer})
-			continue
-		}
-		matched := false
-		for _, node := range sm.View().GetQueryNode() {
-			for _, part := range node.GetPartitions() {
-				if slices.Contains(partitionIDs, part.GetPartitionId()) {
-					matched = true
-					break
-				}
-			}
-			if matched {
-				break
-			}
-		}
-		if matched {
-			candidates = append(candidates, preemptDownCandidate{version: ver, legacyMatch: true})
-		}
-	}
-	return candidates
-}
-
-// preemptDownViews strengthens already-Down views with PreemptServingLease so
-// StreamingNode bypasses timed LeaseDuration retention while still draining
-// active queryRefs.
-func (m *ShardViewManager) preemptDownViews(ctx context.Context, targets []qviews.QueryViewVersion) {
-	if len(targets) == 0 {
-		return
-	}
-	control := &viewpb.QueryViewControl{PreemptServingLease: true}
-	m.mu.Lock()
-	changed := false
-	for _, ver := range targets {
-		sm, ok := m.views[ver]
-		if !ok || sm.State() != qviews.QueryViewStateDown || sm.snConfirmedStopped {
-			continue
-		}
-		key, before := m.keyForStateMachine(sm), sm.State()
-		if !sm.EnterDownWithControl(control) {
-			continue
-		}
-		changed = true
-		qvobserve.Observe(ctx, qvobserve.CoordViewReleaseRequestedEvent{
-			ViewStateTransition: qvobserve.ViewStateTransition{
-				CollectionID: m.collectionIDForStateMachine(sm), View: key, From: before, To: sm.State(),
-			},
-		})
-		m.processStateMachine(sm)
-	}
-	if changed {
-		event := m.consumeDirtyEventLocked()
-		m.publishStatsLocked()
-		m.submitDirtyEvent(event)
-	}
-	m.mu.Unlock()
 }
 
 // abortRecovery prevents late sync callbacks from touching a failed instance.

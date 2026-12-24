@@ -4,16 +4,13 @@ import (
 	"context"
 	"io"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
@@ -34,7 +31,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -196,231 +192,4 @@ func TestReadyViewReadsDuringQueryNodeStop(t *testing.T) {
 			require.NoError(t, err)
 		})
 	})
-}
-
-func TestQueryNodeViewSyncLegacyCoordTakeover(t *testing.T) {
-	var (
-		mu            sync.Mutex
-		liveEpoch     uint64 = 10
-		supportsEpoch        = true
-		hasOwner             = true
-	)
-	resolver := func(context.Context) (uint64, bool, bool, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		return liveEpoch, supportsEpoch, hasOwner, nil
-	}
-
-	server := grpc.NewServer()
-	h := qnview.NewQNQueryViewHandler(noopQNSegmentManager{})
-	registerQueryViewSyncHandler(server, h, resolver)
-	conn := dialViewServer(t, server)
-	client := viewpb.NewViewSyncServiceClient(conn)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	// 1. Upgraded Coord A (epoch=10, seq=1) connects and cleanly closes.
-	streamA, err := client.SyncQueryView(handler.EncodeQueryViewSyncStreamToOutgoingContext(ctx, 10, 1))
-	require.NoError(t, err)
-	require.NoError(t, streamA.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Close{Close: &viewpb.SyncCloseRequest{}}}))
-	respA, err := streamA.Recv()
-	require.NoError(t, err)
-	require.NotNil(t, respA.GetClose())
-	require.NoError(t, streamA.CloseSend())
-	_, err = streamA.Recv()
-	require.ErrorIs(t, err, io.EOF)
-
-	// 2. Legacy Coord B takes over (liveEpoch=20, supportsEpoch=false, hasOwner=true) untagged -> connects and syncs!
-	mu.Lock()
-	liveEpoch, supportsEpoch, hasOwner = 20, false, true
-	mu.Unlock()
-	streamB, err := client.SyncQueryView(ctx)
-	require.NoError(t, err)
-	require.NoError(t, streamB.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Close{Close: &viewpb.SyncCloseRequest{}}}))
-	respB, err := streamB.Recv()
-	require.NoError(t, err)
-	require.NotNil(t, respB.GetClose())
-	require.NoError(t, streamB.CloseSend())
-	_, err = streamB.Recv()
-	require.ErrorIs(t, err, io.EOF)
-
-	// 3. Stale upgraded Coord A (epoch=10, seq=99) is rejected with Aborted.
-	staleA, err := client.SyncQueryView(handler.EncodeQueryViewSyncStreamToOutgoingContext(ctx, 10, 99))
-	require.NoError(t, err)
-	_, err = staleA.Recv()
-	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
-
-	// 4. Upgraded Coord C wins election (liveEpoch=30, supportsEpoch=true, hasOwner=true) -> dead legacy B rejected!
-	mu.Lock()
-	liveEpoch, supportsEpoch, hasOwner = 30, true, true
-	mu.Unlock()
-	staleB, err := client.SyncQueryView(ctx)
-	require.NoError(t, err)
-	_, err = staleB.Recv()
-	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
-
-	// 5. Verify Server.registerQueryViewServers wires etcdCli into LookupActiveCoordEpoch end-to-end.
-	etcdCli, err := etcd.GetEtcdClient(
-		paramtable.Get().EtcdCfg.UseEmbedEtcd.GetAsBool(),
-		paramtable.Get().EtcdCfg.EtcdUseSSL.GetAsBool(),
-		paramtable.Get().EtcdCfg.Endpoints.GetAsStrings(),
-		paramtable.Get().EtcdCfg.EtcdTLSCert.GetValue(),
-		paramtable.Get().EtcdCfg.EtcdTLSKey.GetValue(),
-		paramtable.Get().EtcdCfg.EtcdTLSCACert.GetValue(),
-		paramtable.Get().EtcdCfg.EtcdTLSMinVersion.GetValue(),
-	)
-	require.NoError(t, err)
-	defer etcdCli.Close()
-	qnSrv := &Server{
-		ctx:        ctx,
-		grpcServer: grpc.NewServer(),
-		etcdCli:    etcdCli,
-	}
-	qnSrv.registerQueryViewServers()
-	wiredConn := dialViewServer(t, qnSrv.grpcServer)
-	wiredClient := viewpb.NewViewSyncServiceClient(wiredConn)
-	// No active MixCoord in ephemeral test etcd -> untagged stream rejected via wired LookupActiveCoordEpoch.
-	untagged, err := wiredClient.SyncQueryView(ctx)
-	require.NoError(t, err)
-	_, err = untagged.Recv()
-	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
-}
-
-func TestQueryNodeViewSyncLegacyNonPreemptionAndWatchAdvancement(t *testing.T) {
-	var (
-		mu            sync.Mutex
-		liveEpoch     uint64 = 40
-		supportsEpoch        = false
-		hasOwner             = true
-		pauseNext            = false
-		pausedCh             = make(chan struct{})
-		releaseCh            = make(chan struct{})
-	)
-	resolver := func(context.Context) (uint64, bool, bool, error) {
-		mu.Lock()
-		e, sup, owner, pause := liveEpoch, supportsEpoch, hasOwner, pauseNext
-		if pause {
-			pauseNext = false
-		}
-		mu.Unlock()
-		if pause {
-			close(pausedCh)
-			<-releaseCh
-		}
-		return e, sup, owner, nil
-	}
-
-	server := grpc.NewServer()
-	h := qnview.NewQNQueryViewHandler(noopQNSegmentManager{})
-	syncSrv := registerQueryViewSyncHandler(server, h, resolver)
-	conn := dialViewServer(t, server)
-	client := viewpb.NewViewSyncServiceClient(conn)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	droppedProbe := func(qver int64) *viewpb.SyncRequest {
-		return &viewpb.SyncRequest{
-			Request: &viewpb.SyncRequest_Views{
-				Views: &viewpb.SyncQueryViewsRequest{
-					QueryViews: []*viewpb.QueryViewOfShard{{
-						Meta: &viewpb.QueryViewMeta{
-							CollectionId: 100,
-							ReplicaId:    1,
-							Vchannel:     "v0",
-							Version: &viewpb.QueryViewVersion{
-								DataVersion:  &viewpb.DataVersion{StreamingVersion: 1},
-								QueryVersion: qver,
-							},
-							State: viewpb.QueryViewState_QueryViewStateDropped,
-						},
-						QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: 1}},
-					}},
-				},
-			},
-		}
-	}
-
-	// 1. Dual legacy compatibility: B connects first at (40, false, true); legitimate D connecting
-	// second is neither locked out nor preempted, and both round-trip Dropped reports cleanly.
-	streamB, err := client.SyncQueryView(ctx)
-	require.NoError(t, err)
-	require.NoError(t, streamB.Send(droppedProbe(1)))
-	respB1, err := streamB.Recv()
-	require.NoError(t, err)
-	require.Len(t, respB1.GetViews().GetQueryViews(), 1)
-	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, respB1.GetViews().GetQueryViews()[0].GetMeta().GetState())
-
-	streamD, err := client.SyncQueryView(ctx)
-	require.NoError(t, err)
-	require.NoError(t, streamD.Send(droppedProbe(2)))
-	respD1, err := streamD.Recv()
-	require.NoError(t, err)
-	require.Len(t, respD1.GetViews().GetQueryViews(), 1)
-	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, respD1.GetViews().GetQueryViews()[0].GetMeta().GetState())
-
-	// Confirm streamB is also still active (not preempted by streamD).
-	require.NoError(t, streamB.Send(droppedProbe(3)))
-	respB2, err := streamB.Recv()
-	require.NoError(t, err)
-	require.Len(t, respB2.GetViews().GetQueryViews(), 1)
-	require.Equal(t, viewpb.QueryViewState_QueryViewStateDropped, respB2.GetViews().GetQueryViews()[0].GetMeta().GetState())
-
-	// 2. Paused legacy B2 reads (40, false, true) and pauses; watch notifies upgraded C
-	// (50, true, true) BEFORE C opens -> revokes BOTH active streamD & streamB AND rejects paused B2!
-	mu.Lock()
-	pauseNext = true
-	mu.Unlock()
-	errChB2 := make(chan error, 1)
-	go func() {
-		s, openErr := client.SyncQueryView(ctx)
-		if openErr != nil {
-			errChB2 <- openErr
-			return
-		}
-		_, recvErr := s.Recv()
-		errChB2 <- recvErr
-	}()
-	<-pausedCh
-
-	mu.Lock()
-	liveEpoch, supportsEpoch, hasOwner = 50, true, true
-	mu.Unlock()
-	syncSrv.AdvanceObservedCoord(50, true, true)
-
-	// Both active streamD and streamB receive SyncCloseResponse and cannot apply views anymore.
-	respD, err := streamD.Recv()
-	require.NoError(t, err)
-	require.NotNil(t, respD.GetClose())
-	require.NoError(t, streamD.Send(droppedProbe(4)))
-	_, err = streamD.Recv()
-	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
-
-	respBClose, err := streamB.Recv()
-	require.NoError(t, err)
-	require.NotNil(t, respBClose.GetClose())
-	require.NoError(t, streamB.Send(droppedProbe(5)))
-	_, err = streamB.Recv()
-	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
-
-	// Paused B2 is rejected upon resume.
-	close(releaseCh)
-	require.Equal(t, codes.Aborted, grpcstatus.Code(<-errChB2))
-
-	// 3. Upgraded C (50, 1) connects and closes cleanly; delayed legacy is still rejected.
-	streamC, err := client.SyncQueryView(handler.EncodeQueryViewSyncStreamToOutgoingContext(ctx, 50, 1))
-	require.NoError(t, err)
-	staleB, err := client.SyncQueryView(ctx)
-	require.NoError(t, err)
-	_, err = staleB.Recv()
-	require.Equal(t, codes.Aborted, grpcstatus.Code(err))
-
-	require.NoError(t, streamC.Send(&viewpb.SyncRequest{Request: &viewpb.SyncRequest_Close{Close: &viewpb.SyncCloseRequest{}}}))
-	respC, err := streamC.Recv()
-	require.NoError(t, err)
-	require.NotNil(t, respC.GetClose())
-	require.NoError(t, streamC.CloseSend())
-	_, err = streamC.Recv()
-	require.ErrorIs(t, err, io.EOF)
 }

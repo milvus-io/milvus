@@ -318,11 +318,6 @@ func (s *Server) initQViewsRuntime(queryViewCatalog queryview.QueryViewCatalog) 
 	)
 	deps.replicaResources = qviewsReplicaResources{ResourceManager: s.meta.ResourceManager, allocateID: s.idAllocator}
 	deps.getCollectionInfo = s.meta.GetCollectionInfo
-	if revProvider, ok := s.session.(interface{ TryGetRegisteredRevision() (int64, bool) }); ok {
-		if rev, ok := revProvider.TryGetRegisteredRevision(); ok {
-			deps.coordEpoch = uint64(rev)
-		}
-	}
 	runtime, err := newQViewsRuntime(s.ctx, deps)
 	if err != nil {
 		return err

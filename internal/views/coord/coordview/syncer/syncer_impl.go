@@ -3,7 +3,6 @@ package syncer
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 
@@ -21,8 +20,6 @@ var (
 type reliableSyncer struct {
 	client          ViewSyncClient
 	feedbackHandler ViewFeedbackHandler
-	coordEpoch      uint64
-	streamSeq       atomic.Uint64
 
 	mu               sync.Mutex
 	resumableSyncers map[qviews.WorkNodeKey]*resumableSyncer
@@ -37,17 +34,10 @@ type reliableSyncer struct {
 
 // NewReliableSyncer creates a new ReliableSyncer.
 func NewReliableSyncer(client ViewSyncClient, feedbackHandler ViewFeedbackHandler, pchannels []string) ReliableSyncer {
-	return NewReliableSyncerWithEpoch(client, feedbackHandler, pchannels, 0)
-}
-
-// NewReliableSyncerWithEpoch creates a ReliableSyncer tagged with a strictly
-// monotonic coordinator ownership epoch (etcd session activation revision).
-func NewReliableSyncerWithEpoch(client ViewSyncClient, feedbackHandler ViewFeedbackHandler, pchannels []string, coordEpoch uint64) ReliableSyncer {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &reliableSyncer{
 		client:           client,
 		feedbackHandler:  feedbackHandler,
-		coordEpoch:       coordEpoch,
 		resumableSyncers: make(map[qviews.WorkNodeKey]*resumableSyncer),
 		ctx:              ctx,
 		cancel:           cancel,
@@ -55,36 +45,16 @@ func NewReliableSyncerWithEpoch(client ViewSyncClient, feedbackHandler ViewFeedb
 	}
 	// Seed all known PChannels, including those temporarily without an owner.
 	// SyncViews adds targets introduced after this snapshot.
-	s.mu.Lock()
 	for _, pchannel := range pchannels {
 		node := qviews.StreamingNode{PChannel: pchannel}
 		if s.resumableSyncers[node.Key()] == nil {
-			s.createResumableSyncerLocked(node.Key(), node)
+			s.resumableSyncers[node.Key()] = newResumableSyncer(s.ctx, node, s.client, s.feedbackHandler)
 		}
 	}
-	s.mu.Unlock()
 	s.drainWG.Add(1)
 	go s.watchNodeChanged()
 	client.RegisterNodeChangedNotifier(s.notifyNodeChanged)
 	return s
-}
-
-// createResumableSyncerLocked inserts a new resumableSyncer bound to an
-// owner-verified streamSeq allocator so a removed syncer can never allocate
-// a higher sequence number than its replacement. Caller must hold s.mu.
-func (s *reliableSyncer) createResumableSyncerLocked(nodeKey qviews.WorkNodeKey, node qviews.WorkNode) *resumableSyncer {
-	var rs *resumableSyncer
-	allocSeq := func() (uint64, bool) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.closed || s.resumableSyncers[nodeKey] != rs {
-			return 0, false
-		}
-		return s.streamSeq.Add(1), true
-	}
-	rs = newResumableSyncerWithEpoch(s.ctx, node, s.client, s.feedbackHandler, s.coordEpoch, allocSeq)
-	s.resumableSyncers[nodeKey] = rs
-	return rs
 }
 
 // notifyNodeChanged coalesces membership-change notifications without blocking
@@ -172,7 +142,8 @@ func (s *reliableSyncer) syncViewsToNode(ctx context.Context, nodeKey qviews.Wor
 
 	mlog.Info(ctx, "ReliableSyncer: node discovered on demand, creating ResumableSyncer",
 		mlog.String("node", nodeKey))
-	rs := s.createResumableSyncerLocked(nodeKey, node)
+	rs := newResumableSyncer(s.ctx, node, s.client, s.feedbackHandler)
+	s.resumableSyncers[nodeKey] = rs
 	rs.Sync(views)
 	return false, nil
 }
@@ -189,13 +160,10 @@ func (s *reliableSyncer) Close() error {
 	s.cancel()
 	s.drainWG.Wait()
 
-	// Cancel and detach all remaining ResumableSyncers under s.mu before waiting.
+	// Close all remaining ResumableSyncers (graceful shutdown, no drain).
 	s.mu.Lock()
 	syncers := s.resumableSyncers
 	s.resumableSyncers = nil
-	for _, rs := range syncers {
-		rs.cancel()
-	}
 	s.mu.Unlock()
 
 	for _, rs := range syncers {
@@ -237,9 +205,6 @@ func (s *reliableSyncer) drainRemovedNodes() {
 	kept := removed[:0]
 	for _, r := range removed {
 		if s.resumableSyncers[r.key] == r.syncer {
-			// Cancel non-blockingly under s.mu before detaching so the removed
-			// syncer cannot allocate a higher sequence after a replacement is created.
-			r.syncer.cancel()
 			delete(s.resumableSyncers, r.key)
 			kept = append(kept, r)
 		}

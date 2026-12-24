@@ -12,32 +12,22 @@ import (
 
 // Wait uses the same version-checked predicate as public progress reporting.
 func Wait(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, changes *readiness.Notifications, collectionID int64, vchannels []string, schemaVersion int32, dataVersion qviews.DataVersion) error {
-	return WaitWithSubscription(ctx, store, registry, changes, nil, collectionID, vchannels, schemaVersion, dataVersion)
-}
-
-// WaitWithSubscription behaves like Wait while reusing a caller-owned readiness
-// subscription so a concurrent full ReleaseCollection (even if immediately
-// followed by a reload) occurring before Wait starts still fails promptly with
-// ErrCollectionNotLoaded.
-func WaitWithSubscription(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, changes *readiness.Notifications, subscription *readiness.Subscription, collectionID int64, vchannels []string, schemaVersion int32, dataVersion qviews.DataVersion) error {
 	var schema *int32
 	if schemaVersion != 0 {
 		schema = &schemaVersion
 	}
-	return wait(ctx, store, registry, changes, subscription, collectionID, vchannels, schema, dataVersion)
+	return wait(ctx, store, registry, changes, collectionID, vchannels, schema, dataVersion)
 }
 
 // WaitAtSchema waits for an exact read schema, including version zero.
 func WaitAtSchema(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, changes *readiness.Notifications, collectionID int64, vchannels []string, schemaVersion int32) error {
-	return wait(ctx, store, registry, changes, nil, collectionID, vchannels, &schemaVersion, qviews.DataVersion{})
+	return wait(ctx, store, registry, changes, collectionID, vchannels, &schemaVersion, qviews.DataVersion{})
 }
 
-func wait(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, changes *readiness.Notifications, subscription *readiness.Subscription, collectionID int64, vchannels []string, schemaVersion *int32, dataVersion qviews.DataVersion) error {
-	if subscription == nil {
-		// Subscribe before checking so state changes cannot be lost before blocking.
-		subscription = changes.Subscribe(collectionID)
-		defer subscription.Close()
-	}
+func wait(ctx context.Context, store *loadmgr.LoadConfigStore, registry *coordview.ShardViewRegistry, changes *readiness.Notifications, collectionID int64, vchannels []string, schemaVersion *int32, dataVersion qviews.DataVersion) error {
+	// Subscribe before checking so state changes cannot be lost before blocking.
+	subscription := changes.Subscribe(collectionID)
+	defer subscription.Close()
 	for {
 		if err := ctx.Err(); err != nil {
 			return context.Cause(ctx)

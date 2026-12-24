@@ -53,9 +53,6 @@ const (
 	// All Roles
 	LabelStandalone    = "STANDALONE"
 	LabelResourceGroup = "RESOURCE_GROUP"
-	// LabelQueryViewSyncEpoch marks a MixCoord session whose QueryView syncer
-	// sends strictly monotonic (coordEpoch, streamSeq) stream metadata.
-	LabelQueryViewSyncEpoch = "QV_SYNC_EPOCH"
 )
 
 // NewServerLabel creates a new server label with the given role and label.

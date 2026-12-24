@@ -78,18 +78,6 @@ func (m *ShardViewManager) validatePreparationLocked(view *viewpb.QueryViewOfSha
 		return merr.WrapErrServiceUnavailableMsg("shard %s schema %d precedes published schema %d; replan", m.shardID.String(), meta.GetSchemaVersion(), *m.publishedSchema)
 	}
 	if source == nil {
-		// Re-check authoritative LoadInfoVersion under m.mu so an in-flight
-		// Prepare that pinned an older LoadInfo before partial ReleasePartitions
-		// published a newer version cannot register after DropPartition passed
-		// its active-view check.
-		if m.loadInfoRefs != nil && meta.GetLoadInfoVersion() != 0 {
-			if currentVersion := m.loadInfoRefs.GetConfigVersion(meta.GetCollectionId()); currentVersion != meta.GetLoadInfoVersion() {
-				return merr.WrapErrServiceUnavailableMsg(
-					"shard %s load info version %d is stale (current %d); replan",
-					m.shardID.String(), meta.GetLoadInfoVersion(), currentVersion,
-				)
-			}
-		}
 		return nil
 	}
 	retained := m.views[*source]

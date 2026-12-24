@@ -549,7 +549,6 @@ func (s *mixCoordImpl) initSession() error {
 	if err := s.session.Init(typeutil.MixCoordRole, s.address, true); err != nil {
 		return err
 	}
-	s.session.SetServerLabel(sessionutil.LabelQueryViewSyncEpoch, "1")
 	s.session.SetEnableActiveStandBy(true)
 	// Mark session as MixCoord mode so individual coordinator Stop() calls won't cancel it.
 	// MixCoord owns the session lifecycle and stops it after all coordinators have stopped.

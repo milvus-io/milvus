@@ -22,17 +22,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
-func registerQueryViewSyncHandler(grpcServer *grpc.Server, queryViewHandler *qnview.QNQueryViewHandler, resolvers ...handler.CoordOwnerResolver) *handler.ViewSyncServer {
-	var resolver handler.CoordOwnerResolver
-	if len(resolvers) > 0 {
-		resolver = resolvers[0]
-	}
-	srv := handler.NewViewSyncServerWithCoordResolver(queryViewHandler, resolver)
+func registerQueryViewSyncHandler(grpcServer *grpc.Server, queryViewHandler *qnview.QNQueryViewHandler) {
 	viewpb.RegisterViewSyncServiceServer(grpcServer, &queryNodeViewSyncServer{
-		ViewSyncServer: srv,
+		ViewSyncServer: handler.NewViewSyncServer(queryViewHandler),
 		closing:        queryViewHandler.Closing(),
 	})
-	return srv
 }
 
 type queryNodeViewSyncServer struct {

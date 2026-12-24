@@ -41,7 +41,7 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 	// collection or acquiring the broadcast lock so a retriable ErrServiceNotReady
 	// is never returned after name/alias resolution.
 	resources := qvresource.Resource()
-	if resources == nil || resources.LoadConfigs == nil || resources.ShardViews == nil {
+	if resources == nil || resources.LoadConfigs == nil {
 		return merr.WrapErrServiceNotReadyMsg("QueryView resources are not initialized")
 	}
 
@@ -70,15 +70,6 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 
 	if cfg := resources.LoadConfigs.GetConfig(collMeta.CollectionID); cfg != nil && slices.Contains(cfg.PartitionIDs, partID) {
 		return merr.WrapErrParameterInvalidMsg("partition cannot be dropped, partition is loaded, please release it first")
-	}
-	// A partial ReleasePartitions updates LoadConfigs before older serving views
-	// finish handing off. Reject the drop while any QueryView can still serve or
-	// admit new query plans for this partition so dropped partition rows cannot
-	// remain visible to subsequent queries after DropPartition succeeds.
-	if resources.ShardViews.HasActiveViewForPartition(collMeta.CollectionID, partID, func(version uint64) bool {
-		return resources.LoadConfigs.VersionContainsPartition(collMeta.CollectionID, version, partID)
-	}) {
-		return merr.WrapErrCollectionDDLConflictMsg("partition cannot be dropped, partition release handoff is still in progress, please retry after release completes")
 	}
 
 	channels := make([]string, 0, collMeta.ShardsNum)

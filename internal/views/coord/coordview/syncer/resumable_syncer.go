@@ -9,7 +9,6 @@ import (
 	"github.com/cenkalti/backoff/v4"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -29,9 +28,6 @@ type resumableSyncer struct {
 	node            qviews.WorkNode
 	client          ViewSyncClient
 	pending         *pendingSyncQueryViews
-	coordEpoch      uint64
-	allocStreamSeq  func() (uint64, bool)
-	localStreamSeq  atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -44,38 +40,18 @@ func newResumableSyncer(
 	client ViewSyncClient,
 	feedbackHandler ViewFeedbackHandler,
 ) *resumableSyncer {
-	return newResumableSyncerWithEpoch(ctx, node, client, feedbackHandler, 0, nil)
-}
-
-func newResumableSyncerWithEpoch(
-	ctx context.Context,
-	node qviews.WorkNode,
-	client ViewSyncClient,
-	feedbackHandler ViewFeedbackHandler,
-	coordEpoch uint64,
-	allocStreamSeq func() (uint64, bool),
-) *resumableSyncer {
 	ctx, cancel := context.WithCancel(ctx)
 	rs := &resumableSyncer{
 		feedbackHandler: feedbackHandler,
 		node:            node,
 		client:          client,
 		pending:         newPendingSyncQueryViews(),
-		coordEpoch:      coordEpoch,
-		allocStreamSeq:  allocStreamSeq,
 		ctx:             ctx,
 		cancel:          cancel,
 	}
 	rs.wg.Add(1)
 	go rs.loop()
 	return rs
-}
-
-func (rs *resumableSyncer) nextStreamSeq() (uint64, bool) {
-	if rs.allocStreamSeq != nil {
-		return rs.allocStreamSeq()
-	}
-	return rs.localStreamSeq.Add(1), true
 }
 
 // Sync adds views to the pending queue and notifies the send loop.
@@ -115,13 +91,8 @@ func (rs *resumableSyncer) loop() {
 	bo.Reset()
 
 	for rs.ctx.Err() == nil {
-		seq, ok := rs.nextStreamSeq()
-		if !ok {
-			return
-		}
 		attemptCtx, attemptCancel := context.WithCancel(rs.ctx)
-		streamCtx := worknodehandler.EncodeQueryViewSyncStreamToOutgoingContext(attemptCtx, rs.coordEpoch, seq)
-		stream, err := rs.client.OpenSyncStream(streamCtx, rs.node)
+		stream, err := rs.client.OpenSyncStream(attemptCtx, rs.node)
 		if err != nil {
 			attemptCancel()
 			if rs.ctx.Err() != nil {

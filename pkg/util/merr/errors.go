@@ -98,10 +98,9 @@ var (
 
 	// ErrCollectionDDLConflict indicates a concurrent DDL changed the target
 	// collection or alias identity while acquiring the broadcast lock, or
-	// conflicts with an in-progress collection/partition state transition
-	// (such as a pending partition release handoff). Keep it non-retriable so
-	// RPC clients (e.g. grpcclient.ReCall) never replay a name-based DDL
-	// against a different collection.
+	// retry exhaustion occurred due to repeated concurrent DDL changes.
+	// Keep it non-retriable so RPC clients (e.g. grpcclient.ReCall) never
+	// replay a name-based DDL against a different collection.
 	ErrCollectionDDLConflict = newMilvusError("collection DDL conflict", 113, false)
 
 	// Partition related

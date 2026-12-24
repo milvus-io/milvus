@@ -49,8 +49,7 @@ type Server struct {
 	sqScheduler    *sqscheduler.SQScheduler
 
 	// pkindexManager is nil when the primary key index is off.
-	pkindexManager   *snpkindex.Manager
-	coordWatchCancel context.CancelFunc
+	pkindexManager *snpkindex.Manager
 }
 
 // Init initializes the streamingnode server.
@@ -85,9 +84,6 @@ func (s *Server) WaitForWALMigration(ctx context.Context) error {
 // Stop stops the streamingnode server.
 func (s *Server) Stop() {
 	mlog.Info(context.TODO(), "stopping streamingnode server...")
-	if s.coordWatchCancel != nil {
-		s.coordWatchCancel()
-	}
 	if s.sqScheduler != nil {
 		s.sqScheduler.Close()
 	}
@@ -129,17 +125,7 @@ func (s *Server) registerGRPCService(grpcServer *grpc.Server) {
 	streamingpb.RegisterStreamingNodeHandlerServiceServer(grpcServer, s.handlerService)
 	streamingpb.RegisterStreamingNodeManagerServiceServer(grpcServer, s.managerService)
 	streamingpb.RegisterStreamingNodeWALReplicaServiceServer(grpcServer, service.NewWALReplicaService(s.walManager, s.replicaControl))
-	var coordResolver func(context.Context) (uint64, bool, bool, error)
-	if s.session != nil {
-		coordResolver = s.session.LookupActiveCoordEpoch
-	}
-	viewSyncServer := snview.NewPChannelViewSyncServerWithCoordResolver(s.walManager, coordResolver)
-	if s.session != nil {
-		watchCtx, watchCancel := context.WithCancel(context.Background())
-		s.coordWatchCancel = watchCancel
-		go s.session.WatchActiveCoordEpoch(watchCtx, viewSyncServer.AdvanceObservedCoord)
-	}
-	viewpb.RegisterViewSyncServiceServer(grpcServer, viewSyncServer)
+	viewpb.RegisterViewSyncServiceServer(grpcServer, snview.NewPChannelViewSyncServer(s.walManager))
 	s.sqScheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.StreamingNodeSQScheduler)
 	viewpb.RegisterViewQueryServiceServer(grpcServer, viewquery.NewFramework(snview.NewPChannelSegmentProvider(s.walManager), optimizer.NewNoopLocalOptimizer(), s.sqScheduler))
 	viewpb.RegisterQueryPlanServiceServer(grpcServer, queryplan.NewServer(s.walManager))
