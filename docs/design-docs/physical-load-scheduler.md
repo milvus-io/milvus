@@ -412,7 +412,9 @@ M but exceeds W. This check does not increment the refusal counter.
 
 A failed snapshot, unavailable capacity or sample taking over 250 ms resets
 the consecutive sample counts. A gap over 375 ms also discards the interval.
-If a container capacity lookup fails, the controller keeps the previous M.
+The first admission starts with the static capacity estimate. If a later
+container lookup fails, the controller keeps M across switches between
+`observe` and `enforce`.
 After more than two seconds without a valid sample, the next limit check
 falls back to that M. Changing modes or confirming a larger M resets W to M.
 Lowering M clamps W. Static admission in `observe` and `disabled` retains

@@ -313,6 +313,15 @@ func TestInflightFallbackMemoryCannotConfirmGrowth(t *testing.T) {
 	p.window.sampledAt = time.Now().Add(-inflightStaleAfter - time.Second)
 	require.EqualValues(t, 128<<20, p.currentLimit(host, 1), "fall back to the last confirmed ceiling")
 	require.EqualValues(t, 128<<20, p.currentLimit(host, 1), "a second failed lookup still cannot raise the ceiling")
+
+	require.NoError(t, cfg.Save(key, "observe"))
+	require.Equal(t, host, p.currentLimit(host, 1), "observation preserves static admission")
+	p.sampleInflight("observe", 1, p.window.ceiling)
+	gauge := metrics.QueryNodeLoadInflightBytes.WithLabelValues(paramtable.GetStringNodeID(), "limit")
+	require.Equal(t, float64(host), testutil.ToFloat64(gauge))
+	require.EqualValues(t, 128<<20, p.window.ceiling)
+	require.NoError(t, cfg.Save(key, "enforce"))
+	require.EqualValues(t, 128<<20, p.currentLimit(host, 1), "switching modes cannot confirm an expansion")
 	t.Setenv("MEM_LIMIT", "256Mi")
 	require.EqualValues(t, 256<<20, p.currentLimit(hardware.GetMemoryCount(), 1))
 }

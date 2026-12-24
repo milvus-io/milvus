@@ -41,7 +41,7 @@ func (p *segmentLoadPacer) currentLimit(totalMemory uint64, ratio float64) uint6
 	ceiling := static
 	// Prechecks and drains read capacity before locking. Confirm an expansion
 	// before letting an older reading erase a more recent reduction.
-	if mode == w.mode && ceiling > w.ceiling {
+	if mode != "disabled" && w.ceiling != 0 && ceiling > w.ceiling {
 		if current, ok := hardware.GetMemoryCountWithStatus(); ok && ratio == inflightRatio() {
 			ceiling = inflightLimit(current, ratio)
 		} else {
@@ -116,9 +116,10 @@ func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCe
 	}
 	previous := w.retryLimit()
 	// A fallback to host memory cannot establish a larger container limit.
-	ceiling := w.ceiling
-	if confirmed {
-		ceiling = inflightLimit(capacity, ratio)
+	limit := inflightLimit(capacity, ratio)
+	ceiling := limit
+	if !confirmed {
+		ceiling = w.ceiling
 	}
 	w.refresh(now, mode, ceiling)
 	before := w.target
@@ -131,7 +132,7 @@ func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCe
 	} else {
 		w.history = inflightHistory{}
 	}
-	used, target, limit := p.inflight.usedBytes(), w.target, w.ceiling
+	used, target := p.inflight.usedBytes(), w.target
 	gpuFree := p.inflight.gpuLoads == 0
 	if capacity == 0 {
 		target, limit = 0, 0
