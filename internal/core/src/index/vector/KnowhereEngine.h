@@ -139,6 +139,22 @@ class KnowhereEngine {
         return use_knowhere_build_pool_;
     }
 
+    bool
+    IsMRLEnabled() const {
+        return mrl_enabled_;
+    }
+
+    bool
+    IsMRLRefineEnabled() const {
+        return mrl_refine_enabled_;
+    }
+
+    void
+    SetMRLState(bool enabled, bool refine_enabled) {
+        mrl_enabled_ = enabled;
+        mrl_refine_enabled_ = enabled && refine_enabled;
+    }
+
     // Embedding-list offsets are shared with readers through an immutable
     // generation. They also mark an index of only empty lists that an older
     // build persisted for an element-level metric, so they do not require
@@ -173,6 +189,8 @@ class KnowhereEngine {
     DataType physical_type_{DataType::NONE};
     bool embedding_list_{false};
     bool use_knowhere_build_pool_{true};
+    bool mrl_enabled_{false};
+    bool mrl_refine_enabled_{false};
     // One immutable generation shared by artifacts/readers that copy this
     // engine handle. A setter publishes a fresh vector and cannot mutate a
     // generation already observed by a reader.

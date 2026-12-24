@@ -396,7 +396,8 @@ bool
 VectorIndexReader::RefineEnabled() const {
     const auto& engine_pin = GetEngine();
     const auto& engine = *engine_pin;
-    return !IsEmptyEngine(engine) && engine.native_index.IsIndexRefineEnabled();
+    return !IsEmptyEngine(engine) && !engine.IsMRLEnabled() &&
+           engine.native_index.IsIndexRefineEnabled();
 }
 
 bool
