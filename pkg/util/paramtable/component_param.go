@@ -3660,6 +3660,7 @@ type queryCoordConfig struct {
 	IndexCheckInterval         ParamItem `refreshable:"true"`
 	ChannelTaskTimeout         ParamItem `refreshable:"true"`
 	ChannelTaskRetryTimeout    ParamItem `refreshable:"true"`
+	DefaultLoadPriority        ParamItem `refreshable:"true"`
 	SegmentTaskTimeout         ParamItem `refreshable:"true"`
 	SegmentTaskRetryTimeout    ParamItem `refreshable:"true"`
 	DistPullInterval           ParamItem `refreshable:"false"`
@@ -4041,6 +4042,15 @@ Load, ensure queryCoord.loadTimeoutSeconds covers base + retry if needed.`,
 		Export: true,
 	}
 	p.ChannelTaskRetryTimeout.Init(base.mgr)
+
+	p.DefaultLoadPriority = ParamItem{
+		Key:          "queryCoord.defaultLoadPriority",
+		Version:      "3.0.9",
+		DefaultValue: "HIGH",
+		Doc:          "Default priority for LoadCollection requests that omit priority. Options are HIGH (default) and LOW.",
+		Export:       true,
+	}
+	p.DefaultLoadPriority.Init(base.mgr)
 
 	p.SegmentTaskTimeout = ParamItem{
 		Key:          "queryCoord.segmentTaskTimeout",

@@ -3394,6 +3394,43 @@ func Test_truncateCollectionTask_PostExecute(t *testing.T) {
 	assert.NoError(t, tct.PostExecute(context.Background()))
 }
 
+func TestLoadCollectionDefaultPriority(t *testing.T) {
+	params := paramtable.Get()
+	key := params.QueryCoordCfg.DefaultLoadPriority.Key
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+
+	req := &milvuspb.LoadCollectionRequest{}
+	task := &LoadCollectionTask{LoadCollectionRequest: req}
+	check := func(value string, want commonpb.LoadPriority) {
+		t.Helper()
+		req.LoadParams = map[string]string{LoadPriorityName: value}
+		got, err := task.resolveLoadPriority()
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	got, err := task.resolveLoadPriority()
+	require.NoError(t, err)
+	assert.Equal(t, commonpb.LoadPriority_HIGH, got)
+	check("low", commonpb.LoadPriority_LOW)
+	check("LOW", commonpb.LoadPriority_LOW)
+	check(" Low ", commonpb.LoadPriority_LOW)
+
+	require.NoError(t, params.Save(key, "LOW"))
+	check("", commonpb.LoadPriority_LOW)
+	check("  ", commonpb.LoadPriority_LOW)
+	check("high", commonpb.LoadPriority_HIGH)
+	check(" HiGh ", commonpb.LoadPriority_HIGH)
+
+	req.LoadParams = map[string]string{LoadPriorityName: "loow"}
+	require.ErrorIs(t, task.Execute(context.Background()), merr.ErrParameterInvalid)
+
+	req.LoadParams = nil
+	req.Refresh = true
+	got, err = task.resolveLoadPriority()
+	require.NoError(t, err)
+	assert.Equal(t, commonpb.LoadPriority_LOW, got)
+}
+
 func Test_loadCollectionTask_Execute(t *testing.T) {
 	rc := NewMixCoordMock()
 
