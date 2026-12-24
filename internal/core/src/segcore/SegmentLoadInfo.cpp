@@ -50,10 +50,8 @@
 namespace milvus::segcore {
 
 LoadDiffInputState
-LoadDiffInputState::Capture(const PublishedSegmentState* snapshot,
-                            bool is_sorted_by_pk) {
+LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
     LoadDiffInputState input;
-    input.is_sorted_by_pk = is_sorted_by_pk;
     if (snapshot == nullptr) {
         return input;
     }
@@ -731,7 +729,7 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
         const auto pk = fields->get_primary_field_id();
         for (auto& field : arrow_fields) {
             const FieldId id(std::stoll(field->name()));
-            if (id.get() < START_USER_FIELDID ||
+            if (id.get() < START_USER_FIELDID || pk == id ||
                 !new_info.HasFieldInSchema(id) ||
                 !StorageColumn::Supports((*fields)[id])) {
                 continue;
@@ -744,12 +742,11 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             const bool mmap_enabled =
                 has_mmap ? use_mmap : mmap.GetScalarFieldEnableMmap();
             field = field->WithMergedMetadata(arrow::key_value_metadata(
-                {"preload", "warmup", "mmap", "allow_lazy", "has_index"},
+                {"preload", "warmup", "mmap", "has_index"},
                 {eager ? "true" : "false",
                  WarmupPolicyToString(getCacheWarmupPolicy(
                      has_warmup ? warmup : "", false, false, eager)),
                  mmap_enabled ? "true" : "false",
-                 pk == id ? "false" : "true",
                  new_info.HasPersistedIndex(id) ? "true" : "false"}));
         }
         using milvus_storage::api::Manifest;
@@ -841,10 +838,9 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
         compare_formats
             ? ResolveVortexColumnGroupLocalFormats(cur_column_group, old_fields)
             : std::vector<VortexColumnGroupLocalFormat>{};
-    auto formats =
-        (check_policy || use_loader)
-            ? ResolveVortexColumnGroupLocalFormats(new_column_group, fields)
-            : std::vector<VortexColumnGroupLocalFormat>{};
+    auto formats = check_policy ? ResolveVortexColumnGroupLocalFormats(
+                                      new_column_group, fields)
+                                : std::vector<VortexColumnGroupLocalFormat>{};
     // Each old group may split; compare its files once per new group.
     std::vector<std::pair<int, bool>> file_comparisons(
         different_groups ? cur_column_group->size() : 0, {-1, false});
@@ -940,11 +936,8 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
                 }
                 continue;
             }
-            // Sorted PK lookup uses physical chunk boundaries for binary search.
             if (use_loader && field_id >= START_USER_FIELDID &&
-                !(existing.is_sorted_by_pk &&
-                  fields->get_primary_field_id() == fid) &&
-                formats[i] != VortexColumnGroupLocalFormat::Vortex) {
+                fields->get_primary_field_id() != fid) {
                 const auto& meta = (*fields)[fid];
                 // Derived index builders retain physical resources. Leave
                 // their accounting and setup on the existing path for now.
@@ -1584,10 +1577,7 @@ SegmentLoadInfo::ComputeDiff(
     const SealedFieldLayoutPtr& fields,
     const std::shared_ptr<const PublishedSegmentState>& existing_snapshot) {
     return ComputeDiffFromState(
-        new_info,
-        fields,
-        LoadDiffInputState::Capture(existing_snapshot.get(),
-                                    new_info.IsSorted()));
+        new_info, fields, LoadDiffInputState::Capture(existing_snapshot.get()));
 }
 
 LoadDiff
@@ -1728,8 +1718,7 @@ SegmentLoadInfo::GetLoadDiff(
     const SealedFieldLayoutPtr& fields,
     const std::shared_ptr<const PublishedSegmentState>& existing_snapshot) {
     return GetLoadDiffFromState(
-        fields,
-        LoadDiffInputState::Capture(existing_snapshot.get(), IsSorted()));
+        fields, LoadDiffInputState::Capture(existing_snapshot.get()));
 }
 
 LoadDiff

@@ -4637,8 +4637,8 @@ TEST_F(SegmentLoadInfoTest,
     SegmentLoadInfo current(before, fields);
     current.SetColumnGroupsForTesting(groups);
     const auto initial = current.GetLoadDiff(fields);
-    EXPECT_EQ(initial.needed_columns,
-              (std::vector<std::string>{"100", "101", "102"}));
+    EXPECT_EQ(initial.needed_columns, (std::vector<std::string>{"101", "102"}));
+    EXPECT_TRUE(ColumnGroupFieldPresent(initial.column_groups_to_load, 100));
 
     // A new revision and reordered groups alone do not require any data.
     auto next = MakeColumnGroups(
@@ -4693,6 +4693,24 @@ TEST_F(SegmentLoadInfoTest,
     ASSERT_TRUE(indexed.FieldIndexHasRawData(FieldId(101)));
     diff = indexed.ComputeDiff(current, fields);
     EXPECT_EQ(diff.needed_columns, std::vector<std::string>{"101"});
+
+    auto vortex_schema = MakeSchemaWithFieldIds({100});
+    vortex_schema->AddField(FieldMeta(FieldName("value"),
+                                      FieldId(101),
+                                      DataType::INT64,
+                                      false,
+                                      std::nullopt,
+                                      "",
+                                      LOCAL_FORMAT_VORTEX));
+    auto vortex_groups = MakeColumnGroups({{{101}, {"value.vortex"}}});
+    vortex_groups->front()->format = "vortex";
+    vortex_groups->front()->files.front().end_index = 1000;
+    const auto vortex_fields = LoadFieldsFor(vortex_schema);
+    SegmentLoadInfo vortex(after, vortex_fields);
+    vortex.SetColumnGroupsForTesting(vortex_groups);
+    const auto vortex_diff = vortex.GetLoadDiff(vortex_fields);
+    EXPECT_EQ(vortex_diff.needed_columns, std::vector<std::string>{"101"});
+    EXPECT_FALSE(vortex_diff.HasColumnGroupActions());
 }
 
 TEST(SealedFieldLayoutTest, VortexIndexCoverageChangesGroupWarmup) {

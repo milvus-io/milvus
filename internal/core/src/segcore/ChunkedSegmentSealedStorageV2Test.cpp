@@ -922,12 +922,11 @@ TEST_P(TestLazyManifest, ColumnLoaderLoadSearchAndReopen) {
     ASSERT_NE(old, nullptr);
     EXPECT_THROW(initial->runtime->GetChunkColumn(value), SegcoreError);
     ASSERT_NE(initial->runtime->GetChunkColumn(vec), nullptr);
-    for (const auto id : {text, fields.at("pk")}) {
-        auto column = std::dynamic_pointer_cast<StorageColumn>(
-            initial->runtime->fields.at(id));
-        ASSERT_NE(column, nullptr);
-        EXPECT_EQ(column->Loaded().reader, old->Loaded().reader);
-    }
+    ASSERT_NE(initial->runtime->GetChunkColumn(fields.at("pk")), nullptr);
+    auto text_column = std::dynamic_pointer_cast<StorageColumn>(
+        initial->runtime->fields.at(text));
+    ASSERT_NE(text_column, nullptr);
+    EXPECT_EQ(text_column->Loaded().reader, old->Loaded().reader);
     const int64_t offsets[] = {40, 2, 40};
     query::Plan output(schema_);
     output.target_entries_ = {value};
@@ -1073,8 +1072,7 @@ TEST_P(TestLazyManifest, ColumnLoaderLoadSearchAndReopen) {
     EXPECT_EQ(current->Take(&ctx, options)->Get<int64_t>(0).value, 8);
     EXPECT_FALSE(current->CellsLoaded(offsets, 3));
 
-    // The segment's sort mode controls the physical PK path, even when
-    // the incoming load info does not carry that flag.
+    // Both sorted and unsorted primary keys use the original column-group path.
     auto sorted = CreateSegmentByLoadInfo(info, true);
     const auto sorted_state = dynamic_cast<ChunkedSegmentSealedImpl&>(*sorted)
                                   .TestGetPublishedStateSnapshot();

@@ -104,7 +104,6 @@ struct ManifestFieldMetadata {
 // the runtime resources while a prepared plan waits for admission.
 struct LoadDiffInputState {
     SealedFieldLayoutPtr fields;
-    bool is_sorted_by_pk{false};
     std::unordered_set<FieldId> raw_ready_fields;
     // Presence means a persisted index is ready, even without raw values.
     std::unordered_map<FieldId, bool> ready_index_raw_data;
@@ -128,8 +127,7 @@ struct LoadDiffInputState {
     std::vector<IndexKey> text_indexes;
 
     static LoadDiffInputState
-    Capture(const PublishedSegmentState* snapshot,
-            bool is_sorted_by_pk = false);
+    Capture(const PublishedSegmentState* snapshot);
 };
 
 // Each parent shares one offset table across all its children.

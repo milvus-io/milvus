@@ -34,23 +34,19 @@ Token(const OpContext* ctx) {
     return ctx ? ctx->cancellation_token : folly::CancellationToken{};
 }
 
-static void
-CheckStatus(const arrow::Status& status) {
-    if (status.IsCancelled()) {
-        ThrowInfo(ErrorCode::FollyCancel, "{}", status.ToString());
-    }
-    if (!status.ok()) {
-        throw milvus_storage::ToSegcoreError(status);
-    }
-}
-
 // The synchronous column API drives deferred continuations on its caller.
 // No conversion or wait runs on the storage I/O callback thread.
 template <typename T>
 static T
 Read(folly::SemiFuture<arrow::Result<T>> future) {
     auto result = cachinglayer::SemiInlineGet(std::move(future));
-    CheckStatus(result.status());
+    if (!result.ok()) {
+        const auto& status = result.status();
+        if (status.IsCancelled()) {
+            ThrowInfo(ErrorCode::FollyCancel, "{}", status.ToString());
+        }
+        throw milvus_storage::ToSegcoreError(status);
+    }
     return std::move(result).ValueOrDie();
 }
 
@@ -295,12 +291,6 @@ class StorageColumn::Cursor final : public ScanCursor {
                 all_.push_back(ReadChunk(
                     column_.loaded_, column_.field_, bounds, ctx_, i));
             }
-        } else if (options.prefetch && position_ < column_.loaded_.num_rows) {
-            CheckStatus(cachinglayer::SemiInlineGet(
-                column_.loaded_.accessor->prefetch_async(
-                    position_,
-                    column_.loaded_.num_rows - position_,
-                    Token(ctx_))));
         }
     }
 
