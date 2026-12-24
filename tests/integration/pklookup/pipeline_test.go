@@ -227,6 +227,9 @@ func (t pipelineTable) indexesReady(seg *datapb.SegmentInfo) bool {
 }
 
 func (s *dispatchSuite) checkStats(ctx context.Context, t pipelineTable, seg *datapb.SegmentInfo, hit pklookupfixture.StatsReceipt, released bool) {
+	if hit.Kind != "" {
+		s.Require().NoError(hit.CheckCatalog(seg, released))
+	}
 	cfg := compaction.CreateStorageConfig()
 	cfg.RootPath = s.Cluster.RootPath()
 	stats, err := packed.GetManifestStats(seg.GetManifestPath(), cfg)
@@ -242,14 +245,10 @@ func (s *dispatchSuite) checkStats(ctx context.Context, t pipelineTable, seg *da
 		entry, ok := stats[key]
 		if hit.Field == item.field && !released {
 			s.Require().False(ok)
-			s.Require().Zero(item.build)
 			continue
 		}
 		s.Require().True(ok, key)
 		s.Require().Positive(item.build)
-		if hit.Field == item.field {
-			s.Require().Equal(hit.Build, item.build)
-		}
 		var size int64
 		for _, file := range entry.Paths {
 			size += s.objectSize(ctx, file)

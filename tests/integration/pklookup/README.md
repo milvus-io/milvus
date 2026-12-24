@@ -217,6 +217,8 @@ same-segment comparison.
   JSON log size includes uncompressed Arrow array sizes for shredded columns,
   so compare it between catalog and manifest independently. The catalog
   stores text basenames and JSON paths relative to the field directory.
+  Held fields must have no catalog entry or manifest key. For asynchronous
+  jobs the worker and catalog must match the dispatched task ID and version.
   Inline text builds may use version zero. Verify the PK reader and text or
   JSON predicates as well.
 - `TestMixPublication` exercises explicit compaction with ordinary, staged
@@ -256,7 +258,8 @@ This also covers post-flush scheduling, the growing offset map, the sealed
 offset map built by `SystemIndexTranslator`, the V3 manifest writer, segment
 index summary, manifest storage API and packed index bindings. The QueryView
 physical segment loader and DataCoord's sort and stats readiness helpers
-also select this tier.
+also select this tier, as do the DataNode field index builder, packed stats
+entry builders and SegmentInfo persistence model.
 The selector checks both sides of a rename, including moves out of these paths.
 An unavailable base also selects `related`. Other changes select `basic`.
 

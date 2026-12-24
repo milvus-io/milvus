@@ -119,8 +119,8 @@ func TestStatsIsolation(t *testing.T) {
 	task := &indexpb.StatsTask{CollectionID: target.CollectionID, SegmentID: target.SegmentID, TaskID: 77, Version: 1, NodeID: 8, SubJobType: indexpb.StatsSubJob_JsonKeyIndexJob}
 	result := &workerpb.StatsResult{
 		TaskID: 77, State: indexpb.JobState_JobStateFinished,
-		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {BuildID: 333}},
-		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{100: {BuildID: 444}},
+		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {FieldID: 100, BuildID: 77, Version: 1}},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{100: {FieldID: 100, BuildID: 77, Version: 1}},
 	}
 	require.False(t, HoldStats(path, task, result))
 	task.SubJobType = indexpb.StatsSubJob_TextIndexJob
@@ -131,13 +131,54 @@ func TestStatsIsolation(t *testing.T) {
 	require.True(t, HoldStats(path, task, result))
 	got, ok := target.StatsHit()
 	require.True(t, ok)
-	require.EqualValues(t, 333, got.Build)
+	require.EqualValues(t, task.GetTaskID(), got.Build)
 	task.Version++
 	require.False(t, HoldStats(path, task, result))
 	task.Version--
 	require.NoError(t, target.Release())
 	require.False(t, DeferText(path, target.CollectionID))
 	require.False(t, HoldStats(path, task, result))
+}
+
+func TestStatsAttempt(t *testing.T) {
+	for _, kind := range []indexpb.StatsSubJob{indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_JsonKeyIndexJob} {
+		t.Run(kind.String(), func(t *testing.T) {
+			target, path, _ := setup(t)
+			target.Fault = kind.String()
+			require.NoError(t, target.Arm(path))
+			task := &indexpb.StatsTask{CollectionID: target.CollectionID, SegmentID: target.SegmentID, TaskID: 77, Version: 2, NodeID: 8, SubJobType: kind}
+			result := &workerpb.StatsResult{TaskID: 77, State: indexpb.JobState_JobStateFinished}
+			seg := &datapb.SegmentInfo{CollectionID: target.CollectionID, ID: target.SegmentID}
+			field := target.FieldID
+			set := func(build, version int64) {
+				if kind == indexpb.StatsSubJob_TextIndexJob {
+					seg.TextStatsLogs = map[int64]*datapb.TextIndexStats{field: {FieldID: field, BuildID: build, Version: version}}
+					result.TextStatsLogs = seg.TextStatsLogs
+				} else {
+					seg.JsonKeyStats = map[int64]*datapb.JsonKeyStats{field: {FieldID: field, BuildID: build, Version: version}}
+					result.JsonKeyStatsLogs = seg.JsonKeyStats
+				}
+			}
+			set(77, 1)
+			require.False(t, HoldStats(path, task, result))
+			set(88, 2)
+			require.False(t, HoldStats(path, task, result))
+			set(77, 2)
+			require.True(t, HoldStats(path, task, result))
+			hit, ok := target.StatsHit()
+			require.True(t, ok)
+			require.NoError(t, hit.CheckCatalog(seg, true))
+			set(77, 1)
+			require.Error(t, hit.CheckCatalog(seg, true))
+			set(88, 2)
+			require.Error(t, hit.CheckCatalog(seg, true))
+			set(0, 0)
+			require.Error(t, hit.CheckCatalog(seg, false))
+			seg.TextStatsLogs, seg.JsonKeyStats = nil, nil
+			require.NoError(t, hit.CheckCatalog(seg, false))
+			require.Error(t, hit.CheckCatalog(seg, true))
+		})
+	}
 }
 
 func TestPinRequiresExactRead(t *testing.T) {
