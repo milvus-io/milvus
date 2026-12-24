@@ -23,6 +23,7 @@
 #include <arrow/result.h>
 #include <arrow/status.h>
 #include <arrow/type.h>
+#include <arrow/util/base64.h>
 #include <arrow/util/key_value_metadata.h>
 #include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
@@ -43,6 +44,10 @@
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/reader.h"
 #include "parquet/exception.h"
+#include "mmap/ColumnGetter.h"
+#include "mmap/StorageColumn.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/SegmentGrowingImpl.h"
 #include "segcore/column_groups_c.h"
 #include "segcore/packed_reader_c.h"
 #include "segcore/packed_writer_c.h"
@@ -50,7 +55,9 @@
 #include "storage/PluginLoader.h"
 #include "storage/loon_ffi/ffi_reader_c.h"
 #include "test_utils/Constants.h"
+#include "test_utils/ManifestTestUtil.h"
 #include "test_utils/PlannerCipherPlugin.h"
+#include "test_utils/TmpPath.h"
 
 TEST(CPackedTest, PackedWriterAndReader) {
     std::vector<int64_t> test_data(5);
@@ -361,6 +368,88 @@ class CPackedImportTest : public ::testing::Test {
 };
 
 }  // namespace
+
+TEST_F(CPackedImportTest, ColumnLoaderReadsPlainAndEncryptedManifests) {
+    auto& config = milvus::segcore::SegcoreConfig::default_config();
+    const bool enabled = config.get_use_column_loader();
+    auto restore =
+        folly::makeGuard([&] { config.set_use_column_loader(enabled); });
+    config.set_use_column_loader(true);
+
+    auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
+    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
+    auto dek = std::make_shared<ParquetFileKey>();
+    EXPECT_CALL(*cipher, GetDecryptor(17, 23, "column-edek"))
+        .Times(testing::AtLeast(1))
+        .WillRepeatedly(testing::Return(dek));
+
+    for (const bool encrypted : {false, true}) {
+        SCOPED_TRACE(encrypted);
+        auto fields = std::make_shared<milvus::Schema>();
+        fields->AddField(milvus::FieldName("RowID"),
+                         RowFieldID,
+                         milvus::DataType::INT64,
+                         false,
+                         std::nullopt);
+        fields->AddField(milvus::FieldName("Timestamp"),
+                         TimestampFieldID,
+                         milvus::DataType::INT64,
+                         false,
+                         std::nullopt);
+        const auto pk = fields->AddDebugField("pk", milvus::DataType::INT64);
+        const auto value =
+            fields->AddDebugField("value", milvus::DataType::INT64);
+        fields->set_primary_field_id(pk);
+        fields->set_has_encryption_zone(encrypted);
+        // Only the writer gets the test key. Both readers must obtain it via the plugin.
+        milvus_storage::api::Properties props;
+        if (encrypted) {
+            props[PROPERTY_WRITER_ENC_ENABLE] = true;
+            props[PROPERTY_WRITER_ENC_KEY] =
+                arrow::util::base64_encode(dek->GetKey());
+            props[PROPERTY_WRITER_ENC_META] =
+                milvus::storage::EncodeKeyMetadata(17, 23, "column-edek");
+            props[PROPERTY_WRITER_ENC_ALGORITHM] =
+                std::string(ENCRYPTION_ALGORITHM_AES_GCM_V1);
+        }
+        milvus::test::TmpPath path;
+        milvus::test::V3SegmentTestData data(fields,
+                                             1,
+                                             4,
+                                             1,
+                                             TestLocalPath,
+                                             path.get().string(),
+                                             "",
+                                             false,
+                                             std::move(props));
+        milvus::proto::segcore::SegmentLoadInfo info;
+        info.set_collectionid(23);
+        info.set_partitionid(2);
+        info.set_segmentid(1234 + encrypted);
+        info.set_storageversion(STORAGE_V3);
+        info.set_num_of_rows(data.TotalRows());
+        info.set_manifest_path(data.ManifestPathJson());
+        info.set_insert_channel("by-dev-rootcoord-dml_0_1v0");
+        milvus::tracer::TraceContext trace;
+        milvus::OpContext ctx;
+        auto sealed = milvus::segcore::CreateSealedSegment(
+            fields, nullptr, info.segmentid());
+        sealed->SetLoadInfo(info);
+        sealed->Load(trace, &ctx);
+        auto column = std::dynamic_pointer_cast<milvus::StorageColumn>(
+            sealed->GetColumn(value));
+        ASSERT_NE(column, nullptr);
+        EXPECT_EQ(milvus::ColumnGetter<int64_t>(nullptr, *column).Get(2), 2);
+
+        auto growing = milvus::segcore::CreateGrowingSegment(
+            fields, milvus::empty_index_meta, info.segmentid());
+        growing->SetLoadInfo(info);
+        growing->Load(trace, &ctx);
+        const auto recovered = growing->GetColumn(value);
+        ASSERT_NE(recovered, nullptr);
+        EXPECT_EQ(milvus::ColumnGetter<int64_t>(nullptr, *recovered).Get(2), 2);
+    }
+}
 
 TEST_F(CPackedImportTest, ImportWriterAndReadersUseTaskKeysets) {
     auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
