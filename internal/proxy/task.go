@@ -2355,18 +2355,29 @@ func (t *loadCollectionTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (t *loadCollectionTask) GetLoadPriority() commonpb.LoadPriority {
-	priority := t.LoadParams[LoadPriorityName]
-	if priority == "" {
-		priority = strings.ToLower(strings.TrimSpace(paramtable.Get().QueryCoordCfg.DefaultLoadPriority.GetValue()))
+func (t *loadCollectionTask) resolveLoadPriority() (commonpb.LoadPriority, error) {
+	raw := t.LoadParams[LoadPriorityName]
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		if strings.EqualFold(strings.TrimSpace(paramtable.Get().QueryCoordCfg.DefaultLoadPriority.GetValue()), "low") {
+			return commonpb.LoadPriority_LOW, nil
+		}
+		return commonpb.LoadPriority_HIGH, nil
+	case "low":
+		return commonpb.LoadPriority_LOW, nil
+	case "high":
+		return commonpb.LoadPriority_HIGH, nil
+	default:
+		return commonpb.LoadPriority_HIGH, merr.WrapErrParameterInvalidMsg("invalid load priority %q, expected high or low", raw)
 	}
-	if priority == "low" {
-		return commonpb.LoadPriority_LOW
-	}
-	return commonpb.LoadPriority_HIGH
 }
 
 func (t *loadCollectionTask) Execute(ctx context.Context) (err error) {
+	priority, err := t.resolveLoadPriority()
+	if err != nil {
+		return err
+	}
+
 	collID, err := globalMetaCache.GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
 
 	log := log.Ctx(ctx).With(
@@ -2439,7 +2450,7 @@ func (t *loadCollectionTask) Execute(ctx context.Context) (err error) {
 		Refresh:        t.Refresh,
 		ResourceGroups: t.ResourceGroups,
 		LoadFields:     loadFields,
-		Priority:       t.GetLoadPriority(),
+		Priority:       priority,
 	}
 	log.Info("send LoadCollectionRequest to query coordinator",
 		zap.Any("schema", request.Schema),

@@ -232,11 +232,12 @@ func (m *ReplicaManager) SpawnWithReplicaConfig(ctx context.Context, params Spaw
 			replicas = append(replicas, mutableReplica.IntoReplica())
 			continue
 		}
-		replica := NewReplicaWithPriority(&querypb.Replica{
+		replica := newReplica(&querypb.Replica{
 			ID:            config.GetReplicaId(),
 			CollectionID:  params.CollectionID,
 			ResourceGroup: config.ResourceGroupName,
-		}, config.GetPriority())
+			LoadPriority:  config.GetPriority(),
+		})
 		if enableChannelExclusiveMode {
 			mutableReplica := replica.CopyForWrite()
 			mutableReplica.TryEnableChannelExclusiveMode(params.Channels...)
@@ -334,11 +335,12 @@ func (m *ReplicaManager) Spawn(ctx context.Context, collection int64, replicaNum
 				return nil, err
 			}
 
-			replica := NewReplicaWithPriority(&querypb.Replica{
+			replica := newReplica(&querypb.Replica{
 				ID:            id,
 				CollectionID:  collection,
 				ResourceGroup: rgName,
-			}, loadPriority)
+				LoadPriority:  loadPriority,
+			})
 			mutableReplica := replica.CopyForWrite()
 			if cfg.waitRGReady {
 				mutableReplica.SetWaitRGReadyAt(time.Now())
