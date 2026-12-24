@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -49,6 +50,11 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			dt.writeRoute, rows,
 		)
 		if err != nil {
+			if committedAny && triggersAutomaticClientReplay(err) {
+				mlog.Warn(ctx, "delete repack failed after earlier shards committed",
+					mlog.FieldCollectionID(dt.collectionID), mlog.Err(err))
+				return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "delete repack failed after earlier shards committed")
+			}
 			return err
 		}
 
@@ -111,7 +117,10 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			refused, appendErr := splitRejections(waveMsgs, resp)
 			if appendErr != nil {
 				mlog.Warn(ctx, "append messages to wal failed", mlog.Int("wave", waveIdx), mlog.Err(appendErr))
-				if (waveIdx > 0 || committedAny) && merr.IsRetryableErr(appendErr) {
+				if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
+					appendErr = merr.ErrCollectionSchemaMismatch
+				}
+				if (waveIdx > 0 || committedAny) && triggersAutomaticClientReplay(appendErr) {
 					// Earlier waves are already persisted; project retryable errors to
 					// non-retriable ErrServiceWriteOutcomeUnknown so SDK interceptors do
 					// not silently replay the entire Delete request.
@@ -155,6 +164,11 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		}
 		info, err := routeRetry.refresh(ctx, dt.GetMetaCache(), dt.collectionID)
 		if err != nil {
+			if committedAny && triggersAutomaticClientReplay(err) {
+				mlog.Warn(ctx, "delete split route refresh failed after earlier shards committed",
+					mlog.FieldCollectionID(dt.collectionID), mlog.Err(err))
+				return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "delete split route refresh failed after earlier shards committed")
+			}
 			return err
 		}
 		dt.writeRoute = info.WriteRoute
