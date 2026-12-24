@@ -248,6 +248,10 @@ const (
 	// would deny paths Milvus never writes.
 	LocalCacheRootPath = "cache"
 
+	// IdempotencySpillRootPath holds StreamingNode's local Pebble databases
+	// under localStorage.path, outside the QueryNode cache cleanup tree.
+	IdempotencySpillRootPath = "idempotency_spill"
+
 	// ExploreTempRootPath storage path const for Explore planning manifests.
 	// Layout: {localStorage.path}/__explore_temp__/coord_{jobID}/attempt_{n}/...
 	// Under a remote root these manifests live at the bucket root, outside
@@ -338,6 +342,7 @@ var InternalStorageRootSegments = []string{
 // Milvus never writes.
 var LocalOnlyStorageRootSegments = []string{
 	LocalCacheRootPath,
+	IdempotencySpillRootPath,
 	ExploreTempRootPath,
 }
 

@@ -32,8 +32,8 @@ func TestLoadRetentionConfig(t *testing.T) {
 	require.Equal(t, "streaming.idempotency.maxSizePerPChannel", params.StreamingCfg.IdempotencyMaxSizePerPChannel.Key)
 	require.Equal(t, "streaming.idempotency.bestEffortMinCountPerVChannel", params.StreamingCfg.IdempotencyBestEffortMinCountPerVChannel.Key)
 	config := LoadRetentionConfig()
-	require.Equal(t, time.Hour, config.TTL)
-	require.Equal(t, 256*1024*1024, config.MaxSize)
+	require.Equal(t, time.Minute, config.TTL)
+	require.Equal(t, 64*1024*1024, config.MaxSize)
 	require.Equal(t, 16, config.MinCount)
 	for _, key := range []string{params.StreamingCfg.IdempotencyTTLPerPChannel.Key, params.StreamingCfg.IdempotencyMaxSizePerPChannel.Key, params.StreamingCfg.IdempotencyBestEffortMinCountPerVChannel.Key} {
 		t.Cleanup(func() { params.Reset(key) })
@@ -49,7 +49,7 @@ func TestLoadRetentionConfig(t *testing.T) {
 	params.Save(params.StreamingCfg.IdempotencyMaxSizePerPChannel.Key, "invalid")
 	params.Save(params.StreamingCfg.IdempotencyBestEffortMinCountPerVChannel.Key, "-1")
 	config = LoadRetentionConfig()
-	require.Equal(t, time.Hour, config.TTL)
-	require.Equal(t, 256*1024*1024, config.MaxSize)
+	require.Equal(t, time.Minute, config.TTL)
+	require.Equal(t, 64*1024*1024, config.MaxSize)
 	require.Zero(t, config.MinCount)
 }

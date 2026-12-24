@@ -432,3 +432,19 @@ owns bundle layouts, credentials and relocation.
   its safety window. Disabling it can retain orphan LOBs.
 - Export worker removal never deletes copied objects. Failed/abandoned attempt
   prefixes are not reclaimed by generic orphan GC.
+
+## StreamingNode idempotency spill
+
+StreamingNode opens Pebble under
+`<localStorage.path>/idempotency_spill/<nodeID>/db/`. Only SSTs are written
+to `db/`. Pebble's MANIFEST, CURRENT, OPTIONS and internal lock are in memory
+and are recreated on every open. The local-only root is reserved against
+ordinary imports. A node claims an empty directory with a
+`.milvus-idempotency-spill-v1` marker. Leave unmarked nonempty directories
+untouched, including any existing `LOCK` file. Verify the marker before
+locking and again under the lock. Keep the exclusive `LOCK` throughout
+startup cleanup, operation and final removal of `db/`. Startup can reclaim
+another node ID's abandoned `db/` only under the same ownership checks and
+lock. Keep the marker, lock file and parent directory in place.
+PChannel, assignment term and open generation identify each WAL's key range.
+Summary and WAL rebuild this transient state after restart or migration.

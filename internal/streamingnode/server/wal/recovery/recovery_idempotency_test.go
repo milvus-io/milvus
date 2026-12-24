@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
@@ -35,7 +36,7 @@ func TestRecoveryRestoresIdempotencyHistoryAtBarrier(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			base := tsoutil.ComposeTSByTime(time.Now().Add(-time.Minute))
+			base := tsoutil.ComposeTSByTime(time.Now().Add(-10 * time.Second))
 			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 			store := walsummary.NewStore(cm, "test-pchannel", 1)
 			previous := walsummary.NewManager(walsummary.ManagerConfig{
@@ -57,6 +58,8 @@ func TestRecoveryRestoresIdempotencyHistoryAtBarrier(t *testing.T) {
 			rs := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 				MessageID: walimplstest.NewTestMessageID(20), TimeTick: base + 20,
 			})
+			records := make(map[string][]*idempotencyview.Record)
+			WithIdempotencyRestore(func(vc string, r *idempotencyview.Record) error { records[vc] = append(records[vc], r); return nil })(rs)
 			defer rs.metrics.Close()
 			defer rs.taskScheduler.Close()
 			rs.summaryManager = walsummary.NewManager(walsummary.ManagerConfig{
@@ -88,14 +91,12 @@ func TestRecoveryRestoresIdempotencyHistoryAtBarrier(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Empty(t, snapshot.WritePathRecovery.VChannels)
-			require.Len(t, snapshot.SummarySnapshots, 2)
+			require.Nil(t, snapshot.SummaryRecovery)
+			require.Len(t, records, 2)
 			for _, original := range []message.ImmutableMessage{durable, replayed} {
-				restored := snapshot.SummarySnapshots[original.VChannel()]
-				require.NotNil(t, restored)
-				require.Equal(t, "test-pchannel", restored.PChannel)
-				require.Equal(t, original.VChannel(), restored.VChannel)
-				require.Len(t, restored.Records, 1)
-				record := restored.Records[0]
+				restored := records[original.VChannel()]
+				require.Len(t, restored, 1)
+				record := restored[0]
 				require.Equal(t, string(message.IdempotencyKeyOf(original)), record.IdempotencyKey)
 				require.Equal(t, original.TimeTick(), record.SourceTimeTick)
 				require.True(t, proto.Equal(message.MustMarshalMessageID(original.MessageID()), record.SourceMessageID))
