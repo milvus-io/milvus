@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v2/util/retry"
 	"github.com/milvus-io/milvus/pkg/v2/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
@@ -1084,25 +1085,48 @@ func TestFilesSizeWithRetry(t *testing.T) {
 	})
 }
 
-// Errors the chunk manager marks retriable were already retried inside
-// cm.Read / cm.Size with the same budget; the reader must not multiply them.
-func TestBinlogReaderRetry_NoNestedRetryForRetriableErrors(t *testing.T) {
+// The reader owns the whole attempt budget of an object: the chunk manager is
+// limited to one attempt per call, and throttling errors and other transient
+// errors share the same budget, whatever order they come in.
+func TestBinlogReaderRetry_SharedAttemptBudget(t *testing.T) {
 	ctx := context.Background()
 	const path = "backup/delta_log/1/2/3/4"
-
-	for _, retriable := range []error{
-		merr.WrapErrIoTooManyRequests(path, errors.New("SlowDown")),
-		merr.WrapErrIoUnexpectEOF(path, errors.New("unexpected EOF")),
-	} {
-		assert.True(t, merr.IsRetryableErr(retriable))
-
-		cm := mocks.NewChunkManager(t)
-		cm.EXPECT().Read(mock.Anything, path).Return(nil, retriable).Once()
-		_, err := readWithRetry(ctx, cm, path, 5)
-		assert.ErrorIs(t, err, retriable)
-
-		cm.EXPECT().Size(mock.Anything, path).Return(int64(0), retriable).Once()
-		_, err = filesSizeWithRetry(ctx, cm, []string{path}, 5)
-		assert.ErrorIs(t, err, retriable)
+	const attempts = 5
+	mixed := func(n int) error {
+		if n%2 == 1 {
+			return merr.WrapErrIoTooManyRequests(path, errors.New("SlowDown"))
+		}
+		return storage.ToMilvusIoError(path, errors.New("net/http: timeout awaiting response headers"))
 	}
+	assertSingleAttempt := func(callCtx context.Context) {
+		budget, ok := retry.MaxAttemptsFromContext(callCtx)
+		assert.True(t, ok)
+		assert.Equal(t, uint(1), budget)
+	}
+
+	t.Run("read", func(t *testing.T) {
+		cm := mocks.NewChunkManager(t)
+		calls := 0
+		cm.EXPECT().Read(mock.Anything, path).RunAndReturn(func(callCtx context.Context, _ string) ([]byte, error) {
+			assertSingleAttempt(callCtx)
+			calls++
+			return nil, mixed(calls)
+		})
+		_, err := readWithRetry(ctx, cm, path, attempts)
+		assert.Error(t, err)
+		assert.Equal(t, attempts, calls)
+	})
+
+	t.Run("size", func(t *testing.T) {
+		cm := mocks.NewChunkManager(t)
+		calls := 0
+		cm.EXPECT().Size(mock.Anything, path).RunAndReturn(func(callCtx context.Context, _ string) (int64, error) {
+			assertSingleAttempt(callCtx)
+			calls++
+			return 0, mixed(calls)
+		})
+		_, err := filesSizeWithRetry(ctx, cm, []string{path}, attempts)
+		assert.Error(t, err)
+		assert.Equal(t, attempts, calls)
+	})
 }
