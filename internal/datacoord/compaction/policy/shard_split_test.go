@@ -17,12 +17,17 @@
 package policy
 
 import (
+	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 )
 
 func TestForceMergeSplitsTheSourceByLogicalTarget(t *testing.T) {
@@ -39,4 +44,53 @@ func TestForceMergeSplitsTheSourceByLogicalTarget(t *testing.T) {
 		}
 	}
 	require.Equal(t, map[string][]int64{"": {1}, "a": {2, 4}, "b": {3}}, actual)
+}
+
+func TestL0PolicySkipsFencedAndRetiredSplitSourceShards(t *testing.T) {
+	m := &meta.Meta{}
+	p := &L0CompactionPolicy{Meta: m}
+	segs := view.GetViewsByInfo(
+		meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 1, CollectionID: 31, PartitionID: 9, InsertChannel: "s", Level: datapb.SegmentLevel_L0, DmlPosition: &msgpb.MsgPosition{Timestamp: 10}}),
+		meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 2, CollectionID: 31, PartitionID: 9, InsertChannel: "t1", Level: datapb.SegmentLevel_L0, DmlPosition: &msgpb.MsgPosition{Timestamp: 10}}),
+	)
+	posPatch := mockey.Mock((*meta.Meta).GetEarliestStartPositionOfGrowingSegments).Return(&msgpb.MsgPosition{Timestamp: 100}).Build()
+	defer posPatch.UnPatch()
+
+	var activeTask *datapb.ShardSplitTaskInfo
+	var collInfo *meta.CollectionInfo
+	activePatch := mockey.Mock((*meta.Meta).ActiveShardSplit).To(func(*meta.Meta, context.Context, int64) (*datapb.ShardSplitTaskInfo, error) {
+		return activeTask, nil
+	}).Build()
+	defer activePatch.UnPatch()
+	collPatch := mockey.Mock((*meta.Meta).GetCollection).To(func(*meta.Meta, int64) *meta.CollectionInfo {
+		return collInfo
+	}).Build()
+	defer collPatch.UnPatch()
+
+	// 1. Prewarming (< Switching) still allows ordinary L0 compaction on source S.
+	activeTask = &datapb.ShardSplitTaskInfo{CollectionId: 31, SourceVchannel: "s", State: datapb.ShardSplitTaskState_ShardSplitPrewarming}
+	got := p.GroupL0ViewsByPartChan(31, segs, 100)
+	require.Len(t, got, 2)
+
+	// 2. Draining (>= Switching) skips source S while keeping target t1 eligible.
+	activeTask = &datapb.ShardSplitTaskInfo{CollectionId: 31, SourceVchannel: "s", State: datapb.ShardSplitTaskState_ShardSplitDraining}
+	got = p.GroupL0ViewsByPartChan(31, segs, 101)
+	require.Len(t, got, 1)
+	require.Equal(t, "t1", got[0].GetGroupLabel().Channel)
+
+	// 3. After split finishes (activeTask == nil), ShardFenced / ShardRetired in CollectionInfo remain skipped.
+	activeTask = nil
+	for _, st := range []etcdpb.ShardState{etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardRetired} {
+		collInfo = &meta.CollectionInfo{
+			ID:            31,
+			VChannelNames: []string{"s", "t1"},
+			ShardInfos: []*etcdpb.CollectionShardInfo{
+				{State: st},
+				{State: etcdpb.ShardState_ShardNormal},
+			},
+		}
+		got = p.GroupL0ViewsByPartChan(31, segs, 102)
+		require.Len(t, got, 1)
+		require.Equal(t, "t1", got[0].GetGroupLabel().Channel)
+	}
 }
