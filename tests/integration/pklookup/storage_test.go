@@ -121,9 +121,6 @@ func (s *dispatchSuite) verifyManifest(ctx context.Context, seg *datapb.SegmentI
 
 func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg *datapb.SegmentInfo, ids []int64, hit *pklookupfixture.Receipt, userIDs ...int64) physicalData {
 	s.Require().False(seg.GetIsSorted())
-	if r.flatID != 0 {
-		s.Require().NoError(observation.CheckFlatSummary(summary(seg, r.flatID), r.flatField, r.flatID, int64(len(ids))))
-	}
 	var expected []int64
 	for _, id := range append([]int64{-pk}, userIDs...) {
 		if id != 0 && (hit == nil || hit.IndexID != id) {
@@ -137,6 +134,9 @@ func (s *dispatchSuite) verifyL1(ctx context.Context, r *readCase, pk int64, seg
 // Check the same physical data, stats and index inventory for both layouts.
 func (s *dispatchSuite) verifyPhysicalL1(ctx context.Context, r *readCase, pk int64, seg *datapb.SegmentInfo, ids []int64, hit *pklookupfixture.Receipt, expected []int64) physicalData {
 	s.Require().NotNil(seg)
+	if r.flatID != 0 {
+		s.Require().NoError(observation.CheckFlatSummary(summary(seg, r.flatID), r.flatField, r.flatID, int64(len(ids))))
+	}
 	s.Require().Equal(commonpb.SegmentState_Flushed, seg.GetState())
 	s.Require().Equal(datapb.SegmentLevel_L1, seg.GetLevel())
 	s.Require().Equal(storage.StorageV3, seg.GetStorageVersion())

@@ -182,12 +182,16 @@ func (s *dispatchSuite) verifyTerminalFailure(ctx context.Context, name string, 
 		}
 		for _, seg := range all {
 			if seg.GetIsSorted() && seg.GetState() == commonpb.SegmentState_Flushed && !seg.GetIsInvisible() && seg.GetID() != hit.SegmentID {
-				replacement = seg
-				return true
+				// Sorting can publish the segment before its metadata-only FLAT
+				// summary. Snapshot the same replacement only after both are visible.
+				if replacement == nil || replacement.GetID() == seg.GetID() {
+					replacement = seg
+					return r.flatReady(seg)
+				}
 			}
 		}
 		return false
-	}, remaining(ctx, 90*time.Second), 300*time.Millisecond, "failed index did not allow sort replacement")
+	}, remaining(ctx, 90*time.Second), 300*time.Millisecond, "missing sorted replacement or FLAT summary for source %d, index %d", hit.SegmentID, r.flatID)
 	s.Require().Equal([]int64{hit.SegmentID}, replacement.GetCompactionFrom())
 	physical := s.verifyPhysicalL1(ctx, r, pk, replacement, r.orderedIDs(), nil, nil)
 	c := s.Cluster.MilvusClient
