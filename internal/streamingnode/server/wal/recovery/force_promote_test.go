@@ -269,10 +269,10 @@ func runPromotionRepair(t *testing.T, scenario string) {
 		return cp.GetTimeTick() == 30 && cp.GetMessageId() != nil && row.AckedCheckpoints[i].GetTimeTick() == 0
 	}, time.Second, time.Millisecond)
 	if scenario == "cross_incomplete" {
-		require.Eventually(t, func() bool { return len(batches) == 2 }, 3*time.Second, time.Millisecond,
-			"both create supplements must be submitted before either consuming ACK")
-		deliverBatch(map[uint64][]string{1: {c1[0], control}, 2: {c2[1]}})
-		deliverBatch(map[uint64][]string{3: {c1[0], control}, 4: {c2[1]}})
+		deliver(1, c1[0], control)
+		deliver(2, c2[1])
+		deliver(3, c1[0], control)
+		deliver(4, c2[1])
 	} else {
 		deliver(1, c1[0], control)
 		deliver(3, c1[0], control)

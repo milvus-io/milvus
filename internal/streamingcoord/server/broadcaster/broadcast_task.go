@@ -230,29 +230,6 @@ func (b *broadcastTask) BroadcastMessage() message.BroadcastMutableMessage {
 	return b.msg
 }
 
-// walPositionsByPChannel snapshots the first local WAL copy on each PChannel.
-// Consuming ACKs replace observations without changing the copy's position.
-func (b *broadcastTask) walPositionsByPChannel() map[string]*streamingpb.AckedCheckpoint {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	positions := make(map[string]*streamingpb.AckedCheckpoint)
-	for i, vc := range b.header().VChannels {
-		cp := b.task.AckedCheckpoints[i]
-		if cp.GetTimeTick() == 0 {
-			cp = b.task.ObservedCheckpoints[i]
-		}
-		if cp.GetTimeTick() == 0 {
-			continue
-		}
-		channel := funcutil.ToPhysicalChannel(vc)
-		if first := positions[channel]; first == nil || compareWALCheckpoints(cp, first) < 0 {
-			positions[channel] = proto.CloneOf(cp)
-		}
-	}
-	return positions
-}
-
 // ControlChannelTimeTick returns the time tick of the control channel.
 func (b *broadcastTask) ControlChannelTimeTick() uint64 {
 	b.mu.Lock()

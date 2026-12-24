@@ -302,6 +302,10 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pend
 			next = end
 		}
 
+		if t.isForcePromote && t.module.hasEarlierPoisoned(t) {
+			return false, nil
+		}
+
 		// Historical business-channel CommitImport must finish its RPC before ACK.
 		msg := t.msg
 		err := ackLegacyCommitImport(runCtx, msg)
@@ -326,6 +330,22 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pend
 		t.module.finishTask(t)
 		return false, nil
 	}, retry.AttemptAlways(), retry.Sleep(t.module.retryDelay))
+}
+
+// Recheck every unfinished predecessor (observed or non-replicated) before
+// sending ForcePromote's consuming ACK.
+func (m *broadcastAckModule) hasEarlierPoisoned(task *broadcastAckTask) bool {
+	m.ackTaskMu.Lock()
+	defer m.ackTaskMu.Unlock()
+	for _, candidate := range m.ackTasks {
+		if candidate == task {
+			break
+		}
+		if !candidate.completed && candidate.isPoisoned() {
+			return true
+		}
+	}
+	return false
 }
 
 // Caller holds ackTaskMu. An unfinished, unpoisoned task still owns its handle.

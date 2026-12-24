@@ -815,3 +815,58 @@ func TestForcePromoteStopsWhenPredecessorPoisonedAfterDispatch(t *testing.T) {
 		require.Empty(t, promoted, "promotion must not ACK past a predecessor poisoned after dispatch")
 	})
 }
+
+func TestForcePromoteRechecksPredecessorsPoisonedBeforeConsumingAck(t *testing.T) {
+	for _, mode := range []string{"observed_on_ack_retry", "non_replicated_after_dispatch"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newBroadcastAckModule(moduleapi.Runtime{})
+				m.retryDelay = time.Millisecond
+				defer m.Close()
+
+				ackEntered := make(chan struct{})
+				allowRetry := make(chan struct{})
+				ackCalls := 0
+				m.observe = func(_ context.Context, _ ...message.ImmutableMessage) error {
+					return nil
+				}
+				m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+					if msg.TimeTick() != 30 {
+						return nil
+					}
+					ackCalls++
+					if ackCalls == 1 {
+						close(ackEntered)
+						select {
+						case <-allowRetry:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+						return merr.ErrServiceUnavailable
+					}
+					return nil
+				}
+
+				var pred message.OwnedImmutableMessage
+				if mode == "observed_on_ack_retry" {
+					pred = message.NewOwnedImmutableMessage(replicatedPartitionCopy(10, "p_1v0", ""), nil)
+				} else {
+					pred = message.NewOwnedImmutableMessage(ackLaneMessage(t, "p_1v0", 10), nil)
+				}
+				predHold := pred.Clone()
+				m.Accept(pred)
+				m.Accept(message.NewOwnedImmutableMessage(promotionAckMessage(t, 30), nil))
+
+				<-ackEntered
+				predHold.PoisonedRelease()
+				close(allowRetry)
+				synctest.Wait()
+				time.Sleep(2 * m.retryDelay)
+				synctest.Wait()
+
+				require.Equal(t, 1, ackCalls, "promotion must not retry consuming ACK after predecessor is poisoned")
+				require.False(t, m.ackTasks[len(m.ackTasks)-1].completed)
+			})
+		})
+	}
+}

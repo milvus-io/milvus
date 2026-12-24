@@ -319,27 +319,16 @@ schedules AckAll. The consuming ACK clears the observation and records the
 ACK checkpoint, including the pinned DataVersion for a BARRIER business copy.
 
 After all promotion ACKs, the coordinator snapshots incomplete PENDING and
-REPLICATED tasks excluding active promotions. Before appending anything it
-constructs a recovery DAG. Two tasks need an edge only when their locks
-share a (Domain, Key) and at least one requests exclusive access. This lets
-independent collections and shared readers recover concurrently.
+REPLICATED tasks excluding active promotions and sorts them in ascending
+BroadcastID order:
 
-1. For each VChannel use its ACK checkpoint if present, otherwise its
-   observation. Keep the earliest position per physical channel. Compare
-   local WAL TimeTicks on each common PChannel (breaking equal-TimeTick ties
-   with same-backend MessageIDs). Conflicting signs across common PChannels
-   abort recovery.
-2. If conflicting tasks share no common PChannel with existing WAL copies,
-   fall back to BroadcastID (allocated monotonically by the coordinator under
-   resource-key locks; source `ReplicateHeader.TimeTick` cannot be compared
-   across PChannels because StreamingNodes cache independent TSO batches).
-3. Check the entire graph for cycles before any supplement. Persist
-   `Ignore=true` via `MarkIgnore` for every superseded AlterReplicateConfig.
-4. Run ready tasks concurrently. Strip replication headers only from
-   missing copies and submit them to the broadcast scheduler. Every task
-   waits for durable TOMBSTONE, even when all copies were already observed
-   or ACKed. Only then can its successors start. On error the coordinator
-   cancels and joins the remaining recovery workers.
+1. Persist `Ignore=true` via `MarkIgnore` for every superseded
+   AlterReplicateConfig before any supplement can unblock it.
+2. Process tasks serially in ascending BroadcastID order. Strip replication
+   headers only from missing copies and submit them to the broadcast
+   scheduler; when all copies were already observed or ACKed, wait directly
+   for durable TOMBSTONE. Every pre-promotion task reaches durable TOMBSTONE
+   before the final ForcePromote callback publishes the new configuration.
 
 After repair, the final ForcePromote callback acquires `ExclusiveCluster`
 with non-blocking `FastLock` attempts. It waits for a key release or a short

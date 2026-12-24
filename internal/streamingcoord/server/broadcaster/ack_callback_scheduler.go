@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -249,6 +250,60 @@ func (s *ackCallbackScheduler) doForcePromoteFixIncompleteBroadcasts(bt *broadca
 		case <-ticker.C:
 		}
 	}
+}
+
+// fixIncompleteBroadcastsForForcePromote fences superseded configurations,
+// supplements missing copies in ascending BroadcastID order, and waits for
+// every pre-promotion incomplete task to reach durable TOMBSTONE.
+func (s *ackCallbackScheduler) fixIncompleteBroadcastsForForcePromote(ctx context.Context) error {
+	incompleteTasks := s.bm.getIncompleteBroadcastTasks()
+	if len(incompleteTasks) == 0 {
+		s.Logger().Info(ctx, "no incomplete broadcasts to fix for force promote")
+		return nil
+	}
+	sort.Slice(incompleteTasks, func(i, j int) bool {
+		return incompleteTasks[i].Header().BroadcastID < incompleteTasks[j].Header().BroadcastID
+	})
+
+	s.Logger().Info(ctx, "fixing incomplete broadcasts for force promote", mlog.Int("incompleteTasks", len(incompleteTasks)))
+
+	// Persist Ignore before any supplement can unblock an older config.
+	for _, task := range incompleteTasks {
+		if !task.IsAlterReplicateConfigMessage() {
+			continue
+		}
+		policy := backoff.NewExponentialBackOff()
+		policy.MaxElapsedTime = 0
+		if err := backoff.RetryNotify(func() error { return task.MarkIgnore(ctx) }, backoff.WithContext(policy, ctx), func(err error, delay time.Duration) {
+			s.Logger().Warn(ctx, "retrying persistence of superseded replication config",
+				mlog.FieldBroadcastID(task.Header().BroadcastID), mlog.Duration("nextInterval", delay), mlog.Err(err))
+		}); err != nil {
+			return err
+		}
+	}
+
+	for _, task := range incompleteTasks {
+		pending := newPendingBroadcastTask(task)
+		if pending == nil {
+			// WAL presence alone doesn't imply consuming ACK or durable TOMBSTONE.
+			if _, err := task.BlockUntilDone(ctx, nil); err != nil {
+				return err
+			}
+			continue
+		}
+		for i, msg := range pending.pendingMessages {
+			pending.pendingMessages[i] = message.ClearReplicateHeader(msg)
+		}
+		s.Logger().Info(ctx, "supplementing incomplete broadcast",
+			mlog.FieldBroadcastID(task.Header().BroadcastID),
+			mlog.String("messageType", task.BroadcastMessage().MessageType().String()),
+			mlog.Int("pendingVChannels", len(pending.pendingMessages)))
+		if _, err := s.bm.broadcastScheduler.AddTask(ctx, pending); err != nil {
+			return merr.Wrapf(err, "failed to supplement task %d via broadcastScheduler", task.Header().BroadcastID)
+		}
+	}
+	s.Logger().Info(ctx, "force promote incomplete broadcasts completed")
+	return nil
 }
 
 // doAckCallback executes the ack callback.

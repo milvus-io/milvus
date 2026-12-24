@@ -37,9 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -1401,10 +1399,7 @@ func TestBroadcastBeforeCChannelInitialization(t *testing.T) {
 
 // recoveryTestTask models the durable WAL observations of a replicated broadcast.
 // Channels absent from positions still need a repair append.
-func recoveryTestTask(msg message.BroadcastMutableMessage, positions map[string]int64, sourceTT uint64) *broadcastTask {
-	if sourceTT != 0 {
-		msg = schemaTestAck(msg, msg.BroadcastHeader().VChannels[0], sourceTT).IntoBroadcastMutableMessage()
-	}
+func recoveryTestTask(msg message.BroadcastMutableMessage, positions map[string]int64) *broadcastTask {
 	row := &streamingpb.BroadcastTask{
 		Message: msg.IntoMessageProto(),
 		State:   streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED,
@@ -1420,48 +1415,6 @@ func recoveryTestTask(msg message.BroadcastMutableMessage, positions map[string]
 	return &broadcastTask{msg: msg, task: row}
 }
 
-func TestForcePromoteRecoveryOrder(t *testing.T) {
-	paramtable.Init()
-	key := message.NewExclusiveCollectionNameResourceKey("db", "c")
-	drop := createNewBroadcastMsg([]string{"p2_1v0", "p2_vcchan", "p0_1v1"}, key).WithBroadcastID(90)
-	create := message.NewCreateCollectionMessageBuilderV1().WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 2}).
-		WithBody(&msgpb.CreateCollectionRequest{}).WithBroadcast([]string{"p1_2v0", "p2_2v1"}).
-		MustBuildBroadcast().OverwriteBroadcastHeader(10, key)
-	a := recoveryTestTask(drop, map[string]int64{"p2_1v0": 30, "p2_vcchan": 5}, 300)
-	idx := findIdxOfVChannel("p2_vcchan", drop.BroadcastHeader().VChannels)
-	// ACK replaces the observation and sets an earlier local TimeTick than p2_1v0 (30),
-	// even though its MessageID (100) is larger than p2_1v0's MessageID (30).
-	a.task.AckedCheckpoints[idx] = &streamingpb.AckedCheckpoint{MessageId: walimplstest.NewTestMessageID(100).IntoProto(), TimeTick: 10}
-	pos := a.walPositionsByPChannel()
-	require.Len(t, pos, 1)
-	require.EqualValues(t, 10, pos["p2"].TimeTick, "prefer the ACK then the earliest local TimeTick")
-	pos["p2"].MessageId.Id = "changed"
-	require.Equal(t, "100", a.walPositionsByPChannel()["p2"].MessageId.Id)
-	b := recoveryTestTask(create, map[string]int64{"p2_2v1": 20}, 200)
-	// Local TimeTick (10 < 20) overrides both larger MessageID (100 > 20) and BroadcastID (90 > 10).
-	g, err := buildRecoveryDAG([]*broadcastTask{b, a})
-	require.NoError(t, err)
-	require.Equal(t, []int{1, 0}, g.inDegree)
-
-	// Across disjoint PChannels, BroadcastID (10 < 90) orders these DDLs even if
-	// ReplicateHeader.TimeTick differs across independent SN TSO batches.
-	a = recoveryTestTask(drop, map[string]int64{"p2_1v0": 30}, 100)
-	b = recoveryTestTask(create, map[string]int64{"p1_2v0": 20}, 200)
-	g, err = buildRecoveryDAG([]*broadcastTask{a, b})
-	require.NoError(t, err)
-	require.Equal(t, []int{1, 0}, g.inDegree)
-
-	// Equal local TimeTick breaks ties by same-backend MessageID; cross-backend ties compare equal.
-	id5 := walimplstest.NewTestMessageID(5).IntoProto()
-	id10 := walimplstest.NewTestMessageID(10).IntoProto()
-	cp := &streamingpb.AckedCheckpoint{MessageId: id5, TimeTick: 30}
-	require.Equal(t, 1, compareWALCheckpoints(cp, &streamingpb.AckedCheckpoint{MessageId: rmq.NewRmqID(10).IntoProto(), TimeTick: 20}))
-	require.Equal(t, -1, compareWALCheckpoints(cp, &streamingpb.AckedCheckpoint{MessageId: id10, TimeTick: 30}))
-	require.Equal(t, 1, compareWALCheckpoints(&streamingpb.AckedCheckpoint{MessageId: id10, TimeTick: 30}, cp))
-	require.Zero(t, compareWALCheckpoints(cp, &streamingpb.AckedCheckpoint{MessageId: rmq.NewRmqID(10).IntoProto(), TimeTick: 30}))
-	require.Zero(t, compareWALCheckpoints(cp, cp))
-}
-
 func TestForcePromoteRecoveryGatesSupplements(t *testing.T) {
 	paramtable.Init()
 	cluster := message.NewSharedClusterResourceKey()
@@ -1473,20 +1426,20 @@ func TestForcePromoteRecoveryGatesSupplements(t *testing.T) {
 	}
 	barrier := message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 2}).
 		WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{"p1_2v0", "p0_vcchan"}, message.OptBuildBroadcastAckBarrier()).
-		MustBuildBroadcast().OverwriteBroadcastHeader(3, cluster, c2)
+		MustBuildBroadcast().OverwriteBroadcastHeader(2, cluster, c2)
 	flush := message.NewFlushAllMessageBuilderV2().
 		WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
 		WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p0", "p1"}, ControlChannel: "p0_vcchan"}, message.OptBuildBroadcastAckSyncUp()).
-		MustBuildBroadcast().OverwriteBroadcastHeader(2, message.NewExclusiveClusterResourceKey())
+		MustBuildBroadcast().OverwriteBroadcastHeader(3, message.NewExclusiveClusterResourceKey())
 	s := newAckCallbackScheduler(mlog.With())
 	s.bm = &broadcastTaskManager{mu: &sync.Mutex{}, broadcastScheduler: &broadcasterScheduler{}, tasks: map[uint64]*broadcastTask{
-		4: recoveryTestTask(create(4, 2, "p1_2v0", c2), map[string]int64{"p1_2v0": 10}, 10),
-		3: recoveryTestTask(barrier, map[string]int64{"p1_2v0": 20}, 20),
-		2: recoveryTestTask(flush, map[string]int64{"p1": 30}, 0),
-		1: recoveryTestTask(create(1, 3, "p1_3v0", message.NewExclusiveCollectionNameResourceKey("db", "c3")), map[string]int64{"p1_3v0": 40}, 40),
+		1: recoveryTestTask(create(1, 2, "p1_2v0", c2), map[string]int64{"p1_2v0": 10}),
+		2: recoveryTestTask(barrier, map[string]int64{"p1_2v0": 20}),
+		3: recoveryTestTask(flush, map[string]int64{"p1": 30}),
+		4: recoveryTestTask(create(4, 3, "p1_3v0", message.NewExclusiveCollectionNameResourceKey("db", "c3")), map[string]int64{"p1_3v0": 40}),
 	}}
 	// AddTask waits for durable TOMBSTONE. Keep FlushAll there until we
-	// have checked that no other supplement was submitted ahead of it.
+	// have checked that C3 is not supplemented ahead of it.
 	submitted := make(chan uint64, 4)
 	releaseFlush := make(chan struct{})
 	defer mockey.Mock((*broadcasterScheduler).AddTask).To(func(_ *broadcasterScheduler, ctx context.Context, pending *pendingBroadcastTask) (*types.BroadcastAppendResult, error) {
@@ -1495,7 +1448,7 @@ func TestForcePromoteRecoveryGatesSupplements(t *testing.T) {
 			t.Error("expected one local supplement")
 		}
 		submitted <- id
-		if id == 2 {
+		if id == 3 {
 			select {
 			case <-releaseFlush:
 			case <-ctx.Done():
@@ -1507,7 +1460,7 @@ func TestForcePromoteRecoveryGatesSupplements(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- s.fixIncompleteBroadcastsForForcePromote(ctx) }()
-	for _, expected := range []uint64{4, 3, 2} {
+	for _, expected := range []uint64{1, 2, 3} {
 		select {
 		case got := <-submitted:
 			require.Equal(t, expected, got)
@@ -1519,83 +1472,5 @@ func TestForcePromoteRecoveryGatesSupplements(t *testing.T) {
 	close(releaseFlush)
 	require.NoError(t, <-done)
 	require.Len(t, submitted, 1)
-	require.EqualValues(t, 1, <-submitted)
-}
-
-func TestForcePromoteRecoveryInvalidOrder(t *testing.T) {
-	paramtable.Init()
-	key := message.NewExclusiveCollectionNameResourceKey("db", "c")
-	task := func(id uint64, positions map[string]int64) *broadcastTask {
-		return recoveryTestTask(createNewBroadcastMsg([]string{"p0", "p1", "p2", "missing"}, key).WithBroadcastID(id), positions, 0)
-	}
-	s := newAckCallbackScheduler(mlog.With())
-	s.bm = &broadcastTaskManager{mu: &sync.Mutex{}, broadcastScheduler: &broadcasterScheduler{}, tasks: map[uint64]*broadcastTask{
-		1: task(1, map[string]int64{"p0": 10, "p1": 20}),
-		2: task(2, map[string]int64{"p0": 20, "p1": 10}),
-		4: recoveryTestTask(createNewBroadcastMsg([]string{"p3"}).WithBroadcastID(4), nil, 0),
-	}}
-	add := mockey.Mock((*broadcasterScheduler).AddTask).Return(nil, nil).Build()
-	defer add.UnPatch()
-	err := s.fixIncompleteBroadcastsForForcePromote(t.Context())
-	require.ErrorIs(t, err, merr.ErrServiceInternal)
-	require.ErrorContains(t, err, "inconsistent WAL order")
-	// 1 -> 2 on p0, 2 -> 3 on p2, 3 -> 1 on p1, plus an independent root.
-	s.bm.tasks[2] = task(2, map[string]int64{"p0": 20, "p2": 10})
-	s.bm.tasks[3] = task(3, map[string]int64{"p2": 20, "p1": 10})
-	err = s.fixIncompleteBroadcastsForForcePromote(t.Context())
-	require.ErrorIs(t, err, merr.ErrServiceInternal)
-	require.ErrorContains(t, err, "cycle")
-	require.Zero(t, add.Times())
-}
-
-func TestForcePromoteRecoveryParallelismAndCancellation(t *testing.T) {
-	paramtable.Init()
-	shared := message.NewSharedCollectionNameResourceKey("db", "c")
-	channels := []string{"p0", "p1"}
-	a := recoveryTestTask(createNewBroadcastMsg(channels, shared).WithBroadcastID(1), map[string]int64{"p0": 10, "p1": 20}, 0)
-	b := recoveryTestTask(createNewBroadcastMsg(channels, shared).WithBroadcastID(2), map[string]int64{"p0": 20, "p1": 10}, 0)
-	g, err := buildRecoveryDAG([]*broadcastTask{a, b})
-	require.NoError(t, err)
-	require.Equal(t, []int{0, 0}, g.inDegree)
-	for _, fail := range []bool{false, true} {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		started, exited := make(chan struct{}), make(chan struct{})
-		done := make(chan struct{})
-		err := g.run(ctx, func(ctx context.Context, task *broadcastTask) error {
-			if task == a {
-				select {
-				case <-started:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-				if fail {
-					return merr.ErrServiceUnavailable
-				}
-				close(done)
-				return nil
-			}
-			defer close(exited)
-			close(started)
-			select {
-			case <-done:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		})
-		cancel()
-		if fail {
-			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-		} else {
-			require.NoError(t, err)
-		}
-		select {
-		case <-exited:
-		default:
-			t.Fatal("sibling worker still running")
-		}
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	require.ErrorIs(t, g.run(ctx, nil), context.Canceled)
+	require.EqualValues(t, 4, <-submitted)
 }

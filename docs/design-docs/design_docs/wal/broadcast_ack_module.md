@@ -71,7 +71,9 @@ DataView could prevent promotion from repairing the collection's missing shards.
    message alone. Release all clones when the RPC returns, before retry
    backoff, or immediately if a poisoned predecessor aborts the batch.
    Resume at the failed batch and recheck its entries. Once all copies
-   have been observed or completed, retry only the consuming promotion ACK.
+   have been observed or completed, recheck every unfinished predecessor
+   (observed or non-replicated) for poisoning before each consuming
+   promotion ACK attempt.
 3. Publish consuming ACK completion under the queue lock before releasing
    the owner. A concurrent observation still holds its clone, so finalization,
    checkpoint advancement past that copy and tombstone GC wait for the RPC.
@@ -90,9 +92,10 @@ while unfinished etcd tasks carry `observed_checkpoints` or a superseded ForcePr
 `Ignore=true`. Let those tasks reach durable TOMBSTONE first.
 
 Once all promotion copies ACK, the coordinator can distinguish missing shards
-from observed copies awaiting consumption. It validates a resource-conflict
-DAG using WAL order before appending supplements, then waits for each
-pre-promotion task to reach durable TOMBSTONE. See
+from observed copies awaiting consumption. It persists `Ignore=true` on
+superseded configurations, supplements missing copies in ascending
+BroadcastID order, and waits for every pre-promotion task to reach durable
+TOMBSTONE. See
 [ForcePromote repair](../../../agent_guides/streaming-system/coordination/broadcaster.md#forcepromote-repair)
 for persistence, callback ordering and recovery.
 

@@ -84,8 +84,8 @@ every included copy to prevent checkpoint advancement. Retries resume
 at the failed batch. Poisoned predecessors and previous promotions block
 promotion. Earlier PChannel-wide gates still apply to later ordinary copies.
 The coordinator uses ACK positions and
-`observed_checkpoints` to validate the recovery DAG before supplementing
-missing copies. All pre-promotion tasks must reach durable TOMBSTONE before
+`observed_checkpoints` to supplement only missing copies in ascending
+BroadcastID order. All pre-promotion tasks must reach durable TOMBSTONE before
 the final promotion callback. Rolling upgrades fail closed because older
 coordinators return `Unimplemented` for `Observe` without consuming any
 copy. Upgrade coordinators first, including failover targets, to keep
