@@ -274,7 +274,11 @@ func (p *ProduceServer) sendProduceResult(ctx context.Context, reqID int64, appe
 		RequestId: reqID,
 	}
 	if err != nil {
-		p.logger.Warn(ctx, "append message to wal failed", mlog.Int64("requestID", reqID), mlog.Err(err))
+		if status.AsStreamingError(err).IsIgnoredOperation() {
+			p.logger.Debug(ctx, "append message to wal ignored", mlog.Int64("requestID", reqID), mlog.Err(err))
+		} else {
+			p.logger.Warn(ctx, "append message to wal failed", mlog.Int64("requestID", reqID), mlog.Err(err))
+		}
 		resp.Response = &streamingpb.ProduceMessageResponse_Error{Error: status.AsStreamingError(err).AsPBError()}
 	} else {
 		resp.Response = &streamingpb.ProduceMessageResponse_Result{Result: appendResult.IntoProto()}

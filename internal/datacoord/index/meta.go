@@ -645,6 +645,11 @@ func (m *IndexMeta) GetSegmentIndexState(collID, segmentID UniqueID, indexID Uni
 
 	if index != nil && !index.IsDeleted {
 		switch classify(index) {
+		case indexChannelLevel:
+			state.IndexName = index.IndexName
+			state.State = index.State
+			state.FailReason = index.FailReason
+			return state
 		case indexLogicalOnlyJSONFlat:
 			state.IndexName = index.IndexName
 			state.State = commonpb.IndexState_Finished
@@ -701,7 +706,7 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	logicalOnly := len(fieldIndexes) > 0
 	for _, index := range fieldIndexes {
 		kind := classify(index)
-		logicalOnly = logicalOnly && kind == indexLogicalOnlyJSONFlat
+		logicalOnly = logicalOnly && (kind == indexLogicalOnlyJSONFlat || kind == indexChannelLevel)
 		// The caller may have derived its targets from the physical view, which
 		// deliberately omits unknowns. Do not infer readiness from that omission.
 		if kind == indexUnknown {
@@ -849,12 +854,16 @@ const (
 	indexUnknown indexKind = iota
 	indexPhysical
 	indexLogicalOnlyJSONFlat
+	indexChannelLevel
 	indexAbsent
 )
 
 func classifyIndex(schema *schemapb.CollectionSchema, index *model.Index) indexKind {
 	if index == nil {
 		return indexAbsent
+	}
+	if !IsSegmentLevelIndex(index) {
+		return indexChannelLevel
 	}
 	if !indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, index.IndexParams) {
 		return indexPhysical
@@ -923,6 +932,14 @@ func (m *IndexMeta) indexMigrationClassifier() func(UniqueID, UniqueID) indexKin
 		}
 		return classify(index)
 	}
+}
+
+// GetSegmentLevelIndexes returns the indexes of a collection that are not
+// deleted and that segments build, see IsSegmentLevelIndex.
+func (m *IndexMeta) GetSegmentLevelIndexes(collID UniqueID) []*model.Index {
+	return lo.Filter(m.GetIndexesForCollection(collID, ""), func(index *model.Index, _ int) bool {
+		return IsSegmentLevelIndex(index)
+	})
 }
 
 // GetPhysicalIndexesForCollection returns only confirmed physical definitions.
@@ -1062,7 +1079,7 @@ func (m *IndexMeta) GetUnIndexedSegmentIDsForIndexTask(collectionID UniqueID, se
 	}
 	activeIndexIDs := make([]UniqueID, 0, len(fieldIndexesMap))
 	for _, index := range fieldIndexesMap {
-		if !index.IsDeleted && !isFlat(index) {
+		if !index.IsDeleted && IsSegmentLevelIndex(index) && !isFlat(index) {
 			activeIndexIDs = append(activeIndexIDs, index.IndexID)
 		}
 	}
@@ -1864,7 +1881,7 @@ func (m *IndexMeta) HasIndex(collectionID int64) bool {
 	indexes, ok := m.Indexes[collectionID]
 	if ok {
 		for _, index := range indexes {
-			if !index.IsDeleted && !isFlat(index) {
+			if !index.IsDeleted && IsSegmentLevelIndex(index) && !isFlat(index) {
 				return true
 			}
 		}
@@ -1936,7 +1953,7 @@ func (m *IndexMeta) GetSegmentIndexedFields(collectionID UniqueID, segmentID Uni
 	isIndexed := true
 	var SegmentIndexes []*metricsinfo.IndexedField
 	for _, index := range fieldIndexes {
-		if summary := summaries[index.IndexID]; !index.IsDeleted {
+		if summary := summaries[index.IndexID]; !index.IsDeleted && IsSegmentLevelIndex(index) {
 			buildID := int64(-1)
 			serializedSize := int64(0)
 			if summary == nil {

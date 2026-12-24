@@ -99,6 +99,11 @@ func (p metaKVStore) List(ctx context.Context, prefix string) ([]string, []strin
 	return keys, values, nil
 }
 
+// Remove deletes keys from the meta kv. Missing keys are ignored.
+func (p metaKVStore) Remove(ctx context.Context, keys []string) error {
+	return p.kv.MultiRemove(ctx, keys)
+}
+
 // chunkManagerStore is the manifest object store on the datacoord chunk
 // manager. Its keys are complete chunk manager keys.
 type chunkManagerStore struct{ cm storage.ChunkManager }
@@ -145,10 +150,12 @@ func (s *Server) initPKIndex(cm storage.ChunkManager) {
 		}, mgr, s.globalScheduler)
 	mgr.SetObserver(inspector)
 	cfg := pkindexgc.Config{
-		Interval:       Params.DataCoordCfg.PKIndexGCInterval.GetAsDuration(time.Second),
-		Grace:          Params.DataCoordCfg.PKIndexGCGrace.GetAsDuration(time.Second),
-		RetainVersions: Params.DataCoordCfg.PKIndexManifestRetainVersions.GetAsInt(),
-		RetainDuration: Params.DataCoordCfg.PKIndexManifestRetainDuration.GetAsDuration(time.Second),
+		Interval:         Params.DataCoordCfg.PKIndexGCInterval.GetAsDuration(time.Second),
+		Grace:            Params.DataCoordCfg.PKIndexGCGrace.GetAsDuration(time.Second),
+		RetainVersions:   Params.DataCoordCfg.PKIndexManifestRetainVersions.GetAsInt(),
+		RetainDuration:   Params.DataCoordCfg.PKIndexManifestRetainDuration.GetAsDuration(time.Second),
+		DropTolerance:    Params.DataCoordCfg.GCDropTolerance.GetAsDuration(time.Second),
+		MissingTolerance: Params.DataCoordCfg.GCMissingTolerance.GetAsDuration(time.Second),
 	}
 	s.pkindexCompaction = inspector
 	s.pkindexService.SetManager(mgr)
@@ -168,6 +175,28 @@ func (s *Server) initPKIndex(cm storage.ChunkManager) {
 		mlog.Error(s.ctx, "init primary key index gc failed, the gc is disabled", mlog.Err(err))
 	} else {
 		gc.SetObserver(inspector)
+		if s.indexMeta != nil && s.meta != nil {
+			collectionPaused := func(int64) bool { return false }
+			if paused != nil {
+				collectionPaused = paused
+			}
+			gc.EnableDroppedIndexGC(pkindexgc.IndexDeps{
+				IndexPresence: func(collectionID, indexID int64) pkindexgc.IndexPresence {
+					idxs := s.indexMeta.GetIndexesByID(collectionID, []int64{indexID})
+					if len(idxs) == 0 {
+						return pkindexgc.IndexMissing
+					}
+					if idxs[0].IsDeleted {
+						return pkindexgc.IndexDeleted
+					}
+					return pkindexgc.IndexLive
+				},
+				HasCollection: func(_ context.Context, collectionID int64) (bool, error) {
+					return s.meta.GetCollection(collectionID).IsCreated(), nil
+				},
+				CollectionPaused: collectionPaused,
+			}, mgr)
+		}
 		s.pkindexGC = gc
 	}
 }

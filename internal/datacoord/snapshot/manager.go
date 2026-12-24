@@ -1029,6 +1029,13 @@ func (sm *Manager) finishRestoreSnapshot(
 	rollback RollbackFunc,
 	validateResources ValidateResourcesFunc,
 ) (jobID int64, err error) {
+	// The restore copies the rows without the writes of the WAL, so the
+	// primary key index of the snapshot would miss their keys.
+	for _, idx := range snapshotData.Indexes {
+		if common.GetIndexType(idx.GetIndexParams()) == common.KVIndexType {
+			return 0, index.ErrPKIndexRejects("snapshot restore", sourceCollectionID)
+		}
+	}
 	if sm.CollectionRestorer != nil {
 		return sm.broadcastRestoreCollection(ctx, snapshotData, snapshotName, sourceCollectionID, targetCollectionName, targetDbName, pinID, external, snapshotS3Location, externalSpec)
 	}
@@ -1077,6 +1084,20 @@ func (sm *Manager) finishRestoreSnapshot(
 			restoreBroadcaster.Close()
 		}
 	}()
+
+	// A CreateIndex can take the collection lock between the restore of the
+	// collection and this point, while the collection is still empty. The
+	// restore message holds the lock from here until its callback created the
+	// copy job, which the precheck of a CreateIndex sees.
+	if index.HasLivePKIndex(sm.IndexMeta, collectionID) {
+		logger.Warn(ctx, "a primary key index was created on the restored collection, rolling back", mlog.Int64("collectionID", collectionID))
+		restoreBroadcaster.Close()
+		restoreBroadcaster = nil
+		if rollbackErr := rollback(ctx, targetDbName, targetCollectionName); rollbackErr != nil {
+			logger.Error(ctx, "rollback failed", mlog.Err(rollbackErr))
+		}
+		return 0, index.ErrPKIndexRejects("snapshot restore", collectionID)
+	}
 
 	if valErr := validateResources(ctx, collectionID, snapshotData); valErr != nil {
 		logger.Error(ctx, "resource validation failed, rolling back", mlog.Err(valErr))
@@ -1380,6 +1401,7 @@ func (sm *Manager) RestoreIndexes(
 				FieldId:      idx.FieldID,
 				IndexId:      idx.IndexID,
 				IndexName:    idx.IndexName,
+				IndexType:    common.GetIndexType(idx.IndexParams),
 			}).
 			WithBody(&message.CreateIndexMessageBody{
 				FieldIndex: model.MarshalIndexModel(idx),

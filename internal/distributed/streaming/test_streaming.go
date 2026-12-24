@@ -126,7 +126,7 @@ func (n *noopBroadcast) Observe(ctx context.Context, msgs ...message.ImmutableMe
 	return nil
 }
 
-func (n *noopBroadcast) Ack(ctx context.Context, msg message.ImmutableMessage) error {
+func (n *noopBroadcast) Ack(ctx context.Context, msg message.ImmutableMessage, extra *anypb.Any) error {
 	return nil
 }
 

@@ -239,6 +239,7 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	case message.MessageTypeRestoreSnapshot:
 		if created := messageutil.RestoreCollectionMessage(msg); created != nil {
 			m.handleCreateCollectionMessage(created)
+			m.observeRestoreSnapshot(created.TimeTick())
 		}
 	case message.MessageTypeCreatePartition:
 		m.handleCreatePartitionMessage(message.MustAsImmutableCreatePartitionMessageV1(msg))
@@ -255,10 +256,17 @@ func (m *VChannelRecoveryModule) ObserveMessage(
 	case message.MessageTypeCreateSegment:
 		m.handleCreateSegmentMessage(ctx, message.MustAsRetainedImmutableCreateSegmentMessageV2(retained))
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeTxn:
+		m.observeWrite(msg.TimeTick())
 		if err := m.handleInsertMessage(ctx, retained); err != nil {
 			retained.IntoPoisoned()
 			return true, merr.Wrap(err, "dispatch insert batches")
 		}
+	case message.MessageTypeImport, message.MessageTypeCommitImport:
+		m.observeWrite(msg.TimeTick())
+	case message.MessageTypeCreateIndex:
+		m.handleCreateIndexMessage(message.MustAsImmutableCreateIndexMessageV2(msg))
+	case message.MessageTypeDropIndex:
+		m.handleDropIndexMessage(message.MustAsImmutableDropIndexMessageV2(msg))
 	case message.MessageTypeFlush:
 		m.handleFlushMessage(ctx, retained)
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:

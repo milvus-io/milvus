@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 
@@ -31,6 +32,10 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
+
+// errResetDuringCommit signals that a TruncateCollection Reset ran after the
+// handover prepared its snapshot, so the commit must be discarded cleanly.
+var errResetDuringCommit = errors.New("primary key index was reset during handover")
 
 // sstStore owns the local sst/ directory of one vchannel (holding staged and
 // committed SST hard-links and downloaded tables), resolves missing tables
@@ -45,6 +50,7 @@ type sstStore struct {
 	mu               sync.Mutex
 	installedVersion int64
 	installedPaths   map[sst.ID]string
+	resetEpoch       uint64
 }
 
 func newSSTStore(dir, sstBasePath string, remote pkroot.Store, logger *mlog.Logger) *sstStore {
@@ -106,6 +112,12 @@ func (s *sstStore) version() int64 {
 	return s.installedVersion
 }
 
+type installGuard struct {
+	checkEpoch bool
+	epoch      uint64
+	resetTT    *atomic.Uint64
+}
+
 // installIfNewer installs the tables of m into eng when m is newer than the
 // installed manifest, and retires gens in the same step. local maps the tables
 // of this handover to their local files.
@@ -113,9 +125,17 @@ func (s *sstStore) version() int64 {
 // It finds the local file of every table of m in this order: local, the
 // tables that the store installed before, the sst directory (the links
 // survive a restart), and last a download from remote. It downloads outside mu
-// and checks the version again under it.
-func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m ManifestView, local map[sst.ID]string, gens ...engine.Generation) error {
+// and checks the version and reset guard again under it.
+func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m ManifestView, local map[sst.ID]string, guard installGuard, gens ...engine.Generation) error {
 	s.mu.Lock()
+	if guard.checkEpoch && s.resetEpoch != guard.epoch {
+		s.mu.Unlock()
+		return errResetDuringCommit
+	}
+	if guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load() {
+		s.mu.Unlock()
+		return nil
+	}
 	newer := m.Version > s.installedVersion
 	known := make(map[sst.ID]string, len(m.SSTs))
 	for _, ref := range m.SSTs {
@@ -126,7 +146,7 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 	s.mu.Unlock()
 
 	if !newer {
-		return s.retireCovered(ctx, eng, m, gens)
+		return s.retireCovered(ctx, eng, m, guard, gens)
 	}
 
 	tables := make([]engine.CommittedTable, 0, len(m.SSTs))
@@ -140,6 +160,12 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if guard.checkEpoch && s.resetEpoch != guard.epoch {
+		return errResetDuringCommit
+	}
+	if guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load() {
+		return nil
+	}
 	if m.Version <= s.installedVersion {
 		return s.retireCoveredLocked(ctx, eng, m, gens)
 	}
@@ -158,12 +184,15 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 }
 
 // retireCovered drops gens when a newer manifest than m is installed.
-func (s *sstStore) retireCovered(ctx context.Context, eng *engine.Engine, m ManifestView, gens []engine.Generation) error {
+func (s *sstStore) retireCovered(ctx context.Context, eng *engine.Engine, m ManifestView, guard installGuard, gens []engine.Generation) error {
 	if len(gens) == 0 {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if guard.checkEpoch && s.resetEpoch != guard.epoch {
+		return errResetDuringCommit
+	}
 	return s.retireCoveredLocked(ctx, eng, m, gens)
 }
 

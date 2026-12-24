@@ -10,6 +10,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
@@ -147,7 +148,7 @@ func runPromotionRepair(t *testing.T, scenario string) {
 		if retain {
 			release = owner.Clone().Release
 		}
-		m.Accept(owner)
+		m.Accept(owner, nil)
 		return release
 	}
 	replicate := func(msg message.BroadcastMutableMessage, ch string, tt int64, retain bool) func() {
@@ -355,7 +356,7 @@ func TestForcePromoteObservationCursorSurvivesTombstoneGC(t *testing.T) {
 	var attempts atomic.Int32
 	observedFirst, resumeFirst := make(chan struct{}), make(chan struct{})
 	promoting, retryPromotion := make(chan struct{}), make(chan struct{})
-	m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+	m.ack = func(ctx context.Context, msg message.ImmutableMessage, extra *anypb.Any) error {
 		id := msg.BroadcastHeader().BroadcastID
 		if id == 4 {
 			if attempts.Add(1) == 1 {
@@ -369,7 +370,7 @@ func TestForcePromoteObservationCursorSurvivesTombstoneGC(t *testing.T) {
 			}
 			return nil
 		}
-		return coord.Ack(ctx, msg)
+		return coord.Ack(ctx, msg, extra)
 	}
 	m.observe = func(ctx context.Context, msgs ...message.ImmutableMessage) error {
 		if err := coord.Observe(ctx, msgs...); err != nil {
@@ -423,13 +424,13 @@ func TestForcePromoteObservationCursorSurvivesTombstoneGC(t *testing.T) {
 			close(released[id])
 		})
 		retained[id] = owner.Clone()
-		m.Accept(owner)
+		m.Accept(owner, nil)
 		m.ackTaskMu.Lock()
 		task = m.ackTasks[i]
 		m.ackTaskMu.Unlock()
 	}
 	done := make(chan struct{})
-	m.Accept(message.NewOwnedImmutableMessage(promotionAckMessage(t, 4), func() { close(done) }))
+	m.Accept(message.NewOwnedImmutableMessage(promotionAckMessage(t, 4), func() { close(done) }), nil)
 	wait(observedFirst)
 	retained[2].Release()
 	wait(released[2])
