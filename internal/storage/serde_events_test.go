@@ -788,7 +788,15 @@ func (fakeUnsafeKeyCipher) GetUnsafeKey(ezID, collectionID int64) []byte {
 }
 
 func TestPackedReadersRejectEmptyCollectionKey(t *testing.T) {
-	cipher := &unavailableKeyCipher{}
+	checkPackedReadersRejectUnavailableKey(t, &unavailableKeyCipher{})
+}
+
+func TestPackedReadersRejectMissingCipherPlugin(t *testing.T) {
+	checkPackedReadersRejectUnavailableKey(t, nil)
+}
+
+func checkPackedReadersRejectUnavailableKey(t *testing.T, cipher hook.Cipher) {
+	t.Helper()
 	t.Cleanup(hookutil.SetTestCipher(cipher))
 	schema := &schemapb.CollectionSchema{
 		Fields:     []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64}},
