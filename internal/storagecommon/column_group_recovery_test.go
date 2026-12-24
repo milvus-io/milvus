@@ -208,3 +208,19 @@ func TestNormalizeColumnGroupStatisticsValidatesLayout(t *testing.T) {
 	require.True(t, proto.Equal(empty, normalized))
 	require.NotSame(t, empty, normalized)
 }
+
+func TestNormalizeColumnGroupStatisticsFieldSizes(t *testing.T) {
+	layout := []ColumnGroup{{GroupID: 7, Fields: []int64{101, 102}}}
+	base := &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+		{GroupId: 7, FieldIds: []int64{101, 102}, MemorySize: 10, FieldMemorySizes: map[int64]int64{101: 8, 102: 2}},
+		{GroupId: 9, FieldIds: []int64{102, 101}, MemorySize: 20, FieldMemorySizes: map[int64]int64{101: 7, 102: 13}},
+	}}}
+	got, err := NormalizeColumnGroupStatistics(layout, base)
+	require.NoError(t, err)
+	require.Equal(t, map[int64]int64{101: 15, 102: 15}, got.LoadResource.ColumnGroups[0].FieldMemorySizes)
+	require.EqualValues(t, 8, base.LoadResource.ColumnGroups[0].FieldMemorySizes[101])
+	base.LoadResource.ColumnGroups[1].FieldMemorySizes = nil
+	got, err = NormalizeColumnGroupStatistics(layout, base)
+	require.NoError(t, err)
+	require.Empty(t, got.LoadResource.ColumnGroups[0].FieldMemorySizes)
+}

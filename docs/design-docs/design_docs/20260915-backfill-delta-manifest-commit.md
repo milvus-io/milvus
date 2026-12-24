@@ -419,8 +419,28 @@ arrays also report `validElementCount` for each file. Include the rows
 preserved by a replacement in all measurements.
 
 DataCoord verifies the source revision, row coverage and existing group
-statistics before publication. It rejects a replacement that would split an
-existing shared group. A retry after publication must match the files and
+statistics before publication. Each output group still contains one field.
+A result can replace multiple members of the same source group. DataCoord
+retains the original group ID, format and file references while any member
+remains. It retires the group once all members have been replaced and counts
+each path in the resulting manifest once.
+
+For shared V3 groups, writers record each field's contribution to
+`memory_size` in `field_memory_sizes`. Each Arrow slice contributes its
+values, offsets and validity buffers independently, using the same calculation
+as the group total. A buffer shared between fields contributes to each field.
+Logical payload sizes and underlying whole-buffer sizes are not substitutes.
+A breakdown is usable only when it covers every field across every write and
+sums to the group total. A recorded zero is valid. A missing entry is unknown.
+
+An older group without a complete breakdown can still be replaced in full
+using fresh files for every member. For a partial replacement, first rewrite
+the segment through compaction with an upgraded writer and take a fresh
+snapshot. When restore already requires a full scan, the scan also recovers
+per-field measurements. Missing field sizes alone do not trigger that scan.
+DataCoord rejects a split with insufficient measurements before publishing.
+
+A retry after publication must match the files and
 statistics already installed. Unversioned results use the legacy commit
 path. Writers producing V2 or prebuilt V3 results cannot opt into version 1.
 

@@ -17,6 +17,7 @@
 package storage
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -77,6 +78,7 @@ type quantileEntry struct {
 // Not safe for concurrent use — the metacache SegmentStats wrapper guards it.
 type StatisticsCollector struct {
 	numRows              int64
+	missingInsertPrefix  bool // recovered rows with no statistics envelope
 	logicalWriteBytes    int64
 	hasLogicalWriteBytes bool
 	logicalWriteInvalid  bool
@@ -120,7 +122,11 @@ func NewStatisticsCollector() *StatisticsCollector {
 // and existing statistics such as quantiles still start with the first new batch.
 func NewStatisticsCollectorFromStats(stats *datapb.Statistics, numRows int64) *StatisticsCollector {
 	if stats == nil {
-		return &StatisticsCollector{logicalWriteInvalid: numRows > 0, hasUnknownFormat: numRows > 0}
+		return &StatisticsCollector{
+			missingInsertPrefix: numRows > 0,
+			logicalWriteInvalid: numRows > 0,
+			hasUnknownFormat:    numRows > 0,
+		}
 	}
 	c := &StatisticsCollector{numRows: numRows, logicalWriteInvalid: numRows > 0}
 	c.insertBinlogSize = stats.GetInsertBinlogSize()
@@ -192,17 +198,17 @@ func NewStatisticsCollectorFromStats(stats *datapb.Statistics, numRows int64) *S
 // mergeColumnGroups folds one sync's insert metadata into the current map in
 // place. Packed formats use ChildFields to describe a physical column group;
 // legacy field binlogs naturally form one group per field.
-func mergeColumnGroups(current map[int64]*datapb.ColumnGroupStatistics, inserts map[int64]*datapb.FieldBinlog) map[int64]*datapb.ColumnGroupStatistics {
+func mergeColumnGroups(current map[int64]*datapb.ColumnGroupStatistics, inserts map[int64]*datapb.FieldBinlog, firstSync bool) map[int64]*datapb.ColumnGroupStatistics {
 	if current == nil {
 		current = make(map[int64]*datapb.ColumnGroupStatistics)
 	}
 	for _, fieldBinlog := range inserts {
-		mergeColumnGroup(current, fieldBinlog)
+		mergeColumnGroup(current, fieldBinlog, firstSync)
 	}
 	return current
 }
 
-func mergeColumnGroup(groups map[int64]*datapb.ColumnGroupStatistics, fieldBinlog *datapb.FieldBinlog) {
+func mergeColumnGroup(groups map[int64]*datapb.ColumnGroupStatistics, fieldBinlog *datapb.FieldBinlog, allowFirst bool) {
 	if fieldBinlog == nil {
 		return
 	}
@@ -221,7 +227,8 @@ func mergeColumnGroup(groups map[int64]*datapb.ColumnGroupStatistics, fieldBinlo
 			group.FieldIds = append(group.FieldIds, fieldID)
 		}
 	}
-	for _, binlog := range fieldBinlog.GetBinlogs() {
+	for i, binlog := range fieldBinlog.GetBinlogs() {
+		storagecommon.AccumulateFieldMemorySizes(group, binlog.GetMemorySize(), binlog.GetFieldMemorySizes(), allowFirst && !ok && i == 0)
 		group.MemorySize += binlog.GetMemorySize()
 	}
 }
@@ -232,7 +239,7 @@ func mergeColumnGroup(groups map[int64]*datapb.ColumnGroupStatistics, fieldBinlo
 func BuildLoadResourceStatistics(inserts []*datapb.FieldBinlog) *datapb.LoadResourceStatistics {
 	groupByID := make(map[int64]*datapb.ColumnGroupStatistics, len(inserts))
 	for _, fieldBinlog := range inserts {
-		mergeColumnGroup(groupByID, fieldBinlog)
+		mergeColumnGroup(groupByID, fieldBinlog, true)
 	}
 	groups := make([]*datapb.ColumnGroupStatistics, 0, len(groupByID))
 	for _, group := range groupByID {
@@ -247,9 +254,10 @@ func BuildLoadResourceStatistics(inserts []*datapb.FieldBinlog) *datapb.LoadReso
 
 func cloneColumnGroup(group *datapb.ColumnGroupStatistics) *datapb.ColumnGroupStatistics {
 	return &datapb.ColumnGroupStatistics{
-		GroupId:    group.GetGroupId(),
-		FieldIds:   slices.Clone(group.GetFieldIds()),
-		MemorySize: group.GetMemorySize(),
+		GroupId:          group.GetGroupId(),
+		FieldIds:         slices.Clone(group.GetFieldIds()),
+		MemorySize:       group.GetMemorySize(),
+		FieldMemorySizes: maps.Clone(group.GetFieldMemorySizes()),
 	}
 }
 
@@ -308,6 +316,7 @@ func (c *StatisticsCollector) DigestWithLogicalWriteBytes(
 	} else if logicalWriteBytes != nil && *logicalWriteBytes == 0 && !c.logicalWriteInvalid && !c.hasLogicalWriteBytes {
 		c.hasLogicalWriteBytes = true
 	}
+	firstSync := c.numRows == 0 && !c.missingInsertPrefix
 	c.numRows += rows
 	c.digestValidElementCounts(inserts)
 	for _, fb := range inserts {
@@ -343,7 +352,7 @@ func (c *StatisticsCollector) DigestWithLogicalWriteBytes(
 		}
 	}
 	if len(inserts) > 0 {
-		c.columnGroups = mergeColumnGroups(c.columnGroups, inserts)
+		c.columnGroups = mergeColumnGroups(c.columnGroups, inserts, firstSync)
 	}
 	c.statsBinlogSize += statsBlobSize
 	if delta != nil {

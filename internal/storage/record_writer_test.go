@@ -98,6 +98,9 @@ func TestPackedRecordBatchWriterFieldLogicalSizes(t *testing.T) {
 	defer write.UnPatch()
 	require.Nil(t, w.GetFieldLogicalSizes())
 	require.NoError(t, w.Write(inline))
+	firstMemory := w.GetFieldMemorySizes(w.columnGroups[0])
+	require.Len(t, firstMemory, 2)
+	require.EqualValues(t, w.GetColumnGroupWrittenUncompressed(7), firstMemory[100]+firstMemory[101])
 	first := w.GetFieldLogicalSizes()
 	require.EqualValues(t, 1, first.Version)
 	require.EqualValues(t, 1, first.RowCount)
@@ -108,6 +111,7 @@ func TestPackedRecordBatchWriterFieldLogicalSizes(t *testing.T) {
 	delete(first.Fields, 100)
 
 	require.ErrorIs(t, w.Write(external), merr.ErrServiceUnavailable)
+	require.Equal(t, firstMemory, w.GetFieldMemorySizes(w.columnGroups[0]))
 	afterFailure := w.GetFieldLogicalSizes()
 	require.EqualValues(t, 1, afterFailure.RowCount)
 	requireLogicalSize(t, afterFailure.Fields[100], 3, 0)
@@ -159,6 +163,12 @@ func TestPackedRecordBatchWriterFieldLogicalSizesAcrossGroups(t *testing.T) {
 			ends:        []int64{3},
 		},
 		{
+			name:        "shared sliced batches",
+			compression: "zstd",
+			groups:      []storagecommon.ColumnGroup{{GroupID: 7, Columns: []int{0, 1}, Fields: []int64{pk, text}}},
+			ends:        []int64{1, 3},
+		},
+		{
 			name:        "two compressed groups and batches",
 			compression: "zstd",
 			groups: []storagecommon.ColumnGroup{
@@ -200,6 +210,13 @@ func TestPackedRecordBatchWriterFieldLogicalSizesAcrossGroups(t *testing.T) {
 			requireLogicalSize(t, sizes.Fields[pk], 5, 0)
 			requireLogicalSize(t, sizes.Fields[text], 4096, 3)
 
+			if len(tc.groups) == 1 {
+				// Each slice has its own terminal offset and one byte of validity.
+				overhead := int64(4*(3+len(tc.ends)) + len(tc.ends))
+				require.Equal(t, map[int64]int64{pk: 5 + overhead, text: 4096 + overhead}, w.GetFieldMemorySizes(tc.groups[0]))
+			} else {
+				require.Nil(t, w.GetFieldMemorySizes(tc.groups[0]))
+			}
 			groups, err := out.(*packed.ColumnGroups).ColumnGroupEntries()
 			require.NoError(t, err)
 			require.Len(t, groups, len(tc.groups))
@@ -544,19 +561,21 @@ func TestToWriterRecordRejectsNonNullTextTypeMismatch(t *testing.T) {
 func TestPackedRecordBatchWriterDisabledFieldLogicalSizesByDefault(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, DataType: schemapb.DataType_VarChar},
+		{FieldID: 101, DataType: schemapb.DataType_Int64},
 	}}
 	target, err := ConvertToArrowSchema(schema, true)
 	require.NoError(t, err)
 	b := array.NewRecordBuilder(memory.DefaultAllocator, target)
 	defer b.Release()
 	b.Field(0).(*array.StringBuilder).Append("hello")
-	rec := NewSimpleArrowRecord(b.NewRecord(), map[FieldID]int{100: 0})
+	b.Field(1).(*array.Int64Builder).Append(42)
+	rec := NewSimpleArrowRecord(b.NewRecord(), map[FieldID]int{100: 0, 101: 1})
 	defer rec.Release()
 
 	w := &packedRecordBatchWriter{
 		v3BatchStats: v3BatchStats{columnGroupUncompressed: make(map[int64]uint64)},
 		writer:       &packed.FFIPackedWriter{}, schema: schema, arrowSchema: target,
-		columnGroups: []storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0}, Fields: []int64{100}}},
+		columnGroups: []storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{1, 0}, Fields: []int64{101, 100}}},
 	}
 	write := mockey.Mock((*packed.FFIPackedWriter).WriteRecordBatch).Return(nil).Build()
 	defer write.UnPatch()
@@ -564,4 +583,9 @@ func TestPackedRecordBatchWriterDisabledFieldLogicalSizesByDefault(t *testing.T)
 	require.NoError(t, w.Write(rec))
 	require.EqualValues(t, 1, w.GetWrittenRowNum())
 	require.Nil(t, w.GetFieldLogicalSizes())
+	require.Nil(t, w.logicalLayout)
+	// The group order differs from the Arrow record order.
+	sizes := w.GetFieldMemorySizes(w.columnGroups[0])
+	require.EqualValues(t, calculateActualDataSize(rec.Column(100)), sizes[100])
+	require.EqualValues(t, calculateActualDataSize(rec.Column(101)), sizes[101])
 }
