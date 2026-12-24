@@ -289,8 +289,11 @@ OffsetPredicate::PrepareForAutoSampling() const {
 
 std::optional<double>
 OffsetPredicate::SampleFilterRatio(int32_t requested_rows) const {
-    if (requested_rows <= 0 || query_ == nullptr) {
+    if (query_ == nullptr) {
         return std::nullopt;
+    }
+    if (requested_rows <= 0) {
+        requested_rows = kDefaultSampleRows;
     }
     checkCancellation(query_);
     std::unique_ptr<Worker> worker;

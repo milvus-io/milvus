@@ -129,7 +129,7 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
         query_info_proto.materialized_view_involved();
     auto& params = search_info.search_params_;
     bool auto_in_filter = false;
-    int32_t configured_sample_rows = 24;
+    int32_t configured_sample_rows = kDefaultInFilterSampleRows;
     if (params.contains("__auto_in_filter")) {
         if (params["__auto_in_filter"].is_boolean()) {
             auto_in_filter = params["__auto_in_filter"].get<bool>();

@@ -31,6 +31,8 @@ namespace milvus::exec {
 // Lives in the query context until the synchronous vector search has joined its tasks.
 class OffsetPredicate {
  public:
+    static constexpr int32_t kDefaultSampleRows = kDefaultInFilterSampleRows;
+
     OffsetPredicate(expr::TypedExprPtr predicate, QueryContext* query);
     ~OffsetPredicate();
 
@@ -57,9 +59,10 @@ class OffsetPredicate {
     PrepareForAutoSampling() const;
 
     // Evaluates segment filter ratio via stratified uniform sampling (bounding
-    // unloaded multi-chunk cold columns to at most 2 chunks).
+    // unloaded multi-chunk cold columns to at most 2 chunks). Non-positive
+    // requested_rows defaults to kDefaultSampleRows.
     std::optional<double>
-    SampleFilterRatio(int32_t requested_rows) const;
+    SampleFilterRatio(int32_t requested_rows = kDefaultSampleRows) const;
 
     void
     RethrowIfFailed() const;

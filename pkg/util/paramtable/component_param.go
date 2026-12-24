@@ -5006,6 +5006,10 @@ type queryNodeConfig struct {
 	// partial search
 	PartialResultRequiredDataRatio ParamItem `refreshable:"true"`
 
+	// built-in open-source In-Filter trigger (active only when no external InFilterQueryHook is registered)
+	BuiltinInFilterEnable   ParamItem `refreshable:"true"`
+	BuiltinInFilterMaxRatio ParamItem `refreshable:"true"`
+
 	// output fields take
 	InternalCollectionUseTakeForOutput ParamItem `refreshable:"true"`
 	ExternalCollectionUseTakeForOutput ParamItem `refreshable:"true"`
@@ -6742,6 +6746,24 @@ user-task-polling:
 		Doc:          "indicates whether skipping the creation, maintenance, or checking of Bloom Filters for growing segments",
 	}
 	p.SkipGrowingSegmentBF.Init(base.mgr)
+
+	p.BuiltinInFilterEnable = ParamItem{
+		Key:          "queryNode.segcore.builtinInFilter.enable",
+		Version:      "3.0.0",
+		DefaultValue: "true",
+		Doc:          "Enable built-in open-source In-Filter trigger for unindexed VarChar/String predicates on HNSW indexes when no external InFilterQueryHook is installed.",
+		Export:       true,
+	}
+	p.BuiltinInFilterEnable.Init(base.mgr)
+
+	p.BuiltinInFilterMaxRatio = ParamItem{
+		Key:          "queryNode.segcore.builtinInFilter.maxFilterRatio",
+		Version:      "3.0.0",
+		DefaultValue: "0.70",
+		Doc:          "Maximum sampled segment filter-out ratio [0, 1) allowed for built-in open-source In-Filter before falling back to Pre-Filter.",
+		Export:       true,
+	}
+	p.BuiltinInFilterMaxRatio.Init(base.mgr)
 
 	p.PartialResultRequiredDataRatio = ParamItem{
 		Key:          "proxy.partialResultRequiredDataRatio",

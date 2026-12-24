@@ -62,6 +62,9 @@ struct BruteForceIndexParams {
     std::optional<int64_t> minhash_element_bit_width_;
 };
 
+// Default stratified sample size per sealed segment for in-filter ratio estimation.
+inline constexpr int32_t kDefaultInFilterSampleRows = 24;
+
 struct SearchInfo {
     int64_t topk_{0};
     // Number of entities a strict_group_size search fills each group to.
