@@ -1696,3 +1696,103 @@ TEST_P(BinlogIndexTest, LoadBinlogWithoutIndexMeta) {
     EXPECT_EQ(segment->get_row_count(), data_n);
     EXPECT_TRUE(segment->HasFieldData(vec_field_id));
 }
+
+TEST(test_chunk_segment,
+     SealedInterimMRLRetrievesFullVectorsBeforePersistentIndex) {
+    constexpr int64_t dim = 8;
+    constexpr int64_t mrl_dim = 4;
+    constexpr int64_t data_n = 700;
+
+    for (bool with_refine : {false, true}) {
+        SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
+                                 : "with_mrl_refine=false");
+        ScopedSegcoreConfigRestore config_restore;
+        InterimIndexConfigForTest options;
+        options.chunk_rows = 1024;
+        options.nlist = 16;
+        options.nprobe = 16;
+        options.dense_vector_interim_index_type =
+            knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+        ApplyInterimIndexConfigForTest(options);
+        SegcoreConfig::default_config()
+            .set_prefer_field_data_when_index_has_raw_data(false);
+
+        auto schema = std::make_shared<Schema>();
+        auto vec_field_id = schema->AddDebugField(
+            "fakevec", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2);
+        auto pk_field_id = schema->AddDebugField("pk", DataType::INT64);
+        schema->set_primary_field_id(pk_field_id);
+
+        std::map<std::string, std::string> index_params = {
+            {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+            {MRL_DIM_KEY, std::to_string(mrl_dim)},
+            {WITH_MRL_REFINE_KEY, with_refine ? "true" : "false"},
+        };
+        std::map<std::string, std::string> type_params = {
+            {knowhere::meta::DIM, std::to_string(dim)},
+        };
+        FieldIndexMeta field_index_meta(
+            vec_field_id, std::move(index_params), std::move(type_params));
+        auto collection_index_meta = std::make_shared<CollectionIndexMeta>(
+            226985,
+            std::map<FieldId, FieldIndexMeta>{
+                {vec_field_id, field_index_meta}});
+
+        auto segment = CreateSealedSegment(schema, collection_index_meta);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+
+        auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        auto dataset = DataGen(schema, data_n);
+        auto other_fields_info = PrepareInsertBinlog(kCollectionID,
+                                                     kPartitionID,
+                                                     kSegmentID,
+                                                     dataset,
+                                                     cm,
+                                                     "",
+                                                     {vec_field_id.get()});
+        ASSERT_NO_THROW(segment->LoadFieldData(other_fields_info));
+
+        std::vector<float> vec_values(data_n * dim);
+        for (int64_t i = 0; i < data_n; ++i) {
+            for (int64_t d = 0; d < dim; ++d) {
+                vec_values[i * dim + d] = static_cast<float>(i * dim + d);
+            }
+        }
+        auto vec_field_data = milvus::storage::CreateFieldData(
+            DataType::VECTOR_FLOAT, DataType::NONE, false, dim);
+        vec_field_data->FillFieldData(vec_values.data(), data_n);
+        auto vec_load_info = PrepareSingleFieldInsertBinlog(kCollectionID,
+                                                            kPartitionID,
+                                                            kSegmentID,
+                                                            vec_field_id.get(),
+                                                            {vec_field_data},
+                                                            cm);
+        ASSERT_NO_THROW(segment->LoadFieldData(vec_load_info));
+
+        ASSERT_TRUE(segment->HasIndex(vec_field_id));
+        ASSERT_TRUE(segment->HasFieldData(vec_field_id));
+        EXPECT_FALSE(sealed->IndexHasRawData(vec_field_id));
+        EXPECT_TRUE(segment->HasRawData(vec_field_id.get()));
+
+        std::vector<int64_t> offsets = {0, 17, 321, data_n - 1};
+        std::unique_ptr<DataArray> retrieved;
+        ASSERT_NO_THROW(retrieved = sealed->bulk_subscript(
+                            nullptr,
+                            vec_field_id,
+                            offsets.data(),
+                            static_cast<int64_t>(offsets.size())));
+        ASSERT_NE(retrieved, nullptr);
+        const auto& returned = retrieved->vectors().float_vector().data();
+        ASSERT_EQ(returned.size(), offsets.size() * dim);
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            const auto row = offsets[i];
+            for (int64_t d = 0; d < dim; ++d) {
+                EXPECT_FLOAT_EQ(returned[i * dim + d],
+                                vec_values[row * dim + d]);
+            }
+        }
+    }
+}

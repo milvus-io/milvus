@@ -107,6 +107,7 @@
 #include "index/scalar/text/TextIndexReader.h"
 #include "index/Utils.h"
 #include "index/contracts/query/IVectorReader.h"
+#include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorLoadResource.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
@@ -8905,16 +8906,22 @@ ChunkedSegmentSealedImpl::generate_interim_index(
                                                  value_type,
                                                  interim_index_type,
                                                  index_metric);
+        const auto mrl = is_sparse ? index::MRLConfig{}
+                                   : index::ResolveMRLConfig(build_config, dim);
         bool has_raw_data = false;
-        if (is_sparse || field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
-            has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(
-                interim_index_type, index_version, build_config);
-        } else if (field_meta.get_data_type() == DataType::VECTOR_FLOAT16) {
-            has_raw_data = knowhere::IndexStaticFaced<float16>::HasRawData(
-                interim_index_type, index_version, build_config);
-        } else if (field_meta.get_data_type() == DataType::VECTOR_BFLOAT16) {
-            has_raw_data = knowhere::IndexStaticFaced<bfloat16>::HasRawData(
-                interim_index_type, index_version, build_config);
+        if (!mrl.enabled) {
+            if (is_sparse ||
+                field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
+                has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(
+                    interim_index_type, index_version, build_config);
+            } else if (field_meta.get_data_type() == DataType::VECTOR_FLOAT16) {
+                has_raw_data = knowhere::IndexStaticFaced<float16>::HasRawData(
+                    interim_index_type, index_version, build_config);
+            } else if (field_meta.get_data_type() ==
+                       DataType::VECTOR_BFLOAT16) {
+                has_raw_data = knowhere::IndexStaticFaced<bfloat16>::HasRawData(
+                    interim_index_type, index_version, build_config);
+            }
         }
 
         if (committer != nullptr) {
