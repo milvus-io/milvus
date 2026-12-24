@@ -57,6 +57,12 @@ class GrowingColumn final : public ColumnInterface,
         return published_->GetAck();
     }
 
+    size_t
+    DataByteSize() const override {
+        // SegmentGrowingImpl accounts for growing data on insert and load.
+        return 0;
+    }
+
     bool
     CoversRowPrefix(OpContext*, size_t count) const override {
         return count <= NumRows();
@@ -91,10 +97,8 @@ class GrowingColumn final : public ColumnInterface,
     bool
     Supports(TargetType target) const;
 
-    void
-    InitGetter(OpContext*,
-               GetterPinPolicy policy,
-               AnyGetter getter) const override;
+    ChunkReadMode
+    GetChunkReadMode(TargetType target) const override;
 
     FieldMeta field_;
     std::unique_ptr<VectorBase> storage_;

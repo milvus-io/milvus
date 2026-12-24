@@ -53,6 +53,7 @@ import (
 	internaltypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -63,7 +64,9 @@ import (
 	msgadaptor "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	walimplsregistry "github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -1031,7 +1034,9 @@ func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
 	fencedCounter := metrics.StreamingNodePKIndexHandoverFailuresTotal.WithLabelValues(nodeID, "commit", "fenced")
 	beforeFenced := testutil.ToFloat64(fencedCounter)
 
-	mgr.GetForTest(pchannel).RequestFlush(vchannel, ins10Res.TimeTick)
+	ch := mgr.GetForTest(pchannel)
+	require.NotNil(t, ch)
+	ch.RequestFlush(vchannel, ins10Res.TimeTick)
 	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{11}, []int64{110}))
 	require.NoError(t, err)
 
@@ -1039,9 +1044,14 @@ func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
 		return testutil.ToFloat64(fencedCounter) >= beforeFenced+1
 	}, 10*time.Second, 20*time.Millisecond, "handover must observe ErrFenced after term advances")
 
-	// Source writer must remain writable until Seal and keep LastAcked pinned
-	// (no manifest committed).
-	assert.Equal(t, uint64(0), mgr.GetForTest(pchannel).LastAcked())
+	// Recovery may have read LastAcked while the index was clean. It cannot
+	// move backwards, but it must stay below the first uncommitted insert.
+	assert.Less(t, ch.LastAcked(), ins10Res.TimeTick)
+	idx := ch.IndexForTest(vchannel)
+	require.NotNil(t, idx)
+	assert.Zero(t, idx.LastCommittedTimeTick(), "the fenced handover must not commit the index")
+
+	// The source writer must remain writable until Seal.
 	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{200}))
 	require.NoError(t, err, "fenced PKIndex handover must not mark the WAL unavailable")
 	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{99}, []int64{999}))
@@ -1053,4 +1063,298 @@ func TestPKIndexChainFencedHandoverKeepsWALWritable(t *testing.T) {
 	assert.Equal(t, message.MessageTypeInsert, persisted[1].MessageType(), "pk=11")
 	assert.Equal(t, message.MessageTypeUpsert, persisted[2].MessageType(), "duplicate pk=10 still promoted after fenced handover")
 	assert.Equal(t, message.MessageTypeInsert, persisted[3].MessageType(), "new pk=99 stays Insert V2")
+}
+
+func pkChainDeleteV1(vchannel string, colID, partID int64, pks []int64) message.MutableMessage {
+	ts := make([]uint64, len(pks))
+	for i := range pks {
+		ts[i] = uint64(i + 1)
+	}
+	return message.NewDeleteMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&message.DeleteMessageHeader{CollectionId: colID, Rows: uint64(len(pks))}).
+		WithBody(&msgpb.DeleteRequest{
+			CollectionID: colID,
+			PartitionID:  partID,
+			PrimaryKeys:  &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+			Timestamps:   ts,
+			NumRows:      int64(len(pks)),
+		}).
+		MustBuildMutable()
+}
+
+// TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd exercises sequential
+// multi-wave autocommit Deletes on a pkindex-enabled vchannel backed by real
+// RecoveryStorage + Pebble snpkindex.Manager:
+//   - Insert PKs [1, 2, 3] in P1 and [4] in P2.
+//   - Wave 0: AllPartitions autocommit Delete [1, 2] -> succeeds.
+//   - Wave 1: AllPartitions autocommit Delete [2, 3] (cross-wave dup PK 2) -> succeeds.
+//   - Wave 2: Single-partition autocommit Delete(P1, [4]) -> succeeds; observe skips
+//     partition-scoped deletes to preserve the superset invariant on master.
+//   - After observe finishes: pkindex engine holds only PK 4; re-inserting PK 1
+//     stays Insert V2 while re-inserting PK 4 promotes to Upsert V2.
+//   - Verify zero BeginTxn/CommitTxn/RollbackTxn/Txn records in both consumer WAL
+//     and raw physical walimplstest log, and persisted Delete bodies match strictly.
+func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
+	const (
+		pchannel = "pk-chain-multiwave-del-p0"
+		vchannel = "pk-chain-multiwave-del-p0_1v0"
+		colID    = int64(1)
+		part1    = int64(10)
+		part2    = int64(20)
+	)
+	walimplstest.Reset()
+	paramtable.Init()
+	params := paramtable.Get()
+	params.Save(params.StreamingCfg.WALWriteAheadBufferKeepalive.Key, "500ms")
+	params.Save(params.StreamingCfg.WALWriteAheadBufferCapacity.Key, "10k")
+
+	env := snpkindex.NewFakeEnv(t, t.TempDir())
+
+	rc := idalloc.NewMockRootCoordClient(t)
+	rc.EXPECT().GetPChannelInfo(mock.Anything, mock.Anything).Return(&rootcoordpb.GetPChannelInfoResponse{}, nil).Maybe()
+	rc.EXPECT().AllocSegment(mock.Anything, mock.Anything).Return(&datapb.AllocSegmentResponse{Status: merr.Success()}, nil).Maybe()
+	rc.EXPECT().SaveBinlogPaths(mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
+
+	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
+	queryViewsPatch := mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).ListQueryViews).Return(nil, nil).Build()
+	t.Cleanup(func() { queryViewsPatch.UnPatch() })
+	catalog.EXPECT().GetConsumeCheckpoint(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().ListSegmentAssignment(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().ListVChannel(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().GetSalvageCheckpoint(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().SaveRecoverySnapshot(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+
+	fMixCoordClient := syncutil.NewFuture[internaltypes.MixCoordClient]()
+	fMixCoordClient.Set(rc)
+	resource.InitForTest(
+		t,
+		resource.OptMixCoordClient(fMixCoordClient),
+		resource.OptStreamingNodeCatalog(catalog),
+		resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))),
+		resource.OptPKIndexManager(env.Manager),
+	)
+	t.Cleanup(func() { resource.Resource().TimeTickInspector().Close() })
+
+	prevWAL := message.GetDefaultWALName()
+	message.RegisterDefaultWALName(message.WALNameTest)
+	t.Cleanup(func() { message.RegisterDefaultWALName(prevWAL) })
+
+	opener, err := registry.MustGetBuilder(
+		message.WALNameTest,
+		idempotency.NewInterceptorBuilder(),
+		redo.NewInterceptorBuilder(),
+		lock.NewInterceptorBuilder(),
+		replicate.NewInterceptorBuilder(),
+		timetick.NewInterceptorBuilder(),
+		shard.NewInterceptorBuilder(),
+		partialupdate.NewInterceptorBuilder(),
+	).Build()
+	require.NoError(t, err)
+	t.Cleanup(func() { opener.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	w, err := opener.Open(ctx, &wal.OpenOption{
+		Channel:        types.PChannelInfo{Name: pchannel, Term: 1},
+		DisableFlusher: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { w.Close() })
+
+	// Create collection with two partitions (opens real Pebble pkindex on observe).
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{part1, part2}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_multiwave_del_col", CollectionSchema: pkChainSchema()}).
+		MustBuildMutable()
+	_, err = w.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	// Insert PKs [1, 2, 3] into P1 and [4] into P2.
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part1, []int64{1, 2, 3}, []int64{10, 20, 30}))
+	require.NoError(t, err)
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, part2, []int64{4}, []int64{40}))
+	require.NoError(t, err)
+
+	// Multi-wave autocommit Deletes (no WAL txn).
+	wave0Res, err := w.Append(ctx, pkChainDeleteV1(vchannel, colID, common.AllPartitionsID, []int64{1, 2}))
+	require.NoError(t, err)
+
+	wave1Res, err := w.Append(ctx, pkChainDeleteV1(vchannel, colID, common.AllPartitionsID, []int64{2, 3}))
+	require.NoError(t, err)
+	assert.Greater(t, wave1Res.TimeTick, wave0Res.TimeTick)
+
+	wave2Res, err := w.Append(ctx, pkChainDeleteV1(vchannel, colID, part1, []int64{4}))
+	require.NoError(t, err)
+	assert.Greater(t, wave2Res.TimeTick, wave1Res.TimeTick)
+
+	inspector := resource.Resource().TimeTickInspector()
+
+	// Wait for RecoveryStorage observe to apply inserts and all three Delete waves (including Wave 2) into Pebble.
+	require.Eventually(t, func() bool {
+		inspector.TriggerSync(w.Channel(), true)
+		ch := env.Manager.GetForTest(pchannel)
+		if ch == nil || ch.LastObserved() < wave2Res.TimeTick {
+			return false
+		}
+		idx := ch.IndexForTest(vchannel)
+		if idx == nil || dedup.InflightLenForTest(idx.Decider()) != 0 {
+			return false
+		}
+		vals, err := idx.EngineForTest().MultiGet(ctx, [][]byte{
+			dedup.Int64PK(1).Encode(),
+			dedup.Int64PK(2).Encode(),
+			dedup.Int64PK(3).Encode(),
+			dedup.Int64PK(4).Encode(),
+		})
+		if err != nil || len(vals) != 4 {
+			return false
+		}
+		return vals[0] == nil && vals[1] == nil && vals[2] == nil && vals[3] != nil
+	}, 10*time.Second, 20*time.Millisecond, "observe must apply multi-wave AllPartitions deletes into the pkindex engine")
+
+	// Verify subsequent writes see the updated pkindex state:
+	// PK 1 was deleted (stays Insert V2); PK 4 survived single-partition delete (promoted to Upsert V2).
+	reins1Res, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, part1, []int64{1}, []int64{100}))
+	require.NoError(t, err)
+	reins4Res, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, part2, []int64{4}, []int64{400}))
+	require.NoError(t, err)
+
+	postCheckTT, err := resource.Resource().TSOAllocator().Allocate(ctx)
+	require.NoError(t, err)
+
+	// Scan consumer-visible WAL stream up to a persisted TimeTick >= postCheckTT.
+	var dmlMsgs []message.ImmutableMessage
+	var txnMsgCount int
+	scanDone := make(chan struct{})
+	syncDone := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-syncDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				inspector.TriggerSync(w.Channel(), true)
+			}
+		}
+	}()
+	scanner, err := w.Read(ctx, wal.ReadOption{
+		VChannel:      vchannel,
+		DeliverPolicy: options.DeliverPolicyAll(),
+		MesasgeHandler: msgadaptor.ChanMessageHandler(func() chan message.ImmutableMessage {
+			ch := make(chan message.ImmutableMessage, 64)
+			go func() {
+				defer close(scanDone)
+				for m := range ch {
+					switch m.MessageType() {
+					case message.MessageTypeBeginTxn, message.MessageTypeCommitTxn, message.MessageTypeRollbackTxn, message.MessageTypeTxn:
+						txnMsgCount++
+					case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
+						dmlMsgs = append(dmlMsgs, m)
+					case message.MessageTypeTimeTick:
+						if m.IsPersisted() && m.TimeTick() >= postCheckTT {
+							return
+						}
+					}
+				}
+			}()
+			return ch
+		}()),
+	})
+	require.NoError(t, err)
+	select {
+	case <-scanDone:
+		close(syncDone)
+		scanner.Close()
+	case <-ctx.Done():
+		close(syncDone)
+		scanner.Close()
+		<-scanDone
+		t.Fatalf("timed out waiting for WAL scan to reach TimeTick >= %d", postCheckTT)
+	}
+
+	assert.Zero(t, txnMsgCount, "WAL consumer stream must contain zero BeginTxn/CommitTxn/RollbackTxn/Txn messages")
+	require.Len(t, dmlMsgs, 7, "WAL must contain 2 initial Inserts + 3 autocommit Delete waves + 2 follow-up writes")
+
+	assert.Equal(t, message.MessageTypeInsert, dmlMsgs[0].MessageType())
+	assert.Equal(t, message.MessageTypeInsert, dmlMsgs[1].MessageType())
+
+	// Wave 0 persisted Delete: autocommit, AllPartitions [1, 2].
+	require.Equal(t, message.MessageTypeDelete, dmlMsgs[2].MessageType())
+	assert.Equal(t, wave0Res.MessageID, dmlMsgs[2].MessageID())
+	assert.Nil(t, dmlMsgs[2].TxnContext())
+	delWave0 := message.MustAsImmutableDeleteMessageV1(dmlMsgs[2])
+	assert.Equal(t, uint64(2), delWave0.Header().GetRows())
+	bodyWave0, err := delWave0.Body(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, common.AllPartitionsID, bodyWave0.GetPartitionID())
+	assert.Equal(t, []int64{1, 2}, bodyWave0.GetPrimaryKeys().GetIntId().GetData())
+
+	// Wave 1 persisted Delete: autocommit, AllPartitions [2, 3].
+	require.Equal(t, message.MessageTypeDelete, dmlMsgs[3].MessageType())
+	assert.Equal(t, wave1Res.MessageID, dmlMsgs[3].MessageID())
+	assert.Nil(t, dmlMsgs[3].TxnContext())
+	delWave1 := message.MustAsImmutableDeleteMessageV1(dmlMsgs[3])
+	assert.Equal(t, uint64(2), delWave1.Header().GetRows())
+	bodyWave1, err := delWave1.Body(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, common.AllPartitionsID, bodyWave1.GetPartitionID())
+	assert.Equal(t, []int64{2, 3}, bodyWave1.GetPrimaryKeys().GetIntId().GetData())
+
+	// Wave 2 persisted Delete: autocommit, single-partition P1 [4].
+	require.Equal(t, message.MessageTypeDelete, dmlMsgs[4].MessageType())
+	assert.Equal(t, wave2Res.MessageID, dmlMsgs[4].MessageID())
+	assert.Nil(t, dmlMsgs[4].TxnContext())
+	delWave2 := message.MustAsImmutableDeleteMessageV1(dmlMsgs[4])
+	assert.Equal(t, uint64(1), delWave2.Header().GetRows())
+	bodyWave2, err := delWave2.Body(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, part1, bodyWave2.GetPartitionID())
+	assert.Equal(t, []int64{4}, bodyWave2.GetPrimaryKeys().GetIntId().GetData())
+
+	// Post-delete re-inserts: PK 1 stays Insert V2; PK 4 promoted to Upsert V2.
+	assert.Equal(t, reins1Res.MessageID, dmlMsgs[5].MessageID())
+	assert.Equal(t, message.MessageTypeInsert, dmlMsgs[5].MessageType(), "re-insert of AllPartitions-deleted PK 1 stays Insert V2")
+	assert.Equal(t, reins4Res.MessageID, dmlMsgs[6].MessageID())
+	assert.Equal(t, message.MessageTypeUpsert, dmlMsgs[6].MessageType(), "re-insert of PK 4 promotes to Upsert V2")
+
+	// Also verify the raw physical WAL log contains zero BeginTxn/CommitTxn/RollbackTxn records.
+	rawOpener, err := walimplsregistry.MustGetBuilder(message.WALNameTest).Build()
+	require.NoError(t, err)
+	defer rawOpener.Close()
+	rawWAL, err := rawOpener.Open(ctx, &walimpls.OpenOption{
+		Channel: types.PChannelInfo{Name: pchannel, Term: 1, AccessMode: types.AccessModeRO},
+	})
+	require.NoError(t, err)
+	defer rawWAL.Close()
+	rawScanner, err := rawWAL.Read(ctx, walimpls.ReadOption{
+		Name:          "raw-multiwave-delete-verify",
+		DeliverPolicy: options.DeliverPolicyAll(),
+	})
+	require.NoError(t, err)
+	defer rawScanner.Close()
+
+	rawTxnRecords := 0
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out reading raw WAL up to TimeTick >= %d", postCheckTT)
+		case m, ok := <-rawScanner.Chan():
+			require.True(t, ok, "raw WAL scanner closed before reaching postCheckTT")
+			switch m.MessageType() {
+			case message.MessageTypeBeginTxn, message.MessageTypeCommitTxn, message.MessageTypeRollbackTxn:
+				rawTxnRecords++
+			case message.MessageTypeTimeTick:
+				if m.TimeTick() >= postCheckTT {
+					assert.Zero(t, rawTxnRecords, "raw physical WAL must contain zero BeginTxn/CommitTxn/RollbackTxn records")
+					return
+				}
+			}
+		}
+	}
 }

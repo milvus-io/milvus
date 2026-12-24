@@ -9,7 +9,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/cockroachdb/errors v1.9.1
 	github.com/google/uuid v1.6.0
-	github.com/milvus-io/milvus-proto/go-api/v3 v3.0.0-20261208062403-73d37649a258
+	github.com/milvus-io/milvus-proto/go-api/v3 v3.0.0-20261221043207-441e21f83ba0
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
 	github.com/samber/lo v1.52.0
 	github.com/stretchr/testify v1.11.1
@@ -48,3 +48,5 @@ require (
 	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace github.com/milvus-io/milvus-proto/go-api/v3 => github.com/Hanaroku152/milvus-proto/go-api/v3 v3.0.0-20261224055625-655dd771df86

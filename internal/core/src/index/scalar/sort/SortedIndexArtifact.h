@@ -42,16 +42,36 @@ struct SortedStringPackedPlan {
 SortedStringPackedPlan
 PlanSortedStringPayload(const SortedStringLayout& layout);
 
-template <typename T>
-class SortedIndexArtifact final : public storage::Artifact {
+struct BlockPolicy {
+    bool by_rows;
+    size_t limit;
+};
+
+class SortedArtifact : public storage::Artifact {
  public:
+    virtual void
+    SerializeBlocks(storage::IndexEntryWriter& writer,
+                    BlockPolicy policy) const = 0;
+};
+
+template <typename T>
+class SortedIndexArtifact final : public SortedArtifact {
+ public:
+    // `exact_offsets`: `idx_to_offsets` holds -1 for every invalid coordinate
+    // and a position in [0, data.size()) for every valid one. The single-cell
+    // V3 layout then records sort_format::kIdxToOffsetsExact.
     SortedIndexArtifact(std::vector<IndexStructure<T>> data,
                         TargetBitmap valid_bitset,
                         std::vector<int32_t> idx_to_offsets,
                         size_t total_num_rows,
-                        bool nested);
+                        bool nested,
+                        bool exact_offsets);
 
     ~SortedIndexArtifact() override;
+
+    void
+    SerializeBlocks(storage::IndexEntryWriter& writer,
+                    BlockPolicy policy) const override;
 
     void
     Serialize(storage::FileSink& sink) const override;
@@ -69,9 +89,10 @@ class SortedIndexArtifact final : public storage::Artifact {
     std::vector<int32_t> idx_to_offsets_;
     size_t total_num_rows_{0};
     bool nested_{false};
+    bool exact_offsets_{false};
 };
 
-class SortedStringIndexArtifact final : public storage::Artifact {
+class SortedStringIndexArtifact final : public SortedArtifact {
  public:
     SortedStringIndexArtifact(
         std::vector<std::string> unique_values,
@@ -82,6 +103,10 @@ class SortedStringIndexArtifact final : public storage::Artifact {
         bool nested);
 
     ~SortedStringIndexArtifact() override;
+
+    void
+    SerializeBlocks(storage::IndexEntryWriter& writer,
+                    BlockPolicy policy) const override;
 
     void
     Serialize(storage::FileSink& sink) const override;

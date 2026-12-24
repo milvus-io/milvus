@@ -17,7 +17,7 @@
 // Package neighbors maps ordered query candidates to per-anchor context windows.
 package neighbors
 
-import "errors"
+import "github.com/milvus-io/milvus/pkg/v3/util/merr"
 
 // Position identifies a row in the caller's grouped candidate buffers.
 type Position struct {
@@ -44,7 +44,7 @@ type Window struct {
 // rows without copying them. Time is O(rows + anchors), space O(anchors).
 func Locate[ID ~int64 | ~string](groups [][]ID, anchors []ID, before, after int) ([]Window, error) {
 	if before < 0 || after < 0 {
-		return nil, errors.New("neighbor counts must be non-negative")
+		return nil, merr.WrapErrParameterInvalidMsg("neighbor counts must be non-negative")
 	}
 	out := make([]Window, len(anchors))
 	if len(anchors) == 0 {
@@ -61,7 +61,7 @@ func Locate[ID ~int64 | ~string](groups [][]ID, anchors []ID, before, after int)
 				continue
 			}
 			if prev.Found {
-				return nil, errors.New("ambiguous visible anchor primary key")
+				return nil, merr.WrapErrParameterInvalidMsg("ambiguous visible anchor primary key")
 			}
 			windows[id] = Window{
 				Found:  true,

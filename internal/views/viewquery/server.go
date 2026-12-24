@@ -22,6 +22,7 @@ import (
 // Framework serves unary and streaming Phase 2 RPCs for either role.
 type Framework struct {
 	viewpb.UnimplementedViewQueryServiceServer
+	provider   SegmentHandleProvider
 	execution  nodeExecution
 	activeRPCs atomic.Int64
 	onFull     func()
@@ -130,6 +131,12 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 		}
 	}
 	return nil
+}
+
+// ContextTopKOnView shares admission, view pinning and execution with QueryOnView.
+// The distinct method protects workers that predate the ContextTopK plan arm.
+func (s *Framework) ContextTopKOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+	return s.QueryOnView(ctx, req)
 }
 
 func (s *Framework) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {

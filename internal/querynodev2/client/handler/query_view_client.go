@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -49,7 +50,15 @@ func (qvc *queryViewClient) SearchOnViewStream(ctx context.Context, nodeID int64
 }
 
 func (qvc *queryViewClient) QueryOnView(ctx context.Context, nodeID int64, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+	native, err := planpb.HasContextTopK(req.GetLegacyReq().GetSerializedExprPlan())
+	if err != nil {
+		return nil, err
+	}
+
 	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.QueryOnViewResponse, error) {
+		if native {
+			return client.ContextTopKOnView(ctx, req)
+		}
 		return client.QueryOnView(ctx, req)
 	})
 }

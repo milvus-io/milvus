@@ -46,11 +46,19 @@ func (k SeekKey) valid() bool {
 // Seek builds a strict lexicographic range for a single group. Reverse every
 // direction for predecessors, including the unique primary-key tie breaker.
 // The caller supplies a validated scope and appends the primary key last.
-func Seek(scope string, group SeekKey, keys []SeekKey, before bool) (string, string, error) {
-	if !group.valid() || len(keys) == 0 {
+func Seek(scope string, group, keys []SeekKey, before bool) (string, string, error) {
+	if len(group) == 0 || len(keys) == 0 {
 		return "", "", ErrInvalid
 	}
 	seen := make(map[string]bool)
+	terms := make([]string, len(group))
+	for i, k := range group {
+		if !k.valid() || seen[k.Field] {
+			return "", "", ErrInvalid
+		}
+		seen[k.Field] = true
+		terms[i] = k.Field + " == " + k.literal()
+	}
 	order := make([]string, len(keys))
 	var cond string
 	for i := len(keys) - 1; i >= 0; i-- {
@@ -71,7 +79,7 @@ func Seek(scope string, group SeekKey, keys []SeekKey, before bool) (string, str
 		}
 		cond = term
 	}
-	expr := group.Field + " == " + group.literal() + " and (" + cond + ")"
+	expr := strings.Join(terms, " and ") + " and (" + cond + ")"
 	if scope != "" {
 		expr = "(" + scope + ") and (" + expr + ")"
 	}

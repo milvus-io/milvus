@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "mmap/ColumnGetter.h"
 #include "mmap/VortexColumn.h"
 
 #include <array>
@@ -1207,6 +1208,40 @@ CheckOrderedTake(VortexColumn& column, DataType type, TakePinPolicy policy) {
 
 template <typename T>
 void
+CheckSlicedGetter(VortexColumn& column, DataType type) {
+    const int64_t physical[] = {8, 9, 10, 11, 2, 3, 4, 5};
+    ColumnGetter<T> cached(nullptr, column);
+    const auto first = cached.Get(0);
+    ASSERT_TRUE(first);
+    EXPECT_FALSE(cached.Get(1));
+    const auto second = cached.Get(4);
+    ASSERT_TRUE(second);
+    EXPECT_FALSE(cached.Get(7));
+
+    // Both decoded results must serve new rows without reloading the cells.
+    const int64_t offsets[] = {2, 6};
+    EXPECT_TRUE(column.CellsLoaded(offsets, 2));
+    column.ManualEvictCache();
+    for (const auto row : offsets) {
+        EXPECT_FALSE(column.CellsLoaded(&row, 1));
+        const auto hit = cached.Get(row);
+        ASSERT_TRUE(hit);
+        EXPECT_EQ(std::string_view(*hit), ExpectedString(type, physical[row]));
+        EXPECT_FALSE(column.CellsLoaded(&row, 1));
+    }
+    EXPECT_EQ(std::string_view(*first), ExpectedString(type, physical[0]));
+    EXPECT_EQ(std::string_view(*second), ExpectedString(type, physical[4]));
+
+    ColumnGetter<T> transient(nullptr, column, GetterPinPolicy::Transient);
+    const auto saved = transient.GetOwn(4);
+    ASSERT_TRUE(saved);
+    EXPECT_FALSE(transient.GetOwn(1));
+    column.ManualEvictCache();
+    EXPECT_EQ(std::string_view(*saved), ExpectedString(type, physical[4]));
+}
+
+template <typename T>
+void
 CheckCandidateTake(VortexColumn& column,
                    TakePinPolicy policy,
                    std::vector<int64_t> offsets) {
@@ -1438,10 +1473,11 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
         const std::vector<int64_t> offsets{15, 0, 15, 8};
         group->ManualEvictCache();
         const ColumnInterface& logical = column;
-        logical.PrefetchFrom(nullptr, 0, nullptr);
+        auto warmup = ScanOptions::ForData(0, TargetType::None);
+        warmup.prefetch = true;
+        ASSERT_NE(logical.Scan(nullptr, warmup), nullptr);
         EXPECT_FALSE(column.CellsLoaded(offsets.data(), 1));
-        auto getter = logical.OpenGetter<int32_t>(
-            nullptr, ColumnInterface::GetterPinPolicy::Auto);
+        ColumnGetter<int32_t> getter(nullptr, logical, GetterPinPolicy::Auto);
         EXPECT_EQ(getter.GetOwn(15), 150);
         group->ManualEvictCache();
         // Another row from the same file reuses the getter's decoded values.
@@ -1780,20 +1816,19 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
     std::vector<int64_t> offsets{0, 15, 16, 17, 31, 16};
 
     {
-        using Policy = ColumnInterface::GetterPinPolicy;
+        using Policy = GetterPinPolicy;
         for (const auto policy : {Policy::Cache, Policy::Transient}) {
-            EXPECT_THROW(int_column.OpenGetter<double>(nullptr, policy),
+            EXPECT_THROW(ColumnGetter<double>(nullptr, int_column, policy),
                          SegcoreError);
         }
-        auto cached = int_column.OpenGetter<int32_t>(nullptr);
+        ColumnGetter<int32_t> cached(nullptr, int_column);
         EXPECT_EQ(cached.Get(17), 170);
         EXPECT_FALSE(int_column.CellsLoaded(first_file_offset, 1));
         int_column.ManualEvictCache();
         EXPECT_EQ(cached.GetOwn(16), 160);
         EXPECT_FALSE(int_column.CellsLoaded(second_file_offset, 1));
         EXPECT_EQ(cached.Get(1), 10);
-        auto transient =
-            int_column.OpenGetter<int32_t>(nullptr, Policy::Transient);
+        ColumnGetter<int32_t> transient(nullptr, int_column, Policy::Transient);
         EXPECT_THROW(transient.Get(31), SegcoreError);
         EXPECT_EQ(transient.GetOwn(31), 310);
     }
@@ -2760,6 +2795,27 @@ BuildInt64NestedArray(const std::vector<Int64NestedRow>& rows) {
     return array;
 }
 
+// ARRAY lengths in input order; nullopt is a NULL row.
+using ArrayLengths = std::vector<std::optional<int64_t>>;
+
+// Reads lengths and checks that the batches cover the input once, in order.
+ArrayLengths
+CollectArrayLengths(const ColumnInterface& column,
+                    const ColumnInterface::ArrayLengthRows& rows) {
+    ArrayLengths lengths;
+    column.ReadArrayLengths(
+        nullptr, rows, [&](const ColumnInterface::ArrayLengthBatch& batch) {
+            EXPECT_EQ(batch.out_pos, static_cast<int64_t>(lengths.size()));
+            EXPECT_GT(batch.size, 0);
+            for (int64_t i = 0; i < batch.size; ++i) {
+                lengths.push_back(!batch.validity || batch.validity[i]
+                                      ? std::optional<int64_t>(batch.lengths[i])
+                                      : std::nullopt);
+            }
+        });
+    return lengths;
+}
+
 VortexColumn::FileInfo
 WriteSingleColumnVortexFile(const std::filesystem::path& path,
                             int64_t field_id,
@@ -3540,12 +3596,8 @@ TEST(VortexColumnTest, NativeListStructElementOffsets) {
         FieldId(field_id), field_meta, std::to_string(field_id), column_group);
 
     const int32_t selected[]{3, 1, 0, 2, 3};
-    std::vector<int64_t> lengths;
-    column.ReadArrayLengths(
-        nullptr, OffsetView::From(selected, 5), [&](auto batch) {
-            lengths.insert(lengths.end(), batch.begin(), batch.end());
-        });
-    EXPECT_EQ(lengths, (std::vector<int64_t>{3, -1, 2, 0, 3}));
+    EXPECT_EQ(CollectArrayLengths(column, OffsetView::From(selected, 5)),
+              (ArrayLengths{3, std::nullopt, 2, 0, 3}));
 
     auto offsets =
         StructElementOffsetsSealed::BuildFromColumn(column, field_meta, 4);
@@ -3604,6 +3656,80 @@ TEST(VortexColumnTest, ElementNullableStructElementOffsets) {
         EXPECT_EQ(range.first, expected[row].first) << row;
         EXPECT_EQ(range.second, expected[row].second) << row;
     }
+
+    std::filesystem::remove_all(dir);
+}
+
+// Ranges and offsets cross the 8192-row read bound, the 1024-row batch bound
+// and a file bound; validity and positions follow the input rows.
+TEST(VortexColumnTest, ArrayLengthsAcrossReadAndFileBounds) {
+    constexpr int64_t field_id = kNormalizedFieldIdBase + 15;
+    constexpr int64_t first_rows = 8300;
+    constexpr int64_t total = first_rows + 1100;
+    auto properties =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    auto dir =
+        MakeVortexTestDir("milvus_vortex_array_lengths_test", properties);
+    ArrayLengths expected(total);
+    std::vector<Int64ListRow> rows(total);
+    for (int64_t row = 0; row < total; ++row) {
+        if (row % 5 == 3) {
+            continue;
+        }
+        expected[row] = row * 7 % 13;
+        rows[row].emplace();
+        for (int64_t k = 0; k < *expected[row]; ++k) {
+            rows[row]->push_back(k % 3 == 1 ? std::nullopt
+                                            : std::optional<int64_t>(k));
+        }
+    }
+    auto first = WriteSingleColumnVortexFile(
+        dir / "first.vx",
+        field_id,
+        BuildInt64ListArray(
+            std::vector<Int64ListRow>(rows.begin(), rows.begin() + first_rows)),
+        *properties);
+    auto second = WriteSingleColumnVortexFile(
+        dir / "second.vx",
+        field_id,
+        BuildInt64ListArray(
+            std::vector<Int64ListRow>(rows.begin() + first_rows, rows.end())),
+        *properties);
+    auto column_group = MakeColumnGroup(
+        {first, second}, properties, {std::to_string(field_id)});
+    FieldMeta field_meta(FieldName("s[values]"),
+                         FieldId(field_id),
+                         DataType::ARRAY,
+                         DataType::INT64,
+                         true,
+                         true,
+                         std::nullopt);
+    VortexColumn column(
+        FieldId(field_id), field_meta, std::to_string(field_id), column_group);
+    ASSERT_EQ(static_cast<int64_t>(column.NumRows()), total);
+
+    for (const auto& [start, count] : std::vector<std::pair<int64_t, int64_t>>{
+             {0, total}, {100, 8200}, {8191, 2}, {8250, 100}, {total, 0}}) {
+        EXPECT_EQ(CollectArrayLengths(column,
+                                      ColumnInterface::RowRange{start, count}),
+                  ArrayLengths(expected.begin() + start,
+                               expected.begin() + start + count))
+            << "range " << start << "+" << count;
+    }
+
+    std::vector<int64_t> offsets{8299, 3, 8300, 0, total - 1, 8299};
+    for (int64_t row = 7000; row < 9000; ++row) {
+        offsets.push_back(row);
+    }
+    ArrayLengths expected_offsets;
+    for (const auto row : offsets) {
+        expected_offsets.push_back(expected[row]);
+    }
+    EXPECT_EQ(CollectArrayLengths(
+                  column,
+                  OffsetView::From(offsets.data(),
+                                   static_cast<int64_t>(offsets.size()))),
+              expected_offsets);
 
     std::filesystem::remove_all(dir);
 }
@@ -4410,6 +4536,23 @@ TEST(VortexColumnTest, NullableAllScalarTypesScanCorrectness) {
         for (const auto policy :
              {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
             CheckOrderedTake(column, type, policy);
+        }
+        if (type == DataType::VARCHAR || type == DataType::JSON) {
+            auto first = file_info;
+            first.start_index = 8;
+            first.end_index = 12;
+            auto second = file_info;
+            second.start_index = 2;
+            second.end_index = 6;
+            const auto name = std::to_string(field_id.get());
+            auto group = MakeColumnGroup({first, second}, properties, {name});
+            VortexColumn sliced(
+                field_id, MakeNullableFieldMeta(field_id, type), name, group);
+            if (type == DataType::VARCHAR) {
+                CheckSlicedGetter<std::string_view>(sliced, type);
+            } else {
+                CheckSlicedGetter<Json>(sliced, type);
+            }
         }
         if (type == DataType::JSON) {
             auto pinned = column.StringViews(nullptr, 0);

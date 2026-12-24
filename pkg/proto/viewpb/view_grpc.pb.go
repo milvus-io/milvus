@@ -277,6 +277,8 @@ const (
 	ViewQueryService_QueryOnView_FullMethodName        = "/milvus.proto.view.ViewQueryService/QueryOnView"
 	ViewQueryService_QueryOnViewStream_FullMethodName  = "/milvus.proto.view.ViewQueryService/QueryOnViewStream"
 	ViewQueryService_StatisticsOnView_FullMethodName   = "/milvus.proto.view.ViewQueryService/StatisticsOnView"
+	ViewQueryService_ReadHitsOnView_FullMethodName     = "/milvus.proto.view.ViewQueryService/ReadHitsOnView"
+	ViewQueryService_ContextTopKOnView_FullMethodName  = "/milvus.proto.view.ViewQueryService/ContextTopKOnView"
 )
 
 // ViewQueryServiceClient is the client API for ViewQueryService service.
@@ -294,6 +296,10 @@ type ViewQueryServiceClient interface {
 	// QueryOnViewStream executes the same query over a bidirectional stream.
 	QueryOnViewStream(ctx context.Context, opts ...grpc.CallOption) (ViewQueryService_QueryOnViewStreamClient, error)
 	StatisticsOnView(ctx context.Context, in *StatisticsOnViewRequest, opts ...grpc.CallOption) (*StatisticsOnViewResponse, error)
+	// Read projected fields from the physical rows returned by SearchOnView.
+	ReadHitsOnView(ctx context.Context, in *ReadHitsOnViewRequest, opts ...grpc.CallOption) (*ReadHitsOnViewResponse, error)
+	// Older workers reject this method before interpreting an unknown plan arm.
+	ContextTopKOnView(ctx context.Context, in *QueryOnViewRequest, opts ...grpc.CallOption) (*QueryOnViewResponse, error)
 }
 
 type viewQueryServiceClient struct {
@@ -393,6 +399,24 @@ func (c *viewQueryServiceClient) StatisticsOnView(ctx context.Context, in *Stati
 	return out, nil
 }
 
+func (c *viewQueryServiceClient) ReadHitsOnView(ctx context.Context, in *ReadHitsOnViewRequest, opts ...grpc.CallOption) (*ReadHitsOnViewResponse, error) {
+	out := new(ReadHitsOnViewResponse)
+	err := c.cc.Invoke(ctx, ViewQueryService_ReadHitsOnView_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *viewQueryServiceClient) ContextTopKOnView(ctx context.Context, in *QueryOnViewRequest, opts ...grpc.CallOption) (*QueryOnViewResponse, error) {
+	out := new(QueryOnViewResponse)
+	err := c.cc.Invoke(ctx, ViewQueryService_ContextTopKOnView_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ViewQueryServiceServer is the server API for ViewQueryService service.
 // All implementations should embed UnimplementedViewQueryServiceServer
 // for forward compatibility
@@ -408,6 +432,10 @@ type ViewQueryServiceServer interface {
 	// QueryOnViewStream executes the same query over a bidirectional stream.
 	QueryOnViewStream(ViewQueryService_QueryOnViewStreamServer) error
 	StatisticsOnView(context.Context, *StatisticsOnViewRequest) (*StatisticsOnViewResponse, error)
+	// Read projected fields from the physical rows returned by SearchOnView.
+	ReadHitsOnView(context.Context, *ReadHitsOnViewRequest) (*ReadHitsOnViewResponse, error)
+	// Older workers reject this method before interpreting an unknown plan arm.
+	ContextTopKOnView(context.Context, *QueryOnViewRequest) (*QueryOnViewResponse, error)
 }
 
 // UnimplementedViewQueryServiceServer should be embedded to have forward compatible implementations.
@@ -428,6 +456,12 @@ func (UnimplementedViewQueryServiceServer) QueryOnViewStream(ViewQueryService_Qu
 }
 func (UnimplementedViewQueryServiceServer) StatisticsOnView(context.Context, *StatisticsOnViewRequest) (*StatisticsOnViewResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method StatisticsOnView not implemented")
+}
+func (UnimplementedViewQueryServiceServer) ReadHitsOnView(context.Context, *ReadHitsOnViewRequest) (*ReadHitsOnViewResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReadHitsOnView not implemented")
+}
+func (UnimplementedViewQueryServiceServer) ContextTopKOnView(context.Context, *QueryOnViewRequest) (*QueryOnViewResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ContextTopKOnView not implemented")
 }
 
 // UnsafeViewQueryServiceServer may be embedded to opt out of forward compatibility for this service.
@@ -547,6 +581,42 @@ func _ViewQueryService_StatisticsOnView_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ViewQueryService_ReadHitsOnView_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadHitsOnViewRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ViewQueryServiceServer).ReadHitsOnView(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ViewQueryService_ReadHitsOnView_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ViewQueryServiceServer).ReadHitsOnView(ctx, req.(*ReadHitsOnViewRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ViewQueryService_ContextTopKOnView_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(QueryOnViewRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ViewQueryServiceServer).ContextTopKOnView(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ViewQueryService_ContextTopKOnView_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ViewQueryServiceServer).ContextTopKOnView(ctx, req.(*QueryOnViewRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ViewQueryService_ServiceDesc is the grpc.ServiceDesc for ViewQueryService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -565,6 +635,14 @@ var ViewQueryService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "StatisticsOnView",
 			Handler:    _ViewQueryService_StatisticsOnView_Handler,
+		},
+		{
+			MethodName: "ReadHitsOnView",
+			Handler:    _ViewQueryService_ReadHitsOnView_Handler,
+		},
+		{
+			MethodName: "ContextTopKOnView",
+			Handler:    _ViewQueryService_ContextTopKOnView_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

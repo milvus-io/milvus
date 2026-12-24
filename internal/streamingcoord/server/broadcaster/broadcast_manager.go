@@ -147,9 +147,24 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 	pendingAckCallbackTasks := make([]*broadcastTask, 0, len(recoveryTasks))
 	tombstoneIDs := make([]uint64, 0, len(recoveryTasks))
 	idxOfKeys := newIdempotencyIndex()
+	managerCtx, cancel := context.WithCancel(context.Background())
+	m := &broadcastTaskManager{
+		lifetime:          typeutil.NewLifetime(),
+		ctx:               managerCtx,
+		cancel:            cancel,
+		mu:                &sync.Mutex{},
+		tasks:             tasks,
+		schemaTasks:       schemaTasks,
+		idempotencyIndex:  idxOfKeys,
+		resourceKeyLocker: rkLocker,
+		metrics:           metrics,
+		ackScheduler:      ackScheduler,
+	}
+
 	for _, task := range recoveryTasks {
 		switch task.task.State {
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_WAIT_ACK:
+			m.pending.track(task)
 			guards, err := rkLocker.FastLock(task.Header().ResourceKeys.Collect()...)
 			if err != nil {
 				panic(err)
@@ -165,8 +180,9 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
-			// The task is recovered from the remote cluster, so it doesn't hold the resource lock.
-			// but the task execution order should be protected by the order of broadcastID (by ackCallbackScheduler)
+			m.pending.track(task)
+			// Replicated tasks bypass admission locks. The callback scheduler
+			// orders conflicting AckAll callbacks by CChannel TimeTick.
 			if task.isControlChannelAcked() || isAllDone(task.task) {
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
@@ -181,21 +197,7 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 		idxOfKeys.Add(task.IdempotencyScope(), task.Header().BroadcastID)
 	}
 
-	managerCtx, cancel := context.WithCancel(context.Background())
-	m := &broadcastTaskManager{
-		lifetime:           typeutil.NewLifetime(),
-		ctx:                managerCtx,
-		cancel:             cancel,
-		mu:                 &sync.Mutex{},
-		tasks:              tasks,
-		schemaTasks:        schemaTasks,
-		idempotencyIndex:   idxOfKeys,
-		resourceKeyLocker:  rkLocker,
-		metrics:            metrics,
-		broadcastScheduler: newBroadcasterScheduler(pendingTasks, logger),
-		ackScheduler:       ackScheduler,
-	}
-
+	m.broadcastScheduler = newBroadcasterScheduler(pendingTasks, logger)
 	// Set the broadcast task manager reference for accessing incomplete tasks.
 	ackScheduler.bm = m
 
@@ -215,8 +217,10 @@ type broadcastTaskManager struct {
 	// mu protects task membership and the idempotency index. Never acquire a
 	// published task's lock while holding mu; immutable task attributes are safe.
 	mu                 *sync.Mutex
+	dataViews          *DataViewSource
 	tasks              map[uint64]*broadcastTask // map the broadcastID to the broadcastTaskState
 	schemaTasks        *schemaTaskIndex
+	pending            pendingBroadcastIndex
 	idempotencyIndex   *idempotencyIndex // map the idempotency key to the broadcastID that owns it
 	resourceKeyLocker  *resourceKeyLocker
 	metrics            *broadcasterMetrics
@@ -232,6 +236,11 @@ func (bm *broadcastTaskManager) WithResourceKeys(ctx context.Context, resourceKe
 // WithUnreplicableResourceKeys acquires the resource keys for a broadcast that stays in this cluster.
 // The message never leaves this cluster, so the replicate role is not checked.
 func (bm *broadcastTaskManager) WithUnreplicableResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (BroadcastAPI, error) {
+	// A Flush retry can reach the old coordinator while gRPC is draining.
+	// Its previous task may still hold the collection lock until recovery.
+	if bm.ctx.Err() != nil {
+		return nil, broadcastShutdownError(ctx)
+	}
 	return bm.withResourceKeys(ctx, func(ctx context.Context) error { return ctx.Err() }, true, resourceKeys...)
 }
 
@@ -366,11 +375,9 @@ func (bm *broadcastTaskManager) broadcast(
 ) (*types.BroadcastAppendResult, error) {
 	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
 		guards.Unlock()
-		return nil, errors.Mark(status.NewOnShutdownError("broadcaster is closing"), ErrBroadcastTaskNotCreated)
+		return nil, errors.Mark(broadcastShutdownError(ctx), ErrBroadcastTaskNotCreated)
 	}
 	defer bm.lifetime.Done()
-	ctx, cancel := contextutil.MergeContext(ctx, bm.ctx)
-	defer cancel()
 
 	// Validation is now done before calling broadcast (in DataCoord for import operations)
 	// CheckCallback mechanism has been removed as part of the import refactoring
@@ -394,7 +401,7 @@ func (bm *broadcastTaskManager) broadcast(
 		// bounded by the request context, which answers with the caller's own timeout
 		// instead of an ID that nothing backs. An owner already tombstoned returns
 		// immediately.
-		result, err := task.BlockUntilDone(ctx)
+		result, err := task.BlockUntilDone(ctx, bm.ctx.Done())
 		if err != nil {
 			return nil, err
 		}
@@ -404,6 +411,14 @@ func (bm *broadcastTaskManager) broadcast(
 
 	// Add it into broadcast scheduler to broadcast the message into all vchannels.
 	return bm.broadcastScheduler.AddTask(ctx, newPendingBroadcastTask(task))
+}
+
+// Prefer the caller's cancellation or deadline if it races with shutdown.
+func broadcastShutdownError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return status.NewOnShutdownError("broadcaster is closing")
 }
 
 // LegacyAck is the legacy ack function for the broadcast task.
@@ -486,6 +501,9 @@ func (bm *broadcastTaskManager) Close() {
 	bm.broadcastScheduler.Close()
 	bm.lifetime.Wait()
 	bm.ackScheduler.Close()
+	for _, task := range bm.tasks {
+		task.releaseDataViewRefs()
+	}
 }
 
 // getOrAddBroadcastTask resolves the idempotency scope and registers the task in
@@ -536,8 +554,10 @@ func (bm *broadcastTaskManager) getOrAddBroadcastTask(
 	// process. It builds no shared state, but it is cheap enough to hold bm.mu across
 	// at DDL frequency.
 	newIncomingTask := newBroadcastTaskFromBroadcastMessage(msg, bm.metrics, bm.ackScheduler)
+	newIncomingTask.dataViews = bm.dataViews
 	newIncomingTask.SetLogger(bm.Logger())
 	newIncomingTask.WithResourceKeyLockGuards(guards)
+	bm.pending.track(newIncomingTask)
 	bm.tasks[broadcastID] = newIncomingTask
 	newIncomingTask.schemaTasks = bm.schemaTasks
 	bm.idempotencyIndex.Add(scope, broadcastID)
@@ -563,7 +583,9 @@ func (bm *broadcastTaskManager) getOrCreateBroadcastTask(msg message.ImmutableMe
 	}
 
 	newBroadcastTask := newBroadcastTaskFromImmutableMessage(msg, bm.metrics, bm.ackScheduler)
+	newBroadcastTask.dataViews = bm.dataViews
 	newBroadcastTask.SetLogger(bm.Logger())
+	bm.pending.track(newBroadcastTask)
 	bm.tasks[bh.BroadcastID] = newBroadcastTask
 	newBroadcastTask.schemaTasks = bm.schemaTasks
 	bm.idempotencyIndex.Add(newBroadcastTask.IdempotencyScope(), bh.BroadcastID)
@@ -588,6 +610,9 @@ func (bm *broadcastTaskManager) removeBroadcastTask(broadcastIDs ...uint64) {
 	for _, broadcastID := range broadcastIDs {
 		if t, ok := bm.tasks[broadcastID]; ok {
 			bm.idempotencyIndex.Remove(t.IdempotencyScope(), broadcastID)
+			if t.pending != nil {
+				t.pending.remove(t.collectionID, broadcastID)
+			}
 		}
 		delete(bm.tasks, broadcastID)
 	}

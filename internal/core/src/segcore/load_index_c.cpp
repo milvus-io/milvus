@@ -12,7 +12,6 @@
 #include "segcore/load_index_c.h"
 
 #include <folly/ExceptionWrapper.h>
-#include <folly/ScopeGuard.h>
 #include <stdlib.h>
 #include <string.h>
 #include <chrono>
@@ -35,7 +34,7 @@
 #include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
-#include "common/Tracer.h"
+#include "common/StorageTrace.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
 #include "common/type_c.h"
@@ -47,7 +46,6 @@
 #include "log/Log.h"
 #include "monitor/scope_metric.h"
 #include "nlohmann/json.hpp"
-#include "opentelemetry/trace/span.h"
 #include "pb/cgo_msg.pb.h"
 #include "pb/schema.pb.h"
 #include "segcore/Types.h"
@@ -252,21 +250,19 @@ EstimateLoadIndexResourceFromSerializedInfo(
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
-bool
-TryReserveLoadingResourceWithTimeout(CResourceUsage size,
-                                     int64_t millisecond_timeout) {
-    // Failure direction is safe: false means "reservation failed" and the Go
-    // caller backs off, whereas an escaping exception would cross the C ABI
-    // and terminate the process.
+CStatus
+TryReserveLoadingResource(CResourceUsage size, bool* reserved) {
     try {
-        return milvus::cachinglayer::Manager::GetInstance()
-            .ReserveLoadingResourceWithTimeout(
-                milvus::cachinglayer::ResourceUsage(size.memory_bytes,
-                                                    size.disk_bytes),
-                std::chrono::milliseconds(millisecond_timeout));
+        AssertInfo(reserved != nullptr, "reserved output is null");
+        *reserved = false;
+        *reserved = milvus::cachinglayer::Manager::GetInstance()
+                        .ReserveLoadingResourceWithTimeout(
+                            milvus::cachinglayer::ResourceUsage(
+                                size.memory_bytes, size.disk_bytes),
+                            std::chrono::milliseconds::zero());
+        return milvus::SuccessCStatus();
     }
-    CGO_CATCH_AND_LOG("TryReserveLoadingResourceWithTimeout")
-    return false;
+    CGO_CATCH_AND_RETURN_CSTATUS
 }
 
 void
@@ -308,19 +304,13 @@ AppendIndexV2(CTraceContext c_trace, CLoadIndexInfo c_load_index_info) {
             static_cast<milvus::segcore::LoadIndexInfo*>(c_load_index_info);
         AssertInfo(load_index_info != nullptr, "load index info is null");
 
-        auto ctx = milvus::tracer::TraceContext{
-            c_trace.traceID, c_trace.spanID, c_trace.traceFlags};
-        auto span = milvus::tracer::StartSpan("SegCoreLoadIndex", &ctx);
-        milvus::tracer::SetRootSpan(span);
-        auto trace_guard = folly::makeGuard([&]() {
-            span->End();
-            milvus::tracer::CloseRootSpan();
-        });
+        milvus::tracer::StorageTrace trace(
+            "SegCoreLoadIndex", milvus::tracer::CopyTraceContext(c_trace));
 
         if (milvus::segcore::CanLazyCreateSealedIndexSlot(*load_index_info)) {
             milvus::segcore::PrepareLazySealedIndexSlot(*load_index_info);
         } else {
-            LoadIndexData(ctx, load_index_info);
+            LoadIndexData(trace.Context(), load_index_info);
         }
 
         LOG_INFO(

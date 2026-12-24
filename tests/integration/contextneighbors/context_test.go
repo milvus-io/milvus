@@ -41,6 +41,7 @@ import (
 type contextSuite struct {
 	integration.MiniClusterSuite
 	large bool
+	trace func(context.Context, *contextSuite, string)
 	check func(context.Context, *contextSuite, string, []int64)
 }
 
@@ -61,8 +62,12 @@ func (s *contextSuite) TestOrderedRanges() {
 	}
 	ctx, cancel := context.WithTimeout(c.GetContext(), timeout)
 	defer cancel()
-	q1 := c.DefaultQueryNode()
+
 	name := "neighbors" + funcutil.GenRandomStr()
+	if s.trace != nil {
+		s.trace(ctx, s, name)
+		return
+	}
 	const dim = 16
 
 	const pk = integration.Int64Field
@@ -94,8 +99,10 @@ func (s *contextSuite) TestOrderedRanges() {
 				expected = append(expected, id)
 			}
 		}
-		s.Require().NoError(merr.CheckRPCCall(client.Insert(ctx, &milvuspb.InsertRequest{CollectionName: name,
-			FieldsData: []*schemapb.FieldData{ids, topic, stamp, priority, integration.NewFloatVectorFieldData(integration.FloatVecField, n, dim)}, HashKeys: integration.GenerateHashKeys(n), NumRows: uint32(n)})))
+		s.Require().NoError(merr.CheckRPCCall(client.Insert(ctx, &milvuspb.InsertRequest{
+			CollectionName: name,
+			FieldsData:     []*schemapb.FieldData{ids, topic, stamp, priority, integration.NewFloatVectorFieldData(integration.FloatVecField, n, dim)}, HashKeys: integration.GenerateHashKeys(n), NumRows: uint32(n),
+		})))
 		f, err := client.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{name}})
 		s.Require().NoError(merr.CheckRPCCall(f, err))
 		s.WaitForFlush(ctx, f.GetFlushCollSegIDs()[name].GetData(), f.GetCollFlushTs()[name], "", name)
@@ -104,49 +111,18 @@ func (s *contextSuite) TestOrderedRanges() {
 	s.WaitForIndexBuilt(ctx, name, integration.FloatVecField)
 	s.Require().NoError(merr.CheckRPCCall(client.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: name})))
 	s.WaitForLoad(ctx, name)
-	// A small collection can fit entirely on one worker. Split the fixture
-	// explicitly rather than relying on an asynchronous balancing decision.
-	s.Require().NoError(merr.CheckRPCCall(c.MixCoordClient.SuspendBalance(ctx, &querypb.SuspendBalanceRequest{})))
-	defer c.MixCoordClient.ResumeBalance(ctx, &querypb.ResumeBalanceRequest{})
-	q2 := c.AddQueryNode()
-	// Process health precedes admission to the collection replica.
-	s.Require().Eventually(func() bool {
-		replicas, err := client.GetReplicas(ctx, &milvuspb.GetReplicasRequest{CollectionName: name})
-		if merr.CheckRPCCall(replicas, err) != nil {
-			return false
-		}
-		for _, replica := range replicas.GetReplicas() {
-			if slices.Contains(replica.GetNodeIds(), q1.GetNodeID()) && slices.Contains(replica.GetNodeIds(), q2.GetNodeID()) {
-				return true
-			}
-		}
-		return false
-	}, time.Minute, time.Second)
-	initial, err := c.MixCoordClient.GetQueryNodeDistribution(ctx, &querypb.GetQueryNodeDistributionRequest{NodeID: q1.GetNodeID()})
-	s.Require().NoError(merr.CheckRPCCall(initial, err))
-	s.Require().Greater(len(initial.GetSealedSegmentIDs()), 1)
-	s.Require().NoError(merr.CheckRPCCall(c.MixCoordClient.TransferSegment(ctx, &querypb.TransferSegmentRequest{
-		SourceNodeID: q1.GetNodeID(), TargetNodeID: q2.GetNodeID(), SegmentID: initial.GetSealedSegmentIDs()[0],
-	})))
-	moved := initial.GetSealedSegmentIDs()[0]
-	s.Require().Eventually(func() bool {
-		for _, id := range []int64{q1.GetNodeID(), q2.GetNodeID()} {
-			dist, err := c.MixCoordClient.GetQueryNodeDistribution(ctx, &querypb.GetQueryNodeDistributionRequest{NodeID: id})
-			if merr.CheckRPCCall(dist, err) != nil || len(dist.GetSealedSegmentIDs()) == 0 || slices.Contains(dist.GetSealedSegmentIDs(), moved) != (id == q2.GetNodeID()) {
-				return false
-			}
-		}
-		return true
-	}, time.Minute, time.Second)
+	s.splitTraceSegments(ctx, name)
 	slices.SortFunc(expected, compareEvents)
-	s.T().Logf("segment %d moved from QueryNode %d to %d, reference size %d", moved, q1.GetNodeID(), q2.GetNodeID(), len(expected))
+	s.T().Logf("reference size %d", len(expected))
 	for _, pos := range []int{0, 2, len(expected) / 3, len(expected) / 2, len(expected) - 3, len(expected) - 1} {
 		id := expected[pos]
 		for _, before := range []bool{false, true} {
-			expr, order, err := neighbors.Seek(pk+" >= 100", neighbors.SeekKey{Field: "topic"}, []neighbors.SeekKey{{Field: "stamp", Value: id % 11}, {Field: "priority", Value: id % 3, Desc: true}, {Field: pk, Value: id}}, before)
+			expr, order, err := neighbors.Seek(pk+" >= 100", []neighbors.SeekKey{{Field: "topic"}}, []neighbors.SeekKey{{Field: "stamp", Value: id % 11}, {Field: "priority", Value: id % 3, Desc: true}, {Field: pk, Value: id}}, before)
 			s.Require().NoError(err)
-			res, err := client.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, Expr: expr, OutputFields: []string{pk}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
-				QueryParams: []*commonpb.KeyValuePair{{Key: "order_by_fields", Value: order}, {Key: "limit", Value: "7"}}})
+			res, err := client.Query(ctx, &milvuspb.QueryRequest{
+				CollectionName: name, Expr: expr, OutputFields: []string{pk}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
+				QueryParams: []*commonpb.KeyValuePair{{Key: "order_by_fields", Value: order}, {Key: "limit", Value: "7"}},
+			})
 			s.Require().NoError(merr.CheckRPCCall(res, err))
 			want := expected[pos+1 : min(pos+8, len(expected))]
 			if before {
@@ -192,4 +168,50 @@ func compareEvents(a, b int64) int {
 		return int(b%3 - a%3)
 	}
 	return int(a - b)
+}
+
+func (s *contextSuite) splitTraceSegments(ctx context.Context, name string) {
+	c := s.Cluster
+	client := c.MilvusClient
+	q1 := c.DefaultQueryNode()
+	// A small collection can fit entirely on one worker. Split the fixture
+	// explicitly rather than relying on an asynchronous balancing decision.
+	s.Require().NoError(merr.CheckRPCCall(c.MixCoordClient.SuspendBalance(ctx, &querypb.SuspendBalanceRequest{})))
+	s.T().Cleanup(func() { c.MixCoordClient.ResumeBalance(c.GetContext(), &querypb.ResumeBalanceRequest{}) })
+	q2 := c.AddQueryNode()
+	// Process health precedes admission to the collection replica.
+	s.Require().Eventually(func() bool {
+		replicas, err := client.GetReplicas(ctx, &milvuspb.GetReplicasRequest{CollectionName: name})
+		if merr.CheckRPCCall(replicas, err) != nil {
+			return false
+		}
+		for _, replica := range replicas.GetReplicas() {
+			if slices.Contains(replica.GetNodeIds(), q1.GetNodeID()) && slices.Contains(replica.GetNodeIds(), q2.GetNodeID()) {
+				return true
+			}
+		}
+		return false
+	}, time.Minute, time.Second)
+	s.moveTraceSegment(ctx, q1.GetNodeID(), q2.GetNodeID())
+}
+
+func (s *contextSuite) moveTraceSegment(ctx context.Context, source, target int64) {
+	c := s.Cluster
+	initial, err := c.MixCoordClient.GetQueryNodeDistribution(ctx, &querypb.GetQueryNodeDistributionRequest{NodeID: source})
+	s.Require().NoError(merr.CheckRPCCall(initial, err))
+	s.Require().Greater(len(initial.GetSealedSegmentIDs()), 1)
+	s.Require().NoError(merr.CheckRPCCall(c.MixCoordClient.TransferSegment(ctx, &querypb.TransferSegmentRequest{
+		SourceNodeID: source, TargetNodeID: target, SegmentID: initial.GetSealedSegmentIDs()[0],
+	})))
+	moved := initial.GetSealedSegmentIDs()[0]
+	s.Require().Eventually(func() bool {
+		for _, id := range []int64{source, target} {
+			dist, err := c.MixCoordClient.GetQueryNodeDistribution(ctx, &querypb.GetQueryNodeDistributionRequest{NodeID: id})
+			if merr.CheckRPCCall(dist, err) != nil || len(dist.GetSealedSegmentIDs()) == 0 || slices.Contains(dist.GetSealedSegmentIDs(), moved) != (id == target) {
+				return false
+			}
+		}
+		return true
+	}, time.Minute, time.Second)
+	s.T().Logf("segment %d moved from QueryNode %d to %d", moved, source, target)
 }

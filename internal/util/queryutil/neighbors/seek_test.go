@@ -19,7 +19,7 @@ package neighbors
 import "testing"
 
 func TestSeekStrictTuple(t *testing.T) {
-	group := SeekKey{Field: "topic", Value: -2}
+	group := []SeekKey{{Field: "topic", Value: -2}}
 	keys := []SeekKey{{Field: "ts", Value: 8, Desc: true}, {Field: "id", Value: 3}}
 	for _, tc := range []struct {
 		before      bool
@@ -41,11 +41,16 @@ func TestSeekStrictTuple(t *testing.T) {
 }
 
 func TestSeekBoundTuple(t *testing.T) {
-	group := SeekKey{Field: "topic", Parameter: "g"}
+	group := []SeekKey{{Field: "tenant", Value: 7}, {Field: "topic", Parameter: "g"}}
 	keys := []SeekKey{{Field: "stamp", Parameter: "s"}, {Field: "id", Parameter: "pk"}}
 	expr, order, err := Seek("", group, keys, true)
-	if err != nil || expr != "topic == {g} and (stamp < {s} or (stamp == {s} and (id < {pk})))" || order != "stamp:desc,id:desc" {
+	if err != nil || expr != "tenant == 7 and topic == {g} and (stamp < {s} or (stamp == {s} and (id < {pk})))" || order != "stamp:desc,id:desc" {
 		t.Fatalf("unexpected seek: %q %q %v", expr, order, err)
+	}
+	for _, bad := range [][]SeekKey{nil, {group[0], group[0]}, {group[0], keys[0]}, {group[0], {Field: "bad name"}}} {
+		if _, _, err := Seek("", bad, keys, false); err != ErrInvalid {
+			t.Fatalf("accepted group %v", bad)
+		}
 	}
 	keys[0].Parameter = "bad} or true"
 	if _, _, err := Seek("", group, keys, false); err != ErrInvalid {

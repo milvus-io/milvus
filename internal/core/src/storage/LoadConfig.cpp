@@ -18,8 +18,7 @@
 
 #include <atomic>
 #include <mutex>
-#include "storage/LoadAdmissionController.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 #include "common/EasyAssert.h"
 
@@ -45,16 +44,18 @@ SetLoadAsyncReadEnabled(const bool enabled) {
         return;
     }
     // Mode changes require quiescent loading; live mixed-mode rollout is unsupported.
-    auto& admission = LoadAdmissionController::GetInstance();
-    const auto limit =
-        enabled ? admission.CapacitySlots()
-                : static_cast<size_t>(ThreadPools::GetLoadExecutorWorkers());
-    if (!ConfigureLoadOverheadControllers(
-            limit, enabled ? admission.CapacityBytes() : 0)) {
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
+    if (!admission.ConfigureOverhead(
+            enabled, enabled ? 0 : ThreadPools::GetLoadExecutorWorkers())) {
         ThrowInfo(ErrorCode::UnexpectedError,
                   "Failed to configure loading overhead for load mode");
     }
     g_async_load_enabled.store(enabled, std::memory_order_release);
+}
+
+size_t
+InitialLoadOverheadExecutorSlots() {
+    return LoadAsyncReadEnabled() ? 0 : ThreadPools::GetLoadExecutorWorkers();
 }
 
 int64_t

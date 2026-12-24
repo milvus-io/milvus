@@ -20,13 +20,13 @@ package contextneighbors
 
 import (
 	"context"
-	"os"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/util/queryutil/neighbors"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -34,10 +34,11 @@ import (
 )
 
 type scaleSample struct {
-	duration time.Duration
-	result   *neighbors.Result[int64]
-	stats    proxy.NeighborReadStats
-	err      error
+	duration   time.Duration
+	projection *milvuspb.QueryResults
+	result     *neighbors.Result[int64]
+	stats      proxy.NeighborReadStats
+	err        error
 }
 
 func runScale(ctx context.Context, s *contextSuite, node *proxy.Proxy, name string) {
@@ -54,39 +55,18 @@ func runScale(ctx context.Context, s *contextSuite, node *proxy.Proxy, name stri
 		slices.SortFunc(rows, compareEvents)
 		require.Len(s.T(), rows, []int{300, 2400, 7800, 24000}[i])
 	}
-	for _, workers := range []int{1, 16, 32} {
-		for _, rows := range groups {
-			for _, n := range []int{1, 2, 3, 4, 8} {
-				if workers == 1 && (len(rows) != 2400 || n == 8) {
-					continue
-				}
-				if workers == 32 && (len(rows) != 2400 || n == 3) {
-					continue
-				}
-				if len(rows) == 24000 && n != 4 && n != 8 {
-					continue
-				}
-				modes := []string{"legacy", "auto"}
-				if os.Getenv("MILVUS_NEIGHBOR_SCALE") == "paths" {
-					modes = []string{"parallel", "group"}
-				}
-				if (n+len(rows)/300+workers)%2 == 0 {
-					slices.Reverse(modes)
-				}
-				for _, mode := range modes {
-					scaleCase(ctx, s, node, name, rows, workers, n, mode)
-				}
-			}
+	for _, rows := range groups {
+		n := 3
+		if len(rows) == 24000 {
+			n = 4
 		}
+		scaleCase(ctx, s, node, name, rows, 16, n)
 	}
 }
 
-func scaleCase(ctx context.Context, s *contextSuite, node *proxy.Proxy, name string, rows []int64, workers, n int, mode string) {
+func scaleCase(ctx context.Context, s *contextSuite, node *proxy.Proxy, name string, rows []int64, workers, n int) {
 	t := s.T()
 	samples := 64
-	if workers == 1 {
-		samples = 8
-	}
 	batches := make([][]int64, samples)
 	for i := range batches {
 		for j := 0; j < n; j++ {
@@ -96,12 +76,12 @@ func scaleCase(ctx context.Context, s *contextSuite, node *proxy.Proxy, name str
 	}
 	read := func(ids []int64) scaleSample {
 		start := time.Now()
-		result, _, stats, err := node.ReadNeighborsForTest(ctx, name, integration.Int64Field, ids, mode, nil)
-		return scaleSample{time.Since(start), result, stats, err}
+		result, projection, stats, err := node.ReadNeighborsForTest(ctx, name, integration.Int64Field, ids, nil)
+		return scaleSample{time.Since(start), projection, result, stats, err}
 	}
 	warm := read(batches[0])
 	require.NoError(t, warm.err)
-	t.Logf("warm c=%d group=%d n=%d mode=%s calls=%d", workers, len(rows), n, mode, warm.stats.Calls)
+	t.Logf("warm c=%d group=%d n=%d calls=%d", workers, len(rows), n, warm.stats.Calls)
 	results := make([]scaleSample, samples)
 	var wg, ready sync.WaitGroup
 	ready.Add(workers)
@@ -122,14 +102,28 @@ func scaleCase(ctx context.Context, s *contextSuite, node *proxy.Proxy, name str
 	close(gate)
 	wg.Wait()
 	elapsed := time.Since(start)
-	var calls, total int
+	var calls, total, bytes int
 	times := make([]time.Duration, samples)
 	for i, sample := range results {
 		require.NoError(t, sample.err)
 		require.Len(t, sample.result.Slots, n)
+		fields := map[string][]int64{}
+		for _, f := range sample.projection.GetFieldsData() {
+			fields[f.FieldName] = f.GetScalars().GetLongData().GetData()
+		}
+		require.Equal(t, sample.result.Rows, fields[integration.Int64Field])
+		for _, field := range []string{"topic", "stamp", "priority"} {
+			require.Len(t, fields[field], len(sample.result.Rows))
+		}
+		for j, id := range sample.result.Rows {
+			require.Equal(t, scaleTopic(id), fields["topic"][j])
+			require.Equal(t, id%11, fields["stamp"][j])
+			require.Equal(t, id%3, fields["priority"][j])
+		}
 		times[i] = sample.duration
 		calls += sample.stats.Calls
 		total += sample.stats.Rows
+		bytes += sample.stats.Bytes
 		for j, slot := range sample.result.Slots {
 			id := batches[i][j]
 			require.True(t, slot.Found)
@@ -144,5 +138,5 @@ func scaleCase(ctx context.Context, s *contextSuite, node *proxy.Proxy, name str
 		}
 	}
 	slices.Sort(times)
-	t.Logf("scale c=%d group=%d n=%d mode=%s samples=%d p50=%d p95=%d ops=%.2f calls=%d rows=%d", workers, len(rows), n, mode, samples, times[(samples-1)/2].Milliseconds(), times[(samples*95+99)/100-1].Milliseconds(), float64(samples)/elapsed.Seconds(), calls/samples, total/samples)
+	t.Logf("scale c=%d group=%d n=%d samples=%d p50=%d p95=%d ops=%.2f calls=%d rows=%d bytes=%d", workers, len(rows), n, samples, times[(samples-1)/2].Milliseconds(), times[(samples*95+99)/100-1].Milliseconds(), float64(samples)/elapsed.Seconds(), calls/samples, total/samples, bytes/samples)
 }

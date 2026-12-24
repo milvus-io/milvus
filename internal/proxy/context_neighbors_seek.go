@@ -17,14 +17,14 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 
+	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
-
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,49 +32,24 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/util/queryutil/neighbors"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// Only push comparisons whose semantics agree with the local comparator.
-// Bind all subsequent reads to the same collection even if an alias moves.
-func (node *Proxy) neighborCollection(ctx context.Context, p neighborPlan) (int64, error) {
-	info, err := node.GetMetaCache().GetCollectionInfo(ctx, p.db, p.collection, 0)
-	if err != nil {
-		return 0, err
-	}
-	eligible := map[string]bool{}
-	for _, f := range info.Schema.GetFields() {
-		eligible[f.Name] = (f.DataType == schemapb.DataType_Int64 || f.DataType == schemapb.DataType_VarChar) && !f.Nullable
-		if f.IsPrimaryKey && f.Name != p.primary {
-			return 0, neighbors.ErrInvalid
-		}
-	}
-	if !eligible[p.primary] || !eligible[p.group] {
-		return 0, nil
-	}
-	seen := map[string]bool{p.primary: true}
-	for _, o := range p.order {
-		if !eligible[o.name] || seen[o.name] {
-			return 0, nil
-		}
-		seen[o.name] = true
-	}
-	return info.CollID, nil
-}
-
 func setNeighborFilter[ID int64 | string](q *milvuspb.QueryRequest, p neighborPlan, ids []ID) {
-	filter := p.primary + " in "
+	values := &schemapb.TemplateArrayValue{}
 	switch keys := any(ids).(type) {
 	case []int64:
-		values := make([]string, len(keys))
-		for i, id := range keys {
-			values[i] = strconv.FormatInt(id, 10)
-		}
-		filter += "[" + strings.Join(values, ",") + "]"
+		values.Data = &schemapb.TemplateArrayValue_LongData{LongData: &schemapb.LongArray{Data: keys}}
 	case []string:
-		filter += "{neighborIDs}"
-		q.ExprTemplateValues = map[string]*schemapb.TemplateValue{"neighborIDs": {Val: &schemapb.TemplateValue_ArrayVal{ArrayVal: &schemapb.TemplateArrayValue{Data: &schemapb.TemplateArrayValue_StringData{StringData: &schemapb.StringArray{Data: keys}}}}}}
+		values.Data = &schemapb.TemplateArrayValue_StringData{StringData: &schemapb.StringArray{Data: keys}}
 	}
+	if q.ExprTemplateValues == nil {
+		q.ExprTemplateValues = make(map[string]*schemapb.TemplateValue)
+	}
+	q.ExprTemplateValues["neighborIDs"] = &schemapb.TemplateValue{Val: &schemapb.TemplateValue_ArrayVal{ArrayVal: values}}
+	filter := p.primary + " in {neighborIDs}"
 	if p.scope != "" {
 		filter = "(" + p.scope + ") and " + filter
 	}
@@ -83,7 +58,7 @@ func setNeighborFilter[ID int64 | string](q *milvuspb.QueryRequest, p neighborPl
 
 func neighborValues(res *milvuspb.QueryResults, name string) any {
 	for _, f := range res.GetFieldsData() {
-		if f.GetFieldName() != name || slices.Contains(f.GetValidData(), false) {
+		if f.GetFieldName() != name || slices.Contains(typeutil.GetFieldDataValidData(f), false) {
 			continue
 		}
 		if f.GetType() == schemapb.DataType_Int64 && f.GetScalars().GetLongData() != nil {
@@ -140,7 +115,10 @@ func anchorKeys(res *milvuspb.QueryResults, fields []string, n int) (neighborAnc
 }
 
 func (fields neighborAnchorFields) rangeRequest(base *milvuspb.QueryRequest, p neighborPlan, ts uint64, i, k int, before bool) (*milvuspb.QueryRequest, error) {
-	group := fields[p.group].keys[i]
+	group := make([]neighbors.SeekKey, len(p.partitionBy))
+	for j, name := range p.partitionBy {
+		group[j] = fields[name].keys[i]
+	}
 	tuple := make([]neighbors.SeekKey, 0, len(p.order)+1)
 	for _, o := range p.order {
 		key := fields[o.name].keys[i]
@@ -163,7 +141,11 @@ func (fields neighborAnchorFields) rangeRequest(base *milvuspb.QueryRequest, p n
 		}
 	}
 	q.Expr = expr
-	q.OutputFields = []string{p.primary}
+	q.OutputFields = make([]string, 0, len(fields))
+	for name := range fields {
+		q.OutputFields = append(q.OutputFields, name)
+	}
+	slices.Sort(q.OutputFields)
 	q.GuaranteeTimestamp = ts
 	q.QueryParams = []*commonpb.KeyValuePair{{Key: dql.OrderByFieldsKey, Value: order}, {Key: "limit", Value: strconv.Itoa(k)}}
 	return q, nil
@@ -171,69 +153,36 @@ func (fields neighborAnchorFields) rangeRequest(base *milvuspb.QueryRequest, p n
 
 type neighborRead func(context.Context, *milvuspb.QueryRequest) (*milvuspb.QueryResults, error)
 
-// Prefer one narrow read when several windows share a group. Keep wide
-// projections on the key-only path to avoid materializing unused payloads.
-func (r neighborReader) tryNeighborGroup(ctx context.Context, read neighborRead, base *milvuspb.QueryRequest, p neighborPlan, fields neighborAnchorFields, ts uint64, collectionID int64) (*milvuspb.QueryResults, error) {
-	groups := fields[p.group].keys
-	if len(groups) == 0 {
-		return nil, nil
-	}
-	for _, name := range base.OutputFields {
-		if len(fields[name].keys) == 0 || fields[name].strings != nil {
-			return nil, nil
-		}
-	}
-	for _, group := range groups[1:] {
-		if group.Value != groups[0].Value {
-			return nil, nil
-		}
-	}
-	key := neighborGroupKey(collectionID, p, groups[0].Value)
-	if r.groupThreshold != 0 {
-		if len(groups) < r.groupThreshold {
-			return nil, nil
-		}
-	} else if !r.groups.preferGroup(key, len(groups), p.before, p.after) {
-		return nil, nil
-	}
-	q := proto.Clone(base).(*milvuspb.QueryRequest)
-	q.GuaranteeTimestamp = ts
-	q.Expr = p.group + " == " + strconv.FormatInt(groups[0].Value, 10)
-	if p.scope != "" {
-		q.Expr = "(" + p.scope + ") and " + q.Expr
-	}
-	tracked, truncated := dql.TrackShardTruncation(ctx)
-	res, err := read(tracked, q)
-	if err != nil {
-		return nil, err
-	}
-	keys, err := neighborIDs[int64](res, p.primary)
-	if err != nil {
-		return nil, err
-	}
-	overflow := truncated() || len(keys) > p.maxScan
-	if r.groupThreshold == 0 && (overflow || len(keys) >= len(groups)) {
-		r.groups.observe(key, len(keys), overflow)
-	}
-	if overflow {
-		return nil, nil
-	}
-	if len(keys) < len(groups) {
-		return nil, neighbors.ErrInvalid
-	}
-	res.SessionTs = ts
-	return res, nil
+// Keep references to narrow key columns until the projected rows have been verified.
+type neighborIdentity struct {
+	fields neighborAnchorFields
+	row    int
 }
 
-// seekNeighbors reads the distinct anchors once, then sends strict ordered
-// ranges to QueryNode through normal Query plans. Only keys cross the network
-// for the ranges. Fetch the union once so overlapping windows share payloads.
-func seekNeighbors[ID int64 | string](ctx context.Context, r neighborReader, base *milvuspb.QueryRequest, p neighborPlan, ids []ID, collectionID int64) (*milvuspb.QueryResults, error) {
-	bound := &commonpb.KeyValuePair{Key: "collection_id", Value: strconv.FormatInt(collectionID, 10)}
+func (a neighborIdentity) matches(b neighborIdentity) bool {
+	for name, x := range a.fields {
+		y, ok := b.fields[name]
+		if !ok || x.keys[a.row] != y.keys[b.row] {
+			return false
+		}
+		if x.keys[a.row].Parameter != "" && x.strings[a.row] != y.strings[b.row] {
+			return false
+		}
+	}
+	return true
+}
+
+// Resolve distinct anchors once, then collect only keys at the same snapshot.
+func seekNeighbors[ID int64 | string](ctx context.Context, r neighborReader, base *milvuspb.QueryRequest, p neighborPlan, ids []ID) (*neighborBatch[ID], error) {
+	windows := make(map[ID]neighbors.Sides[ID], len(ids))
+	bound := &commonpb.KeyValuePair{Key: "collection_id", Value: strconv.FormatInt(p.collectionID, 10)}
 	read := func(ctx context.Context, q *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
 		q.QueryParams = append(q.QueryParams, proto.Clone(bound).(*commonpb.KeyValuePair))
 		authorized, err := r.authorize(ctx, q)
 		if err != nil {
+			return nil, err
+		}
+		if err := authorized.Err(); err != nil {
 			return nil, err
 		}
 		res, err := r.query(authorized, q)
@@ -253,7 +202,7 @@ func seekNeighbors[ID int64 | string](ctx context.Context, r neighborReader, bas
 	}
 	anchorReq := proto.Clone(base).(*milvuspb.QueryRequest)
 	setNeighborFilter(anchorReq, p, unique)
-	anchorReq.OutputFields = []string{p.primary, p.group}
+	anchorReq.OutputFields = append([]string{p.primary}, p.partitionBy...)
 	for _, o := range p.order {
 		anchorReq.OutputFields = append(anchorReq.OutputFields, o.name)
 	}
@@ -263,10 +212,7 @@ func seekNeighbors[ID int64 | string](ctx context.Context, r neighborReader, bas
 	if err != nil {
 		return nil, err
 	}
-	ts := anchors.GetSessionTs()
-	if ts == 0 {
-		return nil, neighbors.ErrInvalid
-	}
+	ts := base.GetGuaranteeTimestamp()
 	keys, err := neighborIDs[ID](anchors, p.primary)
 	if err != nil {
 		return nil, err
@@ -275,31 +221,58 @@ func seekNeighbors[ID int64 | string](ctx context.Context, r neighborReader, bas
 	if err != nil {
 		return nil, err
 	}
-	selected := make(map[ID]bool)
-	for _, id := range keys {
-		if _, ok := slices.BinarySearch(unique, id); !ok || selected[id] {
+	selected := make(map[ID]neighborIdentity)
+	for i, id := range keys {
+		_, exists := selected[id]
+		if _, ok := slices.BinarySearch(unique, id); !ok || exists {
 			return nil, neighbors.ErrInvalid
 		}
-		selected[id] = true
+		selected[id] = neighborIdentity{fields, i}
+		windows[id] = neighbors.Sides[ID]{}
 	}
-	if !r.rangesOnly {
-		group, err := r.tryNeighborGroup(ctx, read, base, p, fields, ts, collectionID)
-		if err != nil || group != nil {
-			return group, err
-		}
+
+	limit := r.parallelism
+	if limit <= 0 || limit > 4 {
+		limit = 4
 	}
-	if err := collectNeighborRanges(ctx, read, base, p, fields, ts, keys, selected, r.parallelism); err != nil {
+	native := p.useContextTopK(len(keys), limit, fields)
+	if native {
+		err = collectNativeWindows(ctx, read, base, p, anchors, keys, selected, windows)
+	}
+	// An old worker rejects the dedicated RPC before any candidate rows are
+	// consumed. Retry only the candidate phase at the original barrier.
+	if !native || (errors.Is(err, merr.ErrServiceUnimplemented) && ctx.Err() == nil) {
+		err = collectNeighborRanges(ctx, read, base, p, fields, ts, keys, selected, windows, limit)
+	}
+	if err != nil {
 		return nil, err
 	}
-	// The union contains each anchor's entire top K. Adding rows from another
-	// anchor cannot displace one of those K rows in the same total order.
+	result, err := neighbors.AssembleRanges(ids, windows, p.limits)
+	if err != nil {
+		return nil, err
+	}
+	// No visible anchors means there are no identities to recheck. The
+	// anchor lookup omitted payload columns, so build them from the schema.
+	if len(keys) == 0 {
+		empty := &milvuspb.QueryResults{}
+		for _, name := range p.output {
+			field, err := p.schema.GetUserFieldFromName(name)
+			if err != nil {
+				return nil, err
+			}
+			column, err := typeutil.GenEmptyFieldData(field)
+			if err != nil {
+				return nil, err
+			}
+			empty.FieldsData = append(empty.FieldsData, column)
+		}
+		return projectNeighbors(ctx, p, empty, result, nil, ts)
+	}
+	// Fetch each identity once, including anchors for consistency checks.
 	fetch := proto.Clone(base).(*milvuspb.QueryRequest)
 	union := make([]ID, 0, len(selected))
 	for id := range selected {
 		union = append(union, id)
-	}
-	if len(union) == 0 {
-		union = unique
 	}
 	slices.Sort(union)
 	setNeighborFilter(fetch, p, union)
@@ -312,26 +285,31 @@ func seekNeighbors[ID int64 | string](ctx context.Context, r neighborReader, bas
 	if err != nil || len(actual) != len(selected) {
 		return nil, neighbors.ErrInvalid
 	}
-	for _, id := range actual {
-		if !selected[id] {
+	projected, err := anchorKeys(res, anchorReq.OutputFields, len(actual))
+	if err != nil {
+		return nil, err
+	}
+	offsets := make(map[ID]int, len(actual))
+	for i, id := range actual {
+		if expected, ok := selected[id]; !ok || !expected.matches(neighborIdentity{projected, i}) {
 			return nil, neighbors.ErrInvalid
 		}
-		delete(selected, id)
+		if _, dup := offsets[id]; dup {
+			return nil, neighbors.ErrInvalid
+		}
+		offsets[id] = i
 	}
-	res.SessionTs = ts
-	return res, nil
+
+	return projectNeighbors(ctx, p, res, result, offsets, ts)
 }
 
-// Each request owns its expression and bindings. Only the candidate budget
-// and the selected ID set are shared between range workers.
-func collectNeighborRanges[ID int64 | string](ctx context.Context, read neighborRead, base *milvuspb.QueryRequest, p neighborPlan, fields neighborAnchorFields, ts uint64, keys []ID, selected map[ID]bool, limit int) error {
+// Each request owns its expression and bindings. The lock protects the candidate
+// budget, identities and ordered windows shared between range workers.
+func collectNeighborRanges[ID int64 | string](ctx context.Context, read neighborRead, base *milvuspb.QueryRequest, p neighborPlan, fields neighborAnchorFields, ts uint64, keys []ID, selected map[ID]neighborIdentity, windows map[ID]neighbors.Sides[ID], limit int) error {
 	remaining := p.limits.MaxCandidates
 	var mu sync.Mutex
 	tasks, taskCtx := errgroup.WithContext(ctx)
 
-	if limit <= 0 || limit > 4 {
-		limit = 4
-	}
 	tasks.SetLimit(limit)
 	for i, id := range keys {
 		for side, k := range []int{p.before, p.after} {
@@ -346,7 +324,7 @@ func collectNeighborRanges[ID int64 | string](ctx context.Context, read neighbor
 				if err != nil {
 					return err
 				}
-				res, err := read(dql.WithOrderedSnapshot(taskCtx, ts), q)
+				res, err := read(taskCtx, q)
 				if err != nil {
 					return err
 				}
@@ -354,20 +332,40 @@ func collectNeighborRanges[ID int64 | string](ctx context.Context, read neighbor
 				if err != nil {
 					return err
 				}
+				if len(rows) > k {
+					return neighbors.ErrLimit
+				}
+				candidates, err := anchorKeys(res, q.OutputFields, len(rows))
+				if err != nil {
+					return err
+				}
 				mu.Lock()
 				defer mu.Unlock()
-				if len(rows) > k || len(rows) > remaining {
+				if len(rows) > remaining {
 					return neighbors.ErrLimit
 				}
 				remaining -= len(rows)
 				seen := make(map[ID]bool, len(rows))
-				for _, pk := range rows {
+				for j, pk := range rows {
 					if pk == id || seen[pk] {
 						return neighbors.ErrInvalid
 					}
 					seen[pk] = true
-					selected[pk] = true
+					candidate := neighborIdentity{candidates, j}
+					if prev, ok := selected[pk]; ok && !prev.matches(candidate) {
+						return neighbors.ErrInvalid
+					}
+					selected[pk] = candidate
 				}
+				w := windows[id]
+				if side == 0 {
+					// The reverse range is nearest-first. Do not mutate the RPC response.
+					w.Before = slices.Clone(rows)
+					slices.Reverse(w.Before)
+				} else {
+					w.After = rows
+				}
+				windows[id] = w
 				if len(selected) > p.maxScan {
 					return neighbors.ErrLimit
 				}
@@ -379,4 +377,106 @@ func collectNeighborRanges[ID int64 | string](ctx context.Context, read neighbor
 		return err
 	}
 	return ctx.Err()
+}
+
+// Two distinct two-sided windows already fan out to four range reads.
+// Share their scan even when all four reads could start at once. For a
+// one-sided request keep the cheaper range path within one parallel batch.
+func (p neighborPlan) useContextTopK(anchors, limit int, fields neighborAnchorFields) bool {
+	if anchors < 2 || (p.before == 0 && p.after == 0) {
+		return false
+	}
+	if (p.before == 0 || p.after == 0) && anchors <= limit {
+		return false
+	}
+	if len(p.partitionBy) > neighbors.MaxGroupFields || len(p.order) != 1 || p.order[0].desc {
+		return false
+	}
+	for _, f := range fields {
+		if f.strings != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func collectNativeWindows[ID int64 | string](ctx context.Context, read neighborRead, base *milvuspb.QueryRequest, p neighborPlan, anchors *milvuspb.QueryResults, keys []ID, selected map[ID]neighborIdentity, windows map[ID]neighbors.Sides[ID]) error {
+	if len(keys) == 0 || p.before+p.after == 0 {
+		return nil
+	}
+	seq := p.order[0].name
+	req := proto.Clone(base).(*milvuspb.QueryRequest)
+	req.OutputFields = append(slices.Clone(p.partitionBy), seq, p.primary)
+	fieldIDs := map[string]int64{}
+	for _, f := range anchors.FieldsData {
+		fieldIDs[f.FieldName] = f.FieldId
+	}
+	spec := &planpb.ContextTopK{SequenceFieldId: fieldIDs[seq], PkFieldId: fieldIDs[p.primary], Before: uint32(p.before), After: uint32(p.after)}
+	for _, field := range p.partitionBy {
+		spec.GroupFieldIds = append(spec.GroupFieldIds, fieldIDs[field])
+	}
+	groupOf := func(a neighborIdentity) [neighbors.MaxGroupFields]int64 {
+		var group [neighbors.MaxGroupFields]int64
+		for i, name := range p.partitionBy {
+			group[i] = a.fields[name].keys[a.row].Value
+		}
+		return group
+	}
+	for _, id := range keys {
+		a := selected[id]
+		group := groupOf(a)
+		spec.Anchors = append(spec.Anchors, &planpb.ContextTopK_Anchor{Group: group[:len(p.partitionBy)], Sequence: a.fields[seq].keys[a.row].Value, Pk: a.fields[p.primary].keys[a.row].Value})
+	}
+	res, err := read(dql.WithContextTopK(dql.WithCompleteShardRead(ctx), spec), req)
+	if err != nil {
+		return err
+	}
+	candidates, err := neighborIDs[ID](res, p.primary)
+	if err != nil {
+		return err
+	}
+	if len(candidates) > p.limits.MaxCandidates {
+		return neighbors.ErrLimit
+	}
+	fields, err := anchorKeys(res, req.OutputFields, len(candidates))
+	if err != nil {
+		return err
+	}
+	for i, id := range candidates {
+		row := neighborIdentity{fields, i}
+		if prior, ok := selected[id]; ok && !prior.matches(row) {
+			return neighbors.ErrInvalid
+		}
+		selected[id] = row
+	}
+	if len(selected) > p.maxScan {
+		return neighbors.ErrLimit
+	}
+	// Only the final bounded union crosses this boundary. Insert each resolved
+	// anchor once to locate strict boundaries even if it was not a neighbor.
+	byGroup := map[[neighbors.MaxGroupFields]int64][]ID{}
+	for id, a := range selected {
+		g := groupOf(a)
+		byGroup[g] = append(byGroup[g], id)
+	}
+	groups := make([][]ID, 0, len(byGroup))
+	for _, rows := range byGroup {
+		slices.SortFunc(rows, func(i, j ID) int {
+			a, b := selected[i], selected[j]
+			return cmp.Or(cmp.Compare(a.fields[seq].keys[a.row].Value, b.fields[seq].keys[b.row].Value), cmp.Compare(i, j))
+		})
+		groups = append(groups, rows)
+	}
+	slots, err := neighbors.Locate(groups, keys, p.before, p.after)
+	if err != nil {
+		return err
+	}
+	for i, w := range slots {
+		if !w.Found {
+			return neighbors.ErrInvalid
+		}
+		rows := groups[w.Anchor.Group]
+		windows[keys[i]] = neighbors.Sides[ID]{Before: rows[w.Start:w.Anchor.Row], After: rows[w.Anchor.Row+1 : w.End]}
+	}
+	return nil
 }

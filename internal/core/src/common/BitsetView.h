@@ -20,6 +20,7 @@
 
 #include <boost_ext/dynamic_bitset_ext.hpp>
 #include <deque>
+#include <exception>
 
 #include "bitset/detail/element_wise.h"
 #include "common/Types.h"
@@ -27,6 +28,10 @@
 #include "knowhere/bitsetview.h"
 
 namespace milvus {
+
+using CandidateEvaluatorView = knowhere::CandidateEvaluatorView;
+using CandidateEvalStatus = knowhere::CandidateEvalStatus;
+using FilterStrategy = knowhere::FilterStrategy;
 
 class BitsetView : public knowhere::BitsetView {
  public:
@@ -54,6 +59,11 @@ class BitsetView : public knowhere::BitsetView {
     // Return whether all bits are set (vacuously true when empty).
     bool
     all() const {
+        if (!is_bitmap()) {
+            return mandatory_data() != nullptr && num_bits() != 0 &&
+                   bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_all(
+                       mandatory_data(), 0, num_bits());
+        }
         if (empty()) {
             return true;
         }
@@ -72,6 +82,9 @@ class BitsetView : public knowhere::BitsetView {
     // Return whether no bit is set (vacuously true when empty).
     bool
     none() const {
+        if (!is_bitmap()) {
+            return false;
+        }
         if (empty()) {
             return true;
         }
@@ -89,6 +102,7 @@ class BitsetView : public knowhere::BitsetView {
 
     BitsetView
     subview(size_t offset, size_t size) const {
+        AssertInfo(is_bitmap(), "deferred filter bitset cannot be subviewed");
         if (empty()) {
             return {};
         }
@@ -101,6 +115,17 @@ class BitsetView : public knowhere::BitsetView {
                    size,
                    this->size());
         return {data() + (offset >> 3), size};
+    }
+
+    void
+    attach_in_filter(const CandidateEvaluatorView* evaluator) {
+        try {
+            set_candidate_evaluator(evaluator, FilterStrategy::In);
+        } catch (const std::exception& e) {
+            ThrowInfo(ErrorCode::InvalidParameter,
+                      "failed to attach in_filter candidate evaluator: {}",
+                      e.what());
+        }
     }
 };
 

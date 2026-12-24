@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -22,7 +23,8 @@ import (
 func percentileArray(values ...[]int64) *schemapb.FieldData {
 	rows := make([]*schemapb.ScalarField, len(values))
 	for index, samples := range values {
-		rows[index] = &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: testSummary(samples)}}}
+		// One bucket leaves the interior ranks to the rescan.
+		rows[index] = &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: testSummary(samples, 1)}}}
 	}
 	return &schemapb.FieldData{
 		Type: schemapb.DataType_Array,
@@ -35,19 +37,23 @@ func percentileArray(values ...[]int64) *schemapb.FieldData {
 	}
 }
 
-// One bucket per observation makes the expected summary independent of the implementation.
-func testSummary(samples []int64) []int64 {
+// testSummary cuts sorted samples into equal-depth buckets, as segcore does.
+func testSummary(samples []int64, buckets int) []int64 {
 	if len(samples) == 0 {
 		return nil
 	}
-	words := []int64{int64(len(samples)), samples[0], int64(len(samples))}
-	for _, v := range samples {
-		words = append(words, v, 1)
+	k := min(len(samples), buckets)
+	words := []int64{int64(len(samples)), samples[0], int64(k)}
+	last := 0
+	for j := 1; j <= k; j++ {
+		end := (j*len(samples) + k - 1) / k
+		words = append(words, samples[end-1], int64(end-last))
+		last = end
 	}
 	return words
 }
 
-func testRescan(fields []*schemapb.FieldData, samples []int64) PercentileRescan {
+func testRescan(fields []*schemapb.FieldData, samples []int64) AggregateRescan {
 	return func(_ context.Context, scans []*planpb.Aggregate) (*FinalAggregationResult, error) {
 		target := scans[0].Percentile.Targets[0]
 		words := []int64{int64(len(target.Edges))}
@@ -68,7 +74,7 @@ func testRescan(fields []*schemapb.FieldData, samples []int64) PercentileRescan 
 			words = append(words, below, equal, int64(len(values)))
 			words = append(words, values...)
 		}
-		return &FinalAggregationResult{fieldDatas: fields, stateInputs: map[int][]percentileSources{0: {{words}}}}, nil
+		return &FinalAggregationResult{fieldDatas: fields, stateInputs: map[int]retainedColumn{0: percentileColumn{{words}}}}, nil
 	}
 }
 
@@ -86,17 +92,17 @@ func percentileResult(keys []string, values ...[]int64) *PartialAggregationResul
 	return newPartialAggregationResult(fields, int64(len(values)))
 }
 
-func percentileFunctions(t *testing.T) []AggregateBase {
+func percentileFunctions(t *testing.T) []LogicalAggregate {
 	cont, err := NewPercentileAggregate("percentile_cont", 2, "percentile_cont(value, 0.5)", schemapb.DataType_Int64, 0.5)
 	require.NoError(t, err)
 	disc, err := NewPercentileAggregate("percentile_disc", 2, "percentile_disc(value, 0.5)", schemapb.DataType_Int64, 0.5)
 	require.NoError(t, err)
-	return []AggregateBase{cont, disc}
+	return []LogicalAggregate{cont, disc}
 }
 
 func TestPercentileSharedPhysicalArrayAndHierarchicalMerge(t *testing.T) {
 	functions := percentileFunctions(t)
-	plans := AggregatesToPB(functions)
+	plans := mustPhysical(functions)
 	require.Len(t, plans, 1)
 	first := percentileResult([]string{"a"}, []int64{1})
 	second := percentileResult([]string{"a"}, []int64{2, 3, 100})
@@ -104,7 +110,7 @@ func TestPercentileSharedPhysicalArrayAndHierarchicalMerge(t *testing.T) {
 	reducer := NewGroupAggReducer([]int64{1}, plans, 1, makeTestSchema())
 	merged, err := reducer.Merge(context.Background(), []*PartialAggregationResult{first, empty, second})
 	require.NoError(t, err)
-	require.Equal(t, append(testSummary([]int64{1}), testSummary([]int64{2, 3, 100})...), merged.fieldDatas[1].GetScalars().GetArrayData().GetData()[0].GetLongData().GetData())
+	require.Equal(t, append(testSummary([]int64{1}, 1), testSummary([]int64{2, 3, 100}, 1)...), merged.fieldDatas[1].GetScalars().GetArrayData().GetData()[0].GetLongData().GetData())
 
 	// Ordinary FieldsData must survive both RPC boundaries without special state columns.
 	wire, err := reducer.EncodePartial(merged)
@@ -134,7 +140,7 @@ func TestPercentileSharedPhysicalArrayAndHierarchicalMerge(t *testing.T) {
 	require.NoError(t, err)
 	final, err := reducer.ReduceForFinal(context.Background(), []*PartialAggregationResult{partial})
 	require.NoError(t, err)
-	fields, err := outputMap.FinalizePercentiles(context.Background(), final, 1, testRescan(final.fieldDatas[:1], []int64{1, 2, 3, 100}))
+	fields, err := outputMap.FinalizeBatch(context.Background(), final, testRescan(final.fieldDatas[:1], []int64{1, 2, 3, 100}))
 	require.NoError(t, err)
 	fields, err = outputMap.Finalize(fields)
 	require.NoError(t, err)
@@ -158,7 +164,7 @@ func TestPercentileFloatingWordOrder(t *testing.T) {
 func TestPercentileTimestamptzResults(t *testing.T) {
 	schema := makeTestSchema()
 	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 3, Name: "ts", DataType: schemapb.DataType_Timestamptz})
-	percentile := percentileFunctions(t)[0].ToPB()
+	percentile := percentileFunctions(t)[0].PhysicalAggregates()[0]
 	minTime := &planpb.Aggregate{Op: planpb.AggregateOp_min, FieldId: 3}
 	maxTime := &planpb.Aggregate{Op: planpb.AggregateOp_max, FieldId: 3}
 	partials := make([]*PartialAggregationResult, 0, 2)
@@ -217,13 +223,13 @@ func TestPercentileContinuousInterpolationKeepsInt64Endpoints(t *testing.T) {
 		[]candidateEdge{{equal: 1}, {below: 1, equal: 1}},
 	)
 	require.NoError(t, err)
-	require.Equal(t, -.5, value.val)
+	require.Equal(t, -.5, wordFloat(value))
 }
 
 func TestTimestamptzPercentileOutputs(t *testing.T) {
 	schema := makeTestSchema()
 	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 3, Name: "ts", DataType: schemapb.DataType_Timestamptz})
-	var functions []AggregateBase
+	var functions []LogicalAggregate
 	var outputs []string
 	for _, name := range []string{"percentile_cont", "percentile_disc", "approx_percentile"} {
 		output := name + "(ts, 0.5)"
@@ -234,12 +240,12 @@ func TestTimestamptzPercentileOutputs(t *testing.T) {
 	}
 	mapping, err := NewAggregationFieldMap(outputs, nil, functions)
 	require.NoError(t, err)
-	reducer := NewGroupAggReducer(nil, AggregatesToPB(functions), -1, schema)
+	reducer := NewGroupAggReducer(nil, mustPhysical(functions), -1, schema)
 	samples := []int64{1<<53 + 1, 1<<53 + 2}
 	partial := percentileResult(nil, samples)
 	final, err := reducer.ReduceForFinal(t.Context(), []*PartialAggregationResult{partial})
 	require.NoError(t, err)
-	fields, err := mapping.FinalizePercentiles(t.Context(), final, 0, testRescan(nil, samples))
+	fields, err := mapping.FinalizeBatch(t.Context(), final, testRescan(nil, samples))
 	require.NoError(t, err)
 	require.Len(t, fields, 3)
 	for i, want := range []int64{samples[1], samples[0], samples[0]} {
@@ -249,7 +255,7 @@ func TestTimestamptzPercentileOutputs(t *testing.T) {
 
 	empty, err := reducer.ReduceForFinal(t.Context(), nil)
 	require.NoError(t, err)
-	fields, err = mapping.FinalizePercentiles(t.Context(), empty, 0, nil)
+	fields, err = mapping.FinalizeBatch(t.Context(), empty, nil)
 	require.NoError(t, err)
 	require.Len(t, fields, 3)
 	for _, field := range fields {
@@ -270,7 +276,7 @@ func TestTimestamptzInterpolationRoundsToMicroseconds(t *testing.T) {
 
 func TestPercentilePureGlobalEmptyAndGroupedEmpty(t *testing.T) {
 	functions := percentileFunctions(t)
-	plans := AggregatesToPB(functions)
+	plans := mustPhysical(functions)
 	for _, groups := range [][]int64{nil, {1}} {
 		groupNames := []string(nil)
 		if len(groups) > 0 {
@@ -286,7 +292,7 @@ func TestPercentilePureGlobalEmptyAndGroupedEmpty(t *testing.T) {
 		require.Equal(t, schemapb.DataType_Array, wire.GetFieldsData()[len(wire.GetFieldsData())-1].GetType())
 		final, err := reducer.ReduceForFinal(context.Background(), []*PartialAggregationResult{empty})
 		require.NoError(t, err)
-		fields, err := mapping.FinalizePercentiles(context.Background(), final, len(groups), nil)
+		fields, err := mapping.FinalizeBatch(context.Background(), final, nil)
 		require.NoError(t, err)
 		fields, err = mapping.Finalize(fields)
 		require.NoError(t, err)
@@ -305,8 +311,8 @@ func TestPercentileMixedAverageProjectionUsesPhysicalSlot(t *testing.T) {
 	functions := percentileFunctions(t)
 	avg, err := NewAggregate("avg", 2, "avg(value)", schemapb.DataType_Int64)
 	require.NoError(t, err)
-	functions = append(functions, avg...)
-	plans := AggregatesToPB(functions)
+	functions = append(functions, avg)
+	plans := mustPhysical(functions)
 	require.Len(t, plans, 3)
 	mapping, err := NewAggregationFieldMap([]string{"avg(value)", functions[0].OriginalName(), functions[1].OriginalName()}, nil, functions)
 	require.NoError(t, err)
@@ -317,7 +323,7 @@ func TestPercentileMixedAverageProjectionUsesPhysicalSlot(t *testing.T) {
 	reducer := NewGroupAggReducer(nil, plans, -1, makeTestSchema())
 	final, err := reducer.ReduceForFinal(context.Background(), []*PartialAggregationResult{first, second})
 	require.NoError(t, err)
-	fields, err := mapping.FinalizePercentiles(context.Background(), final, 0, testRescan(nil, []int64{1, 100, 2, 3}))
+	fields, err := mapping.FinalizeBatch(context.Background(), final, testRescan(nil, []int64{1, 100, 2, 3}))
 	require.NoError(t, err)
 	fields, err = mapping.Finalize(fields)
 	require.NoError(t, err)
@@ -329,7 +335,7 @@ func TestPercentileMixedAverageProjectionUsesPhysicalSlot(t *testing.T) {
 	require.NoError(t, err)
 	emptyFinal, err := reducer.ReduceForFinal(context.Background(), []*PartialAggregationResult{empty})
 	require.NoError(t, err)
-	emptyFields, err := mapping.FinalizePercentiles(context.Background(), emptyFinal, 0, nil)
+	emptyFields, err := mapping.FinalizeBatch(context.Background(), emptyFinal, nil)
 	require.NoError(t, err)
 	emptyFields, err = mapping.Finalize(emptyFields)
 	require.NoError(t, err)
@@ -343,10 +349,10 @@ func TestPercentileSlotIsIndependentOfRepeatedFieldID(t *testing.T) {
 	sum, err := NewAggregate("sum", 2, "sum(value)", schemapb.DataType_Int64)
 	require.NoError(t, err)
 	// Interleave the scalar aggregate between two logical percentile projections.
-	// AggregatesToPB still emits [percentile, sum], and both percentile
+	// The planner emits [percentile, sum], and both percentile
 	// outputs must address physical slot 0.
-	functions := []AggregateBase{percentiles[0], sum[0], percentiles[1]}
-	plans := AggregatesToPB(functions)
+	functions := []LogicalAggregate{percentiles[0], sum, percentiles[1]}
+	plans := mustPhysical(functions)
 	require.Len(t, plans, 2)
 	require.Equal(t, planpb.AggregateOp_percentile, plans[0].GetOp())
 	require.Equal(t, planpb.AggregateOp_sum, plans[1].GetOp())
@@ -365,8 +371,8 @@ func TestPercentileSlotIsIndependentOfRepeatedFieldID(t *testing.T) {
 		functions,
 	)
 	require.NoError(t, err)
-	require.Equal(t, []int{0, 0}, mapping.percentileSlots)
-	fields, err := mapping.FinalizePercentiles(context.Background(), final, 1, testRescan(final.fieldDatas[:1], []int64{1, 3}))
+	require.Equal(t, []int{0, 0}, mapping.batchFinalizer.(*percentileFinalizer).percentileSlots)
+	fields, err := mapping.FinalizeBatch(context.Background(), final, testRescan(final.fieldDatas[:1], []int64{1, 3}))
 	require.NoError(t, err)
 	fields, err = mapping.Finalize(fields)
 	require.NoError(t, err)
@@ -376,14 +382,39 @@ func TestPercentileSlotIsIndependentOfRepeatedFieldID(t *testing.T) {
 	require.Equal(t, []int64{1}, fields[3].GetScalars().GetLongData().GetData())
 }
 
+func TestPercentileMergeSegmentBounds(t *testing.T) {
+	merger := newPercentileMerger()
+	// Two segments in one source, plus a third sharing maxima with both.
+	sources := percentileSources{
+		{4, 1, 2, 2, 2, 5, 2, 3, -3, 2, -1, 2, 2, 1},
+		{3, 2, 3, 2, 1, 2, 1, 5, 1},
+	}
+	b, err := merger.readBounds(sources)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), b.n)
+	require.Equal(t, int64(-3), b.min)
+	require.Equal(t, int64(2), b.initialUpper)
+	require.Equal(t, []bucketBoundary{{-1, 2, 3}, {2, 7, 8}, {5, 10, 10}}, b.points)
+
+	b, err = merger.readBounds(nil)
+	require.NoError(t, err)
+	require.Zero(t, b.n)
+	require.Empty(t, b.points)
+	b, err = merger.readBounds(percentileSources{{1, 9, 1, 9, 1}})
+	require.NoError(t, err)
+	require.Equal(t, []bucketBoundary{{9, 1, 1}}, b.points)
+}
+
 func TestPercentileRejectsTruncatedRecords(t *testing.T) {
-	_, err := readBounds(percentileSources{{3, 1, 2, 2, 1}})
+	_, err := newPercentileMerger().readBounds(percentileSources{{3, 1, 2, 2, 1}})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	_, err = readBounds(percentileSources{{1, 1, 1, 1, 0}})
+	_, err = newPercentileMerger().readBounds(percentileSources{{1, 1, 1, 1, 0}})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	_, err = readBounds(percentileSources{{3, 1, 1, 3, 2}})
+	_, err = newPercentileMerger().readBounds(percentileSources{{3, 1, 1, 3, 2}})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	_, err = readBounds(percentileSources{
+	_, err = newPercentileMerger().readBounds(percentileSources{{2, 1, 2, 2, 1, 1, 1}})
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	_, err = newPercentileMerger().readBounds(percentileSources{
 		{math.MaxInt64, 1, 1, 1, math.MaxInt64},
 		{1, 1, 1, 1, 1},
 	})
@@ -412,7 +443,7 @@ func TestPercentileTouchingIntervalsRetainEndpointCounts(t *testing.T) {
 }
 
 func TestPercentileReducerGroupLimitAndCancellation(t *testing.T) {
-	plans := AggregatesToPB(percentileFunctions(t))
+	plans := mustPhysical(percentileFunctions(t))
 	reducer := NewGroupAggReducer(nil, plans, -1, makeTestSchema())
 	groupReducer := NewGroupAggReducer([]int64{1}, plans, -1, makeTestSchema())
 
@@ -442,17 +473,16 @@ func TestPercentileValidation(t *testing.T) {
 	require.Error(t, err)
 }
 
-type failingPercentileUpdate struct{ AggregateBase }
-
-func (failingPercentileUpdate) Update(*FieldValue, *FieldValue) error {
-	return merr.WrapErrDataIntegrityMsg("test update failure")
-}
-
-func TestBucketPropagatesAggregateUpdateFailure(t *testing.T) {
-	bucket := NewBucket()
-	bucket.AddRow(NewRow([]*FieldValue{NewFieldValue(int64(1))}))
-	err := bucket.Accumulate(NewRow([]*FieldValue{NewFieldValue(int64(2))}), 0, 0, []AggregateBase{failingPercentileUpdate{}})
-	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+func TestBufferPropagatesAggregateUpdateFailure(t *testing.T) {
+	r := NewGroupAggReducer(nil, []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 2}}, -1, makeTestSchema())
+	layout, err := r.layout()
+	require.NoError(t, err)
+	layout.core.merges[0].apply = func(stateWriter, BatchView) error {
+		return merr.WrapErrDataIntegrityMsg("test merge failure")
+	}
+	partial, err := r.DecodePartial([]*schemapb.FieldData{genEmptyLongFieldData(schemapb.DataType_Int64, []int64{2})}, 1)
+	require.NoError(t, err)
+	require.ErrorIs(t, r.NewBuffer().Merge(t.Context(), []*PartialAggregationResult{partial}), merr.ErrDataIntegrity)
 }
 
 func TestPercentileDiscreteRankUsesFloat64Product(t *testing.T) {
@@ -460,19 +490,47 @@ func TestPercentileDiscreteRankUsesFloat64Product(t *testing.T) {
 	for i := range samples {
 		samples[i] = int64(i + 1)
 	}
-	bounds, err := readBounds(percentileSources{testSummary(samples)})
+	bounds, err := newPercentileMerger().readBounds(percentileSources{testSummary(samples, 100)})
 	require.NoError(t, err)
 	target := bounds.target(&PercentileAggregate{p: 0.07})
 	require.Equal(t, int64(8), target.k)
 }
 
 func TestPercentileContinuousFractionUsesRoundedPosition(t *testing.T) {
-	bounds, err := readBounds(percentileSources{{2400, 100, 1, 2499, 2400}})
+	bounds, err := newPercentileMerger().readBounds(percentileSources{{2400, 100, 1, 2499, 2400}})
 	require.NoError(t, err)
 	target := bounds.target(&PercentileAggregate{p: 0.01, continuous: true})
 	require.Equal(t, int64(24), target.k)
 	require.Equal(t, int64(25), target.j)
 	require.Equal(t, float64(23.990000000000002)-23, target.fraction)
+}
+
+// Buckets of one sample determine every rank, however the rows are split into
+// segments. The estimate is exact, and exact percentiles need no rescan.
+func TestPercentileOneSamplePerBucket(t *testing.T) {
+	for _, sources := range []percentileSources{
+		{testSummary([]int64{100, 200, 300, 400}, 4)},
+		{testSummary([]int64{100}, 4), testSummary([]int64{200}, 4), testSummary([]int64{300}, 4), testSummary([]int64{400}, 4)},
+	} {
+		bounds, err := newPercentileMerger().readBounds(sources)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			percentile PercentileAggregate
+			want       int64
+		}{
+			{PercentileAggregate{p: 0.5, approximate: true}, 200},
+			{PercentileAggregate{p: 0.99, approximate: true}, 400},
+			{PercentileAggregate{p: 0.5}, 200},
+			{PercentileAggregate{p: 0.5, continuous: true}, floatWord(250)},
+			{PercentileAggregate{p: 1, continuous: true}, floatWord(400)},
+		} {
+			rank := bounds.target(&tc.percentile)
+			require.True(t, rank.resolved)
+			got, err := rank.value(&tc.percentile, bounds.n, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		}
+	}
 }
 
 func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
@@ -488,18 +546,10 @@ func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
 			}
 			all = append(all, raw...)
 			slices.Sort(raw)
-			k := min(len(raw), buckets)
-			words := []int64{int64(len(raw)), raw[0], int64(k)}
-			last := 0
-			for j := 1; j <= k; j++ {
-				end := (j*len(raw) + k - 1) / k
-				words = append(words, raw[end-1], int64(end-last))
-				last = end
-			}
-			sources = append(sources, words)
+			sources = append(sources, testSummary(raw, buckets))
 		}
 		slices.Sort(all)
-		bounds, err := readBounds(sources)
+		bounds, err := newPercentileMerger().readBounds(sources)
 		require.NoError(t, err)
 		var targets []rankTarget
 		for _, p := range []float64{0, 0.1, 0.25, 0.49, 0.5, 0.51, 0.9, 1} {
@@ -516,6 +566,13 @@ func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
 				}
 				require.LessOrEqual(t, target.lo, all[target.k-1])
 				require.GreaterOrEqual(t, target.hi, all[target.j-1])
+				if target.resolved {
+					require.Equal(t, all[target.k-1], target.lo)
+					require.Equal(t, all[target.j-1], target.hi)
+				}
+				// target.lo is the estimate. Its rank is less than N/B below k.
+				rank := sort.Search(len(all), func(i int) bool { return all[i] > target.lo })
+				require.Less(t, (int(target.k)-rank)*buckets, len(all))
 			}
 		}
 		scan := scanTarget("", targets)
@@ -524,7 +581,8 @@ func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
 		}
 		result, err := testRescan(nil, all)(t.Context(), []*planpb.Aggregate{{Percentile: &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{scan}}}})
 		require.NoError(t, err)
-		edges, err := readCandidates(scan, result.stateInputs[0][0])
+		candidateSources := result.stateInputs[0].(percentileColumn)[0]
+		edges, err := readCandidates(scan, candidateSources)
 		require.NoError(t, err)
 		for _, target := range targets {
 			if !target.resolved {
@@ -536,4 +594,182 @@ func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPercentileGroupedContributionFilters(t *testing.T) {
+	schema := makeTestSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 3, Name: "other", DataType: schemapb.DataType_Int64})
+	other, err := NewPercentileAggregate("percentile_disc", 3, "p", schemapb.DataType_Int64, 0.5)
+	require.NoError(t, err)
+	plans := mustPhysical([]LogicalAggregate{&CountAggregate{fieldID: 2}, percentileFunctions(t)[0], other})
+	fields := percentileResult([]string{"a", "b", "c"}, nil, nil, nil).GetFieldDatas()
+	fields = []*schemapb.FieldData{fields[0], genEmptyLongFieldData(schemapb.DataType_Int64, []int64{1, 1, 1}), fields[1], percentileArray(nil, nil, nil)}
+	scan := &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{{Edges: []int64{1}}}}
+	for i := 0; i <= 2; i++ {
+		if i > 0 {
+			plans[i].Percentile = scan
+			fields[i+1].GetScalars().GetArrayData().Data[i-1].GetLongData().Data = []int64{1, 0, 1, 0}
+		}
+		reducer := NewGroupAggReducer([]int64{1}, plans, -1, schema)
+		layout, err := reducer.layout()
+		require.NoError(t, err)
+		// A summary contributes even when its cell is empty. Once both columns
+		// are rescans, retain a group if either column has candidates.
+		want := []string{"a", "b", "c"}
+		if i == 2 {
+			require.Len(t, layout.filters, 2)
+			want = want[:2]
+		} else {
+			require.Empty(t, layout.filters)
+		}
+		input, err := reducer.DecodePartial(fields, 3)
+		require.NoError(t, err)
+		merged, err := reducer.Merge(t.Context(), []*PartialAggregationResult{input})
+		require.NoError(t, err)
+		require.Equal(t, want, merged.GetFieldDatas()[0].GetScalars().GetStringData().GetData())
+		if i == 2 {
+			retained, err := reducer.ReduceForFinal(t.Context(), []*PartialAggregationResult{input})
+			require.NoError(t, err)
+			for slot := 1; slot <= 2; slot++ {
+				rows := retained.stateInputs[slot].(percentileColumn)
+				require.Len(t, rows, 2)
+				require.Equal(t, percentileSources{{1, 0, 1, 0}}, rows[slot-1])
+				require.Empty(t, rows[2-slot])
+			}
+		}
+	}
+}
+
+func TestPercentileRescanEmptyPartials(t *testing.T) {
+	plans := mustPhysical(percentileFunctions(t))
+	plans[0].Percentile = &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{{Edges: []int64{1, 3}, CollectAfter: []bool{true, false}}}}
+	for _, tc := range []struct {
+		keys []string
+		ids  []int64
+		want int
+	}{
+		{nil, nil, 1}, {[]string{"a"}, []int64{1}, 0},
+	} {
+		reducer := NewGroupAggReducer(tc.ids, plans, -1, makeTestSchema())
+		fields := percentileResult(tc.keys, nil).GetFieldDatas()
+		input, err := reducer.DecodePartial(fields, 0)
+		require.NoError(t, err)
+		merged, err := reducer.Merge(t.Context(), []*PartialAggregationResult{input, input})
+		require.NoError(t, err)
+		wire, err := reducer.EncodePartial(merged)
+		require.NoError(t, err)
+		cells := wire.FieldsData[len(tc.ids)].GetScalars().GetArrayData().GetData()
+		require.Len(t, cells, tc.want)
+		if tc.want == 1 {
+			require.Empty(t, cells[0].GetLongData().GetData())
+		}
+	}
+}
+
+func TestPercentileRepeatedExpressionSharesBatchOutput(t *testing.T) {
+	ops := percentileFunctions(t)
+	ops = append(ops, ops[0])
+	m, err := NewAggregationFieldMap([]string{ops[0].OriginalName(), ops[1].OriginalName(), ops[0].OriginalName()}, nil, ops)
+	require.NoError(t, err)
+	require.Equal(t, 2, m.batchWidth)
+	r := NewGroupAggReducer(nil, mustPhysical(ops), -1, makeTestSchema())
+	final, err := r.ReduceForFinal(t.Context(), []*PartialAggregationResult{percentileResult(nil, []int64{1, 2})})
+	require.NoError(t, err)
+	cols, err := m.FinalizeBatch(t.Context(), final, testRescan(nil, []int64{1, 2}))
+	require.NoError(t, err)
+	require.Len(t, cols, 2)
+	fields, err := m.Finalize(cols)
+	require.NoError(t, err)
+	require.Len(t, fields, 3)
+	require.Same(t, fields[0].GetScalars().GetDoubleData(), fields[2].GetScalars().GetDoubleData())
+	require.Equal(t, []float64{1.5}, fields[0].GetScalars().GetDoubleData().GetData())
+	require.Equal(t, []int64{1}, fields[1].GetScalars().GetLongData().GetData())
+}
+
+func TestPercentilePayloadValidatedOnceAtDecode(t *testing.T) {
+	r := NewGroupAggReducer(nil, mustPhysical(percentileFunctions(t)), -1, makeTestSchema())
+	layout, err := r.layout()
+	require.NoError(t, err)
+	plan := &layout.core.plans[0]
+	validate := plan.operator.validate
+	calls := 0
+	plan.operator.validate = func(cols []*schemapb.FieldData) error { calls++; return validate(cols) }
+	cols := []*schemapb.FieldData{percentileArray([]int64{1, 2})}
+	partial, err := r.DecodePartial(cols, 2)
+	require.NoError(t, err)
+	_, err = r.Merge(t.Context(), []*PartialAggregationResult{partial, partial})
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	bad := percentileArray(nil)
+	bad.GetScalars().GetArrayData().Data[0] = nil
+	_, err = r.DecodePartial([]*schemapb.FieldData{bad}, 0)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	wrongLayout := newPartialAggregationResult([]*schemapb.FieldData{genEmptyLongFieldData(schemapb.DataType_Int64, []int64{1})}, 1)
+	require.ErrorContains(t, r.NewBuffer().Merge(t.Context(), []*PartialAggregationResult{wrongLayout}), "expected Array")
+}
+
+func TestPercentileSelectionBorrowsOnlySelectedCells(t *testing.T) {
+	r := NewGroupAggReducer([]int64{1}, mustPhysical(percentileFunctions(t)), -1, makeTestSchema())
+	part := percentileResult([]string{"a", "b", "c"}, []int64{10}, []int64{20}, []int64{30})
+	result, err := r.ReduceForFinal(t.Context(), []*PartialAggregationResult{part})
+	require.NoError(t, err)
+	selected, err := result.SelectRows([]int{2, 0})
+	require.NoError(t, err)
+	require.Equal(t, []string{"c", "a"}, selected.fieldDatas[0].GetScalars().GetStringData().GetData())
+	require.Len(t, selected.stateInputs[0], 2)
+	for i, row := range []int{2, 0} {
+		sources := selected.stateInputs[0].(percentileColumn)[i]
+		require.Same(t, &result.stateInputs[0].(percentileColumn)[row][0][0], &sources[0][0])
+		require.Equal(t, percentileSources{testSummary([]int64{10 * int64(row+1)}, 1)}, sources)
+	}
+}
+
+// Decode the operator's wire representation for the interpolation cases.
+func interpolatePercentile(t schemapb.DataType, lo, hi int64, fraction float64) any {
+	word := interpolateWord(t, lo, hi, fraction)
+	if t == schemapb.DataType_Timestamptz {
+		return word
+	}
+	return wordFloat(word)
+}
+
+func TestPercentileWriterPreservesOutputTypes(t *testing.T) {
+	for _, tc := range []struct {
+		typ  schemapb.DataType
+		word int64
+		want any
+	}{
+		{schemapb.DataType_Int8, -17, int32(-17)},
+		{schemapb.DataType_Int16, -321, int32(-321)},
+		{schemapb.DataType_Int32, -100000, int32(-100000)},
+		{schemapb.DataType_Int64, math.MaxInt64, int64(math.MaxInt64)},
+		{schemapb.DataType_Timestamptz, 1<<54 + 1, int64(1<<54 + 1)},
+		{schemapb.DataType_Float, floatWord(-1.5), float32(-1.5)},
+		{schemapb.DataType_Double, floatWord(-2.25), -2.25},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			fd, err := genEmptyFieldDataByType(tc.typ)
+			require.NoError(t, err)
+			write := percentileWriter(fd, 2)
+			write(1, tc.word)
+			a, err := NewFieldAccessor(tc.typ)
+			require.NoError(t, err)
+			a.SetVals(fd)
+			require.Equal(t, 2, a.RowCount())
+			require.Equal(t, tc.want, a.ValAt(1))
+		})
+	}
+}
+
+func TestPercentileBorrowSingleSummary(t *testing.T) {
+	words := []int64{1, 2, 3}
+	state := percentileState{rows: percentileColumn{{words[:2]}, {words[:2], words[2:]}}}
+	out, err := state.partial()
+	require.NoError(t, err)
+	cells := out.GetScalars().GetArrayData().GetData()
+	single := cells[0].GetLongData().Data
+	require.Same(t, &words[0], &single[0])
+	require.Equal(t, 2, cap(single))
+	require.Equal(t, words, cells[1].GetLongData().Data)
+	require.NotSame(t, &words[0], &cells[1].GetLongData().Data[0])
 }

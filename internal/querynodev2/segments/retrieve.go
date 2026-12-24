@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
@@ -59,10 +60,15 @@ func ReleaseRecords(results []RetrieveSegmentResult) {
 
 // NewSegmentRetriever prepares the shared plan against the entire selection.
 func NewSegmentRetriever(req *querypb.QueryRequest, plan *RetrievePlan, count int, segType SegmentType, forceArrow bool) func(context.Context, Segment) (RetrieveSegmentResult, error) {
-	plan.SetIgnoreNonPk(shouldEnableIgnoreNonPk(req, count, plan.ShouldIgnoreNonPk()))
+	native, planErr := planpb.HasContextTopK(req.GetReq().GetSerializedExprPlan())
+	if planErr != nil {
+		return func(context.Context, Segment) (RetrieveSegmentResult, error) { return RetrieveSegmentResult{}, planErr }
+	}
+	// The reducer needs all materialized identity columns even for a single segment.
+	plan.SetIgnoreNonPk(!native && shouldEnableIgnoreNonPk(req, count, plan.ShouldIgnoreNonPk()))
 	// A local, not a field on the shared plan type: nothing outside this
 	// function reads it, and it is never passed to C.
-	useArrow := shouldUseArrowTransport(req, plan, forceArrow)
+	useArrow := !native && shouldUseArrowTransport(req, plan, forceArrow)
 
 	label := metrics.SealedSegmentLabel
 	if segType == commonpb.SegmentState_Growing {

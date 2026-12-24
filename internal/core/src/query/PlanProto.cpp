@@ -20,6 +20,7 @@
 #include <limits>
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <memory>
 
 #include "segcore/SegcoreConfig.h"
@@ -127,8 +128,40 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
     ParseStrictGroupSettings(search_info);
     search_info.materialized_view_involved =
         query_info_proto.materialized_view_involved();
-    // currently, iterative filter does not support range search
-    if (!search_info.search_params_.contains(RADIUS)) {
+    auto& params = search_info.search_params_;
+    bool auto_in_filter = false;
+    int32_t configured_sample_rows = 24;
+    if (params.contains("__auto_in_filter")) {
+        if (params["__auto_in_filter"].is_boolean()) {
+            auto_in_filter = params["__auto_in_filter"].get<bool>();
+        }
+        params.erase("__auto_in_filter");
+    }
+    if (params.contains("__auto_in_filter_sample_rows")) {
+        if (params["__auto_in_filter_sample_rows"].is_number_integer()) {
+            const auto sample_rows =
+                params["__auto_in_filter_sample_rows"].get<int64_t>();
+            if (sample_rows > 0) {
+                configured_sample_rows =
+                    static_cast<int32_t>(std::min<int64_t>(sample_rows, 4096));
+            }
+        }
+        params.erase("__auto_in_filter_sample_rows");
+    }
+    auto hint = query_info_proto.hints();
+    if (hint.empty() && params.contains(HINTS) && params[HINTS].is_string()) {
+        hint = params[HINTS].get<std::string>();
+    }
+    if (hint == IN_FILTER) {
+        if (params.contains(RADIUS)) {
+            ThrowInfo(ConfigInvalid,
+                      "in_filter does not support range searches");
+        }
+        search_info.in_filter_execution = true;
+    } else if (hint.empty() && auto_in_filter && !params.contains(RADIUS)) {
+        search_info.in_filter_execution = true;
+        search_info.auto_in_filter_sample_rows = configured_sample_rows;
+    } else if (!params.contains(RADIUS)) {
         if (query_info_proto.hints() != "") {
             if (query_info_proto.hints() == "disable") {
                 search_info.iterative_filter_execution = false;
@@ -838,6 +871,7 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
         // an IterativeFilterNode for row-by-row post-filtering, which doesn't
         // apply here (TTL uses bitmap pre-filtering via FilterBitsNode).
         plan_node->search_info_.iterative_filter_execution = false;
+        plan_node->search_info_.in_filter_execution = false;
 
         // When entity-level TTL is enabled, add an AlwaysTrueExpr so that
         // CompileExpressions injects the TTL bitmap filter at runtime.
@@ -1338,6 +1372,49 @@ ProtoParser::CreateRetrievePlan(const proto::plan::PlanNode& plan_node_proto) {
 std::unique_ptr<RetrievePlan>
 ProtoParser::CreateRetrievePlanImpl(
     const proto::plan::PlanNode& plan_node_proto) {
+    if (plan_node_proto.has_context_topk()) {
+        const auto& spec = plan_node_proto.context_topk();
+        AssertInfo(
+            spec.anchors_size() > 0 && spec.anchors_size() <= 100 &&
+                spec.before() <= 32 && spec.after() <= 32 &&
+                (spec.before() + spec.after()) * spec.anchors_size() <= 4096,
+            "Invalid context window budget");
+        const auto pk = schema->get_primary_field_id();
+        const auto groups = spec.group_field_ids_size();
+        AssertInfo(
+            pk && pk->get() == spec.pk_field_id() && groups > 0 && groups <= 3,
+            "Invalid context identity");
+        for (const auto& a : spec.anchors()) {
+            AssertInfo(a.group_size() == groups, "Invalid group tuple");
+        }
+        AssertInfo(plan_node_proto.output_field_ids_size() == groups + 2,
+                   "Invalid context projection");
+        std::set<int64_t> unique;
+        for (int i = 0; i < groups + 2; ++i) {
+            const auto id = plan_node_proto.output_field_ids(i);
+            const auto expected = i < groups
+                                      ? spec.group_field_ids(i)
+                                      : (i == groups ? spec.sequence_field_id()
+                                                     : spec.pk_field_id());
+            AssertInfo(id == expected && unique.insert(id).second,
+                       "Invalid context field");
+            const auto& field = (*schema)[FieldId(id)];
+            AssertInfo(field.get_data_type() == DataType::INT64 &&
+                           !field.is_nullable(),
+                       "Context keys require non-null Int64 columns");
+        }
+        // Reuse normal filter planning, schema access tracking and MVCC.
+        auto normalized = plan_node_proto;
+        auto* query = normalized.mutable_query();
+        if (spec.has_predicates()) {
+            *query->mutable_predicates() = spec.predicates();
+        }
+        query->set_limit(4096);
+        auto plan = CreateRetrievePlanImpl(normalized);
+        plan->plan_node_->context_topk_ =
+            std::make_shared<proto::plan::ContextTopK>(spec);
+        return plan;
+    }
     auto retrieve_plan = std::make_unique<RetrievePlan>(schema);
     retrieve_plan->plan_node_ = RetrievePlanNodeFromProto(plan_node_proto);
     retrieve_plan->access_entries_ = CollectAccessFieldIDs(plan_node_proto);

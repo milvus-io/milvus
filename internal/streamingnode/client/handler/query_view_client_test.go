@@ -8,13 +8,18 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -432,4 +437,34 @@ func (s *noopViewSyncClientStream) RecvMsg(interface{}) error {
 func decodeOutgoingQueryViewPChannel(ctx context.Context) (types.PChannelInfo, error) {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	return worknodehandler.DecodeQueryViewPChannelFromIncomingContext(metadata.NewIncomingContext(ctx, md))
+}
+
+type contextWorker struct {
+	viewpb.ViewQueryServiceClient
+	calls int
+}
+
+func (w *contextWorker) ContextTopKOnView(ctx context.Context, req *viewpb.QueryOnViewRequest, opts ...grpc.CallOption) (*viewpb.QueryOnViewResponse, error) {
+	w.calls++
+	if w.calls == 2 {
+		return nil, status.Error(codes.Unimplemented, "old worker")
+	}
+	return &viewpb.QueryOnViewResponse{}, nil
+}
+
+func TestContextTopKRechecksWorker(t *testing.T) {
+	service := &contextWorker{}
+	client := newTestHandlerClient(nil, service, nil)
+
+	data, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_ContextTopk{ContextTopk: &planpb.ContextTopK{}}})
+	require.NoError(t, err)
+	req := &viewpb.QueryOnViewRequest{LegacyReq: &internalpb.RetrieveRequest{SerializedExprPlan: data}}
+	for _, want := range []codes.Code{codes.OK, codes.Unimplemented, codes.OK} {
+		_, err = client.QueryViewClient().QueryOnView(t.Context(), types.PChannelInfo{Name: "p0"}, req)
+		require.Equal(t, want, status.Code(err))
+	}
+	req.LegacyReq.SerializedExprPlan = []byte{0x80}
+	_, err = client.QueryViewClient().QueryOnView(t.Context(), types.PChannelInfo{Name: "p0"}, req)
+	require.Error(t, err)
+	require.Equal(t, 3, service.calls)
 }

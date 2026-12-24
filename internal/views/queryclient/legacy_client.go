@@ -419,7 +419,7 @@ func (c *legacyClient) queryStream(ctx context.Context, req *LegacyQueryRequest,
 		return nil, err
 	}
 
-	finalStream, err := queryreducestream.NewReduceStream(req.Req, req.Schema, vchannelStreams, chunkBytes)
+	finalStream, err := queryreducestream.NewReduceStream(ctx, req.Req, req.Schema, vchannelStreams, chunkBytes)
 	if err != nil {
 		for _, stream := range vchannelStreams {
 			if closeErr := stream.Close(); closeErr != nil {

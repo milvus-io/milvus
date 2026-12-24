@@ -21,6 +21,7 @@ package contextneighbors
 import (
 	"context"
 	"os"
+	"os/exec"
 	"slices"
 	"testing"
 	"time"
@@ -38,11 +39,9 @@ import (
 	querynodehandler "github.com/milvus-io/milvus/internal/querynodev2/client/handler"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
-	"github.com/milvus-io/milvus/internal/util/queryutil/neighbors"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -63,6 +62,9 @@ func TestContextNeighborsE2E(t *testing.T) {
 		defer item.SwapTempValue(old)
 	}
 	s := &contextSuite{check: checkReader, large: os.Getenv("MILVUS_NEIGHBOR_SCALE") != ""}
+	if os.Getenv("MILVUS_NEIGHBOR_SCALE") == "trace" {
+		s.trace = traceFixture
+	}
 	s.WithClusterOptions(cluster.WithRootPath(root))
 	suite.Run(t, s)
 }
@@ -90,100 +92,64 @@ func checkReader(ctx context.Context, s *contextSuite, name string, expected []i
 	defer view.Close()
 	node.SetViewQueryClient(view)
 	require.NoError(t, node.Start())
+	if s.trace != nil {
+		runAgentTrace(ctx, s, node, name)
+		return
+	}
 	if s.large {
 		runScale(ctx, s, node, name)
 		return
 	}
+	checkContextRPC(ctx, s, name, expected)
 	mid := len(expected) / 2
 	ids := []int64{expected[mid], expected[mid+1], expected[0], expected[len(expected)-1], expected[mid], 42, 999999}
-	var reference *neighbors.Result[int64]
-	for _, mode := range []string{"bounded", "serial", "parallel", "auto"} {
-		result, projection, stats, err := node.ReadNeighborsForTest(ctx, name, integration.Int64Field, ids, mode, nil)
-		require.NoError(t, err)
-		require.NotZero(t, projection.GetSessionTs())
-		if mode != "bounded" {
-			require.Equal(t, map[string]int{"auto": 2, "serial": 10, "parallel": 10}[mode], stats.Calls)
-			require.Equal(t, reference, result)
-		} else {
-			require.Equal(t, 1, stats.Calls)
-			reference = result
-		}
-		require.Len(t, result.Slots, len(ids))
-		fields := map[string][]int64{}
-		for _, f := range projection.GetFieldsData() {
-			fields[f.FieldName] = f.GetScalars().GetLongData().Data
-		}
-		require.Equal(t, result.Rows, fields[integration.Int64Field])
-		for i, id := range result.Rows {
-			require.Equal(t, id%2, fields["topic"][i])
-			require.Equal(t, id%11, fields["stamp"][i])
-			require.Equal(t, id%3, fields["priority"][i])
-		}
-		for i, slot := range result.Slots {
-			require.Equal(t, ids[i], slot.ID)
-			pos := slices.Index(expected, ids[i])
-			require.Equal(t, pos >= 0, slot.Found)
-			if pos < 0 {
-				require.Empty(t, slot.Before)
-				require.Empty(t, slot.After)
-				continue
+	// Move a second sealed segment after resolving the anchors. The range
+	// and projection reads must survive the change in physical ownership.
+	move := func() {
+		source := s.Cluster.DefaultQueryNode().GetNodeID()
+		for _, qn := range s.Cluster.GetAllQueryNodes() {
+			if target := qn.GetNodeID(); target != source {
+				s.moveTraceSegment(ctx, source, target)
+				return
 			}
-			check := func(refs []int, want []int64) {
-				require.Len(t, refs, len(want))
-				for j, ref := range refs {
-					require.Equal(t, want[j], result.Rows[ref])
-				}
-			}
-			check(slot.Before, expected[max(0, pos-7):pos])
-			check(slot.After, expected[pos+1:min(len(expected), pos+8)])
 		}
+		t.Fatal("missing second QueryNode")
 	}
-	checkStringReader(ctx, s, node, name+"str")
-	if os.Getenv("MILVUS_NEIGHBOR_BENCH") == "1" {
-		benchmarkReader(t, ctx, node, name, expected)
+	result, projection, stats, err := node.ReadNeighborsForTest(ctx, name, integration.Int64Field, ids, move)
+	require.NoError(t, err)
+	require.NotZero(t, projection.GetSessionTs())
+	require.Equal(t, 1+4*2+1, stats.Calls)
+	require.Len(t, result.Slots, len(ids))
+	fields := map[string][]int64{}
+	for _, f := range projection.GetFieldsData() {
+		fields[f.FieldName] = f.GetScalars().GetLongData().Data
 	}
+	require.Equal(t, result.Rows, fields[integration.Int64Field])
+	for i, id := range result.Rows {
+		require.Equal(t, id%2, fields["topic"][i])
+		require.Equal(t, id%11, fields["stamp"][i])
+		require.Equal(t, id%3, fields["priority"][i])
+	}
+	for i, slot := range result.Slots {
+		require.Equal(t, ids[i], slot.ID)
+		pos := slices.Index(expected, ids[i])
+		require.Equal(t, pos >= 0, slot.Found)
+		if pos < 0 {
+			require.Empty(t, slot.Before)
+			require.Empty(t, slot.After)
+			continue
+		}
+		check := func(refs []int, want []int64) {
+			require.Len(t, refs, len(want))
+			for j, ref := range refs {
+				require.Equal(t, want[j], result.Rows[ref])
+			}
+		}
+		check(slot.Before, expected[max(0, pos-7):pos])
+		check(slot.After, expected[pos+1:min(len(expected), pos+8)])
+	}
+	checkStringReader(ctx, s, name+"str")
 	checkSnapshot(ctx, s, node, name, expected[len(expected)-1])
-}
-
-// Interleave the paths and alternate the first reader to limit cache bias.
-func benchmarkReader(t *testing.T, ctx context.Context, node *proxy.Proxy, name string, expected []int64) {
-	defer mlog.SetLevel(mlog.GetLevel())
-	mlog.SetLevel(mlog.WarnLevel)
-	const samples = 30
-	for _, count := range []int{1, 4, 8} {
-		ids := make([]int64, count)
-		for i := range ids {
-			ids[i] = expected[(i+1)*len(expected)/(count+1)]
-		}
-		modes := [...]string{"bounded", "serial", "parallel", "auto"}
-		var timings [4][]time.Duration
-		var stats [4]proxy.NeighborReadStats
-		for i := -3; i < samples; i++ {
-			var first *neighbors.Result[int64]
-			for j := 0; j < len(modes); j++ {
-				path := (i + j + len(modes)) % len(modes)
-				start := time.Now()
-				result, _, m, err := node.ReadNeighborsForTest(ctx, name, integration.Int64Field, ids, modes[path], nil)
-				elapsed := time.Since(start)
-				require.NoError(t, err)
-				if j == 0 {
-					first = result
-				} else {
-					require.Equal(t, first, result)
-				}
-				if i >= 0 {
-					timings[path] = append(timings[path], elapsed)
-					stats[path].Calls += m.Calls
-					stats[path].Rows += m.Rows
-					stats[path].Bytes += m.Bytes
-				}
-			}
-		}
-		for path, d := range timings {
-			slices.Sort(d)
-			t.Logf("anchors=%d mode=%s n=%d p50=%v p95=%v calls/op=%d rows/op=%d bytes/op=%d", count, modes[path], samples, d[(samples-1)/2], d[(samples*95+99)/100-1], stats[path].Calls/samples, stats[path].Rows/samples, stats[path].Bytes/samples)
-		}
-	}
 }
 
 // Insert a new immediate successor after anchor resolution. Ensure a fresh
@@ -195,14 +161,16 @@ func checkSnapshot(ctx context.Context, s *contextSuite, node *proxy.Proxy, name
 	var inserted bool
 	write := func() {
 		client := s.Cluster.MilvusClient
-		res, err := client.Insert(ctx, &milvuspb.InsertRequest{CollectionName: name, NumRows: 1, HashKeys: integration.GenerateHashKeys(1),
+		res, err := client.Insert(ctx, &milvuspb.InsertRequest{
+			CollectionName: name, NumRows: 1, HashKeys: integration.GenerateHashKeys(1),
 			FieldsData: []*schemapb.FieldData{
 				integration.NewInt64FieldDataWithStart(pk, 1, added),
 				integration.NewInt64FieldDataWithStart("topic", 1, 0),
 				integration.NewInt64FieldDataWithStart("stamp", 1, last%11),
 				integration.NewInt64FieldDataWithStart("priority", 1, last%3),
 				integration.NewFloatVectorFieldData(integration.FloatVecField, 1, 16),
-			}})
+			},
+		})
 		require.NoError(t, merr.CheckRPCCall(res, err))
 		fresh, err := client.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, Expr: pk + " == 5000", OutputFields: []string{pk}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong})
 		require.NoError(t, merr.CheckRPCCall(fresh, err))
@@ -210,19 +178,78 @@ func checkSnapshot(ctx context.Context, s *contextSuite, node *proxy.Proxy, name
 		require.Equal(t, []int64{added}, fresh.FieldsData[0].GetScalars().GetLongData().GetData())
 		inserted = true
 	}
-	old, projection, _, err := node.ReadNeighborsForTest(ctx, name, pk, []int64{last}, "auto", write)
+	old, projection, _, err := node.ReadNeighborsForTest(ctx, name, pk, []int64{last}, write)
 	require.NoError(t, err)
 	require.True(t, inserted)
 	require.True(t, old.Slots[0].Found)
 	require.Empty(t, old.Slots[0].After)
-	fresh, next, _, err := node.ReadNeighborsForTest(ctx, name, pk, []int64{last}, "auto", nil)
+	fresh, next, _, err := node.ReadNeighborsForTest(ctx, name, pk, []int64{last}, nil)
 	require.NoError(t, err)
 	require.Greater(t, next.SessionTs, projection.SessionTs)
 	require.Len(t, fresh.Slots[0].After, 1)
 	require.Equal(t, int64(added), fresh.Rows[fresh.Slots[0].After[0]])
+
+	// The old snapshot must still return the deleted row, including its
+	// projected fields, even after a flush and a fresh Strong read.
+	remove := func() {
+		client := s.Cluster.MilvusClient
+		expr := pk + " == 5000"
+		deleted, err := client.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: expr})
+		require.NoError(t, merr.CheckRPCCall(deleted, err))
+		require.EqualValues(t, 1, deleted.GetDeleteCnt())
+		f, err := client.Flush(ctx, &milvuspb.FlushRequest{CollectionNames: []string{name}})
+		require.NoError(t, merr.CheckRPCCall(f, err))
+		s.WaitForFlush(ctx, f.GetFlushCollSegIDs()[name].GetData(), f.GetCollFlushTs()[name], "", name)
+		visible, err := client.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, Expr: expr, OutputFields: []string{pk}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong})
+		require.NoError(t, merr.CheckRPCCall(visible, err))
+		require.Len(t, visible.FieldsData, 1)
+		require.Empty(t, visible.FieldsData[0].GetScalars().GetLongData().GetData())
+	}
+	pinned, prior, _, err := node.ReadNeighborsForTest(ctx, name, pk, []int64{last}, remove)
+	require.NoError(t, err)
+	require.Equal(t, fresh, pinned)
+	require.Equal(t, next.FieldsData[0].GetScalars().GetLongData().Data, prior.FieldsData[0].GetScalars().GetLongData().Data)
+	current, after, _, err := node.ReadNeighborsForTest(ctx, name, pk, []int64{last}, nil)
+	require.NoError(t, err)
+	require.Greater(t, after.SessionTs, prior.SessionTs)
+	require.Equal(t, old, current)
+
+	compact := func() {
+		client := s.Cluster.MilvusClient
+		desc, err := client.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: name})
+		require.NoError(t, merr.CheckRPCCall(desc, err))
+		job, err := client.ManualCompaction(ctx, &milvuspb.ManualCompactionRequest{CollectionID: desc.GetCollectionID(), TargetSize: paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64()})
+		require.NoError(t, merr.CheckRPCCall(job, err))
+		require.Eventually(t, func() bool {
+			state, err := client.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{CompactionID: job.GetCompactionID()})
+			return merr.CheckRPCCall(state, err) == nil && state.GetState() == commonpb.CompactionState_Completed && state.GetCompletedPlanNo() > 0
+		}, 90*time.Second, time.Second)
+	}
+	compacted, _, _, err := node.ReadNeighborsForTest(ctx, name, pk, []int64{last}, compact)
+	require.NoError(t, err)
+	require.Equal(t, current, compacted)
+
+	// End the fixture with a worker loss. An error must not expose partial rows.
+	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	crashed := false
+	recovered, fields, _, err := node.ReadNeighborsForTest(bounded, name, pk, []int64{last}, func() {
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, s.Cluster.DefaultQueryNode().Kill(), &exitErr)
+		crashed = true
+	})
+	require.True(t, crashed)
+	if err != nil {
+		require.Nil(t, recovered)
+		require.Nil(t, fields)
+		t.Logf("atomic failure after worker loss: %v", err)
+		return
+	}
+	require.Equal(t, current, recovered)
+	require.NotNil(t, fields)
 }
 
-func checkStringReader(ctx context.Context, s *contextSuite, node *proxy.Proxy, name string) {
+func checkStringReader(ctx context.Context, s *contextSuite, name string) {
 	t := s.T()
 	schema := integration.ConstructSchema(name, 16, false)
 	schema.Fields[0].Name = "uid"
@@ -247,12 +274,9 @@ func checkStringReader(ctx context.Context, s *contextSuite, node *proxy.Proxy, 
 	}
 	const key = "b\" or true or \""
 	const topic = "topic\\\""
-	require.NoError(t, merr.CheckRPCCall(client.Insert(ctx, &milvuspb.InsertRequest{CollectionName: name, NumRows: 4, HashKeys: integration.GenerateHashKeys(4),
-		FieldsData: []*schemapb.FieldData{column("uid", "a", key, "c", "d"), column("topic", topic, topic, topic, "other"), column("stamp", "x", "x", "y", "x"), integration.NewFloatVectorFieldData(integration.FloatVecField, 4, 16)}})))
-	result, calls, err := node.ReadStringNeighborsForTest(ctx, name, []string{key, key, "missing"})
-	require.NoError(t, err)
-	require.Equal(t, 4, calls)
-	require.Equal(t, []string{"a", "c"}, result.Rows)
-	require.Equal(t, result.Slots[0], result.Slots[1])
-	require.False(t, result.Slots[2].Found)
+	require.NoError(t, merr.CheckRPCCall(client.Insert(ctx, &milvuspb.InsertRequest{
+		CollectionName: name, NumRows: 4, HashKeys: integration.GenerateHashKeys(4),
+		FieldsData: []*schemapb.FieldData{column("uid", "a", key, "c", "d"), column("topic", topic, topic, topic, "other"), column("stamp", "x", "x", "y", "x"), integration.NewFloatVectorFieldData(integration.FloatVecField, 4, 16)},
+	})))
+	checkStringContextRPC(ctx, s, name, key, topic)
 }

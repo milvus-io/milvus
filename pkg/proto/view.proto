@@ -81,6 +81,15 @@ message DataViewOfCollection {
     DataVersion minimum_handoff_data_version = 5;
 }
 
+// SplitSource anchors a target shard's Standby QueryView to its parent source shard
+// for pre-cutover dual-source TransformLog subscription, SN shadow growing tailing,
+// and tail-drain crash recovery until all post-switch tail data is materialized.
+message SplitSource {
+    string parent_vchannel = 1;
+    uint64 growing_start_after_timetick = 2;
+    uint64 switch_timetick = 3; // 0 before ordered SwitchShardSplit; T_switch after cutover.
+}
+
 // DataViewOfShard groups loadable segments by partition for one vchannel.
 message DataViewOfShard {
     string vchannel = 1;
@@ -93,6 +102,7 @@ message DataViewOfShard {
     uint64 compacted_transform_start_after_timetick = 4;
     // Collection StreamingVersion of this shard's latest Growing-to-Sealed publication.
     int64 required_streaming_version = 5;
+    SplitSource split_source = 6; // Present while this target depends on its parent shard.
 }
 
 message DataViewOfPartition {
@@ -147,6 +157,7 @@ message QueryViewMeta {
     int64 required_streaming_version = 10;
     // Copied from the selected DataView. Absent or zero means this View's own DataVersion.
     DataVersion minimum_handoff_data_version = 11;
+    SplitSource split_source = 12; // Parent anchor for dual-source TransformLog & shadow growing.
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.
@@ -185,6 +196,8 @@ message QueryViewOfPartition {
     // Minimum physical base version required before this view reports Ready.
     // Parallel to segment_ids; zero preserves legacy metadata resolution.
     repeated int64 segment_manifest_versions = 4 [packed = true];
+    // Physical rows parallel to segment_ids. Ignore absent or misaligned counts.
+    repeated int64 segment_row_counts = 5 [packed = true];
 }
 
 // SyncRequest carries an atomic state-machine input or closes the stream.
@@ -469,6 +482,10 @@ service ViewQueryService {
     // QueryOnViewStream executes the same query over a bidirectional stream.
     rpc QueryOnViewStream(stream QueryOnViewStreamRequest) returns (stream QueryOnViewStreamResponse) {}
     rpc StatisticsOnView(StatisticsOnViewRequest) returns (StatisticsOnViewResponse) {}
+    // Read projected fields from the physical rows returned by SearchOnView.
+    rpc ReadHitsOnView(ReadHitsOnViewRequest) returns (ReadHitsOnViewResponse) {}
+    // Older workers reject this method before interpreting an unknown plan arm.
+    rpc ContextTopKOnView(QueryOnViewRequest) returns (QueryOnViewResponse) {}
 }
 
 // Runtime physical row statistics: no expression, TTL or historical snapshot.
@@ -498,6 +515,8 @@ message SearchOnViewRequest {
     repeated SegmentSelection sub_selections = 6;
     SearchExecutionOptions execution_options = 7;
     int64 stream_chunk_bytes = 8;
+    // Positional overrides parallel to legacy_req.sub_reqs for hybrid ANN.
+    repeated SearchExecutionOptions sub_execution_options = 9;
 }
 
 message SearchOnViewResponse {
@@ -562,19 +581,52 @@ message VChannelReplicas {
 message QueryPlanClientOptimizeInfo {
     // Restore only explicitly marked payloads, preserving intentional clearing.
     QueryPayloadReuse reused_payloads = 1;
-    // Present only for eligible filter-first ANN searches.
+    // Inputs for regular ANN tuning, including growing-only searches.
     SearchOptimizationInfo search_optimization = 2;
+    // Parallel to sub_reqs. Skipped searches retain an empty slot.
+    repeated SearchOptimizationInfo sub_search_optimizations = 3;
+}
+
+message FieldIndexTypes {
+    repeated string index_types = 1;
 }
 
 message SearchOptimizationInfo {
     uint32 sealed_segment_count = 1;
     int64 vector_dim = 2;
     string index_type = 3;
+    // One row count per selected sealed segment, omitted if incomplete.
+    repeated int64 sealed_segment_row_counts = 4 [packed = true];
+    map<int64, FieldIndexTypes> field_index_types = 5;
 }
 
 message SearchExecutionOptions {
     bool filter_only = 1;
     bool enable_expr_cache = 2;
+    // Opt in to worker-local row locations for a subsequent field read.
+    // A worker confirms support by returning hit_locations with its hits.
+    bool return_hit_locations = 3;
+}
+
+message SegmentHitOffsets {
+    int64 segment_id = 1;
+    repeated int64 offsets = 2;
+}
+
+message ReadHitsOnViewRequest {
+    ShardID shard_id = 1;
+    QueryViewVersion version = 2;
+    QueryPlanMVCC mvcc = 3;
+    int64 collection_id = 4;
+    int32 schema_version = 5;
+    repeated int64 output_field_ids = 6;
+    repeated string dynamic_fields = 7;
+    // Output rows follow group order, then offset order, preserving duplicates.
+    repeated SegmentHitOffsets segments = 8;
+}
+
+message ReadHitsOnViewResponse {
+    internal.RetrieveResults legacy_results = 1;
 }
 
 // Context of one client RPC attempt, attached as an independent gRPC status
