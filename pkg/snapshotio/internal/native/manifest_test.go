@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -108,4 +109,18 @@ func TestProjectManifestFilesLobTotalBytesAndProperties(t *testing.T) {
 
 	_, err = projectSyntheticLobManifest([]LobFileInfo{{FieldID: 101}}, syntheticNativeLobOptions{nilPathAt: map[int]bool{0: true}})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestHandleResult(t *testing.T) {
+	const aws = "IOError: AWS Error UNKNOWN (HTTP status 400) during PutObject operation: Unable to parse ExceptionName: "
+	const upload = aws + "IncompleteBody Message: The request body terminated unexpectedly"
+
+	require.NoError(t, handleResult(testLoonSuccess()))
+	err := handleResult(testLoonResult(testLoonArrow, upload))
+	require.ErrorIs(t, err, objectstorage.ErrLoonTransient)
+	require.NotErrorIs(t, err, objectstorage.ErrLoonPermanent)
+	require.ErrorContains(t, err, upload)
+	require.ErrorIs(t, handleResult(testLoonResult(testLoonArrow, aws+"MalformedXML")), objectstorage.ErrLoonPermanent)
+	require.ErrorIs(t, handleResult(testLoonResult(testLoonAccessDenied, upload)), objectstorage.ErrLoonPermanent)
+	require.ErrorIs(t, handleResult(testLoonResult(testLoonNetwork, "network failure")), objectstorage.ErrLoonTransient)
 }

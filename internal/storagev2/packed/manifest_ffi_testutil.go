@@ -154,3 +154,20 @@ func testManifestIndexProjection(fault string) ([]ManifestIndexInfo, error) {
 	runtime.KeepAlive(&manifest)
 	return result, err
 }
+
+// Use the linked library's codes and transfer message ownership to HandleLoonFFIResult.
+var (
+	testLoonArrow        = C.loon_errcode_arrow
+	testLoonAccessDenied = C.loon_errcode_aws_access_denied
+	testLoonNotFound     = C.loon_errcode_aws_not_found
+	testLoonInvalidArgs  = C.loon_errcode_invalid_args
+	testLoonNetwork      = C.loon_errcode_transient_network
+)
+
+func testLoonResult(code C.int, message string) C.LoonFFIResult {
+	return C.LoonFFIResult{err_code: code, message: C.CString(message)}
+}
+
+func testLoonSuccess() C.LoonFFIResult {
+	return C.LoonFFIResult{}
+}

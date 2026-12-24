@@ -17,10 +17,14 @@
 package objectstorage
 
 import (
+	"context"
+	"io"
+	"io/fs"
 	"net/http"
 	"syscall"
 	"testing"
 
+	"cloud.google.com/go/storage"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/cockroachdb/errors"
 	"github.com/minio/minio-go/v7"
@@ -72,6 +76,18 @@ func TestToMilvusIoError_TransientClassification(t *testing.T) {
 		{
 			name:      "minio http 408",
 			input:     minio.ErrorResponse{StatusCode: http.StatusRequestTimeout, Code: "RequestTimeout"},
+			wantErr:   merr.ErrServiceUnavailable,
+			retryable: true,
+		},
+		{
+			name:      "minio http 400 IncompleteBody",
+			input:     minio.ErrorResponse{StatusCode: http.StatusBadRequest, Code: "IncompleteBody"},
+			wantErr:   merr.ErrIoUnexpectEOF,
+			retryable: true,
+		},
+		{
+			name:      "minio http 400 RequestTimeout",
+			input:     minio.ErrorResponse{StatusCode: http.StatusBadRequest, Code: "RequestTimeout"},
 			wantErr:   merr.ErrServiceUnavailable,
 			retryable: true,
 		},
@@ -143,5 +159,44 @@ func TestToMilvusIoError_TransientClassification(t *testing.T) {
 			assert.ErrorIs(t, got, tc.wantErr)
 			assert.Equal(t, tc.retryable, merr.IsRetryableErr(got))
 		})
+	}
+}
+
+func TestToMilvusIoError_ProviderMappings(t *testing.T) {
+	for _, tc := range []struct {
+		input error
+		want  error
+	}{
+		{nil, nil},
+		{context.Canceled, context.Canceled},
+		{fs.ErrNotExist, merr.ErrIoKeyNotFound},
+		{syscall.ECONNRESET, merr.ErrIoTooManyRequests},
+		{io.ErrUnexpectedEOF, merr.ErrIoUnexpectEOF},
+		{minio.ErrorResponse{Code: "NoSuchKey"}, merr.ErrIoKeyNotFound},
+		{minio.ErrorResponse{Code: "SlowDown"}, merr.ErrIoTooManyRequests},
+		{minio.ErrorResponse{Code: "AccessDenied"}, merr.ErrIoPermissionDenied},
+		{minio.ErrorResponse{Code: "NoSuchBucket"}, merr.ErrIoBucketNotFound},
+		{minio.ErrorResponse{Code: "ExpiredToken"}, merr.ErrIoInvalidCredentials},
+		{minio.ErrorResponse{Code: "InvalidRequest"}, merr.ErrIoInvalidArgument},
+		{minio.ErrorResponse{Code: "InvalidRange"}, merr.ErrIoInvalidRange},
+		{minio.ErrorResponse{Code: "EntityTooLarge"}, merr.ErrIoEntityTooLarge},
+		{&azcore.ResponseError{ErrorCode: "BlobNotFound"}, merr.ErrIoKeyNotFound},
+		{&azcore.ResponseError{ErrorCode: "ServerBusy"}, merr.ErrIoTooManyRequests},
+		{&azcore.ResponseError{ErrorCode: "AuthenticationFailed"}, merr.ErrIoPermissionDenied},
+		{&azcore.ResponseError{ErrorCode: "ContainerNotFound"}, merr.ErrIoBucketNotFound},
+		{&azcore.ResponseError{ErrorCode: "InvalidParameterValue"}, merr.ErrIoInvalidArgument},
+		{&azcore.ResponseError{ErrorCode: "InvalidRange"}, merr.ErrIoInvalidRange},
+		{&azcore.ResponseError{ErrorCode: "RequestBodyTooLarge"}, merr.ErrIoEntityTooLarge},
+		{storage.ErrObjectNotExist, merr.ErrIoKeyNotFound},
+		{storage.ErrBucketNotExist, merr.ErrIoBucketNotFound},
+		{&googleapi.Error{Code: http.StatusNotFound}, merr.ErrIoKeyNotFound},
+		{&googleapi.Error{Code: http.StatusTooManyRequests}, merr.ErrIoTooManyRequests},
+		{&googleapi.Error{Code: http.StatusForbidden}, merr.ErrIoPermissionDenied},
+		{&googleapi.Error{Code: http.StatusUnauthorized}, merr.ErrIoInvalidCredentials},
+		{&googleapi.Error{Code: http.StatusBadRequest}, merr.ErrIoInvalidArgument},
+		{&googleapi.Error{Code: http.StatusRequestedRangeNotSatisfiable}, merr.ErrIoInvalidRange},
+		{&googleapi.Error{Code: http.StatusRequestEntityTooLarge}, merr.ErrIoEntityTooLarge},
+	} {
+		assert.ErrorIs(t, ToMilvusIoError("key", tc.input), tc.want, "input: %#v", tc.input)
 	}
 }
