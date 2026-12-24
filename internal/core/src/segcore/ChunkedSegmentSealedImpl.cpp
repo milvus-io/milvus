@@ -4605,15 +4605,23 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
         milvus::tracer::AddEvent(
             "finish_searching_vector_temperate_binlog_index");
     } else if (get_bit(snapshot->index_ready_bitset, field_id)) {
-        if (search_info.global_refine_enable_ &&
-            IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
-            search_info.topk_ =
-                bitset.is_bitmap()
-                    ? GetEffectiveSearchTopk(search_info)
-                    : std::max<int64_t>(search_info.topk_,
-                                        static_cast<int64_t>(std::ceil(
-                                            search_info.search_topk_ratio_ *
-                                            search_info.topk_)));
+        if (search_info.global_refine_enable_) {
+            if (IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
+                search_info.topk_ =
+                    bitset.is_bitmap()
+                        ? GetEffectiveSearchTopk(search_info)
+                        : std::max<int64_t>(search_info.topk_,
+                                            static_cast<int64_t>(std::ceil(
+                                                search_info.search_topk_ratio_ *
+                                                search_info.topk_)));
+            } else if (search_info.search_params_.contains("skip_refine") &&
+                       search_info.search_params_["skip_refine"].is_boolean() &&
+                       search_info.search_params_["skip_refine"].get<bool>()) {
+                // Deferred global refinement will not re-score this segment
+                // (for example, MRL wrapping a refine-capable base index), so
+                // keep the base index's local refinement enabled.
+                search_info.search_params_["skip_refine"] = false;
+            }
         }
         auto index_reader = CreateIndexReader(op_context, runtime, field_id);
         AssertInfo(index_reader,

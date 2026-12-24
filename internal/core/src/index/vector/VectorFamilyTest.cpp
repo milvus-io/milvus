@@ -837,6 +837,81 @@ TEST(VectorFamilyEdgeTest, MRLRefinesWithSourceRowsAfterReload) {
     milvus::config::KnowhereSetMRLRefineRatio(previous);
 }
 
+TEST(VectorFamilyEdgeTest, MRLDisablesGlobalRefineCapability) {
+    constexpr int64_t rows = 64;
+    constexpr int64_t dim = 32;
+    constexpr int64_t mrl_dim = 16;
+    std::vector<float> values(rows * dim);
+    for (int64_t i = 0; i < rows * dim; ++i) {
+        values[i] = static_cast<float>(i % 19) * 0.25F;
+    }
+
+    auto build_and_load = [&](std::optional<bool> mrl_with_refine) {
+        Profile profile{"HnswRabitqRefine",
+                        knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+                        "L2",
+                        DataType::VECTOR_FLOAT,
+                        dim,
+                        {{knowhere::indexparam::M, 16},
+                         {knowhere::indexparam::EFCONSTRUCTION, 64},
+                         {knowhere::indexparam::REFINE, true},
+                         {knowhere::indexparam::REFINE_TYPE, "FP32"}},
+                        {{knowhere::indexparam::EF, 32}}};
+        auto adapted = Adapt(profile, rows);
+        if (mrl_with_refine.has_value()) {
+            adapted.params[MRL_DIM_KEY] = mrl_dim;
+            adapted.params[WITH_MRL_REFINE_KEY] = *mrl_with_refine;
+        }
+        auto builder =
+            BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
+                adapted.family, adapted.params);
+        EXPECT_NE(builder, nullptr);
+        auto artifact = std::move(*builder).Build(VectorBuildInput<float>{
+            .physical_values = values,
+            .logical_rows = rows,
+            .physical_rows = rows,
+            .dim = dim,
+        });
+        TestArtifactData persisted;
+        TestArtifactSink sink(persisted, storage::Generation::V1V2);
+        artifact->Serialize(sink);
+        sink.Finish();
+
+        auto source = std::make_shared<TestArtifactSource>(
+            persisted, storage::Generation::V1V2);
+        storage::LoadOptions options;
+        options.params = adapted.params;
+        if (mrl_with_refine.value_or(false)) {
+            options.vector_data_view_scope = [&values,
+                                              dim](milvus::OpContext*) {
+                return [&values, dim](size_t id) {
+                    return static_cast<const void*>(values.data() + id * dim);
+                };
+            };
+        }
+        return LoaderRegistry::Instance()
+            .Lookup(adapted.family)
+            .Load({OpenedIndexSource{LegacyIndexSource{source, false}},
+                   options,
+                   milvus::index::test::TestIndexCacheConfig()})
+            ->CreateReader(nullptr);
+    };
+
+    auto plain = build_and_load(std::nullopt);
+    const auto* plain_reader = dynamic_cast<const IVectorReader*>(plain.get());
+    ASSERT_NE(plain_reader, nullptr);
+    ASSERT_TRUE(plain_reader->RefineEnabled());
+
+    for (bool with_refine : {false, true}) {
+        SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
+                                 : "with_mrl_refine=false");
+        auto mrl = build_and_load(with_refine);
+        const auto* mrl_reader = dynamic_cast<const IVectorReader*>(mrl.get());
+        ASSERT_NE(mrl_reader, nullptr);
+        EXPECT_FALSE(mrl_reader->RefineEnabled());
+    }
+}
+
 TEST(VectorFamilyEdgeTest, InterimIVFPQChunksBuildAddAndFilteredSearch) {
     auto values = FloatData();
     Profile profile{"InterimIVFPQ",

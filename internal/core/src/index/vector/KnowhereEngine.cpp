@@ -438,6 +438,7 @@ ConfigureMRL(KnowhereEngine& engine,
                                  mrl.with_refine ? std::move(view_data_scope)
                                                  : knowhere::ViewDataScopeOp{});
     engine.SetDim(*source_dim);
+    engine.SetMRLState(true, mrl.with_refine);
     return true;
 }
 

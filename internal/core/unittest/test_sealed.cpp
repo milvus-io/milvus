@@ -106,6 +106,7 @@
 #include "segcore/Types.h"
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
+#include "segcore/reduce/Reduce.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
@@ -1784,6 +1785,182 @@ TEST(SealedLazyIndexSlot, MRLRefinementSurvivesLoaderForkRelease) {
         EXPECT_NEAR(sr->distances_[0], 0.01F, 1e-4F);
         EXPECT_EQ(sr->seg_offsets_[1], 0);
         EXPECT_NEAR(sr->distances_[1], 100.0F, 1e-4F);
+    }
+}
+
+TEST(SealedLazyIndexSlot, MRLStaysOutOfDeferredGlobalRefine) {
+    constexpr int64_t rows = 64;
+    constexpr int64_t dim = 32;
+    constexpr int64_t mrl_dim = 16;
+    constexpr int64_t topk = 4;
+    auto [schema, vector] = MakeLazyVectorSchema(dim);
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+
+    std::vector<float> values(rows * dim);
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t d = 0; d < dim; ++d) {
+            values[r * dim + d] =
+                static_cast<float>(r + 1) + static_cast<float>(d) * 0.05F;
+        }
+    }
+    auto data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, false, dim, rows);
+    data->FillFieldData(values.data(), rows);
+
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto dataset = DataGen(schema, rows);
+
+    // Sanity check: the unwrapped base index reports IsIndexRefineEnabled=true.
+    {
+        auto prepared = fixture.Prepare(
+            7023,
+            DataType::VECTOR_FLOAT,
+            DataType::NONE,
+            false,
+            knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+            rows,
+            dim,
+            {{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+             {knowhere::indexparam::M, 16},
+             {knowhere::indexparam::EFCONSTRUCTION, 64},
+             {knowhere::indexparam::REFINE, true},
+             {knowhere::indexparam::REFINE_TYPE, "FP32"}});
+        fixture.WriteInsert(prepared, data);
+        auto info = MakeLazyLoadInfo(schema,
+                                     vector,
+                                     7023,
+                                     knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+                                     fixture.Publish(prepared),
+                                     rows,
+                                     dim);
+        info.index_params[knowhere::indexparam::M] = "16";
+        info.index_params[knowhere::indexparam::EFCONSTRUCTION] = "64";
+        info.index_params[knowhere::indexparam::REFINE] = "true";
+        info.index_params[knowhere::indexparam::REFINE_TYPE] = "FP32";
+        info.use_lazy_slot = false;
+        auto base_seg = CreateSealedSegment(schema, empty_index_meta);
+        auto* base_sealed =
+            dynamic_cast<ChunkedSegmentSealedImpl*>(base_seg.get());
+        ASSERT_NE(base_sealed, nullptr);
+        std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+        indexes[vector].push_back(std::move(info));
+        base_sealed->TestLoadBatchIndexes(indexes);
+        ASSERT_TRUE(base_sealed->IsIndexRefineEnabled(nullptr, vector));
+    }
+
+    for (const bool with_refine : {false, true}) {
+        SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
+                                 : "with_mrl_refine=false");
+        const int64_t index_id = with_refine ? 7025 : 7024;
+        auto prepared = fixture.Prepare(
+            index_id,
+            DataType::VECTOR_FLOAT,
+            DataType::NONE,
+            false,
+            knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+            rows,
+            dim,
+            {{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+             {knowhere::indexparam::M, 16},
+             {knowhere::indexparam::EFCONSTRUCTION, 64},
+             {knowhere::indexparam::REFINE, true},
+             {knowhere::indexparam::REFINE_TYPE, "FP32"},
+             {MRL_DIM_KEY, mrl_dim},
+             {WITH_MRL_REFINE_KEY, with_refine}});
+        fixture.WriteInsert(prepared, data);
+        auto info = MakeLazyLoadInfo(schema,
+                                     vector,
+                                     index_id,
+                                     knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+                                     fixture.Publish(prepared),
+                                     rows,
+                                     dim);
+        info.index_params[knowhere::indexparam::M] = "16";
+        info.index_params[knowhere::indexparam::EFCONSTRUCTION] = "64";
+        info.index_params[knowhere::indexparam::REFINE] = "true";
+        info.index_params[knowhere::indexparam::REFINE_TYPE] = "FP32";
+        info.index_params[MRL_DIM_KEY] = std::to_string(mrl_dim);
+        info.index_params[WITH_MRL_REFINE_KEY] = with_refine ? "true" : "false";
+        info.use_lazy_slot = false;
+
+        auto segment = CreateSealedSegment(schema, empty_index_meta);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+
+        auto other_info = PrepareInsertBinlog(kCollectionID,
+                                              kPartitionID,
+                                              kSegmentID,
+                                              dataset,
+                                              cm,
+                                              "",
+                                              {vector.get()});
+        ASSERT_NO_THROW(segment->LoadFieldData(other_info));
+        auto vec_info = PrepareSingleFieldInsertBinlog(
+            kCollectionID, kPartitionID, kSegmentID, vector.get(), {data}, cm);
+        ASSERT_NO_THROW(segment->LoadFieldData(vec_info));
+
+        std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+        indexes[vector].push_back(std::move(info));
+        sealed->TestLoadBatchIndexes(indexes);
+
+        EXPECT_FALSE(sealed->IsIndexRefineEnabled(nullptr, vector));
+
+        // Simulate global-refine query hook output: ratios > 1 and
+        // skip_refine=true.
+        proto::plan::PlanNode node;
+        auto* anns = node.mutable_vector_anns();
+        anns->set_vector_type(proto::plan::VectorType::FloatVector);
+        anns->set_placeholder_tag("$0");
+        anns->set_field_id(vector.get());
+        auto* qinfo = anns->mutable_query_info();
+        qinfo->set_topk(topk);
+        qinfo->set_metric_type(knowhere::metric::L2);
+        qinfo->set_round_decimal(-1);
+        qinfo->set_search_params(R"({"ef": 32, "skip_refine": true})");
+        qinfo->set_search_topk_ratio(2.0F);
+        qinfo->set_refine_topk_ratio(1.5F);
+        auto plan_str = node.SerializeAsString();
+        auto plan = query::CreateSearchPlanByExpr(
+            schema, plan_str.data(), plan_str.size());
+        ASSERT_TRUE(plan->plan_node_->search_info_.global_refine_enable_);
+
+        proto::common::PlaceholderGroup raw_group;
+        auto* ph = raw_group.add_placeholders();
+        ph->set_tag("$0");
+        ph->set_type(proto::common::PlaceholderType::FloatVector);
+        ph->add_values(values.data(), dim * sizeof(float));
+        auto parsed =
+            ParsePlaceholderGroup(plan.get(), raw_group.SerializeAsString());
+
+        auto sr = segment->Search(plan.get(), parsed.get(), MAX_TIMESTAMP);
+        ASSERT_NE(sr, nullptr);
+        // Top-k must NOT be inflated by search_topk_ratio when MRL opts out
+        // of deferred global refinement.
+        ASSERT_EQ(sr->seg_offsets_.size(), static_cast<size_t>(topk));
+        EXPECT_EQ(sr->seg_offsets_[0], 0);
+
+        // ReduceHelper must not attempt deferred global refinement on MRL.
+        struct ProbeReduceHelper : ReduceHelper {
+            using ReduceHelper::CanUseGlobalRefine;
+            using ReduceHelper::ReduceHelper;
+        };
+        std::vector<SearchResult*> results{sr.get()};
+        int64_t slice_nqs[] = {1};
+        int64_t slice_topks[] = {topk};
+        ProbeReduceHelper helper(results,
+                                 plan.get(),
+                                 parsed.get(),
+                                 slice_nqs,
+                                 slice_topks,
+                                 1,
+                                 nullptr);
+        EXPECT_FALSE(helper.CanUseGlobalRefine());
+        ASSERT_NO_THROW(helper.PreReduce());
+        ASSERT_EQ(sr->seg_offsets_.size(), static_cast<size_t>(topk));
+        EXPECT_EQ(sr->seg_offsets_[0], 0);
+        EXPECT_NEAR(sr->distances_[0], 0.0F, 1e-4F);
     }
 }
 
