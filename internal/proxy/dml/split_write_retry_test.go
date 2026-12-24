@@ -26,8 +26,11 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/anypb"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
@@ -35,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -672,4 +676,908 @@ func TestDeleteWaveMidSplitFenceRetriesRemainingOffsets(t *testing.T) {
 	require.EqualValues(t, len(ids), dt.count)
 	require.Equal(t, uint64(302), dt.sessionTS)
 	require.ElementsMatch(t, ids, committed)
+}
+
+func TestSplitRejectionsRejectsOutcomeUnknownShardFenced(t *testing.T) {
+	var msgs []message.MutableMessage
+	for _, ch := range []string{"s", "u"} {
+		msgs = append(msgs, message.NewInsertMessageBuilderV2().
+			WithHeader(&message.InsertMessageHeaderV2{}).
+			WithBody(&messagespb.InsertMessageBody{}).
+			WithVChannel(ch).
+			MustBuildMutable())
+	}
+	for _, cause := range []error{status.NewShardFenced("s"), status.NewRoutingStale("s")} {
+		unknownErr := status.MarkAppendOutcomeUnknown(cause)
+		require.False(t, isSplitRefusal(unknownErr))
+		refused, err := splitRejections(msgs, types.AppendResponses{
+			Responses: []types.AppendResponse{{Error: unknownErr}, {}},
+		})
+		require.Empty(t, refused)
+		require.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		require.False(t, merr.IsRetryableErr(err))
+	}
+}
+
+func TestIdempotentInsertMergesDuplicateResultsAcrossSplitRetryRounds(t *testing.T) {
+	mq := &paramtable.Get().MQCfg.Type
+	previous := mq.SwapTempValue("pulsar")
+	t.Cleanup(func() { mq.SwapTempValue(previous) })
+
+	names := []string{"s", "u", "a", "b"}
+	prepTable, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+		{Residues: []uint32{1, 3}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	preparing := routing.NewWriteRoute(prepTable)
+	activeTable, err := routing.Compile([]string{"u", "a", "b"}, []*etcdpb.CollectionShardInfo{
+		{Residues: []uint32{1, 3}},
+		{Residues: []uint32{0}},
+		{Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	final := routing.NewWriteRoute(activeTable)
+
+	// Pick one PK for "u", one for "a", one for "b".
+	byTarget := map[string]int64{}
+	for pk := int64(200); len(byTarget) < 3; pk++ {
+		h, err := typeutil.Hash32Int64(pk)
+		require.NoError(t, err)
+		target := activeTable.LocateByHash(h).LogicalVChannel
+		if _, ok := byTarget[target]; !ok {
+			byTarget[target] = pk
+		}
+	}
+	ids := []int64{byTarget["u"], byTarget["a"], byTarget["b"]}
+
+	t.Run("merges deduplicated sibling IDs from round 0 with fresh target IDs from round 1", func(t *testing.T) {
+		ut := partialUpdateCASRealPackTestTask(t, ids, ids, ids)
+		cache := NewMockCache(t)
+		cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, ut.collectionID).Return(nil).Once()
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", ut.collectionID).Return(&collectionInfo{
+			CollID: ut.collectionID, VChannels: final.Channels, WriteRoute: final,
+		}, nil).Once()
+		alloc := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(2000), nil).Build()
+		defer alloc.UnPatch()
+
+		dupExtra, err := anypb.New(&messagespb.IdempotentInsertResult{
+			RowOffsets: []uint32{0},
+			Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{999999}}}},
+		})
+		require.NoError(t, err)
+
+		round := 0
+		wal := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+			resp := types.NewAppendResponseN(len(msgs))
+			for i, msg := range msgs {
+				if round == 0 && msg.VChannel() == "s" {
+					resp.Responses[i].Error = status.NewShardFenced("s fenced")
+					continue
+				}
+				if round == 0 && msg.VChannel() == "u" {
+					resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 150, Extra: dupExtra}
+					continue
+				}
+				resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 180}
+			}
+			round++
+			return resp
+		}}
+		p := mockey.Mock(streaming.WAL).Return(wal).Build()
+		defer p.UnPatch()
+
+		// PreExecute initializes result.Timestamp to EndTs() (which exceeds an older
+		// deduplicated WAL TimeTick on retry); Execute must overwrite it with the WAL
+		// MaxTimeTick across committed rounds rather than clamping up to EndTs().
+		ut.result.Timestamp = 9999
+		it := &InsertTask{
+			baseTask:           baseTask{MetaCache: cache},
+			ctx:                t.Context(),
+			collectionID:       ut.collectionID,
+			vChannels:          names,
+			writeRoute:         preparing,
+			schema:             ut.schema.CollectionSchema,
+			insertMsg:          ut.upsertMsg.InsertMsg,
+			result:             ut.result,
+			idempotencyKey:     "ik-split-merge",
+			idempotencyEnabled: true,
+		}
+		require.NoError(t, it.Execute(t.Context()))
+		require.NoError(t, merr.Error(it.result.GetStatus()))
+		require.Equal(t, []int64{999999, byTarget["a"], byTarget["b"]}, it.result.GetIDs().GetIntId().GetData())
+		require.Equal(t, uint64(180), it.result.GetTimestamp())
+	})
+
+	t.Run("detects payload shape mismatch from round 0 deduplicated sibling", func(t *testing.T) {
+		ut := partialUpdateCASRealPackTestTask(t, ids, ids, ids)
+		cache := NewMockCache(t)
+		cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, ut.collectionID).Return(nil).Once()
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", ut.collectionID).Return(&collectionInfo{
+			CollID: ut.collectionID, VChannels: final.Channels, WriteRoute: final,
+		}, nil).Once()
+		alloc := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(2000), nil).Build()
+		defer alloc.UnPatch()
+
+		badExtra, err := anypb.New(&messagespb.IdempotentInsertResult{
+			RowOffsets: []uint32{99},
+			Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{999999}}}},
+		})
+		require.NoError(t, err)
+
+		round := 0
+		wal := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+			resp := types.NewAppendResponseN(len(msgs))
+			for i, msg := range msgs {
+				if round == 0 && msg.VChannel() == "s" {
+					resp.Responses[i].Error = status.NewShardFenced("s fenced")
+				} else if round == 0 && msg.VChannel() == "u" {
+					resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 150, Extra: badExtra}
+				} else {
+					resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 180}
+				}
+			}
+			round++
+			return resp
+		}}
+		p := mockey.Mock(streaming.WAL).Return(wal).Build()
+		defer p.UnPatch()
+
+		it := &InsertTask{
+			baseTask:           baseTask{MetaCache: cache},
+			ctx:                t.Context(),
+			collectionID:       ut.collectionID,
+			vChannels:          names,
+			writeRoute:         preparing,
+			schema:             ut.schema.CollectionSchema,
+			insertMsg:          ut.upsertMsg.InsertMsg,
+			result:             ut.result,
+			idempotencyKey:     "ik-reused-bad-shape",
+			idempotencyEnabled: true,
+		}
+		require.NoError(t, it.Execute(t.Context()))
+		require.ErrorIs(t, merr.Error(it.result.GetStatus()), merr.ErrParameterInvalid)
+	})
+}
+
+func TestPartialSiblingCommitProjectsRetryableErrorsToOutcomeUnknown(t *testing.T) {
+	mq := &paramtable.Get().MQCfg.Type
+	previous := mq.SwapTempValue("pulsar")
+	t.Cleanup(func() { mq.SwapTempValue(previous) })
+
+	origBase, origMax := metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay
+	origStalled := metacache.SplitRefusalRetryMaxStalledAttempts
+	metacache.SplitRefusalRetryBaseDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxStalledAttempts = 2
+	t.Cleanup(func() {
+		metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = origBase, origMax
+		metacache.SplitRefusalRetryMaxStalledAttempts = origStalled
+	})
+
+	names := []string{"s", "u", "a", "b"}
+	prepTable, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+		{Residues: []uint32{1, 3}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	preparing := routing.NewWriteRoute(prepTable)
+	activeTable, err := routing.Compile([]string{"u", "a", "b"}, []*etcdpb.CollectionShardInfo{
+		{Residues: []uint32{1, 3}},
+		{Residues: []uint32{0}},
+		{Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	final := routing.NewWriteRoute(activeTable)
+
+	byTarget := map[string]int64{}
+	for pk := int64(300); len(byTarget) < 3; pk++ {
+		h, err := typeutil.Hash32Int64(pk)
+		require.NoError(t, err)
+		target := activeTable.LocateByHash(h).LogicalVChannel
+		if _, ok := byTarget[target]; !ok {
+			byTarget[target] = pk
+		}
+	}
+	ids := []int64{byTarget["u"], byTarget["a"], byTarget["b"]}
+
+	next := int64(1000)
+	alloc := mockey.Mock((*allocator.IDAllocator).Alloc).To(func(_ *allocator.IDAllocator, count uint32) (int64, int64, error) {
+		begin := next
+		next += int64(count)
+		return begin, next, nil
+	}).Build()
+	defer alloc.UnPatch()
+
+	t.Run("stalled refresh after partial sibling commit projects to OutcomeUnknown except keyed insert", func(t *testing.T) {
+		wal := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+			resp := types.NewAppendResponseN(len(msgs))
+			for i, msg := range msgs {
+				if msg.VChannel() == "s" {
+					resp.Responses[i].Error = status.NewShardFenced("s fenced")
+				} else {
+					resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 111}
+				}
+			}
+			return resp
+		}}
+		p := mockey.Mock(streaming.WAL).Return(wal).Build()
+		defer p.UnPatch()
+
+		for _, tc := range []struct {
+			name string
+			key  string
+			want error
+		}{
+			{"unkeyed insert", "", merr.ErrServiceWriteOutcomeUnknown},
+			{"keyed insert", "safe-ik", merr.ErrServiceNotReady},
+			{"full upsert", "", merr.ErrServiceWriteOutcomeUnknown},
+			{"delete", "", merr.ErrServiceWriteOutcomeUnknown},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ut := partialUpdateCASRealPackTestTask(t, ids, ids, ids)
+				stalled := &collectionInfo{CollID: ut.collectionID, VChannels: names, WriteRoute: preparing, UpdateTimestamp: 55}
+				cache := NewMockCache(t)
+				cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+				cache.EXPECT().RemoveCollectionsByID(mock.Anything, ut.collectionID).Return(nil).Maybe()
+				cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", ut.collectionID).Return(stalled, nil).Maybe()
+
+				var gotErr error
+				switch tc.name {
+				case "unkeyed insert", "keyed insert":
+					it := &InsertTask{
+						baseTask:           baseTask{MetaCache: cache},
+						ctx:                t.Context(),
+						collectionID:       ut.collectionID,
+						vChannels:          names,
+						writeRoute:         preparing,
+						schema:             ut.schema.CollectionSchema,
+						insertMsg:          ut.upsertMsg.InsertMsg,
+						result:             ut.result,
+						idempotencyKey:     tc.key,
+						idempotencyEnabled: tc.key != "",
+					}
+					gotErr = it.Execute(t.Context())
+					require.ErrorIs(t, merr.Error(it.result.GetStatus()), tc.want)
+				case "full upsert":
+					ut.MetaCache = cache
+					ut.vChannels = names
+					ut.writeRoute = preparing
+					ut.req.PartialUpdate = false
+					ut.partialState = nil
+					ut.partialUpdateCASGroups = nil
+					gotErr = ut.Execute(t.Context())
+				case "delete":
+					dt := &DeleteTask{
+						baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), ts: 123,
+						collectionID: ut.collectionID, req: &milvuspb.DeleteRequest{CollectionName: "c", Expr: "pk >= 1"},
+						vChannels: preparing.Channels, writeRoute: preparing, primaryKeys: partialUpdateCASIDs(ids),
+						idAllocator: &mockIDAllocatorInterface{},
+					}
+					gotErr = dt.Execute(t.Context())
+				}
+				require.ErrorIs(t, gotErr, tc.want)
+				require.Equal(t, tc.key != "", merr.IsRetryableErr(gotErr))
+			})
+		}
+	})
+
+	t.Run("round 1 retryable append error after partial sibling commit projects to OutcomeUnknown except keyed insert", func(t *testing.T) {
+		for _, cause := range []struct {
+			label   string
+			err     error
+			keyWant error
+		}{
+			{"rate_limit", merr.ErrServiceRateLimit, merr.ErrServiceRateLimit},
+			{"schema_mismatch", status.NewSchemaVersionMismatch("schema changed on target"), merr.ErrCollectionSchemaMismatch},
+		} {
+			for _, tc := range []struct {
+				name string
+				key  string
+				want error
+			}{
+				{"unkeyed insert", "", merr.ErrServiceWriteOutcomeUnknown},
+				{"keyed insert", "safe-ik", cause.keyWant},
+				{"full upsert", "", merr.ErrServiceWriteOutcomeUnknown},
+			} {
+				t.Run(cause.label+"/"+tc.name, func(t *testing.T) {
+					ut := partialUpdateCASRealPackTestTask(t, ids, ids, ids)
+					cache := NewMockCache(t)
+					cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+					cache.EXPECT().RemoveCollectionsByID(mock.Anything, ut.collectionID).Return(nil).Maybe()
+					cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", ut.collectionID).Return(&collectionInfo{
+						CollID: ut.collectionID, VChannels: final.Channels, WriteRoute: final, UpdateTimestamp: 99,
+					}, nil).Once()
+
+					round := 0
+					wal := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+						resp := types.NewAppendResponseN(len(msgs))
+						for i, msg := range msgs {
+							if round == 0 {
+								if msg.VChannel() == "s" {
+									resp.Responses[i].Error = status.NewShardFenced("s fenced")
+								} else {
+									resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 111}
+								}
+							} else {
+								resp.Responses[i].Error = cause.err
+							}
+						}
+						round++
+						return resp
+					}}
+					p := mockey.Mock(streaming.WAL).Return(wal).Build()
+					defer p.UnPatch()
+
+					switch tc.name {
+					case "unkeyed insert", "keyed insert":
+						it := &InsertTask{
+							baseTask:           baseTask{MetaCache: cache},
+							ctx:                t.Context(),
+							collectionID:       ut.collectionID,
+							vChannels:          names,
+							writeRoute:         preparing,
+							schema:             ut.schema.CollectionSchema,
+							insertMsg:          ut.upsertMsg.InsertMsg,
+							result:             ut.result,
+							idempotencyKey:     tc.key,
+							idempotencyEnabled: tc.key != "",
+						}
+						require.NoError(t, it.Execute(t.Context()))
+						stErr := merr.Error(it.result.GetStatus())
+						require.ErrorIs(t, stErr, tc.want)
+						require.Equal(t, tc.key != "", triggersAutomaticClientReplay(stErr))
+					case "full upsert":
+						ut.MetaCache = cache
+						ut.vChannels = names
+						ut.writeRoute = preparing
+						ut.req.PartialUpdate = false
+						ut.partialState = nil
+						ut.partialUpdateCASGroups = nil
+						gotErr := ut.Execute(t.Context())
+						require.ErrorIs(t, gotErr, tc.want)
+						require.False(t, triggersAutomaticClientReplay(gotErr))
+						require.ErrorIs(t, merr.Error(ut.Result().GetStatus()), tc.want)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("partial upsert projects retryable reread and exhausted CAS after sibling commit", func(t *testing.T) {
+		for _, mode := range []string{"reread_not_ready", "exhausted_replace_cas"} {
+			t.Run(mode, func(t *testing.T) {
+				task := partialUpdateAutoIDInsertTestTask(t, false)
+				pkField := task.schema.Fields[0]
+				pkField.AutoID = false
+				tags := arrayIntFieldSchema("tags", false, 16)
+				task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Name: task.req.CollectionName, Fields: []*schemapb.FieldSchema{pkField, tags}})
+				task.vChannels, task.writeRoute = names, preparing
+				task.req.NumRows = uint32(len(ids))
+				task.upsertMsg.InsertMsg.NumRows = uint64(len(ids))
+				task.req.FieldsData = []*schemapb.FieldData{partialUpdateCASPKFieldData(ids), arrayLongFieldData("tags", [][]int64{{1}, {2}, {3}})}
+				task.req.FieldOps = []*schemapb.FieldPartialUpdateOp{{FieldName: "tags", Op: schemapb.FieldPartialUpdateOp_REPLACE}}
+				task.upsertMsg.InsertMsg.FieldsData = task.req.FieldsData
+				task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+				plans, _, err := resolveFieldPartialUpdateOps(task.req, task.schema)
+				require.NoError(t, err)
+				task.fieldPartialUpdatePlans = plans
+
+				cache := NewMockCache(t)
+				task.MetaCache = cache
+				cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+				cache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(task.collectionID, nil).Maybe()
+				cache.EXPECT().RemoveCollectionsByID(mock.Anything, task.collectionID).Return(nil).Once()
+				cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", task.collectionID).Return(&collectionInfo{
+					CollID: task.collectionID, VChannels: final.Channels, WriteRoute: final, UpdateTimestamp: 99,
+				}, nil).Once()
+
+				wal := newPartialUpdateCASTestWAL(t, 9)
+				old := streaming.WAL()
+				streaming.SetWALForTest(wal)
+				defer streaming.SetWALForTest(old)
+
+				readCalls := 0
+				read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, _ *UpsertTask, requested *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+					readCalls++
+					if mode == "reread_not_ready" && readCalls > 1 {
+						return nil, segcore.StorageCost{}, merr.ErrQueryViewNotReady
+					}
+					pks := requested.GetIntId().Data
+					rows := make([][]int64, len(pks))
+					for _, proof := range task.partialUpdateCASGroups {
+						proof.ReadTs = uint64(100 + readCalls)
+					}
+					field := arrayLongFieldData("tags", rows)
+					field.FieldId = tags.FieldID
+					return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData(pks), field}}, segcore.StorageCost{}, nil
+				}).Build()
+				defer read.UnPatch()
+
+				wal.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+					out := types.NewAppendResponseN(len(msgs))
+					for i, msg := range msgs {
+						if wal.appendCalls == 1 {
+							if msg.VChannel() == "s" {
+								out.Responses[i].Error = status.NewShardFenced("s fenced")
+							} else {
+								out.Responses[i].AppendResult = &types.AppendResult{TimeTick: 200}
+							}
+						} else {
+							out.Responses[i].Error = status.NewPartialUpdateRetryable("persistent CAS conflict on children")
+						}
+					}
+					return out
+				}
+
+				ctx := t.Context()
+				require.NoError(t, task.prepareUpsert(ctx))
+				require.NoError(t, task.insertPreExecute(ctx))
+				require.NoError(t, task.deletePreExecute(ctx))
+				gotErr := task.Execute(ctx)
+				require.ErrorIs(t, gotErr, merr.ErrServiceWriteOutcomeUnknown)
+				require.False(t, merr.IsRetryableErr(gotErr))
+			})
+		}
+	})
+
+	t.Run("delete repack retryable error after partial sibling commit projects to OutcomeUnknown", func(t *testing.T) {
+		cache := NewMockCache(t)
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(99)).Return(nil).Once()
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(99)).Return(&collectionInfo{
+			CollID: 99, VChannels: final.Channels, WriteRoute: final, UpdateTimestamp: 99,
+		}, nil).Once()
+
+		wal := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+			resp := types.NewAppendResponseN(len(msgs))
+			for i, msg := range msgs {
+				if msg.VChannel() == "s" {
+					resp.Responses[i].Error = status.NewShardFenced("s fenced")
+				} else {
+					resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 200}
+				}
+			}
+			return resp
+		}}
+		p := mockey.Mock(streaming.WAL).Return(wal).Build()
+		defer p.UnPatch()
+
+		packCalls := 0
+		pPack := mockey.Mock(packDeleteMessages).To(func(context.Context, *schemapb.IDs, []string, allocator.Interface, typeutil.Timestamp, int64, string, int64, string, string, *routing.WriteRoute, *splitWriteRows) ([]*msgstream.DeleteMsg, int64, error) {
+			packCalls++
+			if packCalls > 1 {
+				return nil, 0, merr.ErrServiceUnavailable
+			}
+			return []*msgstream.DeleteMsg{
+				{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 99, NumRows: 1, ShardName: "u", PrimaryKeys: partialUpdateCASIDs([]int64{ids[0]}), Timestamps: []uint64{1}}},
+				{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 99, NumRows: 1, ShardName: "a", PrimaryKeys: partialUpdateCASIDs([]int64{ids[1]}), Timestamps: []uint64{1}}},
+			}, 2, nil
+		}).Build()
+		defer pPack.UnPatch()
+
+		dt := &DeleteTask{
+			baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), ts: 123,
+			collectionID: 99, req: &milvuspb.DeleteRequest{CollectionName: "c", Expr: "pk >= 1"},
+			vChannels: preparing.Channels, writeRoute: preparing, primaryKeys: partialUpdateCASIDs(ids),
+		}
+		gotErr := dt.Execute(t.Context())
+		require.ErrorIs(t, gotErr, merr.ErrServiceWriteOutcomeUnknown)
+		require.False(t, merr.IsRetryableErr(gotErr))
+	})
+
+	t.Run("delete wave 1 schema mismatch after wave 0 commits projects to OutcomeUnknown", func(t *testing.T) {
+		waveCall := 0
+		wal := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+			resp := types.NewAppendResponseN(len(msgs))
+			if waveCall == 0 {
+				for i := range msgs {
+					resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 300}
+				}
+			} else {
+				for i := range msgs {
+					resp.Responses[i].Error = status.NewSchemaVersionMismatch("schema mismatch on wave 1")
+				}
+			}
+			waveCall++
+			return resp
+		}}
+		p := mockey.Mock(streaming.WAL).Return(wal).Build()
+		defer p.UnPatch()
+
+		pPack := mockey.Mock(packDeleteMessages).Return([]*msgstream.DeleteMsg{
+			{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 99, NumRows: 1, ShardName: "a", PrimaryKeys: partialUpdateCASIDs([]int64{ids[0]}), Timestamps: []uint64{1}}},
+			{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 99, NumRows: 1, ShardName: "b", PrimaryKeys: partialUpdateCASIDs([]int64{ids[1]}), Timestamps: []uint64{1}}},
+		}, int64(2), nil).Build()
+		defer pPack.UnPatch()
+
+		dt := &DeleteTask{
+			ctx: t.Context(), ts: 123, collectionID: 99,
+			req:         &milvuspb.DeleteRequest{CollectionName: "c", Expr: "pk >= 1"},
+			vChannels:   preparing.Channels,
+			writeRoute:  preparing,
+			primaryKeys: partialUpdateCASIDs(ids),
+		}
+		gotErr := dt.Execute(t.Context())
+		require.ErrorIs(t, gotErr, merr.ErrServiceWriteOutcomeUnknown)
+		require.False(t, merr.IsRetryableErr(gotErr))
+	})
+}
+
+func TestMidRequestSplitIdempotentAutoIDRestabilizesPendingRowsWithoutDropOrDuplicate(t *testing.T) {
+	paramtable.Init()
+	resetProxyIdempotencyParams(t)
+	mq := &paramtable.Get().MQCfg.Type
+	prevMQ := mq.SwapTempValue("pulsar")
+	t.Cleanup(func() { mq.SwapTempValue(prevMQ) })
+	metacache.MockWriteSchemaForTest(t)
+
+	ctx := t.Context()
+	schema, err := newSchemaInfo(&schemapb.CollectionSchema{
+		Name: "mid_split_autoid",
+		Fields: []*schemapb.FieldSchema{
+			{Name: "pk", FieldID: 101, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			{Name: "value", FieldID: 102, DataType: schemapb.DataType_Int64},
+		},
+	})
+	require.NoError(t, err)
+
+	// Pre-split: 2 unsplit shards ["s", "u"]. Post-split: "s" -> ("t1"{0}, "t2"{2}), "u"{1,3}, ShardModulus=4.
+	preChannels := []string{"s", "u"}
+	postNames := []string{"u", "t1", "t2"}
+	postTable, err := routing.Compile(postNames, []*etcdpb.CollectionShardInfo{
+		{Residues: []uint32{1, 3}},
+		{Residues: []uint32{0}},
+		{Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	postRoute := routing.NewWriteRoute(postTable)
+
+	preInfo := &collectionInfo{CollID: 100, DBName: "db", Schema: schema, VChannels: preChannels, UpdateTimestamp: 10}
+	postInfo := &collectionInfo{CollID: 100, DBName: "db", Schema: schema, VChannels: postNames, WriteRoute: postRoute, UpdateTimestamp: 20}
+
+	idAllocator := newInsertTaskIdempotencyIDAllocator(t, ctx)
+
+	// Attempt 1: PreExecute runs at pre-split (M=2); Execute hits SHARD_FENCED on "s" (while "u" commits),
+	// refreshes to post-split (M=4), restabilizes pending offsets in place, commits "t1", and fails transiently on "t2".
+	cache1 := NewMockCache(t)
+	cache1.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(int64(100), nil)
+	cache1.EXPECT().GetCollectionInfo(mock.Anything, "db", "mid_split_autoid", int64(100)).Return(preInfo, nil).Once()
+	cache1.EXPECT().GetPartitionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&metacache.PartitionInfo{Name: "_default", PartitionID: 1}, nil)
+	cache1.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil).Maybe()
+	cache1.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(100)).Return(preInfo, nil).Once()
+	cache1.EXPECT().RemoveCollectionsByID(mock.Anything, int64(100)).Return(nil).Once()
+	cache1.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(100)).Return(postInfo, nil).Once()
+
+	type committedShard struct {
+		pks        []int64
+		offsets    []uint32
+		timeTick   uint64
+		dedupCount int
+	}
+	persisted := make(map[string]*committedShard)
+
+	makeTask := func(c Cache, endTS uint64) *InsertTask {
+		vals := []int64{1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007}
+		it := &InsertTask{
+			baseTask:       baseTask{MetaCache: c},
+			ctx:            ctx,
+			idAllocator:    idAllocator,
+			idempotencyKey: "explicit-mid-split-key",
+			insertMsg: &BaseInsertTask{
+				BaseMsg: msgstream.BaseMsg{
+					BeginTimestamp: 100,
+					EndTimestamp:   endTS,
+				},
+				InsertRequest: &msgpb.InsertRequest{
+					Base:           &commonpb.MsgBase{MsgType: commonpb.MsgType_Insert},
+					DbName:         "db",
+					CollectionName: "mid_split_autoid",
+					Version:        msgpb.InsertDataVersion_ColumnBased,
+					NumRows:        uint64(len(vals)),
+					FieldsData:     []*schemapb.FieldData{int64FieldData("value", 102, vals)},
+				},
+			},
+		}
+		return it
+	}
+
+	attempt1Round := 0
+	wal1 := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+		resp := types.NewAppendResponseN(len(msgs))
+		for i, msg := range msgs {
+			wire := message.MustAsMutableInsertMessageV2(msg)
+			body := wire.MustBody()
+			pks := slices.Clone(body.GetRows().GetPrimaryKeys().GetIntId().GetData())
+			offsets := slices.Clone(body.GetRows().GetRequestRowMapping().GetRowOffsets())
+			if attempt1Round == 0 {
+				if msg.VChannel() == "s" {
+					resp.Responses[i].Error = status.NewShardFenced("s fenced before attempt 1 execute")
+					continue
+				}
+				require.Equal(t, "u", msg.VChannel())
+				persisted["u"] = &committedShard{pks: pks, offsets: offsets, timeTick: 321}
+				resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 321}
+				continue
+			}
+			switch msg.VChannel() {
+			case "t1":
+				persisted["t1"] = &committedShard{pks: pks, offsets: offsets, timeTick: 333}
+				resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 333}
+			case "t2":
+				resp.Responses[i].Error = merr.ErrServiceRateLimit
+			default:
+				t.Fatalf("unexpected vchannel in round 1: %s", msg.VChannel())
+			}
+		}
+		attempt1Round++
+		return resp
+	}}
+	p1 := mockey.Mock(streaming.WAL).Return(wal1).Build()
+	task1 := makeTask(cache1, 5000)
+	require.NoError(t, task1.PreExecute(ctx))
+	preExecuteUOffsets := make(map[int]int64)
+	for off := 1; off < 8; off += 2 {
+		preExecuteUOffsets[off] = task1.insertMsg.RowIDs[off]
+	}
+	require.NoError(t, task1.Execute(ctx))
+	p1.UnPatch()
+	require.ErrorIs(t, merr.Error(task1.Result().GetStatus()), merr.ErrServiceRateLimit)
+	// Committed sibling "u" RowIDs were never mutated during in-Execute restabilization.
+	for off, wantPK := range preExecuteUOffsets {
+		require.Equal(t, wantPK, task1.insertMsg.RowIDs[off])
+	}
+	require.Contains(t, persisted, "u")
+	require.Contains(t, persisted, "t1")
+	require.NotContains(t, persisted, "t2")
+
+	// Attempt 2: Client retries the same IdempotencyKey with a fresh task (higher EndTs=9999) under post-split route.
+	cache2 := NewMockCache(t)
+	cache2.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(int64(100), nil)
+	cache2.EXPECT().GetCollectionInfo(mock.Anything, "db", "mid_split_autoid", int64(100)).Return(postInfo, nil).Once()
+	cache2.EXPECT().GetPartitionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&metacache.PartitionInfo{Name: "_default", PartitionID: 1}, nil)
+	cache2.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil).Maybe()
+
+	wal2 := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+		resp := types.NewAppendResponseN(len(msgs))
+		for i, msg := range msgs {
+			wire := message.MustAsMutableInsertMessageV2(msg)
+			body := wire.MustBody()
+			pks := slices.Clone(body.GetRows().GetPrimaryKeys().GetIntId().GetData())
+			offsets := slices.Clone(body.GetRows().GetRequestRowMapping().GetRowOffsets())
+			if prev, exists := persisted[msg.VChannel()]; exists {
+				// WAL dedup window hit: incoming RowOffsets MUST match Attempt 1's committed offsets!
+				require.Equal(t, prev.offsets, offsets, "vchannel %s offset mismatch would drop/duplicate rows", msg.VChannel())
+				prev.dedupCount++
+				extra, extraErr := anypb.New(&messagespb.IdempotentInsertResult{
+					Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: prev.pks}}},
+					RowOffsets: prev.offsets,
+				})
+				require.NoError(t, extraErr)
+				resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: prev.timeTick, Extra: extra}
+				continue
+			}
+			require.Equal(t, "t2", msg.VChannel())
+			persisted["t2"] = &committedShard{pks: pks, offsets: offsets, timeTick: 345}
+			resp.Responses[i].AppendResult = &types.AppendResult{TimeTick: 345}
+		}
+		return resp
+	}}
+	p2 := mockey.Mock(streaming.WAL).Return(wal2).Build()
+	defer p2.UnPatch()
+
+	task2 := makeTask(cache2, 9999)
+	require.NoError(t, task2.PreExecute(ctx))
+	require.NoError(t, task2.Execute(ctx))
+	require.True(t, merr.Ok(task2.Result().GetStatus()))
+	// Committed WAL MaxTimeTick (345) overwrites PreExecute's placeholder EndTs (9999).
+	require.Equal(t, uint64(345), task2.Result().GetTimestamp())
+	require.Equal(t, 1, persisted["u"].dedupCount)
+	require.Equal(t, 1, persisted["t1"].dedupCount)
+
+	// Reconstruct the full persisted table across u + t1 + t2: every row 0..7 is persisted once
+	// and task2.Result().IDs matches the exact persisted PK at every offset!
+	finalIDs := task2.Result().GetIDs().GetIntId().GetData()
+	require.Len(t, finalIDs, 8)
+	seenOffsets := make(map[uint32]int64)
+	for _, shard := range persisted {
+		for j, off := range shard.offsets {
+			require.Equal(t, shard.pks[j], finalIDs[off], "offset %d returned wrong PK", off)
+			seenOffsets[off] = shard.pks[j]
+		}
+	}
+	require.Len(t, seenOffsets, 8)
+}
+
+func TestPartialUpsertMixedSplitRefusalAndCASConflictRefreshesRouteBeforeRebuild(t *testing.T) {
+	origBase, origMax := metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay
+	metacache.SplitRefusalRetryBaseDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxDelay = time.Microsecond
+	t.Cleanup(func() {
+		metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = origBase, origMax
+	})
+	nextAlloc := int64(50000)
+	alloc := mockey.Mock((*allocator.IDAllocator).Alloc).To(func(_ *allocator.IDAllocator, count uint32) (int64, int64, error) {
+		begin := nextAlloc
+		nextAlloc += int64(count)
+		return begin, nextAlloc, nil
+	}).Build()
+	defer alloc.UnPatch()
+
+	names := []string{"s", "u", "a", "b"}
+	info := []*etcdpb.CollectionShardInfo{
+		{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+		{Residues: []uint32{1, 3}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+		{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+	}
+	table, err := routing.Compile(names, info, 4)
+	require.NoError(t, err)
+	preparing := routing.NewWriteRoute(table)
+	active, err := routing.Compile([]string{"u", "a", "b"}, []*etcdpb.CollectionShardInfo{
+		{Residues: []uint32{1, 3}}, {Residues: []uint32{0}}, {Residues: []uint32{2}},
+	}, 4)
+	require.NoError(t, err)
+	final := routing.NewWriteRoute(active)
+
+	var sPK, uPK int64
+	for cand := int64(1); cand < 1000 && (sPK == 0 || uPK == 0); cand++ {
+		h, hashErr := typeutil.Hash32Int64(cand)
+		require.NoError(t, hashErr)
+		if active.LocateByHash(h).LogicalVChannel == "u" && uPK == 0 {
+			uPK = cand
+		} else if active.LocateByHash(h).LogicalVChannel == "a" && sPK == 0 {
+			sPK = cand
+		}
+	}
+	ids := []int64{sPK, uPK}
+
+	t.Run("replace waits for switch without burning CAS budget and commits on refreshed route", func(t *testing.T) {
+		task := partialUpdateAutoIDInsertTestTask(t, false)
+		pkField := task.schema.Fields[0]
+		pkField.AutoID = false
+		tags := arrayIntFieldSchema("tags", false, 16)
+		task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Name: task.req.CollectionName, Fields: []*schemapb.FieldSchema{pkField, tags}})
+		task.vChannels, task.writeRoute, task.routeUpdateTS = names, preparing, 10
+		task.req.NumRows = uint32(len(ids))
+		task.upsertMsg.InsertMsg.NumRows = uint64(len(ids))
+		task.req.FieldsData = []*schemapb.FieldData{partialUpdateCASPKFieldData(ids), arrayLongFieldData("tags", [][]int64{{10}, {20}})}
+		task.req.FieldOps = []*schemapb.FieldPartialUpdateOp{{FieldName: "tags", Op: schemapb.FieldPartialUpdateOp_REPLACE}}
+		task.upsertMsg.InsertMsg.FieldsData = task.req.FieldsData
+		task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+		plans, _, planErr := resolveFieldPartialUpdateOps(task.req, task.schema)
+		require.NoError(t, planErr)
+		task.fieldPartialUpdatePlans = plans
+
+		cache := NewMockCache(t)
+		task.MetaCache = cache
+		cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+		cache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(task.collectionID, nil).Maybe()
+		stalled := &collectionInfo{CollID: task.collectionID, VChannels: names, WriteRoute: preparing, UpdateTimestamp: 10}
+		switched := &collectionInfo{CollID: task.collectionID, VChannels: final.Channels, WriteRoute: final, UpdateTimestamp: 20, ReadShardEpoch: 1}
+		refreshCalls := 0
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, task.collectionID).Return(nil)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", task.collectionID).RunAndReturn(func(context.Context, string, string, int64) (*collectionInfo, error) {
+			refreshCalls++
+			// First 6 calls are 3 RefreshCollectionOnce pairs (cached check + post-evict fetch):
+			// 2 stalled rounds at UpdateTimestamp=10 followed by UpdateTimestamp=20.
+			if refreshCalls < 6 {
+				return stalled, nil
+			}
+			return switched, nil
+		})
+
+		wal := newPartialUpdateCASTestWAL(t, 9)
+		old := streaming.WAL()
+		streaming.SetWALForTest(wal)
+		defer streaming.SetWALForTest(old)
+
+		readCalls := 0
+		read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, _ *UpsertTask, requested *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+			readCalls++
+			pks := requested.GetIntId().Data
+			rows := make([][]int64, len(pks))
+			for _, proof := range task.partialUpdateCASGroups {
+				proof.ReadTs = uint64(200 + readCalls)
+			}
+			field := arrayLongFieldData("tags", rows)
+			field.FieldId = tags.FieldID
+			return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData(pks), field}}, segcore.StorageCost{}, nil
+		}).Build()
+		defer read.UnPatch()
+
+		var seenRound2Channels []string
+		wal.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+			out := types.NewAppendResponseN(len(msgs))
+			for i, msg := range msgs {
+				if wal.appendCalls == 1 {
+					if msg.VChannel() == "s" {
+						out.Responses[i].Error = status.NewShardFenced("s fenced")
+					} else {
+						out.Responses[i].Error = status.NewPartialUpdateRetryable("u concurrent CAS conflict")
+					}
+					continue
+				}
+				seenRound2Channels = append(seenRound2Channels, msg.VChannel())
+				out.Responses[i].AppendResult = &types.AppendResult{TimeTick: 444}
+			}
+			return out
+		}
+
+		ctx := t.Context()
+		require.NoError(t, task.prepareUpsert(ctx))
+		require.NoError(t, task.insertPreExecute(ctx))
+		require.NoError(t, task.deletePreExecute(ctx))
+		require.NoError(t, task.Execute(ctx))
+		require.NoError(t, task.PostExecute(ctx))
+		require.True(t, merr.Ok(task.Result().GetStatus()))
+		require.Equal(t, uint64(444), task.Result().GetTimestamp())
+		require.ElementsMatch(t, []string{"a", "u"}, seenRound2Channels)
+		require.Equal(t, 2, readCalls, "route converged before rereading so only 1 CAS reread occurred")
+	})
+
+	t.Run("relative partial update mixed split refusal and CAS conflict fails non-retriably with synced status", func(t *testing.T) {
+		task := partialUpdateAutoIDInsertTestTask(t, false)
+		pkField := task.schema.Fields[0]
+		pkField.AutoID = false
+		tags := arrayIntFieldSchema("tags", false, 16)
+		task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Name: task.req.CollectionName, Fields: []*schemapb.FieldSchema{pkField, tags}})
+		task.vChannels, task.writeRoute, task.routeUpdateTS = names, preparing, 10
+		task.req.NumRows = uint32(len(ids))
+		task.upsertMsg.InsertMsg.NumRows = uint64(len(ids))
+		task.req.FieldsData = []*schemapb.FieldData{partialUpdateCASPKFieldData(ids), arrayLongFieldData("tags", [][]int64{{10}, {20}})}
+		task.req.FieldOps = []*schemapb.FieldPartialUpdateOp{{FieldName: "tags", Op: schemapb.FieldPartialUpdateOp_ARRAY_APPEND}}
+		task.upsertMsg.InsertMsg.FieldsData = task.req.FieldsData
+		task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+		plans, _, planErr := resolveFieldPartialUpdateOps(task.req, task.schema)
+		require.NoError(t, planErr)
+		task.fieldPartialUpdatePlans = plans
+
+		cache := NewMockCache(t)
+		task.MetaCache = cache
+		cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+
+		wal := newPartialUpdateCASTestWAL(t, 9)
+		old := streaming.WAL()
+		streaming.SetWALForTest(wal)
+		defer streaming.SetWALForTest(old)
+
+		read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, _ *UpsertTask, requested *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+			pks := requested.GetIntId().Data
+			rows := make([][]int64, len(pks))
+			for _, proof := range task.partialUpdateCASGroups {
+				proof.ReadTs = 200
+			}
+			field := arrayLongFieldData("tags", rows)
+			field.FieldId = tags.FieldID
+			return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData(pks), field}}, segcore.StorageCost{}, nil
+		}).Build()
+		defer read.UnPatch()
+
+		wal.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+			out := types.NewAppendResponseN(len(msgs))
+			for i, msg := range msgs {
+				if msg.VChannel() == "s" {
+					out.Responses[i].Error = status.NewShardFenced("s fenced")
+				} else {
+					out.Responses[i].Error = status.NewPartialUpdateRetryable("u CAS conflict")
+				}
+			}
+			return out
+		}
+
+		ctx := t.Context()
+		require.NoError(t, task.prepareUpsert(ctx))
+		require.NoError(t, task.insertPreExecute(ctx))
+		require.NoError(t, task.deletePreExecute(ctx))
+		gotErr := task.Execute(ctx)
+		require.ErrorIs(t, gotErr, merr.ErrCollectionPartialUpdateConflict)
+		require.False(t, merr.IsRetryableErr(gotErr))
+		require.ErrorIs(t, merr.Error(task.Result().GetStatus()), merr.ErrCollectionPartialUpdateConflict)
+	})
 }

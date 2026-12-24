@@ -339,3 +339,74 @@ func TestCASAutocommitLocalWALPreAndPostSubmission(t *testing.T) {
 		require.ErrorIs(t, err, fenced)
 	})
 }
+
+func TestResumableProducerMarksOutcomeUnknownOnSplitFenceAfterUncertainAttempt(t *testing.T) {
+	autocommitInsert := func() message.MutableMessage {
+		return message.NewInsertMessageBuilderV2().
+			WithVChannel("s").
+			WithHeader(&message.InsertMessageHeaderV2{}).
+			WithBody(&message.InsertMessageBody{}).
+			MustBuildMutable()
+	}
+	commitTxnMsg := func() message.MutableMessage {
+		return message.NewCommitTxnMessageBuilderV2().
+			WithVChannel("s").
+			WithHeader(&message.CommitTxnMessageHeader{BodyCnt: 2}).
+			WithBody(&message.CommitTxnMessageBody{}).
+			MustBuildMutable().
+			WithTxnContext(message.TxnContext{TxnID: 99})
+	}
+	beginTxnMsg := func() message.MutableMessage {
+		return message.NewBeginTxnMessageBuilderV2().
+			WithVChannel("s").
+			WithHeader(&message.BeginTxnMessageHeader{}).
+			WithBody(&message.BeginTxnMessageBody{}).
+			MustBuildMutable()
+	}
+	txnBodyMsg := func() message.MutableMessage {
+		return autocommitInsert().WithTxnContext(message.TxnContext{TxnID: 99})
+	}
+
+	for _, refusal := range []error{status.NewShardFenced("s"), status.NewRoutingStale("s")} {
+		t.Run("uncertain autocommit or commitTxn then "+refusal.Error(), func(t *testing.T) {
+			for _, msg := range []message.MutableMessage{autocommitInsert(), commitTxnMsg()} {
+				p := mock_producer.NewMockProducer(t)
+				first := p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, io.ErrUnexpectedEOF).Once()
+				p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, refusal).Once().NotBefore(first)
+				_, err := casTestProducer(t, p).produceInternal(t.Context(), msg)
+				require.True(t, errors.Is(err, errs.ErrUnrecoverable))
+				require.ErrorIs(t, err, refusal)
+				require.True(t, status.IsAppendOutcomeUnknown(err), "msgType=%v err=%v", msg.MessageType(), err)
+			}
+		})
+
+		t.Run("pre-persistence failure then "+refusal.Error()+" stays clean split refusal", func(t *testing.T) {
+			for _, preErr := range []error{
+				status.MarkAppendNotSubmitted(io.ErrUnexpectedEOF),
+				status.NewRateLimitRejected("backpressure"),
+				status.NewChannelNotExist("p0"),
+				status.NewUnmatchedChannelTerm("p0", 1, 2),
+			} {
+				p := mock_producer.NewMockProducer(t)
+				first := p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, preErr).Once()
+				p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, refusal).Once().NotBefore(first)
+				_, err := casTestProducer(t, p).produceInternal(t.Context(), autocommitInsert())
+				require.True(t, errors.Is(err, errs.ErrUnrecoverable))
+				require.ErrorIs(t, err, refusal)
+				require.False(t, status.IsAppendOutcomeUnknown(err), "preErr=%v err=%v", preErr, err)
+			}
+		})
+
+		t.Run("uncommitted beginTxn or txnBody then "+refusal.Error()+" stays clean split refusal", func(t *testing.T) {
+			for _, msg := range []message.MutableMessage{beginTxnMsg(), txnBodyMsg()} {
+				p := mock_producer.NewMockProducer(t)
+				first := p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, io.ErrUnexpectedEOF).Once()
+				p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, refusal).Once().NotBefore(first)
+				_, err := casTestProducer(t, p).produceInternal(t.Context(), msg)
+				require.True(t, errors.Is(err, errs.ErrUnrecoverable))
+				require.ErrorIs(t, err, refusal)
+				require.False(t, status.IsAppendOutcomeUnknown(err), "msgType=%v err=%v", msg.MessageType(), err)
+			}
+		})
+	}
+}

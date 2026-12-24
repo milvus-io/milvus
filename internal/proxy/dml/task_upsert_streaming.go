@@ -57,7 +57,16 @@ func (ut *UpsertTask) Execute(ctx context.Context) error {
 	return ut.appendUpsertAttempt(ctx, ez)
 }
 
-func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *message.CipherConfig) error {
+func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *message.CipherConfig) (err error) {
+	defer func() {
+		if ut.result != nil {
+			if err != nil {
+				ut.result.Status = merr.Status(err)
+			} else {
+				ut.result.Status = merr.Success()
+			}
+		}
+	}()
 	if ut.partialUpdateOriginalFields == nil {
 		return merr.WrapErrServiceInternalMsg("partial update original fields are unavailable")
 	}
@@ -66,6 +75,8 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 	}
 	ut.requestSize = proto.Size(ut.req)
 	ut.mutationSize = ut.upsertMsg.InsertMsg.Size() + ut.upsertMsg.DeleteMsg.Size()
+	r := newSplitRouteRetry(ut.routeUpdateTS)
+	ut.routeRetry = &r
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			delay := partialUpdateCASRetryBackoff * (1 << min(attempt-1, 2))
@@ -84,6 +95,11 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 				if ut.req.GetWriteCondition() != nil {
 					return conditionalExecutionError(err)
 				}
+				if len(ut.partialState.written) > 0 && triggersAutomaticClientReplay(err) {
+					mlog.Warn(ctx, "partial upsert retry preparation failed after earlier shards committed",
+						mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
+					return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert retry preparation failed after partial shard commit")
+				}
 				return err
 			}
 		}
@@ -98,12 +114,22 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 			if ut.req.GetWriteCondition() != nil && ut.partialState.appendAttempted {
 				return conditionalExecutionError(err)
 			}
+			if len(ut.partialState.written) > 0 && triggersAutomaticClientReplay(err) {
+				mlog.Warn(ctx, "partial upsert failed after earlier shards committed",
+					mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
+				return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert failed after partial shard commit")
+			}
 			return err
 		}
 		if !ut.canRetryPartialUpdateCASConflict() || (ut.req.GetWriteCondition() != nil && attempt == partialUpdateCASMaxRetryAttempts-1) {
 			return merr.WrapErrCollectionPartialUpdateConflictErr(err, "partial update conflict; request may have partially committed; automatic replay is unsafe")
 		}
 		if attempt == partialUpdateCASMaxRetryAttempts-1 {
+			if len(ut.partialState.written) > 0 {
+				mlog.Warn(ctx, "partial upsert CAS retries exhausted after earlier shards committed",
+					mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
+				return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert CAS retries exhausted after partial shard commit")
+			}
 			return projectPartialUpdateCASError(err, true)
 		}
 	}
@@ -161,18 +187,40 @@ func cloneFieldDataList(fields []*schemapb.FieldData) []*schemapb.FieldData {
 	return cloned
 }
 
-func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig) error {
+func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig) (err error) {
+	defer func() {
+		if ut.result != nil {
+			if err != nil {
+				ut.result.Status = merr.Status(err)
+			} else {
+				ut.result.Status = merr.Success()
+			}
+		}
+	}()
 	logger := mlog.With(mlog.FieldCollectionName(ut.req.CollectionName))
 
 	if ut.partialState == nil {
 		ut.splitRows = &splitWriteRows{}
 	}
-	routeRetry := newSplitRouteRetry(ut.routeUpdateTS)
+	committedAny := false
+	var maxTimeTick uint64
+	projectFullUpsertPartialCommitErr := func(err error, msg string) error {
+		if ut.partialState == nil && committedAny && triggersAutomaticClientReplay(err) {
+			logger.Warn(ctx, msg, mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
+			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, msg)
+		}
+		return err
+	}
+	routeRetry := ut.routeRetry
+	if routeRetry == nil {
+		r := newSplitRouteRetry(ut.routeUpdateTS)
+		routeRetry = &r
+	}
 	for {
 		messages, err := ut.packUpsertMessages(ctx, ez)
 		if err != nil {
 			logger.Warn(ctx, "failed to prepare Upsert WAL messages", mlog.Err(err))
-			return err
+			return projectFullUpsertPartialCommitErr(err, "upsert repack failed after partial shard commit")
 		}
 
 		if ut.req.GetPartialUpdate() {
@@ -203,10 +251,39 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 		}
 		refused, appendErr := splitRejections(messages, resp)
 		if len(refused) > 0 {
-			ut.result.Timestamp = max(ut.result.Timestamp, resp.MaxTimeTick())
+			for i, msg := range messages {
+				if !refused[msg.VChannel()] && resp.Responses[i].Error == nil {
+					committedAny = true
+					if resp.Responses[i].AppendResult != nil {
+						maxTimeTick = max(maxTimeTick, resp.Responses[i].AppendResult.TimeTick)
+					}
+				}
+			}
+			if appendErr != nil {
+				// Mixed split refusal + PartialUpdateRetryableCAS: fail immediately if
+				// CAS conflict replay is unsafe (e.g. relative mutations), otherwise
+				// refresh the split route before delegating rebuild to the CAS loop so
+				// we neither submit refused shards to stale channels nor burn CAS retries
+				// waiting for RootCoord's SwitchShardSplit callback.
+				if !ut.canRetryPartialUpdateCASConflict() {
+					return appendErr
+				}
+				prevTS := ut.routeUpdateTS
+				for {
+					info, refreshErr := routeRetry.refresh(ctx, ut.GetMetaCache(), ut.collectionID)
+					if refreshErr != nil {
+						return refreshErr
+					}
+					ut.useCollectionRoute(info)
+					if prevTS == 0 || info.UpdateTimestamp > prevTS {
+						break
+					}
+				}
+				return appendErr
+			}
 			info, err := routeRetry.refresh(ctx, ut.GetMetaCache(), ut.collectionID)
 			if err != nil {
-				return err
+				return projectFullUpsertPartialCommitErr(err, "upsert split route refresh failed after partial shard commit")
 			}
 			ut.useCollectionRoute(info)
 			if ut.partialState != nil {
@@ -225,12 +302,12 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 		if appendErr != nil {
 			logger.Warn(ctx, "append messages to wal failed", mlog.Err(appendErr))
 			if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
-				return merr.ErrCollectionSchemaMismatch
+				appendErr = merr.ErrCollectionSchemaMismatch
 			}
-			return appendErr
+			return projectFullUpsertPartialCommitErr(appendErr, "upsert failed after partial shard commit during split retry")
 		}
-		// Update result.Timestamp for session consistency.
-		ut.result.Timestamp = max(ut.result.Timestamp, resp.MaxTimeTick())
+		// Update result.Timestamp for session consistency across all committed rounds.
+		ut.result.Timestamp = max(maxTimeTick, resp.MaxTimeTick())
 		return nil
 	}
 }
@@ -257,7 +334,6 @@ func (ut *UpsertTask) packUpsertMessages(ctx context.Context, ez *message.Cipher
 	if err != nil {
 		log.Warn(ctx, "get vChannels failed when insertExecute",
 			mlog.Err(err))
-		ut.result.Status = merr.Status(err)
 		return nil, err
 	}
 
@@ -272,7 +348,6 @@ func (ut *UpsertTask) packUpsertMessages(ctx context.Context, ez *message.Cipher
 	msgs, err := packInsertOrUpsertMessages(ctx, ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result.GetIDs(), ut.partitionKeys, ut.schema.CollectionSchema, ut.schemaVersion, ez, ut.partialUpdateCASGroups, "", ut.upsertMsg.DeleteMsg.DeleteRequest, ut.BeginTs(), message.MessageTypeUpsert, ut.writeRoute, ut.splitRows)
 	if err != nil {
 		log.Warn(ctx, "assign segmentID and repack insert data failed", mlog.Err(err))
-		ut.result.Status = merr.Status(err)
 		return nil, err
 	}
 	if s := ut.partialState; s != nil {
