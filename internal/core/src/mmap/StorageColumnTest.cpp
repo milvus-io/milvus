@@ -90,21 +90,7 @@ class TestColumnAccessor final : public api::ColumnAccessor {
             arrow::Result<api::TakeBatch>(std::move(result)));
     }
 
-    folly::SemiFuture<arrow::Status>
-    prefetch_async(int64_t start,
-                   int64_t count,
-                   folly::CancellationToken) const override {
-        prefetched = {start, count};
-        return folly::makeSemiFuture(arrow::Status::OK());
-    }
-
-    folly::SemiFuture<arrow::Status>
-    prefetch_async(int64_t, folly::CancellationToken) const override {
-        return folly::makeSemiFuture(arrow::Status::OK());
-    }
-
     std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
-    mutable std::pair<int64_t, int64_t> prefetched{-1, 0};
     mutable int opens = 0;
     mutable int scans = 0;
     mutable int takes = 0;
@@ -128,10 +114,11 @@ TEST(StorageColumnTest, CursorOwnsOnlyItsReadAndPreservesSliceOffsets) {
     column.Prepare(nullptr);
     EXPECT_EQ(column.NumRows(), 4);
     EXPECT_EQ(column.DataByteSize(), 0);
+    // A prefetch hint alone must not open or read an uncached column.
     auto warmup = ScanOptions::ForData(1, TargetType::None);
     warmup.prefetch = true;
     ASSERT_NE(column.Scan(nullptr, warmup), nullptr);
-    EXPECT_EQ(accessor->prefetched, std::make_pair(int64_t{1}, int64_t{3}));
+    EXPECT_EQ(accessor->takes, 0);
     EXPECT_EQ(accessor->scans, 0);
     EXPECT_EQ(accessor->opens, 0);
     const auto options = ScanOptions::ForData(0, TargetType::Int64);

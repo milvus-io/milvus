@@ -9804,9 +9804,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, true));
         }
     };
-    if (diff.column_loader && pk && diff.loaded_column_fields.contains(*pk)) {
-        capture_pk(std::array{*pk});
-    }
     auto prepare_binlogs = [&](auto& binlogs, bool replace) {
         std::erase_if(binlogs, [&](const auto& entry) {
             const auto& ids = entry.first;
@@ -10873,8 +10870,7 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     sch = new_local.BindManifestFields(sch);
     new_local.ReplaceSchemaForReopen(sch);
 
-    const auto existing =
-        LoadDiffInputState::Capture(current.get(), is_sorted_by_pk_);
+    const auto existing = LoadDiffInputState::Capture(current.get());
     auto diff = current_mutable.ComputeDiffFromState(new_local, sch, existing);
     new_local.SetFieldsFilledWithDefault(
         current_mutable.GetDefaultFilledFieldsForNewInfo(new_local));
@@ -10970,8 +10966,7 @@ ChunkedSegmentSealedImpl::Reopen(
         }
     }
 
-    const auto existing =
-        LoadDiffInputState::Capture(current.get(), is_sorted_by_pk_);
+    const auto existing = LoadDiffInputState::Capture(current.get());
     auto diff = current_mutable.ComputeDiffFromState(
         new_local, target_schema, existing);
     new_local.SetFieldsFilledWithDefault(
@@ -11038,7 +11033,7 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
         base = current;
         current_info = current->load_info;
         current_fields = current->fields;
-        existing = LoadDiffInputState::Capture(current.get(), is_sorted_by_pk_);
+        existing = LoadDiffInputState::Capture(current.get());
     }
     CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
     if (!read_state_fork_ && fields &&
@@ -12364,8 +12359,7 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
         mutable_copy.SetTextIndexCreated(fid);
     }
     mutable_copy.ResolveLegacyBinlogChildFields(fields, nullptr);
-    const auto existing =
-        LoadDiffInputState::Capture(snapshot.get(), is_sorted_by_pk_);
+    const auto existing = LoadDiffInputState::Capture(snapshot.get());
     auto diff = mutable_copy.GetLoadDiffFromState(fields, existing);
     LOG_DEBUG("Load segment {} with diff {}", id_, diff.ToString());
 
