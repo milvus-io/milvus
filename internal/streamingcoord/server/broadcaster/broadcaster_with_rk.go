@@ -3,6 +3,7 @@ package broadcaster
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -29,7 +30,19 @@ func (b *broadcasterWithRK) Broadcast(ctx context.Context, msg message.Broadcast
 	// consume the guards after the broadcast is called to avoid double unlock.
 	guards := b.guards
 	b.guards = nil
-	return b.broadcaster.broadcast(ctx, msg, b.broadcastID, guards)
+	result, err := b.broadcaster.broadcast(ctx, msg, b.broadcastID, guards)
+	if err != nil {
+		if IsBroadcastTaskNotCreated(err) && status.AsStreamingError(err).IsOnShutdown() {
+			// Classify pre-registration shutdown rejections as retriable service
+			// unavailability for coordinator callers while preserving the inner
+			// StreamingError and ErrBroadcastTaskNotCreated marker via Unwrap().
+			// Post-registration shutdown stays unwrapped because tasks may already
+			// be persisted and hold exclusive resource key locks.
+			err = merr.WrapErrServiceUnavailableErr(err, "broadcast unavailable")
+		}
+		return nil, err
+	}
+	return result, nil
 }
 
 func (b *broadcasterWithRK) Close() {
