@@ -333,6 +333,8 @@ KnowhereEngine::operator=(KnowhereEngine&& other) {
         physical_type_ = other.physical_type_;
         embedding_list_ = other.embedding_list_;
         use_knowhere_build_pool_ = other.use_knowhere_build_pool_;
+        mrl_enabled_ = std::exchange(other.mrl_enabled_, false);
+        mrl_refine_enabled_ = std::exchange(other.mrl_refine_enabled_, false);
         empty_emb_list_offsets_ = std::move(other.empty_emb_list_offsets_);
     }
     return *this;
