@@ -188,6 +188,7 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
                 reload_collection(client, name)
             assert_visible(client, name, keep + fresh, missing, affected=[pk_value(dtype, i) for i in probes])
             for i in probes:
+                assert_version(client, name, make_row(dtype, i, 2), visible=True)
                 assert_version(client, name, make_row(dtype, i), visible=False)
 
     @pytest.mark.tags(CaseLabel.L2)

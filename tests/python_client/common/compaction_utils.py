@@ -412,9 +412,9 @@ def _index_coverage(descriptions, names, required_rows, collection_name):
     return ready and progress.keys() == names, progress
 
 
-def queryview_omits_storage_version(client, timeout):
-    """3.0 QueryCoord omits storage_version. Identify the server independently of PK policy."""
-    version = client.get_server_version(timeout=min(5, timeout))
+def is_milvus_30(client, timeout, **kwargs):
+    """3.0 omits QueryView storage_version and has no system PK readiness policy."""
+    version = client.get_server_version(timeout=min(5, timeout), **kwargs)
     # Release tags and dated 3.0 branch builds only. Unknown and development
     # versions (including master builds reporting 3.0.0-beta) stay strict.
     return bool(re.fullmatch(r"v?3\.0(?:\.\d+|-\d{8}-[a-fA-F0-9]+)?", version))
@@ -510,29 +510,53 @@ def pk_lookup_snapshot(collection_id, timeout):
     }
 
 
-def strict_pk_snapshot(collection_id, segment_ids, deadline, expected_policy="pk_indexed"):
-    """Bracket a positive DataCoord sample with the refreshable MixCoord policy."""
+def _pk_sample_once(collection_id, segment_ids, deadline, expected_policy):
+    """Bracket a positive DC sample with the refreshable MixCoord policy."""
 
-    def check_policy():
+    def read_policy():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
-        policy = pk_ready_policy(min(10, remaining))
-        assert policy == expected_policy, f"expected {expected_policy}, MixCoord reports {policy}"
-        return time.monotonic() < deadline
+            return None
+        mode = pk_ready_policy(min(10, remaining))
+        if expected_policy is not None:
+            assert mode == expected_policy, f"expected {expected_policy}, MixCoord reports {mode}"
+        return mode
 
-    if not check_policy():
-        return {}
+    policy = read_policy()
     remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return {}
+    # For manual Mix, the effective policy decides if unsorted inputs are
+    # eligible. In particular, "none" can return true without a PK index.
+    if policy not in ("either", "pk_indexed") or remaining <= 0:
+        return policy, {}
     ready = pk_lookup_snapshot(collection_id, min(10, remaining))
     if time.monotonic() >= deadline:
-        return {}
+        return policy, {}
     malformed = [sid for sid in segment_ids if sid in ready and not isinstance(ready[sid], bool)]
     assert not malformed, f"BLOCKED missing DataCoord PK readiness for {malformed}"
-    if all(ready.get(sid) is True for sid in segment_ids) and not check_policy():
-        return {}
+    if all(ready.get(sid) is True for sid in segment_ids):
+        if read_policy() != policy or time.monotonic() >= deadline:
+            return policy, {}
+    return policy, ready
+
+
+def _pk_sample(collection_id, segment_ids, deadline, expected_policy=None):
+    # Never reuse a positive DC response after a failed policy recheck.
+    for attempt in range(3):
+        try:
+            return _pk_sample_once(collection_id, segment_ids, deadline, expected_policy)
+        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
+            raise
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == 2:
+                raise
+            delay = 0.2 * (2**attempt)
+            if time.monotonic() + delay >= deadline:
+                return None, {}
+            time.sleep(delay)
+
+
+def strict_pk_snapshot(collection_id, segment_ids, deadline, expected_policy="pk_indexed"):
+    _, ready = _pk_sample(collection_id, segment_ids, deadline, expected_policy)
     return ready
 
 
@@ -549,10 +573,6 @@ def wait_for_import_pk_indexes(collection_id, segment_ids, timeout=660):
             return
         time.sleep(min(2, max(0, deadline - time.monotonic())))
     raise AssertionError(f"collection {collection_id} expected PK indexes on {segment_ids}, observed {ready}")
-
-
-def _pk_ready_segment_ids(collection_id, timeout):
-    return {sid for sid, ready in pk_lookup_snapshot(collection_id, timeout).items() if ready is True}
 
 
 def wait_for_stable_flushed_segments(
@@ -613,6 +633,8 @@ def _wait_for_segments(
     deadline = time.monotonic() + timeout
     pending_pk = set()
     policy = None
+    expected_policy = os.getenv("MILVUS_EXPECTED_PK_POLICY", "either")
+    sort_only = None
     # DescribeIndex with an empty name returns all indexes for the same DataCoord view.
     request_name = next(iter(required_indexes)) if len(required_indexes) == 1 else ""
     previous_snapshot = None
@@ -641,22 +663,15 @@ def _wait_for_segments(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                # IsMixCompactionSelectable requires a system artifact on
-                # unsorted inputs. Under "none" the query gate is always true.
-                policy = pk_ready_policy(remaining)
-                if policy in ("either", "pk_indexed"):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    ready = _pk_ready_segment_ids(latest_segments[0].collection_id, remaining)
-                    if pending_pk <= ready:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        if pk_ready_policy(remaining) == policy:
-                            pending_pk.clear()
-                    else:
-                        pending_pk -= ready
+                if sort_only is None:
+                    sort_only = expected_policy == "sorted" or (
+                        expected_policy == "either" and is_milvus_30(handler, remaining, context=context)
+                    )
+                if sort_only:
+                    policy = "sorted"
+                else:
+                    policy, ready = _pk_sample(latest_segments[0].collection_id, pending_pk, deadline)
+                    pending_pk -= {sid for sid, value in ready.items() if value is True}
                 all_segments_eligible = not pending_pk
             if all_segments_eligible and required_indexes:
                 remaining = deadline - time.monotonic()

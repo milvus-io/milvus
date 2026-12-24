@@ -29,8 +29,8 @@ import urllib3
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.compaction_utils import (
+    is_milvus_30,
     management_get,
-    queryview_omits_storage_version,
     strict_pk_snapshot,
     writes_segment_indexes_to_manifest,
 )
@@ -2027,7 +2027,7 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 continue
-            legacy_queryview = queryview_omits_storage_version(client, remaining)
+            legacy_queryview = is_milvus_30(client, remaining)
         serving = _snapshot_segment_rows(observed, expected, layout, "QueryView", legacy_queryview=legacy_queryview)
         if strict:
             readiness = strict_pk_snapshot(collection_id, expected, deadline)

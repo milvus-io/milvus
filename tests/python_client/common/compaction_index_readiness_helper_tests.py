@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import requests
 from common import compaction_utils
 from pymilvus import DataType, MilvusException
 from pymilvus.grpc_gen import common_pb2
@@ -48,6 +49,7 @@ def _compaction_index_response(state=common_pb2.Finished, total_rows=300, indexe
 
 @pytest.fixture
 def compaction_index_wait(monkeypatch):
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "either")
     clock = SimpleNamespace(now=0.0)
 
     def advance(seconds):
@@ -58,7 +60,7 @@ def compaction_index_wait(monkeypatch):
         GetPersistentSegmentInfo=Mock(side_effect=lambda *args, **kwargs: _compaction_candidate_response()),
         DescribeIndex=Mock(side_effect=lambda *args, **kwargs: _compaction_index_response()),
     )
-    handler = SimpleNamespace(_stub=stub)
+    handler = SimpleNamespace(_stub=stub, get_server_version=Mock(return_value="master-20261223-ba9b301"))
 
     def wait(**kwargs):
         return compaction_utils.wait_for_compaction_eligible_segments(
@@ -190,9 +192,9 @@ def test_compaction_waits_for_every_pk_lookup_and_restarts_after_regression(comp
     snapshot = _compaction_candidate_response()
     snapshot.infos[1].is_sorted = snapshot.infos[2].is_sorted = False
     stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: snapshot
-    ready = Mock(side_effect=[{2, 4}, {2, 3}, {3}, {2, 3}, {2, 3}])
+    ready = Mock(side_effect=[dict.fromkeys(ids, True) for ids in [(2, 4), (2, 3), (3,), (2, 3), (2, 3)]])
     monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "either")
-    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", ready)
 
     assert [s.segment_id for s in wait(index_name="vector")] == [1, 2, 3]
     assert clock.now == 4
@@ -212,14 +214,56 @@ def test_mix_requires_sorted_inputs_without_lookup_builds(compaction_index_wait,
         _compaction_candidate_response(),
     ]
     get_policy = Mock(return_value=policy)
-    ready = Mock(return_value={1, 2, 3})
+    ready = Mock(return_value={1: True, 2: True, 3: True})
     monkeypatch.setattr(compaction_utils, "pk_ready_policy", get_policy)
-    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", ready)
     assert all(s.is_sorted for s in wait(index_name="vector"))
     assert clock.now == 3
     assert get_policy.call_count == 2
     ready.assert_not_called()
     assert stub.DescribeIndex.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "expected,server,legacy",
+    [
+        ("sorted", "master-20261223-ba9b301", True),
+        ("either", "3.0-20261223-0514d775520", True),
+        ("either", "v3.0.8", True),
+        ("either", "3.0.0-beta", False),
+        ("either", "master-20261223-ba9b301", False),
+        ("pk_indexed", "3.0.8", False),
+    ],
+)
+def test_mix_waits_for_sort_on_30(compaction_index_wait, monkeypatch, expected, server, legacy):
+    _, stub, _ = compaction_index_wait
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", expected)
+    monkeypatch.setenv("MILVUS_MIXCOORD_MANAGEMENT_URI", "http://coord:9091")
+    pending = _compaction_candidate_response()
+    pending.infos[1].is_sorted = False
+    sorted_inputs = _compaction_candidate_response((1, 4, 3))
+    stub.GetPersistentSegmentInfo.side_effect = [pending, pending, sorted_inputs, sorted_inputs]
+    handler = SimpleNamespace(_stub=stub, get_server_version=Mock(return_value=server))
+    denied = Mock(
+        return_value={
+            "configs": [
+                {"key": "dataCoord.segmentPKReadyPolicy", "error": "access to unregistered config key is denied"}
+            ]
+        }
+    )
+    monkeypatch.setattr(compaction_utils, "management_get", denied)
+
+    def wait():
+        return compaction_utils.wait_for_compaction_eligible_segments(handler, "c", 3, timeout=5, poll_interval=1)
+
+    if legacy:
+        assert [s.segment_id for s in wait()] == [1, 4, 3]
+        assert handler.get_server_version.call_count == int(expected != "sorted")
+        denied.assert_not_called()
+    else:
+        with pytest.raises(ValueError, match="cannot verify dataCoord.segmentPKReadyPolicy"):
+            wait()
+        denied.assert_called_once()
 
 
 def test_mix_cannot_use_none_readiness(compaction_index_wait, monkeypatch):
@@ -229,7 +273,7 @@ def test_mix_cannot_use_none_readiness(compaction_index_wait, monkeypatch):
         segment.is_sorted = False
     stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: candidates
     monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "none")
-    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", Mock(return_value={1, 2, 3}))
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", Mock(return_value={1: True, 2: True, 3: True}))
     with pytest.raises(AssertionError, match=r"pending PK lookup: \[1, 2, 3\].*policy=none"):
         wait(index_name="vector")
     assert clock.now == 5
@@ -247,9 +291,9 @@ def test_mix_rechecks_policy_and_shares_deadline(compaction_index_wait, monkeypa
         clock.now += 0.25
         return next(modes)
 
-    ready = Mock(return_value={2})
+    ready = Mock(return_value={2: True})
     monkeypatch.setattr(compaction_utils, "pk_ready_policy", policy)
-    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", ready)
     assert len(wait()) == 3
     assert [call.args for call in ready.call_args_list] == [(1, 4.75), (1, 3.25), (1, 1.75)]
 
@@ -259,9 +303,9 @@ def test_pending_pk_does_not_block_backup(compaction_index_wait, monkeypatch):
     snapshot = _compaction_candidate_response()
     snapshot.infos[1].is_sorted = False
     stub.GetPersistentSegmentInfo.side_effect = lambda *args, **kwargs: snapshot
-    ready = Mock(return_value=set())
+    ready = Mock(return_value={})
     monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "either")
-    monkeypatch.setattr(compaction_utils, "_pk_ready_segment_ids", ready)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", ready)
     with pytest.raises(AssertionError, match=r"pending PK lookup: \[2\]"):
         wait()
     assert clock.now == 5
@@ -652,6 +696,53 @@ def test_import_rejects_invalid_or_late_readiness(monkeypatch, bad):
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
     with pytest.raises(AssertionError, match="missing DataCoord|expected PK indexes"):
         compaction_utils.wait_for_import_pk_indexes(42, {1}, timeout=2)
+
+
+@pytest.mark.parametrize("fault", ["first_policy", "dc", "last_policy"])
+def test_pk_readiness_retries_whole_sample(compaction_index_wait, monkeypatch, fault):
+    clock, _, _ = compaction_index_wait
+    # A failed final policy check must invalidate the previous positive DC sample.
+    mode = "pk_indexed"
+    actions = {
+        "first_policy": [requests.ReadTimeout(), mode],
+        "dc": [mode, mode],
+        "last_policy": [mode, requests.ReadTimeout(), mode],
+    }
+    samples = {
+        "first_policy": [{21: False}],
+        "dc": [requests.ConnectionError("connection reset"), {21: False}],
+        "last_policy": [{21: True}, {21: False}],
+    }
+    policy = Mock(side_effect=actions[fault])
+    gate = Mock(side_effect=samples[fault])
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", policy)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
+    assert compaction_utils.strict_pk_snapshot(11, {21}, 5) == {21: False}
+    assert 0 < clock.now < 5
+    assert policy.call_count == len(actions[fault])
+    assert gate.call_count == len(samples[fault])
+    gate.assert_called_with(11, 5 - clock.now)
+
+
+@pytest.mark.parametrize(
+    "error,count",
+    [(requests.ReadTimeout(), 3), (requests.HTTPError(), 1), (requests.exceptions.SSLError(), 1), (ValueError(), 1)],
+)
+def test_pk_readiness_bounded_retries(compaction_index_wait, monkeypatch, error, count):
+    policy = Mock(side_effect=error)
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", policy)
+    with pytest.raises(type(error)):
+        compaction_utils.strict_pk_snapshot(11, {21}, 5)
+    assert policy.call_count == count
+
+
+def test_pk_readiness_retry_preserves_deadline(compaction_index_wait, monkeypatch):
+    clock, _, _ = compaction_index_wait
+    policy = Mock(side_effect=requests.ReadTimeout())
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", policy)
+    assert compaction_utils.strict_pk_snapshot(11, {21}, 0.01) == {}
+    assert clock.now <= 0.01
+    policy.assert_called_once_with(0.01)
 
 
 @pytest.mark.parametrize("kind", ["import", "snapshot"])

@@ -718,6 +718,18 @@ URL explicitly. A host loopback URL inside the container points to the
 container itself. With `MILVUS_CLUSTER_ENABLED=true`, checks that need
 DataCoord settings fail with a configuration message if the URL is missing.
 
+For Mix inputs and integrity checkpoints, `MILVUS_EXPECTED_PK_POLICY=sorted`
+waits for sorting without reading the system PK policy. With the default
+`either`, a confirmed 3.0 server also waits for sorting because it lacks
+the policy API. A missing QueryView storage version is accepted only on
+3.0 and only when comparing against the same persisted segment. Explicit
+`pk_indexed` checks still require a system index.
+
+If a management request times out or loses its connection, PK readiness
+checks retry the entire sample up to twice within the original deadline.
+A positive DataCoord response is discarded if the following policy check
+fails. HTTP errors, TLS errors and malformed responses fail immediately.
+
 Each invocation must use its own `CI_LOG_PATH` so reports are not overwritten by another run; `--collect-only` and `-k` remain available for selection checks and targeted diagnosis without a second hidden pytest invocation.
 
 Before each workload, the test records the original dynamic config, updates the Storage V3 feature flag through the test deployment's etcd endpoint, and verifies the committed value and revision; when the target schema contains V3-only TEXT, creation of the actual workload collection retries only the specific pre-adoption rejection for up to 30 seconds, so successful creation proves Proxy adoption without an extra probe collection, while later Flushed-segment checkpoints prove the persisted storage version.

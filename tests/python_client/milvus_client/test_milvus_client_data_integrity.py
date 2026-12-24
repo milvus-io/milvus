@@ -15,7 +15,7 @@ from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel
-from common.compaction_utils import queryview_omits_storage_version, strict_pk_snapshot
+from common.compaction_utils import is_milvus_30, strict_pk_snapshot
 from pymilvus import BulkInsertState, DataType, DefaultConfig, FieldSchema, Function, FunctionType, MilvusException
 from pymilvus.bulk_writer import BulkFileType, RemoteBulkWriter
 from utils.etcd_config import MilvusEtcdConfigController
@@ -2457,6 +2457,18 @@ def _wait_for_compaction_integrity_checkpoint(
         active_stable = (bool(active_segments) or expected_rows == 0) and all(
             segment["state"] in COMPACTION_INTEGRITY_STABLE_STATES for segment in active_segments.values()
         )
+        if legacy_queryview is None and (
+            any(s["storage_version"] == 0 for s in serving_segments.values())
+            or (pk_policy == "either" and any(not s["is_sorted"] for s in active_segments.values()))
+        ):
+            budget = deadline - time.time()
+            if remaining_timeout is not None:
+                budget = min(budget, remaining_timeout())
+            if budget <= 0:
+                break
+            legacy_queryview = is_milvus_30(client, budget)
+            if legacy_queryview and pk_policy == "either":
+                pk_policy = "sorted"
         if active_stable and active_segments:
             budget = deadline - time.time()
             if remaining_timeout is not None:
@@ -2467,13 +2479,6 @@ def _wait_for_compaction_integrity_checkpoint(
         # Physical counts must agree between views even if mutations leave
         # more physical rows than the logical dataset.
         serving_physical = _physical_segments(serving_segments)
-        if legacy_queryview is None and any(s["storage_version"] == 0 for s in serving_segments.values()):
-            budget = deadline - time.time()
-            if remaining_timeout is not None:
-                budget = min(budget, remaining_timeout())
-            if budget <= 0:
-                break
-            legacy_queryview = queryview_omits_storage_version(client, budget)
         # Keep the raw version in the evidence and stability signature. Only
         # the comparison may fill an omitted 3.0 value from the same DC segment.
         comparable = serving_physical
