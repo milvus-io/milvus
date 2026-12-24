@@ -172,6 +172,8 @@
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
+#include "mmap/StorageColumn.h"
+#include "storage/LoadScheduling.h"
 
 namespace milvus::segcore {
 
@@ -9741,6 +9743,9 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, true));
         }
     };
+    if (diff.column_loader && pk && diff.loaded_column_fields.contains(*pk)) {
+        capture_pk(std::array{*pk});
+    }
     auto prepare_binlogs = [&](auto& binlogs, bool replace) {
         std::erase_if(binlogs, [&](const auto& entry) {
             const auto& ids = entry.first;
@@ -10348,6 +10353,56 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::ColumnGroups);
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
+    if (diff.column_loader) {
+        // Storage captured the read mode in the plan. Pass cancellation even
+        // when the underlying reader uses synchronous I/O.
+        auto columns = diff.column_loader
+                           ->load_async(diff.needed_columns,
+                                        op_ctx ? op_ctx->cancellation_token
+                                               : folly::CancellationToken{})
+                           .via(storage::ResolveLoadExecutor(
+                               {}, op_ctx, segment_load_info.GetPriority()))
+                           .get();
+        if (!columns.ok()) {
+            if (columns.status().IsCancelled()) {
+                throw SegcoreError(ErrorCode::FollyCancel,
+                                   columns.status().ToString());
+            }
+            throw milvus_storage::ToSegcoreError(columns.status());
+        }
+        CheckCancellation(op_ctx, id_, "ColumnLoader::load");
+        const auto rows = segment_load_info.GetNumOfRows();
+        std::array<std::vector<FieldBinding>, 2> bindings;
+        for (auto& [id, loaded] : *columns) {
+            const auto field = FieldId(id);
+            if (loaded.num_rows != rows) {
+                ThrowInfo(
+                    ErrorCode::DataFormatBroken,
+                    "field {} contains {} rows, expected {} in segment {}",
+                    id,
+                    loaded.num_rows,
+                    rows,
+                    id_);
+            }
+            const auto& meta = (*schema_snapshot)[field];
+            const bool replace = committer.runtime()->fields.contains(field);
+            bindings[replace].push_back(
+                {meta,
+                 std::make_shared<StorageColumn>(meta, std::move(loaded))});
+        }
+        for (bool replace : {false, true}) {
+            if (!bindings[replace].empty()) {
+                load_field_data_common(bindings[replace],
+                                       rows,
+                                       /*enable_mmap=*/false,
+                                       segment_load_info,
+                                       schema_snapshot,
+                                       op_ctx,
+                                       replace,
+                                       committer);
+            }
+        }
+    }
     if (diff.load_external_manifest) {
         LoadColumnGroups(segment_load_info,
                          schema_snapshot,
@@ -10414,6 +10469,14 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
             load_batch(column_groups_to_replace, {}, true);
             load_batch({}, column_groups_to_lazyreplace, true);
         }
+    }
+    if (diff.use_column_loader) {
+        // Legacy system/derived projections retain their own read resources.
+        // Never publish their staging reader as a shortcut for the new fields.
+        committer.Commit(
+            [](RuntimeResourceState& runtime, PublishedSegmentState&) {
+                runtime.reader.reset();
+            });
     }
 
     milvus::monitor::SegmentLoadTiming::SwitchTo(
@@ -10736,7 +10799,8 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     sch = new_local.BindManifestFields(sch);
     new_local.ReplaceSchemaForReopen(sch);
 
-    const auto existing = LoadDiffInputState::Capture(current.get());
+    const auto existing =
+        LoadDiffInputState::Capture(current.get(), is_sorted_by_pk_);
     auto diff = current_mutable.ComputeDiffFromState(new_local, sch, existing);
     new_local.SetFieldsFilledWithDefault(
         current_mutable.GetDefaultFilledFieldsForNewInfo(new_local));
@@ -10832,7 +10896,8 @@ ChunkedSegmentSealedImpl::Reopen(
         }
     }
 
-    const auto existing = LoadDiffInputState::Capture(current.get());
+    const auto existing =
+        LoadDiffInputState::Capture(current.get(), is_sorted_by_pk_);
     auto diff = current_mutable.ComputeDiffFromState(
         new_local, target_schema, existing);
     new_local.SetFieldsFilledWithDefault(
@@ -10899,7 +10964,7 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
         base = current;
         current_info = current->load_info;
         current_fields = current->fields;
-        existing = LoadDiffInputState::Capture(current.get());
+        existing = LoadDiffInputState::Capture(current.get(), is_sorted_by_pk_);
     }
     CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
     if (!read_state_fork_ && fields &&
@@ -12234,7 +12299,8 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
         mutable_copy.SetTextIndexCreated(fid);
     }
     mutable_copy.ResolveLegacyBinlogChildFields(fields, nullptr);
-    const auto existing = LoadDiffInputState::Capture(snapshot.get());
+    const auto existing =
+        LoadDiffInputState::Capture(snapshot.get(), is_sorted_by_pk_);
     auto diff = mutable_copy.GetLoadDiffFromState(fields, existing);
     LOG_DEBUG("Load segment {} with diff {}", id_, diff.ToString());
 
@@ -12873,6 +12939,7 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
 std::shared_ptr<arrow::Table>
 ChunkedSegmentSealedImpl::ExecuteTake(
     const std::shared_ptr<const PublishedSegmentState>& snapshot,
+    std::span<const FieldId> field_ids,
     const std::vector<int64_t>& unique_offsets,
     const std::shared_ptr<std::vector<std::string>>& needed_columns,
     const char* caller_tag,
@@ -12888,6 +12955,22 @@ ChunkedSegmentSealedImpl::ExecuteTake(
     auto reader = snapshot != nullptr && snapshot->runtime != nullptr
                       ? snapshot->runtime->reader
                       : nullptr;
+    // A single accessor or mixed projections use the caller's per-field
+    // fallback. Only merge fields that share the exact same snapshot reader.
+    if (!reader && snapshot && snapshot->runtime) {
+        if (field_ids.size() < 2) {
+            return nullptr;
+        }
+        for (const auto field : field_ids) {
+            const auto* column = dynamic_cast<const StorageColumn*>(
+                BorrowColumn(snapshot->runtime, field));
+            if (!column || !column->Loaded().reader ||
+                (reader && column->Loaded().reader != reader)) {
+                return nullptr;
+            }
+            reader = column->Loaded().reader;
+        }
+    }
     if (!reader) {
         LOG_WARN("[TakeAPI] {} reader is null for segment {}", caller_tag, id_);
         return nullptr;
@@ -13001,6 +13084,7 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
 
     double take_elapsed_ms = 0;
     auto table = ExecuteTake(snapshot,
+                             take_field_ids,
                              ctx.unique_offsets,
                              needed_columns,
                              "retrieve",
@@ -13318,6 +13402,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
 
     double take_elapsed_ms = 0;
     auto table = ExecuteTake(snapshot,
+                             take_field_ids,
                              ctx.unique_offsets,
                              needed_columns,
                              "search",

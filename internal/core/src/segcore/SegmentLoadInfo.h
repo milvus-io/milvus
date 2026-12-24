@@ -42,6 +42,10 @@
 
 #include "segcore/SealedFieldLayout.h"
 
+namespace milvus_storage::api {
+class ColumnLoader;
+}
+
 namespace milvus::segcore {
 
 struct PublishedSegmentState;
@@ -100,6 +104,7 @@ struct ManifestFieldMetadata {
 // the runtime resources while a prepared plan waits for admission.
 struct LoadDiffInputState {
     SealedFieldLayoutPtr fields;
+    bool is_sorted_by_pk{false};
     std::unordered_set<FieldId> raw_ready_fields;
     // Presence means a persisted index is ready, even without raw values.
     std::unordered_map<FieldId, bool> ready_index_raw_data;
@@ -123,7 +128,8 @@ struct LoadDiffInputState {
     std::vector<IndexKey> text_indexes;
 
     static LoadDiffInputState
-    Capture(const PublishedSegmentState* snapshot);
+    Capture(const PublishedSegmentState* snapshot,
+            bool is_sorted_by_pk = false);
 };
 
 // Each parent shares one offset table across all its children.
@@ -194,6 +200,12 @@ struct LoadDiff {
 
     // list of column group indices and related field ids to lazy replace
     std::vector<ColumnGroupLoadAction> column_groups_to_lazyreplace;
+
+    // An unchanged projection can still use StorageColumn without a new load.
+    // Only the selected delta is estimated and loaded after admission.
+    bool use_column_loader{false};
+    std::shared_ptr<milvus_storage::api::ColumnLoader> column_loader;
+    std::vector<std::string> needed_columns;
 
     BinlogLoadPolicies binlog_policies;
     DefaultFieldLoadPolicies default_field_policies;
@@ -286,6 +298,9 @@ struct LoadDiff {
 
     [[nodiscard]] bool
     HasChanges() const {
+        if (column_loader) {
+            return true;
+        }
         return !struct_offsets_to_build.empty() || !indexes_to_load.empty() ||
                !indexes_to_replace.empty() || !binlogs_to_load.empty() ||
                !binlogs_to_replace.empty() || HasColumnGroupActions() ||
@@ -1428,8 +1443,8 @@ class SegmentLoadInfo {
     void
     ComputeDiffColumnGroups(LoadDiff& diff,
                             SegmentLoadInfo& new_info,
-                            const SealedFieldLayoutPtr& old_fields,
-                            const SealedFieldLayoutPtr& fields);
+                            const SealedFieldLayoutPtr& fields,
+                            const LoadDiffInputState& existing);
 
     // Plan construction from the target index identities and raw-field actions.
     // Resolve retirement against the captured generation, before execution.

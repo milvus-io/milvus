@@ -1035,6 +1035,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // before invoking reader_->take(), which can do remote reads.
     std::shared_ptr<arrow::Table>
     ExecuteTake(const std::shared_ptr<const PublishedSegmentState>& snapshot,
+                std::span<const FieldId> field_ids,
                 const std::vector<int64_t>& unique_offsets,
                 const std::shared_ptr<std::vector<std::string>>& needed_columns,
                 const char* caller_tag,
