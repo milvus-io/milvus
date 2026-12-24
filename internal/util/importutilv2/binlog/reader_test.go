@@ -1083,3 +1083,26 @@ func TestFilesSizeWithRetry(t *testing.T) {
 		assert.Equal(t, 3, calls)
 	})
 }
+
+// Errors the chunk manager marks retriable were already retried inside
+// cm.Read / cm.Size with the same budget; the reader must not multiply them.
+func TestBinlogReaderRetry_NoNestedRetryForRetriableErrors(t *testing.T) {
+	ctx := context.Background()
+	const path = "backup/delta_log/1/2/3/4"
+
+	for _, retriable := range []error{
+		merr.WrapErrIoTooManyRequests(path, errors.New("SlowDown")),
+		merr.WrapErrIoUnexpectEOF(path, errors.New("unexpected EOF")),
+	} {
+		assert.True(t, merr.IsRetryableErr(retriable))
+
+		cm := mocks.NewChunkManager(t)
+		cm.EXPECT().Read(mock.Anything, path).Return(nil, retriable).Once()
+		_, err := readWithRetry(ctx, cm, path, 5)
+		assert.ErrorIs(t, err, retriable)
+
+		cm.EXPECT().Size(mock.Anything, path).Return(int64(0), retriable).Once()
+		_, err = filesSizeWithRetry(ctx, cm, []string{path}, 5)
+		assert.ErrorIs(t, err, retriable)
+	}
+}
