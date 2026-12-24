@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	storage "github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -293,6 +294,7 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 			101: {FieldID: 101, MemorySize: 200},
 		},
 	}
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true})
 	segment := &LocalSegment{baseSegment: baseSegment{
 		collection:         NewTestCollection(loadInfo.GetCollectionID(), querypb.LoadType_LoadCollection, schema),
 		segmentType:        SegmentTypeSealed,
@@ -300,7 +302,9 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 		resourceUsageCache: atomic.NewPointer[ResourceUsage](nil),
 	}}
 
-	FinalizeLoad(segment)
+	manifest, manifestInfo, _ := finalEstimateManifest(t, t.TempDir(), packed.TextIndexStatEntries(loadInfo.GetTextStatsLogs(), 3))
+	loadInfo.ManifestPath = manifestInfo.GetManifestPath()
+	require.NoError(t, FinalizeLoad(packed.WithLoadManifest(t.Context(), manifest), segment))
 
 	assert.Empty(t, segment.LoadInfo().GetBinlogPaths())
 	assert.Nil(t, segment.LoadInfo().GetStats())

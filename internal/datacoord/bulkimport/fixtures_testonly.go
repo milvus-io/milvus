@@ -41,8 +41,45 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// NewMetaForTest builds an initialized Meta without listing catalog records,
+// keeping the same per-key locks and secondary indexes as NewImportMeta.
+func NewMetaForTest(catalog metastore.GenericCatalog, jobs ...ImportJob) *Meta {
+	m := &Meta{
+		Jobs:     make(map[int64]ImportJob, len(jobs)),
+		tasks:    newImportTasks(),
+		Catalog:  catalog,
+		jobIndex: make(map[jobIndexKey]typeutil.UniqueSet),
+		jobMu:    lock.NewKeyLock[int64](),
+		taskMu:   lock.NewKeyLock[int64](),
+	}
+	for _, job := range jobs {
+		m.SetJobForTest(job)
+	}
+	return m
+}
+
+// SetJobForTest inserts or replaces a job directly in memory and updates the
+// secondary index without writing to Catalog. It removes any prior bucket entry
+// by jobID so tests that mutate a Job pointer in place before calling
+// SetJobForTest still move the job to its new (version, state) bucket.
+func (m *Meta) SetJobForTest(job ImportJob) {
+	m.Mu.Lock()
+	defer m.Mu.Unlock()
+	jobID := job.GetJobID()
+	for key, bucket := range m.jobIndex {
+		bucket.Remove(jobID)
+		if bucket.Len() == 0 {
+			delete(m.jobIndex, key)
+		}
+	}
+	m.Jobs[jobID] = job
+	m.indexJob(nil, job)
+}
 
 // newCapturingImportMeta builds an importMeta whose catalog records every proto
 // handed to SaveImportJob, so tests can assert what was actually persisted.
@@ -104,6 +141,10 @@ func SnapshotImportTestData(layout datapb.SnapshotLayout) *snapshotstorage.Snaps
 			Partitions: map[string]int64{"source_partition": 10},
 		},
 		ManifestPaths: []string{"root/snapshots/1/manifests/20.avro", "root/snapshots/1/manifests/10.avro"},
+		SegmentManifestPaths: map[int64]string{
+			20: "root/snapshots/1/manifests/20.avro",
+			10: "root/snapshots/1/manifests/10.avro",
+		},
 		Segments: []*datapb.SegmentDescription{
 			{
 				SegmentId:      20,

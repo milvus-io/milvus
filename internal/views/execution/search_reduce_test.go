@@ -1011,20 +1011,26 @@ func TestExecuteValidatesFunctionChainsBeforeANN(t *testing.T) {
 		op      *schemapb.FunctionChainOp
 		message string
 	}{
-		{"unknown function", mapOpForTest(chaintypes.ScoreFieldName, "unknown_function", executiontest.ColumnArg(chaintypes.ScoreFieldName)), "unknown function"},
 		{"invalid parameter", executiontest.MapOpWithParams(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName,
 			map[string]*schemapb.FunctionParamValue{"mode": executiontest.StringParam("invalid")}, executiontest.ColumnArg(chaintypes.ScoreFieldName)), "invalid mode"},
-		{"missing field", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg("missing_field")), "field missing_field not exist"},
-		{"unsupported field", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg(vectorField)), "unsupported field type"},
 		{"invalid arguments", executiontest.MapOpWithParams(chaintypes.ScoreFieldName, chainexpr.XGBoostFuncName,
 			map[string]*schemapb.FunctionParamValue{"model_resource": executiontest.StringParam("model.json")}), "expected at least one feature column"},
+		{
+			"round_decimal extra input", executiontest.MapOpWithParams(chaintypes.ScoreFieldName, chainexpr.RoundDecimalFuncName,
+				map[string]*schemapb.FunctionParamValue{"decimal": {Value: &schemapb.FunctionParamValue_Int64Value{Int64Value: 2}}},
+				executiontest.ColumnArg(chaintypes.ScoreFieldName), executiontest.ColumnArg(chaintypes.ScoreFieldName)),
+			"round_decimal: expected 1 input column, got 2",
+		},
 		{"missing inputs", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName), "requires inputs"},
-		{"missing outputs", &schemapb.FunctionChainOp{Op: chaintypes.OpTypeMap, Expr: &schemapb.FunctionChainExpr{
-			Name: chainexpr.NumCombineFuncName, Args: []*schemapb.FunctionChainExprArg{executiontest.ColumnArg(chaintypes.ScoreFieldName)},
-		}}, "requires outputs"},
 		{"output count", &schemapb.FunctionChainOp{Op: chaintypes.OpTypeMap, Outputs: []string{chaintypes.ScoreFieldName, "extra"}, Expr: &schemapb.FunctionChainExpr{
 			Name: chainexpr.NumCombineFuncName, Args: []*schemapb.FunctionChainExprArg{executiontest.ColumnArg(chaintypes.ScoreFieldName)},
 		}}, "does not match function output count"},
+		{"unknown function", mapOpForTest(chaintypes.ScoreFieldName, "unknown_function", executiontest.ColumnArg(chaintypes.ScoreFieldName)), "unknown function"},
+		{"missing field", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg("missing_field")), "field missing_field not exist"},
+		{"unsupported field", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg(vectorField)), "unsupported field type"},
+		{"missing outputs", &schemapb.FunctionChainOp{Op: chaintypes.OpTypeMap, Expr: &schemapb.FunctionChainExpr{
+			Name: chainexpr.NumCombineFuncName, Args: []*schemapb.FunctionChainExprArg{executiontest.ColumnArg(chaintypes.ScoreFieldName)},
+		}}, "requires outputs"},
 	}
 	for _, scope := range []querypb.DataScope{querypb.DataScope_Historical, querypb.DataScope_Streaming} {
 		for _, stage := range []schemapb.FunctionChainStage{schemapb.FunctionChainStage_FunctionChainStageL0Rerank, schemapb.FunctionChainStage_FunctionChainStageL1Rerank} {
@@ -1067,12 +1073,12 @@ func TestPrepareViewSearchValidatesChainWithoutLoadingModel(t *testing.T) {
 	defer manager.Collection.Unref(collection.ID(), 1)
 
 	for _, scope := range []querypb.DataScope{querypb.DataScope_Historical, querypb.DataScope_Streaming} {
-		for _, withChain := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/chain=%t", scope.String(), withChain), func(t *testing.T) {
+		for _, chainKind := range []string{"none", "xgboost", "boost"} {
+			t.Run(fmt.Sprintf("%s/chain=%s", scope.String(), chainKind), func(t *testing.T) {
 				queryReq, err := mock_segcore.GenQueryRequest(collection.GetCCollection(), nil, nq, topK, executiontest.CollectionID)
 				require.NoError(t, err)
 				queryReq.Scope = scope
-				if withChain {
+				if chainKind != "none" {
 					plan := &planpb.PlanNode{}
 					require.NoError(t, proto.Unmarshal(queryReq.GetReq().GetSerializedExprPlan(), plan))
 					// A valid XGBoost configuration needs no model on the empty path:
@@ -1082,7 +1088,15 @@ func TestPrepareViewSearchValidatesChainWithoutLoadingModel(t *testing.T) {
 							map[string]*schemapb.FunctionParamValue{"model_resource": executiontest.StringParam("not-loaded-empty-search-model.json")},
 							executiontest.ColumnArg(chaintypes.ScoreFieldName))
 					}
-					plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{executiontest.L0FunctionChain(newOp()), executiontest.L1FunctionChain(newOp())}
+					if chainKind == "boost" {
+						// Boost preparation and validation need no segment; execution is skipped.
+						plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{executiontest.L0FunctionChain(
+							executiontest.MapOpWithParams(chaintypes.ScoreFieldName, chainexpr.BoostScoreFuncName,
+								map[string]*schemapb.FunctionParamValue{"weight": {Value: &schemapb.FunctionParamValue_DoubleValue{DoubleValue: 2}}}),
+						)}
+					} else {
+						plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{executiontest.L0FunctionChain(newOp()), executiontest.L1FunctionChain(newOp())}
+					}
 					queryReq.Req.SerializedExprPlan, err = proto.Marshal(plan)
 					require.NoError(t, err)
 				}
@@ -1131,12 +1145,14 @@ func TestExecuteMergedSubTasks_MixedTopK(t *testing.T) {
 	receiverReq, err := mock_segcore.GenQueryRequest(
 		ts.Collection.GetCCollection(), ts.SegmentIDs, totalNq, maxTopK, executiontest.CollectionID)
 	require.NoError(t, err)
+	receiverReq.Req.IsTopkReduce = true
 	receiver := NewSearch(ctx, ts.Collection, receiverReq, 1)
 
 	// Second sub-task exists only so subTaskAt(1) can write its result.
 	otherReq, err := mock_segcore.GenQueryRequest(
 		ts.Collection.GetCCollection(), ts.SegmentIDs, subTaskNqs[1], subTaskTopks[1], executiontest.CollectionID)
 	require.NoError(t, err)
+	otherReq.Req.IsRecallEvaluation = true
 	other := NewSearch(ctx, ts.Collection, otherReq, 1)
 
 	// Post-merge state with mixed topKs.
@@ -1185,6 +1201,8 @@ func TestExecuteMergedSubTasks_MixedTopK(t *testing.T) {
 		sub := receiver.subTaskAt(i)
 		res := sub.SearchResult()
 		require.NotNil(t, res, "sub %d: result must be populated", i)
+		assert.Equal(t, i == 0, res.GetIsTopkReduce())
+		assert.Equal(t, i == 1, res.GetIsRecallEvaluation())
 		// The shared plan's feature bits reach every merged request whole.
 		assert.Equal(t, uint64(0b101), res.GetFeatureBits()&0b111, "sub %d feature bits", i)
 

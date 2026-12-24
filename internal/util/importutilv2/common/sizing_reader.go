@@ -20,27 +20,24 @@ import (
 	"context"
 	"io"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
-// SizingReaderAt is a minimal io.Reader / io.ReaderAt / io.Seeker over a
-// ChunkManager, used only to read the small header/footer a sizing pass needs.
-// Each ReadAt is an independent ranged GET wrapped in retry, so a brief
-// object-store fault is absorbed at the fetch layer. retry.Handle gives up after a
-// bounded number of attempts though, so a persistent outage does surface to the
-// decoder as a typed IO error — see WrapDecodeErr, which is why a decoder failure
-// may not be assumed to be a file-format problem. Unlike RetryableReader it retries the
-// ReadAt/Seek path the parquet footer relies on, and it holds no open handle
-// (nothing to close, no reopen-at-offset logic).
+// SizingReaderAt serves sizing and Parquet scans without opening a full-object stream.
+// The object size distinguishes a normal EOF from a truncated range response.
 type SizingReaderAt struct {
-	ctx  context.Context
-	cm   storage.ChunkManager
-	path string
-	size int64
-	off  int64
+	ctx      context.Context
+	cm       storage.ChunkManager
+	path     string
+	size     int64
+	off      int64
+	attempts uint
 }
 
 func NewSizingReaderAt(ctx context.Context, cm storage.ChunkManager, path string) (*SizingReaderAt, error) {
@@ -49,10 +46,11 @@ func NewSizingReaderAt(ctx context.Context, cm storage.ChunkManager, path string
 		return nil, objectstorage.ToMilvusIoError(path, err)
 	}
 	return &SizingReaderAt{
-		ctx:  ctx,
-		cm:   cm,
-		path: path,
-		size: size,
+		ctx:      ctx,
+		cm:       cm,
+		path:     path,
+		size:     size,
+		attempts: retry.MaxAttemptsFromContextOrDefault(ctx, paramtable.Get().CommonCfg.StorageReadRetryAttempts.GetAsUint()),
 	}, nil
 }
 
@@ -62,26 +60,47 @@ func (r *SizingReaderAt) FileSize() int64 {
 	return r.size
 }
 
+// ReadRange returns the requested bytes directly so a prefetch can retain the
+// response without a second allocation. Only the failed range is retried.
+func (r *SizingReaderAt) ReadRange(ctx context.Context, off, length int64) ([]byte, error) {
+	if off < 0 || length < 0 || length > r.size-off {
+		return nil, merr.WrapErrParameterInvalidMsg("invalid read range at %d of length %d for size %d", off, length, r.size)
+	}
+	if length == 0 {
+		return nil, nil
+	}
+	var data []byte
+	err := retry.Handle(ctx, func() (bool, error) {
+		b, err := r.cm.ReadAt(ctx, r.path, off, length)
+		if err == nil || errors.Is(err, io.EOF) {
+			if int64(len(b)) == length {
+				data = b
+				return false, nil
+			}
+			err = io.ErrUnexpectedEOF
+		}
+		if merr.IsCanceledOrTimeout(err) || merr.GetErrorType(err) == merr.InputError {
+			return false, err
+		}
+		// Unclassified transport failures still get the range retry budget.
+		err = objectstorage.ToMilvusIoError(r.path, err)
+		return !merr.IsNonRetryableErr(err), err
+	}, retry.Attempts(r.attempts))
+	return data, err
+}
+
 func (r *SizingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, merr.WrapErrParameterInvalidMsg("negative read offset %d", off)
 	}
-	if len(p) == 0 || off >= r.size {
-		if off >= r.size {
-			return 0, io.EOF
-		}
+	if len(p) == 0 {
 		return 0, nil
 	}
-	var data []byte
-	if err := retry.Handle(r.ctx, func() (bool, error) {
-		b, e := r.cm.ReadAt(r.ctx, r.path, off, int64(len(p)))
-		if e != nil {
-			ioErr := objectstorage.ToMilvusIoError(r.path, e)
-			return !merr.IsNonRetryableErr(ioErr), ioErr
-		}
-		data = b
-		return false, nil
-	}); err != nil {
+	if off >= r.size {
+		return 0, io.EOF
+	}
+	data, err := r.ReadRange(r.ctx, off, min(int64(len(p)), r.size-off))
+	if err != nil {
 		return 0, err
 	}
 	n := copy(p, data)

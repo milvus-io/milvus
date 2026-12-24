@@ -81,10 +81,73 @@ The request is cloned for each worker. Empty successful retrieve responses do
 not enter reduction, but the successful shard plan is retained even for an empty
 worker set or an empty result. CAS consumers use the retained Strong snapshot too.
 
+With `queryView.handoffPolicy.type=mirroringLinear`, the SN starts the
+mirror phase at the local Ready-to-Up transition. For `mirrorDuration`
+(default 30s) it plans on the source View. SN selects target plans by
+weighted round robin per shard and target View. With a positive `mirrorRatio`,
+the first eligible plan always selects the target too. For subsequent
+zero-based ordinals `n`, SN selects the target when `floor(n * mirrorRatio)`
+increases. The default 0.01 selects plans 1, 101, 201 and so on.
+The shard lock orders these decisions before plan construction.
+Neither `primary_only` nor handoff bypass advances the rotation.
+The Phase 1 response is
+`GetQueryPlanResponse { PlannedQuery primary; MirrorExecution mirror; }`.
+StreamingNode and Proxy must use the same protocol version during deployment.
+SN resolves MVCC and optimizes the request once. Both plans use that snapshot
+and independent request messages. [Payload restoration](query_plan.md#payload-ownership-and-wire-compatibility)
+lets the mirror borrow immutable bytes from the restored primary. Each View
+supplies its own worker topology, execution summary, client hints and payload
+reuse flags.
+A target-local planning failure leaves the source usable. Cancellation of
+the shared planning context aborts both plans.
+
+Batch Search and Query race both plans with separate response buffers and
+two-stage Search state. Worker callbacks use the branch plan, channel count
+and read-usage flag. Completion carries the branch's responses and retained
+plan without callbacks or planning parameters. Only the foreground caller
+commits the first successful branch to the shared reducer and retains its
+plan for requery. A background target can therefore finish without holding
+the shard request, the reducer or results from other shards.
+A target win cancels the source. A source win clears the target's buffered
+responses and discards later results. The target can finish in the
+background for the `mirror.warmup_timeout_ms` supplied by
+SN from `mirroringLinear.timeout` (default 5s, measured from the win). A non-positive timeout cancels the target at once.
+Caller cancellation during the race cancels both. A failed branch waits for
+its sibling, and existing shard retry rules apply when both fail. Retry
+planning sets `bypass_handoff`. Proxy executes only primary for unknown mirror modes or known missing target workers.
+
+On dual failure the source error takes precedence, except when the source
+is overloaded and the target has a retryable non-overload error. Both
+branches contribute missing QN sessions to the exclusion set. A missing
+session blocks the advertised maximum until a directory or session change
+only if that View uses the missing worker. A transient failure on a disjoint
+target can retry on the normal timer even if the source lost a worker.
+
+Adaptive execution shares one speculative slot between a mirror and a
+cross-replica hedge. The first to claim it runs. A hedge can claim the slot
+while the initial planner is pending, in which case each replica runs its
+primary plan. Sending a hedge spends the one sequential overload failover.
+If both Views of one replica refuse admission, the client can still try one
+unvisited replica with handoff bypassed after both branches finish.
+Streaming Search and Query set `primary_only` on every planning attempt.
+SN keeps the handoff primary route and skips the mirror lease and plan.
+Statistics continues to bypass handoff.
+
+After mirroring, SN randomly selects one View per plan. The probability
+of choosing the target rises linearly from `mirroringLinear.linearInitialRatio`
+to 1 over `mirroringLinear.linearDuration`. A zero mirror ratio or
+non-positive mirror duration starts the linear phase immediately.
+A non-positive linear duration ends the transition at the end of mirroring.
+A compatible replacement target inherits the original start time while the
+source remains eligible. Its rotation starts fresh if mirror time remains.
+Switching to immediate ends the window. Switching
+to linear drops mirroring and evaluates the linear duration from the original
+start. An existing linear window continues through a switch to mirroringLinear.
+
 A retryable View error restarts the shard from Phase 1. The client first cancels
 and joins all workers in that attempt, then clears the shard's partial results.
 A response completing after cancellation therefore cannot leak into the next
-attempt. Other shards retain their results. The caller context bounds all
+attempt. Other shards retain their results. The caller context bounds foreground
 attempts; non-retryable errors are returned to the caller.
 
 `handler.QueryViewClient` owns SN assignment lookup and RPC readiness handling.
@@ -119,9 +182,7 @@ exact schema, greatest already-Up LoadInfoVersion and MVCC constraints.
 Statistics and sealed-only requests also bypass linear handoff, including hybrid searches with
 a non-skipped sealed-only subrequest. During recovery a serving View may still
 be selected while a newer one recovers if it meets the generation’s handoff
-lower bound. The handoff window remains active for other queries. Older SNs
-ignore the additive flag; the existing retry budget still bounds repeated old
-plans, but deterministic target selection requires an upgraded SN.
+lower bound. The handoff window remains active for other queries. Proxy and SN use the same GetQueryPlan protocol version.
 A newly planned
 View still containing a known missing QN is rejected before accepting inline SN
 results or dispatching workers. The parent QN client uses a single shared session observer to broadcast
@@ -293,7 +354,7 @@ Strong sampling path. `StatisticsRequest` contains only the partition scope.
 SN selects the latest serving Up View (physical statistics do not select a
 logical read schema), waits for the requested consumption lower bound, resolves
 the View's partition scope, and counts its retained growing resources in the
-same call. `GetQueryPlanResponse.growing_inline_response.statistics_response`
+same call. `GetQueryPlanResponse.primary.growing_inline_response.statistics_response`
 contains the growing row count, including an explicit response for zero rows.
 The separate `plan` contains the selected View/version, MVCC frontiers, resolved
 partitions and QN workers only. There is no follow-up SN execution RPC and no
@@ -332,24 +393,33 @@ described above. Discovery itself does not choose or pin a query View.
 
 ## Filter-first ANN search
 
-QueryViewClient owns the optional `autoIndex.twoStageSearch` execution. For a
-non-hybrid PURE_ANN_SEARCH_WITH_FILTER request meeting the configured TopK and
-sealed-segment thresholds, SN includes compact `SearchOptimizationInfo` in
-`GetQueryPlanResponse.client_optimize_info` after
-partition/segment pruning: selected sealed count, vector dimension and index
-type. Other requests carry no such metadata. The admission threshold uses the
-selected segment count; actual filtered cardinalities drive the tuning hook.
-This count intersects each worker's selection with the request's partition scope.
-Worker exclusions are encoded against full node membership, so IDs from other
-partitions must not be subtracted from the requested partitions' count. `All`
-uses partition lengths directly; partial selections count matching IDs without
-copying the View.
-The same `QueryPlanClientOptimizeInfo` groups the payload reuse markers consumed
-by client restoration. Neither belongs to the reusable worker plan. No
-per-segment row-count array or Schema is copied into the response.
+QueryViewClient tunes each executable ANN request after restoring Phase 1
+payloads. The primary and mirror each use the hints from their own
+`PlannedQuery.client_optimize_info` and keep separate filter results.
+For HybridSearch it expands the plan into independent regular
+requests and skips disabled positions. Each request uses its own field, TopK,
+partition scope and worker selections. The [plan metadata](query_plan.md)
+provides vector dimension, index type, selected sealed count and, when complete,
+the physical row counts of the selected sealed segments.
 
-Within one shard attempt, the client first sends SearchOnView with FilterOnly
-and expression caching to QNs only. It retains the same View version, Schema,
+With complete row counts the client calls `CalculateEffectiveSegmentNum` using
+the hosting process's QueryHook and the request TopK. Otherwise it uses the
+raw selected count. Missing optimization metadata defaults to zero counts,
+zero dimension and an empty index type. Only filtered pure ANN
+with selected sealed segments can enter `autoIndex.twoStageSearch`. The client
+checks the configured TopK and effective segment thresholds independently
+for each subrequest.
+
+Single-stage ANN and incomplete FilterOnly rounds call
+`OptimizeSearchParams(..., false, ...)` with the original effective count.
+This applies hook tuning, Knowhere search defaults, strict group settings and
+TopK reduction / recall evaluation flags even when two-stage search is disabled.
+Missing serialized plans and skipped subrequests bypass tuning.
+
+Within one shard attempt, eligible subrequests run their filter rounds
+concurrently. Each sends a regular SearchOnView with FilterOnly and
+expression caching to QNs with a nonempty selection. It retains the same
+View version, Schema,
 MVCC and per-worker segment selection for the subsequent ANN round. The existing
 native search executor extracts the pre-filter subtree, evaluates it and returns
 per-segment valid counts. It can reuse a cached predicate bitmap in the ANN round;
@@ -359,13 +429,23 @@ The client checks count/SegmentID correspondence, duplicate IDs, nonnegative
 counts and completeness against the planned sealed count. Missing statistics
 fall back to ordinary ANN. Invalid statistics fail the attempt. Complete counts
 feed CalculateEffectiveSegmentNum and OptimizeSearchParams with second-stage
-semantics. The hosting process supplies an initialized QueryHook through
-ViewQueryClientConfig.QueryHook. Proxy initializes the hook and owns its configuration watchers; QN propagates
-execution options to its native search adapter. Without a hook, existing non-hook parameter handling remains.
+semantics (`OptimizeSearchParams(..., true, ...)`). Proxy initializes the
+QueryHook, owns its configuration watchers and supplies it through
+`ViewQueryClientConfig.QueryHook`. QN passes execution options to its native
+search adapter. Knowhere defaults and strict group settings apply even
+without a hook.
 
-Only then does ANN fan out to every planned QN and SN. Filter results never enter
-the search reducer. Their execution feature bits are preserved, while the
-two_stage_search bit is attached only to ANN results after complete statistics
-and tuning. A retriable failure in either round cancels and joins that round,
-resets partial ANN results and starts a fresh shard attempt; no statistics cross
-attempts. Retained requery still uses the successful attempt's View and MVCC.
+Batch and adaptive dispatch write the optimized plans back in subrequest order
+and OR the active TopK reduction and recall flags on the parent. If any round
+completed, positional `SubExecutionOptions` enable expression caching only for
+those subrequests. Each worker's result includes its own filter read usage,
+scan bytes, service time and feature bits, including successful filter work
+before a single-stage fallback. Streaming dispatch keeps individual plans and
+flags, passes each child's options as `ExecutionOptions` and merges filter
+metadata once on that worker and child's first chunk.
+
+ANN fans out to every planned QN and SN after tuning. Filter results never enter
+the search reducer. The client adds the `two_stage_search` bit only after
+complete statistics and tuning. A retriable failure in either round cancels
+and joins that round, resets partial ANN results and starts a fresh shard
+attempt with its own statistics. Retained requery still uses the successful attempt's View and MVCC.

@@ -38,9 +38,11 @@
 #include "common/Types.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
+#include "exec/expression/ActiveRows.h"
 #include "exec/expression/Element.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
+#include "exec/expression/JsonNumberComparison.h"
 #include "expr/ITypeExpr.h"
 #include "segcore/json_stats/bson_inverted.h"
 #include "pb/plan.pb.h"
@@ -72,11 +74,7 @@ struct BinaryRangeElementFunc {
         if constexpr (filter_type == FilterType::random ||
                       std::is_same_v<T, std::string> ||
                       std::is_same_v<T, std::string_view>) {
-            bool has_bitmap_input = !bitmap_input.empty();
-            for (size_t i = 0; i < n; ++i) {
-                if (has_bitmap_input && !bitmap_input[i + start_cursor]) {
-                    continue;
-                }
+            ForEachActiveRow(bitmap_input, start_cursor, n, [&](size_t i) {
                 auto offset = (offsets) ? offsets[i] : i;
                 if constexpr (lower_inclusive && upper_inclusive) {
                     res[i] = val1 <= src[offset] && src[offset] <= val2;
@@ -87,7 +85,7 @@ struct BinaryRangeElementFunc {
                 } else {
                     res[i] = val1 < src[offset] && src[offset] < val2;
                 }
-            }
+            });
             return;
         }
 
@@ -112,40 +110,35 @@ struct BinaryRangeElementFunc {
 // precision; uint64 and double values fall back to double comparison,
 // consistent with the Tantivy index and JSON-stats paths.
 // 'cmp' must reference 'value' (int64_t or double depending on the JSON value).
-#define BinaryRangeJSONCompare(cmp)                                    \
-    do {                                                               \
-        if (valid_data && !valid_data[offset]) {                       \
-            res[i] = valid_res[i] = false;                             \
-            break;                                                     \
-        }                                                              \
-        if (has_bitmap_input && !bitmap_input[i + start_cursor]) {     \
-            break;                                                     \
-        }                                                              \
-        if constexpr (std::is_same_v<GetType, int64_t>) {              \
-            auto x = src[offset].at_numeric(pointer);                  \
-            if (x.error()) {                                           \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto n = x.value();                                        \
-            if (n.is_int64()) {                                        \
-                auto value = n.get_int64();                            \
-                res[i] = (cmp);                                        \
-            } else {                                                   \
-                auto value = n.is_uint64()                             \
-                                 ? static_cast<double>(n.get_uint64()) \
-                                 : n.get_double();                     \
-                res[i] = (cmp);                                        \
-            }                                                          \
-        } else {                                                       \
-            auto x = src[offset].template at<GetType>(pointer);        \
-            if (x.error()) {                                           \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto value = x.value();                                    \
-            res[i] = (cmp);                                            \
-        }                                                              \
+#define BinaryRangeJSONCompare(cmp)                                         \
+    do {                                                                    \
+        if (valid_data && !valid_data[offset]) {                            \
+            res[i] = valid_res[i] = false;                                  \
+            break;                                                          \
+        }                                                                   \
+        if constexpr (std::is_same_v<GetType, int64_t>) {                   \
+            auto x = ExtractJsonNumberWithUint64DoubleFallback(src[offset], \
+                                                               pointer);    \
+            if (!x.has_value()) {                                           \
+                res[i] = valid_res[i] = false;                              \
+                break;                                                      \
+            }                                                               \
+            if (x->is_int64) {                                              \
+                auto value = x->int64_val;                                  \
+                res[i] = (cmp);                                             \
+            } else {                                                        \
+                auto value = x->double_val;                                 \
+                res[i] = (cmp);                                             \
+            }                                                               \
+        } else {                                                            \
+            auto x = src[offset].template at<GetType>(pointer);             \
+            if (x.error()) {                                                \
+                res[i] = valid_res[i] = false;                              \
+                break;                                                      \
+            }                                                               \
+            auto value = x.value();                                         \
+            res[i] = (cmp);                                                 \
+        }                                                                   \
     } while (false)
 
 template <typename ValueType,
@@ -168,8 +161,7 @@ struct BinaryRangeElementFuncForJson {
                const TargetBitmapView& bitmap_input,
                size_t start_cursor,
                const int32_t* offsets = nullptr) {
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (size_t i = 0; i < n; ++i) {
+        ForEachActiveRow(bitmap_input, start_cursor, n, [&](size_t i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
@@ -183,7 +175,7 @@ struct BinaryRangeElementFuncForJson {
             } else {
                 BinaryRangeJSONCompare(val1 < value && value < val2);
             }
-        }
+        });
     }
 };
 
@@ -208,25 +200,21 @@ struct BinaryRangeElementFuncForArray {
                const TargetBitmapView& bitmap_input,
                size_t start_cursor,
                const int32_t* offsets = nullptr) {
-        bool has_bitmap_input = !bitmap_input.empty();
         AssertInfo(index >= 0,
                    "array element range predicate requires nested path");
-        for (size_t i = 0; i < n; ++i) {
-            if (has_bitmap_input && !bitmap_input[i + start_cursor]) {
-                continue;
-            }
+        ForEachActiveRow(bitmap_input, start_cursor, n, [&](size_t i) {
             size_t offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
             if (!HasArrayElementAt(src[offset], index)) {
                 res[i] = false;
                 valid_res[i] = false;
-                continue;
+                return;
             }
             auto value =
                 src[offset].template get_data_unchecked<GetType>(index);
@@ -239,7 +227,7 @@ struct BinaryRangeElementFuncForArray {
             } else {
                 res[i] = val1 < value && value < val2;
             }
-        }
+        });
     }
 };
 
@@ -275,7 +263,8 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
         int64_t active_count,
         int64_t batch_size,
         int32_t consistency_level,
-        const query::PlanOptions& plan_options = {})
+        const query::PlanOptions& plan_options = {},
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -288,7 +277,8 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
                       consistency_level,
                       false,
                       false,
-                      plan_options),
+                      plan_options,
+                      snapshot),
           expr_(expr) {
         // DetermineExecPath();
     }

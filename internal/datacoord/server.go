@@ -75,6 +75,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -209,6 +210,8 @@ type Server struct {
 
 	// file resource
 	fileResourceObserver FileResourceObserver
+
+	metaPrefetch atomic.Pointer[metaPrefetch]
 }
 
 type FileResourceObserver interface {
@@ -791,13 +794,17 @@ type domainMetas struct {
 }
 
 // loadDomainMetas returns a DomainMetaLoader that builds every domain meta in parallel into out and returns the index catalog and the compaction protection.
-func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, out *domainMetas) meta.DomainMetaLoader {
+func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, out *domainMetas, prefetched ...*conc.Future[*index.IndexMeta]) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		g, _ := errgroup.WithContext(ctx)
 
 		g.Go(func() error {
 			var err error
-			out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs)
+			if len(prefetched) == 1 && prefetched[0] != nil {
+				out.indexMeta, err = prefetched[0].Await()
+			} else {
+				out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs)
+			}
 			return err
 		})
 
@@ -898,12 +905,27 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
 	)
+	prefetched := s.metaPrefetch.Swap(nil)
+	defer func() { prefetched.close() }()
+	if prefetched != nil && !prefetched.matches(s.metaStore.GetCollectionIDs()) {
+		prefetched.close()
+		prefetched = nil
+	}
 	reloadEtcdFn := func() error {
 		var (
 			err error
 			dm  domainMetas
 		)
-		recoveredMeta, err = meta.NewMeta(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker, loadDomainMetas(s.catalog, chunkManager, &dm))
+		var reads *metacache.RecoveryRead
+		var indexRead *conc.Future[*index.IndexMeta]
+		if prefetched != nil {
+			defer prefetched.close()
+			reads = prefetched.segments
+			indexRead = prefetched.index
+			prefetched = nil
+		}
+		recoveredMeta, err = meta.NewMetaWithPrefetch(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker,
+			loadDomainMetas(s.catalog, chunkManager, &dm, indexRead), reads)
 		recoveredDomainMetas = dm
 		if err == nil {
 			recoveredMeta.PreparationSchema = coordinatorPreparationSchema
@@ -1001,6 +1023,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// make a subsequent initMeta call return early with partial state.
 	recoveredMeta.DataViewManager = manager
 	recoveredDomainMetas.snapshotMeta.SetManifestIndexReader(recoveredMeta.ReadManifestIndexesWithIO)
+	recoveredDomainMetas.snapshotMeta.SetManifestSnapshotMetaReader(recoveredMeta.ReadManifestSnapshotMetaWithIO)
 	s.meta = recoveredMeta
 	s.domainMetas = recoveredDomainMetas
 	s.importMeta = recoveredImports
@@ -1389,10 +1412,7 @@ func (s *Server) startFlushLoop(ctx context.Context) {
 	}()
 }
 
-// post function after flush is done
-// 1. check segment id is valid
-// 2. notify RootCoord segment is flushed
-// 3. change segment state to `Flushed` in meta
+// postFlush schedules work for a flushed segment and records file counts.
 func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 	seg := s.meta.GetHealthySegment(ctx, segmentID)
 	if seg == nil {
@@ -1400,13 +1420,18 @@ func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 	}
 
 	collection := s.meta.GetCollection(seg.GetCollectionID())
-	if meta.EnableSortCompaction() && (collection == nil || !collection.IsExternal()) {
+	buildPK := meta.NewPKLookupPolicy(collection).Builds(seg)
+	if meta.EnableSortCompaction() && !collection.IsExternal() && !buildPK {
 		select {
 		case meta.GetStatsTaskChSingleton() <- segmentID:
 		default:
 		}
 	} else {
 		meta.NotifySegmentIndexBuild(segmentID)
+		if buildPK {
+			// No sort output will trigger text and JSON stats for this segment.
+			meta.NotifySegmentStatsBuild(segmentID)
+		}
 	}
 
 	// Insert / delta counts come from Statistics. Stats array is iterated
@@ -1449,7 +1474,7 @@ func (s *Server) flushFlushingSegment(ctx context.Context, segmentID UniqueID) e
 	return retry.Do(ctx, func() error {
 		// set segment to SegmentState_Flushed
 		var operators []meta.UpdateOperator
-		if meta.EnableSortCompaction() {
+		if seg := s.meta.GetSegment(ctx, segmentID); seg != nil && meta.NeedsFlushSort(s.meta.GetCollection(seg.GetCollectionID()), seg.GetLevel()) {
 			operators = append(operators, meta.SetSegmentIsInvisible(segmentID, true))
 		}
 		operators = append(operators, meta.UpdateStatusOperator(segmentID, commonpb.SegmentState_Flushed))

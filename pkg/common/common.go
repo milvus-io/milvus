@@ -135,9 +135,18 @@ const (
 	//   An older QueryNode does not recognize FMINDEX and would fail to load
 	//   such a segment, so creation is gated on the whole cluster reporting >= 5
 	//   (see MinScalarIndexVersionForFMINDEX).
+	// Scalar index engine version 6:
+	// - Scalar indexes (BITMAP, INVERTED, STL_SORT, HYBRID) on
+	//   element_nullable=true StructArray scalar sub-fields.
+	//   Creation, restore and build dispatch require a resolved scalar version
+	//   >= 6. An older build worker rejects element-nullable ARRAY input with
+	//   NotImplemented so the task is retried until an upgraded worker runs it.
+	// Version 7 enables partial loading of globally sorted STL_SORT.
+	// Keep new builds at version 6 by default until cold-query and synchronous
+	// warmup costs are evaluated.
 	MinimalScalarIndexEngineVersion = int32(0)
-	CurrentScalarIndexEngineVersion = int32(5)
-	MaximumScalarIndexEngineVersion = int32(5)
+	CurrentScalarIndexEngineVersion = int32(6)
+	MaximumScalarIndexEngineVersion = int32(7)
 
 	// MinScalarIndexVersionForJsonPathMultiType is the minimum scalar index
 	// engine version that supports STL_SORT / BITMAP / HYBRID on JSON fields.
@@ -156,6 +165,10 @@ const (
 	// that recognizes FMINDEX. Creating an FMINDEX while any node still reports a
 	// lower version would break rolling upgrade (old QueryNodes cannot load it).
 	MinScalarIndexVersionForFMINDEX = int32(5)
+	// MinScalarIndexVersionForElementNullable is the minimum scalar index engine
+	// version that supports element-level validity on element_nullable StructArray
+	// scalar sub-fields.
+	MinScalarIndexVersionForElementNullable = int32(6)
 )
 
 // ClampScalarIndexVersion clamps the given scalar index version to MaximumScalarIndexEngineVersion.
@@ -384,6 +397,9 @@ const (
 	SearchTopkRatioKey = "search_topk_ratio"
 	RefineTopkRatioKey = "refine_topk_ratio"
 
+	AutoInFilterKey           = "__auto_in_filter"
+	AutoInFilterSampleRowsKey = "__auto_in_filter_sample_rows"
+
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"
 	MetricTypeKey  = "metric_type"
@@ -428,9 +444,10 @@ const (
 
 // Doc-in-doc-out
 const (
-	EnableAnalyzerKey = `enable_analyzer`
-	AnalyzerParamKey  = `analyzer_params`
-	EnableMatchKey    = `enable_match`
+	EnableAnalyzerKey     = `enable_analyzer`
+	AnalyzerParamKey      = `analyzer_params`
+	MultiAnalyzerParamKey = `multi_analyzer_params`
+	EnableMatchKey        = `enable_match`
 )
 
 //  Collection properties key

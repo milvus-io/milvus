@@ -523,6 +523,53 @@ class DiskannScoreAccuracyMismatch(AssertionError):
     """Strict score-budget deviation tracked by zilliztech/knowhere#1956."""
 
 
+def _assert_diskann_control_match(actual, control, tolerance, metric):
+    """Compare Struct and flattened DISKANN top-k hits under the shared score budget."""
+    assert len(actual) == len(control) == 20
+    exact_mode = tolerance == {"abs": 1e-5, "rel": 1e-6}
+    if exact_mode:
+        assert actual.keys() == control.keys(), (actual, control)
+    else:
+        common = actual.keys() & control.keys()
+        assert len(common) / len(control) >= 0.95, {
+            "metric": metric,
+            "only_in_actual": actual.keys() - control.keys(),
+            "only_in_control": control.keys() - actual.keys(),
+            "actual": actual,
+            "control": control,
+        }
+        # Independent quantized index builds can reorder candidates right at the
+        # top-k boundary; require any non-overlapping key to stay within the
+        # counterpart's cutoff tolerance band.
+        boundary_tol = {"abs": 2 * tolerance["abs"], "rel": 2 * tolerance["rel"]}
+        control_cutoff = min(control.values()) if metric in ("IP", "COSINE") else max(control.values())
+        actual_cutoff = min(actual.values()) if metric in ("IP", "COSINE") else max(actual.values())
+        for coordinate in actual.keys() - control.keys():
+            assert actual[coordinate] == pytest.approx(control_cutoff, **boundary_tol), {
+                "coordinate": coordinate,
+                "metric": metric,
+                "actual_distance": actual[coordinate],
+                "control_cutoff": control_cutoff,
+                "tolerance": boundary_tol,
+            }
+        for coordinate in control.keys() - actual.keys():
+            assert control[coordinate] == pytest.approx(actual_cutoff, **boundary_tol), {
+                "coordinate": coordinate,
+                "metric": metric,
+                "control_distance": control[coordinate],
+                "actual_cutoff": actual_cutoff,
+                "tolerance": boundary_tol,
+            }
+    for coordinate in actual.keys() & control.keys():
+        assert actual[coordinate] == pytest.approx(control[coordinate], **tolerance), {
+            "coordinate": coordinate,
+            "metric": metric,
+            "tolerance": tolerance,
+            "actual": actual[coordinate],
+            "control": control[coordinate],
+        }
+
+
 class TestMilvusClientStructArrayVectorIndexMetric(TypedStructArrayTestBase):
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize(
@@ -651,11 +698,14 @@ class TestMilvusClientStructArrayVectorIndexMetric(TypedStructArrayTestBase):
         query = make_typed_vector(dtype, 900001)
         decoded = decode_vector(query, dtype)
         for phase in range(2):
+            index_info = {}
             for collection, field in ((name, "clips[emb]"), (flat, "emb")):
                 self.reload_collection(client, collection)
                 assert self.wait_for_index_ready(client, collection, index_name=field, timeout=300)
-                assert int(client.describe_index(collection, field)["indexed_rows"]) >= 1000
+                index_info[collection] = client.describe_index(collection, field)
+                assert int(index_info[collection]["indexed_rows"]) >= 1000
             self.assert_typed_rows(client, name, model, dtype)
+            tolerance = vector_score_tolerance(index_info[name], dtype, indexed=True, abs_tol=1e-5, rel_tol=1e-6)
             for filtered in (False, True):
                 struct_hits, _ = self.search(
                     client,
@@ -677,13 +727,14 @@ class TestMilvusClientStructArrayVectorIndexMetric(TypedStructArrayTestBase):
                 )
                 actual = {(h["id"], h["offset"]): h["distance"] for h in struct_hits[0]}
                 control = {(h["id"] // 8, h["id"] % 8): h["distance"] for h in flat_hits[0]}
-                assert len(actual) == len(control) == 20
-                assert actual.keys() == control.keys(), (actual, control)
+                _assert_diskann_control_match(actual, control, tolerance, metric)
                 deviations = []
                 for coordinate, distance in actual.items():
-                    assert distance == pytest.approx(control[coordinate], abs=1e-5, rel=1e-6)
-                    raw = model[coordinate[0]]["clips"][coordinate[1]]["emb"]
+                    element = model[coordinate[0]]["clips"][coordinate[1]]
+                    raw = element["emb"]
                     assert raw is not None
+                    if filtered:
+                        assert element["score"] is None
                     value = decode_vector(raw, dtype)
                     exact = float(np.dot(decoded, value))
                     if metric == "COSINE":

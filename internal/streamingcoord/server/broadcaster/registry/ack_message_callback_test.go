@@ -74,3 +74,10 @@ func TestRetiredRLSMessagesDoNotWaitForCallbacks(t *testing.T) {
 	assert.NoError(t, CallMessageAckCallback(ctx, alter, nil))
 	assert.NoError(t, CallMessageAckCallback(ctx, drop, nil))
 }
+
+func TestNoProductionAckOnceCallbacks(t *testing.T) {
+	resetMessageAckOnceCallbacks()
+	messageAckOnceCallbacksMu.RLock()
+	defer messageAckOnceCallbacksMu.RUnlock()
+	assert.Empty(t, messageAckOnceCallbacks)
+}

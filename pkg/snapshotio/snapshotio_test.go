@@ -17,6 +17,7 @@
 package snapshotio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/iskorotkov/avro/v2/ocf"
 	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -40,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -194,7 +197,7 @@ func TestReadManifestBytes(t *testing.T) {
 				}
 				return &format.NativeManifestFiles{ColumnFiles: []string{"root/segment/data"}}, nil
 			}).Build().UnPatch()
-			files, err := readManifestBytes(ctx, src, "source", "", descriptor)
+			files, err := readManifestBytes(ctx, src, "source", "", descriptor, false)
 			switch mode {
 			case "success":
 				require.NoError(t, err)
@@ -443,6 +446,115 @@ func TestDecodeManifest(t *testing.T) {
 			require.Nil(t, files)
 		})
 	}
+}
+
+func TestDecodeManifestLobTotalBytesAndProperties(t *testing.T) {
+	const manifestSchema = `{
+		"type": "record",
+		"name": "Manifest",
+		"namespace": "milvus_storage",
+		"fields": [
+			{"name": "column_groups", "type": {"type": "array", "items": {
+				"type": "record", "name": "ColumnGroup", "fields": [
+					{"name": "columns", "type": {"type": "array", "items": "string"}},
+					{"name": "files", "type": {"type": "array", "items": {
+						"type": "record", "name": "ColumnGroupFile", "fields": [
+							{"name": "path", "type": "string"},
+							{"name": "start_index", "type": "long", "default": 0},
+							{"name": "end_index", "type": "long", "default": 0},
+							{"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
+						]
+					}}},
+					{"name": "format", "type": "string"}
+				]
+			}}},
+			{"name": "delta_logs", "type": {"type": "array", "items": {
+				"type": "record", "name": "DeltaLog", "fields": [
+					{"name": "path", "type": "string"},
+					{"name": "type", "type": "int"},
+					{"name": "num_entries", "type": "long"}
+				]
+			}}},
+			{"name": "stats", "type": {"type": "map", "values": {
+				"type": "record", "name": "Statistics", "fields": [
+					{"name": "paths", "type": {"type": "array", "items": "string"}},
+					{"name": "metadata", "type": {"type": "map", "values": "string"}, "default": {}}
+				]
+			}}, "default": {}},
+			{"name": "indexes", "type": {"type": "array", "items": {
+				"type": "record", "name": "Index", "fields": [
+					{"name": "column_name", "type": "string"},
+					{"name": "index_name", "type": "string", "default": ""},
+					{"name": "index_type", "type": "string"},
+					{"name": "path", "type": "string"}
+				]
+			}}, "default": []},
+			{"name": "lob_files", "type": {"type": "array", "items": {
+				"type": "record", "name": "LobFileInfo", "fields": [
+					{"name": "path", "type": "string"},
+					{"name": "field_id", "type": "long"},
+					{"name": "total_rows", "type": "long"},
+					{"name": "valid_rows", "type": "long"},
+					{"name": "file_size_bytes", "type": "long"},
+					{"name": "total_bytes", "type": "long", "default": 0},
+					{"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
+				]
+			}}, "default": []}
+		]
+	}`
+
+	var buf bytes.Buffer
+	enc, err := ocf.NewEncoder(manifestSchema, &buf)
+	require.NoError(t, err)
+	require.NoError(t, enc.Encode(map[string]any{
+		"column_groups": []any{},
+		"delta_logs":    []any{},
+		"stats":         map[string]any{},
+		"indexes":       []any{},
+		"lob_files": []any{
+			map[string]any{
+				"path":            "101/_data/a.vortex",
+				"field_id":        int64(101),
+				"total_rows":      int64(10),
+				"valid_rows":      int64(7),
+				"file_size_bytes": int64(4096),
+				"total_bytes":     int64(131072),
+				"properties":      map[string]string{"codec": "zstd", "k": "v"},
+			},
+			map[string]any{
+				"path":            "101/_data/b.vortex",
+				"field_id":        int64(101),
+				"total_rows":      int64(2),
+				"valid_rows":      int64(2),
+				"file_size_bytes": int64(1024),
+				"total_bytes":     int64(65536),
+				"properties":      map[string]string{},
+			},
+		},
+	}))
+	require.NoError(t, enc.Close())
+
+	files, err := DecodeManifest(buf.Bytes(), "root/partition/segment")
+	require.NoError(t, err)
+	require.Equal(t, []format.LobFileInfo{
+		{
+			Path:          "root/partition/lobs/101/_data/a.vortex",
+			FieldID:       101,
+			TotalRows:     10,
+			ValidRows:     7,
+			FileSizeBytes: 4096,
+			TotalBytes:    131072,
+			Properties:    map[string]string{"codec": "zstd", "k": "v"},
+		},
+		{
+			Path:          "root/partition/lobs/101/_data/b.vortex",
+			FieldID:       101,
+			TotalRows:     2,
+			ValidRows:     2,
+			FileSizeBytes: 1024,
+			TotalBytes:    65536,
+		},
+	}, files.LobFiles)
 }
 
 func TestSnapshotTargetObjectURI(t *testing.T) {
@@ -784,7 +896,7 @@ func TestSnapshotExportFiles_BucketOverlap(t *testing.T) {
 			}
 			srcIO := &objectStoreIO{bucket: "source", root: sourceRoot}
 			dstIO := &objectStoreIO{bucket: targetBucket}
-			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil)
+			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil, nil)
 			if mode != "disjoint" && mode != "cross bucket" {
 				require.ErrorContains(t, err, "overlaps source snapshot object")
 				require.Nil(t, items)
@@ -835,7 +947,7 @@ func TestSnapshotExportFiles_InvalidInputs(t *testing.T) {
 				snapshot.Segments = []*datapb.SegmentDescription{{SegmentId: 1}}
 				snapshot.ManifestPaths = []string{"s3://other/1.avro"}
 			}
-			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil)
+			items, _, _, err := planSnapshotExportFiles(context.Background(), srcIO, dstIO, snapshot, target, nil, nil, nil)
 			require.Error(t, err)
 			require.Nil(t, items, "invalid preparation must never return a usable copy list")
 		})
@@ -862,6 +974,7 @@ func TestSnapshotExportManifest_V6PathsAndIndexMarker(t *testing.T) {
 			if strings.HasPrefix(mode, "V3") {
 				segment.StorageVersion = storageV3
 				segment.Binlogs[0].Binlogs[0].LogPath = "legacy/insert/placeholder"
+				segment.TextIndexFiles[1].Files = []string{"source/text", "manifest-owned/text", "relative.v3"}
 				switch mode {
 				case "V3 empty":
 					segment.ManifestHasIndex = proto.Bool(false)
@@ -899,11 +1012,33 @@ func TestSnapshotExportManifest_V6PathsAndIndexMarker(t *testing.T) {
 			} else {
 				require.Empty(t, exported.Binlogs)
 				require.Equal(t, mode != "V3 empty", exported.GetManifestHasIndex())
-				require.Equal(t, []string{"source/text"}, exported.TextIndexFiles[1].Files)
+				require.Equal(t, []string{"target/files/text", "manifest-owned/text", "relative.v3"}, exported.TextIndexFiles[1].Files)
 				require.Equal(t, []string{"source/json"}, exported.JsonKeyIndexFiles[2].Files)
 			}
 		})
 	}
+	t.Run("V3 empty sourceRoot and invalid text path", func(t *testing.T) {
+		seg := &datapb.SegmentDescription{
+			SegmentId:      2,
+			StorageVersion: storageV3,
+			TextIndexFiles: map[int64]*datapb.TextIndexStats{
+				1: {Files: []string{"insert_log/100/1/2/_stats/text_index.1/0", "manifest-owned/text", ""}},
+			},
+		}
+		data, err := marshalSnapshotExportManifest(seg, "", "target")
+		require.NoError(t, err)
+		exported, err := format.ParseSegmentManifest(data, format.SnapshotFormatVersion)
+		require.NoError(t, err)
+		require.Equal(t, []string{
+			"target/files/insert_log/100/1/2/_stats/text_index.1/0",
+			"manifest-owned/text",
+			"",
+		}, exported.GetTextIndexFiles()[1].GetFiles())
+
+		seg.TextIndexFiles[1].Files = []string{"source/../outside"}
+		_, err = marshalSnapshotExportManifest(seg, "source", "target")
+		require.Error(t, err)
+	})
 }
 
 func TestSnapshotExportSegment_RequiresOneSegment(t *testing.T) {
@@ -1202,4 +1337,165 @@ func TestRangeAPIBoundaryValidation(t *testing.T) {
 		})
 		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
+}
+
+func TestPrepareSnapshotExportMetadataClearsIndexFilesFromManifestForPortableV6(t *testing.T) {
+	ctx := t.Context()
+	objects := make(map[string][]byte)
+	store := newMemoryObjectStore(objects)
+	targetIO := &objectStoreIO{reader: store, store: store, bucket: "dst"}
+	baseSnapshot := &snapshotData{
+		SnapshotInfo:           &datapb.SnapshotInfo{Id: 7, CollectionId: 10, Name: "summary_export"},
+		Collection:             &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "c"}},
+		BuildIDs:               []int64{501},
+		IndexFilesFromManifest: true,
+	}
+
+	avroURI := "avro/snapshots/10/metadata/7.json"
+	avroPlan := &snapshotExportPlan{
+		TargetRoot:    "avro",
+		MetadataURI:   avroURI,
+		ManifestPaths: []string{"avro/snapshots/10/manifests/100.avro"},
+		StorageManifests: []*datapb.StorageV2SegmentManifest{
+			{
+				SegmentId: 100,
+				Manifest:  "avro/files/10/1/100/_metadata/manifest-1",
+			},
+		},
+	}
+	require.NoError(t, prepareSnapshotExportMetadata(ctx, targetIO, baseSnapshot, avroPlan))
+	avroBytes, err := targetIO.Read(ctx, format.GetSnapshotStagingMetadataPath(avroPlan.TargetRoot))
+	require.NoError(t, err)
+	avroMeta, err := format.ParseSnapshotMetadata(avroBytes)
+	require.NoError(t, err)
+	require.False(t, avroMeta.GetIndexFilesFromManifest(), "portable V6 export materializes explicit IndexFiles and clears IndexFilesFromManifest")
+}
+
+func TestListSnapshotExportFiles_DuplicateInlineIndex(t *testing.T) {
+	const base = "root/insert_log/100/1/10"
+	segment := &datapb.SegmentDescription{
+		SegmentId: 10, PartitionId: 1, StorageVersion: storageV3, ManifestHasIndex: proto.Bool(true),
+		ManifestPath: storagev2.MarshalManifestPath(base, 1),
+	}
+	snapshot := &snapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 100},
+		Segments:     []*datapb.SegmentDescription{segment},
+		Indexes:      []*indexpb.IndexInfo{{IndexID: 7, FieldID: 101, IndexName: "vec"}},
+		StorageManifests: []*datapb.StorageV2SegmentManifest{{
+			SegmentId: 10, Manifest: segment.ManifestPath, SegmentMeta: &datapb.SnapshotSegmentMeta{ManifestHasIndex: true},
+		}},
+	}
+	entry := storagev2.ManifestIndexInfo{
+		IndexID: 7, FieldID: 101, IndexName: "vec", IndexType: "FLAT", BuildID: 70, IndexVersion: 1,
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		Path:                  base + "/_index/70/1", IndexFileKeys: []string{"idx"},
+	}
+	read := func(context.Context, string) (*format.NativeManifestFiles, error) {
+		return &format.NativeManifestFiles{
+			ManifestFile: storagev2.ManifestObjectPath(base, 1), Indexes: []storagev2.ManifestIndexInfo{entry, entry},
+		}, nil
+	}
+	_, _, _, err := listSnapshotExportFiles(t.Context(), snapshot, "root", "export", "src", nil, read, nil)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorContains(t, err, "invalid index identity")
+	require.Empty(t, segment.IndexFiles, "a rejected inventory must not publish partial index files")
+}
+
+func TestCopySegmentRange_LegacyReadManifestStillReadsInlineStats(t *testing.T) {
+	ctx := t.Context()
+	srcObjects := make(map[string][]byte)
+	dstObjects := make(map[string][]byte)
+
+	metaPath := "root/snapshots/100/metadata/7.json"
+	segBase := "root/insert_log/100/1/10"
+	manifestFile := segBase + "/_metadata/manifest-1"
+	dataFile := segBase + "/data.parquet"
+	textFile := "root/text_log/100/1/10/101/idx"
+	srcObjects[manifestFile] = []byte("manifest-bytes")
+	srcObjects[dataFile] = []byte("parquet-bytes")
+	srcObjects[textFile] = []byte("text-index-bytes")
+
+	descriptor := storagev2.MarshalManifestPath(segBase, 1)
+	metaBytes, err := format.MarshalSnapshotMetadata(&datapb.SnapshotMetadata{
+		FormatVersion: format.SnapshotFormatVersion,
+		SnapshotInfo:  &datapb.SnapshotInfo{Id: 7, CollectionId: 100, Name: "inline_stats", S3Location: metaPath},
+		Collection:    &datapb.CollectionDescription{VirtualChannelNames: []string{"ch0"}},
+		SegmentIds:    []int64{10},
+		BuildIds:      []int64{501},
+		Layout:        datapb.SnapshotLayout_SnapshotLayoutReferenced,
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{
+			{
+				SegmentId: 10,
+				Manifest:  descriptor,
+				SegmentMeta: &datapb.SnapshotSegmentMeta{
+					PartitionId:       1,
+					SegmentLevel:      datapb.SegmentLevel_L1,
+					ChannelIndex:      proto.Int32(0),
+					NumOfRows:         10,
+					TextIndexBuildIds: map[int64]int64{101: 501},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	srcObjects[metaPath] = metaBytes
+
+	statsReaderCalled := false
+	defer mockey.Mock(readManifestBytes).To(func(_ context.Context, _ *objectStoreIO, _, _, _ string, includeStats bool) (*format.NativeManifestFiles, error) {
+		require.True(t, includeStats, "CopySegmentRange default stats reader must decode with includeStats=true")
+		statsReaderCalled = true
+		return &format.NativeManifestFiles{
+			ManifestFile: manifestFile,
+			ColumnFiles:  []string{dataFile},
+			TextIndexStats: map[int64]*datapb.TextIndexStats{
+				101: {FieldID: 101, BuildID: 501, Files: []string{textFile}},
+			},
+		}, nil
+	}).Build().UnPatch()
+
+	dstStore := newMemoryObjectStore(dstObjects)
+	var copiedKeys []string
+	dstStore.copy = func(_ context.Context, req objectstore.CopyRequest) (int64, error) {
+		b, ok := srcObjects[req.Source.Key]
+		if !ok {
+			return 0, merr.WrapErrIoKeyNotFound(req.Source.Key)
+		}
+		dstObjects[req.Destination.Key] = append([]byte(nil), b...)
+		copiedKeys = append(copiedKeys, req.Source.Key)
+		return int64(len(b)), nil
+	}
+
+	legacyReaderCalled := false
+	res, err := CopySegmentRange(ctx, RangeCopyRequest{
+		Source:             newMemoryObjectStore(srcObjects),
+		Target:             dstStore,
+		SourceBucket:       "src-bucket",
+		SourceRoot:         "root",
+		SourceMetadataPath: metaPath,
+		TargetBucket:       "dst-bucket",
+		TargetRoot:         "s3://dst-bucket/dst",
+		SegmentStart:       0,
+		SegmentEnd:         1,
+		Permits:            make(chan struct{}, 1),
+		// Legacy caller sets only ReadManifest (without stats) and omits ReadManifestWithStats.
+		ReadManifest: func(context.Context, string) (*format.NativeManifestFiles, error) {
+			legacyReaderCalled = true
+			return &format.NativeManifestFiles{
+				ManifestFile: manifestFile,
+				ColumnFiles:  []string{dataFile},
+			}, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Greater(t, res.CopiedFiles, int64(0))
+	require.True(t, statsReaderCalled, "inline V3 segment with text stats must use default stats-capable manifest reader")
+	require.False(t, legacyReaderCalled, "legacy stats-free ReadManifest must not be reused as ReadManifestWithStats")
+	manifestDir, _ := format.GetSnapshotPaths("dst", 100, 7)
+	exportedBytes, ok := dstObjects[format.GetSegmentManifestPath(manifestDir, 10)]
+	require.True(t, ok, "inline V3 segment must materialize portable V6 .avro manifest")
+	exported, err := format.ParseSegmentManifest(exportedBytes, format.SnapshotFormatVersion)
+	require.NoError(t, err)
+	require.Equal(t, []string{"dst/files/text_log/100/1/10/101/idx"}, exported.GetTextIndexFiles()[101].GetFiles())
+	require.Equal(t, int64(501), exported.GetTextIndexFiles()[101].GetBuildID())
+	_ = copiedKeys
 }

@@ -1,7 +1,17 @@
 // Licensed to the LF AI & Data foundation under one or more contributor
 // license agreements. See the NOTICE file distributed with this work for
-// additional information regarding copyright ownership.
-// The ASF licenses this file to you under the Apache License, Version 2.0.
+// additional information regarding copyright ownership. The ASF licenses this
+// file to you under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations
+// under the License.
 
 package importv3
 
@@ -9,180 +19,68 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 )
 
-// bucketTestPolicy never cuts on its own and never splits a sort input: these
-// tests drive the spill and the cut explicitly.
-func bucketTestPolicy() *fragmentPolicy {
-	return &fragmentPolicy{target: 1 << 40, sortInput: 1 << 40, overhead: 600}
-}
-
-// newBucketTestFixture builds a bucket table over one (vchannel, partition)
-// bucket plus the spill area its drained tails go to.
-func newBucketTestFixture(t *testing.T) (*bucketTable, *SpillManager, bucketKey) {
-	t.Helper()
-	spill, err := NewSpillManager(t.TempDir(), spillTestSchema(), 1)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = spill.Close() })
-	key := bucketKey{vchannelOrdinal: 0, partitionOrdinal: 0}
-	return newBucketTable(bucketTestPolicy(), 1), spill, key
-}
-
-// routePieces routes count in-memory pieces of rows rows each into key's bucket
-// through the table, so the bucket and the table both account them, and returns
-// the accounted bytes charged.
-func routePieces(t *testing.T, table *bucketTable, key bucketKey, pkStart int64, count, rows int) int64 {
-	t.Helper()
-	var accounted int64
-	for i := 0; i < count; i++ {
-		data, logical := spillTestBatch(pkStart+int64(i*rows), rows)
-		mem := logical + table.policy.overhead
-		require.Nil(t, table.add(key, data, mem, logical), "the fixture policy must not cut on its own")
-		accounted += mem
+func TestBucketIndexRowLimits(t *testing.T) {
+	index := func(target, maxRows int64, widths ...int64) []fragmentSize {
+		var b bucket
+		for _, width := range widths {
+			b.indexRow(width, target, maxRows)
+		}
+		return b.fragments
 	}
-	return accounted
+	t.Run("no row limit cuts on bytes alone", func(t *testing.T) {
+		require.Equal(t, []fragmentSize{{rows: 4, bytes: 40}, {rows: 1, bytes: 10}},
+			index(40, 0, 10, 10, 10, 10, 10))
+	})
+	t.Run("narrow rows are cut on the row limit", func(t *testing.T) {
+		require.Equal(t, []fragmentSize{{rows: 2, bytes: 20}, {rows: 2, bytes: 20}, {rows: 1, bytes: 10}},
+			index(1<<30, 2, 10, 10, 10, 10, 10))
+	})
+	t.Run("the limit reached first cuts", func(t *testing.T) {
+		// Wide rows reach the byte target before the row limit, narrow rows
+		// reach the row limit first.
+		require.Equal(t, []fragmentSize{{rows: 2, bytes: 80}, {rows: 3, bytes: 42}, {rows: 2, bytes: 2}},
+			index(100, 3, 40, 40, 40, 1, 1, 1, 1))
+	})
+	t.Run("a row above the byte target is a fragment of its own", func(t *testing.T) {
+		require.Equal(t, []fragmentSize{{rows: 1, bytes: 500}, {rows: 2, bytes: 2}},
+			index(100, 2, 500, 1, 1))
+	})
 }
 
-// requireZeroedPieceTail pins the bucket's piece invariant: every slot of the
-// backing array past len is the zero piece. A drained slot that keeps its
-// *storage.InsertData stays reachable for the GC, which scans the whole
-// allocation and not the slice length, so the accounted bytes a spill reports
-// as freed would never actually leave the heap.
-func requireZeroedPieceTail(t *testing.T, b *bucket) {
-	t.Helper()
-	backing := b.pieces[:cap(b.pieces)]
-	for i := len(b.pieces); i < len(backing); i++ {
-		require.Nil(t, backing[i].mem, "slot %d past len %d still references a drained InsertData", i, len(b.pieces))
-		require.Nil(t, backing[i].disk, "slot %d past len %d still references a spilled range", i, len(b.pieces))
+// A reshard run of a row capped collection writes fragments of at most
+// fragment_max_rows rows, also when the byte target is far away.
+func TestReshardCutsFragmentsOnRowLimit(t *testing.T) {
+	run := func(t *testing.T, maxRows int64) []int64 {
+		initReshardPipelineParams(t)
+		fix := newReshardPipelineFixture()
+		plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 64<<20)
+		plan.FragmentMaxRows = maxRows
+		req := fix.request(plan, 1)
+		req.ReadBasisBytes = 64 << 20
+		recorder := &reshardCallRecorder{}
+		mockReshardBoundaries(t, map[int64]reshardReaderBuilder{
+			1: staticReshardReader(&scriptReader{
+				batches: []*storage.InsertData{fix.batch(1, 2, 3, 4, 5, 6, 7), fix.batch(8, 9, 10)},
+				size:    100,
+			}),
+		}, recorder)
+		require.NoError(t, executeReshardPlan(t.Context(), nil, req, plan, nil, nil, NewMetrics(1), nil, 0))
+		require.Len(t, recorder.published, 1)
+		rows := make([]int64, 0)
+		for _, f := range recorder.published[0].GetFragments() {
+			rows = append(rows, f.GetRows())
+		}
+		return rows
 	}
-}
-
-// TestBucketSpillDropsDrainedPieceReferences pins that a spill really releases
-// the tail it drained: the bucket collapses into one unsplittable on-disk piece,
-// the freed bytes it reports are the bytes it held, the segment totals survive
-// (the flushed fragment covers everything the bucket ever received) and no slot
-// of the backing array past the new len still references a drained InsertData.
-// Without that last part the accounting reads zero while the heap keeps every
-// routed chunk alive, and the free-memory checkpoint has nothing left to spill.
-func TestBucketSpillDropsDrainedPieceReferences(t *testing.T) {
-	table, spill, key := newBucketTestFixture(t)
-	accounted := routePieces(t, table, key, 0, 3, 4)
-	b := table.buckets[key]
-	require.Len(t, b.pieces, 3)
-	require.Equal(t, accounted, b.bytes)
-	require.Equal(t, accounted, table.memBytes())
-	logicalBytes, rows := b.logicalBytes, b.rows
-	require.Positive(t, logicalBytes)
-
-	freed, err := table.spillBucket(spill, b)
-	require.NoError(t, err)
-
-	require.Equal(t, accounted, freed, "a spill frees exactly the accounted bytes the tail held")
-	require.Len(t, b.pieces, 1, "the drained tail collapses into one on-disk piece")
-	require.NotNil(t, b.pieces[0].disk)
-	require.Nil(t, b.pieces[0].mem)
-	require.Zero(t, b.bytes)
-	require.Zero(t, table.memBytes())
-	require.Equal(t, logicalBytes, b.logicalBytes, "a spill keeps the segment totals")
-	require.Equal(t, rows, b.rows)
-	require.Equal(t, logicalBytes, b.pieces[0].logical)
-	require.Equal(t, rows, b.pieces[0].rows)
-	require.Greater(t, cap(b.pieces), len(b.pieces),
-		"the drained slots must still sit inside the backing array for the assertions below to bite")
-	requireZeroedPieceTail(t, b)
-
-	// The drained rows still come back through the range the piece carries.
-	_, gotRows, pks := readRange(t, spill, *b.pieces[0].disk)
-	require.Equal(t, int(rows), gotRows)
-	for i, pk := range pks {
-		require.Equal(t, int64(i), pk)
-	}
-}
-
-// TestBucketRespillKeepsLeadingDiskPieceAndDropsTail pins the second spill of
-// one bucket, the path where a stale reference really hides: the pieces routed
-// after the first spill land in the very slots it drained, so the tail the
-// second spill drops is only partly overwritten by the append that installs the
-// new on-disk piece. The leading disk piece must survive untouched and readable
-// while every slot past the new len goes back to zero.
-func TestBucketRespillKeepsLeadingDiskPieceAndDropsTail(t *testing.T) {
-	table, spill, key := newBucketTestFixture(t)
-	first := routePieces(t, table, key, 0, 3, 4)
-	b := table.buckets[key]
-	freed, err := table.spillBucket(spill, b)
-	require.NoError(t, err)
-	require.Equal(t, first, freed)
-	lead := *b.pieces[0].disk
-
-	// Route three more pieces into the already spilled bucket.
-	second := routePieces(t, table, key, 100, 3, 4)
-	require.Len(t, b.pieces, 4)
-	require.Equal(t, second, b.bytes)
-	require.Equal(t, lead, *b.pieces[0].disk, "routing must leave the leading on-disk piece alone")
-	require.Equal(t, cap(b.pieces), len(b.pieces),
-		"the new pieces must reuse the slots the first spill drained, not a fresh array")
-	logicalBytes, rows := b.logicalBytes, b.rows
-
-	freed, err = table.spillBucket(spill, b)
-	require.NoError(t, err)
-
-	require.Equal(t, second, freed, "the second spill frees only the bytes routed after the first")
-	require.Len(t, b.pieces, 2, "the leading disk piece is kept and the new tail collapses into one more")
-	require.Equal(t, lead, *b.pieces[0].disk, "the first spill's range must survive the second")
-	require.NotNil(t, b.pieces[1].disk)
-	require.Nil(t, b.pieces[1].mem)
-	require.Zero(t, b.bytes)
-	require.Zero(t, table.memBytes())
-	require.Equal(t, logicalBytes, b.logicalBytes, "a spill keeps the segment totals")
-	require.Equal(t, rows, b.rows)
-	require.Greater(t, cap(b.pieces), len(b.pieces),
-		"the drained slots must still sit inside the backing array for the assertions below to bite")
-	requireZeroedPieceTail(t, b)
-
-	// Both ranges read back: the leading one was not clobbered by the drop of
-	// the tail that followed it.
-	_, rows1, pks1 := readRange(t, spill, lead)
-	require.Equal(t, 12, rows1)
-	for i, pk := range pks1 {
-		require.Equal(t, int64(i), pk)
-	}
-	_, rows2, pks2 := readRange(t, spill, *b.pieces[1].disk)
-	require.Equal(t, 12, rows2)
-	for i, pk := range pks2 {
-		require.Equal(t, int64(100+i), pk)
-	}
-}
-
-// TestBucketCutAfterSpillDrainsBucketAndBalancesTable pins that a cut of an
-// already spilled bucket still behaves: the on-disk piece leaves for the
-// detached write as one input carrying its range and no accounted bytes, the
-// bucket drops its pieces entirely (so the backing array it shared goes out of
-// scope), and the table's accounting stays balanced across route -> spill -> cut.
-func TestBucketCutAfterSpillDrainsBucketAndBalancesTable(t *testing.T) {
-	table, spill, key := newBucketTestFixture(t)
-	accounted := routePieces(t, table, key, 0, 3, 4)
-	b := table.buckets[key]
-	logicalBytes, rows := b.logicalBytes, b.rows
-
-	freed, err := table.spillBucket(spill, b)
-	require.NoError(t, err)
-	require.Equal(t, accounted, freed)
-	spilled := *b.pieces[0].disk
-
-	inputs := table.cut(b)
-
-	require.Nil(t, b.pieces)
-	require.Zero(t, b.bytes)
-	require.Zero(t, b.logicalBytes)
-	require.Zero(t, b.rows)
-	require.Zero(t, table.memBytes(),
-		"routing charged the table, the spill freed it and the cut must not double-count")
-	require.Len(t, inputs, 1)
-	require.Len(t, inputs[0].pieces, 1)
-	require.Equal(t, spilled, *inputs[0].pieces[0].disk)
-	require.Equal(t, logicalBytes, inputs[0].logicalBytes)
-	require.Equal(t, rows, inputs[0].rows)
-	require.Zero(t, inputs[0].accounted, "a spilled piece contributes no accounted bytes to the write")
-	require.Equal(t, []SpillRange{spilled}, inputs[0].ranges())
-	requireZeroedPieceTail(t, b)
+	t.Run("row limit", func(t *testing.T) {
+		require.Equal(t, []int64{3, 3, 3, 1}, run(t, 3))
+	})
+	t.Run("no row limit", func(t *testing.T) {
+		require.Equal(t, []int64{10}, run(t, 0))
+	})
 }

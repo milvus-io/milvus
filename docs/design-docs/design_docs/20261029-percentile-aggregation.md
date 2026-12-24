@@ -180,7 +180,12 @@ minimum, and maximum. Group existence is preserved even when the target
 field has no valid samples.
 
 SN and Worker QNs concatenate local summaries, preserving their segment
-identity and bucket order. Proxy associates each reply with its shard plan.
+identity and bucket order. Proxy attaches a percentile merge rule to each shared summary and to each
+rescan aggregate using the positions of that scan. The percentile operator
+reads borrowed ARRAY cells and owns summary
+encoding and candidate-record packing. Proxy retains opaque batch states
+while selecting output groups, then invokes the percentile batch finalizer.
+Proxy associates each reply with its shard plan.
 The bounds use the original segment summaries without recompression.
 All requested percentiles of the same input field share a summary. Other
 aggregate states can accompany the first round and are not counted again
@@ -190,20 +195,22 @@ during the second scan.
 
 For each bucket, let `prev` be the preceding nonempty bucket's maximum in the
 same segment, or negative infinity for the first bucket. Every sample in the
-bucket lies between `prev` and `b`, inclusive. From the summaries, define:
+bucket lies between `prev` and `b`, inclusive. The maximum `b` is itself a
+sample, so at most `s - 1` samples of the bucket are at or below a `v < b`.
+From the summaries, define:
 
 ```text
 L(v) = sum(s for buckets with b <= v)
-U(v) = sum(s for buckets with prev <= v)
+U(v) = L(v) + sum(s - 1 for buckets with prev <= v < b)
 ```
 
 Thus `L(v) <= count(x <= v) <= U(v)`. If `C` is the sorted set of distinct
 bucket maxima, `L` and `U` are constant between consecutive members of `C`.
-Define:
+At most one bucket per segment has `prev <= v < b`. Define:
 
 ```text
-Delta = sum(ceil(n_i / B))
-U(v) - L(v) <= Delta <= N / B + M
+Delta = sum(ceil(n_i / B) - 1)
+U(v) - L(v) <= Delta < N / B
 ```
 
 An exact discrete percentile requires rank `k = max(1, ceil(p * N))`.
@@ -219,24 +226,30 @@ omega = smallest v in C with L(v) >= k_high
 Then `alpha <= x[k_low] <= x[k_high] <= omega`. Handle `N = 0` and the
 minimum/maximum shortcuts before requesting a second round.
 
+The same rules bound the value at each required rank separately. When the two
+bounds of every required rank meet, the summaries already determine the exact
+result and no second round is needed. This is always the case when no segment
+has more than `B` valid samples in the group, because `U = L`.
+
 ### Approximate result
 
 For `approx_percentile`, locate `alpha` using the discrete target rank
 `k = max(1, ceil(p * N))`. Return `alpha`, or the global minimum if `alpha`
 is negative infinity. The result is an observed value, with no interpolation.
 
-For finite `alpha`, `alpha <= x[k]`, and there exists a rank
-`r` in `[max(1, k - Delta), k]` for which `alpha = x[r]`. Equivalently, the distance
+The returned value is at most `x[k]`, and there exists a rank
+`r` in `[max(1, k - Delta), k]` for which it equals `x[r]`. Equivalently, the distance
 from `k` to the duplicate-value rank interval of the returned value is at
 most `Delta`. The normalized bound is:
 
 ```text
-rank_error / N <= Delta / N <= 1 / B + M / N
+rank_error / N <= Delta / N < 1 / B
 ```
 
-The same worst-case bound applies to every selected target rank `k`; actual
-errors can differ. This is a deterministic discrete-rank guarantee. The
-estimate can undershoot or equal the discrete value at `k`.
+The same worst-case bound applies to every selected target rank `k` and does
+not depend on the number of segments; actual errors can differ. This is a
+deterministic discrete-rank guarantee. The estimate can undershoot or equal
+the discrete value at `k`.
 
 Approximate-only requests finish after the first round. If a request also
 contains exact percentiles, keep its approximate results and return the whole
@@ -293,17 +306,17 @@ Continuous P50 has `h = 8.5`, so it needs ranks
 
 | Boundary `v` | `L(v)` | `U(v)` |
 |---|---:|---:|
-| 20 | 2 | 6 |
-| 25 | 6 | 10 |
-| 45 | 8 | 12 |
-| 60 | 10 | 14 |
+| 20 | 2 | 4 |
+| 25 | 6 | 8 |
+| 45 | 8 | 10 |
+| 60 | 10 | 12 |
 
 The first boundary where `U` reaches rank 8 is 25; the first where `L`
 reaches rank 9 is 60. Hence `alpha = 25`, `omega = 60`, and
-`Delta = ceil(8/4) + ceil(8/4) = 4`.
+`Delta = (ceil(8/4) - 1) + (ceil(8/4) - 1) = 2`.
 
 The approximate branch returns 25. In the original data, 25 occupies ranks
-4 through 6, so its distance from target rank 8 is 2, within the bound of 4.
+4 through 6, so its distance from target rank 8 is 2, which is the bound.
 For the exact branch, Proxy sends `[25, 60]` back to those two executors
 with the original `ShardPlan`. Their replies give the following counts and values:
 

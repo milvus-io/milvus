@@ -510,9 +510,9 @@ func TestQueryOnViewStreamPreservesComputedResults(t *testing.T) {
 		t.Cleanup(cleanup)
 		remote, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, request)
 		require.NoError(t, err)
-		shard, err := queryreducestream.NewShardReduceStream(request.LegacyReq, nil, []queryreducestream.ReduceStream{remote}, 1)
+		shard, err := queryreducestream.NewShardReduceStream(t.Context(), request.LegacyReq, nil, []queryreducestream.ReduceStream{remote}, 1)
 		require.NoError(t, err)
-		stream, err := queryreducestream.NewReduceStream(request.LegacyReq, nil, []queryreducestream.ReduceStream{shard}, 1)
+		stream, err := queryreducestream.NewReduceStream(t.Context(), request.LegacyReq, nil, []queryreducestream.ReduceStream{shard}, 1)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, stream.Close()) })
 		var gotIDs []int64
@@ -672,10 +672,13 @@ func TestQueryOnViewStreamAcceptsGroupByQuery(t *testing.T) {
 func TestQueryOnViewStreamAcceptsGlobalAggregation(t *testing.T) {
 	for _, op := range []string{"count", "sum", "avg", "min", "max"} {
 		t.Run(op, func(t *testing.T) {
-			aggregates, err := agg.NewAggregate(op, 101, op+"(value)", schemapb.DataType_Int64)
+			operator, err := agg.NewAggregate(op, 101, op+"(value)", schemapb.DataType_Int64)
+			require.NoError(t, err)
+			aggregates := []agg.LogicalAggregate{operator}
+			compiled, err := agg.CompileAggregationPlan(aggregates)
 			require.NoError(t, err)
 			result := &internalpb.RetrieveResults{Status: merr.Success(), AllRetrieveCount: 7}
-			for range aggregates {
+			for range compiled.Physical {
 				result.FieldsData = append(result.FieldsData, &schemapb.FieldData{
 					Type: schemapb.DataType_Int64,
 					Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
@@ -688,7 +691,7 @@ func TestQueryOnViewStreamAcceptsGlobalAggregation(t *testing.T) {
 			client, cleanup := startSearchStreamTestServer(t, server)
 			defer cleanup()
 			stream, err := reduce.NewQueryGRPCReduceStream(t.Context(), client, &viewpb.QueryOnViewRequest{
-				LegacyReq: &internalpb.RetrieveRequest{CollectionID: 10, Limit: typeutil.Unlimited, Aggregates: agg.AggregatesToPB(aggregates)},
+				LegacyReq: &internalpb.RetrieveRequest{CollectionID: 10, Limit: typeutil.Unlimited, Aggregates: compiled.Physical},
 				ShardId:   &viewpb.ShardID{ReplicaId: 1, Vchannel: "by-dev-rootcoord-dml_0_100v0"},
 				Version: &viewpb.QueryViewVersion{
 					DataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 2}, QueryVersion: 3,

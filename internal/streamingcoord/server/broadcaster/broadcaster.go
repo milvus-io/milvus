@@ -5,6 +5,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
@@ -21,7 +22,15 @@ func IsBroadcastTaskNotCreated(err error) bool {
 	return errors.Is(err, ErrBroadcastTaskNotCreated)
 }
 
+// DataViewSource supplies local refs for business ACKs and exact recovery.
+type DataViewSource struct {
+	qviews.DataViewRefProvider
+	Refresh func(context.Context, int64) (qviews.DataViewRef, error)
+}
+
 type Broadcaster interface {
+	AttachDataViews(context.Context, DataViewSource) error
+
 	// WithResourceKeys sets the resource keys of the broadcast operation.
 	// It will acquire locks of the resource keys and return the broadcast api.
 	// Once the broadcast api is returned, the Close() method of the broadcast api should be called to release the resource safely.
@@ -42,6 +51,14 @@ type Broadcaster interface {
 
 	// Ack acknowledges the message at the specified vchannel.
 	Ack(ctx context.Context, msg message.ImmutableMessage) error
+
+	// HasPendingBroadcast reports whether a collection has an unfinished broadcast
+	// of any requested type. Omitting the types matches all collection broadcasts.
+	HasPendingBroadcast(collectionID int64, msgTypes ...message.MessageType) bool
+
+	// PendingCommitImportAckTimeTick returns the earliest durable business-channel
+	// ACK among unfinished commits of this job, or zero if none exists.
+	PendingCommitImportAckTimeTick(collectionID, jobID int64, vchannel string) uint64
 
 	// GetPendingSchemaFileResources returns collection ID -> file resource IDs
 	// for all pending schema broadcast tasks that haven't completed their ack

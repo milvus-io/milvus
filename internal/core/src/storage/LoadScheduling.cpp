@@ -38,7 +38,7 @@
 #include "folly/portability/Asm.h"
 #include "folly/synchronization/ThrottledLifoSem.h"
 #include "storage/ThreadPools.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/LocalFileIOPool.h"
 
 namespace milvus::storage {
@@ -613,7 +613,7 @@ SetLoadSchedulingWeights(int urgent, int high, int low) {
                                     static_cast<size_t>(low)}
             : std::array<size_t, 3>{32, 8, 1};
     auto& state = GetSchedulingState();
-    auto& admission = LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     {
         std::lock_guard weights_lock(state.update_mutex);
         {
@@ -668,26 +668,31 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
 folly::Executor::KeepAlive<>
 ResolveLoadExecutor(folly::Executor::KeepAlive<> executor,
                     const OpContext* ctx,
-                    milvus::proto::common::LoadPriority load_priority) {
+                    milvus::proto::common::LoadPriority configured_priority) {
     const auto priority =
-        ctx && ctx->runtime_load_priority == kUrgentRuntimeLoadPriority
-            ? LoadSchedulingPriority::Urgent
-            : ResolveLoadSchedulingPriority(executor.get(), load_priority);
+        ResolveLoadSchedulingPriority(executor.get(), configured_priority, ctx);
     return ResolveLoadExecutor(
         std::move(executor), priority, ctx ? ctx->sequence_id : 0);
 }
 
 LoadSchedulingPriority
-ResolveLoadSchedulingPriority(
-    const folly::Executor* executor,
-    milvus::proto::common::LoadPriority fallback) noexcept {
+ResolveLoadSchedulingPriority(const folly::Executor* executor,
+                              milvus::proto::common::LoadPriority fallback,
+                              const OpContext* ctx) noexcept {
+    return ResolveLoadSchedulingPriority(
+        executor,
+        cachinglayer::LoadAdmissionController::ResolvePriority(
+            ctx, ToLoadSchedulingPriority(fallback)));
+}
+
+LoadSchedulingPriority
+ResolveLoadSchedulingPriority(const folly::Executor* executor,
+                              LoadSchedulingPriority fallback) noexcept {
     const auto* bound = dynamic_cast<const LoadExecutor*>(executor);
     if (bound && bound->Priority() == LoadSchedulingPriority::Urgent) {
         return LoadSchedulingPriority::Urgent;
     }
-    return fallback == milvus::proto::common::LoadPriority::LOW
-               ? LoadSchedulingPriority::Low
-               : LoadSchedulingPriority::High;
+    return fallback;
 }
 
 uint64_t

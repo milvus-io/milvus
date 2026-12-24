@@ -48,6 +48,23 @@ class ExprBatchSizeGuard {
     int64_t old_batch_size_;
 };
 
+// Selects driver prefetch for the lifetime of the guard. Its default is off;
+// tests whose subject is driver prefetch select it explicitly.
+class DriverPrefetchGuard {
+ public:
+    explicit DriverPrefetchGuard(bool enabled)
+        : old_(ENABLE_DRIVER_PREFETCH.load()) {
+        SetDefaultDriverPrefetchEnable(enabled);
+    }
+
+    ~DriverPrefetchGuard() {
+        SetDefaultDriverPrefetchEnable(old_);
+    }
+
+ private:
+    bool old_;
+};
+
 inline ExprBatchEvalResult
 EvalExprInBatches(const expr::TypedExprPtr& logical_expr,
                   const segcore::SegmentInternalInterface* segment,

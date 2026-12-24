@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
@@ -355,7 +356,10 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			r.dirty = true
 			b = nil
 		}
-		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest || (b.manifest == 0 && b.snapshot == nil)) {
+		if b != nil && (b.refreshSnapshot || r.snapshot == nil || snapshotManifestVersion(*r.snapshot) < b.manifest ||
+			r.snapshot.LoadInfo.GetTransformStartAfterTimetick() < b.view.req.Meta.GetTransformStartAfterTimetick() ||
+			(b.manifest == 0 && b.snapshot == nil)) {
+			requiredCursor := b.view.req.Meta.GetTransformStartAfterTimetick()
 			m.mu.Unlock()
 			ctx, cancel := mergeTaskContext(schedulerCtx, r.ctx)
 			fetchTimer := loadInfoFetch.Begin()
@@ -365,9 +369,20 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			if err == nil {
 				err = r.validateSnapshot(snapshot)
 			}
+			if err == nil && snapshot.LoadInfo.GetTransformStartAfterTimetick() < requiredCursor {
+				err = merr.WrapErrServiceNotReadyMsg("segment %d replay cursor %d is behind view frontier %d", r.id, snapshot.LoadInfo.GetTransformStartAfterTimetick(), requiredCursor)
+			}
 			m.mu.Lock()
 			if r.closing {
 				continue
+			}
+			// A new manifest has its own cursor. Within a revision, keep the
+			// latest certified coverage for the other bindings.
+			if err == nil && r.snapshot != nil {
+				version, cached := snapshotManifestVersion(snapshot), snapshotManifestVersion(*r.snapshot)
+				if version < cached || (version == cached && snapshot.LoadInfo.GetTransformStartAfterTimetick() < r.snapshot.LoadInfo.GetTransformStartAfterTimetick()) {
+					err = merr.WrapErrServiceNotReadyMsg("segment %d loading metadata is behind the cached snapshot", r.id)
+				}
 			}
 			if err == nil {
 				if snapshotManifestVersion(snapshot) < b.manifest {
@@ -381,7 +396,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 					snapshot.ManifestIndexes = typeutil.Clone(snapshot.ManifestIndexes)
 					snapshot.LiveIndexIDs = maps.Clone(snapshot.LiveIndexIDs)
 					r.snapshot = &snapshot
-					if b.manifest == 0 {
+					if err == nil && b.manifest == 0 {
 						b.snapshot = r.snapshot
 					}
 				}
@@ -556,7 +571,17 @@ func readMatchesBinding(read *preparedSegmentRead, b *segmentBinding) bool {
 		}
 	}
 	return read.schema == b.view.req.Meta.GetSchemaVersion() && read.load == b.view.req.Meta.GetLoadInfoVersion() &&
-		read.manifest >= b.manifest && (!typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || read.manifest == b.manifest)
+		read.manifest >= b.manifest && (!typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || read.manifest == b.manifest) &&
+		read.base.coversViewCursorLocked(b.view.req.Meta.GetTransformStartAfterTimetick())
+}
+
+// A View can advance its retention frontier without changing the Manifest.
+func (base *segmentBase) coversViewCursorLocked(required uint64) bool {
+	if required == 0 {
+		return true
+	}
+	start := base.segment.TransformStartAfterTimeTick()
+	return start >= required || (base.caughtUp && base.registration != nil && base.registration.AppliedTimeTick() >= required)
 }
 
 func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) error {
@@ -578,6 +603,26 @@ func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) err
 	return nil
 }
 
+// canReuseLocked checks the physical row domain and the transform prefix
+// that will remain covered when the old View releases its retention pin.
+func (base *segmentBase) canReuseLocked(info *querypb.SegmentLoadInfo, external bool, viewCursor uint64) bool {
+	start, next := base.segment.TransformStartAfterTimeTick(), info.GetTransformStartAfterTimetick()
+	if base.catchupErr != nil || start > next {
+		return false
+	}
+	sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(base.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
+	if !sameManifest && (external || base.snapshot.LoadInfo.GetNumOfRows() != info.GetNumOfRows()) {
+		return false
+	}
+	// The incoming View retains the suffix after its frontier, even when
+	// the fetched snapshot has a later cursor.
+	required := viewCursor
+	if required == 0 {
+		required = next
+	}
+	return base.coversViewCursorLocked(required)
+}
+
 func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (_ *preparedSegmentRead, err error) {
 	totalTimer := segmentLoadTotal.Begin()
 	m := r.manager
@@ -591,9 +636,10 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		totalTimer.EndResult(timing.result)
 	}()
 	info := proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
+	external := typeutil.IsExternalCollection(collection.Schema())
 	var storageConfig *indexpb.StorageConfig
 	if m.openManifest != nil && info.GetStorageVersion() == storage.StorageV3 &&
-		info.GetLevel() != datapb.SegmentLevel_L0 && !typeutil.IsExternalCollection(collection.Schema()) {
+		info.GetLevel() != datapb.SegmentLevel_L0 && !external {
 		storageConfig = packed.CreateStorageConfig()
 		manifest, err := m.openManifest(ctx, info.GetManifestPath(), storageConfig)
 		if err != nil {
@@ -608,6 +654,13 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			continue
 		}
 		selected[index.GetIndexID()] = index
+	}
+	// The system lookup is part of the physical segment, never a user
+	// selection in LoadCollection. Local resolution still requires a live ID
+	// from this exact metadata response.
+	if pk := indexparams.PKLookupFieldID(collection.Schema()); pk != 0 &&
+		(snapshot.ManifestIndexes == nil || snapshot.LiveIndexIDs.Contain(-pk)) {
+		selected[-pk] = indexparams.PKLookupIndex(info.GetCollectionID(), pk)
 	}
 	if snapshot.ManifestIndexes != nil {
 		manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath())
@@ -636,12 +689,9 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	}()
 	var base *segmentBase
 	var reuse segments.ReadState
-	// Normal sealed same-ID additive manifests preserve the row domain. External
-	// snapshots may replace it, so they require the same manifest revision to share.
 	m.mu.Lock()
 	for _, candidate := range r.bases {
-		sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(candidate.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
-		if candidate.segment.TransformStartAfterTimeTick() <= info.GetTransformStartAfterTimetick() && (sameManifest || (!typeutil.IsExternalCollection(collection.Schema()) && candidate.snapshot.LoadInfo.GetNumOfRows() == info.GetNumOfRows())) {
+		if candidate.canReuseLocked(info, external, b.view.req.Meta.GetTransformStartAfterTimetick()) {
 			base = candidate
 			break
 		}

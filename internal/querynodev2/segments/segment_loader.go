@@ -79,6 +79,7 @@ type Loader interface {
 	LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, startPK func(lazy bool)) (LoadResourceReservation, error)
 
 	// PrepareReadState requires the private info returned by PrepareSegmentLoadInfo.
+	// Supply loadPK only for a new L0 base. A nil callback reuses PK and delete state.
 	PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (ReadState, error)
 
 	LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, lazy bool, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)
@@ -95,15 +96,6 @@ type LoadResourceReservation interface {
 }
 
 type LoadResource = loadresource.LoadResource
-
-type resourceEstimateFactor struct {
-	deltaDataExpansionFactor        float64
-	jsonKeyStatsExpansionFactor     float64
-	textIndexExpansionFactor        float64
-	TieredEvictionEnabled           bool
-	TieredEvictableMemoryCacheRatio float64
-	TieredEvictableDiskCacheRatio   float64
-}
 
 func NewLoader(
 	ctx context.Context,
@@ -597,7 +589,7 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	}
 	defer plan.Close()
 	pk := newBasePKMode(schema)
-	reservation, err = loader.admitNativePlan(ctx, schema, loadInfo, plan, pk, 0)
+	reservation, err = loader.admitNativePlan(ctx, schema, loadInfo, plan, pk)
 	if err != nil {
 		return nil, err
 	}
@@ -1176,40 +1168,6 @@ func (loader *segmentLoader) patchEntryNumber(ctx context.Context, segment *Loca
 	return err
 }
 
-// this function is used to estimate the logical resource usage of a segment, which should only be used when tiered eviction is enabled
-// the result is the final resource usage of the segment inevictable part plus the final usage of evictable part with cache ratio applied
-// TODO: the inevictable part is not correct, since we cannot know the final resource usage of interim index and default-value column before loading,
-// current they are ignored, but we should consider them in the future
-func estimateLogicalResourceUsageOfSegment(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
-	options := loadresource.DefaultSegmentFinalEstimateOptions()
-	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
-	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
-	options.TextIndexExpansionFactor = multiplyFactor.textIndexExpansionFactor
-	options.TieredEvictionEnabled = multiplyFactor.TieredEvictionEnabled
-	options.TieredEvictableMemoryCacheRatio = multiplyFactor.TieredEvictableMemoryCacheRatio
-	options.TieredEvictableDiskCacheRatio = multiplyFactor.TieredEvictableDiskCacheRatio
-	estimate, err := loadresource.EstimateSegmentFinalResource(context.Background(), schema, loadInfo, options, func(fn func() error) error {
-		_, err := GetDynamicPool().Submit(func() (any, error) {
-			return nil, fn()
-		}).Await()
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	mlog.Debug(context.TODO(), "estimate logical resource usage result",
-		mlog.Int64("segmentID", loadInfo.GetSegmentID()),
-		mlog.Uint64("memorySize", estimate.MemoryBytes),
-		mlog.Uint64("diskSize", estimate.DiskBytes),
-	)
-
-	return &ResourceUsage{
-		MemorySize: estimate.MemoryBytes,
-		DiskSize:   estimate.DiskBytes,
-	}, nil
-}
-
 // prepareIndexLoadParams injects QueryNode-local index load parameters into each
 // index's IndexParams in place. These params (e.g. DISKANN num_load_thread) are
 // derived from local QueryNode resources/config and are never persisted in the
@@ -1409,7 +1367,7 @@ func eagerBloomPeak(ctx context.Context, info *querypb.SegmentLoadInfo, pkID int
 }
 
 // admitNativePlan admits the native plan and companion work as a single peak.
-func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode, watermark uint64) (LoadResourceReservation, error) {
+func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode) (LoadResourceReservation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1418,9 +1376,7 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 		return nil, err
 	}
 	var extra uint64
-	if pk == reusePK {
-		extra = loadresource.EstimateDeltaLoadingBytesSince(schema, info, plan.DeltaDataExpansionFactor, watermark)
-	} else {
+	if pk != reusePK {
 		var pkPeak *uint64
 		if pk == eagerPK {
 			peak, err := eagerBloomPeak(ctx, info, GetPkField(schema).GetFieldID())
@@ -1460,8 +1416,8 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 	return admission, nil
 }
 
-// PrepareReadState admits historical deletes with the private plan. Only a
-// new L0 base needs a PK candidate here, since it skips the sealed data load.
+// PrepareReadState loads PKs and historical deletes only for a new L0 base.
+// Reopens share the existing base's PK candidate and delete state.
 func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (ReadState, error) {
 	var reservation LoadResourceReservation
 	defer func() {
@@ -1479,22 +1435,7 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 		if loadPK != nil {
 			pk = newBasePKMode(collection.Schema())
 		}
-		// Reuse one watermark for admission, allocation and explicit downloads.
-		watermark := deltaWatermark(segment, prepared)
-		// Ordinary manifests read all paths even when explicit stats are present.
-		// Only real-PK Milvus tables prefer explicit files over their manifest.
-		explicitWatermark := watermark
-		if len(prepared.GetChildManifestPaths()) > 0 {
-			// Child manifests carry paths without sizes. Preserve the previous
-			// allowance for mixed overlays until their costs can be separated.
-			explicitWatermark = 0
-		} else if watermark != 0 && prepared.GetManifestPath() != "" {
-			metadata := segment.sealedMetadata
-			if metadata == nil || !metadata.delta.milvusTableRealPK {
-				explicitWatermark = 0
-			}
-		}
-		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk, explicitWatermark)
+		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk)
 		if err != nil {
 			return err
 		}
@@ -1502,9 +1443,9 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 			if err := loadPK(pk == lazyPK); err != nil {
 				return err
 			}
-		}
-		if err := loader.loadDeltalogs(ctx, segment, prepared, watermark); err != nil {
-			return err
+			if err := loader.loadDeltalogs(ctx, segment, prepared, deltaWatermark(segment, prepared)); err != nil {
+				return err
+			}
 		}
 		return plan.Execute(ctx)
 	})

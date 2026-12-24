@@ -304,7 +304,7 @@ class GrowingColumn::Result final : public TakeResult {
           type_(column.field_.get_data_type()),
           nullable_(column.IsNullable()) {
         const auto count = Size();
-        AssertInfo(count >= 0 && (count == 0 || options_.offsets.data) &&
+        AssertInfo(count >= 0 && (count == 0 || options_.offsets.HasData()) &&
                        (!options_.candidate_mask ||
                         options_.candidate_mask->size() == count),
                    "invalid growing Take input");
@@ -615,35 +615,12 @@ GrowingColumn::Take(OpContext*, TakeOptions options) const {
                : nullptr;
 }
 
-void
-GrowingColumn::InitGetter(OpContext*,
-                          GetterPinPolicy policy,
-                          AnyGetter getter) const {
-    std::visit(
-        [&](auto* out) {
-            using G = std::remove_pointer_t<decltype(out)>;
-            using T = typename G::Value;
-            AssertInfo(Supports(TargetTypeOf<T>()),
-                       "unsupported getter for growing field {}",
-                       field_.get_id().get());
-            auto get = [reader = Reader(*this, TargetTypeOf<T>())](
-                           int64_t row) mutable -> std::optional<T> {
-                reader.Select(row);
-                const auto* valid = reader.Validity(row);
-                if (valid && !*valid)
-                    return std::nullopt;
-                return reader.template Value<T>(row);
-            };
-            if (policy != GetterPinPolicy::Transient) {
-                *out = G(std::in_place_index<0>, std::move(get));
-            } else {
-                *out = G(std::in_place_index<1>,
-                         [get = std::move(get)](int64_t row) mutable {
-                             return OwnGetterValue<T>(get(row));
-                         });
-            }
-        },
-        getter);
+ColumnInterface::ChunkReadMode
+GrowingColumn::GetChunkReadMode(TargetType target) const {
+    AssertInfo(target != TargetType::None && Supports(target),
+               "unsupported scalar target for growing field {}",
+               field_.get_id().get());
+    return ChunkReadMode::Direct;
 }
 
 void
@@ -660,22 +637,27 @@ GrowingColumn::ReadArrayLengths(OpContext*,
     AssertInfo(count >= 0 &&
                    (range ? range->start >= 0 && range->start <= reader.rows &&
                                 count <= reader.rows - range->start
-                          : !count || offsets->data),
+                          : !count || offsets->HasData()),
                "invalid growing ARRAY length input");
     std::array<int64_t, 1024> lengths;
+    std::array<bool, 1024> valid;
+    const auto validity = IsNullable()
+                              ? ValidityView::FromExpanded(valid.data())
+                              : ValidityView{};
     for (int64_t i = 0; i < count;) {
         const auto n = std::min<int64_t>(count - i, lengths.size());
         for (int64_t j = 0; j < n; ++j) {
             const auto row =
                 range ? range->start + i + j : offsets->AtUnchecked(i + j);
             reader.Select(row);
-            const auto* valid = reader.Validity(row);
-            lengths[j] = valid && !*valid ? -1
+            const auto* row_valid = reader.Validity(row);
+            valid[j] = !row_valid || *row_valid;
+            lengths[j] = !valid[j] ? 0
                          : field_.is_native_list_array()
                              ? int64_t(reader.Value<ArrayValueView>(row).size())
                              : reader.Value<ArrayView>(row).length();
         }
-        consume({lengths.data(), static_cast<size_t>(n)});
+        consume({i, n, lengths.data(), validity});
         i += n;
     }
 }

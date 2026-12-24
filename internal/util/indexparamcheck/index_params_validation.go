@@ -17,6 +17,8 @@
 package indexparamcheck
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
@@ -306,6 +308,29 @@ func PrepareFunctionOutputIndexParams(functionType schemapb.FunctionType, field 
 	return indexParamsMap, true, nil
 }
 
+// Keep the original decimal tokens for the block limits. Converting through
+// float64 would turn e.g. 2097152 into 2.097152e+06 before integer validation.
+// Other parameters retain the conversions used by funcutil.JSONToMap.
+func expandJSONIndexParams(input string) (map[string]string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(input), &fields); err != nil {
+		return nil, merr.Wrap(err, "unmarshal params failed")
+	}
+	params := make(map[string]string, len(fields))
+	for key, raw := range fields {
+		if (key == SortBlockRowsKey || key == SortBlockBytesKey) && raw[0] != '"' {
+			params[key] = string(raw)
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, merr.Wrap(err, "unmarshal params failed")
+		}
+		params[key] = fmt.Sprint(value)
+	}
+	return params, nil
+}
+
 // ExpandIndexParams flattens user-provided index extra params into a plain map,
 // expanding the legacy JSON-encoded common.ParamsKey entry, and rejecting
 // duplicated keys. Same convention as proxy's createIndexTask.parseIndexParams.
@@ -318,7 +343,7 @@ func ExpandIndexParams(extraParams []*commonpb.KeyValuePair) (map[string]string,
 		}
 		keys.Insert(kv.GetKey())
 		if kv.GetKey() == common.ParamsKey {
-			params, err := funcutil.JSONToMap(kv.GetValue())
+			params, err := expandJSONIndexParams(kv.GetValue())
 			if err != nil {
 				return nil, err
 			}
@@ -387,17 +412,26 @@ func FillDimension(field *schemapb.FieldSchema, indexParams map[string]string) e
 	return nil
 }
 
+// ValidateArrayIndexField rejects ARRAY layouts unsupported by scalar indexes.
+// Snapshot restore and index build dispatch bypass the full create-index checks.
+func ValidateArrayIndexField(field *schemapb.FieldSchema) error {
+	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
+		return merr.WrapErrParameterInvalidMsg("indexing recursive ARRAY field %s is not supported", field.GetName())
+	}
+	if field.GetDataType() == schemapb.DataType_Array && field.GetElementNullable() && !typeutil.IsStructSubField(field.GetName()) {
+		return merr.WrapErrParameterInvalidMsg("indexing element-nullable ARRAY field %s is not supported yet", field.GetName())
+	}
+	return nil
+}
+
 // ValidateFieldIndexParams runs the field-aware index validation that the
 // create_index path applies (params size, checker existence, dimension
 // fill+match, data-type compatibility, train-params validation), so the
 // add-function-field bound-index path enforces identical rules at every DDL
 // boundary, including callers that reach rootcoord directly.
 func ValidateFieldIndexParams(field *schemapb.FieldSchema, indexParamsMap map[string]string) error {
-	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
-		return merr.WrapErrParameterInvalidMsg("indexing recursive ARRAY field %s is not supported", field.GetName())
-	}
-	if field.GetDataType() == schemapb.DataType_Array && field.GetElementNullable() {
-		return merr.WrapErrParameterInvalidMsg("indexing element-nullable ARRAY field %s is not supported yet", field.GetName())
+	if err := ValidateArrayIndexField(field); err != nil {
+		return err
 	}
 	if field.GetDataType() == schemapb.DataType_ArrayOfVector {
 		metricType := indexParamsMap[common.MetricTypeKey]

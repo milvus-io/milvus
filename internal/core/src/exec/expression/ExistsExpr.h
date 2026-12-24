@@ -50,6 +50,7 @@ class PhyExistsFilterExpr : public SegmentExpr {
         int64_t batch_size,
         int32_t consistency_level,
         const query::PlanOptions& plan_options = {},
+        const segcore::SegmentReadSnapshot* snapshot = nullptr,
         bool is_json_null = false)
         : SegmentExpr(std::move(input),
                       name,
@@ -63,7 +64,8 @@ class PhyExistsFilterExpr : public SegmentExpr {
                       consistency_level,
                       true,
                       false,
-                      plan_options),
+                      plan_options,
+                      snapshot),
           expr_(expr),
           is_json_null_(is_json_null),
           raw_batch_size_(batch_size) {

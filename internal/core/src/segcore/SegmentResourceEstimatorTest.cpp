@@ -24,11 +24,14 @@
 #include "gtest/gtest.h"
 #include "common/ChunkWriter.h"
 #include "index/LoadResource.h"
+#include "mmap/VortexColumn.h"
+#include "mmap/VortexColumnGroup.h"
 #include "tantivy-wrapper.h"
 #include "storage/Util.h"
 #include "segcore/memory_planner.h"
 #include "segcore/segment_resource_c.h"
 #include "storage/EntryStreamUtils.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 #include "storage/FileWriter.h"
 #include "storage/LoadConfig.h"
@@ -53,19 +56,19 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
         old_window_ = storage::LoadFieldDataReadWindowSizeBytes();
         old_file_workers_ =
             storage::LocalFileIOPool::GetInstance().GetWorkerCount();
-        old_slots_ =
-            storage::LoadAdmissionController::GetInstance().CapacitySlots();
+        old_slots_ = cachinglayer::LoadAdmissionController::GetInstance()
+                         .CapacitySlots();
         storage::SetLoadAsyncReadEnabled(false);
-        old_budget_ =
-            storage::LoadAdmissionController::GetInstance().CapacityBytes();
-        storage::LoadAdmissionController::SetLoadTransientBudgetBytes(1);
+        old_budget_ = cachinglayer::LoadAdmissionController::GetInstance()
+                          .CapacityBytes();
+        cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(1);
     }
 
     void
     TearDown() override {
-        storage::LoadAdmissionController::SetLoadTransientBudgetBytes(
+        cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(
             old_budget_);
-        storage::LoadAdmissionController::GetInstance().SetCapacitySlots(
+        cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(
             old_slots_);
         storage::SetLoadAsyncReadEnabled(old_async_);
         storage::SetLoadFieldDataReadWindowSizeBytes(old_window_);
@@ -179,19 +182,20 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
 
 TEST_F(SegmentResourceEstimatorTest, SharedReadLimitUsesSlotsAndByteBudget) {
     storage::SetLoadAsyncReadEnabled(true);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     admission.SetCapacitySlots(2);
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
     storage::SetLoadFieldDataReadWindowSizeBytes(1);
     EXPECT_EQ(SharedLoadOverheadLimit().memory_bytes,
               2 * FieldDataLoadBatchTargetBytes());
     storage::SetLoadFieldDataReadWindowSizeBytes(64LL << 20);
     EXPECT_EQ(SharedLoadOverheadLimit().memory_bytes, 256ULL << 20);
     EXPECT_EQ(SharedLoadOverheadLimit().disk_bytes, 0);
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(48ULL << 20);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(48ULL
+                                                                       << 20);
     EXPECT_EQ(SharedLoadOverheadLimit().memory_bytes, 48ULL << 20);
     admission.SetCapacitySlots(0);
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
     EXPECT_EQ(SharedLoadOverheadLimit().memory_bytes,
               std::numeric_limits<uint64_t>::max());
 }
@@ -796,7 +800,7 @@ TEST_F(SegmentResourceEstimatorTest, MmapTextBuildReservesHeapSourceOnce) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
     auto* mmap = input->mutable_schema()->add_properties();
@@ -824,7 +828,7 @@ TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedNodeMmapDefault) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
     input->mutable_schema()->mutable_fields(0)->set_name("pk");
@@ -877,7 +881,7 @@ TEST_F(SegmentResourceEstimatorTest, CapturedManifestStatsAreNotLoadPaths) {
 
 TEST_F(SegmentResourceEstimatorTest,
        BM25SkippingOnlyAppliesToStatelessEstimates) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     for (const bool function_output : {false, true}) {
         for (const bool prefer_raw : {false, true}) {
             proto::cgo::BatchLoadResourceRequest request;
@@ -1095,7 +1099,7 @@ TEST_F(SegmentResourceEstimatorTest, InterimFallbackExcludesUnrelatedSources) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffPreservesIndexEncryptionState) {
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);
     auto* pk = input->mutable_schema()->add_fields();
@@ -1171,8 +1175,8 @@ TEST_F(SegmentResourceEstimatorTest, DiffLoadsOnlyChangedBinlogProjection) {
 
 TEST_F(SegmentResourceEstimatorTest, SinglePlanCapsScratchButNotNewResources) {
     const uint64_t budget = FieldDataLoadBatchTargetBytes();
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(budget);
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(budget);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     for (const bool mmap : {false, true}) {
         for (const int files : {1, 16}) {
             proto::cgo::BatchLoadResourceRequest request;
@@ -1375,7 +1379,7 @@ TEST_F(SegmentResourceEstimatorTest, NegativeIndexSizeRejectedAtCBoundary) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, GroupLookupKeepsFirstDescriptor) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     const auto writer = storage::FileWriter::GetBufferSize();
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
@@ -1473,7 +1477,7 @@ TEST_F(SegmentResourceEstimatorTest,
 
 TEST_F(SegmentResourceEstimatorTest,
        DisjointProjectionsShareResidencyNotScratch) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     const auto writer = storage::FileWriter::GetBufferSize();
     for (const bool fallback : {false, true}) {
         for (const int mmap_mode : {0, 1, 2}) {
@@ -1593,9 +1597,9 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
     EXPECT_EQ(baseline.added_usage.memory_bytes, 48000);
     EXPECT_EQ(baseline.shared_overhead.memory_bytes, 48000);
     LoadDiff vortex;
-    vortex.column_groups_to_load = diff.column_groups_to_load;
-    vortex.column_group_formats.resize(8);
-    vortex.column_group_formats[7] = VortexColumnGroupLocalFormat::Vortex;
+    vortex.column_groups_to_load.emplace_back(
+        0, diff.column_groups_to_load.front().field_ids);
+    vortex.column_group_formats = {VortexColumnGroupLocalFormat::Vortex};
     request.set_mmap_scalar_field(true);
     const auto physical =
         EstimateFixtureDiff(request, target, vortex, layout).profile;
@@ -1603,14 +1607,15 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
     EXPECT_GT(physical.added_usage.memory_bytes, 0);
     EXPECT_EQ(physical.shared_overhead.memory_bytes, 0);
     EXPECT_EQ(physical.private_overhead.memory_bytes, 0);
-    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>(8);
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
     auto vortex_group = std::make_shared<milvus_storage::api::ColumnGroup>();
     auto& file = vortex_group->files.emplace_back();
+    file.path = "sized.vortex";
     file.start_index = 0;
     file.end_index = 1000;
     file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 12345);
     file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 256);
-    groups->at(7) = vortex_group;
+    groups->push_back(vortex_group);
     SegmentLoadInfo cached(proto, layout);
     cached.SetCachedManifestMetadata({groups, {}});
     vortex.field_mmap_defaults = {true, false};
@@ -1620,10 +1625,11 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
     EXPECT_GE(mapped.added_usage.memory_bytes,
               physical.added_usage.memory_bytes + 256);
     EXPECT_EQ(mapped.shared_overhead.memory_bytes, 0);
-    EXPECT_EQ(mapped.private_overhead.memory_bytes, 0);
+    EXPECT_GT(mapped.private_overhead.memory_bytes, 0);
     file.end_index = 500;
     file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 40000);
     auto& unsized = vortex_group->files.emplace_back();
+    unsized.path = "unsized.vortex";
     unsized.start_index = 500;
     unsized.end_index = 1000;
     EXPECT_EQ(EstimateLoadDiffResources(cached, vortex, layout)
@@ -1753,7 +1759,7 @@ TEST_F(SegmentResourceEstimatorTest, MissingGroupsShareWholeInputFallback) {
 
 TEST_F(SegmentResourceEstimatorTest,
        MembershipFallbackDeduplicatesDescriptors) {
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     const auto writer = storage::FileWriter::GetBufferSize();
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000000);
@@ -2091,7 +2097,7 @@ TEST_F(SegmentResourceEstimatorTest, OversizedFieldTasksAreIndependent) {
 TEST_F(SegmentResourceEstimatorTest, SyncReadDemandIsUncapped) {
     const auto target = FieldDataLoadBatchTargetBytes();
     const auto budget = target / 4;
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(budget);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(budget);
     proto::cgo::BatchLoadResourceRequest request;
     auto* segment =
         AddFieldSegment(request, proto::schema::Int64, target / 8, 10, 2);
@@ -2343,10 +2349,10 @@ TEST_F(SegmentResourceEstimatorTest, ReportsCostsPerSegment) {
 }
 
 TEST_F(SegmentResourceEstimatorTest, ReadDemandCanExceedExecutorBound) {
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(0);
     proto::cgo::BatchLoadResourceRequest request;
     const auto bytes = 2 * FieldDataLoadBatchTargetBytes();
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(0);
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(0);
     const auto workers = ThreadPools::GetLoadExecutorWorkers();
     const auto count = workers + 2;
     auto* segment = AddFieldSegment(request, proto::schema::Int64, bytes);
@@ -2360,7 +2366,7 @@ TEST_F(SegmentResourceEstimatorTest, ReadDemandCanExceedExecutorBound) {
 
 TEST_F(SegmentResourceEstimatorTest, AsyncMmapUsesWriterExecutor) {
     storage::SetLoadAsyncReadEnabled(true);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     admission.SetCapacitySlots(3);
     storage::LocalFileIOPool::GetInstance().Configure(1);
     proto::cgo::BatchLoadResourceRequest request;
@@ -2395,7 +2401,7 @@ TEST_F(SegmentResourceEstimatorTest, AsyncMmapUsesWriterExecutor) {
 
 TEST_F(SegmentResourceEstimatorTest, AsyncReadDemandIndependentOfSlots) {
     storage::SetLoadAsyncReadEnabled(true);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     admission.SetCapacityBytes(0);
     proto::cgo::BatchLoadResourceRequest request;
     constexpr uint64_t bytes = 1000;
@@ -2476,7 +2482,9 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
     diff.column_groups_to_lazyload.push_back({0, {id}, {}, true});
     const auto cold = EstimateLoadDiffResources(target, diff, layout);
     EXPECT_GT(cold.non_evictable.memory_bytes, 8192);
-    EXPECT_EQ(cold.profile.added_usage.memory_bytes,
+    const auto sweep = cold.profile.private_overhead.memory_bytes;
+    EXPECT_GT(sweep, 0);
+    EXPECT_EQ(cold.profile.added_usage.memory_bytes + sweep,
               cold.non_evictable.memory_bytes);
     EXPECT_EQ(cold.profile.shared_overhead.memory_bytes, 0);
     file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
@@ -2501,10 +2509,53 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
               cold.non_evictable.memory_bytes);
     EXPECT_EQ(eager.profile.added_usage.memory_bytes,
               cold.profile.added_usage.memory_bytes + 32768);
+    action.policy.reuse_vortex = RetainedVortexSource{id, 32768, false, 1, 1};
+    action.defer_payload = true;
+    const auto reused = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_GT(reused.non_evictable.memory_bytes, 0);
+    EXPECT_EQ(reused.profile.private_overhead.memory_bytes, 0);
+    EXPECT_LT(reused.non_evictable.memory_bytes,
+              cold.non_evictable.memory_bytes - 8192);
+    EXPECT_EQ(reused.profile.added_usage.memory_bytes,
+              reused.non_evictable.memory_bytes);
+    ++action.policy.reuse_vortex->file_count;
+    EXPECT_EQ(
+        EstimateLoadDiffResources(target, diff, layout)
+            .non_evictable.memory_bytes,
+        reused.non_evictable.memory_bytes + VortexColumn::FileStateSize());
+    --action.policy.reuse_vortex->file_count;
+    action.defer_payload = false;
+    EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
+                  .profile.added_usage.memory_bytes,
+              reused.profile.added_usage.memory_bytes + 32768);
+    action.policy.reuse_vortex.reset();
     file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 512);
     EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
                   .profile.added_usage.memory_bytes,
               cold.profile.added_usage.memory_bytes + 1000);
+
+    // A second slice shares the backing but adds metadata and sweep scratch.
+    action.policy.fields.enable_mmap = true;
+    file.path = "shared.vortex";
+    file.end_index = 5;
+    file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 32768);
+    group->files.push_back(file);
+    auto& tail = group->files.back();
+    tail.start_index = 5;
+    tail.end_index = 10;
+    const auto sliced = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(sliced.profile.added_usage.disk_bytes,
+              mapped.profile.added_usage.disk_bytes);
+    EXPECT_EQ(sliced.profile.private_overhead.memory_bytes,
+              mapped.profile.private_overhead.memory_bytes + sweep);
+    EXPECT_EQ(sliced.non_evictable.memory_bytes,
+              mapped.non_evictable.memory_bytes + sweep +
+                  sizeof(VortexColumnGroup::Slice) + sizeof(int64_t));
+    group->files.front().Set<uint64_t>(milvus_storage::api::kPropertyFooterSize,
+                                       0);
+    EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
+                  .non_evictable.memory_bytes,
+              sliced.non_evictable.memory_bytes + 32768 - 8192);
 }
 
 TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
@@ -2650,6 +2701,101 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_NE(status.error_code, 0);
     free(const_cast<char*>(status.error_msg));
     ReleaseProtoLayout(output);
+}
+
+TEST_F(SegmentResourceEstimatorTest,
+       MultiScalarIndexAndPrimaryKeyKeepRawColumnInEstimate) {
+    auto make_request = [](int64_t pk_mem,
+                           int64_t val_mem,
+                           bool two_val_indexes,
+                           bool has_manifest) {
+        proto::cgo::BatchLoadResourceRequest request;
+        auto* segment = request.add_segments();
+        segment->set_has_manifest(has_manifest);
+
+        auto* pk = segment->mutable_schema()->add_fields();
+        pk->set_fieldid(100);
+        pk->set_name("pk");
+        pk->set_data_type(proto::schema::VarChar);
+        pk->set_is_primary_key(true);
+        auto* pk_len = pk->add_type_params();
+        pk_len->set_key("max_length");
+        pk_len->set_value("64");
+
+        auto* val = segment->mutable_schema()->add_fields();
+        val->set_fieldid(101);
+        val->set_name("val");
+        val->set_data_type(proto::schema::VarChar);
+        auto* val_len = val->add_type_params();
+        val_len->set_key("max_length");
+        val_len->set_value("64");
+
+        auto* pk_binlog = segment->add_fields();
+        pk_binlog->set_fieldid(100);
+        auto* pk_log = pk_binlog->add_binlogs();
+        pk_log->set_memory_size(pk_mem);
+        pk_log->set_log_size(pk_mem);
+        pk_log->set_entries_num(10);
+
+        auto* val_binlog = segment->add_fields();
+        val_binlog->set_fieldid(101);
+        auto* val_log = val_binlog->add_binlogs();
+        val_log->set_memory_size(val_mem);
+        val_log->set_log_size(val_mem);
+        val_log->set_entries_num(10);
+
+        // Raw-data TRIE index on primary key must never skip PK raw column.
+        auto* pk_idx = segment->add_indexes();
+        *pk_idx->mutable_field() = *pk;
+        pk_idx->set_index_file_size(50);
+        pk_idx->set_num_rows(10);
+        (*pk_idx->mutable_index_params())["index_type"] = "TRIE";
+
+        // Raw-data TRIE index on non-PK scalar field.
+        auto* val_idx1 = segment->add_indexes();
+        *val_idx1->mutable_field() = *val;
+        val_idx1->set_index_file_size(50);
+        val_idx1->set_num_rows(10);
+        (*val_idx1->mutable_index_params())["index_type"] = "TRIE";
+
+        if (two_val_indexes) {
+            auto* val_idx2 = segment->add_indexes();
+            *val_idx2->mutable_field() = *val;
+            val_idx2->set_index_file_size(50);
+            val_idx2->set_num_rows(10);
+            (*val_idx2->mutable_index_params())["index_type"] = "STL_SORT";
+        }
+        return request;
+    };
+
+    // Single raw-data scalar index skips non-PK raw column in non-manifest mode,
+    // while PK raw column is always retained.
+    const auto single_zero_val =
+        EstimateSegmentResources(make_request(400, 0, false, false))[0];
+    const auto single_with_val =
+        EstimateSegmentResources(make_request(400, 600, false, false))[0];
+    EXPECT_EQ(single_with_val.final_memory_bytes,
+              single_zero_val.final_memory_bytes);
+    const auto single_zero_pk =
+        EstimateSegmentResources(make_request(0, 600, false, false))[0];
+    EXPECT_GT(single_with_val.final_memory_bytes,
+              single_zero_pk.final_memory_bytes);
+
+    // Two scalar indexes on non-PK field keep its raw column loaded.
+    const auto multi_zero_val =
+        EstimateSegmentResources(make_request(400, 0, true, false))[0];
+    const auto multi_with_val =
+        EstimateSegmentResources(make_request(400, 600, true, false))[0];
+    EXPECT_GT(multi_with_val.final_memory_bytes,
+              multi_zero_val.final_memory_bytes);
+
+    // Manifest mode never skips scalar raw columns even with a single raw index.
+    const auto manifest_zero_val =
+        EstimateSegmentResources(make_request(400, 0, false, true))[0];
+    const auto manifest_with_val =
+        EstimateSegmentResources(make_request(400, 600, false, true))[0];
+    EXPECT_GT(manifest_with_val.final_memory_bytes,
+              manifest_zero_val.final_memory_bytes);
 }
 
 }  // namespace

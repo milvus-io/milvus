@@ -260,7 +260,6 @@ func TestDatabaseInterceptor(t *testing.T) {
 		unavailableReqs := []proto.Message{
 			&milvuspb.GetMetricsRequest{},
 			&milvuspb.DummyRequest{},
-			&milvuspb.CalcDistanceRequest{},
 			&milvuspb.FlushAllRequest{},
 			&milvuspb.GetCompactionStateRequest{},
 			&milvuspb.GetFlushAllStateRequest{},

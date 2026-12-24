@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -81,7 +82,7 @@ type QueryTask struct {
 	translatedOutputFields []string
 	userOutputFields       []string
 	userDynamicFields      []string
-	userAggregates         []agg.AggregateBase
+	userAggregates         []agg.LogicalAggregate
 	postProcessPlan        *chain.QueryPostProcessPlan // Proxy-local; never serialized to QueryNode.
 
 	resultBuf *typeutil.ConcurrentSet[*internalpb.RetrieveResults]
@@ -302,7 +303,7 @@ func translateGroupByFieldIds(groupByFieldNames []string, schema *schemapb.Colle
 func validateOrderByFieldsWithGroupBy(
 	orderByFieldSpecs []string,
 	groupByFields []string,
-	aggregates []agg.AggregateBase,
+	aggregates []agg.LogicalAggregate,
 ) error {
 	if len(orderByFieldSpecs) == 0 {
 		return nil
@@ -360,7 +361,7 @@ func validateOrderByFieldsWithGroupBy(
 // The aggregates parameter is currently unused because ORDER BY on aggregate expressions
 // (e.g., count(*)) is not yet supported. When enabled in the future, aggregate original
 // names should be appended to the target list.
-func getValidTargetList(groupByFields []string, _ []agg.AggregateBase) []string {
+func getValidTargetList(groupByFields []string, _ []agg.LogicalAggregate) []string {
 	targets := make([]string, 0, len(groupByFields))
 	targets = append(targets, groupByFields...)
 	return targets
@@ -475,9 +476,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		collectionID      int64
 		extractTimeFields []string
 	)
-	reduceStopForBestStr, err := funcutil.GetAttrByKeyFromRepeatedKV(ReduceStopForBestKey, queryParamsPair)
-	// if reduce_stop_for_best is provided
-	if err == nil {
+	if reduceStopForBestStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(ReduceStopForBestKey, queryParamsPair); ok {
 		reduceStopForBest, err = strconv.ParseBool(reduceStopForBestStr)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("true or false", reduceStopForBestStr,
@@ -485,9 +484,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	isIteratorStr, err := funcutil.GetAttrByKeyFromRepeatedKV(IteratorField, queryParamsPair)
-	// if reduce_stop_for_best is provided
-	if err == nil {
+	if isIteratorStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, queryParamsPair); ok {
 		isIterator, err = strconv.ParseBool(isIteratorStr)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("true or false", isIteratorStr,
@@ -495,8 +492,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	collectionIdStr, err := funcutil.GetAttrByKeyFromRepeatedKV(CollectionID, queryParamsPair)
-	if err == nil {
+	if collectionIdStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, queryParamsPair); ok {
 		collectionID, err = strconv.ParseInt(collectionIdStr, 0, 64)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("int value for collection_id", CollectionID,
@@ -515,9 +511,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 
 	limit = typeutil.Unlimited
 	isLimitProvided := false
-	limitStr, err := funcutil.GetAttrByKeyFromRepeatedKV(LimitKey, queryParamsPair)
-	// if limit is provided
-	if err == nil {
+	if limitStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(LimitKey, queryParamsPair); ok {
 		isLimitProvided = true
 		limit, err = strconv.ParseInt(limitStr, 0, 64)
 		if err != nil {
@@ -525,9 +519,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 	if isLimitProvided {
-		offsetStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OffsetKey, queryParamsPair)
-		// if offset is provided
-		if err == nil {
+		if offsetStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OffsetKey, queryParamsPair); ok {
 			offset, err = strconv.ParseInt(offsetStr, 0, 64)
 			if err != nil {
 				return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", OffsetKey, offsetStr)
@@ -539,17 +531,15 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	extractTimeFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(TimefieldsKey, queryParamsPair)
-	if err == nil {
+	if extractTimeFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(TimefieldsKey, queryParamsPair); ok {
 		extractTimeFields = strings.FieldsFunc(extractTimeFieldsStr, func(r rune) bool {
 			return r == ',' || r == ' '
 		})
 	}
 
 	// parse group by fields
-	groupByFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, queryParamsPair)
 	var groupByFields []string
-	if err == nil {
+	if groupByFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, queryParamsPair); ok {
 		splitFields := strings.Split(groupByFieldsStr, ",")
 		for _, field := range splitFields {
 			trimmed := strings.TrimSpace(field)
@@ -560,9 +550,8 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 	}
 
 	// parse order by fields (e.g., "price:desc,rating:asc"). Only colon-separated format is supported.
-	orderByFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OrderByFieldsKey, queryParamsPair)
 	var orderByFields []string
-	if err == nil {
+	if orderByFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OrderByFieldsKey, queryParamsPair); ok {
 		splitFields := strings.Split(orderByFieldsStr, ",")
 		for _, field := range splitFields {
 			trimmed := strings.TrimSpace(field)
@@ -702,7 +691,11 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	}
 
 	// parse aggregates
-	t.plan.GetQuery().Aggregates = agg.AggregatesToPB(t.userAggregates)
+	aggregationPlan, err := agg.CompileAggregationPlan(t.userAggregates)
+	if err != nil {
+		return merr.Wrap(err, "compile aggregate plan")
+	}
+	t.plan.GetQuery().Aggregates = aggregationPlan.Physical
 	t.Aggregates = t.plan.GetQuery().GetAggregates()
 	// parse group by field ids
 	groupByFieldsIDs, err := translateGroupByFieldIds(t.queryParams.groupByFields, t.schema.CollectionSchema)
@@ -727,11 +720,18 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	if err != nil {
 		return err
 	}
+	if len(groupByFieldsIDs) > 0 {
+		for _, field := range orderByFields {
+			if !slices.Contains(groupByFieldsIDs, field.GetFieldId()) {
+				return merr.WrapErrParameterInvalidMsg("ORDER BY field %d is not a GROUP BY key", field.GetFieldId())
+			}
+		}
+	}
 	t.plan.GetQuery().OrderByFields = orderByFields
 	// Also populate on RetrieveRequest so QN/Delegator can read directly
 	// without re-parsing serialized_expr_plan.
 	t.OrderByFields = orderByFields
-	if agg.HasPercentile(t.Aggregates) {
+	if agg.RequiresSelection(t.Aggregates) {
 		if t.viewQueryClient == nil {
 			return merr.Wrap(merr.ErrServiceUnimplemented, "percentile requires QueryView")
 		}
@@ -775,9 +775,9 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 		emptyOutputFields := make([]UniqueID, 0)
 		t.OutputFieldsId = emptyOutputFields
 		t.plan.OutputFieldIds = emptyOutputFields
-		aggFieldMap, err := agg.NewAggregationFieldMap(originalOuputFields, t.queryParams.groupByFields, t.userAggregates)
+		aggFieldMap, err := aggregationPlan.FieldMap(originalOuputFields, t.queryParams.groupByFields)
 		if err != nil {
-			return merr.WrapErrParameterInvalidMsg(err.Error())
+			return merr.Wrap(err, "bind aggregate outputs")
 		}
 		t.aggregationFieldMap = aggFieldMap
 	} else {
@@ -1150,7 +1150,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
 	// Percentile also needs Batch in the first round to retain its per-shard summaries and plans.
-	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.HasPercentile(t.Aggregates) &&
+	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
 		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	request := &queryclient.LegacyQueryRequest{
@@ -1182,7 +1182,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 			return merr.WrapErrServiceInternalMsg("QueryView Query returned a nil result")
 		}
 		if result.Stream == nil {
-			if agg.HasPercentile(t.Aggregates) {
+			if agg.RequiresSelection(t.Aggregates) {
 				t.queryViewPlans = result.GetPlans()
 			}
 			for _, retrieveResult := range result.Results {
@@ -1400,7 +1400,7 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	if err := t.formatTimeFields(ctx); err != nil {
 		return err
 	}
-	if t.postProcessPlan != nil {
+	if t.postProcessPlan != nil || t.aggregationFieldMap != nil {
 		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 		if maxOutputSize > 0 && int64(proto.Size(t.result)) > maxOutputSize {
 			return merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)

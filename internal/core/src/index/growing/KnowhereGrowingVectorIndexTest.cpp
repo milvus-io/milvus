@@ -177,14 +177,17 @@ class ControlledVectorNode final : public knowhere::IndexNode {
 
     knowhere::Status
     Deserialize(const knowhere::BinarySet& binset,
-                std::shared_ptr<knowhere::Config> cfg) override {
-        return inner_.Node()->Deserialize(binset, std::move(cfg));
+                std::shared_ptr<knowhere::Config> cfg,
+                milvus::OpContext* op_context = nullptr) override {
+        return inner_.Node()->Deserialize(binset, std::move(cfg), op_context);
     }
 
     knowhere::Status
     DeserializeFromFile(const std::string& path,
-                        std::shared_ptr<knowhere::Config> cfg) override {
-        return inner_.Node()->DeserializeFromFile(path, std::move(cfg));
+                        std::shared_ptr<knowhere::Config> cfg,
+                        milvus::OpContext* op_context = nullptr) override {
+        return inner_.Node()->DeserializeFromFile(
+            path, std::move(cfg), op_context);
     }
 
     std::unique_ptr<knowhere::BaseConfig>

@@ -727,8 +727,7 @@ func RetrievalFamily(f Feature) int {
 	}
 }
 
-// QueryAggregationFeature maps an aggregation operator name as
-// agg.MatchAggregationExpression returns it to its counter.
+// QueryAggregationFeature maps a logical aggregate name to its counter.
 func QueryAggregationFeature(op string) (f Feature, ok bool) {
 	switch op {
 	case "count":
@@ -741,6 +740,8 @@ func QueryAggregationFeature(op string) (f Feature, ok bool) {
 		return FeatureQueryAggMax, true
 	case "avg":
 		return FeatureQueryAggAvg, true
+	case "percentile":
+		return FeatureQueryAggPercentile, true
 	default:
 		return 0, false
 	}

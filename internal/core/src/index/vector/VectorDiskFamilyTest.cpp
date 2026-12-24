@@ -43,6 +43,7 @@
 #include "arrow/filesystem/localfs.h"
 #include "cachinglayer/Metrics.h"
 #include "folly/ScopeGuard.h"
+#include "folly/coro/BlockingWait.h"
 #include "knowhere/index/index_factory.h"
 #include "common/Utils.h"
 #include "common/OpContext.h"
@@ -51,11 +52,13 @@
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/VectorBuildInput.h"
 #include "index/contracts/query/IVectorReader.h"
+#include "index/test_utils/TestArtifactIO.h"
 #include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorDiskBuildFileManager.h"
 #include "index/vector/VectorDiskArtifact.h"
 #include "index/vector/VectorDiskBuilder.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
+#include "index/vector/VectorMemLoader.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "knowhere/index/index_factory.h"
 #include "knowhere/comp/index_param.h"
@@ -74,7 +77,7 @@ namespace milvus::index::test {
 namespace {
 
 // Exercise the native Serialize boundary without building a real ANN index.
-class SerializationTestNode final : public knowhere::IndexNode {
+class SerializationTestNode : public knowhere::IndexNode {
  public:
     explicit SerializationTestNode(std::function<knowhere::Status()> serialize)
         : serialize_(std::move(serialize)) {
@@ -117,12 +120,14 @@ class SerializationTestNode final : public knowhere::IndexNode {
     }
     knowhere::Status
     Deserialize(const knowhere::BinarySet&,
-                std::shared_ptr<knowhere::Config>) override {
+                std::shared_ptr<knowhere::Config>,
+                milvus::OpContext* = nullptr) override {
         throw std::logic_error("unexpected Deserialize");
     }
     knowhere::Status
     DeserializeFromFile(const std::string&,
-                        std::shared_ptr<knowhere::Config>) override {
+                        std::shared_ptr<knowhere::Config>,
+                        milvus::OpContext* = nullptr) override {
         throw std::logic_error("unexpected DeserializeFromFile");
     }
     std::unique_ptr<knowhere::BaseConfig>
@@ -372,7 +377,10 @@ BuildDisk(const std::string& raw_path,
         .embedding_offsets_path = build.offsets_path.empty()
                                       ? std::nullopt
                                       : std::make_optional(build.offsets_path),
-        .tensor = build.tensor,
+        .dataset = build.tensor
+                       ? knowhere::GenDataSet(
+                             build.logical_rows, build.dim, build.tensor)
+                       : nullptr,
         .raw_file_complete = build.tensor == nullptr,
     };
     auto artifact = std::move(*builder).Build(input);
@@ -543,7 +551,8 @@ template <typename T>
 void
 RunOrdinaryDiskSearch(bool mmap,
                       bool resident = false,
-                      bool defer_load = false) {
+                      bool defer_load = false,
+                      bool use_async_load = false) {
     auto files = storage::LocalDirectory::CreateOwned(
         "/tmp", "vector_disk_family_XXXXXX", "vector disk family test");
     const auto raw_path = files->Path() + "/raw";
@@ -555,7 +564,8 @@ RunOrdinaryDiskSearch(bool mmap,
               opened,
               {.mmap = mmap,
                .tensor = resident ? values.data() : nullptr,
-               .defer_load = defer_load});
+               .defer_load = defer_load,
+               .use_async_load = use_async_load});
     ASSERT_NE(opened.base, nullptr);
     const auto* reader = dynamic_cast<const IVectorReader*>(opened.base.get());
     ASSERT_NE(reader, nullptr);
@@ -759,6 +769,99 @@ TEST(VectorDiskFileManagerTest, MetadataCannotConvertLegacyFilesToRaw) {
               VectorDiskFileTransport::LegacySliced);
 }
 
+TEST(VectorLoadTest, KnowhereReceivesOperationForMemoryAndMmap) {
+    constexpr uint64_t sequence = 123456;
+    static std::optional<bool> received_async_load;
+    struct ContextConfig final : knowhere::BaseConfig {
+        CFG_BOOL enable_async_load;
+        ContextConfig() {
+            KNOWHERE_CONFIG_DECLARE_FIELD(enable_async_load)
+                .set_default(false)
+                .for_deserialize()
+                .for_deserialize_from_file();
+        }
+    };
+    class ContextNode final : public SerializationTestNode {
+     public:
+        ContextNode() : SerializationTestNode(nullptr) {
+        }
+        std::unique_ptr<knowhere::BaseConfig>
+        CreateConfig() const override {
+            return std::make_unique<ContextConfig>();
+        }
+        knowhere::Status
+        Deserialize(const knowhere::BinarySet&,
+                    std::shared_ptr<knowhere::Config> config,
+                    OpContext* ctx) override {
+            return CheckContext(*config, ctx);
+        }
+        knowhere::Status
+        DeserializeFromFile(const std::string&,
+                            std::shared_ptr<knowhere::Config> config,
+                            OpContext* ctx) override {
+            return CheckContext(*config, ctx);
+        }
+
+     private:
+        static knowhere::Status
+        CheckContext(const knowhere::Config& config, OpContext* ctx) {
+            received_async_load =
+                static_cast<const ContextConfig&>(config).enable_async_load;
+            EXPECT_NE(ctx, nullptr);
+            if (ctx) {
+                EXPECT_EQ(ctx->runtime_load_priority,
+                          LoadSchedulingPriority::Urgent);
+                EXPECT_EQ(ctx->sequence_id, uint64_t{sequence});
+                EXPECT_TRUE(ctx->cancellation_token.canBeCancelled());
+            }
+            return knowhere::Status::success;
+        }
+    };
+    constexpr auto type = "MILVUS_TEST_VECTOR_LOAD_CONTEXT";
+    static const auto& registration =
+        knowhere::IndexFactory::Instance().Register<knowhere::fp32>(
+            type,
+            [](const int32_t&, const knowhere::Object&)
+                -> knowhere::Index<knowhere::IndexNode> {
+                return knowhere::Index<ContextNode>::Create();
+            },
+            knowhere::feature::FLOAT32 | knowhere::feature::MMAP);
+    static_cast<void>(registration);
+    TestArtifactData data;
+    data.entries["payload"] = {1};
+    for (bool use_async : {false, true}) {
+        SCOPED_TRACE(use_async);
+        for (bool mmap : {false, true}) {
+            SCOPED_TRACE(mmap);
+            storage::LoadOptions options;
+            options.params = {
+                {"field_type", DataType::VECTOR_FLOAT},
+                {INDEX_TYPE, type},
+                {METRIC_TYPE, "L2"},
+                {DIM_KEY, 4},
+                {INDEX_ENGINE_VERSION,
+                 knowhere::Version::GetCurrentVersion().VersionNumber()}};
+            options.enable_mmap = mmap;
+            options.mmap_dir_path = "/tmp";
+            if (mmap) {
+                // The mode pinned by the source wins over stale index parameters.
+                options.params["enable_async_load"] = !use_async;
+            }
+            auto source = std::make_shared<TestArtifactSource>(
+                data, storage::Generation::V1V2);
+            auto loader = folly::coro::blockingWait(VectorMemLoader::Create(
+                LegacyIndexSource{source, use_async}, std::move(options)));
+            folly::CancellationSource cancel;
+            OpContext context(cancel.getToken(), sequence);
+            context.runtime_load_priority = LoadSchedulingPriority::Urgent;
+            received_async_load.reset();
+            auto index = loader->Load(&context, TestIndexCacheConfig());
+            EXPECT_EQ(index->CreateReader(&context)->Count(), 1);
+            EXPECT_EQ(received_async_load, use_async);
+        }
+    }
+}
+
 TEST(VectorDiskFamilyTest, SerializationRequiresMemoryOrFileOutput) {
     for (int outputs = 0; outputs < 4; ++outputs) {
         SCOPED_TRACE(outputs);
@@ -939,7 +1042,10 @@ TEST(VectorDiskCacheTest, NativeLazyEngineUsesAdmissionAndResidentAccounting) {
 }
 
 TEST(VectorDiskFamilyTest, CachedFloatBuildLoadSearchAndRawCapability) {
-    RunOrdinaryDiskSearch<float>(false, false, true);
+    for (bool async : {false, true}) {
+        SCOPED_TRACE(async);
+        RunOrdinaryDiskSearch<float>(false, false, true, async);
+    }
 }
 
 TEST(VectorDiskFamilyTest, FloatBuildLoadSearchAndRawCapability) {
@@ -1013,7 +1119,7 @@ TEST(VectorDiskFamilyTest, PreparedInputFollowsBuilderOptions) {
         const auto values = MakeRows<float>();
         const bool use_memory = materializer.InputSpec().use_memory;
         if (direct && use_memory) {
-            std::memcpy(materializer.AllocateInput(),
+            std::memcpy(materializer.MutableInput(),
                         values.data(),
                         values.size() * sizeof(float));
             materializer.FinishInput(kRows);
@@ -1047,7 +1153,10 @@ TEST(VectorDiskFamilyTest, MmapCapabilityAndSearch) {
 }
 
 void
-RunNullableDiskBuild(bool resident, bool embedding_list = false) {
+RunNullableDiskBuild(bool resident,
+                     bool embedding_list = false,
+                     bool owned = false,
+                     bool fail_build = false) {
     const int64_t valid_rows = embedding_list ? kRows / 2 : kRows;
     const int64_t logical_rows = valid_rows + 5;
     const std::array<int64_t, 5> null_rows{
@@ -1132,6 +1241,9 @@ RunNullableDiskBuild(bool resident, bool embedding_list = false) {
                   {DISK_ANN_PQ_CODE_BUDGET, 0.001},
                   {DISK_ANN_BUILD_DRAM_BUDGET, 2},
                   {DISK_ANN_THREADS_NUM, 2}};
+    if (fail_build) {
+        params[DISK_ANN_MAX_DEGREE] = -1;
+    }
     VectorDiskBuilder<float> builder(
         embedding_list ? DataType::VECTOR_FLOAT : DataType::NONE,
         index_type,
@@ -1140,12 +1252,32 @@ RunNullableDiskBuild(bool resident, bool embedding_list = false) {
         kDim,
         params,
         files->Path());
-    auto artifact =
-        std::move(builder).Build({.raw_path = raw_path,
-                                  .validity_path = validity_path,
-                                  .embedding_offsets_path = offsets_path,
-                                  .tensor = resident ? values.data() : nullptr,
-                                  .raw_file_complete = !resident});
+    auto dataset =
+        resident ? knowhere::GenDataSet(kRows, kDim, values.data()) : nullptr;
+    if (owned) {
+        auto tensor =
+            knowhere::DataSet::AllocateTensor(values.size() * sizeof(float));
+        std::memcpy(tensor.get(), values.data(), values.size() * sizeof(float));
+        dataset = knowhere::GenDataSet(kRows, kDim, std::move(tensor));
+    }
+    PreparedVectorBuildFiles<float> input{
+        .raw_path = raw_path,
+        .validity_path = validity_path,
+        .embedding_offsets_path = offsets_path,
+        .dataset = dataset,
+        .raw_file_complete = !resident};
+    if (fail_build) {
+        EXPECT_ANY_THROW(std::move(builder).Build(input));
+        ASSERT_NE(dataset, nullptr);
+        EXPECT_FALSE(dataset->HasIdMapData());
+        EXPECT_EQ(dataset->GetTensor(), owned ? nullptr : values.data());
+        return;
+    }
+    auto artifact = std::move(builder).Build(input);
+    if (dataset) {
+        EXPECT_FALSE(dataset->HasIdMapData());
+        EXPECT_EQ(dataset->GetTensor(), owned ? nullptr : values.data());
+    }
     ASSERT_NE(artifact, nullptr);
     ASSERT_NE(native_index->Node(), nullptr);
     const auto& id_map = native_index->Node()->GetIdMap();
@@ -1174,6 +1306,18 @@ RunNullableDiskBuild(bool resident, bool embedding_list = false) {
             EXPECT_EQ(id_map.MapOutToIn(row), -1);
         }
     }
+}
+
+TEST(VectorDiskFamilyTest, OwnedNullableTensorPreservesRowMapping) {
+    RunNullableDiskBuild(true, false, true);
+}
+
+TEST(VectorDiskFamilyTest, OwnedEmbeddingListTensorPreservesParentMapping) {
+    RunNullableDiskBuild(true, true, true);
+}
+
+TEST(VectorDiskFamilyTest, FailedBuildLeavesCallerDatasetWithoutValidity) {
+    RunNullableDiskBuild(true, false, false, true);
 }
 
 TEST(VectorDiskFamilyTest, NullableBuildPreservesRowMapping) {

@@ -110,9 +110,11 @@ ParseRuntimeParams(const Config& params) {
         result.field_type != DataType::ARRAY) {
         result.value_type = result.field_type;
     }
-    result.nullable =
-        GetValueFromConfigOrFallback<bool>(params, "nullable", false);
     result.nested = ReadRequiredNestedParam(params, "bitmap loader");
+    result.nullable = result.nested ? GetValueFromConfigOrFallback<bool>(
+                                          params, ELEMENT_NULLABLE, false)
+                                    : GetValueFromConfigOrFallback<bool>(
+                                          params, "nullable", false);
     result.value_lookup = (result.field_type != DataType::ARRAY &&
                            !IsJsonArrayProjection(params)) ||
                           result.nested;
@@ -829,8 +831,8 @@ LoadBitmapPayload(bool use_async,
                   const storage::LoadOptions& opts,
                   const RuntimeParams& params,
                   const BitmapMeta& meta) {
-    TargetBitmap validity(meta.count, meta.nested || !params.nullable);
-    bool rebuild_validity = params.nullable && !meta.nested;
+    TargetBitmap validity(meta.count, !params.nullable);
+    bool rebuild_validity = params.nullable;
     if (source.HasEntry(BITMAP_INDEX_VALID_BITSET)) {
         auto encoded = co_await source.ReadEntryAsync(BITMAP_INDEX_VALID_BITSET,
                                                       use_async);
@@ -1198,11 +1200,9 @@ BitmapIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     state->meta = cached->meta;
     state->layout = cached->layout;
     const bool has_validity = directory.HasEntry(BITMAP_INDEX_VALID_BITSET);
-    state->rebuild_validity =
-        !has_validity && state->params.nullable && !state->meta.nested;
+    state->rebuild_validity = !has_validity && state->params.nullable;
     state->validity = std::make_shared<TargetBitmap>(
-        state->meta.count,
-        !has_validity && (state->meta.nested || !state->params.nullable));
+        state->meta.count, !has_validity && !state->params.nullable);
     IndexLoadPlan plan;
     plan.worker_writes = false;
     plan.load_context = state;

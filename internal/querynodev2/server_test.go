@@ -431,7 +431,20 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	pt := paramtable.Get()
 	node := &QueryNode{ctx: t.Context()}
 
+	var workers, bufferSize int
+	updateDiskWriter := mockey.Mock(initcore.InitDiskFileWriterConfig).To(func(_ context.Context, params *paramtable.ComponentParam) error {
+		workers = params.QueryNodeCfg.LocalFileIOWorkers()
+		bufferSize = params.QueryNodeCfg.DiskWriteBufferSizeKb.GetAsInt()
+		return nil
+	}).Build()
+	defer updateDiskWriter.UnPatch()
+	const legacyKey = "common.diskWriteBufferSizeKb"
+	key := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeFactor.Key
+	defer pt.Reset(legacyKey)
+	defer pt.Reset(key)
+	assert.NoError(t, pt.Save(key, "0.5"))
 	assert.NotPanics(t, func() { node.RegisterSegcoreConfigWatcher() })
+	assert.Equal(t, pt.QueryNodeCfg.LocalFileIOWorkers(), workers)
 
 	// verify watchers are triggered by saving config values
 	assert.NotPanics(t, func() {
@@ -456,6 +469,15 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 		pt.Save(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key, "67108864")
 	})
 	pt.Reset(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key)
+
+	assert.NoError(t, pt.Save(legacyKey, "128"))
+	assert.Equal(t, 128, bufferSize)
+	assert.Positive(t, workers)
+	assert.NoError(t, pt.Save(key, "0"))
+	assert.Zero(t, workers)
+	assert.NoError(t, pt.Save(key, "0.5"))
+	assert.Equal(t, pt.QueryNodeCfg.LocalFileIOWorkers(), workers)
+	assert.Positive(t, workers)
 
 	var cellTarget int64
 	updateCellTarget := mockey.Mock(initcore.UpdateLoadFieldDataCellTargetSizeBytes).To(func(bytes int64) {

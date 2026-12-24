@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 )
 
 func TestTranslateOutputFields(t *testing.T) {
@@ -254,13 +255,25 @@ func TestTranslateOutputFieldsDedupesAggregates(t *testing.T) {
 	fields := []string{"var_pop(val)", "avg(val)", "var_pop(val)", "avg(val)"}
 	_, _, _, aggregates, _, err := translateOutputFields(fields, schema, false)
 	assert.NoError(t, err)
-	assert.Len(t, aggregates, 5)
+	assert.Len(t, aggregates, 2)
+	compiled, err := agg.CompileAggregationPlan(aggregates)
+	assert.NoError(t, err)
+	assert.Len(t, compiled.Physical, 4)
 	fieldMap, err := agg.NewAggregationFieldMap(fields, nil, aggregates)
 	assert.NoError(t, err)
-	assert.Equal(t, []int{0, 1, 2}, fieldMap.IndexesAt(0))
-	assert.Equal(t, []int{3, 4}, fieldMap.IndexesAt(1))
-	assert.Equal(t, fieldMap.IndexesAt(0), fieldMap.IndexesAt(2))
-	assert.Equal(t, fieldMap.IndexesAt(1), fieldMap.IndexesAt(3))
+	results, err := fieldMap.Finalize([]*schemapb.FieldData{
+		testutils.NewDoubleFieldDataWithValue("mean", []float64{3}),
+		makeTestInt64Field(101, "count", []int64{2}),
+		testutils.NewDoubleFieldDataWithValue("m2", []float64{2}),
+		testutils.NewDoubleFieldDataWithValue("sum", []float64{6}),
+	})
+	if !assert.NoError(t, err) || !assert.Len(t, results, 4) {
+		return
+	}
+	for i, want := range []float64{1, 3, 1, 3} {
+		assert.Equal(t, fields[i], results[i].GetFieldName())
+		assert.Equal(t, []float64{want}, results[i].GetScalars().GetDoubleData().GetData())
+	}
 }
 
 func TestTranslateOutputFields_StructArrayField(t *testing.T) {

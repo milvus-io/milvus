@@ -157,7 +157,7 @@ func (l *fakeQVLoader) LoadPKCandidate(ctx context.Context, segment qvLoadedSegm
 	return err
 }
 
-func (l *fakeQVLoader) FinalizeLoad(qvLoadedSegment) error {
+func (l *fakeQVLoader) FinalizeLoad(context.Context, qvLoadedSegment) error {
 	l.finalized = true
 	return l.err
 }

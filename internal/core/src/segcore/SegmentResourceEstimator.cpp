@@ -63,6 +63,7 @@
 #include "storage/LocalFileIOPool.h"
 #include "storage/MmapManager.h"
 #include "tantivy-wrapper.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::segcore {
@@ -589,50 +590,94 @@ struct VortexFiles {
 std::optional<VortexFiles>
 EstimateVortexFiles(const SegmentLoadInfo& target,
                     const LoadDiff& diff,
-                    std::optional<int> group_id,
-                    size_t field_count,
-                    uint64_t& proxy_bytes) {
+                    const ColumnGroupLoadAction& action,
+                    uint64_t& proxy_bytes,
+                    uint64_t& coverage_scratch) {
     std::optional<VortexFiles> result;
-    if (group_id &&
-        static_cast<size_t>(*group_id) < diff.column_group_formats.size() &&
-        diff.column_group_formats[*group_id] ==
+    const auto group_id = static_cast<size_t>(action.group_id);
+    if (group_id < diff.column_group_formats.size() &&
+        diff.column_group_formats[group_id] ==
             VortexColumnGroupLocalFormat::Vortex) {
+        const auto field_count = action.field_ids.size();
+        const auto file_tables =
+            SaturatingMultiply(field_count, VortexColumn::FileStateSize());
         proxy_bytes = SaturatingAdd(
             proxy_bytes,
             SaturatingAdd(
                 sizeof(VortexColumnGroup),
                 SaturatingMultiply(field_count, sizeof(VortexColumn))));
+        if (const auto& source = action.policy.reuse_vortex) {
+            proxy_bytes = SaturatingAdd(
+                proxy_bytes,
+                SaturatingMultiply(source->file_count, file_tables));
+            // Only the proxies are new. Keep the actual payload size for
+            // derived work that must read through the existing slots.
+            return VortexFiles{source->file_bytes,
+                               Nonnegative(target.GetNumOfRows())};
+        }
         auto& physical = result.emplace();
         const auto groups = target.GetCachedColumnGroups();
-        if (groups && static_cast<size_t>(*group_id) < groups->size()) {
-            const auto& files = groups->at(*group_id)->files;
+        if (groups && group_id < groups->size()) {
+            const auto& files = groups->at(group_id)->files;
             // Each file owns a planner per distinct physical column. Variable
             // cell metadata is approximated by the serialized footer size.
             using Planner = milvus_storage::vortex::VortexPlanner;
-            using Entry = decltype(VortexColumnGroup::FileState::
-                                       field_planners)::value_type;
-            const auto columns = groups->at(*group_id)->columns.size();
-            const auto planners = SaturatingMultiply(
-                files.size(), columns ? columns : field_count);
-            proxy_bytes = SaturatingAdd(
-                proxy_bytes,
-                SaturatingMultiply(planners, sizeof(Planner) + sizeof(Entry)));
+            using Entry =
+                decltype(VortexColumnGroup::FileState::field_plans)::value_type;
+            // Slices contribute logical rows but share one file, footer and
+            // set of planners per physical path within this projection.
+            struct Source {
+                uint64_t rows = 0;
+                uint64_t size = 0;
+                uint64_t footer = 0;
+            };
+            std::unordered_map<std::string_view, Source> sources;
             for (const auto& file : files) {
+                auto [it, inserted] = sources.try_emplace(file.path);
+                auto& source = it->second;
+                // The first slice opens the file, even with a zero hint.
+                if (inserted) {
+                    source.footer = file.Get<uint64_t>(
+                        milvus_storage::api::kPropertyFooterSize, 0);
+                }
                 const auto size = file.Get<uint64_t>(
                     milvus_storage::api::kPropertyFileSize, 0);
+                source.size = std::max(source.size, size);
                 const auto rows =
                     file.start_index >= 0 && file.end_index > file.start_index
                         ? static_cast<uint64_t>(file.end_index -
                                                 file.start_index)
                         : 0;
+                source.rows = SaturatingAdd(source.rows, rows);
+            }
+            proxy_bytes = SaturatingAdd(
+                proxy_bytes,
+                SaturatingMultiply(
+                    files.size(),
+                    sizeof(VortexColumnGroup::Slice) + sizeof(int64_t)));
+            // A disjoint slice contributes two live row_deltas nodes until
+            // the sweep. Allow three links and a padded color per tree node.
+            constexpr auto endpoint_bytes =
+                sizeof(std::pair<const uint64_t, int64_t>) + 4 * sizeof(void*);
+            coverage_scratch = SaturatingAdd(
+                coverage_scratch,
+                SaturatingMultiply(files.size(), 2 * endpoint_bytes));
+            const auto columns = groups->at(group_id)->columns.size();
+            proxy_bytes = SaturatingAdd(
+                proxy_bytes, SaturatingMultiply(sources.size(), file_tables));
+            const auto planners = SaturatingMultiply(
+                sources.size(), columns ? columns : field_count);
+            proxy_bytes = SaturatingAdd(
+                proxy_bytes,
+                SaturatingMultiply(planners, sizeof(Planner) + sizeof(Entry)));
+            for (const auto& [_, source] : sources) {
+                auto [rows, size, footer] = source;
                 physical.rows = SaturatingAdd(physical.rows, rows);
                 if (!size) {
                     physical.unsized_rows =
                         SaturatingAdd(physical.unsized_rows, rows);
                 }
                 physical.bytes = SaturatingAdd(physical.bytes, size);
-                auto footer = file.Get<uint64_t>(
-                    milvus_storage::api::kPropertyFooterSize, 0);
                 if (!footer) {
                     // Mirror VortexFooterReader's initial tail read. Retries
                     // can grow it if the manifest omits a larger footer.
@@ -792,8 +837,16 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         GetBoolFromRepeatedKVs(input.schema().properties(), "mmap.enabled");
     std::unordered_set<int64_t> skip_fields;
     std::unordered_set<int64_t> bm25_outputs;
+    std::unordered_map<int64_t, size_t> field_index_counts;
     if (!options.prefer_field_data) {
         skip_fields.reserve(input.indexes_size());
+        field_index_counts.reserve(input.indexes_size());
+        for (const auto& info : input.indexes()) {
+            const auto field_id = info.field().fieldid();
+            if (fields.find(field_id) != fields.end()) {
+                ++field_index_counts[field_id];
+            }
+        }
         std::unordered_set<std::string_view> bm25_output_names;
         for (const auto& function : input.schema().functions()) {
             if (function.type() == proto::schema::BM25) {
@@ -832,11 +885,15 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 std::max(resource.max_disk_cost, resource.final_disk_cost));
         }
         const auto field_id = info.field().fieldid();
+        const auto* field = fields.at(field_id);
+        // Primary keys always retain their raw column, and a field with two or
+        // more indexes retains its raw column (matching SegmentLoadInfo and
+        // NormalizePublishedState).
         if (resource.has_raw_data && !options.prefer_field_data &&
+            !field->is_primary_key() && field_index_counts[field_id] == 1 &&
             (IsVector(info.field()) || !input.has_manifest())) {
             skip_fields.insert(field_id);
-        } else if (!options.prefer_field_data &&
-                   fields.at(field_id)->is_function_output() &&
+        } else if (!options.prefer_field_data && field->is_function_output() &&
                    IsVector(info.field()) && bm25_outputs.contains(field_id)) {
             skip_fields.insert(field_id);
         }
@@ -1243,7 +1300,7 @@ ReadWorkers(bool async_load, uint64_t sync_workers, uint64_t slots) {
 
 RuntimeLimits
 GetRuntimeLimits(int64_t storage_version) {
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const bool async_load = storage::LoadAsyncReadEnabled();
     const auto slots = admission.CapacitySlots();
     // V2 still finalizes on synchronous load workers.
@@ -1273,7 +1330,7 @@ GetRuntimeLimits(int64_t storage_version) {
 
 CLoadResourceUsage
 SharedLoadOverheadLimit() {
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const bool async_load = storage::LoadAsyncReadEnabled();
     const auto sync_workers =
         async_load
@@ -1491,11 +1548,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     // disjoint projections can share their persistent allowance.
     std::unordered_map<int64_t, const proto::segcore::FieldBinlog*>
         groups_by_id;
-    if (!diff.load_external_manifest &&
-        (!diff.column_groups_to_load.empty() ||
-         !diff.column_groups_to_replace.empty() ||
-         !diff.column_groups_to_lazyload.empty() ||
-         !diff.column_groups_to_lazyreplace.empty())) {
+    if (!diff.load_external_manifest && diff.HasColumnGroupActions()) {
         groups_by_id.reserve(supplied.size());
         for (const auto& group : supplied) {
             // Preserve the first matching descriptor for duplicate IDs.
@@ -1509,15 +1562,13 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     std::vector<int> matched_groups;
     // Building an index can read through a proxy without removing it.
     uint64_t proxy_bytes = 0;
+    uint64_t coverage_scratch = 0;
     diff.ForEachColumnGroup([&](const auto& action) {
         if (diff.load_external_manifest) {
             // PrepareExternalColumnGroups emits one action per physical
             // Vortex group, even for mixed warmup policies.
-            const auto files = EstimateVortexFiles(target,
-                                                   diff,
-                                                   action.group_id,
-                                                   action.field_ids.size(),
-                                                   proxy_bytes);
+            const auto files = EstimateVortexFiles(
+                target, diff, action, proxy_bytes, coverage_scratch);
             if (files && !action.defer_payload) {
                 auto& floor = estimate_options.external_vortex_floor;
                 auto& bytes = action.policy.fields.enable_mmap
@@ -1611,7 +1662,9 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         estimate_options.projection_rows = projection_rows;
     }
     auto add_projection = [&](std::optional<int> group_id,
-                              std::span<const FieldId> ids) {
+                              std::span<const FieldId> ids,
+                              std::optional<VortexFiles> vortex_files =
+                                  std::nullopt) {
         const auto found =
             group_id ? groups_by_id.find(*group_id) : groups_by_id.end();
         const proto::segcore::FieldBinlog* source =
@@ -1640,8 +1693,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
         }
         Projection projection;
-        projection.vortex_files = EstimateVortexFiles(
-            target, diff, group_id, ids.size(), proxy_bytes);
+        projection.vortex_files = vortex_files;
         auto& descriptors = projection.descriptors;
         if (source) {
             source = &sized_descriptor(*source);
@@ -1755,8 +1807,10 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     };
     auto add_groups = [&](const auto& entries) {
         for (const auto& entry : entries) {
+            const auto files = EstimateVortexFiles(
+                target, diff, entry, proxy_bytes, coverage_scratch);
             if (!entry.defer_payload) {
-                add_projection(entry.group_id, entry.field_ids);
+                add_projection(entry.group_id, entry.field_ids, files);
             }
         }
     };
@@ -2094,8 +2148,12 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     const auto metadata_bytes = SaturatingAdd(proxy_bytes, default_metadata);
     profile.profile.added_usage.memory_bytes =
         SaturatingAdd(profile.profile.added_usage.memory_bytes, metadata_bytes);
+    auto& private_memory = profile.profile.private_overhead.memory_bytes;
+    private_memory = SaturatingAdd(private_memory, coverage_scratch);
+    // Tiered admission uses non_evictable instead of added + private.
     profile.non_evictable.memory_bytes =
-        SaturatingAdd(profile.non_evictable.memory_bytes, metadata_bytes);
+        SaturatingAdd(profile.non_evictable.memory_bytes,
+                      SaturatingAdd(metadata_bytes, coverage_scratch));
     EstimateTextIndexActions(supplied,
                              planned_raw_heap,
                              target,

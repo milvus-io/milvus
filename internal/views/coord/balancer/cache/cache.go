@@ -439,7 +439,7 @@ func (c *Cache) PublishLoadConfig(id int64, cfg *loadmgr.LoadConfig, version uin
 	if next.config == cfg && next.configVersion == version {
 		return
 	}
-	key := idKey(id)
+	key := groupCollectionKey(id)
 	c.mu.Lock()
 	if next.config != nil {
 		for _, replica := range next.config.Replicas {

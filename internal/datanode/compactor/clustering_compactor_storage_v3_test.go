@@ -149,9 +149,12 @@ func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarAnalyzeManifestWithRo
 	s.Require().NoError(err)
 	defer s.task.cleanUp(context.Background())
 
-	analyzeResult, err := s.task.scalarAnalyzeSegment(context.Background(), s.task.plan.SegmentBinlogs[0])
-	s.Require().NoError(err)
-	s.Len(analyzeResult, 10240)
+	frequencies := &scalarFrequencies{counts: make(map[any]int64)}
+	s.Require().NoError(s.task.scalarAnalyzeSegment(context.Background(), s.task.plan.SegmentBinlogs[0], frequencies))
+	s.Require().Len(frequencies.counts, 10240)
+	for _, count := range frequencies.counts {
+		s.Require().EqualValues(1, count)
+	}
 }
 
 func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarCompactionWithManifest() {
@@ -572,7 +575,9 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualO
 	plan.Schema, plan.SegmentBinlogs, plan.TotalRows, plan.MaxSize = schema, nil, 2, 1
 	s.task.sortByFieldIDs = []int64{Int64Field}
 	s.task.compactionParams = compaction.GenParams()
-	s.task.compactionParams.UseMergeSort, s.task.compactionParams.BinLogMaxSize = true, 1
+	// Both rows arrive in one merge batch, which the one-byte segment size
+	// splits between two outputs.
+	s.task.compactionParams.UseMergeSort, s.task.compactionParams.BinLogMaxSize = true, 64<<20
 	alloc := allocator.NewLocalAllocator(7777777, math.MaxInt64)
 	expected := make(map[int64]uint64)
 	for _, id := range []int64{1000, 9} {

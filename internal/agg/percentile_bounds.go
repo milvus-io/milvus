@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type (
@@ -22,7 +23,8 @@ type (
 )
 
 // Each source contributes its own CDF. The maximum of a bucket contributes its
-// count to L, and the preceding maximum contributes the same count to U.
+// count to L. It is itself a sample, so U counts it at its own value and only
+// the rest of the bucket from the preceding maximum.
 func readBounds(sources percentileSources) (percentileBounds, error) {
 	var b percentileBounds
 	counts := make(map[int64]bucketBoundary)
@@ -52,12 +54,13 @@ func readBounds(sources percentileSources) (percentileBounds, error) {
 				point := counts[v]
 				point.word = v
 				point.lower += c
+				point.upper++
 				counts[v] = point
 				if j == 0 {
-					b.initialUpper += c
+					b.initialUpper += c - 1
 				} else {
 					point = counts[prev]
-					point.upper += c
+					point.upper += c - 1
 					counts[prev] = point
 				}
 				prev = v
@@ -95,7 +98,7 @@ func (b percentileBounds) target(p *PercentileAggregate) rankTarget {
 	if p.p == 1 {
 		return rankTarget{lo: b.points[len(b.points)-1].word, resolved: true}
 	}
-	t := rankTarget{lo: b.min}
+	var t rankTarget
 	if p.continuous {
 		position := float64(p.p * float64(b.n-1)) //nolint:gocritic // Force rounding before subtracting the integer part.
 		lower := math.Floor(position)
@@ -105,14 +108,24 @@ func (b percentileBounds) target(p *PercentileAggregate) rankTarget {
 		t.k = max(int64(1), int64(math.Ceil(p.p*float64(b.n))))
 		t.j = t.k
 	}
-	if t.k > b.initialUpper {
-		i := sort.Search(len(b.points), func(i int) bool { return b.points[i].upper >= t.k })
-		t.lo = b.points[i].word
-	}
-	i := sort.Search(len(b.points), func(i int) bool { return b.points[i].lower >= t.j })
-	t.hi = b.points[i].word
-	t.resolved = p.approximate || t.lo == t.hi
+	t.lo, t.hi = b.floor(t.k), b.ceil(t.j)
+	// The summaries determine the value at a rank when its bounds meet.
+	t.resolved = p.approximate || (t.lo == b.ceil(t.k) && t.hi == b.floor(t.j))
 	return t
+}
+
+// floor and ceil are the tightest bounds on the value at a rank.
+func (b percentileBounds) floor(rank int64) int64 {
+	if rank <= b.initialUpper {
+		return b.min
+	}
+	i := sort.Search(len(b.points), func(i int) bool { return b.points[i].upper >= rank })
+	return b.points[i].word
+}
+
+func (b percentileBounds) ceil(rank int64) int64 {
+	i := sort.Search(len(b.points), func(i int) bool { return b.points[i].lower >= rank })
+	return b.points[i].word
 }
 
 // Candidate requests retain shared endpoints even where two intervals touch.
@@ -245,19 +258,6 @@ func wordFloat(w int64) float64 {
 	return math.Float64frombits(uint64(w))
 }
 
-func percentileValue(t schemapb.DataType, w int64) any {
-	switch t {
-	case schemapb.DataType_Float:
-		return float32(wordFloat(w))
-	case schemapb.DataType_Double:
-		return wordFloat(w)
-	case schemapb.DataType_Int64, schemapb.DataType_Timestamptz:
-		return w
-	default:
-		return int32(w)
-	}
-}
-
 func numericFloat(t schemapb.DataType, w int64) float64 {
 	if t == schemapb.DataType_Float || t == schemapb.DataType_Double {
 		return wordFloat(w)
@@ -265,12 +265,12 @@ func numericFloat(t schemapb.DataType, w int64) float64 {
 	return float64(w)
 }
 
-func interpolatePercentile(t schemapb.DataType, lo, hi int64, fraction float64) any {
+func interpolateWord(t schemapb.DataType, lo, hi int64, fraction float64) int64 {
 	if fraction == 0 || lo == hi {
 		if t == schemapb.DataType_Timestamptz {
 			return lo
 		}
-		return numericFloat(t, lo)
+		return floatWord(numericFloat(t, lo))
 	}
 	var left, right big.Rat
 	if t == schemapb.DataType_Float || t == schemapb.DataType_Double {
@@ -289,7 +289,7 @@ func interpolatePercentile(t schemapb.DataType, lo, hi int64, fraction float64) 
 		return new(big.Int).Div(value.Num(), value.Denom()).Int64()
 	}
 	result, _ := value.Float64()
-	return result
+	return floatWord(result)
 }
 
 func groupKeys(fields []*schemapb.FieldData, rows int) ([]string, error) {
@@ -337,30 +337,50 @@ func groupKeys(fields []*schemapb.FieldData, rows int) ([]string, error) {
 	return result, nil
 }
 
-// PercentileRescan executes the candidate aggregate slots on the original shard plans.
-type PercentileRescan func(context.Context, []*planpb.Aggregate) (*FinalAggregationResult, error)
-
-func (m *AggregationFieldMap) FinalizePercentiles(ctx context.Context, r *FinalAggregationResult, keyCount int, rescanPercentile PercentileRescan) ([]*schemapb.FieldData, error) {
-	rows, err := r.rowCount()
-	if err != nil {
-		return nil, err
+// Bind the final payload once per projection. Candidate rescans and summary
+// results use the same ordered-word encoding.
+func percentileWriter(out *schemapb.FieldData, rows int) func(int, int64) {
+	s := out.GetScalars()
+	switch out.Type {
+	case schemapb.DataType_Int64, schemapb.DataType_Timestamptz:
+		dst := make([]int64, rows)
+		if out.Type == schemapb.DataType_Int64 {
+			s.GetLongData().Data = dst
+		} else {
+			s.GetTimestamptzData().Data = dst
+		}
+		return func(row int, word int64) { dst[row] = word }
+	case schemapb.DataType_Float:
+		dst := make([]float32, rows)
+		s.GetFloatData().Data = dst
+		return func(row int, word int64) { dst[row] = float32(wordFloat(word)) }
+	case schemapb.DataType_Double:
+		dst := make([]float64, rows)
+		s.GetDoubleData().Data = dst
+		return func(row int, word int64) { dst[row] = wordFloat(word) }
+	default:
+		dst := make([]int32, rows)
+		s.GetIntData().Data = dst
+		return func(row int, word int64) { dst[row] = int32(word) }
 	}
+}
+
+func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescanPercentile AggregateRescan) ([]*schemapb.FieldData, error) {
 	keys, err := groupKeys(r.fieldDatas[:keyCount], rows)
 	if err != nil {
 		return nil, err
 	}
 	fields := append([]*schemapb.FieldData(nil), r.fieldDatas...)
+	writers := make([]func(int, int64), len(m.percentiles))
 	bySlot := make(map[int][]int)
 	for i, p := range m.percentiles {
-		t := p.inputType
-		if p.continuous && t != schemapb.DataType_Timestamptz {
-			t = schemapb.DataType_Double
-		}
-		fd, err := genEmptyFieldDataByType(t)
+		fd, err := genEmptyFieldDataByType(p.outputType())
 		if err != nil {
 			return nil, err
 		}
 		fd.FieldName = p.originalName
+		writers[i] = percentileWriter(fd, rows)
+		typeutil.SetFieldDataValidData(fd, make([]bool, rows))
 		fields = append(fields, fd)
 		slot := m.percentileSlots[i]
 		bySlot[slot] = append(bySlot[slot], i)
@@ -380,7 +400,11 @@ func (m *AggregationFieldMap) FinalizePercentiles(ctx context.Context, r *FinalA
 	for slot, projections := range bySlot {
 		f := fieldTargets{projections: projections, rows: make([]rowTargets, rows)}
 		scan := &planpb.PercentileScan{}
-		for row, sources := range r.stateInputs[slot] {
+		column, ok := r.stateInputs[slot].(percentileColumn)
+		if !ok || len(column) != rows {
+			return nil, merr.WrapErrDataIntegrityMsg("missing percentile state")
+		}
+		for row, sources := range column {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -401,6 +425,7 @@ func (m *AggregationFieldMap) FinalizePercentiles(ctx context.Context, r *FinalA
 		if len(scan.Targets) > 0 {
 			a := m.percentiles[projections[0]].ToPB()
 			a.Percentile = scan
+			a.MergeRule = independentMerge(planpb.AggregateMergeRule_PERCENTILE, uint32(len(scans)))
 			f.candidateSlot = len(scans)
 			scans = append(scans, a)
 		}
@@ -439,7 +464,12 @@ func (m *AggregationFieldMap) FinalizePercentiles(ctx context.Context, r *FinalA
 				if !ok {
 					return nil, merr.WrapErrDataIntegrityMsg("missing percentile candidate group")
 				}
-				edges, err = readCandidates(t.scan, candidates.stateInputs[f.candidateSlot][index])
+				column, ok := candidates.stateInputs[f.candidateSlot].(percentileColumn)
+				if !ok || index >= len(column) {
+					return nil, merr.WrapErrDataIntegrityMsg("missing percentile candidate state")
+				}
+				sources := column[index]
+				edges, err = readCandidates(t.scan, sources)
 				if err != nil {
 					return nil, err
 				}
@@ -451,33 +481,32 @@ func (m *AggregationFieldMap) FinalizePercentiles(ctx context.Context, r *FinalA
 				if err != nil {
 					return nil, err
 				}
-				if err := AssembleSingleValue(value, fields[len(r.fieldDatas)+pi]); err != nil {
-					return nil, err
-				}
+				writers[pi](row, value)
+				typeutil.GetFieldDataValidData(fields[len(r.fieldDatas)+pi])[row] = t.n > 0
 			}
 		}
 	}
 	return fields, nil
 }
 
-func (rank rankTarget) value(p *PercentileAggregate, count int64, scan *planpb.PercentileTarget, edges []candidateEdge) (*FieldValue, error) {
+func (rank rankTarget) value(p *PercentileAggregate, count int64, scan *planpb.PercentileTarget, edges []candidateEdge) (int64, error) {
 	if count == 0 {
-		return NewNullFieldValue(), nil
+		return 0, nil
 	}
-	lo, hi := rank.lo, rank.lo
+	lo, hi := rank.lo, rank.hi
 	if !rank.resolved {
 		var err error
 		lo, err = candidateAt(scan.Edges, edges, rank.k)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 		hi, err = candidateAt(scan.Edges, edges, rank.j)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 	}
 	if !p.continuous {
-		return NewFieldValue(percentileValue(p.inputType, lo)), nil
+		return lo, nil
 	}
-	return NewFieldValue(interpolatePercentile(p.inputType, lo, hi, rank.fraction)), nil
+	return interpolateWord(p.inputType, lo, hi, rank.fraction), nil
 }

@@ -111,28 +111,19 @@ func (t *reshardTask) GetTaskState() taskcommon.State {
 }
 func (t *reshardTask) GetTaskNodeID() int64 { return t.GetNodeID() }
 func (t *reshardTask) GetTaskSlot() int64 {
-	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job != nil {
-		return reshardSlot(job, getImportV3Config())
-	}
-	return 1
+	p := t.task.Load()
+	return taskresource.MemorySlots(taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes()).Memory)
 }
 
 func (t *reshardTask) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
 
-// GetTaskResource prices a reshard run on the same reshardmem working set the
-// slot charge is derived from (reshardWorkingSet), so the two never disagree.
-// A job that is gone is priced at the floor so the task can be retired; an
-// invalid fragment-size config is a transient answer, recomputed next round.
 func (t *reshardTask) GetTaskResource() taskcommon.Resource {
 	job := t.importMeta.GetJob(context.TODO(), t.GetJobID())
 	if job == nil {
 		return taskresource.Default()
 	}
-	workingSet, err := reshardWorkingSet(job, getImportV3Config())
-	if err != nil {
-		return taskresource.Default()
-	}
-	return taskresource.ImportV3(workingSet)
+	p := t.task.Load()
+	return taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes())
 }
 
 func (t *reshardTask) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }
@@ -214,8 +205,9 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 		return
 	}
 	req := &datapb.ReshardTaskRequest{
-		JobId: p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
-		Slot: reshardSlot(job, cfg), StorageConfig: meta.CreateStorageConfig(),
+		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetDecodedBytes(), p.GetSegmentTargetBytes()),
+		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
+		Slot: t.GetTaskSlot(), StorageConfig: meta.CreateStorageConfig(),
 		Plan: plan,
 	}
 	if err := meta.WrapPluginContext(t.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {

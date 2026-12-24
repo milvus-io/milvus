@@ -21,16 +21,27 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/proto/modelservicepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -97,8 +108,9 @@ func TestLoadConfig(t *testing.T) {
 				serverNameOverride: "",
 				MaxRecvMsgSize:     1024 * 1024 * 100,
 				MaxSendMsgSize:     1024 * 1024 * 100,
-				Timeout:            10 * time.Second,
+				ConnectTimeout:     3 * time.Second,
 				KeepAliveTime:      30 * time.Second,
+				KeepAliveTimeout:   10 * time.Second,
 			},
 		},
 		{
@@ -117,8 +129,9 @@ func TestLoadConfig(t *testing.T) {
 				serverNameOverride: "example.com",
 				MaxRecvMsgSize:     1024 * 1024 * 100,
 				MaxSendMsgSize:     1024 * 1024 * 100,
-				Timeout:            10 * time.Second,
+				ConnectTimeout:     3 * time.Second,
 				KeepAliveTime:      30 * time.Second,
+				KeepAliveTimeout:   10 * time.Second,
 			},
 		},
 		{
@@ -150,8 +163,67 @@ func TestLoadConfig(t *testing.T) {
 				serverNameOverride: "",
 				MaxRecvMsgSize:     1024 * 1024 * 100,
 				MaxSendMsgSize:     1024 * 1024 * 100,
-				Timeout:            10 * time.Second,
+				ConnectTimeout:     3 * time.Second,
 				KeepAliveTime:      30 * time.Second,
+				KeepAliveTimeout:   10 * time.Second,
+			},
+		},
+		{
+			// The config manager delivers keys in lower case.
+			name: "lowercase keys",
+			config: map[string]string{
+				"endpoint":           "localhost:8080",
+				"enabletls":          "true",
+				"certfile":           "/path/to/cert.pem",
+				"servernameoverride": "example.com",
+			},
+			expectError: false,
+			expected: &clientConfig{
+				endpoint:           "localhost:8080",
+				enableTLS:          true,
+				caPemPath:          "/path/to/cert.pem",
+				serverNameOverride: "example.com",
+				MaxRecvMsgSize:     1024 * 1024 * 100,
+				MaxSendMsgSize:     1024 * 1024 * 100,
+				ConnectTimeout:     3 * time.Second,
+				KeepAliveTime:      30 * time.Second,
+				KeepAliveTimeout:   10 * time.Second,
+			},
+		},
+		{
+			name: "custom timeouts",
+			config: map[string]string{
+				"endpoint":         "localhost:8080",
+				"connectTimeout":   "500ms",
+				"keepAliveTime":    "1m",
+				"keepAliveTimeout": "5s",
+			},
+			expectError: false,
+			expected: &clientConfig{
+				endpoint:         "localhost:8080",
+				MaxRecvMsgSize:   1024 * 1024 * 100,
+				MaxSendMsgSize:   1024 * 1024 * 100,
+				ConnectTimeout:   500 * time.Millisecond,
+				KeepAliveTime:    time.Minute,
+				KeepAliveTimeout: 5 * time.Second,
+			},
+		},
+		{
+			name: "invalid timeouts keep defaults",
+			config: map[string]string{
+				"endpoint":         "localhost:8080",
+				"connectTimeout":   "abc",
+				"keepAliveTime":    "-1s",
+				"keepAliveTimeout": "0s",
+			},
+			expectError: false,
+			expected: &clientConfig{
+				endpoint:         "localhost:8080",
+				MaxRecvMsgSize:   1024 * 1024 * 100,
+				MaxSendMsgSize:   1024 * 1024 * 100,
+				ConnectTimeout:   3 * time.Second,
+				KeepAliveTime:    30 * time.Second,
+				KeepAliveTimeout: 10 * time.Second,
 			},
 		},
 	}
@@ -169,6 +241,105 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
+// TestLoadConfig_FromConfigFile reads a milvus.yaml the way the
+// function.models.zilliz.* ParamGroup does. The config manager returns the
+// keys lowercased, so camelCase lookups would miss them.
+func TestLoadConfig_FromConfigFile(t *testing.T) {
+	yamlPath := filepath.Join(t.TempDir(), "milvus.yaml")
+	yaml := `function:
+  models:
+    zilliz:
+      endpoint: localhost:8080
+      enableTLS: true
+      certFile: /path/to/cert.pem
+      serverNameOverride: example.com
+      connectTimeout: 5s
+`
+	require.NoError(t, os.WriteFile(yamlPath, []byte(yaml), 0o600))
+	mgr := config.NewManager()
+	require.NoError(t, mgr.AddSource(config.NewFileSource(&config.FileInfo{Files: []string{yamlPath}})))
+
+	prefix := "function.models.zilliz."
+	conf, err := loadConfig(mgr.GetEffectiveBy(config.WithPrefix(prefix), config.RemovePrefix(prefix)))
+	require.NoError(t, err)
+	assert.True(t, conf.enableTLS)
+	assert.Equal(t, "/path/to/cert.pem", conf.caPemPath)
+	assert.Equal(t, "example.com", conf.serverNameOverride)
+	assert.Equal(t, 5*time.Second, conf.ConnectTimeout)
+	assert.Equal(t, defaultKeepAliveTime, conf.KeepAliveTime)
+	assert.Equal(t, defaultKeepAliveTimeout, conf.KeepAliveTimeout)
+}
+
+func TestClientManager_GetConn_RebuildOnConfigChange(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := grpc.NewServer()
+	defer s.Stop()
+	go func() {
+		_ = s.Serve(lis)
+	}()
+
+	conf, err := loadConfig(map[string]string{"endpoint": lis.Addr().String()})
+	require.NoError(t, err)
+	mgr := &clientManager{}
+	defer mgr.Close()
+
+	conn1, err := mgr.GetConn(conf)
+	require.NoError(t, err)
+
+	same := *conf
+	conn2, err := mgr.GetConn(&same)
+	require.NoError(t, err)
+	assert.Same(t, conn1, conn2)
+
+	changed := *conf
+	changed.KeepAliveTime = time.Minute
+	conn3, err := mgr.GetConn(&changed)
+	require.NoError(t, err)
+	assert.NotSame(t, conn1, conn3)
+	assert.Equal(t, connectivity.Shutdown, conn1.GetState())
+}
+
+func TestTransportCredentials(t *testing.T) {
+	creds, err := transportCredentials(&clientConfig{endpoint: "localhost:8080"})
+	require.NoError(t, err)
+	assert.Equal(t, "insecure", creds.Info().SecurityProtocol)
+
+	creds, err = transportCredentials(&clientConfig{endpoint: "localhost:8080", enableTLS: true, serverNameOverride: "example.com"})
+	require.NoError(t, err)
+	assert.Equal(t, "tls", creds.Info().SecurityProtocol)
+
+	_, err = transportCredentials(&clientConfig{
+		endpoint:  "localhost:8080",
+		enableTLS: true,
+		caPemPath: filepath.Join(t.TempDir(), "missing.pem"),
+	})
+	assert.Error(t, err)
+}
+
+func TestClientManager_GetConn_TLSWithoutCertFile(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	// gRPC requires the server to offer h2 during the TLS handshake.
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	conf, err := loadConfig(map[string]string{
+		"endpoint":  srv.Listener.Addr().String(),
+		"enableTLS": "true",
+	})
+	require.NoError(t, err)
+	mgr := &clientManager{}
+	defer mgr.Close()
+
+	conn, err := mgr.GetConn(conf)
+	require.NoError(t, err)
+	client := NewZilliClientForTests("test-deployment", "test-cluster", "test-db", conn, 5000)
+	_, err = client.Embedding(context.Background(), []string{"hello"}, nil)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.ErrorContains(t, err, "certificate")
+}
+
 func TestDefaultClientConfig(t *testing.T) {
 	endpoint := "localhost:8080"
 	enableTLS := true
@@ -183,8 +354,9 @@ func TestDefaultClientConfig(t *testing.T) {
 	assert.Equal(t, serverNameOverride, config.serverNameOverride)
 	assert.Equal(t, 1024*1024*100, config.MaxRecvMsgSize)
 	assert.Equal(t, 1024*1024*100, config.MaxSendMsgSize)
-	assert.Equal(t, 10*time.Second, config.Timeout)
+	assert.Equal(t, 3*time.Second, config.ConnectTimeout)
 	assert.Equal(t, 30*time.Second, config.KeepAliveTime)
+	assert.Equal(t, 10*time.Second, config.KeepAliveTimeout)
 }
 
 func TestClientManager_GetConn(t *testing.T) {
@@ -210,6 +382,97 @@ func TestGetClientManager(t *testing.T) {
 
 	assert.NotNil(t, manager1)
 	assert.Equal(t, manager1, manager2)
+}
+
+type delayedAcceptListener struct {
+	net.Listener
+	delay       time.Duration
+	acceptCount atomic.Int32
+	closeOnce   sync.Once
+	closed      chan struct{}
+}
+
+func newDelayedAcceptListener(lis net.Listener, delay time.Duration) *delayedAcceptListener {
+	return &delayedAcceptListener{
+		Listener: lis,
+		delay:    delay,
+		closed:   make(chan struct{}),
+	}
+}
+
+func (l *delayedAcceptListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.acceptCount.Add(1)
+	timer := time.NewTimer(l.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return conn, nil
+	case <-l.closed:
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *delayedAcceptListener) Close() error {
+	l.closeOnce.Do(func() {
+		close(l.closed)
+	})
+	return l.Listener.Close()
+}
+
+func TestClientManager_GetConn_SlowServerPreface(t *testing.T) {
+	rawLis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	// Delay handing accepted connections to grpc.Server beyond the legacy ~100ms
+	// first-attempt connect budget (MinConnectTimeout: 10ms, BaseDelay: 100ms).
+	lis := newDelayedAcceptListener(rawLis, 150*time.Millisecond)
+	s := grpc.NewServer()
+	defer s.Stop()
+	defer lis.Close()
+
+	embeddingData := make([]byte, 8)
+	binary.LittleEndian.PutUint32(embeddingData[0:4], 0x3f800000) // 1.0
+	binary.LittleEndian.PutUint32(embeddingData[4:8], 0x40000000) // 2.0
+
+	modelservicepb.RegisterTextEmbeddingServiceServer(s, &mockTextEmbeddingServer{
+		response: &modelservicepb.TextEmbeddingResponse{
+			Status: &modelservicepb.Status{Code: 0, Msg: "success"},
+			Results: []*modelservicepb.EmbeddingResult{
+				{
+					Dense: &modelservicepb.DenseVector{
+						Dtype: modelservicepb.DenseVector_DTYPE_FLOAT,
+						Data:  embeddingData,
+						Dim:   2,
+					},
+				},
+			},
+		},
+	})
+
+	go func() {
+		_ = s.Serve(lis)
+	}()
+
+	clientConf, err := loadConfig(map[string]string{
+		"endpoint": rawLis.Addr().String(),
+	})
+	require.NoError(t, err)
+
+	mgr := &clientManager{}
+	conn, err := mgr.GetConn(clientConf)
+	require.NoError(t, err)
+	defer mgr.Close()
+
+	client := NewZilliClientForTests("test-deployment", "test-cluster", "test-db", conn, 5000)
+	embeddings, err := client.Embedding(context.Background(), []string{"hello"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, [][]float32{{1.0, 2.0}}, embeddings)
+	assert.Equal(t, int32(1), lis.acceptCount.Load())
 }
 
 func setupMockServer(t *testing.T) (*grpc.Server, *bufconn.Listener, func(context.Context, string) (net.Conn, error)) {

@@ -83,8 +83,25 @@ Only the last return from a stage publishes its successor. Any tasks left after 
 | --- | --- | --- |
 | In-flight RPCs per worker | `queryNode.scheduler.unsolvedQueueSize = 1024` | All five Phase 2 entry points share the counter. At the limit, admission immediately returns `TooManyRequests`. A nonpositive value disables this limit. A Hybrid Search counts once. Lowering the limit lets admitted RPCs finish. |
 | Pending work | One logical task per segment in an initial scan | An admitted RPC can enqueue a batch of any width atomically. The queue has no separate length limit. Unary Hybrid Search prepares all executable subqueries before submitting them with one enqueue timestamp. |
-| Execution slots | `queryNode.segcore.cgoPoolSizeRatio = 2.0` | SQScheduler follows the existing search execution pool capacity used by the Go SQPool and native executor. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
+| Execution slots | `queryNode.search.poolSizeFactor = auto` | The scheduler, Go SQPool and C++ search executor share the same size. A numeric factor sets workers per CPU, rounded up. Invalid factors and sizes over 1,024 use the default, capped at 1,024. Increasing capacity wakes the dispatcher. Decreasing it allows in-flight work to finish. |
 | GPU slots | `queryNode.scheduler.maxGpuReadConcurrency = 6` | Vector scans and index-based refinement on GPU-indexed collections occupy one execution slot and one GPU slot. Count-only scans, reduction, reranking and field reads use the shared execution slots. The effective GPU limit is at least one. |
+
+The shared CGO call limit takes the search pool size once when the CGO
+future wrapper initializes. Resizing search workers leaves this limit
+unchanged, including for load submissions and future cleanup.
+
+The C++ search fanout and driver prefetch pools have their own factors,
+`queryNode.segcore.search.fanoutPoolSizeFactor` and
+`queryNode.segcore.search.prefetchPoolSizeFactor`. Both default to 2 workers
+per CPU. Resizing either pool leaves execution slots unchanged.
+
+With `auto`, search and prefetch independently use the old settings. Milvus
+truncates `CPU × queryNode.scheduler.maxReadConcurrentRatio` (default 1),
+clamps it to the range 1 through `100 × CPU`, then multiplies by
+`queryNode.segcore.cgoPoolSizeRatio` (default 2) and rounds up. Fanout in
+`auto` mode uses `queryNode.segcore.searchFanoutPoolSizeRatio` and rounds
+to the nearest worker. Setting a numeric factor overrides the old settings
+for that pool alone. Switching back to `auto` restores the old settings.
 
 Each QN and SN scheduler applies its own slot limit. In standalone mode the two roles share the process's native query pool. A pure Go reduction occupies only an SQ slot on its own worker.
 
@@ -115,6 +132,19 @@ When Phase 2 RPC admission is full, the Framework asks the scheduler to clean up
 
 - If the RPC has a deadline, multiply its remaining time by `min(maxQueueWaitRatio, 1)`.
 - If `maxQueueWait > 0`, also cap the wait at that duration.
+
+While two Views race, each mirror fanout, including filter and ANN calls,
+stores the foreground deadline as a local context value. Local workers read
+it directly. For unary SearchOnView and QueryOnView on QN and SN, the gRPC
+picker converts it to remaining time on each successful connection pick.
+This deducts request preparation, connection waits and retry backoff. The
+relative `milvus-query-queue-timeout-ns` avoids cross-node clock skew and
+is zero when expired. Transit time after the pick is unaccounted for. `BeginSQ`
+records the earlier of that deadline and the RPC deadline before View waits.
+The scheduler applies the ratio at first submission. The hint affects only
+queue admission. It leaves cancellation, execution and NQ batching deadlines
+unchanged. After the source wins, subsequent background fanouts omit the hint
+and Proxy bounds warmup using the timeout supplied by SN.
 
 Before publishing the initial scans, the scheduler refuses a submission with `TooManyRequests` if sustained wait exceeds half of its budget. Each resource class tracks handles waiting for their first claim in submission order. A handle that can start on either class uses the CPU queue. The estimate is the minimum of the current head's wait and the shortest wait to first claim observed over `queryNode.scheduler.queueWaitSustainWindow` (default 100 ms). A monotonic deque maintains this minimum in amortized constant time. An empty queue contributes zero at the start of a burst. With no recent observations or a zero window, only the current head counts.
 

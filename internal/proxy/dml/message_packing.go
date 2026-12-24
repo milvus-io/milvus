@@ -338,7 +338,9 @@ func repackDeleteMessages(
 		return nil, 0, err
 	}
 	// Route first. Only the logical Delete quota splits a VChannel's keys;
-	// the WAL remains responsible for backend-size chunking of each message.
+	// DeleteTask.Execute appends split messages as independent autocommit waves
+	// (no WAL txn), while the WAL remains responsible for backend-size chunking
+	// of each message.
 	groups := groupRowsByChannel(hashValues, len(vChannels))
 	messages := make([]*msgstream.DeleteMsg, 0, len(vChannels))
 	maxDeleteSize := paramtable.Get().QuotaConfig.MaxDeleteSize.GetAsInt()
