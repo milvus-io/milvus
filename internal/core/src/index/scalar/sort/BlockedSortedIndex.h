@@ -35,6 +35,8 @@ struct SortedBlockDirectory {
         size_t count;
         size_t bytes;
         size_t valid_count{};
+        bool encrypted{};
+        bool mapped{};
         std::optional<std::pair<owned_t<T>, owned_t<T>>> bounds;
     };
 
@@ -187,6 +189,10 @@ class BlockedSortedReader final
 
     TargetBitmap
     IsNotNull() const override {
+        if (auto validity = SharedValidity()) {
+            return TargetBitmap(Count(),
+                                validity->kind == ValidityKind::AllValid);
+        }
         TargetBitmap result;
         result.reserve(Count());
         for (const auto& block : blocks_->forward) {
@@ -445,11 +451,10 @@ class BlockedSortedReader final
             return TargetBitmap(Count(), false);
         }
         const Interval range{first, end};
-        return SelectIntervals({&range, 1}, true);
+        return SelectInterval(range);
     }
 
-    // Ordered, disjoint intervals. A cell shared by several intervals is
-    // pinned once per pass, even for sparse membership queries.
+    // A range and its complement each visit a shared key cell once per pass.
     std::vector<const Block*>
     MatchingBlocks(Intervals ranges) const {
         const auto& keys = blocks_->keys;
@@ -499,24 +504,75 @@ class BlockedSortedReader final
             });
     }
 
-    // Permit a cold scan when it fits one read batch or the key blocks
-    // covered by the predicate are at least as large as the missing map.
-    bool
-    ForwardFits(const std::vector<const Block*>& matches) const {
-        size_t missing = 0;
-        for (const auto& f : blocks_->forward) {
-            if (!blocks_->slot->IsCached(f.id)) {
-                missing += f.bytes;
+    struct ReadCost {
+        size_t bytes = 0;
+        size_t batches = 0;
+    };
+
+    // Model VisitRuns windows and the translator's consecutive misses.
+    // IsNotNull pins mixed blocks individually. Cache state is advisory.
+    template <typename Locations>
+    ReadCost
+    MissingReads(const Locations& locations, bool validity_only) const {
+        ReadCost cost;
+        size_t window = 0, batch = 0, cells = 0, next = 0;
+        for (const Block* block : locations) {
+            if (validity_only && (block->valid_count == 0 ||
+                                  block->valid_count == block->count)) {
+                continue;
             }
+            if (window + block->bytes > blocks_->pin_budget) {
+                window = 0;
+                cells = 0;
+            }
+            window += block->bytes;
+            if (blocks_->slot->IsCached(block->id)) {
+                continue;
+            }
+            if (!cells || block->id != next || validity_only ||
+                block->encrypted ||
+                batch + block->bytes > sort_format::kReadBatchBytes ||
+                (block->mapped &&
+                 cells >= SortedBlockTranslator<T>::kMaxMappedBlocks)) {
+                ++cost.batches;
+                batch = 0;
+                cells = 0;
+            }
+            batch += block->bytes;
+            cost.bytes += block->bytes;
+            ++cells;
+            if (block->encrypted) {
+                cells = 0;
+            }
+            next = block->id + 1;
         }
-        if (missing <= sort_format::kReadBatchBytes) {
+        return cost;
+    }
+
+    auto
+    ForwardBlocks() const {
+        return blocks_->forward |
+               std::views::transform([](const Block& block) { return &block; });
+    }
+
+    bool
+    ForwardFits(std::span<const Block* const> matches,
+                bool validity_only = false) const {
+        if (validity_only && SharedValidity()) {
             return true;
         }
-        size_t key_bytes = 0;
-        for (const auto* b : matches) {
-            key_bytes += b->bytes;
+        const auto forward = MissingReads(ForwardBlocks(), validity_only);
+        if (!forward.batches) {
+            return true;
         }
-        return missing <= key_bytes;
+        // Allow one bounded speculative read for a dense scan. A validity
+        // shortcut must also be cheaper than reading the missing postings.
+        if (!validity_only && forward.batches == 1 &&
+            forward.bytes <= sort_format::kReadBatchBytes) {
+            return true;
+        }
+        const auto keys = MissingReads(matches, false);
+        return forward.batches <= keys.batches && forward.bytes <= keys.bytes;
     }
 
     TargetBitmap
@@ -548,94 +604,94 @@ class BlockedSortedReader final
                 }
             }
         };
-        const auto& forward = blocks_->forward;
-        if (forward.size() == 1) {
-            scan_block(0, blocks_->Pin(forward.front().id, ctx_).get());
-        } else {
-            std::vector<const Block*> cells;
-            cells.reserve(forward.size());
-            for (const auto& block : forward) {
-                cells.push_back(&block);
-            }
-            VisitRuns(cells, scan_block);
-        }
+        VisitRuns(ForwardBlocks(), scan_block);
         return result;
     }
 
     bool
-    ScanPays(Intervals ranges, const std::vector<const Block*>& matches) const {
-        size_t matched = 0;
-        for (const auto& [lo, hi] : ranges) {
-            matched += hi - lo;
-        }
-
+    ScanRange(Intervals ranges,
+              const std::vector<const Block*>& matches) const {
+        const auto matched = ranges.front().second - ranges.front().first;
         if constexpr (std::is_same_v<T, std::string_view>) {
-            // A string ordinal denotes a whole posting list.
-            auto pays = [&](size_t rows) {
-                return sorted_reader_detail::StringScanPays(
-                    Count(), matched, rows, ranges.size());
-            };
-            if (pays(0)) {
-                return true;
-            }
-            if (ranges.size() > sorted_reader_detail::kStringScanDivisor) {
+            // Avoid opening string postings just to price an inadmissible scan.
+            if (!ForwardFits(matches)) {
                 return false;
+            }
+            if (sorted_reader_detail::StringScanPays(Count(), matched, 0)) {
+                return true;
             }
             size_t rows = 0;
             VisitIntervals(
                 ranges, matches, [&](const auto& values, size_t lo, size_t hi) {
                     rows += values.PostingRows(lo, hi);
                 });
-            return pays(rows);
+            return sorted_reader_detail::StringScanPays(Count(), matched, rows);
         } else {
-            return sorted_reader_detail::NumericScanPays(
-                Count(), matched, ranges.size());
+            return sorted_reader_detail::NumericScanPays(Count(), matched, 1) &&
+                   ForwardFits(matches);
         }
     }
 
-    TargetBitmap
-    SelectIntervals(Intervals ranges, bool match) const {
-        if (ranges.empty()) {
-            return match ? TargetBitmap(Count(), false) : IsNotNull();
-        }
-        const auto& keys = blocks_->keys;
-        const auto total = keys.back().start + keys.back().count;
-        if (HasValueLookup() && ranges.size() == 1) {
-            const auto [first, end] = ranges.front();
-            if (end - first == total) {
-                return match ? IsNotNull() : TargetBitmap(Count(), false);
+    // A full or near-full interval can use validity and the few excluded
+    // postings. The shortcut must not fetch an expensive mixed validity map.
+    std::optional<TargetBitmap>
+    TryComplement(Interval range,
+                  bool match,
+                  std::span<const Block* const> matches) const {
+        const auto [first, end] = range;
+        const auto& last = blocks_->keys.back();
+        const auto total = last.start + last.count;
+        const auto covered = end - first;
+        if (covered == total) {
+            if (!match) {
+                return TargetBitmap(Count(), false);
             }
-            if constexpr (!std::is_same_v<T, std::string_view>) {
-                // For near-total coverage clear only the excluded rows.
-                // Avoid reading unrelated cold cells for this shortcut.
-                if (total - (end - first) <=
-                        static_cast<size_t>(Count()) /
-                            sorted_reader_detail::kNumericScanDivisor &&
-                    end - first > total / 2) {
-                    detail::SortedRanges gaps;
-                    detail::AppendSortedRange(gaps, 0, first);
-                    detail::AppendSortedRange(gaps, end, total);
-                    auto excluded = MatchingBlocks(gaps);
-                    if (std::all_of(excluded.begin(),
-                                    excluded.end(),
-                                    [&](const auto* key) {
-                                        return blocks_->slot->IsCached(key->id);
-                                    })) {
-                        auto result =
-                            match ? IsNotNull() : TargetBitmap(Count(), false);
-                        MarkIntervals(result, gaps, excluded, !match);
-                        return result;
-                    }
+            if (ForwardFits(matches, true)) {
+                return IsNotNull();
+            }
+        } else if constexpr (!std::is_same_v<T, std::string_view>) {
+            if (covered > total / 2 &&
+                total - covered <=
+                    static_cast<size_t>(Count()) /
+                        sorted_reader_detail::kNumericScanDivisor &&
+                (!match || ForwardFits(matches, true))) {
+                detail::SortedRanges gaps;
+                detail::AppendSortedRange(gaps, 0, first);
+                detail::AppendSortedRange(gaps, end, total);
+                auto excluded = MatchingBlocks(gaps);
+                if (std::all_of(
+                        excluded.begin(), excluded.end(), [&](const auto* key) {
+                            return blocks_->slot->IsCached(key->id);
+                        })) {
+                    auto result =
+                        match ? IsNotNull() : TargetBitmap(Count(), false);
+                    MarkIntervals(result, gaps, excluded, !match);
+                    return result;
                 }
             }
         }
-        auto matches = MatchingBlocks(ranges);
-        if (HasValueLookup() && ScanPays(ranges, matches) &&
-            ForwardFits(matches)) {
-            return ScanForward(ranges, match);
+        return std::nullopt;
+    }
+
+    TargetBitmap
+    SelectInterval(Interval range) const {
+        const auto& last = blocks_->keys.back();
+        const bool full = range.second - range.first == last.start + last.count;
+        if (HasValueLookup() && full && SharedValidity()) {
+            return IsNotNull();
         }
-        auto result = match ? TargetBitmap(Count(), false) : IsNotNull();
-        MarkIntervals(result, ranges, matches, match);
+        const Intervals ranges{&range, 1};
+        const auto matches = MatchingBlocks(ranges);
+        if (HasValueLookup()) {
+            if (auto result = TryComplement(range, true, matches)) {
+                return std::move(*result);
+            }
+            if (!full && ScanRange(ranges, matches)) {
+                return ScanForward(ranges, true);
+            }
+        }
+        TargetBitmap result(Count(), false);
+        MarkIntervals(result, ranges, matches, true);
         return result;
     }
 
@@ -685,9 +741,9 @@ class BlockedSortedReader final
 
     // Read a bounded set of adjacent or scattered cells and release them
     // before the next window. Empty slots represent NULL gather results.
-    template <typename Visit>
+    template <typename Locations, typename Visit>
     void
-    VisitRuns(const std::vector<const Block*>& locations, Visit visit) const {
+    VisitRuns(const Locations& locations, Visit visit) const {
         if (locations.size() == 1 && locations.front()) {
             visit(0, blocks_->Pin(locations.front()->id, ctx_).get());
             return;
@@ -751,7 +807,79 @@ class BlockedSortedReader final
                 });
             return result;
         }
-        const auto queries = detail::SortedQueryKeys(n, keys);
+        if constexpr (std::is_same_v<T, bool>) {
+            // A single-valued boolean row matches one of at most two keys.
+            for (size_t i = 1; i < n; ++i) {
+                if (keys[i] != keys[0]) {
+                    return match ? SelectRange(nullptr, true, nullptr, true)
+                                 : TargetBitmap(Count(), false);
+                }
+            }
+            const bool value = match == keys[0];
+            return SelectRange(&value, true, &value, true);
+        } else {
+            return MatchKeys(detail::SortedQueryKeys(n, keys), match);
+        }
+    }
+
+    // One pending interval per pinned cell, independent of the IN list size.
+    template <typename Values, typename Queries, typename Emit>
+    static void
+    VisitMergedMatches(const Values& values,
+                       const Queries& queries,
+                       Emit emit) {
+        Interval pending{};
+        values.VisitMatches(queries, [&](size_t first, size_t end) {
+            if (pending.second && first == pending.second) {
+                pending.second = end;
+                return;
+            }
+            if (pending.second) {
+                emit(pending.first, pending.second);
+            }
+            pending = {first, end};
+        });
+        if (pending.second) {
+            emit(pending.first, pending.second);
+        }
+    }
+
+    // Track the current global run across key cells. A sparse prefix may
+    // already have been marked when the rest of the run justifies a scan.
+    struct MembershipRuns {
+        size_t count = 0;
+        Interval current{};
+        size_t posting_rows = 0;
+
+        bool
+        ScanPays(size_t rows,
+                 size_t base,
+                 size_t first,
+                 size_t end,
+                 const sorted_reader_detail::SortedStorageView<T>& values) {
+            if (count == 0 || current.second != base + first) {
+                ++count;
+                current.first = base + first;
+                posting_rows = 0;
+            }
+            current.second = base + end;
+            const auto matched = current.second - current.first;
+            if constexpr (std::is_same_v<T, std::string_view>) {
+                if (count > sorted_reader_detail::kStringScanDivisor) {
+                    return false;
+                }
+                posting_rows += values.PostingRows(first, end);
+                return sorted_reader_detail::StringScanPays(
+                    rows, matched, posting_rows);
+            } else {
+                return count <= sorted_reader_detail::kNumericScanDivisor &&
+                       sorted_reader_detail::NumericScanPays(rows, matched, 1);
+            }
+        }
+    };
+
+    TargetBitmap
+    MatchKeys(const std::vector<T>& queries, bool match) const {
         if (queries.empty()) {
             return match ? TargetBitmap(Count(), false) : IsNotNull();
         }
@@ -766,7 +894,13 @@ class BlockedSortedReader final
             }
             candidates.push_back(&b);
         }
-        detail::SortedRanges ranges;
+        // A key cell may be evicted as soon as VisitRuns releases it.
+        // Mark sparse runs while pinned and defer only dense runs that can
+        // pay for a forward scan. No key pins survive into the scan.
+        TargetBitmap sparse;
+        detail::SortedRanges scans;
+        MembershipRuns runs;
+        std::optional<bool> can_scan;
         VisitRuns(candidates, [&](size_t i, const Cell* cell) {
             const auto& b = *candidates[i];
             auto lo = queries.begin();
@@ -775,10 +909,46 @@ class BlockedSortedReader final
                 lo = std::lower_bound(lo, hi, b.bounds->first);
                 hi = std::upper_bound(lo, hi, b.bounds->second);
             }
-            cell->values->AppendMatches(
-                std::ranges::subrange(lo, hi), b.start, ranges);
+            const auto& values = *cell->values;
+            auto emit = [&](size_t first, size_t end) {
+                if (can_scan.value_or(true) &&
+                    runs.ScanPays(Count(), b.start, first, end, values)) {
+                    // Membership has already paid for the candidate keys.
+                    if (!can_scan.has_value()) {
+                        can_scan = ForwardFits({});
+                    }
+                    if (*can_scan) {
+                        detail::AppendSortedRange(
+                            scans, b.start + first, b.start + end);
+                        return;
+                    }
+                }
+                if (sparse.empty()) {
+                    sparse.resize(Count(), false);
+                }
+                values.MarkRange(sparse, first, end, true);
+            };
+
+            VisitMergedMatches(values, std::ranges::subrange(lo, hi), emit);
         });
-        return SelectIntervals(ranges, match);
+        if (runs.count == 1 && !scans.empty()) {
+            if (auto result = TryComplement(runs.current, match, {})) {
+                return std::move(*result);
+            }
+        }
+        if (scans.empty() && match) {
+            return sparse.empty() ? TargetBitmap(Count(), false)
+                                  : std::move(sparse);
+        }
+        auto result = scans.empty() ? IsNotNull() : ScanForward(scans, match);
+        if (!sparse.empty()) {
+            if (match) {
+                result |= sparse;
+            } else {
+                result -= sparse;
+            }
+        }
+        return result;
     }
 
     template <typename Select, typename Query>

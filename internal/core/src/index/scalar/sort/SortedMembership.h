@@ -181,13 +181,12 @@ AppendSortedRange(SortedRanges& ranges, size_t begin, size_t end) {
 }
 
 // The query keys are sorted and distinct. Adjacent runs can span cells.
-template <typename Iterator, typename Queries>
+template <typename Iterator, typename Queries, typename Visit>
 void
-AppendSortedMatchRanges(Iterator first,
-                        Iterator last,
-                        const Queries& queries,
-                        size_t base,
-                        SortedRanges& ranges) {
+VisitSortedMatchRanges(Iterator first,
+                       Iterator last,
+                       const Queries& queries,
+                       Visit visit) {
     // Gallop from the previous match, so close queries cost O(log gap) and
     // not a search of the whole remaining range each.
     const auto gallop = [&](Iterator cursor, auto before) {
@@ -214,9 +213,10 @@ AppendSortedMatchRanges(Iterator first,
             gallop(cursor, [&](const auto& entry) { return entry.a_ < value; });
         const auto hi =
             gallop(lo, [&](const auto& entry) { return !(value < entry.a_); });
-        AppendSortedRange(ranges,
-                          base + static_cast<size_t>(lo - first),
-                          base + static_cast<size_t>(hi - first));
+        if (lo != hi) {
+            visit(static_cast<size_t>(lo - first),
+                  static_cast<size_t>(hi - first));
+        }
         cursor = hi;
     }
 }
@@ -255,7 +255,9 @@ CollectSortedMatchRanges(Iterator first,
         return true;
     }
     const auto queries = SortedQueryKeys(n, values);
-    AppendSortedMatchRanges(first, last, queries, 0, ranges);
+    VisitSortedMatchRanges(first, last, queries, [&](size_t lo, size_t hi) {
+        AppendSortedRange(ranges, lo, hi);
+    });
     return true;
 }
 

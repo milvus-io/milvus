@@ -135,24 +135,36 @@ avoids the corresponding read.
 | String patterns | Scan key dictionaries, with prefix narrowing inside the block. |
 | JSON path existence | The first cell owns the segment-wide existence bitmap and reads the missing-path sidecar when present. |
 
-For single-valued fields, membership sorts and deduplicates the query keys
-once and merges adjacent ordinal intervals, including across block cuts.
-The reader uses the same CPU cost model as v6. Each interval requires one
-forward scan. For N coordinates, the estimated cost of marking postings
-must exceed N/16 per scan for numbers, or N/32 per scan for strings.
-Numeric cost counts matching rows. String cost counts four units per
-dictionary entry plus the rows covered by its posting list. The reader
-can skip counting posting rows when the dictionary cost alone suffices.
+For single-valued fields, membership sorts and deduplicates query keys
+once. Boolean membership checks for the two possible values directly.
+The reader merges adjacent matches while a key block is pinned. It marks
+sparse hits immediately and carries the cost of the current run across
+block cuts. If a run becomes dense in a later block, only its remaining
+suffix needs a forward scan. The reader combines the scan and posting
+bitmaps and excludes nulls from negative results.
 
-When scanning pays, the reader can load missing forward cells on demand.
-It allows up to one 8 MiB read batch of missing bytes, or up to the total
-size of the matching key cells if larger. This heuristic bounds additional
-reads on large indexes. A scan reads each forward cell once and evaluates
-all intervals while pinned. For negative membership it masks out nulls
-after inverting the result. A full interval uses validity directly.
-For a near-total numeric interval, the reader can instead mark only
-the excluded rows when their key cells are resident. Uniform validity
-can be shared directly from the directory counts.
+For N coordinates, the v6 cost thresholds are N/16 rows per numeric scan
+and N/32 units per string scan. A string dictionary entry costs four
+units plus its posting row count. Membership counts these rows during
+the original key visit. After 16 disjoint numeric runs or 32 string
+runs, subsequent runs use postings. This bounds the deferred intervals
+even for large IN lists.
+
+Before reading string postings to estimate a range, the reader checks
+whether the forward scan fits the I/O budget. It estimates missing bytes
+and read batches on both paths, accounting for gaps, pin windows, mapped
+block limits and encrypted cells. A dense scan may add one batch of up
+to 8 MiB. Larger or fragmented scans must fit both the missing byte and
+batch counts of the postings they would avoid. Membership has already
+read its candidate keys, so it has no remaining key reads to offset a
+larger forward scan. Cache residency can change after this estimate.
+
+A full interval can use validity directly. For near-total numeric
+coverage, the reader can clear the excluded rows if their key blocks
+are resident. Uniform validity comes from the directory. For positive
+matches, a validity shortcut that needs mixed blocks must fit the
+postings budget in both bytes and reads. Each missing mixed block
+requires a separate pin that also loads its row-to-ordinal map.
 
 The reader pins candidate cells in windows targeting 8 MiB for sync reads
 and 32 MiB for async reads. It releases each window after processing it.

@@ -895,6 +895,134 @@ TEST(SortedIndexArtifactTest, BlockedStringScanUsesPostingRows) {
     EXPECT_TRUE(hits == pred.In(std::size(keys), keys));
 }
 
+TEST(SortedIndexArtifactTest, BlockedDenseRangeSkipsScatteredForwardMisses) {
+    constexpr size_t rows = 4096;
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    params["sort_block_rows"] = "1024";
+    std::vector<int64_t> values(rows);
+    std::iota(values.begin(), values.end(), 0);
+    ScalarTestData<int64_t> data(std::move(values));
+    auto packed = MakePackedArtifactBuffer(BuildRows(data, 7, params));
+    for (bool async : {false, true}) {
+        for (bool scattered : {false, true}) {
+            auto stream = std::make_shared<CountingSortedStream>(
+                std::make_shared<arrow::io::BufferReader>(packed));
+            auto reader = OpenSortedStream(stream, params, async, false)
+                              ->CreateReader(nullptr);
+            auto& lookup = dynamic_cast<IScalarValueReader<int64_t>&>(*reader);
+            auto& pred =
+                dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
+            // Key 0 is hot. Missing forward cells are either 1 and 3 or 2 and 3.
+            EXPECT_EQ(lookup.Lookup(0), 0);
+            const auto other = scattered ? 2048 : 1024;
+            EXPECT_EQ(lookup.Lookup(other), other);
+            stream->calls = 0;
+            stream->bytes = 0;
+            EXPECT_EQ(pred.Range(1024, CompareOp::LessThan).count(), 1024);
+            EXPECT_EQ(stream->calls.load(), scattered ? 0 : 1);
+            EXPECT_EQ(stream->bytes.load(), scattered ? 0 : 2 * (4096 + 128));
+        }
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedNullableCoverageUsesCheaperKeyBlock) {
+    constexpr size_t rows = 4096;
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    params["sort_block_rows"] = "1024";
+    std::vector<int64_t> values(rows);
+    std::iota(values.begin(), values.end(), 0);
+    ScalarTestData<int64_t> data(std::move(values));
+    for (size_t i = 0; i < rows; ++i) {
+        if (i % 32) {
+            data.validity.reset(i);
+        }
+    }
+    auto packed = MakePackedArtifactBuffer(BuildRows(data, 7, params));
+    for (bool async : {false, true}) {
+        auto stream = std::make_shared<CountingSortedStream>(
+            std::make_shared<arrow::io::BufferReader>(packed));
+        auto reader = OpenSortedStream(stream, params, async, false)
+                          ->CreateReader(nullptr);
+        auto& pred = dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
+        stream->calls = 0;
+        stream->bytes = 0;
+        auto full = pred.Range(0, CompareOp::GreaterEqual);
+        auto near = pred.Range(1, CompareOp::GreaterEqual);
+        for (size_t i = 0; i < rows; ++i) {
+            EXPECT_EQ(bool(full[i]), i % 32 == 0);
+            EXPECT_EQ(bool(near[i]), i != 0 && i % 32 == 0);
+        }
+        EXPECT_EQ(stream->calls.load(), 1);
+        EXPECT_EQ(stream->bytes.load(),
+                  rows / 32 * sizeof(IndexStructure<int64_t>));
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedMembershipCombinesSparseAndDenseRuns) {
+    constexpr size_t rows = 8192;
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    params["sort_block_rows"] = "1025";
+    std::vector<int64_t> values(rows);
+    std::iota(values.begin(), values.end(), 0);
+    ScalarTestData<int64_t> data(std::move(values));
+    for (size_t i = 0; i < rows; i += 17) {
+        data.validity.reset(i);
+    }
+    auto reader =
+        OpenSortedRows(MakePackedArtifactBuffer(BuildRows(data, 7, params)),
+                       params)
+            ->CreateReader(nullptr);
+    auto& pred = dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
+    // One dense run crosses a cut after a short prefix. The remaining
+    // isolated terms exceed the scan limit, including within a single cell.
+    std::vector<int64_t> keys;
+    for (int64_t i = 1000; i < 4000; ++i) {
+        keys.push_back(i);
+    }
+    for (int64_t i = 5000; i < 8000; i += 3) {
+        keys.push_back(i);
+    }
+    auto hits = pred.In(keys.size(), keys.data());
+    auto misses = pred.NotIn(keys.size(), keys.data());
+    for (size_t i = 0; i < rows; ++i) {
+        const bool selected = (i >= 1000 && i < 4000) ||
+                              (i >= 5000 && i < 8000 && (i - 5000) % 3 == 0);
+        EXPECT_EQ(bool(hits[i]), i % 17 != 0 && selected);
+        EXPECT_EQ(bool(misses[i]), i % 17 != 0 && !selected);
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedBoolMembershipHandlesDuplicatesAndNulls) {
+    ScalarTestData<bool> data({false, true, true, false});
+    data.validity.reset(2);
+    auto params = ScalarReaderBackends()
+                      .Get<bool>("SortedBool")
+                      .LoadParams({.row_count = 4});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    auto reader =
+        OpenSortedRows(MakePackedArtifactBuffer(BuildRows(data, 7, params)),
+                       params)
+            ->CreateReader(nullptr);
+    auto& pred = dynamic_cast<IScalarPredicateReader<bool>&>(*reader);
+    bool keys[1024]{};
+    EXPECT_EQ(pred.In(std::size(keys), keys).count(), 2);
+    EXPECT_EQ(pred.NotIn(std::size(keys), keys).count(), 1);
+    keys[1] = true;
+    auto all = pred.In(std::size(keys), keys);
+    EXPECT_EQ(all.count(), 3);
+    EXPECT_FALSE(all[2]);
+    EXPECT_EQ(pred.NotIn(std::size(keys), keys).count(), 0);
+}
+
 TEST(SortedIndexArtifactTest, BlockedVersionIsNegotiatedAndValidatedAtOpen) {
     const auto& backend = ScalarReaderBackends().Get<int64_t>("SortedInt64");
     auto params = backend.LoadParams({.row_count = 3});

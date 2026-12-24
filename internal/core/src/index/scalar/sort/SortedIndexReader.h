@@ -247,13 +247,11 @@ class SortedStorageView {
                    const T* values,
                    bool match) const;
 
-    template <typename Queries>
+    template <typename Queries, typename Visit>
     void
-    AppendMatches(const Queries& keys,
-                  size_t base,
-                  detail::SortedRanges& ranges) const {
-        detail::AppendSortedMatchRanges(
-            data_.data, data_.data + data_.size, keys, base, ranges);
+    VisitMatches(const Queries& keys, Visit visit) const {
+        detail::VisitSortedMatchRanges(
+            data_.data, data_.data + data_.size, keys, visit);
     }
 
     // O(log n) point membership without materializing a full-row bitmap
@@ -357,18 +355,14 @@ class SortedStorageView<std::string_view> {
                    const std::string_view* values,
                    bool match) const;
 
-    template <typename Queries>
+    template <typename Queries, typename Visit>
     void
-    AppendMatches(const Queries& keys,
-                  size_t base,
-                  detail::SortedRanges& ranges) const {
+    VisitMatches(const Queries& keys, Visit visit) const {
         detail::VisitOrderedMatches(
             layout_->UniqueCount(),
             keys,
             [&](size_t i) { return layout_->Value(i); },
-            [&](size_t i, auto) {
-                detail::AppendSortedRange(ranges, base + i, base + i + 1);
-            });
+            [&](size_t i, auto) { visit(i, i + 1); });
     }
 
     size_t
