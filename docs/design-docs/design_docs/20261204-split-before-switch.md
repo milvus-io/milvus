@@ -62,7 +62,7 @@ message SplitTarget {
 
 - The Residue routing table covers `[0, shard_modulus)` exactly once. Doubling `shard_modulus` lifts each untouched sibling residue `u` into `{u, u + M}` so unaffected shards `U` keep 100% of existing and future keys.
 - Unsplit collections (`ShardModulus == 0`) keep identical `DescribeCollection` output. Split collections project the derived read topology (`ShardNormal` + `ShardSplitSourcePreparing`: `S` during preparation, `T1`/`T2` after `SwitchShardSplit`).
-- Multi-shard write semantics match existing Milvus multi-shard collections: Proxy retries only shard-split refusal codes (`ROUTING_STALE` / `SHARD_FENCED`) during cutover, while non-transactional multi-shard partial failures and write idempotency retain existing multi-shard behavior without custom cross-split idempotency logic.
+- Multi-shard write semantics match existing Milvus multi-shard collections: Proxy retries only definitive shard-split refusal codes (`ROUTING_STALE` / `SHARD_FENCED`) with bounded backoff across cutover, while non-transactional multi-shard partial failures retain existing multi-shard behavior. Write idempotency remains scoped per physical write `VChannel` without cross-split state transfer: an `IdempotencyKey` whose original attempt committed on `S` before `T_switch` (with a lost client response) is not deduplicated if the client retries after `T_switch` onto `T1` or `T2`.
 
 ## 5. Failure Recovery & Operational Boundaries
 
