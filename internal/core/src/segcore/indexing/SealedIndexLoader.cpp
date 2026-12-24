@@ -28,6 +28,7 @@
 #include "index/Utils.h"
 #include "index/contracts/Registry.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
+#include "index/vector/KnowhereEngine.h"
 #include "log/Log.h"
 #include "nlohmann/json.hpp"
 #include "segcore/CacheMetricAttribution.h"
@@ -345,8 +346,12 @@ SealedIndexLoader::SealedIndexLoader(
     }
     if (!packed_v3 && IsVectorDataType(index_load_info_.field_type) &&
         *file_manager_context_.use_async_load) {
+        const bool disk_family = Family() == index::families::kVectorDisk;
+        const bool mrl_enabled =
+            index::ResolveMRLConfig(config_, index_load_info_.dim).enabled;
         metadata_options.params = config_;
-        metadata_options.enable_mmap = index_load_info_.enable_mmap;
+        metadata_options.enable_mmap =
+            index_load_info_.enable_mmap && !mrl_enabled;
         load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
                 storage::ResolveLoadExecutor(
@@ -354,7 +359,7 @@ SealedIndexLoader::SealedIndexLoader(
                     &metadata_ctx.ctx),
                 index::LegacyVectorFileLoadResourceAsync(
                     load_resource_request_,
-                    Family() == index::families::kVectorDisk,
+                    disk_family,
                     metadata_options,
                     *prepared_legacy_source_)));
     }

@@ -725,8 +725,11 @@ LegacyVectorFileLoadResourceAsync(LoadResourceRequest request,
     }
     // BinarySet payloads coexist with native Deserialize state. For native
     // stream backends, names contains only eagerly prepared sidecars.
+    // Active MRL disables memory index mmap and retains the full serialized
+    // payload in memory during Deserialize.
+    const bool mrl_enabled = ParseMRLParams(options.params).mrl_dim != -1;
     const bool memory_mmap =
-        !disk_family && options.enable_mmap &&
+        !disk_family && options.enable_mmap && !mrl_enabled &&
         KnowhereMmapSupported(options.params.at(INDEX_TYPE).get<std::string>());
     const auto retained = memory_mmap ? uint64_t{0} : bytes.payload;
     const auto scratch = SaturatingAdd(
