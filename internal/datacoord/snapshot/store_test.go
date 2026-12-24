@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -1535,6 +1536,14 @@ func TestSnapshotManager_CreateSnapshotWithID_IdempotentReplayAfterRestart(t *te
 	gotID, err := mgr.CreateSnapshotWithID(ctx, 55, 100, "replay_after_restart", "", 0, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(55), gotID)
+
+	// A local-only generation cannot satisfy a replicated ACK with the same ID.
+	header := &message.CreateSnapshotMessageHeader{CollectionId: 100, SnapshotId: 55, Name: "replay_after_restart"}
+	_, err = mgr.CreateSnapshotFromAck(ctx, header, nil, nil, true)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	gotID, err = mgr.CreateSnapshotFromAck(ctx, header, nil, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, header.GetSnapshotId(), gotID)
 
 	// An independent request with a different snapshotID for the same name must still fail.
 	_, err = mgr.CreateSnapshotWithID(ctx, 56, 100, "replay_after_restart", "", 0, nil)

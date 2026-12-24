@@ -28,14 +28,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-const (
-	// Longer than importv2.copyCleanupTimeout. A lost worker may still
-	// be draining an earlier Drop under context.WithoutCancel.
-	ambiguousDropCooldown     = 35 * time.Second
-	maxAbandonedIndexPrefixes = 64
-)
+const maxAbandonedIndexPrefixes = 64
+
+// Allow both the worker's session lease and importv2.copyCleanupTimeout
+// to expire before redispatching after an ambiguous Drop.
+func ambiguousDropCooldownDuration() time.Duration {
+	sessionTTL := time.Duration(paramtable.Get().CommonCfg.SessionTTL.GetAsInt64()) * time.Second
+	return max(30*time.Second, sessionTTL) + 5*time.Second
+}
 
 func isForwardRetryRestore(job CopySegmentJob) bool {
 	return job != nil && job.GetCreatesCollection()
@@ -65,7 +68,7 @@ func (t *Task) dropAndReset(cluster session.Cluster, reason string) {
 // Do not revive a task failed concurrently by the job checker.
 func (t *Task) resetLostAttempt(reason string, ambiguous bool) {
 	if ambiguous {
-		t.retryNotBefore = time.Now().Add(ambiguousDropCooldown)
+		t.retryNotBefore = time.Now().Add(ambiguousDropCooldownDuration())
 	} else {
 		t.retryNotBefore = time.Time{}
 	}

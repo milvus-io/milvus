@@ -96,9 +96,9 @@ In `CreateSnapshotV2AckCallback` -> `SnapshotManager.CreateSnapshotFromAck` -> `
 #### 3.2.1 Replay Idempotency & Replicable Marker
 
 - **Replay Idempotency**: Under `createSnapshotLocks.Lock(collectionID)`, if a `COMMITTED` snapshot with `(collectionID, name)` already exists:
-  - When `header.SnapshotId != 0 && existing.Id == header.SnapshotId`: return `(existing.Id, nil)` idempotently (covers crash after `SaveSnapshot` before `TOMBSTONE`).
+  - When `header.SnapshotId != 0 && existing.Id == header.SnapshotId`, an ACK must also match `existing.Replicable` or return `ErrDataIntegrity`. Matching replays and legacy calls without an ACK return `(existing.Id, nil)`.
   - When `header.SnapshotId != 0 && existing.Id != header.SnapshotId`: a replicated create may replace a local-only generation. Commit the new generation and mark the old one deleting in one catalog transaction. Existing pins keep the old generation readable by ID. Other conflicts return `ErrDataIntegrity`.
-- If a pinned base has an unsupported storage version or no positive manifest revision, log the error and acknowledge the barrier. Return transient I/O and integrity errors for retry.
+- If a pinned or late-imported base has an unsupported storage version or no committed revision, log the error and acknowledge the barrier. Return transient I/O and integrity errors for retry.
 - **Replicable Protocol Marker (`SnapshotInfo.replicable`)**:
   - `replicable = !result.Message.IsUnreplicable() && header.GetSnapshotId() != 0`.
   - Records only whether this snapshot generation was created via the replicable WAL protocol (with a primary-allocated stable `snapshot_id`). `SnapshotInfo` does **not** store cluster topology lists; baseline synchronization across topology additions/migrations belongs to the `backup/restore` workflow.
@@ -332,7 +332,7 @@ Preserve `snapshot_refactor`'s clean forward-retry model (`CopySegmentJob.IdMapp
    - DataNode rejects or ignores stale `DropCopySegment` / `QueryCopySegment` calls whose `TaskVersion` does not match the resident task, and DataCoord rejects any `QueryCopySegment` response from a stale `TaskVersion`.
 3. **Partitioned / Zombie Worker Isolation**:
    - When `isCopyTaskLostOnWorker` triggers re-dispatch to a new DataNode B (while old DataNode A was partitioned or restarted):
-     - Delay dispatch by 35 seconds after ambiguous worker loss, including recovered assignments. A confirmed drop permits immediate retry. A recovered versioned pending task waits again because its prior deadline is unknown.
+     - After ambiguous worker loss, delay dispatch by `max(30s, common.session.ttl) + 5s` (35 seconds by default) to cover the cleanup timeout and the worker lease. A confirmed drop permits immediate retry. A recovered versioned pending task waits again because its prior deadline is unknown.
      - Retire the current index prefixes after confirmed cleanup. Above 64 abandoned index prefixes, remove their objects and persist the shorter list before dispatch. Keep deterministic segment prefixes.
      - Fresh index `buildID`s are allocated per dispatch and recorded in `CopySegmentTask.CleanupPrefixes` before dispatch, so index paths are physically disjoint across attempts.
      - DataNode's `CleanupCopiedFiles()` runs ONLY on explicit `DropCopySegment` (or local `Failed` teardown of its own task before reporting); on a restarted node the old in-memory task is gone. For the rare zombie-node partition where old DataNode A later wakes up and fails its old attempt: DataNode A MUST NOT run `CleanupCopiedFiles()` autonomously on task failure (cleanup of abandoned deterministic target files is driven exclusively by DataCoord's `DropCopySegment` while `TaskVersion` matches, or by `RecycleDroppedSegments` / `CleanupRejectedCopy` on job failure), ensuring a partitioned old attempt can never delete deterministic data/manifest files written by the new attempt on DataNode B!
@@ -362,7 +362,7 @@ Preserve `snapshot_refactor`'s clean forward-retry model (`CopySegmentJob.IdMapp
 | Failure / Race Scenario | Guarantee |
 | --- | --- |
 | MixCoord crashes mid-`CreateSnapshot` BARRIER (partial shard ACKs) | `AttachDataViews` restores exact `AckDataVersion` refs before GC starts (using unmodified `DataViewSource`); remaining shards ACK and `AckAll` completes. |
-| MixCoord crashes after `SaveSnapshot` commits, before `TOMBSTONE` | `AckAll` replays, matches `(collectionID, name, snapshotID)` idempotently, persists `TOMBSTONE`, releases `DataViewRef`s. |
+| MixCoord crashes after `SaveSnapshot` commits, before `TOMBSTONE` | `AckAll` replays, matches `(collectionID, name, snapshotID, replicable)` idempotently, persists `TOMBSTONE`, releases `DataViewRef`s. |
 | L0 compaction or index retraction runs between BARRIER ACK and `CreateSnapshot` `AckAll` | General `DataViewManager.SnapshotGCProtection()` protects `M_pin` manifest/index/stats/LOBs and `Compacted` L0 above `F = min(W, A)` without starving GC on loaded collections. |
 | Replicated `DropSnapshot` arrives on secondary with active restore/export pin | Marks `SnapshotStateDeleting`, removes name index immediately (unblocking `DropSnapshot` & future same-name `CreateSnapshot`), preserves ID lookup + pins + GC protection across restart until pins drain, then `recycleSnapshots` reaps. |
 | Concurrent `RestoreSnapshot` and `DropCollection(source)` | Ordered by `SharedCollectionName(source)` vs `ExclusiveCollectionName(source)` in one broadcast lock on primary and CChannel order on secondary. |

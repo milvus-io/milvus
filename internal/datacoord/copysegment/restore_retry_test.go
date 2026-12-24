@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func newForwardRetryTestJob(t *testing.T) (*Task, CopySegmentMeta, *meta.Meta, *Job) {
@@ -543,6 +544,36 @@ func TestRestorePendingJobRecoversTaskBinding(t *testing.T) {
 	})
 }
 
+func TestAmbiguousDropCooldown(t *testing.T) {
+	paramtable.Init()
+	ttl := &paramtable.Get().CommonCfg.SessionTTL
+	for _, tc := range []struct {
+		seconds string
+		want    time.Duration
+	}{
+		{"60", 65 * time.Second},
+		{"15", 35 * time.Second},
+	} {
+		t.Run(tc.seconds, func(t *testing.T) {
+			old := ttl.SwapTempValue(tc.seconds)
+			defer ttl.SwapTempValue(old)
+
+			task := CreateTestCopyTask(100, 2001).(*Task)
+			task.Task.Load().TaskVersion = 1
+			task.CopyMeta, task.Meta = NewCopySegmentTaskTestMeta(t, task)
+			start := time.Now()
+			task.resetLostAttempt("lost worker", true)
+			require.WithinRange(t, task.retryNotBefore, start.Add(tc.want), time.Now().Add(tc.want))
+
+			start = time.Now()
+			recovered, err := NewCopySegmentMeta(t.Context(), task.Meta.Catalog, task.Meta, nil, nil, nil)
+			require.NoError(t, err)
+			pending := recovered.GetTask(t.Context(), task.GetTaskId()).(*Task)
+			require.WithinRange(t, pending.retryNotBefore, start.Add(tc.want), time.Now().Add(tc.want))
+		})
+	}
+}
+
 func TestCopyAttemptMissingWorkerFence(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
@@ -592,7 +623,7 @@ func TestCopyAttemptMissingWorkerFence(t *testing.T) {
 			mockey.Mock(AssembleCopySegmentRequest).Return(&datapb.CopySegmentRequest{TaskID: id}, nil).Build()
 			send := mockey.Mock((*copySegmentClusterMock).CreateCopySegment).Return(nil).Build()
 			if tc.queryErr == merr.ErrNodeNotFound || tc.dropErr != nil {
-				require.Greater(t, ambiguousDropCooldown, 30*time.Second)
+				require.Greater(t, ambiguousDropCooldownDuration(), 30*time.Second)
 				for _, pending := range []*Task{task, reload()} {
 					require.True(t, pending.retryNotBefore.After(time.Now()))
 					pending.CreateTaskOnWorker(43, cluster, pending.GetTaskResource())

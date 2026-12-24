@@ -339,7 +339,7 @@ func NewCopySegmentMeta(ctx context.Context, catalog metastore.GenericCatalog, m
 		// Pending can have been saved immediately before a restart during a
 		// lost-worker cooldown. No previous dispatch exists for version zero.
 		if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending && task.GetTaskVersion() > 0 {
-			t.retryNotBefore = time.Now().Add(ambiguousDropCooldown)
+			t.retryNotBefore = time.Now().Add(ambiguousDropCooldownDuration())
 		}
 		// A failed task may have crashed before persisting cleanup admission or
 		// releasing its worker. Poll it again without reviving the durable state.
