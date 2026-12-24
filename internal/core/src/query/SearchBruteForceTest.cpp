@@ -333,8 +333,20 @@ TEST(PopulateBruteForceIndexParams, MinHashOverridesFromMeta) {
 TEST(PopulateBruteForceIndexParams, MRL) {
     SearchInfo search_info;
     FieldIndexMeta meta(
-        FieldId(100), {{MRL_DIM_KEY, "2"}, {WITH_MRL_REFINE_KEY, "true"}}, {});
+        FieldId(100), {{MRL_DIM_KEY, "2"}, {WITH_MRL_REFINE_KEY, "True"}}, {});
     PopulateBruteForceIndexParams(search_info, meta);
     ASSERT_EQ(search_info.brute_force_index_params_.mrl_dim_, 2);
     ASSERT_TRUE(search_info.brute_force_index_params_.with_mrl_refine_);
+
+    // Non-MRL fields with unrelated non-JSON/arbitrary string params must not
+    // require full index_params JSON conversion and must leave MRL disabled.
+    SearchInfo plain_info;
+    FieldIndexMeta plain_meta(
+        FieldId(101),
+        {{knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+         {"custom_raw", "{unparsed"}},
+        {});
+    PopulateBruteForceIndexParams(plain_info, plain_meta);
+    ASSERT_EQ(plain_info.brute_force_index_params_.mrl_dim_, -1);
+    ASSERT_FALSE(plain_info.brute_force_index_params_.with_mrl_refine_);
 }

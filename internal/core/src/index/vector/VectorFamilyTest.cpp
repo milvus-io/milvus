@@ -813,12 +813,16 @@ TEST(VectorFamilyEdgeTest, MRLRefinesWithSourceRowsAfterReload) {
     EXPECT_FLOAT_EQ(result.distances_[0], 0.0F);
 
     const auto previous = milvus::config::KnowhereGetMRLRefineRatio();
+    EXPECT_FALSE(
+        PrepareVectorSearchParams(
+            VectorSearchParams{.metric_type_ = profile.metric, .topk_ = 1})
+            .contains(knowhere::indexparam::MRL_REFINE_RATIO));
     search.search_params_[knowhere::indexparam::MRL_REFINE_RATIO] = 99.0f;
     search.search_params_[knowhere::indexparam::REFINE_RATIO] = 4.0f;
     search.topk_ = 1;
     for (float ratio : {1.0f, 2.9f}) {
         EXPECT_EQ(SegcoreSetMRLRefineRatio(ratio).error_code, 0);
-        const auto prepared = PrepareVectorSearchParams(search);
+        const auto prepared = reader->PrepareSearchParams(search);
         EXPECT_FLOAT_EQ(
             prepared.at(knowhere::indexparam::MRL_REFINE_RATIO).get<float>(),
             ratio);
@@ -901,6 +905,13 @@ TEST(VectorFamilyEdgeTest, MRLDisablesGlobalRefineCapability) {
     const auto* plain_reader = dynamic_cast<const IVectorReader*>(plain.get());
     ASSERT_NE(plain_reader, nullptr);
     ASSERT_TRUE(plain_reader->RefineEnabled());
+    const VectorSearchParams base_search{
+        .search_params_ = {{knowhere::indexparam::EF, 32}},
+        .metric_type_ = "L2",
+        .topk_ = 4,
+    };
+    EXPECT_FALSE(plain_reader->PrepareSearchParams(base_search)
+                     .contains(knowhere::indexparam::MRL_REFINE_RATIO));
 
     for (bool with_refine : {false, true}) {
         SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
@@ -909,6 +920,9 @@ TEST(VectorFamilyEdgeTest, MRLDisablesGlobalRefineCapability) {
         const auto* mrl_reader = dynamic_cast<const IVectorReader*>(mrl.get());
         ASSERT_NE(mrl_reader, nullptr);
         EXPECT_FALSE(mrl_reader->RefineEnabled());
+        const auto prepared = mrl_reader->PrepareSearchParams(base_search);
+        EXPECT_EQ(prepared.contains(knowhere::indexparam::MRL_REFINE_RATIO),
+                  with_refine);
     }
 }
 
