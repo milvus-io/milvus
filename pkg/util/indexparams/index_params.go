@@ -343,6 +343,26 @@ func SetBitmapIndexLoadParams(params *paramtable.ComponentParam, indexParams map
 	indexParams[common.IndexOffsetCacheEnabledKey] = params.QueryNodeCfg.IndexOffsetCacheEnabled.GetValue()
 }
 
+// ResolveEffectiveMRLDim returns mrl_dim when MRL is active on indexParams,
+// or sourceDim when MRL is absent or explicitly disabled (mrl_dim=-1).
+func ResolveEffectiveMRLDim(indexParams map[string]string, sourceDim int64) (int64, error) {
+	mrlDimStr, ok := indexParams[common.MRLDimKey]
+	if !ok {
+		return sourceDim, nil
+	}
+	mrlDim, err := strconv.ParseInt(mrlDimStr, 10, 64)
+	if err != nil {
+		return 0, merr.WrapErrParameterInvalidMsg("invalid %s: %s", common.MRLDimKey, mrlDimStr)
+	}
+	if mrlDim == -1 {
+		return sourceDim, nil
+	}
+	if mrlDim <= 0 || (sourceDim > 0 && mrlDim >= sourceDim) {
+		return 0, merr.WrapErrParameterInvalidMsg("%s must satisfy 0 < %s < dim", common.MRLDimKey, common.MRLDimKey)
+	}
+	return mrlDim, nil
+}
+
 // SetDiskIndexLoadParams set disk index load params with ratio params on queryNode
 // QueryNode cal load params with ratio params ans cpu count...
 func SetDiskIndexLoadParams(params *paramtable.ComponentParam, indexParams map[string]string, numRows int64) error {
@@ -352,6 +372,10 @@ func SetDiskIndexLoadParams(params *paramtable.ComponentParam, indexParams map[s
 		return merr.WrapErrParameterInvalidMsg("type param dim not exist")
 	}
 	dim, err := strconv.ParseInt(dimStr, 10, 64)
+	if err != nil {
+		return err
+	}
+	effectiveDim, err := ResolveEffectiveMRLDim(indexParams, dim)
 	if err != nil {
 		return err
 	}
@@ -384,7 +408,7 @@ func SetDiskIndexLoadParams(params *paramtable.ComponentParam, indexParams map[s
 	}
 
 	indexParams[SearchCacheBudgetKey] = fmt.Sprintf("%f",
-		float32(getRowDataSizeOfFloatVector(numRows, dim))*float32(searchCacheBudgetGBRatio)/(1<<30))
+		float32(getRowDataSizeOfFloatVector(numRows, effectiveDim))*float32(searchCacheBudgetGBRatio)/(1<<30))
 
 	numLoadThread := int(float32(hardware.GetCPUNum()) * float32(loadNumThreadRatio))
 	if numLoadThread > MaxLoadThread {
