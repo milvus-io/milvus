@@ -19,12 +19,14 @@
 #include "index/IndexTypeAdapter.h"
 #include "index/Meta.h"
 #include "index/Utils.h"
+#include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
 #include "index/vector/VectorMemBuilder.h"
 #include "index/vector/VectorTypeUtils.h"
 #include "knowhere/operands.h"
 #include "mmap/ChunkStorage.h"
 #include "segcore/Utils.h"
+#include "segcore/indexing/ChunkedColumnDataView.h"
 
 namespace milvus::segcore {
 namespace {
@@ -68,7 +70,8 @@ BuildInterimEngine(
     IndexVersion index_version,
     const Config& build_config,
     int64_t build_threshold,
-    std::optional<knowhere::ViewDataOp> view_data) {
+    std::optional<knowhere::ViewDataOp> view_data,
+    knowhere::ViewDataScopeOp mrl_view_data_scope) {
     AssertInfo(pinned_chunks->size() == physical_rows_per_chunk.size(),
                "interim vector chunk metadata size mismatch");
     using ValueType = typename index::VectorBuildInput<T>::value_type;
@@ -80,23 +83,15 @@ BuildInterimEngine(
                                            dim));
     }
 
-    index::VectorMemBuilder<T> builder =
-        view_data.has_value()
-            ? index::VectorMemBuilder<T>(DataType::NONE,
-                                         index_type,
-                                         metric_type,
-                                         index_version,
-                                         dim,
-                                         build_config,
-                                         std::move(*view_data),
-                                         false)
-            : index::VectorMemBuilder<T>(DataType::NONE,
-                                         index_type,
-                                         metric_type,
-                                         index_version,
-                                         dim,
-                                         build_config,
-                                         false);
+    index::VectorMemBuilder<T> builder(DataType::NONE,
+                                       index_type,
+                                       metric_type,
+                                       index_version,
+                                       dim,
+                                       build_config,
+                                       std::move(view_data),
+                                       std::move(mrl_view_data_scope),
+                                       false);
     index::InterimVectorBuildInput<T> input{
         .physical_chunks = chunks,
         .logical_rows = logical_rows,
@@ -359,36 +354,47 @@ InterimSealedIndexTranslator::get_cells(
                                                     index_version_,
                                                     build_config_,
                                                     build_threshold_,
-                                                    std::nullopt);
+                                                    std::nullopt,
+                                                    {});
     } else {
-        knowhere::ViewDataOp view_data = [pinned_chunks,
-                                          rows_until_chunk,
-                                          num_chunks](size_t id) {
-            AssertInfo(
-                id <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
-                "compact interim vector offset {} exceeds int64",
-                id);
-            auto compact_offset = static_cast<int64_t>(id);
-            AssertInfo(compact_offset < rows_until_chunk->back(),
-                       "compact interim vector offset {} is out of range",
-                       id);
-            auto it = std::upper_bound(rows_until_chunk->begin(),
-                                       rows_until_chunk->end(),
-                                       compact_offset);
-            AssertInfo(it != rows_until_chunk->begin(),
-                       "compact interim vector offset {} is out of range",
-                       id);
-            const auto chunk_id =
-                std::distance(rows_until_chunk->begin(), it) - 1;
-            AssertInfo(chunk_id < num_chunks,
-                       "compact interim vector offset {} is out of range",
-                       id);
-            compact_offset -= (*rows_until_chunk)[chunk_id];
-            const auto* chunk = (*pinned_chunks)[chunk_id].get();
-            AssertInfo(
-                chunk != nullptr, "interim vector chunk {} is null", chunk_id);
-            return static_cast<const void*>(chunk->ValueAt(compact_offset));
-        };
+        std::optional<knowhere::ViewDataOp> base_view_data;
+        if (index_type_ == knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR) {
+            base_view_data = [pinned_chunks, rows_until_chunk, num_chunks](
+                                 size_t id) {
+                AssertInfo(id <= static_cast<size_t>(
+                                     std::numeric_limits<int64_t>::max()),
+                           "compact interim vector offset {} exceeds int64",
+                           id);
+                auto compact_offset = static_cast<int64_t>(id);
+                AssertInfo(compact_offset < rows_until_chunk->back(),
+                           "compact interim vector offset {} is out of range",
+                           id);
+                auto it = std::upper_bound(rows_until_chunk->begin(),
+                                           rows_until_chunk->end(),
+                                           compact_offset);
+                AssertInfo(it != rows_until_chunk->begin(),
+                           "compact interim vector offset {} is out of range",
+                           id);
+                const auto chunk_id =
+                    std::distance(rows_until_chunk->begin(), it) - 1;
+                AssertInfo(chunk_id < num_chunks,
+                           "compact interim vector offset {} is out of range",
+                           id);
+                compact_offset -= (*rows_until_chunk)[chunk_id];
+                const auto* chunk = (*pinned_chunks)[chunk_id].get();
+                AssertInfo(chunk != nullptr,
+                           "interim vector chunk {} is null",
+                           chunk_id);
+                return static_cast<const void*>(chunk->ValueAt(compact_offset));
+            };
+        }
+
+        const auto mrl = index::ResolveMRLConfig(build_config_, dim_);
+        knowhere::ViewDataScopeOp mrl_view_data_scope;
+        if (mrl.with_refine) {
+            mrl_view_data_scope = CreateChunkedColumnDataViewScope(
+                [vec_data = vec_data_] { return vec_data; });
+        }
 
         engine = index::DispatchPhysicalVectorDataType(
             vec_data_type_,
@@ -396,19 +402,21 @@ InterimSealedIndexTranslator::get_cells(
                 if constexpr (std::is_same_v<T, float> ||
                               std::is_same_v<T, float16> ||
                               std::is_same_v<T, bfloat16>) {
-                    return BuildInterimEngine<T>(pinned_chunks,
-                                                 logical_rows,
-                                                 physical_rows,
-                                                 dim_,
-                                                 validity,
-                                                 physical_rows_per_chunk,
-                                                 vec_data_type_,
-                                                 index_type_,
-                                                 metric_type_,
-                                                 index_version_,
-                                                 build_config_,
-                                                 build_threshold_,
-                                                 std::move(view_data));
+                    return BuildInterimEngine<T>(
+                        pinned_chunks,
+                        logical_rows,
+                        physical_rows,
+                        dim_,
+                        validity,
+                        physical_rows_per_chunk,
+                        vec_data_type_,
+                        index_type_,
+                        metric_type_,
+                        index_version_,
+                        build_config_,
+                        build_threshold_,
+                        std::move(base_view_data),
+                        std::move(mrl_view_data_scope));
                 } else {
                     ThrowInfo(DataTypeInvalid,
                               "unsupported interim vector field type {}",
