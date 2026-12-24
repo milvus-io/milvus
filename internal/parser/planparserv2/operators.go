@@ -227,16 +227,10 @@ func Multiply(a, b *planpb.GenericValue) (*ExprWithType, error) {
 
 // Reject nonnumeric constants before protobuf getters can turn them into zeros.
 func validateNumericOperands(op string, a, b *planpb.GenericValue) error {
-	if IsNumber(a) && IsNumber(b) {
-		return nil
+	if !IsNumber(a) || !IsNumber(b) {
+		return merr.WrapErrQueryPlanMsg("%s requires numeric operands", op)
 	}
-	if IsBool(a) || IsBool(b) {
-		return merr.WrapErrQueryPlanMsg("%s cannot apply on bool field", op)
-	}
-	if IsString(a) || IsString(b) {
-		return merr.WrapErrQueryPlanMsg("%s cannot apply on string field", op)
-	}
-	return merr.WrapErrQueryPlanMsg("%s requires numeric operands", op)
+	return nil
 }
 
 func Divide(a, b *planpb.GenericValue) (*ExprWithType, error) {
