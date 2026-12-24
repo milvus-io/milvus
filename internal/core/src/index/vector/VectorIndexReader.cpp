@@ -29,6 +29,7 @@
 #include "common/RangeSearchHelper.h"
 #include "common/Utils.h"
 #include "cachinglayer/CacheSlot.h"
+#include "config/ConfigKnowhere.h"
 #include "index/Meta.h"
 #include "index/vector/RangeSearchParams.h"
 #include "index/vector/VectorDiskAnnUtils.h"
@@ -47,6 +48,18 @@ ValidateDiskAnnBeamwidth(const KnowhereEngine& engine, uint32_t beamwidth) {
         return;
     }
     vector_disk_ann::ValidateBeamwidth(beamwidth);
+}
+
+knowhere::Json
+PrepareEngineSearchParams(const KnowhereEngine& engine,
+                          const VectorSearchParams& params) {
+    auto search_config = PrepareVectorSearchParams(params);
+    if (engine.IsMRLRefineEnabled()) {
+        // Server configuration takes precedence over any SDK-supplied value.
+        search_config[knowhere::indexparam::MRL_REFINE_RATIO] =
+            milvus::config::KnowhereGetMRLRefineRatio();
+    }
+    return search_config;
 }
 
 [[noreturn]] void
@@ -557,12 +570,13 @@ VectorIndexReader::Dim() const {
 
 knowhere::Json
 VectorIndexReader::PrepareSearchParams(const VectorSearchParams& params) const {
-    if (!IsGrowingGeneration()) {
-        return PrepareVectorSearchParams(params);
-    }
     const auto& engine_pin = GetEngine();
-    return PrepareVectorSearchParams(
-        EffectiveSearchParams(*engine_pin, params));
+    const auto& engine = *engine_pin;
+    if (!IsGrowingGeneration()) {
+        return PrepareEngineSearchParams(engine, params);
+    }
+    return PrepareEngineSearchParams(engine,
+                                     EffectiveSearchParams(engine, params));
 }
 
 bool
@@ -740,7 +754,7 @@ VectorIndexReader::SearchMemory(const KnowhereEngine& engine,
         dataset, engine.PhysicalType(), engine.Dim());
     const auto topk = params.topk_;
     const auto result_count = detail::CheckedResultCount(shape, topk);
-    auto search_conf = PrepareVectorSearchParams(params);
+    auto search_conf = PrepareEngineSearchParams(engine, params);
 
     if (IsEmptyEngine(engine)) {
         result.seg_offsets_.assign(result_count, INVALID_SEG_OFFSET);
@@ -807,7 +821,7 @@ VectorIndexReader::SearchDisk(const KnowhereEngine& engine,
     }
     const auto topk = params.topk_;
     const auto result_count = detail::CheckedResultCount(shape, topk);
-    auto search_config = PrepareVectorSearchParams(params);
+    auto search_config = PrepareEngineSearchParams(engine, params);
 
     if (IsEmptyEngine(engine)) {
         result.seg_offsets_.assign(result_count, INVALID_SEG_OFFSET);

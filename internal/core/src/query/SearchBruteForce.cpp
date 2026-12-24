@@ -36,7 +36,6 @@
 #include "knowhere/dataset.h"
 #include "knowhere/index/index_node.h"
 #include "knowhere/sparse_utils.h"
-#include "index/ParamUtils.h"
 #include "index/vector/KnowhereEngine.h"
 #include "log/Log.h"
 #include "nlohmann/json.hpp"
@@ -152,10 +151,20 @@ PopulateBruteForceIndexParams(SearchInfo& search_info,
     const auto& index_params = field_index_meta.GetIndexParams();
     auto& params = search_info.brute_force_index_params_;
 
-    const auto mrl =
-        index::ParseMRLParams(index::ParseConfigFromIndexParams(index_params));
-    params.mrl_dim_ = mrl.mrl_dim;
-    params.with_mrl_refine_ = mrl.with_refine;
+    params.mrl_dim_ = -1;
+    params.with_mrl_refine_ = false;
+    if (auto it = index_params.find(MRL_DIM_KEY); it != index_params.end()) {
+        params.mrl_dim_ = std::stoll(it->second);
+    }
+    if (auto it = index_params.find(WITH_MRL_REFINE_KEY);
+        it != index_params.end()) {
+        const auto& val = it->second;
+        params.with_mrl_refine_ = val.size() == 4 &&
+                                  (val[0] == 't' || val[0] == 'T') &&
+                                  (val[1] == 'r' || val[1] == 'R') &&
+                                  (val[2] == 'u' || val[2] == 'U') &&
+                                  (val[3] == 'e' || val[3] == 'E');
+    }
 
     if (search_info.metric_type_ == knowhere::metric::BM25) {
         auto it = index_params.find(knowhere::meta::BM25_K1);
