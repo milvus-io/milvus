@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -471,6 +472,91 @@ func TestSegmentChangeExternalRefreshMembership(t *testing.T) {
 	require.ElementsMatch(t, []int64{1001, 2002}, segmentChangeViewIDs(t, m))
 	require.NoError(t, Params.Save(Params.DataCoordCfg.SegmentChangeEnabled.Key, "false"))
 	require.NoError(t, externalrefresh.ApplySegmentUpdateWithGroupForTest(t.Context(), m, 10, 8000, []int64{2001, 2002}, []int64{2002}, []*datapb.SegmentInfo{incoming}))
+}
+
+// gatedCatalog holds its first Update until release is closed, as a slow etcd write would.
+type gatedCatalog struct {
+	metastore.GenericCatalog
+	once             sync.Once
+	entered, release chan struct{}
+}
+
+func (c *gatedCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	c.once.Do(func() {
+		close(c.entered)
+		<-c.release
+	})
+	return c.GenericCatalog.Update(ctx, actions...)
+}
+
+// A listing that overlaps a publication covers the 84 rows once, whether or
+// not the replacements name the segments they replace in CompactionFrom.
+func TestGetSegmentsByStatesDuringPublication(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+	for _, tc := range []struct {
+		name    string
+		groupID int64
+		stage   func(t *testing.T) *meta.Meta
+	}{
+		{"mix_compaction", 5000, func(t *testing.T) *meta.Meta {
+			m, task, result := seedMixProducer(t)
+			_, err := m.CompleteCompactionMutation(t.Context(), task, result)
+			require.NoError(t, err)
+			return m
+		}},
+		{"external_refresh", 8000, func(t *testing.T) *meta.Meta {
+			m, _, _ := seedMixProducerWithTransformStarts(t, map[string]uint64{"ch-1": 123})
+			m.GetCollection(10).Schema = readinessExternalSchema()
+			m.GetCollection(10).Partitions = []int64{100}
+			require.NoError(t, externalrefresh.ApplySegmentUpdateWithGroupForTest(t.Context(), m, 10, 8000, []int64{2001, 2002}, nil, []*datapb.SegmentInfo{{
+				ID: 1001, CollectionID: 10, NumOfRows: 84, StorageVersion: 3, ManifestPath: packed.MarshalManifestPath("/private/tmp/external/10/100/1001", 1),
+				Binlogs: []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{LogID: 1001, EntriesNum: 84}}}},
+			}}))
+			require.NoError(t, m.UpdateSegmentsInfo(t.Context(), func(pack *meta.UpdateSegmentPack) bool {
+				pack.Get(1001).JsonKeyStats = map[int64]*datapb.JsonKeyStats{2: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion}}
+				return true
+			}))
+			return m
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := tc.stage(t)
+			gate := &gatedCatalog{GenericCatalog: m.Catalog, entered: make(chan struct{}), release: make(chan struct{})}
+			inspector := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
+			inspector.evaluateStaged(t.Context(), m.GetSegmentChangeGroup(t.Context(), 10, tc.groupID))
+			m.Catalog = gate
+			published := make(chan struct{})
+			go func() {
+				defer close(published)
+				inspector.checkAllGroups(t.Context())
+			}()
+			<-gate.entered
+
+			server := &Server{meta: m}
+			server.handler = newServerHandler(server)
+			server.stateCode.Store(commonpb.StateCode_Healthy)
+			listed := make(chan *datapb.GetSegmentsByStatesResponse)
+			go func() {
+				resp, _ := server.GetSegmentsByStates(context.Background(), &datapb.GetSegmentsByStatesRequest{
+					CollectionID: 10, PartitionID: -1, States: []commonpb.SegmentState{commonpb.SegmentState_Flushed},
+				})
+				listed <- resp
+			}()
+			// Let the listing read whatever it can before the write lands.
+			time.Sleep(50 * time.Millisecond)
+			close(gate.release)
+			resp := <-listed
+			<-published
+
+			require.NoError(t, merr.Error(resp.GetStatus()))
+			var rows int64
+			for _, id := range resp.GetSegments() {
+				rows += m.GetSegment(t.Context(), id).GetNumOfRows()
+			}
+			require.EqualValues(t, 84, rows, "listed %v", resp.GetSegments())
+			require.Equal(t, model.SegmentChangeStateCommitted, m.GetSegmentChangeGroup(t.Context(), 10, tc.groupID).State)
+		})
+	}
 }
 
 func TestSegmentChangeExternalRefreshMixedPatchKeepsLegacyApply(t *testing.T) {
