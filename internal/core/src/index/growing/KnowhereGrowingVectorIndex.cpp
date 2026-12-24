@@ -221,12 +221,6 @@ KnowhereEngine
 KnowhereGrowingVectorIndex<T>::CreateEngine() const {
     AssertInfo(source_ != nullptr,
                "source-backed growing vector engine lost its source");
-    auto source = source_;
-    knowhere::ViewDataOp view_data =
-        [source = std::move(source)](size_t physical_offset) {
-            return static_cast<const void*>(
-                source->Row(static_cast<int64_t>(physical_offset)));
-        };
     KnowhereEngine engine = [&]() {
         if (!retain_source_as_data_view_) {
             return KnowhereEngine(PhysicalVectorDataType<T>(),
@@ -236,21 +230,43 @@ KnowhereGrowingVectorIndex<T>::CreateEngine() const {
                                   version_,
                                   /*use_knowhere_build_pool=*/true);
         }
+        auto base_source = source_;
+        knowhere::ViewDataOp base_view_data =
+            [source = std::move(base_source)](size_t physical_offset) {
+                return static_cast<const void*>(
+                    source->Row(static_cast<int64_t>(physical_offset)));
+            };
         return KnowhereEngine(PhysicalVectorDataType<T>(),
                               DataType::NONE,
                               index_type_,
                               metric_type_,
                               version_,
-                              view_data,
+                              std::move(base_view_data),
                               /*use_knowhere_build_pool=*/true);
     }();
     engine.SetDim(dim_);
-    knowhere::ViewDataScopeOp view_data_scope;
-    if (view_data) {
-        view_data_scope = [view_data = std::move(view_data)](
-                              milvus::OpContext*) { return view_data; };
+    const auto mrl =
+        kSparseVector<T> ? MRLConfig{} : ResolveMRLConfig(build_params_, dim_);
+    knowhere::ViewDataScopeOp mrl_view_data_scope;
+    if (mrl.with_refine) {
+        auto mrl_source = source_;
+        auto mrl_validity = validity_;
+        mrl_view_data_scope = [source = std::move(mrl_source),
+                               validity = std::move(mrl_validity)](
+                                  milvus::OpContext*) -> knowhere::ViewDataOp {
+            return [source, validity](size_t logical_offset) {
+                const auto physical_offset = validity->GetPhysicalOffset(
+                    static_cast<int64_t>(logical_offset));
+                AssertInfo(
+                    physical_offset >= 0,
+                    "growing MRL refinement requested null or out-of-range "
+                    "logical row {}",
+                    logical_offset);
+                return static_cast<const void*>(source->Row(physical_offset));
+            };
+        };
     }
-    ConfigureMRL(engine, dim_, build_params_, std::move(view_data_scope));
+    ConfigureMRL(engine, dim_, build_params_, std::move(mrl_view_data_scope));
     return engine;
 }
 
@@ -283,11 +299,11 @@ KnowhereGrowingVectorIndex<T>::MaterializeValidity(
     // The physical -> logical spine is strictly increasing, so one forward
     // walk over the physical window covering this logical range sets exactly
     // the valid public rows.
-    auto physical = validity_.ValidCountBelow(logical_begin);
+    auto physical = validity_->ValidCountBelow(logical_begin);
     const auto physical_end =
-        validity_.ValidCountBelow(logical_begin + logical_count);
+        validity_->ValidCountBelow(logical_begin + logical_count);
     while (physical < physical_end) {
-        const auto view = validity_.GetPhysicalToLogicalIds(
+        const auto view = validity_->GetPhysicalToLogicalIds(
             physical, physical_end - physical);
         AssertInfo(!view.empty(),
                    "growing vector validity spine has no entry at physical "
@@ -450,7 +466,7 @@ KnowhereGrowingVectorIndex<T>::BuildLogicalPrefix() const {
     int64_t build_logical_count = build_threshold_;
     if (nullable_.value_or(false)) {
         const auto last_logical =
-            validity_.GetLogicalOffset(build_threshold_ - 1);
+            validity_->GetLogicalOffset(build_threshold_ - 1);
         AssertInfo(last_logical >= 0,
                    "growing vector cold build cannot resolve the public row "
                    "of physical offset {}",
@@ -652,7 +668,7 @@ KnowhereGrowingVectorIndex<T>::BuildAndCatchUp() {
     };
     const auto drain = [&](int64_t end) {
         const auto begin = Clock::now();
-        const auto next = validity_.ValidCountBelow(end);
+        const auto next = validity_->ValidCountBelow(end);
         AddFromSource(physical, next - physical, logical, end - logical);
         cost.Observe(end - logical, next - physical, ElapsedMs(begin));
         physical = next;
@@ -863,7 +879,7 @@ KnowhereGrowingVectorIndex<T>::Append(
     // Mapping publication precedes any engine mutation. Reserve failure leaves
     // both states unchanged; after this returns, an Add failure poisons the
     // owner so the unpublished mapping suffix can never be exposed.
-    validity_.Append(
+    validity_->Append(
         batch.valid, logical_rows, accepted_row_end_, accepted_physical_count_);
     if (!nullable_.has_value()) {
         nullable_ = nullable;

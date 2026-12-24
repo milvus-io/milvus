@@ -166,7 +166,8 @@ class KnowhereGrowingVectorIndex final
     mutable std::mutex writer_mutex_;
     std::shared_ptr<const GrowingVectorSource<StorageType>> source_;
     std::optional<KnowhereEngine> engine_;
-    GrowingOffsetMapping validity_;
+    std::shared_ptr<GrowingOffsetMapping> validity_{
+        std::make_shared<GrowingOffsetMapping>()};
     std::optional<bool> nullable_;
     int64_t accepted_row_end_{0};
     int64_t accepted_physical_count_{0};
