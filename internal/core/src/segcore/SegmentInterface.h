@@ -64,10 +64,14 @@
 #include "segcore/indexing/FieldIndexCapability.h"
 #include "mmap/ColumnInterface.h"
 #include "pb/plan.pb.h"
-#include "pb/segcore.pb.h"
 #include "query/PlanImpl.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/InsertRecord.h"
+
+namespace milvus::proto::segcore {
+class RetrieveResults;
+class SegmentLoadInfo;
+}  // namespace milvus::proto::segcore
 
 namespace milvus::exec {
 class SimpleGeometryCache;
@@ -226,17 +230,7 @@ class SegmentInterface {
              const query::RetrievePlan* Plan,
              Timestamp timestamp,
              int64_t limit_size,
-             bool ignore_non_pk) const {
-        return Retrieve(trace_ctx,
-                        Plan,
-                        timestamp,
-                        limit_size,
-                        ignore_non_pk,
-                        folly::CancellationToken(),
-                        0,
-                        0,
-                        0);
-    }
+             bool ignore_non_pk) const;
 
     virtual std::unique_ptr<proto::segcore::RetrieveResults>
     Retrieve(tracer::TraceContext* trace_ctx,
@@ -451,6 +445,9 @@ class SegmentInterface {
 // only for implementation
 class SegmentInternalInterface : public SegmentInterface {
  public:
+    SegmentInternalInterface();
+    ~SegmentInternalInterface() override;
+
     // Process-unique id for THIS segment OBJECT, distinct from
     // get_segment_id() which identifies the logical segment.
     //
@@ -839,9 +836,7 @@ class SegmentInternalInterface : public SegmentInterface {
     GetFieldDataType(FieldId fieldId) const = 0;
 
     void
-    SetLoadInfo(milvus::proto::segcore::SegmentLoadInfo load_info) override {
-        load_info_ = std::move(load_info);
-    }
+    SetLoadInfo(milvus::proto::segcore::SegmentLoadInfo load_info) override;
 
     virtual std::shared_ptr<index::JsonKeyStats>
     GetJsonStats(milvus::OpContext* op_ctx, FieldId field_id) const override;
@@ -1148,7 +1143,7 @@ class SegmentInternalInterface : public SegmentInterface {
     // mutex protecting rw options on schema_
     mutable std::shared_mutex sch_mutex_;
 
-    milvus::proto::segcore::SegmentLoadInfo load_info_;
+    std::unique_ptr<milvus::proto::segcore::SegmentLoadInfo> load_info_;
 
     mutable std::shared_mutex mutex_;
     // Keep exact totals so the average is independent of batch boundaries.
