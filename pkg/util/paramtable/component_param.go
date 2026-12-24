@@ -4940,6 +4940,11 @@ type queryNodeConfig struct {
 	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
 
+	LoadMaxInflightRatio ParamItem `refreshable:"true"`
+
+	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
+	LoadMaxPendingPlans ParamItem `refreshable:"true"`
+
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
 	LoadTransientBudgetBytes         ParamItem `refreshable:"true"`
@@ -6351,7 +6356,39 @@ user-task-polling:
 	}
 	p.SchedulePolicyMaxPendingTaskPerUser.Init(base.mgr)
 
+	// TODO: Check the combined Go and native worker counts against the node's thread budget.
 	p.initPoolParams(base)
+
+	p.LoadMaxInflightRatio = ParamItem{
+		Key:          "queryNode.load.scheduler.maxInflightRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0",
+		Export:       true,
+		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. The default of 0 disables the byte limit while retaining accounting and resource checks. With a positive limit, an oversized request can run only when idle. Changes do not cancel executing tasks. Invalid values use 0.",
+		Formatter: func(value string) string {
+			if ratio, err := strconv.ParseFloat(value, 64); err != nil || ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+				return p.LoadMaxInflightRatio.DefaultValue
+			}
+			return value
+		},
+	}
+	p.LoadMaxInflightRatio.Init(base.mgr)
+
+	p.LoadMaxPendingPlans = ParamItem{
+		Key:          "queryNode.load.scheduler.maxPendingPlans",
+		Version:      "3.1.0",
+		DefaultValue: "-1",
+		Export:       true,
+		Doc:          "Maximum pending physical load plans per QueryNode (-1 for unlimited, or 1 to 65536). Counts metadata fetch, preparation, queued plans and admission until execution starts or cancellation cleanup finishes. Changes apply to new requests without canceling existing plans. Invalid values use -1.",
+		Formatter: func(value string) string {
+			count, err := strconv.Atoi(value)
+			if err != nil || count < -1 || count == 0 || count > 65536 {
+				return "-1"
+			}
+			return value
+		},
+	}
+	p.LoadMaxPendingPlans.Init(base.mgr)
 
 	p.LoadTransientBudgetBytes = ParamItem{
 		Key:          "queryNode.segcore.load.admission.transientBudgetBytes",

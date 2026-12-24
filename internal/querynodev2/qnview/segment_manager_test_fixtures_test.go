@@ -189,6 +189,7 @@ func (m *fakeQueryViewCollectionRuntimeManager) Acquire(_ context.Context, view 
 
 type fakeCollectionRuntimeGuard struct {
 	mu             sync.Mutex
+	extraPins      int
 	released       bool
 	collectionID   int64
 	databaseName   string
@@ -198,9 +199,19 @@ type fakeCollectionRuntimeGuard struct {
 	updateErr      error
 }
 
+func (g *fakeCollectionRuntimeGuard) Retain() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.extraPins++
+}
+
 func (g *fakeCollectionRuntimeGuard) Release() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.extraPins > 0 {
+		g.extraPins--
+		return
+	}
 	g.released = true
 }
 
