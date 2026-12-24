@@ -2454,6 +2454,9 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 
 // checkBatchUpdateManifestSegments returns an input error for the first item
 // whose segment is not a segment of req.CollectionId in DataCoord meta.
+// A segment missing from meta is an input error too: the request itself names
+// it. Even if it was compacted and garbage collected after the caller read its
+// ID, segment IDs are not reused, so retrying the same request cannot succeed.
 func checkBatchUpdateManifestSegments(ctx context.Context, m *meta.Meta, req *datapb.BatchUpdateManifestRequest) error {
 	for _, item := range req.GetItems() {
 		segment := m.GetSegment(ctx, item.GetSegmentId())
