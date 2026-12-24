@@ -26,6 +26,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/hamba/avro/v2/ocf"
+	strictjson "sigs.k8s.io/json"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
@@ -86,6 +87,10 @@ func LocateManifestsV3(segments []*datapb.SegmentInfo, collectionID int64) ([]Ma
 type manifestV3 struct {
 	ColumnGroups []manifestV3ColumnGroup `json:"column_groups"`
 	LOBFiles     []json.RawMessage       `json:"lob_files"`
+	// Each of these artifact families has its own inspection boundary.
+	DeltaLogs json.RawMessage `json:"delta_logs"`
+	Stats     json.RawMessage `json:"stats"`
+	Indexes   json.RawMessage `json:"indexes"`
 }
 
 type manifestV3ColumnGroup struct {
@@ -98,6 +103,31 @@ type manifestV3File struct {
 	Path  string `json:"path"`
 	Start int64  `json:"start_index"`
 	End   int64  `json:"end_index"`
+	// Accept only the native writer's size hints. Other properties can
+	// redirect reads, e.g. a source manifest path.
+	Properties struct {
+		FileSize                uint64  `json:"file_size,string"`
+		FooterSize              uint64  `json:"footer_size,string"`
+		ColumnUncompressedSizes *string `json:"column_uncompressed_sizes"`
+	} `json:"properties"`
+}
+
+// The column group writer optionally adds one byte count per physical column.
+func (file manifestV3File) checkColumnSizes(columns []string) error {
+	raw := file.Properties.ColumnUncompressedSizes
+	if raw == nil {
+		return nil
+	}
+	var sizes map[string]*uint64
+	if err := json.Unmarshal([]byte(*raw), &sizes); err != nil || len(sizes) != len(columns) {
+		return errors.New("invalid column_uncompressed_sizes")
+	}
+	for _, column := range columns {
+		if sizes[column] == nil {
+			return errors.New("column_uncompressed_sizes does not match the column group")
+		}
+	}
+	return nil
 }
 
 type ParquetObjectV3 struct {
@@ -135,9 +165,15 @@ func ParseParquetObjectsV3(raw []byte, basePath string) ([]ParquetObjectV3, erro
 	if err != nil {
 		return nil, err
 	}
+	// Avro field names are case-sensitive. A case-folding projection can
+	// silently replace an unknown Path reference with the known path.
 	var manifest manifestV3
-	if err := json.Unmarshal(encoded, &manifest); err != nil {
+	violations, err := strictjson.UnmarshalStrict(encoded, &manifest)
+	if err != nil {
 		return nil, err
+	}
+	if len(violations) != 0 {
+		return nil, violations[0]
 	}
 	return manifest.parquetObjects(basePath)
 }
@@ -166,6 +202,9 @@ func (manifest *manifestV3) parquetObjects(basePath string) ([]ParquetObjectV3, 
 			columns[column] = true
 		}
 		for _, file := range group.Files {
+			if err := file.checkColumnSizes(group.Columns); err != nil {
+				return nil, err
+			}
 			if file.Path == "" || file.Start < 0 || file.End <= file.Start {
 				return nil, errors.New("invalid or duplicate manifest raw-data object")
 			}

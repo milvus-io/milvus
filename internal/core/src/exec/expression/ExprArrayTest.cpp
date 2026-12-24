@@ -603,6 +603,26 @@ class ArrayEqualityCountingSnapshot : public SegmentReadSnapshot {
           field_(field),
           column_(std::move(column)) {
     }
+    bool
+    HasIndex(FieldId field_id) const override {
+        return snapshot_->HasIndex(field_id);
+    }
+
+    std::shared_ptr<const SkipIndex>
+    GetSkipIndex() const override {
+        return snapshot_->GetSkipIndex();
+    }
+
+    bool
+    HasJsonIndex(FieldId field_id) const override {
+        return snapshot_->HasJsonIndex(field_id);
+    }
+
+    cachinglayer::PinWrapper<index::TextMatchIndex*>
+    GetTextIndex(OpContext* op_ctx, FieldId field_id) const override {
+        return snapshot_->GetTextIndex(op_ctx, field_id);
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return snapshot_->GetFieldMeta(field_id);

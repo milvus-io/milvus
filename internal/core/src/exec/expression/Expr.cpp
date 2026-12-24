@@ -576,6 +576,7 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
         return;
     }
     auto* qc = context->get_query_context();
+    const auto snapshot = qc->get_read_snapshot();
     auto* segment = qc->get_segment();
     if (!segment) {
         return;
@@ -644,7 +645,8 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 GISGroupState::Pred p;
                 p.op = le->op_;
                 p.query_wkt = le->geometry_wkt_;
-                p.has_index = segment->HasIndex(FieldId(field));
+                p.has_index = (snapshot ? snapshot->HasIndex(FieldId(field))
+                                        : segment->HasIndex(FieldId(field)));
                 state->preds.push_back(std::move(p));
             }
             out.push_back(std::make_shared<PhyGISCoarseConjunctExpr>(
@@ -655,7 +657,7 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 active,
                 bs,
                 cl,
-                qc->get_read_snapshot().get()));
+                snapshot.get()));
             out.push_back(std::make_shared<PhyGISRefineConjunctExpr>(
                 state,
                 "PhyGISRefineConjunctExpr",
@@ -664,7 +666,7 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 active,
                 bs,
                 cl,
-                qc->get_read_snapshot().get()));
+                snapshot.get()));
         };
 
     const auto& inputs = expr->GetInputsRef();
@@ -722,7 +724,9 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     // leave the original leaf untouched.
     if (kept.empty() && new_nodes.empty() && direct.size() == 1) {
         auto it = direct.begin();
-        if (it->second.size() == 1 && !segment->HasIndex(FieldId(it->first))) {
+        if (it->second.size() == 1 &&
+            !(snapshot ? snapshot->HasIndex(FieldId(it->first))
+                       : segment->HasIndex(FieldId(it->first)))) {
             return;
         }
     }
@@ -753,6 +757,7 @@ void
 ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                     ExecContext* context,
                     bool& has_heavy_operation) {
+    const auto snapshot = context->get_query_context()->get_read_snapshot();
     auto* segment = context->get_query_context()->get_segment();
     if (!segment || !expr) {
         return;
@@ -760,7 +765,7 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     // Rewrite same-column geometry predicates into Coarse + Refine nodes before
     // bucketing, so the buckets below schedule coarse early / refine last.
     SplitFuseGISConjunct(expr, context);
-    auto schema = segment->get_schema_snapshot();
+    auto schema = context->get_query_context()->get_schema_snapshot();
     auto namespace_field_id = schema->get_namespace_field_id();
     std::vector<size_t> reorder;
     std::vector<size_t> numeric_expr;
@@ -846,7 +851,9 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 numeric_expr.push_back(i);
                 continue;
             }
-            if (segment->HasIndex(column.field_id_) && !IsLikeExpr(input)) {
+            if ((snapshot ? snapshot->HasIndex(column.field_id_)
+                          : segment->HasIndex(column.field_id_)) &&
+                !IsLikeExpr(input)) {
                 indexed_expr.push_back(i);
                 continue;
             }
