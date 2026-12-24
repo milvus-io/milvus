@@ -41,6 +41,7 @@ import (
 type contextSuite struct {
 	integration.MiniClusterSuite
 	large bool
+	trace func(context.Context, *contextSuite, string)
 	check func(context.Context, *contextSuite, string, []int64)
 }
 
@@ -63,6 +64,10 @@ func (s *contextSuite) TestOrderedRanges() {
 	defer cancel()
 
 	name := "neighbors" + funcutil.GenRandomStr()
+	if s.trace != nil {
+		s.trace(ctx, s, name)
+		return
+	}
 	const dim = 16
 
 	const pk = integration.Int64Field
