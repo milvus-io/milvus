@@ -62,3 +62,15 @@ func TestNormalizeMixedConjunction(t *testing.T) {
 	requireNormalized(t, conjunction(intTerm(x, 3, 1, 3), jsonTerm, term(a, empty, one)),
 		conjunction(intTerm(x, 1, 3), split, logical(or, comparison(a, eq, empty), comparison(a, eq, one))))
 }
+
+func TestHomogeneousJSONTermAllocations(t *testing.T) {
+	col := &planpb.ColumnInfo{DataType: schemapb.DataType_JSON, NestedPath: []string{"v"}}
+	values := make([]*planpb.GenericValue, 1024)
+	for i := range values {
+		values[i] = integer(int64(i))
+	}
+	expr := term(col, values...)
+	if allocs := testing.AllocsPerRun(10, func() { Normalize(expr) }); allocs != 0 {
+		t.Fatalf("unchanged JSON membership allocated %v times per call", allocs)
+	}
+}

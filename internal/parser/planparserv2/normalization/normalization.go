@@ -94,8 +94,21 @@ func normalizeTermExpr(original *planpb.Expr, term *planpb.TermExpr) *planpb.Exp
 		return original
 	}
 
+	// Homogeneous scalar terms need no split. Arrays still require equality leaves.
+	values := term.GetValues()
+	first := valueKindOf(values[0])
+	end := 1
+	for end < len(values) && valueKindOf(values[end]) == first {
+		end++
+	}
+	if end == len(values) && first != kindArray {
+		return original
+	}
+
 	var buckets [kindCount][]*planpb.GenericValue
-	for _, value := range term.GetValues() {
+	// Cap the prefix so later appends cannot overwrite unread candidates.
+	buckets[first] = values[:end:end]
+	for _, value := range values[end:] {
 		kind := valueKindOf(value)
 		buckets[kind] = append(buckets[kind], value)
 	}
@@ -112,9 +125,6 @@ func normalizeTermExpr(original *planpb.Expr, term *planpb.TermExpr) *planpb.Exp
 				parts = append(parts, newArrayEquality(columnInfo, value))
 			}
 			continue
-		}
-		if len(values) == len(term.GetValues()) {
-			return original
 		}
 		// Leave singleton lowering to the typed optimizer.
 		parts = append(parts, newTermExpr(columnInfo, values))

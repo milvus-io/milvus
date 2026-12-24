@@ -22,7 +22,13 @@ The following contract describes the proposed implementation, not a flag availab
    Placement validation follows. Errors through this point fail the parse.
 3. For enabled, nonblank input, the typed attempt
    infers contextual types during import, checks the graph, rewrites, exports
-   and validates placement again. Only a complete candidate can replace the
+   and validates placement again. Export must establish the native execution
+   invariants for every newly constructed node. For example, if domain merge
+   turns `x == 3 OR x == 1 OR x == 2` into numeric membership, the exporter
+   must emit ordered candidates `[1, 2, 3]`. The original normalization pass
+   never saw this term, and placement validation does not check ordering.
+   If the exporter cannot satisfy a required invariant, it must refuse the
+   candidate. Only a complete candidate can replace the
    normalized source. On refusal, returned error or nil candidate,
    the parser returns that source. Disabled and blank inputs skip the attempt.
 4. Callers assemble plans and enforce their own request and size limits.
@@ -60,13 +66,25 @@ equivalence. Review these externally visible differences before cutover:
 - **All rows:** an explicit TRUE plan rejects an unlimited non-aggregate query
   or an all-row delete (1100). A retained compound predicate such as
   `not (pk == 1 and pk == 2)` on a required key can match every row without
-  triggering that guard. A bounded query or count is a separate control.
+  triggering that guard. This can change a rejected delete into one that
+  removes every row. Before cutover, explicitly decide whether final-plan
+  admission is acceptable. If rejection must be stable, enforce it independently
+  of optional rewriting and test disabled, refused and failed attempts against
+  the same survivor IDs. A bounded query or count is a separate control.
 - **Delete counts:** a direct key delete counts submitted keys, including missing
   keys, after deduplication. A query-based delete counts matching keys. For
   one present and one absent key, the counts can be two and one respectively.
 - **Partition isolation:** equality on a single tenant is admissible. A retained
   disjunction can be rejected even when simplification yields that same equality.
   A multi-tenant predicate must not cross the isolation boundary.
+
+**Empty-array execution cost.** Ordinary whole-array comparisons with `[]`
+are executable without lowering.
+The legacy length comparison can read only lengths and validity on supporting
+columns, whereas direct equality may read array payloads. Before cutover,
+compare both forms on cold arrays, including NULL rows, in both optimizer
+modes. An optional length rewrite alone cannot preserve that I/O behavior
+when optimization is disabled or refused.
 
 Compare legacy, disabled, enabled, unsupported and failed attempts. Check
 rejection codes, counts and surviving IDs on disposable data, including ordinary
