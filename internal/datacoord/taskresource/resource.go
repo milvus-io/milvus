@@ -127,9 +127,13 @@ func BoundedSegmentBasis(dataSize, maxSegmentSize int64) int64 {
 // Apply minTaskMemory to one working set before multiplying it for
 // admission. Keep the original basis in ReadBasisBytes for worker I/O.
 func scaledMemory(basis int64, factor float64) int64 {
+	return scaledMemoryWithExtra(basis, factor, 0)
+}
+
+func scaledMemoryWithExtra(basis int64, factor float64, extraBytes int64) int64 {
 	// A configured factor below one must still respect the task minimum.
 	minimum := ClampMemory(0)
-	return max(minimum, scaled(max(basis, minimum), factor))
+	return max(minimum, meta.SaturatingAdd(scaled(max(basis, minimum), factor), extraBytes))
 }
 
 // Index charges the decoded field without capping it at the segment target.
@@ -205,11 +209,18 @@ func Stats(inputSize int64) taskcommon.Resource {
 
 // SortCompaction retains the whole segment, including when run as a stats job.
 func SortCompaction(segmentSize int64, schema *schemapb.CollectionSchema, buildJSON bool) taskcommon.Resource {
+	return SortCompactionWithUpdates(segmentSize, schema, buildJSON, 0)
+}
+
+// SortCompactionWithUpdates adds only the temporary lookup. The segment
+// size already includes the delta payload.
+func SortCompactionWithUpdates(segmentSize int64, schema *schemapb.CollectionSchema, buildJSON bool, updateRows int64) taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
 	factor := cfg.TaskResourceSortMemoryFactor.GetAsFloat()
+	lookupBytes := meta.SaturatingMul(updateRows, updateMapEntryBytes)
 	r := taskcommon.Resource{
 		CPU:    max(cfg.TaskResourceSortCPU.GetAsInt64(), 1),
-		Memory: scaledMemory(segmentSize, factor),
+		Memory: scaledMemoryWithExtra(segmentSize, factor, lookupBytes),
 	}
 	return withInlineDictionary(r, schema, buildJSON, factor)
 }
@@ -236,7 +247,7 @@ func MixCompaction(inputSize, residentBytes, maxSegmentSize int64, schema *schem
 }
 
 // BumpSchemaVersion returns both the scheduling charge and the streaming
-// basis. The charge can include a delete map or a dictionary floor, neither
+// basis. The charge can include delta lookups or a dictionary floor, neither
 // of which may inflate a reader or writer buffer.
 func BumpSchemaVersion(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, target int64) (taskcommon.Resource, int64) {
 	factor := paramtable.Get().DataCoordCfg.TaskResourceBumpSchemaVersionMemoryFactor.GetAsFloat()
@@ -248,7 +259,7 @@ func BumpSchemaVersion(segment *meta.SegmentInfo, schema *schemapb.CollectionSch
 		return taskcommon.Resource{CPU: MixCompactionCPU(), Memory: scaledMemory(basis, factor)}, basis
 	}
 
-	// A replacement rewrite reads one manifest and builds one delete map.
+	// A replacement rewrite reads one manifest and builds its delta lookups.
 	input := EstimateSegmentSize(segment, schema)
 	pk, _ := typeutil.GetPrimaryFieldSchema(schema)
 	basis := BoundedSegmentBasis(input, target)
@@ -347,21 +358,21 @@ func CompactionReaderMemory(segment *meta.SegmentInfo, schema *schemapb.Collecti
 	return memory
 }
 
-// deleteMapEntryBytes is the in-memory cost of one entry of a compaction's
-// pk -> ts delete map (map[any]Timestamp): the interface key, the boxed int64
-// it points to, the timestamp value and the map's bucket overhead. A VarChar
-// key additionally holds its string bytes, which DeleteMapBytes adds from the
-// deltalog size.
-const deleteMapEntryBytes = 64
+const (
+	deleteMapEntryBytes = 64  // boxed PK, timestamp and map bucket overhead
+	updateMapEntryBytes = 384 // boxed PK, outer entry and an eight-cell map
+)
 
-// DeleteMapBytes estimates the delete map a compaction builds from one
-// segment's deltalogs: its delete row count times deleteMapEntryBytes, plus
-// the deltalog bytes for a VarChar primary key, whose strings the map keeps.
+// DeleteMapBytes estimates the resident DELETE and UPDATE lookups for one
+// segment. Count delta bytes once for retained VarChar keys and shared literals.
 func DeleteMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
 	stats := segment.EnsureStats()
-	size := stats.GetDeleteNumRows() * deleteMapEntryBytes
-	if pkType == schemapb.DataType_VarChar {
-		size += stats.GetDeltaBinlogSize()
+	size := meta.SaturatingAdd(
+		meta.SaturatingMul(stats.GetDeleteNumRows(), deleteMapEntryBytes),
+		meta.SaturatingMul(stats.GetUpdateNumRows(), updateMapEntryBytes),
+	)
+	if pkType == schemapb.DataType_VarChar || stats.GetUpdateNumRows() > 0 {
+		size = meta.SaturatingAdd(size, stats.GetDeltaBinlogSize())
 	}
 	return max(size, 0)
 }

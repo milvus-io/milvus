@@ -8,6 +8,8 @@ import (
 )
 
 type EntityFilter interface {
+	// WouldFilter is safe during prefetch and leaves accounting to Filtered.
+	WouldFilter(pk any, ts typeutil.Timestamp, expirationTimeMicros int64) bool
 	Filtered(pk any, ts typeutil.Timestamp, expirationTimeMicros int64) bool
 
 	GetExpiredCount() int
@@ -47,23 +49,26 @@ func newEntityFilter(deletedPkTs map[interface{}]typeutil.Timestamp, ttl int64, 
 	}
 }
 
-func (filter *EntityFilterImpl) Filtered(pk any, ts typeutil.Timestamp, expirationTimeMicros int64) bool {
+func (filter *EntityFilterImpl) filterReason(pk any, ts typeutil.Timestamp, expirationTimeMicros int64) (deleted, expired bool) {
 	if filter.isEntityDeleted(pk, ts) {
+		return true, false
+	}
+	return false, filter.isEntityExpired(ts) || filter.isEntityExpiredByTTLField(expirationTimeMicros)
+}
+
+func (filter *EntityFilterImpl) WouldFilter(pk any, ts typeutil.Timestamp, expirationTimeMicros int64) bool {
+	deleted, expired := filter.filterReason(pk, ts, expirationTimeMicros)
+	return deleted || expired
+}
+
+func (filter *EntityFilterImpl) Filtered(pk any, ts typeutil.Timestamp, expirationTimeMicros int64) bool {
+	deleted, expired := filter.filterReason(pk, ts, expirationTimeMicros)
+	if deleted {
 		filter.deletedCount++
-		return true
-	}
-
-	// Filtering expired entity
-	if filter.isEntityExpired(ts) {
+	} else if expired {
 		filter.expiredCount++
-		return true
 	}
-
-	if filter.isEntityExpiredByTTLField(expirationTimeMicros) {
-		filter.expiredCount++
-		return true
-	}
-	return false
+	return deleted || expired
 }
 
 func (filter *EntityFilterImpl) GetExpiredCount() int {

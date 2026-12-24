@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -661,18 +662,17 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	basis := compactionReadBasis(t.plan)
 	budget := taskcost.NewBudget(basis)
 	readBytes := budget.ReadBatchBytes(1)
-	delta, err := compaction.ComposeDeleteFromDeltalogs(t.ctx, pkField.GetDataType(), segment,
-		storage.WithBufferSize(readBytes),
+	entityFilter, err := loadMixDeltas(t.ctx, t.plan, segment, pkField, t.currentTime,
+		deltacodec.NewFieldProjection(t.plan.GetSchema()), readBytes,
 		storage.WithDownloader(t.chunkManager.MultiRead),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
 		return nil, err
 	}
-	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
 	ttlFieldID := getTTLFieldID(t.plan.GetSchema())
 	_, ttlFieldPhysicallyPresent := existingFields[ttlFieldID]
 	sourceHasTTLField := ttlFieldID >= common.StartOfUserFieldID && ttlFieldPhysicallyPresent
-	preMaterializeFilter := len(delta) > 0 || t.plan.GetCollectionTtl() > 0 || sourceHasTTLField
+	preMaterializeFilter := entityFilter.GetDeltalogDeleteCount() > 0 || t.plan.GetCollectionTtl() > 0 || sourceHasTTLField
 
 	// Prepare LOB (TEXT) handling before opening the source reader: a legacy
 	// partition namespace needs a TEXT-decoding reader rooted at the source.
@@ -768,6 +768,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}
 	}()
 
+	output := &updateRecordWriter{RecordWriter: writer, deltas: entityFilter, limit: uint64(writeBytes)}
 	var readRows int64
 	var writtenRows int64
 	for {
@@ -797,18 +798,10 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		if err != nil {
 			return nil, err
 		}
-		out := overwriteRecordTimestamps(wrapped, segment.GetCommitTimestamp())
-		if err := writer.Write(out); err != nil {
-			if out != wrapped {
-				out.Release()
-			}
+		if err := output.Write(wrapped); err != nil {
 			cleanupMaterializedRecord(wrapped)
 			return nil, err
 		}
-		if out != wrapped {
-			out.Release()
-		}
-
 		writtenRows += int64(wrapped.Len())
 		cleanupMaterializedRecord(wrapped)
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -69,8 +70,16 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 
 	lineage := newTextSizeLineage(writerSchema, lobContext, binlogs)
 	mergeBudget := budget.ReadBatchBytes(len(binlogs))
+	projection := deltacodec.NewFieldProjection(plan.GetSchema())
 	segmentFilters := make([]compaction.EntityFilter, len(binlogs))
 	loadSegment := func(i int, s *datapb.CompactionSegmentBinlogs) error {
+		deltas, err := loadMixDeltas(ctx, plan, s, pkField, t.currentTime, projection, mergeBudget,
+			storage.WithDownloader(t.binlogIO.Download),
+			storage.WithStorageConfig(compactionParams.StorageConfig))
+		if err != nil {
+			return err
+		}
+		segmentFilters[i] = deltas.EntityFilter
 		textDecodeConfigs, err := lobContext.GetSourceTextColumnConfigs(s.GetManifest())
 		if err != nil {
 			return err
@@ -91,19 +100,12 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 			return err
 		}
 		reader = newMaterializedRecordReader(reader, materializer)
+		reader = deltas.wrapReader(reader, uint64(mergeBudget), ttlFieldID)
 		if lineage != nil {
 			lineage.sources[i].present = existingFields
 		}
 		reader = wrapReaderWithTimestampOverwrite(reader, s.GetCommitTimestamp())
 		segmentReaders[i] = reader
-		delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, s,
-			storage.WithBufferSize(mergeBudget),
-			storage.WithDownloader(t.binlogIO.Download),
-			storage.WithStorageConfig(compactionParams.StorageConfig))
-		if err != nil {
-			return err
-		}
-		segmentFilters[i] = compaction.NewEntityFilter(delta, plan.GetCollectionTtl(), t.currentTime, s.GetCommitTimestamp())
 		return nil
 	}
 	var loads errgroup.Group
