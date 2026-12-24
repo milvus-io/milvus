@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -105,14 +106,12 @@ func TestRotateWriter_TimeRotate(t *testing.T) {
 func TestRotateWriter_SizeRotate(t *testing.T) {
 	var Params paramtable.ComponentParam
 	Params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-	testPath := "/tmp/accesstest"
 	Params.Save(Params.ProxyCfg.AccessLog.Enable.Key, "true")
 	Params.Save(Params.ProxyCfg.AccessLog.Filename.Key, "test_access")
-	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, testPath)
+	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, t.TempDir())
 	Params.Save(Params.ProxyCfg.AccessLog.MinioEnable.Key, "true")
-	Params.Save(Params.ProxyCfg.AccessLog.RemotePath.Key, "access_log/")
+	Params.Save(Params.ProxyCfg.AccessLog.RemotePath.Key, "access_log_"+uuid.NewString())
 	Params.Save(Params.ProxyCfg.AccessLog.MaxSize.Key, "1")
-	defer os.RemoveAll(testPath)
 	fileNum := 5
 
 	logger, err := NewRotateWriter(&Params.ProxyCfg.AccessLog, &Params.MinioCfg)
@@ -154,12 +153,10 @@ func TestRotateWriter_SizeRotate(t *testing.T) {
 func TestRotateWriter_LocalRetention(t *testing.T) {
 	var Params paramtable.ComponentParam
 	Params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-	testPath := "/tmp/accesstest"
 	Params.Save(Params.ProxyCfg.AccessLog.Enable.Key, "true")
 	Params.Save(Params.ProxyCfg.AccessLog.Filename.Key, "test_access")
-	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, testPath)
+	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, t.TempDir())
 	Params.Save(Params.ProxyCfg.AccessLog.MaxBackups.Key, "1")
-	defer os.RemoveAll(testPath)
 
 	logger, err := NewRotateWriter(&Params.ProxyCfg.AccessLog, &Params.MinioCfg)
 	assert.NoError(t, err)
@@ -221,15 +218,13 @@ func TestRotateWriter_Close(t *testing.T) {
 	var Params paramtable.ComponentParam
 
 	Params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-	testPath := "/tmp/accesstest"
 	Params.Save(Params.ProxyCfg.AccessLog.Enable.Key, "true")
 	Params.Save(Params.ProxyCfg.AccessLog.Filename.Key, "test_access")
-	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, testPath)
+	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, t.TempDir())
 	Params.Save(Params.ProxyCfg.AccessLog.CacheSize.Key, "0")
 
 	logger, err := NewRotateWriter(&Params.ProxyCfg.AccessLog, &Params.MinioCfg)
 	assert.NoError(t, err)
-	defer os.RemoveAll(logger.dir())
 
 	_, err = logger.Write([]byte("test"))
 	assert.NoError(t, err)
@@ -238,6 +233,32 @@ func TestRotateWriter_Close(t *testing.T) {
 
 	_, err = logger.Write([]byte("test"))
 	assert.Error(t, err)
+}
+
+func TestRotateWriter_CloseDuringTimeRotate(t *testing.T) {
+	var Params paramtable.ComponentParam
+	Params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+	Params.Save(Params.ProxyCfg.AccessLog.Filename.Key, "test_access")
+	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, t.TempDir())
+	Params.Save(Params.ProxyCfg.AccessLog.RotatedTime.Key, "1")
+
+	logger, err := NewRotateWriter(&Params.ProxyCfg.AccessLog, &Params.MinioCfg)
+	require.NoError(t, err)
+
+	// Hold the lock past a rotation tick, so that Close and the rotation it
+	// has to wait for overlap.
+	logger.mu.Lock()
+	closed := make(chan error, 1)
+	go func() { closed <- logger.Close() }()
+	time.Sleep(1200 * time.Millisecond)
+	logger.mu.Unlock()
+
+	select {
+	case err := <-closed:
+		assert.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close is deadlocked with the time rotation")
+	}
 }
 
 func TestCacheWriter_Normal(t *testing.T) {
