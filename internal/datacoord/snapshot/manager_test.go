@@ -10377,6 +10377,42 @@ func TestSnapshotMeta_IncrementalEvictProtectionPreservesSharedRefs(t *testing.T
 	require.False(t, sm.IsSegmentCompactionProtected(102))
 }
 
+func TestSnapshotMeta_IncrementalEvictAfterExpiredTTLRemovesStaleEntriesPreservingActive(t *testing.T) {
+	ctx := t.Context()
+	sm, err := NewSnapshotMeta(ctx, newMemSnapshotCatalog(), nil)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	now := uint64(time.Now().Unix())
+	// Seed s1 with an active TTL on [100, 101] and s2 with a longer active TTL on [101, 102].
+	s1 := &datapb.SnapshotInfo{Id: 11, CollectionId: 10, Name: "s1_exp", State: datapb.SnapshotState_SnapshotStateCommitted, CompactionExpireTime: now + 60}
+	s2 := &datapb.SnapshotInfo{Id: 12, CollectionId: 10, Name: "s2_active", State: datapb.SnapshotState_SnapshotStateCommitted, CompactionExpireTime: now + 600}
+	sm.adoptCommittedSnapshot(s1, []int64{100, 101}, []int64{1000, 1001})
+	sm.adoptCommittedSnapshot(s2, []int64{101, 102}, []int64{1001, 1002})
+
+	// Simulate s1's TTL expiring before DropSnapshot runs: seg 100's max expiry is now
+	// in the past, while shared seg 101 still carries s2's active future expiry.
+	expiredAt := now - 10
+	s1.CompactionExpireTime = expiredAt
+	sm.SegmentProtectionMu.Lock()
+	sm.SegmentProtectionUntil[100] = expiredAt
+	sm.SegmentProtectionMu.Unlock()
+
+	sm.evictSnapshotFromMemoryLocked(s1)
+
+	sm.SegmentProtectionMu.RLock()
+	_, seg100StillPresent := sm.SegmentProtectionUntil[100]
+	seg101Expiry := sm.SegmentProtectionUntil[101]
+	seg102Expiry := sm.SegmentProtectionUntil[102]
+	sm.SegmentProtectionMu.RUnlock()
+
+	require.False(t, seg100StillPresent, "dropping expired snapshot must delete stale SegmentProtectionUntil entry")
+	require.Equal(t, now+600, seg101Expiry, "shared segment must preserve longer active protection")
+	require.Equal(t, now+600, seg102Expiry)
+	require.True(t, sm.IsSegmentCompactionProtected(101))
+	require.False(t, sm.IsSegmentCompactionProtected(100))
+}
+
 func TestSnapshotMeta_EvictInterleavedWithRebuildPreservesSharedProtection(t *testing.T) {
 	ctx := t.Context()
 	sm, err := NewSnapshotMeta(ctx, newMemSnapshotCatalog(), nil)
@@ -11155,4 +11191,180 @@ func TestBatchSnapshotOutOfOrderFailureThenRestartSuccessClearsReason(t *testing
 	require.EqualValues(t, 3, final.SucceededCollections)
 	require.Zero(t, final.FailedCollections)
 	require.Empty(t, final.Reason, "completed batch job must carry empty Reason")
+}
+
+func TestBatchSnapshotTimeoutTerminalSaveFailurePreservesOutOfOrderFailedAndSkipped(t *testing.T) {
+	ctx := t.Context()
+	jobCat := &batchCheckpointCatalog{}
+	jobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+	require.NoError(t, err)
+	mt := meta.NewMetaWithCollections(
+		&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p0_10v0"}},
+		&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p1_20v0"}},
+		&meta.CollectionInfo{ID: 25, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p1_25v0"}},
+		&meta.CollectionInfo{ID: 30, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated, VChannelNames: []string{"p1_30v0"}},
+	)
+
+	// p0 (coll 10) stays lagging so CursorCollectionId cannot advance past 10.
+	// On p1: coll 20 fails permanently, coll 25 is skipped (ErrCollectionNotFound),
+	// and coll 30 blocks until the job deadline cancels it (must NOT be counted as
+	// failed or skipped).
+	cps := &fakePChannelCheckpoints{
+		cps: map[string]*streamingpb.WALCheckpoint{
+			"p0": {RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 50},
+			"p1": {RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 200},
+		},
+	}
+	var coll20Ran, coll25Ran, coll30Started atomic.Bool
+	snaps := &testBatchSnapshotService{
+		create: func(callCtx context.Context, _ int64, collID int64, _ string, _ []*msgpb.MsgPosition) (int64, error) {
+			switch collID {
+			case 20:
+				coll20Ran.Store(true)
+				return 0, merr.WrapErrParameterInvalidMsg("permanent error on 20")
+			case 25:
+				coll25Ran.Store(true)
+				return 0, merr.WrapErrCollectionNotFound(25)
+			case 30:
+				coll30Started.Store(true)
+				<-callCtx.Done()
+				return 0, callCtx.Err()
+			default:
+				return collID + 1000, nil
+			}
+		},
+	}
+	batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, snaps)
+	batchMgr.Checkpoints = cps
+	defer batchMgr.Close()
+
+	// Deadline must exceed batchFenceInitialGrace (2s) so chunk [20, 25, 30] runs
+	// on ready p1 while p0 remains lagging, with coll 30 blocked until deadline.
+	job := &datapb.BatchSnapshotJob{
+		JobId:            706,
+		SnapshotName:     "daily",
+		State:            batchExecuting,
+		CchannelFreezeTs: 100,
+		TotalCollections: 4,
+		PchannelFences: []*datapb.BatchSnapshotPChannelFence{
+			{Pchannel: "p0", TimeTick: 150},
+			{Pchannel: "p1", TimeTick: 150},
+		},
+		DeadlineTime: uint64(time.Now().Add(2600 * time.Millisecond).UnixMilli()),
+	}
+	require.NoError(t, jobs.save(ctx, job, true))
+
+	// Fail the first terminal save transiently; retry must preserve the exact
+	// out-of-order Failed=1 and Skipped=1 counts without counting timeout-canceled coll 30.
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	var origSave func(*batchCheckpointCatalog, context.Context, *datapb.BatchSnapshotJob) error
+	savePatch := mockey.Mock((*batchCheckpointCatalog).SaveBatchSnapshotJob).Origin(&origSave).
+		To(func(c *batchCheckpointCatalog, callCtx context.Context, saved *datapb.BatchSnapshotJob) error {
+			if saved.State == batchFailed && failOnce.Swap(false) {
+				return merr.ErrServiceUnavailable
+			}
+			return origSave(c, callCtx, saved)
+		}).Build()
+	defer savePatch.UnPatch()
+
+	require.ErrorIs(t, batchMgr.execute(jobs.GetJob(706)), merr.ErrServiceUnavailable)
+	require.True(t, coll20Ran.Load() && coll25Ran.Load() && coll30Started.Load(), "chunk on ready p1 must run before deadline")
+	require.Equal(t, batchExecuting, jobs.GetJob(706).State)
+	require.Zero(t, jobs.GetJob(706).FailedCollections)
+	require.Zero(t, jobs.GetJob(706).SkippedCollections)
+
+	// Retry after deadline must flush the preserved pending terminal job idempotently.
+	require.NoError(t, batchMgr.execute(jobs.GetJob(706)))
+	final := jobs.GetJob(706)
+	require.Equal(t, batchFailed, final.State)
+	require.EqualValues(t, 0, final.SucceededCollections)
+	require.EqualValues(t, 1, final.FailedCollections, "retry after failed terminal save must preserve out-of-order FailedCollections")
+	require.EqualValues(t, 1, final.SkippedCollections, "retry after failed terminal save must preserve out-of-order SkippedCollections")
+	require.Contains(t, final.Reason, context.DeadlineExceeded.Error())
+}
+
+func TestBatchSnapshotTimeoutAdoptsCommittedMetaKVSnapshotWithUnreadablePayload(t *testing.T) {
+	paramtable.Init()
+	oldOpt := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldOpt)
+
+	for _, tc := range []struct {
+		name    string
+		corrupt bool
+	}{
+		{name: "missing_payload", corrupt: false},
+		{name: "corrupt_payload", corrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			snapCat := newMemSnapshotCatalog()
+			cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+			smMeta, err := NewSnapshotMeta(ctx, snapCat, cm)
+			require.NoError(t, err)
+			defer smMeta.Close()
+
+			const payloadBytes = int64(256)
+			committedInfo := &datapb.SnapshotInfo{
+				Id:                   8351,
+				CollectionId:         10,
+				Name:                 "daily",
+				State:                datapb.SnapshotState_SnapshotStateCommitted,
+				StorageMode:          datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV,
+				MetakvPayloadBytes:   payloadBytes,
+				CompactionExpireTime: uint64(time.Now().Add(time.Hour).Unix()),
+			}
+			require.NoError(t, snapCat.SaveSnapshot(ctx, committedInfo))
+			if tc.corrupt {
+				snapCat.mu.Lock()
+				snapCat.payloads[memKey(10, 8351)] = []byte("corrupt-proto-bytes")
+				snapCat.mu.Unlock()
+			}
+
+			jobCat := &batchCheckpointCatalog{}
+			jobs, err := NewBatchSnapshotMeta(ctx, jobCat)
+			require.NoError(t, err)
+			smMeta.BatchJobs = jobs
+			mt := meta.NewMetaWithCollections(
+				&meta.CollectionInfo{ID: 10, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+				&meta.CollectionInfo{ID: 20, CreatedAt: 10, State: etcdpb.CollectionState_CollectionCreated},
+			)
+			realMgr := NewSnapshotManager(nil, smMeta, nil, &restoreAllocatorTarget{}, &meta.MockHandler{}, nil, nil, nil)
+			batchMgr := NewBatchSnapshotManager(ctx, jobs, mt, realMgr)
+			defer batchMgr.Close()
+
+			job := &datapb.BatchSnapshotJob{
+				JobId:              707,
+				SnapshotName:       "daily",
+				State:              batchExecuting,
+				CchannelFreezeTs:   100,
+				CursorCollectionId: 10,
+				TotalCollections:   2,
+				DeadlineTime:       uint64(time.Now().Add(-time.Second).UnixMilli()),
+			}
+			require.NoError(t, jobs.save(ctx, job, true))
+			batchMgr.setPendingID(707, 10, 8351)
+			batchMgr.setPendingAmbiguous(707, 10)
+
+			// Batch job must terminate cleanly, release its concurrency slot,
+			// unlock unrelated collection 20, preserve MetaKV budget, and keep
+			// fail-closed collection-level GC & compaction protection on coll 10.
+			require.NoError(t, batchMgr.execute(jobs.GetJob(707)))
+			final := jobs.GetJob(707)
+			require.Equal(t, batchFailed, final.State)
+			require.EqualValues(t, 1, final.SucceededCollections)
+			require.Zero(t, jobs.ActiveCount(), "terminal job must release concurrency slot")
+			require.False(t, smMeta.IsCollectionCompactionBlocked(20), "unrelated collection 20 must be unlocked")
+
+			got, err := smMeta.GetSnapshot(ctx, 10, "daily")
+			require.NoError(t, err)
+			require.Equal(t, int64(8351), got.GetId())
+			refIdx, ok := smMeta.SnapshotID2RefIndex.Get(8351)
+			require.True(t, ok)
+			require.False(t, refIdx.IsLoaded())
+			require.Equal(t, payloadBytes, smMeta.getStore().used, "MetaKV budget must stay charged for committed snapshot")
+			require.True(t, smMeta.IsSegmentGCBlocked(10, 999999))
+			require.True(t, smMeta.IsCollectionCompactionBlocked(10))
+		})
+	}
 }

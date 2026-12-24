@@ -384,6 +384,7 @@ func (s *hybridSnapshotStore) adoptCommittedFromCatalog(
 	ctx context.Context,
 	collectionID, snapshotID int64,
 	data *snapshotstorage.SnapshotData,
+	allowUnloadedMetaKV bool,
 ) (persisted *datapb.SnapshotInfo, exists bool, adopted bool, refsLoaded bool, err error) {
 	if s.payloadCatalog == nil || snapshotID <= 0 {
 		return nil, false, false, false, nil
@@ -404,9 +405,25 @@ func (s *hybridSnapshotStore) adoptCommittedFromCatalog(
 	if persisted.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV {
 		payload, payloadErr := s.loadPayload(reconcileCtx, persisted)
 		if payloadErr != nil {
+			if allowUnloadedMetaKV {
+				s.setChargedExact(snapshotID, persisted.GetMetakvPayloadBytes())
+				mlog.Error(reconcileCtx, "committed MetaKV snapshot payload unreadable during reconcile; adopting with unloaded RefIndex",
+					mlog.Int64("collectionID", collectionID),
+					mlog.Int64("snapshotID", snapshotID),
+					mlog.Err(payloadErr))
+				return persisted, true, true, false, nil
+			}
 			return persisted, true, false, false, merr.Wrap(payloadErr, "failed to load reconciled snapshot payload")
 		}
 		if idErr := verifySnapshotPayloadIdentity(persisted, payload); idErr != nil {
+			if allowUnloadedMetaKV {
+				s.setChargedExact(snapshotID, persisted.GetMetakvPayloadBytes())
+				mlog.Error(reconcileCtx, "committed MetaKV snapshot payload identity mismatch during reconcile; adopting with unloaded RefIndex",
+					mlog.Int64("collectionID", collectionID),
+					mlog.Int64("snapshotID", snapshotID),
+					mlog.Err(idErr))
+				return persisted, true, true, false, nil
+			}
 			return persisted, true, false, false, idErr
 		}
 		data.SegmentIDs = payload.GetSegmentIds()
@@ -444,7 +461,7 @@ func (s *hybridSnapshotStore) fenceAndReconcileSnapshot(
 		return nil, false, false, nil
 	}
 	for range 3 {
-		persisted, exists, adopted, refsLoaded, err := s.adoptCommittedFromCatalog(ctx, collectionID, snapshotID, data)
+		persisted, exists, adopted, refsLoaded, err := s.adoptCommittedFromCatalog(ctx, collectionID, snapshotID, data, true)
 		if err != nil {
 			return nil, false, false, err
 		}
@@ -529,7 +546,7 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 			if txnBytes <= maxMetaKVSnapshotTxnBytes && s.reserve(info.GetId(), int64(len(encoded))) {
 				if err := s.payloadCatalog.SaveSnapshotWithPayload(ctx, info, encoded); err != nil {
 					rbCtx, rbCancel := saveReadbackContext(ctx)
-					persisted, exists, adopted, loaded, recErr := s.adoptCommittedFromCatalog(rbCtx, info.GetCollectionId(), info.GetId(), data)
+					persisted, exists, adopted, loaded, recErr := s.adoptCommittedFromCatalog(rbCtx, info.GetCollectionId(), info.GetId(), data, false)
 					rbCancel()
 					if adopted {
 						return persisted, loaded, false, nil
@@ -582,7 +599,7 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 	}
 	if phase1Err != nil {
 		rbCtx, rbCancel := saveReadbackContext(ctx)
-		persisted, exists, adopted, loaded, recErr := s.adoptCommittedFromCatalog(rbCtx, info.GetCollectionId(), info.GetId(), data)
+		persisted, exists, adopted, loaded, recErr := s.adoptCommittedFromCatalog(rbCtx, info.GetCollectionId(), info.GetId(), data, false)
 		rbCancel()
 		if adopted {
 			return persisted, loaded, false, nil
@@ -601,7 +618,7 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 		if err := s.payloadCatalog.SaveSnapshotCAS(ctx, persisted, refreshed); err != nil {
 			if errors.Is(err, predicates.ErrNotMet) {
 				rbCtx2, rbCancel2 := saveReadbackContext(ctx)
-				winner, _, adopted, loaded, readErr := s.adoptCommittedFromCatalog(rbCtx2, info.GetCollectionId(), info.GetId(), data)
+				winner, _, adopted, loaded, readErr := s.adoptCommittedFromCatalog(rbCtx2, info.GetCollectionId(), info.GetId(), data, false)
 				rbCancel2()
 				if readErr != nil {
 					return nil, false, false, readErr
@@ -637,7 +654,7 @@ func (s *hybridSnapshotStore) Save(ctx context.Context, data *snapshotstorage.Sn
 	}
 	if phase2Err != nil {
 		rbCtx, rbCancel := saveReadbackContext(ctx)
-		persisted, exists, adopted, loaded, recErr := s.adoptCommittedFromCatalog(rbCtx, committed.GetCollectionId(), committed.GetId(), data)
+		persisted, exists, adopted, loaded, recErr := s.adoptCommittedFromCatalog(rbCtx, committed.GetCollectionId(), committed.GetId(), data, false)
 		rbCancel()
 		if adopted {
 			return persisted, loaded, false, nil

@@ -2304,7 +2304,7 @@ func TestSnapshotMeta_ReconcileFencesPendingAndAdoptsLateCAS(t *testing.T) {
 		}).Build()
 		defer patch.UnPatch()
 
-		_, _, _, _, err := sm.getStore().adoptCommittedFromCatalog(ctx, 100, 102, &snapshotstorage.SnapshotData{})
+		_, _, _, _, err := sm.getStore().adoptCommittedFromCatalog(ctx, 100, 102, &snapshotstorage.SnapshotData{}, false)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	})
 }

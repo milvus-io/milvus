@@ -82,6 +82,8 @@ type BatchSnapshotManager struct {
 	pendingIDs        map[batchCollKey]int64
 	ambiguousIDs      map[batchCollKey]bool
 	reconciledAdopted map[batchCollKey]bool
+	pendingOutcomes   map[batchCollKey]batchCollResult
+	pendingTerminal   map[int64]*datapb.BatchSnapshotJob
 }
 
 func NewBatchSnapshotManager(ctx context.Context, jobs *BatchSnapshotMeta, collections *meta.Meta, snapshots SnapshotManager) *BatchSnapshotManager {
@@ -96,6 +98,8 @@ func NewBatchSnapshotManager(ctx context.Context, jobs *BatchSnapshotMeta, colle
 		pendingIDs:        make(map[batchCollKey]int64),
 		ambiguousIDs:      make(map[batchCollKey]bool),
 		reconciledAdopted: make(map[batchCollKey]bool),
+		pendingOutcomes:   make(map[batchCollKey]batchCollResult),
+		pendingTerminal:   make(map[int64]*datapb.BatchSnapshotJob),
 	}
 }
 
@@ -173,6 +177,53 @@ func (m *BatchSnapshotManager) clearPendingID(jobID, collID int64) {
 	delete(m.ambiguousIDs, key)
 }
 
+func (m *BatchSnapshotManager) recordPendingOutcomes(jobID int64, outcomes map[int64]batchCollResult) {
+	if len(outcomes) == 0 {
+		return
+	}
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if m.pendingOutcomes == nil {
+		m.pendingOutcomes = make(map[batchCollKey]batchCollResult)
+	}
+	for collID, res := range outcomes {
+		m.pendingOutcomes[batchCollKey{jobID: jobID, collID: collID}] = res
+	}
+}
+
+func (m *BatchSnapshotManager) listPendingOutcomes(jobID, cursor int64) map[int64]batchCollResult {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	out := make(map[int64]batchCollResult)
+	for k, res := range m.pendingOutcomes {
+		if k.jobID == jobID && k.collID >= cursor {
+			out[k.collID] = res
+		}
+	}
+	return out
+}
+
+func (m *BatchSnapshotManager) getPendingTerminal(jobID int64) *datapb.BatchSnapshotJob {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if job := m.pendingTerminal[jobID]; job != nil {
+		return proto.Clone(job).(*datapb.BatchSnapshotJob)
+	}
+	return nil
+}
+
+func (m *BatchSnapshotManager) setPendingTerminal(job *datapb.BatchSnapshotJob) {
+	if job == nil {
+		return
+	}
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if m.pendingTerminal == nil {
+		m.pendingTerminal = make(map[int64]*datapb.BatchSnapshotJob)
+	}
+	m.pendingTerminal[job.JobId] = proto.Clone(job).(*datapb.BatchSnapshotJob)
+}
+
 func (m *BatchSnapshotManager) clearJobPendingIDs(jobID int64) {
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
@@ -191,6 +242,12 @@ func (m *BatchSnapshotManager) clearJobPendingIDs(jobID int64) {
 			delete(m.reconciledAdopted, k)
 		}
 	}
+	for k := range m.pendingOutcomes {
+		if k.jobID == jobID {
+			delete(m.pendingOutcomes, k)
+		}
+	}
+	delete(m.pendingTerminal, jobID)
 }
 
 // ReservePreBroadcastJob persists a Pending batch job without fences before the
@@ -464,6 +521,13 @@ func applyBatchResult(job *datapb.BatchSnapshotJob, res batchCollResult) {
 }
 
 func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
+	if pending := m.getPendingTerminal(job.JobId); pending != nil {
+		if err := m.save(m.ctx, pending, false); err != nil {
+			return err
+		}
+		m.clearJobPendingIDs(job.JobId)
+		return nil
+	}
 	ctx, cancel := context.WithDeadline(m.ctx, time.UnixMilli(int64(job.DeadlineTime)))
 	defer cancel()
 	if job.State == batchPending {
@@ -479,12 +543,24 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 		if recErr := m.reconcileJobAmbiguousIDs(job); recErr != nil {
 			return recErr
 		}
-		job.SucceededCollections += m.countPostCursorSucceeded(job, nil)
+		pendingOut := m.listPendingOutcomes(job.JobId, job.CursorCollectionId)
+		var pendingNonSuccIDs []int64
+		for id, res := range pendingOut {
+			if res.outcome != batchOutcomeSucceeded {
+				pendingNonSuccIDs = append(pendingNonSuccIDs, id)
+			}
+		}
+		slices.Sort(pendingNonSuccIDs)
+		for _, id := range pendingNonSuccIDs {
+			applyBatchResult(job, pendingOut[id])
+		}
+		job.SucceededCollections += m.countPostCursorSucceeded(job, pendingOut)
 		job.EndTime = uint64(time.Now().UnixMilli())
 		job.State = batchFailed
 		if job.Reason == "" {
 			job.Reason = ctx.Err().Error()
 		}
+		m.setPendingTerminal(job)
 		if err := m.save(m.ctx, job, false); err != nil {
 			return err
 		}
@@ -682,19 +758,26 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 	// reconcile all remaining ambiguous commits so pendingProtections, MetaKV
 	// budget, and (collectionID, name) uniqueness converge.
 	if recErr := m.reconcileJobAmbiguousIDs(job); recErr != nil {
+		m.recordPendingOutcomes(job.JobId, outOfOrderDone)
 		return recErr
 	}
-	var remainingDoneIDs []int64
+	mergedOut := m.listPendingOutcomes(job.JobId, job.CursorCollectionId)
 	for id, res := range outOfOrderDone {
+		if id >= job.CursorCollectionId {
+			mergedOut[id] = res
+		}
+	}
+	var remainingDoneIDs []int64
+	for id, res := range mergedOut {
 		if res.outcome != batchOutcomeSucceeded {
 			remainingDoneIDs = append(remainingDoneIDs, id)
 		}
 	}
 	slices.Sort(remainingDoneIDs)
 	for _, id := range remainingDoneIDs {
-		applyBatchResult(job, outOfOrderDone[id])
+		applyBatchResult(job, mergedOut[id])
 	}
-	job.SucceededCollections += m.countPostCursorSucceeded(job, outOfOrderDone)
+	job.SucceededCollections += m.countPostCursorSucceeded(job, mergedOut)
 	job.EndTime = uint64(time.Now().UnixMilli())
 	switch {
 	case timedOut || ((len(ids) > 0 || len(deferred) > 0) && ctx.Err() != nil):
@@ -712,6 +795,7 @@ func (m *BatchSnapshotManager) execute(job *datapb.BatchSnapshotJob) error {
 			job.Progress = 100
 		}
 	}
+	m.setPendingTerminal(job)
 	if err := m.save(m.ctx, job, false); err != nil {
 		return err
 	}

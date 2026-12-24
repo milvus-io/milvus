@@ -755,7 +755,7 @@ func (sm *SnapshotMeta) AdoptCommittedSnapshot(ctx context.Context, collectionID
 	defer store.opLocks.Unlock(snapshotID)
 
 	data := &snapshotstorage.SnapshotData{}
-	persisted, _, adopted, refsLoaded, err := store.adoptCommittedFromCatalog(ctx, collectionID, snapshotID, data)
+	persisted, _, adopted, refsLoaded, err := store.adoptCommittedFromCatalog(ctx, collectionID, snapshotID, data, false)
 	if err != nil || !adopted {
 		return false, err
 	}
@@ -1375,30 +1375,8 @@ func (sm *SnapshotMeta) GetPendingAndDeletingSnapshots(
 //   - []*datapb.SnapshotInfo: List of pending snapshots that have exceeded timeout
 //   - error: Error if catalog list fails
 func (sm *SnapshotMeta) GetPendingSnapshots(ctx context.Context, pendingTimeout time.Duration) ([]*datapb.SnapshotInfo, error) {
-	// Get all snapshots from catalog (etcd)
-	snapshots, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, sm.catalog, metastore.SnapshotType, nil)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to list snapshots from catalog")
-	}
-
-	now := time.Now().UnixMilli()
-	pendingSnapshots := make([]*datapb.SnapshotInfo, 0)
-
-	for _, snapshot := range snapshots {
-		// Only process PENDING snapshots
-		if snapshot.GetState() != datapb.SnapshotState_SnapshotStatePending {
-			continue
-		}
-
-		// Check if pending timeout exceeded
-		if now-snapshot.GetPendingStartTime() < pendingTimeout.Milliseconds() {
-			continue // Still within timeout, might be in progress
-		}
-
-		pendingSnapshots = append(pendingSnapshots, snapshot)
-	}
-
-	return pendingSnapshots, nil
+	pendingSnapshots, _, err := sm.GetPendingAndDeletingSnapshots(ctx, pendingTimeout)
+	return pendingSnapshots, err
 }
 
 // TryCleanupPendingSnapshot serializes stale PENDING cleanup against concurrent
@@ -1429,19 +1407,8 @@ func (sm *SnapshotMeta) TryCleanupPendingSnapshot(
 //   - []*datapb.SnapshotInfo: List of snapshots in DELETING state
 //   - error: Error if catalog query fails
 func (sm *SnapshotMeta) GetDeletingSnapshots(ctx context.Context) ([]*datapb.SnapshotInfo, error) {
-	snapshots, err := metastore.ListValues[*datapb.SnapshotInfo](ctx, sm.catalog, metastore.SnapshotType, nil)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to list snapshots from catalog")
-	}
-
-	deletingSnapshots := make([]*datapb.SnapshotInfo, 0)
-	for _, snapshot := range snapshots {
-		if snapshot.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
-			deletingSnapshots = append(deletingSnapshots, snapshot)
-		}
-	}
-
-	return deletingSnapshots, nil
+	_, deletingSnapshots, err := sm.GetPendingAndDeletingSnapshots(ctx, 0)
+	return deletingSnapshots, err
 }
 
 // CancelAndCheckMaterializing evicts any stale in-memory cache for a DELETING
@@ -2112,7 +2079,18 @@ func (sm *SnapshotMeta) evictSnapshotProtectionLocked(
 		}
 	}
 
-	if !isProtectionActive(expireTime, now) || len(segIDs) == 0 {
+	if expireTime == 0 || len(segIDs) == 0 {
+		return
+	}
+	if !isProtectionActive(expireTime, now) {
+		// Evict expired segment entries so rotating snapshots do not leak stale
+		// keys in SegmentProtectionUntil, while preserving any longer active
+		// protection contributed by another snapshot on shared segments.
+		for _, segID := range segIDs {
+			if cur, ok := sm.SegmentProtectionUntil[segID]; ok && !isProtectionActive(cur, now) {
+				delete(sm.SegmentProtectionUntil, segID)
+			}
+		}
 		return
 	}
 	var needRecompute []int64
