@@ -148,6 +148,10 @@ func sliceResultRows[T any](rows []T, start, end int) []T {
 // eg, []*Records, in which type `Record` defines the row data.
 // note that distance/score is not unmarshaled here.
 func (sr *ResultSet) Unmarshal(receiver any) (err error) {
+	// Without output fields the ID column alone determines the rows to append.
+	if len(sr.Fields) == 0 && sr.IDs != nil {
+		return DataSet{sr.IDs}.Unmarshal(receiver)
+	}
 	err = sr.Fields.Unmarshal(receiver)
 	if err != nil {
 		return err
