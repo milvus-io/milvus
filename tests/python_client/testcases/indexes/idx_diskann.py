@@ -14,10 +14,22 @@ class DISKANN:
         # Default value: 100
         {"description": "Minimum Boundary Test", "params": {"search_list_size": 1}, "expected": success},
         {"description": "Large Value Test", "params": {"search_list_size": 10000}, "expected": success},
-        {"description": "Out of Range Test - Negative", "params": {"search_list_size": -1}, "expected": success},
+        {
+            "description": "Out of Range Test - Negative",
+            "params": {"search_list_size": -1},
+            "expected": {"err_code": 1100, "err_msg": "param 'search_list_size'"},
+        },
         {"description": "String Type Test", "params": {"search_list_size": "100"}, "expected": success},
-        {"description": "Float Type Test", "params": {"search_list_size": 100.0}, "expected": success},
-        {"description": "Boolean Type Test", "params": {"search_list_size": True}, "expected": success},
+        {
+            "description": "Float Type Test",
+            "params": {"search_list_size": 100.0},
+            "expected": {"err_code": 1100, "err_msg": "wrong data type in json"},
+        },
+        {
+            "description": "Boolean Type Test",
+            "params": {"search_list_size": True},
+            "expected": {"err_code": 1100, "err_msg": "invalid integer value"},
+        },
         {"description": "None Type Test", "params": {"search_list_size": None}, "expected": success},
         # search_cache_budget_gb_ratio
         # Type: Float Range: [0.0, 0.3)
@@ -29,7 +41,7 @@ class DISKANN:
         {
             "description": "Out of Range Test - Negative",
             "params": {"search_cache_budget_gb_ratio": -0.1},
-            "expected": success,
+            "expected": {"err_code": 1100, "err_msg": "param 'search_cache_budget_gb_ratio'"},
         },
         {
             "description": "Out of Range Test - Too Large",
@@ -37,7 +49,11 @@ class DISKANN:
             "expected": success,
         },
         {"description": "String Type Test", "params": {"search_cache_budget_gb_ratio": "0.2"}, "expected": success},
-        {"description": "Boolean Type Test", "params": {"search_cache_budget_gb_ratio": True}, "expected": success},
+        {
+            "description": "Boolean Type Test",
+            "params": {"search_cache_budget_gb_ratio": True},
+            "expected": {"err_code": 1100, "err_msg": "invalid float value"},
+        },
         {"description": "None Type Test", "params": {"search_cache_budget_gb_ratio": None}, "expected": success},
         # pq_code_budget_gb_ratio
         # Type: Float Range: (0.0, 0.25]
@@ -48,7 +64,7 @@ class DISKANN:
         {
             "description": "Out of Range Test - Negative",
             "params": {"pq_code_budget_gb_ratio": -0.1},
-            "expected": success,
+            "expected": {"err_code": 1100, "err_msg": "param 'pq_code_budget_gb_ratio'"},
         },
         {
             "description": "Out of Range Test - Too Large",
@@ -56,7 +72,11 @@ class DISKANN:
             "expected": success,
         },
         {"description": "String Type Test", "params": {"pq_code_budget_gb_ratio": "0.1"}, "expected": success},
-        {"description": "Boolean Type Test", "params": {"pq_code_budget_gb_ratio": True}, "expected": success},
+        {
+            "description": "Boolean Type Test",
+            "params": {"pq_code_budget_gb_ratio": True},
+            "expected": {"err_code": 1100, "err_msg": "invalid float value"},
+        },
         {"description": "None Type Test", "params": {"pq_code_budget_gb_ratio": None}, "expected": success},
         # max_degree
         # Type: Integer Range: [1, 512]
@@ -65,10 +85,22 @@ class DISKANN:
         {"description": "Maximum Boundary Test", "params": {"max_degree": 512}, "expected": success},
         {"description": "Default value Test", "params": {"max_degree": 56}, "expected": success},
         {"description": "Large Value Test", "params": {"max_degree": 128}, "expected": success},
-        {"description": "Out of Range Test - Negative", "params": {"max_degree": -1}, "expected": success},
+        {
+            "description": "Out of Range Test - Negative",
+            "params": {"max_degree": -1},
+            "expected": {"err_code": 1100, "err_msg": "param 'max_degree'"},
+        },
         {"description": "String Type Test", "params": {"max_degree": "32"}, "expected": success},
-        {"description": "Float Type Test", "params": {"max_degree": 32.0}, "expected": success},
-        {"description": "Boolean Type Test", "params": {"max_degree": True}, "expected": success},
+        {
+            "description": "Float Type Test",
+            "params": {"max_degree": 32.0},
+            "expected": {"err_code": 1100, "err_msg": "wrong data type in json"},
+        },
+        {
+            "description": "Boolean Type Test",
+            "params": {"max_degree": True},
+            "expected": {"err_code": 1100, "err_msg": "invalid integer value"},
+        },
         {"description": "None Type Test", "params": {"max_degree": None}, "expected": success},
         # 组合参数
         {
