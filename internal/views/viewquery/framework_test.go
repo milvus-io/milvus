@@ -278,8 +278,8 @@ func TestScheduledBoostScore(t *testing.T) {
 				t.Run(fmt.Sprintf("scorer_cancel=%t", cancelScoring), func(t *testing.T) {
 					// One slot makes segment 1 complete before segment 2 fails, so cleanup
 					// must also discard a successfully boosted frame from the earlier stage.
-					cfg := &paramtable.Get().QueryNodeCfg.CGOPoolSizeRatio
-					old := cfg.SwapTempValue("0.000001")
+					cfg := &paramtable.Get().QueryNodeCfg.SearchPoolSize
+					old := cfg.SwapTempValue("1")
 					defer cfg.SwapTempValue(old)
 					scheduler := newBoostScheduler(t, worker.scope)
 					var releases, calls, completed, resultReleases atomic.Int64

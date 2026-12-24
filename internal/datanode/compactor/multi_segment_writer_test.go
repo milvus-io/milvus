@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -476,6 +477,27 @@ func (s *MultiSegmentWriterSuite) TestWriteRotatesOnMaxRows() {
 		s.EqualValues(1, first[1].rows)
 		s.EqualValues(2, lineage.outputs[segments[1].GetSegmentID()][1].rows)
 		s.EqualValues(1, lineage.outputs[segments[2].GetSegmentID()][0].rows)
+	})
+	s.Run("missing source rows only skip attribution for the affected batch", func() {
+		logs := mlog.CaptureGlobalLogs(s.T(), &mlog.Config{Level: "warn"})
+		lineage := &textSizeLineage{sources: make([]textSizeSource, 1), outputs: make(map[int64]map[int]*textSizePortion)}
+		tracked := &mergeTextSizeWriter{MultiSegmentWriter: newWriter(), lineage: lineage}
+		record, err := storage.ValueSerializer([]*storage.Value{s.genTestValue(0), s.genTestValue(1)}, schema)
+		s.Require().NoError(err)
+		defer record.Release()
+		tracked.RecordSourceRow(0)
+		s.Require().NoError(tracked.Write(record))
+		s.Empty(lineage.outputs)
+		s.Contains(logs.String(), "merge sort TEXT lineage row count mismatch")
+
+		tracked.RecordSourceRow(0)
+		tracked.RecordSourceRow(0)
+		s.Require().NoError(tracked.Write(record))
+		s.Require().NoError(tracked.Close())
+		segments := tracked.GetCompactionSegments()
+		s.Require().Len(segments, 1)
+		s.EqualValues(4, segments[0].GetNumOfRows())
+		s.EqualValues(2, lineage.outputs[segments[0].GetSegmentID()][0].rows)
 	})
 	s.Run("no row cap keeps one segment", func() {
 		writer := newWriter()
@@ -1102,10 +1124,8 @@ func (s *MultiSegmentWriterSuite) TestLargeDataWrite() {
 	s.Equal(int64(numRows), totalRows)
 }
 
-// The number of outputs estimated before a mix compaction decides the LOB
-// strategy (one input splitting into several outputs forces a rewrite). A plan
-// with a row cap splits on rows while the bytes stay under the size target, so
-// the estimate has to count rows too.
+// Deferred Bloom filter sizing needs to account for row caps even when
+// the bytes stay under the size target.
 func TestMixPreCompactEstimatesOutputsOnRows(t *testing.T) {
 	paramtable.Init()
 	newTask := func(maxSegmentRows int64) *mixCompactionTask {
