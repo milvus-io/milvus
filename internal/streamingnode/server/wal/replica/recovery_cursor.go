@@ -323,24 +323,11 @@ func (c *RecoveryCursor) Close() {
 	b.notifyLocked()
 }
 
-// WaitThrough requires physical scanner coverage for writer handoff.
+// WaitThrough requires physical scanner coverage for query floors and writer handoff.
 func (b *Buffer) WaitThrough(ctx context.Context, through uint64) error {
-	return b.waitThrough(ctx, through, false)
-}
-
-// WaitQueryThrough also accepts an empty suffix beyond the scanned prefix.
-func (b *Buffer) WaitQueryThrough(ctx context.Context, through uint64) error {
-	return b.waitThrough(ctx, through, true)
-}
-
-func (b *Buffer) waitThrough(ctx context.Context, through uint64, query bool) error {
 	for {
 		b.mu.Lock()
-		prefix := b.through
-		if query {
-			prefix = b.queryThrough
-		}
-		closed, ready, changed := b.closed, prefix >= through, b.changed
+		closed, ready, changed := b.closed, b.through >= through, b.changed
 		b.mu.Unlock()
 		if closed {
 			return io.EOF

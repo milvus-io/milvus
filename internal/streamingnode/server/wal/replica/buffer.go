@@ -65,9 +65,6 @@ type Buffer struct {
 	disk                       diskSpillStore
 	l1From                     uint64
 	maxBytes, memoryBytes      int64
-	queryThrough               uint64 // Same-term coverage survives replacement of the empty suffix.
-	emptyTerm                  int64
-	emptyAfter, emptyThrough   uint64
 	tail                       []message.ImmutableMessage
 	closed                     bool
 	changed                    chan struct{}
@@ -80,7 +77,6 @@ func NewBuffer(recoveredThrough uint64, opts ...BufferOption) *Buffer {
 		queryMVCC:    mvcc.NewReplicaQueryMVCCManager(recoveredThrough),
 		floor:        recoveredThrough,
 		through:      recoveredThrough,
-		queryThrough: recoveredThrough,
 		checkpoint:   recoveredThrough,
 		l1From:       recoveredThrough,
 		maxBytes:     math.MaxInt64,
@@ -114,43 +110,6 @@ func (b *Buffer) Through() uint64 {
 	return b.through
 }
 
-// ObserveEmptyRange records a writer's proof that (after, through] is empty.
-// Even a snapshot without a proof fences coverage from an older writer.
-func (b *Buffer) ObserveEmptyRange(term int64, after, through uint64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed || term < b.emptyTerm {
-		return
-	}
-	if term > b.emptyTerm {
-		b.emptyTerm = term
-		b.emptyAfter, b.emptyThrough = 0, 0
-		b.queryThrough = b.through
-	}
-	if through == 0 || through < b.emptyThrough || (through == b.emptyThrough && after <= b.emptyAfter) {
-		return
-	}
-	b.emptyAfter, b.emptyThrough = after, through
-	if through := b.effectiveThroughLocked(); through > b.queryThrough {
-		b.queryThrough = through
-		b.notifyLocked()
-	}
-}
-
-func (b *Buffer) effectiveThroughLocked() uint64 {
-	if b.emptyThrough > b.through && b.through >= b.emptyAfter {
-		return b.emptyThrough
-	}
-	return b.through
-}
-
-// QueryThrough includes a proven empty suffix only for query planning.
-func (b *Buffer) QueryThrough() uint64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.queryThrough
-}
-
 // Observe accepts one ordered, confirmed batch from the scanner.
 func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 	b.writerMu.Lock()
@@ -165,20 +124,12 @@ func (b *Buffer) Observe(batch []message.ImmutableMessage, through uint64) {
 	}
 	for _, msg := range batch {
 		if tick := msg.TimeTick(); tick > b.through {
-			// A record can contradict either the latest suffix or an earlier
-			// proof retained while waiting to reach the next lower bound.
-			if (b.queryThrough > b.through && (msg.MessageType() == message.MessageTypeRecoveryBarrier || tick <= b.queryThrough)) ||
-				(tick > b.emptyAfter && tick <= b.emptyThrough) {
-				b.emptyAfter, b.emptyThrough = 0, 0
-				b.queryThrough = b.through
-			}
 			b.tail = append(b.tail, msg)
 			b.memoryBytes += messageBytes(msg)
 		}
 	}
 	b.queryMVCC.ObserveReplica(batch, through)
 	b.through = through
-	b.queryThrough = max(b.queryThrough, b.effectiveThroughLocked())
 	b.notifyLocked()
 	b.truncateLocked()
 	b.mu.Unlock()

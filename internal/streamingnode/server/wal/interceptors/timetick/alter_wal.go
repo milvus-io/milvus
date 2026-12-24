@@ -47,7 +47,6 @@ func (impl *timeTickAppendInterceptor) appendAlterWAL(ctx context.Context, msg m
 	}, msg.TimeTick(), nil)
 	impl.txnManager.FailTxnAtVChannel("", msg.TimeTick())
 	op.interceptorBuildParam.WriteAheadBuffer.Append(batch, immutable)
-	query.Confirm(msg.TimeTick(), true)
 	op.ackDetails.Clear()
 	manager.CompleteWALSwitch(boundary, start)
 	op.lastPublishedTick = msg.TimeTick()

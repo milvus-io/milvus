@@ -81,10 +81,10 @@ local snapshot. Retained execution MVCC and iterator snapshots take precedence.
 
 The manager logically owns (G,T,P): per-channel Growing/Transform frontiers and
 the shared PChannel complete-prefix boundary P (`through`). All three are read
-atomically. The RW publishes its prefix to ROs as `mvcc_through`. `SnapshotAt(B)`
-requires P >= B and returns (min(G,B), min(T,B)). A zero pair denotes a missing
-channel and is rejected by planning. This reads at logical B without creating
-Transform progress solely because Growing writes or idle confirmations advanced.
+atomically. `SnapshotAt(B)` requires P >= B and returns (min(G,B), min(T,B)).
+Planning rejects a zero pair because it denotes a missing channel. A read at
+logical B requires no extra Transform progress when only Growing writes or
+idle confirmations advanced.
 
 ### RO execution frontiers
 
@@ -97,42 +97,42 @@ A persisted MVCCBarrier advances both for its named VChannels. Ordinary TimeTick
 advance P alone. An already subscribed QN can therefore satisfy T even if no
 TransformLog event follows an Insert.
 
-The writer's initial watch frame and checkpoint updates carry one atomic
-`(mvcc_through, vchannel_mvcc)` snapshot. For each frontier F, the RO uses
-`max(min(seed.F, P), local.F)`. This covers history before the scanner's
-checkpoint and the local suffix, including when the writer is ahead. Local
-CreateCollection or RestoreSnapshot establishes a baseline. A RecoveryBarrier
-can establish membership only without a complete seed. A complete seed prunes
-absent channels except those created after its prefix.
-A later local DropCollection invalidates the channel even if an older seed arrives
-late. Without a proven baseline, including during rolling upgrades, the RO returns
-`NotPrimary` so Proxy can try the writer.
+On each new replica watch, the writer requests a persisted PChannel
+`RecoveryBarrier`. The RO establishes its baseline by scanning a local
+CreateCollection or RestoreSnapshot, or by scanning a RecoveryBarrier at R.
+A local DropCollection invalidates the channel even across later barriers.
+Without a baseline, snapshot selection returns `NotPrimary`.
 
-Bounded, Session, Eventually and Customized consistency use the largest legacy
-request guarantee as the minimum. `WaitQueryThrough` waits for coverage of
-that floor for up to one second on RO. When an RO readiness wait times
-out with the caller still active, SN returns `NotPrimary` so Proxy can try
-another WAL. For `BarrierMVCC`, the RO waits passively for up to one second
-without asking the writer to `TriggerSync`, so an uncovered barrier on an idle
-writer can fall back via `NotPrimary` to the RW, which calls `EnsureBarrier`.
-Caller cancellation, caller deadlines and replica shutdown keep
-their existing errors. Eventually usually reads immediately. A fixed B waits for
-coverage of B and caps each frontier at B. An RO waits for WAL coverage of
-the larger explicit frontier before returning the original pair unchanged.
-A zero pair needs no WAL progress. All paths wait for the selected View's
-`ReadRuntime` to expose the pair via `WaitMVCCVisible`. On RO this wait has
-its own one-second budget and returns `NotPrimary` on expiry with a live
-caller. Optimization and RW visibility waits retain the caller's deadline.
+For a fixed barrier B, let L be min(P, B). Otherwise L is P. If the local
+frontiers are G and T and the latest global Transform barrier is D, the
+replica returns `(min(L, max(G, R)), min(L, max(T, D, R)))`. Missing ticks
+are zero. All active QN Transform subscriptions receive coverage through R,
+including when the last data record shares R. ReplicaQueries also delivers
+physical progress to every active local read runtime.
 
-The writer can certify an [empty WAL interval](../../wal/wal-replicas.md)
-`(L, E] = (empty_after, empty_through]` on the replica watch. When the
-physical prefix P satisfies `L <= P < E`, query waits can use E. The interval
-contains no persisted events, so the execution pair clipped to P is still
-valid through E. A heartbeat alone leaves the MVCC seed, Growing and
-Transform frontiers and TransformLog delivery unchanged. If P is below L,
-the scanner must first cover the missing writes. Replacing the interval
-retains any previously proven `QueryThrough` until physical progress catches
-up. Writer handoff always requires the physical prefix.
+| Request | RO snapshot selection |
+| --- | --- |
+| Strong | Return `NotPrimary`. |
+| Bounded | Check the writer heartbeat and scanner lag, then take the latest local pair. Ignore the legacy guarantee timestamp. |
+| Eventually | Take the latest local pair immediately, independently of the writer heartbeat and legacy guarantee. |
+| Session | Wait for physical coverage of the largest legacy Search or Retrieve guarantee, then take the latest pair. |
+| BarrierMVCC | Wait for physical coverage of B and clip both frontiers to B. Only RW can request scoped progress for a lagging barrier. |
+| Explicit QueryPlanMVCC | Wait for physical coverage of max(G,T) and return the original pair unchanged. A zero pair needs no progress. |
+
+The [watch](../../wal/wal-replica-protocol.md#3-watch-snapshots-changes-and-reports)
+reports the writer's confirmed persisted TimeTick W. A Bounded request requires
+a connected sample, positive P and positive `common.gracefulTime`. It succeeds
+at the freshness check when time since local receipt plus
+`max(0, physical(W) - physical(P))` fits within that interval. Repeated samples
+of W refresh idle channels. A failed check immediately returns `NotPrimary`
+without waiting for the scanner. A heartbeat never advances P, G or T.
+
+Each physical `WaitThrough` has a one-second budget. All plans still require
+the selected View's `ReadRuntime` to expose the pair via `WaitMVCCVisible`.
+On RO this wait has its own one-second budget. Expiry with a live caller
+returns `NotPrimary` so Proxy can try another WAL. Caller cancellation,
+caller deadlines and WAL shutdown retain their existing errors. Optimization
+and RW visibility waits retain the caller's deadline.
 
 ### Writer publication
 
@@ -140,24 +140,21 @@ WAL initialization constructs the MVCCManager at the opening fence. After
 bounded recovery, the opener registers recovered live channels before append
 admission and live replay resume.
 
-The live order is complete ACK prefix -> query MVCC publication -> confirmation
-append to WAL -> WAB append. Successful data entries in that prefix are already
-durable. Publication grants query targets, not consumer progress: planning and
-execution retain their Growing/Transform visibility waits. Ordinary backend
-errors retry within WAL.Append; terminal fencing/cancellation ends the writer
-and recovery determines its durable state. An append-entry cancellation can
-leave ACKs for the next sync, so publication skips already covered messages
-without replaying Create/Drop or regressing previously granted scoped frontiers.
-ACKs are retained until WAB delivery completes, and scoped sync waiters are
-completed only after that delivery.
+The sync operator collects the complete ACK prefix and appends its confirmation.
+Only after the append succeeds does it call `query.Publish`, followed by
+`WriteAheadBuffer.Append`. AlterWAL follows the same order. A failed append
+leaves the pending ACKs unpublished. The operator clears the batch after WAB
+delivery and then completes covered scoped waiters. A RecoveryBarrier can
+publish the pending scopes while also establishing a physical baseline for ROs.
 
-Both WAL and WAB consumers therefore receive the confirmation only after query
-MVCC publication. Flush/DataView effects and View readiness cannot overtake the
-query targets that enable them. RecoveryStorage needs no per-message publication
-wait. The selected View is acquired before sampling; later publications cannot
-replace it inside the attempt. Existing Views can reuse an adequate prefix
-without waiting for an unrelated in-flight sync; a newly granted target waits
-only for the runtime's existing data-visibility checks. Fixed snapshots retain
+WAB consumers see the confirmation after query MVCC publication. A scanner
+reading the physical WAL can observe the durable confirmation independently
+of RW publication. Publication grants query targets. Growing and Transform
+visibility still depend on consumption. Planning acquires the selected View
+before sampling. Later publications cannot replace it inside the attempt.
+Existing Views can reuse an adequate prefix without waiting for an unrelated
+in-flight sync. A newly granted target waits only for the runtime's existing
+data-visibility checks. Fixed snapshots retain
 the same complete-prefix clipping rule.
 
 For either frontier X, if X < B <= P, the complete prefix contains no relevant
@@ -177,9 +174,9 @@ pair. Explicit QueryPlanMVCC and retained requery still preserve their exact pai
 
 Explicit MVCC and BarrierMVCC are mutually exclusive. A barrier is useful for
 Iterator snapshot continuation; an ACK published later than B does not change
-the query's snapshot. Master supplies scoped barrier production and its ordered
-TransformLog/query-resource delivery. If the complete prefix does not cover B,
-planning first waits for `TSOAllocator.BarrierUntil` under the caller and WAL-owner
+the query's snapshot. The RW supplies scoped barrier production and its ordered
+TransformLog/query-resource delivery. If the RW prefix does not cover B,
+RW planning first waits for `TSOAllocator.BarrierUntil` under the caller and WAL-owner
 contexts, then calls `TimeTickSyncInspector.EnsureBarrier`. An unallocated future
 timestamp cannot occupy shared TimeTick sync work. The inspector certifies
 publication; planning separately waits for the selected runtime to apply the

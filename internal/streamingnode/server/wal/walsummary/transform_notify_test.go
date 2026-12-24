@@ -235,3 +235,15 @@ func TestUnboundedStreamReleasesWatchOnShutdown(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveryBarrierSharesLastInsertTick(t *testing.T) {
+	m := NewManager(ManagerConfig{})
+	defer m.WatchTransform("a")()
+	defer m.WatchTransform("b")()
+	a, b := readNotification(t, m, "a"), readNotification(t, m, "b")
+	m.ObserveMessage(t.Context(), notificationMessage(message.MessageTypeInsert, "a", 20))
+	m.ObserveMessage(t.Context(), notificationMessage(message.MessageTypeRecoveryBarrier, "", 20))
+	requireNotification(t, a.TransformChanged, true)
+	requireNotification(t, b.TransformChanged, true)
+	require.EqualValues(t, 20, readNotification(t, m, "b").CoveredThrough)
+}

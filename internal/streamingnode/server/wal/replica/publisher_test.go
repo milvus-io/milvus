@@ -4,13 +4,11 @@ import (
 	"context"
 	"io"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -193,241 +191,34 @@ func TestPendingSealVersionAcrossSkippedVersions(t *testing.T) {
 	check(false)
 }
 
-func TestPublisherEmptyRange(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+func TestPublisherConfirmedPersistedTimeTick(t *testing.T) {
 	p := NewPublisher(nil)
-	defer p.Close()
-	writer := mvcc.NewQueryMVCCManager(100)
-	writer.ApplyRecoveryBarrier("v", 100)
-	p.SetQueryMVCC(writer)
-	p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
-	publish := func(tick uint64, persisted bool) {
-		writer.Publish(nil, tick, nil)
-		writer.Confirm(tick, persisted)
+	topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
+	check := func(want uint64) {
+		t.Helper()
+		tick, ok := p.ConfirmedPersistedTimeTick()
+		require.Equal(t, want, tick)
+		require.Equal(t, want > 0, ok)
 	}
-	changed := p.changed
-	publish(200, false)
-	p.PublishEmptyRange(100, 200)
-	require.Equal(t, changed, p.changed)
-	require.Zero(t, p.emptyThrough)
-
-	sub, frame, err := p.Subscribe(2)
-	require.NoError(t, err)
-	require.EqualValues(t, 200, frame.MvccThrough)
-	require.EqualValues(t, 100, frame.VchannelMvcc["v"].GrowingTimetick)
-	require.EqualValues(t, 100, frame.EmptyAfter)
-	require.EqualValues(t, 200, frame.EmptyThrough)
-	publish(250, true)
-	publish(300, false)
-	delta, err := sub.Next(ctx)
-	require.NoError(t, err)
-	raw, err := proto.Marshal(delta)
-	require.NoError(t, err)
-	var decoded streamingpb.WALReplicaState
-	require.NoError(t, proto.Unmarshal(raw, &decoded))
-	require.EqualValues(t, 250, decoded.GetEmptyAfter())
-	require.EqualValues(t, 300, decoded.GetEmptyThrough())
-	require.Zero(t, decoded.GetMvccThrough())
-	require.Empty(t, decoded.GetVchannelMvcc())
-	require.Nil(t, decoded.GetCheckpoint())
-	require.Empty(t, decoded.GetQueryViews())
-
-	changed = p.changed
-	p.PublishEmptyRange(250, 300)
-	p.PublishEmptyRange(100, 200)
-	require.Equal(t, changed, p.changed)
-	p.PublishCheckpoint(&streamingpb.WALCheckpoint{TimeTick: 250})
-	checkpoint, err := sub.Next(ctx)
-	require.NoError(t, err)
-	require.EqualValues(t, 300, checkpoint.MvccThrough)
-	require.Zero(t, checkpoint.EmptyThrough)
-	require.Zero(t, checkpoint.EmptyAfter)
-
-	sub.Close()
-	changed = p.changed
-	publish(400, false)
-	require.Equal(t, changed, p.changed)
-	_, frame, err = p.Subscribe(2)
-	require.NoError(t, err)
-	require.EqualValues(t, 250, frame.EmptyAfter)
-	require.EqualValues(t, 400, frame.EmptyThrough)
-	p.Close()
-	publish(500, false)
-	p.PublishEmptyRange(250, 500)
-	require.EqualValues(t, 400, p.emptyThrough)
-}
-
-func TestPublisherEmptyRangeConcurrentSubscribe(t *testing.T) {
-	p := NewPublisher(nil)
-	writer := mvcc.NewQueryMVCCManager(100)
-	p.SetQueryMVCC(writer)
-	p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for tick := uint64(101); tick <= 120; tick++ {
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			writer.Publish(nil, tick, nil)
-			writer.Confirm(tick, false)
-		}()
-		sub, frame, err := p.Subscribe(2)
-		require.NoError(t, err)
-		if frame.EmptyThrough < tick {
-			frame, err = sub.Next(ctx)
-			require.NoError(t, err)
-		}
-		require.Equal(t, tick, frame.EmptyThrough)
-		require.EqualValues(t, 100, frame.EmptyAfter)
-		sub.Close()
-		<-done
-	}
-	p.Close()
-}
-
-func TestReplicaQueryMVCCWatchWire(t *testing.T) {
-	publisher := NewPublisher(&streamingpb.WALCheckpoint{TimeTick: 50})
-	defer publisher.Close()
-	publisher.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
-	reader := NewBuffer(50).QueryMVCC()
-	apply := func(frame *streamingpb.WALReplicaState) {
-		raw, err := proto.Marshal(frame)
-		require.NoError(t, err)
-		var decoded streamingpb.WALReplicaState
-		require.NoError(t, proto.Unmarshal(raw, &decoded))
-		reader.SeedReplica(decoded.GetMvccThrough(), decoded.GetVchannelMvcc())
-	}
-	_, legacy, err := publisher.Subscribe(2)
-	require.NoError(t, err)
-	require.Equal(t, (*streamingpb.WALReplicaState)(nil).GetMvccThrough(), legacy.GetMvccThrough())
-	require.Equal(t, (*streamingpb.WALReplicaState)(nil).GetVchannelMvcc(), legacy.GetVchannelMvcc())
-	apply(legacy)
-	_, ok := reader.ReplicaSnapshot("v", 0)
-	require.False(t, ok)
-	writer := mvcc.NewQueryMVCCManager(60)
-	writer.ApplyRecoveryBarrier("v", 60)
-	publisher.SetQueryMVCC(writer)
-	sub, frame, err := publisher.Subscribe(2)
-	require.NoError(t, err)
-	defer sub.Close()
-	apply(frame)
-	require.EqualValues(t, 60, frame.EmptyAfter)
-	require.EqualValues(t, 60, frame.EmptyThrough)
-	pair, ok := reader.ReplicaSnapshot("v", 0)
-	require.True(t, ok)
-	require.EqualValues(t, 50, pair.GrowingTimetick)
-	require.EqualValues(t, 50, pair.TransformingTimetick)
-	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Vchannel: "v", ReplicaId: 2, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}}}}
-	publisher.PublishView(view, viewpb.QueryViewState_QueryViewStateUp)
-	delta, err := sub.Next(t.Context())
-	require.NoError(t, err)
-	require.Zero(t, delta.GetMvccThrough())
-	require.Empty(t, delta.GetVchannelMvcc())
-	apply(legacy)
-	_, ok = reader.ReplicaSnapshot("v", 0)
-	require.False(t, ok)
-}
-
-func TestEmptyRangeDoesNotWaitForCatalogCommit(t *testing.T) {
-	p := NewPublisher(nil)
-	defer p.Close()
-	writer := mvcc.NewQueryMVCCManager(100)
-	p.SetQueryMVCC(writer)
-	p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
-	key := qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: "v", ReplicaID: 20}, QueryViewVersion: qviews.QueryViewVersion{QueryVersion: 1}}
-	p.PublishView(&viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{Vchannel: key.ShardID.VChannel, ReplicaId: key.ShardID.ReplicaID, Version: key.QueryViewVersion.IntoProto()}}, viewpb.QueryViewState_QueryViewStatePreparing)
-	sub, _, err := p.Subscribe(2)
-	require.NoError(t, err)
-	const ready = viewpb.QueryViewState_QueryViewStateReady
-	sub.Report(&streamingpb.WALQueryViewReport{View: &viewpb.QueryViewKey{Shard: key.ShardID.IntoProto(), Version: key.QueryViewVersion.IntoProto()}, LocalState: ready})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	entered, release := make(chan struct{}), make(chan struct{})
-	committed := make(chan error, 1)
-	go func() {
-		committed <- p.WithReports(ctx, key, ready, func(*streamingpb.WALReplicaTopology) error {
-			close(entered)
-			select {
-			case <-release:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		})
-	}()
-	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal("commit did not start")
-	}
-	published := make(chan struct{})
-	go func() {
-		writer.Confirm(200, false)
-		close(published)
-	}()
-	select {
-	case <-published:
-	case <-time.After(time.Second):
-		t.Fatal("confirmation waited for catalog commit")
-	}
-	close(release)
-	require.NoError(t, <-committed)
-	frame, err := sub.Next(ctx)
-	require.NoError(t, err)
-	require.EqualValues(t, 100, frame.EmptyAfter)
-	require.EqualValues(t, 200, frame.EmptyThrough)
-}
-
-func TestEmptyRangeWakesSubscriberAndCloseReleasesWaiters(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		p := NewPublisher(nil)
-		p.SetMembers(&streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}, true)
-		sub, _, err := p.Subscribe(2)
-		require.NoError(t, err)
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		frames := make(chan *streamingpb.WALReplicaState, 1)
-		go func() { frame, _ := sub.Next(ctx); frames <- frame }()
-		synctest.Wait()
-		p.PublishEmptyRange(100, 200)
-		require.EqualValues(t, 200, (<-frames).GetEmptyThrough())
-		waiters := make(chan error, 3)
-		for range cap(waiters) {
-			go func() { _, err := sub.Next(ctx); waiters <- err }()
-		}
-		synctest.Wait()
-		p.Close()
-		for range cap(waiters) {
-			require.ErrorIs(t, <-waiters, io.EOF)
-		}
+	changed := p.ConfirmedChanged()
+	p.SetMembers(topology, true)
+	<-changed
+	check(0)
+	var persisted uint64
+	p.SetPersistedTimeTick(func() uint64 {
+		// A callback can acquire the publisher lock without nesting it.
+		p.ConfirmedChanged()
+		return persisted
 	})
-}
-
-func TestPublisherIdleRequiresConfirmedMembership(t *testing.T) {
-	p := NewPublisher(nil)
-	defer p.Close()
-	query := mvcc.NewQueryMVCCManager(100)
-	p.SetQueryMVCC(query)
-	topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}, {WalReplicaId: 3}}}
-	p.SetMembers(topology, true)
-	sub, first, err := p.Subscribe(2)
-	require.NoError(t, err)
-	require.EqualValues(t, 100, first.EmptyThrough)
+	check(0)
+	persisted = 100
+	check(100)
 	p.SetMembers(topology, false)
-	query.Confirm(200, false)
-	_, snapshot, err := p.Subscribe(3)
-	require.NoError(t, err)
-	require.Zero(t, snapshot.EmptyThrough)
-	p.PublishCheckpoint(&streamingpb.WALCheckpoint{TimeTick: 100})
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	change, err := sub.Next(ctx)
-	require.NoError(t, err)
-	require.Zero(t, change.EmptyThrough)
+	check(0)
+	changed = p.ConfirmedChanged()
 	p.SetMembers(topology, true)
-	change, err = sub.Next(ctx)
-	require.NoError(t, err)
-	require.EqualValues(t, 100, change.EmptyAfter)
-	require.EqualValues(t, 200, change.EmptyThrough)
+	<-changed
+	check(100)
+	p.Close()
+	check(0)
 }

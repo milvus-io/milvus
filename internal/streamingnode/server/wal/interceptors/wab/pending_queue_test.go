@@ -84,3 +84,15 @@ func TestCacheEvictionRequiresPolicyAndConsumption(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveryBarrierSharesLastDataTick(t *testing.T) {
+	q := newPendingQueue(1<<20, time.Hour, createTimeTickMessage(1, true))
+	barrier := message.NewRecoveryBarrierMessageBuilderV2().WithAllVChannel().
+		WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).
+		MustBuildMutable().WithTimeTick(10).IntoImmutableMessage(nil)
+	q.Push([]message.ImmutableMessage{createInsertMessage(10), barrier})
+	snapshot, err := q.CreateSnapshotFromExclusiveTimeTick(1)
+	require.NoError(t, err)
+	require.Len(t, snapshot, 2)
+	require.Same(t, barrier, snapshot[1].Message)
+}

@@ -59,16 +59,26 @@ func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb
 		}
 		floor = barrier
 	case *viewpb.GetQueryPlanRequest_ConsistencyLevel:
-		if source.ConsistencyLevel == commonpb.ConsistencyLevel_Strong {
+		switch source.ConsistencyLevel {
+		case commonpb.ConsistencyLevel_Strong:
 			return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
+		case commonpb.ConsistencyLevel_Bounded:
+			if !w.canServeBounded() {
+				return nil, viewerror.NewNotPrimaryError("query replica cannot serve bounded reads for %s", vc)
+			}
+		case commonpb.ConsistencyLevel_Session:
+			floor = max(req.GetLegacySearchRequest().GetGuaranteeTimestamp(), req.GetLegacyRetrieveRequest().GetGuaranteeTimestamp())
+		case commonpb.ConsistencyLevel_Eventually, commonpb.ConsistencyLevel_Customized:
+			// A nonzero Customized timestamp arrives as BarrierMvcc.
+		default:
+			return nil, viewerror.NewUnknownError("unknown query consistency level %d", source.ConsistencyLevel)
 		}
-		floor = max(req.GetLegacySearchRequest().GetGuaranteeTimestamp(), req.GetLegacyRetrieveRequest().GetGuaranteeTimestamp())
 	default:
 		return nil, viewerror.NewUnknownError("query plan request misses mvcc source")
 	}
 	if floor > 0 {
 		waitCtx, cancel := context.WithTimeout(ctx, roQueryPlanWaitBudget)
-		err := w.replicaBuffer.WaitQueryThrough(waitCtx, floor)
+		err := w.replicaBuffer.WaitThrough(waitCtx, floor)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -85,9 +95,6 @@ func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb
 	}
 	if source, ok := req.GetMvcc().(*viewpb.GetQueryPlanRequest_QueryPlanMvcc); ok {
 		return source.QueryPlanMvcc, nil
-	}
-	if w.replicaBuffer.QueryThrough() == 0 {
-		return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vc)
 	}
 	current, ok := w.queryMVCC.ReplicaSnapshot(vc, barrier)
 	if !ok {

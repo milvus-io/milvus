@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/ack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/wab"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -97,4 +98,73 @@ func TestMVCCBarrierSyncPersistenceAndDelivery(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRecoveryBarrierSyncBlockedPrefix(t *testing.T) {
+	resource.InitForTest(t)
+	defer resource.Resource().TimeTickInspector().Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	id := walimplstest.NewTestMessageID(1)
+	initial := NewTimeTickMsg(1, id, 0, true).IntoImmutableMessage(id)
+	buffer := wab.NewWriteAheadBuffer("recovery", resource.Resource().Logger(), 4096, time.Minute, initial)
+	defer buffer.Close()
+	future := syncutil.NewFuture[wal.WAL]()
+	future.Set(&mock_wal.MockWAL{})
+	cm := mvcc.NewMVCCManager(1)
+	cm.ApplyRecoveryBarrier("v", 1)
+	op := newTimeTickSyncOperator(&interceptors.InterceptorBuildParam{
+		MVCCManager: cm, ChannelInfo: types.PChannelInfo{Name: "recovery", Term: 1, WALReplicaID: 1},
+		WAL: future, LastTimeTickMessage: initial, LastConfirmedMessageID: id, WriteAheadBuffer: buffer,
+	})
+	defer op.Close()
+	txnManager := txn.NewTxnManager(op.Channel(), nil)
+	<-txnManager.RecoverDone()
+	defer txnManager.Close()
+	interceptor := &timeTickAppendInterceptor{operator: op, txnManager: txnManager, tombstones: utility.NewTxnTombstones()}
+	patch := mockey.Mock((*mock_wal.MockWAL).Append).To(func(_ *mock_wal.MockWAL, ctx context.Context, msg message.MutableMessage) (*types.AppendResult, error) {
+		require.Nil(t, utility.GetNotPersisted(ctx))
+		require.True(t, msg.IsPersisted())
+		require.Empty(t, msg.VChannel())
+		require.Equal(t, message.MessageTypeRecoveryBarrier, msg.MessageType())
+		before := msg.TimeTick()
+		ctx = utility.WithExtraAppendResult(ctx, &utility.ExtraAppendResult{})
+		msgID, err := interceptor.DoAppend(ctx, msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return walimplstest.NewTestMessageID(2), nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, before, msg.TimeTick())
+		return &types.AppendResult{MessageID: msgID, TimeTick: before}, nil
+	}).Build()
+	defer patch.UnPatch()
+	_, published, err := op.SyncRecoveryBarrier(ctx, nil)
+	require.NoError(t, err)
+	require.True(t, published)
+	first := cm.GetConfirmedTimeTick()
+	require.Greater(t, first, uint64(1))
+	pending, err := op.AckManager().Allocate(ctx)
+	require.NoError(t, err)
+	targets := map[string]uint64{"v": pending.Timestamp()}
+	ticks, published, err := op.SyncRecoveryBarrier(ctx, targets)
+	require.NoError(t, err)
+	require.False(t, published)
+	require.Empty(t, ticks)
+	require.Equal(t, first, cm.GetConfirmedTimeTick())
+	require.Equal(t, 1, patch.Times())
+	pending.Ack(ack.OptSync())
+	ticks, published, err = op.SyncRecoveryBarrier(ctx, targets)
+	require.NoError(t, err)
+	require.True(t, published)
+	require.GreaterOrEqual(t, ticks["v"], targets["v"])
+	require.Equal(t, ticks["v"], cm.GetConfirmedTimeTick())
+	pair, ok := cm.QueryMVCC().Snapshot("v", ticks["v"])
+	require.True(t, ok)
+	require.Equal(t, ticks["v"], pair.GrowingTimetick)
+	require.Equal(t, ticks["v"], pair.TransformingTimetick)
+	reader, err := buffer.ReadFromExclusiveTimeTick(ctx, first)
+	require.NoError(t, err)
+	barrier, err := reader.Next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, ticks["v"], barrier.TimeTick())
+	require.Equal(t, message.MessageTypeRecoveryBarrier, barrier.MessageType())
 }

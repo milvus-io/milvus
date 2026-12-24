@@ -1387,6 +1387,10 @@ message WatchWALReplicaStateResponse {
         WALReplicaState snapshot = 1;
         // Only changed signals. Omission leaves the corresponding state unchanged.
         WALReplicaState changes = 2;
+        // Periodic confirmed persisted TimeTick of the active writer (sent every
+        // gracefulTime / 2). RO combines heartbeat age and physical lag against its
+        // scanned Through() to decide whether it can serve Bounded queries.
+        uint64 persisted_time_tick = 3;
     }
 }
 
@@ -1397,13 +1401,6 @@ message WALReplicaState {
     WALCheckpoint checkpoint = 1;
     // Complete shard definitions. Meta.state is the effective target published by the writer.
     repeated view.QueryViewOfShard query_views = 2;
-    // Atomic writer snapshot for readers whose checkpoint predates local channel history.
-    uint64 mvcc_through = 3;
-    map<string, view.QueryPlanMVCC> vchannel_mvcc = 4;
-    // The writer confirms no persisted records in (empty_after, empty_through].
-    // Only query waits may use this proof, after scanning through empty_after.
-    uint64 empty_after = 5;
-    uint64 empty_through = 6;
 }
 
 // Reports the current local state of this view. The active watch identifies

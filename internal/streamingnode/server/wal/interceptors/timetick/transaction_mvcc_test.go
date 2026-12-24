@@ -68,7 +68,7 @@ func TestTransactionQueryFrontiersPublishTogether(t *testing.T) {
 				{BeginTimestamp: 41, Err: context.DeadlineExceeded},
 				{BeginTimestamp: 50, IsSync: true},
 			})
-			require.NoError(t, operator.sendTsMsgToWAL(ctx, 50, id, true, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			require.NoError(t, operator.sendTsMsgToWAL(ctx, 50, id, syncRequest{persist: true}, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 				return id, nil
 			}))
 			require.True(t, operator.ackDetails.Empty())

@@ -29,17 +29,22 @@ The original `walLifetime` orders assignments by term and availability and close
 
 Strong planning and `GetMVCCTimestamp` require the current RW, a matching positive term and open writer admission. Append and Strong can wait from A's Seal until B completes its barrier and clients discover it. Non-Strong planning shares traffic equally among healthy WAL replicas. The session projection keeps `Channels` writer-only and lists valid RO advertisements in `ReadOnlyChannels`. Producers, consumers and TransformLog keep using the writer.
 
-The initial replica watch snapshot and checkpoint updates carry the writer's atomic `mvcc_through` and `vchannel_mvcc`. ROs combine this baseline with ordered scanner observations under the [query MVCC rules](../qviews/query/query_plan.md#ro-execution-frontiers). A lagging reader waits for its own complete prefix. An older RW may omit the fields. Until local creation, restore or recovery proves the baseline, the reader returns `NotPrimary` for snapshot selection and Proxy tries another replica.
+Each successful watch subscription requests a persisted `RecoveryBarrier` on the
+active writer. All replica scanners see this PChannel record, including readers
+whose checkpoint follows collection creation. It establishes a common Growing
+and Transform baseline. The writer's Summary wakes all Transform subscribers,
+and each replica delivers progress to its local query runtimes. A local Create
+or Restore can also establish a baseline for that channel. A dropped channel
+or missing baseline causes `NotPrimary` during snapshot selection.
 
-The RW also sends `(empty_after, empty_through]` on the watch. Every sync with data persists a confirmation. An idle heartbeat can therefore extend the confirmed prefix beyond the latest persisted confirmation without adding a WAL record. The writer advances this proof after successful delivery, including persisted scoped barriers and AlterWAL boundaries. An RO can use it for query waits once its scanner reaches `empty_after`. Handoff, recovery and buffer release still use the physical prefix.
-
-A proven interval survives a same-term reconnect. Loss of Coord confirmation
-suspends publication. Reconfirmation refreshes the interval for active readers.
-An RO watches for a higher advertised writer term and reconnects. A higher-term
-snapshot, a scanned RecoveryBarrier or contradictory WAL input invalidates
-unverified coverage. Idle heartbeats bypass backend append fencing. During an
-asymmetric partition, an old writer that still sees confirmed membership can
-send proofs until the reader observes evidence of the change.
+While Coord confirms membership, the RW periodically sends its latest confirmed
+persisted TimeTick over the [watch](wal-replica-protocol.md#3-watch-snapshots-changes-and-reports).
+Bounded reads require a fresh sample whose age plus physical scanner lag fits
+within `common.gracefulTime`. An idle channel may keep using the same persisted
+position. A disconnected watch, disabled grace period or excessive lag causes
+immediate fallback at MVCC resolution. Eventually reads use the local snapshot
+independently of the watch. Session, fixed barriers and explicit execution pairs
+wait for physical coverage under the [query MVCC rules](../qviews/query/query_plan.md#ro-execution-frontiers).
 
 The WAL portion of a plan, including streaming RPCs and retained requery, stays on the same (ServerID, WALReplicaID). In replica mode the physical reader owns each execution scope and pending segment pin. Seal, forced writer drain and in-place promotion or demotion preserve that reader. During forced drain the raw read lookup can still resolve the reader before the manager publishes the role change. Removing or replacing the replica cancels reader waits and invalidates the route. [Query discovery](../qviews/query/replica_discovery.md)
 

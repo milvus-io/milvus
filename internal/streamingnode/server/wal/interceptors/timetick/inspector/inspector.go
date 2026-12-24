@@ -27,6 +27,10 @@ type TimeTickSyncOperator interface {
 	SyncWithQueryBarriers(ctx context.Context, forcePersisted bool, barriers map[string]uint64) (map[string]uint64, error)
 }
 
+type recoveryBarrierSyncOperator interface {
+	SyncRecoveryBarrier(context.Context, map[string]uint64) (map[string]uint64, bool, error)
+}
+
 // TimeTickSyncInspector is the inspector to sync time tick.
 type TimeTickSyncInspector interface {
 	// EnsureBarrier returns when a confirmation covering the VChannel target
@@ -38,6 +42,9 @@ type TimeTickSyncInspector interface {
 	// TriggerSync adds a pchannel info and notify the sync operation.
 	// manually trigger the sync operation of pchannel.
 	TriggerSync(pChannelInfo types.PChannelInfo, forcePersisted bool)
+
+	// TriggerRecoveryBarrier requests a persisted PChannel baseline for new readers.
+	TriggerRecoveryBarrier(channel types.PChannelInfo)
 
 	// RegisterSyncOperator registers a sync operator.
 	RegisterSyncOperator(operator TimeTickSyncOperator)

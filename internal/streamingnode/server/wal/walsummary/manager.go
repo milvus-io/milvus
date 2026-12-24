@@ -197,7 +197,9 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 	if stage && (idempotency != nil || entry != nil) {
 		m.stageRecordLocked(msg, idempotency, insert, entry)
 	}
-	if dispatch {
+	// An in-flight append can leave the ACK prefix ending on a data tick.
+	// The following RecoveryBarrier still covers every Transform subscriber.
+	if dispatch || (msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == m.readableThrough) {
 		m.advanceReadableLocked(msg.TimeTick())
 		m.notifyTransformMessageLocked(msg)
 		m.dispatchTransformMessageLocked(msg, entry)

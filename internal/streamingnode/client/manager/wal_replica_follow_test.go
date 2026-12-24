@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -76,7 +77,10 @@ type fakeReplicaWatchStream struct {
 
 func (s *fakeReplicaWatchStream) Recv() (*streamingpb.WatchWALReplicaStateResponse, error) {
 	select {
-	case resp := <-s.recvQ:
+	case resp, ok := <-s.recvQ:
+		if !ok {
+			return nil, io.EOF
+		}
 		return resp, nil
 	case <-s.ctx.Done():
 		return nil, s.ctx.Err()
@@ -127,7 +131,7 @@ func TestWALReplicaClientFollowPreemptsStaleWriterTerm(t *testing.T) {
 		func(_ *WALReplicaClient, ctx context.Context, target *types.PChannelInfoAssigned, _ int64) (streamingpb.StreamingNodeWALReplicaService_WatchWALReplicaStateClient, error) {
 			stream := &fakeReplicaWatchStream{
 				ctx:   ctx,
-				recvQ: make(chan *streamingpb.WatchWALReplicaStateResponse, 2),
+				recvQ: make(chan *streamingpb.WatchWALReplicaStateResponse, 3),
 				sent:  make(chan *streamingpb.WatchWALReplicaStateRequest, 2),
 			}
 			call := watchCalls.Add(1)
@@ -135,12 +139,13 @@ func TestWALReplicaClientFollowPreemptsStaleWriterTerm(t *testing.T) {
 				require.EqualValues(t, 1, target.Channel.Term)
 				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{
 					Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{
-						Snapshot: &streamingpb.WALReplicaState{EmptyAfter: 10, EmptyThrough: 20},
+						Snapshot: &streamingpb.WALReplicaState{},
 					},
 				}
+				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: 30}}
 				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{
 					Response: &streamingpb.WatchWALReplicaStateResponse_Changes{
-						Changes: &streamingpb.WALReplicaState{EmptyAfter: 10, EmptyThrough: 30},
+						Changes: &streamingpb.WALReplicaState{},
 					},
 				}
 				go func() {
@@ -151,7 +156,7 @@ func TestWALReplicaClientFollowPreemptsStaleWriterTerm(t *testing.T) {
 				require.EqualValues(t, 2, target.Channel.Term)
 				stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{
 					Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{
-						Snapshot: &streamingpb.WALReplicaState{MvccThrough: 40},
+						Snapshot: &streamingpb.WALReplicaState{},
 					},
 				}
 				close(term2Connected)
@@ -169,6 +174,8 @@ func TestWALReplicaClientFollowPreemptsStaleWriterTerm(t *testing.T) {
 		observed []int64
 		reports  atomic.Int32
 	)
+	var disconnected []int64
+	var heartbeats []uint64
 	term1ChangeSeen := make(chan struct{})
 	term2SnapSeen := make(chan struct{})
 	done := make(chan struct{})
@@ -177,24 +184,28 @@ func TestWALReplicaClientFollowPreemptsStaleWriterTerm(t *testing.T) {
 		client.Follow(
 			ctx,
 			types.PChannelInfo{Name: pchannel, WALReplicaID: 202},
-			func(_ context.Context, term int64, _ *streamingpb.WALReplicaState, snapshot bool) error {
-				mu.Lock()
-				observed = append(observed, term)
-				mu.Unlock()
-				if term == 1 && !snapshot {
-					close(term1ChangeSeen)
-				}
-				if term == 2 && snapshot {
-					close(term2SnapSeen)
-				}
-				return nil
-			},
-			func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
-				if reports.Add(1) == 1 {
-					return &streamingpb.WatchWALReplicaStateRequest{}, nil
-				}
-				<-ctx.Done()
-				return nil, ctx.Err()
+			ReplicaWatchHandler{
+				Disconnected:      func(term int64) { disconnected = append(disconnected, term) },
+				PersistedTimeTick: func(term int64, tick uint64) { heartbeats = append(heartbeats, uint64(term), tick) },
+				Apply: func(_ context.Context, term int64, _ *streamingpb.WALReplicaState, snapshot bool) error {
+					mu.Lock()
+					observed = append(observed, term)
+					mu.Unlock()
+					if term == 1 && !snapshot {
+						close(term1ChangeSeen)
+					}
+					if term == 2 && snapshot {
+						close(term2SnapSeen)
+					}
+					return nil
+				},
+				NextReport: func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
+					if reports.Add(1) == 1 {
+						return &streamingpb.WatchWALReplicaStateRequest{}, nil
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
 			},
 		)
 	}()
@@ -212,4 +223,41 @@ func TestWALReplicaClientFollowPreemptsStaleWriterTerm(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, []int64{1, 1, 2}, observed)
+	require.Equal(t, []uint64{1, 30}, heartbeats)
+	require.Equal(t, []int64{1, 2}, disconnected)
+}
+
+func TestWALReplicaClientDisconnectOnStreamLoss(t *testing.T) {
+	client := &WALReplicaClient{}
+	writer := &types.PChannelInfoAssigned{Channel: types.PChannelInfo{Name: "p", Term: 7}}
+	stream := &fakeReplicaWatchStream{ctx: t.Context(), recvQ: make(chan *streamingpb.WatchWALReplicaStateResponse, 2)}
+	stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_Snapshot{Snapshot: &streamingpb.WALReplicaState{}}}
+	stream.recvQ <- &streamingpb.WatchWALReplicaStateResponse{Response: &streamingpb.WatchWALReplicaStateResponse_PersistedTimeTick{PersistedTimeTick: 123}}
+	close(stream.recvQ)
+	defer mockey.Mock((*WALReplicaClient).Watch).Return(stream, nil).Build().UnPatch()
+	var events []string
+	err := client.followWriter(t.Context(), writer, 2, ReplicaWatchHandler{
+		Apply: func(_ context.Context, term int64, state *streamingpb.WALReplicaState, snapshot bool) error {
+			require.True(t, snapshot)
+			require.NotNil(t, state)
+			require.EqualValues(t, 7, term)
+			events = append(events, "snapshot")
+			return nil
+		},
+		NextReport: func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		PersistedTimeTick: func(term int64, tick uint64) {
+			require.EqualValues(t, 7, term)
+			require.EqualValues(t, 123, tick)
+			events = append(events, "heartbeat")
+		},
+		Disconnected: func(term int64) {
+			require.EqualValues(t, 7, term)
+			events = append(events, "disconnected")
+		},
+	}, func() {})
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, []string{"snapshot", "heartbeat", "disconnected"}, events)
 }

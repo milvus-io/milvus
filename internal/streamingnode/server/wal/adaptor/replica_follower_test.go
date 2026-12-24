@@ -609,7 +609,7 @@ func (g *migrationCommitGate) MultiSaveAndRemove(ctx context.Context, saves map[
 	return g.MetaKv.MultiSaveAndRemove(ctx, saves, removals, preds...)
 }
 
-func TestPromotedWriterRefreshesReaderAfterDrops(t *testing.T) {
+func TestPromotedReplicaWriterRetainsReaderDrops(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	opener, _, _ := coldReplicaTestOpener(t)
@@ -635,6 +635,17 @@ func TestPromotedWriterRefreshesReaderAfterDrops(t *testing.T) {
 	defer writer.Close()
 	require.Same(t, reader, writer.(*walAdaptorImpl).readSide)
 
+	// Exercise the actual writer append and scanner across in-place handoff.
+	inspector := resource.Resource().TimeTickInspector()
+	w := writer.(*walAdaptorImpl)
+	before := w.param.MVCCManager.GetConfirmedTimeTick()
+	inspector.TriggerRecoveryBarrier(channel)
+	require.Eventually(t, func() bool {
+		pair, ok := reader.queryMVCC.ReplicaSnapshot("historical", 0)
+		return ok && pair.GrowingTimetick > before && pair.TransformingTimetick == pair.GrowingTimetick &&
+			reader.Through() >= pair.GrowingTimetick && w.param.MVCCManager.GetConfirmedTimeTick() >= pair.GrowingTimetick
+	}, 5*time.Second, time.Millisecond)
+
 	var lastDrop uint64
 	for id := int64(1); id <= 4; id++ {
 		vc := channel.Name + "_" + strconv.FormatInt(id, 10) + "v0"
@@ -652,10 +663,10 @@ func TestPromotedWriterRefreshesReaderAfterDrops(t *testing.T) {
 		floor, _ := reader.replicaBuffer.Floor()
 		return floor >= lastDrop
 	}, 20*time.Second, 10*time.Millisecond)
-	// An older seed must not replace the complete local snapshot covering Drop.
-	reader.queryMVCC.SeedReplica(lastDrop-1, map[string]*viewpb.QueryPlanMVCC{"stale": {GrowingTimetick: 1}})
-	_, ok := reader.queryMVCC.ReplicaSnapshot("stale", 0)
-	require.False(t, ok)
+	for id := int64(1); id <= 4; id++ {
+		_, ok := reader.queryMVCC.ReplicaSnapshot(channel.Name+"_"+strconv.FormatInt(id, 10)+"v0", 0)
+		require.False(t, ok)
+	}
 }
 
 func TestReplicaWriterRetriesRecoveredCommit(t *testing.T) {
@@ -890,18 +901,18 @@ func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
 	b.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 20, "v1", message.MessageTypeInsert, true)}, 20)
 	id := walimplstest.NewTestMessageID(12)
 	applied := make(chan error, 1)
-	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, apply func(context.Context, int64, *streamingpb.WALReplicaState, bool) error, reports func(context.Context) (*streamingpb.WatchWALReplicaStateRequest, error)) {
+	defer mockey.Mock((*clientmanager.WALReplicaClient).Follow).To(func(_ *clientmanager.WALReplicaClient, ctx context.Context, _ types.PChannelInfo, handler clientmanager.ReplicaWatchHandler) {
 		state := &streamingpb.WALReplicaState{Checkpoint: &streamingpb.WALCheckpoint{TimeTick: 15}}
-		if err := apply(ctx, 1, state, false); err == nil {
+		if err := handler.Apply(ctx, 1, state, false); err == nil {
 			applied <- io.ErrUnexpectedEOF
 			return
 		}
 		state.Checkpoint.MessageId = id.IntoProto()
-		if err := apply(ctx, 1, state, false); err != nil {
+		if err := handler.Apply(ctx, 1, state, false); err != nil {
 			applied <- err
 			return
 		}
-		_, err := reports(ctx)
+		_, err := handler.NextReport(ctx)
 		applied <- err
 	}).Build().UnPatch()
 	w.startFollowing()

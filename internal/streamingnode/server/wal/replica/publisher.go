@@ -8,7 +8,6 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -18,20 +17,13 @@ import (
 // active View. A slow reader retains at most its preceding snapshot, including
 // keys it may need to retire, without retaining the intervening event history.
 type Publisher struct {
-	queryMVCC      *mvcc.QueryMVCCManager
-	topology       *streamingpb.WALReplicaTopology
-	members        map[int64]bool
-	confirmed      bool
-	reportChanged  chan struct{}
-	cleanupChanged chan struct{}
-
-	// Confirm runs under the WAL append locks and must never wait for a
-	// catalog commit under mu. Only mu -> emptyMu nesting is permitted.
-	emptyMu        sync.Mutex
-	emptyConfirmed bool
-	emptyAfter     uint64
-	emptyThrough   uint64
-	emptyChanged   chan struct{} // nil without subscribers
+	persistedTimeTick func() uint64
+	confirmedChanged  chan struct{}
+	topology          *streamingpb.WALReplicaTopology
+	members           map[int64]bool
+	confirmed         bool
+	reportChanged     chan struct{}
+	cleanupChanged    chan struct{}
 
 	mu            sync.Mutex
 	viewRevision  uint64
@@ -44,37 +36,46 @@ type Publisher struct {
 
 func NewPublisher(checkpoint *streamingpb.WALCheckpoint) *Publisher {
 	p := &Publisher{
-		members:        make(map[int64]bool),
-		subscriptions:  make(map[int64]*Subscription),
-		views:          make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard),
-		changed:        make(chan struct{}),
-		reportChanged:  make(chan struct{}),
-		cleanupChanged: make(chan struct{}, 1),
+		confirmedChanged: make(chan struct{}),
+		members:          make(map[int64]bool),
+		subscriptions:    make(map[int64]*Subscription),
+		views:            make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard),
+		changed:          make(chan struct{}),
+		reportChanged:    make(chan struct{}),
+		cleanupChanged:   make(chan struct{}, 1),
 	}
 	p.PublishCheckpoint(checkpoint)
 	return p
 }
 
-// SetQueryMVCC binds the recovered writer before subscription admission.
-func (p *Publisher) SetQueryMVCC(manager *mvcc.QueryMVCCManager) {
+// SetPersistedTimeTick binds the recovered writer before watch admission.
+func (p *Publisher) SetPersistedTimeTick(fn func() uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.queryMVCC = manager
+	p.persistedTimeTick = fn
+}
+
+// ConfirmedPersistedTimeTick samples the writer outside the publisher lock.
+func (p *Publisher) ConfirmedPersistedTimeTick() (uint64, bool) {
+	p.mu.Lock()
+	if p.closed || !p.confirmed || p.persistedTimeTick == nil {
+		p.mu.Unlock()
+		return 0, false
+	}
+	fn := p.persistedTimeTick
+	p.mu.Unlock()
+	tt := fn()
+	return tt, tt > 0
+}
+
+// ConfirmedChanged wakes watches on the next membership confirmation.
+func (p *Publisher) ConfirmedChanged() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.confirmedChanged
 }
 
 func (p *Publisher) notifyLocked() { close(p.changed); p.changed = make(chan struct{}) }
-
-// PublishEmptyRange coalesces confirmations without refreshing the MVCC seed.
-func (p *Publisher) PublishEmptyRange(after, through uint64) {
-	p.emptyMu.Lock()
-	defer p.emptyMu.Unlock()
-	if !p.emptyConfirmed || p.emptyChanged == nil || (through <= p.emptyThrough && after <= p.emptyAfter) {
-		return
-	}
-	p.emptyAfter, p.emptyThrough = after, through
-	close(p.emptyChanged)
-	p.emptyChanged = make(chan struct{})
-}
 
 func (p *Publisher) PublishCheckpoint(cp *streamingpb.WALCheckpoint) {
 	p.mu.Lock()
@@ -124,23 +125,10 @@ func (p *Publisher) Subscribe(id int64) (*Subscription, *streamingpb.WALReplicaS
 	if old := p.subscriptions[id]; old != nil {
 		p.removeSubscriptionLocked(old)
 	}
-	// Attach before sampling so a concurrent confirmation is either in the
-	// snapshot or delivered to Next. No listener is needed without readers.
-	if len(p.subscriptions) == 0 {
-		p.emptyMu.Lock()
-		p.emptyChanged = make(chan struct{})
-		p.emptyMu.Unlock()
-		if p.queryMVCC != nil {
-			p.queryMVCC.SetEmptyRangeListener(p.PublishEmptyRange)
-			// Merge the seed just like a notification: a newer callback may
-			// already have advanced the interval since EmptyRange returned.
-			p.PublishEmptyRange(p.queryMVCC.EmptyRange())
-		}
-	}
 	s := &Subscription{publisher: p, id: id, done: make(chan struct{}), reports: make(map[qviews.QueryViewKey]viewpb.QueryViewState)}
 	p.subscriptions[id] = s
 	p.notifyReportsLocked()
-	snapshot, _ := s.diffLocked()
+	snapshot := s.diffLocked()
 	return s, snapshot, nil
 }
 
@@ -154,32 +142,17 @@ type Subscription struct {
 	floor         uint64
 	floorReported bool
 	reports       map[qviews.QueryViewKey]viewpb.QueryViewState
-
-	sentEmptyAfter   uint64
-	sentEmptyThrough uint64
 }
 
-func (s *Subscription) diffLocked() (*streamingpb.WALReplicaState, <-chan struct{}) {
+func (s *Subscription) diffLocked() *streamingpb.WALReplicaState {
 	p := s.publisher
 	change := &streamingpb.WALReplicaState{}
-	if p.queryMVCC != nil && (s.previous == nil || p.checkpoint != s.checkpoint) {
-		change.MvccThrough, change.VchannelMvcc = p.queryMVCC.SnapshotAll()
-	}
 	if p.checkpoint != s.checkpoint {
 		change.Checkpoint = p.checkpoint
 		s.checkpoint = p.checkpoint
 	}
-	// Sample the revision with its interval to avoid losing a wakeup.
-	p.emptyMu.Lock()
-	emptyChanged := p.emptyChanged
-	if p.emptyConfirmed && p.emptyThrough != 0 && (s.sentEmptyAfter != p.emptyAfter || s.sentEmptyThrough != p.emptyThrough) {
-		change.EmptyAfter, change.EmptyThrough = p.emptyAfter, p.emptyThrough
-		s.sentEmptyAfter, s.sentEmptyThrough = p.emptyAfter, p.emptyThrough
-	}
-	p.emptyMu.Unlock()
-	// Heartbeats must not scan and clone every active view.
 	if s.previous != nil && s.viewRevision == p.viewRevision {
-		return change, emptyChanged
+		return change
 	}
 	s.viewRevision = p.viewRevision
 	for key, signal := range p.views {
@@ -193,7 +166,7 @@ func (s *Subscription) diffLocked() (*streamingpb.WALReplicaState, <-chan struct
 		}
 	}
 	s.previous = maps.Clone(p.views)
-	return change, emptyChanged
+	return change
 }
 
 func (s *Subscription) Next(ctx context.Context) (*streamingpb.WALReplicaState, error) {
@@ -204,10 +177,10 @@ func (s *Subscription) Next(ctx context.Context) (*streamingpb.WALReplicaState, 
 			p.mu.Unlock()
 			return nil, io.EOF
 		}
-		changes, emptyChanged := s.diffLocked()
+		changes := s.diffLocked()
 		changed := p.changed
 		p.mu.Unlock()
-		if changes.EmptyThrough != 0 || changes.Checkpoint != nil || len(changes.QueryViews) > 0 {
+		if changes.Checkpoint != nil || len(changes.QueryViews) > 0 {
 			return changes, nil
 		}
 		select {
@@ -216,7 +189,6 @@ func (s *Subscription) Next(ctx context.Context) (*streamingpb.WALReplicaState, 
 		case <-s.done:
 			return nil, io.EOF
 		case <-changed:
-		case <-emptyChanged:
 		}
 	}
 }
@@ -312,14 +284,6 @@ func (s *Subscription) Close() {
 func (p *Publisher) removeSubscriptionLocked(s *Subscription) {
 	delete(p.subscriptions, s.id)
 	close(s.done)
-	if len(p.subscriptions) == 0 {
-		if p.queryMVCC != nil {
-			p.queryMVCC.SetEmptyRangeListener(nil)
-		}
-		p.emptyMu.Lock()
-		p.emptyChanged = nil
-		p.emptyMu.Unlock()
-	}
 }
 
 func (p *Publisher) Close() {
@@ -353,15 +317,9 @@ func (p *Publisher) SetMembers(topology *streamingpb.WALReplicaTopology, confirm
 	if confirmed && (!p.confirmed || topology.GetRevision() != p.topology.GetRevision()) {
 		p.notifyCleanupLocked()
 	}
-	p.emptyMu.Lock()
-	p.emptyConfirmed = confirmed
-	if !confirmed {
-		p.emptyAfter, p.emptyThrough = 0, 0
-	}
-	p.emptyMu.Unlock()
-	if confirmed && !p.confirmed && len(p.subscriptions) > 0 && p.queryMVCC != nil {
-		// Confirm drops the manager lock before calling PublishEmptyRange.
-		p.PublishEmptyRange(p.queryMVCC.EmptyRange())
+	if confirmed && !p.confirmed {
+		close(p.confirmedChanged)
+		p.confirmedChanged = make(chan struct{})
 	}
 	p.topology = topology
 	p.confirmed = confirmed

@@ -348,12 +348,6 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		}),
 		recovery.WithPublishedCheckpoint(func(cp *utility.WALCheckpoint) {
 			if readSide != nil {
-				// Recovery can commit before the writer's live channels are registered.
-				select {
-				case <-liveReady:
-					readSide.queryMVCC.RefreshReplicaAfterDrops(param.MVCCManager.QueryMVCC())
-				default:
-				}
 				readSide.replicaBuffer.TruncateWithID(cp.TimeTick, cp.MessageID)
 				roWAL.replicaPublisher.PublishCheckpoint(cp.IntoProto())
 			}
@@ -429,14 +423,12 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 
 	wal.viewResourceManager = rs.VChannelManager()
 	if readSide != nil {
-		roWAL.replicaPublisher.SetQueryMVCC(param.MVCCManager.QueryMVCC())
+		roWAL.replicaPublisher.SetPersistedTimeTick(param.MVCCManager.GetConfirmedTimeTick)
 		readSide.stopFollowing()
 		if cp != nil {
 			readSide.replicaBuffer.TruncateWithID(cp.TimeTick, cp.MessageID)
 		}
 		readSide.replicaBuffer.SetCacheEnabled(false)
-		// Cover drops replayed before liveReady, including the first checkpoint.
-		readSide.queryMVCC.RefreshReplicaAfterDrops(param.MVCCManager.QueryMVCC())
 		readSide.readQueries.SetWriter(true)
 		wal.queryViewHandler = readSide.readViews
 		wal.replicaViews = newWriterViewControl(roWAL.availableCtx, readSide, roWAL.replicaPublisher, persistedViews, catalog)

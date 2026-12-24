@@ -2,6 +2,7 @@ package inspector
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,4 +137,59 @@ func TestInspectorBarrierRetriesAndCancellation(t *testing.T) {
 	require.Empty(t, state.waiters)
 	i.completeBarriers(state, nil, status.NewChannelFenced("p"))
 	require.Error(t, state.ctx.Err())
+}
+
+type recoveryOperator struct {
+	TimeTickSyncOperator
+	channel types.PChannelInfo
+}
+
+func (o *recoveryOperator) Channel() types.PChannelInfo { return o.channel }
+
+func (*recoveryOperator) SyncRecoveryBarrier(context.Context, map[string]uint64) (map[string]uint64, bool, error) {
+	panic("unpatched")
+}
+
+func TestInspectorRecoveryBarrierRetry(t *testing.T) {
+	ch := types.PChannelInfo{Name: "recovery", Term: 1}
+	op := &recoveryOperator{channel: ch}
+	i := &timeTickSyncInspectorImpl{
+		taskNotifier: syncutil.NewAsyncTaskNotifier[struct{}](), syncNotifier: newSyncNotifier(),
+		operators: typeutil.NewConcurrentMap[string, TimeTickSyncOperator](),
+	}
+	defer i.taskNotifier.Cancel()
+	i.TriggerRecoveryBarrier(ch)
+	require.Empty(t, i.syncNotifier.Get())
+	i.RegisterSyncOperator(op)
+	var triggers sync.WaitGroup
+	for range 32 {
+		triggers.Go(func() { i.TriggerRecoveryBarrier(ch) })
+	}
+	triggers.Wait()
+	require.Equal(t, map[types.PChannelInfo]bool{ch: true}, i.syncNotifier.Get())
+	w := &barrierWaiter{vchannel: "v", timetick: 100, done: make(chan struct{})}
+	i.barriers[ch].waiters[w] = struct{}{}
+	var calls int
+	patch := mockey.Mock((*recoveryOperator).SyncRecoveryBarrier).To(func(_ *recoveryOperator, _ context.Context, targets map[string]uint64) (map[string]uint64, bool, error) {
+		calls++
+		if calls == 1 {
+			return nil, false, nil // no contiguous ACKs
+		}
+		return targets, true, nil
+	}).Build()
+	defer patch.UnPatch()
+	require.True(t, i.asyncSync(ch.Name, true))
+	i.wg.Wait()
+	require.Contains(t, i.recoveryBarriers, ch.Name)
+	require.Len(t, i.barriers[ch].waiters, 1)
+	require.True(t, i.asyncSync(ch.Name, false)) // next periodic tick
+	i.wg.Wait()
+	require.Empty(t, i.recoveryBarriers)
+	require.Empty(t, i.barriers[ch].waiters)
+	<-w.done
+	require.Equal(t, 2, calls)
+	i.TriggerRecoveryBarrier(ch)
+	i.UnregisterSyncOperator(op)
+	require.Empty(t, i.recoveryBarriers)
+	require.False(t, i.asyncSync(ch.Name, true))
 }
