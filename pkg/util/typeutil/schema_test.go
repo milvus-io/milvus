@@ -447,6 +447,15 @@ func TestSchemaHelperTopLevelFields(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, schema.StructArrayFields[0].Fields[0], child)
 	require.NotContains(t, fields, child)
+
+	legacy, err := CreateSchemaHelper(&schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{schema.Fields[0], child},
+	})
+	require.NoError(t, err)
+	require.True(t, legacy.HasStructArrayField("items"))
+	require.Len(t, legacy.TopLevelFields(), 2)
+	require.Same(t, child, legacy.TopLevelFields()[1])
+	require.True(t, IsStructSubField(child.GetName()))
 }
 
 func TestSchemaHelper_GetDynamicField(t *testing.T) {

@@ -467,7 +467,9 @@ func CreateSchemaHelper(schema *schemapb.CollectionSchema) (*SchemaHelper, error
 	return &schemaHelper, nil
 }
 
-// Returns the collection's top-level fields, excluding flattened struct-array children.
+// Returns CollectionSchema.Fields without traversing StructArrayFields.
+// Older schemas may store flattened children here; callers binding document
+// fields must also exclude names recognized by IsStructSubField.
 // The borrowed slice and field nodes must not be mutated.
 func (helper *SchemaHelper) TopLevelFields() []*schemapb.FieldSchema {
 	return helper.schema.GetFields()

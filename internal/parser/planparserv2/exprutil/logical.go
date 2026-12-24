@@ -35,12 +35,14 @@ func FlattenLogicalExpr(expr *planpb.BinaryExpr) []*planpb.Expr {
 
 // Preserves every operand and its template flag while
 // keeping the tree height O(log N) for protobuf and recursive consumers.
+// Consumes the input slice as scratch space without mutating the operands.
 func BuildBalancedBinary(op planpb.BinaryExpr_BinaryOp, exprs []*planpb.Expr) *planpb.Expr {
 	if len(exprs) == 0 {
 		return nil
 	}
 	for len(exprs) > 1 {
-		next := make([]*planpb.Expr, 0, (len(exprs)+1)/2)
+		// Each pair is read before its result overwrites an already-read slot.
+		next := exprs[:0]
 		for i := 0; i < len(exprs); i += 2 {
 			if i+1 < len(exprs) {
 				next = append(next, &planpb.Expr{

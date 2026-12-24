@@ -3,6 +3,7 @@ package exprutil
 import (
 	"fmt"
 	"math/bits"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -76,7 +77,7 @@ func TestBalanceLogicalChains(t *testing.T) {
 				for _, leaf := range leaves[1:] {
 					chain = &planpb.Expr{Expr: &planpb.Expr_BinaryExpr{BinaryExpr: &planpb.BinaryExpr{Op: op, Left: chain, Right: leaf}}}
 				}
-				nested := BuildBalancedBinary(op, leaves[1:])
+				nested := BuildBalancedBinary(op, slices.Clone(leaves[1:]))
 				rightDeep := &planpb.Expr{Expr: &planpb.Expr_BinaryExpr{BinaryExpr: &planpb.BinaryExpr{Op: op, Left: leaves[0], Right: nested}}}
 				for _, input := range []*planpb.Expr{chain, rightDeep} {
 					snapshot := proto.CloneOf(input)
@@ -104,10 +105,9 @@ func TestBalanceLogicalTemplateAndMixedBoundary(t *testing.T) {
 	b := &planpb.Expr{IsTemplate: true, Expr: &planpb.Expr_UnaryExpr{UnaryExpr: &planpb.UnaryExpr{Op: planpb.UnaryExpr_Not, Child: truth()}}}
 	mixed := BuildBalancedBinary(planpb.BinaryExpr_LogicalOr, []*planpb.Expr{b, c})
 	require.True(t, mixed.GetIsTemplate())
-	parts := []*planpb.Expr{a, mixed}
-	balanced := BalanceLogicalExpr(BuildBalancedBinary(planpb.BinaryExpr_LogicalAnd, parts))
+	balanced := BalanceLogicalExpr(BuildBalancedBinary(planpb.BinaryExpr_LogicalAnd, []*planpb.Expr{a, mixed}))
 	require.True(t, balanced.GetIsTemplate())
-	require.Equal(t, parts, FlattenLogicalExpr(balanced.GetBinaryExpr()))
+	require.Equal(t, []*planpb.Expr{a, mixed}, FlattenLogicalExpr(balanced.GetBinaryExpr()))
 	require.Same(t, a, balanced.GetBinaryExpr().GetLeft())
 	require.Same(t, mixed, balanced.GetBinaryExpr().GetRight())
 	require.Same(t, b, mixed.GetBinaryExpr().GetLeft())
