@@ -59,6 +59,8 @@ func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error
 	idx.sstStore.resetEpoch++
 	oldInstalled := idx.sstStore.installedPaths
 	idx.sstStore.installedPaths = nil
+	oldRetained := idx.sstStore.retainedDownloads
+	idx.sstStore.retainedDownloads = nil
 	idx.recoveredMu.Lock()
 	idx.recovered = nil
 	idx.recoveredMu.Unlock()
@@ -67,6 +69,7 @@ func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error
 	idx.sstStore.mu.Unlock()
 
 	idx.sstStore.removeLinks(ctx, oldInstalled)
+	idx.sstStore.removeObsolete(ctx, oldRetained)
 	if oldPending != nil {
 		idx.sstStore.removeLinks(ctx, oldPending.local)
 	}

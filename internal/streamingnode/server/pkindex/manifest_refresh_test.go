@@ -921,6 +921,178 @@ func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T)
 		assert.Equal(t, 1, flaky.downloads[key1], "handover retry must reuse already-downloaded SST")
 		assert.Equal(t, 2, flaky.downloads[key2])
 	})
+
+	t.Run("handover retry cleans retained downloads superseded by compaction", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		// Handover 1 (v1).
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.step(farFuture)
+		require.EqualValues(t, 1, idx.sstStore.version())
+
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 940, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 941, []struct {
+			pk  int64
+			seg int64
+		}{{2, 20}})
+		sst3 := buildAndUploadCompactedSST(t, env.store, basePath, 942, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}, {2, 20}})
+
+		env.client.SetManifest("v0", &FakeManifest{
+			View: ManifestView{
+				Version:            2,
+				SSTBasePath:        basePath,
+				CheckpointTimeTick: 1,
+				SSTs:               []sst.Info{sst1, sst2},
+			},
+			LastFlushTerm: 1,
+		})
+		flaky := &failNthDownloadStore{Store: env.store, failKey: pkroot.SSTKey(basePath, 941), failOnce: true}
+		idx.sstStore.remote = flaky
+
+		// Handover 2 attempt 1 downloads 940.sst and fails on 941.sst.
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 2), TimeTick: 2}))
+		ch.ObserveTimeTick(2, WALTailSnapshot{})
+		committed, err := idx.Handover(ctx)
+		require.Error(t, err)
+		assert.False(t, committed)
+		assert.Contains(t, listSSTFiles(t, idx.sstStore.dir), "940.sst")
+
+		// Before retry, compaction supersedes v3 with v4 containing only 942.sst.
+		env.client.SetManifest("v0", &FakeManifest{
+			View: ManifestView{
+				Version:            4,
+				SSTBasePath:        basePath,
+				CheckpointTimeTick: 2,
+				SSTs:               []sst.Info{sst3},
+			},
+			LastFlushTerm: ch.info.Term,
+		})
+
+		// Handover 2 retry installs v4 and must clean up superseded 940.sst.
+		committed, err = idx.Handover(ctx)
+		require.NoError(t, err)
+		assert.True(t, committed)
+		assert.Equal(t, []string{"942.sst"}, listSSTFiles(t, idx.sstStore.dir),
+			"retained download superseded by compaction must be removed on retry")
+	})
+
+	t.Run("reset removes retained downloads from failed handover", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.step(farFuture)
+		require.EqualValues(t, 1, idx.sstStore.version())
+
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 950, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 951, []struct {
+			pk  int64
+			seg int64
+		}{{2, 20}})
+
+		env.client.SetManifest("v0", &FakeManifest{
+			View: ManifestView{
+				Version:            2,
+				SSTBasePath:        basePath,
+				CheckpointTimeTick: 1,
+				SSTs:               []sst.Info{sst1, sst2},
+			},
+			LastFlushTerm: 1,
+		})
+		idx.sstStore.remote = &failNthDownloadStore{Store: env.store, failKey: pkroot.SSTKey(basePath, 951), failOnce: true}
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 2), TimeTick: 2}))
+		ch.ObserveTimeTick(2, WALTailSnapshot{})
+		committed, err := idx.Handover(ctx)
+		require.Error(t, err)
+		assert.False(t, committed)
+		assert.Contains(t, listSSTFiles(t, idx.sstStore.dir), "950.sst")
+
+		// TruncateCollection Reset must clean up retained 950.sst along with old installed/pending SSTs.
+		_, err = idx.Reset(ctx, 3)
+		require.NoError(t, err)
+		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir), "Reset must remove retained downloads")
+	})
+
+	t.Run("concurrent reset during download error deletes partial download immediately", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+		basePath := idx.sstStore.sstBasePath
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		ch.step(farFuture)
+		require.EqualValues(t, 1, idx.sstStore.version())
+
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 960, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 961, []struct {
+			pk  int64
+			seg int64
+		}{{2, 20}})
+
+		env.client.SetManifest("v0", &FakeManifest{
+			View: ManifestView{
+				Version:            2,
+				SSTBasePath:        basePath,
+				CheckpointTimeTick: 1,
+				SSTs:               []sst.Info{sst1, sst2},
+			},
+			LastFlushTerm: 1,
+		})
+		idx.sstStore.remote = &hookDownloadStore{
+			Store: env.store,
+			onDownload: func(key string) error {
+				if key == pkroot.SSTKey(basePath, 961) {
+					_, err := idx.Reset(ctx, 3)
+					require.NoError(t, err)
+					return errors.New("injected download error after concurrent reset")
+				}
+				return nil
+			},
+		}
+
+		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 2), TimeTick: 2}))
+		ch.ObserveTimeTick(2, WALTailSnapshot{})
+		committed, err := idx.Handover(ctx)
+		require.Error(t, err)
+		assert.False(t, committed)
+		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir),
+			"download completed before concurrent Reset must be deleted immediately on error")
+	})
+}
+
+type hookDownloadStore struct {
+	pkroot.Store
+	onDownload func(key string) error
+}
+
+func (s *hookDownloadStore) DownloadFile(ctx context.Context, key, dst string) error {
+	if s.onDownload != nil {
+		if err := s.onDownload(key); err != nil {
+			return err
+		}
+	}
+	return s.Store.DownloadFile(ctx, key, dst)
 }
 
 func TestStepDoesNotClearStallSinceWhenSubmitHandoverLosesCAS(t *testing.T) {

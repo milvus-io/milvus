@@ -49,10 +49,11 @@ type sstStore struct {
 	remote      pkroot.Store
 	logger      *mlog.Logger
 
-	mu               sync.Mutex
-	installedVersion int64
-	installedPaths   map[sst.ID]string
-	resetEpoch       uint64
+	mu                sync.Mutex
+	installedVersion  int64
+	installedPaths    map[sst.ID]string
+	retainedDownloads map[sst.ID]string
+	resetEpoch        uint64
 }
 
 func newSSTStore(dir, sstBasePath string, remote pkroot.Store, logger *mlog.Logger) *sstStore {
@@ -193,7 +194,9 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 	for _, ref := range m.SSTs {
 		path, didDownload, err := s.resolveLocal(ctx, m.SSTBasePath, ref, local, known)
 		if err != nil {
-			if !guard.keepDownloadsOnError {
+			if guard.keepDownloadsOnError {
+				s.retainDownloads(ctx, m, downloaded, guard)
+			} else {
 				s.cleanupOrphanDownloads(ctx, downloaded)
 			}
 			return err
@@ -209,26 +212,30 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 
 	s.mu.Lock()
 	if guard.checkEpoch && s.resetEpoch != guard.epoch {
-		orphans := diffRemovedPaths(s.installedPaths, downloaded)
+		orphans := diffRemovedPaths(s.installedPaths, downloaded, s.retainedDownloads)
+		s.retainedDownloads = nil
 		s.mu.Unlock()
 		s.removeObsolete(ctx, orphans)
 		return errResetDuringCommit
 	}
 	if guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load() {
-		orphans := diffRemovedPaths(s.installedPaths, downloaded)
+		orphans := diffRemovedPaths(s.installedPaths, downloaded, s.retainedDownloads)
+		s.retainedDownloads = nil
 		s.mu.Unlock()
 		s.removeObsolete(ctx, orphans)
 		return nil
 	}
 	if m.Version <= s.installedVersion {
 		err := s.retireCoveredLocked(ctx, eng, m, gens)
-		obsolete := diffRemovedPaths(s.installedPaths, local, downloaded)
+		obsolete := diffRemovedPaths(s.installedPaths, local, downloaded, s.retainedDownloads)
+		s.retainedDownloads = nil
 		s.mu.Unlock()
 		s.removeObsolete(ctx, obsolete)
 		return err
 	}
 	if err := eng.InstallCommitted(ctx, tables, gens...); err != nil {
-		orphans := diffRemovedPaths(s.installedPaths, downloaded)
+		orphans := diffRemovedPaths(s.installedPaths, downloaded, s.retainedDownloads)
+		s.retainedDownloads = nil
 		s.mu.Unlock()
 		s.removeObsolete(ctx, orphans)
 		return err
@@ -241,12 +248,64 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 	// set are already closed and no MultiGet references them. Remove only the
 	// exact obsolete files (never scan s.dir, so uncommitted links of an
 	// in-flight handover remain untouched).
-	obsolete := diffRemovedPaths(paths, s.installedPaths, local)
+	obsolete := diffRemovedPaths(paths, s.installedPaths, local, s.retainedDownloads)
 	s.installedVersion = m.Version
 	s.installedPaths = paths
+	s.retainedDownloads = nil
 	s.mu.Unlock()
 	s.removeObsolete(ctx, obsolete)
 	return nil
+}
+
+// retainDownloads records partial downloads kept for a retry under
+// keepDownloadsOnError so subsequent installs or Reset can reclaim them if
+// they are superseded or aborted. If a Reset or newer install already ran, the
+// files are removed immediately instead of being recorded.
+func (s *sstStore) retainDownloads(ctx context.Context, m ManifestView, downloaded map[sst.ID]string, guard installGuard) {
+	s.mu.Lock()
+	if len(downloaded) == 0 && len(s.retainedDownloads) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	reset := (guard.checkEpoch && s.resetEpoch != guard.epoch) ||
+		(guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load())
+	if reset || m.Version <= s.installedVersion {
+		orphans := diffRemovedPaths(s.installedPaths, downloaded, s.retainedDownloads)
+		s.retainedDownloads = nil
+		s.mu.Unlock()
+		s.removeObsolete(ctx, orphans)
+		return
+	}
+	var stale map[sst.ID]string
+	if len(s.retainedDownloads) > 0 {
+		wanted := make(map[sst.ID]struct{}, len(m.SSTs))
+		for _, ref := range m.SSTs {
+			wanted[ref.ID] = struct{}{}
+		}
+		for id, path := range s.retainedDownloads {
+			if _, ok := wanted[id]; ok {
+				continue
+			}
+			delete(s.retainedDownloads, id)
+			if _, installed := s.installedPaths[id]; !installed {
+				if stale == nil {
+					stale = make(map[sst.ID]string)
+				}
+				stale[id] = path
+			}
+		}
+	}
+	for id, path := range downloaded {
+		if _, installed := s.installedPaths[id]; installed {
+			continue
+		}
+		if s.retainedDownloads == nil {
+			s.retainedDownloads = make(map[sst.ID]string, len(downloaded))
+		}
+		s.retainedDownloads[id] = path
+	}
+	s.mu.Unlock()
+	s.removeObsolete(ctx, stale)
 }
 
 // cleanupOrphanDownloads removes newly downloaded files that are not in the
@@ -265,16 +324,18 @@ func (s *sstStore) cleanupOrphanDownloads(ctx context.Context, downloaded map[ss
 // removes any local hard-links from this handover that are no longer in the
 // installed manifest set.
 func (s *sstStore) retireCovered(ctx context.Context, eng *engine.Engine, m ManifestView, local map[sst.ID]string, guard installGuard, gens []engine.Generation) error {
-	if len(gens) == 0 && len(local) == 0 {
-		return nil
-	}
 	s.mu.Lock()
 	if guard.checkEpoch && s.resetEpoch != guard.epoch {
 		s.mu.Unlock()
 		return errResetDuringCommit
 	}
+	if len(gens) == 0 && len(local) == 0 && len(s.retainedDownloads) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
 	err := s.retireCoveredLocked(ctx, eng, m, gens)
-	obsolete := diffRemovedPaths(s.installedPaths, local)
+	obsolete := diffRemovedPaths(s.installedPaths, local, s.retainedDownloads)
+	s.retainedDownloads = nil
 	s.mu.Unlock()
 	s.removeObsolete(ctx, obsolete)
 	return err
