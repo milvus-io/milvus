@@ -142,49 +142,31 @@ For each business VChannel `v`:
      ```
    - Assert `end <= T_v` (since `CreateSnapshot` is a hard L0 batch boundary, an L0 spanning `T_v` is a data-integrity error).
 
-### 3.3 General Pinned-DataView Anti-GC Layer (`DataCoord` / `DataViewManager`)
+### 3.3 DataView retention during DataCoord GC
 
-Instead of adding Snapshot-specific file-pin hooks into `Broadcaster`, pinned-DataView file/manifest protection lives entirely in the general `DataCoord` + `DataViewManager` layer and uniformly protects both `BARRIER` pins and serving `QueryView`s.
+Both BARRIER and serving QueryView readers hold DataView references. GC protects every retained version, including versions with no current reader and temporary tombstones whose catalog deletion may fail. A new reader of a converged revision does not invalidate unrelated deletion work.
 
-#### 3.3.1 Protection Snapshot API on `dataview.Manager` (`internal/dataview/`)
+#### 3.3.1 In-memory queries
 
-```go
-type RetainedDataViewProtection struct {
-    // Existing ReferencedSegments: all segments in any non-tombstone DataView version.
-    Segments map[int64]struct{}
-    // Segments pinned by at least one active DataViewRef (refs.count > 0) ->
-    // deduplicated pinned manifest versions (> 0).
-    PinnedManifestVersions map[int64][]int64
-    // Per-vchannel minimum F = min(W, A) across all non-tombstone versions
-    // (generalizing DataViewRetention across all PChannels).
-    MinRetainedTransformStarts map[string]uint64
-    // Collections skipped due to lock contention during snapshot; GC fails closed for these.
-    BusyCollections map[int64]struct{}
-}
+Each immutable version indexes the Transform start by VChannel and the manifest revision by segment ID. Revision zero records membership before migration to StorageV3. Recovery rebuilds these indexes when it restores frontiers. The collection tracks its oldest DataVersion through publication, replacement and version GC.
 
-func (m *dataViewManager) SnapshotGCProtection() RetainedDataViewProtection
-```
+| Manager method | Scope and cost |
+| --- | --- |
+| `MinTransformStart` | O(1) lookup on the oldest retained version. The shard frontier `F = min(W, A)` is monotonic. |
+| `MinManifestVersion` | O(1) for one retained version. With multiple versions, one map lookup per version finds the minimum for the requested segment. |
+| `ReferencedSegmentsNonBlocking` | One sweep over retained membership for compaction lineage and files with unknown owners. Returns busy collection IDs separately. |
+| `HasLaggingManifest` | Scans retained membership in one collection, or all collections for a negative ID. It checks each distinct segment against current metadata once and stops on a missing or mismatched revision. |
 
-#### 3.3.2 Integration Across DataCoord GC Sweeps (`internal/datacoord/gc/`)
+These queries use `TryLock` and defer affected deletions on contention. They perform no object-store I/O. The manifest scan copies immutable map references and releases DataView locks before looking up SegmentMeta.
 
-Snapshot `dvProt := gc.Meta.DataViewManager.SnapshotGCProtection()` per sweep (failing closed for `BusyCollections`):
+#### 3.3.2 Deletion rules
 
-1. **`RecycleDroppedSegments` (L1/L2 & L0)**:
-   - L1/L2: Keep existing `ReferencedSegments` + `dataViewCompactionProtection` + `RetainsGrowingSource`.
-   - L0: For a Dropped L0 (`Compacted == true`), retain it while its `end := SegmentEffectiveDmlTs(seg)` is `0` or `end > dvProt.MinRetainedTransformStarts[vchannel]` (or `vchannel` is missing / collection is busy for a live collection). Once the oldest retained DataView's `F = min(W, A)` passes `end`, the L0 is eligible for normal GC.
-2. **Pin-Safe Two-Phase `recycleManifestSegmentIndexes` (Avoids GC Starvation on Loaded Collections)**:
-   - Today `garbage_collector.go:2150-2175` deletes physical index files **before** retracting the build from the manifest. If a pinned `M_pin` still references `buildID`, deleting files first corrupts `M_pin`.
-   - **Rule**: Because loaded collections always hold a `QueryView` `DataViewRef` on `latest`, we must NOT blindly block all index GC whenever `refs.count > 0`. Instead:
-     - **Phase 1 (Logical Retract)**: Retracting a deleted/superseded `buildID` from the **current** manifest (`M_curr -> M_curr+1`) is always safe because historical `M_pin` manifests are immutable. Advancing `M_curr` allows `DataView` and `QueryView` to converge past `M_pin` and release the old ref.
-     - **Phase 2 (Physical Delete)**: Retain the deleted `SegmentIndex` tombstone row and defer `RemoveObjectFiles` for `buildID` while any `M_pin` in `dvProt.PinnedManifestVersions[segID]` (or `SnapshotMeta.IsBuildIDGCBlocked`) still references `buildID`. Once all refs move past `M_pin`, the next GC sweep deletes the files and removes the `SegmentIndex` row.
-3. **`recycleRecordOnlySegmentIndex` / `RecycleUnusedIndexFilesV0` / `recycleUnusedIndexFilesV1` / V3 `_index` Orphan Scan**:
-   - Check `dvProt.PinnedManifestVersions[segID]` alongside `SnapshotMeta.IsBuildIDGCBlocked`. If `buildID` is referenced by any pinned `M_pin` (or `segID` belongs to a busy collection), skip deletion.
-4. **Historical Text / JSON Stats & Index GC (`RecycleUnusedTextIndexFiles`, `RecycleUnusedJSONStatsFiles`, `RecycleUnusedJSONIndexFiles`)**:
-   - Skip deleting older versions `i < currentVersion` if `segID` has a pinned `M_pin < seg.CurrentManifestVersion()` (or belongs to a busy collection). Once all pinned views converge to `currentManifestVersion`, old versions are reclaimed normally.
-5. **V3 Manifest & TEXT LOB GC (`internal/datacoord/gc/lob.go`)**:
-   - Include every `M_pin` in `dvProt.PinnedManifestVersions[segID]` (as well as published snapshot manifest revisions) when collecting live manifest LOB references, and fail closed if a pinned manifest revision is unreadable.
-6. **Queued Delete Worker Recheck**:
-   - Workers executing queued object removals recheck `SnapshotMeta` and `DataViewManager` protection before physical `Remove`, closing the scan-to-delete TOCTOU window (consistent with `path_contract.md`).
+1. **Dropped segments and binlogs.** Protect retained segment IDs, compaction descendants needed for lineage, and pre-seal growing sources. Keep compacted L0 segments whose effective DML end is unknown or exceeds the oldest retained F. A missing frontier on a live collection defers GC. A busy collection also blocks deletion of objects whose owner is unknown.
+2. **Index retraction.** Publish the new manifest and deleted SegmentIndex record atomically under the segment manifest lock. The record retains the file inventory for retry. Notify QueryView after unlocking. Physical deletion checks the latest SegmentMeta and the minimum retained revision for this segment. If a view still needs the previous revision, leave the files and record for a later sweep. Other segments in the same collection can proceed independently.
+3. **Index and stats files.** Apply the same revision check to record-only cleanup, known V0/V1/segment-rooted index files and historical TEXT/JSON stats. A retained segment with missing, unhealthy or malformed metadata blocks deletion. In particular, a Dropped segment cannot publish an index retraction, so matching versions alone cannot authorize deletion.
+4. **V0 orphans.** Resolve Copy ownership, installed builds and published summary versions first. Only when reclamation work remains, defer deletion if any collection has a lagging manifest. Repeat the check under the global snapshot guard.
+5. **TEXT LOBs.** Read current manifests of live and protected dropped segments plus published snapshot manifests. Abort on required read failures. At deletion, check snapshot generation and manifest convergence for the collection parsed from the LOB path. An unparseable path uses the global guard. Lag in one collection does not block known owners in other collections.
+6. **Queued removals.** Workers recheck the relevant DataView and independent SnapshotMeta protection under the snapshot GC guard immediately before removing objects.
 
 ### 3.4 `DropSnapshot` & `DropSnapshotsByCollection` with `SnapshotStateDeleting`
 
@@ -359,11 +341,13 @@ Preserve `snapshot_refactor`'s clean forward-retry model (`CopySegmentJob.IdMapp
 
 ### 6.1 Key Failure & Recovery Guarantees
 
+For collection-creating restores, DataCoord recognizes native `ErrLoonPermanent` during registration and request assembly. DataNode translates that sentinel to `ErrDataIntegrity` before serializing `failure_status`. A concurrent `ErrLoonTransient` marker suppresses this translation. Transient and unclassified storage errors remain eligible for forward retry.
+
 | Failure / Race Scenario | Guarantee |
 | --- | --- |
 | MixCoord crashes mid-`CreateSnapshot` BARRIER (partial shard ACKs) | `AttachDataViews` restores exact `AckDataVersion` refs before GC starts (using unmodified `DataViewSource`); remaining shards ACK and `AckAll` completes. |
 | MixCoord crashes after `SaveSnapshot` commits, before `TOMBSTONE` | `AckAll` replays, matches `(collectionID, name, snapshotID, replicable)` idempotently, persists `TOMBSTONE`, releases `DataViewRef`s. |
-| L0 compaction or index retraction runs between BARRIER ACK and `CreateSnapshot` `AckAll` | General `DataViewManager.SnapshotGCProtection()` protects `M_pin` manifest/index/stats/LOBs and `Compacted` L0 above `F = min(W, A)` without starving GC on loaded collections. |
+| L0 compaction or index retraction runs between BARRIER ACK and `CreateSnapshot` `AckAll` | Live DataView retention checks protect `M_pin` manifest/index/stats/LOBs and `Compacted` L0 above `F = min(W, A)` without starving GC on loaded collections. |
 | Replicated `DropSnapshot` arrives on secondary with active restore/export pin | Marks `SnapshotStateDeleting`, removes name index immediately (unblocking `DropSnapshot` & future same-name `CreateSnapshot`), preserves ID lookup + pins + GC protection across restart until pins drain, then `recycleSnapshots` reaps. |
 | Concurrent `RestoreSnapshot` and `DropCollection(source)` | Ordered by `SharedCollectionName(source)` vs `ExclusiveCollectionName(source)` in one broadcast lock on primary and CChannel order on secondary. |
 | Primary tries `RestoreSnapshot` of legacy `_ur` / local-only snapshot on a replicating cluster | Rejected before broadcast via `SnapshotInfo.replicable` check; cross-topology baseline alignment is handled by `backup/restore`. |
@@ -373,7 +357,7 @@ Preserve `snapshot_refactor`'s clean forward-retry model (`CopySegmentJob.IdMapp
 ### 6.2 Rolling Upgrade Order
 
 1. Deploy **Phase 0** (`56722-barrier_force_promote`) first.
-2. Upgrade secondary cluster before primary cluster; within each cluster, upgrade MixCoord before StreamingNode / DataNode / Proxy.
+2. Upgrade secondary cluster before primary cluster; within each cluster, upgrade DataNode before MixCoord (and StreamingNode / Proxy before serving new snapshot CDC traffic), ensuring workers support TaskVersion fencing and synchronous DropCopySegment teardown before MixCoord dispatches versioned CopySegment tasks.
 3. Legacy `_ur` snapshot messages remain skipped by CDC and readable via legacy `SYNC_UP` / `snapshot_id == 0` fallbacks; legacy `RestoreSnapshot` messages with empty `body.Collection` retain their existing handler.
 
 ---
@@ -383,7 +367,7 @@ Preserve `snapshot_refactor`'s clean forward-retry model (`CopySegmentJob.IdMapp
 ### Stage 1
 - **Unit & Concurrency**:
   - `GenSnapshotFromDataViews` using `F = min(W, A)` (`W < A`, `W > A`, empty shard, `(Dropped && Compacted)` L0 in `(F, T_v]`, `LastTruncateTimeTicks` & `PartitionIds` exclusions, late `CommitImport` base capture, StorageV3 manifest rewind at `M_pin`).
-  - General `DataViewManager.SnapshotGCProtection()` across `RecycleDroppedSegments` (L0 & L1/L2), two-phase pin-safe `recycleManifestSegmentIndexes`, V0/V1/V3 `_index` orphan GC, historical text/JSON stats GC, LOB GC, and **anti-starvation test** confirming loaded collections converged to `latest` still reclaim dropped indexes and old stats.
+  - Non-blocking DataView retention checks across `RecycleDroppedSegments` (L0 & L1/L2), two-phase pin-safe `recycleManifestSegmentIndexes`, V0/V1/V3 `_index` orphan GC, historical text/JSON stats GC, LOB GC, and **anti-starvation test** confirming loaded collections converged to `latest` still reclaim dropped indexes and old stats.
   - `SnapshotStateDeleting` with active pins: immediate name release, new pin rejection, same-name `CreateSnapshot` allowed, `ReadSnapshotDataByID` works, restart reload preserves protection, GC reaps after last unpin/expiry.
   - Assert `broadcaster.DataViewSource` remains completely unmodified from `master` (`#56896`).
 - **CDC Integration**:

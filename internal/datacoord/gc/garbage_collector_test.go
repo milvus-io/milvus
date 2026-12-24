@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/dataview"
 	kvmocks "github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -1379,7 +1380,7 @@ func TestGarbageCollector_recycleUnusedIndexFilesV1(t *testing.T) {
 func testRecycleUnusedIndexFiles(t *testing.T, version indexpb.IndexStorePathVersion) {
 	recycle := func(gc *GarbageCollector) {
 		if metautil.IsSegmentRooted(version) {
-			gc.recycleUnusedBinLogWithChecker(context.TODO(), "root/insert_log", metrics.InsertFileLabel,
+			gc.recycleUnusedBinLogWithChecker(context.TODO(), gc.referencedSegments(), "root/insert_log", metrics.InsertFileLabel,
 				storage.ParseSegmentIDByBinlog, func(_ *storage.ChunkObjectInfo, segment *meta.SegmentInfo) bool { return segment != nil })
 		} else {
 			gc.recycleUnusedIndexFilesV1(context.TODO())
@@ -2927,7 +2928,7 @@ func TestGarbageCollector_recycleDroppedSegments_NoIndexCollection(t *testing.T)
 
 			recycled := make([]int64, 0, 1)
 			mockRecycle := mockey.Mock((*GarbageCollector).recycleDroppedSegment).
-				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64, _ *fileGCProtection) {
+				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) {
 					recycled = append(recycled, segmentID)
 				}).Build()
 			defer mockRecycle.UnPatch()
@@ -2991,7 +2992,7 @@ func TestGarbageCollector_recycleDroppedSegments_LoadedSegments(t *testing.T) {
 
 			var recycled []int64
 			mockRecycle := mockey.Mock((*GarbageCollector).recycleDroppedSegment).
-				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64, _ *fileGCProtection) {
+				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) {
 					recycled = append(recycled, segmentID)
 				}).Build()
 			defer mockRecycle.UnPatch()
@@ -5297,7 +5298,7 @@ func TestRestoreCollectionGCBeforeSegmentRegistration(t *testing.T) {
 	ctx := t.Context()
 	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(catalog)
-	m := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, ChannelSync: meta.NewChannelSync()}
+	m := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, ChannelSync: meta.NewChannelSync(), DataViewManager: dataview.NewManager(catalog, nil)}
 	gc := NewGarbageCollector(m, nil, GcOption{})
 	t.Cleanup(gc.Close)
 	const channel = "cluster-id-rootcoord-dm_0_123v0"
@@ -5310,7 +5311,7 @@ func TestRestoreCollectionGCBeforeSegmentRegistration(t *testing.T) {
 		require.True(t, store.GcConfirm(ctx, 123, -1), "no segment is registered")
 		gc.RecycleChannelCPMeta(ctx, nil)
 		keep := state != etcdpb.CollectionState_CollectionDropping
-		require.Equal(t, keep, gc.fileProtection().retainsL0(l0))
+		require.Equal(t, keep, gc.dataViewRetainsL0(l0))
 		_, ok := store.GetChannelCheckpoints()[channel]
 		require.Equal(t, keep, ok, state.String())
 		persisted, err := metastore.ListChannelCheckpoints(ctx, catalog)

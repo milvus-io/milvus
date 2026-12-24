@@ -62,7 +62,7 @@ func TestDualFrontiersOutOfOrderFlushCompactionAndRecovery(t *testing.T) {
 	for _, view := range []*viewpb.DataViewOfCollection{origin, first, second, compacted} {
 		persisted := proto.Clone(view).(*viewpb.DataViewOfCollection)
 		entry := newVersionEntry(persisted)
-		recovered.versions[protoVersionToStruct(persisted.DataVersion)] = entry
+		recovered.putVersionLocked(entry)
 		recovered.latest = entry
 	}
 	require.NoError(t, m.restoreTransformFrontiers(t.Context(), recovered))
@@ -79,7 +79,7 @@ func TestDualFrontierRecoveryRejectsInconsistentCoverage(t *testing.T) {
 	view.Shards[0].CompactedTransformStartAfterTimetick = 80
 	state := newCollectionState(1)
 	entry := newVersionEntry(view)
-	state.versions[protoVersionToStruct(view.DataVersion)] = entry
+	state.putVersionLocked(entry)
 	state.latest = entry
 	require.ErrorIs(t, m.restoreTransformFrontiers(t.Context(), state), merr.ErrDataIntegrity)
 }
@@ -134,7 +134,7 @@ func TestDualFrontierRecoveryRejectsVersionRegression(t *testing.T) {
 			view := transformTestView(int64(i+1), values.a)
 			view.Shards[0].GrowingTransformStartAfterTimetick = values.w
 			view.Shards[0].CompactedTransformStartAfterTimetick = values.a
-			state.versions[protoVersionToStruct(view.DataVersion)] = newVersionEntry(view)
+			state.putVersionLocked(newVersionEntry(view))
 		}
 		require.ErrorIs(t, m.restoreTransformFrontiers(t.Context(), state), merr.ErrDataIntegrity)
 	}

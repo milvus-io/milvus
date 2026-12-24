@@ -239,7 +239,7 @@ func TestSnapshotDeletingGenerationSurvivesNameReuseAndReload(t *testing.T) {
 	}
 }
 
-func TestLOBGCIncludesPinnedAndPublishedRevisions(t *testing.T) {
+func TestLOBGCReadsCurrentAndPublishedRevisions(t *testing.T) {
 	gc, seg := gcViewFixture(t)
 	sm, _ := openGCGenerations(t, gc)
 	ctx := t.Context()
@@ -250,31 +250,37 @@ func TestLOBGCIncludesPinnedAndPublishedRevisions(t *testing.T) {
 	data := gcSnapshotGeneration(gc.Option.Cli.RootPath(), 10, 3, 2)
 	require.NoError(t, sm.SaveSnapshot(ctx, data))
 	lob := newLOBGCContext(gc)
-	old, published, current := packed.MarshalManifestPath(base, 1), packed.MarshalManifestPath(base, 2), seg.GetManifestPath()
-	for manifest, file := range map[string]string{old: "pinned", published: "snapshot", current: "current"} {
+	published, current := packed.MarshalManifestPath(base, 2), seg.GetManifestPath()
+	for manifest, file := range map[string]string{published: "snapshot", current: "current"} {
 		lob.cache.cache[manifest] = &lobManifestCacheEntry{cachedAt: time.Now(), lobFiles: []packed.LobFileInfo{{Path: "lobs/100/_data/" + file + ".vx"}}}
 	}
 	files, err := lob.collectUsedLOBFiles(ctx)
 	require.NoError(t, err)
-	require.Len(t, files, 3)
-	for _, file := range []string{"pinned", "snapshot", "current"} {
+	require.Len(t, files, 2)
+	for _, file := range []string{"snapshot", "current"} {
 		require.Contains(t, files, "lobs/100/_data/"+file+".vx")
 	}
 	orphan := &storage.ChunkObjectInfo{FilePath: path.Join(gc.Option.Cli.RootPath(), "lobs/100/_data/orphan.vx")}
 	require.NoError(t, gc.Option.Cli.Write(ctx, orphan.FilePath, []byte("orphan")))
 	sm.RebuildAllSegmentProtection()
-	lob.removeOrphanLOBFiles(ctx, []*storage.ChunkObjectInfo{orphan})
+	// A stale snapshot generation independently blocks a converged collection.
+	other := &storage.ChunkObjectInfo{FilePath: path.Join(gc.Option.Cli.RootPath(), "insert_log/2/2/lobs/100/_data/other.vx")}
+	require.NoError(t, gc.Option.Cli.Write(ctx, other.FilePath, []byte("orphan")))
+	lob.removeOrphanLOBFiles(ctx, []*storage.ChunkObjectInfo{orphan, other})
+	assertGCFiles(t, gc, true, other.FilePath)
 	assertGCFiles(t, gc, true, orphan.FilePath)
 	_, err = lob.collectUsedLOBFiles(ctx)
 	require.NoError(t, err)
 	newReader := pinGCView(t, gc.Meta, 3, 3)
 	lob.removeOrphanLOBFiles(ctx, []*storage.ChunkObjectInfo{orphan})
 	assertGCFiles(t, gc, true, orphan.FilePath)
-	newReader.Deref()
+	defer newReader.Deref()
+	loaded.Deref()
+	require.NoError(t, gc.Meta.DataViewManager.GarbageCollect(ctx, 1, 1))
 	lob.removeOrphanLOBFiles(ctx, []*storage.ChunkObjectInfo{orphan})
 	assertGCFiles(t, gc, false, orphan.FilePath)
 	defer mockey.Mock(packed.GetManifestLobFilesAsync).Return(nil, merr.ErrServiceUnavailable).Build().UnPatch()
-	for _, unreadable := range []string{old, published} {
+	for _, unreadable := range []string{current, published} {
 		entry := lob.cache.cache[unreadable]
 		lob.cache.Invalidate(unreadable)
 		files, err = lob.collectUsedLOBFiles(ctx)

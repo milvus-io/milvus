@@ -55,7 +55,7 @@ func TestManifestIndexBackfillGCRechecksLegacyObservation(t *testing.T) {
 	// Backfill passed its live-definition check before DDL retired the index.
 	require.NoError(t, index.NewMigrationBackfillInspector(ctx, m).BackfillIndexesForTest(ctx, meta.RestartSegID, meta.RestartBuildID))
 	require.NoError(t, m.IndexCatalog.(*index.IndexMeta).MarkIndexAsDeleted(ctx, meta.RestartCollID, []int64{meta.RestartIndexID}))
-	gc.recycleRecordOnlySegmentIndex(ctx, observed, item, gc.fileProtection())
+	gc.recycleRecordOnlySegmentIndex(ctx, observed, item)
 	summary, exists := m.IndexCatalog.(*index.IndexMeta).GetSegmentIndexSummary(meta.RestartSegID, meta.RestartBuildID)
 	require.True(t, exists, "stale GC must preserve the driver of manifest retraction")
 	require.True(t, summary.HasArtifact)

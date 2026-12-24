@@ -1055,3 +1055,26 @@ func TestImportTaskGetResource(t *testing.T) {
 		assert.Equal(t, priced, NewL0PreImportTask(preimportReq, manager, nil, priced).Clone().GetResource())
 	}
 }
+
+func TestUpdateCopyFailureManifestStatus(t *testing.T) {
+	for _, tc := range []struct {
+		err       error
+		permanent bool
+	}{
+		{objectstorage.ErrLoonPermanent, true},
+		{merr.WrapErrStorage(objectstorage.ErrLoonPermanent, "read manifest"), true},
+		{objectstorage.ErrLoonTransient, false},
+		{merr.WrapErrStorage(objectstorage.ErrLoonTransient, "read manifest"), false},
+		{merr.WrapErrStorage(errors.New("unknown"), "read manifest"), false},
+		{errors.Join(objectstorage.ErrLoonPermanent, objectstorage.ErrLoonTransient), false},
+	} {
+		task := &CopySegmentTask{}
+		UpdateCopyFailure(tc.err)(task)
+		got := merr.Error(task.GetFailureStatus())
+		assert.Error(t, got)
+		assert.Equal(t, tc.permanent, errors.Is(got, merr.ErrDataIntegrity), tc.err.Error())
+		if !tc.permanent {
+			assert.Equal(t, merr.Status(tc.err).GetCode(), task.GetFailureStatus().GetCode())
+		}
+	}
+}
