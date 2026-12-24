@@ -2,7 +2,8 @@ package balancer
 
 import (
 	"maps"
-	"math"
+
+	"github.com/cespare/xxhash/v2"
 
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -65,21 +66,26 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 			ctx.assign([]*SegmentDataView{segment}, node)
 		}
 	}
-	for _, segment := range entries {
-		if _, placed := ctx.assignments[segment.SegmentID]; placed {
-			continue
-		}
+	if len(ctx.assignments) < len(entries) {
 		if optional {
 			return nil
 		}
-		best, bestGain := ctx.nodes[0], -math.MaxFloat64
-		for _, node := range ctx.nodes {
-			gain, _ := ctx.evaluate([]*SegmentDataView{segment}, node)
-			if gain > bestGain+scoreEpsilon {
-				best, bestGain = node, gain
+		gains := make([]float64, len(ctx.nodes))
+		vchannelHash := xxhash.Sum64String(shardID.VChannel)
+		for _, segment := range entries {
+			if _, placed := ctx.assignments[segment.SegmentID]; placed {
+				continue
 			}
+			best := 0
+			for i, node := range ctx.nodes {
+				gains[i], _ = ctx.evaluate([]*SegmentDataView{segment}, node)
+				if gains[i] > gains[best] {
+					best = i
+				}
+			}
+			node := ctx.mustDestination(gains, best, desired.CollectionID, shardID.ReplicaID, vchannelHash)
+			ctx.assign([]*SegmentDataView{segment}, node)
 		}
-		ctx.assign([]*SegmentDataView{segment}, best)
 	}
 	if optional {
 		before := ctx.score()
@@ -102,6 +108,36 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 		}
 	}
 	return &allocationResult{collectionID: desired.CollectionID, shard: shard, entries: entries, assignments: ctx.assignments, rowsByNode: ctx.rows}
+}
+
+// Keep the band anchored at the true maximum even if a lower gain wins a tie.
+func (ctx *allocationContext) mustDestination(gains []float64, maxIndex int, collectionID, replicaID int64, vchannelHash uint64) int64 {
+	best := ctx.nodes[maxIndex]
+	for i, node := range ctx.nodes {
+		if i == maxIndex || gains[maxIndex]-gains[i] > scoreEpsilon {
+			continue
+		}
+		if ctx.config.ResourceGroupWeight > 0 {
+			load, bestLoad := ctx.base[node]+ctx.rows[node], ctx.base[best]+ctx.rows[best]
+			if load != bestLoad {
+				if load < bestLoad {
+					best = node
+				}
+				continue
+			}
+		}
+		tie := allocTie(collectionID, replicaID, vchannelHash, node)
+		bestTie := allocTie(collectionID, replicaID, vchannelHash, best)
+		if tie < bestTie || (tie == bestTie && node < best) {
+			best = node
+		}
+	}
+	return best
+}
+
+// Mix the VChannel into the node key before applying layoutTie's SplitMix64 mixer.
+func allocTie(collectionID, replicaID int64, vchannelHash uint64, node int64) uint64 {
+	return layoutTie(collectionID, replicaID, node^int64(vchannelHash))
 }
 
 // materialize is called only for submitted candidates. The sorted slice

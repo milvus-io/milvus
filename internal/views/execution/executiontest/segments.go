@@ -174,12 +174,12 @@ func NewSegments(t *testing.T, numSegments int, msgLength int, opts Options) *Se
 		// operations see it as "loaded". LoadFieldData itself does not drive
 		// this transition; production code goes through Loader.loadSegment,
 		// which wraps the loads in StartLoadData() / guard.Done().
-		guard, err := seg.(*segments.LocalSegment).StartLoadData()
+		guard, err := seg.StartLoadData()
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, binlog := range binlogs {
-			if err := seg.(*segments.LocalSegment).LoadFieldData(ctx, binlog.FieldID, int64(msgLength), binlog); err != nil {
+			if err := seg.LoadFieldData(ctx, binlog.FieldID, int64(msgLength), binlog); err != nil {
 				t.Fatal(err)
 			}
 		}

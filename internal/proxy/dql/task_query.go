@@ -476,9 +476,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		collectionID      int64
 		extractTimeFields []string
 	)
-	reduceStopForBestStr, err := funcutil.GetAttrByKeyFromRepeatedKV(ReduceStopForBestKey, queryParamsPair)
-	// if reduce_stop_for_best is provided
-	if err == nil {
+	if reduceStopForBestStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(ReduceStopForBestKey, queryParamsPair); ok {
 		reduceStopForBest, err = strconv.ParseBool(reduceStopForBestStr)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("true or false", reduceStopForBestStr,
@@ -486,9 +484,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	isIteratorStr, err := funcutil.GetAttrByKeyFromRepeatedKV(IteratorField, queryParamsPair)
-	// if reduce_stop_for_best is provided
-	if err == nil {
+	if isIteratorStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, queryParamsPair); ok {
 		isIterator, err = strconv.ParseBool(isIteratorStr)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("true or false", isIteratorStr,
@@ -496,8 +492,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	collectionIdStr, err := funcutil.GetAttrByKeyFromRepeatedKV(CollectionID, queryParamsPair)
-	if err == nil {
+	if collectionIdStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, queryParamsPair); ok {
 		collectionID, err = strconv.ParseInt(collectionIdStr, 0, 64)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("int value for collection_id", CollectionID,
@@ -516,9 +511,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 
 	limit = typeutil.Unlimited
 	isLimitProvided := false
-	limitStr, err := funcutil.GetAttrByKeyFromRepeatedKV(LimitKey, queryParamsPair)
-	// if limit is provided
-	if err == nil {
+	if limitStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(LimitKey, queryParamsPair); ok {
 		isLimitProvided = true
 		limit, err = strconv.ParseInt(limitStr, 0, 64)
 		if err != nil {
@@ -526,9 +519,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 	if isLimitProvided {
-		offsetStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OffsetKey, queryParamsPair)
-		// if offset is provided
-		if err == nil {
+		if offsetStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OffsetKey, queryParamsPair); ok {
 			offset, err = strconv.ParseInt(offsetStr, 0, 64)
 			if err != nil {
 				return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", OffsetKey, offsetStr)
@@ -540,17 +531,15 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	extractTimeFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(TimefieldsKey, queryParamsPair)
-	if err == nil {
+	if extractTimeFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(TimefieldsKey, queryParamsPair); ok {
 		extractTimeFields = strings.FieldsFunc(extractTimeFieldsStr, func(r rune) bool {
 			return r == ',' || r == ' '
 		})
 	}
 
 	// parse group by fields
-	groupByFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, queryParamsPair)
 	var groupByFields []string
-	if err == nil {
+	if groupByFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, queryParamsPair); ok {
 		splitFields := strings.Split(groupByFieldsStr, ",")
 		for _, field := range splitFields {
 			trimmed := strings.TrimSpace(field)
@@ -561,9 +550,8 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 	}
 
 	// parse order by fields (e.g., "price:desc,rating:asc"). Only colon-separated format is supported.
-	orderByFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OrderByFieldsKey, queryParamsPair)
 	var orderByFields []string
-	if err == nil {
+	if orderByFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OrderByFieldsKey, queryParamsPair); ok {
 		splitFields := strings.Split(orderByFieldsStr, ",")
 		for _, field := range splitFields {
 			trimmed := strings.TrimSpace(field)

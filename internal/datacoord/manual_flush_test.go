@@ -208,22 +208,26 @@ func TestManualFlushFailover(t *testing.T) {
 	coll := &meta.CollectionInfo{ID: 100, VChannelNames: []string{"v1"}}
 	shutdown := status.NewOnShutdownError("broadcaster is closing")
 	rejected := errors.Mark(shutdown, broadcaster.ErrBroadcastTaskNotCreated)
+	wrappedRejected := merr.WrapErrServiceUnavailableErr(rejected, "broadcast unavailable")
 	for _, tc := range []struct {
 		name      string
 		msgID     int64
 		err       error
 		cancel    bool
 		wantRetry bool
+		wantSame  bool
 	}{
-		{"rejected before registration", 42, rejected, false, true},
-		{"shutdown after registration", 42, shutdown, false, true},
-		{"no ID before registration", 0, rejected, false, true},
-		{"no ID after registration", 0, shutdown, false, false},
-		{"unclassified cancellation with live RPC", 42, context.Canceled, false, false},
-		{"caller canceled", 42, context.Canceled, true, false},
-		{"deadline exceeded", 42, context.DeadlineExceeded, false, false},
-		{"unrelated unavailable", 42, merr.ErrServiceUnavailable, false, true},
-		{"other failure", 42, merr.ErrCollectionNotFound, false, false},
+		{"rejected before registration", 42, rejected, false, true, false},
+		{"already wrapped before registration", 42, wrappedRejected, false, true, true},
+		{"already wrapped without ID", 0, wrappedRejected, false, true, true},
+		{"shutdown after registration", 42, shutdown, false, true, false},
+		{"no ID before registration", 0, rejected, false, true, false},
+		{"no ID after registration", 0, shutdown, false, false, false},
+		{"unclassified cancellation with live RPC", 42, context.Canceled, false, false, false},
+		{"caller canceled", 42, context.Canceled, true, false, false},
+		{"deadline exceeded", 42, context.DeadlineExceeded, false, false, false},
+		{"unrelated unavailable", 42, merr.ErrServiceUnavailable, false, true, true},
+		{"other failure", 42, merr.ErrCollectionNotFound, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -235,6 +239,9 @@ func TestManualFlushFailover(t *testing.T) {
 			bc.BroadcastErr = tc.err
 			err := server.broadcastManualFlush(ctx, bc, coll, tc.msgID)
 			require.Equal(t, tc.wantRetry, merr.IsRetryableErr(err))
+			if tc.wantSame {
+				require.Equal(t, tc.err, err)
+			}
 			if tc.wantRetry {
 				require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 			} else {

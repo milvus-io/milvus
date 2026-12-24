@@ -165,8 +165,10 @@ type cSegmentImpl struct {
 	ptr C.CSegmentInterface
 }
 
-// PinSealedReadState retains the current immutable columns and indexes. The
-// caller must keep the source alive until the returned segment is released.
+// PinSealedReadState retains the source's current columns and indexes.
+// If source is a previous read state, it only needs to stay alive through
+// this call. Keep the original base segment alive until the returned segment
+// is released because the shared delete record calls back into the base.
 func PinSealedReadState(source CSegment) (CSegment, error) {
 	var ptr C.CSegmentInterface
 	status := C.PinSealedSegmentReadState(C.CSegmentInterface(source.RawPointer()), &ptr)

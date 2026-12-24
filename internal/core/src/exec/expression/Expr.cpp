@@ -668,6 +668,7 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
         return;
     }
     auto* qc = context->get_query_context();
+    const auto snapshot = qc->get_read_snapshot();
     auto* segment = qc->get_segment();
     if (!segment) {
         return;
@@ -736,7 +737,8 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 GISGroupState::Pred p;
                 p.op = le->op_;
                 p.query_wkt = le->geometry_wkt_;
-                p.has_index = segment->HasIndex(FieldId(field));
+                p.has_index = (snapshot ? snapshot->HasIndex(FieldId(field))
+                                        : segment->HasIndex(FieldId(field)));
                 state->preds.push_back(std::move(p));
             }
             auto coarse = std::make_shared<PhyGISCoarseConjunctExpr>(
@@ -747,7 +749,7 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 active,
                 bs,
                 cl,
-                qc->get_read_snapshot().get());
+                snapshot.get());
             // The coarse pass is where the R-Tree serves the group. The refine
             // pass always re-checks its candidates on raw data by design, so
             // it records nothing.
@@ -765,7 +767,7 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 active,
                 bs,
                 cl,
-                qc->get_read_snapshot().get()));
+                snapshot.get()));
         };
 
     const auto& inputs = expr->GetInputsRef();
@@ -823,7 +825,9 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     // leave the original leaf untouched.
     if (kept.empty() && new_nodes.empty() && direct.size() == 1) {
         auto it = direct.begin();
-        if (it->second.size() == 1 && !segment->HasIndex(FieldId(it->first))) {
+        if (it->second.size() == 1 &&
+            !(snapshot ? snapshot->HasIndex(FieldId(it->first))
+                       : segment->HasIndex(FieldId(it->first)))) {
             return;
         }
     }
@@ -854,6 +858,7 @@ void
 ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                     ExecContext* context,
                     bool& has_heavy_operation) {
+    const auto snapshot = context->get_query_context()->get_read_snapshot();
     auto* segment = context->get_query_context()->get_segment();
     if (!segment || !expr) {
         return;
@@ -932,7 +937,9 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 numeric_expr.push_back(i);
                 continue;
             }
-            if (segment->HasIndex(column.field_id_) && !IsLikeExpr(input)) {
+            if ((snapshot ? snapshot->HasIndex(column.field_id_)
+                          : segment->HasIndex(column.field_id_)) &&
+                !IsLikeExpr(input)) {
                 indexed_expr.push_back(i);
                 continue;
             }
