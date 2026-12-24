@@ -196,8 +196,14 @@ func (m *segmentBuildInfo) GetTaskStats() []*metricsinfo.IndexTaskStats {
 	return m.taskStats.Values()
 }
 
-// NewMeta creates meta from provided `kv.TxnKV`
+// NewIndexMeta recovers index metadata for the lifetime of ctx.
 func NewIndexMeta(ctx context.Context, catalog metastore.GenericCatalog, collectionIDs []int64) (*IndexMeta, error) {
+	return NewIndexMetaWithRecoveryContext(ctx, ctx, catalog, collectionIDs)
+}
+
+// NewIndexMetaWithRecoveryContext bounds startup I/O with recoveryCtx.
+// The returned metadata uses ctx for runtime catalog operations.
+func NewIndexMetaWithRecoveryContext(ctx, recoveryCtx context.Context, catalog metastore.GenericCatalog, collectionIDs []int64) (*IndexMeta, error) {
 	mt := &IndexMeta{
 		ctx:                         ctx,
 		Catalog:                     catalog,
@@ -207,7 +213,7 @@ func NewIndexMeta(ctx context.Context, catalog metastore.GenericCatalog, collect
 		SegmentIndexes:              typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
 		manifestIndexBackfillNotify: make(chan struct{}, 1),
 	}
-	err := mt.reloadFromKV(collectionIDs)
+	err := mt.reloadFromKV(recoveryCtx, collectionIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +221,7 @@ func NewIndexMeta(ctx context.Context, catalog metastore.GenericCatalog, collect
 }
 
 // reloadFromKV loads meta from KV storage
-func (m *IndexMeta) reloadFromKV(collectionIDs []int64) error {
+func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []int64) error {
 	record := timerecord.NewTimeRecorder("indexMeta-reloadFromKV")
 
 	// Parallel load and process: ListIndexes and ListSegmentIndexes have no dependency,
@@ -223,11 +229,11 @@ func (m *IndexMeta) reloadFromKV(collectionIDs []int64) error {
 	// collectionSegIdxes is hoisted to function scope for the metrics goroutine
 	// launched after g.Wait.
 	collectionSegIdxes := make([][]*model.SegmentIndex, len(collectionIDs))
-	g, _ := errgroup.WithContext(m.ctx)
+	g, ctx := errgroup.WithContext(recoveryCtx)
 	g.Go(func() error {
-		fieldIndexes, err := metastore.ListValues[*model.Index](m.ctx, m.Catalog, metastore.IndexType, nil)
+		fieldIndexes, err := metastore.ListValues[*model.Index](ctx, m.Catalog, metastore.IndexType, nil)
 		if err != nil {
-			mlog.Error(context.TODO(), "indexMeta reloadFromKV load field indexes fail", mlog.Err(err))
+			mlog.Error(ctx, "indexMeta reloadFromKV load field indexes fail", mlog.Err(err))
 			return err
 		}
 		for _, fieldIndex := range fieldIndexes {
@@ -240,9 +246,14 @@ func (m *IndexMeta) reloadFromKV(collectionIDs []int64) error {
 		defer pool.Release()
 		futures := make([]*conc.Future[any], 0, len(collectionIDs))
 		for i, collID := range collectionIDs {
-			i, collID := i, collID
+			if ctx.Err() != nil {
+				break
+			}
 			futures = append(futures, pool.Submit(func() (any, error) {
-				segIdxes, err := metastore.ListSegmentIndexes(m.ctx, m.Catalog, collID)
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				segIdxes, err := metastore.ListSegmentIndexes(ctx, m.Catalog, collID)
 				if err != nil {
 					return nil, err
 				}
@@ -250,7 +261,10 @@ func (m *IndexMeta) reloadFromKV(collectionIDs []int64) error {
 				return nil, nil
 			}))
 		}
-		if err := conc.AwaitAll(futures...); err != nil {
+		if err := conc.BlockOnAll(futures...); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		for _, segIdxes := range collectionSegIdxes {
@@ -271,6 +285,9 @@ func (m *IndexMeta) reloadFromKV(collectionIDs []int64) error {
 	if err := g.Wait(); err != nil {
 		return err
 	}
+	if err := recoveryCtx.Err(); err != nil {
+		return err
+	}
 
 	// Update Prometheus metrics asynchronously, off the startup path, once both
 	// loads are complete. Publishing writes each collection's current stored
@@ -284,7 +301,7 @@ func (m *IndexMeta) reloadFromKV(collectionIDs []int64) error {
 		}
 	}()
 
-	mlog.Info(context.TODO(), "indexMeta reloadFromKV done", mlog.Duration("duration", record.ElapseSpan()))
+	mlog.Info(recoveryCtx, "indexMeta reloadFromKV done", mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
 
@@ -633,6 +650,11 @@ func (m *IndexMeta) GetSegmentIndexState(collID, segmentID UniqueID, indexID Uni
 
 	if index != nil && !index.IsDeleted {
 		switch classify(index) {
+		case indexChannelLevel:
+			state.IndexName = index.IndexName
+			state.State = index.State
+			state.FailReason = index.FailReason
+			return state
 		case indexLogicalOnlyJSONFlat:
 			state.IndexName = index.IndexName
 			state.State = commonpb.IndexState_Finished
@@ -809,7 +831,7 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 		}
 		liveCount++
 		kind := classifyIndex(schema, index)
-		logicalOnly = logicalOnly && kind == indexLogicalOnlyJSONFlat
+		logicalOnly = logicalOnly && (kind == indexLogicalOnlyJSONFlat || kind == indexChannelLevel)
 		// The caller may have derived its targets from the physical view, which
 		// deliberately omits unknowns. Do not infer readiness from that omission.
 		if kind == indexUnknown {
@@ -853,9 +875,9 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 		}
 	}
 
-	// Explicit logical-only targets require no segment records. For an empty
-	// target list, bypass the legacy map gate only for a confirmed flat-only
-	// collection; ordinary scalar collections retain their previous semantics.
+	// Explicit non-physical targets require no segment records. For an empty
+	// target list, bypass the legacy map gate only when every live definition
+	// is a logical JSON index or a channel-level index.
 	if len(targetIndexIDs) == 0 && (targetFieldCount > 0 || logicalOnly) {
 		return append([]int64(nil), segmentIDs...)
 	}
@@ -973,12 +995,16 @@ const (
 	indexUnknown indexKind = iota
 	indexPhysical
 	indexLogicalOnlyJSONFlat
+	indexChannelLevel
 	indexAbsent
 )
 
 func classifyIndex(schema *schemapb.CollectionSchema, index *model.Index) indexKind {
 	if index == nil {
 		return indexAbsent
+	}
+	if !IsSegmentLevelIndex(index) {
+		return indexChannelLevel
 	}
 	if !indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, index.IndexParams) {
 		return indexPhysical
@@ -1047,6 +1073,14 @@ func (m *IndexMeta) indexMigrationClassifier() func(UniqueID, UniqueID) indexKin
 		}
 		return classify(index)
 	}
+}
+
+// GetSegmentLevelIndexes returns the indexes of a collection that are not
+// deleted and that segments build, see IsSegmentLevelIndex.
+func (m *IndexMeta) GetSegmentLevelIndexes(collID UniqueID) []*model.Index {
+	return lo.Filter(m.GetIndexesForCollection(collID, ""), func(index *model.Index, _ int) bool {
+		return IsSegmentLevelIndex(index)
+	})
 }
 
 // GetPhysicalIndexesForCollection returns only confirmed physical definitions.
@@ -1189,7 +1223,7 @@ func (m *IndexMeta) GetUnIndexedSegmentIDsForIndexTask(collectionID UniqueID, se
 	}
 	activeIndexIDs := make([]UniqueID, 0, len(fieldIndexesMap))
 	for _, index := range fieldIndexesMap {
-		if !index.IsDeleted && !isFlat(index) {
+		if !index.IsDeleted && IsSegmentLevelIndex(index) && !isFlat(index) {
 			activeIndexIDs = append(activeIndexIDs, index.IndexID)
 		}
 	}
@@ -1997,7 +2031,7 @@ func (m *IndexMeta) HasIndex(collectionID int64) bool {
 	indexes, ok := m.Indexes[collectionID]
 	if ok {
 		for _, index := range indexes {
-			if !index.IsDeleted && !isFlat(index) {
+			if !index.IsDeleted && IsSegmentLevelIndex(index) && !isFlat(index) {
 				return true
 			}
 		}
@@ -2069,7 +2103,7 @@ func (m *IndexMeta) GetSegmentIndexedFields(collectionID UniqueID, segmentID Uni
 	isIndexed := true
 	var SegmentIndexes []*metricsinfo.IndexedField
 	for _, index := range fieldIndexes {
-		if summary := summaries[index.IndexID]; !index.IsDeleted {
+		if summary := summaries[index.IndexID]; !index.IsDeleted && IsSegmentLevelIndex(index) {
 			buildID := int64(-1)
 			serializedSize := int64(0)
 			if summary == nil {

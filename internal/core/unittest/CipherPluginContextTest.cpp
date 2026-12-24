@@ -21,16 +21,22 @@
 #include <folly/ScopeGuard.h>
 
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "clustering/analyze_c.h"
 #include "common/EasyAssert.h"
+#include "common/Schema.h"
+#include "milvus-storage/reader.h"
 #include "indexbuilder/index_c.h"
 #include "pb/clustering.pb.h"
 #include "pb/index_cgo_msg.pb.h"
+#include "segcore/SealedFieldLayout.h"
+#include "storage/KeyRetriever.h"
 #include "storage/PluginLoader.h"
 #include "storage/loon_ffi/ffi_reader_c.h"
 #include "storage/loon_ffi/ffi_writer_c.h"
@@ -162,6 +168,96 @@ BuildIndexInfoWithPluginContext() {
     plugin_context->set_collection_id(23);
     plugin_context->set_encryption_key("unsafe-key");
     return build_index_info.SerializeAsString();
+}
+
+class MockManifestReader : public milvus_storage::api::Reader {
+ public:
+    using Columns = std::shared_ptr<std::vector<std::string>>;
+    using KeyCallback = std::function<std::string(const std::string&)>;
+
+    MOCK_METHOD(std::shared_ptr<milvus_storage::api::ColumnGroups>,
+                get_column_groups,
+                (),
+                (const, override));
+    MOCK_METHOD(arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>,
+                get_record_batch_reader,
+                (const std::string&),
+                (const, override));
+    MOCK_METHOD(
+        arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>,
+        get_chunk_reader,
+        (int64_t, const Columns&),
+        (const, override));
+    MOCK_METHOD(arrow::Result<std::shared_ptr<arrow::Table>>,
+                take,
+                (const std::vector<int64_t>&, size_t, const Columns&),
+                (override));
+    MOCK_METHOD(void, set_keyretriever, (const KeyCallback&), (override));
+};
+
+TEST(CipherPluginContextTest, ManifestKeyRetrieverFollowsCollectionSchema) {
+    auto restore = MakeCipherPluginGuard();
+    auto& loader = PluginLoader::GetInstance();
+    loader.registerPluginForTest(std::make_shared<RecordingCipherPlugin>());
+
+    proto::schema::CollectionSchema schema_proto;
+    auto* pk = schema_proto.add_fields();
+    pk->set_fieldid(100);
+    pk->set_name("pk");
+    pk->set_data_type(proto::schema::DataType::Int64);
+    pk->set_is_primary_key(true);
+
+    auto check = [&](bool expected) {
+        SCOPED_TRACE(schema_proto.external_spec());
+        auto schema = Schema::ParseFrom(schema_proto);
+        segcore::SealedFieldLayout fields(schema, segcore::LoadScope({100}));
+        testing::StrictMock<MockManifestReader> reader;
+        EXPECT_CALL(reader,
+                    set_keyretriever(testing::Truly(
+                        [](const MockManifestReader::KeyCallback& callback) {
+                            return static_cast<bool>(callback);
+                        })))
+            .Times(expected ? 1 : 0);
+        SetManifestKeyRetriever(reader, fields.NeedsManifestKeyRetriever());
+    };
+
+    check(false);
+    schema_proto.set_external_source("s3://bucket/data");
+    schema_proto.set_external_spec(R"({"format":"parquet"})");
+    check(false);
+    schema_proto.set_external_spec(R"({"format":"milvus-table"})");
+    check(true);
+
+    schema_proto.clear_external_source();
+    schema_proto.clear_external_spec();
+    auto* zone = schema_proto.add_properties();
+    zone->set_key("cipher.ezID");
+    zone->set_value("17");
+    check(true);
+    schema_proto.set_external_source("s3://bucket/data");
+    schema_proto.set_external_spec(R"({"format":"parquet"})");
+    check(true);
+    loader.unregisterPluginForTest("CipherPlugin");
+    check(false);
+}
+
+TEST(CipherPluginContextTest, EncryptionZoneSurvivesSchemaProjectionAndCopy) {
+    Schema source{};
+    auto pk = source.AddDebugField("pk", DataType::INT64);
+    source.set_primary_field_id(pk);
+    auto proto = source.ToProto();
+    auto* zone = proto.add_properties();
+    zone->set_key("cipher.ezID");
+    zone->set_value("17");
+    auto schema = Schema::ParseFrom(proto);
+    schema->set_schema_version(1);
+    segcore::SealedFieldLayout fields(schema, segcore::LoadScope({pk.get()}));
+    auto projected = fields.MakePhysicalSchema();
+    EXPECT_TRUE(projected->has_encryption_zone());
+    Schema copied(*projected);
+    EXPECT_TRUE(copied.has_encryption_zone());
+    source = copied;
+    EXPECT_TRUE(source.has_encryption_zone());
 }
 
 TEST(CipherPluginContextTest, AnalyzeUsesContextWhenPresent) {

@@ -287,6 +287,12 @@ func patchSnapshotCatalog(h *snapshotCatalogHook) *snapshotCatalogHook {
 		p.mocker = []*mockey.Mocker{
 			mockey.Mock((*kv_datacoord.Catalog).Update).To(snapshotCatalogUpdate).Build(),
 			mockey.Mock((*kv_datacoord.Catalog).List).To(snapshotCatalogList).Build(),
+			mockey.Mock((*kv_datacoord.Catalog).SaveSnapshot).To(func(_ *kv_datacoord.Catalog, ctx context.Context, info *datapb.SnapshotInfo) error {
+				return snapshotCatalogUpdate(ctx, metastore.SaveSnapshot(info))
+			}).Build(),
+			mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).To(func(_ *kv_datacoord.Catalog, ctx context.Context, collectionID, snapshotID int64) error {
+				return snapshotCatalogUpdate(ctx, metastore.DropSnapshot(collectionID, snapshotID))
+			}).Build(),
 		}
 	}
 	return h
@@ -2003,6 +2009,7 @@ func TestSnapshotMeta_CleanupDeletingSnapshot_Success_WithMockey(t *testing.T) {
 	}
 
 	dropCalled := false
+	defer mockey.Mock((*kv_datacoord.Catalog).LoadSnapshot).Return(snapshot, true, nil).Build().UnPatch()
 	// Mock catalog.DropSnapshot
 	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(ctx context.Context, collectionID, snapshotID int64) error {
 		assert.Equal(t, snapshot.CollectionId, collectionID)
@@ -2013,10 +2020,11 @@ func TestSnapshotMeta_CleanupDeletingSnapshot_Success_WithMockey(t *testing.T) {
 	defer mock1.UnPatch()
 
 	// Act
-	err := sm.CleanupDeletingSnapshot(ctx, snapshot)
+	cleaned, err := sm.CleanupDeletingSnapshot(ctx, snapshot, nil)
 
 	// Assert
 	assert.NoError(t, err)
+	assert.True(t, cleaned)
 	assert.True(t, dropCalled, "catalog.DropSnapshot should be called")
 }
 
@@ -2032,6 +2040,7 @@ func TestSnapshotMeta_CleanupDeletingSnapshot_CatalogError_WithMockey(t *testing
 	}
 	expectedErr := errors.New("catalog drop failed")
 
+	defer mockey.Mock((*kv_datacoord.Catalog).LoadSnapshot).Return(snapshot, true, nil).Build().UnPatch()
 	// Mock catalog.DropSnapshot to return error
 	mock1 := patchSnapshotCatalog(&snapshotCatalogHook{drop: func(ctx context.Context, collectionID, snapshotID int64) error {
 		return expectedErr
@@ -2039,10 +2048,11 @@ func TestSnapshotMeta_CleanupDeletingSnapshot_CatalogError_WithMockey(t *testing
 	defer mock1.UnPatch()
 
 	// Act
-	err := sm.CleanupDeletingSnapshot(ctx, snapshot)
+	cleaned, err := sm.CleanupDeletingSnapshot(ctx, snapshot, nil)
 
 	// Assert
 	assert.Error(t, err)
+	assert.False(t, cleaned)
 	assert.Equal(t, expectedErr, err)
 }
 
@@ -2210,6 +2220,7 @@ func TestSnapshotMeta_SaveSnapshot_CollectsBuildIDs_AllIndexTypes(t *testing.T) 
 
 	snapshotData := &snapshotstorage.SnapshotData{
 		SnapshotInfo: createTestSnapshotInfoForMeta(),
+		BuildIDs:     []int64{3001, 6001},
 		Collection: &datapb.CollectionDescription{
 			Schema: &schemapb.CollectionSchema{Name: "test_collection"},
 		},
@@ -2260,6 +2271,8 @@ func TestSnapshotMeta_SaveSnapshot_CollectsBuildIDs_AllIndexTypes(t *testing.T) 
 	assert.True(t, refIndex.ContainsBuildID(4002))
 	// JSON key index build IDs
 	assert.True(t, refIndex.ContainsBuildID(5001))
+	require.True(t, sm.IsBuildIDGCBlocked(snapshotData.SnapshotInfo.GetCollectionId(), 6001))
+	require.ElementsMatch(t, []int64{3001, 3002, 4001, 4002, 5001, 6001}, snapshotData.BuildIDs)
 	// Non-existent build IDs
 	assert.False(t, refIndex.ContainsBuildID(9999))
 }
@@ -2879,6 +2892,8 @@ func TestSnapshotMeta_SaveSnapshot_RollbackProtectionOnCommitFailure(t *testing.
 		return errors.New("catalog commit failed") // COMMITTED save fails
 	}})
 	defer mock2.UnPatch()
+	mock3 := mockey.Mock((*kv_datacoord.Catalog).LoadSnapshot).Return(nil, false, nil).Build()
+	defer mock3.UnPatch()
 
 	// SaveSnapshot should fail
 	err := sm.SaveSnapshot(context.Background(), snapshot)
@@ -5426,4 +5441,146 @@ func equalSnapshotExportJobViews(a, b *snapshotExportJobView) bool {
 // listSnapshots returns a snapshotCatalogHook list function that lists infos.
 func listSnapshots(infos ...*datapb.SnapshotInfo) func(context.Context) ([]*datapb.SnapshotInfo, error) {
 	return func(context.Context) ([]*datapb.SnapshotInfo, error) { return infos, nil }
+}
+
+func TestSnapshotInlineWriteGates(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	defer patchSnapshotCatalog(&snapshotCatalogHook{list: listSnapshots()}).UnPatch()
+	sm, err := NewSnapshotMeta(t.Context(), &kv_datacoord.Catalog{}, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+	cfg := &Params.DataCoordCfg
+	commonCfg := &Params.CommonCfg
+	inline := cfg.SnapshotInlineV3MetadataEnabled.SwapTempValue("false")
+	defer cfg.SnapshotInlineV3MetadataEnabled.SwapTempValue(inline)
+	index := cfg.WriteSegmentIndexToManifest.SwapTempValue("true")
+	defer cfg.WriteSegmentIndexToManifest.SwapTempValue(index)
+	useLoon := commonCfg.UseLoonFFI.SwapTempValue("true")
+	defer commonCfg.UseLoonFFI.SwapTempValue(useLoon)
+	for i, tc := range []struct {
+		inline, index, useLoon string
+		avros                  int
+	}{
+		{"false", "true", "true", 1},
+		{"true", "false", "true", 1},
+		{"true", "true", "false", 1},
+		{"true", "true", "true", 0},
+		{"false", "true", "true", 1},
+	} {
+		cfg.SnapshotInlineV3MetadataEnabled.SwapTempValue(tc.inline)
+		cfg.WriteSegmentIndexToManifest.SwapTempValue(tc.index)
+		commonCfg.UseLoonFFI.SwapTempValue(tc.useLoon)
+		data := &snapshotstorage.SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 1, Id: int64(i + 1)}, Collection: &datapb.CollectionDescription{},
+			Segments: []*datapb.SegmentDescription{{SegmentId: 1, SegmentLevel: datapb.SegmentLevel_L1, ManifestPath: `{"base_path":"files/segment/1","ver":2}`, StorageVersion: storage.StorageV3, ManifestHasIndex: proto.Bool(false)}},
+		}
+		metadata, err := sm.writer.Save(t.Context(), data)
+		require.NoError(t, err)
+		loaded, err := sm.reader.ReadSnapshot(t.Context(), metadata, true)
+		require.NoError(t, err)
+		require.Len(t, loaded.ManifestPaths, tc.avros)
+		require.Len(t, loaded.Segments, 1)
+	}
+}
+
+func TestSnapshotMeta_SaveSnapshot_RebuildDuringAdoption(t *testing.T) {
+	paramtable.Init()
+	cfg := &paramtable.Get().DataCoordCfg
+	old := cfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+	defer cfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(old)
+
+	ctx := t.Context()
+	cat := newMemSnapshotCatalog()
+	sm := CreateTestSnapshotMeta(t)
+	sm.catalog = cat
+	defer sm.Close()
+	first := newTestSmallSnapshotData(100, 81, "handover")
+	first.BuildIDs = []int64{8101}
+	first.SnapshotInfo.CompactionExpireTime = uint64(time.Now().Add(time.Hour).Unix())
+	cat.saveErrOnce, cat.saveCommit, cat.loadErrRemaining = merr.ErrIoFailed, true, 1
+	require.ErrorIs(t, sm.SaveSnapshot(ctx, first), merr.ErrIoFailed)
+
+	// Pause after persistence returns the original commit but before the
+	// RefIndex is installed. A rebuild here must still see pending protection.
+	var adopt func(*SnapshotMeta, *datapb.SnapshotInfo, []int64, []int64)
+	var rebuilt bool
+	defer mockey.Mock((*SnapshotMeta).adoptCommittedSnapshot).Origin(&adopt).To(
+		func(meta *SnapshotMeta, info *datapb.SnapshotInfo, segments, builds []int64) {
+			done := make(chan struct{})
+			go func() {
+				meta.RebuildAllSegmentProtection()
+				close(done)
+			}()
+			<-done
+			rebuilt = true
+			require.True(t, meta.IsSegmentGCBlocked(100, 1081))
+			require.True(t, meta.IsBuildIDGCBlocked(100, 8101))
+			require.True(t, meta.IsSegmentCompactionProtected(1081))
+			adopt(meta, info, segments, builds)
+		}).Build().UnPatch()
+
+	retry := newTestSmallSnapshotData(100, 81, "handover")
+	retry.Segments[0].SegmentId = 9999
+	retry.BuildIDs = []int64{9998}
+	require.NoError(t, sm.SaveSnapshot(ctx, retry))
+	require.True(t, rebuilt)
+	require.Empty(t, sm.pendingProtections)
+	sm.RebuildAllSegmentProtection()
+	require.True(t, sm.IsSegmentGCBlocked(100, 1081))
+	require.True(t, sm.IsBuildIDGCBlocked(100, 8101))
+	require.False(t, sm.IsSegmentGCBlocked(100, 9999))
+	require.False(t, sm.IsBuildIDGCBlocked(100, 9998))
+}
+
+func TestSnapshotMeta_HasActivePins_ReconcilesAmbiguousWrites(t *testing.T) {
+	ctx := t.Context()
+	cat := newMemSnapshotCatalog()
+	sm := CreateTestSnapshotMeta(t)
+	sm.catalog = cat
+	defer sm.Close()
+	info := &datapb.SnapshotInfo{
+		Id: 82, CollectionId: 100, Name: "ambiguous_pin",
+		State:       datapb.SnapshotState_SnapshotStateCommitted,
+		StorageMode: datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV,
+	}
+	InsertTestSnapshot(sm, info, nil, nil)
+	require.NoError(t, cat.SaveSnapshot(ctx, info))
+	var pinID int64
+	cat.onSaveCAS = func(ctx context.Context, _, updated *datapb.SnapshotInfo) error {
+		if len(updated.GetPinIds()) > 0 {
+			pinID = updated.GetPinIds()[0]
+		}
+		require.NoError(t, cat.SaveSnapshot(ctx, updated))
+		return context.DeadlineExceeded
+	}
+
+	// A permanent pin committed but both the response and readback were lost.
+	cat.loadErrRemaining = 2
+	_, _, err := sm.PinSnapshot(ctx, 100, info.Name, 0)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Contains(t, sm.pinSyncRequired, info.Id)
+	require.False(t, sm.IsPinActive(pinID))
+	_, err = sm.HasActivePins(ctx, 100, info.Name)
+	require.ErrorContains(t, err, "tikv read unavailable")
+	require.Contains(t, sm.pinSyncRequired, info.Id)
+	active, err := sm.HasActivePins(ctx, 100, info.Name)
+	require.NoError(t, err)
+	require.True(t, active)
+	require.True(t, sm.IsPinActive(pinID))
+	require.Empty(t, sm.pinSyncRequired)
+
+	// The fast path must not reload a synchronized entry. The next ambiguous
+	// unpin must refresh both the pin list and the reverse index again.
+	cat.loadErrRemaining = 1
+	active, err = sm.HasActivePins(ctx, 100, info.Name)
+	require.NoError(t, err)
+	require.True(t, active)
+	require.Equal(t, 1, cat.loadErrRemaining)
+	_, _, _, err = sm.UnpinSnapshot(ctx, pinID)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	active, err = sm.HasActivePins(ctx, 100, info.Name)
+	require.NoError(t, err)
+	require.False(t, active)
+	require.False(t, sm.IsPinActive(pinID))
+	require.Empty(t, sm.pinSyncRequired)
 }

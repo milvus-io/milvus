@@ -439,7 +439,7 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	}).Build()
 	defer updateDiskWriter.UnPatch()
 	const legacyKey = "common.diskWriteBufferSizeKb"
-	key := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeRatio.Key
+	key := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeFactor.Key
 	defer pt.Reset(legacyKey)
 	defer pt.Reset(key)
 	assert.NoError(t, pt.Save(key, "0.5"))

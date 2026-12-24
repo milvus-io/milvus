@@ -226,10 +226,10 @@ func storageV3LOBBasePath(manifestBasePath string, fieldID int64) string {
 	return path.Join(path.Dir(manifestBasePath), "lobs", fmt.Sprintf("%d", fieldID))
 }
 
-// isJSONFlatIndex mirrors indexparams.IsJSONFlatIndex without importing
+// IsJSONFlatIndex mirrors indexparams.IsJSONFlatIndex without importing
 // pkg/v3/util/indexparams (which pulls paramtable/config/etcd/hardware into
 // lightweight format consumers such as tests/go_client).
-func isJSONFlatIndex(dataType schemapb.DataType, params []*commonpb.KeyValuePair) bool {
+func IsJSONFlatIndex(dataType schemapb.DataType, params []*commonpb.KeyValuePair) bool {
 	if dataType != schemapb.DataType_JSON {
 		return false
 	}
@@ -253,7 +253,7 @@ func FilterJSONFlatIndexFiles(
 ) (filteredSegments []*datapb.SegmentDescription, remainingBuildIDs []int64, retiredBuildIDs []int64) {
 	retired := make(map[int64]struct{})
 	for _, index := range indexes {
-		if isJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
+		if IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
 			retired[index.GetIndexID()] = struct{}{}
 		}
 	}
@@ -267,7 +267,7 @@ func FilterJSONFlatIndexFiles(
 		physical := make([]*indexpb.IndexFilePathInfo, 0, len(segment.GetIndexFiles()))
 		for _, info := range segment.GetIndexFiles() {
 			_, logical := retired[info.GetIndexID()]
-			if logical || isJSONFlatIndex(typeutil.GetFieldByID(schema, info.GetFieldID()).GetDataType(), info.GetIndexParams()) {
+			if logical || IsJSONFlatIndex(typeutil.GetFieldByID(schema, info.GetFieldID()).GetDataType(), info.GetIndexParams()) {
 				removedBuilds[info.GetBuildID()] = struct{}{}
 				continue
 			}

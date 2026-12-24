@@ -31,12 +31,17 @@ import (
 // from the in-flight set (rule A). Deletes are applied first, because both take
 // effect at the same time tick and the inserted rows survive the delete.
 func ObserveForTest(ctx context.Context, d Decider, tt uint64, segmentID int64, puts []PK, deletes []PK) error {
+	return ObservePartitionForTest(ctx, d, tt, segmentID, 0, puts, deletes)
+}
+
+// ObservePartitionForTest is like ObserveForTest with an explicit partitionID for all puts.
+func ObservePartitionForTest(ctx context.Context, d Decider, tt uint64, segmentID, partitionID int64, puts []PK, deletes []PK) error {
 	a := d.(*decider)
 	muts := make([]engine.Mutation, 0, len(puts)+len(deletes))
 	for _, pk := range deletes {
 		muts = append(muts, engine.Mutation{Key: pk.Encode(), Delete: true})
 	}
-	value := codec.EncodePKEntry(codec.PKEntry{SegmentID: segmentID})
+	value := codec.EncodePKEntry(codec.PKEntry{SegmentID: segmentID, PartitionID: partitionID})
 	for _, pk := range puts {
 		muts = append(muts, engine.Mutation{Key: pk.Encode(), Value: value})
 	}
@@ -65,17 +70,23 @@ func InflightLenForTest(d Decider) int {
 	return d.(*decider).inflight.len()
 }
 
-// PresentForTest reports whether pk is in the in-flight set or in the engine.
+// PresentForTest reports whether pk is currently live in the in-flight set or
+// in the engine.
 func PresentForTest(ctx context.Context, d Decider, pk PK) (bool, error) {
 	a := d.(*decider)
-	key := pk.lockKey()
 	a.inflight.mu.Lock()
-	inSet := a.inflight.keys[key].len() > 0
-	a.inflight.mu.Unlock()
-	if inSet {
-		return true, nil
+	q, ok := a.inflight.keys[pk]
+	var hasCommitted bool
+	var kind WriteKind
+	if ok && q.pending > q.head {
+		hasCommitted = true
+		kind = q.items[q.pending-1].w.kind
 	}
-	present, err := a.probe(ctx, []PK{pk})
+	a.inflight.mu.Unlock()
+	if hasCommitted {
+		return kind == KindPut, nil
+	}
+	present, err := a.probePresent(ctx, []PK{pk})
 	if err != nil {
 		return false, err
 	}

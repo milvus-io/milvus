@@ -65,8 +65,8 @@ RunLegacyLoad(LegacyIndexSource& source,
     }
     co_return co_await folly::coro::co_withCancellation(
         token,
-        folly::coro::co_withExecutor(
-            storage::ResolveLoadExecutor({}, context, priority), run()));
+        folly::coro::co_withExecutor(storage::ResolveLoadExecutor({}, context),
+                                     run()));
 }
 
 }  // namespace milvus::index

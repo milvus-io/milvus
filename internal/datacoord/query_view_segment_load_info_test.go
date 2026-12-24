@@ -53,7 +53,7 @@ func TestQueryViewSegmentLoadInfoPreservesV3ResourceStatistics(t *testing.T) {
 	require.Empty(t, info.GetBinlogPaths())
 	require.Empty(t, info.GetDeltalogs())
 	binlogs := loadresource.ResolveSegmentEstimateFields(&schemapb.CollectionSchema{}, info)
-	deltaBytes := loadresource.EstimateDeltaLoadingBytes(&schemapb.CollectionSchema{}, info, 1)
+	deltaBytes := loadresource.EstimateDeltaResources(&schemapb.CollectionSchema{}, info, 1, 0).MemoryBytes
 	require.Equal(t, []*datapb.FieldBinlog{{
 		FieldID: 100, ChildFields: []int64{100, 101},
 		Binlogs: []*datapb.Binlog{{EntriesNum: 100, MemorySize: 1600}},

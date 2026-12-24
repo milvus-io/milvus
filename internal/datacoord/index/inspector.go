@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -57,6 +59,11 @@ type IndexInspector struct {
 	Handler                   meta.Handler
 	storageCli                storage.ChunkManager
 	indexEngineVersionManager IndexEngineVersionManager
+
+	// pkIndexCompensateCh and dropFailedPKIndex run the compensation of a
+	// failed primary key index, see SetPKIndexCompensation.
+	pkIndexCompensateCh <-chan int64
+	dropFailedPKIndex   func(ctx context.Context, index *model.Index) error
 }
 
 func NewIndexInspector(
@@ -130,6 +137,14 @@ func (i *IndexInspector) popIndexSegments(withPending bool) []UniqueID {
 	return pending.Collect()
 }
 
+// SetPKIndexCompensation makes the inspector drop every primary key index
+// whose CreateIndex failed: on each tick, and when ch receives a collection
+// ID. dropFailed broadcasts the DropIndex of one index. Call it before Start.
+func (i *IndexInspector) SetPKIndexCompensation(ch <-chan int64, dropFailed func(ctx context.Context, index *model.Index) error) {
+	i.pkIndexCompensateCh = ch
+	i.dropFailedPKIndex = dropFailed
+}
+
 func (i *IndexInspector) Start() {
 	// Become the buildIndexCh consumer before any producer starts.
 	meta.SetBuildIndexConsumer(i.ctx.Done())
@@ -137,6 +152,53 @@ func (i *IndexInspector) Start() {
 	go i.forwardBuildIndexCh(i.ctx)
 	i.wg.Add(1)
 	go i.createIndexForSegmentLoop(i.ctx)
+	if i.dropFailedPKIndex != nil {
+		i.wg.Add(1)
+		go i.pkIndexCompensationLoop(i.ctx)
+	}
+}
+
+// pkIndexCompensationLoop drops the failed primary key indexes on every tick
+// and on every notification, until ctx is done.
+func (i *IndexInspector) pkIndexCompensationLoop(ctx context.Context) {
+	defer i.wg.Done()
+	ticker := time.NewTicker(Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second))
+	defer ticker.Stop()
+	// skipped holds the indexes that a secondary cluster does not drop, so
+	// that each one is logged once.
+	skipped := typeutil.NewUniqueSet()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-i.pkIndexCompensateCh:
+		}
+		i.dropFailedPKIndexes(ctx, skipped)
+	}
+}
+
+func (i *IndexInspector) dropFailedPKIndexes(ctx context.Context, skipped typeutil.UniqueSet) {
+	for _, idx := range i.indexMeta.ListAllIndexes() {
+		if ctx.Err() != nil {
+			return
+		}
+		if !IsPKIndex(idx) || idx.State != commonpb.IndexState_Failed {
+			continue
+		}
+		if err := i.dropFailedPKIndex(ctx, idx); err != nil {
+			if errors.Is(err, ErrNotPrimaryCluster) {
+				if !skipped.Contain(idx.IndexID) {
+					skipped.Insert(idx.IndexID)
+					mlog.Info(ctx, "secondary cluster waits for the primary to drop the failed primary key index",
+						mlog.FieldCollectionID(idx.CollectionID), mlog.FieldIndexID(idx.IndexID))
+				}
+				continue
+			}
+			mlog.Warn(ctx, "failed to drop the failed primary key index, retry later",
+				mlog.FieldCollectionID(idx.CollectionID), mlog.FieldIndexID(idx.IndexID), mlog.Err(err))
+		}
+	}
 }
 
 func (i *IndexInspector) Stop() {
@@ -430,7 +492,8 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 	// physical projection must not hide a current task or completed summary.
 	indexSummaries := i.indexMeta.segmentIndexSummaries(segment.ID)
 	for _, index := range indexes {
-		if classify(index) == indexLogicalOnlyJSONFlat {
+		kind := classify(index)
+		if kind == indexLogicalOnlyJSONFlat || kind == indexChannelLevel {
 			continue
 		}
 		if summary := indexSummaries[index.IndexID]; summary != nil && !summary.IsDeleted {

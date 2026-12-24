@@ -19,6 +19,7 @@ package zilliz
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"strconv"
 	"strings"
@@ -158,14 +159,9 @@ func (m *clientManager) GetConn(clientConf *clientConfig) (*grpc.ClientConn, err
 			m.conn = nil
 		}
 	}
-	var creds credentials.TransportCredentials
-	if !clientConf.enableTLS {
-		creds = insecure.NewCredentials()
-	} else {
-		var err error
-		if creds, err = credentials.NewClientTLSFromFile(clientConf.caPemPath, clientConf.serverNameOverride); err != nil {
-			return nil, err
-		}
+	creds, err := transportCredentials(clientConf)
+	if err != nil {
+		return nil, err
 	}
 
 	// The dial does not block, so its context never bounds the connection.
@@ -200,6 +196,22 @@ func (m *clientManager) GetConn(clientConf *clientConfig) (*grpc.ClientConn, err
 	m.config = clientConf
 	m.conn = conn
 	return conn, nil
+}
+
+// transportCredentials returns plaintext credentials when TLS is off.
+// Otherwise it verifies the server against certFile when one is set, and
+// against the system roots when not.
+func transportCredentials(conf *clientConfig) (credentials.TransportCredentials, error) {
+	if !conf.enableTLS {
+		return insecure.NewCredentials(), nil
+	}
+	if conf.caPemPath == "" {
+		return credentials.NewTLS(&tls.Config{
+			ServerName: conf.serverNameOverride,
+			MinVersion: tls.VersionTLS12,
+		}), nil
+	}
+	return credentials.NewClientTLSFromFile(conf.caPemPath, conf.serverNameOverride)
 }
 
 func (m *clientManager) Close() error {

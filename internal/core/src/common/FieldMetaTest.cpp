@@ -29,6 +29,62 @@
 
 namespace milvus {
 
+TEST(FieldMetaTest, TextFlagsMatchGoParseBool) {
+    for (const auto type : {proto::schema::DataType::VarChar,
+                            proto::schema::DataType::Text,
+                            proto::schema::DataType::Array}) {
+        SCOPED_TRACE(type);
+        proto::schema::FieldSchema field;
+        field.set_fieldid(101);
+        field.set_name("body");
+        field.set_data_type(type);
+        auto add = [&](const char* key, const char* value) {
+            auto* param = field.add_type_params();
+            param->set_key(key);
+            param->set_value(value);
+            return param;
+        };
+        if (type != proto::schema::DataType::Text) {
+            add("max_length", "64");
+        }
+        if (type == proto::schema::DataType::Array) {
+            field.set_name("reviews[body]");
+            field.set_element_type(proto::schema::DataType::VarChar);
+            add("__array_text_match__", "true");
+        }
+        const auto missing = FieldMeta::ParseFrom(field);
+        EXPECT_FALSE(missing.enable_analyzer());
+        EXPECT_FALSE(missing.enable_match());
+        auto* analyzer = add("enable_analyzer", "true");
+        auto* match = add("enable_match", "true");
+        auto check = [&](const char* value, bool enabled) {
+            SCOPED_TRACE(value);
+            analyzer->set_value("true");
+            match->set_value(value);
+            EXPECT_EQ(FieldMeta::ParseFrom(field).enable_match(), enabled);
+            analyzer->set_value(value);
+            const auto meta = FieldMeta::ParseFrom(field);
+            EXPECT_EQ(meta.enable_analyzer(), enabled);
+            EXPECT_EQ(meta.enable_match(), enabled);
+            if (meta.enable_analyzer()) {
+                EXPECT_EQ(meta.get_analyzer_params(), "{}");
+            }
+            const auto restored = FieldMeta::ParseFrom(meta.ToProto());
+            EXPECT_EQ(restored.enable_analyzer(), enabled);
+            EXPECT_EQ(restored.enable_match(), enabled);
+        };
+        for (const auto* value : {"true", "True", "TRUE", "1", "t", "T"}) {
+            check(value, true);
+        }
+        for (const auto* value : {"false", "False", "FALSE", "0", "f", "F"}) {
+            check(value, false);
+        }
+        for (const auto* value : {"TrUe", "TrueXXXX", " true", "true ", ""}) {
+            check(value, false);
+        }
+    }
+}
+
 TEST(FieldMetaTest, StructTextRequiresTrustedMarker) {
     proto::schema::FieldSchema field;
     field.set_fieldid(220);

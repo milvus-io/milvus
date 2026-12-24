@@ -49,6 +49,7 @@ type Deps struct {
 	ExternalCollectionRefreshManager externalrefresh.ExternalCollectionRefreshManager
 	Broker                           broker.Broker
 	NotifyIndexChan                  chan UniqueID
+	NotifyPKIndexFailed              func(ctx context.Context, collectionID, indexID int64)
 	// CreateImportJobFromAck creates the import job of an acked ImportMessageV1.
 	CreateImportJobFromAck      func(ctx context.Context, result message.BroadcastResultImportMessageV1) (*internalpb.ImportResponse, error)
 	StageImportChange           func(context.Context, bulkimport.ImportJob, string, []int64, uint64, model.SegmentChangeSource) (bool, error)

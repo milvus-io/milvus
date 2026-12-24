@@ -309,10 +309,12 @@ version.
 
 A compaction result joins DataView only after sorting has completed when sort
 compaction is enabled (external collections remain exempt), and every configured
-IndexID is Finished. Scalar indexes and multiple JSON-path indexes on one field
-all participate. Small/no-training indexes use the scheduler's explicit Finished
-state; this does not require an index file when the builder intentionally skips
-training. A collection without indexes has no index prerequisite.
+segment-level IndexID is Finished. Scalar indexes and multiple JSON-path indexes
+on one field all participate; collection-/vchannel-level indexes without
+per-segment builds (such as the `KV` primary key index) are excluded. Small/no-training
+indexes use the scheduler's explicit Finished state; this does not require an
+index file when the builder intentionally skips training. A collection without
+segment-level indexes has no index prerequisite.
 
 The producer flattens the legacy query-recovery lineage selection before
 publishing a snapshot. It selects a complete, non-overlapping frontier, retaining
