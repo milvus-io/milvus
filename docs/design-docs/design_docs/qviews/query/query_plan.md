@@ -28,8 +28,8 @@ unchanged. WAL shutdown stops query acquisition before draining its in-flight
 operations: waiters wake and new acquisitions fail with an on-shutdown error.
 QueryView resources are released only after those operations finish.
 
-Planning first acquires a serving View with the request's exact schema, then
-fixes one MVCC and waits for the runtime's Growing and Transform data visibility.
+After admission, planning acquires a serving View with the request's exact
+schema, fixes one MVCC and waits for Growing and Transform data visibility.
 It resolves the View's loaded partitions and optimizes against its exact read
 runtime. The lease is renewed just before a successful plan return.
 
@@ -115,9 +115,9 @@ physical progress to every active local read runtime.
 | Strong | Return `NotPrimary`. |
 | Bounded | Check the writer heartbeat and scanner lag, then take the latest local pair. Ignore the legacy guarantee timestamp. |
 | Eventually | Take the latest local pair immediately, independently of the writer heartbeat and legacy guarantee. |
-| Session | Wait for physical coverage of the largest legacy Search or Retrieve guarantee, then take the latest pair. |
-| BarrierMVCC | Wait for physical coverage of B and clip both frontiers to B. Only RW can request scoped progress for a lagging barrier. |
-| Explicit QueryPlanMVCC | Wait for physical coverage of max(G,T) and return the original pair unchanged. A zero pair needs no progress. |
+| Session | Require physical coverage of the largest legacy Search or Retrieve guarantee, then take the latest pair. |
+| BarrierMVCC | Require physical coverage of B and clip both frontiers to B. Only RW can request scoped progress for a lagging barrier. |
+| Explicit QueryPlanMVCC | Require physical coverage of max(G,T) and return the original pair unchanged. A zero pair needs no progress. |
 
 The [watch](../../wal/wal-replica-protocol.md#3-watch-snapshots-changes-and-reports)
 reports the writer's confirmed persisted TimeTick W. A Bounded request requires
@@ -128,8 +128,20 @@ lags behind a committed write and additionally requires `time.Since(physical(P))
 to fit within `common.gracefulTime`. A failed check immediately returns `NotPrimary`
 without waiting for the scanner. A heartbeat never advances P, G or T.
 
-Each physical `WaitThrough` has a one-second budget. All plans still require
-the selected View's `ReadRuntime` to expose the pair via `WaitMVCCVisible`.
+Before `QueryViewLB.Select`, RO checks `canServeBounded` for Bounded reads
+and compares any physical floor above P (`through`) with the last observed W.
+If the Bounded check fails or `floor > P && floor > W`, RO immediately returns
+`NotPrimary` without waiting for View recovery, pinning a View or calling
+`WaitThrough`. MVCC resolution repeats these checks because the heartbeat
+can expire during selection. A floor at or below P needs no scanner wait.
+For `P < floor <= W`, `WaitThrough` gives the scanner up to one second to
+cover the floor.
+
+RO skips `viewFeedback` recording. Promotion drains the retained handler's
+previous window so the new writer counts only accesses in its own term.
+
+All plans still require the selected View's `ReadRuntime` to expose the pair
+via `WaitMVCCVisible`.
 On RO this wait has its own one-second budget. Expiry with a live caller
 returns `NotPrimary` so Proxy can try another WAL. Caller cancellation,
 caller deadlines and WAL shutdown retain their existing errors. Optimization

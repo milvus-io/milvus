@@ -1,6 +1,6 @@
 # WAL replica workflows
 
-Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, Strong queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint, query MVCC frontiers and QueryView signals. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
+Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, Strong queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint, QueryView signals and persisted TimeTick heartbeats. Each RO derives its query MVCC frontiers from the local WAL scan, including persisted `RecoveryBarrier` records. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
 
 | Workflow | Inputs and completion conditions |
 | --- | --- |
@@ -43,9 +43,11 @@ Bounded reads require a fresh sample received within `common.gracefulTime`; once
 the scanner catches up (`through >= persisted`) an idle channel keeps serving on
 the same persisted position, while a lagging scanner (`through < persisted`) also
 requires `time.Since(physical(through)) <= common.gracefulTime`. A disconnected watch,
-disabled grace period or excessive lag causes immediate fallback at MVCC resolution.
-Eventually reads use the local snapshot independently of the watch. Session, fixed
-barriers and explicit execution pairs wait for physical coverage under the [query MVCC rules](../qviews/query/query_plan.md#ro-execution-frontiers).
+disabled grace period or excessive lag causes immediate Bounded fallback before
+View selection or at the MVCC recheck. Eventually reads use the local snapshot
+independently of the watch. Session, fixed barriers and explicit execution pairs
+can wait for missing physical coverage only if the last observed persisted
+TimeTick covers their floor. See the [query MVCC rules](../qviews/query/query_plan.md#ro-execution-frontiers).
 
 The WAL portion of a plan, including streaming RPCs and retained requery, stays on the same (ServerID, WALReplicaID). In replica mode the physical reader owns each execution scope and pending segment pin. Seal, forced writer drain and in-place promotion or demotion preserve that reader. During forced drain the raw read lookup can still resolve the reader before the manager publishes the role change. Removing or replacing the replica cancels reader waits and invalidates the route. [Query discovery](../qviews/query/replica_discovery.md)
 

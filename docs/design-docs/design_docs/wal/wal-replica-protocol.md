@@ -74,9 +74,15 @@ The RO associates every frame with the opening writer term. Losing the writer's
 session, observing a different writer identity, or observing a different term
 cancels the current watch. Disconnect and every fresh snapshot clear the
 heartbeat timestamp, including same-term reconnects. Older terms cannot update
-or clear a newer sample. The heartbeat only gates Bounded admission. Scanned
-progress, query floors, buffer release and writer handoff remain independent
-of this sample.
+or clear a newer sample. Bounded admission checks heartbeat freshness and
+scanner lag. For Session, scalar barriers and explicit MVCC pairs, the last
+observed persisted TimeTick W (zero before the first sample) gates only the
+decision to wait. Disconnect clears freshness but retains W. Before View
+selection and again at MVCC resolution, `through < floor && W < floor`
+immediately returns `NotPrimary`. For `through < floor <= W`, the scanner
+has up to one second to catch up. W never advances local `through` or
+substitutes for physical coverage. Buffer release and writer handoff remain
+independent of this sample.
 
 After receiving the snapshot, the RO sends local QueryView state in `view_report` and the released buffer prefix in `buffer_floor`. The floor accounts for loading and recovery cursors. Floor reports can coalesce. A new connection reports again and supersedes late reports from the old one. The RW uses all members' floors to select tombstones and checks the PChannel revision in the actual GC transaction. [Tombstone collection](wal-replica-commit.md#recoverystorage-tombstone-collection)
 

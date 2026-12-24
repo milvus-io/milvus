@@ -139,6 +139,7 @@ func TestROQueryPlanIdleBounded(t *testing.T) {
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}
 	check()
 	require.Equal(t, 2, wait.Times())
+	require.Empty(t, reader.readViews.TakeViewFeedback().Shards)
 	require.EqualValues(t, 100, reader.Through())
 }
 
@@ -207,6 +208,7 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 		check(false)
 		req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}
 		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{GuaranteeTimestamp: through + 1}}
+		w.observeWriterPersistedTimeTick(3, through+1)
 		start := time.Now()
 		_, err := w.resolveQueryPlanMVCC(t.Context(), req, replicaVC)
 		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
@@ -226,10 +228,13 @@ func TestROQueryPlanAdmission(t *testing.T) {
 	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
 	req.Mvcc = nil
 	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
-	require.Error(t, err)
+	require.Equal(t, viewpb.ViewCode_VIEW_CODE_UNKNOWN, viewerror.AsViewError(err).Code)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_BarrierMvcc{}
 	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
-	require.Error(t, err)
+	require.Equal(t, viewpb.ViewCode_VIEW_CODE_UNKNOWN, viewerror.AsViewError(err).Code)
+	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel(-1)}
+	_, err = w.GetQueryPlan(ctx, req)
+	require.Equal(t, viewpb.ViewCode_VIEW_CODE_UNKNOWN, viewerror.AsViewError(err).Code)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}
 	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
 	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
@@ -240,6 +245,10 @@ func TestROQueryPlanAdmission(t *testing.T) {
 	snap, err := w.resolveQueryPlanMVCC(ctx, req, replicaVC)
 	require.NoError(t, err)
 	require.EqualValues(t, 101, snap.GrowingTimetick)
+	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Customized}
+	custom, err := w.resolveQueryPlanMVCC(ctx, req, replicaVC)
+	require.NoError(t, err)
+	require.Equal(t, snap, custom)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}
 	w.replicaBuffer.Close()
 	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
@@ -250,12 +259,92 @@ func TestROQueryPlanAdmission(t *testing.T) {
 	w.lifetime.SetState(typeutil.LifetimeStateStopped)
 	_, err = w.GetQueryPlan(ctx, req)
 	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}
+	_, err = w.GetQueryPlan(ctx, req)
+	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+}
+
+func TestROQueryPlanFastReject(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  *viewpb.GetQueryPlanRequest
+	}{
+		{"SessionSearch", &viewpb.GetQueryPlanRequest{
+			Mvcc:    &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session},
+			Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{GuaranteeTimestamp: 101}},
+		}},
+		{"SessionRetrieve", &viewpb.GetQueryPlanRequest{
+			Mvcc:    &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session},
+			Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{GuaranteeTimestamp: 101}},
+		}},
+		{"Barrier", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 101}}},
+		{"Explicit", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{
+			QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 99, TransformingTimetick: 101},
+		}}},
+		{"BoundedRecovering", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newQueryReader(t, 100)
+				tc.req.Vchannel = replicaVC
+				id := qviews.ShardID{VChannel: replicaVC, ReplicaID: 1}
+				candidate := lb.Candidate{ShardID: id, Target: &qviews.QueryViewVersion{QueryVersion: 1}}
+				if tc.req.GetConsistencyLevel() == commonpb.ConsistencyLevel_Bounded {
+					candidate = lb.Candidate{ShardID: id, Recovering: true, Changed: make(chan struct{})}
+				} else {
+					w.observeWriterPersistedTimeTick(1, 100)
+				}
+				selection := mockey.Mock((*lb.QueryViewLB).Select).Build()
+				defer selection.UnPatch()
+				defer mockey.Mock((*snview.SNQueryViewHandler).ListCandidates).Return(lb.Candidates{Shards: []qviews.ShardID{id}}, nil).Build().UnPatch()
+				defer mockey.Mock((*snview.SNQueryViewHandler).InspectCandidate).Return(candidate, nil).Build().UnPatch()
+				view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
+				pin := mockey.Mock((*snview.SNQueryViewHandler).PinView).Return(&snview.QueryViewLease{Meta: view.Meta, View: view, Release: func() {}}, nil).Build()
+				defer pin.UnPatch()
+				wait := mockey.Mock((*replica.Buffer).WaitThrough).Build()
+				defer wait.UnPatch()
+
+				start := time.Now()
+				_, err := w.GetQueryPlan(t.Context(), tc.req)
+				require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
+				require.Zero(t, time.Since(start))
+				_, err = w.resolveQueryPlanMVCC(t.Context(), tc.req, replicaVC)
+				require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
+				require.Zero(t, time.Since(start))
+				require.Zero(t, selection.Times())
+				require.Zero(t, pin.Times())
+				require.Zero(t, wait.Times())
+			})
+		})
+	}
+}
+
+func TestROQueryPlanBoundedExpiresDuringSelection(t *testing.T) {
+	graceful := &paramtable.Get().CommonCfg.GracefulTime
+	old := graceful.SwapTempValue("100")
+	t.Cleanup(func() { graceful.SwapTempValue(old) })
+	synctest.Test(t, func(t *testing.T) {
+		w := newQueryReader(t, 90)
+		w.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 100, "", message.MessageTypeRecoveryBarrier, true)}, 100)
+		w.observeWriterPersistedTimeTick(1, 100)
+		view := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStateUp)
+		defer mockey.Mock((*lb.QueryViewLB).Acquire).To(func(*lb.QueryViewLB, context.Context, lb.RouteRequest, map[int64]struct{}) (*lb.QueryViewLease, error) {
+			time.Sleep(101 * time.Millisecond)
+			return &lb.QueryViewLease{Meta: view.Meta, View: view, Release: func() {}}, nil
+		}).Build().UnPatch()
+		req := &viewpb.GetQueryPlanRequest{Vchannel: replicaVC, Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Bounded}}
+		start := time.Now()
+		_, err := w.GetQueryPlan(t.Context(), req)
+		require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
+		require.Equal(t, 101*time.Millisecond, time.Since(start))
+	})
 }
 
 func TestROQueryPlanWaitThrough(t *testing.T) {
 	for _, mode := range []string{"Session", "Barrier", "Caller", "Shutdown"} {
 		t.Run(mode, func(t *testing.T) {
 			w := newQueryReader(t, 90)
+			w.observeWriterPersistedTimeTick(1, 120)
 			w.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 98, "", message.MessageTypeRecoveryBarrier, true)}, 100)
 			req := &viewpb.GetQueryPlanRequest{Vchannel: replicaVC, Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}, Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{GuaranteeTimestamp: 120}}}
 			if mode == "Barrier" {
@@ -317,6 +406,7 @@ func TestROQueryPlanReadinessBudget(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				w := newQueryReader(t, 100)
+				w.observeWriterPersistedTimeTick(1, 120)
 				id := qviews.ShardID{VChannel: replicaVC, ReplicaID: 1}
 				candidate := lb.Candidate{ShardID: id, Recovering: true, Changed: make(chan struct{})}
 				if stage != "recovery" {
@@ -401,6 +491,8 @@ func TestROQueryPlanSelection(t *testing.T) {
 		req := &viewpb.GetQueryPlanRequest{Vchannel: replicaVC, Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 91, TransformingTimetick: 88}}, Request: &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}}}
 		// The explicit pair must survive waiting for the higher growing frontier.
 		w.replicaBuffer.Observe(nil, 88)
+		w.observeWriterPersistedTimeTick(1, 91)
+		w.clearWriterPersistedTimeTick(1) // A disconnect retains the last known persisted prefix.
 		start := time.Now()
 		advance := time.AfterFunc(time.Millisecond, func() { w.replicaBuffer.Observe(nil, 91) })
 		defer advance.Stop()
@@ -413,8 +505,12 @@ func TestROQueryPlanSelection(t *testing.T) {
 		bypasses = nil
 		req.BypassHandoff = true
 		req.RoutingConstraints = &viewpb.QueryRoutingConstraints{ExcludedReplicaIds: []int64{1}}
+		// The scanner already covers the floor even if the latest sample trails it.
+		w.observeWriterPersistedTimeTick(2, 90)
+		start = time.Now()
 		resp, err = w.GetQueryPlan(t.Context(), req)
 		require.NoError(t, err)
+		require.Zero(t, time.Since(start))
 		require.EqualValues(t, 2, resp.Primary.Plan.ShardId.ReplicaId)
 		require.Equal(t, []bool{req.GetBypassHandoff()}, bypasses)
 		require.Nil(t, resp.GetRoutingHints())

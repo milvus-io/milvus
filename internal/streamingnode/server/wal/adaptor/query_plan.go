@@ -147,6 +147,7 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 
 type queryPlanner struct {
 	recoveryWaitBudget time.Duration
+	skipFeedback       bool
 	views              *snview.SNQueryViewHandler
 	resolve            func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
 	resources          interface {
@@ -215,7 +216,9 @@ func (p queryPlanner) buildQueryPlan(ctx context.Context, req *viewpb.GetQueryPl
 
 	// Phase 2 targets the replica selected for this VChannel.
 	viewShardID := qviews.NewShardIDFromQVMeta(lease.Meta)
-	p.views.RecordShardAccess(viewShardID)
+	if !p.skipFeedback {
+		p.views.RecordShardAccess(viewShardID)
+	}
 
 	mvccTimer := planMVCC.Begin()
 	mvcc, err := p.resolve(ctx, req, viewShardID.VChannel)

@@ -317,6 +317,12 @@ func (w *roWALAdaptorImpl) clearWriterPersistedTimeTick(term int64) {
 	}
 }
 
+func (w *roWALAdaptorImpl) writerPersistedTimeTick() uint64 {
+	w.writerSyncMu.Lock()
+	defer w.writerSyncMu.Unlock()
+	return w.writerPersisted
+}
+
 func (w *roWALAdaptorImpl) canServeBounded() bool {
 	graceful := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
 	if graceful <= 0 {

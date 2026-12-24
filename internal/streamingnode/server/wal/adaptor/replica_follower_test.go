@@ -626,14 +626,25 @@ func TestPromotedReplicaWriterRetainsReaderDrops(t *testing.T) {
 	first, err := opener.Open(ctx, &wal.OpenOption{Channel: channel})
 	require.NoError(t, err)
 	original := first.(*walAdaptorImpl)
+	shard := qviews.ShardID{VChannel: channel.Name + "_1v0", ReplicaID: 1}
+	original.queryViewHandler.RecordShardAccess(shard)
 	require.NoError(t, original.PrepareHandoff(ctx))
 	require.NoError(t, original.SealHandoff(ctx))
 	reader := original.Demote().(*roWALAdaptorImpl)
 	channel.Term++
+	beforePromotion := time.Now().UnixNano()
 	writer, err := reader.Promote(ctx, channel, func(context.Context) error { return nil })
 	require.NoError(t, err)
 	defer writer.Close()
 	require.Same(t, reader, writer.(*walAdaptorImpl).readSide)
+
+	// A retained handler starts a new feedback window for each writer term.
+	views := writer.(*walAdaptorImpl).queryViewHandler
+	require.Same(t, reader.readViews, views)
+	views.RecordShardAccess(shard)
+	window := views.TakeViewFeedback()
+	require.Greater(t, window.StartUnixNanos, beforePromotion)
+	require.EqualValues(t, 1, window.Shards[shard].RequestCount)
 
 	// Exercise the actual writer append and scanner across in-place handoff.
 	inspector := resource.Resource().TimeTickInspector()
