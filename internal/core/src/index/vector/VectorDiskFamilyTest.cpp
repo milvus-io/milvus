@@ -1235,6 +1235,51 @@ TEST(VectorDiskFamilyTest, MRLBuildLoadAndRefine) {
     EXPECT_FLOAT_EQ(result.distances_[0], 0.0F);
 }
 
+TEST(VectorDiskFamilyTest, MRLMaterializerStreamsCompleteRawFile) {
+    auto files = storage::LocalDirectory::CreateOwned(
+        "/tmp", "vector_disk_mrl_mat_XXXXXX", "vector disk MRL materializer");
+    const auto values = MakeRows<float>();
+    for (bool with_refine : {false, true}) {
+        SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
+                                 : "with_mrl_refine=false");
+        auto adapted = AdaptIndexType({
+            .index_type = knowhere::IndexEnum::INDEX_DISKANN,
+            .field_type = DataType::VECTOR_FLOAT,
+            .element_type = DataType::NONE,
+            .index_engine_version =
+                knowhere::Version::GetCurrentVersion().VersionNumber(),
+            .params = {{METRIC_TYPE, "L2"},
+                       {DIM_KEY, kDim},
+                       {MRL_DIM_KEY, kDim / 2},
+                       {WITH_MRL_REFINE_KEY, with_refine},
+                       {DISK_ANN_MAX_DEGREE, "24"},
+                       {DISK_ANN_SEARCH_LIST_SIZE, "56"},
+                       {DISK_ANN_PQ_CODE_BUDGET, "0.001"},
+                       {DISK_ANN_BUILD_DRAM_BUDGET, "2"},
+                       {DISK_ANN_BUILD_THREAD_NUM, "2"}},
+        });
+        adapted.params["local_dir"] = files->Path();
+        indexbuilder::VectorDiskBuildMaterializer materializer(
+            files->Path(),
+            DataType::VECTOR_FLOAT,
+            DataType::VECTOR_FLOAT,
+            kDim,
+            false,
+            false,
+            kRows,
+            adapted.family,
+            adapted.params);
+        EXPECT_FALSE(materializer.InputSpec().use_memory);
+        auto batch = storage::CreateFieldData(
+            DataType::VECTOR_FLOAT, DataType::NONE, false, kDim);
+        batch->FillFieldData(values.data(), kRows);
+        materializer.Add(batch);
+        materializer.FinishPrimary();
+        auto artifact = std::move(materializer).Build();
+        ASSERT_NE(artifact, nullptr);
+    }
+}
+
 TEST(VectorDiskFamilyTest, MmapCapabilityAndSearch) {
 #ifdef __APPLE__
     GTEST_SKIP() << "faiss mapped I/O is unavailable on macOS";
