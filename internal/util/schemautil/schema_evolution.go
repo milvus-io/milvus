@@ -18,6 +18,7 @@ package schemautil
 
 import (
 	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -46,7 +47,7 @@ func ValidateSchemaEvolution(oldSchema, newSchema *schemapb.CollectionSchema) er
 		return err
 	}
 
-	if err := validateKeptEvolutionFields(oldFields, newFields); err != nil {
+	if err := validateKeptEvolutionFields(oldSchema, newSchema, oldFields, newFields); err != nil {
 		return err
 	}
 	if err := validateAddedEvolutionFields(oldFields, newFields, newSchema); err != nil {
@@ -123,7 +124,7 @@ func buildEvolutionFieldMaps(schema *schemapb.CollectionSchema) (*evolutionField
 	return result, nil
 }
 
-func validateKeptEvolutionFields(oldFields, newFields *evolutionFieldMaps) error {
+func validateKeptEvolutionFields(oldSchema, newSchema *schemapb.CollectionSchema, oldFields, newFields *evolutionFieldMaps) error {
 	for id, oldKind := range oldFields.allIDs {
 		if newKind, kept := newFields.allIDs[id]; kept && oldKind != newKind {
 			return merr.WrapErrParameterInvalidMsg("cannot change field id %d from %s to %s", id, oldKind, newKind)
@@ -142,7 +143,8 @@ func validateKeptEvolutionFields(oldFields, newFields *evolutionFieldMaps) error
 		if oldFields.allIDs[id] != newFields.allIDs[id] {
 			return merr.WrapErrParameterInvalidMsg("cannot change the kind of field id %d in place", id)
 		}
-		if err := validateKeptEvolutionField(oldField, newField); err != nil {
+		_, isStructSub := newFields.structSubFields[id]
+		if err := validateKeptEvolutionField(oldSchema, newSchema, oldField, newField, isStructSub); err != nil {
 			return err
 		}
 	}
@@ -167,7 +169,7 @@ func validateKeptEvolutionFields(oldFields, newFields *evolutionFieldMaps) error
 	return nil
 }
 
-func validateKeptEvolutionField(oldField, newField *schemapb.FieldSchema) error {
+func validateKeptEvolutionField(oldSchema, newSchema *schemapb.CollectionSchema, oldField, newField *schemapb.FieldSchema, isStructSub bool) error {
 	name := oldField.GetName()
 	switch {
 	case name != newField.GetName():
@@ -186,10 +188,19 @@ func validateKeptEvolutionField(oldField, newField *schemapb.FieldSchema) error 
 		return merr.WrapErrParameterInvalidMsg("cannot change the origin marker of struct sub-field %q in place", name)
 	case oldField.GetIsPrimaryKey() != newField.GetIsPrimaryKey(),
 		oldField.GetIsPartitionKey() != newField.GetIsPartitionKey(),
-		oldField.GetIsClusteringKey() != newField.GetIsClusteringKey(),
 		oldField.GetAutoID() != newField.GetAutoID(),
 		oldField.GetIsDynamic() != newField.GetIsDynamic():
 		return merr.WrapErrParameterInvalidMsg("cannot change the structural role of field %q in place", name)
+	case oldField.GetIsClusteringKey() && !newField.GetIsClusteringKey():
+		return merr.WrapErrParameterInvalidMsg("cannot unset clustering key of field %q in place", name)
+	}
+	if !oldField.GetIsClusteringKey() && newField.GetIsClusteringKey() {
+		if isStructSub {
+			return merr.WrapErrParameterInvalidMsg("clustering key is not supported for struct field, field name = %s", name)
+		}
+		if err := validateEnableClusteringKeyField(oldSchema, newField); err != nil {
+			return err
+		}
 	}
 	if err := validateTypeSchemaEvolution(name, oldField.GetTypeSchema(), newField.GetTypeSchema()); err != nil {
 		return err
@@ -433,8 +444,9 @@ func validateDroppedEvolutionField(field *schemapb.FieldSchema, newSchema *schem
 	return nil
 }
 
-// validateEvolutionClusteringKey allows a clustering-key field to be added
-// online, but enforces that a collection is clustered on at most one field.
+// validateEvolutionClusteringKey allows a clustering-key field to be added or
+// enabled online on an unclustered collection, while enforcing that a collection
+// is clustered on at most one field.
 func validateEvolutionClusteringKey(schema *schemapb.CollectionSchema) error {
 	clusteringKey := ""
 	for _, field := range schema.GetFields() {
@@ -445,6 +457,75 @@ func validateEvolutionClusteringKey(schema *schemapb.CollectionSchema) error {
 			return merr.WrapErrParameterInvalidMsg("collection can only have one clustering key, but got both %q and %q", clusteringKey, field.GetName())
 		}
 		clusteringKey = field.GetName()
+	}
+	return nil
+}
+
+// ValidateEnableClusteringKey validates an AlterCollectionField property mutation
+// that binds is_clustering_key=true on an existing top-level field. It returns
+// alreadySet=true when the target field is already the collection's clustering key.
+func ValidateEnableClusteringKey(schema *schemapb.CollectionSchema, fieldName string, rawValue string) (bool, error) {
+	val, err := strconv.ParseBool(strings.TrimSpace(rawValue))
+	if err != nil {
+		return false, merr.WrapErrParameterInvalidMsg("%s should be a boolean, but got %s", common.IsClusteringKey, rawValue)
+	}
+	if !val {
+		return false, merr.WrapErrParameterInvalidMsg("cannot disable or unset %s on field %q", common.IsClusteringKey, fieldName)
+	}
+	var targetField *schemapb.FieldSchema
+	for _, field := range schema.GetFields() {
+		if field.GetName() == fieldName {
+			targetField = field
+			break
+		}
+	}
+	if targetField == nil {
+		return false, merr.WrapErrParameterInvalidMsg("field %s does not exist in collection", fieldName)
+	}
+	if err := validateEnableClusteringKeyField(schema, targetField); err != nil {
+		return false, err
+	}
+	return targetField.GetIsClusteringKey(), nil
+}
+
+func validateEnableClusteringKeyField(schema *schemapb.CollectionSchema, targetField *schemapb.FieldSchema) error {
+	name := targetField.GetName()
+	if typeutil.IsExternalCollection(schema) {
+		return merr.WrapErrParameterInvalidMsg("clustering key is not supported for external collection")
+	}
+	if targetField.GetFieldID() > 0 && targetField.GetFieldID() < common.StartOfUserFieldID {
+		return merr.WrapErrParameterInvalidMsg("system field %q cannot be clustering key", name)
+	}
+	if isReservedEvolutionFieldName(name) {
+		return merr.WrapErrParameterInvalidMsg("system field %q cannot be clustering key", name)
+	}
+	if targetField.GetIsPrimaryKey() {
+		return merr.WrapErrParameterInvalidMsg("primary key field %q cannot be clustering key", name)
+	}
+	if targetField.GetIsDynamic() {
+		return merr.WrapErrParameterInvalidMsg("dynamic field %q cannot be clustering key", name)
+	}
+	if targetField.GetIsFunctionOutput() {
+		return merr.WrapErrParameterInvalidMsg("function output field %q cannot be clustering key", name)
+	}
+	if !typeutil.IsClusteringKeyType(targetField.GetDataType()) {
+		return merr.WrapErrParameterInvalidMsg("clustering key field %s has unsupported data type %s", name, targetField.GetDataType().String())
+	}
+	shouldLoad, err := common.ShouldFieldBeLoaded(targetField.GetTypeParams())
+	if err != nil || !shouldLoad {
+		return merr.WrapErrParameterInvalidMsg("Clustering Key field %s cannot skip loading", name)
+	}
+	for _, field := range schema.GetFields() {
+		if field.GetIsClusteringKey() && field.GetName() != name {
+			return merr.WrapErrParameterInvalidMsg("collection can only have one clustering key, already has %q", field.GetName())
+		}
+	}
+	for _, structField := range schema.GetStructArrayFields() {
+		for _, sub := range structField.GetFields() {
+			if sub.GetIsClusteringKey() {
+				return merr.WrapErrParameterInvalidMsg("collection can only have one clustering key, already has %q", sub.GetName())
+			}
+		}
 	}
 	return nil
 }

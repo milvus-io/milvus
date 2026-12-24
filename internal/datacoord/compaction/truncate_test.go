@@ -43,7 +43,7 @@ func TestPendingTruncateBlocksCompaction(t *testing.T) {
 	require.Len(t, inspector.snapshot(), 1)
 	require.EqualValues(t, 1002, inspector.snapshot()[0].CollectionID)
 
-	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction} {
+	for _, typ := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusterShuffleCompaction} {
 		// Already selected when truncate started.
 		require.ErrorIs(t, enqueueCompaction(t.Context(), inspector, &datapb.CompactionTask{CollectionID: id, Type: typ}), merr.ErrCompactionPlanConflict)
 	}
@@ -73,7 +73,7 @@ func TestPendingTruncateSkipsPolicyViews(t *testing.T) {
 	views, _, err := l0.TriggerOneCollection(ctx, id)
 	require.NoError(t, err)
 	require.Empty(t, views)
-	views, _, err = policy.NewClusteringCompactionPolicy(m, nil, nil, alloc, handler).TriggerOneCollection(ctx, id, true)
+	views, _, err = policy.NewClusterIndexPolicy(m, im, nil, alloc, handler).TriggerOneCollection(ctx, id, true)
 	require.NoError(t, err)
 	require.Empty(t, views)
 	views, _, err = policy.NewForceMergeCompactionPolicy(m, im, alloc, handler).TriggerOneCollection(ctx, id, 1024)

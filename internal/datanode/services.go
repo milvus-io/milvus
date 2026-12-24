@@ -283,15 +283,7 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 			sortFields,
 		)
 	case datapb.CompactionType_ClusteringCompaction:
-		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
-			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
-		}
-		task = compactor.NewClusteringCompactionTask(
-			taskCtx,
-			binlogIO,
-			req,
-			compactionParams,
-		)
+		return merr.Status(merr.WrapErrClusteringCompactionClusterNotSupport("legacy clustering compaction is no longer supported")), nil
 	case datapb.CompactionType_SortCompaction:
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil

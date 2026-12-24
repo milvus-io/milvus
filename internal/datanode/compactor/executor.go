@@ -97,16 +97,12 @@ func getTaskSlotUsage(task Compactor) int64 {
 	// compatible for old datacoord or unexpected request
 	if taskSlotUsage <= 0 {
 		switch task.GetCompactionType() {
-		case datapb.CompactionType_ClusteringCompaction:
-			taskSlotUsage = paramtable.Get().DataCoordCfg.ClusteringCompactionSlotUsage.GetAsInt64()
-		case datapb.CompactionType_MixCompaction:
+		case datapb.CompactionType_MixCompaction, datapb.CompactionType_ClusterShuffleCompaction:
 			taskSlotUsage = paramtable.Get().DataCoordCfg.MixCompactionSlotUsage.GetAsInt64()
 		case datapb.CompactionType_Level0DeleteCompaction:
 			taskSlotUsage = paramtable.Get().DataCoordCfg.L0DeleteCompactionSlotUsage.GetAsInt64()
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			taskSlotUsage = paramtable.Get().DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.GetAsInt64()
-		case datapb.CompactionType_ClusterShuffleCompaction:
-			taskSlotUsage = paramtable.Get().DataCoordCfg.ClusteringCompactionSlotUsage.GetAsInt64()
 		}
 		mlog.Warn(context.TODO(), "illegal task slot usage, change it to a default value",
 			mlog.Int64("illegalSlotUsage", task.GetSlotUsage()),

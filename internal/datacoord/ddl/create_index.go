@@ -36,5 +36,8 @@ func (c *Callbacks) createIndexV2AckCallback(ctx context.Context, result message
 	case c.NotifyIndexChan <- index.IndexInfo.CollectionID:
 	default:
 	}
+	if c.Meta != nil {
+		c.Meta.NotifyClusterMaintenance(index.IndexInfo.CollectionID)
+	}
 	return nil
 }

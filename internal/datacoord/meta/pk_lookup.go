@@ -53,7 +53,7 @@ func hasSchemaClusteringKey(schema *schemapb.CollectionSchema) bool {
 func PKLookupPolicyForSchema(schema *schemapb.CollectionSchema) PKLookupPolicy {
 	mode := resolvePKReadyPolicy()
 	if mode != pkReadyPolicyEither && mode != pkReadyPolicyPkIndexed {
-		if mode == pkReadyPolicySorted && Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() && hasSchemaClusteringKey(schema) {
+		if mode == pkReadyPolicySorted && hasSchemaClusteringKey(schema) {
 			if id := indexparams.PKLookupFieldID(schema); id != 0 {
 				return PKLookupPolicy{FieldID: id, mode: pkReadyPolicyEither}
 			}

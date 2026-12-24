@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
@@ -76,20 +78,31 @@ func (s *analyzeTaskSuite) SetupSuite() {
 		Tasks:   make(map[int64]*indexpb.AnalyzeTask),
 	}
 
+	scope := &clusteringpb.ClusterScope{
+		CollectionId: s.collID,
+		PartitionId:  s.partID,
+		Channel:      "ch0",
+		FieldId:      s.fieldID,
+	}
+	initPath := metautil.BuildClusterStatsSnapshotAttemptPath("files", s.collID, s.partID, "ch0", s.fieldID, s.taskID, 1, "att0")
+
 	// Add task to analyze meta
 	analyzeTask := &indexpb.AnalyzeTask{
-		CollectionID: s.collID,
-		PartitionID:  s.partID,
-		FieldID:      s.fieldID,
-		FieldName:    "vector_field",
-		FieldType:    schemapb.DataType_FloatVector,
-		TaskID:       s.taskID,
-		Version:      1,
-		SegmentIDs:   []int64{101, 102},
-		NodeID:       0,
-		State:        indexpb.JobState_JobStateInit,
-		FailReason:   "",
-		Dim:          128,
+		CollectionID:        s.collID,
+		PartitionID:         s.partID,
+		FieldID:             s.fieldID,
+		FieldName:           "vector_field",
+		FieldType:           schemapb.DataType_FloatVector,
+		TaskID:              s.taskID,
+		Version:             1,
+		SegmentIDs:          []int64{101, 102},
+		NodeID:              0,
+		State:               indexpb.JobState_JobStateInit,
+		FailReason:          "",
+		Dim:                 128,
+		Scope:               scope,
+		CandidateSnapshot:   &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: initPath},
+		ClusterGroupIdBegin: 1001,
 	}
 	analyzeMt.Tasks[s.taskID] = analyzeTask
 
@@ -136,10 +149,38 @@ func (s *analyzeTaskSuite) SetupSuite() {
 	})
 
 	s.mt = &meta.Meta{
-		Segments:  segments,
-		MetaStore: ms,
+		Segments:     segments,
+		MetaStore:    ms,
+		IndexCatalog: newStubVectorIndexCatalog(s.collID, s.fieldID, "L2"),
 	}
 	s.am = analyzeMt
+}
+
+func (s *analyzeTaskSuite) SetupTest() {
+	scope := &clusteringpb.ClusterScope{
+		CollectionId: s.collID,
+		PartitionId:  s.partID,
+		Channel:      "ch0",
+		FieldId:      s.fieldID,
+	}
+	initPath := metautil.BuildClusterStatsSnapshotAttemptPath("files", s.collID, s.partID, "ch0", s.fieldID, s.taskID, 1, "att0")
+	s.am.Tasks[s.taskID] = &indexpb.AnalyzeTask{
+		CollectionID:        s.collID,
+		PartitionID:         s.partID,
+		FieldID:             s.fieldID,
+		FieldName:           "vector_field",
+		FieldType:           schemapb.DataType_FloatVector,
+		TaskID:              s.taskID,
+		Version:             1,
+		SegmentIDs:          []int64{101, 102},
+		NodeID:              0,
+		State:               indexpb.JobState_JobStateInit,
+		FailReason:          "",
+		Dim:                 128,
+		Scope:               scope,
+		CandidateSnapshot:   &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: initPath},
+		ClusterGroupIdBegin: 1001,
+	}
 }
 
 func (s *analyzeTaskSuite) TestBasicTaskOperations() {
@@ -206,10 +247,26 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker() {
 }
 
 func (s *analyzeTaskSuite) newTask() *analyzeTask {
+	scope := &clusteringpb.ClusterScope{
+		CollectionId: s.collID,
+		PartitionId:  s.partID,
+		Channel:      "ch0",
+		FieldId:      s.fieldID,
+	}
+	initPath := metautil.BuildClusterStatsSnapshotAttemptPath("files", s.collID, s.partID, "ch0", s.fieldID, s.taskID, 1, "att0")
 	return NewAnalyzeTask(&indexpb.AnalyzeTask{
-		CollectionID: s.collID,
-		TaskID:       s.taskID,
-		State:        indexpb.JobState_JobStateInit,
+		CollectionID:        s.collID,
+		PartitionID:         s.partID,
+		FieldID:             s.fieldID,
+		FieldName:           "vector_field",
+		FieldType:           schemapb.DataType_FloatVector,
+		Dim:                 128,
+		SegmentIDs:          []int64{101, 102},
+		TaskID:              s.taskID,
+		State:               indexpb.JobState_JobStateInit,
+		Scope:               scope,
+		CandidateSnapshot:   &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: initPath},
+		ClusterGroupIdBegin: 1001,
 	}, s.mt, s.am)
 }
 
@@ -250,105 +307,78 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_SegmentNil() {
 
 	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
 	s.Equal(indexpb.JobState_JobStateFailed, at.GetState())
-	s.Contains(at.GetFailReason(), "102")
+	s.Contains(at.GetFailReason(), "no longer healthy")
 	// The terminal state must be persisted, not only set on the scheduler-owned copy.
 	s.Equal(indexpb.JobState_JobStateFailed, s.am.GetTask(s.taskID).GetState())
-	s.Contains(s.am.GetTask(s.taskID).GetFailReason(), "102")
+	s.Contains(s.am.GetTask(s.taskID).GetFailReason(), "no longer healthy")
 }
 
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_DimExtractionError() {
-	// Use a schema with missing dim TypeParams
-	badSchema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{
-				FieldID:    s.fieldID,
-				Name:       "vector_field",
-				DataType:   schemapb.DataType_FloatVector,
-				TypeParams: []*commonpb.KeyValuePair{}, // no dim
-			},
-		},
+func (s *analyzeTaskSuite) TestCreateTaskOnWorker_LegacyTaskWithoutCandidateSnapshotFails() {
+	legacyProto := &indexpb.AnalyzeTask{
+		TaskID:       7777,
+		CollectionID: s.collID,
+		PartitionID:  s.partID,
+		FieldID:      s.fieldID,
+		FieldName:    "vector_field",
+		FieldType:    schemapb.DataType_FloatVector,
+		SegmentIDs:   []int64{101, 102},
+		State:        indexpb.JobState_JobStateInit,
 	}
-	origColl := s.mt.GetCollection(s.collID)
-	s.mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: badSchema})
-	defer func() {
-		if origColl != nil {
-			s.mt.AddCollection(origColl)
-		} else {
-			s.mt.DropCollection(s.collID)
-		}
-	}()
-
-	// Must create task AFTER swapping collections so schema is the bad one
-	at := s.newTask()
 	catalog := catalogmocks.NewGenericCatalog(s.T())
 	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-
+	am := &AnalyzeMeta{
+		Ctx:     context.Background(),
+		Catalog: catalog,
+		Tasks:   map[int64]*indexpb.AnalyzeTask{7777: legacyProto},
+	}
+	at := NewAnalyzeTask(legacyProto, s.mt, am)
 	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
-	// Should reset to Init state on dim error
-	s.Equal(indexpb.JobState_JobStateInit, at.GetState())
-}
-
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_DataTooSmall() {
-	// Set MinCentroidsNum very high so data is considered too small
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("999999999")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-
-	at := s.newTask()
-	catalog := catalogmocks.NewGenericCatalog(s.T())
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-	defer s.restoreMetaTask(s.am.Tasks[s.taskID])
-
-	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
-	// data too small → skip → mark as finished
-	s.Equal(indexpb.JobState_JobStateFinished, at.GetState())
-	// Persisting Finished is what lets the GC recycle the task's analyze stats files.
-	s.Equal(indexpb.JobState_JobStateFinished, s.am.GetTask(s.taskID).GetState())
+	s.Equal(indexpb.JobState_JobStateFailed, at.GetState())
+	s.Equal(indexpb.JobState_JobStateFailed, am.GetTask(7777).GetState())
+	s.Contains(am.GetTask(7777).GetFailReason(), "no longer supported")
 }
 
 func (s *analyzeTaskSuite) TestCreateTaskOnWorker_TerminalStateNotPersisted() {
-	// Set MinCentroidsNum very high so data is considered too small
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("999999999")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-
-	at := s.newTask()
+	scope := &clusteringpb.ClusterScope{CollectionId: s.collID, PartitionId: 99999, Channel: "ch0", FieldId: s.fieldID}
+	emptyProto := &indexpb.AnalyzeTask{
+		TaskID:            7778,
+		CollectionID:      s.collID,
+		PartitionID:       99999,
+		FieldID:           s.fieldID,
+		FieldName:         "vector_field",
+		FieldType:         schemapb.DataType_FloatVector,
+		SegmentIDs:        []int64{},
+		State:             indexpb.JobState_JobStateInit,
+		Scope:             scope,
+		CandidateSnapshot: &clusteringpb.ClusterSnapshotRef{Scope: scope, Version: 1, Path: metautil.BuildClusterStatsSnapshotAttemptPath("files", s.collID, 99999, "ch0", s.fieldID, 7778, 1, "att0")},
+	}
 	catalog := catalogmocks.NewGenericCatalog(s.T())
-	// The first save is UpdateVersion, the second one is the terminal state transition.
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil).Once()
 	catalog.On("Update", mock.Anything, mock.Anything).
 		Return(merr.WrapErrServiceInternalMsg("mock save error")).Once()
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-	s.am.Catalog = catalog
-	defer s.restoreMetaTask(s.am.Tasks[s.taskID])
-	stateBefore := s.am.GetTask(s.taskID).GetState()
-
+	am := &AnalyzeMeta{
+		Ctx:     context.Background(),
+		Catalog: catalog,
+		Tasks:   map[int64]*indexpb.AnalyzeTask{7778: emptyProto},
+	}
+	at := NewAnalyzeTask(emptyProto, s.mt, am)
 	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
-	// A failed persistence leaves the task at Init so the scheduler re-enqueues it,
-	// rather than dropping it on an in-memory-only terminal state.
+	// A failed terminal persistence leaves the task at Init so the scheduler re-enqueues it.
 	s.Equal(indexpb.JobState_JobStateInit, at.GetState())
-	s.Equal(stateBefore, s.am.GetTask(s.taskID).GetState())
+	s.Equal(indexpb.JobState_JobStateInit, am.GetTask(7778).GetState())
 }
 
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_NumClustersCapped() {
-	// Set MaxCentroidsNum=1, MinCentroidsNum=1, SegmentMaxSize very small to force numClusters > max
-	origMax := Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.SwapTempValue("1")
-	defer Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.SwapTempValue(origMax)
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("1")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-	origSegSize := Params.DataCoordCfg.SegmentMaxSize.SwapTempValue("0.0001")
-	defer Params.DataCoordCfg.SegmentMaxSize.SwapTempValue(origSegSize)
-
+func (s *analyzeTaskSuite) TestCreateTaskOnWorker_PlacedResourceForwarded() {
 	at := s.newTask()
 	catalog := catalogmocks.NewGenericCatalog(s.T())
 	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
 	s.am.Catalog = catalog
+	defer s.restoreMetaTask(proto.Clone(s.am.Tasks[s.taskID]).(*indexpb.AnalyzeTask))
 
 	charged := taskcommon.Resource{CPU: 3, Memory: 123 << 20}
 	var placed taskcommon.Resource
 	cluster := session.NewMockCluster(s.T())
 	cluster.EXPECT().CreateAnalyze(mock.Anything, mock.MatchedBy(func(req *workerpb.AnalyzeRequest) bool {
-		return req.NumClusters == 1 // capped at MaxCentroidsNum=1
+		return req.NumClusters >= 1
 	}), mock.Anything).RunAndReturn(
 		func(_ int64, _ *workerpb.AnalyzeRequest, resource taskcommon.Resource) error {
 			placed = resource
@@ -414,7 +444,7 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_SegmentStatsPopulated() {
 			return false
 		}
 		// Clustering params should be populated
-		if req.MaxTrainSizeRatio == 0 || req.MaxClusterSize == 0 || req.TaskSlot == 0 {
+		if req.MaxTrainSizeRatio == 0 || req.MaxSegmentRows == 0 || req.TaskSlot == 0 {
 			return false
 		}
 		return true
@@ -576,7 +606,7 @@ func (s *analyzeTaskSuite) TestClusterStatsInitPricingThresholdAndAttemptRotatio
 		IsManual:            true, // manual trigger MUST NOT bypass 10 * max_segment_size!
 	}
 
-	// 1. Verify 10% trainSampleRatio pricing on target column (vs 100% legacy Analyze pricing).
+	// 1. Verify 10% trainSampleRatio pricing on target column (while retired legacy tasks without CandidateSnapshot return Default).
 	at := NewAnalyzeTask(clusterInitTask, s.mt, s.am)
 	legacyAt := NewAnalyzeTask(&indexpb.AnalyzeTask{
 		TaskID:       887,
@@ -588,7 +618,7 @@ func (s *analyzeTaskSuite) TestClusterStatsInitPricingThresholdAndAttemptRotatio
 	}, s.mt, s.am)
 	fullFieldBytes := int64(3000 * 128 * 4)
 	s.Equal(taskresource.ClusterStatsInit(fullFieldBytes, 0.10), at.GetTaskResource())
-	s.Equal(taskresource.Analyze(fullFieldBytes), legacyAt.GetTaskResource())
+	s.Equal(taskresource.Default(), legacyAt.GetTaskResource())
 
 	// 2. Admission threshold is computed via initDataSizeMultiplierLimit (10 * 1 MiB = 10 MiB);
 	// once admitted, dispatch does NOT re-check byte threshold and only retires without snapshot when no live sorted L1 rows remain.
@@ -734,6 +764,7 @@ func (s *analyzeTaskSuite) TestClusterStatsInitPricingMatchesDispatchedSegmentSe
 		return nil, nil, nil
 	})
 	s.Require().NoError(err)
+	mt.IndexCatalog = newStubVectorIndexCatalog(s.collID, s.fieldID, "L2")
 	mt.DataViewManager = dataview.NewManager(realCat, nil)
 
 	schema := s.mt.GetCollection(s.collID).Schema
@@ -1005,96 +1036,67 @@ func (s *analyzeTaskSuite) TestClusterStatsInitConfigurablePodMemoryBudgetAndFai
 type stubDiskIndexCatalog struct {
 	meta.SegmentIndexCatalog
 	allDisk bool
+	indexes []*model.Index
 }
+
+func (c stubDiskIndexCatalog) SetCollectionSchemaGetter(func(int64) *schemapb.CollectionSchema) {}
+
+func (c stubDiskIndexCatalog) HasIndex(int64) bool { return false }
 
 func (c stubDiskIndexCatalog) AllDenseWithDiskIndex(int64, *schemapb.CollectionSchema) bool {
 	return c.allDisk
 }
 
-func (s *analyzeTaskSuite) TestCreateTaskOnWorker_WideTableDiskSegmentSizeAndMaxRows() {
+func (c stubDiskIndexCatalog) GetIndexesForCollection(int64, string) []*model.Index {
+	return c.indexes
+}
+
+func newStubVectorIndexCatalog(collID, fieldID int64, metricType string) stubDiskIndexCatalog {
+	var params []*commonpb.KeyValuePair
+	params = append(params, &commonpb.KeyValuePair{Key: common.IndexTypeKey, Value: "HNSW"})
+	if metricType != "" {
+		params = append(params, &commonpb.KeyValuePair{Key: common.MetricTypeKey, Value: metricType})
+	}
+	return stubDiskIndexCatalog{
+		indexes: []*model.Index{{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexID:      501,
+			IndexName:    "vec_idx",
+			IndexParams:  params,
+		}},
+	}
+}
+
+func (s *analyzeTaskSuite) TestCreateTaskOnWorker_MissingVectorMetricTypeFails() {
+	origCat := s.mt.IndexCatalog
+	defer func() { s.mt.IndexCatalog = origCat }()
+
+	// Index without metric_type must fail fast instead of defaulting to L2.
+	s.mt.IndexCatalog = newStubVectorIndexCatalog(s.collID, s.fieldID, "")
+	at := s.newTask()
+	catalog := catalogmocks.NewGenericCatalog(s.T())
+	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
+	s.am.Catalog = catalog
+	defer s.restoreMetaTask(proto.Clone(s.am.Tasks[s.taskID]).(*indexpb.AnalyzeTask))
+
+	at.CreateTaskOnWorker(1, session.NewMockCluster(s.T()), at.GetTaskResource())
+	s.Equal(indexpb.JobState_JobStateFailed, at.GetState())
+	s.Contains(at.GetFailReason(), "missing metric_type")
+}
+
+func (s *analyzeTaskSuite) TestResolveExpectedSegmentSizeDiskVsMemory() {
 	const giB = int64(1) << 30
 	origSegSize := Params.DataCoordCfg.SegmentMaxSize.SwapTempValue("1024")
 	defer Params.DataCoordCfg.SegmentMaxSize.SwapTempValue(origSegSize)
 	origDiskSegSize := Params.DataCoordCfg.DiskSegmentMaxSize.SwapTempValue("2048")
 	defer Params.DataCoordCfg.DiskSegmentMaxSize.SwapTempValue(origDiskSegSize)
-	origMaxRatio := Params.DataCoordCfg.ClusteringCompactionMaxSegmentSizeRatio.SwapTempValue("1.0")
-	defer Params.DataCoordCfg.ClusteringCompactionMaxSegmentSizeRatio.SwapTempValue(origMaxRatio)
-	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("16")
-	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
-	origMax := Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.SwapTempValue("10240")
-	defer Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.SwapTempValue(origMax)
-	origMaxRows := Params.DataCoordCfg.SegmentMaxRows.SwapTempValue("4000000")
-	defer Params.DataCoordCfg.SegmentMaxRows.SwapTempValue(origMaxRows)
 
-	// Wide-table segment: only 2M rows (vector column 2M * 128 * 4B = ~1 GiB -> used to compute numClusters=1 < 16 and skip!),
-	// while full segment size across scalar/JSON columns is 32 GiB.
-	s.mt.Segments.SetSegment(301, meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID:           301,
-		CollectionID: s.collID,
-		PartitionID:  s.partID,
-		State:        commonpb.SegmentState_Flushed,
-		NumOfRows:    2_000_000,
-		Binlogs: []*datapb.FieldBinlog{
-			{FieldID: s.fieldID, Binlogs: []*datapb.Binlog{{LogID: 3101, LogSize: 1 * giB, MemorySize: 1 * giB}}},
-			{FieldID: 999, Binlogs: []*datapb.Binlog{{LogID: 3102, LogSize: 31 * giB, MemorySize: 31 * giB}}},
-		},
-	}))
-	defer s.mt.Segments.DropSegment(301)
+	schema := s.mt.GetCollection(s.collID).Schema
+	s.Equal(1*giB, ResolveExpectedSegmentSize(s.mt, s.collID, schema))
 
-	catalog := catalogmocks.NewGenericCatalog(s.T())
-	catalog.On("Update", mock.Anything, mock.Anything).Return(nil)
-
-	runLegacyDispatch := func(taskID int64, segID int64) int64 {
-		tp := &indexpb.AnalyzeTask{
-			TaskID:       taskID,
-			CollectionID: s.collID,
-			PartitionID:  s.partID,
-			FieldID:      s.fieldID,
-			FieldName:    "vector_field",
-			FieldType:    schemapb.DataType_FloatVector,
-			SegmentIDs:   []int64{segID},
-			State:        indexpb.JobState_JobStateInit,
-		}
-		am := &AnalyzeMeta{
-			Ctx:     context.Background(),
-			Catalog: catalog,
-			Tasks:   map[int64]*indexpb.AnalyzeTask{taskID: tp},
-		}
-		at := NewAnalyzeTask(tp, s.mt, am)
-		var gotClusters int64
-		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().CreateAnalyze(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-			func(_ int64, req *workerpb.AnalyzeRequest, _ taskcommon.Resource) error {
-				gotClusters = req.GetNumClusters()
-				return nil
-			}).Once()
-		at.CreateTaskOnWorker(1, cluster, taskcommon.Resource{CPU: 1, Memory: giB})
-		s.Equal(indexpb.JobState_JobStateInProgress, at.GetState())
-		return gotClusters
-	}
-
-	// 1. Wide table with default SegmentMaxSize=1024 MiB -> 32 GiB / 1 GiB = 32 clusters (not skipped!).
-	s.Equal(int64(32), runLegacyDispatch(2001, 301))
-
-	// 2. Wide table with AllDenseWithDiskIndex=true -> uses DiskSegmentMaxSize=2048 MiB -> 32 GiB / 2 GiB = 16 clusters.
 	origIdxCat := s.mt.IndexCatalog
 	s.mt.IndexCatalog = stubDiskIndexCatalog{allDisk: true}
 	defer func() { s.mt.IndexCatalog = origIdxCat }()
-	s.Equal(int64(16), runLegacyDispatch(2002, 301))
-	s.mt.IndexCatalog = origIdxCat
-
-	// 3. Narrow table hitting SegmentMaxRows (12M rows < 1 GiB bytes, maxRows = 4M) -> row-capped size = 3 GiB -> 3 clusters.
-	Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("1")
-	s.mt.Segments.SetSegment(302, meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID:           302,
-		CollectionID: s.collID,
-		PartitionID:  s.partID,
-		State:        commonpb.SegmentState_Flushed,
-		NumOfRows:    12_000_000,
-		Binlogs: []*datapb.FieldBinlog{
-			{FieldID: s.fieldID, Binlogs: []*datapb.Binlog{{LogID: 3201, LogSize: 256 << 20, MemorySize: 256 << 20}}},
-		},
-	}))
-	defer s.mt.Segments.DropSegment(302)
-	s.Equal(int64(3), runLegacyDispatch(2003, 302))
+	s.Equal(2*giB, ResolveExpectedSegmentSize(s.mt, s.collID, schema))
 }

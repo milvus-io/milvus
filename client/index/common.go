@@ -26,6 +26,7 @@ const (
 	IndexTypeKey  = `index_type`
 	MetricTypeKey = `metric_type`
 	ParamsKey     = `params`
+	ClusteringKey = `clustering`
 )
 
 // IndexState export index state

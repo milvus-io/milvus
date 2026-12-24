@@ -477,6 +477,22 @@ func (s *CollectionSuite) TestAlterCollectionFieldProperties() {
 		err := s.client.AlterCollectionFieldProperty(ctx, NewAlterCollectionFieldPropertiesOption("coll", "field").WithProperty(key, value))
 		s.Error(err)
 	})
+
+	s.Run("with_is_clustering_key", func() {
+		s.mock.EXPECT().AlterCollectionField(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, acr *milvuspb.AlterCollectionFieldRequest) (*commonpb.Status, error) {
+			s.Equal(collName, acr.GetCollectionName())
+			s.Equal(fieldName, acr.GetFieldName())
+			if s.Len(acr.GetProperties(), 1) {
+				item := acr.GetProperties()[0]
+				s.Equal("is_clustering_key", item.GetKey())
+				s.Equal("true", item.GetValue())
+			}
+			return merr.Success(), nil
+		}).Once()
+
+		err := s.client.AlterCollectionFieldProperty(ctx, NewAlterCollectionFieldPropertiesOption(collName, fieldName).WithIsClusteringKey(true))
+		s.NoError(err)
+	})
 }
 
 func (s *CollectionSuite) TestGetCollectionStats() {

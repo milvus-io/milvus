@@ -492,7 +492,10 @@ func populateL2CompactionClusterPlanFields(
 			}
 		}
 		if metric == "" {
-			metric = "L2"
+			return merr.WrapErrDataIntegrityMsg(
+				"vector cluster compaction plan %d lacks metric_type for collection %d field %d",
+				taskProto.GetPlanID(), scope.GetCollectionId(), f.GetFieldID(),
+			)
 		}
 		plan.VectorClusterMetricType = metric
 		plan.SpecialClusterGroupId = specialGroupID

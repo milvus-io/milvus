@@ -35,5 +35,11 @@ func (c *Callbacks) alterIndexV2AckCallback(ctx context.Context, result message.
 	if err := c.IndexMeta.AlterIndex(ctx, indexModels...); err != nil {
 		return err
 	}
-	return qvresource.PublishIndexes(ctx, result.Message.Header().GetCollectionId())
+	if err := qvresource.PublishIndexes(ctx, result.Message.Header().GetCollectionId()); err != nil {
+		return err
+	}
+	if c.Meta != nil {
+		c.Meta.NotifyClusterMaintenance(result.Message.Header().GetCollectionId())
+	}
+	return nil
 }

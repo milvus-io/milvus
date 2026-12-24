@@ -8411,12 +8411,7 @@ func TestValidateAddFieldRequest(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("explicit clustering key allowed even when implicit clustering key configs are true", func(t *testing.T) {
-		oldVec := paramtable.Get().CommonCfg.UseVectorAsClusteringKey.SwapTempValue("true")
-		defer paramtable.Get().CommonCfg.UseVectorAsClusteringKey.SwapTempValue(oldVec)
-		oldPart := paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.SwapTempValue("true")
-		defer paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.SwapTempValue(oldPart)
-
+	t.Run("explicit clustering key allowed alongside partition key field", func(t *testing.T) {
 		schema := baseSchema()
 		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
 			FieldID:        105,

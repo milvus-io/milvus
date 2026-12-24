@@ -31,7 +31,6 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -56,219 +55,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-func TestClusteringCompactionTaskStorageV3Suite(t *testing.T) {
-	suite.Run(t, new(ClusteringCompactionTaskStorageV3Suite))
-}
-
-func TestClusteringInitLOBCompactionContextDecodesAcrossPartitionBases(t *testing.T) {
-	paramtable.Get().Init(paramtable.NewBaseTable())
-	params := compaction.GenParams()
-	task := &clusteringCompactionTask{
-		collectionID: 10,
-		partitionID:  20,
-		plan: &datapb.CompactionPlan{
-			Type: datapb.CompactionType_ClusteringCompaction,
-			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-				{FieldID: 101, Name: "text", DataType: schemapb.DataType_Text},
-			}},
-			SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{{
-				SegmentID: 1,
-				Manifest: packed.MarshalManifestPath(
-					params.StorageConfig.GetRootPath()+"/files/insert_log/10/20/1", 1),
-			}},
-		},
-		compactionParams: params,
-	}
-
-	require.NoError(t, task.initLOBCompactionContext(context.Background()))
-	require.NotNil(t, task.lobContext)
-	require.True(t, task.lobContext.ShouldRewriteAnyField())
-	require.True(t, task.lobContext.DecodeTextFromSource)
-	sourceConfigs, err := task.lobContext.GetSourceTextColumnConfigs(task.plan.GetSegmentBinlogs()[0].GetManifest())
-	require.NoError(t, err)
-	require.Len(t, sourceConfigs, 1)
-	require.Contains(t, sourceConfigs[0].LobBasePath, "/files/insert_log/10/20/lobs/101")
-}
-
-type ClusteringCompactionTaskStorageV3Suite struct {
-	ClusteringCompactionTaskSuite
-}
-
-func (s *ClusteringCompactionTaskStorageV3Suite) SetupTest() {
-	s.setupTest()
-}
-
-func (s *ClusteringCompactionTaskStorageV3Suite) TearDownTest() {
-	initcore.CleanArrowFileSystem()
-	s.ClusteringCompactionTaskSuite.TearDownTest()
-}
-
-func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarAnalyzeManifestWithRowID() {
-	var segmentID int64 = 1001
-
-	rootPath := s.T().TempDir()
-	paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, rootPath)
-	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
-	defer paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key)
-	initcore.CleanArrowFileSystem()
-	initcore.InitLocalArrowFileSystem(rootPath)
-	s.task.compactionParams = compaction.GenParams()
-
-	fBinlogs, _, _, _, manifest, _, _, err := s.initStorageV3Segments(10240, segmentID)
-	s.Require().NoError(err)
-	s.Require().NotEmpty(manifest)
-
-	s.task.plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{
-		{
-			CollectionID:   CollectionID,
-			PartitionID:    PartitionID,
-			SegmentID:      segmentID,
-			FieldBinlogs:   storage.SortFieldBinlogs(fBinlogs),
-			StorageVersion: storage.StorageV3,
-			Manifest:       manifest,
-			InsertChannel:  fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", CollectionID),
-		},
-	}
-
-	s.task.plan.Schema = genCollectionSchema()
-	s.task.plan.ClusteringKeyField = 100
-	s.task.plan.PreferSegmentRows = 2048
-	s.task.plan.MaxSegmentRows = 2048
-	s.task.plan.MaxSize = 1024 * 1024 * 1024
-	s.task.plan.PreAllocatedSegmentIDs = &datapb.IDRange{
-		Begin: 1,
-		End:   101,
-	}
-	s.task.plan.PreAllocatedLogIDs = &datapb.IDRange{
-		Begin: 200,
-		End:   2000,
-	}
-
-	err = s.task.init()
-	s.Require().NoError(err)
-	defer s.task.cleanUp(context.Background())
-
-	frequencies := &scalarFrequencies{counts: make(map[any]int64)}
-	s.Require().NoError(s.task.scalarAnalyzeSegment(context.Background(), s.task.plan.SegmentBinlogs[0], frequencies))
-	s.Require().Len(frequencies.counts, 10240)
-	for _, count := range frequencies.counts {
-		s.Require().EqualValues(1, count)
-	}
-}
-
-func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarCompactionWithManifest() {
-	var segmentID int64 = 1001
-
-	rootPath := s.T().TempDir()
-	paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, rootPath)
-	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
-	defer paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key)
-	initcore.CleanArrowFileSystem()
-	initcore.InitLocalArrowFileSystem(rootPath)
-	s.task.compactionParams = compaction.GenParams()
-
-	fBinlogs, _, _, _, manifest, _, _, err := s.initStorageV3Segments(10240, segmentID)
-	s.Require().NoError(err)
-	s.Require().NotEmpty(manifest)
-
-	s.task.plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{
-		{
-			CollectionID:   CollectionID,
-			PartitionID:    PartitionID,
-			SegmentID:      segmentID,
-			FieldBinlogs:   storage.SortFieldBinlogs(fBinlogs),
-			StorageVersion: storage.StorageV3,
-			Manifest:       manifest,
-			InsertChannel:  fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", CollectionID),
-		},
-	}
-
-	s.task.plan.Schema = genCollectionSchema()
-	s.task.plan.ClusteringKeyField = 100
-	s.task.plan.PreferSegmentRows = 2048
-	s.task.plan.MaxSegmentRows = 2048
-	s.task.plan.MaxSize = 1024 * 1024 * 1024
-	s.task.plan.PreAllocatedSegmentIDs = &datapb.IDRange{
-		Begin: 1,
-		End:   101,
-	}
-	s.task.plan.PreAllocatedLogIDs = &datapb.IDRange{
-		Begin: 200,
-		End:   2000,
-	}
-
-	compactionResult, err := s.task.Compact()
-	s.Require().NoError(err)
-	s.Require().NotNil(compactionResult)
-	s.Equal(5, len(compactionResult.GetSegments()))
-
-	var totalRows int64
-	for _, segment := range compactionResult.GetSegments() {
-		totalRows += segment.GetNumOfRows()
-		sizes := segment.GetStats().GetFieldLogicalSizes()
-		s.EqualValues(segment.GetNumOfRows(), sizes.GetRowCount())
-		s.EqualValues(segment.GetNumOfRows()*8, sizes.GetFields()[common.RowIDField].GetPayloadBytes())
-		s.EqualValues(storage.StorageV3, segment.GetStorageVersion())
-		s.NotEmpty(segment.GetManifest())
-		s.NotEmpty(segment.GetInsertLogs())
-		s.Equal(1, len(segment.GetField2StatslogPaths()))
-	}
-	s.EqualValues(10239, totalRows)
-}
-
-func (s *ClusteringCompactionTaskStorageV3Suite) initStorageV3Segments(rows int, segmentID int64) (
-	inserts map[int64]*datapb.FieldBinlog,
-	deltas *datapb.FieldBinlog,
-	stats map[int64]*datapb.FieldBinlog,
-	bm25Stats map[int64]*datapb.FieldBinlog,
-	manifest string,
-	size int64,
-	segmentStats *datapb.Statistics,
-	err error,
-) {
-	rootPath := paramtable.Get().LocalStorageCfg.Path.GetValue()
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(rootPath))
-	bfs := pkoracle.NewBloomFilterSet()
-
-	k := metautil.JoinIDPath(CollectionID, PartitionID, segmentID)
-	basePath := path.Join(rootPath, common.SegmentInsertLogPath, k)
-	manifestPath := packed.MarshalManifestPath(basePath, packed.ManifestEarliest)
-
-	seg := metacache.NewSegmentInfo(&datapb.SegmentInfo{
-		ManifestPath: manifestPath,
-	}, bfs, nil, metacache.NewEmptySegmentStats())
-	metacache.UpdateNumOfRows(int64(rows))(seg)
-	mc := metacache.NewMockMetaCache(s.T())
-	mc.EXPECT().Collection().Return(CollectionID).Maybe()
-	mc.EXPECT().GetSchema(mock.Anything).Return(genCollectionSchema()).Maybe()
-	mc.EXPECT().GetSegmentByID(segmentID).Return(seg, true).Maybe()
-	mc.EXPECT().GetSegmentsBy(mock.Anything, mock.Anything).Return([]*metacache.SegmentInfo{seg}).Maybe()
-	mc.EXPECT().UpdateSegments(mock.Anything, mock.Anything).Run(func(action metacache.SegmentAction, filters ...metacache.SegmentFilter) {
-		action(seg)
-	}).Return().Maybe()
-
-	channelName := fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", CollectionID)
-	deleteData := storage.NewDeleteData(
-		[]storage.PrimaryKey{storage.NewInt64PrimaryKey(100)},
-		[]uint64{tsoutil.ComposeTSByTime(getMilvusBirthday().Add(time.Second))},
-	)
-	pack := new(syncmgr.SyncPack).
-		WithCollectionID(CollectionID).
-		WithPartitionID(PartitionID).
-		WithSegmentID(segmentID).
-		WithChannelName(channelName).
-		WithInsertData(genInsertData(rows, segmentID, genCollectionSchema())).
-		WithDeleteData(deleteData)
-	sch := genCollectionSchema()
-	fields := typeutil.GetAllFieldSchemas(sch)
-	columnGroups := storagecommon.SplitColumns(fields, map[int64]storagecommon.ColumnStats{}, storagecommon.NewSelectedDataTypePolicy(), storagecommon.NewRemanentShortPolicy(-1))
-	bw := syncmgr.NewBulkPackWriterV3(mc, sch, cm, s.mockAlloc, packed.DefaultWriteBufferSize, 0, &indexpb.StorageConfig{
-		StorageType: "local",
-		RootPath:    rootPath,
-	}, columnGroups, manifestPath)
-	return bw.Write(context.Background(), pack)
-}
 
 func TestMixCompactionTaskStorageV3Suite(t *testing.T) {
 	suite.Run(t, new(MixCompactionTaskStorageV3Suite))
@@ -631,7 +417,7 @@ func genTextLOBInsertData(rows int, seed int64, schema *schemapb.CollectionSchem
 // The V3 source has four rows. A delete and a TTL expiration remove two.
 // Each surviving row is written to a separate segment under REWRITE_ALL.
 func TestCompactionRewrittenTextSizesAfterDeleteTTLAndSplit(t *testing.T) {
-	for _, kind := range []datapb.CompactionType{datapb.CompactionType_MixCompaction, datapb.CompactionType_ClusteringCompaction} {
+	for _, kind := range []datapb.CompactionType{datapb.CompactionType_MixCompaction} {
 		t.Run(kind.String(), func(t *testing.T) {
 			setupBumpUTEnv(t)
 			const nameID, bodyID = int64(104), int64(105)
@@ -660,25 +446,14 @@ func TestCompactionRewrittenTextSizesAfterDeleteTTLAndSplit(t *testing.T) {
 			require.Equal(t, &datapb.FieldLogicalSize{PayloadBytes: 155544}, input.GetFields()[bodyID])
 
 			fix.task.plan.MaxSize, fix.task.compactionParams.BinLogMaxSize = 1, 1
-			var result *datapb.CompactionPlanResult
-			var err error
-			if kind == datapb.CompactionType_ClusteringCompaction {
-				task := newClusteringTextTask(fix)
-				task.currentTime = now
-				result, err = task.Compact()
-				require.NoError(t, err)
-				require.Len(t, task.clusterBuffers, 1, "both segments must come from the same bucket")
-				require.Equal(t, compaction.LOBStrategyRewriteAll, task.lobContext.GetStrategy(bodyID))
-			} else {
-				plan, params := fix.task.plan, fix.task.compactionParams
-				plan.Type, params.UseMergeSort, params.MaxSegmentMergeSort = kind, true, 16
-				fix.segment.IsSorted = true
-				task := NewMixCompactionTask(context.Background(), binlogio.NewBinlogIO(fix.task.chunkManager), fix.task.chunkManager, plan, params, []int64{bumpFxPKField})
-				task.currentTime = now
-				result, err = task.Compact()
-				require.NoError(t, err)
-				require.Equal(t, compaction.LOBStrategyRewriteAll, task.lobContext.GetStrategy(bodyID))
-			}
+			plan, params := fix.task.plan, fix.task.compactionParams
+			plan.Type, params.UseMergeSort, params.MaxSegmentMergeSort = kind, true, 16
+			fix.segment.IsSorted = true
+			task := NewMixCompactionTask(context.Background(), binlogio.NewBinlogIO(fix.task.chunkManager), fix.task.chunkManager, plan, params, []int64{bumpFxPKField})
+			task.currentTime = now
+			result, err := task.Compact()
+			require.NoError(t, err)
+			require.Equal(t, compaction.LOBStrategyRewriteAll, task.lobContext.GetStrategy(bodyID))
 			outputs := result.GetSegments()
 			require.Len(t, outputs, 2)
 			require.NotEqual(t, outputs[0].GetSegmentID(), outputs[1].GetSegmentID())
@@ -802,93 +577,4 @@ func TestCompactionReusedTextLogicalSizes(t *testing.T) {
 			require.EqualValues(t, len(bodies)-len(deletes), rowCount)
 		})
 	}
-}
-
-func newClusteringTextTask(fixture *bumpFixture) *clusteringCompactionTask {
-	plan := proto.Clone(fixture.task.plan).(*datapb.CompactionPlan)
-	plan.Type = datapb.CompactionType_ClusteringCompaction
-	plan.ClusteringKeyField = bumpFxPKField
-	plan.PreferSegmentRows, plan.MaxSegmentRows = 128, 128
-	plan.AnalyzeResultPath = fixture.cfg.RootPath + "/analyze_stats/999"
-	return NewClusteringCompactionTask(context.Background(), binlogio.NewBinlogIO(fixture.task.chunkManager), plan, fixture.task.compactionParams)
-}
-
-func TestClusteringTextRewriteAcrossPartitionNamespaces(t *testing.T) {
-	setupBumpUTEnv(t)
-	const textID = int64(105)
-	const rows = 6
-	fixture := buildBumpFixture(t, withRows(rows),
-		withSourceFields(&schemapb.FieldSchema{FieldID: textID, Name: "text_lob", DataType: schemapb.DataType_Text}),
-		withFillValue(func(i int, _ uint64, values map[int64]any) { values[textID] = bumpFxLobText(i) }),
-		withTextLOBSource(textID), withLegacySourceNamespace())
-	task := newClusteringTextTask(fixture)
-	result, err := task.Compact()
-	require.NoError(t, err)
-	require.Len(t, result.Segments, 1)
-	segment := result.Segments[0]
-	require.EqualValues(t, rows, segment.NumOfRows)
-	base, _, err := packed.UnmarshalManifestPath(segment.Manifest)
-	require.NoError(t, err)
-	require.Equal(t, storage.SegmentManifestBasePath(fixture.cfg.RootPath, CollectionID, PartitionID, segment.SegmentID), base)
-	lobFiles, err := packed.GetManifestLobFiles(segment.Manifest, fixture.cfg)
-	require.NoError(t, err)
-	require.NotEmpty(t, lobFiles)
-	require.NotNil(t, task.lobContext)
-	require.True(t, task.lobContext.DecodeTextFromSource)
-	configs, err := task.lobContext.GetSourceTextColumnConfigs(segment.Manifest)
-	require.NoError(t, err)
-	reader, err := storage.NewTextDecodedManifestRecordReader(context.Background(), segment.Manifest, task.plan.Schema, configs,
-		storage.WithVersion(storage.StorageV3), storage.WithStorageConfig(fixture.cfg))
-	require.NoError(t, err)
-	defer reader.Close()
-	readRows := 0
-	for {
-		record, err := reader.Next()
-		if err == io.EOF {
-			break
-		}
-		require.NoError(t, err)
-		for row := 0; row < record.Len(); row++ {
-			require.EqualValues(t, readRows, record.Column(bumpFxPKField).(*array.Int64).Value(row))
-			require.Equal(t, bumpFxLobText(readRows), record.Column(textID).(*array.String).Value(row))
-			readRows++
-		}
-	}
-	require.Equal(t, rows, readRows)
-}
-
-func TestClusteringTextAddedAfterAllSourceSegments(t *testing.T) {
-	setupBumpUTEnv(t)
-	const textID = int64(105)
-	const rows = 6
-	fixture := buildBumpFixture(t, withRows(rows), withLegacySourceNamespace(),
-		withTargetAddedField(&schemapb.FieldSchema{FieldID: textID, Name: "added_text", DataType: schemapb.DataType_Text, Nullable: true}))
-	task := newClusteringTextTask(fixture)
-	task.compactionParams.BinLogMaxSize = 1 // Each source row produces a separate all-null TEXT batch.
-	result, err := task.Compact()
-	require.NoError(t, err)
-	require.True(t, task.lobContext.DecodeTextFromSource)
-	require.Len(t, result.Segments, 1)
-	segment := result.Segments[0]
-	require.EqualValues(t, rows, segment.NumOfRows)
-	configs, err := task.lobContext.GetSourceTextColumnConfigs(segment.Manifest)
-	require.NoError(t, err)
-	reader, err := storage.NewTextDecodedManifestRecordReader(context.Background(), segment.Manifest, task.plan.Schema, configs,
-		storage.WithVersion(storage.StorageV3), storage.WithStorageConfig(fixture.cfg))
-	require.NoError(t, err)
-	defer reader.Close()
-	readRows := 0
-	for {
-		record, err := reader.Next()
-		if err == io.EOF {
-			break
-		}
-		require.NoError(t, err)
-		require.Equal(t, record.Len(), record.Column(textID).NullN())
-		for row := 0; row < record.Len(); row++ {
-			require.EqualValues(t, readRows, record.Column(bumpFxPKField).(*array.Int64).Value(row))
-			readRows++
-		}
-	}
-	require.Equal(t, rows, readRows)
 }

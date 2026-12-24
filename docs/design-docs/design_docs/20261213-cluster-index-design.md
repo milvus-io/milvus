@@ -592,8 +592,6 @@ During `QueryView` `Preparing -> Up`, `clusterViewModule` prepares an immutable
 
 | Key | Default | Dynamic | Description |
 | --- | --- | --- | --- |
-| `dataCoord.clusterIndex.enable` | `false` | Yes | Master switch for Cluster Index tasks (`Init`, `Shuffle`, `Refresh`) |
-| `dataCoord.clusterIndex.autoEnable` | `false` | Yes | Enable automatic background `Init`, `Refresh`, and `Shuffle` patrol |
 | `dataCoord.clusterIndex.initDataSizeMultiplierLimit` | `10` | Yes | Mandatory minimum sorted L1 footprint (`10 * max_segment_size`) checked at `Init` admission for automatic and manual triggers |
 | `dataCoord.clusterIndex.preferSegmentSizeRatio` | `0.9` | Yes | Preferred target segment size ratio relative to `max_segment_size` |
 | `dataCoord.clusterIndex.groupSplitSizeMultiplier` | `2.0` | Yes | Multiplier on `maxSegmentRows` defining `R_max_group` for online group splits |

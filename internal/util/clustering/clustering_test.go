@@ -52,23 +52,7 @@ func TestGetClusteringKeyField(t *testing.T) {
 		}
 	})
 
-	t.Run("implicit single dense vector clustering key when UseVectorAsClusteringKey enabled", func(t *testing.T) {
-		old := paramtable.Get().CommonCfg.UseVectorAsClusteringKey.SwapTempValue("true")
-		defer paramtable.Get().CommonCfg.UseVectorAsClusteringKey.SwapTempValue(old)
-
-		sc := &schemapb.CollectionSchema{
-			Fields: []*schemapb.FieldSchema{
-				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_Float16Vector, Nullable: true},
-			},
-		}
-		ck := GetClusteringKeyField(sc)
-		require.NotNil(t, ck)
-		require.Equal(t, int64(101), ck.GetFieldID())
-		require.Equal(t, int64(101), ResolveExistingClusteringKeyField(sc).GetFieldID())
-	})
-
-	t.Run("partition key and single dense vector resolve deterministically to the exact same field", func(t *testing.T) {
+	t.Run("never implicitly selects partition key or single dense vector without explicit IsClusteringKey", func(t *testing.T) {
 		sc := &schemapb.CollectionSchema{
 			Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
@@ -76,28 +60,21 @@ func TestGetClusteringKeyField(t *testing.T) {
 				{FieldID: 102, Name: "part", DataType: schemapb.DataType_Int64, IsPartitionKey: true},
 			},
 		}
-
-		// Case 1: UsePartitionKeyAsClusteringKey=false, UseVectorAsClusteringKey=true -> both select vector field 101.
-		oldPK := paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.SwapTempValue("false")
-		defer paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.SwapTempValue(oldPK)
-		oldVec := paramtable.Get().CommonCfg.UseVectorAsClusteringKey.SwapTempValue("true")
-		defer paramtable.Get().CommonCfg.UseVectorAsClusteringKey.SwapTempValue(oldVec)
-
-		require.Equal(t, int64(101), GetClusteringKeyField(sc).GetFieldID())
-		require.Equal(t, int64(101), ResolveExistingClusteringKeyField(sc).GetFieldID())
-
-		// Case 2: Both implicit toggles true -> both select partition key field 102.
-		paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.SwapTempValue("true")
-		require.Equal(t, int64(102), GetClusteringKeyField(sc).GetFieldID())
-		require.Equal(t, int64(102), ResolveExistingClusteringKeyField(sc).GetFieldID())
-
-		// Case 3: Both implicit toggles false -> both return nil.
-		paramtable.Get().CommonCfg.UsePartitionKeyAsClusteringKey.SwapTempValue("false")
-		paramtable.Get().CommonCfg.UseVectorAsClusteringKey.SwapTempValue("false")
 		require.Nil(t, GetClusteringKeyField(sc))
 		require.Nil(t, ResolveExistingClusteringKeyField(sc))
 
-		// Case 4: Persisted ClusterScope.field_id resolves exact persisted ownership regardless of toggles.
+		// Explicit IsClusteringKey on the Partition Key field is respected when user declares both.
+		scWithExplicitOnPart := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+				{FieldID: 102, Name: "part", DataType: schemapb.DataType_Int64, IsPartitionKey: true, IsClusteringKey: true},
+			},
+		}
+		require.Equal(t, int64(102), GetClusteringKeyField(scWithExplicitOnPart).GetFieldID())
+		require.Equal(t, int64(102), ResolveExistingClusteringKeyField(scWithExplicitOnPart).GetFieldID())
+
+		// Persisted ClusterScope.field_id still resolves historical persisted ownership by field ID.
 		require.Equal(t, int64(101), ResolveExistingClusteringKeyFieldByID(sc, 101).GetFieldID())
 		require.Equal(t, int64(102), ResolveExistingClusteringKeyFieldByID(sc, 102).GetFieldID())
 		require.Nil(t, ResolveExistingClusteringKeyFieldByID(sc, 999))

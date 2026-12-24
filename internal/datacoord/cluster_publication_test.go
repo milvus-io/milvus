@@ -39,21 +39,28 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-type stubClusterAbortTriggerManager struct {
-	compaction.TriggerManager
+type stubClusterMaintenance struct {
 	abortedCollections []int64
 	abortedPartitions  map[int64][]int64
 }
 
-func (m *stubClusterAbortTriggerManager) AbortClusterCollectionTasks(_ context.Context, collectionID int64) {
+func (m *stubClusterMaintenance) Start()                     {}
+func (m *stubClusterMaintenance) Stop()                      {}
+func (m *stubClusterMaintenance) SignalWakeAll()             {}
+func (m *stubClusterMaintenance) NotifyCollection(int64)     {}
+func (m *stubClusterMaintenance) ClearCollectionState(int64) {}
+func (m *stubClusterMaintenance) ActiveRefreshSnapshots() ([]*clusteringpb.ClusterSnapshotRef, []*clusteringpb.ClusterSnapshotRef) {
+	return nil, nil
+}
+
+func (m *stubClusterMaintenance) AbortCollectionTasks(_ context.Context, collectionID int64) {
 	m.abortedCollections = append(m.abortedCollections, collectionID)
 }
 
-func (m *stubClusterAbortTriggerManager) AbortClusterPartitionTasks(_ context.Context, collectionID int64, partitionIDs ...int64) {
+func (m *stubClusterMaintenance) AbortPartitionTasks(_ context.Context, collectionID int64, partitionIDs ...int64) {
 	if m.abortedPartitions == nil {
 		m.abortedPartitions = make(map[int64][]int64)
 	}
@@ -298,46 +305,33 @@ func TestClusterGetCompactionStateForInitAnalyzeTaskAndDropCleanup(t *testing.T)
 			State: commonpb.CompactionState_Completed,
 		}
 	})
-	abortTM := &stubClusterAbortTriggerManager{TriggerManager: compaction.NewMockTriggerManager(t)}
+	abortMaint := &stubClusterMaintenance{}
 
 	svr := &Server{
 		meta:                     mt,
 		compactionInspector:      mockInspector,
-		compactionTriggerManager: abortTM,
+		compactionTriggerManager: compaction.NewMockTriggerManager(t),
+		clusterMaintenance:       abortMaint,
 		stateCode:                atomic.Value{},
 	}
 	svr.analyzeMeta = am
 	svr.stateCode.Store(commonpb.StateCode_Healthy)
 
-	// 1. GetCompactionState reports Executing while Init task is InProgress or Finished && !Reconciled,
-	// and Completed once Reconciled!
+	// 1. GetCompactionState delegates strictly to compactionInspector (retired manual MajorCompaction no longer maps AnalyzeTask IDs).
 	stResp, err := svr.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{CompactionID: 555})
-	require.NoError(t, err)
-	require.Equal(t, commonpb.CompactionState_Executing, stResp.GetState())
-
-	require.NoError(t, am.FinishTask(555, &workerpb.AnalyzeResult{
-		TaskID: 555,
-		State:  indexpb.JobState_JobStateFinished,
-	}))
-	stResp, err = svr.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{CompactionID: 555})
-	require.NoError(t, err)
-	require.Equal(t, commonpb.CompactionState_Executing, stResp.GetState(), "Finished but unreconciled Init task must report Executing")
-
-	require.NoError(t, am.MarkReconciled(555))
-	stResp, err = svr.GetCompactionState(ctx, &milvuspb.GetCompactionStateRequest{CompactionID: 555})
 	require.NoError(t, err)
 	require.Equal(t, commonpb.CompactionState_Completed, stResp.GetState())
 
 	// 2. NotifyDropPartition drops partition 20's delta ledger & aborts partition tasks while keeping partition 21 intact.
 	require.NoError(t, svr.NotifyDropPartition(ctx, "ch-1", 10, []int64{20}))
-	require.Equal(t, []int64{20}, abortTM.abortedPartitions[10])
+	require.Equal(t, []int64{20}, abortMaint.abortedPartitions[10])
 	require.Zero(t, mt.DeltaLedger().PeekOpenBatch(scope20, 1).OpenFileCount)
 	require.Equal(t, 1, mt.DeltaLedger().PeekOpenBatch(scope21, 1).OpenFileCount)
 
 	// 3. DropSegmentsByTime (TruncateCollection) clears all collection cluster stats in DataView,
 	// drops all collection delta ledgers, and aborts collection cluster tasks!
 	require.NoError(t, svr.DropSegmentsByTime(ctx, 10, map[string]uint64{}))
-	require.Equal(t, []int64{10}, abortTM.abortedCollections)
+	require.Equal(t, []int64{10}, abortMaint.abortedCollections)
 	require.Zero(t, mt.DeltaLedger().PeekOpenBatch(scope21, 1).OpenFileCount)
 
 	lease, err := dv.Latest(ctx, 10)

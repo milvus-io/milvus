@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -37,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
@@ -118,11 +118,13 @@ func (at *analyzeTask) GetTaskState() taskcommon.State {
 	return at.State
 }
 
-// GetTaskResource prices legacy non-cluster AnalyzeTasks on the full target column,
-// and prices Cluster Index V=1 Init tasks (CandidateSnapshot != nil) at trainSampleRatio (10%)
+// GetTaskResource prices Cluster Index V=1 Init tasks (CandidateSnapshot != nil) at trainSampleRatio (10%)
 // of the single target clustering-key column over the exact segment set that will be dispatched.
 func (at *analyzeTask) GetTaskResource() taskcommon.Resource {
 	return at.resource.Get(func() (taskcommon.Resource, bool) {
+		if !IsClusterInitAnalyzeTask(at.AnalyzeTask) {
+			return taskresource.Default(), true
+		}
 		schema := at.schema
 		if schema == nil {
 			if coll := at.meta.GetCollection(at.GetCollectionID()); coll != nil {
@@ -130,36 +132,24 @@ func (at *analyzeTask) GetTaskResource() taskcommon.Resource {
 			}
 		}
 		cacheable := typeutil.GetFieldByID(schema, at.GetFieldID()) != nil
-		if IsClusterInitAnalyzeTask(at.AnalyzeTask) {
-			selected, _, dvErr := at.selectEligibleClusterInitSegments(context.TODO(), schema, at.AnalyzeTask, nil)
-			if dvErr != nil || len(selected) == 0 {
-				return taskresource.Default(), false
-			}
-			var fieldSize int64
-			ids := make([]int64, 0, len(selected))
-			for _, seg := range selected {
-				fieldSize += taskresource.EstimateFieldSize(seg, schema, at.GetFieldID())
-				ids = append(ids, seg.GetID())
-			}
-			if fieldSize == 0 {
-				return taskresource.Default(), false
-			}
-			slices.Sort(ids)
-			if cacheable {
-				at.pricedSegIDs.Store(&ids)
-			}
-			return taskresource.ClusterStatsInit(fieldSize, Params.DataCoordCfg.ClusterIndexVectorTrainSampleRatio.GetAsFloat()), cacheable
+		selected, _, dvErr := at.selectEligibleClusterInitSegments(context.TODO(), schema, at.AnalyzeTask, nil)
+		if dvErr != nil || len(selected) == 0 {
+			return taskresource.Default(), false
 		}
-
 		var fieldSize int64
-		for _, segID := range at.GetSegmentIDs() {
-			segment := at.meta.GetHealthySegment(context.TODO(), segID)
-			if segment == nil {
-				return taskresource.Default(), false
-			}
-			fieldSize += taskresource.EstimateFieldSize(segment, schema, at.GetFieldID())
+		ids := make([]int64, 0, len(selected))
+		for _, seg := range selected {
+			fieldSize += taskresource.EstimateFieldSize(seg, schema, at.GetFieldID())
+			ids = append(ids, seg.GetID())
 		}
-		return taskresource.Analyze(fieldSize), cacheable
+		if fieldSize == 0 {
+			return taskresource.Default(), false
+		}
+		slices.Sort(ids)
+		if cacheable {
+			at.pricedSegIDs.Store(&ids)
+		}
+		return taskresource.ClusterStatsInit(fieldSize, Params.DataCoordCfg.ClusterIndexVectorTrainSampleRatio.GetAsFloat()), cacheable
 	})
 }
 
@@ -406,41 +396,69 @@ func EstimateClusterSegmentRows(segs []*meta.SegmentInfo, schema *schemapb.Colle
 	return maxSegRows, preferSegRows
 }
 
-// TODO(M10): Refactor vector clustering metric_type resolution via the new index/schema SDK.
 func resolveVectorClusterMetric(mt analyzeTaskMeta, collectionID, fieldID int64) (string, error) {
 	fullMeta, ok := mt.(*meta.Meta)
 	if !ok || fullMeta == nil || fullMeta.IndexCatalog == nil {
-		return "L2", nil
+		return "", merr.WrapErrParameterInvalidMsg("missing vector clustering index catalog for collection %d field %d", collectionID, fieldID)
 	}
+	extractFromIndex := func(idx *model.Index) (string, bool, error) {
+		if idx == nil || idx.FieldID != fieldID {
+			return "", false, nil
+		}
+		params := append(slices.Clone(idx.TypeParams), idx.IndexParams...)
+		if idxType := meta.GetIndexType(params); !clusterquery.IsClusterSupportedVectorIndexType(idxType) {
+			return "", false, merr.WrapErrParameterInvalidMsg("unsupported vector index type %s for clustering", idxType)
+		}
+		for _, kv := range params {
+			if strings.EqualFold(kv.GetKey(), "metric_type") {
+				m := strings.ToUpper(strings.TrimSpace(kv.GetValue()))
+				if m != "" {
+					norm, err := clusterutil.NormalizeMetricType(m)
+					if err != nil {
+						return "", false, err
+					}
+					return norm, true, nil
+				}
+			}
+		}
+		return "", false, merr.WrapErrParameterInvalidMsg("missing metric_type on vector clustering index %s", idx.IndexName)
+	}
+
 	idxGetter, ok := fullMeta.IndexCatalog.(interface {
 		GetIndexesForCollection(int64, string) []*model.Index
 	})
 	if !ok {
-		return "L2", nil
+		return "", merr.WrapErrParameterInvalidMsg("missing vector clustering index catalog for collection %d field %d", collectionID, fieldID)
 	}
 	var metric string
 	for _, idx := range idxGetter.GetIndexesForCollection(collectionID, "") {
 		if idx == nil || idx.FieldID != fieldID || idx.IsDeleted {
 			continue
 		}
-		for _, kv := range append(slices.Clone(idx.TypeParams), idx.IndexParams...) {
-			if strings.EqualFold(kv.GetKey(), "metric_type") {
-				m := strings.ToUpper(strings.TrimSpace(kv.GetValue()))
-				if m != "" {
-					norm, err := clusterutil.NormalizeMetricType(m)
-					if err != nil {
-						return "", err
-					}
-					if metric != "" && metric != norm {
-						return "", merr.WrapErrDataIntegrityMsg("conflicting vector cluster metric_type %s vs %s", metric, norm)
-					}
-					metric = norm
-				}
+		norm, found, err := extractFromIndex(idx)
+		if err != nil {
+			return "", err
+		}
+		if found {
+			if metric != "" && metric != norm {
+				return "", merr.WrapErrDataIntegrityMsg("conflicting vector cluster metric_type %s vs %s", metric, norm)
 			}
+			metric = norm
 		}
 	}
 	if metric == "" {
-		return "L2", nil
+		if latestGetter, ok := fullMeta.IndexCatalog.(interface {
+			GetLatestFieldIndexIncludingDeleted(int64, int64) *model.Index
+		}); ok {
+			if prevIdx := latestGetter.GetLatestFieldIndexIncludingDeleted(collectionID, fieldID); prevIdx != nil {
+				if norm, found, err := extractFromIndex(prevIdx); err != nil {
+					return "", err
+				} else if found {
+					return norm, nil
+				}
+			}
+		}
+		return "", merr.WrapErrParameterInvalidMsg("missing metric_type on vector clustering index for collection %d field %d", collectionID, fieldID)
 	}
 	return metric, nil
 }
@@ -500,7 +518,7 @@ func (at *analyzeTask) selectEligibleClusterInitSegments(
 					continue
 				}
 			}
-			if clusterutil.MixLevel(info.GetLevel()) != datapb.SegmentLevel_L1 {
+			if info.GetLevel() == datapb.SegmentLevel_L0 || clusterutil.HasClusterOwnership(info) {
 				continue
 			}
 			selected = append(selected, info)
@@ -533,130 +551,12 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 		return
 	}
 
-	if IsClusterInitAnalyzeTask(task) {
-		at.createClusterInitTaskOnWorker(ctx, log, task, nodeID, cluster, resource)
+	if !IsClusterInitAnalyzeTask(task) {
+		log.Warn(ctx, "legacy non-cluster analyze task is no longer supported; failing task")
+		_ = at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, "legacy clustering compaction analyze is no longer supported")
 		return
 	}
-
-	// Legacy non-cluster AnalyzeTask path (CandidateSnapshot == nil).
-	if err := at.UpdateVersion(nodeID); err != nil {
-		log.Warn(ctx, "failed to update task version", mlog.Err(err))
-		return
-	}
-	req := &workerpb.AnalyzeRequest{
-		ClusterID:     Params.CommonCfg.ClusterPrefix.GetValue(),
-		TaskID:        at.GetTaskID(),
-		CollectionID:  task.CollectionID,
-		PartitionID:   task.PartitionID,
-		FieldID:       task.FieldID,
-		FieldName:     task.FieldName,
-		FieldType:     task.FieldType,
-		Dim:           task.Dim,
-		SegmentStats:  make(map[int64]*indexpb.SegmentStats),
-		Version:       task.Version + 1,
-		StorageConfig: meta.CreateStorageConfig(),
-	}
-
-	segments := at.meta.SelectSegments(ctx, meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
-		return meta.IsSegmentHealthy(info) && slices.Contains(task.SegmentIDs, info.ID)
-	}))
-	segmentsMap := lo.SliceToMap(segments, func(t *meta.SegmentInfo) (int64, *meta.SegmentInfo) {
-		return t.ID, t
-	})
-
-	totalSegmentsRows := int64(0)
-	totalSegmentsBytes := int64(0)
-	for _, segID := range task.SegmentIDs {
-		info := segmentsMap[segID]
-		if info == nil {
-			log.Warn(ctx, "analyze task is processing, but segment is nil, fail the task",
-				mlog.FieldSegmentID(segID))
-			if err := at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed,
-				fmt.Sprintf("segmentInfo with ID: %d is nil", segID)); err != nil {
-				log.Warn(ctx, "failed to persist the failed state of the analyze task", mlog.Err(err))
-			}
-			return
-		}
-		totalSegmentsRows += info.GetNumOfRows()
-		totalSegmentsBytes = meta.SaturatingAdd(totalSegmentsBytes, ClusterSegmentBytes(info, at.schema))
-		stats, sErr := BuildAnalyzeSegmentStats(info, task.FieldID)
-		if sErr != nil {
-			_ = at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, sErr.Error())
-			return
-		}
-		req.SegmentStats[segID] = stats
-	}
-
-	if at.schema != nil {
-		for _, f := range at.schema.Fields {
-			if f.FieldID == task.FieldID {
-				dim, err := storage.GetDimFromParams(f.TypeParams)
-				if err != nil {
-					at.SetState(indexpb.JobState_JobStateInit, err.Error())
-					return
-				}
-				req.Dim = int64(dim)
-
-				totalSegmentsDataSize := float64(totalSegmentsBytes)
-				if totalSegmentsDataSize <= 0 {
-					totalSegmentsDataSize = float64(totalSegmentsRows) * float64(dim) * typeutil.VectorTypeSize(task.FieldType)
-				}
-				expectedSegSize := resolveExpectedSegmentSizeFloat(at.meta, task.CollectionID, at.schema)
-				if maxRows := Params.DataCoordCfg.SegmentMaxRows.GetAsInt64(); expectedSegSize > 0 && maxRows > 0 {
-					totalSegmentsDataSize = max(totalSegmentsDataSize, float64(totalSegmentsRows)*(expectedSegSize/float64(maxRows)))
-				}
-				targetClusterSize := expectedSegSize * Params.DataCoordCfg.ClusteringCompactionMaxSegmentSizeRatio.GetAsFloat()
-				var numClusters int64
-				if targetClusterSize > 0 {
-					numClusters = int64(math.Ceil(totalSegmentsDataSize / targetClusterSize))
-				}
-				if numClusters < Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64() {
-					log.Info(ctx, "data size is too small, skip analyze task",
-						mlog.Float64("segment data size", totalSegmentsDataSize),
-						mlog.Int64("num clusters", numClusters),
-						mlog.Int64("minimum num clusters required", Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64()))
-					if err := at.UpdateStateWithMeta(indexpb.JobState_JobStateFinished, ""); err != nil {
-						log.Warn(ctx, "failed to persist the finished state of the analyze task", mlog.Err(err))
-					}
-					return
-				}
-				if numClusters > Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.GetAsInt64() {
-					numClusters = Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.GetAsInt64()
-				}
-				req.NumClusters = numClusters
-				break
-			}
-		}
-	}
-
-	req.MaxTrainSizeRatio = Params.DataCoordCfg.ClusteringCompactionMaxTrainSizeRatio.GetAsFloat()
-	req.MinClusterSizeRatio = Params.DataCoordCfg.ClusteringCompactionMinClusterSizeRatio.GetAsFloat()
-	req.MaxClusterSizeRatio = Params.DataCoordCfg.ClusteringCompactionMaxClusterSizeRatio.GetAsFloat()
-	req.MaxClusterSize = Params.DataCoordCfg.ClusteringCompactionMaxClusterSize.GetAsSize()
-	req.TaskSlot = Params.DataCoordCfg.AnalyzeTaskSlotUsage.GetAsInt64()
-
-	if err := meta.WrapPluginContext(task.CollectionID, at.schema.GetProperties(), req); err != nil {
-		log.Warn(ctx, "failed to prepare analyze task plugin context", mlog.Err(err))
-		return
-	}
-
-	var err error
-	defer func() {
-		if err != nil {
-			log.Warn(ctx, "assign analyze task to worker failed, try drop task on worker", mlog.Err(err))
-			_ = at.tryDropTaskOnWorker(cluster)
-		}
-	}()
-	err = cluster.CreateAnalyze(nodeID, req, resource)
-	if err != nil {
-		log.Warn(ctx, "assign analyze task to worker failed", mlog.Err(err))
-		return
-	}
-
-	log.Info(ctx, "analyze task assigned successfully")
-	if err = at.UpdateStateWithMeta(indexpb.JobState_JobStateInProgress, ""); err != nil {
-		log.Warn(ctx, "failed to update task state to inProgress", mlog.Err(err))
-	}
+	at.createClusterInitTaskOnWorker(ctx, log, task, nodeID, cluster, resource)
 }
 
 func (at *analyzeTask) createClusterInitTaskOnWorker(
@@ -697,11 +597,7 @@ func (at *analyzeTask) createClusterInitTaskOnWorker(
 		return
 	}
 	if !usedDataView {
-		targetIDs := task.GetSegmentIDs()
-		if priced != nil && len(*priced) > 0 {
-			targetIDs = *priced
-		}
-		if len(selected) < len(targetIDs) {
+		if len(selected) < len(task.GetSegmentIDs()) {
 			_ = at.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, "Analyze input segment is no longer healthy")
 			return
 		}

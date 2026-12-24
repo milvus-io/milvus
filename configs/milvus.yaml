@@ -1068,8 +1068,6 @@ dataCoord:
       enable: auto # Whether one scalar field may carry several indexes. auto: enable once all registered online components reach 3.1.0 and the stability window elapses; false: disable outright; true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).
       maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
   clusterIndex:
-    enable: false # Enable Cluster Index background tasks (Init / Shuffle / Refresh).
-    autoEnable: false # Enable automatic Cluster Index background patrol and scheduling.
     initDataSizeMultiplierLimit: 10 # Minimum sorted L1 data size (multiplier of max segment size) required at ClusterStatsInit admission.
     analyzeMaxMemoryRatio: 0.5 # Maximum fraction of worker Pod memory (hardware.GetMemoryCount) allowed for sampled training input in Cluster Index Analyze, in (0, 1].
     preferSegmentSizeRatio: 0.9 # Preferred target segment size ratio relative to max segment size for initial cluster grouping.
@@ -1604,8 +1602,6 @@ common:
   bloomFilterType: BlockedBloomFilter # bloom filter type, support BasicBloomFilter and BlockedBloomFilter
   maxBloomFalsePositive: 0.001 # max false positive rate for bloom filter
   bloomFilterApplyBatchSize: 1000 # batch size when to apply pk to bloom filter
-  usePartitionKeyAsClusteringKey: false # if true, do clustering compaction and segment prune on partition key field
-  useVectorAsClusteringKey: false # if true, do clustering compaction and segment prune on vector field
   enableVectorClusteringKey: false # if true, enable vector clustering key and vector clustering compaction
   localRPCEnabled: false # enable local rpc for internal communication when mix or standalone mode.
   # Prefer IPv6 addresses when automatically selecting the local IP.

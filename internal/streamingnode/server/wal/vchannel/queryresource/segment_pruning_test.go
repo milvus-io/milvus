@@ -11,8 +11,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -245,8 +247,28 @@ func TestGlobalOptimizerSummaryVectorPruning(t *testing.T) {
 		FieldID:     101,
 		IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
 	}}
+	// 3. When partition 2 already has an active vector ClusterStatsSnapshot in clusterView,
+	// legacy vector PartitionStats heuristic pruning must be skipped to avoid double pruning.
+	o.clusterView = &clusterquery.PinnedClusterView{
+		Partitions: map[int64]*clusterquery.Binding{
+			2: {
+				Snapshot: &clusteringpb.ClusterStatsSnapshot{
+					Spec: &clusteringpb.ClusterStatsSnapshot_Vector{
+						Vector: &clusteringpb.VectorClusterSpec{MetricType: "L2"},
+					},
+				},
+			},
+		},
+	}
+	planWithCluster := makePlan(101)
+	summary, err := o.OptimizePlan(t.Context(), planWithCluster, view)
+	require.NoError(t, err)
+	require.Nil(t, summary)
+	require.Len(t, planWithCluster.WorkNodes, 3)
+	o.clusterView = nil
+
 	plan := makePlan(102)
-	summary, err := o.OptimizePlan(t.Context(), plan, view)
+	summary, err = o.OptimizePlan(t.Context(), plan, view)
 	require.NoError(t, err)
 	require.Nil(t, summary)
 	require.Len(t, plan.WorkNodes, 3)
