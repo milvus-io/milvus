@@ -181,7 +181,7 @@ func TestHandleWorkerReadError_AsyncProbeEvictsDeadWorker(t *testing.T) {
 	}
 
 	// Hot path must fail fast without waiting for releaseProbe.
-	_, err = sd.executeSearchSubTasks(context.Background(), req, sealed, growing, sealedRowCount)
+	_, err = sd.executeSearchSubTasks(context.Background(), req, sealed, growing, sealedRowCount, 0, nil)
 	require.Error(t, err)
 	<-probeStarted
 	assert.Equal(t, int64(84), probedNode.Load())
