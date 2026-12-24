@@ -335,7 +335,6 @@ func (s *Session) Init(serverName, address string, exclusive bool, triggerKill b
 	s.Address = address
 	s.Exclusive = exclusive
 	s.TriggerKill = triggerKill
-	s.checkIDExist()
 	serverID, err := s.getServerID()
 	if err != nil {
 		return s.wrapContextErr(err)
@@ -458,7 +457,23 @@ func (s *Session) getServerID() (int64, error) {
 			return nodeID, nil
 		}
 	}
-	nodeID, err := s.getServerIDWithKey(DefaultIDKey)
+	var nodeID int64
+	// Embedded or external etcd may still be electing its leader or hitting
+	// linearizable read timeouts when session initialization starts. Retry
+	// transient startup errors and server deadlines with backoff rather than
+	// propagating them to Init, which would panic and terminate the process.
+	err := retry.Do(s.ctx, func() error {
+		// Ensure the ID key exists inside the retry loop: if its creation
+		// txn failed with a transient error, the key stays absent and
+		// getServerIDWithKey would spin on "no value" forever without
+		// returning an error.
+		if err := s.checkIDExist(); err != nil {
+			return err
+		}
+		var err error
+		nodeID, err = s.getServerIDWithKey(DefaultIDKey)
+		return err
+	}, retry.Attempts(uint(s.sessionRetryTimes)), retry.RetryErr(etcd.IsRetriableStartupErr))
 	if err != nil {
 		return nodeID, err
 	}
@@ -468,13 +483,14 @@ func (s *Session) getServerID() (int64, error) {
 	return nodeID, nil
 }
 
-func (s *Session) checkIDExist() {
-	s.etcdCli.Txn(s.ctx).If(
+func (s *Session) checkIDExist() error {
+	_, err := s.etcdCli.Txn(s.ctx).If(
 		clientv3.Compare(
 			clientv3.Version(path.Join(s.metaRoot, DefaultServiceRoot, DefaultIDKey)),
 			"=",
 			0)).
 		Then(clientv3.OpPut(path.Join(s.metaRoot, DefaultServiceRoot, DefaultIDKey), "1")).Commit()
+	return err
 }
 
 func (s *Session) getServerIDWithKey(key string) (int64, error) {
