@@ -446,7 +446,7 @@ OpenEngine(bool use_async,
                                 LoadBackend::Disk);
     } else {
         const bool enable_mmap =
-            opts.enable_mmap &&
+            opts.enable_mmap && !engine.IsMRLEnabled() &&
             KnowhereMmapSupported(engine.KnowhereIndexType());
         if (!stream_backend) {
             const auto paths = co_await source.ReadEntriesToLocalDirAsync(
