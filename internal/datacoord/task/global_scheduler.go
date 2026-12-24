@@ -343,10 +343,15 @@ func (s *globalTaskScheduler) Start() {
 	}()
 }
 
+// Stop marks the scheduler stopped and cancels its context under stopMu so
+// explicit shutdown is strictly ordered against check and publication
+// admission. Callbacks admitted before Stop acquires stopMu may still run
+// during shutdown (including terminal worker cleanup) and are drained before
+// Stop returns.
 func (s *globalTaskScheduler) Stop() {
-	s.cancel()
 	s.stopMu.Lock()
 	s.stopped = true
+	s.cancel()
 	s.stopMu.Unlock()
 	s.wg.Wait()
 	s.checkWG.Wait()
@@ -358,11 +363,13 @@ func (s *globalTaskScheduler) Stop() {
 
 func (s *globalTaskScheduler) isStopped() bool {
 	s.stopMu.RLock()
-	stopped := s.stopped
+	stopped := s.stopped || s.ctx.Err() != nil
 	s.stopMu.RUnlock()
-	return stopped || s.ctx.Err() != nil
+	return stopped
 }
 
+// enterCheck admits a check round under stopMu so Stop joins every admitted
+// round via checkWG before waiting on publishWG.
 func (s *globalTaskScheduler) enterCheck() bool {
 	s.stopMu.RLock()
 	defer s.stopMu.RUnlock()
@@ -373,6 +380,9 @@ func (s *globalTaskScheduler) enterCheck() bool {
 	return true
 }
 
+// startPublication admits an async publication under stopMu so explicit Stop
+// cancellation cannot race ahead of admission. An already admitted callback may
+// still execute during shutdown and is drained by publishWG.Wait() in Stop.
 func (s *globalTaskScheduler) startPublication(task Task, publish func(), release func()) bool {
 	s.stopMu.RLock()
 	defer s.stopMu.RUnlock()
@@ -772,9 +782,10 @@ func (s *globalTaskScheduler) checkTasks(tasks []Task) {
 			defer s.mu.RUnlock(task.GetTaskID())
 			if s.registered(task) && !s.isStopped() {
 				task.QueryTaskOnWorker(s.cluster)
-				if !s.isStopped() {
-					s.finishCheck(task)
-				}
+				// Already-admitted synchronous queries may have persisted a
+				// terminal state before Stop canceled the scheduler; finish
+				// terminal worker cleanup before Stop returns.
+				s.finishCheck(task)
 			}
 			return struct{}{}, nil
 		})
@@ -804,9 +815,10 @@ func (s *globalTaskScheduler) checkPublishingTask(task Task, publisher Publishin
 	publish := publisher.QueryTaskForPublication(s.cluster)
 	if publish == nil {
 		defer release()
-		if !s.isStopped() {
-			s.finishCheck(task)
-		}
+		// A nil callback means the poll handled any state transition
+		// synchronously; finish terminal worker cleanup even if Stop canceled
+		// the scheduler while the query was in flight.
+		s.finishCheck(task)
 		return
 	}
 
@@ -822,6 +834,9 @@ func (s *globalTaskScheduler) finishCheck(task Task) {
 	case taskcommon.None:
 		s.removeTask(task.GetTaskID())
 	case taskcommon.Init, taskcommon.Retry:
+		if s.isStopped() {
+			return
+		}
 		s.recordTaskFailure(task)
 		s.indexSlots.release(task)
 		s.runningTasks.Remove(task.GetTaskID())
@@ -833,6 +848,11 @@ func (s *globalTaskScheduler) finishCheck(task Task) {
 		s.removeTask(task.GetTaskID())
 	default:
 		if state == taskcommon.InProgress && task.GetTaskType() == taskcommon.Index {
+			// Align with the index recovery cap policy: a recovered Retry build
+			// that flips back to InProgress on a transient publication failure is
+			// counted unconditionally, allowing temporary overcommit if a
+			// concurrent schedule() already took the last slot; further index
+			// dispatches stay blocked until the tracked count falls below the cap.
 			s.indexSlots.reserve(task.GetTaskID(), true)
 		}
 		if s.queryPollInterval > 0 {

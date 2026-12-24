@@ -1825,6 +1825,8 @@ func TestGlobalScheduler_StopJoinsInFlightQueryBeforePublication(t *testing.T) {
 					published.Store(true)
 					p.state = taskcommon.Finished
 				}
+			} else {
+				p.EXPECT().DropTaskOnWorker(s.cluster).Return().Once()
 			}
 
 			s.Enqueue(p)
@@ -1859,13 +1861,19 @@ func TestGlobalScheduler_StopJoinsInFlightQueryBeforePublication(t *testing.T) {
 			case <-time.After(20 * time.Millisecond):
 			}
 
-			// Release the in-flight query; publication and post-stop DropTaskOnWorker must not run.
+			// Release the in-flight query: async publication must not start after
+			// Stop, while a nil-callback synchronous terminal completion must still
+			// finish worker cleanup before Stop returns.
 			close(releaseQuery)
 			awaitSchedulerSignal(t, stopDone)
 			awaitSchedulerSignal(t, checkDone)
 
 			require.False(t, published.Load(), "publication must not start after Stop cancels scheduler")
-			p.AssertNotCalled(t, "DropTaskOnWorker", mock.Anything)
+			if tc.returnPub {
+				p.AssertNotCalled(t, "DropTaskOnWorker", mock.Anything)
+			} else {
+				require.False(t, s.tasks.Contain(1))
+			}
 			require.Empty(t, s.publishSlots)
 			require.True(t, s.mu.TryLock(1), "per-task lock must be released after aborted publication")
 			s.mu.Unlock(1)
@@ -1923,5 +1931,257 @@ func TestGlobalScheduler_PublicationRetryToInProgressReservesIndexSlot(t *testin
 	// The queued index build is now admitted.
 	s.schedule()
 	require.Equal(t, 1, next.creates)
+	require.True(t, s.indexSlots.blocked())
+}
+
+func TestGlobalScheduler_StopDrainsSynchronousTerminalCleanup(t *testing.T) {
+	for _, finalState := range []taskcommon.State{taskcommon.Finished, taskcommon.Failed, taskcommon.Init} {
+		t.Run(finalState.String(), func(t *testing.T) {
+			s := NewGlobalTaskScheduler(t.Context(), session.NewMockCluster(t)).(*globalTaskScheduler)
+			defer s.Stop()
+
+			var state atomic.Int32
+			state.Store(int32(taskcommon.InProgress))
+			savedTerminal := make(chan struct{})
+			releaseQuery := make(chan struct{})
+			var releaseOnce sync.Once
+			unblockQuery := func() { releaseOnce.Do(func() { close(releaseQuery) }) }
+			// LIFO: unblock the in-flight query before defer s.Stop() drains checkWG.
+			defer unblockQuery()
+			dropped := make(chan struct{})
+			var dropCalls atomic.Int32
+
+			syncTask := NewMockTask(t)
+			syncTask.EXPECT().GetTaskID().Return(1)
+			syncTask.EXPECT().GetTaskType().Return(taskcommon.Analyze)
+			syncTask.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State {
+				return taskcommon.State(state.Load())
+			})
+			syncTask.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
+			syncTask.EXPECT().QueryTaskOnWorker(s.cluster).Run(func(session.Cluster) {
+				state.Store(int32(finalState))
+				close(savedTerminal)
+				<-releaseQuery
+			}).Once()
+			if finalState == taskcommon.Finished || finalState == taskcommon.Failed {
+				syncTask.EXPECT().DropTaskOnWorker(s.cluster).Run(func(session.Cluster) {
+					dropCalls.Add(1)
+					close(dropped)
+				}).Once()
+			}
+
+			s.Enqueue(syncTask)
+			checkDone := make(chan struct{})
+			go func() {
+				defer close(checkDone)
+				s.check()
+			}()
+
+			// Query has persisted finalState and is blocked before returning.
+			awaitSchedulerSignal(t, savedTerminal)
+
+			stopDone := make(chan struct{})
+			go func() {
+				defer close(stopDone)
+				s.Stop()
+			}()
+			awaitSchedulerSignal(t, s.ctx.Done())
+
+			select {
+			case <-stopDone:
+				t.Fatal("Stop returned before admitted synchronous query finished")
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			unblockQuery()
+			awaitSchedulerSignal(t, stopDone)
+			if finalState == taskcommon.Finished || finalState == taskcommon.Failed {
+				require.EqualValues(t, 1, dropCalls.Load(), "Stop must not return before synchronous terminal worker drop completes")
+				select {
+				case <-dropped:
+				default:
+					t.Fatal("Stop returned before synchronous terminal worker drop completed")
+				}
+				require.False(t, s.tasks.Contain(1))
+			} else {
+				syncTask.AssertNotCalled(t, "DropTaskOnWorker", mock.Anything)
+				require.Zero(t, s.pendingTasks.TaskCount(), "shutdown must not requeue task into pendingTasks")
+			}
+			awaitSchedulerSignal(t, checkDone)
+		})
+	}
+}
+
+func TestGlobalScheduler_StopOrdersCancelWithPublicationAdmission(t *testing.T) {
+	t.Run("cancel waits for stopMu write lock", func(t *testing.T) {
+		s := NewGlobalTaskScheduler(t.Context(), session.NewMockCluster(t)).(*globalTaskScheduler)
+		defer s.Stop()
+
+		// Hold the admission read lock to simulate an in-flight startPublication
+		// between checking stopped/ctx and spawning publishWG.Go.
+		s.stopMu.RLock()
+		var unlockOnce sync.Once
+		unlock := func() { unlockOnce.Do(s.stopMu.RUnlock) }
+		// LIFO: release RLock before defer s.Stop() tries to acquire Lock.
+		defer unlock()
+
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			s.Stop()
+		}()
+
+		// sync.RWMutex.TryRLock returns false once Stop() is queued for the write lock.
+		require.Eventually(t, func() bool {
+			if s.stopMu.TryRLock() {
+				s.stopMu.RUnlock()
+				return false
+			}
+			return true
+		}, 5*time.Second, time.Millisecond, "Stop did not contend for stopMu write lock")
+
+		require.NoError(t, s.ctx.Err(), "Stop canceled scheduler context before acquiring stopMu write lock")
+		select {
+		case <-s.ctx.Done():
+			t.Fatal("Stop canceled scheduler context before acquiring stopMu write lock")
+		default:
+		}
+
+		unlock()
+		awaitSchedulerSignal(t, s.ctx.Done())
+		awaitSchedulerSignal(t, stopDone)
+
+		p := newBuild(1)
+		var published atomic.Bool
+		require.False(t, s.startPublication(p, func() { published.Store(true) }, func() {}))
+		require.False(t, published.Load())
+	})
+
+	t.Run("concurrent startPublication and Stop", func(t *testing.T) {
+		for range 64 {
+			s := NewGlobalTaskScheduler(t.Context(), session.NewMockCluster(t)).(*globalTaskScheduler)
+			p := newPublicationTestTask(t, 1)
+			s.Enqueue(p)
+
+			start := make(chan struct{})
+			var published atomic.Bool
+			var released atomic.Bool
+			var admitted atomic.Bool
+
+			admitDone := make(chan struct{})
+			go func() {
+				defer close(admitDone)
+				<-start
+				if s.startPublication(p, func() {
+					published.Store(true)
+				}, func() {
+					released.Store(true)
+				}) {
+					admitted.Store(true)
+				}
+			}()
+
+			stopDone := make(chan struct{})
+			go func() {
+				defer close(stopDone)
+				<-start
+				s.Stop()
+			}()
+
+			close(start)
+			awaitSchedulerSignal(t, stopDone)
+			awaitSchedulerSignal(t, admitDone)
+
+			if admitted.Load() {
+				require.True(t, published.Load(), "Stop must drain already-admitted publication before returning")
+				require.True(t, released.Load(), "Stop must drain already-admitted release before returning")
+			} else {
+				require.False(t, published.Load(), "rejected publication must not run")
+				require.False(t, released.Load())
+			}
+		}
+	})
+}
+
+func TestGlobalScheduler_PublicationRetryOvercommitDrainsBeforeAdmitting(t *testing.T) {
+	s, limit := admissionScheduler(t)
+	defer s.Stop()
+	s.queryPollInterval = 0
+	limit(1)
+
+	enteredPublish := make(chan struct{})
+	releasePublish := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockPublish := func() { releaseOnce.Do(func() { close(releasePublish) }) }
+	// LIFO: unblock the paused publication before defer s.Stop() drains publishWG.
+	defer unblockPublish()
+	var publishOnce sync.Once
+
+	recovered := newPublicationTestTask(t, 1)
+	recovered.state = taskcommon.Retry
+	recovered.publish = func() {
+		publishOnce.Do(func() {
+			// Flip Retry -> InProgress on transient failure, then pause before
+			// finishCheck runs its late indexSlots reservation.
+			recovered.state = taskcommon.InProgress
+			close(enteredPublish)
+			<-releasePublish
+		})
+	}
+	s.Enqueue(recovered)
+	require.False(t, s.indexSlots.blocked())
+
+	checkPublicationRound(t, s.check)
+	awaitSchedulerSignal(t, enteredPublish)
+
+	// Before finishCheck reserves for the recovered task, schedule() admits
+	// another build into the single available slot.
+	second := newBuild(2)
+	s.Enqueue(second)
+	s.schedule()
+	require.Equal(t, 1, second.creates)
+	require.True(t, s.indexSlots.blocked())
+
+	// Release finishCheck: recovered unconditionally reserves its slot,
+	// producing a temporary overcommit of two tracked IDs under cap=1.
+	unblockPublish()
+	s.publishWG.Wait()
+	s.indexSlots.mu.Lock()
+	activeCount := len(s.indexSlots.active)
+	s.indexSlots.mu.Unlock()
+	require.Equal(t, 2, activeCount)
+	require.True(t, s.indexSlots.blocked())
+
+	// A third build must stay blocked while overcommitted (2 >= 1).
+	third := newBuild(3)
+	s.Enqueue(third)
+	s.schedule()
+	require.Zero(t, third.creates)
+
+	// Completing the recovered build drops the count from 2 to 1; dispatch must
+	// remain blocked because active count still equals the cap.
+	recovered.publish = func() {
+		recovered.state = taskcommon.Finished
+	}
+	recovered.EXPECT().DropTaskOnWorker(s.cluster).Return().Once()
+	second.query = func() taskcommon.State { return taskcommon.InProgress }
+	checkPublicationRound(t, s.check)
+	s.publishWG.Wait()
+	require.False(t, s.tasks.Contain(1))
+	s.indexSlots.mu.Lock()
+	activeCount = len(s.indexSlots.active)
+	s.indexSlots.mu.Unlock()
+	require.Equal(t, 1, activeCount)
+	require.True(t, s.indexSlots.blocked())
+	s.schedule()
+	require.Zero(t, third.creates)
+
+	// Completing the second build drops the count to 0 (< 1), unblocking third.
+	second.query = func() taskcommon.State { return taskcommon.Finished }
+	checkPublicationRound(t, s.check)
+	require.False(t, s.tasks.Contain(2))
+	require.False(t, s.indexSlots.blocked())
+	s.schedule()
+	require.Equal(t, 1, third.creates)
 	require.True(t, s.indexSlots.blocked())
 }
