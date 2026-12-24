@@ -499,6 +499,12 @@ def _go_bool(key, value):
     raise ValueError(f"invalid setting for {key}: {value!r}")
 
 
+def is_schema_bump_enabled():
+    key = "dataCoord.compaction.bumpSchemaVersion.enabled"
+    configs = _mixcoord_settings([key], timeout=10)
+    return _go_bool(key, _setting(configs, key))
+
+
 def writes_segment_indexes_to_manifest(timeout):
     key = "dataCoord.index.writeSegmentIndexToManifest"
     return _go_bool(key, _setting(_mixcoord_settings([key], timeout), key, "true"))
