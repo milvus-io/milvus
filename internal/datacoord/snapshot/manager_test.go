@@ -54,6 +54,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/rootcoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -7651,9 +7652,11 @@ func TestSnapshotManager_RestoreExternalSnapshot_PreflightRedactsReadError(t *te
 	defer mockReadSnapshot.UnPatch()
 
 	sm := &Manager{
-		snapshotMeta: &SnapshotMeta{},
+		snapshotMeta:         &SnapshotMeta{},
+		CollectionRestorer:   &rootcoord.Core{},
+		IsReplicatingCluster: func(context.Context) (bool, error) { return false, nil },
 	}
-	mockAbsent := mockey.Mock((*Manager).validateRestoreTargetAbsent).Return(nil).Build()
+	mockAbsent := mockey.Mock((*rootcoord.Core).CheckRestoreTargetAbsent).Return(nil).Build()
 	defer mockAbsent.UnPatch()
 
 	_, err := sm.RestoreExternalSnapshot(
@@ -7663,7 +7666,7 @@ func TestSnapshotManager_RestoreExternalSnapshot_PreflightRedactsReadError(t *te
 		"default",
 		externalSpec,
 		func(_ context.Context, _, _ string) (broadcaster.BroadcastAPI, error) {
-			return &mockBroadcastAPI{closeFn: func() {}}, nil
+			return &meta.CaptureBroadcastAPI{}, nil
 		},
 		nil,
 		nil,
