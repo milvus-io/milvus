@@ -192,7 +192,7 @@ func (r *reader) init(paths []string, tsStart, tsEnd uint64, storageConfig *inde
 func (r *reader) readDelete(deltaLogs []string, tsStart, tsEnd uint64) (map[any]typeutil.Timestamp, error) {
 	deleteData := make(map[any]typeutil.Timestamp)
 	for _, path := range deltaLogs {
-		reader, err := newBinlogReader(r.ctx, r.cm, path)
+		reader, err := newBinlogReader(r.ctx, r.cm, path, r.retryAttempts)
 		if err != nil {
 			return nil, err
 		}
@@ -333,7 +333,7 @@ func (r *reader) Size() (int64, error) {
 	if size := r.fileSize.Load(); size != 0 {
 		return size, nil
 	}
-	size, err := storage.GetFilesSize(r.ctx, lo.Flatten(lo.Values(r.insertLogs)), r.cm)
+	size, err := filesSizeWithRetry(r.ctx, r.cm, lo.Flatten(lo.Values(r.insertLogs)), r.retryAttempts)
 	if err != nil {
 		return 0, err
 	}
