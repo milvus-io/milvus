@@ -136,7 +136,7 @@ func (suite *ReplicaManagerSuite) TestSpawnWithReplicaConfig() {
 		CollectionID: 100,
 		Channels:     []string{"channel1", "channel2"},
 		Configs: []*messagespb.LoadReplicaConfig{
-			{ReplicaId: 1000, ResourceGroupName: "RG1", Priority: commonpb.LoadPriority_HIGH},
+			{ReplicaId: 1000, ResourceGroupName: "RG1", Priority: commonpb.LoadPriority_LOW},
 		},
 	})
 	suite.NoError(err)
@@ -161,7 +161,14 @@ func (suite *ReplicaManagerSuite) TestSpawnWithReplicaConfig() {
 		},
 	})
 	suite.NoError(err)
-	suite.Len(replicas, 1)
+	suite.Require().Len(replicas, 1)
+
+	// Reusing the existing replica must preserve its original priority across recovery.
+	recovered := NewReplicaManager(suite.idAllocator, suite.catalog)
+	suite.Require().NoError(recovered.Recover(ctx, lo.Keys(suite.collections)))
+	replica := recovered.Get(ctx, 1000)
+	suite.Require().NotNil(replica)
+	suite.Equal(commonpb.LoadPriority_LOW, replica.LoadPriority())
 }
 
 func (suite *ReplicaManagerSuite) TestSpawn() {
@@ -253,8 +260,13 @@ func (suite *ReplicaManagerSuite) TestRecover() {
 
 	// Clear data in memory, and then recover from meta store
 	suite.clearMemory()
-	mgr.Recover(ctx, lo.Keys(suite.collections))
+	suite.Require().NoError(mgr.Recover(ctx, lo.Keys(suite.collections)))
 	suite.TestGet()
+	for collectionID := range suite.collections {
+		for _, replica := range mgr.GetByCollection(ctx, collectionID) {
+			suite.Equal(commonpb.LoadPriority_LOW, replica.LoadPriority())
+		}
+	}
 
 	// Test recover from 2.1 meta store
 	replicaInfo := milvuspb.ReplicaInfo{
@@ -267,9 +279,10 @@ func (suite *ReplicaManagerSuite) TestRecover() {
 	suite.kv.Save(ctx, querycoord.ReplicaMetaPrefixV1+"/2100", string(value))
 
 	suite.clearMemory()
-	mgr.Recover(ctx, append(lo.Keys(suite.collections), 1000))
+	suite.Require().NoError(mgr.Recover(ctx, append(lo.Keys(suite.collections), 1000)))
 	replica := mgr.Get(ctx, 2100)
-	suite.NotNil(replica)
+	suite.Require().NotNil(replica)
+	suite.Equal(commonpb.LoadPriority_HIGH, replica.LoadPriority())
 	suite.EqualValues(1000, replica.GetCollectionID())
 	suite.ElementsMatch([]int64{1, 2, 3}, replica.GetNodes())
 	suite.Len(replica.GetNodes(), len(replica.GetNodes()))
