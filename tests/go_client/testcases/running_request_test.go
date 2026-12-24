@@ -63,6 +63,15 @@ func TestCancelRequestsNotFound(t *testing.T) {
 	requireCompleteRunningRequestNodes(t, list.NodeResults)
 }
 
+func runningCollectionCreateRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	var coded interface{ Code() int32 }
+	return status.Code(err) == codes.PermissionDenied ||
+		(errors.As(err, &coded) && (coded.Code() == 102 || coded.Code() == 1401))
+}
+
 // Use the shared schema generators without registering the helper's unconditional Drop.
 func createRunningRequestCollection(t *testing.T, ctx context.Context, mc *base.MilvusClient,
 	params *hp.CreateCollectionParams, fields *hp.GenFieldsOption, options *hp.GenSchemaOption,
@@ -78,12 +87,18 @@ func createRunningRequestCollection(t *testing.T, ctx context.Context, mc *base.
 	options.Fields = hp.FieldsFact.GenFieldsForCollection(params.CollectionFieldsType, fieldOptions)
 	schema := hp.GenSchema(options)
 	created := false
+	rejected := false
 	t.Cleanup(func() {
+		if rejected {
+			return
+		}
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer stop()
 		dropRunningRequestCollection(t, cleanup, mc, schema.CollectionName, marker, created)
 	})
-	require.NoError(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(schema.CollectionName, schema), client.WithRetryDisabled()))
+	err := mc.CreateCollection(ctx, client.NewCreateCollectionOption(schema.CollectionName, schema), client.WithRetryDisabled())
+	rejected = runningCollectionCreateRejected(err)
+	require.NoError(t, err)
 	created = true
 	return &hp.CollPrepare, schema
 }
@@ -160,10 +175,16 @@ func tryDropRunningRequestCollection(t *testing.T, ctx context.Context, app *bas
 	lookupCtx := ctx
 	retry := !created
 	if retry {
-		var cancel context.CancelFunc
-		// Reserve the last five seconds of the 30s cleanup for verification and Drop.
-		lookupCtx, cancel = context.WithTimeout(ctx, 25*time.Second)
-		defer cancel()
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining > 5*time.Second {
+				var cancel context.CancelFunc
+				// Reserve the last five seconds of the cleanup budget for verification and Drop.
+				lookupCtx, cancel = context.WithTimeout(ctx, remaining-5*time.Second)
+				defer cancel()
+			} else {
+				retry = false
+			}
+		}
 	}
 	var coll *entity.Collection
 	for {
@@ -665,6 +686,7 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 	}
 	listed, err := mc.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
 	require.NoError(t, err)
+	requireCompleteRunningRequestNodes(t, listed.NodeResults)
 	for _, target := range targets {
 		requireRunningRequestOwnerAnswer(t, listed.NodeResults, target.ProxyID)
 	}
@@ -1402,6 +1424,10 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 				DisableMultipart: true,
 				UserMetadata:     map[string]string{"Test-Owner": marker},
 			})
+		if err != nil && !upload.started {
+			objects = objects[:len(objects)-1]
+			uploadPending = false
+		}
 		require.NoError(t, err, "upload Parquet file to MinIO: %s", key)
 		uploadPending = false
 	}
@@ -1414,10 +1440,8 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 	collectionAttempted = true
 	err = app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema), client.WithRetryDisabled())
 	if err != nil {
-		var coded interface{ Code() int32 }
-		// Collection quota and permission checks reject the request before creation.
-		createRejected = creates.sent.Load() == 1 && (status.Code(err) == codes.PermissionDenied ||
-			(errors.As(err, &coded) && (coded.Code() == 102 || coded.Code() == 1401)))
+		// Pre-send failures, quota, and permission checks reject the request before creation.
+		createRejected = creates.sent.Load() == 0 || (creates.sent.Load() == 1 && runningCollectionCreateRejected(err))
 	}
 	require.NoError(t, err)
 	collectionCreated = true
@@ -2166,13 +2190,19 @@ func TestCancelGoSearchOnSchemaVariants(t *testing.T) {
 				schema.WithField(entity.NewField().WithName("extra").WithDataType(entity.FieldTypeInt64).WithNullable(true))
 			}
 			created := false
+			rejected := false
 			t.Cleanup(func() {
+				if rejected {
+					return
+				}
 				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer cancel()
 				dropRunningRequestCollection(t, cleanupCtx, app, name, marker, created)
 			})
-			require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
-				WithConsistencyLevel(entity.ClStrong), client.WithRetryDisabled()))
+			err := app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
+				WithConsistencyLevel(entity.ClStrong), client.WithRetryDisabled())
+			rejected = runningCollectionCreateRejected(err)
+			require.NoError(t, err)
 			created = true
 
 			var probe entity.FloatVector
@@ -2387,13 +2417,19 @@ func TestCancelGoStructArraySearchAndQuery(t *testing.T) {
 		WithField(entity.NewField().WithName("chunks").WithDataType(entity.FieldTypeArray).
 			WithElementType(entity.FieldTypeStruct).WithMaxCapacity(2).WithStructSchema(structSchema))
 	created := false
+	rejected := false
 	t.Cleanup(func() {
+		if rejected {
+			return
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		dropRunningRequestCollection(t, cleanupCtx, app, name, marker, created)
 	})
-	require.NoError(t, app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
-		WithConsistencyLevel(entity.ClStrong), client.WithRetryDisabled()))
+	err := app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
+		WithConsistencyLevel(entity.ClStrong), client.WithRetryDisabled())
+	rejected = runningCollectionCreateRejected(err)
+	require.NoError(t, err)
 	created = true
 
 	probe := common.GenFloatVector(dim)
@@ -2485,8 +2521,8 @@ func TestCancelGoStructArraySearchAndQuery(t *testing.T) {
 		require.EqualValues(t, 1, calls.sent.Load()-before, "canceled StructArray Search must use its original RPC")
 		before = calls.sent.Load()
 		actual, err := search(ctx, vectors[:1])
-		require.EqualValues(t, 1, calls.sent.Load()-before, "control StructArray Search must use its original RPC")
 		require.NoError(t, err)
+		require.EqualValues(t, 1, calls.sent.Load()-before, "control StructArray Search must use its original RPC")
 		verifySearch(actual)
 		require.Equal(t, baseline[0].IDs, actual[0].IDs)
 		require.InDeltaSlice(t, baseline[0].Scores, actual[0].Scores, 1e-5)
@@ -2875,7 +2911,7 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 		result, err := mc.ListRunningRequests(listCtx, option)
 		require.NoError(t, err)
 		requireRunningSnapshots(t, listStart, result.Requests, nil)
-		requireDistinctRunningRequestNodes(t, result.NodeResults)
+		requireCompleteRunningRequestNodes(t, result.NodeResults)
 		require.LessOrEqual(t, len(result.Requests), 1)
 		for _, row := range result.Requests {
 			require.Equal(t, traceID, row.TraceID)
@@ -2929,6 +2965,7 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	require.Equal(t, expr, counter.lastDSL.Load(), "Search must send the full expression before server truncation")
 	result, err := mc.ListRunningRequests(ctx, option)
 	require.NoError(t, err)
+	requireCompleteRunningRequestNodes(t, result.NodeResults)
 	requireRunningRequestOwnerAnswer(t, result.NodeResults, proxyID)
 	require.Empty(t, result.Requests, "private collection still has a registered request after expression Cancel")
 }

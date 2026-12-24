@@ -218,13 +218,15 @@ def running_search(search, *args, **kwargs):
             if not call.cancelled():
                 error = call.exception()
                 if error is not None and error is not original:
-                    original.add_note(f"Concurrent Search: {type(error).__name__}: {str(error)[:256]}")
+                    if hasattr(original, "add_note"):
+                        original.add_note(f"Concurrent Search: {type(error).__name__}: {str(error)[:256]}")
                 elif error is None:
                     reply = call.result()
                     if (
                         isinstance(reply, dict)
                         and "code" in reply
                         and (type(reply["code"]) is not int or reply["code"] != 0)
+                        and hasattr(original, "add_note")
                     ):
                         original.add_note(f"Concurrent Search: {search_summary(reply)}")
             raise
@@ -374,6 +376,7 @@ class RestWorkload:
                 state["owner"],
                 uncertain=not (state["ready"] or state.get("recovery") in ("dropping", "dropped", "quota_exceeded")),
                 phase=state.get("recovery"),
+                create_deadline=state.get("check_until"),
             )
         except Exception:
             self.state.replace(self.state.with_suffix(".failed"))
@@ -528,14 +531,16 @@ def drop_owned_resource(
     pending = resumed_drop
     phase = "confirm" if phase == "dropped" else "lookup"
 
-    def attempt(recheck=False):
+    def attempt():
         nonlocal uncertain, phase, pending
+        recheck_lookup = bool(retried["lookup"])
+        recheck_drop = bool(retried["drop"])
         if phase != "confirm":
             phase = "lookup"
-        deadline = create_deadline if uncertain else monotonic() + (5 if recheck else 10)
+        deadline = create_deadline if uncertain else monotonic() + (5 if recheck_lookup else 10)
         while True:
             remaining = deadline - monotonic()
-            if lookup(max(5 if recheck else 0.5, remaining)):
+            if lookup(max(5 if recheck_lookup else 0.5, remaining)):
                 break
             if not uncertain:
                 return
@@ -554,7 +559,7 @@ def drop_owned_resource(
             mark_recovery_drop("dropping")
         pending = True
         phase = "drop"
-        drop(5 if recheck or resumed_drop else drop_timeout)
+        drop(5 if recheck_drop or resumed_drop else drop_timeout)
         if mark_recovery_drop is not None:
             phase = "confirm"
             mark_recovery_drop("dropped")
@@ -597,7 +602,7 @@ def drop_owned_resource(
     first_error = None
     while True:
         try:
-            attempt(recheck=bool(retried))
+            attempt()
             break
         except Exception as error:
             if not transient(error) or retried[phase] >= 2:
@@ -1136,44 +1141,50 @@ def test_rest_exact_running_id_and_task_id_wire_types(
         assert single_node_id(data) == node_id
         return data["requests"]
 
-    with running_search(
-        rest,
-        "entities/search",
-        {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
-        trace_id=trace_id,
-        timeout=90,
-    ) as call:
-        deadline = monotonic() + 30
-        snapshot = None
-        while monotonic() < deadline:
-            rows = records()
-            if rows or snapshot is not None:
-                row = live_search_row(rows, call)
-                check_search_identity(
-                    row, filters["collectionName"], node_id, expr, trace_id, expected_request_user, previous=snapshot
-                )
-                snapshot = row
-                if snapshot["state"] == "Running":
-                    break
-            require_pending_search(call, "Search completed before List observed a Running task")
-            sleep(0.02)
-        else:
-            pytest.fail("List did not capture a Running Search with a task ID")
+    endpoint, token = running_requests_connection
+    sdk = MilvusClient(uri=sdk_endpoint_for_rest(endpoint), token=token, dedicated=True)
+    try:
+        with running_search(
+            rest,
+            "entities/search",
+            {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+            trace_id=trace_id,
+            timeout=90,
+        ) as call:
+            deadline = monotonic() + 30
+            snapshot = None
+            while monotonic() < deadline:
+                rows = records()
+                if rows or snapshot is not None:
+                    row = live_search_row(rows, call)
+                    check_search_identity(
+                        row,
+                        filters["collectionName"],
+                        node_id,
+                        expr,
+                        trace_id,
+                        expected_request_user,
+                        previous=snapshot,
+                    )
+                    snapshot = row
+                    if snapshot["state"] == "Running":
+                        break
+                require_pending_search(call, "Search completed before List observed a Running task")
+                sleep(0.02)
+            else:
+                pytest.fail("List did not capture a Running Search with a task ID")
 
-        request_id = snapshot["requestId"]
-        numeric = live_search_row(records(allow_int64=True), call)
-        check_live_snapshot(snapshot, numeric)
+            request_id = snapshot["requestId"]
+            numeric = live_search_row(records(allow_int64=True), call)
+            check_live_snapshot(snapshot, numeric)
 
-        assert any(int(value) > 2**53 for value in snapshot["taskIds"]), snapshot
-        endpoint, token = running_requests_connection
-        sdk = MilvusClient(uri=sdk_endpoint_for_rest(endpoint), token=token, dedicated=True)
-        try:
+            assert any(int(value) > 2**53 for value in snapshot["taskIds"]), snapshot
             started = monotonic()
             sdk_result = sdk.list_running_requests(collection_name=filters["collectionName"], timeout=10)
             assert sdk_result.complete is True and isinstance(sdk_result.node_results, list), sdk_result
             (sdk_node,) = sdk_result.node_results
             assert type(sdk_node.node_id) is int and sdk_node.node_id == node_id, sdk_node
-            assert sdk_node.unimplemented is False, sdk_node
+            assert sdk_node.answered is True and sdk_node.unimplemented is False, sdk_node
             assert isinstance(sdk_result.requests, list), sdk_result
             sdk_row = live_search_row(sdk_result.requests, call)
             check_request_id(sdk_row.request_id, sdk_row.proxy_id)
@@ -1203,34 +1214,36 @@ def test_rest_exact_running_id_and_task_id_wire_types(
                 "taskIds": sdk_row.task_ids,
             }
             check_live_snapshot(numeric, sdk_snapshot)
-        finally:
-            sdk.close()
 
-        nonmatching = {f"unknown_{uuid4().hex}", str(uuid4().int), request_id.upper(), f"{request_id}-typo"}
-        nonmatching.discard(
-            request_id
-        )  # A request ID containing digits only in its varying fields may have no case variant.
-        require_pending_search(call, "Search completed before wrong-ID Cancel")
-        missed = successful(
-            rest, "requests/running/cancel", {"requestIds": sorted(nonmatching), "reason": f"wrong-id-{uuid4().hex}"}
-        )
-        assert single_node_id(missed) == node_id
-        assert sorted(missed["notFound"]) == sorted(nonmatching), missed
-        assert missed["canceled"] == missed["undetermined"] == [], missed
-        still_running = live_search_row(records(), call)
-        check_live_snapshot(sdk_snapshot, still_running)
-        require_pending_search(call, "Search completed before exact-ID Cancel")
+            nonmatching = {f"unknown_{uuid4().hex}", str(uuid4().int), request_id.upper(), f"{request_id}-typo"}
+            nonmatching.discard(
+                request_id
+            )  # A request ID containing digits only in its varying fields may have no case variant.
+            require_pending_search(call, "Search completed before wrong-ID Cancel")
+            missed = successful(
+                rest,
+                "requests/running/cancel",
+                {"requestIds": sorted(nonmatching), "reason": f"wrong-id-{uuid4().hex}"},
+            )
+            assert single_node_id(missed) == node_id
+            assert sorted(missed["notFound"]) == sorted(nonmatching), missed
+            assert missed["canceled"] == missed["undetermined"] == [], missed
+            still_running = live_search_row(records(), call)
+            check_live_snapshot(sdk_snapshot, still_running)
+            require_pending_search(call, "Search completed before exact-ID Cancel")
 
-        # Cancel parses the int64 header independently of List. Preserve the exact IDs across both encodings.
-        reply = rest("requests/running/cancel", {"requestIds": [request_id], "reason": reason}, allow_int64=True)
-        assert reply["code"] == 0, reply
-        result = reply["data"]
-        assert single_node_id(result) == node_id
-        canceled = live_search_row(result["canceled"], call)
-        assert not result["notFound"] and not result["undetermined"], result
-        check_live_snapshot(still_running, canceled)
-        outcome = call.result(timeout=95)
-        assert outcome["code"] == 3002 and reason in outcome["message"], search_summary(outcome)
+            # Cancel parses the int64 header independently of List. Preserve the exact IDs across both encodings.
+            reply = rest("requests/running/cancel", {"requestIds": [request_id], "reason": reason}, allow_int64=True)
+            assert reply["code"] == 0, reply
+            result = reply["data"]
+            assert single_node_id(result) == node_id
+            canceled = live_search_row(result["canceled"], call)
+            assert not result["notFound"] and not result["undetermined"], result
+            check_live_snapshot(still_running, canceled)
+            outcome = call.result(timeout=95)
+            assert outcome["code"] == 3002 and reason in outcome["message"], search_summary(outcome)
+    finally:
+        sdk.close()
     assert not records()
     repeated = successful(rest, "requests/running/cancel", {"requestIds": [request_id]})
     assert single_node_id(repeated) == node_id

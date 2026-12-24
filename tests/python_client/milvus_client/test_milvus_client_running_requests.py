@@ -95,7 +95,8 @@ async def finish_async_search(search, original):
         search.cancel()
     (outcome,) = await asyncio.gather(search, return_exceptions=True)
     if original is not None and isinstance(outcome, Exception) and outcome is not original:
-        original.add_note(f"Concurrent Search: {type(outcome).__name__}: {str(outcome)[:256]}")
+        if hasattr(original, "add_note"):
+            original.add_note(f"Concurrent Search: {type(outcome).__name__}: {str(outcome)[:256]}")
 
 
 class RpcPool(ThreadPoolExecutor):
@@ -130,7 +131,7 @@ class RpcPool(ThreadPoolExecutor):
         super().__exit__(exc_type, exc, traceback)
         if exc is not None:
             for error_id, detail in self.failures:
-                if error_id != id(exc):
+                if error_id != id(exc) and hasattr(exc, "add_note"):
                     exc.add_note(f"Concurrent RPC: {detail}")
         self.failures.clear()
 
@@ -844,12 +845,12 @@ class TestRunningRequestsLifecycle:
             require_in_flight("Search completed before duplicate-ID Cancel", call)
             request_id = row.request_id
             canceled, not_found, undetermined = cancel([request_id, request_id, unknown], row.proxy_id)
+            assert not_found == [unknown] and undetermined == [], (not_found, undetermined)
             (snapshot,) = canceled
             if transport == "python":
                 assert_request_progress(row, snapshot)
             else:
                 assert_management_progress(management_snapshot(row), snapshot)
-            assert not_found == [unknown] and undetermined == [], (not_found, undetermined)
             with pytest.raises(MilvusException) as error:
                 call.result(timeout=90)
             assert_sdk_error(error.value, 3002, reason)
@@ -1311,7 +1312,16 @@ class TestRunningRequestsDatabaseScope:
             return result["requests"]
 
         owner = uuid4().hex
+        attempted = False
         created = False
+
+        def mark_attempted():
+            nonlocal attempted
+            attempted = True
+
+        def clear_attempted():
+            nonlocal attempted
+            attempted = False
 
         def owned_database_exists(timeout):
             deadline = monotonic() + timeout if not created else None
@@ -1325,6 +1335,8 @@ class TestRunningRequestsDatabaseScope:
             return True
 
         def cleanup_database():
+            if not attempted:
+                return
             drop_owned_resource(
                 owned_database_exists,
                 lambda timeout: ddl_once(default, "drop_database", db, timeout),
@@ -1335,7 +1347,15 @@ class TestRunningRequestsDatabaseScope:
             )
 
         with cleanup_on_exit(cleanup_database):
-            ddl_once(default, "create_database", db, properties={"running_requests_owner": owner}, timeout=30)
+            ddl_once(
+                default,
+                "create_database",
+                db,
+                properties={"running_requests_owner": owner},
+                timeout=30,
+                on_send=mark_attempted,
+                on_reject=clear_attempted,
+            )
             created = True
             other = MilvusClient(uri=uri, token=token, db_name=db, dedicated=True)
             with cleanup_on_exit(other.close):
@@ -1405,6 +1425,7 @@ class TestRunningRequestsDatabaseScope:
                         cancel = operator.cancel_requests([request_id], reason=reasons[name], timeout=10)
                         assert_sdk_snapshots(cancel.canceled, rpc_start, owners=task_owners)
                         assert_running_request_owner_answer(cancel, owners_by_db[name])
+                        assert cancel.not_found == cancel.undetermined == [], cancel
                         (snapshot,) = cancel.canceled
                         assert (snapshot.request_id, snapshot.db_name, snapshot.trace_id, snapshot.proxy_id) == (
                             request_id,
@@ -1422,7 +1443,6 @@ class TestRunningRequestsDatabaseScope:
                         assert set(map(int, previous["taskIds"])) <= set(snapshot.task_ids)
                         if previous["state"] == "Running":
                             assert snapshot.state == "Running" and snapshot.queued_ms == previous["queuedMs"]
-                        assert cancel.not_found == cancel.undetermined == [], cancel
                     for name, call in calls.items():
                         with pytest.raises(MilvusException) as failure:
                             call.result(timeout=90)
@@ -1903,9 +1923,9 @@ class TestRunningRequestsExternalCollection:
                 canceled = operator.cancel_requests([request_id], reason=reason, timeout=10)
                 assert_sdk_snapshots(canceled.canceled, rpc_start)
                 assert_running_request_owner_answer(canceled, owner)
+                assert canceled.not_found == canceled.undetermined == [], canceled
                 (snapshot,) = canceled.canceled
                 assert_request_progress(row, snapshot)
-                assert canceled.not_found == canceled.undetermined == [], canceled
 
             with pytest.raises(MilvusException) as error:
                 call.result(timeout=90)
@@ -2073,9 +2093,9 @@ class TestRunningRequestsIndexes:
             canceled = operator.cancel_requests([target.request_id], reason=reason, timeout=10)
             assert_sdk_snapshots(canceled.canceled, rpc_start, previous=rows.values())
             assert_running_request_owner_answer(canceled, target.proxy_id)
+            assert canceled.not_found == canceled.undetermined == [], canceled
             (snapshot,) = canceled.canceled
             assert_request_progress(target, snapshot)
-            assert canceled.not_found == canceled.undetermined == [], canceled
             with pytest.raises(MilvusException) as error:
                 calls[target_expr].result(timeout=60)
             assert_sdk_error(error.value, 3002, reason)
@@ -2202,9 +2222,9 @@ class TestRunningRequestsIndexes:
                 assert_removed({owning_proxy_id})
                 require_normal_completion()
                 return False
+            assert canceled["not_found"] == canceled["undetermined"] == [], canceled
             (snapshot,) = canceled["rows"]
             assert_management_progress(rows[0], snapshot)
-            assert canceled["not_found"] == canceled["undetermined"] == [], canceled
             if query_transport == "rest":
                 outcome = call.result(timeout=95)
                 assert_rest_canceled(outcome, reason)
@@ -2559,6 +2579,8 @@ class TestRunningRequestsIterators:
                         assert_query_iterator_page(page, ids, 0, batch_size, inserted_vectors)
                     return False
 
+                if call.done() and call.exception() is not None:
+                    call.result()
                 assert attempts == {expr: 1}, attempts
                 assert target_page["collection_id"] == first_page["collection_id"]
                 if call.done():
@@ -2590,9 +2612,9 @@ class TestRunningRequestsIterators:
                         assert_complete_cancel_nodes(canceled, {owner})
                         assert canceled.not_found == [request_id] and canceled.undetermined == [], canceled
                         return completed_page()
+                    assert canceled.not_found == canceled.undetermined == [], canceled
                     (snapshot,) = canceled.canceled
                     assert_request_progress(row, snapshot)
-                    assert canceled.not_found == canceled.undetermined == [], canceled
                 with pytest.raises(MilvusException) as error:
                     call.result(timeout=90)
                 assert_sdk_error(error.value, 3002, reason)
@@ -2809,9 +2831,9 @@ class TestRunningRequestsSchema:
                 result = operator.cancel_requests([request_id], reason=reason, timeout=10)
                 assert_sdk_snapshots(result.canceled, rpc_start)
                 assert_running_request_owner_answer(result, owner)
+                assert result.not_found == result.undetermined == [], result
                 (snapshot,) = result.canceled
                 assert_request_progress(row, snapshot)
-                assert result.not_found == result.undetermined == [], result
                 with pytest.raises(MilvusException) as error:
                     call.result(timeout=90)
                 assert_sdk_error(error.value, 3002, reason)
@@ -2893,6 +2915,8 @@ class TestRunningRequestsSnapshots:
                 collection=collection,
                 db=expected_db,
             )
+            assert row.proxy_id in listed["nodes"], listed
+            require_in_flight("Search completed before REST List in expression-prefix check", call)
             (record,) = listed["rows"]
             assert_management_progress(management_snapshot(row), record)
             assert record["kind"] == "Search" and record["state"] in {"Queued", "Running"}, record
@@ -2903,11 +2927,11 @@ class TestRunningRequestsSnapshots:
             result = operator.cancel_requests([row.request_id], reason=reason, timeout=10)
             assert_sdk_snapshots(result.canceled, rpc_start)
             assert_running_request_owner_answer(result, row.proxy_id)
+            assert result.not_found == result.undetermined == [], result
             (snapshot,) = result.canceled
             assert_request_progress(row, snapshot)
             assert_management_progress(record, management_snapshot(snapshot))
             assert snapshot.expr == expected and len(snapshot.expr.encode("utf-8")) <= 256, snapshot
-            assert result.not_found == result.undetermined == [], result
             with pytest.raises(MilvusException) as error:
                 call.result(timeout=60)
             assert_sdk_error(error.value, 3002, reason)
@@ -3010,10 +3034,12 @@ class TestRunningRequestsSnapshots:
                     if request_id in canceled.not_found:
                         # Let an in-transit RPC failure reach the task before teardown cancels it.
                         await asyncio.wait({search}, timeout=2)
+                        if search.done() and not search.cancelled() and search.exception() is not None:
+                            search.result()
                         pytest.fail(f"Async Cancel missed the observed Search {request_id}")
+                    assert canceled.not_found == canceled.undetermined == [], canceled
                     (snapshot,) = canceled.canceled
                     assert_request_progress(rows[0], snapshot)
-                    assert canceled.not_found == canceled.undetermined == [], canceled
                     with pytest.raises(MilvusException) as error:
                         await search
                     assert_sdk_error(error.value, 3002, reason)
@@ -3129,6 +3155,7 @@ class TestRunningRequestsStructArray:
                     uri, token, "list", expected_user=expected_user, collection=collection, db=database
                 )
                 assert row.proxy_id in listed["nodes"], listed
+                require_in_flight("StructArray DQL completed before REST List", call)
                 (listed_row,) = listed["rows"]
                 assert_management_progress(management_snapshot(row), listed_row)
                 require_in_flight("StructArray DQL completed before Cancel", call)
@@ -3145,9 +3172,9 @@ class TestRunningRequestsStructArray:
                 canceled = operator.cancel_requests([row.request_id], reason=reason, timeout=10)
                 assert_sdk_snapshots(canceled.canceled, rpc_start)
                 assert_running_request_owner_answer(canceled, row.proxy_id)
+                assert canceled.not_found == canceled.undetermined == [], canceled
                 (snapshot,) = canceled.canceled
                 assert_request_progress(row, snapshot)
-                assert canceled.not_found == canceled.undetermined == [], canceled
             with pytest.raises(MilvusException) as error:
                 call.result(timeout=90)
             assert_sdk_error(error.value, 3002, reason)
@@ -3240,9 +3267,9 @@ class TestRunningRequestsStructArray:
                 uri, token, "cancel", expected_user=expected_user, ids=[request_id], reason=reason
             )
             assert owner in canceled["nodes"], canceled
+            assert canceled["not_found"] == canceled["undetermined"] == [], canceled
             (snapshot,) = canceled["rows"]
             assert_management_progress(listed_row, snapshot)
-            assert canceled["not_found"] == canceled["undetermined"] == [], canceled
             outcome = call.result(timeout=95)
             assert_rest_canceled(outcome, reason)
         remaining = rest_management_records(

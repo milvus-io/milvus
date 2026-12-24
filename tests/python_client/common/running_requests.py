@@ -88,12 +88,18 @@ def restore_dataset_finalizers(item):
     # pytest-rerunfailures 14 clears parent teardown stacks but keeps successful
     # fixture caches. Reattach pytest's own finish so it also invalidates the cache.
     chain = item.listchain()
+    active = []
+    stale = []
     for fixture, owner in list(item.config.stash.get(_DATASET_FIXTURES, {}).items()):
         # A dynamic getfixturevalue() can keep a failed setup cached across retries.
         if owner.node not in chain or (fixture.cached_result is not None and fixture.cached_result[2] is not None):
-            fixture.finish(owner)
+            stale.append((fixture, owner))
         else:
-            owner.node.addfinalizer(partial(fixture.finish, request=owner))
+            active.append((fixture, owner))
+    for fixture, owner in active:
+        owner.node.addfinalizer(partial(fixture.finish, request=owner))
+    for fixture, owner in stale:
+        fixture.finish(owner)
 
 
 class DatasetSetup:
@@ -240,7 +246,19 @@ def _transient_cleanup_error(error, *, lookup=False):
     )
 
 
-def ddl_once(app, method, name, timeout, **options):
+def _create_rejected(method, error):
+    """Return True only when a single-RPC Create was definitively rejected before creation."""
+    if isinstance(error, grpc.RpcError):
+        return error.code() == grpc.StatusCode.PERMISSION_DENIED
+    if isinstance(error, MilvusException):
+        if method == "create_collection":
+            return error.code in (102, 1401)
+        if method == "create_database":
+            return error.code in (801, 1401)
+    return False
+
+
+def ddl_once(app, method, name, timeout, *, on_send=None, on_reject=None, **options):
     # A replayed Create can outlive cleanup. A replayed Drop can hit a replacement.
     # With a timeout, PyMilvus ignores retry_times. Bypass only the handler's retry decorator.
     if method == "create_collection":
@@ -249,7 +267,15 @@ def ddl_once(app, method, name, timeout, **options):
         options["fields"] = schema
     handler = app._get_connection()
     send = getattr(handler, method).__wrapped__
-    return send(handler, name, timeout=timeout, context=app._generate_call_context(), **options)
+    context = app._generate_call_context()
+    if on_send is not None:
+        on_send()
+    try:
+        return send(handler, name, timeout=timeout, context=context, **options)
+    except (MilvusException, grpc.RpcError) as error:
+        if on_reject is not None and _create_rejected(method, error):
+            on_reject()
+        raise
 
 
 def drop_owned_resource(exists, drop, *, resource, uncertain, timeout, lookup_timeout=10):
@@ -266,7 +292,7 @@ def drop_owned_resource(exists, drop, *, resource, uncertain, timeout, lookup_ti
                 exists,
                 resource=resource,
                 uncertain=uncertain,
-                timeout=5 if retried else (timeout if uncertain else lookup_timeout),
+                timeout=5 if retried["lookup"] else (timeout if uncertain else lookup_timeout),
             ):
                 break
             uncertain = False
@@ -276,7 +302,7 @@ def drop_owned_resource(exists, drop, *, resource, uncertain, timeout, lookup_ti
                     break
             phase = "drop"
             attempted = True
-            drop(5 if retried else timeout)
+            drop(5 if retried["drop"] else timeout)
             break
         except Exception as error:
             # A failed ownership check must stop compensation and retain the original RPC failure.
@@ -347,13 +373,33 @@ def search_collection(
     schema.add_field("id", DataType.INT64, is_primary=True)
     for field in fields:
         schema.add_field(field, DataType.FLOAT_VECTOR, dim=DIM)
+    attempted = False
     created = False
 
+    def mark_attempted():
+        nonlocal attempted
+        attempted = True
+
+    def clear_attempted():
+        nonlocal attempted
+        attempted = False
+
     def cleanup():
+        if not attempted:
+            return
         _drop_owned_collection(app, collection, owner, timeout=drop_timeout, uncertain=not created)
 
     with cleanup_on_exit(cleanup):
-        ddl_once(app, "create_collection", collection, schema=schema, consistency_level="Strong", timeout=120)
+        ddl_once(
+            app,
+            "create_collection",
+            collection,
+            schema=schema,
+            consistency_level="Strong",
+            timeout=120,
+            on_send=mark_attempted,
+            on_reject=clear_attempted,
+        )
         created = True
         generator = np.random.default_rng(1113)
         for start in range(0, rows, 5000):
@@ -729,7 +775,7 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
             try:
                 exists = app.has_collection(collection, timeout=10)
             except (TimeoutError, ConnectionError, MilvusException, grpc.RpcError) as error:
-                if not _transient_cleanup_error(error):
+                if not _transient_cleanup_error(error, lookup=True):
                     raise
                 exists = app.has_collection(collection, timeout=10)
             if exists:
@@ -768,16 +814,24 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
     )
     schema.add_field("id", DataType.INT64, external_field="id")
     schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=dim, external_field="embedding")
-    collection_attempted = True
-    try:
-        ddl_once(app, "create_collection", collection, schema=schema, timeout=90)
-    except MilvusException as error:
-        # A single quota or permission rejection rules out a late Create.
-        create_rejected = error.code in (102, 1401)
-        raise
-    except grpc.RpcError as error:
-        create_rejected = error.code() == grpc.StatusCode.PERMISSION_DENIED
-        raise
+
+    def mark_collection_attempted():
+        nonlocal collection_attempted
+        collection_attempted = True
+
+    def mark_create_rejected():
+        nonlocal create_rejected
+        create_rejected = True
+
+    ddl_once(
+        app,
+        "create_collection",
+        collection,
+        schema=schema,
+        timeout=90,
+        on_send=mark_collection_attempted,
+        on_reject=mark_create_rejected,
+    )
     setup.created = True
     job = ddl_once(app, "refresh_external_collection", collection, timeout=30)
     assert sdk_int64(job) > 0, job
@@ -824,8 +878,23 @@ def prepare_running_request_schema_collection(setup, app, variant):
     schema.add_field("vector", DataType.FLOAT_VECTOR, dim=128)
     if variant == "nullable":
         schema.add_field("extra", DataType.INT64, nullable=True)
-    setup.cleanup = lambda: _drop_owned_collection(app, collection, owner, timeout=60, setup=setup)
-    ddl_once(app, "create_collection", collection, schema=schema, consistency_level="Strong", timeout=60)
+
+    def arm_cleanup():
+        setup.cleanup = lambda: _drop_owned_collection(app, collection, owner, timeout=60, setup=setup)
+
+    def disarm_cleanup():
+        setup.cleanup = None
+
+    ddl_once(
+        app,
+        "create_collection",
+        collection,
+        schema=schema,
+        consistency_level="Strong",
+        timeout=60,
+        on_send=arm_cleanup,
+        on_reject=disarm_cleanup,
+    )
     setup.created = True
     vectors = np.random.default_rng(1315).random((32_000, 128), dtype=np.float32)
     for start in range(0, len(vectors), 1000):
@@ -863,8 +932,23 @@ def prepare_running_request_struct_collection(request, app):
     struct.add_field("embedding", DataType.FLOAT_VECTOR, dim=STRUCT_DIM)
     schema.add_field("chunks", DataType.ARRAY, element_type=DataType.STRUCT, struct_schema=struct, max_capacity=2)
     setup = DatasetSetup(request.addfinalizer)
-    setup.cleanup = lambda: _drop_owned_collection(app, collection, owner, timeout=60, setup=setup)
-    ddl_once(app, "create_collection", collection, schema=schema, consistency_level="Strong", timeout=90)
+
+    def arm_cleanup():
+        setup.cleanup = lambda: _drop_owned_collection(app, collection, owner, timeout=60, setup=setup)
+
+    def disarm_cleanup():
+        setup.cleanup = None
+
+    ddl_once(
+        app,
+        "create_collection",
+        collection,
+        schema=schema,
+        consistency_level="Strong",
+        timeout=90,
+        on_send=arm_cleanup,
+        on_reject=disarm_cleanup,
+    )
     setup.created = True
     embeddings = np.random.default_rng(1313).random((STRUCT_ROWS, 2, STRUCT_DIM)).astype(np.float32)
     for start in range(0, STRUCT_ROWS, 1000):
@@ -1009,8 +1093,22 @@ def prepare_indexed_search(path, setup, target, operator):
                 return ["request cancellation" if i % 2 else "request cancellation search" for i in range(count)]
             return [{0: 1.0, int(i): float(rng.random())} for i in rng.integers(1, 64, count)]
 
-    setup.cleanup = lambda: _drop_owned_collection(target, collection, owner, timeout=30, setup=setup)
-    ddl_once(target, "create_collection", collection, schema=schema, consistency_level="Strong", timeout=120)
+    def arm_cleanup():
+        setup.cleanup = lambda: _drop_owned_collection(target, collection, owner, timeout=30, setup=setup)
+
+    def disarm_cleanup():
+        setup.cleanup = None
+
+    ddl_once(
+        target,
+        "create_collection",
+        collection,
+        schema=schema,
+        consistency_level="Strong",
+        timeout=120,
+        on_send=arm_cleanup,
+        on_reject=disarm_cleanup,
+    )
     setup.created = True
     input_field = "text" if path == "bm25" else "vector"
     for first in range(0, row_count, 5000):
