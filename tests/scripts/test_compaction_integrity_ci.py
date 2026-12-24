@@ -340,7 +340,7 @@ def test_kind_management_uris(tmp_path, service, cluster, mix_port, override):
     keys = ["MILVUS_MANAGEMENT_URI", "MILVUS_MIXCOORD_MANAGEMENT_URI", "MILVUS_EXPECTED_PK_POLICY"]
     for key in keys[:2]:
         assert environment[key] == "${" + key + ":-}"
-    assert environment["MILVUS_EXPECTED_PK_POLICY"] == "${MILVUS_EXPECTED_PK_POLICY:-either}"
+    assert environment["MILVUS_EXPECTED_PK_POLICY"] == "${MILVUS_EXPECTED_PK_POLICY-either}"
     commands = {
         "kubectl": """case "$*" in
         *spec.type*) echo "$TEST_SERVICE" ;;
@@ -384,8 +384,13 @@ def test_kind_management_uris(tmp_path, service, cluster, mix_port, override):
 @pytest.mark.parametrize(
     "image,policy,override,ready,expected",
     [
-        ("3.0-20261223-abcdef12", "", "", 0, ["sorted", ""]),
-        ("master-20261223-abcdef12", "", "", 1, ["either", "http://10.0.0.1:9091"]),
+        ("3.0-20261223-abcdef12", None, "", 0, ["sorted", ""]),
+        ("v3.0.8", None, "", 0, ["sorted", ""]),
+        ("3.0.0-beta", None, "", 1, ["either", "http://10.0.0.1:9091"]),
+        ("3.0-unknown", None, "", 1, ["either", "http://10.0.0.1:9091"]),
+        ("master-20261223-abcdef12", None, "", 1, ["either", "http://10.0.0.1:9091"]),
+        ("master", "", "", 1, "Invalid MILVUS_EXPECTED_PK_POLICY"),
+        ("master", "pk_indexed ", "", 1, "Invalid MILVUS_EXPECTED_PK_POLICY"),
         ("master", "none", "", 0, ["none", ""]),
         ("master", "sorted", "", 0, ["sorted", ""]),
         ("3.0", "either", "", 1, ["either", "http://10.0.0.1:9091"]),
@@ -420,16 +425,20 @@ def test_operator_pk_readiness(tmp_path, image, policy, override, ready, expecte
         MILVUS_IMAGE=f"registry:5000/milvus:{image}",
         MILVUS_VERSION="3.0.0",
         MILVUS_NAMESPACE="qa",
-        MILVUS_EXPECTED_PK_POLICY=policy,
         MILVUS_MIXCOORD_MANAGEMENT_URI=override,
     )
+    env.pop("MILVUS_EXPECTED_PK_POLICY", None)
+    if policy is not None:
+        env["MILVUS_EXPECTED_PK_POLICY"] = policy
     result = subprocess.run(
         ["bash", ROOT / "tests/scripts/ci_compaction_integrity.sh", "--host", "foo-milvus.qa.svc.cluster.local"],
         env=env,
         text=True,
         capture_output=True,
     )
-    if expected is None:
+    if isinstance(expected, str):
+        assert result.returncode and expected in result.stderr
+    elif expected is None:
         assert result.returncode and "expected one ready MixCoord" in result.stderr
     else:
         assert result.returncode == 0, result.stderr

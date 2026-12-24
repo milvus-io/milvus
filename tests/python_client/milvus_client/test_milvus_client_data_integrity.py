@@ -15,7 +15,7 @@ from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel
-from common.compaction_utils import is_milvus_30, strict_pk_snapshot
+from common.compaction_utils import expected_pk_policy, is_milvus_30, strict_pk_snapshot
 from pymilvus import BulkInsertState, DataType, DefaultConfig, FieldSchema, Function, FunctionType, MilvusException
 from pymilvus.bulk_writer import BulkFileType, RemoteBulkWriter
 from utils.etcd_config import MilvusEtcdConfigController
@@ -2110,7 +2110,8 @@ def _snapshot_compaction_integrity_segments(segments):
         segment.segment_id: {
             "segment_id": segment.segment_id,
             "state": segment.state_name,
-            "level": getattr(segment, "level_name", None),
+            "level": segment.level_name,
+            "node_ids": tuple(sorted(getattr(segment, "node_ids", ()))),
             "num_rows": segment.num_rows,
             "is_sorted": segment.is_sorted,
             "storage_version": segment.storage_version,
@@ -2349,7 +2350,9 @@ def _physical_segments(segments, *, legacy_version_source=None):
         version = segment["storage_version"]
         if version == 0 and legacy_version_source is not None and sid in legacy_version_source:
             version = legacy_version_source[sid]["storage_version"]
-        result.append((sid, segment["num_rows"], segment["partition_id"], segment["is_sorted"], version))
+        result.append(
+            (sid, segment["level"], segment["num_rows"], segment["partition_id"], segment["is_sorted"], version)
+        )
     return tuple(sorted(result))
 
 
@@ -2366,8 +2369,7 @@ def _wait_for_compaction_integrity_checkpoint(
     require_exact_segment_rows=True,
     remaining_timeout=None,
 ):
-    pk_policy = os.getenv("MILVUS_EXPECTED_PK_POLICY", "either")
-    assert pk_policy in {"either", "sorted", "pk_indexed", "none"}, pk_policy
+    pk_policy = expected_pk_policy()
     assert transition_policy in {"stable", "in_place_schema_bump", "replacement_schema_bump", "lineage"}
     if transition_policy in {"in_place_schema_bump", "replacement_schema_bump"}:
         assert required_task_types, f"{transition_policy} requires compaction task types"
@@ -2485,7 +2487,9 @@ def _wait_for_compaction_integrity_checkpoint(
         if legacy_queryview:
             comparable = _physical_segments(serving_segments, legacy_version_source=active_segments)
         serving_matches_active = comparable == _physical_segments(active_segments)
-        serving_sealed = all(segment["state"] == "Sealed" for segment in serving_segments.values())
+        serving_sealed = all(
+            segment["state"] == "Sealed" and segment["node_ids"] for segment in serving_segments.values()
+        )
         active_rows = sum(segment["num_rows"] for segment in active_segments.values())
         row_count_matches = active_rows == expected_rows
         # Mutations can leave deleted/older versions in physical segment rows;
@@ -2703,6 +2707,7 @@ def _compaction_integrity_frontier_signature(checkpoint):
                 (
                     segment_id,
                     segment["state"],
+                    segment["level"],
                     segment["num_rows"],
                     segment["is_sorted"],
                     segment["storage_version"],
@@ -2718,11 +2723,14 @@ def _compaction_integrity_frontier_signature(checkpoint):
                 (
                     segment_id,
                     segment["state"],
+                    segment["level"],
                     segment["num_rows"],
                     segment["is_sorted"],
                     segment["storage_version"],
                     segment["partition_id"],
                     segment["insert_channel"],
+                    # Rebalancing may change the owner without changing the logical frontier.
+                    bool(segment["node_ids"]),
                 )
                 for segment_id, segment in checkpoint["serving"].items()
             )
@@ -3390,6 +3398,7 @@ def test_compaction_integrity_frontier_signature_ignores_history_and_tasks_but_d
     active = {
         10: {
             "state": "Flushed",
+            "level": "L1",
             "num_rows": 100,
             "is_sorted": True,
             "storage_version": 3,
@@ -3401,6 +3410,8 @@ def test_compaction_integrity_frontier_signature_ignores_history_and_tasks_but_d
     serving = {
         10: {
             "state": "Sealed",
+            "node_ids": (42,),
+            "level": "L1",
             "num_rows": 100,
             "is_sorted": True,
             "storage_version": 3,

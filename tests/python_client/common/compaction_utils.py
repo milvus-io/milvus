@@ -478,6 +478,14 @@ def writes_segment_indexes_to_manifest(timeout):
     return value == "true"
 
 
+def expected_pk_policy():
+    """A typo in the requested policy must never disable strict import checks."""
+    policy = os.getenv("MILVUS_EXPECTED_PK_POLICY", "either")
+    if policy not in {"either", "sorted", "pk_indexed", "none"}:
+        raise ValueError(f"invalid MILVUS_EXPECTED_PK_POLICY={policy!r}")
+    return policy
+
+
 def pk_ready_policy(timeout):
     """Resolve auto on MixCoord, including the deprecated sort switch fallback."""
     policy = "dataCoord.segmentPKReadyPolicy"
@@ -490,7 +498,12 @@ def pk_ready_policy(timeout):
     if mode != "auto":
         return mode
     enabled = _setting(configs, compact, "true").lower()
-    sorting = (_setting(configs, sort) or _setting(configs, legacy, "true")).lower()
+    # ParamItem.readValue checks the fallback when the primary raw value
+    # equals its default, even if milvus.yaml explicitly supplied it.
+    sorting = _setting(configs, sort, "true")
+    if sorting == "true":
+        sorting = _setting(configs, legacy, "true")
+    sorting = sorting.lower()
     if not {enabled, sorting} <= {"true", "false"}:
         raise ValueError("invalid compaction settings")
     return "either" if enabled == sorting == "true" else "none"
@@ -560,9 +573,9 @@ def strict_pk_snapshot(collection_id, segment_ids, deadline, expected_policy="pk
     return ready
 
 
-def wait_for_import_pk_indexes(collection_id, segment_ids, timeout=660):
-    """Strict imports require a system lookup even when a sorted segment can already participate in Mix."""
-    if os.getenv("MILVUS_EXPECTED_PK_POLICY") != "pk_indexed":
+def wait_for_strict_pk_indexes(collection_id, segment_ids, timeout=660):
+    """Strict runs require a system lookup even for sorted segments."""
+    if expected_pk_policy() != "pk_indexed":
         return
     assert segment_ids
     deadline = time.monotonic() + timeout
@@ -633,7 +646,7 @@ def _wait_for_segments(
     deadline = time.monotonic() + timeout
     pending_pk = set()
     policy = None
-    expected_policy = os.getenv("MILVUS_EXPECTED_PK_POLICY", "either")
+    expected_policy = expected_pk_policy()
     sort_only = None
     # DescribeIndex with an empty name returns all indexes for the same DataCoord view.
     request_name = next(iter(required_indexes)) if len(required_indexes) == 1 else ""

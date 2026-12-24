@@ -640,12 +640,12 @@ def test_import_checks_exact_pk_ids_even_if_sorted(monkeypatch, strict):
     monkeypatch.setattr(compaction_utils, "pk_ready_policy", policy)
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
     monkeypatch.setattr(compaction_utils.time, "sleep", lambda _: None)
-    compaction_utils.wait_for_import_pk_indexes(42, {1, 2})
+    compaction_utils.wait_for_strict_pk_indexes(42, {1, 2})
     assert gate.call_count == (3 if strict else 0)
     if strict:
         policy.return_value = "either"
         with pytest.raises(AssertionError, match="either"):
-            compaction_utils.wait_for_import_pk_indexes(42, {1, 2})
+            compaction_utils.wait_for_strict_pk_indexes(42, {1, 2})
 
 
 @pytest.mark.parametrize("bad", [None, "duplicate_page", "missing_last_page"])
@@ -695,7 +695,7 @@ def test_import_rejects_invalid_or_late_readiness(monkeypatch, bad):
 
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
     with pytest.raises(AssertionError, match="missing DataCoord|expected PK indexes"):
-        compaction_utils.wait_for_import_pk_indexes(42, {1}, timeout=2)
+        compaction_utils.wait_for_strict_pk_indexes(42, {1}, timeout=2)
 
 
 @pytest.mark.parametrize("fault", ["first_policy", "dc", "last_policy"])
@@ -745,6 +745,24 @@ def test_pk_readiness_retry_preserves_deadline(compaction_index_wait, monkeypatc
     policy.assert_called_once_with(0.01)
 
 
+@pytest.mark.parametrize("policy", ["pk_indexed ", "bad", ""])
+@pytest.mark.parametrize("kind", ["import", "snapshot", "manifest"])
+def test_import_rejects_invalid_pk_policy(monkeypatch, kind, policy):
+    from common import snapshot_import_common as snapshot
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", policy)
+    client = Mock()
+    client.describe_collection.side_effect = AssertionError("unexpected RPC")
+    monkeypatch.setattr(snapshot, "management_get", Mock(side_effect=AssertionError("unexpected HTTP request")))
+    with pytest.raises(ValueError, match="MILVUS_EXPECTED_PK_POLICY"):
+        if kind == "import":
+            compaction_utils.wait_for_strict_pk_indexes(11, {21})
+        elif kind == "manifest":
+            snapshot.ownership_runtime_config()
+        else:
+            snapshot.wait_for_owned_indexes(client, "c", _evidence({21: 4096}, [21]), "vec_index", "IVF_FLAT", 4096)
+
+
 @pytest.mark.parametrize("kind", ["import", "snapshot"])
 @pytest.mark.parametrize("transition", ["between_polls", "during_sample"])
 def test_strict_import_rejects_policy_change(monkeypatch, kind, transition):
@@ -764,7 +782,7 @@ def test_strict_import_rejects_policy_change(monkeypatch, kind, transition):
     evidence = _evidence({21: 4096}, [21])
     with pytest.raises(AssertionError, match="MixCoord reports none"):
         if kind == "import":
-            compaction_utils.wait_for_import_pk_indexes(11, {21})
+            compaction_utils.wait_for_strict_pk_indexes(11, {21})
         else:
             snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
     assert gate.call_count == 1

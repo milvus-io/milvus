@@ -29,6 +29,7 @@ import urllib3
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.compaction_utils import (
+    expected_pk_policy,
     is_milvus_30,
     management_get,
     strict_pk_snapshot,
@@ -1693,6 +1694,7 @@ class IndexEvidencePending(Exception):
 
 def ownership_runtime_config():
     """Read the required exported settings; never print or persist the full config response."""
+    strict = expected_pk_policy() == "pk_indexed"
     config = management_get("/api/v1/_cluster/configs", {}, timeout=30)
 
     def value(key):
@@ -1706,9 +1708,7 @@ def ownership_runtime_config():
     minimum = int(value("indexCoord.segment.minSegmentNumRowsToEnableIndex"))
     assert threshold > 0 and 0 <= minimum <= 4096, "FN-17 4096-row fixture cannot prove real indexing at this threshold"
     result = {"text_inline_threshold": threshold, "index_min_segment_rows": minimum, "target_storage_version": 3}
-    result["require_pk_manifest"] = os.getenv(
-        "MILVUS_EXPECTED_PK_POLICY"
-    ) == "pk_indexed" and writes_segment_indexes_to_manifest(10)
+    result["require_pk_manifest"] = strict and writes_segment_indexes_to_manifest(10)
     log.info(f"SI-FN-17 runtime settings={result}")
     return result
 
@@ -2008,7 +2008,7 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
     assert sum(expected.values()) == num_rows, expected
     # Import can finish with a sorted L1 before its system index is scheduled.
     # Strict mode allows one DataCoord reconciliation (10 x 60s by default).
-    strict = os.getenv("MILVUS_EXPECTED_PK_POLICY") == "pk_indexed"
+    strict = expected_pk_policy() == "pk_indexed"
     schema = client.describe_collection(name)
     if strict:
         collection_id = schema["collection_id"]

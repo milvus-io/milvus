@@ -6,6 +6,7 @@ import random
 import pytest
 from base.client_v2_base import TestMilvusClientV2Base
 from common.common_type import CaseLabel
+from common.compaction_utils import expected_pk_policy, wait_for_strict_pk_indexes
 from common.pk_lookup_oracle import (
     assert_filtered_search,
     assert_index_coverage,
@@ -18,7 +19,7 @@ from common.pk_lookup_oracle import (
     query_window,
     reload_collection,
 )
-from pymilvus import DataType, MilvusException
+from pymilvus import DataType, MilvusException, SegmentState
 
 PK_TYPES = [DataType.INT64, DataType.VARCHAR]
 
@@ -139,29 +140,59 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         ],
     )
     def test_pk_lookup_user_index_lifecycle(self, dtype, kind):
-        """User PK index creation and removal must preserve rows and public index metadata."""
+        """Keep mutations visible while both indexes coexist and after dropping the user index."""
         client = self._client()
         name = create_pk_collection(self, client, dtype)
         rows = _scrambled(dtype, 4096)
-        client.insert(name, rows)
+        assert client.insert(name, rows)["insert_count"] == len(rows)
         client.flush(name)
-        for stage in ("baseline", "create", "drop"):
-            if stage != "baseline":
-                client.release_collection(name)
-                if stage == "create":
-                    params = client.prepare_index_params()
-                    params.add_index("id", index_type=kind, index_name="user_pk")
-                    client.create_index(name, params)
-                else:
-                    client.drop_index(name, "user_pk")
-                client.load_collection(name)
-            pk_indexes = ["user_pk"] if stage == "create" else []
-            assert sorted(client.list_indexes(name)) == sorted(["vector", *pk_indexes])
-            assert client.list_indexes(name, field_name="id") == pk_indexes
-            if stage == "create":
-                index = client.describe_index(name, "user_pk")
-                assert_index_coverage(index, "id", kind, len(rows))
-            assert_visible(client, name, rows, [pk_value(dtype, 4096)])
+        missing = pk_value(dtype, 4096)
+
+        def check_indexes(created):
+            expected = ["user_pk"] if created else []
+            assert sorted(client.list_indexes(name)) == sorted(["vector", *expected])
+            assert client.list_indexes(name, field_name="id") == expected
+
+        check_indexes(False)
+        assert_visible(client, name, rows, [missing])
+        client.release_collection(name)
+        params = client.prepare_index_params()
+        params.add_index("id", index_type=kind, index_name="user_pk")
+        client.create_index(name, params)
+        client.load_collection(name)
+        check_indexes(True)
+        assert_index_coverage(client.describe_index(name, "user_pk"), "id", kind, len(rows))
+        if expected_pk_policy() == "pk_indexed":
+            segments = client.list_segments(name, states=[SegmentState.Flushed])
+            assert sum(s.num_rows for s in segments) == len(rows)
+            wait_for_strict_pk_indexes(segments[0].collection_id, {s.segment_id for s in segments}, timeout=180)
+        assert_visible(client, name, rows, [missing])
+        old, deleted = make_row(dtype, 10), make_row(dtype, 20)
+        new = make_row(dtype, 10, 2)
+        for row in (old, deleted):
+            assert_version(client, name, row, visible=True)
+        assert client.upsert(name, [new])["upsert_count"] == 1
+        assert_version(client, name, old, visible=False)
+        assert_version(client, name, new, visible=True)
+        assert client.delete(name, ids=[deleted["id"]])["delete_count"] == 1
+        remaining = [r for r in rows if r["id"] not in (old["id"], deleted["id"])] + [new]
+
+        def check_mutations():
+            assert_visible(client, name, remaining, [missing, deleted["id"]], affected=[new["id"]])
+            assert_version(client, name, new, visible=True)
+            for stale in (old, deleted):
+                assert_version(client, name, stale, visible=False)
+
+        check_mutations()
+        client.flush(name)
+        reload_collection(client, name)
+        check_indexes(True)
+        check_mutations()
+        client.release_collection(name)
+        client.drop_index(name, "user_pk")
+        client.load_collection(name)
+        check_indexes(False)
+        check_mutations()
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("dtype", PK_TYPES)

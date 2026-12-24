@@ -11,11 +11,29 @@ import pytest
 from common import compaction_utils
 from milvus_client import test_milvus_client_data_integrity as integrity
 from pymilvus import CompactionTaskState, CompactionType, MilvusClient, MilvusException, SegmentState
-from pymilvus.client.types import Plan, SegmentInfo
+from pymilvus.client.types import LoadedSegmentInfo, Plan, SegmentInfo
 from pymilvus.grpc_gen import common_pb2
 
 # Requires the observability SDK; collected only by the explicit unit entry.
 pytestmark = pytest.mark.tags("CompactionIntegrityUnit")
+
+
+def _loaded(sid, rows, ordered, level, storage, *, partition=0, assigned=True):
+    return LoadedSegmentInfo(
+        sid,
+        1,
+        "c",
+        rows,
+        ordered,
+        SegmentState.Sealed,
+        level,
+        storage,
+        partition_id=partition,
+        index_name="",
+        index_id=0,
+        node_ids=[42] if assigned else [],
+        mem_size=0,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -351,7 +369,7 @@ def continuous_post_ingress(continuous, monkeypatch):
     source.state = SegmentState.Dropped
     intermediate = SegmentInfo(20, 1, "c", 100, True, SegmentState.Dropped, 2, 3, compaction_from=[10])
     target = SegmentInfo(30, 1, "c", 100, True, SegmentState.Flushed, 2, 3, compaction_from=[20])
-    serving = SegmentInfo(30, 1, "c", 100, True, SegmentState.Sealed, 2, 3)
+    serving = _loaded(30, 100, True, 2, 3)
     client = Mock()
     client.list_segments.return_value = [source, intermediate, target]
     client.list_loaded_segments.return_value = [serving]
@@ -437,9 +455,7 @@ def test_continuous_post_compaction_rejects_incomplete_transition(continuous_pos
     elif missing_proof == "source_retirement":
         run.source.state = SegmentState.Flushed
     elif missing_proof == "handoff":
-        run.client.list_loaded_segments.return_value.append(
-            SegmentInfo(10, 1, "c", 100, True, SegmentState.Sealed, 1, 3)
-        )
+        run.client.list_loaded_segments.return_value.append(_loaded(10, 100, True, 1, 3))
     elif missing_proof == "flushed":
         run.target.state = SegmentState.Sealed
     else:
@@ -536,7 +552,7 @@ def test_task_snapshot_keeps_sdk_enum_type_names_in_audit(compaction_type):
 def test_checkpoint_waits_for_sdk_enum_tasks_and_accepts_recovery(monkeypatch):
     source = SegmentInfo(10, 1, "c", 100, True, SegmentState.Dropped, 1, 2)
     target = SegmentInfo(20, 1, "c", 100, True, SegmentState.Flushed, 1, 2, compaction_from=[10])
-    serving = SegmentInfo(20, 1, "c", 100, True, SegmentState.Sealed, 1, 2)
+    serving = _loaded(20, 100, True, 1, 2)
     failed = Plan(
         [10],
         -1,
@@ -583,7 +599,7 @@ def test_checkpoint_waits_for_sdk_enum_tasks_and_accepts_recovery(monkeypatch):
 def test_checkpoint_physical_row_policy(monkeypatch, expected_rows, exact_rows):
     client = Mock()
     client.list_segments.return_value = [SegmentInfo(20, 1, "c", 120, True, SegmentState.Flushed, 1, 2)]
-    client.list_loaded_segments.return_value = [SegmentInfo(20, 1, "c", 120, True, SegmentState.Sealed, 1, 2)]
+    client.list_loaded_segments.return_value = [_loaded(20, 120, True, 1, 2)]
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     clock = [0]
     monkeypatch.setattr(
@@ -625,9 +641,7 @@ def test_relaxed_row_policy_preserves_lifecycle_checks(monkeypatch, not_ready):
             3 if not_ready == "storage_version" else 2,
         )
     ]
-    client.list_loaded_segments.return_value = [
-        SegmentInfo(10 if not_ready == "handoff" else 20, 1, "c", 120, True, SegmentState.Sealed, 1, 2)
-    ]
+    client.list_loaded_segments.return_value = [_loaded(10 if not_ready == "handoff" else 20, 120, True, 1, 2)]
     client.list_compaction_tasks.return_value = SimpleNamespace(
         plans=[
             Plan(
@@ -981,6 +995,7 @@ def v2_ddl_checkpoint(stage):
         segment_id: {
             "segment_id": segment_id,
             "state": "Flushed" if segment_id == stage + 1 else "Dropped",
+            "level": "L1",
             "compaction_from": () if segment_id == 1 else (segment_id - 1,),
             "storage_version": 2,
             "num_rows": 3,
@@ -992,7 +1007,7 @@ def v2_ddl_checkpoint(stage):
     return {
         "all": segments,
         "active": active,
-        "serving": {stage + 1: dict(segments[stage + 1], state="Sealed")},
+        "serving": {stage + 1: dict(segments[stage + 1], state="Sealed", node_ids=(42,))},
         "tasks": {
             task_id: {
                 "task_id": task_id,
@@ -1597,11 +1612,10 @@ def test_pk_checkpoint_restarts_on_regression_and_replacement(monkeypatch):
     client = Mock()
     client.get_server_version.return_value = "master-20261223-ba9b301"
     ids = [20, 20, 20, 20, 21, 21, 21]
-    for method, state in [
-        (client.list_segments, SegmentState.Flushed),
-        (client.list_loaded_segments, SegmentState.Sealed),
-    ]:
-        method.side_effect = [[SegmentInfo(sid, 1, "c", 10, False, state, 1, 3)] for sid in ids]
+    client.list_segments.side_effect = [
+        [SegmentInfo(sid, 1, "c", 10, False, SegmentState.Flushed, 1, 3)] for sid in ids
+    ]
+    client.list_loaded_segments.side_effect = [[_loaded(sid, 10, False, 1, 3)] for sid in ids]
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     snapshot = Mock(side_effect=[{20: True}, {20: True}, {20: False}, {20: True}] + [{21: True}] * 3)
     monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
@@ -1619,6 +1633,7 @@ def test_pk_indexed_rejects_weaker_gate(monkeypatch, actual):
             {"key": "dataCoord.segmentPKReadyPolicy", "value": actual},
             {"key": "dataCoord.enableCompaction", "value": "true"},
             {"key": "dataCoord.sortCompaction.enable", "value": "true"},
+            {"key": "dataCoord.statsTask.enable", "error": "dataCoord.statsTask.enable: key not found"},
         ]
     }
     get = Mock(return_value=response)
@@ -1695,7 +1710,8 @@ def test_pk_search_top_k(bad):
         ("auto", True, False, True, False),
         ("auto", True, None, False, False),
         ("auto", True, None, None, True),
-        ("auto", True, True, False, True),
+        ("auto", True, True, False, False),
+        ("auto", True, True, None, True),
         ("either", False, False, None, True),
     ],
 )
@@ -1753,7 +1769,7 @@ def test_checkpoint_queryview_storage_version(monkeypatch, server, persistent, l
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     level = common_pb2.SegmentLevel.L1
     client.list_segments.return_value = [SegmentInfo(20, 1, "c", 4096, True, SegmentState.Flushed, level, persistent)]
-    client.list_loaded_segments.return_value = [SegmentInfo(20, 1, "c", 4096, True, SegmentState.Sealed, level, loaded)]
+    client.list_loaded_segments.return_value = [_loaded(20, 4096, True, level, loaded)]
 
     def checkpoint():
         return integrity._wait_for_compaction_integrity_checkpoint(
@@ -1780,7 +1796,7 @@ def test_checkpoint_waits_for_30_sort_before_queryview_load(monkeypatch):
     level = common_pb2.SegmentLevel.L1
     pending = SegmentInfo(20, 1, "c", 4096, False, SegmentState.Flushed, level, 3)
     sorted_segment = SegmentInfo(21, 1, "c", 4096, True, SegmentState.Flushed, level, 3)
-    serving = SegmentInfo(21, 1, "c", 4096, True, SegmentState.Sealed, level, 0)
+    serving = _loaded(21, 4096, True, level, 0)
     client.list_segments.side_effect = [[pending]] + [[sorted_segment]] * 3
     client.list_loaded_segments.side_effect = [[]] + [[serving]] * 3
     observed = integrity._wait_for_compaction_integrity_checkpoint(
@@ -1792,7 +1808,7 @@ def test_checkpoint_waits_for_30_sort_before_queryview_load(monkeypatch):
 
 
 @pytest.mark.parametrize("exact", [True, False])
-@pytest.mark.parametrize("bad", [None, "rows", "sorted", "storage", "partition"])
+@pytest.mark.parametrize("bad", [None, "rows", "sorted", "storage", "partition", "level", "unassigned"])
 def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
     client = Mock()
     client.list_segments.return_value = [
@@ -1800,23 +1816,21 @@ def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
         for i, n in [(20, 3900), (21, 196)]
     ]
     client.list_loaded_segments.return_value = [
-        SegmentInfo(
+        _loaded(
             i,
-            1,
-            "c",
             n,
             bad != "sorted",
-            SegmentState.Sealed,
-            common_pb2.SegmentLevel.L1,
+            common_pb2.SegmentLevel.L0 if bad == "level" else common_pb2.SegmentLevel.L1,
             2 if bad == "storage" else 3,
-            partition_id=2 if bad == "partition" else 0,
+            partition=2 if bad == "partition" else 0,
+            assigned=bad != "unassigned",
         )
         for i, n in ([(20, 3899), (21, 197)] if bad == "rows" else [(20, 3900), (21, 196)])
     ]
     active = integrity._snapshot_compaction_integrity_segments(client.list_segments.return_value)
     serving = integrity._snapshot_compaction_integrity_segments(client.list_loaded_segments.return_value)
     signature = integrity._compaction_integrity_frontier_signature
-    aligned = {i: dict(segment, state="Sealed") for i, segment in active.items()}
+    aligned = {i: dict(segment, state="Sealed", node_ids=(42,)) for i, segment in active.items()}
     matches = signature({"active": active, "serving": aligned}) == signature({"active": active, "serving": serving})
     assert matches == (bad is None)
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])

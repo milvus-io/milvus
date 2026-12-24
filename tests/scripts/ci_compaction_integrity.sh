@@ -48,8 +48,8 @@ configure_operator_pk_readiness() {
   release="${host%"${suffix}"}"
   [[ "$release" != "$host" && "$release" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 0
   tag="${MILVUS_IMAGE##*:}"
-  if [[ -z "${MILVUS_EXPECTED_PK_POLICY:-}" ]]; then
-    if [[ "$tag" =~ ^v?3\.0([.-]|$) ]]; then
+  if [[ -z "${MILVUS_EXPECTED_PK_POLICY+x}" ]]; then
+    if [[ "$tag" =~ ^v?3\.0(\.[0-9]+|-[0-9]{8}-[a-fA-F0-9]+)?$ ]]; then
       export MILVUS_EXPECTED_PK_POLICY=sorted
     else
       export MILVUS_EXPECTED_PK_POLICY=either
@@ -57,6 +57,8 @@ configure_operator_pk_readiness() {
   fi
   case "$MILVUS_EXPECTED_PK_POLICY" in
     sorted|none) return 0 ;;
+    either|pk_indexed) ;;
+    *) echo "Invalid MILVUS_EXPECTED_PK_POLICY" >&2; return 1 ;;
   esac
   [[ -z "${MILVUS_MIXCOORD_MANAGEMENT_URI:-}" ]] || return 0
   # There is no MixCoord Service. Never send a config request to Proxy or

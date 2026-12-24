@@ -723,7 +723,17 @@ waits for sorting without reading the system PK policy. With the default
 `either`, a confirmed 3.0 server also waits for sorting because it lacks
 the policy API. A missing QueryView storage version is accepted only on
 3.0 and only when comparing against the same persisted segment. Explicit
-`pk_indexed` checks still require a system index.
+`pk_indexed` checks still require a system index. The Operator runner
+recognizes 3.0 release tags and dated branch builds only. Prerelease tags
+such as `3.0.0-beta` retain the default checks. Invalid policy values fail
+before PK verification, including empty strings and trailing whitespace.
+
+For `auto`, resolve the legacy stats switch when the raw sort switch is
+absent or equals its default `true`, as MixCoord does. A ready flag under
+`none` cannot establish the presence of a PK index. DataCoord and QueryView
+must agree on segment level, partition, row count, sort status and storage
+version. Each serving segment must have a node assignment. Moving a segment
+between nodes alone does not invalidate the checkpoint.
 
 If a management request times out or loses its connection, PK readiness
 checks retry the entire sample up to twice within the original deadline.

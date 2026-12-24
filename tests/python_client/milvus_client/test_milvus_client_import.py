@@ -18,8 +18,8 @@ from common.common_type import CaseLabel, CheckTasks
 from common.compaction_utils import (
     imported_mix_outputs,
     reload_compaction_outputs,
-    wait_for_import_pk_indexes,
     wait_for_stable_flushed_segments,
+    wait_for_strict_pk_indexes,
 )
 from common.pk_lookup_oracle import (
     assert_version,
@@ -609,7 +609,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
             )
             current = {segment.segment_id for segment in segments}
             assert previous < current
-            wait_for_import_pk_indexes(segments[0].collection_id, current)
+            wait_for_strict_pk_indexes(segments[0].collection_id, current)
             sources.append(current - previous)
             previous = current
         self.refresh_load(client, name)
@@ -648,7 +648,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         plans = client.get_compaction_plans(compact_id).plans
         outputs, retired = imported_mix_outputs({s.segment_id for s in segments}, sources, plans)
         reload_compaction_outputs(client, name, outputs, retired)
-        wait_for_import_pk_indexes(segments[0].collection_id, outputs)
+        wait_for_strict_pk_indexes(segments[0].collection_id, outputs)
         check_mutations()
 
     @pytest.mark.tags(CaseLabel.L1)
