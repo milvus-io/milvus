@@ -439,11 +439,66 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		fast, err := RefreshCollectionOnce(t.Context(), cache, "db", 12, 1)
 		require.NoError(t, err)
 		require.Equal(t, uint64(2), fast.UpdateTimestamp)
+
+		// Coalesced singleflight callers with different knownTS values:
+		// Caller A (knownTS=2) passes the pre-singleflight check at TS=2, then an
+		// intervening update advances the cache to TS=3 before A's updateInternal runs,
+		// while Caller B (knownTS=0 force-refresh) coalesces onto A's flight.
+		// A's flight must still perform one real RootCoord DescribeCollection (TS=4).
+		newerDesc := &milvuspb.DescribeCollectionResponse{
+			Status:               merr.Success(),
+			DbName:               "db",
+			CollectionID:         12,
+			Schema:               schema,
+			ShardsNum:            2,
+			VirtualChannelNames:  []string{"a", "b"},
+			PhysicalChannelNames: []string{"pa", "pb"},
+			UpdateTimestamp:      4,
+		}
+		cache.fillMu.Lock()
+		callerARes := make(chan *CollectionInfo, 1)
+		go func() {
+			got, refreshErr := RefreshCollectionOnce(t.Context(), cache, "", 12, 2)
+			require.NoError(t, refreshErr)
+			callerARes <- got
+		}()
+		// Give Caller A time to pass the pre-check (TS=2) and park on fillMu.RLock(),
+		// then advance the cached entry to TS=3 (> Caller A's knownTS=2) under shard.mu.
+		time.Sleep(10 * time.Millisecond)
+		shard := cache.shardFor(12)
+		shard.mu.Lock()
+		bumped := *shard.collections[12].info
+		bumped.UpdateTimestamp = 3
+		shard.collections[12].info = &bumped
+		shard.mu.Unlock()
+
+		gate2 := make(chan struct{})
+		entered2 := make(chan struct{})
+		root.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, *milvuspb.DescribeCollectionRequest, ...grpc.CallOption) (*milvuspb.DescribeCollectionResponse, error) {
+			close(entered2)
+			<-gate2
+			return newerDesc, nil
+		}).Once()
+		cache.fillMu.Unlock()
+
+		<-entered2
+		callerBRes := make(chan *CollectionInfo, 1)
+		go func() {
+			got, refreshErr := RefreshCollectionOnce(t.Context(), cache, "", 12, 0)
+			require.NoError(t, refreshErr)
+			callerBRes <- got
+		}()
+		time.Sleep(10 * time.Millisecond)
+		close(gate2)
+		require.Equal(t, uint64(4), (<-callerARes).UpdateTimestamp)
+		require.Equal(t, uint64(4), (<-callerBRes).UpdateTimestamp)
 	})
 
 	t.Run("SplitRefusalRetry RefreshCollection covers immediate, reuse, backoff, stalled, total, and errors", func(t *testing.T) {
-		// Zero-value &MetaCache{mixCoord == nil} exercises the mock-compatible fallback path.
-		cache := &MetaCache{}
+		// Wrap Cache without RefreshCollectionByID to exercise both SplitRefusalRetry and the generic fallback path.
+		rawCache := &MetaCache{}
+		type genericCache struct{ Cache }
+		cache := genericCache{Cache: rawCache}
 		var ts uint64 = 10
 		var getErr error
 		pGet := mockey.Mock((*MetaCache).GetCollectionInfo).To(func(_ *MetaCache, _ context.Context, _, _ string, id int64) (*CollectionInfo, error) {
@@ -498,18 +553,16 @@ func TestMetaCacheFillRetriesAcrossSwitchWindow(t *testing.T) {
 		_, err = canceledRetry.RefreshCollection(ctx, cache, "db", 12)
 		require.ErrorIs(t, err, context.Canceled)
 
-		// Generic Cache implementation without RefreshCollectionByID uses fallback path.
+		// Direct RefreshCollectionOnce fallback checks.
 		getErr = nil
-		type genericCache struct{ Cache }
-		gc := genericCache{Cache: cache}
-		got, err = RefreshCollectionOnce(t.Context(), gc, "db", 12, 5)
+		got, err = RefreshCollectionOnce(t.Context(), cache, "db", 12, 5)
 		require.NoError(t, err)
 		require.Equal(t, uint64(15), got.UpdateTimestamp)
-		got, err = RefreshCollectionOnce(t.Context(), gc, "db", 12, 15)
+		got, err = RefreshCollectionOnce(t.Context(), cache, "db", 12, 15)
 		require.NoError(t, err)
 		require.Equal(t, uint64(15), got.UpdateTimestamp)
 		getErr = merr.ErrCollectionNotFound
-		_, err = RefreshCollectionOnce(t.Context(), gc, "db", 12, 5)
+		_, err = RefreshCollectionOnce(t.Context(), cache, "db", 12, 5)
 		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	})
 }

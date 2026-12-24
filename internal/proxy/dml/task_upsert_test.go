@@ -1455,7 +1455,7 @@ func TestAppendUpsertAttemptMapsSchemaVersionMismatch(t *testing.T) {
 	insertPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(insertMsgs, nil).Build()
 	defer insertPatch.UnPatch()
 
-	err := task.appendUpsertAttempt(context.Background(), nil)
+	err := task.appendUpsertAttempt(context.Background(), nil, false)
 	require.ErrorIs(t, err, merr.ErrCollectionSchemaMismatch)
 }
 
@@ -1731,7 +1731,7 @@ func TestPartialUpdateCASRetryStopsWhenAttemptPreparationFails(t *testing.T) {
 
 	appendCalls := 0
 	appendPatch := mockey.Mock((*UpsertTask).appendUpsertAttempt).To(
-		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig) error {
+		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig, _ bool) error {
 			appendCalls++
 			return casErr
 		},

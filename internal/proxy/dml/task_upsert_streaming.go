@@ -54,7 +54,7 @@ func (ut *UpsertTask) Execute(ctx context.Context) error {
 	if ut.req.GetPartialUpdate() {
 		return ut.executePartialUpdateWithCASRetry(ctx, ez)
 	}
-	return ut.appendUpsertAttempt(ctx, ez)
+	return ut.appendUpsertAttempt(ctx, ez, false)
 }
 
 func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *message.CipherConfig) (err error) {
@@ -106,7 +106,8 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 		if len(ut.partialState.writeRows) == 0 {
 			return nil
 		}
-		err := ut.appendUpsertAttempt(ctx, ez)
+		allowCASRetry := ut.canRetryPartialUpdateCASConflict() && attempt < partialUpdateCASMaxRetryAttempts-1
+		err := ut.appendUpsertAttempt(ctx, ez, allowCASRetry)
 		if err == nil {
 			return nil
 		}
@@ -187,7 +188,7 @@ func cloneFieldDataList(fields []*schemapb.FieldData) []*schemapb.FieldData {
 	return cloned
 }
 
-func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig) (err error) {
+func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig, allowCASRetry bool) (err error) {
 	defer func() {
 		if ut.result != nil {
 			if err != nil {
@@ -261,11 +262,12 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 			}
 			if appendErr != nil {
 				// Mixed split refusal + PartialUpdateRetryableCAS: fail immediately if
-				// CAS conflict replay is unsafe (e.g. relative mutations), otherwise
-				// refresh the split route before delegating rebuild to the CAS loop so
-				// we neither submit refused shards to stale channels nor burn CAS retries
-				// waiting for RootCoord's SwitchShardSplit callback.
-				if !ut.canRetryPartialUpdateCASConflict() {
+				// no further CAS rebuild attempt will run (unsafe relative mutation or
+				// terminal CAS attempt), otherwise refresh the split route before
+				// delegating rebuild to the CAS loop so we neither submit refused shards
+				// to stale channels nor burn CAS retries waiting for RootCoord's
+				// SwitchShardSplit callback.
+				if !allowCASRetry {
 					return appendErr
 				}
 				prevTS := ut.routeUpdateTS
