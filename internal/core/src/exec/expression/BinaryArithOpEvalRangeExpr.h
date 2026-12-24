@@ -867,8 +867,7 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
         return (segment_->type() == SegmentType::Sealed &&
                 UsesColumnArrayLengths() &&
                 expr_->column_.element_type_ != DataType::ARRAY &&
-                !(*segment_->get_schema_snapshot())[field_id_]
-                     .is_native_list_array()) ||
+                !is_native_list_array_) ||
                SegmentExpr::CanExecuteAllAtOnce();
     }
 

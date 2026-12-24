@@ -90,7 +90,8 @@ func TestQVExternalDeltasReachSharedLoader(t *testing.T) {
 func TestQVFinalizeRunsAfterAllMetadataConsumers(t *testing.T) {
 	paramtable.Init()
 	loader := &fakeQVLoader{segment: &fakeQVSegment{id: 10}}
-	patch := mockey.Mock((*fakeQVLoader).FinalizeLoad).To(func(l *fakeQVLoader, _ qvLoadedSegment) error {
+	patch := mockey.Mock((*fakeQVLoader).FinalizeLoad).To(func(l *fakeQVLoader, ctx context.Context, _ qvLoadedSegment) error {
+		require.NoError(t, ctx.Err(), "finalization must use the outer load context after errgroup.Wait")
 		require.True(t, l.loadCalled)
 		require.True(t, l.deltaCalled)
 		require.True(t, l.pkCalled)
@@ -125,7 +126,7 @@ func TestQVFinalizeCompactsPhysicalSegmentMetadata(t *testing.T) {
 	before := segment.ResourceUsageEstimate()
 	require.NotEmpty(t, segment.LoadInfo().GetBinlogPaths())
 	physical := &qvLocalSegment{segment: segment, collection: collection}
-	require.NoError(t, (realQVSegmentLoader{}).FinalizeLoad(physical))
+	require.NoError(t, (realQVSegmentLoader{}).FinalizeLoad(ctx, physical))
 	require.Nil(t, physical.Collection())
 	require.Nil(t, segment.(*segments.LocalSegment).GetCollection())
 	require.Empty(t, segment.LoadInfo().GetBinlogPaths())

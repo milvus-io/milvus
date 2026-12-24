@@ -97,15 +97,6 @@ type LoadResourceReservation interface {
 
 type LoadResource = loadresource.LoadResource
 
-type resourceEstimateFactor struct {
-	deltaDataExpansionFactor        float64
-	jsonKeyStatsExpansionFactor     float64
-	textIndexExpansionFactor        float64
-	TieredEvictionEnabled           bool
-	TieredEvictableMemoryCacheRatio float64
-	TieredEvictableDiskCacheRatio   float64
-}
-
 func NewLoader(
 	ctx context.Context,
 	manager *Manager,
@@ -1175,40 +1166,6 @@ func (loader *segmentLoader) patchEntryNumber(ctx context.Context, segment *Loca
 		return true
 	})
 	return err
-}
-
-// this function is used to estimate the logical resource usage of a segment, which should only be used when tiered eviction is enabled
-// the result is the final resource usage of the segment inevictable part plus the final usage of evictable part with cache ratio applied
-// TODO: the inevictable part is not correct, since we cannot know the final resource usage of interim index and default-value column before loading,
-// current they are ignored, but we should consider them in the future
-func estimateLogicalResourceUsageOfSegment(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
-	options := loadresource.DefaultSegmentFinalEstimateOptions()
-	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
-	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
-	options.TextIndexExpansionFactor = multiplyFactor.textIndexExpansionFactor
-	options.TieredEvictionEnabled = multiplyFactor.TieredEvictionEnabled
-	options.TieredEvictableMemoryCacheRatio = multiplyFactor.TieredEvictableMemoryCacheRatio
-	options.TieredEvictableDiskCacheRatio = multiplyFactor.TieredEvictableDiskCacheRatio
-	estimate, err := loadresource.EstimateSegmentFinalResource(context.Background(), schema, loadInfo, options, func(fn func() error) error {
-		_, err := GetDynamicPool().Submit(func() (any, error) {
-			return nil, fn()
-		}).Await()
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	mlog.Debug(context.TODO(), "estimate logical resource usage result",
-		mlog.Int64("segmentID", loadInfo.GetSegmentID()),
-		mlog.Uint64("memorySize", estimate.MemoryBytes),
-		mlog.Uint64("diskSize", estimate.DiskBytes),
-	)
-
-	return &ResourceUsage{
-		MemorySize: estimate.MemoryBytes,
-		DiskSize:   estimate.DiskBytes,
-	}, nil
 }
 
 // prepareIndexLoadParams injects QueryNode-local index load parameters into each

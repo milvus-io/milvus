@@ -123,6 +123,22 @@ func (p *ViewSearchPart) Release() {
 	}
 }
 
+func (l0 *preparedL0Rerank) readFieldIDs() []int64 {
+	fields := l0.inputPlan.PhysicalFieldIDs()
+	// Legacy scorer predicates are already counted by SearchFieldIDs(plan).
+	// Public chain filters are compiled here, outside the DataFrame projection.
+	if l0.inputPlan != nil {
+		for _, op := range l0.chain.Operators {
+			if op.Function != nil {
+				if scorer, ok := op.Function.Prepared.(*planpb.ScoreFunction); ok {
+					fields = append(fields, querymeter.PredicateFieldIDs(scorer.GetFilter())...)
+				}
+			}
+		}
+	}
+	return fields
+}
+
 func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedViewSearch, err error) {
 	if err := t.combinePlaceHolderGroups(); err != nil {
 		return nil, err
@@ -161,7 +177,7 @@ func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedV
 		if !filterOnly {
 			fields = append(fields, t.req.GetReq().GetSearchReadFieldIds()...)
 			if prepared.chains.l0 != nil {
-				fields = append(fields, prepared.chains.l0.inputPlan.PhysicalFieldIDs()...)
+				fields = append(fields, prepared.chains.l0.readFieldIDs()...)
 			}
 			if prepared.chains.l1 != nil {
 				fields = append(fields, prepared.chains.l1.inputPlan.PhysicalFieldIDs()...)

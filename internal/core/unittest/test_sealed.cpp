@@ -7906,7 +7906,7 @@ TEST(SealedSegmentCowState, PlannedVectorIndexSkipsInterim) {
     ASSERT_NE(data_sealed, nullptr);
     auto data_runtime = data_sealed->TestCloneMutableRuntimeResourceState();
     ASSERT_TRUE(data_runtime->fields.count(vec));
-    auto loaded_column = data_runtime->fields.at(vec);
+    auto loaded_column = data_runtime->GetChunkColumn(vec);
     auto row_count = dataset.raw_->num_rows();
 
     auto unstaged_segment = CreateSealedSegment(schema, index_meta, 0, config);
@@ -8541,6 +8541,165 @@ TEST(SealedSegmentCowState, ReplacePkStateIsInvisibleUntilFinalPublish) {
     EXPECT_EQ(current->runtime->pk_index_slot, old_pk_index_slot);
 }
 
+TEST(PkIndexTranslatorTest, EmptyRawPrimaryKey) {
+    const auto group = std::make_shared<ChunkedColumnGroup>(
+        std::make_unique<TestGroupChunkTranslator>(
+            1,
+            std::vector<int64_t>{},
+            "empty_pk",
+            std::vector<std::unique_ptr<GroupChunk>>{}));
+    ASSERT_EQ(group->num_chunks(), 0);
+
+    for (const auto type : {DataType::INT64, DataType::VARCHAR}) {
+        Schema schema;
+        const auto pk = schema.AddDebugField("pk", type);
+        const auto column =
+            std::make_shared<ProxyChunkColumn>(group, pk, schema[pk]);
+        const bool is_int64 = type == DataType::INT64;
+        for (const bool sorted : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "is_int64=" << is_int64 << ", sorted=" << sorted);
+            storagev2translator::PkIndexTranslator translator(
+                1, column, type, sorted);
+            const auto cells = translator.get_cells(nullptr, {0});
+            ASSERT_EQ(cells.size(), 1u);
+            const auto& cell = cells.front().second;
+            ASSERT_NE(cell, nullptr);
+            EXPECT_TRUE(cell->empty_pks());
+            EXPECT_EQ(cell->has_int64_pk_index(), is_int64);
+            ASSERT_EQ(cell->has_pk2offset(), !sorted);
+            if (!sorted) {
+                // find() also verifies that the empty map was sealed.
+                const auto key =
+                    is_int64 ? PkType{int64_t{1}} : PkType{std::string("a")};
+                EXPECT_TRUE(cell->pk2offset().find(key).empty());
+            }
+        }
+    }
+}
+
+TEST(PkIndexTranslatorTest, SortedVarcharWarmsRawCellsWithoutRetainingPins) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::VARCHAR);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateTwoChunkSealed(
+        schema, DataGen(schema, 2), DataGen(schema, 2, 43, 2));
+    const auto column = segment->GetColumn(pk);
+    ASSERT_NE(column, nullptr);
+    const int64_t offsets[] = {0, 2};
+    column->ManualEvictCache();
+    for (const auto row : offsets) {
+        ASSERT_FALSE(column->CellsLoaded(&row, 1));
+    }
+
+    storagev2translator::PkIndexTranslator translator(
+        1, column, DataType::VARCHAR, /*is_sorted_by_pk=*/true);
+    const auto cells = translator.get_cells(nullptr, {0});
+    ASSERT_EQ(cells.size(), 1u);
+    EXPECT_FALSE(cells.front().second->has_pk2offset());
+    EXPECT_TRUE(column->CellsLoaded(offsets, 2));
+
+    column->ManualEvictCache();
+    for (const auto row : offsets) {
+        EXPECT_FALSE(column->CellsLoaded(&row, 1));
+    }
+}
+
+TEST(SealedSegmentCowState, PublishPrimaryKeyWithoutChunkStorage) {
+    for (const auto type : {DataType::INT64, DataType::VARCHAR}) {
+        auto schema = std::make_shared<Schema>();
+        const auto pk = schema->AddDebugField("pk", type);
+        schema->set_primary_field_id(pk);
+        constexpr int64_t rows = 4;
+        auto segment = CreateSealedWithFieldDataLoaded(
+            schema, DataGen(schema, rows, /*seed=*/17, 0, /*repeat_count=*/2));
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+
+        // Force two scan batches on a real column without ChunkStorage.
+        auto config = SegcoreConfig::default_config();
+        config.set_chunk_rows(2);
+        auto source = CreateGrowingSegment(schema, empty_index_meta, 1, config);
+        const auto data = DataGen(schema, rows);
+        const auto start = source->PreInsert(rows);
+        // Insert moves VARCHAR primary keys out of its input.
+        source->Insert(start,
+                       rows,
+                       data.row_ids_.data(),
+                       data.timestamps_.data(),
+                       std::make_shared<InsertRecordProto>(*data.raw_));
+        const auto column = source->GetColumn(pk);
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(std::dynamic_pointer_cast<ChunkStorage>(column), nullptr);
+
+        const auto current = sealed->TestGetPublishedStateSnapshot();
+        const auto old = sealed->CaptureReadSnapshot();
+        auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+        ChunkedSegmentSealedImpl::StateDelta delta;
+        delta.runtime = runtime;
+        auto staged = sealed->TestBuildNextPublishedState(current, delta);
+        sealed->TestStageLoadFieldDataThenPublish(
+            pk,
+            column,
+            rows,
+            type,
+            schema,
+            runtime,
+            staged.get(),
+            current,
+            delta,
+            [&] { EXPECT_NE(sealed->GetColumn(pk), column); });
+
+        EXPECT_EQ(sealed->GetColumn(pk), column);
+        EXPECT_EQ(sealed->GetDataScanResources(pk).first, column);
+        EXPECT_EQ(old->GetColumn(pk), current->runtime->fields.at(pk).get());
+        const auto read = sealed->CaptureReadSnapshot();
+        EXPECT_EQ(read->GetColumn(pk), column.get());
+        const auto [bound, metrics] = read->GetDataScanResources(pk);
+        EXPECT_EQ(bound, column);
+        EXPECT_FALSE(metrics.HasMetrics());
+        EXPECT_FALSE(sealed->GetFieldSkipMetrics(pk).HasMetrics());
+        EXPECT_EQ(runtime->memory_size +
+                      current->runtime->fields.at(pk)->DataByteSize(),
+                  current->runtime->memory_size);
+
+        // Each key must resolve to its segment offset, even in the second batch.
+        const auto check_pk_lookup = [&](const auto& keys) {
+            for (int64_t row = 0; row < rows; ++row) {
+                SCOPED_TRACE(row);
+                EXPECT_TRUE(sealed->Contain(keys[row]));
+                BitsetType matches(rows, false);
+                sealed->search_pks(matches, {keys[row]}, nullptr);
+                EXPECT_EQ(matches.count(), 1);
+                EXPECT_TRUE(matches[row]);
+            }
+        };
+        const int64_t offsets[] = {3, 0, 3};
+        const auto result = sealed->bulk_subscript(nullptr, pk, offsets, 3);
+        if (type == DataType::INT64) {
+            const auto keys = data.get_col<int64_t>(pk);
+            check_pk_lookup(keys);
+            for (int i = 0; i < 3; ++i) {
+                EXPECT_EQ(result->scalars().long_data().data(i),
+                          keys[offsets[i]]);
+            }
+        } else {
+            const auto keys = data.get_col<std::string>(pk);
+            check_pk_lookup(keys);
+            for (int i = 0; i < 3; ++i) {
+                EXPECT_EQ(result->scalars().string_data().data(i),
+                          keys[offsets[i]]);
+            }
+        }
+        try {
+            (void)sealed->num_chunk(pk);
+            FAIL() << "expected a physical chunk access error";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::Unsupported);
+        }
+    }
+}
+
 TEST(SealedSegmentCowState, ReplaceProxyColumnClearsStaleSkipMetrics) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
@@ -8595,8 +8754,8 @@ TEST(SealedSegmentCowState, ReplaceProxyColumnClearsStaleSkipMetrics) {
         current,
         final_delta,
         [&] {
-            auto staged_view =
-                FieldSkipMetricsView::FromProvider(runtime->fields.at(payload));
+            auto staged_view = FieldSkipMetricsView::FromProvider(
+                runtime->GetChunkColumn(payload));
             EXPECT_FALSE(staged_view.CanSkipUnaryRange<int64_t>(
                 0, proto::plan::OpType::GreaterThan, 100));
             EXPECT_TRUE(

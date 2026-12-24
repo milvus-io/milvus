@@ -1458,3 +1458,23 @@ func TestRevokeLeasesBeforeExit(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, -1, ttl.TTL)
 }
+
+func TestSessionWithShardSplitCapable(t *testing.T) {
+	legacy := &Session{SessionRaw: SessionRaw{ServerID: 1, Version: common.Version.String()}}
+	rawLegacy, err := legacy.MarshalJSON()
+	require.NoError(t, err)
+	require.NotContains(t, string(rawLegacy), "ShardSplitCapable")
+	var decodedLegacy Session
+	require.NoError(t, decodedLegacy.UnmarshalJSON(rawLegacy))
+	require.False(t, decodedLegacy.ShardSplitCapable)
+
+	capable := &Session{SessionRaw: SessionRaw{ServerID: 2, Version: common.Version.String()}}
+	capable.apply(WithShardSplitCapable())
+	require.True(t, capable.ShardSplitCapable)
+	rawCapable, err := capable.MarshalJSON()
+	require.NoError(t, err)
+	require.Contains(t, string(rawCapable), "ShardSplitCapable")
+	var decodedCapable Session
+	require.NoError(t, decodedCapable.UnmarshalJSON(rawCapable))
+	require.True(t, decodedCapable.ShardSplitCapable)
+}

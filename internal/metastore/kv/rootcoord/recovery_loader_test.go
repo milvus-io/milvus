@@ -187,6 +187,40 @@ func TestCatalogListCollectionsForRecoveryReturnsLegacyMigrationError(t *testing
 	assert.Nil(t, got)
 }
 
+func TestCatalogListCollectionsForRecoveryReportsCollectionIDsBeforeChildScans(t *testing.T) {
+	records := map[string][]byte{
+		CollectionMetaPrefix + "/50": marshalRecoveryProto(t, &pb.CollectionInfo{
+			ID: 50, DbId: util.DefaultDBID, Schema: &schemapb.CollectionSchema{Name: "legacy"}, State: pb.CollectionState_CollectionCreated,
+		}),
+		CollectionInfoMetaPrefix + "/1/100": marshalRecoveryProto(t, &pb.CollectionInfo{
+			ID: 100, DbId: 1, Schema: &schemapb.CollectionSchema{Name: "c100"}, State: pb.CollectionState_CollectionCreated,
+		}),
+		CollectionInfoMetaPrefix + "/1/200": marshalRecoveryProto(t, &pb.CollectionInfo{
+			ID: 200, DbId: 1, Schema: &schemapb.CollectionSchema{Name: "c200"}, State: pb.CollectionState_CollectionCreated,
+		}),
+		CollectionInfoMetaPrefix + "/1/999": []byte(tombstone()),
+		FieldMetaPrefix + "/100/11":         marshalRecoveryProto(t, &schemapb.FieldSchema{FieldID: 11, Name: "f100"}),
+	}
+	recorder := &recoveryWalkRecorder{calls: make(map[string]int)}
+	metaKV := newRecoveryMetaKV(t, records, recorder)
+	var reported [][]int64
+	childScansAtReport := -1
+	catalog := NewCatalog(metaKV, WithRecoveredCollectionIDs(func(collectionIDs []int64) {
+		reported = append(reported, collectionIDs)
+		recorder.mu.Lock()
+		childScansAtReport = recorder.calls[FieldMetaPrefix+"/"] + recorder.calls[PartitionMetaPrefix+"/"]
+		recorder.mu.Unlock()
+	})).(*Catalog)
+
+	collectionsByDB, err := catalog.ListCollectionsForRecovery(context.Background(), []int64{util.NonDBID, 1}, 0)
+	require.NoError(t, err)
+	require.Len(t, collectionsByDB[1], 2)
+	require.Len(t, reported, 1)
+	assert.ElementsMatch(t, []int64{50, 100, 200}, reported[0])
+	assert.Zero(t, childScansAtReport)
+	assert.Positive(t, recorder.calls[FieldMetaPrefix+"/"])
+}
+
 func TestCatalogListCollectionsForRecoveryRequiresPrefixWalker(t *testing.T) {
 	catalog := NewCatalog(mocks.NewTxnKV(t)).(*Catalog)
 
@@ -318,6 +352,17 @@ func (c *countingMetaKV) LoadWithPrefix(ctx context.Context, key string) ([]stri
 func (c *countingMetaKV) WalkWithPrefix(ctx context.Context, prefix string, paginationSize int, fn func([]byte, []byte) error) error {
 	c.walkWithPrefix.Add(1)
 	return c.MetaKv.WalkWithPrefix(ctx, prefix, paginationSize, fn)
+}
+
+type countingRangeMetaKV struct {
+	*countingMetaKV
+	walker     kv.RangeWalker
+	rangeWalks atomic.Int64
+}
+
+func (c *countingRangeMetaKV) WalkWithPrefixInRanges(ctx context.Context, prefix string, bounds []string, size int, fn func(int, []byte, []byte) error) error {
+	c.rangeWalks.Add(1)
+	return c.walker.WalkWithPrefixInRanges(ctx, prefix, bounds, size, fn)
 }
 
 func newTiKVRecoveryStore(t *testing.T) kv.MetaKv {
@@ -509,7 +554,13 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 				expected[dbID] = collections
 			}
 
-			batchCatalog := NewCatalog(batchStore).(*Catalog)
+			var ranged *countingRangeMetaKV
+			var batchKV kv.MetaKv = batchStore
+			if name == "etcd" {
+				ranged = &countingRangeMetaKV{countingMetaKV: batchStore, walker: batchStore.MetaKv.(kv.RangeWalker)}
+				batchKV = ranged
+			}
+			batchCatalog := NewCatalog(batchKV).(*Catalog)
 			actual, err := batchCatalog.ListCollectionsForRecovery(ctx, dbIDs, typeutil.MaxTimestamp)
 			require.NoError(t, err)
 
@@ -544,7 +595,12 @@ func TestCatalogListCollectionsForRecoveryMatchesPerDatabaseReads(t *testing.T) 
 
 			// One scan per prefix, and no per-database or per-collection reads.
 			assert.Zero(t, batchStore.loadWithPrefix.Load())
-			assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
+			if ranged != nil {
+				assert.EqualValues(t, 4, ranged.rangeWalks.Load())
+				assert.EqualValues(t, 2, batchStore.walkWithPrefix.Load())
+			} else {
+				assert.EqualValues(t, 6, batchStore.walkWithPrefix.Load())
+			}
 		})
 	}
 }
