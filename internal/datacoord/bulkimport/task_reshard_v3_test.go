@@ -216,34 +216,10 @@ func TestReshardTaskAcceptResult(t *testing.T) {
 	t.Run("valid manifest accepted", func(t *testing.T) {
 		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 		writeReshardManifest(t, cm, 1, 10, 1, &importv3pb.ReshardManifest{
-			RunId:     1,
 			Fragments: []*importv3pb.FragmentDescriptor{{Path: "frag.parquet", Rows: 5, LogicalBytes: 100, VchannelIndex: 0, PartitionId: 3}},
 		})
 		task := newReshardTask(&datapb.ReshardTask{JobId: 1, TaskId: 10, RunId: 1}, NewMockImportMeta(t), &meta.Meta{ChunkManager: cm}, nil)
 		require.NoError(t, task.acceptResult())
-	})
-
-	t.Run("empty manifest with run_id accepted", func(t *testing.T) {
-		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-		writeReshardManifest(t, cm, 1, 10, 1, &importv3pb.ReshardManifest{RunId: 1})
-		task := newReshardTask(&datapb.ReshardTask{JobId: 1, TaskId: 10, RunId: 1}, NewMockImportMeta(t), &meta.Meta{ChunkManager: cm}, nil)
-		require.NoError(t, task.acceptResult())
-	})
-
-	t.Run("legacy zero-byte empty manifest accepted", func(t *testing.T) {
-		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-		require.NoError(t, cm.Write(context.Background(),
-			path.Join(cm.RootPath(), metautil.BuildImportReshardResultPath(1, 10, 1)), []byte{}))
-		task := newReshardTask(&datapb.ReshardTask{JobId: 1, TaskId: 10, RunId: 1}, NewMockImportMeta(t), &meta.Meta{ChunkManager: cm}, nil)
-		require.NoError(t, task.acceptResult())
-	})
-
-	t.Run("manifest with mismatched run_id rejected", func(t *testing.T) {
-		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-		writeReshardManifest(t, cm, 1, 10, 1, &importv3pb.ReshardManifest{RunId: 2})
-		task := newReshardTask(&datapb.ReshardTask{JobId: 1, TaskId: 10, RunId: 1}, NewMockImportMeta(t), &meta.Meta{ChunkManager: cm}, nil)
-		err := task.acceptResult()
-		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	})
 }
 

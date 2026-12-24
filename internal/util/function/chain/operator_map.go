@@ -179,20 +179,13 @@ func NewMapOpFromReprWithContext(repr *OperatorRepr, buildCtx types.FunctionBuil
 	}
 	fn, err := FunctionFromReprWithContext(repr.Function, buildCtx)
 	if err != nil {
-		return nil, merr.Wrap(err, "map function")
+		return nil, merr.WrapErrParameterInvalidMsg("map function: %v", err)
 	}
-	inputs := append([]string(nil), repr.Inputs...)
-	if provider, ok := fn.(types.FunctionInternalInputs); ok {
-		inputs = append(inputs, provider.InternalInputs()...)
-	}
-	if len(inputs) == 0 {
+	if len(repr.Inputs) == 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("map operator requires inputs")
 	}
 	if len(repr.Outputs) == 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("map operator requires outputs")
 	}
-	if outputTypes := fn.OutputDataTypes(); outputTypes != nil && len(repr.Outputs) != len(outputTypes) {
-		return nil, merr.WrapErrParameterInvalidMsg("map output columns count %d does not match function output count %d", len(repr.Outputs), len(outputTypes))
-	}
-	return NewMapOp(fn, inputs, repr.Outputs)
+	return NewMapOp(fn, repr.Inputs, repr.Outputs)
 }

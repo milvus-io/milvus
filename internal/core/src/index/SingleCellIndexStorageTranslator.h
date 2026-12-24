@@ -97,7 +97,10 @@ class SingleCellIndexStorageTranslator final
         // Separate awaits avoid GCC coroutine temporary lifetime bugs in ?:.
         if (use_async_) {
             storage = co_await folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, &context.ctx),
+                storage::ResolveLoadExecutor(
+                    {},
+                    &context.ctx,
+                    milvus::ResolveLoadPriority(&context.ctx)),
                 std::move(task));
         } else {
             storage = co_await std::move(task);

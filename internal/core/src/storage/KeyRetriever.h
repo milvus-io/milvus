@@ -19,14 +19,7 @@
 #include "parquet/encryption/encryption.h"
 #include "parquet/properties.h"
 
-namespace milvus_storage::api {
-class Reader;
-}
-
 namespace milvus::storage {
-
-void
-SetManifestKeyRetriever(milvus_storage::api::Reader& reader, bool needed);
 
 class KeyRetriever : public parquet::DecryptionKeyRetriever {
  public:

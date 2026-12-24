@@ -3,10 +3,8 @@ package broadcaster
 import (
 	"context"
 	"fmt"
-	"maps"
 	"sync"
 
-	"github.com/cenkalti/backoff/v4"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -57,23 +55,16 @@ func newBroadcastTaskFromProto(proto *streamingpb.BroadcastTask, metrics *broadc
 func fixAckInfoFromProto(proto *streamingpb.BroadcastTask, vchannelCount int) {
 	bitmap := make([]byte, vchannelCount)
 	copy(bitmap, proto.AckedVchannelBitmap)
-	proto.AckedVchannelBitmap = bitmap
-	proto.AckedCheckpoints = normalizeCheckpoints(proto.AckedCheckpoints, vchannelCount)
-	proto.ObservedCheckpoints = normalizeCheckpoints(proto.ObservedCheckpoints, vchannelCount)
-}
 
-func normalizeCheckpoints(cps []*streamingpb.AckedCheckpoint, count int) []*streamingpb.AckedCheckpoint {
-	if len(cps) != count {
-		resized := make([]*streamingpb.AckedCheckpoint, count)
-		copy(resized, cps)
-		cps = resized
-	}
-	for i, cp := range cps {
-		if cp.GetTimeTick() == 0 {
-			cps[i] = nil
+	checkpoints := make([]*streamingpb.AckedCheckpoint, vchannelCount)
+	for i, cp := range proto.AckedCheckpoints {
+		if cp != nil && cp.TimeTick == 0 {
+			cp = nil
 		}
+		checkpoints[i] = cp
 	}
-	return cps
+	proto.AckedVchannelBitmap = bitmap
+	proto.AckedCheckpoints = checkpoints
 }
 
 // newBroadcastTaskFromBroadcastMessage creates a new broadcast task from the broadcast message.
@@ -92,7 +83,6 @@ func newBroadcastTaskFromBroadcastMessage(msg message.BroadcastMutableMessage, m
 			Message:             msg.IntoMessageProto(),
 			State:               streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
 			AckedVchannelBitmap: make([]byte, len(header.VChannels)),
-			ObservedCheckpoints: make([]*streamingpb.AckedCheckpoint, len(header.VChannels)),
 			AckedCheckpoints:    make([]*streamingpb.AckedCheckpoint, len(header.VChannels)),
 		},
 		dirty:                true,
@@ -235,8 +225,8 @@ func (b *broadcastTask) ControlChannelTimeTick() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for idx, vc := range b.header().VChannels {
-		if funcutil.IsControlChannel(vc) && idx < len(b.task.AckedCheckpoints) {
-			return b.task.AckedCheckpoints[idx].GetTimeTick()
+		if funcutil.IsControlChannel(vc) {
+			return b.task.AckedCheckpoints[idx].TimeTick
 		}
 	}
 	return 0
@@ -251,7 +241,7 @@ func (b *broadcastTask) State() streamingpb.BroadcastTaskState {
 }
 
 // PendingBroadcastMessages returns the pending broadcast message of current broadcast.
-// Only missing copies need to be appended.
+// If the vchannel is already acked, it will be filtered out.
 func (b *broadcastTask) PendingBroadcastMessages() []message.MutableMessage {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -263,16 +253,28 @@ func (b *broadcastTask) PendingBroadcastMessages() []message.MutableMessage {
 func (b *broadcastTask) pendingBroadcastMessages() []message.MutableMessage {
 	msg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, b.task.Message.Properties)
 	msgs := msg.SplitIntoMutableMessage()
-	// Observed copies are awaiting consumption in their original WAL.
+	// filter out the vchannel that has been acked.
 	pendingMessages := make([]message.MutableMessage, 0, len(msgs))
 	for i, msg := range msgs {
-		if b.task.AckedVchannelBitmap[i] != 0 || (i < len(b.task.AckedCheckpoints) && b.task.AckedCheckpoints[i].GetTimeTick() != 0) ||
-			(i < len(b.task.ObservedCheckpoints) && b.task.ObservedCheckpoints[i].GetTimeTick() != 0) {
+		if b.task.AckedVchannelBitmap[i] != 0 || (b.task.AckedCheckpoints != nil && b.task.AckedCheckpoints[i] != nil) {
 			continue
 		}
 		pendingMessages = append(pendingMessages, msg)
 	}
 	return pendingMessages
+}
+
+// HasPendingMessagesInIncompleteState atomically checks whether this task is
+// eligible for force-promote recovery and still has messages to broadcast.
+func (b *broadcastTask) HasPendingMessagesInIncompleteState() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.task.State != streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING &&
+		b.task.State != streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED {
+		return false
+	}
+	return len(b.pendingBroadcastMessages()) > 0
 }
 
 // MessageTypeWithVersion returns the immutable message type cached when the
@@ -330,33 +332,35 @@ func (b *broadcastTask) IsForcePromoteMessage() bool {
 	if err != nil {
 		return false
 	}
-	return alterMsg.Header().ForcePromote && !alterMsg.Header().Ignore
+	return alterMsg.Header().ForcePromote
 }
 
-// MarkIgnore persists the superseded configuration before repair can append it.
-func (b *broadcastTask) MarkIgnore(ctx context.Context) error {
+// MarkIgnore marks the task's message header with ignore=true in memory.
+// This is used for force promote to mark incomplete AlterReplicateConfig messages as ignored.
+// This is a memory-only operation — no etcd persistence needed because:
+// 1. The ignore flag only needs to take effect during the subsequent ack callback in the same process.
+// 2. If the coordinator crashes, force promote must be re-executed anyway.
+func (b *broadcastTask) MarkIgnore() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	// The callback may have completed since the repair snapshot.
-	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
-		b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
-		return nil
+	// Deep copy properties to avoid mutating the map shared by the old b.msg.
+	// Without this copy, concurrent readers of the old b.msg (e.g., doAckCallback
+	// reading BroadcastHeader via properties.Get) would race with the Set below.
+	origProps := b.task.Message.Properties
+	copiedProps := make(map[string]string, len(origProps))
+	for k, v := range origProps {
+		copiedProps[k] = v
 	}
 
-	current, err := message.AsBroadcastAlterReplicateConfigMessageV2(b.msg)
+	// Parse the message as AlterReplicateConfig using the copied properties
+	msg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, copiedProps)
+	alterMsg, err := message.AsBroadcastAlterReplicateConfigMessageV2(msg)
 	if err != nil {
-		return backoff.Permanent(merr.Wrap(err, "failed to parse message as AlterReplicateConfigMessage"))
-	}
-	if current.Header().Ignore {
-		// A previous attempt may still need to persist the updated header.
-		return b.saveTaskIfDirty(ctx, b.Logger())
+		return merr.Wrap(err, "failed to parse message as AlterReplicateConfigMessage")
 	}
 
-	// Overwrite only a private copy of the validated message. A running AckAll
-	// may still read the previous properties and header.
-	msg := message.NewBroadcastMutableMessageBeforeAppend(b.task.Message.Payload, maps.Clone(b.task.Message.Properties))
-	alterMsg := message.MustAsBroadcastAlterReplicateConfigMessageV2(msg)
+	// Get current header and set ignore to true
 	header := alterMsg.Header()
 	header.Ignore = true
 	alterMsg.OverwriteHeader(header)
@@ -366,8 +370,7 @@ func (b *broadcastTask) MarkIgnore(ctx context.Context) error {
 	// Update the task's in-memory message
 	b.task.Message = updatedMsg.IntoMessageProto()
 	b.msg = updatedMsg
-	b.dirty = true
-	return b.saveTaskIfDirty(ctx, b.Logger())
+	return nil
 }
 
 // InitializeRecovery initializes the recovery of the broadcast task.
@@ -411,43 +414,6 @@ func (b *broadcastTask) getImmutableMessageFromVChannel(vchannel string, result 
 		}
 	}
 	return nil
-}
-
-// observe records WAL presence without starting AckOnce or scheduling AckAll.
-func (b *broadcastTask) observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
-		b.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
-		return nil
-	}
-	channels := b.header().VChannels
-	task := b.task
-	for _, msg := range msgs {
-		idx := findIdxOfVChannel(msg.VChannel(), channels)
-		if idx < 0 {
-			panic("observed channel is not in broadcast")
-		}
-		if task.AckedVchannelBitmap[idx] != 0 || task.AckedCheckpoints[idx].GetTimeTick() != 0 ||
-			(idx < len(task.ObservedCheckpoints) && task.ObservedCheckpoints[idx].GetTimeTick() != 0) {
-			continue
-		}
-		if task == b.task {
-			task = b.cloneTask()
-		}
-		task.ObservedCheckpoints[idx] = &streamingpb.AckedCheckpoint{
-			TimeTick:               msg.TimeTick(),
-			MessageId:              message.MustMarshalMessageID(msg.MessageID()),
-			LastConfirmedMessageId: message.MustMarshalMessageID(msg.LastConfirmedMessageID()),
-		}
-	}
-	if task != b.task {
-		b.task = task
-		b.dirty = true
-	}
-	// A prior observation or ACK can have updated memory but failed its catalog write.
-	return b.saveTaskIfDirty(ctx, b.Logger())
 }
 
 // Ack acknowledges the message at the specified vchannel.
@@ -582,13 +548,11 @@ func (b *broadcastTask) controlChannelAckedLocked() bool {
 	return false
 }
 
-// BlockUntilDone keeps the caller's cancellation distinct from broadcaster shutdown.
-func (b *broadcastTask) BlockUntilDone(ctx context.Context, shutdown <-chan struct{}) (*types.BroadcastAppendResult, error) {
+// BlockUntilDone blocks until the broadcast task is done.
+func (b *broadcastTask) BlockUntilDone(ctx context.Context) (*types.BroadcastAppendResult, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-shutdown:
-		return nil, broadcastShutdownError(ctx)
 	case <-b.done:
 		_, result := b.BroadcastResult()
 		return &types.BroadcastAppendResult{
@@ -608,19 +572,9 @@ func (b *broadcastTask) BlockUntilAllAck(ctx context.Context) error {
 	}
 }
 
-// cloneTask keeps missing checkpoints nil. Protobuf cloning materializes
-// nil entries of repeated messages as empty checkpoints, hiding missing copies.
-func (b *broadcastTask) cloneTask() *streamingpb.BroadcastTask {
-	task := proto.CloneOf(b.task)
-	count := len(b.header().VChannels)
-	task.AckedCheckpoints = normalizeCheckpoints(task.AckedCheckpoints, count)
-	task.ObservedCheckpoints = normalizeCheckpoints(task.ObservedCheckpoints, count)
-	return task
-}
-
 // copyAndSetAckedCheckpoints copies the task and set the acked checkpoints.
 func (b *broadcastTask) copyAndSetAckedCheckpoints(msgs ...message.ImmutableMessage) {
-	task := b.cloneTask()
+	task := proto.Clone(b.task).(*streamingpb.BroadcastTask)
 	for _, msg := range msgs {
 		vchannel := msg.VChannel()
 		idx := findIdxOfVChannel(vchannel, b.header().VChannels)
@@ -630,15 +584,16 @@ func (b *broadcastTask) copyAndSetAckedCheckpoints(msgs ...message.ImmutableMess
 		if len(task.AckedVchannelBitmap) == 0 {
 			task.AckedVchannelBitmap = make([]byte, len(b.header().VChannels))
 		}
+		if len(task.AckedCheckpoints) == 0 {
+			task.AckedCheckpoints = make([]*streamingpb.AckedCheckpoint, len(b.header().VChannels))
+		}
 		if cp := task.AckedCheckpoints[idx]; cp != nil && cp.TimeTick != 0 {
+			// after proto.Clone, the cp is always not nil, so we also need to check the time tick.
 			continue
 		}
 		// the ack result is dirty, so we need to set the dirty flag to true.
 		b.dirty = true
 		task.AckedVchannelBitmap[idx] = 1
-		if idx < len(task.ObservedCheckpoints) {
-			task.ObservedCheckpoints[idx] = nil
-		}
 		task.AckedCheckpoints[idx] = &streamingpb.AckedCheckpoint{
 			MessageId:              msg.MessageID().IntoProto(),
 			LastConfirmedMessageId: msg.LastConfirmedMessageID().IntoProto(),

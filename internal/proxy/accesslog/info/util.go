@@ -95,8 +95,8 @@ func getSdkTypeByUserAgent(userAgents []string) (string, bool) {
 }
 
 func getAnnsFieldFromKvs(kvs []*commonpb.KeyValuePair) string {
-	field, ok := funcutil.TryGetAttrByKeyFromRepeatedKV("anns_field", kvs)
-	if !ok {
+	field, err := funcutil.GetAttrByKeyFromRepeatedKV("anns_field", kvs)
+	if err != nil {
 		return "default"
 	}
 	return field

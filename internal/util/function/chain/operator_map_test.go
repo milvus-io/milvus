@@ -672,7 +672,7 @@ func (s *MapOpTestSuite) TestNewMapOpFromReprNoInputs() {
 		Outputs:  []string{"out"},
 	}
 	_, err := NewMapOpFromRepr(repr)
-	s.Require().Error(err)
+	s.Error(err)
 	s.Contains(err.Error(), "requires inputs")
 }
 

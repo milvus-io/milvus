@@ -151,8 +151,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		plan, err := PrepareSegmentLoadPlan(context.Background(), segment)
 		require.NoError(t, err)
 		require.False(t, plan.HasIndexLoads)
-		require.EqualValues(t, 80+pkIndex, plan.NativeLoading.InflightBytes)
-		require.Zero(t, plan.NativeLoading.DiskBytes)
+		require.Equal(t, loadresource.LoadResource{MemorySize: 80 + pkIndex}, plan.AddedUsage)
 		require.Zero(t, plan.SharedOverhead)
 		if tiered == "false" {
 			require.EqualValues(t, v1Peak, plan.NativeLoading.MemoryBytes)
@@ -176,19 +175,8 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		require.NoError(t, err)
 		defer plan.Close()
 		const cell = 10*8 + 2 // nullable int64 values and validity bitmap
-		require.EqualValues(t, cell, plan.NativeLoading.InflightBytes)
+		require.EqualValues(t, cell, plan.AddedUsage.MemorySize)
 		require.EqualValues(t, 2*cell, plan.NativeLoading.MemoryBytes)
-		next.Fields[1].TypeParams = []*commonpb.KeyValuePair{{Key: "mmap.enabled", Value: "true"}}
-		mapped, err := CreateCCollection(&CreateCCollectionRequest{CollectionID: 100, Schema: next})
-		require.NoError(t, err)
-		defer mapped.Release()
-		mmapPlan, err := PrepareReadStateLoadPlan(t.Context(), segment, &ReopenRequest{
-			Collection: mapped, LoadInfo: info, LoadFields: []int64{100, 101}, FieldHints: []int64{100, 101},
-		})
-		require.NoError(t, err)
-		defer mmapPlan.Close()
-		require.EqualValues(t, cell, mmapPlan.NativeLoading.InflightBytes)
-		require.Greater(t, mmapPlan.NativeLoading.MemoryBytes, uint64(cell))
 	})
 	t.Run("V2 separates streamed reads from private memory", func(t *testing.T) {
 		v2 := proto.Clone(info).(*querypb.SegmentLoadInfo)
@@ -202,8 +190,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 			plan, err := PrepareSegmentLoadPlan(t.Context(), v2Segment)
 			require.NoError(t, err)
 			plan.Close()
-			require.EqualValues(t, 80+pkIndex, plan.NativeLoading.InflightBytes)
-			require.Zero(t, plan.NativeLoading.DiskBytes)
+			require.Equal(t, loadresource.LoadResource{MemorySize: 80 + pkIndex}, plan.AddedUsage)
 			if tiered == "false" {
 				require.EqualValues(t, 80+pkIndex+pkScratch, plan.NativeLoading.MemoryBytes)
 				require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.SharedOverhead)
@@ -307,7 +294,7 @@ func TestPreparedReadStatePlanUsesCollectionScope(t *testing.T) {
 	plan, err := PrepareReadStateLoadPlan(context.Background(), segment, &ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100, 101}, FieldHints: []int64{100, 101}})
 	require.NoError(t, err)
 	defer plan.Close()
-	require.EqualValues(t, 160+1024, plan.NativeLoading.InflightBytes)
+	require.EqualValues(t, 160+1024, plan.AddedUsage.MemorySize)
 	require.EqualValues(t, 320+1024+10*8, plan.NativeLoading.MemoryBytes, "the plan must exclude field 102 even though its binlogs are supplied")
 }
 

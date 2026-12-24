@@ -107,7 +107,6 @@ type BlobReader struct {
 	start, end    int64 // Absolute bounds of a range request. A zero end reads to EOF.
 	body          io.ReadCloser
 	contentLength int64
-	hasSize       bool
 }
 
 func NewBlobReader(ctx context.Context, client *blockblob.Client, offset, size int64) (*BlobReader, error) {
@@ -140,15 +139,8 @@ func (b *BlobReader) Read(p []byte) (n int, err error) {
 		if err != nil {
 			return 0, err
 		}
-		if object.ContentLength == nil || *object.ContentLength < 0 {
-			if object.Body != nil {
-				_ = object.Body.Close()
-			}
-			return 0, merr.WrapErrIoFailedReason("blob response missing valid content length")
-		}
 		b.body = object.Body
 		b.contentLength = *object.ContentLength
-		b.hasSize = true
 	}
 	// RemoteChunkManager primes the response headers with Read(nil).
 	if len(p) == 0 {
@@ -211,9 +203,6 @@ func (b *BlobReader) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (b *BlobReader) Size() (int64, error) {
-	if !b.hasSize {
-		return -1, merr.WrapErrIoFailedReason("blob size is unavailable before read")
-	}
 	return b.contentLength, nil
 }
 

@@ -707,11 +707,10 @@ func formatLocalStoragePath(value string) string {
 }
 
 type MetaStoreConfig struct {
-	MetaStoreType      ParamItem `refreshable:"false"`
-	PaginationSize     ParamItem `refreshable:"true"`
-	ReadConcurrency    ParamItem `refreshable:"true"`
-	MaxEtcdTxnNum      ParamItem `refreshable:"true"`
-	ParallelScanRanges ParamItem `refreshable:"true"`
+	MetaStoreType   ParamItem `refreshable:"false"`
+	PaginationSize  ParamItem `refreshable:"true"`
+	ReadConcurrency ParamItem `refreshable:"true"`
+	MaxEtcdTxnNum   ParamItem `refreshable:"true"`
 }
 
 func (p *MetaStoreConfig) Init(base *BaseTable) {
@@ -755,18 +754,6 @@ func (p *MetaStoreConfig) Init(base *BaseTable) {
 		},
 	}
 	p.MaxEtcdTxnNum.Init(base.mgr)
-
-	p.ParallelScanRanges = ParamItem{
-		Key:          "metastore.parallelScanRanges",
-		Version:      "3.1.0",
-		DefaultValue: "8",
-		Doc: `Number of parallel etcd ranges for each RootCoord child metadata prefix during recovery.
-All ranges and pages of one prefix read the same revision. Set to 1 for the original serial prefix walk. Maximum 64.`,
-		Formatter: func(value string) string {
-			return strconv.Itoa(min(max(getAsInt(value), 1), 64))
-		},
-	}
-	p.ParallelScanRanges.Init(base.mgr)
 
 	// TODO: The initialization operation of metadata storage is called in the initialization phase of every node.
 	// There should be a single initialization operation for meta store, then move the metrics registration to there.
@@ -2376,7 +2363,7 @@ Leave it empty if you want to use AWS default endpoint`,
 		Key:          "minio.maxConnections",
 		Version:      "2.6.6",
 		DefaultValue: DefaultMinioMaxConnections,
-		Doc:          `Maximum concurrent HTTP connections to object storage. The limit applies to the storage connections used by Segcore reads (loaded data accessed through the storage client), compaction jobs, and other jobs that carry a storage configuration — not to every HTTP request issued by Milvus. Raise it when query latency is dominated by connection queuing against busy object storage; lower it to bound the request rate a node sends to the storage service. Requires restart.`,
+		Doc:          "Maximum concurrent HTTP connections to object storage",
 		Export:       true,
 	}
 	p.MaxConnections.Init(base.mgr)
@@ -2386,7 +2373,7 @@ Leave it empty if you want to use AWS default endpoint`,
 		FallbackKeys: []string{"minio.crt_queues_size"},
 		Version:      "3.0.0",
 		DefaultValue: "250",
-		Doc:          `S3 CRT queue sizes for the Segcore-side (C++) storage client, converted to the SDK throughput target as value * 0.4 Gbps. This bounds the throughput target of the CRT-based client, not its connection count (see minio.maxConnections). Requires restart.`,
+		Doc:          "S3 CRT queue sizes, converted to the SDK throughput target as value * 0.4 Gbps. Requires restart.",
 		Forbidden:    true, // Keep Go filesystem cache keys aligned with the C++ startup value.
 		Export:       true,
 	}

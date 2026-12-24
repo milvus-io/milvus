@@ -110,25 +110,34 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
     RawScanCursor(const RawColumnBase* column,
                   const RawColumnPlanner* planner,
                   milvus::OpContext* op_ctx,
-                  const ScanOptions& options,
-                  std::vector<int8_t> skip_decisions)
+                  int64_t start_offset,
+                  ColumnInterface::TargetType target_type,
+                  ColumnInterface::ScanPinPolicy pin_policy,
+                  bool prefetch,
+                  ColumnFilterPtr filter)
         : column_(column),
           planner_(planner),
           op_ctx_(op_ctx),
-          target_type_(options.target_type),
-          pin_policy_(options.pin_policy),
-          filter_(options.filter),
-          scan_pos_(options.start_offset),
-          prefetched_skip_decisions_(std::move(skip_decisions)) {
+          target_type_(target_type),
+          pin_policy_(pin_policy),
+          filter_(std::move(filter)),
+          scan_pos_(start_offset) {
         AssertInfo(column_ != nullptr, "raw scan column is null");
         AssertInfo(planner_ != nullptr, "raw scan planner is null");
-        AssertInfo(scan_pos_ >= 0 && scan_pos_ <= planner_->NumRows(),
+        AssertInfo(start_offset >= 0 && start_offset <= planner_->NumRows(),
                    "data scan start {} out of rows {}",
-                   scan_pos_,
+                   start_offset,
                    planner_->NumRows());
-        SetPhysicalPosition(scan_pos_);
+        SetPhysicalPosition(start_offset);
         if (pin_policy_ == ColumnInterface::ScanPinPolicy::AllCells) {
             all_cell_pins_ = column_->GetAllChunks(op_ctx_);
+        } else if (prefetch) {
+            if (filter_ != nullptr &&
+                filter_->Source() ==
+                    ColumnFilter::MetricsSource::PreloadedStatistics) {
+                prefetched_skip_decisions_.assign(planner_->NumCells(), -1);
+            }
+            PrefetchRemainingCells();
         }
     }
 
@@ -296,6 +305,42 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
     }
 
     void
+    PrefetchRemainingCells() {
+        // Batch-warm every remaining Cell once, matching the legacy
+        // multi-chunk path that submitted all remaining chunk ids to
+        // prefetch_chunks() before evaluation. PrefetchChunks loads in
+        // parallel and drops the pins immediately, so per-batch reads still
+        // pin the current Cell but hit the warmed cache.
+        if (current_chunk_id_ >= planner_->NumCells()) {
+            return;
+        }
+        std::vector<int64_t> remaining;
+        remaining.reserve(planner_->NumCells() - current_chunk_id_);
+        for (int64_t cell_id = current_chunk_id_;
+             cell_id < planner_->NumCells();
+             ++cell_id) {
+            if (planner_->CellRows(cell_id) == 0) {
+                continue;
+            }
+            const auto data_skipped =
+                filter_ != nullptr &&
+                filter_->Source() ==
+                    ColumnFilter::MetricsSource::PreloadedStatistics &&
+                ShouldSkipCell(cell_id);
+            // A nullable skipped Cell is still needed for its real validity.
+            if (data_skipped && (!column_->IsNullable() ||
+                                 !filter_->SkippedValidityRequired())) {
+                continue;
+            }
+            remaining.push_back(cell_id);
+        }
+        if (remaining.empty()) {
+            return;
+        }
+        column_->PrefetchChunks(op_ctx_, remaining);
+    }
+
+    void
     FillValidityOnly(const std::shared_ptr<PinnedScanInput>& input,
                      Chunk* chunk,
                      ColumnInterface::ScanBatch* out) const {
@@ -446,7 +491,11 @@ class RawScanCursor final : public ColumnInterface::ScanCursor {
         AssertInfo(
             filter_ != nullptr, "raw scan has no filter for Cell {}", cell_id);
         if (!prefetched_skip_decisions_.empty()) {
-            return prefetched_skip_decisions_[cell_id] != 0;
+            auto& decision = prefetched_skip_decisions_[cell_id];
+            if (decision < 0) {
+                decision = filter_->CanSkipPhysicalCell(cell_id) ? 1 : 0;
+            }
+            return decision != 0;
         }
         if (filter_cell_id_ != cell_id) {
             filter_cell_id_ = cell_id;
@@ -492,21 +541,49 @@ ChunkStorage::CanSkipAll(OpContext* ctx,
     return count != 0;
 }
 
-namespace {
-
-// Element counts of rows [start, start + count) from adjacent list offsets.
 void
-CopyColumnarArrayLengths(const ColumnarArrayChunk& chunk,
-                         int64_t start,
-                         int64_t count,
-                         int64_t* __restrict out) {
-    const ArrayOffset* __restrict starts = chunk.offsets().data() + start;
-    for (int64_t i = 0; i < count; ++i) {
-        out[i] = static_cast<int64_t>(starts[i + 1] - starts[i]);
+RawColumnBase::PrefetchFrom(OpContext* ctx,
+                            int64_t start,
+                            const detail::ColumnFilterPtr& filter) const {
+    AssertInfo(start >= 0, "negative prefetch row {}", start);
+    // Keep the existing full-field prepare/load timings out of partial warmups.
+    std::optional<milvus::monitor::QueryStageTimer> timer;
+    if (start == 0 && !filter) {
+        timer.emplace(milvus::monitor::QueryStage::FieldPrefetchPrepare);
+    }
+    Prepare(ctx);
+    const auto& bounds = GetNumRowsUntilChunk();
+    if (bounds.size() < 2 || start >= bounds.back()) {
+        return;
+    }
+    // A partially indexed column may start after row zero. Search cell ends,
+    // not row locations, so a start before the stored suffix is valid.
+    const auto first =
+        start <= bounds.front()
+            ? 0
+            : std::upper_bound(bounds.begin() + 1, bounds.end(), start) -
+                  (bounds.begin() + 1);
+    const auto end = static_cast<int64_t>(bounds.size() - 1);
+    const bool prune =
+        filter &&
+        filter->Source() ==
+            detail::ColumnFilter::MetricsSource::PreloadedStatistics &&
+        (!IsNullable() || !filter->SkippedValidityRequired());
+    std::vector<int64_t> ids;
+    ids.reserve(end - first);
+    for (auto id = first; id < end; ++id) {
+        if (bounds[id] != bounds[id + 1] &&
+            (!prune || !filter->CanSkipPhysicalCell(id))) {
+            ids.push_back(id);
+        }
+    }
+    if (!ids.empty()) {
+        if (timer) {
+            timer.emplace(milvus::monitor::QueryStage::FieldPrefetchLoad);
+        }
+        PrefetchChunks(ctx, ids);
     }
 }
-
-}  // namespace
 
 void
 RawColumnBase::ReadArrayLengths(OpContext* ctx,
@@ -525,21 +602,10 @@ RawColumnBase::ReadArrayLengths(OpContext* ctx,
                              : count == 0 || offsets->HasData()),
         "invalid ARRAY length input");
 
-    // The scratch bounds a batch, not the source pin: a sequential scan or
-    // consecutive offsets in one Cell still pin it only once.
-    constexpr int64_t kBatch = 1024;
-    std::array<int64_t, kBatch> lengths;
-    std::array<bool, kBatch> valid;
-    const bool nullable = IsNullable();
-    int64_t used = 0;
-    auto flush = [&](int64_t end_pos) {
-        consume({end_pos - used,
-                 used,
-                 lengths.data(),
-                 nullable ? ValidityView::FromExpanded(valid.data())
-                          : ValidityView{}});
-        used = 0;
-    };
+    // The scratch bounds callback overhead without shortening the source pin:
+    // a sequential scan or consecutive offsets in one Cell still pin only once.
+    std::array<int64_t, 1024> lengths;
+    size_t used = 0;
     for (int64_t i = 0; i < count;) {
         const int64_t row = range ? range->start + i : offsets->AtUnchecked(i);
         if (row < 0 || row >= total) {
@@ -550,68 +616,58 @@ RawColumnBase::ReadArrayLengths(OpContext* ctx,
         }
         const auto [cell, local] = GetChunkIDByOffset(row);
         auto pin = GetChunk(ctx, cell);
-        const Chunk* chunk = pin.get();
         const auto base = row - static_cast<int64_t>(local);
-        const auto end = base + chunk->RowNums();
+        const auto end = base + pin.get()->RowNums();
         AssertInfo(row < end && end <= total,
                    "invalid Raw ARRAY cell boundary");
-        const auto* legacy = dynamic_cast<const ArrayChunk*>(chunk);
-        const auto* native =
-            legacy ? nullptr : dynamic_cast<const ColumnarArrayChunk*>(chunk);
-        AssertInfo(legacy || native, "expected Raw ARRAY representation");
-        if (range) {
-            const auto stop = i + std::min(count - i, end - row);
-            for (int64_t at = local; i < stop;) {
-                // Unless it ends the Cell, a batch ends on a multiple of 64
-                // input rows, so a consumer that writes one bit per row
-                // writes whole words.
-                const auto n = std::min(stop - i, kBatch - (i & 63));
-                if (legacy) {
-                    legacy->CopyLengths(at, n, lengths.data());
-                } else {
-                    CopyColumnarArrayLengths(*native, at, n, lengths.data());
+        const auto validity = pin.get()->Validity();
+        auto visit = [&](auto length_at) {
+            if (range) {
+                const auto stop = i + std::min(count - i, end - row);
+                for (int64_t at = local; i < stop;) {
+                    const auto n = std::min<int64_t>(lengths.size(), stop - i);
+                    for (int64_t j = 0; j < n; ++j) {
+                        lengths[j] = !validity || validity[at + j]
+                                         ? int64_t(length_at(at + j))
+                                         : -1;
+                    }
+                    consume({lengths.data(), static_cast<size_t>(n)});
+                    at += n;
+                    i += n;
                 }
-                consume({i, n, lengths.data(), chunk->Validity(at)});
-                at += n;
-                i += n;
+                return;
             }
-            continue;
+            int64_t next = row;
+            do {
+                const auto at = next - base;
+                lengths[used++] =
+                    !validity || validity[at] ? int64_t(length_at(at)) : -1;
+                if (used == lengths.size()) {
+                    consume(lengths);
+                    used = 0;
+                }
+                if (++i == count)
+                    break;
+                next = offsets->AtUnchecked(i);
+            } while (next >= base && next < end);
+        };
+        if (const auto* legacy = dynamic_cast<const ArrayChunk*>(pin.get())) {
+            visit([&](int64_t at) { return legacy->LengthAt(at); });
+        } else {
+            const auto* native =
+                dynamic_cast<const ColumnarArrayChunk*>(pin.get());
+            AssertInfo(native, "expected Raw ARRAY representation");
+            const auto& starts = native->offsets();
+            visit([&](int64_t at) { return starts[at + 1] - starts[at]; });
         }
-        const auto validity = chunk->Validity();
-        int64_t next = row;
-        do {
-            const auto at = next - base;
-            lengths[used] = legacy ? int64_t(legacy->LengthAt(at))
-                                   : int64_t(native->offsets()[at + 1] -
-                                             native->offsets()[at]);
-            valid[used] = !validity || validity[at];
-            ++i;
-            if (++used == kBatch) {
-                flush(i);
-            }
-            if (i == count) {
-                break;
-            }
-            next = offsets->AtUnchecked(i);
-        } while (next >= base && next < end);
     }
-    if (used) {
-        flush(count);
-    }
+    if (used)
+        consume({lengths.data(), used});
 }
 
 RawColumnBase::ScanResult
 RawColumnBase::Scan(milvus::OpContext* op_ctx,
                     const ScanOptions& options) const {
-    const bool prefetch =
-        options.prefetch && options.pin_policy != ScanPinPolicy::AllCells;
-    // Keep whole-field warmup timings separate from ordinary data scans.
-    std::optional<milvus::monitor::QueryStageTimer> timer;
-    if (prefetch && options.target_type == TargetType::None &&
-        options.start_offset == 0 && !options.filter) {
-        timer.emplace(milvus::monitor::QueryStage::FieldPrefetchPrepare);
-    }
-    Prepare(op_ctx);
     ValidateArrayViewTarget(options.target_type);
     if (options.output != ScanOutput::Data ||
         options.predicate != ScanPredicate::None) {
@@ -626,71 +682,14 @@ RawColumnBase::Scan(milvus::OpContext* op_ctx,
                "data scan target {} does not match column type {}",
                static_cast<int>(options.target_type),
                *data_type);
-    std::vector<int8_t> skip_decisions;
-    if (prefetch) {
-        // Validate typed scans before loading Cells. A warmup can also
-        // target a column that only stores a suffix.
-        const auto& bounds = options.target_type == TargetType::None
-                                 ? GetNumRowsUntilChunk()
-                                 : Planner().CellBoundaries();
-        if (bounds.size() < 2) {
-            return nullptr;
-        }
-        const auto start = options.start_offset;
-        AssertInfo(start >= 0 && start <= bounds.back(),
-                   "data scan start {} out of rows {}",
-                   start,
-                   bounds.back());
-        // Search Cell ends so a warmup can start before a stored suffix.
-        const auto first =
-            start <= bounds.front()
-                ? 0
-                : std::upper_bound(bounds.begin() + 1, bounds.end(), start) -
-                      (bounds.begin() + 1);
-        const auto end = static_cast<int64_t>(bounds.size() - 1);
-        const auto& filter = options.filter;
-        const bool preloaded =
-            filter &&
-            filter->Source() ==
-                detail::ColumnFilter::MetricsSource::PreloadedStatistics;
-        const bool prune =
-            preloaded && (!IsNullable() || !filter->SkippedValidityRequired());
-        // Only typed scans reuse decisions in Next(). A warmup that
-        // needs every Cell for validity can skip the predicate entirely.
-        const bool remember =
-            preloaded && options.target_type != TargetType::None && first < end;
-        if (remember) {
-            skip_decisions.resize(end);
-        }
-        std::vector<int64_t> ids;
-        ids.reserve(end - first);
-        for (auto id = first; id < end; ++id) {
-            if (bounds[id] == bounds[id + 1]) {
-                continue;
-            }
-            const bool skipped =
-                (prune || remember) && filter->CanSkipPhysicalCell(id);
-            if (remember) {
-                skip_decisions[id] = skipped;
-            }
-            if (!prune || !skipped) {
-                ids.push_back(id);
-            }
-        }
-        if (!ids.empty()) {
-            if (timer) {
-                timer.emplace(milvus::monitor::QueryStage::FieldPrefetchLoad);
-            }
-            PrefetchChunks(op_ctx, ids);
-        }
-        timer.reset();
-        // A suffix can be warmed, but cannot provide a dense segment scan.
-        if (bounds.front() != 0) {
-            return nullptr;
-        }
-    }
-    return std::make_unique<detail::RawScanCursor>(
-        this, &Planner(), op_ctx, options, std::move(skip_decisions));
+    return std::make_unique<detail::RawScanCursor>(this,
+                                                   &Planner(),
+                                                   op_ctx,
+                                                   options.start_offset,
+                                                   options.target_type,
+                                                   options.pin_policy,
+                                                   options.prefetch,
+                                                   options.filter);
 }
 
 }  // namespace milvus

@@ -36,13 +36,9 @@ type bucket struct {
 	fragments []fragmentSize
 }
 
-// indexRow adds one row of width bytes to the bucket's last fragment, or to a
-// new one when the row would take the last fragment past target bytes or past
-// maxRows rows. maxRows is 0 for no row limit. The rows are counted, so a
-// fragment holds at most maxRows rows whatever the row sizes are.
-func (b *bucket) indexRow(width, target, maxRows int64) {
+func (b *bucket) indexRow(width, target int64) {
 	n := len(b.fragments)
-	if n == 0 || width > target-b.fragments[n-1].bytes || (maxRows > 0 && b.fragments[n-1].rows >= maxRows) {
+	if n == 0 || width > target-b.fragments[n-1].bytes {
 		b.fragments = append(b.fragments, fragmentSize{})
 	}
 	last := &b.fragments[len(b.fragments)-1]
@@ -51,13 +47,13 @@ func (b *bucket) indexRow(width, target, maxRows int64) {
 }
 
 func (b *bucket) append(w *fragmentWriter, src *importv2.RowBatch, rows []int) error {
-	target, maxRows := w.spec.plan.GetFragmentSize(), w.spec.plan.GetFragmentMaxRows()
+	target := w.spec.plan.GetFragmentSize()
 	for len(rows) > 0 {
 		if err := w.ctx.Err(); err != nil {
 			return err
 		}
 		selected, size := src.SelectWithSizes(rows, w.spill.Share-b.LogicalBytes, func(width int64) {
-			b.indexRow(width, target, maxRows)
+			b.indexRow(width, target)
 		})
 		if err := b.Append(&w.spill, size, func() (storage.Record, error) {
 			return src.Record(selected, false)

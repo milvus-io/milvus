@@ -2622,19 +2622,6 @@ func Test_InvalidJSONContains(t *testing.T) {
 	}
 }
 
-func TestParseExprTemplateConcurrentEmptyFilters(t *testing.T) {
-	// Empty filters share trueLiteral. Run with -race to catch writes to it.
-	var wg sync.WaitGroup
-	for _, filter := range []string{"", "   "} {
-		wg.Go(func() {
-			expr, err := ParseExprTemplate(nil, filter, nil)
-			assert.NoError(t, err)
-			assert.NotNil(t, expr.GetAlwaysTrueExpr())
-		})
-	}
-	wg.Wait()
-}
-
 func Test_isEmptyExpression(t *testing.T) {
 	type args struct {
 		s string
@@ -3248,24 +3235,6 @@ func Test_SegmentScorers(t *testing.T) {
 			Params: params,
 		}
 	}
-
-	t.Run("reject plan-level operators in boost filters", func(t *testing.T) {
-		for _, filter := range []string{
-			"random_sample(0.5)",
-			"element_filter(struct_array, $[sub_int] > 0)",
-		} {
-			operator, _, _ := strings.Cut(filter, "(")
-			for _, predicate := range []string{filter, "Int64Field > 0 AND " + filter} {
-				_, err := ParseExpr(schema, predicate, nil)
-				require.NoError(t, err, predicate)
-
-				_, err = CreateSearchScorer(schema, makeBoostRanker(predicate, "1"), nil, nil)
-				require.ErrorIs(t, err, merr.ErrParameterInvalid, predicate)
-				require.Equal(t, merr.InputError, merr.GetErrorType(err))
-				require.ErrorContains(t, err, operator+" is not supported in boost filter")
-			}
-		}
-	})
 
 	t.Run("ok - single boost scorer", func(t *testing.T) {
 		fs := &schemapb.FunctionScore{

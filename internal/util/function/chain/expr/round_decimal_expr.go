@@ -24,7 +24,6 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -62,13 +61,6 @@ func NewRoundDecimalExprFromParams(_ types.FunctionBuildContext, cfg types.Funct
 		return nil, err
 	}
 	return NewRoundDecimalExpr(decimal)
-}
-
-func (e *RoundDecimalExpr) ValidateArgs(args []*schemapb.FunctionChainExprArg) error {
-	if len(args) != 1 {
-		return merr.WrapErrParameterInvalidMsg("round_decimal: expected 1 input column, got %d", len(args))
-	}
-	return e.BaseExpr.ValidateArgs(args)
 }
 
 func (e *RoundDecimalExpr) OutputDataTypes() []arrow.DataType {
@@ -116,5 +108,5 @@ func (e *RoundDecimalExpr) Execute(ctx *types.FuncContext, inputs []*arrow.Chunk
 }
 
 func init() {
-	types.MustRegisterFunction(RoundDecimalFuncName, types.FunctionDefinition{Factory: NewRoundDecimalExprFromParams})
+	types.MustRegisterFunction(RoundDecimalFuncName, NewRoundDecimalExprFromParams)
 }

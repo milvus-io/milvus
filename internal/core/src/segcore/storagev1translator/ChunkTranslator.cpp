@@ -23,7 +23,6 @@
 #include "common/Types.h"
 #include "common/SystemProperty.h"
 #include "segcore/Utils.h"
-#include "storage/LoadContext.h"
 #include "storage/ThreadPools.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Util.h"
@@ -173,14 +172,14 @@ folly::coro::Task<std::vector<
 ChunkTranslator::get_cells_async(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
-    storage::LoadContext operation(
-        ctx,
-        load_priority_,
-        co_await folly::coro::co_current_cancellation_token);
-    ctx = &operation.ctx;
-    const auto priority = ResolveLoadPriority(ctx);
+    const auto caller_token =
+        co_await folly::coro::co_current_cancellation_token;
+    milvus::OpContext context(folly::cancellation_token_merge(
+        ctx ? ctx->cancellation_token : folly::CancellationToken{},
+        caller_token));
+    const auto priority = ResolveLoadPriority(ctx, load_priority_);
     CheckCancellation(
-        ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
+        &context, segment_id_, field_id_, "ChunkTranslator::get_cells()");
     std::vector<
         std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>
         cells;
@@ -204,8 +203,10 @@ ChunkTranslator::get_cells_async(
             if (first_error) {
                 continue;
             }
-            CheckCancellation(
-                ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
+            CheckCancellation(&context,
+                              segment_id_,
+                              field_id_,
+                              "ChunkTranslator::get_cells()");
             const auto cid = cids[i];
             auto reader = codec->GetReader();
             auto arrays = read_single_column_batches(reader->reader);
@@ -242,7 +243,7 @@ ChunkTranslator::get_cells_async(
         std::rethrow_exception(first_error);
     }
     CheckCancellation(
-        ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
+        &context, segment_id_, field_id_, "ChunkTranslator::get_cells()");
     co_return cells;
 }
 

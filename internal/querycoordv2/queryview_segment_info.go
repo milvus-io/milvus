@@ -91,9 +91,7 @@ func (s *Server) queryViewCollectionSegmentInfo(ctx context.Context, collectionI
 			info.IsSorted = meta.GetIsSorted()
 			info.StorageVersion = meta.GetStorageVersion()
 			info.IndexInfos = filterFieldIndexes(meta.GetIndexInfos(), func(index *querypb.FieldIndexInfo) bool {
-				// Never expose internal indexes such as the negative-ID PK lookup index.
-				id := index.GetIndexID()
-				return id > 0 && requiredIndexIDs.Contain(id)
+				return requiredIndexIDs.Contain(index.GetIndexID())
 			})
 			slices.SortFunc(info.IndexInfos, func(a, b *querypb.FieldIndexInfo) int {
 				return cmp.Compare(a.GetIndexID(), b.GetIndexID())

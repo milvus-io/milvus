@@ -46,7 +46,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -64,51 +63,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-const (
-	// segmentManifestRetryAttempts bounds total attempts (initial + retries)
-	// when rebuilding a segment after a transient storage failure (e.g.
-	// AwsErrorNoSuchUpload after an ambiguous S3 CompleteMultipartUpload).
-	segmentManifestRetryAttempts uint = 3
-
-	// defaultSegmentManifestRetrySleep is the initial backoff between segment
-	// rebuild retries unless overridden on a task instance in tests.
-	defaultSegmentManifestRetrySleep = 500 * time.Millisecond
-)
-
-type manifestBuildResult struct {
-	segmentID    int64
-	manifestPath string
-}
-
-func isRetryableSegmentManifestErr(ctx context.Context, err error) bool {
-	if err == nil {
-		return false
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) {
-		return false
-	}
-	if errors.Is(err, packed.ErrLoonPermanent) {
-		return false
-	}
-	if merr.GetErrorType(err) == merr.InputError {
-		return false
-	}
-	// Only rebuild whole segments when storage explicitly confirms the prior
-	// multipart upload ID is already gone (AwsErrorNoSuchUpload / code 101).
-	// Generic transient errors (e.g. 503 on Parquet or BM25 stats uploads)
-	// are not retried because milvus-storage's SDK/GCS CustomOutputStream does
-	// not abort unfinished multipart uploads on error/destroy, so retrying
-	// could multiply un-aborted uploads invisible to object GC.
-	return packed.IsNoSuchUpload(err)
-}
 
 func ensureContext(ctx context.Context) error {
 	if ctx == nil {
@@ -154,9 +111,6 @@ type RefreshExternalCollectionTask struct {
 	// Pre-allocated segment IDs
 	preallocatedIDRange *datapb.IDRange // pre-allocated segment ID range (begin, end)
 	nextAllocID         int64           // next available segment ID from pre-allocated range
-
-	// Optional per-task retry backoff override (defaults to defaultSegmentManifestRetrySleep).
-	segmentManifestRetrySleep time.Duration
 }
 
 // NewRefreshExternalCollectionTask creates a new refresh-external-collection task.
@@ -1378,72 +1332,46 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 	if workers > len(works) {
 		workers = len(works)
 	}
-	pool := conc.NewPool[manifestBuildResult](workers)
+	pool := conc.NewPool[string](workers)
 	defer pool.Release()
 
-	var nextAllocID atomic.Int64
-	nextAllocID.Store(t.nextAllocID)
-	allocEnd := t.preallocatedIDRange.End
-	allocFreshSegmentID := func() (int64, bool) {
-		for {
-			cur := nextAllocID.Load()
-			if cur >= allocEnd {
-				return 0, false
-			}
-			if nextAllocID.CompareAndSwap(cur, cur+1) {
-				return cur, true
-			}
-		}
-	}
-
-	// phase2Ctx cancels unqueued/unstarted segments and retry backoff once any
-	// worker fails terminally, while in-flight attempts keep caller ctx so a
-	// sibling failure never interrupts a healthy writer mid-upload (where
-	// milvus-storage's Destroy does not Abort SDK/GCS multipart streams).
-	phase2Ctx, cancelPhase2 := context.WithCancel(ctx)
-	defer cancelPhase2()
-
 	manifestPaths := make([]string, len(works))
-	futures := make([]*conc.Future[manifestBuildResult], 0, len(works))
+	futures := make([]*conc.Future[string], len(works))
 	for i := range works {
-		if phase2Ctx.Err() != nil {
-			break
-		}
-		work := works[i]
-		futures = append(futures, pool.Submit(func() (manifestBuildResult, error) {
-			// Honor cancellation so workers bail out quickly once the
-			// caller gives up or a sibling segment fails terminally.
-			if err := phase2Ctx.Err(); err != nil {
-				return manifestBuildResult{}, err
+		i, work := i, works[i]
+		futures[i] = pool.Submit(func() (string, error) {
+			// Honor ctx cancellation so workers bail out quickly once the
+			// caller gives up instead of running createManifestForSegment
+			// for every still-queued segment.
+			if err := ctx.Err(); err != nil {
+				return "", err
 			}
-			segID, manifestPath, err := t.createSegmentManifestWithRetry(ctx, phase2Ctx, work.segmentID, work.fragments, allocFreshSegmentID)
+			var manifestPath string
+			var err error
+			if t.hasFunctions() {
+				manifestPath, err = t.createManifestWithFunctions(ctx, work.segmentID, work.fragments)
+			} else {
+				manifestPath, err = t.createManifestForSegment(ctx, work.segmentID, work.fragments)
+			}
 			if err != nil {
-				cancelPhase2()
-				return manifestBuildResult{}, err
+				return "", merr.Wrapf(err, "failed to create manifest for segment %d", work.segmentID)
 			}
-			return manifestBuildResult{segmentID: segID, manifestPath: manifestPath}, nil
-		}))
+			return manifestPath, nil
+		})
 	}
 
-	// Wait for all submitted futures; preserve the first non-cancellation error
-	// while still waiting for every goroutine to finish.
+	// Wait for all futures; record the first error (if any) but still wait
+	// for every future to finish so no goroutine is left running.
 	var firstErr error
 	for i, f := range futures {
-		res, err := f.Await()
-		if err != nil {
-			if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(err, context.Canceled)) {
-				firstErr = err
-			}
-			continue
+		path, err := f.Await()
+		if err != nil && firstErr == nil {
+			firstErr = err
 		}
-		// Retried segments intentionally keep their Phase-1 binlogLogID instead
-		// of allocating a fresh pair: buildFakeBinlogs only requires a unique
-		// synthetic LogID from preallocatedIDRange and has no path or adjacency
-		// invariant coupling binlogLogID to segmentID+1.
-		works[i].segmentID = res.segmentID
-		manifestPaths[i] = res.manifestPath
+		if err == nil {
+			manifestPaths[i] = path
+		}
 	}
-	t.nextAllocID = nextAllocID.Load()
 
 	manifestDuration := time.Since(manifestStart)
 	taskLog.Info(ctx, "CreateManifest phase completed",
@@ -1608,80 +1536,6 @@ func (t *RefreshExternalCollectionTask) balanceFragmentsToSegments(ctx context.C
 	}
 
 	return result, nil
-}
-
-// createSegmentManifestWithRetry builds a segment manifest with bounded retry
-// on transient storage failures. Each retry allocates a fresh segment ID from
-// the task's pre-allocated range so abandoned files under the failed segment
-// prefix stay unregistered and eligible for V3 orphan GC.
-func (t *RefreshExternalCollectionTask) createSegmentManifestWithRetry(
-	attemptCtx context.Context,
-	retryCtx context.Context,
-	initialSegmentID int64,
-	fragments []packed.Fragment,
-	allocFreshSegmentID func() (int64, bool),
-) (int64, string, error) {
-	segmentID := initialSegmentID
-	var manifestPath string
-	var attempt uint
-	var lastTransientErr error
-	retrySleep := t.segmentManifestRetrySleep
-	if retrySleep <= 0 {
-		retrySleep = defaultSegmentManifestRetrySleep
-	}
-	err := retry.Do(retryCtx, func() error {
-		attempt++
-		if err := ensureContext(retryCtx); err != nil {
-			return retry.Unrecoverable(err)
-		}
-		if attempt > 1 {
-			nextID, ok := allocFreshSegmentID()
-			if !ok {
-				mlog.Warn(attemptCtx, "pre-allocated segment IDs exhausted; cannot rebuild segment after transient manifest failure",
-					mlog.FieldTaskID(t.req.GetTaskID()),
-					mlog.FieldCollectionID(t.req.GetCollectionID()),
-					mlog.FieldSegmentID(segmentID),
-					mlog.Uint("attempt", attempt-1),
-					mlog.Err(lastTransientErr))
-				return retry.Unrecoverable(lastTransientErr)
-			}
-			mlog.Warn(attemptCtx, "rebuilding external segment with fresh segment ID after transient manifest failure",
-				mlog.FieldTaskID(t.req.GetTaskID()),
-				mlog.FieldCollectionID(t.req.GetCollectionID()),
-				mlog.FieldSegmentID(segmentID),
-				mlog.Int64("nextSegmentID", nextID),
-				mlog.Uint("attempt", attempt),
-				mlog.Err(lastTransientErr))
-			segmentID = nextID
-		}
-		var path string
-		var err error
-		if t.hasFunctions() {
-			path, err = t.createManifestWithFunctions(attemptCtx, segmentID, fragments)
-		} else {
-			path, err = t.createManifestForSegment(attemptCtx, segmentID, fragments)
-		}
-		if err == nil {
-			manifestPath = path
-			return nil
-		}
-		wrapped := merr.Wrapf(err, "failed to create manifest for segment %d", segmentID)
-		lastTransientErr = wrapped
-		return wrapped
-	},
-		retry.Attempts(segmentManifestRetryAttempts),
-		retry.Sleep(retrySleep),
-		retry.RetryErr(func(err error) bool {
-			return isRetryableSegmentManifestErr(retryCtx, err)
-		}),
-	)
-	if err != nil {
-		if ctxErr := ensureContext(retryCtx); ctxErr != nil {
-			return segmentID, "", ctxErr
-		}
-		return segmentID, "", err
-	}
-	return segmentID, manifestPath, nil
 }
 
 // createManifestForSegment creates a manifest file for the segment

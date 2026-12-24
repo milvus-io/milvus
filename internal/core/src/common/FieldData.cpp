@@ -105,6 +105,7 @@ FieldData<ArrayValue>::FillFieldData(
     }
 
     if (this->nullable_) {
+        this->null_count_ += array->null_count();
         return Base::FillFieldData(values.data(),
                                    array->null_bitmap_data(),
                                    element_count,
@@ -190,8 +191,12 @@ FieldDataImpl<Type, is_type_entire_row>::FillFieldData(
         std::copy_n(source_data, count, target_data);
     }
 
-    // A null valid_data means every row is valid.
-    AppendValidity(valid_data, offset, element_count);
+    // Note: if 'nullable == true` and valid_data is nullptr
+    // means null_count == 0, will fill it with 0xFF
+    if (valid_data != nullptr) {
+        bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
+            valid_data, offset, valid_data_.data(), length_, element_count);
+    }
 
     length_ += element_count;
 }
@@ -228,24 +233,13 @@ void
 FieldDataImpl<Type, is_type_entire_row>::FillFieldData(
     const std::shared_ptr<arrow::Array> array) {
     AssertInfo(array != nullptr, "null arrow array");
-    if (array->length() == 0) {
+    auto element_count = array->length();
+    if (element_count == 0) {
         return;
     }
-    AppendArrowValues(array);
-    // Nullable data counted its nulls from the validity it stored.
-    // Non-nullable data stores none, so count the nulls of its input once
-    // the rows are in.
-    if (!nullable_) {
-        std::lock_guard lck(tell_mutex_);
+    if (!(nullable_ && IsVectorDataType(data_type_))) {
         null_count_ += array->null_count();
     }
-}
-
-template <typename Type, bool is_type_entire_row>
-void
-FieldDataImpl<Type, is_type_entire_row>::AppendArrowValues(
-    const std::shared_ptr<arrow::Array>& array) {
-    auto element_count = array->length();
     switch (data_type_) {
         case DataType::BOOL: {
             if (!(array->type()->id() == arrow::Type::type::BOOL)) {
@@ -795,9 +789,8 @@ FieldDataVectorImpl<Type, is_type_entire_row>::FillNullableFieldData(
     }
 
     std::lock_guard lck(this->tell_mutex_);
-    const auto stored_rows = this->StoredVectorRowsLocked();
     resize_field_data(this->length_ + total_element_count,
-                      stored_rows + valid_count);
+                      this->valid_count_ + valid_count);
 
     if (valid_data) {
         bitset::detail::ElementWiseBitsetPolicy<uint8_t>::op_copy(
@@ -813,16 +806,17 @@ FieldDataVectorImpl<Type, is_type_entire_row>::FillNullableFieldData(
 
     // update logical to physical offset mapping
     l2p_mapping_.build(this->valid_data_.data(),
-                       stored_rows,
+                       this->valid_count_,
                        this->length_,
                        total_element_count,
                        valid_count);
 
     if (valid_count > 0) {
         auto source_data = static_cast<const Type*>(field_data);
-        auto target_data = this->data_.data() + stored_rows * this->dim_;
+        auto target_data = this->data_.data() + this->valid_count_ * this->dim_;
         auto count = valid_count * this->dim_;
         copy_rows(source_data, count, target_data);
+        this->valid_count_ += valid_count;
     }
 
     this->null_count_ += total_element_count - valid_count;

@@ -122,10 +122,6 @@ func (n *noopBroadcast) Append(ctx context.Context, msg message.BroadcastMutable
 	}, nil
 }
 
-func (n *noopBroadcast) Observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
-	return nil
-}
-
 func (n *noopBroadcast) Ack(ctx context.Context, msg message.ImmutableMessage) error {
 	return nil
 }

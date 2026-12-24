@@ -81,15 +81,6 @@ message DataViewOfCollection {
     DataVersion minimum_handoff_data_version = 5;
 }
 
-// SplitSource anchors a target shard's Standby QueryView to its parent source shard
-// for pre-cutover dual-source TransformLog subscription, SN shadow growing tailing,
-// and tail-drain crash recovery until all post-switch tail data is materialized.
-message SplitSource {
-    string parent_vchannel = 1;
-    uint64 growing_start_after_timetick = 2;
-    uint64 switch_timetick = 3; // 0 before ordered SwitchShardSplit; T_switch after cutover.
-}
-
 // DataViewOfShard groups loadable segments by partition for one vchannel.
 message DataViewOfShard {
     string vchannel = 1;
@@ -102,7 +93,6 @@ message DataViewOfShard {
     uint64 compacted_transform_start_after_timetick = 4;
     // Collection StreamingVersion of this shard's latest Growing-to-Sealed publication.
     int64 required_streaming_version = 5;
-    SplitSource split_source = 6; // Present while this target depends on its parent shard.
 }
 
 message DataViewOfPartition {
@@ -157,7 +147,6 @@ message QueryViewMeta {
     int64 required_streaming_version = 10;
     // Copied from the selected DataView. Absent or zero means this View's own DataVersion.
     DataVersion minimum_handoff_data_version = 11;
-    SplitSource split_source = 12; // Parent anchor for dual-source TransformLog & shadow growing.
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.

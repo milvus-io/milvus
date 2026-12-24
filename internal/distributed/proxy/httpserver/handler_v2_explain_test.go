@@ -639,8 +639,12 @@ func TestExplainV2Authorization(t *testing.T) {
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
-	// Allow the schema fallback in the database where Search is granted.
-	grant(commonpb.ObjectType_Global, "*", commonpb.ObjectPrivilege_PrivilegeDescribeCollection, "db1")
+	// The schema lookup precedes the search privilege check and goes through
+	// the same interceptor, so it must pass on its own in every database;
+	// otherwise a 403 would say nothing about Search.
+	for _, db := range []string{DefaultDbName, "db1", "db2"} {
+		grant(commonpb.ObjectType_Global, "*", commonpb.ObjectPrivilege_PrivilegeDescribeCollection, db)
+	}
 	grant(commonpb.ObjectType_Collection, DefaultCollectionName, commonpb.ObjectPrivilege_PrivilegeSearch, "db1")
 
 	basicAuth := func(req *http.Request) { req.SetBasicAuth(username, "pwd") }
@@ -653,76 +657,6 @@ func TestExplainV2Authorization(t *testing.T) {
 	inDB := func(dbName string) string {
 		return withSearchFields(explainTestSearch, `"dbName": "`+dbName+`"`)
 	}
-
-	const hybrid = `{"collectionName":"book","search":[{"data":[[0.1,0.2]]}],"rerank":{"strategy":"rrf","params":{"k":1}},"limit":3}`
-	searches := []struct {
-		name, action, body string
-	}{
-		{"search", SearchAction, explainTestSearch},
-		{"search by ids", SearchAction, `{"collectionName":"book","ids":[1]}`},
-		{"explain", ExplainDQLAction, explainTestBody},
-		{"hybrid search", HybridSearchAction, hybrid},
-		{"advanced search", AdvancedSearchAction, hybrid},
-	}
-
-	t.Run("authorize before reading the schema", func(t *testing.T) {
-		schema, err := metacache.NewSchemaInfo(&schemapb.CollectionSchema{
-			Name: DefaultCollectionName,
-			Fields: []*schemapb.FieldSchema{
-				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			},
-		})
-		require.NoError(t, err)
-		for _, tc := range searches {
-			t.Run(tc.name, func(t *testing.T) {
-				cache := proxy.NewMockCache(t)
-				cache.EXPECT().ResolveCollectionAlias(mock.Anything, mock.Anything, DefaultCollectionName).Return(DefaultCollectionName, nil).Maybe()
-				cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, DefaultCollectionName).Return(schema, nil).Once()
-				p := newExplainProxy(t, 0)
-				engine := newRESTV2ServerForRBACTest(t, explainProxyWithMetaCache{explainProxy: p, metaCache: cache})
-				path := versionalV2(EntityCategory, tc.action)
-
-				w, ret := postTo(t, engine, path, tc.body, basicAuth)
-				require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-				assert.Contains(t, ret.Message, commonpb.ObjectPrivilege_PrivilegeSearch.String())
-				cache.AssertNumberOfCalls(t, "GetCollectionSchema", 0)
-
-				w, ret = postTo(t, engine, path, tc.body, withDB("db1"))
-				assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
-				assert.Equal(t, merr.Code(merr.ErrParameterInvalid), ret.Code)
-				assert.Contains(t, ret.Message, "has no vector field")
-				assert.Nil(t, p.received)
-			})
-		}
-	})
-
-	t.Run("recheck after an alias changes during preparation", func(t *testing.T) {
-		key := proxy.Params.ProxyCfg.ResolveAliasForPrivilege.Key
-		require.NoError(t, paramtable.Get().Save(key, "true"))
-		defer paramtable.Get().Reset(key)
-		schema, err := metacache.NewSchemaInfo(generateCollectionSchema(schemapb.DataType_Int64, false, true))
-		require.NoError(t, err)
-		for _, tc := range searches {
-			t.Run(tc.name, func(t *testing.T) {
-				const alias = "books_alias"
-				target := DefaultCollectionName
-				cache := proxy.NewMockCache(t)
-				cache.EXPECT().ResolveCollectionAlias(mock.Anything, "db1", alias).RunAndReturn(
-					func(context.Context, string, string) (string, error) { return target, nil },
-				).Twice()
-				cache.EXPECT().GetCollectionSchema(mock.Anything, "db1", alias).Run(
-					func(context.Context, string, string) { target = "other_books" },
-				).Return(schema, nil).Once()
-				p := newExplainProxy(t, 0)
-				engine := newRESTV2ServerForRBACTest(t, explainProxyWithMetaCache{explainProxy: p, metaCache: cache})
-				body := strings.Replace(tc.body, `"book"`, `"`+alias+`"`, 1)
-				w, ret := postTo(t, engine, versionalV2(EntityCategory, tc.action), body, withDB("db1"))
-				assert.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-				assert.Contains(t, ret.Message, commonpb.ObjectPrivilege_PrivilegeSearch.String())
-				assert.Nil(t, p.received)
-			})
-		}
-	})
 
 	// A request without credentials is answered 401 by the server's
 	// authenticate middleware, which the RBAC fixture stands in for. One that
@@ -767,15 +701,7 @@ func TestExplainV2Authorization(t *testing.T) {
 		{"db2 in the header", explainTestSearch, withDB("db2"), "db2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			describeTimes := 0
-			if tc.deniedIn == "" {
-				describeTimes = 1
-			}
-			p := newExplainProxy(t, describeTimes)
-			p.explain = func(ctx context.Context, _ *milvuspb.SearchRequest) (*planparserv2.PlanExplanation, error) {
-				assert.Contains(t, ctx.Value(proxy.RBACRoleContextKey), role)
-				return p.explanation, nil
-			}
+			p := newExplainProxy(t, 1)
 			engine := newRESTV2ServerForRBACTest(t, p)
 			w, ret := postExplain(t, engine, `{"search": `+tc.search+`}`, tc.edit)
 			if tc.deniedIn == "" {
@@ -791,6 +717,10 @@ func TestExplainV2Authorization(t *testing.T) {
 			assert.Nil(t, p.received)
 
 			// the same answer /entities/search gives for the same search
+			p.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				Schema: generateCollectionSchema(schemapb.DataType_Int64, false, true),
+				Status: &StatusSuccess,
+			}, nil).Once()
 			searchW, searchRet := postTo(t, engine, versionalV2(EntityCategory, SearchAction), tc.search, tc.edit)
 			assert.Equal(t, searchW.Code, w.Code)
 			assert.Equal(t, searchRet.Code, ret.Code)

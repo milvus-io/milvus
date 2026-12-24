@@ -139,7 +139,7 @@ UniqueManifestTestPath(const std::string& prefix) {
 }
 
 bool
-IsLazyColumnForTest(const std::shared_ptr<ColumnInterface>& column) {
+IsLazyColumnForTest(const std::shared_ptr<ChunkStorage>& column) {
     auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
     EXPECT_NE(proxy, nullptr);
     return proxy != nullptr && proxy->IsLazy();
@@ -1361,16 +1361,16 @@ TEST_P(TestLazyManifest, LazyManifestPreservesInitialMultiFieldTask) {
     ASSERT_NE(segment_impl, nullptr);
 
     auto int64_column =
-        segment_impl->TestGetPublishedStateSnapshot()->runtime->GetChunkColumn(
+        segment_impl->TestGetPublishedStateSnapshot()->runtime->fields.at(
             fields.at("int64"));
     auto string_column =
-        segment_impl->TestGetPublishedStateSnapshot()->runtime->GetChunkColumn(
+        segment_impl->TestGetPublishedStateSnapshot()->runtime->fields.at(
             fields.at("string1"));
     ASSERT_NE(int64_column, nullptr);
     ASSERT_NE(string_column, nullptr);
     auto snapshot = segment_impl->TestGetPublishedStateSnapshot();
 
-    const std::vector<std::pair<FieldId, std::shared_ptr<ColumnInterface>>>
+    const std::vector<std::pair<FieldId, std::shared_ptr<ChunkStorage>>>
         lazy_columns = {
             {fields.at("int64"), int64_column},
             {fields.at("string1"), string_column},
@@ -1503,8 +1503,7 @@ TEST_P(TestLazyManifest, LazyManifestDefersTextMatchAfterIndexCreation) {
                          MakeV3ManifestLoadInfo(test_data_b, segment_id));
 
     auto reopened_snapshot = segment_impl->TestGetPublishedStateSnapshot();
-    auto reopened_column =
-        reopened_snapshot->runtime->GetChunkColumn(text_field);
+    auto reopened_column = reopened_snapshot->runtime->fields.at(text_field);
     ASSERT_NE(reopened_column, nullptr);
     EXPECT_TRUE(IsLazyColumnForTest(reopened_column));
     int64_t offset = 0;
@@ -1547,7 +1546,7 @@ TEST_P(TestLazyManifest,
 
     auto snapshot = segment_impl->TestGetPublishedStateSnapshot();
     ASSERT_NE(snapshot->runtime, nullptr);
-    auto column = snapshot->runtime->GetChunkColumn(fields.at("int64"));
+    auto column = snapshot->runtime->fields.at(fields.at("int64"));
     ASSERT_NE(column, nullptr);
     EXPECT_TRUE(IsLazyColumnForTest(column));
     int64_t first_offset = 0;
@@ -1625,7 +1624,7 @@ TEST_P(TestLazyManifest, LazyManifestFirstNonCancellationFailureIsRetryable) {
     });
 
     auto column =
-        segment_impl->TestGetPublishedStateSnapshot()->runtime->GetChunkColumn(
+        segment_impl->TestGetPublishedStateSnapshot()->runtime->fields.at(
             field_id);
     ASSERT_NE(column, nullptr);
     int64_t first_offset = 0;
@@ -1720,7 +1719,7 @@ TEST_P(TestLazyManifest,
         dynamic_cast<ChunkedSegmentSealedImpl*>(manifest_segment.get());
     ASSERT_NE(segment_impl, nullptr);
     auto column =
-        segment_impl->TestGetPublishedStateSnapshot()->runtime->GetChunkColumn(
+        segment_impl->TestGetPublishedStateSnapshot()->runtime->fields.at(
             fields.at("int64"));
     ASSERT_NE(column, nullptr);
     int64_t first_offset = 0;
@@ -2040,7 +2039,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
             : public storagev2translator::PkIndexTranslator {
          public:
             CheckingPkTranslator(int64_t id,
-                                 std::shared_ptr<ColumnInterface> column,
+                                 std::shared_ptr<ChunkStorage> column,
                                  DataType type,
                                  bool query,
                                  bool& loaded)
@@ -2058,7 +2057,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  LoadSchedulingPriority::High);
+                                  proto::common::LoadPriority::HIGH);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());
@@ -2167,7 +2166,7 @@ TEST_P(TestLazyManifest, LazyManifestSystemFieldTaskUsesRegularLoad) {
         auto pk_column = snapshot->runtime->fields.at(pk);
         auto timestamp_column = snapshot->runtime->fields.at(TimestampFieldID);
         for (const auto& [field_id, column] :
-             std::vector<std::pair<FieldId, std::shared_ptr<ColumnInterface>>>{
+             std::vector<std::pair<FieldId, std::shared_ptr<ChunkStorage>>>{
                  {RowFieldID, row_id_column},
                  {pk, pk_column},
                  {TimestampFieldID, timestamp_column}}) {
@@ -2859,7 +2858,7 @@ TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
     EXPECT_NE(new_snapshot->runtime->timestamp_index_slot,
               old_snapshot->runtime->timestamp_index_slot);
 
-    auto read_value = [](const std::shared_ptr<ColumnInterface>& column,
+    auto read_value = [](const std::shared_ptr<ChunkStorage>& column,
                          int64_t offset) {
         auto take =
             column->Take(nullptr,
@@ -2929,7 +2928,7 @@ TEST_P(TestLazyManifest, LazyManifestSchemaOnlyDropKeepsSurvivorTask) {
     ASSERT_NE(old_snapshot, nullptr);
     ASSERT_NE(old_snapshot->runtime, nullptr);
     auto old_survivor = old_snapshot->runtime->fields.at(survivor_field);
-    auto old_dropped = old_snapshot->runtime->GetChunkColumn(dropped_field);
+    auto old_dropped = old_snapshot->runtime->fields.at(dropped_field);
     auto old_peer = old_snapshot->runtime->fields.at(peer_field);
     ASSERT_NE(old_survivor, nullptr);
     ASSERT_NE(old_dropped, nullptr);
@@ -2975,7 +2974,7 @@ TEST_P(TestLazyManifest, LazyManifestSchemaOnlyDropKeepsSurvivorTask) {
 
     // A schema-only drop removes the dropped facade from the new runtime but
     // keeps the unchanged physical Task for surviving fields.
-    auto read_int64 = [](const std::shared_ptr<ColumnInterface>& column,
+    auto read_int64 = [](const std::shared_ptr<ChunkStorage>& column,
                          int64_t offset) {
         auto take =
             column->Take(nullptr,
@@ -5657,9 +5656,9 @@ TEST_P(TestLazyManifest, DriverPrefetchSearchMatchesNoPrefetch) {
     ASSERT_TRUE(vector_column->IsLazy());
     ASSERT_FALSE(vector_column->IsMaterialized());
     auto timestamps = std::make_shared<PrefetchWorkerRecordingColumn>(
-        runtime->GetChunkColumn(TimestampFieldID));
-    auto vectors =
-        std::make_shared<PrefetchWorkerRecordingColumn>(vector_column);
+        runtime->fields.at(TimestampFieldID));
+    auto vectors = std::make_shared<PrefetchWorkerRecordingColumn>(
+        runtime->fields.at(vec));
     runtime->fields.insert_or_assign(TimestampFieldID, timestamps);
     runtime->fields.insert_or_assign(vec, vectors);
     sealed->TestPublishRuntimeResourceState(std::move(runtime));
@@ -7346,7 +7345,7 @@ TEST(LazyManifest, RawDropAndMmapReplacementRefundOnlyChargedFields) {
     auto fork = segment.PinReadState();
     fork->DropFieldData(a);
     EXPECT_EQ(fork->GetMemoryUsageInBytes(), before - charged);
-    const auto& placeholder = state->runtime->GetChunkColumn(b);
+    const auto& placeholder = state->runtime->fields.at(b);
     auto pins = placeholder->GetAllChunks(nullptr);
     ASSERT_GT(placeholder->DataByteSize(), 0);
     const auto next = WriteVortexGroup(

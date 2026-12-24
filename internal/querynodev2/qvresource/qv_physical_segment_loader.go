@@ -2,101 +2,308 @@ package qvresource
 
 import (
 	"context"
+	"sync"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
-	"github.com/milvus-io/milvus/internal/querynodev2/segmentload"
-	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-type physicalSegmentLoader struct {
-	loader         *segmentload.Loader
+func (l *queryViewPhysicalSegmentLoader) LoadBase(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) (qnview.TransformSegment, segments.ReadState, error) {
+	if info == nil {
+		return nil, nil, merr.WrapErrServiceInternalMsg("query view segment load info is nil")
+	}
+	if collection == nil {
+		return nil, nil, merr.WrapErrServiceInternalMsg("query view collection runtime is nil")
+	}
+	info, err := segments.PrepareSegmentLoadInfo(info, collection.Schema())
+	if err != nil {
+		return nil, nil, err
+	}
+
+	timing := segments.PhysicalLoadTimingFromContext(ctx)
+	startedAt := time.Now()
+	loaded, err := l.loader.NewSegment(ctx, collection, info)
+	physicalnewsegmentStage.Observe(time.Since(startedAt), stage.Outcome(err))
+	if timing != nil {
+		timing.NewSegment = time.Since(startedAt)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	var admission segments.LoadResourceReservation
+	defer func() {
+		if admission != nil {
+			admission.Release()
+		}
+	}()
+	var read segments.ReadState
+	releaseOnFailure := true
+	defer func() {
+		if releaseOnFailure {
+			if read != nil {
+				read.ReleaseReadState()
+			}
+			_ = loaded.Release(context.Background())
+		}
+	}()
+	// Candidate preparation depends only on load info. Run it alongside column
+	// data loading so eager stats reads can overlap with segcore loading.
+	loadPK := func(gctx context.Context, lazy bool) error {
+		startedAt := time.Now()
+		err := l.loader.LoadPKCandidate(gctx, loaded, info, lazy)
+		physicalpkStage.Observe(time.Since(startedAt), stage.Outcome(err))
+		if timing != nil {
+			timing.PKCandidate = time.Since(startedAt)
+		}
+		return err
+	}
+	if info.GetLevel() == datapb.SegmentLevel_L0 {
+		// L0 has no sealed data load. Its private read plan owns admission.
+		read, err = l.loader.PrepareReadState(ctx, loaded, nil, info, collection.Collection(), func(lazy bool) error { return loadPK(ctx, lazy) })
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		g, gctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			startedAt := time.Now()
+			var err error
+			startPK := func(lazy bool) {
+				g.Go(func() error { return loadPK(gctx, lazy) })
+			}
+			admission, err = l.loader.LoadSegment(gctx, loaded, info, startPK)
+			physicalloadsegmentStage.Observe(time.Since(startedAt), stage.Outcome(err))
+			if timing != nil {
+				timing.LoadSegment = time.Since(startedAt)
+			}
+			if err != nil {
+				return err
+			}
+			startedAt = time.Now()
+			err = l.loader.LoadDeltaLogs(gctx, loaded, info)
+			physicaldeltaStage.Observe(time.Since(startedAt), stage.Outcome(err))
+			if timing != nil {
+				timing.DeltaLogs = time.Since(startedAt)
+			}
+			return err
+		})
+		if err := g.Wait(); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := l.loader.FinalizeLoad(loaded); err != nil {
+		return nil, nil, err
+	}
+	if info.GetLevel() != datapb.SegmentLevel_L0 {
+		read, err = l.loader.PinInitialReadState(ctx, loaded, info, collection.Collection())
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	releaseOnFailure = false
+	return newQueryViewTransformSegment(loaded, qvSegmentVChannel(info), qvSegmentTransformStartAfter(info)), read, nil
+}
+
+func qvSegmentVChannel(info *querypb.SegmentLoadInfo) string {
+	if info != nil && info.GetInsertChannel() != "" {
+		return info.GetInsertChannel()
+	}
+	return ""
+}
+
+func qvSegmentTransformStartAfter(info *querypb.SegmentLoadInfo) uint64 {
+	return info.GetTransformStartAfterTimetick()
+}
+
+type realQVSegmentLoader struct {
+	loader         segments.Loader
 	segmentManager segments.SegmentManager
 }
 
-// NewPhysicalSegmentLoader prepares sealed segment loads using the node's segment manager and loader.
-func NewPhysicalSegmentLoader(manager segments.SegmentManager, loader *segmentload.Loader) qnview.PhysicalSegmentLoader {
-	return physicalSegmentLoader{loader: loader, segmentManager: manager}
-}
-
-func (l physicalSegmentLoader) PrepareLoad(ctx context.Context, req qnview.LoadRequest, result *qnview.LoadResult) (scheduler.Prepared, error) {
-	if req.LoadInfo == nil || req.Collection == nil {
-		return nil, merr.WrapErrServiceInternalMsg("query view preparation requires load info and a collection")
-	}
-	collection := req.Collection.Collection()
+func (l realQVSegmentLoader) NewSegment(ctx context.Context, collection qnview.CollectionRuntime, info *querypb.SegmentLoadInfo) (qvLoadedSegment, error) {
 	if collection == nil {
-		return nil, merr.WrapErrServiceInternalMsg("query view preparation requires a local collection")
+		return nil, merr.WrapErrServiceInternalMsg("query view collection runtime is nil")
 	}
-	if result == nil {
-		return nil, merr.WrapErrServiceInternalMsg("query view preparation requires a load result")
+	localCollection := collection.Collection()
+	if localCollection == nil {
+		return nil, merr.WrapErrCollectionNotFound(collection.CollectionID())
 	}
-	var existing *segments.LocalSegment
-	if req.Base != nil {
-		var err error
-		existing, err = localBase(req.Base)
-		if err != nil {
-			return nil, err
-		}
-	}
-	// TODO: Avoid cloning the resolved load info twice once manifest index metadata is privately owned.
-	info, err := segments.PrepareSegmentLoadInfo(req.LoadInfo, req.Collection.Schema())
+	segment, err := segments.NewSegment(ctx, localCollection, l.segmentManager, segments.SegmentTypeSealed, 0, info)
 	if err != nil {
 		return nil, err
 	}
-	p := &physicalLoadPlan{
-		result: result, info: info,
-		manifest: packed.LoadManifestFromContext(ctx, info.GetManifestPath()),
-	}
-	if existing != nil {
-		p.plan, err = l.loader.PrepareRead(ctx, existing, req.Reuse, info, collection)
-	} else {
-		err = l.prepareBase(ctx, collection, p)
-	}
+	return &qvLocalSegment{
+		segment: segment, collection: localCollection,
+		collectionID: collection.CollectionID(),
+	}, nil
+}
+
+func (l realQVSegmentLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, startPK func(lazy bool)) (segments.LoadResourceReservation, error) {
+	local, err := asQVLocalSegment(segment)
 	if err != nil {
 		return nil, err
 	}
-	return p, nil
+	admission, err := l.loader.LoadSegment(ctx, local.segment, info, startPK)
+	if err != nil {
+		return admission, err
+	}
+	return admission, local.segment.(*segments.LocalSegment).ValidateQueryViewFields(local.collection)
 }
 
-func (l physicalSegmentLoader) prepareBase(ctx context.Context, collection *segments.Collection, p *physicalLoadPlan) error {
-	p.cleanupCtx = context.WithoutCancel(ctx)
-	prepared := false
-	defer func() {
-		if !prepared {
-			p.Close()
-		}
-	}()
-
-	started := time.Now()
-	var err error
-	p.newSegment, err = segments.NewSegment(ctx, collection, l.segmentManager, segments.SegmentTypeSealed, 0, p.info)
-	physicalNewSegmentStage.Observe(time.Since(started), stage.Outcome(err))
+func (l realQVSegmentLoader) LoadDeltaLogs(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {
+	local, err := asQVLocalSegment(segment)
 	if err != nil {
 		return err
 	}
-	p.plan, err = l.loader.PrepareBase(ctx, p.newSegment, p.info)
-	prepared = err == nil
-	return err
+	// The shared loader handles milvus-table source deletes and skips only
+	// external formats that do not carry historical deltalogs.
+	return l.loader.LoadDeltaLogsWithoutResource(ctx, local.segment, info)
 }
 
-func localBase(segment qnview.TransformSegment) (*segments.LocalSegment, error) {
-	transform, ok := qnview.UnwrapTransformSegment(segment).(*queryViewTransformSegment)
-	if !ok || transform == nil || transform.segment == nil {
-		return nil, merr.WrapErrServiceInternalMsg("query view requires a local base segment")
-	}
-	return transform.segment, nil
-}
-
-func (physicalSegmentLoader) AdoptReadState(segment qnview.TransformSegment, read segments.ReadState) error {
-	base, err := localBase(segment)
+func (l realQVSegmentLoader) LoadPKCandidate(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, lazy bool) error {
+	local, err := asQVLocalSegment(segment)
 	if err != nil {
 		return err
 	}
-	return base.AdoptReadState(read)
+	if local.segment.PkCandidateExist() {
+		return nil
+	}
+	collection := local.Collection()
+	if collection == nil {
+		return merr.WrapErrCollectionNotFound(local.collectionID)
+	}
+	schema := collection.Schema()
+	isMilvusTableRealPK := typeutil.NewStorageColumnResolver(schema).IsMilvusTable() && segments.HasExternalPrimaryKey(schema)
+	if typeutil.IsExternalCollection(schema) && !isMilvusTableRealPK {
+		local.segment.SetPKCandidate(pkoracle.NewExternalSegmentCandidate(
+			info.GetSegmentID(),
+			info.GetPartitionID(),
+			local.segment.Type(),
+		))
+		return nil
+	}
+	if !paramtable.Get().CommonCfg.BloomFilterEnabled.GetAsBool() && !isMilvusTableRealPK {
+		return nil
+	}
+	bfs, err := l.loader.LoadBloomFilterSetWithSchema(ctx, collection.Schema(), lazy, info)
+	if err != nil {
+		return err
+	}
+	if len(bfs) != 1 {
+		return merr.WrapErrServiceInternalMsg("query view physical loader expected one bloom filter set, got %d", len(bfs))
+	}
+	local.segment.SetPKCandidate(bfs[0])
+	return nil
 }
 
-var physicalNewSegmentStage = stage.New("queryNode", "physical_load", "new_segment")
+func (l realQVSegmentLoader) FinalizeLoad(segment qvLoadedSegment) error {
+	local, err := asQVLocalSegment(segment)
+	if err != nil {
+		return err
+	}
+	segments.FinalizeLoad(local.segment)
+	if err := local.segment.(*segments.LocalSegment).DetachPreparingCollection(); err != nil {
+		return err
+	}
+	local.collection = nil
+	return nil
+}
+
+type qvLocalSegment struct {
+	collection   *segments.Collection
+	releaseOnce  sync.Once
+	segment      segments.Segment
+	collectionID int64
+}
+
+func (s *qvLocalSegment) ID() int64 {
+	return s.segment.ID()
+}
+
+func (s *qvLocalSegment) Partition() int64 {
+	return s.segment.Partition()
+}
+
+func (s *qvLocalSegment) QuerySegment() segments.Segment {
+	return s.segment
+}
+
+func (s *qvLocalSegment) Collection() *segments.Collection {
+	return s.collection
+}
+
+func (s *qvLocalSegment) Delete(ctx context.Context, primaryKeys storage.PrimaryKeys, timestamps []typeutil.Timestamp) error {
+	return s.segment.Delete(ctx, primaryKeys, timestamps)
+}
+
+func (s *qvLocalSegment) Release(ctx context.Context) error {
+	s.releaseOnce.Do(func() {
+		s.segment.Release(ctx)
+	})
+	return nil
+}
+
+func (s *qvLocalSegment) PkCandidateExist() bool {
+	return s.segment.PkCandidateExist()
+}
+
+func (s *qvLocalSegment) BatchPkExist(lc *storage.BatchLocationsCache) []bool {
+	return s.segment.BatchPkExist(lc)
+}
+
+func asQVLocalSegment(segment qvLoadedSegment) (*qvLocalSegment, error) {
+	local, ok := segment.(*qvLocalSegment)
+	if !ok {
+		return nil, merr.WrapErrServiceInternalMsg("expected *qvLocalSegment, got %T", segment)
+	}
+	return local, nil
+}
+
+// PrepareReadState stages a view's exact read schema and scope on shared columns.
+func (l *queryViewPhysicalSegmentLoader) PrepareReadState(ctx context.Context, segment qnview.TransformSegment, reuse segments.ReadState, collection qnview.CollectionRuntime, snapshot qnview.SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+	transform := qnview.UnwrapTransformSegment(segment).(*queryViewTransformSegment)
+	info, err := segments.PrepareSegmentLoadInfo(snapshot.LoadInfo, collection.Schema())
+	if err != nil {
+		return nil, err
+	}
+	return l.loader.PrepareReadState(ctx, transform.segment, reuse, info, collection.Collection(), nil)
+}
+
+func (l *queryViewPhysicalSegmentLoader) AdoptReadState(segment qnview.TransformSegment, read segments.ReadState) error {
+	transform := qnview.UnwrapTransformSegment(segment).(*queryViewTransformSegment)
+	return transform.QuerySegment().(*segments.LocalSegment).AdoptReadState(read)
+}
+
+var (
+	physicalnewsegmentStage  = stage.New("queryNode", "physical_load", "new_segment")
+	physicalloadsegmentStage = stage.New("queryNode", "physical_load", "load_segment")
+	physicaldeltaStage       = stage.New("queryNode", "physical_load", "delta")
+	physicalpkStage          = stage.New("queryNode", "physical_load", "pk")
+)
+
+func (l realQVSegmentLoader) PrepareReadState(ctx context.Context, segment qvLoadedSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection, loadPK func(lazy bool) error) (segments.ReadState, error) {
+	local, err := asQVLocalSegment(segment)
+	if err != nil {
+		return nil, err
+	}
+	return l.loader.PrepareReadState(ctx, local.segment.(*segments.LocalSegment), reuse, info, collection, loadPK)
+}
+
+func (l realQVSegmentLoader) PinInitialReadState(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error) {
+	local, err := asQVLocalSegment(segment)
+	if err != nil {
+		return nil, err
+	}
+	return local.segment.(*segments.LocalSegment).PinInitialReadState(ctx, info, collection)
+}

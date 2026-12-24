@@ -123,7 +123,7 @@ class LegacyIndexLoadTest : public ::testing::Test {
     void
     SetUp() override {
         storage::LocalFileIOPool::GetInstance().Configure(1);
-        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
+        auto& admission = storage::LoadAdmissionController::GetInstance();
         old_slots_ = admission.CapacitySlots();
         admission.SetCapacitySlots(4);
         old_slice_ = FILE_SLICE_SIZE.exchange(256);
@@ -154,9 +154,9 @@ class LegacyIndexLoadTest : public ::testing::Test {
     }
     void
     TearDown() override {
-        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
+        auto& admission = storage::LoadAdmissionController::GetInstance();
         const bool released =
-            admission.TryAcquire({1, 4}, LoadSchedulingPriority::High);
+            admission.TryAcquire({1, 4}, storage::LoadSchedulingPriority::High);
         EXPECT_TRUE(released);
         if (released)
             admission.Release({1, 4});
@@ -697,7 +697,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionBoundsEachBatch) {
     PersistSorted();
     const auto file = DataFile();
     ASSERT_NE(file, nullptr);
-    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
+    auto& admission = storage::LoadAdmissionController::GetInstance();
     auto restore = folly::makeGuard([&] { admission.SetCapacitySlots(4); });
     struct Scenario {
         size_t slots;
@@ -771,7 +771,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionBoundsEachBatch) {
 }
 
 TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionOverlapsAndDrainsOnFailure) {
-    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
+    auto& admission = storage::LoadAdmissionController::GetInstance();
     auto restore = folly::makeGuard([&] { admission.SetCapacitySlots(4); });
     for (const auto [slots, mode] :
          {std::pair{0, 0}, {0, 1}, {0, 2}, {4, 0}, {4, 1}, {4, 2}}) {
@@ -848,12 +848,11 @@ TEST_F(LegacyIndexLoadTest, SyncEnvelopeBypassesPayloadAdmission) {
     storage::V1RemoteSource source(context_, {stats.Files()[0].file_name}, {});
     folly::CancellationSource cancel;
     source.SetLoadContext(proto::common::LoadPriority::LOW, cancel.getToken());
-    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
-    auto lease =
-        Run([&]() -> folly::coro::Task<cachinglayer::LoadAdmissionLease> {
-            co_return co_await budget.AcquireAsync(
-                {1, 4}, LoadSchedulingPriority::High);
-        }());
+    auto& budget = storage::LoadAdmissionController::GetInstance();
+    auto lease = Run([&]() -> folly::coro::Task<storage::LoadAdmissionLease> {
+        co_return co_await budget.AcquireAsync(
+            {1, 4}, storage::LoadSchedulingPriority::High);
+    }());
     manager->whole_reads = 0;
     auto load = std::async(std::launch::async,
                            [&] { return source.ReadEntry("payload"); });
@@ -879,12 +878,11 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeOpenWaitsForSharedSlots) {
     PersistSorted();
     auto source = Run(storage::V1RemoteSource::OpenAsync(context_, paths_, {}));
     fs_->opens = 0;
-    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
-    auto lease =
-        Run([&]() -> folly::coro::Task<cachinglayer::LoadAdmissionLease> {
-            co_return co_await budget.AcquireAsync(
-                {1, 4}, LoadSchedulingPriority::High);
-        }());
+    auto& budget = storage::LoadAdmissionController::GetInstance();
+    auto lease = Run([&]() -> folly::coro::Task<storage::LoadAdmissionLease> {
+        co_return co_await budget.AcquireAsync(
+            {1, 4}, storage::LoadSchedulingPriority::High);
+    }());
     folly::CancellationSource cancel;
     source->SetLoadContext(proto::common::LoadPriority::HIGH,
                            cancel.getToken());

@@ -18,18 +18,9 @@ package loadresource
 
 /*
 #cgo pkg-config: milvus_core
-#include "segcore/load_index_c.h"
 #include "segcore/segment_resource_c.h"
 */
 import "C"
-
-import (
-	"context"
-	"math"
-
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-)
 
 // LoadResource counts memory and disk in bytes.
 type LoadResource struct {
@@ -59,29 +50,4 @@ func GetSharedLoadOverheadLimit() (LoadResource, error) {
 		return LoadResource{}, err
 	}
 	return LoadResource{MemorySize: uint64(limit.memory_bytes), DiskSize: uint64(limit.disk_bytes)}, nil
-}
-
-func (r LoadResource) cUsage() C.CResourceUsage {
-	return C.CResourceUsage{memory_bytes: C.int64_t(r.MemorySize), disk_bytes: C.int64_t(r.DiskSize)}
-}
-
-// TryReserve attempts eviction without queueing for cache quota. A capacity
-// refusal returns false with no error. Only successful reservations need Release.
-func TryReserve(ctx context.Context, resource LoadResource) (bool, error) {
-	if resource.MemorySize > math.MaxInt64 || resource.DiskSize > math.MaxInt64 {
-		return false, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "load estimate exceeds signed cache resource range")
-	}
-	var reserved C.bool
-	status := C.TryReserveLoadingResource(resource.cUsage(), &reserved)
-	if err := consumeCStatus(&status); err != nil {
-		mlog.Warn(ctx, "CStatus returns err", mlog.Err(err), mlog.String("extra", "reserve loading resource"))
-		return false, err
-	}
-	return bool(reserved), nil
-}
-
-// Release returns the exact amount previously accepted by TryReserve.
-func Release(resource LoadResource) {
-	// TODO: Return the native release status for cleanup metrics. A partial release cannot be retried safely.
-	C.ReleaseLoadingResource(resource.cUsage())
 }

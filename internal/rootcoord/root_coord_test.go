@@ -49,7 +49,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	mocktso "github.com/milvus-io/milvus/internal/tso/mocks"
@@ -528,11 +527,7 @@ func TestRetirementBroadcastAdmissionFailure(t *testing.T) {
 	ctx := t.Context()
 	core := &Core{meta: &MetaTable{}}
 	defer mockey.Mock((*MetaTable).GetCollectionByName).Return(&model.Collection{Name: "coll"}, nil).Build().UnPatch()
-	var lockedKeys []message.ResourceKey
-	admit := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, rks ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-		lockedKeys = append([]message.ResourceKey(nil), rks...)
-		return nil, merr.ErrServiceNotReady
-	}).Build()
+	admit := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(nil, merr.ErrServiceNotReady).Build()
 	defer admit.UnPatch()
 
 	drop := &milvuspb.DropPartitionRequest{CollectionName: "coll", PartitionName: Params.CommonCfg.DefaultPartitionName.GetValue()}
@@ -540,8 +535,7 @@ func TestRetirementBroadcastAdmissionFailure(t *testing.T) {
 	require.Zero(t, admit.Times())
 	drop.PartitionName = "p"
 	require.ErrorIs(t, core.broadcastDropPartition(ctx, drop), merr.ErrServiceNotReady)
-	require.ErrorIs(t, core.broadcastTruncateCollection(ctx, &milvuspb.TruncateCollectionRequest{CollectionName: "alias_for_coll"}), merr.ErrServiceNotReady)
-	require.Contains(t, lockedKeys, message.NewExclusiveCollectionNameResourceKey("", "coll"))
+	require.ErrorIs(t, core.broadcastTruncateCollection(ctx, &milvuspb.TruncateCollectionRequest{CollectionName: "coll"}), merr.ErrServiceNotReady)
 }
 
 func TestRootCoord_TruncateCollection(t *testing.T) {

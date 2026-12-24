@@ -276,10 +276,12 @@ func newFixtureOpts(
 				collID, partID, segID, insertData, schema, chunkManager)
 			require.NoError(t, err)
 
-			g, err := seg.StartLoadData()
+			local, ok := seg.(*segments.LocalSegment)
+			require.True(t, ok, "sealed fixture needs a LocalSegment to load into")
+			g, err := local.StartLoadData()
 			require.NoError(t, err)
 			for _, binlog := range binlogs {
-				require.NoError(t, seg.LoadFieldData(
+				require.NoError(t, local.LoadFieldData(
 					ctx, binlog.FieldID, int64(rowsPerSegment), binlog))
 			}
 			g.Done(nil)

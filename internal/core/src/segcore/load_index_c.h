@@ -44,10 +44,9 @@ EstimateLoadIndexResourceFromSerializedInfo(
     const uint64_t len,
     LoadResourceRequest* load_resource_request);
 
-// May evict cached data but never queues for quota. A refusal returns success
-// with reserved set to false. Exceptions return a failed status.
-CStatus
-TryReserveLoadingResource(CResourceUsage size, bool* reserved);
+bool
+TryReserveLoadingResourceWithTimeout(CResourceUsage size,
+                                     int64_t millisecond_timeout);
 
 void
 ReleaseLoadingResource(CResourceUsage size);

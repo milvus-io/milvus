@@ -32,25 +32,6 @@ func (b *segmentBinding) backoffLocked() {
 	b.retryAfter = time.Now().Add(nextResourceRetryDelay(b.retryBackoff))
 }
 
-// Keep consumers of the same failed operation together so their next metadata fetch is shared.
-func backoffBindingsLocked(consumers []*segmentBinding) {
-	var retryAt time.Time
-	for _, b := range consumers {
-		if b.view.released || b.view.failed {
-			continue
-		}
-		b.backoffLocked()
-		if b.retryAfter.After(retryAt) {
-			retryAt = b.retryAfter
-		}
-	}
-	for _, b := range consumers {
-		if !b.view.released && !b.view.failed {
-			b.retryAfter = retryAt
-		}
-	}
-}
-
 func (b *segmentBinding) resetRetryLocked() {
 	b.retryBackoff = nil
 	b.retryAfter = time.Time{}

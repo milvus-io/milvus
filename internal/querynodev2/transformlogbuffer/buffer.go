@@ -921,13 +921,6 @@ func (r *registration) loadErr() error {
 	return nil
 }
 
-func (r *registration) AppliedTimeTick() uint64 {
-	if r.loadErr() != nil {
-		return 0
-	}
-	return r.drainedTo.Load()
-}
-
 func (r *registration) WaitTransformVisible(ctx context.Context, tick uint64) error {
 	if err := r.loadErr(); err != nil {
 		return err

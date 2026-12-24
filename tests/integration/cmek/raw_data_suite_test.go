@@ -50,7 +50,6 @@ type rawDataSuite struct {
 
 func (s *rawDataSuite) setupRawData(storageVersion int64) {
 	s.WithOptions(integration.WithoutResetDeploymentWhenTestTearDown())
-	s.WithMilvusConfig("common.storage.enableGrowingSourceFlush", "false")
 	s.WithMilvusConfig("common.storage.useLoonFFI", strconv.FormatBool(storageVersion == 3))
 	s.WithMilvusConfig("dataNode.storage.format", "parquet")
 	s.WithMilvusConfig("dataCoord.enableCompaction", strconv.FormatBool(s.enableCompaction))

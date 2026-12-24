@@ -743,8 +743,7 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
         const segcore::SegmentInternalInterface* segment,
         int64_t active_count,
         int64_t batch_size,
-        int32_t consistency_level,
-        const segcore::SegmentReadSnapshot* snapshot = nullptr)
+        int32_t consistency_level)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -754,11 +753,7 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
                       DataType::NONE,
                       active_count,
                       batch_size,
-                      consistency_level,
-                      false,
-                      false,
-                      {},
-                      snapshot),
+                      consistency_level),
           expr_(expr) {
         // DetermineExecPath();
     }
@@ -780,8 +775,7 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
             return;
         }
 
-        if (segment_->PreferRawColumnForValueLookup(
-                field_id_, data_type, snapshot_)) {
+        if (segment_->PreferRawColumnForValueLookup(field_id_, data_type)) {
             exec_path_ = ExprExecPath::RawData;
             return;
         }
@@ -867,7 +861,8 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
         return (segment_->type() == SegmentType::Sealed &&
                 UsesColumnArrayLengths() &&
                 expr_->column_.element_type_ != DataType::ARRAY &&
-                !is_native_list_array_) ||
+                !(*segment_->get_schema_snapshot())[field_id_]
+                     .is_native_list_array()) ||
                SegmentExpr::CanExecuteAllAtOnce();
     }
 

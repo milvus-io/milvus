@@ -110,7 +110,6 @@ var StreamingNodeStateService_ServiceDesc = grpc.ServiceDesc{
 const (
 	StreamingCoordBroadcastService_Broadcast_FullMethodName = "/milvus.proto.streaming.StreamingCoordBroadcastService/Broadcast"
 	StreamingCoordBroadcastService_Ack_FullMethodName       = "/milvus.proto.streaming.StreamingCoordBroadcastService/Ack"
-	StreamingCoordBroadcastService_Observe_FullMethodName   = "/milvus.proto.streaming.StreamingCoordBroadcastService/Observe"
 )
 
 // StreamingCoordBroadcastServiceClient is the client API for StreamingCoordBroadcastService service.
@@ -122,8 +121,6 @@ type StreamingCoordBroadcastServiceClient interface {
 	Broadcast(ctx context.Context, in *BroadcastRequest, opts ...grpc.CallOption) (*BroadcastResponse, error)
 	// Ack acknowledge broadcast message is consumed.
 	Ack(ctx context.Context, in *BroadcastAckRequest, opts ...grpc.CallOption) (*BroadcastAckResponse, error)
-	// Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
-	Observe(ctx context.Context, in *BroadcastObserveRequest, opts ...grpc.CallOption) (*BroadcastObserveResponse, error)
 }
 
 type streamingCoordBroadcastServiceClient struct {
@@ -152,15 +149,6 @@ func (c *streamingCoordBroadcastServiceClient) Ack(ctx context.Context, in *Broa
 	return out, nil
 }
 
-func (c *streamingCoordBroadcastServiceClient) Observe(ctx context.Context, in *BroadcastObserveRequest, opts ...grpc.CallOption) (*BroadcastObserveResponse, error) {
-	out := new(BroadcastObserveResponse)
-	err := c.cc.Invoke(ctx, StreamingCoordBroadcastService_Observe_FullMethodName, in, out, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 // StreamingCoordBroadcastServiceServer is the server API for StreamingCoordBroadcastService service.
 // All implementations should embed UnimplementedStreamingCoordBroadcastServiceServer
 // for forward compatibility
@@ -170,8 +158,6 @@ type StreamingCoordBroadcastServiceServer interface {
 	Broadcast(context.Context, *BroadcastRequest) (*BroadcastResponse, error)
 	// Ack acknowledge broadcast message is consumed.
 	Ack(context.Context, *BroadcastAckRequest) (*BroadcastAckResponse, error)
-	// Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
-	Observe(context.Context, *BroadcastObserveRequest) (*BroadcastObserveResponse, error)
 }
 
 // UnimplementedStreamingCoordBroadcastServiceServer should be embedded to have forward compatible implementations.
@@ -183,9 +169,6 @@ func (UnimplementedStreamingCoordBroadcastServiceServer) Broadcast(context.Conte
 }
 func (UnimplementedStreamingCoordBroadcastServiceServer) Ack(context.Context, *BroadcastAckRequest) (*BroadcastAckResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Ack not implemented")
-}
-func (UnimplementedStreamingCoordBroadcastServiceServer) Observe(context.Context, *BroadcastObserveRequest) (*BroadcastObserveResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method Observe not implemented")
 }
 
 // UnsafeStreamingCoordBroadcastServiceServer may be embedded to opt out of forward compatibility for this service.
@@ -235,24 +218,6 @@ func _StreamingCoordBroadcastService_Ack_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
-func _StreamingCoordBroadcastService_Observe_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(BroadcastObserveRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(StreamingCoordBroadcastServiceServer).Observe(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: StreamingCoordBroadcastService_Observe_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(StreamingCoordBroadcastServiceServer).Observe(ctx, req.(*BroadcastObserveRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 // StreamingCoordBroadcastService_ServiceDesc is the grpc.ServiceDesc for StreamingCoordBroadcastService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -267,10 +232,6 @@ var StreamingCoordBroadcastService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Ack",
 			Handler:    _StreamingCoordBroadcastService_Ack_Handler,
-		},
-		{
-			MethodName: "Observe",
-			Handler:    _StreamingCoordBroadcastService_Observe_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

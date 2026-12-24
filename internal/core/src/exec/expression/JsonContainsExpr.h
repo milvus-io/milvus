@@ -453,8 +453,7 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
         int64_t active_count,
         int64_t batch_size,
         int32_t consistency_level,
-        const query::PlanOptions& plan_options = {},
-        const segcore::SegmentReadSnapshot* snapshot = nullptr)
+        const query::PlanOptions& plan_options = {})
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -469,8 +468,7 @@ class PhyJsonContainsFilterExpr : public SegmentExpr {
                       consistency_level,
                       false,
                       true,
-                      plan_options,
-                      snapshot),
+                      plan_options),
           expr_(expr) {
         // DetermineExecPath();
     }

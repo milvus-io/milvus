@@ -34,9 +34,24 @@ import (
 )
 
 func TestImmutableConfigStartupLogsProtectEtcdPrefix(t *testing.T) {
+	endpoints := os.Getenv("ETCD_ENDPOINTS")
+	if endpoints == "" {
+		endpoints = "localhost:2379"
+	}
 	const canary = "immutable-etcd-root-secret-canary"
-	info := &EtcdInfo{KeyPrefix: canary}
-	client := newEmbeddedEtcdClient(t)
+	info := &EtcdInfo{
+		Endpoints: strings.Split(endpoints, ","),
+		KeyPrefix: canary + "/" + filepath.Base(filepath.Dir(t.TempDir())),
+	}
+	client, err := newEtcdClient(info)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err := client.Delete(ctx, info.KeyPrefix+"/", clientv3.WithPrefix())
+		assert.NoError(t, err)
+		assert.NoError(t, client.Close())
+	})
 	source, err := NewEtcdSource(client, info)
 	require.NoError(t, err)
 	mgr := NewManager()

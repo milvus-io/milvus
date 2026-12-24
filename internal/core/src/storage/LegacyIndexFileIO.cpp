@@ -15,7 +15,6 @@
 // limitations under the License.
 
 #include "folly/coro/BlockingWait.h"
-#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/LoadScheduling.h"
 #include "storage/LegacyIndexFileIO.h"
 
@@ -133,18 +132,17 @@ MetadataScratchBytes(size_t bytes) {
     return SaturatingAdd(SaturatingMultiply(bytes, size_t{32}), size_t{4096});
 }
 
-folly::coro::Task<cachinglayer::LoadAdmissionLease>
+folly::coro::Task<LoadAdmissionLease>
 Admit(size_t bytes,
       proto::common::LoadPriority priority,
       folly::CancellationToken token) {
     try {
-        co_return co_await cachinglayer::LoadAdmissionController::GetInstance()
-            .AcquireAsync(
-                {bytes, 1},
-                ResolveLoadSchedulingPriority(
-                    co_await folly::coro::co_current_executor, priority),
-                token,
-                GetLoadSequence(co_await folly::coro::co_current_executor));
+        co_return co_await LoadAdmissionController::GetInstance().AcquireAsync(
+            {bytes, 1},
+            ResolveLoadSchedulingPriority(
+                co_await folly::coro::co_current_executor, priority),
+            token,
+            GetLoadSequence(co_await folly::coro::co_current_executor));
     } catch (const folly::OperationCancelled&) {
         ThrowInfo(FollyCancel, "Legacy index admission cancelled");
     }
@@ -408,7 +406,7 @@ InspectLegacyIndexFileImpl(milvus::InputStream& input,
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     token = folly::cancellation_token_merge(token, caller_token);
-    cachinglayer::LoadAdmissionLease inspection_lease;
+    LoadAdmissionLease inspection_lease;
     if (use_async) {
         inspection_lease =
             co_await AcquireMetadataLoadSlotAsync(priority, token);
@@ -688,9 +686,8 @@ StreamLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
         size_t bytes;
         size_t base_offset;
     };
-    auto run_unit =
-        [&](Unit unit,
-            cachinglayer::LoadAdmissionLease lease) -> folly::coro::Task<void> {
+    auto run_unit = [&](Unit unit,
+                        LoadAdmissionLease lease) -> folly::coro::Task<void> {
         try {
             co_await ReadLegacyUnit(*unit.input,
                                     unit.info,

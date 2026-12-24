@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"slices"
 	"strconv"
 
 	"google.golang.org/protobuf/proto"
@@ -282,7 +281,7 @@ func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, sch
 		}
 		fileResourceIds, err = t.rebuildSchemaAnalyzers(ctx, previous, schema)
 	} else {
-		fileResourceIds, err = t.validateSchemaAnalyzerFileResources(ctx, schema, t.fromSnapshot)
+		fileResourceIds, err = t.validateSchemaAnalyzerFileResources(ctx, schema)
 	}
 	if err != nil {
 		return err
@@ -301,8 +300,11 @@ func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, sch
 	return nil
 }
 
-func (c *Core) validateSchemaAnalyzerFileResources(ctx context.Context, schema *schemapb.CollectionSchema, fromSnapshot bool) ([]int64, error) {
-	analyzerInfos, err := collectAnalyzerInfos(schema, fromSnapshot)
+func (c *Core) validateSchemaAnalyzerFileResources(ctx context.Context, schema *schemapb.CollectionSchema) ([]int64, error) {
+	if err := resolveSchemaAnalyzerPaths(schema, nil); err != nil {
+		return nil, err
+	}
+	analyzerInfos, err := collectAnalyzerInfos(schema)
 	if err != nil {
 		return nil, err
 	}
@@ -954,38 +956,9 @@ func validateMultiAnalyzerParams(params string, coll *schemapb.CollectionSchema,
 	return nil
 }
 
-func validateMultiAnalyzerAdmission(collSchema *schemapb.CollectionSchema, field *schemapb.FieldSchema, fromSnapshot bool) error {
-	if _, present := common.GetStringValue(field.GetTypeParams(), common.MultiAnalyzerParamKey); !present {
-		return nil
-	}
-	if !slices.Contains(collSchema.GetFields(), field) {
-		if fromSnapshot && field.GetDataType() == schemapb.DataType_Array && field.GetElementType() == schemapb.DataType_VarChar &&
-			!typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() {
-			// Legacy snapshots can retain ignored analyzer parameters on unmarked children.
-			if _, marked := common.GetStringValue(field.GetTypeParams(), common.ArrayTextMatchKey); !marked {
-				return nil
-			}
-		}
-		return merr.WrapErrParameterInvalidMsg("%s is only supported on top-level VARCHAR/TEXT fields, got %s", common.MultiAnalyzerParamKey, field.GetName())
-	}
-	if field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
-		return merr.WrapErrParameterInvalidMsg("%s is only supported on VARCHAR/TEXT fields, got %s", common.MultiAnalyzerParamKey, field.GetName())
-	}
-	if typeutil.IsTextMatchEnabled(field) {
-		return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", field.GetName())
-	}
-	return nil
-}
-
-func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema, fromSnapshot bool) ([]*querypb.AnalyzerInfo, error) {
+func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema) ([]*querypb.AnalyzerInfo, error) {
 	analyzerInfos := make([]*querypb.AnalyzerInfo, 0)
 	for _, field := range typeutil.GetAllFieldSchemas(collSchema) {
-		if err := validateMultiAnalyzerAdmission(collSchema, field, fromSnapshot); err != nil {
-			return nil, err
-		}
-		if err := resolveFieldAnalyzerPaths(collSchema, field, nil, nil); err != nil {
-			return nil, err
-		}
 		if err := validateAnalyzer(collSchema, field, &analyzerInfos); err != nil {
 			return nil, err
 		}

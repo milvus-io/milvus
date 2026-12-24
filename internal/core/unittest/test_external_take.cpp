@@ -1843,10 +1843,9 @@ TEST(ExternalTakeTest, OrderedSearchOutputOtherSegmentReadsDuringTake) {
                            FieldId field_id,
                            const int64_t* offsets,
                            int64_t count) const override {
-                const auto thread_name =
-                    folly::getCurrentThreadName().value_or("");
-                EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
-                EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
+                EXPECT_TRUE(
+                    folly::getCurrentThreadName().value_or("").starts_with(
+                        "MILVUS_SEARCH_"));
                 on_read();
                 return SegmentGrowingImpl::bulk_subscript(
                     ctx, field_id, offsets, count);
@@ -1873,9 +1872,8 @@ TEST(ExternalTakeTest, OrderedSearchOutputOtherSegmentReadsDuringTake) {
         auto* sealed = CreateExternalSegment(holder, info.schema);
         auto reader = std::make_unique<MockTakeReader>(BuildTestArrowTable());
         reader->before_take = [&] {
-            const auto thread_name = folly::getCurrentThreadName().value_or("");
-            EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
-            EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
+            EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
+                "MILVUS_SEARCH_"));
             // One segment's take must not hold up another segment's field reads.
             EXPECT_EQ(field_ready.wait_for(std::chrono::seconds(5)),
                       std::future_status::ready);

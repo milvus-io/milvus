@@ -256,21 +256,25 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
             processed_cursor += size;
             return;
         }
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
+        const bool has_bitmap_input = !bitmap_input.empty();
+        for (int i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = offsets ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
 
             auto number = ExtractJsonNumberWithUint64DoubleFallback(
                 data[offset], pointer);
             if (!number.has_value()) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             auto lower_comparison =
                 CompareExtractedJsonNumberToBound(*number, lower_bound);
@@ -279,14 +283,14 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
             if (!lower_comparison.has_value() ||
                 !upper_comparison.has_value()) {
                 res[i] = false;
-                return;
+                continue;
             }
             const auto lower_matches = lower_inclusive ? *lower_comparison >= 0
                                                        : *lower_comparison > 0;
             const auto upper_matches = upper_inclusive ? *upper_comparison <= 0
                                                        : *upper_comparison < 0;
             res[i] = lower_matches && upper_matches;
-        });
+        }
         processed_cursor += size;
     };
 
@@ -1153,8 +1157,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
                                   expr_->lower_inclusive_,
                                   upper_pk,
                                   expr_->upper_inclusive_,
-                                  cache_view,
-                                  snapshot_);
+                                  cache_view);
     }
 
     auto res = MoveOrSliceBitmap(

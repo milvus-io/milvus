@@ -26,7 +26,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -309,26 +308,6 @@ func TestDDLCallbacksAlterCollectionFieldAnalyzerValidation(t *testing.T) {
 	})
 	require.NoError(t, merr.CheckRPCCall(resp, err))
 
-	for _, value := range []string{"{invalid", "", `{"by_field":"lang"}`, ` { "by_field": "lang" } `} {
-		resp, err = core.AlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
-			DbName: dbName, CollectionName: collectionName, FieldName: fieldName,
-			Properties: []*commonpb.KeyValuePair{{Key: common.MultiAnalyzerParamKey, Value: value}},
-		})
-		require.NoError(t, merr.CheckRPCCall(resp, err))
-		coll, err := core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
-		require.NoError(t, err)
-		field := getAlterCollectionField(coll.ToCollectionSchemaPB(), fieldName)
-		stored, present := common.GetStringValue(field.GetTypeParams(), common.MultiAnalyzerParamKey)
-		require.True(t, present)
-		require.Equal(t, value, stored)
-	}
-	resp, err = core.AlterCollectionField(ctx, &milvuspb.AlterCollectionFieldRequest{
-		DbName: dbName, CollectionName: collectionName, FieldName: fieldName,
-		DeleteKeys: []string{common.MultiAnalyzerParamKey},
-	})
-	require.NoError(t, merr.CheckRPCCall(resp, err))
-	assertFieldPropertiesNotFound(t, ctx, core, dbName, collectionName, fieldName, common.MultiAnalyzerParamKey)
-
 	meta := core.meta.(*MetaTable)
 	resourceID := int64(10001)
 	meta.fileResourceName2Meta = map[string]*internalpb.FileResourceInfo{
@@ -501,130 +480,5 @@ func assertFieldProperties(t *testing.T, ctx context.Context, core *Core, dbName
 				}
 			}
 		}
-	}
-}
-
-func TestBuildAlterCollectionFieldSchemaMultiAnalyzerMutation(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		field        *schemapb.FieldSchema
-		function     schemapb.FunctionType
-		structTarget string
-		want         string
-	}{
-		{name: "inactive", field: &schemapb.FieldSchema{Name: "body", DataType: schemapb.DataType_VarChar}},
-		{
-			name: "match", want: "after text match",
-			field: &schemapb.FieldSchema{
-				Name: "body", DataType: schemapb.DataType_VarChar,
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}},
-			},
-		},
-		{name: "BM25", function: schemapb.FunctionType_BM25, want: "BM25/MinHash"},
-		{name: "MinHash", function: schemapb.FunctionType_MinHash, want: "BM25/MinHash"},
-		{name: "non-string", field: &schemapb.FieldSchema{Name: "body", DataType: schemapb.DataType_Int64}, want: "non-string field"},
-		{name: "struct parent", structTarget: "items", want: "struct field"},
-		{name: "struct child", structTarget: "items[body]", want: "struct sub-field"},
-	} {
-		for _, key := range []string{common.MultiAnalyzerParamKey, common.EnableMatchKey} {
-			for _, drop := range []bool{false, true} {
-				action := "same-value set"
-				if drop {
-					action = "absent-key delete"
-				}
-				t.Run(tc.name+"/"+action+"/"+key, func(t *testing.T) {
-					field := &schemapb.FieldSchema{Name: "body", DataType: schemapb.DataType_VarChar}
-					if tc.field != nil {
-						field = proto.Clone(tc.field).(*schemapb.FieldSchema)
-					}
-					schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
-					req := &milvuspb.AlterCollectionFieldRequest{FieldName: field.GetName()}
-					if tc.structTarget != "" {
-						req.FieldName = tc.structTarget
-						schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{
-							{
-								Name: "items", Fields: []*schemapb.FieldSchema{
-									{Name: "items[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar},
-								},
-							},
-						}
-					}
-					if tc.function != schemapb.FunctionType_Unknown {
-						schema.Functions = []*schemapb.FunctionSchema{{Type: tc.function, InputFieldNames: []string{field.GetName()}}}
-					}
-					if drop {
-						req.DeleteKeys = []string{key}
-					} else {
-						req.Properties = []*commonpb.KeyValuePair{{Key: key, Value: "true"}}
-						if tc.structTarget == "items" {
-							schema.StructArrayFields[0].TypeParams = req.Properties
-						} else if tc.structTarget == "items[body]" {
-							schema.StructArrayFields[0].Fields[0].TypeParams = req.Properties
-						} else if _, present := common.GetStringValue(field.GetTypeParams(), key); !present {
-							field.TypeParams = append(field.TypeParams, req.Properties...)
-						}
-					}
-					coll := &model.Collection{
-						Fields: schema.Fields, Functions: model.UnmarshalFunctionModels(schema.Functions),
-						StructArrayFields: model.UnmarshalStructArrayFieldModels(schema.StructArrayFields),
-					}
-					_, err := buildAlterCollectionFieldSchema(coll, req)
-					want := tc.want
-					if key == common.EnableMatchKey {
-						want = key
-					}
-					if want == "" {
-						require.ErrorIs(t, err, errIgnoredAlterCollection)
-					} else {
-						require.ErrorIs(t, err, merr.ErrParameterInvalid)
-						require.ErrorContains(t, err, want)
-					}
-				})
-			}
-		}
-	}
-}
-
-func TestBuildAlterCollectionFieldSchemaScalarAnalyzerNoop(t *testing.T) {
-	const scalar = `{"tokenizer":"standard"}`
-	for _, tc := range []struct {
-		name      string
-		extra     []*commonpb.KeyValuePair
-		functions []*model.Function
-	}{
-		{
-			name:  "match",
-			extra: []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}},
-		},
-		{
-			name:      "BM25",
-			functions: model.UnmarshalFunctionModels([]*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"body"}}}),
-		},
-		{
-			name:      "MinHash",
-			functions: model.UnmarshalFunctionModels([]*schemapb.FunctionSchema{{Type: schemapb.FunctionType_MinHash, InputFieldNames: []string{"body"}}}),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			field := &model.Field{
-				Name: "body", DataType: schemapb.DataType_VarChar,
-				TypeParams: append([]*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}, {Key: common.AnalyzerParamKey, Value: scalar}}, tc.extra...),
-			}
-			coll := &model.Collection{Fields: []*model.Field{field}, Functions: tc.functions}
-			_, err := buildAlterCollectionFieldSchema(coll, &milvuspb.AlterCollectionFieldRequest{
-				FieldName: "body", Properties: []*commonpb.KeyValuePair{{Key: common.AnalyzerParamKey, Value: scalar}},
-			})
-			require.ErrorIs(t, err, errIgnoredAlterCollection)
-			_, err = buildAlterCollectionFieldSchema(coll, &milvuspb.AlterCollectionFieldRequest{
-				FieldName: "body", Properties: []*commonpb.KeyValuePair{{Key: common.AnalyzerParamKey, Value: "{}"}},
-			})
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-
-			field.TypeParams = append([]*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}}, tc.extra...)
-			_, err = buildAlterCollectionFieldSchema(coll, &milvuspb.AlterCollectionFieldRequest{
-				FieldName: "body", DeleteKeys: []string{common.AnalyzerParamKey},
-			})
-			require.ErrorIs(t, err, errIgnoredAlterCollection)
-		})
 	}
 }

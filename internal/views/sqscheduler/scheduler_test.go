@@ -27,7 +27,8 @@ func temporaryConfig(t *testing.T, item *paramtable.ParamItem, value string) {
 func setExecutionSlots(t *testing.T, slots string) {
 	t.Helper()
 	cfg := &paramtable.Get().QueryNodeCfg
-	temporaryConfig(t, &cfg.SearchPoolSize, slots)
+	temporaryConfig(t, &cfg.CGOPoolSizeRatio, "1")
+	temporaryConfig(t, &cfg.MaxReadConcurrency, slots)
 }
 
 func launchRead(s *SQScheduler, r *stageRequest) <-chan error {
@@ -69,19 +70,32 @@ func blockingRead(ctx context.Context, op string, n int, entered chan<- int, rel
 }
 
 func TestSQSchedulerExecutionCapacity(t *testing.T) {
-	pool := executionSlots{limit: 3, active: 2}
-	require.Equal(t, 3, pool.capacity())
-	require.True(t, pool.available(false))
-	pool.acquire(false)
-	require.False(t, pool.available(false))
-	require.Equal(t, 1, (&executionSlots{}).capacity())
+	cfg := &paramtable.Get().QueryNodeCfg
+	temporaryConfig(t, &cfg.MaxReadConcurrency, "3")
+	for _, tc := range []struct {
+		ratio string
+		slots int
+	}{{"2", 6}, {"1.25", 4}, {"0", 1}} {
+		t.Run(tc.ratio, func(t *testing.T) {
+			temporaryConfig(t, &cfg.CGOPoolSizeRatio, tc.ratio)
+			pool := executionSlots{active: tc.slots - 1}
+			require.True(t, pool.available(false))
+			pool.acquire(false)
+			require.False(t, pool.available(false))
+		})
+	}
 }
 
 func TestSQSchedulerResizeWhileRunning(t *testing.T) {
 	pt := paramtable.Get()
-	key := pt.QueryNodeCfg.SearchPoolSize.Key
-	require.NoError(t, pt.Save(key, "0.0001"))
-	t.Cleanup(func() { require.NoError(t, pt.Reset(key)) })
+	key := pt.QueryNodeCfg.CGOPoolSizeRatio.Key
+	readKey := pt.QueryNodeCfg.MaxReadConcurrency.Key
+	require.NoError(t, pt.Save(readKey, "0.0001"))
+	require.NoError(t, pt.Save(key, "1"))
+	t.Cleanup(func() {
+		require.NoError(t, pt.Reset(key))
+		require.NoError(t, pt.Reset(readKey))
+	})
 	s := NewSQScheduler(0, metrics.QueryNodeSQScheduler)
 	defer s.Close()
 	// Two roles in a standalone process can be created before either has a node ID.
@@ -93,8 +107,8 @@ func TestSQSchedulerResizeWhileRunning(t *testing.T) {
 	work := launchRead(s, blockingRead(t.Context(), "query", 4, started, release))
 	require.Equal(t, 0, receive(t, started))
 	awaitDepth(t, s, 3)
-	factor := strconv.FormatFloat(1.5/float64(hardware.GetCPUNum()), 'g', -1, 64)
-	require.NoError(t, pt.Save(key, factor))
+	ratio := strconv.FormatFloat(2.5/float64(hardware.GetCPUNum()), 'g', -1, 64)
+	require.NoError(t, pt.Save(readKey, ratio))
 	require.Equal(t, 1, receive(t, started)) // No completion or new submission to wake dispatch.
 
 	require.NoError(t, pt.Save(key, "0.0001"))
@@ -112,7 +126,7 @@ func TestSQSchedulerResizeWhileRunning(t *testing.T) {
 	require.NoError(t, receive(t, work))
 }
 
-func TestSQSchedulerSharedPoolAndFairDispatch(t *testing.T) {
+func TestSQSchedulerSharedPoolAndFIFO(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
 	setExecutionSlots(t, "2")
 	temporaryConfig(t, &cfg.MaxUnsolvedQueueSize, "10")
@@ -123,10 +137,12 @@ func TestSQSchedulerSharedPoolAndFairDispatch(t *testing.T) {
 	wide := launchRead(s, blockingRead(t.Context(), "search", 5, wideStarted, release))
 	initial := []int{receive(t, wideStarted), receive(t, wideStarted)}
 	require.ElementsMatch(t, []int{0, 1}, initial)
-	smallGate := make(chan struct{})
-	defer close(smallGate)
-	small := launchRead(s, blockingRead(t.Context(), "query", 1, smallStarted, smallGate))
+	small := launchRead(s, blockingRead(t.Context(), "query", 1, smallStarted, release))
 	awaitDepth(t, s, 4)
+	for _, want := range []int{2, 3, 4} {
+		release <- struct{}{}
+		require.Equal(t, want, receive(t, wideStarted))
+	}
 	select {
 	case <-smallStarted:
 		t.Fatal("Query started while both slots were occupied")
@@ -134,13 +150,8 @@ func TestSQSchedulerSharedPoolAndFairDispatch(t *testing.T) {
 	}
 	release <- struct{}{}
 	require.Zero(t, receive(t, smallStarted))
-	for _, want := range []int{2, 3, 4} {
-		release <- struct{}{}
-		require.Equal(t, want, receive(t, wideStarted))
-	}
 	close(release)
 	require.NoError(t, receive(t, wide))
-	smallGate <- struct{}{}
 	require.NoError(t, receive(t, small))
 }
 
@@ -280,7 +291,8 @@ func TestSQSchedulerBudgetAndGpuSlots(t *testing.T) {
 	require.Equal(t, now.Add(500*time.Millisecond), queueDeadline(now.Add(time.Second), now))
 	require.True(t, queueDeadline(time.Time{}, now).IsZero())
 	temporaryConfig(t, &cfg.MaxGpuReadConcurrency, "1")
-	pool := executionSlots{limit: 2}
+	setExecutionSlots(t, "2")
+	var pool executionSlots
 	pool.acquire(true)
 	require.False(t, pool.available(true))
 	require.True(t, pool.available(false))
@@ -329,17 +341,11 @@ func closedGate() <-chan struct{} {
 }
 
 // Substitute stage selection while retaining segment order inside each stage.
-type narrowFirstQueue struct{ *handlePendingQueue }
+type newestFirstQueue struct{ *handlePendingQueue }
 
-func (q *narrowFirstQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask {
-	var gpu *handleLane
-	if gpuAvailable {
-		gpu = firstLane(q.narrowGPU)
-	}
-	if lane := olderLane(firstLane(q.narrowCPU), gpu); lane != nil {
-		return lane.head()
-	}
-	return q.handlePendingQueue.peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield)
+func (q *newestFirstQueue) push(r *stageRequest) {
+	r.owner.rank = ^r.owner.rank
+	q.handlePendingQueue.push(r)
 }
 
 func TestSQSchedulerReplaceQueuePolicy(t *testing.T) {
@@ -349,8 +355,8 @@ func TestSQSchedulerReplaceQueuePolicy(t *testing.T) {
 		policy pendingQueue
 		want   []string
 	}{
-		{"bounded yield", newHandlePendingQueue(), []string{"A0", "B0", "A1", "A2"}},
-		{"narrow first", &narrowFirstQueue{newHandlePendingQueue()}, []string{"B0", "A0", "A1", "A2"}},
+		{"handle FIFO", newHandlePendingQueue(), []string{"A0", "A1", "A2", "B0"}},
+		{"newest first", &newestFirstQueue{newHandlePendingQueue()}, []string{"B0", "A0", "A1", "A2"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s := newSQScheduler(0, test.policy, metrics.QueryNodeSQScheduler)

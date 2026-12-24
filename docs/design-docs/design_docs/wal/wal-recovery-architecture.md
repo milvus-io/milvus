@@ -75,23 +75,11 @@ not PChannel shares. QueryView release uses priority 5, build/ready the immutabl
 (default 0; shared build uses the maximum pending dependency priority),
 and ordinary data work -5 (promoted to 5 under recovery-tail pressure).
 Broadcast ACKs run in independent retry goroutines. Each VChannel and the
-CChannel preserve FIFO order. Ordinary PChannel-wide tasks wait for earlier
-consuming ACKs and gate later ACKs on that PChannel.
-[ForcePromote](broadcast_ack_module.md#3-wal-observation-order) instead registers
-unfinished earlier replicated copies in WAL order through the batch
-`Observe` RPC before its own consuming ACK. Each RPC retains a handle for
-every included copy to prevent checkpoint advancement. Retries resume
-at the failed batch. Poisoned predecessors and previous promotions block
-promotion. Earlier PChannel-wide gates still apply to later ordinary copies.
-The coordinator uses ACK positions and
-`observed_checkpoints` to supplement only missing copies in ascending
-BroadcastID order. All pre-promotion tasks must reach durable TOMBSTONE before
-the final promotion callback. Rolling upgrades fail closed because older
-coordinators return `Unimplemented` for `Observe` without consuming any
-copy. Upgrade coordinators first, including failover targets, to keep
-ForcePromote available. Delay coordinator downgrades until unfinished tasks
-with `observed_checkpoints` or `Ignore=true` reach durable TOMBSTONE.
-BARRIER holds later in-scope L1/L0 persistence until the local consuming ACK succeeds.
+CChannel preserve FIFO order. Every PChannel-wide task, including ForcePromote,
+waits for all earlier consuming ACKs and gates all later ACKs on that PChannel.
+The standby therefore registers earlier replicated tasks before promotion
+takes its repair snapshot. BARRIER holds later in-scope L1/L0 persistence
+until the local consuming ACK succeeds.
 
 No production DDL registers a business AckOnce callback. CommitImport exposes
 durable business-channel ACK positions through the broadcaster until AckAll

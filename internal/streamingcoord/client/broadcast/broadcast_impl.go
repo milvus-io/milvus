@@ -3,7 +3,6 @@ package broadcast
 import (
 	"context"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -63,21 +62,5 @@ func (c *GRPCBroadcastServiceImpl) Ack(ctx context.Context, msg message.Immutabl
 		Vchannel:    msg.VChannel(),
 		Message:     msg.IntoImmutableMessageProto(),
 	})
-	return err
-}
-
-func (c *GRPCBroadcastServiceImpl) Observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
-	if len(msgs) == 0 {
-		return nil
-	}
-	client, err := c.service.GetService(ctx)
-	if err != nil {
-		return err
-	}
-	req := &streamingpb.BroadcastObserveRequest{Messages: make([]*commonpb.ImmutableMessage, len(msgs))}
-	for i, msg := range msgs {
-		req.Messages[i] = msg.IntoImmutableMessageProto()
-	}
-	_, err = client.Observe(ctx, req)
 	return err
 }

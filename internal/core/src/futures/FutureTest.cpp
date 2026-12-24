@@ -168,14 +168,14 @@ class SearchFanoutPoolDeathTest : public testing::Test {
 TEST_F(SearchFanoutPoolDeathTest, ConfigurationCreatesPoolAndResizesInPlace) {
     RunInChild([] {
         milvus::ThreadPools::ResizeThreadPool(milvus::MIDDLE, 3.0);
-        executor_set_search_fanout_thread_num(7);
+        executor_set_search_fanout_thread_core_coefficient(3.5f);
         // The setter must create and size the pool before any getter call.
         EXPECT_EQ(milvus::monitor::internal_storage_pool_capacity_search_fanout
                       .Value(),
                   7);
         auto* search = milvus::futures::getSearchFanoutCPUExecutor();
         EXPECT_EQ(search->numThreads(), 7);
-        executor_set_search_fanout_thread_num(24);
+        executor_set_search_fanout_thread_core_coefficient(12.0f);
         EXPECT_EQ(milvus::futures::getSearchFanoutCPUExecutor(), search);
         auto& middle = milvus::ThreadPools::GetExecutor(milvus::MIDDLE);
         EXPECT_EQ(middle.numThreads(), 6);
@@ -184,18 +184,18 @@ TEST_F(SearchFanoutPoolDeathTest, ConfigurationCreatesPoolAndResizesInPlace) {
     });
 }
 
-TEST_F(SearchFanoutPoolDeathTest, OneWorkerAtStartupAndHotUpdate) {
+TEST_F(SearchFanoutPoolDeathTest, SmallPositiveRatioAtStartupAndHotUpdate) {
     RunInChild([] {
-        executor_set_search_fanout_thread_num(1);
+        executor_set_search_fanout_thread_core_coefficient(0.1f);
         EXPECT_EQ(milvus::monitor::internal_storage_pool_capacity_search_fanout
                       .Value(),
                   1);
         auto* fanout = milvus::futures::getSearchFanoutCPUExecutor();
         EXPECT_EQ(fanout->numThreads(), 1);
 
-        executor_set_search_fanout_thread_num(4);
+        executor_set_search_fanout_thread_core_coefficient(2.0f);
         ASSERT_EQ(fanout->numThreads(), 4);
-        executor_set_search_fanout_thread_num(1);
+        executor_set_search_fanout_thread_core_coefficient(0.1f);
         EXPECT_EQ(fanout->numThreads(), 1);
     });
 }
@@ -223,11 +223,11 @@ TEST_F(SearchFanoutPoolDeathTest, LiveResizeIsIndependentAndUncapped) {
                       load_workers);
         }
         milvus::SetThreadPoolMaxThreadsSize(1);
-        milvus::futures::setSearchFanoutThreadNum(24);
+        milvus::futures::setSearchFanoutThreadCoreCoefficient(12.0);
         EXPECT_EQ(middle.numThreads(), 6);
         EXPECT_EQ(search->numThreads(), 24);
         // Further configuration updates remain independent of the load limit.
-        milvus::futures::setSearchFanoutThreadNum(40);
+        milvus::futures::setSearchFanoutThreadCoreCoefficient(20.0f);
         EXPECT_EQ(search->numThreads(), 40);
         EXPECT_EQ(milvus::monitor::internal_storage_pool_capacity_search_fanout
                       .Value(),
@@ -247,13 +247,13 @@ TEST_F(SearchFanoutPoolDeathTest, InvalidResizeKeepsBothPools) {
     RunInChild([] {
         auto& middle = milvus::ThreadPools::GetExecutor(milvus::MIDDLE);
         auto* search = milvus::futures::getSearchFanoutCPUExecutor();
-        for (const auto size : {0, -1}) {
-            milvus::ThreadPools::ResizeThreadPool(milvus::MIDDLE, size);
+        for (const auto ratio : {0.0f, -1.0f}) {
+            milvus::ThreadPools::ResizeThreadPool(milvus::MIDDLE, ratio);
             EXPECT_EQ(middle.numThreads(), 2);
             EXPECT_EQ(search->numThreads(), 4);
             EXPECT_EQ(milvus::MIDDLE_PRIORITY_THREAD_CORE_COEFFICIENT.load(),
                       1.0);
-            milvus::futures::setSearchFanoutThreadNum(size);
+            milvus::futures::setSearchFanoutThreadCoreCoefficient(ratio);
             EXPECT_EQ(search->numThreads(), 4);
         }
     });
@@ -328,7 +328,7 @@ TEST_F(SearchFanoutPoolDeathTest, ConcurrentFirstAccessAndConfiguration) {
             return milvus::futures::getSearchFanoutCPUExecutor();
         });
         start.set_value();
-        milvus::futures::setSearchFanoutThreadNum(6);
+        milvus::futures::setSearchFanoutThreadCoreCoefficient(3.0);
         auto* pool = creating.get();
         EXPECT_EQ(pool, milvus::futures::getSearchFanoutCPUExecutor());
         EXPECT_EQ(pool->numThreads(), 6);
@@ -354,7 +354,7 @@ TEST_F(SearchFanoutPoolDeathTest, ShrinkingAllowsWorkersToAcquirePool) {
         }
         both_started.get_future().wait();
         auto resizing = std::async(std::launch::async, [] {
-            milvus::futures::setSearchFanoutThreadNum(1);
+            milvus::futures::setSearchFanoutThreadCoreCoefficient(0.1f);
         });
         // Resize publishes capacity before it waits for retiring workers.
         const auto deadline =
@@ -375,7 +375,7 @@ TEST_F(SearchFanoutPoolDeathTest, ShrinkingAllowsWorkersToAcquirePool) {
 TEST_F(SearchFanoutPoolDeathTest, PreservesTaskMetricsAndPoolSampling) {
     RunInChild([] {
         using namespace milvus::monitor;
-        milvus::futures::setSearchFanoutThreadNum(1);
+        milvus::futures::setSearchFanoutThreadCoreCoefficient(0.1f);
         auto* executor = milvus::futures::getSearchFanoutCPUExecutor();
         const auto submitted =
             internal_storage_pool_task_submitted_total_search_fanout.Value();

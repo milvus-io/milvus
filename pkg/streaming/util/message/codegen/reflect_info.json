@@ -640,36 +640,6 @@
                 "MessageType": "MessageTypeDropRLSMetadata",
                 "Version": 2
             }
-        },
-        {
-            "MessageSpecializedType": {
-                "HeaderType": "messagespb.PrepareShardSplitMessageHeader",
-                "BodyType": "messagespb.PrepareShardSplitMessageBody"
-            },
-            "MessageTypeWithVersion": {
-                "MessageType": "MessageTypePrepareShardSplit",
-                "Version": 2
-            }
-        },
-        {
-            "MessageSpecializedType": {
-                "HeaderType": "messagespb.SwitchShardSplitMessageHeader",
-                "BodyType": "messagespb.SwitchShardSplitMessageBody"
-            },
-            "MessageTypeWithVersion": {
-                "MessageType": "MessageTypeSwitchShardSplit",
-                "Version": 2
-            }
-        },
-        {
-            "MessageSpecializedType": {
-                "HeaderType": "messagespb.RetireSplitSourceMessageHeader",
-                "BodyType": "messagespb.RetireSplitSourceMessageBody"
-            },
-            "MessageTypeWithVersion": {
-                "MessageType": "MessageTypeRetireSplitSource",
-                "Version": 2
-            }
         }
     ]
 }

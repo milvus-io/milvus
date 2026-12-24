@@ -46,26 +46,6 @@ func functionChainInputPlanTestSchema(dynamic bool) *schemapb.CollectionSchema {
 	}
 }
 
-func TestFunctionChainUserVisibleSchema(t *testing.T) {
-	schema := functionChainInputPlanTestSchema(true)
-	require.Same(t, schema, userVisibleSchema(schema))
-	userFields := schema.Fields
-	schema.Fields = append([]*schemapb.FieldSchema{
-		{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
-	}, userFields...)
-	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64})
-	visible := userVisibleSchema(schema)
-	require.Equal(t, userFields, visible.Fields)
-	require.Same(t, userFields[0], visible.Fields[0])
-	require.Equal(t, common.RowIDFieldName, schema.Fields[0].Name)
-	require.Equal(t, common.TimeStampFieldName, schema.Fields[len(schema.Fields)-1].Name)
-	for _, name := range []string{common.RowIDFieldName, common.TimeStampFieldName} {
-		repr := &ChainRepr{Stage: types.StageL2Rerank, Operators: []OperatorRepr{{Type: types.OpTypeMap, Inputs: []string{name}}}}
-		_, err := CompileDataFrameInputPlan(repr, schema)
-		require.ErrorContains(t, err, "must use explicit $meta")
-	}
-}
-
 func TestCompileDataFrameInputPlan(t *testing.T) {
 	repr := &ChainRepr{Operators: []OperatorRepr{
 		{

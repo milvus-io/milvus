@@ -403,7 +403,10 @@ PopulateState(bool use_async,
                 auto engine_task = [&] {
                     const auto status =
                         state.engine.native_index.DeserializeFromFile(
-                            main_path, config, input, opts.op_ctx);
+                            main_path, config, input);
+                    // The knowhere deserialize API has no OpContext entrance. Remote
+                    // reads and local materialization observe the context captured by
+                    // FileSource; the borrowed opts.op_ctx is never retained here.
                     if (status != knowhere::Status::success) {
                         ThrowDeserializeError(status);
                     }
@@ -434,7 +437,7 @@ PopulateState(bool use_async,
                     return;
                 }
                 const auto status = state.engine.native_index.Deserialize(
-                    entries, config, input, opts.op_ctx);
+                    entries, config, input);
                 entries.clear();
                 if (status != knowhere::Status::success) {
                     ThrowDeserializeError(status);

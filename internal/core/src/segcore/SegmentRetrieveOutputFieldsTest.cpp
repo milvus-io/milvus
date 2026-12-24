@@ -190,16 +190,15 @@ TEST_P(RetrieveOutputFieldsPKTest,
     std::promise<void> last_started;
     auto last_ready = last_started.get_future();
     milvus::OpContext parent_ctx;
-    parent_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
+    parent_ctx.runtime_load_priority = 1;
     parent_ctx.coload_fields = {first.get(), last.get()};
     parent_ctx.storage_usage.scanned_cold_bytes = 1000;
     parent_ctx.storage_usage.scanned_total_bytes = 2000;
     segment->before_fetch = [&](FieldId field_id, milvus::OpContext* ctx) {
         EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "SEGC_SQ_FAN_"));
+            "SRCH_FAN_POOL"));
         EXPECT_EQ(segment->read_snapshot_captures.load(), 1);
         EXPECT_NE(ctx, &parent_ctx);
-        EXPECT_EQ(ctx->sequence_id, parent_ctx.sequence_id);
         EXPECT_EQ(ctx->runtime_load_priority, parent_ctx.runtime_load_priority);
         EXPECT_EQ(ctx->coload_fields, parent_ctx.coload_fields);
         EXPECT_EQ(ctx->storage_usage.scanned_cold_bytes.load(), 0);
@@ -256,7 +255,8 @@ TEST_P(RetrieveOutputFieldsPKTest,
     segment->before_fetch = [&](FieldId field_id, milvus::OpContext* ctx) {
         EXPECT_EQ(field_id.get(), pk.get());
         ASSERT_NE(ctx, nullptr);
-        EXPECT_EQ(ctx->runtime_load_priority, LoadSchedulingPriority::High);
+        EXPECT_EQ(ctx->runtime_load_priority,
+                  proto::common::LoadPriority::HIGH);
         ++reads;
     };
     EXPECT_EQ(LookupSegmentPk(*segment, pk, 1, nullptr, result),
@@ -265,7 +265,7 @@ TEST_P(RetrieveOutputFieldsPKTest,
 
     folly::CancellationSource cancel_source;
     milvus::OpContext parent_ctx(cancel_source.getToken());
-    parent_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
+    parent_ctx.runtime_load_priority = proto::common::LoadPriority::LOW;
     parent_ctx.storage_usage.scanned_cold_bytes = 1000;
     parent_ctx.storage_usage.scanned_total_bytes = 2000;
 
@@ -273,8 +273,7 @@ TEST_P(RetrieveOutputFieldsPKTest,
         EXPECT_EQ(field_id.get(), pk.get());
         ASSERT_NE(ctx, nullptr);
         EXPECT_NE(ctx, &parent_ctx);
-        EXPECT_EQ(ctx->sequence_id, parent_ctx.sequence_id);
-        EXPECT_EQ(ctx->runtime_load_priority, LoadSchedulingPriority::Low);
+        EXPECT_EQ(ctx->runtime_load_priority, proto::common::LoadPriority::LOW);
         EXPECT_FALSE(ctx->cancellation_token.isCancellationRequested());
         EXPECT_EQ(ctx->storage_usage.scanned_cold_bytes.load(), 0);
         EXPECT_EQ(ctx->storage_usage.scanned_total_bytes.load(), 0);
@@ -451,10 +450,10 @@ TEST_F(RetrieveOutputFieldsTest, FieldReadsDefaultToHighAndPreserveOverrides) {
             SCOPED_TRACE(::testing::Message()
                          << "fields=" << field_count << " mode=" << mode);
             milvus::OpContext parent_ctx;
-            auto expected = LoadSchedulingPriority::High;
+            auto expected = proto::common::LoadPriority::HIGH;
             if (mode >= 2) {
-                expected = mode == 2 ? LoadSchedulingPriority::High
-                                     : LoadSchedulingPriority::Low;
+                expected = mode == 2 ? proto::common::LoadPriority::HIGH
+                                     : proto::common::LoadPriority::LOW;
                 parent_ctx.runtime_load_priority = expected;
             }
             std::atomic<int> reads{0};
@@ -525,15 +524,14 @@ TEST_P(RetrieveOutputFieldsPKTest, RetrieveByOffsetsUsesParallelFieldReads) {
             [&] { search->setNumThreads(original_search_size); });
         segment->read_snapshot_captures = 0;
         segment->before_snapshot = [] {
-            const auto thread_name = folly::getCurrentThreadName().value_or("");
-            EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
-            EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
+            EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
+                "MILVUS_SEARCH_"));
         };
         std::promise<void> last_started;
         auto last_ready = last_started.get_future();
         segment->before_fetch = [&](FieldId field_id, milvus::OpContext*) {
             EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-                "SEGC_SQ_FAN_"));
+                "SRCH_FAN_POOL"));
             EXPECT_EQ(segment->read_snapshot_captures.load(), 1);
             if (field_id.get() == first.get()) {
                 EXPECT_EQ(last_ready.wait_for(5s), std::future_status::ready);
@@ -617,15 +615,14 @@ TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
         for (auto* current : {segment.get(), second.get()}) {
             current->read_snapshot_captures = 0;
             current->before_snapshot = [] {
-                const auto thread_name =
-                    folly::getCurrentThreadName().value_or("");
-                EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
-                EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
+                EXPECT_TRUE(
+                    folly::getCurrentThreadName().value_or("").starts_with(
+                        "MILVUS_SEARCH_"));
             };
             current->before_fetch = [](FieldId, milvus::OpContext*) {
                 EXPECT_TRUE(
                     folly::getCurrentThreadName().value_or("").starts_with(
-                        "SEGC_SQ_FAN_"));
+                        "SRCH_FAN_POOL"));
             };
         }
         plan->field_ids_ = {last, first};

@@ -32,10 +32,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// ResourceUsage estimates the memory and disk retained by a segment.
+// ResourceUsage is used to estimate the resource usage of a sealed segment.
 type ResourceUsage struct {
-	MemorySize uint64
-	DiskSize   uint64
+	MemorySize         uint64
+	DiskSize           uint64
+	MmapFieldCount     int
+	FieldGpuMemorySize []uint64
+	// SharedOverhead is uncapped and excluded from MemorySize and DiskSize.
+	SharedOverhead LoadResource
 }
 
 // Segment is the interface of a segment implementation.

@@ -22,10 +22,6 @@ message ReshardTaskPlan {
   repeated internal.ImportFile files = 6;
   repeated common.KeyValuePair options = 7;
   int64 fragment_size = 8;
-  // Row limit of one fragment, 0 for none. Set for a row capped collection
-  // (dataCoord.segment.maxRows); a DataNode that does not know the field cuts
-  // on fragment_size alone.
-  int64 fragment_max_rows = 9;
   plan.Expr rls_check_predicate = 10;
 }
 
@@ -40,10 +36,6 @@ message FragmentDescriptor {
 
 message ReshardManifest {
   repeated FragmentDescriptor fragments = 1;
-  // Run identity of the reshard attempt that published this manifest.
-  // Always >= 1 for current writers so the serialized payload is never 0 bytes
-  // even when a task produces zero fragments; 0 means an older manifest.
-  int64 run_id = 2;
 }
 
 message FragmentRef {

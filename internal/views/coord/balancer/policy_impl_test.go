@@ -3,7 +3,6 @@ package balancer
 import (
 	"testing"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -57,14 +56,6 @@ func TestDefaultBalancePolicy_SkipsWithdrawnCollection(t *testing.T) {
 	require.Empty(t, plan.Releases)
 }
 
-// The two-node ordering tests use shards that all prefer node 2 on an empty
-// cluster. The second choice therefore depends on the first placement.
-func requirePrefersNodeTwo(t *testing.T, collection int64, id qviews.ShardID) {
-	t.Helper()
-	hash := xxhash.Sum64String(id.VChannel)
-	require.Less(t, allocTie(collection, id.ReplicaID, hash, 2), allocTie(collection, id.ReplicaID, hash, 1))
-}
-
 func TestDefaultBalancePolicy_MandatoryInitialLoadAllocatesLargestRowCountFirst(t *testing.T) {
 	const collectionID, replicaID int64 = 1, 10
 	shardID := qviews.ShardID{ReplicaID: replicaID, VChannel: "by-dev-rootcoord-dml_0_1v0"}
@@ -83,9 +74,8 @@ func TestDefaultBalancePolicy_MandatoryInitialLoadAllocatesLargestRowCountFirst(
 
 	require.Contains(t, plan.Prepares, shardID)
 	assignments := assignmentsFromBuilder(plan.Prepares[shardID])
-	requirePrefersNodeTwo(t, collectionID, shardID)
-	assert.Equal(t, int64(2), assignments[102], "the largest segment breaks the initial tie")
-	assert.Equal(t, int64(1), assignments[101], "segment with fewer rows fills the less loaded node")
+	assert.Equal(t, int64(1), assignments[102], "segment with more rows claims the first empty node")
+	assert.Equal(t, int64(2), assignments[101], "segment with fewer rows fills the less loaded node")
 }
 
 func TestDefaultBalancePolicy_SmallShardStaysWithinOneNodeFanout(t *testing.T) {
@@ -156,9 +146,8 @@ func TestDefaultBalancePolicy_EqualRowsUseSegmentIDOrder(t *testing.T) {
 
 	require.Contains(t, plan.Prepares, shardID)
 	assignments := assignmentsFromBuilder(plan.Prepares[shardID])
-	requirePrefersNodeTwo(t, collectionID, shardID)
-	assert.Equal(t, int64(2), assignments[101])
-	assert.Equal(t, int64(1), assignments[102])
+	assert.Equal(t, int64(1), assignments[101])
+	assert.Equal(t, int64(2), assignments[102])
 }
 
 func TestDefaultBalancePolicy_PredictedLoadCoordinatesAcrossShards(t *testing.T) {
@@ -183,10 +172,8 @@ func TestDefaultBalancePolicy_PredictedLoadCoordinatesAcrossShards(t *testing.T)
 
 	require.Contains(t, plan.Prepares, shardA)
 	require.Contains(t, plan.Prepares, shardB)
-	requirePrefersNodeTwo(t, collectionID, shardA)
-	requirePrefersNodeTwo(t, collectionID, shardB)
-	assert.Equal(t, int64(2), assignmentsFromBuilder(plan.Prepares[shardA])[101])
-	assert.Equal(t, int64(1), assignmentsFromBuilder(plan.Prepares[shardB])[201])
+	assert.Equal(t, int64(1), assignmentsFromBuilder(plan.Prepares[shardA])[101])
+	assert.Equal(t, int64(2), assignmentsFromBuilder(plan.Prepares[shardB])[201])
 }
 
 func TestDefaultBalancePolicy_ReusedShardRowsAreNotDoubleCounted(t *testing.T) {
@@ -605,11 +592,9 @@ func TestDefaultBalancePolicy_LargerShardPrecedesSmallerShard(t *testing.T) {
 	config.CollectionConcentrationWeight = 0
 	config.MoveCostPerUnit, config.FanoutWeight = 0, 0
 	c := balancercache.New(config)
-	small, large := cacheShard(1, 10), cacheShard(2, 22)
-	requirePrefersNodeTwo(t, 1, small)
-	requirePrefersNodeTwo(t, 2, large)
+	small, large := cacheShard(1, 10), cacheShard(2, 20)
 	c.PublishLoadConfig(1, cfgFor(1, 10, []int64{1}, nil), 1)
-	c.PublishLoadConfig(2, cfgFor(2, 22, []int64{1}, nil), 1)
+	c.PublishLoadConfig(2, cfgFor(2, 20, []int64{1}, nil), 1)
 	c.PublishDataView(1, cacheData(1, small.VChannel, 100))
 	c.PublishDataView(2, cacheData(2, large.VChannel, 200))
 	publishTestNodes(c, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"}, &NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"})
@@ -617,8 +602,8 @@ func TestDefaultBalancePolicy_LargerShardPrecedesSmallerShard(t *testing.T) {
 		plan := NewDefaultBalancePolicy().Plan(c, dirty)
 		require.Empty(t, plan.Retries)
 		require.Len(t, plan.Prepares, 2)
-		require.Equal(t, map[int64]int64{2000: 2}, assignmentsFromBuilder(plan.Prepares[large]))
-		require.Equal(t, map[int64]int64{1000: 1}, assignmentsFromBuilder(plan.Prepares[small]))
+		require.Equal(t, map[int64]int64{2000: 1}, assignmentsFromBuilder(plan.Prepares[large]))
+		require.Equal(t, map[int64]int64{1000: 2}, assignmentsFromBuilder(plan.Prepares[small]))
 	}
 }
 

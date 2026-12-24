@@ -57,12 +57,6 @@ class GrowingColumn final : public ColumnInterface,
         return published_->GetAck();
     }
 
-    size_t
-    DataByteSize() const override {
-        // SegmentGrowingImpl accounts for growing data on insert and load.
-        return 0;
-    }
-
     bool
     CoversRowPrefix(OpContext*, size_t count) const override {
         return count <= NumRows();

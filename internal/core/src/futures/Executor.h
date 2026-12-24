@@ -36,9 +36,9 @@ getSearchCPUExecutor();
 folly::CPUThreadPoolExecutor*
 getSearchFanoutCPUExecutor();
 
-// Resize the fanout pool to the worker count resolved by QueryNode.
+// Create the pool if needed, then resize it using CPU_NUM * coefficient.
 void
-setSearchFanoutThreadNum(int threads);
+setSearchFanoutThreadCoreCoefficient(float coefficient);
 
 folly::CPUThreadPoolExecutor*
 getLoadCPUExecutor();

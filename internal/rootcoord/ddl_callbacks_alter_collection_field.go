@@ -2,7 +2,6 @@ package rootcoord
 
 import (
 	"context"
-	"slices"
 	"strconv"
 
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
@@ -21,12 +20,12 @@ import (
 
 func hasAnalyzerFieldParamMutation(req *milvuspb.AlterCollectionFieldRequest) bool {
 	for _, prop := range req.GetProperties() {
-		if prop.GetKey() == common.EnableAnalyzerKey || prop.GetKey() == common.AnalyzerParamKey || prop.GetKey() == common.MultiAnalyzerParamKey {
+		if prop.GetKey() == common.EnableAnalyzerKey || prop.GetKey() == common.AnalyzerParamKey {
 			return true
 		}
 	}
 	for _, key := range req.GetDeleteKeys() {
-		if key == common.EnableAnalyzerKey || key == common.AnalyzerParamKey || key == common.MultiAnalyzerParamKey {
+		if key == common.EnableAnalyzerKey || key == common.AnalyzerParamKey {
 			return true
 		}
 	}
@@ -134,24 +133,11 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 	if err := schemautil.RejectInternalFieldTypeParamKeys(req.GetFieldName(), propertyKeys...); err != nil {
 		return nil, err
 	}
-	if slices.Contains(propertyKeys, common.EnableMatchKey) {
-		return nil, merr.WrapErrParameterInvalidMsg("%s cannot be altered on field %s", common.EnableMatchKey, req.GetFieldName())
-	}
 	// Check struct targets before the no-change shortcut below, so a rejected
 	// key is reported even when it would not change anything.
 	schema := coll.ToCollectionSchemaPB()
 	if err := validateStructFieldAlterKeys(schema, req); err != nil {
 		return nil, err
-	}
-	multiAnalyzerMutated := slices.Contains(propertyKeys, common.MultiAnalyzerParamKey)
-	if multiAnalyzerMutated {
-		if err := validateAlterCollectionFieldAnalyzerMutation(schema, req.GetFieldName()); err != nil {
-			return nil, err
-		}
-		field := getAlterCollectionField(schema, req.GetFieldName())
-		if field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
-			return nil, merr.WrapErrParameterInvalidMsg("%s is only supported on VARCHAR/TEXT fields, got %s", common.MultiAnalyzerParamKey, req.GetFieldName())
-		}
 	}
 	oldFieldPropertiesMap := common.CloneKeyValuePairs(oldFieldProperties).ToMap()
 	var desc *commonpb.KeyValuePair = nil
@@ -173,17 +159,6 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 	if !propertiesChanged && desc == nil {
 		// if there's no change, return nil directly to promise idempotent.
 		return nil, errIgnoredAlterCollection
-	}
-
-	if hasAnalyzerFieldParamMutation(req) {
-		if err := validateAlterCollectionFieldAnalyzerParams(req); err != nil {
-			return nil, err
-		}
-		if !multiAnalyzerMutated {
-			if err := validateAlterCollectionFieldAnalyzerMutation(schema, req.GetFieldName()); err != nil {
-				return nil, err
-			}
-		}
 	}
 
 	// build new collection schema.
@@ -245,6 +220,16 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 		return err
 	}
 
+	analyzerFieldParamMutated := hasAnalyzerFieldParamMutation(req)
+	if analyzerFieldParamMutated {
+		if err := validateAlterCollectionFieldAnalyzerParams(req); err != nil {
+			return err
+		}
+		if err := validateAlterCollectionFieldAnalyzerMutation(schema, req.GetFieldName()); err != nil {
+			return err
+		}
+	}
+
 	header := &messagespb.AlterCollectionMessageHeader{
 		DbId:         coll.DBID,
 		CollectionId: coll.CollectionID,
@@ -260,7 +245,7 @@ func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Con
 	}
 
 	var addedFileResourceIds []int64
-	if hasAnalyzerFieldParamMutation(req) {
+	if analyzerFieldParamMutated {
 		addedFileResourceIds, err = c.prepareAlterCollectionAnalyzerFileResources(ctx, coll, schema)
 		if err != nil {
 			return err

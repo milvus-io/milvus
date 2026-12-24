@@ -326,7 +326,7 @@ func (t *reshardTask) acceptResult() error {
 	if err != nil {
 		return err
 	}
-	return validateReshardManifest(manifest, p.GetRunId())
+	return validateReshardManifest(manifest)
 }
 
 func (t *reshardTask) DropTaskOnWorker(cluster session.Cluster) {

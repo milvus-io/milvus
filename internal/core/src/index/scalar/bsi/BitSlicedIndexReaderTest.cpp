@@ -46,10 +46,10 @@ TEST(BitSlicedIndexCacheTest, OperationsSharePinUntilReaderDestruction) {
     auto dlist = std::make_shared<cachinglayer::internal::DList>(
         false, limit, limit, limit, cachinglayer::EvictionConfig{});
     // The load priority of the context each load ran with.
-    std::vector<LoadSchedulingPriority> priorities;
+    std::vector<int32_t> priorities;
     auto load = [&](OpContext* ctx)
         -> folly::coro::Task<std::unique_ptr<BitSlicedIndex<int64_t>>> {
-        priorities.push_back(ctx->runtime_load_priority.value());
+        priorities.push_back(ctx->runtime_load_priority.value_or(-1));
         // Rows: 5, NULL, -3.
         const std::vector<int64_t> values{5, 0, -3};
         const bool valid[] = {true, false, true};
@@ -85,9 +85,9 @@ TEST(BitSlicedIndexCacheTest, OperationsSharePinUntilReaderDestruction) {
         return CreateBitSlicedIndex<int64_t>(std::move(slot), 3);
     };
     OpContext first_ctx;
-    first_ctx.runtime_load_priority = LoadSchedulingPriority::High;
+    first_ctx.runtime_load_priority = 0;
     OpContext second_ctx;
-    second_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
+    second_ctx.runtime_load_priority = 1;
 
     auto index = make_index();
     auto first = index->CreateReader(&first_ctx);
@@ -101,42 +101,30 @@ TEST(BitSlicedIndexCacheTest, OperationsSharePinUntilReaderDestruction) {
     ASSERT_NE(nulls, nullptr);
     const int64_t key = 5;
     EXPECT_EQ(predicate->In(1, &key).count(), 1U);
-    EXPECT_EQ(
-        priorities,
-        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
+    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
     EXPECT_EQ(predicate->NotIn(1, &key).count(), 1U);
     EXPECT_EQ(predicate->Range(int64_t{0}, CompareOp::LessThan).count(), 1U);
     EXPECT_EQ(nulls->IsNull().count(), 1U);
-    EXPECT_EQ(
-        priorities,
-        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
+    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
 
     // The reader holds the slot, and with it the loaded kernel.
     index.reset();
     EXPECT_FALSE(slot_lifetime.expired());
     EXPECT_EQ(nulls->IsNotNull().count(), 2U);
-    EXPECT_EQ(
-        priorities,
-        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
+    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
     first.reset();
     EXPECT_TRUE(slot_lifetime.expired());
 
     // A new slot loads again: in Prefetch, with the context of its reader.
     index = make_index();
     auto second = index->CreateReader(&second_ctx);
-    EXPECT_EQ(
-        priorities,
-        (std::vector<LoadSchedulingPriority>{LoadSchedulingPriority::High}));
+    EXPECT_EQ(priorities, (std::vector<int32_t>{0}));
     second->Prefetch();
-    EXPECT_EQ(priorities,
-              (std::vector<LoadSchedulingPriority>{
-                  LoadSchedulingPriority::High, LoadSchedulingPriority::Low}));
+    EXPECT_EQ(priorities, (std::vector<int32_t>{0, 1}));
     const auto* second_nulls = dynamic_cast<const INullReader*>(second.get());
     ASSERT_NE(second_nulls, nullptr);
     EXPECT_EQ(second_nulls->IsNull().count(), 1U);
-    EXPECT_EQ(priorities,
-              (std::vector<LoadSchedulingPriority>{
-                  LoadSchedulingPriority::High, LoadSchedulingPriority::Low}));
+    EXPECT_EQ(priorities, (std::vector<int32_t>{0, 1}));
     index.reset();
     second.reset();
     EXPECT_TRUE(slot_lifetime.expired());

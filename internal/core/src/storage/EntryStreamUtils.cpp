@@ -15,31 +15,23 @@
 // limitations under the License.
 
 #include "storage/EntryStreamUtils.h"
-#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/LoadScheduling.h"
 #include "folly/OperationCancelled.h"
 #include "folly/coro/WithCancellation.h"
 
 namespace milvus::storage {
-folly::coro::Task<cachinglayer::LoadAdmissionLease>
+folly::coro::Task<LoadAdmissionLease>
 AcquireMetadataLoadSlotAsync(proto::common::LoadPriority priority,
-                             folly::CancellationToken token) {
-    return AcquireMetadataLoadSlotAsync(ToLoadSchedulingPriority(priority),
-                                        std::move(token));
-}
-
-folly::coro::Task<cachinglayer::LoadAdmissionLease>
-AcquireMetadataLoadSlotAsync(LoadSchedulingPriority priority,
                              folly::CancellationToken token) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     try {
-        auto* executor = co_await folly::coro::co_current_executor;
-        co_return co_await cachinglayer::LoadAdmissionController::GetInstance()
-            .AcquireAsync({0, 1},
-                          ResolveLoadSchedulingPriority(executor, priority),
-                          token,
-                          GetLoadSequence(executor));
+        co_return co_await LoadAdmissionController::GetInstance().AcquireAsync(
+            {0, 1},
+            ResolveLoadSchedulingPriority(
+                co_await folly::coro::co_current_executor, priority),
+            token,
+            GetLoadSequence(co_await folly::coro::co_current_executor));
     } catch (const folly::OperationCancelled&) {
         ThrowInfo(ErrorCode::FollyCancel, "Metadata load admission cancelled");
     }

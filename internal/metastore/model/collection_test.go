@@ -813,18 +813,3 @@ func TestSchemaView_SharesFields(t *testing.T) {
 	assert.NotEqual(t, "changed", full.Fields[0].GetDescription())
 	assert.NotEqual(t, "changed", full.StructArrayFields[0].Fields[0].GetDescription())
 }
-
-func TestSplitCollectionRoundTrip(t *testing.T) {
-	image := MarshalCollectionModel(colModel)
-	image.ShardModulus = 7
-	image.ShardInfos[0] = &pb.CollectionShardInfo{State: pb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1, 4}, LastTruncateTimeTick: 2}
-	collection := UnmarshalCollectionModel(image)
-	for _, copy := range []*Collection{collection, collection.ShallowClone(), collection.Clone()} {
-		got := MarshalCollectionModel(copy)
-		require.Equal(t, image.ShardModulus, got.ShardModulus)
-		require.True(t, proto.Equal(image.ShardInfos[0], got.ShardInfos[0]))
-	}
-	clone := collection.Clone()
-	clone.ShardInfos["vch"].Residues[0] = 6
-	require.Equal(t, uint32(1), collection.ShardInfos["vch"].Residues[0])
-}

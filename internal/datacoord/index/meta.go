@@ -191,14 +191,8 @@ func (m *segmentBuildInfo) GetTaskStats() []*metricsinfo.IndexTaskStats {
 	return m.taskStats.Values()
 }
 
-// NewIndexMeta recovers index metadata for the lifetime of ctx.
+// NewMeta creates meta from provided `kv.TxnKV`
 func NewIndexMeta(ctx context.Context, catalog metastore.GenericCatalog, collectionIDs []int64) (*IndexMeta, error) {
-	return NewIndexMetaWithRecoveryContext(ctx, ctx, catalog, collectionIDs)
-}
-
-// NewIndexMetaWithRecoveryContext bounds startup I/O with recoveryCtx.
-// The returned metadata uses ctx for runtime catalog operations.
-func NewIndexMetaWithRecoveryContext(ctx, recoveryCtx context.Context, catalog metastore.GenericCatalog, collectionIDs []int64) (*IndexMeta, error) {
 	mt := &IndexMeta{
 		ctx:                         ctx,
 		Catalog:                     catalog,
@@ -208,7 +202,7 @@ func NewIndexMetaWithRecoveryContext(ctx, recoveryCtx context.Context, catalog m
 		SegmentIndexes:              typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[UniqueID, *model.SegmentIndex]](),
 		manifestIndexBackfillNotify: make(chan struct{}, 1),
 	}
-	err := mt.reloadFromKV(recoveryCtx, collectionIDs)
+	err := mt.reloadFromKV(collectionIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +210,7 @@ func NewIndexMetaWithRecoveryContext(ctx, recoveryCtx context.Context, catalog m
 }
 
 // reloadFromKV loads meta from KV storage
-func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []int64) error {
+func (m *IndexMeta) reloadFromKV(collectionIDs []int64) error {
 	record := timerecord.NewTimeRecorder("indexMeta-reloadFromKV")
 
 	// Parallel load and process: ListIndexes and ListSegmentIndexes have no dependency,
@@ -224,11 +218,11 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 	// collectionSegIdxes is hoisted to function scope for the metrics goroutine
 	// launched after g.Wait.
 	collectionSegIdxes := make([][]*model.SegmentIndex, len(collectionIDs))
-	g, ctx := errgroup.WithContext(recoveryCtx)
+	g, _ := errgroup.WithContext(m.ctx)
 	g.Go(func() error {
-		fieldIndexes, err := metastore.ListValues[*model.Index](ctx, m.Catalog, metastore.IndexType, nil)
+		fieldIndexes, err := metastore.ListValues[*model.Index](m.ctx, m.Catalog, metastore.IndexType, nil)
 		if err != nil {
-			mlog.Error(ctx, "indexMeta reloadFromKV load field indexes fail", mlog.Err(err))
+			mlog.Error(context.TODO(), "indexMeta reloadFromKV load field indexes fail", mlog.Err(err))
 			return err
 		}
 		for _, fieldIndex := range fieldIndexes {
@@ -241,14 +235,9 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 		defer pool.Release()
 		futures := make([]*conc.Future[any], 0, len(collectionIDs))
 		for i, collID := range collectionIDs {
-			if ctx.Err() != nil {
-				break
-			}
+			i, collID := i, collID
 			futures = append(futures, pool.Submit(func() (any, error) {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				segIdxes, err := metastore.ListSegmentIndexes(ctx, m.Catalog, collID)
+				segIdxes, err := metastore.ListSegmentIndexes(m.ctx, m.Catalog, collID)
 				if err != nil {
 					return nil, err
 				}
@@ -256,10 +245,7 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 				return nil, nil
 			}))
 		}
-		if err := conc.BlockOnAll(futures...); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
+		if err := conc.AwaitAll(futures...); err != nil {
 			return err
 		}
 		for _, segIdxes := range collectionSegIdxes {
@@ -280,9 +266,6 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 	if err := g.Wait(); err != nil {
 		return err
 	}
-	if err := recoveryCtx.Err(); err != nil {
-		return err
-	}
 
 	// Update Prometheus metrics asynchronously, off the startup path, once both
 	// loads are complete. Publishing writes each collection's current stored
@@ -296,7 +279,7 @@ func (m *IndexMeta) reloadFromKV(recoveryCtx context.Context, collectionIDs []in
 		}
 	}()
 
-	mlog.Info(recoveryCtx, "indexMeta reloadFromKV done", mlog.Duration("duration", record.ElapseSpan()))
+	mlog.Info(context.TODO(), "indexMeta reloadFromKV done", mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
 

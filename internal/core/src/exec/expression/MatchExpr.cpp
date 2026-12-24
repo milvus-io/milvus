@@ -26,7 +26,6 @@
 #include "common/Schema.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
-#include "exec/expression/ActiveRows.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Utils.h"
 #include "folly/FBVector.h"
@@ -511,10 +510,12 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         struct_element_offsets->CopyRowElementStarts(
             current_pos_, batch_rows, starts.data());
         const int64_t total_elements = starts.back() - starts.front();
-        ForEachActiveRow(candidates, 0, batch_rows, [&](int64_t i) {
-            ++selected_row_count;
-            selected_elements += starts[i + 1] - starts[i];
-        });
+        for (int64_t i = 0; i < batch_rows; ++i) {
+            if (candidates[i]) {
+                ++selected_row_count;
+                selected_elements += starts[i + 1] - starts[i];
+            }
+        }
         if (selected_elements == 0) {
             // Every selected row is empty (or NULL). Quantifier results are
             // constant; skip predicate Eval and do not join its data prefetch.
@@ -552,13 +553,15 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         if (has_offset_input_) {
             selected_rows.reserve(batch_rows);
         }
-        // The mask is indexed by input position, including duplicate IDs.
-        ForEachActiveRow(candidates, 0, batch_rows, [&](int64_t i) {
-            output_positions.push_back(i);
-            if (has_offset_input_) {
-                selected_rows.push_back((*input)[i]);
+        for (int64_t i = 0; i < batch_rows; ++i) {
+            // The mask is indexed by input position, including duplicate IDs.
+            if (candidates[i]) {
+                output_positions.push_back(i);
+                if (has_offset_input_) {
+                    selected_rows.push_back((*input)[i]);
+                }
             }
-        });
+        }
         if (has_offset_input_) {
             row_offsets = &selected_rows;
         }
@@ -619,9 +622,15 @@ PhyMatchFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         if (has_candidates) {
             // Keep index/dense execution sequential and expose candidates in
             // the same element coordinates as this batch's result.
-            eval_ctx.set_bitmap_input(
-                struct_element_offsets->RowBitsetToElementBitset(candidates,
-                                                                 current_pos_));
+            TargetBitmap element_candidates(elem_count, false);
+            for (int64_t i = 0; i < batch_rows; ++i) {
+                if (candidates[i] && starts[i] < starts[i + 1]) {
+                    element_candidates.set(starts[i] - elem_start,
+                                           starts[i + 1] - starts[i],
+                                           true);
+                }
+            }
+            eval_ctx.set_bitmap_input(std::move(element_candidates));
         }
     }
 

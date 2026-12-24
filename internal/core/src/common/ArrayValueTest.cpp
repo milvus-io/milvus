@@ -1767,7 +1767,7 @@ TEST(ColumnarArrayChunk, StructOffsetsBuildPropagatesContextAndReadFailures) {
         });
     ProxyChunkColumn column(group, field_id, field_meta);
     OpContext ctx;
-    ctx.runtime_load_priority = LoadSchedulingPriority::Low;
+    ctx.runtime_load_priority = 1;
     auto build = [&] {
         return StructElementOffsetsSealed::BuildFromColumn(
             column, field_meta, 3, &ctx);

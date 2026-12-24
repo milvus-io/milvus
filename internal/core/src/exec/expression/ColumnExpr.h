@@ -51,20 +51,17 @@ class PhyColumnExpr : public Expr {
                   milvus::OpContext* op_ctx,
                   const segcore::SegmentInternalInterface* segment,
                   int64_t active_count,
-                  int64_t batch_size,
-                  const segcore::SegmentReadSnapshot* snapshot = nullptr)
+                  int64_t batch_size)
         : Expr(expr->type(), std::move(input), name, op_ctx),
           segment_(segment),
           active_count_(active_count),
-          snapshot_(snapshot),
           batch_size_(batch_size),
           expr_(expr),
           value_lookup_(segment,
                         op_ctx,
                         expr->GetColumn().field_id_,
                         expr->GetColumn().data_type_,
-                        active_count,
-                        snapshot) {
+                        active_count) {
         AssertInfo(
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",

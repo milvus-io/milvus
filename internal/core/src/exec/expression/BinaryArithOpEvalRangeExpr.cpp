@@ -17,10 +17,7 @@
 #include "BinaryArithOpEvalRangeExpr.h"
 
 #include <simdjson.h>
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <optional>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -41,95 +38,6 @@ namespace milvus {
 class SkipIndex;
 
 namespace exec {
-
-namespace {
-
-// `length <op> literal` for every valid row of a column ARRAY length batch,
-// either as one int64 comparison or as a constant.
-struct ArrayLengthCompare {
-    std::optional<bitset::CompareOpType> op;
-    int64_t value = 0;
-    // The result for every valid row when op is unset.
-    bool constant = false;
-
-    // Writes the result bits of the batch rows and clears both the result
-    // and the validity bits of its NULL rows.
-    void
-    Apply(const ColumnInterface::ArrayLengthBatch& batch,
-          TargetBitmapView res,
-          TargetBitmapView valid_res) const {
-        auto out = res.view(batch.out_pos, batch.size);
-        if (op.has_value()) {
-            out.inplace_compare_val(batch.lengths, batch.size, value, *op);
-        } else if (constant) {
-            out.set();
-        } else {
-            out.reset();
-        }
-        if (batch.validity) {
-            batch.validity.ApplyMask(out, batch.size);
-            batch.validity.ApplyMask(valid_res.view(batch.out_pos, batch.size),
-                                     batch.size);
-        }
-    }
-};
-
-ArrayLengthCompare
-MakeArrayLengthCompare(proto::plan::OpType op, int64_t value) {
-    switch (op) {
-        case proto::plan::OpType::Equal:
-            return {bitset::CompareOpType::EQ, value};
-        case proto::plan::OpType::NotEqual:
-            return {bitset::CompareOpType::NE, value};
-        case proto::plan::OpType::GreaterThan:
-            return {bitset::CompareOpType::GT, value};
-        case proto::plan::OpType::GreaterEqual:
-            return {bitset::CompareOpType::GE, value};
-        case proto::plan::OpType::LessThan:
-            return {bitset::CompareOpType::LT, value};
-        case proto::plan::OpType::LessEqual:
-            return {bitset::CompareOpType::LE, value};
-        default:
-            ThrowInfo(UnexpectedError,
-                      "unsupported operator type for ARRAY length "
-                      "expression: {}",
-                      op);
-    }
-}
-
-// A length is an integer in [0, 2^62), so comparing it with a double literal
-// equals comparing it with the literal's floor or ceiling clamped to
-// [-2^62, 2^62]. NaN, and equality with a literal that no length can equal,
-// give a constant.
-ArrayLengthCompare
-MakeArrayLengthCompare(proto::plan::OpType op, double value) {
-    static constexpr double kBound = 4611686018427387904.0;  // 2^62
-    const bool not_equal = op == proto::plan::OpType::NotEqual;
-    if (std::isnan(value)) {
-        return {std::nullopt, 0, not_equal};
-    }
-    auto clamped = [](double v) {
-        return static_cast<int64_t>(std::clamp(v, -kBound, kBound));
-    };
-    switch (op) {
-        case proto::plan::OpType::Equal:
-        case proto::plan::OpType::NotEqual:
-            if (std::floor(value) != value || std::abs(value) >= kBound) {
-                return {std::nullopt, 0, not_equal};
-            }
-            return MakeArrayLengthCompare(op, static_cast<int64_t>(value));
-        case proto::plan::OpType::GreaterThan:
-        case proto::plan::OpType::LessEqual:
-            return MakeArrayLengthCompare(op, clamped(std::floor(value)));
-        case proto::plan::OpType::GreaterEqual:
-        case proto::plan::OpType::LessThan:
-            return MakeArrayLengthCompare(op, clamped(std::ceil(value)));
-        default:
-            return MakeArrayLengthCompare(op, int64_t{0});
-    }
-}
-
-}  // namespace
 
 void
 PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
@@ -1489,24 +1397,18 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
                     ? Rows{OffsetView::From(input->data(), real_batch_size)}
                     : Rows{ColumnInterface::RowRange{current_data_global_pos_,
                                                      real_batch_size}};
-            const auto compare = MakeArrayLengthCompare(op_type, value);
-            int64_t done = 0;
+            int64_t i = 0;
             array_length_column_->ReadArrayLengths(
-                op_ctx_,
-                rows,
-                [&](const ColumnInterface::ArrayLengthBatch& batch) {
-                    AssertInfo(batch.out_pos == done && batch.size >= 0 &&
-                                   batch.size <= real_batch_size - done,
-                               "ARRAY length batch [{}, +{}) after {} of {}",
-                               batch.out_pos,
-                               batch.size,
-                               done,
-                               real_batch_size);
-                    compare.Apply(batch, res, valid_res);
-                    done += batch.size;
+                op_ctx_, rows, [&](auto lengths) {
+                    for (const auto len : lengths) {
+                        if (len < 0)
+                            valid_res[i] = false;
+                        else
+                            res[i] = compare_length(len);
+                        ++i;
+                    }
                 });
-            AssertInfo(done == real_batch_size,
-                       "incomplete ARRAY length result");
+            AssertInfo(i == real_batch_size, "incomplete ARRAY length result");
             if (!has_offset_input_)
                 MoveCursorForData();
             return res_vec;

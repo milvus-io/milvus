@@ -271,81 +271,14 @@ flushed-segment listing. See [Flush API completion](../../../design-docs/design_
 
 ## Consuming ACK order
 
-StreamingNode preserves FIFO order within each business VChannel and the
-CChannel. Ordinary PChannel-level copies wait for earlier consuming ACKs
-and gate later ordinary copies until their own ACK. BARRIER fences later
-L1/L0 output in scope until its local ACK succeeds. Ordinary control copies have no
-data fence. Coordinator resource keys continue to order callbacks.
-See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
-
-### ForcePromote repair
-
-A standby may have only one shard of a collection creation or restore.
-A later BARRIER on that shard cannot pin a DataView until the collection is
-Created. Waiting for this ACK before promotion would prevent the coordinator
-from repairing the missing shard. The BARRIER can also hold back a flush
-needed by another replicated broadcast that has never sent an ACK.
-
-Before acknowledging ForcePromote, each StreamingNode calls the dedicated
-`Observe` RPC with **every unfinished earlier replicated copy** on its
-PChannel in WAL order, including copies still waiting for exclusive ownership.
-The node normally sends one batch and splits large backlogs at an estimated
-4 MiB per batch. The coordinator validates the whole request, groups copies
-by BroadcastID in first-seen order and saves each task's newly observed
-VChannels in one catalog write per batch. The first observation or consuming
-ACK registers the task on the standby. The coordinator stores the local WAL
-position in `BroadcastTask.observed_checkpoints` (field 5)
-in the existing `streamingcoord-meta/broadcast-task/<broadcastID>` row.
-Each slot corresponds to one entry in `BroadcastHeader.VChannels`.
-A missing slot or zero TimeTick means there is no observation.
-
-The node clones each pending owner under the queue lock and releases the
-lock before the RPC. It retains every clone until the RPC returns.
-This keeps the replay checkpoint behind each copy and prevents tombstone
-GC even if its consuming ACK completes concurrently.
-A retry resumes at the failed batch and skips completed copies. A retry of
-the promotion ACK alone never resends successful batches. Only ForcePromote
-may overtake ordinary ACKs. A replayed FlushAll continues to gate later
-ordinary copies, including repair appends.
-
-| VChannel state | Durable evidence | Repair action |
-| --- | --- | --- |
-| Missing | No ACK or observation | Append the missing copy |
-| Observed | Observation checkpoint only | Wait for the original copy to finish consuming |
-| Acked | ACK bitmap or checkpoint | Skip the copy |
-
-An observation never downgrades an ACK, runs AckOnce, pins a DataView or
-schedules AckAll. The consuming ACK clears the observation and records the
-ACK checkpoint, including the pinned DataVersion for a BARRIER business copy.
-
-After all promotion ACKs, the coordinator snapshots incomplete PENDING and
-REPLICATED tasks excluding active promotions and sorts them in ascending
-BroadcastID order:
-
-1. Persist `Ignore=true` via `MarkIgnore` for every superseded
-   AlterReplicateConfig before any supplement can unblock it.
-2. Process tasks serially in ascending BroadcastID order. Strip replication
-   headers only from missing copies and submit them to the broadcast
-   scheduler; when all copies were already observed or ACKed, wait directly
-   for durable TOMBSTONE. Every pre-promotion task reaches durable TOMBSTONE
-   before the final ForcePromote callback publishes the new configuration.
-
-After repair, the final ForcePromote callback acquires `ExclusiveCluster`
-with non-blocking `FastLock` attempts. It waits for a key release or a short
-retry interval and stops on cancellation. This lets unrelated `SharedCluster`
-callbacks run while an earlier reader still holds the cluster key. Each
-AckAll retry reads the current broadcast message so an older configuration
-sees a concurrent `MarkIgnore` update.
-
-**Rolling upgrades fail closed.** An older coordinator returns
-`Unimplemented` for `Observe`. No copy is acknowledged by that request,
-and ForcePromote waits until each pending copy is observed or consumed.
-Upgrade coordinators first, including failover targets, to keep promotion
-available during the rollout. Older StreamingNodes retain their ACK ordering.
-Coordinator downgrade is unsafe while unfinished etcd tasks carry
-`observed_checkpoints` or a superseded ForcePromote carries `Ignore=true`.
-Wait for those tasks to reach durable TOMBSTONE before downgrading.
-See [WAL observation order](../../../design-docs/design_docs/wal/broadcast_ack_module.md#3-wal-observation-order).
+StreamingNode preserves FIFO order within each VChannel and the CChannel.
+Every PChannel-level copy, including ForcePromote, waits for all earlier
+consuming ACKs and gates all later copies on the PChannel. The first ACK
+registers a replicated task on a standby. After all ForcePromote copies ACK,
+the coordinator can take one snapshot of incomplete broadcasts for repair.
+BARRIER also fences later L1/L0 output in the copy's scope until its local ACK succeeds. Ordinary
+control copies have no data fence. Coordinator resource keys continue to order
+callback execution. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
 
 ## Coordinator ACK lifecycle
 
@@ -374,10 +307,9 @@ each acknowledged business shard, including uncommitted imports.
 See [retirement and replay](../../../design-docs/design_docs/wal/broadcast_ack_module.md#truncate-and-partition-drop).
 
 Compaction uses `broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)`
-to skip manual and automatic merges during a truncate. The `pendingBroadcastIndex`
-starts tracking a BroadcastID at primary registration or, on a standby, at
-the first observation or consuming ACK. Tracking ends when TOMBSTONE
-persistence succeeds. Recovery rebuilds the index before scheduling
+to skip manual and automatic merges during a truncate. The collection index
+tracks each BroadcastID from primary registration or the first replicated ACK
+until TOMBSTONE persistence succeeds. Recovery rebuilds it before scheduling
 tasks. A failed save keeps the entry, and completing one of two overlapping
 truncates leaves the other in place. Tombstone GC can run later. During rolling
 upgrades auto compaction still honors `CollectionOnTruncatingKey` and AckAll

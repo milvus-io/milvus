@@ -156,43 +156,6 @@ func TestAppendFieldDataResolvesSameColumnAsFieldIdLookup(t *testing.T) {
 	})
 }
 
-func TestAppendFieldDataBytesAndMolData(t *testing.T) {
-	src := []*schemapb.FieldData{
-		{
-			FieldId: 100, Type: schemapb.DataType_Mol,
-			ValidData: []bool{true, false},
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_MolData{MolData: &schemapb.MolArray{Data: [][]byte{{0x01, 0x02}, {}}}},
-			}},
-		},
-		{
-			FieldId: 101, Type: schemapb.DataType_Blob,
-			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_BytesData{BytesData: &schemapb.BytesArray{Data: [][]byte{{0xaa}, {0xbb, 0xcc}}}},
-			}},
-		},
-	}
-	prepared := PrepareResultFieldData(src, 2)
-	require.NotNil(t, prepared[0].GetScalars().GetMolData())
-	require.Empty(t, prepared[0].GetScalars().GetMolData().GetData())
-	require.Equal(t, 2, cap(prepared[0].GetScalars().GetMolData().GetData()))
-	require.Empty(t, GetFieldDataValidData(prepared[0]))
-	require.Equal(t, 2, cap(GetFieldDataValidData(prepared[0])))
-	require.NotNil(t, prepared[1].GetScalars().GetBytesData())
-	require.Empty(t, prepared[1].GetScalars().GetBytesData().GetData())
-	require.Equal(t, 2, cap(prepared[1].GetScalars().GetBytesData().GetData()))
-
-	for _, dst := range [][]*schemapb.FieldData{prepared, make([]*schemapb.FieldData, 2)} {
-		size0 := AppendFieldData(dst, src, 0)
-		size1 := AppendFieldData(dst, src, 1)
-		require.Equal(t, int64(3), size0)
-		require.Equal(t, int64(2), size1)
-		require.Equal(t, [][]byte{{0x01, 0x02}, {}}, dst[0].GetScalars().GetMolData().GetData())
-		require.Equal(t, []bool{true, false}, dst[0].GetValidData())
-		require.Equal(t, [][]byte{{0xaa}, {0xbb, 0xcc}}, dst[1].GetScalars().GetBytesData().GetData())
-	}
-}
-
 func benchAppend(b *testing.B, src []*schemapb.FieldData, rows int64) {
 	b.ReportAllocs()
 	b.ResetTimer()

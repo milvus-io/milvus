@@ -38,7 +38,6 @@
 #include "common/Types.h"
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
-#include "exec/expression/ActiveRows.h"
 #include "exec/expression/Element.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
@@ -74,7 +73,11 @@ struct BinaryRangeElementFunc {
         if constexpr (filter_type == FilterType::random ||
                       std::is_same_v<T, std::string> ||
                       std::is_same_v<T, std::string_view>) {
-            ForEachActiveRow(bitmap_input, start_cursor, n, [&](size_t i) {
+            bool has_bitmap_input = !bitmap_input.empty();
+            for (size_t i = 0; i < n; ++i) {
+                if (has_bitmap_input && !bitmap_input[i + start_cursor]) {
+                    continue;
+                }
                 auto offset = (offsets) ? offsets[i] : i;
                 if constexpr (lower_inclusive && upper_inclusive) {
                     res[i] = val1 <= src[offset] && src[offset] <= val2;
@@ -85,7 +88,7 @@ struct BinaryRangeElementFunc {
                 } else {
                     res[i] = val1 < src[offset] && src[offset] < val2;
                 }
-            });
+            }
             return;
         }
 
@@ -114,6 +117,9 @@ struct BinaryRangeElementFunc {
     do {                                                                    \
         if (valid_data && !valid_data[offset]) {                            \
             res[i] = valid_res[i] = false;                                  \
+            break;                                                          \
+        }                                                                   \
+        if (has_bitmap_input && !bitmap_input[i + start_cursor]) {          \
             break;                                                          \
         }                                                                   \
         if constexpr (std::is_same_v<GetType, int64_t>) {                   \
@@ -161,7 +167,8 @@ struct BinaryRangeElementFuncForJson {
                const TargetBitmapView& bitmap_input,
                size_t start_cursor,
                const int32_t* offsets = nullptr) {
-        ForEachActiveRow(bitmap_input, start_cursor, n, [&](size_t i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (size_t i = 0; i < n; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
@@ -175,7 +182,7 @@ struct BinaryRangeElementFuncForJson {
             } else {
                 BinaryRangeJSONCompare(val1 < value && value < val2);
             }
-        });
+        }
     }
 };
 
@@ -200,21 +207,25 @@ struct BinaryRangeElementFuncForArray {
                const TargetBitmapView& bitmap_input,
                size_t start_cursor,
                const int32_t* offsets = nullptr) {
+        bool has_bitmap_input = !bitmap_input.empty();
         AssertInfo(index >= 0,
                    "array element range predicate requires nested path");
-        ForEachActiveRow(bitmap_input, start_cursor, n, [&](size_t i) {
+        for (size_t i = 0; i < n; ++i) {
+            if (has_bitmap_input && !bitmap_input[i + start_cursor]) {
+                continue;
+            }
             size_t offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                return;
+                continue;
             }
             if (!HasArrayElementAt(src[offset], index)) {
                 res[i] = false;
                 valid_res[i] = false;
-                return;
+                continue;
             }
             auto value =
                 src[offset].template get_data_unchecked<GetType>(index);
@@ -227,7 +238,7 @@ struct BinaryRangeElementFuncForArray {
             } else {
                 res[i] = val1 < value && value < val2;
             }
-        });
+        }
     }
 };
 
@@ -263,8 +274,7 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
         int64_t active_count,
         int64_t batch_size,
         int32_t consistency_level,
-        const query::PlanOptions& plan_options = {},
-        const segcore::SegmentReadSnapshot* snapshot = nullptr)
+        const query::PlanOptions& plan_options = {})
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -277,8 +287,7 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
                       consistency_level,
                       false,
                       false,
-                      plan_options,
-                      snapshot),
+                      plan_options),
           expr_(expr) {
         // DetermineExecPath();
     }

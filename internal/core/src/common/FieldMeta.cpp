@@ -12,7 +12,10 @@
 #include "common/FieldMeta.h"
 
 #include <boost/lexical_cast.hpp>
+#include <ctype.h>
+#include <algorithm>
 #include <atomic>
+#include <istream>
 #include <optional>
 
 #include "Consts.h"
@@ -160,12 +163,14 @@ ParseTokenizerParams(const TypeParams& params) {
 
 namespace {
 bool
-TextFlag(const TypeParams& params, const char* key) {
+ArrayTextFlag(const TypeParams& params, const char* key) {
     auto it = params.find(key);
     if (it == params.end()) {
         return false;
     }
-    return IsGoBoolTrue(it->second);
+    const auto& value = it->second;
+    return value == "true" || value == "TRUE" || value == "True" ||
+           value == "1" || value == "t" || value == "T";
 }
 }  // namespace
 
@@ -190,7 +195,7 @@ bool
 FieldMeta::enable_match() const {
     if (is_array_text_field()) {
         return enable_analyzer() &&
-               TextFlag(data_->array_type_params_, "enable_match");
+               ArrayTextFlag(data_->array_type_params_, "enable_match");
     }
     if (!IsStringDataType(data_->type_)) {
         return false;
@@ -207,7 +212,7 @@ FieldMeta::enable_analyzer() const {
         const auto& params = data_->array_type_params_;
         const auto marker = params.find("__array_text_match__");
         return marker != params.end() && marker->second == "true" &&
-               TextFlag(params, "enable_analyzer");
+               ArrayTextFlag(params, "enable_analyzer");
     }
     if (!IsStringDataType(data_->type_)) {
         return false;
@@ -419,8 +424,23 @@ FieldMeta::ParseFrom(const milvus::proto::schema::FieldSchema& schema_proto) {
                        "max_length not found for non-Text string field");
         }
 
-        bool enable_analyzer = TextFlag(type_map, "enable_analyzer");
-        bool enable_match = TextFlag(type_map, "enable_match");
+        auto get_bool_value = [&](const std::string& key) -> bool {
+            if (!type_map.count(key)) {
+                return false;
+            }
+            auto param_str = type_map.at(key);
+            std::transform(param_str.begin(),
+                           param_str.end(),
+                           param_str.begin(),
+                           ::tolower);
+            std::istringstream ss(param_str);
+            bool b;
+            ss >> std::boolalpha >> b;
+            return b;
+        };
+
+        bool enable_analyzer = get_bool_value("enable_analyzer");
+        bool enable_match = get_bool_value("enable_match");
         auto string_params = type_map;
         string_params.erase(LOCAL_FORMAT_KEY);
 

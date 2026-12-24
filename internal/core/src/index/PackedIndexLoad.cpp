@@ -107,10 +107,10 @@ InspectPackedIndexFile(const std::vector<std::string>& files,
         use_async,
         priority,
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{});
-    return use_async
-               ? folly::coro::blockingWait(folly::coro::co_withExecutor(
-                     storage::ResolveLoadExecutor({}, op_ctx), std::move(task)))
-               : folly::coro::blockingWait(std::move(task));
+    return use_async ? folly::coro::blockingWait(folly::coro::co_withExecutor(
+                           storage::ResolveLoadExecutor({}, op_ctx, priority),
+                           std::move(task)))
+                     : folly::coro::blockingWait(std::move(task));
 }
 
 }  // namespace milvus::index

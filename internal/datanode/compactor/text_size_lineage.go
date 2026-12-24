@@ -21,8 +21,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -92,15 +92,8 @@ func newTextSizeLineage(schema *schemapb.CollectionSchema, lob *compaction.LOBCo
 	return l
 }
 
-// recordRead includes deleted and expired rows so a partial source cannot
-// contribute its entire payload to an output.
-func (l *textSizeLineage) recordRead(source, rows int) {
-	if l != nil {
-		l.sources[source].read += int64(rows)
-	}
-}
-
-// recordRange accounts for rows from one source written to one output.
+// recordRange is called only after a successful write, using the ID assigned
+// by rotation for that batch. Rows within each range have the same source.
 func (l *textSizeLineage) recordRange(outputID int64, source int, r storage.Record, start, end int) {
 	if end == start {
 		return
@@ -213,11 +206,7 @@ func (w *mergeTextSizeWriter) RecordSourceRow(readerIndex int) {
 
 func (w *mergeTextSizeWriter) Write(r storage.Record) error {
 	if len(w.batch) != r.Len() {
-		// Keep the rows. The incomplete routing prevents fill from inheriting a size.
-		mlog.RatedWarn(w.ctx, 1.0, "merge sort TEXT lineage row count mismatch",
-			mlog.Int("sourceRows", len(w.batch)), mlog.Int("recordRows", r.Len()))
-		w.batch = w.batch[:0]
-		return w.MultiSegmentWriter.Write(r)
+		return merr.WrapErrDataIntegrityMsg("merge emitted %d rows with %d source IDs", r.Len(), len(w.batch))
 	}
 	err := w.write(r, w.recordWritten)
 	w.batch = w.batch[:0]

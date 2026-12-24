@@ -33,7 +33,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/util/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/config"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -266,71 +265,19 @@ func TestWatchKnowhereFetchThreadPoolSize(t *testing.T) {
 	assert.EqualValues(t, 32, size)
 }
 
-func TestLegacyAsyncLoadThreadsWarning(t *testing.T) {
-	pt := &paramtable.ComponentParam{}
-	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
-	t.Cleanup(base.Manager().Close)
-	pt.Init(base)
-	const read = "queryNode.scheduler.maxReadConcurrentRatio"
-	const fanout = "queryNode.segcore.searchFanoutPoolSizeRatio"
-	const async = "queryNode.segcore.load.executorThreads"
-	require.NoError(t, pt.Save(read, "1.0"))
-	require.NoError(t, pt.Save(fanout, "4"))
-	require.NoError(t, pt.Save(async, "16"))
-	require.NoError(t, pt.Save(pt.QueryNodeCfg.SearchFanoutPoolSize.Key, "3"))
-	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
-	warnLegacyAsyncLoadThreads(t.Context(), pt)
-	require.NotContains(t, sink.String(), read)
-	require.NotContains(t, sink.String(), fanout)
-	require.Contains(t, sink.String(), async)
-	require.Contains(t, sink.String(), pt.QueryNodeCfg.AsyncLoadExecutorSize.Key)
-}
-
-func TestSearchFanoutPoolSizeUpdates(t *testing.T) {
-	pt := &paramtable.ComponentParam{}
-	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
-	t.Cleanup(base.Manager().Close)
-	pt.Init(base)
-	item := &pt.QueryNodeCfg.SearchFanoutPoolSize
-	require.NoError(t, pt.Save(item.Key, "0.5"))
-	var workers int
-	defer pt.WatchPoolSize(item, "fanout", func(n int) { workers = n })()
-	require.Equal(t, (hardware.GetCPUNum()+1)/2, workers)
-	require.NoError(t, pt.Save(pt.CommonCfg.ThreadPoolMaxThreadsSize.Key, "1"))
-	require.Equal(t, (hardware.GetCPUNum()+1)/2, workers)
-
-	// Management updates publish the value before sending a separator-free key.
-	manager := base.Manager()
-	key := config.FormatKey(item.Key)
-	for _, change := range []struct {
-		eventType, value string
-		want             int
-	}{
-		{config.CreateType, "1", min(1024, hardware.GetCPUNum())},
-		{config.UpdateType, "NaN", min(1024, 2*hardware.GetCPUNum())},
-		{config.UpdateType, "0.0001", 1},
-		{config.DeleteType, "0.0001", min(1024, 2*hardware.GetCPUNum())},
-	} {
-		if change.eventType == config.DeleteType {
-			manager.ResetConfig(key)
-		} else {
-			manager.SetConfig(key, change.value)
-		}
-		manager.EvictCachedValue(key)
-		manager.OnEvent(&config.Event{
-			EventSource: "EtcdSource",
-			EventType:   change.eventType,
-			Key:         key,
-			Value:       change.value,
-			HasUpdated:  true,
-		})
-		require.Equal(t, change.want, workers, change.eventType)
-	}
-}
-
 func TestSetupCoreConfigChangeCallback(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
+	previousFanout := pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.GetValue()
+	t.Cleanup(func() {
+		assert.NoError(t, pt.Save(pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.Key, previousFanout))
+	})
+	var fanoutCoefficient float64
+	patch := mockey.Mock(UpdateSearchFanoutThreadCoreCoefficient).To(func(value float64) {
+		fanoutCoefficient = value
+	}).Build()
+	defer patch.UnPatch()
+
 	assert.NotPanics(t, func() { SetupCoreConfigChangelCallback() })
 
 	// verify thread pool callbacks are triggered by saving valid values
@@ -343,8 +290,52 @@ func TestSetupCoreConfigChangeCallback(t *testing.T) {
 	assert.NoError(t, pt.Save(pt.CommonCfg.LowPriorityThreadCoreCoefficient.Key, "2"))
 	assert.Equal(t, "2", pt.CommonCfg.LowPriorityThreadCoreCoefficient.GetValue())
 
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.Key, "3.5"))
+	assert.Equal(t, 3.5, fanoutCoefficient)
+
 	assert.NoError(t, pt.Save(pt.CommonCfg.ThreadPoolMaxThreadsSize.Key, "32"))
 	assert.Equal(t, "32", pt.CommonCfg.ThreadPoolMaxThreadsSize.GetValue())
+	assert.Equal(t, 3.5, fanoutCoefficient)
+
+	// Management updates publish the value before sending a separator-free key.
+	manager := paramtable.GetBaseTable().Manager()
+	fanoutKey := config.FormatKey(pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.Key)
+	for _, change := range []struct {
+		eventType, value string
+		want             float64
+	}{
+		{config.CreateType, "4.5", 4.5},
+		{config.UpdateType, "NaN", float64(paramtable.DefaultSearchFanoutPoolSizeRatio)},
+		{config.UpdateType, "+Inf", float64(paramtable.DefaultSearchFanoutPoolSizeRatio)},
+		{config.UpdateType, "1e100", float64(paramtable.DefaultSearchFanoutPoolSizeRatio)},
+		{config.UpdateType, "2147483647", float64(paramtable.DefaultSearchFanoutPoolSizeRatio)},
+		{config.UpdateType, "0.1", 0.1},
+	} {
+		manager.SetConfig(fanoutKey, change.value)
+		manager.EvictCachedValue(fanoutKey)
+		manager.OnEvent(&config.Event{
+			EventSource: "EtcdSource",
+			EventType:   change.eventType,
+			Key:         fanoutKey,
+			Value:       change.value,
+			HasUpdated:  true,
+		})
+		assert.Equal(t, change.want, pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.GetAsFloat())
+		assert.Equal(t, change.want, fanoutCoefficient)
+	}
+	manager.ResetConfig(fanoutKey)
+	manager.EvictCachedValue(fanoutKey)
+	fallbackRatio := pt.QueryNodeCfg.SearchFanoutPoolSizeRatio.GetAsFloat()
+	require.NotEqual(t, 0.1, fallbackRatio)
+	// A delete event carries the removed value, not the current fallback.
+	manager.OnEvent(&config.Event{
+		EventSource: "EtcdSource",
+		EventType:   config.DeleteType,
+		Key:         fanoutKey,
+		Value:       "0.1",
+		HasUpdated:  true,
+	})
+	assert.Equal(t, fallbackRatio, fanoutCoefficient)
 
 	previousReadWindow := getLoadFieldDataReadWindowSizeBytes()
 	t.Cleanup(func() {
@@ -627,24 +618,6 @@ func TestDiskFileWriterConfigLocksBeforeReading(t *testing.T) {
 	diskFileWriterConfigMu.Unlock()
 }
 
-func TestDiskWriterConfigRefresh(t *testing.T) {
-	params := &paramtable.ComponentParam{}
-	params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil)))
-	cfg := &params.QueryNodeCfg
-	t.Cleanup(func() {
-		cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0")
-		cfg.DiskWriteBufferSizeKb.SwapTempValue("")
-		require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
-	})
-	cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0")
-	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
-	cfg.DiskWriteBufferSizeKb.SwapTempValue("128")
-	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
-	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
-	cfg.LocalFileIOThreadPoolSizeFactor.SwapTempValue("0.001")
-	require.NoError(t, InitDiskFileWriterConfig(t.Context(), params))
-}
-
 func TestInitLoonReaderConfig(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
@@ -754,17 +727,17 @@ func TestRegisterLoonReaderConfigWatchers(t *testing.T) {
 
 func TestUpdateLoadTransientBudgetBytes(t *testing.T) {
 	assert.NotPanics(t, func() {
-		updateLoadTransientBudgetBytes(0)
-		updateLoadTransientBudgetBytes(128 * 1024 * 1024)
+		UpdateLoadTransientBudgetBytes(0)
+		UpdateLoadTransientBudgetBytes(128 * 1024 * 1024)
 	})
 }
 
 func TestUpdateLoadAdmissionSlots(t *testing.T) {
-	defer updateLoadAdmissionSlots(0)
+	defer UpdateLoadAdmissionSlots(0)
 	assert.NotPanics(t, func() {
-		updateLoadAdmissionSlots(0)
-		updateLoadAdmissionSlots(16)
-		updateLoadAdmissionSlots(-1)
+		UpdateLoadAdmissionSlots(0)
+		UpdateLoadAdmissionSlots(16)
+		UpdateLoadAdmissionSlots(-1)
 	})
 }
 

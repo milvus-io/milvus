@@ -142,24 +142,6 @@ func TestFixtureWriterKeyFaultRecovery(t *testing.T) {
 	require.NotContains(t, string(contents), base64.StdEncoding.EncodeToString(key))
 }
 
-func TestFixtureEncryptFaultFollowsCollectionAcrossRoles(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv(fixtureControlEnv, dir)
-	fault := []byte(`{"role":"*","ez_id":17,"collection_id":23,"operation":"encrypt"}`)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "fault.json"), fault, 0o600))
-	for _, role := range []string{"proxy", "streamingnode"} {
-		var writer fixtureCipher
-		require.NoError(t, writer.Init(map[string]string{"cipher.milvusRoleName": role}))
-		_, _, err := writer.GetEncryptor(17, 23)
-		require.Error(t, err)
-		_, _, err = writer.GetEncryptor(17, 24)
-		require.NoError(t, err)
-		_, _, err = writer.GetEncryptor(18, 23)
-		require.NoError(t, err)
-		require.NotEmpty(t, writer.GetUnsafeKey(17, 23))
-	}
-}
-
 func TestFixtureCipherDerivesDistinctEZKeysWithoutState(t *testing.T) {
 	cipher := fixtureCipher{}
 

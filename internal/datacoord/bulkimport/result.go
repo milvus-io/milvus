@@ -62,13 +62,9 @@ func loadReshardResultManifest(ctx context.Context, cm storage.ChunkManager, job
 	return manifest, nil
 }
 
-func validateReshardManifest(manifest *importv3pb.ReshardManifest, expectedRunID int64) error {
+func validateReshardManifest(manifest *importv3pb.ReshardManifest) error {
 	if manifest == nil {
 		return merr.WrapErrDataIntegrityMsg("reshard manifest is nil")
-	}
-	// Older manifests omit run_id (0); keep accepting them across upgrades.
-	if manifest.GetRunId() < 0 || (manifest.GetRunId() > 0 && manifest.GetRunId() != expectedRunID) {
-		return merr.WrapErrDataIntegrityMsg("reshard manifest run_id mismatch: got=%d want=%d", manifest.GetRunId(), expectedRunID)
 	}
 	seen := make(map[string]struct{}, len(manifest.GetFragments()))
 	for _, fragment := range manifest.GetFragments() {

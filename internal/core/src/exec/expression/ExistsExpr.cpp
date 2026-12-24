@@ -20,7 +20,6 @@
 
 #include "bitset/bitset.h"
 #include "common/Consts.h"
-#include "exec/expression/ActiveRows.h"
 #include "exec/expression/ExprCacheHelper.h"
 #include "common/EasyAssert.h"
 #include "common/Json.h"
@@ -211,17 +210,21 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
             processed_cursor += size;
             return;
         }
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
+        bool has_bitmap_input = !bitmap_input.empty();
+        for (int i = 0; i < size; ++i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = false;
-                return;
+                continue;
+            }
+            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                continue;
             }
             res[i] = data[offset].exist(pointer);
-        });
+        }
         processed_cursor += size;
     };
 

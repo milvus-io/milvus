@@ -58,11 +58,11 @@ func UpdateIndexSliceSize(size int) {
 	C.SetIndexSliceSize(C.int64_t(size))
 }
 
-func updateLoadTransientBudgetBytes(bytes int64) {
+func UpdateLoadTransientBudgetBytes(bytes int64) {
 	C.SetLoadTransientBudgetBytes(C.int64_t(bytes))
 }
 
-func updateLoadAdmissionSlots(slots int64) {
+func UpdateLoadAdmissionSlots(slots int64) {
 	C.SetLoadAdmissionSlots(C.int64_t(slots))
 }
 
@@ -74,8 +74,8 @@ func UpdateMiddlePriorityThreadCoreCoefficient(coefficient float64) {
 	C.SetMiddlePriorityThreadCoreCoefficient(C.float(coefficient))
 }
 
-func updateSearchFanoutThreads(threads int) {
-	C.executor_set_search_fanout_thread_num(C.int(threads))
+func UpdateSearchFanoutThreadCoreCoefficient(coefficient float64) {
+	C.executor_set_search_fanout_thread_core_coefficient(C.float(coefficient))
 }
 
 func UpdateLowPriorityThreadCoreCoefficient(coefficient float64) {
@@ -356,26 +356,25 @@ func registerQueryNodeAsyncLoadThreadPoolConfig(ctx context.Context, pt *paramta
 	if ctx == nil {
 		ctx = context.TODO()
 	}
-	cfg := &pt.QueryNodeCfg
+	item := &pt.QueryNodeCfg.LoadExecutorThreads
 	var mu sync.Mutex
 	syncConfig := func() error {
 		mu.Lock()
 		defer mu.Unlock()
-		threads := cfg.AsyncLoadExecutorSize.GetAsInt()
+		threads := item.GetAsInt()
 		if err := apply(threads); err != nil {
 			return err
 		}
 		mlog.Info(ctx, "Async load executor configuration updated", mlog.Int("threads", threads))
 		return nil
 	}
-	handler := config.NewHandler("querynode.asyncLoadExecutor", func(evt *config.Event) {
+	pt.Watch(item.Key, config.NewHandler(item.Key+".querynode", func(evt *config.Event) {
 		if evt.HasUpdated {
 			if err := syncConfig(); err != nil {
 				mlog.Warn(ctx, "Failed to update async load executor configuration", mlog.Err(err))
 			}
 		}
-	})
-	pt.Watch(cfg.AsyncLoadExecutorSize.Key, handler)
+	}))
 	return syncConfig()
 }
 
@@ -401,8 +400,8 @@ func applyQueryNodeLoadConfig(enabled bool, budgetBytes, slots int64) error {
 			return err
 		}
 	}
-	updateLoadTransientBudgetBytes(budgetBytes)
-	updateLoadAdmissionSlots(slots)
+	UpdateLoadTransientBudgetBytes(budgetBytes)
+	UpdateLoadAdmissionSlots(slots)
 	if enabled {
 		return updateLoadAsyncReadEnabled(true)
 	}

@@ -93,23 +93,3 @@ func TestBroadcastAckSingleAttemptUsesCallerContext(t *testing.T) {
 		})
 	}
 }
-
-func TestBroadcastObserveLifetime(t *testing.T) {
-	service := &clientbroadcast.GRPCBroadcastServiceImpl{}
-	defer mockey.Mock((*ackTestClient).Broadcast).Return(service).Build().UnPatch()
-	observe := mockey.Mock((*clientbroadcast.GRPCBroadcastServiceImpl).Observe).To(
-		func(_ *clientbroadcast.GRPCBroadcastServiceImpl, ctx context.Context, msgs ...message.ImmutableMessage) error {
-			require.Same(t, t.Context(), ctx)
-			require.Len(t, msgs, 2)
-			return context.Canceled
-		}).Build()
-	defer observe.UnPatch()
-	b := broadcast{&walAccesserImpl{lifetime: typeutil.NewLifetime(), streamingCoordClient: &ackTestClient{}}}
-	require.ErrorIs(t, b.Observe(t.Context(), nil, nil), context.Canceled)
-	b.lifetime.SetState(typeutil.LifetimeStateStopped)
-	b.lifetime.Wait()
-	require.ErrorIs(t, b.Observe(t.Context(), nil), ErrWALAccesserClosed)
-	require.Equal(t, 1, observe.Times())
-	require.NoError(t, (&noopBroadcast{}).Ack(t.Context(), nil))
-	require.NoError(t, (&noopBroadcast{}).Observe(t.Context(), nil))
-}

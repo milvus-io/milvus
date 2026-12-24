@@ -95,7 +95,7 @@ func (h *FieldSchemaHelper) GetMultiAnalyzerParams() (string, bool) {
 	if !h.EnableAnalyzer() {
 		return "", false
 	}
-	value, err := h.typeParams.Get(common.MultiAnalyzerParamKey)
+	value, err := h.typeParams.Get("multi_analyzer_params")
 	return value, err == nil
 }
 

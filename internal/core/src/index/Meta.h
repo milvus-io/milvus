@@ -113,7 +113,6 @@ constexpr const char* PK_INDEX_TYPE = "pk_index_type";
 constexpr const char* PK_INDEX_TYPE_STL_SORT = "STL_SORT";
 
 // index config key
-constexpr const char* ENABLE_ASYNC_LOAD = "enable_async_load";
 constexpr const char* MMAP_FILE_PATH = "mmap_filepath";
 constexpr const char* ENABLE_MMAP = "enable_mmap";
 constexpr const char* ENABLE_MMAP_I2O_MAP = "enable_mmap_i2o_map";

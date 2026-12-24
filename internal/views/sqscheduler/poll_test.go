@@ -21,8 +21,8 @@ type trackedQueue struct {
 	dispatches int
 }
 
-func (q *trackedQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask {
-	head := q.handlePendingQueue.peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield)
+func (q *trackedQueue) peek(gpuAvailable bool) *stageTask {
+	head := q.handlePendingQueue.peek(gpuAvailable)
 	if head != nil {
 		q.dispatches++
 	}
@@ -63,7 +63,7 @@ func TestSQPollKeepsPendingWork(t *testing.T) {
 			}
 			s.mu.Lock()
 			wait := h.run.observation.HandleQueueDuration
-			lanes, pending := q.wideCPU.Len(), q.len()
+			lanes, pending := q.cpu.Len(), q.len()
 			s.mu.Unlock()
 			require.Equal(t, 1, lanes)
 			require.Equal(t, 2*width-slots, pending)
@@ -74,10 +74,9 @@ func TestSQPollKeepsPendingWork(t *testing.T) {
 			require.Greater(t, h.run.observation.QueueDuration, wait)
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			require.Equal(t, 2*width, q.dispatches)
-			require.Equal(t, narrowYieldTurns, s.cpuNarrowTurns)
+			require.Equal(t, slots, q.dispatches)
 			require.Equal(t, []string{"search", "search"}, q.pushes)
-			require.Zero(t, q.wideCPU.Len())
+			require.Zero(t, q.cpu.Len())
 			require.Zero(t, q.len())
 			require.Zero(t, h.run.active)
 			for _, r := range []*stageRequest{a, b} {
@@ -173,11 +172,10 @@ func TestSQPollGPUHandoff(t *testing.T) {
 	require.NoError(t, h.run.err)
 	require.Equal(t, firstWait+gpu.entries[0].started.Sub(waitingSince), h.run.observation.HandleQueueDuration)
 	require.Equal(t, []string{"search", "refine_selection", "local_refine"}, q.pushes)
-	require.Equal(t, 4, q.dispatches) // Both refine tasks compete, reduction is inline.
+	require.Equal(t, 3, q.dispatches) // The GPU worker keeps the second refine task.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	require.Zero(t, s.slots.active)
-	require.Zero(t, s.slots.gpuActive)
+	require.Zero(t, s.slots)
 }
 
 func TestSQPollCancellationDuringTransition(t *testing.T) {
@@ -283,8 +281,7 @@ func TestSQPollShutdownDuringFanout(t *testing.T) {
 			receive(t, stopped)
 			owners.Wait()
 			require.Zero(t, s.queue.len())
-			require.Zero(t, s.slots.active)
-			require.Zero(t, s.slots.gpuActive)
+			require.Zero(t, s.slots)
 			require.Empty(t, s.handles)
 		})
 	}

@@ -84,9 +84,6 @@ const (
 	MessageTypeRefreshExternalCollection MessageType = MessageType(messagespb.MessageType_RefreshExternalCollection)
 	MessageTypeAlterRLSMetadata          MessageType = MessageType(messagespb.MessageType_AlterRLSMetadata)
 	MessageTypeDropRLSMetadata           MessageType = MessageType(messagespb.MessageType_DropRLSMetadata)
-	MessageTypePrepareShardSplit         MessageType = MessageType(messagespb.MessageType_PrepareShardSplit)
-	MessageTypeSwitchShardSplit          MessageType = MessageType(messagespb.MessageType_SwitchShardSplit)
-	MessageTypeRetireSplitSource         MessageType = MessageType(messagespb.MessageType_RetireSplitSource)
 )
 
 // Export extra message type
@@ -232,12 +229,6 @@ type (
 	AlterRLSMetadataMessageBody            = messagespb.AlterRLSMetadataMessageBody
 	DropRLSMetadataMessageHeader           = messagespb.DropRLSMetadataMessageHeader
 	DropRLSMetadataMessageBody             = messagespb.DropRLSMetadataMessageBody
-	PrepareShardSplitMessageHeader         = messagespb.PrepareShardSplitMessageHeader
-	PrepareShardSplitMessageBody           = messagespb.PrepareShardSplitMessageBody
-	SwitchShardSplitMessageHeader          = messagespb.SwitchShardSplitMessageHeader
-	SwitchShardSplitMessageBody            = messagespb.SwitchShardSplitMessageBody
-	RetireSplitSourceMessageHeader         = messagespb.RetireSplitSourceMessageHeader
-	RetireSplitSourceMessageBody           = messagespb.RetireSplitSourceMessageBody
 )
 
 // Type aliases for AddFileResourceMessageV2
@@ -3263,156 +3254,6 @@ var MustAsBroadcastDropRLSMetadataMessageV2 = MustAsSpecializedBroadcastMessage[
 // NewDropRLSMetadataMessageBuilderV2 creates a new message builder for DropRLSMetadataMessageV2
 var NewDropRLSMetadataMessageBuilderV2 = newMutableMessageBuilder[*DropRLSMetadataMessageHeader, *DropRLSMetadataMessageBody]
 
-// Type aliases for PrepareShardSplitMessageV2
-type (
-	MutablePrepareShardSplitMessageV2           = specializedMutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-	ImmutablePrepareShardSplitMessageV2         = SpecializedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-	OwnedImmutablePrepareShardSplitMessageV2    = SpecializedOwnedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-	RetainedImmutablePrepareShardSplitMessageV2 = SpecializedRetainedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-	BroadcastPrepareShardSplitMessageV2         = SpecializedBroadcastMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-	BroadcastResultPrepareShardSplitMessageV2   = BroadcastResult[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-	AckResultPrepareShardSplitMessageV2         = AckResult[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-)
-
-// MessageTypeWithVersion for PrepareShardSplitMessageV2
-var MessageTypePrepareShardSplitV2 = MessageTypeWithVersion{
-	MessageType: MessageTypePrepareShardSplit,
-	Version:     VersionV2,
-}
-
-// MessageSpecializedType for PrepareShardSplitMessageV2
-var SpecializedTypePrepareShardSplitV2 = MessageSpecializedType{
-	BodyType:   reflect.TypeOf((*PrepareShardSplitMessageBody)(nil)),
-	HeaderType: reflect.TypeOf((*PrepareShardSplitMessageHeader)(nil)),
-}
-
-// AsMutablePrepareShardSplitMessageV2 converts a BasicMessage to MutablePrepareShardSplitMessageV2
-var AsMutablePrepareShardSplitMessageV2 = asSpecializedMutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-
-// MustAsMutablePrepareShardSplitMessageV2 converts a BasicMessage to MutablePrepareShardSplitMessageV2, panics on error
-var MustAsMutablePrepareShardSplitMessageV2 = mustAsSpecializedMutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-
-// AsImmutablePrepareShardSplitMessageV2 converts an ImmutableMessage to ImmutablePrepareShardSplitMessageV2
-var AsImmutablePrepareShardSplitMessageV2 = asSpecializedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-
-// MustAsImmutablePrepareShardSplitMessageV2 converts an ImmutableMessage to ImmutablePrepareShardSplitMessageV2, panics on error
-var MustAsImmutablePrepareShardSplitMessageV2 = MustAsSpecializedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-
-// MustAsOwnedImmutablePrepareShardSplitMessageV2 converts an OwnedImmutableMessage to OwnedImmutablePrepareShardSplitMessageV2, panics on error
-var MustAsOwnedImmutablePrepareShardSplitMessageV2 = MustAsSpecializedOwnedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-
-// MustAsRetainedImmutablePrepareShardSplitMessageV2 converts a RetainedImmutableMessage to RetainedImmutablePrepareShardSplitMessageV2, panics on error
-var MustAsRetainedImmutablePrepareShardSplitMessageV2 = MustAsSpecializedRetainedImmutableMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-
-// AsBroadcastPrepareShardSplitMessageV2 converts a BasicMessage to BroadcastPrepareShardSplitMessageV2
-var AsBroadcastPrepareShardSplitMessageV2 = asSpecializedBroadcastMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-
-// MustAsBroadcastPrepareShardSplitMessageV2 converts a BasicMessage to BroadcastPrepareShardSplitMessageV2, panics on error
-var MustAsBroadcastPrepareShardSplitMessageV2 = MustAsSpecializedBroadcastMessage[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-
-// NewPrepareShardSplitMessageBuilderV2 creates a new message builder for PrepareShardSplitMessageV2
-var NewPrepareShardSplitMessageBuilderV2 = newMutableMessageBuilder[*PrepareShardSplitMessageHeader, *PrepareShardSplitMessageBody]
-
-// Type aliases for SwitchShardSplitMessageV2
-type (
-	MutableSwitchShardSplitMessageV2           = specializedMutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-	ImmutableSwitchShardSplitMessageV2         = SpecializedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-	OwnedImmutableSwitchShardSplitMessageV2    = SpecializedOwnedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-	RetainedImmutableSwitchShardSplitMessageV2 = SpecializedRetainedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-	BroadcastSwitchShardSplitMessageV2         = SpecializedBroadcastMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-	BroadcastResultSwitchShardSplitMessageV2   = BroadcastResult[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-	AckResultSwitchShardSplitMessageV2         = AckResult[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-)
-
-// MessageTypeWithVersion for SwitchShardSplitMessageV2
-var MessageTypeSwitchShardSplitV2 = MessageTypeWithVersion{
-	MessageType: MessageTypeSwitchShardSplit,
-	Version:     VersionV2,
-}
-
-// MessageSpecializedType for SwitchShardSplitMessageV2
-var SpecializedTypeSwitchShardSplitV2 = MessageSpecializedType{
-	BodyType:   reflect.TypeOf((*SwitchShardSplitMessageBody)(nil)),
-	HeaderType: reflect.TypeOf((*SwitchShardSplitMessageHeader)(nil)),
-}
-
-// AsMutableSwitchShardSplitMessageV2 converts a BasicMessage to MutableSwitchShardSplitMessageV2
-var AsMutableSwitchShardSplitMessageV2 = asSpecializedMutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-
-// MustAsMutableSwitchShardSplitMessageV2 converts a BasicMessage to MutableSwitchShardSplitMessageV2, panics on error
-var MustAsMutableSwitchShardSplitMessageV2 = mustAsSpecializedMutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-
-// AsImmutableSwitchShardSplitMessageV2 converts an ImmutableMessage to ImmutableSwitchShardSplitMessageV2
-var AsImmutableSwitchShardSplitMessageV2 = asSpecializedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-
-// MustAsImmutableSwitchShardSplitMessageV2 converts an ImmutableMessage to ImmutableSwitchShardSplitMessageV2, panics on error
-var MustAsImmutableSwitchShardSplitMessageV2 = MustAsSpecializedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-
-// MustAsOwnedImmutableSwitchShardSplitMessageV2 converts an OwnedImmutableMessage to OwnedImmutableSwitchShardSplitMessageV2, panics on error
-var MustAsOwnedImmutableSwitchShardSplitMessageV2 = MustAsSpecializedOwnedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-
-// MustAsRetainedImmutableSwitchShardSplitMessageV2 converts a RetainedImmutableMessage to RetainedImmutableSwitchShardSplitMessageV2, panics on error
-var MustAsRetainedImmutableSwitchShardSplitMessageV2 = MustAsSpecializedRetainedImmutableMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-
-// AsBroadcastSwitchShardSplitMessageV2 converts a BasicMessage to BroadcastSwitchShardSplitMessageV2
-var AsBroadcastSwitchShardSplitMessageV2 = asSpecializedBroadcastMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-
-// MustAsBroadcastSwitchShardSplitMessageV2 converts a BasicMessage to BroadcastSwitchShardSplitMessageV2, panics on error
-var MustAsBroadcastSwitchShardSplitMessageV2 = MustAsSpecializedBroadcastMessage[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-
-// NewSwitchShardSplitMessageBuilderV2 creates a new message builder for SwitchShardSplitMessageV2
-var NewSwitchShardSplitMessageBuilderV2 = newMutableMessageBuilder[*SwitchShardSplitMessageHeader, *SwitchShardSplitMessageBody]
-
-// Type aliases for RetireSplitSourceMessageV2
-type (
-	MutableRetireSplitSourceMessageV2           = specializedMutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-	ImmutableRetireSplitSourceMessageV2         = SpecializedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-	OwnedImmutableRetireSplitSourceMessageV2    = SpecializedOwnedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-	RetainedImmutableRetireSplitSourceMessageV2 = SpecializedRetainedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-	BroadcastRetireSplitSourceMessageV2         = SpecializedBroadcastMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-	BroadcastResultRetireSplitSourceMessageV2   = BroadcastResult[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-	AckResultRetireSplitSourceMessageV2         = AckResult[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-)
-
-// MessageTypeWithVersion for RetireSplitSourceMessageV2
-var MessageTypeRetireSplitSourceV2 = MessageTypeWithVersion{
-	MessageType: MessageTypeRetireSplitSource,
-	Version:     VersionV2,
-}
-
-// MessageSpecializedType for RetireSplitSourceMessageV2
-var SpecializedTypeRetireSplitSourceV2 = MessageSpecializedType{
-	BodyType:   reflect.TypeOf((*RetireSplitSourceMessageBody)(nil)),
-	HeaderType: reflect.TypeOf((*RetireSplitSourceMessageHeader)(nil)),
-}
-
-// AsMutableRetireSplitSourceMessageV2 converts a BasicMessage to MutableRetireSplitSourceMessageV2
-var AsMutableRetireSplitSourceMessageV2 = asSpecializedMutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-
-// MustAsMutableRetireSplitSourceMessageV2 converts a BasicMessage to MutableRetireSplitSourceMessageV2, panics on error
-var MustAsMutableRetireSplitSourceMessageV2 = mustAsSpecializedMutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-
-// AsImmutableRetireSplitSourceMessageV2 converts an ImmutableMessage to ImmutableRetireSplitSourceMessageV2
-var AsImmutableRetireSplitSourceMessageV2 = asSpecializedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-
-// MustAsImmutableRetireSplitSourceMessageV2 converts an ImmutableMessage to ImmutableRetireSplitSourceMessageV2, panics on error
-var MustAsImmutableRetireSplitSourceMessageV2 = MustAsSpecializedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-
-// MustAsOwnedImmutableRetireSplitSourceMessageV2 converts an OwnedImmutableMessage to OwnedImmutableRetireSplitSourceMessageV2, panics on error
-var MustAsOwnedImmutableRetireSplitSourceMessageV2 = MustAsSpecializedOwnedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-
-// MustAsRetainedImmutableRetireSplitSourceMessageV2 converts a RetainedImmutableMessage to RetainedImmutableRetireSplitSourceMessageV2, panics on error
-var MustAsRetainedImmutableRetireSplitSourceMessageV2 = MustAsSpecializedRetainedImmutableMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-
-// AsBroadcastRetireSplitSourceMessageV2 converts a BasicMessage to BroadcastRetireSplitSourceMessageV2
-var AsBroadcastRetireSplitSourceMessageV2 = asSpecializedBroadcastMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-
-// MustAsBroadcastRetireSplitSourceMessageV2 converts a BasicMessage to BroadcastRetireSplitSourceMessageV2, panics on error
-var MustAsBroadcastRetireSplitSourceMessageV2 = MustAsSpecializedBroadcastMessage[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-
-// NewRetireSplitSourceMessageBuilderV2 creates a new message builder for RetireSplitSourceMessageV2
-var NewRetireSplitSourceMessageBuilderV2 = newMutableMessageBuilder[*RetireSplitSourceMessageHeader, *RetireSplitSourceMessageBody]
-
 // messageTypeMap make the contriants that one header type can only be used for one message type.
 var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.AddFileResourceMessageHeader{}):           MessageTypeAddFileResource,
@@ -3463,17 +3304,14 @@ var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.InsertMessageHeaderV2{}):                  MessageTypeInsert,
 	reflect.TypeOf(&messagespb.MVCCBarrierMessageHeader{}):               MessageTypeMVCCBarrier,
 	reflect.TypeOf(&messagespb.ManualFlushMessageHeader{}):               MessageTypeManualFlush,
-	reflect.TypeOf(&messagespb.PrepareShardSplitMessageHeader{}):         MessageTypePrepareShardSplit,
 	reflect.TypeOf(&messagespb.RecoveryBarrierMessageHeader{}):           MessageTypeRecoveryBarrier,
 	reflect.TypeOf(&messagespb.RefreshExternalCollectionMessageHeader{}): MessageTypeRefreshExternalCollection,
 	reflect.TypeOf(&messagespb.RemoveFileResourceMessageHeader{}):        MessageTypeRemoveFileResource,
 	reflect.TypeOf(&messagespb.RestoreRBACMessageHeader{}):               MessageTypeRestoreRBAC,
 	reflect.TypeOf(&messagespb.RestoreSnapshotMessageHeader{}):           MessageTypeRestoreSnapshot,
-	reflect.TypeOf(&messagespb.RetireSplitSourceMessageHeader{}):         MessageTypeRetireSplitSource,
 	reflect.TypeOf(&messagespb.RollbackImportMessageHeader{}):            MessageTypeRollbackImport,
 	reflect.TypeOf(&messagespb.RollbackTxnMessageHeader{}):               MessageTypeRollbackTxn,
 	reflect.TypeOf(&messagespb.SchemaChangeMessageHeader{}):              MessageTypeSchemaChange,
-	reflect.TypeOf(&messagespb.SwitchShardSplitMessageHeader{}):          MessageTypeSwitchShardSplit,
 	reflect.TypeOf(&messagespb.TimeTickMessageHeader{}):                  MessageTypeTimeTick,
 	reflect.TypeOf(&messagespb.TruncateCollectionMessageHeader{}):        MessageTypeTruncateCollection,
 	reflect.TypeOf(&messagespb.TxnMessageHeader{}):                       MessageTypeTxn,
@@ -3547,17 +3385,14 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 	MessageTypeInsertV2:                    SpecializedTypeInsertV2,
 	MessageTypeMVCCBarrierV2:               SpecializedTypeMVCCBarrierV2,
 	MessageTypeManualFlushV2:               SpecializedTypeManualFlushV2,
-	MessageTypePrepareShardSplitV2:         SpecializedTypePrepareShardSplitV2,
 	MessageTypeRecoveryBarrierV2:           SpecializedTypeRecoveryBarrierV2,
 	MessageTypeRefreshExternalCollectionV2: SpecializedTypeRefreshExternalCollectionV2,
 	MessageTypeRemoveFileResourceV2:        SpecializedTypeRemoveFileResourceV2,
 	MessageTypeRestoreRBACV2:               SpecializedTypeRestoreRBACV2,
 	MessageTypeRestoreSnapshotV2:           SpecializedTypeRestoreSnapshotV2,
-	MessageTypeRetireSplitSourceV2:         SpecializedTypeRetireSplitSourceV2,
 	MessageTypeRollbackImportV2:            SpecializedTypeRollbackImportV2,
 	MessageTypeRollbackTxnV2:               SpecializedTypeRollbackTxnV2,
 	MessageTypeSchemaChangeV2:              SpecializedTypeSchemaChangeV2,
-	MessageTypeSwitchShardSplitV2:          SpecializedTypeSwitchShardSplitV2,
 	MessageTypeTimeTickV1:                  SpecializedTypeTimeTickV1,
 	MessageTypeTruncateCollectionV2:        SpecializedTypeTruncateCollectionV2,
 	MessageTypeTxnV2:                       SpecializedTypeTxnV2,
@@ -3615,17 +3450,14 @@ var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWit
 	SpecializedTypeInsertV2:                    MessageTypeInsertV2,
 	SpecializedTypeMVCCBarrierV2:               MessageTypeMVCCBarrierV2,
 	SpecializedTypeManualFlushV2:               MessageTypeManualFlushV2,
-	SpecializedTypePrepareShardSplitV2:         MessageTypePrepareShardSplitV2,
 	SpecializedTypeRecoveryBarrierV2:           MessageTypeRecoveryBarrierV2,
 	SpecializedTypeRefreshExternalCollectionV2: MessageTypeRefreshExternalCollectionV2,
 	SpecializedTypeRemoveFileResourceV2:        MessageTypeRemoveFileResourceV2,
 	SpecializedTypeRestoreRBACV2:               MessageTypeRestoreRBACV2,
 	SpecializedTypeRestoreSnapshotV2:           MessageTypeRestoreSnapshotV2,
-	SpecializedTypeRetireSplitSourceV2:         MessageTypeRetireSplitSourceV2,
 	SpecializedTypeRollbackImportV2:            MessageTypeRollbackImportV2,
 	SpecializedTypeRollbackTxnV2:               MessageTypeRollbackTxnV2,
 	SpecializedTypeSchemaChangeV2:              MessageTypeSchemaChangeV2,
-	SpecializedTypeSwitchShardSplitV2:          MessageTypeSwitchShardSplitV2,
 	SpecializedTypeTimeTickV1:                  MessageTypeTimeTickV1,
 	SpecializedTypeTruncateCollectionV2:        MessageTypeTruncateCollectionV2,
 	SpecializedTypeTxnV2:                       MessageTypeTxnV2,

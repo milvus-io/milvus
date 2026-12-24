@@ -65,9 +65,9 @@ TEST(AsyncLoadExecutorTest, MiddleOrdersOlderCompletionBeforeNewFields) {
     std::vector<int> order;
     std::vector<folly::Future<folly::Unit>> work;
     milvus::OpContext older({}, 10), newer({}, 20), urgent({}, 99);
-    newer.runtime_load_priority = LoadSchedulingPriority::High;
-    older.runtime_load_priority = LoadSchedulingPriority::High;
-    urgent.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    newer.runtime_load_priority = proto::common::LoadPriority::HIGH;
+    older.runtime_load_priority = proto::common::LoadPriority::HIGH;
+    urgent.runtime_load_priority = kUrgentRuntimeLoadPriority;
     auto add = [&](const OpContext* ctx,
                    int id,
                    proto::common::LoadPriority configured =
@@ -81,11 +81,11 @@ TEST(AsyncLoadExecutorTest, MiddleOrdersOlderCompletionBeforeNewFields) {
     add(nullptr, 0);
     add(&older, 10);
     add(&older, 11);  // Equal sequence stays FIFO.
-    older.runtime_load_priority = LoadSchedulingPriority::Low;
+    older.runtime_load_priority = proto::common::LoadPriority::LOW;
     add(&older, 30);  // Explicit LOW must not be promoted by the sequence.
     older.runtime_load_priority.reset();
     add(&older, 31, proto::common::LoadPriority::LOW);
-    older.runtime_load_priority = LoadSchedulingPriority::High;
+    older.runtime_load_priority = proto::common::LoadPriority::HIGH;
     add(&older, 12, proto::common::LoadPriority::LOW);
     add(&urgent, 5, proto::common::LoadPriority::LOW);
     release.set_value();
@@ -93,43 +93,6 @@ TEST(AsyncLoadExecutorTest, MiddleOrdersOlderCompletionBeforeNewFields) {
     std::move(blocker).get();
     for (auto& f : work) std::move(f).get();
     EXPECT_EQ(order, (std::vector<int>{5, 10, 11, 12, 20, 0, 30, 31}));
-}
-
-TEST(AsyncLoadExecutorTest, ContextPriorityOverridesConfiguredQueue) {
-    using proto::common::LoadPriority;
-    auto pool = MakeLoadPriorityExecutor(
-        {1, 1}, std::make_shared<folly::NamedThreadFactory>("load-context"));
-    std::promise<void> started, release;
-    auto gate = release.get_future().share();
-    auto blocker = folly::via(pool.get(), [&] {
-        started.set_value();
-        gate.wait();
-    });
-    auto unblock = folly::makeGuard([&] { release.set_value(); });
-    started.get_future().get();
-
-    OpContext low({}, 1), high({}, 2), search({}, 3);
-    low.runtime_load_priority = LoadSchedulingPriority::Low;
-    high.runtime_load_priority = LoadSchedulingPriority::High;
-    search.runtime_load_priority = LoadSchedulingPriority::Urgent;
-    std::vector<uint64_t> order;
-    auto submit = [&](const OpContext& ctx, LoadPriority configured) {
-        auto executor = ResolveLoadExecutor(
-            folly::getKeepAliveToken(pool.get()), &ctx, configured);
-        const auto sequence = GetLoadSequence(executor.get());
-        return folly::via(executor.get(),
-                          [&, sequence] { order.push_back(sequence); });
-    };
-    auto first = submit(low, LoadPriority::HIGH);
-    auto second = submit(high, LoadPriority::LOW);
-    auto third = submit(search, LoadPriority::LOW);
-    release.set_value();
-    unblock.dismiss();
-    std::move(blocker).get();
-    std::move(first).get();
-    std::move(second).get();
-    std::move(third).get();
-    EXPECT_EQ(order, (std::vector<uint64_t>{3, 2, 1}));
 }
 
 TEST(AsyncLoadExecutorTest, MiddleUsesIndependentWeightedRoundsAndUpdates) {
@@ -700,8 +663,6 @@ TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
     auto io_executor = pool.GetExecutor();
     ASSERT_TRUE(io_executor);
 
-    // A multi-threaded source can enqueue task 21 before task 20.
-    folly::CPUThreadPoolExecutor source_pool(1);
     std::promise<void> release, started;
     auto gate = release.get_future().share();
     auto blocker = folly::via(io_executor.get(), [&] {
@@ -724,8 +685,7 @@ TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
                       uint64_t seq,
                       proto::common::LoadPriority fallback,
                       int id) {
-        auto source = ResolveLoadExecutor(
-            folly::getKeepAliveToken(&source_pool), priority, seq);
+        auto source = ResolveLoadExecutor({}, priority, seq);
         work.push_back(folly::coro::co_withExecutor(
                            source.copy(), run_io(&order, id, fallback))
                            .start());

@@ -43,7 +43,6 @@
 #include "folly/ScopeGuard.h"
 #include "folly/system/ThreadName.h"
 #include "folly/coro/BlockingWait.h"
-#include "cachinglayer/LoadAdmissionController.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
 #include "filemanager/InputStream.h"
@@ -69,8 +68,6 @@
 #include "test_utils/AsyncLoadTestUtils.h"
 
 using namespace milvus::storage;
-using milvus::LoadSchedulingPriority;
-using milvus::cachinglayer::LoadAdmissionController;
 
 namespace {
 // Occupies the single configured worker so a local-file phase stays queued.
@@ -1789,7 +1786,7 @@ TEST_F(AsyncIndexEntryReaderTest, EncryptedMaterializationUsesSharedExecutor) {
         EXPECT_EQ(*other_target, other_data);
 
         for (const auto& read : input->ReadRanges()) {
-            EXPECT_TRUE(read.thread_name.starts_with("SEGC_ALOAD_"))
+            EXPECT_TRUE(read.thread_name.starts_with("MILVUS_ASYNC"))
                 << read.thread_name;
         }
         EXPECT_TRUE(budget.TryAcquire({kStreamSliceAlignment, 1},

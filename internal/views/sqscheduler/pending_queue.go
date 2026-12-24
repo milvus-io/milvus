@@ -19,7 +19,7 @@ type stageTask struct {
 }
 
 // One heap entry per handle with unclaimed work of this resource class.
-// The owner's submission rank and width class are immutable.
+// The rank is immutable. Removing the front stage never changes its priority.
 type handleLane struct {
 	stages list.List
 	index  int
@@ -50,16 +50,14 @@ type queuePosition struct {
 
 type pendingQueue interface {
 	push(*stageRequest)
-	peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask
-	passedStartedWide(gpu bool, rank uint64) bool
+	peek(gpuAvailable bool) *stageTask
 	remove(*stageTask) bool
 	visitMatches(*stageTask, int, func(*stageTask) bool) int
 	len() int
 }
 
 type handlePendingQueue struct {
-	narrowCPU, narrowGPU typeutil.IndexedHeap[*handleLane]
-	wideCPU, wideGPU     typeutil.IndexedHeap[*handleLane]
+	cpu, gpu typeutil.IndexedHeap[*handleLane]
 	nqMergeIndex
 	depth int
 }
@@ -68,23 +66,17 @@ func newHandlePendingQueue() *handlePendingQueue {
 	less := func(a, b *handleLane) bool { return a.owner.rank < b.owner.rank }
 	setIndex := func(l *handleLane, i int) { l.index = i }
 	return &handlePendingQueue{
-		narrowCPU:    typeutil.NewIndexedHeap(less, setIndex),
-		narrowGPU:    typeutil.NewIndexedHeap(less, setIndex),
-		wideCPU:      typeutil.NewIndexedHeap(less, setIndex),
-		wideGPU:      typeutil.NewIndexedHeap(less, setIndex),
+		cpu:          typeutil.NewIndexedHeap(less, setIndex),
+		gpu:          typeutil.NewIndexedHeap(less, setIndex),
 		nqMergeIndex: make(nqMergeIndex),
 	}
 }
 
 func (q *handlePendingQueue) lane(r *stageRequest) (*handleLane, typeutil.IndexedHeap[*handleLane]) {
-	cpu, gpu := q.wideCPU, q.wideGPU
-	if r.owner.narrow {
-		cpu, gpu = q.narrowCPU, q.narrowGPU
-	}
 	if r.gpu {
-		return &r.owner.gpu, gpu
+		return &r.owner.gpu, q.gpu
 	}
-	return &r.owner.cpu, cpu
+	return &r.owner.cpu, q.cpu
 }
 
 func (q *handlePendingQueue) len() int { return q.depth }
@@ -103,53 +95,20 @@ func (q *handlePendingQueue) push(r *stageRequest) {
 	q.add(r)
 }
 
-func firstLane(heap typeutil.IndexedHeap[*handleLane]) *handleLane {
-	if heap.Len() == 0 {
-		return nil
+func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
+	var lane *handleLane
+	if q.cpu.Len() > 0 {
+		lane = q.cpu.Peek()
 	}
-	return heap.Peek()
-}
-
-// Keep the first lane on ties so a handle's CPU work precedes its GPU work.
-func olderLane(a, b *handleLane) *handleLane {
-	if a == nil || (b != nil && b.owner.rank < a.owner.rank) {
-		return b
-	}
-	return a
-}
-
-func peekResource(oldest, narrow *handleLane, allowYield bool) *stageTask {
-	if oldest == nil {
-		return nil
-	}
-	if allowYield && narrow != nil && !oldest.owner.narrow && oldest.owner.started {
-		return narrow.head()
-	}
-	return oldest.head()
-}
-
-func (q *handlePendingQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask {
-	// Choose the resource by its oldest rank before a yield can replace the
-	// wide head with a younger narrow handle and lower its priority.
-	narrowCPU := firstLane(q.narrowCPU)
-	cpu := olderLane(narrowCPU, firstLane(q.wideCPU))
-	if gpuAvailable {
-		narrowGPU := firstLane(q.narrowGPU)
-		gpu := olderLane(narrowGPU, firstLane(q.wideGPU))
-		if gpu != nil && olderLane(cpu, gpu) == gpu {
-			return peekResource(gpu, narrowGPU, allowGPUNarrowYield)
+	if gpuAvailable && q.gpu.Len() > 0 {
+		if gpu := q.gpu.Peek(); lane == nil || gpu.owner.rank < lane.owner.rank {
+			lane = gpu
 		}
 	}
-	return peekResource(cpu, narrowCPU, allowCPUNarrowYield)
-}
-
-func (q *handlePendingQueue) passedStartedWide(gpu bool, rank uint64) bool {
-	wide := q.wideCPU
-	if gpu {
-		wide = q.wideGPU
+	if lane == nil {
+		return nil
 	}
-	w := firstLane(wide)
-	return w != nil && w.owner.started && w.owner.rank < rank
+	return lane.head()
 }
 
 func (q *handlePendingQueue) remove(task *stageTask) bool {

@@ -27,8 +27,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fixtureDataKey resolves an already inspected EDEK using the fixture protocol.
-func fixtureDataKey(t *testing.T, encoded string, ezID, collectionID int64) []byte {
+// fixtureParquetKey resolves an already inspected EDEK using the fixture protocol.
+func fixtureParquetKey(t *testing.T, encoded string, ezID, collectionID int64) []byte {
 	t.Helper()
 	edek := strings.Split(encoded, ":")
 	require.Len(t, edek, 3)

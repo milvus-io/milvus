@@ -204,7 +204,8 @@ func parseExprTemplateInner(schema *typeutil.SchemaHelper, exprStr string, visit
 		}
 	}
 
-	return normalizeLogicalOperand(predicate.expr), nil
+	predicate.expr = normalizeLogicalOperand(predicate.expr)
+	return predicate.expr, nil
 }
 
 func ParseExprTemplate(schema *typeutil.SchemaHelper, exprStr string, visitorArgs *ParserVisitorArgs) (*planpb.Expr, error) {
@@ -488,13 +489,6 @@ func CreateSearchScorer(schema *typeutil.SchemaHelper, function *schemapb.Functi
 				// code, so an over-limit scorer filter surfaced as 2201 while the
 				// identical main predicate surfaced as 1102.
 				return nil, merr.Wrap(err, "parse scorer filter failed")
-			}
-			// Scorers evaluate predicates directly and cannot run plan-level operators.
-			if expr.GetElementFilterExpr() != nil {
-				return nil, merr.WrapErrParameterInvalidMsg("element_filter is not supported in boost filter")
-			}
-			if walkExpr(expr, func(node *planpb.Expr) bool { return node.GetRandomSampleExpr() != nil }) {
-				return nil, merr.WrapErrParameterInvalidMsg("random_sample is not supported in boost filter")
 			}
 			scorer.Filter = expr
 		}

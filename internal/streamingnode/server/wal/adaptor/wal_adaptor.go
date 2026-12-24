@@ -468,14 +468,13 @@ func (w *walAdaptorImpl) closeWriter() {
 
 	// begin to close the wal.
 	w.lifetime.SetState(typeutil.LifetimeStateStopped)
-	cancelAvailable := w.forceCancelAfterGracefulTimeout()
+	w.forceCancelAfterGracefulTimeout()
 	if w.readSide == nil && w.queryViewHandler != nil {
 		// Recovery waiters hold a lifetime reference. Wake them before waiting
 		// for in-flight operations, without releasing their query resources yet.
 		w.queryViewHandler.StopQueryAcquisition()
 	}
 	w.lifetime.Wait()
-	cancelAvailable()
 	if w.queryViewHandler != nil && w.readSide == nil {
 		w.queryViewHandler.CloseForHandoff()
 	}

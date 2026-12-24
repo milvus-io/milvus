@@ -5,8 +5,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -41,9 +43,8 @@ type broadcasterScheduler struct {
 }
 
 func (b *broadcasterScheduler) AddTask(ctx context.Context, task *pendingBroadcastTask) (*types.BroadcastAppendResult, error) {
-	shutdown := b.backgroundTaskNotifier.Context().Done()
 	select {
-	case <-shutdown:
+	case <-b.backgroundTaskNotifier.Context().Done():
 		// The broadcaster is closing while a task is still being submitted. This is
 		// reachable under concurrent shutdown: broadcastTaskManager.Close cancels the
 		// broadcaster before the ack scheduler, so an in-flight
@@ -52,11 +53,19 @@ func (b *broadcasterScheduler) AddTask(ctx context.Context, task *pendingBroadca
 		// panicking lets the caller abort gracefully; the task stays incomplete and is
 		// re-driven on the next startup. See #50550 for the sibling fix in
 		// tombstoneScheduler.AddPending.
-		return nil, broadcastShutdownError(ctx)
+		return nil, status.NewOnShutdownError("broadcaster is closing, cannot add new task")
 	case b.pendingChan <- task:
 	}
 
-	return task.BlockUntilDone(ctx, shutdown)
+	// Wait both request context and the background task context.
+	ctx, cancel := contextutil.MergeContext(ctx, b.backgroundTaskNotifier.Context())
+	defer cancel()
+	// wait for all the vchannels acked.
+	result, err := task.BlockUntilDone(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (b *broadcasterScheduler) Close() {

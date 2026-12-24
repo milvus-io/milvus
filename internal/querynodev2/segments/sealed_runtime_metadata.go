@@ -1,8 +1,6 @@
 package segments
 
 import (
-	"context"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -13,48 +11,34 @@ import (
 type sealedRuntimeMetadata struct {
 	database      string
 	resourceGroup string
-	delta         DeltaStorageMetadata
+	delta         deltaStorageMetadata
 }
 
-// DeltaStorageMetadata captures the decoding and storage settings needed
-// for historical deletes after the preparing collection has been detached.
-type DeltaStorageMetadata struct {
-	PrimaryKeyType    schemapb.DataType
-	External          bool
-	MilvusTable       bool
-	MilvusTableRealPK bool
-	Source            string
-	Spec              string
+type deltaStorageMetadata struct {
+	primaryKeyType    schemapb.DataType
+	external          bool
+	milvusTable       bool
+	milvusTableRealPK bool
+	source            string
+	spec              string
 }
 
-func newDeltaStorageMetadata(schema *schemapb.CollectionSchema) DeltaStorageMetadata {
+func newDeltaStorageMetadata(schema *schemapb.CollectionSchema) deltaStorageMetadata {
 	resolver := typeutil.NewStorageColumnResolver(schema)
-	return DeltaStorageMetadata{
-		PrimaryKeyType:    GetPkField(schema).GetDataType(),
-		External:          typeutil.IsExternalCollection(schema),
-		MilvusTable:       resolver.IsMilvusTable(),
-		MilvusTableRealPK: resolver.IsMilvusTable() && HasExternalPrimaryKey(schema),
-		Source:            schema.GetExternalSource(),
-		Spec:              schema.GetExternalSpec(),
+	return deltaStorageMetadata{
+		primaryKeyType:    GetPkField(schema).GetDataType(),
+		external:          typeutil.IsExternalCollection(schema),
+		milvusTable:       resolver.IsMilvusTable(),
+		milvusTableRealPK: resolver.IsMilvusTable() && HasExternalPrimaryKey(schema),
+		source:            schema.GetExternalSource(),
+		spec:              schema.GetExternalSpec(),
 	}
 }
 
-// DeltaStorage returns a copy so callers cannot change the segment's metadata.
-func (s *LocalSegment) DeltaStorage() DeltaStorageMetadata {
-	if s.sealedMetadata != nil {
-		return s.sealedMetadata.delta
-	}
-	return newDeltaStorageMetadata(s.collection.Schema())
-}
-
-// FinalizeLoad caches the estimate and drops load-only metadata after all
-// initial load work has finished. Detach the preparing collection before
-// publishing the segment. Each QueryView supplies its own pinned collection.
-// The load manifest must remain open until this returns.
-func (s *LocalSegment) FinalizeLoad(ctx context.Context) error {
-	if err := s.compactLoadInfoForRuntime(ctx); err != nil {
-		return err
-	}
+// DetachPreparingCollection ends the initial load operation. Subsequent
+// QueryView operations supply their own pinned Collection; physical resources
+// retain only their storage metadata. Call before publishing the segment.
+func (s *LocalSegment) DetachPreparingCollection() error {
 	if s.resourceUsageCache.Load() == nil {
 		return merr.WrapErrServiceInternalMsg("segment %d has no finalized resource estimate", s.ID())
 	}
