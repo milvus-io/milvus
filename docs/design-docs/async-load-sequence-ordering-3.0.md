@@ -12,8 +12,8 @@ with the same sequence keeps an inherited Urgent priority unless it has an
 explicit override. A different sequence starts with its own priority.
 
 Field and index translators and JSON stats bind their configured priority
-when constructing a child `storage::LoadContext`. The child keeps the
-resolved internal priority, sequence and cancellation token. Translators
+when constructing a child `storage::LoadContext`. By default, the child keeps
+only the resolved priority, sequence and cancellation token. Translators
 can use different defaults without changing their shared parent. With no
 parent, a nested load reuses the active sequence. A root starts a new one.
 `LoadCellBatchAsync` uses the child's priority for both pool selection and
@@ -22,8 +22,10 @@ Urgent to HIGH.
 
 `LookupSegmentPk`, primary-key materialization and output-field reads also
 use a child context and track their own storage usage. Their configured
-default is High. Pinning sorted primary-key chunks for query predicates
-explicitly requests Urgent.
+default is High. `FetchOutputFields` uses `LoadContext::ForFieldRead` to
+also carry the co-load hints, pinned segment snapshot and its owner, trace
+context and parent span into each field read. Pinning sorted primary-key
+chunks for query predicates explicitly requests Urgent.
 
 Search and query demand reads use the internal Urgent priority. They still
 route to HIGH for readers and index configurations that understand only
