@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package segments
+package segmentload
 
 import (
 	"context"
@@ -36,7 +36,8 @@ type diskUsageFetcher struct {
 	err   *atomic.Error
 }
 
-func NewDiskUsageFetcher(ctx context.Context) *diskUsageFetcher {
+func newDiskUsageFetcher(ctx context.Context) *diskUsageFetcher {
+	// TODO: Distinguish a pending first scan from an empty disk during load admission.
 	return &diskUsageFetcher{
 		ctx:   ctx,
 		path:  paramtable.Get().LocalStorageCfg.Path.GetValue(),
@@ -46,6 +47,7 @@ func NewDiskUsageFetcher(ctx context.Context) *diskUsageFetcher {
 }
 
 func (d *diskUsageFetcher) GetDiskUsage() (int64, error) {
+	// TODO: Publish the byte count and error from the same scan atomically.
 	return d.usage.Load(), d.err.Load()
 }
 
@@ -66,6 +68,7 @@ func (d *diskUsageFetcher) fetch() {
 func (d *diskUsageFetcher) Start() {
 	d.fetch() // Synchronously fetch once before starting.
 
+	// TODO: Validate the interval before both NewTicker and Reset, which require a positive duration.
 	interval := paramtable.Get().QueryNodeCfg.DiskSizeFetchInterval.GetAsDuration(time.Second)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

@@ -58,11 +58,11 @@ func UpdateIndexSliceSize(size int) {
 	C.SetIndexSliceSize(C.int64_t(size))
 }
 
-func UpdateLoadTransientBudgetBytes(bytes int64) {
+func updateLoadTransientBudgetBytes(bytes int64) {
 	C.SetLoadTransientBudgetBytes(C.int64_t(bytes))
 }
 
-func UpdateLoadAdmissionSlots(slots int64) {
+func updateLoadAdmissionSlots(slots int64) {
 	C.SetLoadAdmissionSlots(C.int64_t(slots))
 }
 
@@ -401,8 +401,8 @@ func applyQueryNodeLoadConfig(enabled bool, budgetBytes, slots int64) error {
 			return err
 		}
 	}
-	UpdateLoadTransientBudgetBytes(budgetBytes)
-	UpdateLoadAdmissionSlots(slots)
+	updateLoadTransientBudgetBytes(budgetBytes)
+	updateLoadAdmissionSlots(slots)
 	if enabled {
 		return updateLoadAsyncReadEnabled(true)
 	}
