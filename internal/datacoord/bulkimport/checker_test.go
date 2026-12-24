@@ -22,6 +22,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -163,6 +164,56 @@ func TestImportCheckerSortingCollection(t *testing.T) {
 			if tc.wantState == internalpb.ImportJobState_Failed {
 				assert.Equal(t, "collection 1 dropped", got.GetReason())
 			}
+		})
+	}
+}
+
+func TestImportLoadDemandAfterCommit(t *testing.T) {
+	for _, version := range []internalpb.ImportVersion{internalpb.ImportVersion_ImportVersionV2, internalpb.ImportVersion_ImportVersionV3} {
+		t.Run(version.String(), func(t *testing.T) {
+			ctx := context.Background()
+			job := &Job{
+				ImportJob: &datapb.ImportJob{
+					JobID: 1, CollectionID: 2, Version: version, State: internalpb.ImportJobState_Committing,
+					Vchannels: []string{"a", "b"}, CommittedVchannels: []string{"a"},
+				},
+			}
+			im := NewMockImportMeta(t)
+			var recorded [][]int64
+			hooks := ImportCheckerHooks{GetLoadDemandRecorder: func(_ context.Context, collectionID int64) func([]int64) {
+				require.Equal(t, job.GetCollectionID(), collectionID)
+				return func(ids []int64) { recorded = append(recorded, ids) }
+			}}
+			var tasks []ImportTask
+			var expected []int64
+			var check func(ImportJob)
+			if version == internalpb.ImportVersion_ImportVersionV3 {
+				checker := &importCheckerV3{ctx: ctx, importMeta: im, hooks: hooks}
+				check = func(job ImportJob) { checker.checkJob(job) }
+				tasks = []ImportTask{
+					NewImportTaskV3(&datapb.ImportTaskV3{State: datapb.ImportTaskStateV2_Completed, SegmentId: 30, OldSegmentIds: []int64{29}}, im, nil, nil),
+					NewImportTaskV3(&datapb.ImportTaskV3{State: datapb.ImportTaskStateV2_Completed}, im, nil, nil),
+					NewImportTaskV3(&datapb.ImportTaskV3{State: datapb.ImportTaskStateV2_Retry, SegmentId: 31}, im, nil, nil),
+				}
+				expected = []int64{30}
+			} else {
+				check = (&Checker{ctx: ctx, importMeta: im, Hooks: hooks}).CheckCommittingJob
+				task := &Task{}
+				task.Task.Store(&datapb.ImportTaskV2{SegmentIDs: []int64{10}, SortedSegmentIDs: []int64{20}})
+				tasks = []ImportTask{task}
+				expected = []int64{10, 20}
+			}
+
+			check(job) // still waiting for channel b
+			job.CommittedVchannels = append(job.CommittedVchannels, "b")
+			im.EXPECT().UpdateJob(ctx, job.GetJobID(), mock.Anything, mock.Anything).Return(context.DeadlineExceeded).Once()
+			check(job)
+			require.Empty(t, recorded)
+
+			im.EXPECT().UpdateJob(ctx, job.GetJobID(), mock.Anything, mock.Anything).Return(nil).Once()
+			im.EXPECT().GetTaskByJob(ctx, job.GetJobID()).Return(tasks).Once()
+			check(job)
+			require.Equal(t, [][]int64{expected}, recorded)
 		})
 	}
 }
