@@ -12,9 +12,11 @@ package importv3
 import (
 	"context"
 	"io"
+	"path"
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
@@ -25,24 +27,38 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2/parquet"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// PreImportV3RunID is the run id every count-only preimport task uses: the
-// kind has no run fencing of its own (DataCoord re-creates it with the same id
-// after a retry, and the manager replaces the finished attempt).
+// PreImportV3RunID is the default run id count-only preimport tasks use when
+// DataCoord does not specify an attempt run_id.
 const PreImportV3RunID = 1
+
+// snapshotExpandManifestReadPermits bounds concurrent Avro manifest reads per
+// snapshot PreImportV3 task on DataNode.
+const snapshotExpandManifestReadPermits = 4
+
+// SnapshotPreImportResult is returned by a snapshot-source PreImportV3 task;
+// the expanded files, L0 inventories, and per-segment sizes live in the
+// immutable SnapshotImportPlan persisted at PlanPath under import_v3/<jobID>/.
+type SnapshotPreImportResult struct {
+	PlanPath string
+}
 
 // preImportTask is the Import V3 count-only preimport: it computes the exact
 // per-file row count and packing size so DataCoord can allocate exact per-file
 // ID ranges before Reshard. A backup job carries its own PK/RowID and needs no
 // rows, so it runs a size-only mode that expands each source's object list and
-// sums its bytes without reading any content. The task never hashes, so it never
-// builds the hashed bucket stats only the V2 regrouping consumes.
+// sums its bytes without reading any content. A snapshot-source job expands the
+// snapshot metadata, extracts per-segment sizes, and persists an immutable
+// SnapshotImportPlan under import_v3/<jobID>/ in a single pass.
 type preImportTask struct {
 	workerTaskBase
 	req *datapb.PreImportRequest
@@ -52,10 +68,14 @@ type preImportTask struct {
 // NewPreImportTask builds the count-only preimport task. The Scheduler admits
 // it once execution memory is available.
 func NewPreImportTask(req *datapb.PreImportRequest, cm storage.ChunkManager, resource taskcommon.Resource) Task {
+	runID := req.GetRunId()
+	if runID <= 0 {
+		runID = PreImportV3RunID
+	}
 	return &preImportTask{
 		workerTaskBase: workerTaskBase{
 			taskID:   req.GetTaskID(),
-			runID:    PreImportV3RunID,
+			runID:    runID,
 			slot:     req.GetTaskSlot(),
 			resource: resource,
 		},
@@ -67,6 +87,9 @@ func NewPreImportTask(req *datapb.PreImportRequest, cm storage.ChunkManager, res
 func (t *preImportTask) Kind() string { return "preimport" }
 
 func (t *preImportTask) Execute(ctx context.Context) (any, error) {
+	if importutilv2.IsSnapshotSource(t.req.GetOptions()) {
+		return t.expandSnapshot(ctx)
+	}
 	sourceCM, err := importutilv2.NewSourceChunkManager(ctx, t.req.GetOptions(), t.cm)
 	if err != nil {
 		return nil, err
@@ -132,6 +155,91 @@ func (t *preImportTask) Execute(ctx context.Context) (any, error) {
 	return stats, nil
 }
 
+// expandSnapshot expands a snapshot-source import job into per-segment
+// ImportFiles, L0 delete inventories, and metadata-derived sizing hints,
+// persisting the immutable SnapshotImportPlan under import_v3/<jobID>/.
+func (t *preImportTask) expandSnapshot(ctx context.Context) (*SnapshotPreImportResult, error) {
+	start := time.Now()
+	options := t.req.GetOptions()
+	if err := importutilv2.ValidateImportPlanWithLimit(t.req.GetImportFiles(), options, nil, 0); err != nil {
+		return nil, err
+	}
+	if !importutilv2.IsSnapshotPreparation(t.req.GetImportFiles()) {
+		return nil, merr.WrapErrServiceInternalMsg("snapshot preimport v3 expects a preparation descriptor")
+	}
+	uri, _ := funcutil.GetAttrByKeyFromRepeatedKV(importutilv2.SnapshotSourceURI, options)
+	mlog.Info(ctx, "start snapshot preimport v3 expansion",
+		mlog.FieldTaskID(t.taskID),
+		mlog.FieldJobID(t.req.GetJobID()),
+		mlog.Int64("runID", t.runID),
+		mlog.FieldCollectionID(t.req.GetCollectionID()))
+
+	expanded, err := importutilv2.ExpandSnapshotImportSource(
+		ctx,
+		t.req.GetPartitionIDs(),
+		t.cm,
+		t.req.GetSchema(),
+		uri,
+		options,
+		nil,
+		importutilv2.SnapshotExpandOptions{
+			MaxPlanBytes:        0,
+			ManifestReadPermits: snapshotExpandManifestReadPermits,
+			LoadMetadata:        true,
+			IncludeSizes:        true,
+			StorageConfig:       t.req.GetStorageConfig(),
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	files := make([]*internalpb.ImportFile, len(expanded.Files))
+	entries := make([]*importv3pb.SnapshotImportPlanEntry, len(expanded.Files))
+	for i, item := range expanded.Files {
+		item.File.Id = int64(i + 1)
+		files[i] = item.File
+		entries[i] = &importv3pb.SnapshotImportPlanEntry{
+			File:         item.File,
+			PackingBytes: item.PackingBytes,
+			DecodedBytes: item.DecodedBytes,
+			NumRows:      item.NumRows,
+		}
+	}
+	if err := importutilv2.ValidateImportPlanWithLimit(files, expanded.Options, expanded.L0Sources, 0); err != nil {
+		return nil, err
+	}
+
+	plan := &importv3pb.SnapshotImportPlan{
+		RunId:     t.runID,
+		Entries:   entries,
+		L0Sources: expanded.L0Sources,
+		Options:   expanded.Options,
+	}
+	payload, err := proto.Marshal(plan)
+	if err != nil {
+		return nil, merr.WrapErrSerializationFailed(err, "marshal SnapshotImportPlan")
+	}
+	relPath := metautil.BuildImportSnapshotPlanPath(t.req.GetJobID(), t.taskID, t.runID)
+	fullPath := path.Join(t.cm.RootPath(), relPath)
+	if err := t.cm.Write(ctx, fullPath, payload); err != nil {
+		if merr.IsMilvusError(err) {
+			return nil, merr.Wrap(err, "write SnapshotImportPlan")
+		}
+		return nil, storage.ToMilvusIoError(fullPath, err)
+	}
+	mlog.Info(ctx, "snapshot preimport v3 expansion done",
+		mlog.FieldTaskID(t.taskID),
+		mlog.FieldJobID(t.req.GetJobID()),
+		mlog.Int64("runID", t.runID),
+		mlog.Int("segmentCount", len(entries)),
+		mlog.Int("l0ScopeCount", len(expanded.L0Sources)),
+		mlog.Int("planBytes", len(payload)),
+		mlog.String("planPath", relPath),
+		mlog.Duration("dur", time.Since(start)))
+	return &SnapshotPreImportResult{PlanPath: relPath}, nil
+}
+
 // sizeOnlyFile is the backup preimport mode: it expands one ImportFile's object
 // list (the insert prefix plus the optional delta prefix) and sums the object
 // bytes, reading no content. The row count is left 0 and total_memory_size is
@@ -194,7 +302,7 @@ func (t *preImportTask) countFile(ctx context.Context, sourceCM storage.ChunkMan
 		}, nil
 	}
 
-	// V3 never carries a typed snapshot source, so no delete budget is reserved.
+	// Non-snapshot V3 sources never carry a typed snapshot source, so no delete budget is reserved.
 	reader, err := importutilv2.NewReader(ctx, sourceCM, t.req.GetSchema(), file, t.req.GetOptions(), bufferSize, t.req.GetStorageConfig(), 0)
 	if err != nil {
 		return nil, err

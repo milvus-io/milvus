@@ -61,10 +61,11 @@ type reshardPlanExecutor struct {
 	counters reshardRunCounters
 	// stageTimings is the prepare-stage phase breakdown, written by the stage
 	// goroutine and read by the summary once every stage is joined.
-	stageTimings reshardStageTimings
-	routePool    *importv2.HashWorkers
-	metrics      *Metrics
-	progress     *ReshardProgress
+	stageTimings   reshardStageTimings
+	partitionIndex map[int64]int
+	routePool      *importv2.HashWorkers
+	metrics        *Metrics
+	progress       *ReshardProgress
 }
 
 func newReshardPlanExecutor(
@@ -76,6 +77,14 @@ func newReshardPlanExecutor(
 	progress *ReshardProgress,
 	memoryBudget int64,
 ) (*reshardPlanExecutor, error) {
+	if importutilv2.IsSnapshotSource(plan.GetOptions()) {
+		if err := importutilv2.ValidateSnapshotReshardTask(plan.GetFiles(), plan.GetOptions(), plan.GetSnapshotL0Sources()); err != nil {
+			return nil, err
+		}
+		if err := importutilv2.ValidateSnapshotReshardTaskPartitions(plan.GetFiles(), plan.GetPartitionIds()); err != nil {
+			return nil, err
+		}
+	}
 	policy, err := getReshardPolicy(req, plan, memoryBudget)
 	if err != nil {
 		return nil, err
@@ -84,14 +93,19 @@ func newReshardPlanExecutor(
 	// caller supplies, not values derived from the request and the plan.
 	policy.source.pluginContext = source
 	policy.write.pluginContext = target
+	partitionIndex := make(map[int64]int, len(plan.GetPartitionIds()))
+	for i, id := range plan.GetPartitionIds() {
+		partitionIndex[id] = i
+	}
 	return &reshardPlanExecutor{
-		req:           req,
-		plan:          plan,
-		cm:            cm,
-		reshardPolicy: *policy,
-		manifest:      &importv3pb.ReshardManifest{RunId: req.GetRunId()},
-		metrics:       metrics,
-		progress:      progress,
+		req:            req,
+		plan:           plan,
+		cm:             cm,
+		reshardPolicy:  *policy,
+		manifest:       &importv3pb.ReshardManifest{RunId: req.GetRunId()},
+		partitionIndex: partitionIndex,
+		metrics:        metrics,
+		progress:       progress,
 	}, nil
 }
 
@@ -125,15 +139,21 @@ func (r *reshardPlanExecutor) execute(ctx context.Context) error {
 func (r *reshardPlanExecutor) routeSources() error {
 	r.routePool = importv2.NewHashWorkers(max(1, hardware.GetCPUNum()))
 	defer r.routePool.Close()
-	sourceCM, err := importutilv2.NewSourceChunkManager(r.ctx, r.plan.GetOptions(), r.cm)
-	if err != nil {
-		return err
+	if importutilv2.IsSnapshotSource(r.plan.GetOptions()) {
+		// ReaderFactory resolves external snapshot storage via external_spec
+		// when present, keeping target cm untouched for fragment writes.
+		r.source.cm = r.cm
+	} else {
+		sourceCM, err := importutilv2.NewSourceChunkManager(r.ctx, r.plan.GetOptions(), r.cm)
+		if err != nil {
+			return err
+		}
+		r.source.cm = sourceCM
 	}
-	r.source.cm = sourceCM
 	source := newReshardSourceStream(r.ctx, &r.source, r.plan.GetFiles(), &r.stageTimings)
-	err = source.consume(func(batch *storage.InsertData, file *internalpb.ImportFile) error {
+	err := source.consume(func(batch *storage.InsertData, file *internalpb.ImportFile) error {
 		routeStart := time.Now()
-		err := r.route(batch)
+		err := r.route(batch, file)
 		r.counters.routeCost += time.Since(routeStart)
 		if err != nil {
 			return err
@@ -158,9 +178,18 @@ func (r *reshardPlanExecutor) routeSources() error {
 	return nil
 }
 
-func (r *reshardPlanExecutor) route(batch *storage.InsertData) error {
+func (r *reshardPlanExecutor) route(batch *storage.InsertData, file *internalpb.ImportFile) error {
 	src := importv2.NewRowBatch(r.write.fragmentSchema, batch)
 	partitions := r.plan.GetPartitionIds()
+	if targetPartID := file.GetSnapshotSource().GetTargetPartitionId(); targetPartID != 0 {
+		partIdx, ok := r.partitionIndex[targetPartID]
+		if !ok {
+			return merr.WrapErrServiceInternalMsg("snapshot file target partition %d is not in reshard task partitions", targetPartID)
+		}
+		return importv2.RouteHashRows(r.write.fragmentSchema, r.plan.GetVchannels(), []int64{targetPartID}, batch, r.routePool, func(channel, _ int, rows []int) error {
+			return r.writer.buckets[channel*len(partitions)+partIdx].append(r.writer, src, rows)
+		})
+	}
 	return importv2.RouteHashRows(r.write.fragmentSchema, r.plan.GetVchannels(), partitions, batch, r.routePool, func(channel, partition int, rows []int) error {
 		return r.writer.buckets[channel*len(partitions)+partition].append(r.writer, src, rows)
 	})

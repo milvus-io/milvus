@@ -28,8 +28,10 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
@@ -60,6 +62,96 @@ func loadReshardResultManifest(ctx context.Context, cm storage.ChunkManager, job
 		return nil, merr.WrapErrDataIntegrity(err, "unmarshal reshard result manifest")
 	}
 	return manifest, nil
+}
+
+func loadSnapshotImportPlan(ctx context.Context, cm storage.ChunkManager, planPath string) (*importv3pb.SnapshotImportPlan, error) {
+	if planPath == "" {
+		return nil, merr.WrapErrDataIntegrityMsg("snapshot import plan path is empty")
+	}
+	data, err := loadImportV3Object(ctx, cm, planPath)
+	if err != nil {
+		return nil, err
+	}
+	plan := &importv3pb.SnapshotImportPlan{}
+	if err := proto.Unmarshal(data, plan); err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "unmarshal snapshot import plan")
+	}
+	return plan, nil
+}
+
+func validateSnapshotImportPlan(plan *importv3pb.SnapshotImportPlan, expectedRunID int64) error {
+	if plan == nil {
+		return merr.WrapErrDataIntegrityMsg("snapshot import plan is nil")
+	}
+	if plan.GetRunId() <= 0 || (expectedRunID > 0 && plan.GetRunId() != expectedRunID) {
+		return merr.WrapErrDataIntegrityMsg("snapshot import plan run_id mismatch: got=%d want=%d", plan.GetRunId(), expectedRunID)
+	}
+	entries := plan.GetEntries()
+	if len(entries) == 0 {
+		return merr.WrapErrDataIntegrityMsg("snapshot import plan has no entries")
+	}
+	files := make([]*internalpb.ImportFile, 0, len(entries))
+	seen := make(map[int64]struct{}, len(entries))
+	for _, entry := range entries {
+		if entry == nil || entry.GetFile() == nil {
+			return merr.WrapErrDataIntegrityMsg("snapshot import plan contains a nil entry")
+		}
+		fileID := entry.GetFile().GetId()
+		if fileID <= 0 {
+			return merr.WrapErrDataIntegrityMsg("snapshot import plan entry has invalid file id %d", fileID)
+		}
+		if _, dup := seen[fileID]; dup {
+			return merr.WrapErrDataIntegrityMsg("snapshot import plan contains duplicate file id %d", fileID)
+		}
+		if entry.GetPackingBytes() < 0 || entry.GetDecodedBytes() < 0 || entry.GetNumRows() < 0 {
+			return merr.WrapErrDataIntegrityMsg("snapshot import plan entry %d has negative size or row count", fileID)
+		}
+		seen[fileID] = struct{}{}
+		files = append(files, entry.GetFile())
+	}
+	return importutilv2.ValidateImportPlanWithLimit(files, plan.GetOptions(), plan.GetL0Sources(), 0)
+}
+
+// resolveJobSnapshotPlan returns the job's cached SnapshotImportPlan, loading
+// and validating it from object storage on a cache miss (e.g. after DataCoord
+// restart).
+func resolveJobSnapshotPlan(ctx context.Context, job ImportJob, importMeta ImportMeta, cm storage.ChunkManager) (*importv3pb.SnapshotImportPlan, error) {
+	if j, ok := job.(*Job); ok {
+		if cached := j.getSnapshotPlan(); cached != nil {
+			return cached, nil
+		}
+	}
+	tasks := importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(PreImportTaskV3Type))
+	var planPath string
+	var expectedRunID int64
+	for _, generic := range tasks {
+		pt, ok := generic.(*preImportV3Task)
+		if !ok {
+			continue
+		}
+		if p := pt.GetSnapshotPlanPath(); p != "" {
+			planPath = p
+			expectedRunID = pt.GetRunID()
+			break
+		}
+	}
+	if planPath == "" {
+		return nil, merr.WrapErrDataIntegrityMsg("snapshot import job %d is missing its expanded plan path", job.GetJobID())
+	}
+	if cm == nil {
+		return nil, merr.WrapErrImportSysFailedMsg("snapshot import plan storage is unavailable")
+	}
+	plan, err := loadSnapshotImportPlan(ctx, cm, planPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSnapshotImportPlan(plan, expectedRunID); err != nil {
+		return nil, err
+	}
+	if j, ok := job.(*Job); ok {
+		j.setSnapshotPlan(plan)
+	}
+	return plan, nil
 }
 
 func validateReshardManifest(manifest *importv3pb.ReshardManifest, expectedRunID int64) error {

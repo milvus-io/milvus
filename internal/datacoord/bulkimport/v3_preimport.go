@@ -29,7 +29,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -54,6 +56,31 @@ func importV3NeedsIDRanges(job ImportJob) bool {
 // are skipped, so a crash between task creation and the state write replays
 // cleanly.
 func createPreImportV3Tasks(jc *importV3JobContext) error {
+	if importutilv2.IsSnapshotSource(jc.job.GetOptions()) {
+		existing := jc.importMeta.GetTaskByJob(jc.ctx, jc.job.GetJobID(), WithType(PreImportTaskV3Type))
+		if len(existing) == 0 {
+			taskID, err := jc.alloc.AllocID(jc.ctx)
+			if err != nil {
+				return err
+			}
+			task := newPreImportTaskV3(&datapb.PreImportTaskV3{
+				SegmentTargetBytes: GetSegmentMaxSize(jc.job, jc.indexMeta),
+				JobId:              jc.job.GetJobID(),
+				TaskId:             taskID,
+				CollectionId:       jc.job.GetCollectionID(),
+				State:              datapb.ImportTaskStateV2_Pending,
+				RunId:              1,
+				CreatedTime:        time.Now().Format(time.RFC3339),
+			}, jc.importMeta, jc.meta)
+			if err := jc.importMeta.AddTask(jc.ctx, task); err != nil {
+				return err
+			}
+		}
+		if jc.job.GetState() == internalpb.ImportJobState_Pending {
+			return jc.transitionTo(internalpb.ImportJobState_PreImporting)
+		}
+		return nil
+	}
 	lacks := preImportV3LackFiles(jc)
 	if len(lacks) == 0 {
 		if jc.job.GetState() == internalpb.ImportJobState_Pending {
@@ -165,6 +192,16 @@ func ensurePreImportV3IDRanges(jc *importV3JobContext) {
 // here, so the PreImport stage latency is attributed to this single, correct
 // label.
 func finishPreImportV3(jc *importV3JobContext) error {
+	if importutilv2.IsSnapshotSource(jc.job.GetOptions()) {
+		var cm storage.ChunkManager
+		if jc.meta != nil {
+			cm = jc.meta.ChunkManager
+		}
+		if _, err := resolveJobSnapshotPlan(jc.ctx, jc.job, jc.importMeta, cm); err != nil {
+			return err
+		}
+		return createReshardTasks(jc)
+	}
 	tasks := jc.importMeta.GetTaskByJob(jc.ctx, jc.job.GetJobID(), WithType(PreImportTaskV3Type))
 
 	// Divergence gate: for every ranged file the local preimport count must equal

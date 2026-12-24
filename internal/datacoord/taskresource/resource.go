@@ -456,9 +456,19 @@ func PreImportV3Metadata(footerBytes int64) taskcommon.Resource {
 	}
 }
 
-func Reshard(sourceBytes, target int64) taskcommon.Resource {
+// PreImportV3Snapshot reserves a fixed bounded budget for expanding snapshot
+// metadata/Avro manifests and writing the immutable SnapshotImportPlan.
+func PreImportV3Snapshot() taskcommon.Resource {
 	cfg := &paramtable.Get().DataCoordCfg
-	return importResource(BoundedSegmentBasis(sourceBytes, target), 0, &cfg.TaskResourceReshardCPU, &cfg.TaskResourceReshardMemoryFactor)
+	return taskcommon.Resource{
+		CPU:    max(cfg.TaskResourcePreImportV3MetadataCPU.GetAsInt64(), 1),
+		Memory: ClampMemory(meta.SaturatingMul(paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64(), 4)),
+	}
+}
+
+func Reshard(sourceBytes, target, fixedBytes int64) taskcommon.Resource {
+	cfg := &paramtable.Get().DataCoordCfg
+	return importResource(BoundedSegmentBasis(sourceBytes, target), fixedBytes, &cfg.TaskResourceReshardCPU, &cfg.TaskResourceReshardMemoryFactor)
 }
 
 func ImportV3(sourceBytes, target int64) taskcommon.Resource {

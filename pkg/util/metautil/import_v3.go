@@ -23,3 +23,7 @@ func BuildImportReshardOutputPath(jobID, taskID int64) string {
 func BuildImportReshardResultPath(jobID, taskID, runID int64) string {
 	return path.Join(BuildImportReshardOutputPath(jobID, taskID), "manifests", fmt.Sprintf("%d.pb", runID))
 }
+
+func BuildImportSnapshotPlanPath(jobID, taskID, runID int64) string {
+	return path.Join(BuildImportV3JobPath(jobID), "preimport", JoinIDPath(taskID), fmt.Sprintf("%d.pb", runID))
+}

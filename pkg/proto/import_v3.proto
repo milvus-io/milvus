@@ -27,6 +27,28 @@ message ReshardTaskPlan {
   // on fragment_size alone.
   int64 fragment_max_rows = 9;
   plan.Expr rls_check_predicate = 10;
+  // Task-scoped snapshot L0 delete inventories (partition-local and
+  // channel-wide) needed by snapshot sources in `files`.
+  repeated internal.SnapshotImportL0Source snapshot_l0_sources = 11;
+  // Coordinator-reserved snapshot delete/bitmap budget in bytes.
+  int64 snapshot_delete_bytes = 12;
+}
+
+message SnapshotImportPlanEntry {
+  internal.ImportFile file = 1;
+  int64 packing_bytes = 2;
+  int64 decoded_bytes = 3;
+  int64 num_rows = 4;
+}
+
+// SnapshotImportPlan is persisted in object storage under
+// import_v3/<jobID>/preimport/<taskID>/<runID>.pb by a snapshot-source
+// PreImportV3 task so large snapshot expansions do not bloat etcd ImportJob.
+message SnapshotImportPlan {
+  int64 run_id = 1;
+  repeated SnapshotImportPlanEntry entries = 2;
+  repeated internal.SnapshotImportL0Source l0_sources = 3;
+  repeated common.KeyValuePair options = 4;
 }
 
 message FragmentDescriptor {

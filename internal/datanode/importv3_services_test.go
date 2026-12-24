@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -387,4 +388,24 @@ func TestCreateTaskNormalizesLegacyV3PriceAtIngress(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestQueryPreImportV3SnapshotPlanPath(t *testing.T) {
+	node, scheduler := newImportV3ServicesNode(t, true)
+	node.lifetime = lifetime.NewLifetime(commonpb.StateCode_Healthy)
+	require.NoError(t, scheduler.Submit(&importV3FakeTask{
+		taskID: 77,
+		runID:  2,
+		slot:   1,
+		kind:   "preimport",
+		result: &importv3.SnapshotPreImportResult{PlanPath: "import_v3/10/preimport/77/2.pb"},
+	}))
+	waitImportV3State(t, scheduler, 77, 2, datapb.ImportTaskStateV2_Completed)
+
+	resp, err := node.QueryPreImportV3(context.Background(), &datapb.QueryPreImportV3Request{JobId: 10, TaskId: 77})
+	require.NoError(t, err)
+	require.True(t, merr.Ok(resp.GetStatus()))
+	require.Equal(t, datapb.ImportTaskStateV2_Completed, resp.GetState())
+	require.Equal(t, "import_v3/10/preimport/77/2.pb", resp.GetSnapshotPlanPath())
+	require.Empty(t, resp.GetFileStats())
 }

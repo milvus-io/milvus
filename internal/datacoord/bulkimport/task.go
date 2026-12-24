@@ -103,6 +103,10 @@ type taskV3FileStatsSetter interface {
 	setV3FileStats([]*datapb.ImportV3FileStats)
 }
 
+type taskSnapshotPlanPathSetter interface {
+	setSnapshotPlanPath(string)
+}
+
 type taskSegmentIDsSetter interface {
 	setSegmentIDs([]UniqueID)
 }
@@ -119,34 +123,36 @@ type taskStatsSegmentIDsSetter interface {
 // UpdateAction setters. When adding a task type, add it to the corresponding
 // assertion group instead of touching every Update* function.
 var (
-	_ taskStateSetter           = (*PreImportTask)(nil)
-	_ taskStateSetter           = (*Task)(nil)
-	_ taskStateSetter           = (*reshardTask)(nil)
-	_ taskStateSetter           = (*importTaskV3)(nil)
-	_ taskStateSetter           = (*preImportV3Task)(nil)
-	_ taskReasonSetter          = (*PreImportTask)(nil)
-	_ taskReasonSetter          = (*Task)(nil)
-	_ taskReasonSetter          = (*reshardTask)(nil)
-	_ taskReasonSetter          = (*importTaskV3)(nil)
-	_ taskReasonSetter          = (*preImportV3Task)(nil)
-	_ taskCompleteTimeSetter    = (*PreImportTask)(nil)
-	_ taskCompleteTimeSetter    = (*Task)(nil)
-	_ taskCompleteTimeSetter    = (*preImportV3Task)(nil)
-	_ taskCompleteTimeSetter    = (*reshardTask)(nil)
-	_ taskNodeIDSetter          = (*PreImportTask)(nil)
-	_ taskNodeIDSetter          = (*Task)(nil)
-	_ taskNodeIDSetter          = (*reshardTask)(nil)
-	_ taskNodeIDSetter          = (*importTaskV3)(nil)
-	_ taskNodeIDSetter          = (*preImportV3Task)(nil)
-	_ taskRunIDSetter           = (*reshardTask)(nil)
-	_ taskRunIDSetter           = (*importTaskV3)(nil)
-	_ taskLogRangeSetter        = (*importTaskV3)(nil)
-	_ taskFileStatsSetter       = (*PreImportTask)(nil)
-	_ taskV3FileStatsSetter     = (*preImportV3Task)(nil)
-	_ taskSegmentIDsSetter      = (*Task)(nil)
-	_ taskSegmentIDsSetter      = (*importTaskV3)(nil)
-	_ taskOldSegmentIDsSetter   = (*importTaskV3)(nil)
-	_ taskStatsSegmentIDsSetter = (*Task)(nil)
+	_ taskStateSetter            = (*PreImportTask)(nil)
+	_ taskStateSetter            = (*Task)(nil)
+	_ taskStateSetter            = (*reshardTask)(nil)
+	_ taskStateSetter            = (*importTaskV3)(nil)
+	_ taskStateSetter            = (*preImportV3Task)(nil)
+	_ taskReasonSetter           = (*PreImportTask)(nil)
+	_ taskReasonSetter           = (*Task)(nil)
+	_ taskReasonSetter           = (*reshardTask)(nil)
+	_ taskReasonSetter           = (*importTaskV3)(nil)
+	_ taskReasonSetter           = (*preImportV3Task)(nil)
+	_ taskCompleteTimeSetter     = (*PreImportTask)(nil)
+	_ taskCompleteTimeSetter     = (*Task)(nil)
+	_ taskCompleteTimeSetter     = (*preImportV3Task)(nil)
+	_ taskCompleteTimeSetter     = (*reshardTask)(nil)
+	_ taskNodeIDSetter           = (*PreImportTask)(nil)
+	_ taskNodeIDSetter           = (*Task)(nil)
+	_ taskNodeIDSetter           = (*reshardTask)(nil)
+	_ taskNodeIDSetter           = (*importTaskV3)(nil)
+	_ taskNodeIDSetter           = (*preImportV3Task)(nil)
+	_ taskRunIDSetter            = (*reshardTask)(nil)
+	_ taskRunIDSetter            = (*importTaskV3)(nil)
+	_ taskRunIDSetter            = (*preImportV3Task)(nil)
+	_ taskLogRangeSetter         = (*importTaskV3)(nil)
+	_ taskFileStatsSetter        = (*PreImportTask)(nil)
+	_ taskV3FileStatsSetter      = (*preImportV3Task)(nil)
+	_ taskSnapshotPlanPathSetter = (*preImportV3Task)(nil)
+	_ taskSegmentIDsSetter       = (*Task)(nil)
+	_ taskSegmentIDsSetter       = (*importTaskV3)(nil)
+	_ taskOldSegmentIDsSetter    = (*importTaskV3)(nil)
+	_ taskStatsSegmentIDsSetter  = (*Task)(nil)
 )
 
 func UpdateState(state datapb.ImportTaskStateV2) UpdateAction {
@@ -209,6 +215,14 @@ func UpdateV3FileStats(fileStats []*datapb.ImportV3FileStats) UpdateAction {
 	return func(t ImportTask) {
 		if setter, ok := t.(taskV3FileStatsSetter); ok {
 			setter.setV3FileStats(fileStats)
+		}
+	}
+}
+
+func UpdateSnapshotPlanPath(planPath string) UpdateAction {
+	return func(t ImportTask) {
+		if setter, ok := t.(taskSnapshotPlanPathSetter); ok {
+			setter.setSnapshotPlanPath(planPath)
 		}
 	}
 }

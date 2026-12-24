@@ -24,4 +24,5 @@ import (
 
 func TestImportV3Paths(t *testing.T) {
 	assert.Equal(t, "import_v3/1/reshard/2/manifests/3.pb", BuildImportReshardResultPath(1, 2, 3))
+	assert.Equal(t, "import_v3/1/preimport/2/3.pb", BuildImportSnapshotPlanPath(1, 2, 3))
 }

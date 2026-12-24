@@ -11,9 +11,10 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
+	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -40,7 +41,9 @@ type sourceSpec struct {
 	// backup sources already carry every function output column; ordinary
 	// sources get theirs computed during the run so fragments are uniform either
 	// way.
-	backup bool
+	backup              bool
+	snapshotL0Sources   []*internalpb.SnapshotImportL0Source
+	snapshotDeleteBytes int64
 }
 
 type reshardPolicy struct {
@@ -72,11 +75,13 @@ func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTa
 		basis:        basis,
 		memoryBudget: memoryBudget,
 		source: sourceSpec{
-			collectionSchema: plan.GetCollectionSchema(),
-			options:          plan.GetOptions(),
-			storageConfig:    req.GetStorageConfig(),
-			bufferSize:       budget.ReadBatchBytes(1),
-			backup:           backup,
+			collectionSchema:    plan.GetCollectionSchema(),
+			options:             plan.GetOptions(),
+			storageConfig:       req.GetStorageConfig(),
+			bufferSize:          budget.ReadBatchBytes(1),
+			backup:              backup,
+			snapshotL0Sources:   plan.GetSnapshotL0Sources(),
+			snapshotDeleteBytes: plan.GetSnapshotDeleteBytes(),
 		},
 		write: writeSpec{
 			req:            req,

@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -407,14 +408,25 @@ func AssemblePreImportRequest(task ImportTask, job ImportJob) (*datapb.PreImport
 	return assemblePreImportRequest(task, job, importFiles)
 }
 
-// AssemblePreImportV3Request builds the count-only preimport request for an
-// Import V3 task. The V3 record carries only ImportV3FileStats (file IDs, no
-// ImportFile), so its files are resolved against the frozen job; using the
-// shared AssemblePreImportRequest would send an empty import_files list.
-// Snapshot-sourced imports never reach V3, so the shared snapshot L0 lookup
-// below resolves to nil for these files.
+// AssemblePreImportV3Request builds the preimport request for an Import V3
+// task. Ordinary/backup V3 records carry only ImportV3FileStats (file IDs, no
+// ImportFile), so their files are resolved against the frozen job. Snapshot V3
+// jobs send the preparation descriptor in job.GetFiles() together with the
+// task's monotonic run_id so the worker expands metadata and persists an
+// immutable SnapshotImportPlan under import_v3/<jobID>/.
 func AssemblePreImportV3Request(task *preImportV3Task, job ImportJob) (*datapb.PreImportRequest, error) {
-	return assemblePreImportRequest(task, job, preImportV3Files(task, job))
+	files := preImportV3Files(task, job)
+	if importutilv2.IsSnapshotSource(job.GetOptions()) {
+		files = job.GetFiles()
+	}
+	req, err := assemblePreImportRequest(task, job, files)
+	if err != nil {
+		return nil, err
+	}
+	if runID := task.GetRunID(); runID > 0 {
+		req.RunId = runID
+	}
+	return req, nil
 }
 
 func preImportV3Files(task *preImportV3Task, job ImportJob) []*internalpb.ImportFile {
@@ -710,8 +722,12 @@ func getPendingProgress(ctx context.Context, job ImportJob, importMeta ImportMet
 	var preImportingFiles int
 	if isV3Job(job) {
 		// V3 creates count-only PreImportTaskV3 tasks while the job is still
-		// Pending; each carries one ImportV3FileStats per covered file.
+		// Pending; each carries one ImportV3FileStats per covered file, except
+		// snapshot expansion jobs which create a single task without FileStats.
 		tasks := importMeta.GetTaskByJob(ctx, jobID, WithType(PreImportTaskV3Type))
+		if importutilv2.IsSnapshotSource(job.GetOptions()) && len(tasks) > 0 {
+			return 1
+		}
 		preImportingFiles = lo.SumBy(tasks, func(task ImportTask) int {
 			return len(task.(*preImportV3Task).GetV3FileStats())
 		})
@@ -1021,6 +1037,36 @@ func GetTaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta
 // entries report total_rows 0 and only reach 100 once the owning reshard run
 // completed.
 func getV3TaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta) []*internalpb.ImportTaskProgress {
+	if importutilv2.IsSnapshotSource(job.GetOptions()) {
+		uri, _ := funcutil.GetAttrByKeyFromRepeatedKV(importutilv2.SnapshotSourceURI, job.GetOptions())
+		progresses := make([]*internalpb.ImportTaskProgress, 0)
+		for _, generic := range importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(ReshardTaskType)) {
+			task, ok := generic.(*reshardTask)
+			if !ok {
+				continue
+			}
+			p := task.task.Load()
+			var importedRows int64
+			for _, sp := range task.getSourceProgress() {
+				importedRows += sp.GetHashedRows()
+			}
+			progress := int64(0)
+			if p.GetState() == datapb.ImportTaskStateV2_Completed {
+				progress = 100
+			}
+			progresses = append(progresses, &internalpb.ImportTaskProgress{
+				FileName:     uri,
+				FileSize:     p.GetDecodedBytes(),
+				Reason:       p.GetReason(),
+				Progress:     progress,
+				CompleteTime: p.GetCompleteTime(),
+				State:        p.GetState().String(),
+				ImportedRows: importedRows,
+				TotalRows:    0,
+			})
+		}
+		return progresses
+	}
 	pathsByFile := make(map[int64]string)
 	for _, file := range job.GetFiles() {
 		pathsByFile[file.GetId()] = fmt.Sprintf("%v", file.GetPaths())

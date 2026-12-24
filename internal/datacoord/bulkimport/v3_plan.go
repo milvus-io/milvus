@@ -21,6 +21,7 @@ package bulkimport
 
 import (
 	"math"
+	"slices"
 
 	"github.com/samber/lo"
 
@@ -111,9 +112,27 @@ func writerSpec(segmentSchema *schemapb.CollectionSchema, cfg importV3Config) (*
 // dispatch time from the frozen job, the task's source ownership and the
 // configuration snapshot.
 func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*importv3pb.ReshardTaskPlan, error) {
-	jobFiles := lo.SliceToMap(job.GetFiles(), func(file *internalpb.ImportFile) (int64, *internalpb.ImportFile) {
-		return file.GetId(), file
-	})
+	return reshardPlanWithSnapshot(job, p, cfg, nil)
+}
+
+func reshardPlanWithSnapshot(job ImportJob, p *datapb.ReshardTask, cfg importV3Config, snapshotPlan *importv3pb.SnapshotImportPlan) (*importv3pb.ReshardTaskPlan, error) {
+	var jobFiles map[int64]*internalpb.ImportFile
+	options := job.GetOptions()
+	if snapshotPlan != nil {
+		jobFiles = make(map[int64]*internalpb.ImportFile, len(snapshotPlan.GetEntries()))
+		for _, entry := range snapshotPlan.GetEntries() {
+			if f := entry.GetFile(); f != nil {
+				jobFiles[f.GetId()] = f
+			}
+		}
+		if len(snapshotPlan.GetOptions()) > 0 {
+			options = snapshotPlan.GetOptions()
+		}
+	} else {
+		jobFiles = lo.SliceToMap(job.GetFiles(), func(file *internalpb.ImportFile) (int64, *internalpb.ImportFile) {
+			return file.GetId(), file
+		})
+	}
 	files := make([]*internalpb.ImportFile, 0, len(p.GetFileIds()))
 	for _, fileID := range p.GetFileIds() {
 		file := jobFiles[fileID]
@@ -125,11 +144,39 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*imp
 	// Validate each non-backup source's reader type here, so a bad suffix fails
 	// planning instead of every dispatch. The DataNode re-derives the type from
 	// the path; only the validation result matters here.
-	if !importutilv2.IsBackup(job.GetOptions()) {
+	if !importutilv2.IsBackup(options) {
 		for _, file := range files {
 			if _, err := importutilv2.GetFileType(file); err != nil {
 				return nil, err
 			}
+		}
+	}
+	var snapshotL0Sources []*internalpb.SnapshotImportL0Source
+	partitionIDs := append([]int64(nil), job.GetPartitionIDs()...)
+	if importutilv2.IsSnapshotSource(options) {
+		var allL0 []*internalpb.SnapshotImportL0Source
+		if snapshotPlan != nil {
+			allL0 = snapshotPlan.GetL0Sources()
+		} else {
+			allL0 = job.GetSnapshotL0Sources()
+		}
+		var err error
+		snapshotL0Sources, err = importutilv2.FilterSnapshotTaskL0Sources(files, allL0)
+		if err != nil {
+			return nil, err
+		}
+		if len(files) > 0 && files[0].GetSnapshotSource().GetTargetPartitionId() != 0 {
+			mappedSet := make(map[int64]struct{})
+			for _, f := range files {
+				if id := f.GetSnapshotSource().GetTargetPartitionId(); id != 0 {
+					mappedSet[id] = struct{}{}
+				}
+			}
+			partitionIDs = make([]int64, 0, len(mappedSet))
+			for id := range mappedSet {
+				partitionIDs = append(partitionIDs, id)
+			}
+			slices.Sort(partitionIDs)
 		}
 	}
 	fragmentSize, err := importFragmentSizeBytes(cfg)
@@ -137,14 +184,16 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*imp
 		return nil, err
 	}
 	return &importv3pb.ReshardTaskPlan{
-		CollectionId:     job.GetCollectionID(),
-		CollectionSchema: job.GetSchema(),
-		Vchannels:        append([]string(nil), job.GetVchannels()...),
-		PartitionIds:     append([]int64(nil), job.GetPartitionIDs()...),
-		Files:            append([]*internalpb.ImportFile(nil), files...),
-		Options:          append([]*commonpb.KeyValuePair(nil), job.GetOptions()...),
-		FragmentSize:     fragmentSize,
-		FragmentMaxRows:  importV3FragmentMaxRows(),
+		CollectionId:        job.GetCollectionID(),
+		CollectionSchema:    job.GetSchema(),
+		Vchannels:           append([]string(nil), job.GetVchannels()...),
+		PartitionIds:        partitionIDs,
+		Files:               append([]*internalpb.ImportFile(nil), files...),
+		Options:             append([]*commonpb.KeyValuePair(nil), options...),
+		FragmentSize:        fragmentSize,
+		FragmentMaxRows:     importV3FragmentMaxRows(),
+		SnapshotL0Sources:   snapshotL0Sources,
+		SnapshotDeleteBytes: p.GetSnapshotDeleteBytes(),
 	}, nil
 }
 

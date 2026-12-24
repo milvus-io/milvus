@@ -332,7 +332,7 @@ func TestTaskCPURequestsAreIndependent(t *testing.T) {
 	assert.EqualValues(t, 7, ImportV2(testGiB, 0).CPU)
 	assert.EqualValues(t, 8, PreImportV3Scan(testGiB).CPU)
 	assert.EqualValues(t, 9, PreImportV3Metadata(0).CPU)
-	assert.EqualValues(t, 10, Reshard(testGiB, testGiB).CPU)
+	assert.EqualValues(t, 10, Reshard(testGiB, testGiB, 0).CPU)
 	assert.EqualValues(t, 11, ImportV3(testGiB, testGiB).CPU)
 }
 
@@ -356,7 +356,10 @@ func TestImportMemoryFactorsAreIndependent(t *testing.T) {
 	assert.Equal(t, 513*testMiB, ImportV2(basis, testMiB).Memory)
 	assert.Equal(t, 320*testMiB, PreImportV3Scan(basis).Memory)
 	assert.Equal(t, 384*testMiB, PreImportV3Metadata(basis).Memory)
-	assert.Equal(t, 640*testMiB, Reshard(testGiB, basis).Memory)
+	assert.Equal(t, 640*testMiB, Reshard(testGiB, basis, 0).Memory)
+	assert.Equal(t, 640*testMiB+32*testMiB, Reshard(testGiB, basis, 32*testMiB).Memory)
+	assert.GreaterOrEqual(t, PreImportV3Snapshot().Memory, ClampMemory(0))
+	assert.GreaterOrEqual(t, PreImportV3Snapshot().CPU, int64(1))
 	assert.Equal(t, 768*testMiB, ImportV3(testGiB, basis).Memory)
 	assert.Equal(t, basis, BoundedSegmentBasis(testGiB, basis))
 }

@@ -250,6 +250,49 @@ func TestSnapshotImportAckFailure(t *testing.T) {
 	}
 }
 
+func TestSnapshotImportAckPreservesV3Version(t *testing.T) {
+	type ackHandler struct{ meta.Handler }
+	type ackAllocator struct{ allocator.Allocator }
+	type ackMeta struct{ bulkimport.ImportMeta }
+	handlerPatch := mockey.Mock((*ackHandler).GetCollection).Return(&meta.CollectionInfo{ID: 1, VChannelNames: []string{"target_v1"}}, nil).Build()
+	defer handlerPatch.UnPatch()
+	allocatorPatch := mockey.Mock((*ackAllocator).AllocN).Return(int64(100), int64(110), nil).Build()
+	defer allocatorPatch.UnPatch()
+
+	var saved bulkimport.ImportJob
+	metaPatch := mockey.Mock((*ackMeta).AddJob).To(func(_ *ackMeta, _ context.Context, job bulkimport.ImportJob) error {
+		saved = job
+		return nil
+	}).Build()
+	defer metaPatch.UnPatch()
+
+	server := &Server{handler: &ackHandler{}, allocator: &ackAllocator{}, importMeta: &ackMeta{}}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+	body := &msgpb.ImportMsg{
+		JobID:        99,
+		CollectionID: 1,
+		PartitionIDs: []int64{10},
+		Schema:       bulkimport.SnapshotImportTestSchema(),
+		Files:        []*msgpb.ImportFile{{}},
+		Version:      int64(internalpb.ImportVersion_ImportVersionV3),
+		Options: funcutil.KeyValuePair2Map(append(bulkimport.SnapshotImportTestOptions(),
+			&commonpb.KeyValuePair{Key: importutilv2.SnapshotSourceURI, Value: "s3://source/root/snapshots/1/metadata/2.json"},
+			&commonpb.KeyValuePair{Key: importutilv2.SnapshotLayout, Value: "referenced"},
+		)),
+	}
+	wal := message.NewImportMessageBuilderV1().WithHeader(&message.ImportMessageHeader{}).
+		WithBody(body).WithBroadcast([]string{"target_v1"}).MustBuildBroadcast()
+	err := newDDLCallbacks(server).ImportV1AckCallback(context.Background(), message.BroadcastResultImportMessageV1{
+		Message: message.MustAsBroadcastImportMessageV1(wal),
+		Results: map[string]*message.AppendResult{"target_v1": {TimeTick: 100}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, saved)
+	require.Equal(t, internalpb.ImportVersion_ImportVersionV3, saved.GetVersion())
+	require.Equal(t, internalpb.ImportJobState_Pending, saved.GetState())
+	require.True(t, importutilv2.IsSnapshotPreparation(saved.GetFiles()))
+}
+
 func TestImportFilesLogFields(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

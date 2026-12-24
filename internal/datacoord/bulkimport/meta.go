@@ -319,7 +319,7 @@ func NewImportMeta(ctx context.Context, catalog metastore.GenericCatalog, alloc 
 		return nil, err
 	}
 	for _, task := range restoredPreImportTaskV3s {
-		t := newPreImportTaskV3(task, importMeta)
+		t := newPreImportTaskV3(task, importMeta, mt)
 		tasks.add(t)
 	}
 
