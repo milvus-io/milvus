@@ -738,3 +738,90 @@ func TestCopyAttemptBoundedCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestDeterministicCompletedResultErrorsArePermanent(t *testing.T) {
+	mockey.PatchConvey("out-of-plan V0 destinations and invalid summary results fail permanently without retry", t, func() {
+		ctx := t.Context()
+		task, copies, mt, _ := newForwardRetryTestJob(t)
+		root := t.TempDir()
+		mt.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		plannedPrefix := root + "/index_files/9001/1/"
+		require.NoError(t, copies.UpdateTask(ctx, task.GetTaskId(),
+			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskInProgress),
+			UpdateCopyTaskNodeID(42),
+			func(ct CopySegmentTask) { ct.(*Task).Task.Load().CleanupPrefixes = []string{plannedPrefix} },
+		))
+
+		unplanned := []*datapb.CopySegmentResult{{
+			SegmentId: 2001,
+			IndexInfos: map[int64]*datapb.VectorScalarIndexInfo{
+				1: {
+					BuildId:               9999,
+					Version:               1,
+					IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+					IndexFilePaths:        []string{"key"},
+				},
+			},
+		}}
+		err := validateV0CopyDestinations(task, unplanned, mt)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.True(t, IsPermanentSnapshotError(err))
+
+		escaped := []*datapb.CopySegmentResult{{
+			SegmentId: 2001,
+			IndexInfos: map[int64]*datapb.VectorScalarIndexInfo{
+				1: {
+					BuildId:               9001,
+					Version:               1,
+					IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+					IndexFilePaths:        []string{"../escape"},
+				},
+			},
+		}}
+		err = validateV0CopyDestinations(task, escaped, mt)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.True(t, IsPermanentSnapshotError(err))
+
+		fixture := &CopySegmentTaskSuite{}
+		fixture.SetT(t)
+		_, _, indexMT, _ := fixture.newCopiedManifestResultFixture()
+		im := testCopyIndexMeta(indexMT)
+		missingManifestResult := &datapb.CopySegmentResult{
+			SegmentId: 2001,
+			IndexInfos: map[int64]*datapb.VectorScalarIndexInfo{
+				1: {
+					IndexName:      "vec_idx",
+					BuildId:        5001,
+					IndexFilePaths: []string{"index.bin"},
+				},
+			},
+		}
+		var summaries []*datapb.SegmentIndexSummary
+		err = syncVectorScalarIndexesWithSummary(ctx, missingManifestResult, task, mt, im, copies, nil, &summaries)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.True(t, IsPermanentSnapshotError(err))
+
+		seg := NewTestCopySegment(2001)
+		seg.StorageVersion = storage.StorageV3
+		mt.Segments.SetSegment(2001, seg)
+		dupResult := &datapb.CopySegmentResult{
+			SegmentId: 2001,
+			IndexInfos: map[int64]*datapb.VectorScalarIndexInfo{
+				1: {IndexName: "vec_idx", BuildId: 5001, IndexFilePaths: []string{"a"}},
+				2: {IndexName: "vec_idx", BuildId: 5002, IndexFilePaths: []string{"b"}},
+			},
+		}
+		err = syncVectorScalarIndexesWithSummary(ctx, dupResult, task, mt, im, copies, map[int64]int64{5001: 300, 5002: 300}, &summaries)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.True(t, IsPermanentSnapshotError(err))
+
+		cluster := &copySegmentClusterMock{}
+		mockey.Mock((*copySegmentClusterMock).QueryCopySegment).Return(&datapb.QueryCopySegmentResponse{
+			State:          datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+			SegmentResults: unplanned,
+		}, nil).Build()
+		task.QueryTaskOnWorker(cluster)
+		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, task.GetState())
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copies.GetJob(ctx, task.GetJobId()).GetState())
+	})
+}
