@@ -20,9 +20,15 @@ type partitionRefresh struct {
 
 func (s *partitionRefresh) includes(event walview.VChannelResourceEvent) bool {
 	if event.QueryBarrier != nil {
+		if event.FromSplitSource {
+			return true
+		}
 		return event.QueryBarrier.TimeTick > s.timeTick
 	}
 	if event.Message != nil {
+		if event.FromSplitSource {
+			return true
+		}
 		return event.Message.TimeTick() > s.timeTick
 	}
 	return event.SegmentSealed != nil && event.SegmentSealed.SealedAtDataVersion.GT(s.version)

@@ -36,6 +36,9 @@ func (s *schemaRefresh) includes(event walview.VChannelResourceEvent) bool {
 		return event.SealedVersionCovered != nil || event.SegmentSealed != nil
 	}
 	if event.Message != nil {
+		if event.FromSplitSource {
+			return true
+		}
 		return event.Message.TimeTick() > s.timeTick
 	}
 	return event.SealedVersionCovered != nil || (event.SegmentSealed != nil && event.SegmentSealed.SealedAtDataVersion.GT(s.version))

@@ -20,6 +20,16 @@ import (
 )
 
 func TestRetainedOracleIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
+	id := rmq.NewRmqID(1)
+	splitMsg := message.NewFlushMessageBuilderV2().
+		WithVChannel("p0_1v0").
+		WithHeader(&message.FlushMessageHeader{CollectionId: 1, PartitionId: 2, SegmentId: 101}).
+		WithBody(&message.FlushMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(id).WithTimeTick(10).IntoImmutableMessage(id)
+	sr := &schemaRefresh{timeTick: 100}
+	require.False(t, sr.includes(walview.VChannelResourceEvent{Message: splitMsg}))
+	require.True(t, sr.includes(walview.VChannelResourceEvent{Message: splitMsg, FromSplitSource: true}))
+
 	schema := &schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{
 		{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar},
 		{FieldID: 102, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},

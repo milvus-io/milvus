@@ -2,6 +2,7 @@ package growingruntime
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -66,5 +67,30 @@ func (r *Runtime) markTimeTicks(growing, transform uint64) {
 	r.mu.Unlock()
 	for _, segment := range segments {
 		segment.release()
+	}
+}
+
+func (r *Runtime) markSplitSourceTimeTicks(growing, transform uint64) {
+	advanceAtomicMax(&r.splitSourceTransformTimeTick, transform)
+	if !advanceAtomicMax(&r.splitSourceGrowingTimeTick, growing) || !r.hasPendingRelease.Load() {
+		return
+	}
+	r.mu.Lock()
+	segments := r.collectSegmentsToReleaseLocked()
+	r.mu.Unlock()
+	for _, segment := range segments {
+		segment.release()
+	}
+}
+
+func advanceAtomicMax(dst *atomic.Uint64, next uint64) bool {
+	for {
+		cur := dst.Load()
+		if next <= cur {
+			return false
+		}
+		if dst.CompareAndSwap(cur, next) {
+			return true
+		}
 	}
 }

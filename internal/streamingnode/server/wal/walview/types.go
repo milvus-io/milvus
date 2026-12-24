@@ -88,6 +88,7 @@ type VisibleSegment struct {
 
 	Assignment          *streamingpb.SegmentAssignmentMeta
 	SealedAtDataVersion *viewpb.DataVersion
+	FromSplitSource     bool
 
 	Data SegmentSnapshotData
 }
@@ -106,6 +107,7 @@ type FlushedSegment struct {
 	PartitionID         int64
 	FlushTimeTick       uint64
 	SealedAtDataVersion qviews.DataVersion
+	FromSplitSource     bool
 }
 
 // VChannelResourceEvent is the ordered live input delivered after a
@@ -116,6 +118,7 @@ type VChannelResourceEvent struct {
 	SegmentSealed        *SegmentSealedEvent
 	SealedVersionCovered *SealedVersionCoveredEvent
 	QueryBarrier         *QueryBarrierEvent
+	FromSplitSource      bool
 }
 
 // SegmentSealedEvent reports the DataVersion assigned when a flushed growing

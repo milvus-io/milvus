@@ -43,17 +43,19 @@ type Runtime struct {
 	collection *segcore.CCollection
 	// Each replay owns its ordered write schema, even when partition refresh
 	// borrows a collection whose serving dispatcher has already advanced.
-	writeSchema            *schemapb.CollectionSchema
-	loadedPartitions       map[int64]struct{} // nil: unrestricted; empty: none
-	segments               map[int64]*growingSegment
-	segmentIDs             []int64
-	truncateDataVersion    qviews.DataVersion
-	hasTruncateDataVersion bool
-	closeOnce              sync.Once
-	queryRefs              int
-	growingWatermark       syncutil.WatermarkNotifier
-	transformWatermark     syncutil.WatermarkNotifier
-	hasPendingRelease      atomic.Bool
+	writeSchema                  *schemapb.CollectionSchema
+	loadedPartitions             map[int64]struct{} // nil: unrestricted; empty: none
+	segments                     map[int64]*growingSegment
+	segmentIDs                   []int64
+	truncateDataVersion          qviews.DataVersion
+	hasTruncateDataVersion       bool
+	closeOnce                    sync.Once
+	queryRefs                    int
+	growingWatermark             syncutil.WatermarkNotifier
+	transformWatermark           syncutil.WatermarkNotifier
+	splitSourceGrowingTimeTick   atomic.Uint64
+	splitSourceTransformTimeTick atomic.Uint64
+	hasPendingRelease            atomic.Bool
 }
 
 func newRuntime() *Runtime {
@@ -149,9 +151,14 @@ func (r *Runtime) collectSegmentsToReleaseLocked() []*growingSegment {
 	// either enters collection or is observed by this scan.
 	r.hasPendingRelease.Store(true)
 	appliedGrowingTimeTick := r.growingWatermark.Current()
+	appliedSplitGrowingTimeTick := r.splitSourceGrowingTimeTick.Load()
 	pending := false
 	for segmentID, segment := range r.segments {
-		release, wait := segment.releaseAt(r.truncateDataVersion, appliedGrowingTimeTick)
+		frontier := appliedGrowingTimeTick
+		if segment.isFromSplitSource() {
+			frontier = appliedSplitGrowingTimeTick
+		}
+		release, wait := segment.releaseAt(r.truncateDataVersion, frontier)
 		pending = pending || wait
 		if release {
 			segmentsToRelease = append(segmentsToRelease, segment)

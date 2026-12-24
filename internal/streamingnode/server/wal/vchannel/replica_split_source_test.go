@@ -27,18 +27,22 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
@@ -56,12 +60,19 @@ func TestSplitSourceFollowerFilteringAndCutoverBarrier(t *testing.T) {
 
 	var mu sync.Mutex
 	var forwarded []message.ImmutableMessage
+	var barriers []uint64
 	closer := &fakeSplitCloser{}
 	handleReady := make(chan func(message.ImmutableMessage) bool, 1)
 
 	f := newSplitSourceFollower(ctx, srcVC, t1, 10, 0, func(_ context.Context, ev walview.VChannelResourceEvent) {
+		require.True(t, ev.FromSplitSource)
 		mu.Lock()
-		forwarded = append(forwarded, ev.Message)
+		if ev.Message != nil {
+			forwarded = append(forwarded, ev.Message)
+		}
+		if ev.QueryBarrier != nil {
+			barriers = append(barriers, ev.QueryBarrier.TimeTick)
+		}
 		mu.Unlock()
 	}, func(_ context.Context, parentPC, parentVC string, startAfter uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
 		require.Equal(t, "p0", parentPC)
@@ -151,6 +162,7 @@ func TestSplitSourceFollowerFilteringAndCutoverBarrier(t *testing.T) {
 
 	mu.Lock()
 	require.Len(t, forwarded, 5) // create(101), insert(101), delete(t1), delete(""), flush(101)
+	require.Equal(t, []uint64{36, 50}, barriers)
 	mu.Unlock()
 }
 
@@ -162,11 +174,24 @@ func TestReplicaQueriesSplitSourceCaptureAndSeals(t *testing.T) {
 
 	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
 	cat.EXPECT().ListSegmentAssignment(ctx, "p0").Return([]*streamingpb.SegmentAssignmentMeta{
-		{SegmentId: 501, CollectionId: 10, PartitionId: 2, Vchannel: srcVC, SplitTargetVchannel: t1, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING},
+		{
+			SegmentId:           501,
+			CollectionId:        10,
+			PartitionId:         2,
+			Vchannel:            srcVC,
+			SplitTargetVchannel: t1,
+			State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
+			Stat:                &streamingpb.SegmentAssignmentStat{CreateSegmentTimeTick: 15},
+		},
 		{SegmentId: 502, CollectionId: 10, PartitionId: 2, Vchannel: srcVC, SplitTargetVchannel: t1, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED, SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 2}},
 		{SegmentId: 503, CollectionId: 10, PartitionId: 2, Vchannel: srcVC, SplitTargetVchannel: t2, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING},
 	}, nil)
-	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat))
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	parentStore := walsummary.NewStore(cm, "p0", 1)
+	require.NoError(t, parentStore.WriteManifest(ctx, &streamingpb.PChannelSummaryManifest{
+		Coverage: &streamingpb.SummaryCoverage{StartTimeTick: 1, EndTimeTick: 80, Term: 1},
+	}))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat), resource.OptChunkManager(cm))
 
 	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(0), 0)
 	defer q.Close()
@@ -213,8 +238,17 @@ func TestReplicaQueriesSplitSourceCaptureAndSeals(t *testing.T) {
 
 	// captureSplitParent merges only T1-pure segments (501 unsealed, 502 sealed) and ignores T2 (503).
 	segs := map[int64]*streamingpb.SegmentAssignmentMeta{}
-	_, err := q.captureSplitParent(ctx, meta, captureMetadata, segs)
+	parentCap, err := q.captureSplitParent(ctx, meta, captureGrowing, segs)
 	require.NoError(t, err)
+	require.NotNil(t, parentCap)
+	require.EqualValues(t, 14, parentCap.parentStartAfter)
+	require.EqualValues(t, 50, parentCap.parentEnd, "parentEnd must clamp durable summary EndTimeTick(80) to switchTick(50)")
+	var nilCap *splitParentCapture
+	tgtStream := &fakeTLStream{done: make(chan struct{})}
+	require.Equal(t, tgtStream, nilCap.wrapStream(ctx, tgtStream))
+	wrapped := parentCap.wrapStream(ctx, tgtStream)
+	require.NotNil(t, wrapped)
+	require.NoError(t, wrapped.Close())
 	require.Contains(t, segs, int64(501))
 	require.Contains(t, segs, int64(502))
 	require.NotContains(t, segs, int64(503))
@@ -234,13 +268,91 @@ func TestReplicaQueriesSplitSourceCaptureAndSeals(t *testing.T) {
 	require.EqualValues(t, 502, view.SegmentSnapshot.FlushedSegments[0].SegmentID)
 }
 
+func TestReplicaQueriesRestartPreservesAuthoritativeParentSealVersion(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_10v0"
+	t1 := "p1_10v1"
+
+	dv5 := qviews.DataVersion{StreamingVersion: 5}
+	dv7 := qviews.DataVersion{StreamingVersion: 7}
+	assignments := []*streamingpb.SegmentAssignmentMeta{
+		{
+			SegmentId:           502,
+			CollectionId:        10,
+			PartitionId:         2,
+			Vchannel:            srcVC,
+			SplitTargetVchannel: t1,
+			State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED,
+			SealedAtDataVersion: dv5.IntoProto(),
+		},
+	}
+	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().ListSegmentAssignment(ctx, "p0").RunAndReturn(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
+		return assignments, nil
+	})
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat))
+
+	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(0), 0)
+	defer q.Close()
+	ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	q.active.Insert(t1, ch)
+	meta := &viewpb.QueryViewMeta{
+		CollectionId: 10,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv7.IntoProto(), QueryVersion: 1},
+		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 10, SwitchTimetick: 50},
+	}
+	// Simulate restart at DataVersion 7/1 where SealedSegmentIDs lists historical segment 502.
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:              qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv7, QueryVersion: 1}},
+		Meta:             meta,
+		SealedSegmentIDs: []int64{502, 599},
+	})
+
+	segs := map[int64]*streamingpb.SegmentAssignmentMeta{}
+	_, err := q.captureSplitParent(ctx, meta, captureGrowing, segs)
+	require.NoError(t, err)
+	require.Equal(t, dv5, qviews.FromProtoDataVersion(segs[502].GetSealedAtDataVersion()))
+
+	sealedEvents := map[int64]qviews.DataVersion{}
+	require.NoError(t, q.syncSplitSourceSeals(ctx, t1, 0, 7, func(ev walview.VChannelResourceEvent) bool {
+		if ev.SegmentSealed != nil {
+			sealedEvents[ev.SegmentSealed.SegmentID] = ev.SegmentSealed.SealedAtDataVersion
+		}
+		return true
+	}))
+	// 502 uses persisted 5/0 from parent catalog; 599 (GC'd from parent catalog) falls back to view version 7/1.
+	require.Equal(t, dv5, sealedEvents[502])
+	require.Equal(t, dv7, sealedEvents[599])
+
+	// If parent catalog still has SealedAtDataVersion == nil for a segment already in SealedSegmentIDs,
+	// both captureSplitParent and syncSplitSourceSeals wait with ErrServiceNotReady rather than guessing 7/1.
+	assignments = []*streamingpb.SegmentAssignmentMeta{{
+		SegmentId:           502,
+		CollectionId:        10,
+		PartitionId:         2,
+		Vchannel:            srcVC,
+		SplitTargetVchannel: t1,
+		State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED,
+	}}
+	_, err = q.captureSplitParent(ctx, meta, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	err = q.syncSplitSourceSeals(ctx, t1, 0, 7, func(walview.VChannelResourceEvent) bool { return true })
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+}
+
 type fakeTLStream struct {
-	entries []*streamingpb.TransformLogEntry
-	syncUp  uint64
-	done    chan struct{}
+	entries    []*streamingpb.TransformLogEntry
+	syncUp     uint64
+	done       chan struct{}
+	subscribes atomic.Int32
 }
 
 func (s *fakeTLStream) Subscribe(_ context.Context, opt wal.TransformLogSubscriptionOption) (wal.TransformLogSubscription, error) {
+	s.subscribes.Add(1)
+	if opt.EndTimeTick > 0 && opt.EndTimeTick < opt.StartAfterTimeTick {
+		return nil, wal.ErrTransformLogInvalidReadOption
+	}
 	go func() {
 		for _, e := range s.entries {
 			if e.GetTimeTick() > opt.StartAfterTimeTick && (opt.EndTimeTick == 0 || e.GetTimeTick() <= opt.EndTimeTick) {
@@ -282,33 +394,93 @@ func (h *collectTLHandler) Handle(ev wal.TransformLogStreamEvent) {
 func (h *collectTLHandler) Close() {}
 
 func TestChainedTransformLogStream(t *testing.T) {
-	parent := &fakeTLStream{
-		entries: []*streamingpb.TransformLogEntry{{TimeTick: 20}, {TimeTick: 50}, {TimeTick: 55}},
-		syncUp:  50,
-		done:    make(chan struct{}),
-	}
-	target := &fakeTLStream{
-		entries: []*streamingpb.TransformLogEntry{{TimeTick: 65}, {TimeTick: 80}},
-		syncUp:  80,
-		done:    make(chan struct{}),
-	}
-	chained := newChainedTransformLogStream("p0_1v0", 50, parent, target)
-	defer func() { _ = chained.Close() }()
+	t.Run("draining chains parent P_source summary range into post-switch P_target range", func(t *testing.T) {
+		parent := &fakeTLStream{
+			entries: []*streamingpb.TransformLogEntry{{TimeTick: 20}, {TimeTick: 45}, {TimeTick: 55}},
+			syncUp:  45,
+			done:    make(chan struct{}),
+		}
+		target := &fakeTLStream{
+			entries: []*streamingpb.TransformLogEntry{{TimeTick: 65}, {TimeTick: 80}},
+			syncUp:  80,
+			done:    make(chan struct{}),
+		}
+		chained := newChainedTransformLogStream("p0_1v0", 10, 45, 50, parent, target)
+		defer func() { _ = chained.Close() }()
 
-	h := &collectTLHandler{done: make(chan struct{})}
-	sub, err := chained.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{
-		VChannel:           "p1_1v1",
-		StartAfterTimeTick: 10,
-		EndTimeTick:        80,
-		Handler:            h,
+		h := &collectTLHandler{done: make(chan struct{})}
+		sub, err := chained.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{
+			VChannel:           "p1_1v1",
+			StartAfterTimeTick: 999999, // P_source segment start must never leak into P_target subscription
+			EndTimeTick:        80,
+			Handler:            h,
+		})
+		require.NoError(t, err)
+		defer func() { _ = sub.Close() }()
+		<-h.done
+		h.mu.Lock()
+		require.Equal(t, []uint64{20, 45, 65, 80}, h.ticks)
+		h.mu.Unlock()
 	})
-	require.NoError(t, err)
-	defer func() { _ = sub.Close() }()
-	<-h.done
-	h.mu.Lock()
-	require.Equal(t, []uint64{20, 50, 65, 80}, h.ticks)
-	h.mu.Unlock()
+
+	t.Run("prewarming skips P_target subscription even when P_source TimeTick exceeds P_target", func(t *testing.T) {
+		target := &fakeTLStream{done: make(chan struct{})}
+		chained := newChainedTransformLogStream("p0_1v0", 465878099999, 0, 0, nil, target)
+		defer func() { _ = chained.Close() }()
+
+		h := &collectTLHandler{done: make(chan struct{})}
+		sub, err := chained.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{
+			VChannel:           "p1_1v1",
+			StartAfterTimeTick: 465878099999,
+			EndTimeTick:        465878050000,
+			Handler:            h,
+		})
+		require.NoError(t, err)
+		require.Zero(t, sub.ID())
+		require.Equal(t, "p1_1v1", sub.VChannel())
+		require.NoError(t, sub.Close())
+		<-h.done
+		require.Zero(t, target.subscribes.Load())
+	})
+
+	t.Run("draining before target reaches switchTick skips target subscription and handles stage1 cancellation", func(t *testing.T) {
+		target := &fakeTLStream{done: make(chan struct{})}
+		chained := newChainedTransformLogStream("p0_1v0", 10, 10, 50, nil, target)
+		defer func() { _ = chained.Close() }()
+		h := &collectTLHandler{done: make(chan struct{})}
+		sub, err := chained.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{
+			VChannel:    "p1_1v1",
+			EndTimeTick: 45,
+			Handler:     h,
+		})
+		require.NoError(t, err)
+		<-h.done
+		_ = sub.Close()
+		require.Zero(t, target.subscribes.Load())
+
+		// Stage 1 invalid read option / subscription error propagates immediately.
+		errParent := &fakeTLStream{done: make(chan struct{})}
+		bad := newChainedTransformLogStream("p0_1v0", 60, 50, 50, errParent, target)
+		defer func() { _ = bad.Close() }()
+		// Force Stage 1 error via canceled context while parent never emits SyncUp.
+		stalledParent := &stalledTLStream{done: make(chan struct{})}
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		stalled := newChainedTransformLogStream("p0_1v0", 10, 40, 50, stalledParent, target)
+		defer func() { _ = stalled.Close() }()
+		_, err = stalled.Subscribe(cancelCtx, wal.TransformLogSubscriptionOption{VChannel: "p1_1v1", EndTimeTick: 80, Handler: h})
+		require.ErrorIs(t, err, context.Canceled)
+	})
 }
+
+type stalledTLStream struct{ done chan struct{} }
+
+func (s *stalledTLStream) Subscribe(_ context.Context, opt wal.TransformLogSubscriptionOption) (wal.TransformLogSubscription, error) {
+	return fakeTLSub{vc: opt.VChannel}, nil
+}
+func (s *stalledTLStream) Done() <-chan struct{} { return s.done }
+func (s *stalledTLStream) Error() error          { return nil }
+func (s *stalledTLStream) Close() error          { return nil }
 
 func TestSplitSourceFollowerEdgePathsAndClear(t *testing.T) {
 	ctx := t.Context()
@@ -346,13 +518,35 @@ func TestSplitSourceFollowerEdgePathsAndClear(t *testing.T) {
 	require.NoError(t, fLate.WaitSwitch(ctx))
 	require.True(t, closer.closed.Load())
 
-	// 4. splitScannerHandler stops forwarding after handle returns false.
+	// 4. splitScannerHandler obeys MessageHandler contract on nil and non-nil messages.
 	calls := 0
 	sh := &splitScannerHandler{handle: func(message.ImmutableMessage) bool { calls++; return false }}
-	sh.Handle(message.HandleParam{Message: del})
-	sh.Handle(message.HandleParam{Message: del})
-	sh.Close()
+	upstream := make(chan message.ImmutableMessage, 1)
+	upstream <- del
+	inRes := sh.Handle(message.HandleParam{Ctx: ctx, Upstream: upstream})
+	require.False(t, inRes.MessageHandled, "must never advance PendingQueue when param.Message is nil")
+	require.Equal(t, del, inRes.Incoming)
+	require.NoError(t, inRes.Error)
+
+	require.True(t, sh.Handle(message.HandleParam{Ctx: ctx, Message: del}).MessageHandled)
+	require.True(t, sh.Handle(message.HandleParam{Ctx: ctx, Message: del}).MessageHandled)
 	require.Equal(t, 1, calls)
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	cancelRes := sh.Handle(message.HandleParam{Ctx: canceledCtx, Upstream: make(chan message.ImmutableMessage)})
+	require.False(t, cancelRes.MessageHandled)
+	require.ErrorIs(t, cancelRes.Error, context.Canceled)
+
+	closedUpstream := make(chan message.ImmutableMessage)
+	close(closedUpstream)
+	closedRes := sh.Handle(message.HandleParam{Ctx: ctx, Upstream: closedUpstream})
+	require.False(t, closedRes.MessageHandled)
+	require.ErrorIs(t, closedRes.Error, context.Canceled)
+	msgCancelRes := sh.Handle(message.HandleParam{Ctx: canceledCtx, Message: del})
+	require.False(t, msgCancelRes.MessageHandled)
+	require.ErrorIs(t, msgCancelRes.Error, context.Canceled)
+	sh.Close()
 
 	// 5. updateSplitSource defers follower creation until startSplitSourceFollower,
 	// propagates cutover SwitchTimetick, and closes prewarm follower when cleared.
@@ -386,9 +580,12 @@ func TestSplitSourceFollowerEdgePathsAndClear(t *testing.T) {
 
 	// 6. chainedTransformLogStream nil edge cases and Done/Error delegation.
 	tgt := &fakeTLStream{done: make(chan struct{})}
-	require.Equal(t, tgt, newChainedTransformLogStream("s", 50, nil, tgt))
-	require.Equal(t, tgt, newChainedTransformLogStream("s", 50, tgt, nil))
-	c := newChainedTransformLogStream("s", 50, tgt, tgt)
+	require.Nil(t, newChainedTransformLogStream("s", 0, 0, 50, nil, nil))
+	cParentOnly := newChainedTransformLogStream("s", 0, 0, 50, tgt, nil)
+	require.NotNil(t, cParentOnly.Done())
+	require.NoError(t, cParentOnly.Error())
+	require.NoError(t, cParentOnly.Close())
+	c := newChainedTransformLogStream("s", 0, 0, 50, tgt, tgt)
 	require.Equal(t, tgt.Done(), c.Done())
 	require.NoError(t, c.Error())
 	ph := &chainedParentHandler{onDone: func() {}}
