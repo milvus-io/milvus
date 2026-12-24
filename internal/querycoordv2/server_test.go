@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v2/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/rgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastoreMocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	coordMocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/checkers"
@@ -318,6 +320,55 @@ func (suite *ServerSuite) TestNodeDown() {
 // 		return err == nil && state.GetState().GetStateCode() == commonpb.StateCode_Healthy
 // 	}, time.Second*5, time.Millisecond*200)
 // }
+
+func TestSaveCurrentTargetTimeout(t *testing.T) {
+	paramtable.Init()
+	timeout := &paramtable.Get().RootCoordCfg.GracefulStopTimeout
+	for _, tc := range []struct {
+		seconds string
+		want    time.Duration
+	}{
+		{"5", 2 * time.Second},
+		{"2", time.Second},
+		{"30", 2 * time.Second},
+		{"0", 2 * time.Second},
+		{"-1", 2 * time.Second},
+	} {
+		t.Run(tc.seconds+"s", func(t *testing.T) {
+			previous := timeout.SwapTempValue(tc.seconds)
+			defer timeout.SwapTempValue(previous)
+
+			assert.Equal(t, tc.want, saveCurrentTargetTimeout())
+		})
+	}
+}
+
+func TestServer_StopBoundsCurrentTargetSave(t *testing.T) {
+	paramtable.Init()
+	timeout := &paramtable.Get().RootCoordCfg.GracefulStopTimeout
+	previous := timeout.SwapTempValue("2")
+	defer timeout.SwapTempValue(previous)
+
+	synctest.Test(t, func(t *testing.T) {
+		// Keep the parent alive to verify the save context is canceled independently.
+		server := &Server{ctx: t.Context(), cancel: func() {}, targetMgr: &meta.TargetManager{}}
+		var savedCtx context.Context
+		save := mockey.Mock((*meta.TargetManager).SaveCurrentTarget).To(
+			func(_ *meta.TargetManager, saveCtx context.Context, _ metastore.QueryCoordCatalog) {
+				savedCtx = saveCtx
+				assert.NoError(t, saveCtx.Err())
+				deadline, ok := saveCtx.Deadline()
+				assert.True(t, ok)
+				assert.Equal(t, time.Second, time.Until(deadline))
+			}).Build()
+		defer save.UnPatch()
+
+		assert.NoError(t, server.Stop())
+		if assert.NotNil(t, savedCtx) {
+			assert.ErrorIs(t, savedCtx.Err(), context.Canceled)
+		}
+	})
+}
 
 func (suite *ServerSuite) TestStop() {
 	suite.server.Stop()

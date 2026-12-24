@@ -2,37 +2,133 @@ package components
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/pkg/v2/log"
+	"github.com/milvus-io/milvus/pkg/v2/util/conc"
 )
 
 func TestExitWithTimeout(t *testing.T) {
-	// only normal path can be tested.
-	targetErr := errors.New("stop error")
-	err := exitWhenStopTimeout(func() error {
-		time.Sleep(1 * time.Second)
-		return targetErr
-	}, 5*time.Second)
-	assert.ErrorIs(t, err, targetErr)
+	stopErr := errors.New("stop error")
+	for _, tc := range []struct {
+		name        string
+		stopDelay   time.Duration
+		stopErr     error
+		blockStop   bool
+		blockDump   bool
+		wantErr     error
+		wantElapsed time.Duration
+		wantCalls   []string
+	}{
+		{name: "stop succeeds"},
+		{name: "stop fails", stopErr: stopErr, wantErr: stopErr},
+		{
+			name: "stop succeeds during dump", stopDelay: 2 * time.Second, blockDump: true,
+			wantElapsed: 2 * time.Second, wantCalls: []string{"dump"},
+		},
+		{
+			name: "stop fails during dump", stopDelay: 2 * time.Second, stopErr: stopErr, blockDump: true,
+			wantErr: stopErr, wantElapsed: 2 * time.Second, wantCalls: []string{"dump"},
+		},
+		{
+			name: "dump finishes before stop", blockStop: true,
+			wantErr: errStopTimeout, wantElapsed: time.Second,
+			wantCalls: []string{"dump", "revoke", "cleanup", "exit"},
+		},
+		{
+			name: "dump and stop both block", blockStop: true, blockDump: true,
+			wantErr: errStopTimeout, wantElapsed: 4 * time.Second,
+			wantCalls: []string{"dump", "revoke", "cleanup", "exit"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				calls := make(chan string, 8)
+				dump := mockey.Mock(dumpPprof).To(func() {
+					calls <- "dump"
+					if tc.blockDump {
+						<-release
+					}
+				}).Build()
+				defer dump.UnPatch()
+				revoke := mockey.Mock(sessionutil.RevokeLeasesBeforeExit).To(func(timeout time.Duration) {
+					assert.Equal(t, time.Second, timeout)
+					calls <- "revoke"
+				}).Build()
+				defer revoke.UnPatch()
+				cleanup := mockey.Mock(log.Cleanup).To(func() { calls <- "cleanup" }).Build()
+				defer cleanup.UnPatch()
+				originalExit := forceExit
+				forceExit = func(code int) {
+					assert.Equal(t, 1, code)
+					calls <- "exit"
+				}
+				defer func() { forceExit = originalExit }()
+				defer func() {
+					close(release)
+					synctest.Wait()
+					assert.False(t, dumpPprofRunning.Load())
+				}()
+
+				start := time.Now()
+				err := exitWhenStopTimeout(func() error {
+					if tc.blockStop {
+						<-release
+					}
+					time.Sleep(tc.stopDelay)
+					return tc.stopErr
+				}, time.Second)
+
+				assert.ErrorIs(t, err, tc.wantErr)
+				assert.Equal(t, tc.wantElapsed, time.Since(start))
+				if tc.blockDump {
+					assert.True(t, dumpPprofRunning.Load())
+					assert.Nil(t, startDumpPprofAsync())
+				}
+				synctest.Wait()
+				var got []string
+				for len(calls) > 0 {
+					got = append(got, <-calls)
+				}
+				assert.Equal(t, tc.wantCalls, got)
+			})
+		})
+	}
 }
 
 func TestStopWithTimeout(t *testing.T) {
-	ch := make(chan struct{})
-	stop := func() error {
-		<-ch
-		return nil
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ch := make(chan struct{})
+		future, err := stopWithTimeout(func() error {
+			<-ch
+			return nil
+		}, time.Second)
+		assert.ErrorIs(t, err, errStopTimeout)
+		close(ch)
+		require.NoError(t, future.Err())
 
-	err := stopWithTimeout(stop, 1*time.Second)
-	assert.ErrorIs(t, err, errStopTimeout)
+		targetErr := errors.New("stop error")
+		_, err = stopWithTimeout(func() error { return targetErr }, time.Second)
+		assert.ErrorIs(t, err, targetErr)
+	})
+}
 
-	targetErr := errors.New("stop error")
-	stop = func() error {
-		return targetErr
-	}
+func TestWaitForStop_PrefersCompletedStop(t *testing.T) {
+	future := conc.Go(func() (struct{}, error) { return struct{}{}, nil })
+	<-future.Inner()
+	dumpDone := make(chan struct{})
+	close(dumpDone)
 
-	err = stopWithTimeout(stop, 1*time.Second)
-	assert.ErrorIs(t, err, targetErr)
+	stopped, _ := waitForStop(future, time.Second, dumpDone)
+	assert.True(t, stopped)
+	stopped, _ = waitForStop(future, 0, nil)
+	assert.True(t, stopped)
 }
