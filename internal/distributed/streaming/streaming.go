@@ -234,4 +234,7 @@ type Broadcast interface {
 	// It uses the caller's context and does not retry internally.
 	// The consumer controls timeouts and retries after errors.
 	Ack(ctx context.Context, msg message.ImmutableMessage) error
+
+	// Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
+	Observe(ctx context.Context, msgs ...message.ImmutableMessage) error
 }

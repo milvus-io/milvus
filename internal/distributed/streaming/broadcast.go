@@ -23,3 +23,12 @@ func (b broadcast) Ack(ctx context.Context, msg message.ImmutableMessage) error 
 	// The caller owns timeout and retry policy; pass its context through.
 	return b.streamingCoordClient.Broadcast().Ack(ctx, msg)
 }
+
+func (b broadcast) Observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
+	if !b.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return ErrWALAccesserClosed
+	}
+	defer b.lifetime.Done()
+
+	return b.streamingCoordClient.Broadcast().Observe(ctx, msgs...)
+}

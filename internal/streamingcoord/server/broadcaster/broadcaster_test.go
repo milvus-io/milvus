@@ -431,7 +431,7 @@ func TestGetIncompleteBroadcastTasks(t *testing.T) {
 	)
 	replicatedTask := newBroadcastTaskFromProto(replicatedProto, metrics, ackScheduler)
 
-	// Task 3: PENDING state but ALL vchannels acked -> should NOT be returned (no pending messages)
+	// Task 3: PENDING with all channels acked is still in the repair snapshot.
 	allAckedProto := createNewWaitAckBroadcastTaskFromMessage(
 		createNewBroadcastMsg([]string{"v1", "v2", "v3"}).WithBroadcastID(3),
 		streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
@@ -458,8 +458,7 @@ func TestGetIncompleteBroadcastTasks(t *testing.T) {
 
 	result := bm.getIncompleteBroadcastTasks()
 
-	// Should return exactly 2 tasks: the pending task (ID=1) and the replicated task (ID=2)
-	assert.Len(t, result, 2)
+	assert.Len(t, result, 3)
 
 	// Collect the broadcast IDs from the result
 	resultIDs := make(map[uint64]struct{})
@@ -468,7 +467,7 @@ func TestGetIncompleteBroadcastTasks(t *testing.T) {
 	}
 	assert.Contains(t, resultIDs, uint64(1), "PENDING task with pending messages should be returned")
 	assert.Contains(t, resultIDs, uint64(2), "REPLICATED task with pending messages should be returned")
-	assert.NotContains(t, resultIDs, uint64(3), "PENDING task with all vchannels acked should not be returned")
+	assert.Contains(t, resultIDs, uint64(3))
 	assert.NotContains(t, resultIDs, uint64(4), "TOMBSTONE task should not be returned")
 }
 
@@ -743,8 +742,33 @@ func TestIsForcePromoteMessage(t *testing.T) {
 		assert.True(t, task.IsForcePromoteMessage())
 	})
 
+	t.Run("unsupported_config_version", func(t *testing.T) {
+		msg := createAlterReplicateConfigBroadcastMsg([]string{"v1"}, true).WithBroadcastID(1)
+		row := createNewWaitAckBroadcastTaskFromMessage(msg, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED, []byte{0})
+		row.Message.Properties["_v"] = message.VersionV1.String()
+		task := newBroadcastTaskFromProto(row, metrics, ackScheduler)
+		require.False(t, task.IsForcePromoteMessage())
+	})
+
 	t.Run("force_promote_false", func(t *testing.T) {
 		msg := createAlterReplicateConfigBroadcastMsg([]string{"v1"}, false).WithBroadcastID(2)
+		proto := createNewWaitAckBroadcastTaskFromMessage(msg,
+			streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
+			[]byte{0x00})
+		task := newBroadcastTaskFromProto(proto, metrics, ackScheduler)
+		assert.False(t, task.IsForcePromoteMessage())
+	})
+
+	t.Run("force_promote_ignored", func(t *testing.T) {
+		msg := message.NewAlterReplicateConfigMessageBuilderV2().
+			WithHeader(&message.AlterReplicateConfigMessageHeader{
+				ReplicateConfiguration: &commonpb.ReplicateConfiguration{},
+				ForcePromote:           true,
+				Ignore:                 true,
+			}).
+			WithBody(&message.AlterReplicateConfigMessageBody{}).
+			WithBroadcast([]string{"v1"}).
+			MustBuildBroadcast().WithBroadcastID(4)
 		proto := createNewWaitAckBroadcastTaskFromMessage(msg,
 			streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
 			[]byte{0x00})
@@ -797,6 +821,8 @@ func TestPendingBroadcastMessages(t *testing.T) {
 
 func TestMarkIgnore(t *testing.T) {
 	paramtable.Init()
+	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
+	defer mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(nil).Build().UnPatch()
 
 	t.Run("success", func(t *testing.T) {
 		metrics := newBroadcasterMetrics()
@@ -809,7 +835,7 @@ func TestMarkIgnore(t *testing.T) {
 		task := newBroadcastTaskFromProto(proto, metrics, ackScheduler)
 		task.SetLogger(mlog.With())
 
-		err := task.MarkIgnore()
+		err := task.MarkIgnore(t.Context())
 		assert.NoError(t, err)
 
 		// Verify the message now has ignore=true
@@ -826,7 +852,7 @@ func TestMarkIgnore(t *testing.T) {
 		task := newBroadcastTaskFromProto(proto, metrics, ackScheduler)
 		task.SetLogger(mlog.With())
 
-		err := task.MarkIgnore()
+		err := task.MarkIgnore(t.Context())
 		assert.Error(t, err)
 	})
 }
@@ -1386,4 +1412,82 @@ func TestBroadcastBeforeCChannelInitialization(t *testing.T) {
 	require.ErrorIs(t, err, lookupErr)
 	_, err = manager.WithSecondaryClusterResourceKey(t.Context())
 	require.ErrorIs(t, err, lookupErr)
+}
+
+// recoveryTestTask models the durable WAL observations of a replicated broadcast.
+// Channels absent from positions still need a repair append.
+func recoveryTestTask(msg message.BroadcastMutableMessage, positions map[string]int64) *broadcastTask {
+	row := &streamingpb.BroadcastTask{
+		Message: msg.IntoMessageProto(),
+		State:   streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED,
+	}
+	fixAckInfoFromProto(row, len(msg.BroadcastHeader().VChannels))
+	for i, vc := range msg.BroadcastHeader().VChannels {
+		if pos := positions[vc]; pos != 0 {
+			row.ObservedCheckpoints[i] = &streamingpb.AckedCheckpoint{
+				MessageId: walimplstest.NewTestMessageID(pos).IntoProto(), TimeTick: uint64(pos),
+			}
+		}
+	}
+	return &broadcastTask{msg: msg, task: row}
+}
+
+func TestForcePromoteRecoveryGatesSupplements(t *testing.T) {
+	paramtable.Init()
+	cluster := message.NewSharedClusterResourceKey()
+	c2 := message.NewExclusiveCollectionNameResourceKey("db", "c2")
+	create := func(id uint64, collectionID int64, channel string, key message.ResourceKey) message.BroadcastMutableMessage {
+		return message.NewCreateCollectionMessageBuilderV1().WithHeader(&message.CreateCollectionMessageHeader{CollectionId: collectionID}).
+			WithBody(&msgpb.CreateCollectionRequest{}).WithBroadcast([]string{channel, "p0_vcchan"}).
+			MustBuildBroadcast().OverwriteBroadcastHeader(id, cluster, key)
+	}
+	barrier := message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 2}).
+		WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{"p1_2v0", "p0_vcchan"}, message.OptBuildBroadcastAckBarrier()).
+		MustBuildBroadcast().OverwriteBroadcastHeader(2, cluster, c2)
+	flush := message.NewFlushAllMessageBuilderV2().
+		WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
+		WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p0", "p1"}, ControlChannel: "p0_vcchan"}, message.OptBuildBroadcastAckSyncUp()).
+		MustBuildBroadcast().OverwriteBroadcastHeader(3, message.NewExclusiveClusterResourceKey())
+	s := newAckCallbackScheduler(mlog.With())
+	s.bm = &broadcastTaskManager{mu: &sync.Mutex{}, broadcastScheduler: &broadcasterScheduler{}, tasks: map[uint64]*broadcastTask{
+		1: recoveryTestTask(create(1, 2, "p1_2v0", c2), map[string]int64{"p1_2v0": 10}),
+		2: recoveryTestTask(barrier, map[string]int64{"p1_2v0": 20}),
+		3: recoveryTestTask(flush, map[string]int64{"p1": 30}),
+		4: recoveryTestTask(create(4, 3, "p1_3v0", message.NewExclusiveCollectionNameResourceKey("db", "c3")), map[string]int64{"p1_3v0": 40}),
+	}}
+	// AddTask waits for durable TOMBSTONE. Keep FlushAll there until we
+	// have checked that C3 is not supplemented ahead of it.
+	submitted := make(chan uint64, 4)
+	releaseFlush := make(chan struct{})
+	defer mockey.Mock((*broadcasterScheduler).AddTask).To(func(_ *broadcasterScheduler, ctx context.Context, pending *pendingBroadcastTask) (*types.BroadcastAppendResult, error) {
+		id := pending.Header().BroadcastID
+		if len(pending.pendingMessages) != 1 || pending.pendingMessages[0].ReplicateHeader() != nil {
+			t.Error("expected one local supplement")
+		}
+		submitted <- id
+		if id == 3 {
+			select {
+			case <-releaseFlush:
+			case <-ctx.Done():
+			}
+		}
+		return nil, ctx.Err()
+	}).Build().UnPatch()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.fixIncompleteBroadcastsForForcePromote(ctx) }()
+	for _, expected := range []uint64{1, 2, 3} {
+		select {
+		case got := <-submitted:
+			require.Equal(t, expected, got)
+		case <-ctx.Done():
+			t.Fatalf("missing supplement for broadcast %d", expected)
+		}
+	}
+	require.Empty(t, submitted, "C3 must wait for FlushAll")
+	close(releaseFlush)
+	require.NoError(t, <-done)
+	require.Len(t, submitted, 1)
+	require.EqualValues(t, 4, <-submitted)
 }

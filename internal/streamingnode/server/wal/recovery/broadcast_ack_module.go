@@ -19,7 +19,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
-const broadcastAckRetryInterval = 200 * time.Millisecond
+const (
+	broadcastAckRetryInterval = 200 * time.Millisecond
+	maxObserveBatchBytes      = 4 << 20
+)
 
 type broadcastAckModule struct {
 	runtime    moduleapi.Runtime
@@ -36,6 +39,7 @@ type broadcastAckModule struct {
 	ackTasks   []*broadcastAckTask
 	wakeup     chan struct{}
 	ack        func(context.Context, message.ImmutableMessage) error
+	observe    func(context.Context, ...message.ImmutableMessage) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
@@ -48,6 +52,9 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 		wakeup:     make(chan struct{}, 1),
 		ack: func(ctx context.Context, msg message.ImmutableMessage) error {
 			return streaming.WAL().Broadcast().Ack(ctx, msg)
+		},
+		observe: func(ctx context.Context, msgs ...message.ImmutableMessage) error {
+			return streaming.WAL().Broadcast().Observe(ctx, msgs...)
 		},
 	}
 	m.workerWG.Add(1)
@@ -66,15 +73,26 @@ func (m *broadcastAckModule) Accept(
 	task := &broadcastAckTask{
 		module:       m,
 		owner:        owner,
+		msg:          msg,
+		replicated:   msg.ReplicateHeader() != nil,
 		vchannel:     msg.VChannel(),
 		pchannelWide: msg.IsPChannelLevel(),
+	}
+	if msg.MessageType() == message.MessageTypeAlterReplicateConfig {
+		if alter, err := message.AsImmutableAlterReplicateConfigMessageV2(msg); err == nil {
+			h := alter.Header()
+			task.isForcePromote = h.ForcePromote && !h.Ignore
+		}
 	}
 	m.ackTaskMu.Lock()
 	m.ackTasks = append(m.ackTasks, task)
 	m.ackTaskMu.Unlock()
 	owner.RegisterExclusiveCallback(func() {
-		task.poisoned = owner.IsPoisoned()
-		if task.poisoned {
+		if owner.IsPoisoned() {
+			m.ackTaskMu.Lock()
+			task.poisoned = true
+			task.msg = nil
+			m.ackTaskMu.Unlock()
 			// Release payload memory, but keep this task as a shard-ordering
 			// blocker. Failed local work must not be acknowledged to the coordinator.
 			owner.Release()
@@ -117,6 +135,11 @@ func (m *broadcastAckModule) beginPersistence(ctx context.Context) (context.Cont
 	return m.admission.Load().Begin(ctx)
 }
 
+type pendingObservation struct {
+	task *broadcastAckTask
+	msg  message.ImmutableMessage
+}
+
 func (m *broadcastAckModule) dispatchReadyTasks() {
 	if m.ctx.Err() != nil || m.staging.Load() {
 		return
@@ -124,7 +147,11 @@ func (m *broadcastAckModule) dispatchReadyTasks() {
 
 	m.ackTaskMu.Lock()
 	m.compactCompletedTasksLocked()
-	readyTasks := make([]*broadcastAckTask, 0)
+	type dispatch struct {
+		task              *broadcastAckTask
+		pendingReplicated []pendingObservation
+	}
+	var readyTasks []dispatch
 	for idx, task := range m.ackTasks {
 		if !task.exclusive.Load() || task.poisoned || task.inFlight {
 			continue
@@ -133,15 +160,25 @@ func (m *broadcastAckModule) dispatchReadyTasks() {
 			continue
 		}
 		task.inFlight = true
-		readyTasks = append(readyTasks, task)
+		ready := dispatch{task: task}
+		if task.isForcePromote {
+			// Include copies still waiting for exclusive ownership. They may
+			// depend on a flush fenced by an earlier unacknowledged BARRIER.
+			for _, candidate := range m.ackTasks[:idx] {
+				if !candidate.completed && candidate.replicated && candidate.msg != nil {
+					ready.pendingReplicated = append(ready.pendingReplicated, pendingObservation{task: candidate, msg: candidate.msg})
+				}
+			}
+		}
+		readyTasks = append(readyTasks, ready)
 	}
 	m.ackTaskMu.Unlock()
 
-	for _, task := range readyTasks {
+	for _, ready := range readyTasks {
 		if m.beginWorker() {
 			go func() {
 				defer m.workerWG.Done()
-				task.execute(m.ctx)
+				ready.task.execute(m.ctx, ready.pendingReplicated)
 			}()
 		}
 	}
@@ -170,8 +207,11 @@ func (m *broadcastAckModule) beginWorker() bool {
 func (m *broadcastAckModule) finishTask(task *broadcastAckTask) {
 	m.ackTaskMu.Lock()
 	task.completed = true
+	task.msg = nil
 	task.inFlight = false
 	m.ackTaskMu.Unlock()
+	// Publish completion before release can advance the checkpoint and allow GC.
+	task.owner.Release()
 	m.wakeDispatcher()
 }
 
@@ -187,19 +227,23 @@ func (m *broadcastAckModule) compactCompletedTasksLocked() {
 }
 
 type broadcastAckTask struct {
-	module       *broadcastAckModule
-	owner        message.OwnedImmutableMessage
-	vchannel     string
-	pchannelWide bool
-	exclusive    atomic.Bool
-	poisoned     bool // Published by exclusive.Store after the last consumer releases.
-	inFlight     bool
-	completed    bool
+	module         *broadcastAckModule
+	owner          message.OwnedImmutableMessage
+	msg            message.ImmutableMessage // Snapshot under ackTaskMu before the owner can be released.
+	isForcePromote bool
+	replicated     bool
+	vchannel       string
+	pchannelWide   bool
+	exclusive      atomic.Bool
+	poisoned       bool // Protected by ackTaskMu, even before exclusive ownership.
+	inFlight       bool
+	completed      bool
 }
 
 // execute owns no NodeScheduler slot. The same shard stays queued through retry,
 // while CChannel and other shards can finish the prerequisites this ACK needs.
-func (t *broadcastAckTask) execute(ctx context.Context) {
+func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pendingObservation) {
+	next := 0
 	_ = retry.Handle(ctx, func() (bool, error) {
 		runCtx, done, admitted := t.module.beginPersistence(ctx)
 		if !admitted {
@@ -207,8 +251,64 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 		}
 		defer done()
 
+		// Advance only after a whole batch succeeds. Completed copies may have
+		// lost their coordinator tombstones since the dispatch snapshot.
+		for next < len(pendingReplicated) {
+			var msgs []message.ImmutableMessage
+			var guards []message.RetainedImmutableMessage
+			var poisoned bool
+			end, batchBytes := next, 0
+			t.module.ackTaskMu.Lock()
+			poisoned = t.module.hasEarlierPoisonedLocked(t)
+			for ; !poisoned && end < len(pendingReplicated); end++ {
+				entry := pendingReplicated[end]
+				if entry.task.completed {
+					continue
+				}
+				if entry.task.isPoisoned() {
+					poisoned = true
+					break
+				}
+				size := entry.msg.EstimateSize()
+				if len(msgs) > 0 && batchBytes+size > maxObserveBatchBytes {
+					break
+				}
+				if entry.task.owner != nil {
+					// Keep each checkpoint pinned even if its ACK finishes during the RPC.
+					guards = append(guards, entry.task.owner.Clone())
+					msgs = append(msgs, entry.msg)
+					batchBytes += size
+				}
+			}
+			t.module.ackTaskMu.Unlock()
+
+			var err error
+			if !poisoned && len(msgs) > 0 {
+				err = t.module.observe(runCtx, msgs...)
+			}
+			for _, guard := range guards {
+				// Another consumer may have poisoned a copy during the RPC.
+				poisoned = poisoned || guard.IsPoisoned()
+				guard.Release()
+			}
+			if poisoned {
+				return false, nil
+			}
+			if canceled := runCtx.Err(); canceled != nil {
+				return false, canceled
+			}
+			if err != nil {
+				return true, merr.Wrapf(err, "observe %d replicated broadcasts before force promote", len(msgs))
+			}
+			next = end
+		}
+
+		if t.isForcePromote && t.module.hasEarlierPoisoned(t) {
+			return false, nil
+		}
+
 		// Historical business-channel CommitImport must finish its RPC before ACK.
-		msg := t.owner.Message()
+		msg := t.msg
 		err := ackLegacyCommitImport(runCtx, msg)
 		if err == nil {
 			err = t.module.ack(runCtx, msg)
@@ -228,25 +328,53 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 				t.module.runtime.FlushBarrier.Release(t.vchannel, msg.TimeTick())
 			}
 		}
-		t.owner.Release()
 		t.module.finishTask(t)
 		return false, nil
 	}, retry.AttemptAlways(), retry.Sleep(t.module.retryDelay))
 }
 
+// Recheck every unfinished predecessor (observed or non-replicated) before
+// sending ForcePromote's observe batches or consuming ACK.
+func (m *broadcastAckModule) hasEarlierPoisoned(task *broadcastAckTask) bool {
+	m.ackTaskMu.Lock()
+	defer m.ackTaskMu.Unlock()
+	return m.hasEarlierPoisonedLocked(task)
+}
+
+func (m *broadcastAckModule) hasEarlierPoisonedLocked(task *broadcastAckTask) bool {
+	for _, candidate := range m.ackTasks {
+		if candidate == task {
+			break
+		}
+		if !candidate.completed && candidate.isPoisoned() {
+			return true
+		}
+	}
+	return false
+}
+
+// Caller holds ackTaskMu. An unfinished, unpoisoned task still owns its handle.
 func hasEarlierBroadcastAckConflict(earlier []*broadcastAckTask, task *broadcastAckTask) bool {
 	for _, candidate := range earlier {
 		if candidate.completed {
 			continue
 		}
-		if candidate.pchannelWide || task.pchannelWide {
-			return true
+		if task.isForcePromote {
+			if candidate.isForcePromote || candidate.isPoisoned() {
+				return true
+			}
+			continue
 		}
-		if candidate.vchannel == task.vchannel {
+		if task.pchannelWide || candidate.pchannelWide || candidate.vchannel == task.vchannel {
 			return true
 		}
 	}
 	return false
+}
+
+// Another consumer can poison the message before the exclusive callback fires.
+func (t *broadcastAckTask) isPoisoned() bool {
+	return t.poisoned || (t.owner != nil && t.owner.IsPoisoned())
 }
 
 // ackLegacyCommitImport preserves the old flusher's completion owner when a
