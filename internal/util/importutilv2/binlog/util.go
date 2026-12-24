@@ -63,30 +63,32 @@ func readData(reader *storage.BinlogReader, et storage.EventTypeCode) ([]any, []
 	return rowsSet, validDataRowsSet, nil
 }
 
-// retryInReader reports whether the binlog reader should retry a storage error
-// itself. Permanent errors are never retried. Errors marked retriable
-// (throttling, unexpected EOF) have already been retried by the chunk manager
-// with the same attempt budget, so retrying them again here would multiply the
-// requests sent to a store that is already overloaded.
-func retryInReader(err error) bool {
-	return !merr.IsNonRetryableErr(err) && !merr.IsRetryableErr(err)
+// singleAttempt limits the chunk manager to one attempt per call. The binlog
+// reader runs its own retry loop over every error that is not permanent, so the
+// chunk manager's internal retry (throttling, unexpected EOF) must not run
+// inside it: the two would multiply, and one object could be requested
+// attempts x attempts times from a store that is already overloaded.
+func singleAttempt(ctx context.Context) context.Context {
+	return retry.WithMaxAttemptsContext(ctx, 1)
 }
 
-// readWithRetry wraps cm.Read with a retry for the errors cm.Read does not
-// retry itself (see retryInReader). cm.Read only retries the errors marked
-// retriable, so transient failures such as an HTTP response header timeout
-// (mapped to ErrIoFailed) would otherwise fail the whole import job on the
-// first occurrence.
+// readWithRetry wraps cm.Read with denylist retry: retries all errors except
+// permanent/validation ones (key not found, permission denied, etc.), matching
+// the strategy used for insert logs via multiReadWithRetry. cm.Read itself only
+// retries the errors marked retriable, so transient failures such as an HTTP
+// response header timeout (mapped to ErrIoFailed) would otherwise fail the
+// whole import job on the first occurrence. retryAttempts is the total budget
+// per object (see singleAttempt).
 func readWithRetry(ctx context.Context, cm storage.ChunkManager, path string, retryAttempts uint) ([]byte, error) {
 	var bytes []byte
 	err := retry.Handle(ctx, func() (bool, error) {
 		var e error
-		bytes, e = cm.Read(ctx, path)
+		bytes, e = cm.Read(singleAttempt(ctx), path)
 		if e == nil {
 			return false, nil
 		}
 		e = storage.ToMilvusIoError(path, e)
-		if !retryInReader(e) {
+		if merr.IsNonRetryableErr(e) {
 			return false, e
 		}
 		log.Ctx(ctx).Warn("failed to read binlog, will retry", zap.String("path", path), zap.Error(e))
@@ -105,12 +107,12 @@ func filesSizeWithRetry(ctx context.Context, cm storage.ChunkManager, paths []st
 		var size int64
 		err := retry.Handle(ctx, func() (bool, error) {
 			var e error
-			size, e = cm.Size(ctx, path)
+			size, e = cm.Size(singleAttempt(ctx), path)
 			if e == nil {
 				return false, nil
 			}
 			e = storage.ToMilvusIoError(path, e)
-			if !retryInReader(e) {
+			if merr.IsNonRetryableErr(e) {
 				return false, e
 			}
 			log.Ctx(ctx).Warn("failed to get binlog size, will retry", zap.String("path", path), zap.Error(e))
