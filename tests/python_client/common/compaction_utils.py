@@ -412,9 +412,11 @@ def _index_coverage(descriptions, names, required_rows, collection_name):
     return ready and progress.keys() == names, progress
 
 
-def is_milvus_30(client, timeout, **kwargs):
+def is_milvus_30(handler, *, deadline, context):
     """3.0 omits QueryView storage_version and has no system PK readiness policy."""
-    version = client.get_server_version(timeout=min(5, timeout), **kwargs)
+    version = call_compaction_rpc(
+        handler, GrpcHandler.get_server_version, deadline=min(deadline, time.monotonic() + 5), context=context
+    )
     # Release tags and dated 3.0 branch builds only. Unknown and development
     # versions (including master builds reporting 3.0.0-beta) stay strict.
     return bool(re.fullmatch(r"v?3\.0(?:\.\d+|-\d{8}-[a-fA-F0-9]+)?", version))
@@ -692,7 +694,7 @@ def _wait_for_segments(
                     break
                 if sort_only is None:
                     sort_only = expected_policy == "sorted" or (
-                        expected_policy == "either" and is_milvus_30(handler, remaining, context=context)
+                        expected_policy == "either" and is_milvus_30(handler, deadline=deadline, context=context)
                     )
                 if sort_only:
                     policy = "sorted"

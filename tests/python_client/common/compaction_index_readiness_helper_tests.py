@@ -60,7 +60,8 @@ def compaction_index_wait(monkeypatch):
         GetPersistentSegmentInfo=Mock(side_effect=lambda *args, **kwargs: _compaction_candidate_response()),
         DescribeIndex=Mock(side_effect=lambda *args, **kwargs: _compaction_index_response()),
     )
-    handler = SimpleNamespace(_stub=stub, get_server_version=Mock(return_value="master-20261223-ba9b301"))
+    stub.GetVersion = Mock(return_value=SimpleNamespace(status=common_pb2.Status(), version="master-20261223-ba9b301"))
+    handler = SimpleNamespace(_stub=stub)
 
     def wait(**kwargs):
         return compaction_utils.wait_for_compaction_eligible_segments(
@@ -243,7 +244,8 @@ def test_mix_waits_for_sort_on_30(compaction_index_wait, monkeypatch, expected, 
     pending.infos[1].is_sorted = False
     sorted_inputs = _compaction_candidate_response((1, 4, 3))
     stub.GetPersistentSegmentInfo.side_effect = [pending, pending, sorted_inputs, sorted_inputs]
-    handler = SimpleNamespace(_stub=stub, get_server_version=Mock(return_value=server))
+    stub.GetVersion.return_value.version = server
+    handler = SimpleNamespace(_stub=stub)
     denied = Mock(
         return_value={
             "configs": [
@@ -258,7 +260,7 @@ def test_mix_waits_for_sort_on_30(compaction_index_wait, monkeypatch, expected, 
 
     if legacy:
         assert [s.segment_id for s in wait()] == [1, 4, 3]
-        assert handler.get_server_version.call_count == int(expected != "sorted")
+        assert stub.GetVersion.call_count == int(expected != "sorted")
         denied.assert_not_called()
     else:
         with pytest.raises(ValueError, match="cannot verify dataCoord.segmentPKReadyPolicy"):
@@ -648,6 +650,15 @@ def test_user_pk_index_requires_complete_coverage(bad):
         assert_index_coverage(info | bad, "id", "STL_SORT", 4096)
 
 
+def _pk_index_response(info):
+    description = SimpleNamespace(
+        **(info | {"state": common_pb2.IndexState.Value(info["state"])}),
+        index_name="user_pk",
+        params=[SimpleNamespace(key="index_type", value=info["index_type"])],
+    )
+    return SimpleNamespace(status=common_pb2.Status(), index_descriptions=[description])
+
+
 @pytest.mark.parametrize("pending", [0, 1, 4097])
 def test_user_pk_coverage_after_upsert(monkeypatch, pending):
     from common import pk_lookup_oracle as oracle
@@ -659,10 +670,11 @@ def test_user_pk_coverage_after_upsert(monkeypatch, pending):
     stale = dict(ready, indexed_rows=4097 - pending, pending_index_rows=pending)
     if not pending:
         stale.update(total_rows=4096, indexed_rows=4096)
-    client.describe_index.side_effect = [stale, ready]
+    describe = client._get_connection.return_value._stub.DescribeIndex
+    describe.side_effect = [_pk_index_response(stale), _pk_index_response(ready)]
     monkeypatch.setattr(oracle.time, "sleep", Mock())
     oracle.wait_for_user_pk_coverage(client, "c", "TRIE", 4097)
-    assert client.describe_index.call_count == 2
+    assert describe.call_count == 2
     with pytest.raises(AssertionError):
         oracle.assert_index_coverage(stale, "id", "TRIE", 4097)
 
@@ -672,18 +684,25 @@ def test_user_pk_coverage_fails_closed(monkeypatch, failed):
     from common import pk_lookup_oracle as oracle
 
     client = Mock()
-    client.describe_index.return_value = dict(
-        field_name="id",
-        index_type="TRIE",
-        state="Failed" if failed else "Finished",
-        indexed_rows=4096,
-        total_rows=4097,
-        pending_index_rows=1,
+    describe = client._get_connection.return_value._stub.DescribeIndex
+    describe.return_value = _pk_index_response(
+        dict(
+            field_name="id",
+            index_type="TRIE",
+            state="Failed" if failed else "Finished",
+            indexed_rows=4096,
+            total_rows=4097,
+            pending_index_rows=1,
+        )
     )
-    monkeypatch.setattr(oracle, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 3])))
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda duration: setattr(clock, "now", clock.now + duration)
+    monkeypatch.setattr(oracle, "time", clock)
+    monkeypatch.setattr(compaction_utils, "time", clock)
     with pytest.raises(AssertionError, match="user_pk"):
         oracle.wait_for_user_pk_coverage(client, "c", "TRIE", 4097, timeout=2)
-    assert client.describe_index.call_count == 1
+    assert describe.call_count == (1 if failed else 2)
 
 
 @pytest.mark.parametrize("strict", [True, False])
@@ -931,6 +950,7 @@ def test_snapshot_manifest_mode_from_mixcoord(monkeypatch, value, expected):
         "extra_user",
         "wrong_name",
         "optional_marker_false",
+        "legacy_missing_marker",
         "marker_false",
         "marker_absent",
         "legacy_v1",
@@ -982,6 +1002,9 @@ def test_snapshot_pk_manifest_ownership(fault):
         assert inspect(False) == []
         with pytest.raises(IndexEvidencePending):
             inspect()
+    elif fault == "legacy_missing_marker":
+        del segment["manifest_has_index"]
+        assert inspect(False) == [base + "/_index/17/1/a", base + "/_index/17/1/b"]
     elif fault in ("legacy_v1", "legacy_v0"):
         version = int(fault[-1])
         suffix = "index_v1/3/4/5/17/1" if version else "index_files/17/1/4/5"
@@ -1028,12 +1051,15 @@ def test_pk_search_rejects_reversed_scores_for_equidistant_rows():
 
 
 @pytest.mark.parametrize("is_sorted", [None, False, True])
-def test_inline_v3_snapshot_sort_flag(monkeypatch, is_sorted):
+@pytest.mark.parametrize("marker", [None, False, True])
+def test_inline_v3_snapshot_flags(monkeypatch, is_sorted, marker):
     from common import snapshot_import_common as snapshot
 
     meta = {"partition_id": "4", "num_of_rows": "4096", "segment_level": "L1", "channel_name": "c0"}
     if is_sorted is not None:
         meta["is_sorted"] = is_sorted
+    if marker is not None:
+        meta["manifest_has_index"] = marker
     data = {
         "layout": 1,
         "format_version": 6,
@@ -1045,6 +1071,7 @@ def test_inline_v3_snapshot_sort_flag(monkeypatch, is_sorted):
         None, "b", "s3://minio/b/root/snapshots/9/metadata/8.json", "referenced"
     )
     assert segments[0]["is_sorted"] is bool(is_sorted)
+    assert segments[0]["manifest_has_index"] is bool(marker)
 
 
 @pytest.mark.parametrize("dtype", [DataType.INT64, DataType.VARCHAR])
@@ -1085,7 +1112,9 @@ def test_snapshot_omitted_queryview_version(monkeypatch, server, ready):
 
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "sorted")
     client = Mock()
-    client.get_server_version.return_value = server
+    client._get_connection.return_value._stub.GetVersion.return_value = SimpleNamespace(
+        status=common_pb2.Status(), version=server
+    )
     client.describe_collection.return_value = {"fields": [{"is_primary": True, "field_id": 100}]}
     segment = _loaded_segment(21, 4096, index_id=7, index_name="vec_index")
     client.list_segments.return_value = _persistent(segment)
@@ -1108,7 +1137,7 @@ def test_snapshot_omitted_queryview_version(monkeypatch, server, ready):
     else:
         with pytest.raises(AssertionError, match="layout mismatch"):
             check()
-    client.get_server_version.assert_called_once()
+    client._get_connection.return_value._stub.GetVersion.assert_called_once()
 
 
 def test_snapshot_queryview_exhausts_deadline(monkeypatch):
@@ -1130,7 +1159,7 @@ def test_snapshot_queryview_exhausts_deadline(monkeypatch):
     client.list_loaded_segments.side_effect = delayed_view
     with pytest.raises(AssertionError, match="FN-17 expected"):
         snapshot.wait_for_owned_indexes(client, "c", _evidence({21: 4096}, [21]), "vec_index", "IVF_FLAT", 4096)
-    client.get_server_version.assert_not_called()
+    client._get_connection.return_value._stub.GetVersion.assert_not_called()
     client.describe_index.assert_not_called()
 
 
@@ -1337,3 +1366,70 @@ def test_snapshot_reload_rejects_pk_rebuild(monkeypatch, lost):
             client, "test", _evidence({21: 4096}, [21]), "vec_index", "IVF_FLAT", 4096, reloaded=True
         )
     assert gate.call_count == 1
+
+
+@pytest.mark.parametrize("fault", ["missing", "build", "version", "files", "new"])
+def test_snapshot_preserves_observed_pk_on_reload(fault):
+    from common.snapshot_import_common import assert_owned_reload
+
+    before = _evidence({21: 3000, 22: 1096}, [21, 22])
+    before.update(index_files=["vec"], pk_builds={21: (17, 1, ("a", "b"))})
+    current = dict(before, pk_builds={22: (18, 1, ("c",))})
+    if fault == "new":
+        current["pk_builds"].update(before["pk_builds"])
+        assert_owned_reload(before, current)
+        return
+    if fault != "missing":
+        current["pk_builds"][21] = {
+            "build": (77, 1, ("a", "b")),
+            "version": (17, 2, ("a", "b")),
+            "files": (17, 1, ("a",)),
+        }[fault]
+    with pytest.raises(AssertionError, match="21"):
+        assert_owned_reload(before, current)
+
+
+def test_user_pk_coverage_rejects_late_success(monkeypatch):
+    from common import pk_lookup_oracle as oracle
+
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(oracle, "time", clock)
+    monkeypatch.setattr(compaction_utils, "time", clock)
+    client = Mock()
+
+    def delayed(*args, **kwargs):
+        clock.now += kwargs["timeout"] + 1
+        return _pk_index_response(
+            dict(
+                field_name="id",
+                index_type="TRIE",
+                state="Finished",
+                indexed_rows=4097,
+                total_rows=4097,
+                pending_index_rows=0,
+            )
+        )
+
+    client._get_connection.return_value._stub.DescribeIndex.side_effect = delayed
+    with pytest.raises(TimeoutError, match="user_pk"):
+        oracle.wait_for_user_pk_coverage(client, "c", "TRIE", 4097, timeout=2)
+
+
+def test_version_retry_stops_at_deadline(compaction_index_wait):
+    import grpc
+
+    clock, stub, _ = compaction_index_wait
+    error = grpc.RpcError()
+    error.code = lambda: grpc.StatusCode.UNAVAILABLE
+
+    def near_deadline(request, timeout, metadata):
+        assert timeout == pytest.approx(0.1)
+        clock.now += 0.099
+        raise error
+
+    stub.GetVersion = Mock(side_effect=near_deadline)
+    handler = SimpleNamespace(_stub=stub)
+    with pytest.raises(TimeoutError, match="get_server_version"):
+        compaction_utils.is_milvus_30(handler, deadline=0.1, context=None)
+    stub.GetVersion.assert_called_once()

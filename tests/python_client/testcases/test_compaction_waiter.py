@@ -1182,13 +1182,11 @@ def test_orm_waits_for_stable_pk_ready_inputs_with_call_context(monkeypatch):
             ]
         )
 
-    def server_version(timeout, context):
-        assert context.get_db_name() == "review_db"
-        return "3.1.0"
+    def server_version(request, timeout, metadata):
+        assert ("dbname", "review_db") in metadata
+        return SimpleNamespace(status=common_pb2.Status(), version="3.1.0")
 
-    handler = SimpleNamespace(
-        _stub=SimpleNamespace(GetPersistentSegmentInfo=observe), get_server_version=server_version
-    )
+    handler = SimpleNamespace(_stub=SimpleNamespace(GetPersistentSegmentInfo=observe, GetVersion=server_version))
     wrapper = ApiCollectionWrapper()
     wrapper.collection = SimpleNamespace(
         name="review_collection", _get_connection=lambda: (handler, CallContext(db_name="review_db"))

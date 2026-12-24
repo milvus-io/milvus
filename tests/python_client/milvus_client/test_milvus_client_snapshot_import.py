@@ -36,6 +36,7 @@ from common.snapshot_import_common import (
     assert_external_snapshot_search,
     assert_owned_index_definition,
     assert_owned_index_search,
+    assert_owned_reload,
     assert_scalar_rows,
     assert_snapshot_objects_unchanged,
     assert_source_readonly,
@@ -2501,7 +2502,7 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
             assert self.get_load_state(client, target)[0]["state"].name == "Loaded"
             evidence = target_evidence[target]
             self._assert_owned_snapshot_search(client, target, rows, target_indexes[scenario], evidence, reloaded=True)
-            if settings["require_pk_manifest"]:
+            if settings["require_pk_manifest"] or evidence["pk_builds"]:
                 # Old objects can survive a rebuild. Inspect a new target snapshot
                 # before comparing the bytes referenced by the current manifest.
                 _, current = capture(
@@ -2509,11 +2510,10 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                     snapshot + "_" + scenario + "_reload",
                     *target_indexes[scenario],
                     minimum_rows=minimum,
-                    require_pk_manifest=True,
+                    require_pk_manifest=settings["require_pk_manifest"],
                     retry_missing=False,
                 )
-                for key in ("segment_rows", "segment_layout", "index_id", "index_files", "pk_builds", "pk_index_files"):
-                    assert current[key] == evidence[key], (key, current[key], evidence[key])
+                assert_owned_reload(evidence, current)
             self._assert_owned_snapshot_rows(client, target, rows)
             assert (
                 snapshot_file_fingerprints(store, bucket, evidence["index_files"] + evidence["pk_index_files"])

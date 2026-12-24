@@ -2468,7 +2468,10 @@ def _wait_for_compaction_integrity_checkpoint(
                 budget = min(budget, remaining_timeout())
             if budget <= 0:
                 break
-            legacy_queryview = is_milvus_30(client, budget)
+            version_deadline = time.monotonic() + budget
+            legacy_queryview = is_milvus_30(
+                client._get_connection(), deadline=version_deadline, context=client._generate_call_context()
+            )
             if legacy_queryview and pk_policy == "either":
                 pk_policy = "sorted"
         if active_stable and active_segments:

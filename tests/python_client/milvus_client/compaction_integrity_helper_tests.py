@@ -1610,7 +1610,9 @@ def test_pk_checkpoint_restarts_on_regression_and_replacement(monkeypatch):
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "either")
     monkeypatch.setattr(integrity.time, "sleep", lambda _: None)
     client = Mock()
-    client.get_server_version.return_value = "master-20261223-ba9b301"
+    client._get_connection.return_value._stub.GetVersion.return_value = SimpleNamespace(
+        status=common_pb2.Status(), version="master-20261223-ba9b301"
+    )
     ids = [20, 20, 20, 20, 21, 21, 21]
     client.list_segments.side_effect = [
         [SegmentInfo(sid, 1, "c", 10, False, SegmentState.Flushed, 1, 3)] for sid in ids
@@ -1765,7 +1767,9 @@ def test_checkpoint_queryview_storage_version(monkeypatch, server, persistent, l
     _use_checkpoint_clock(monkeypatch)
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "sorted")
     client = Mock()
-    client.get_server_version.return_value = server
+    client._get_connection.return_value._stub.GetVersion.return_value = SimpleNamespace(
+        status=common_pb2.Status(), version=server
+    )
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     level = common_pb2.SegmentLevel.L1
     client.list_segments.return_value = [SegmentInfo(20, 1, "c", 4096, True, SegmentState.Flushed, level, persistent)]
@@ -1783,7 +1787,7 @@ def test_checkpoint_queryview_storage_version(monkeypatch, server, persistent, l
     else:
         with pytest.raises(AssertionError, match="did not reach"):
             checkpoint()
-    assert client.get_server_version.call_count == int(loaded == 0)
+    assert client._get_connection.return_value._stub.GetVersion.call_count == int(loaded == 0)
 
 
 def test_checkpoint_waits_for_30_sort_before_queryview_load(monkeypatch):
@@ -1791,7 +1795,9 @@ def test_checkpoint_waits_for_30_sort_before_queryview_load(monkeypatch):
     monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "either")
     monkeypatch.setattr(compaction_utils, "management_get", Mock(side_effect=AssertionError("unexpected HTTP request")))
     client = Mock()
-    client.get_server_version.return_value = "3.0-20261223-0514d775520"
+    client._get_connection.return_value._stub.GetVersion.return_value = SimpleNamespace(
+        status=common_pb2.Status(), version="3.0-20261223-0514d775520"
+    )
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     level = common_pb2.SegmentLevel.L1
     pending = SegmentInfo(20, 1, "c", 4096, False, SegmentState.Flushed, level, 3)
@@ -1804,7 +1810,7 @@ def test_checkpoint_waits_for_30_sort_before_queryview_load(monkeypatch):
     )
     assert set(observed["active"]) == {21}
     assert observed["serving"][21]["storage_version"] == 0
-    client.get_server_version.assert_called_once()
+    client._get_connection.return_value._stub.GetVersion.assert_called_once()
 
 
 @pytest.mark.parametrize("exact", [True, False])

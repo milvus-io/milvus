@@ -320,6 +320,7 @@ def _read_snapshot_segments(store, bucket, metadata_uri, layout, *, allow_empty=
                     "segment_level": level,
                     # Inline protojson omits the default false value.
                     "is_sorted": meta.get("is_sorted", False),
+                    "manifest_has_index": meta.get("manifest_has_index", False),
                     "channel_name": channel,
                     "num_of_rows": int(meta.get("num_of_rows", 0)),
                     "commit_timestamp": int(meta.get("commit_timestamp", 0)),
@@ -1946,7 +1947,11 @@ def inspect_snapshot_ownership(
             found["pk_index_files"].update(files)
             if files:
                 entry = next(item for item in manifest["indexes"] if int(item["index_id"]) < 0)
-                found["pk_builds"][segment["segment_id"]] = (int(entry["build_id"]), int(entry["index_version"]))
+                found["pk_builds"][segment["segment_id"]] = (
+                    int(entry["build_id"]),
+                    int(entry["index_version"]),
+                    tuple(sorted(files)),
+                )
         # 9e0485da stores completed index files in the captured OCF segment record.
         # Newer runtimes can additionally publish them in the packed manifest.
         entries = [(entry, None) for entry in manifest.get("indexes", [])]
@@ -1988,6 +1993,14 @@ def inspect_snapshot_ownership(
     found["eligible_segments"] = sorted(eligible_segments)
     log.info(f"SI-FN-17 {layout} storage evidence={found}")
     return found
+
+
+def assert_owned_reload(previous, current):
+    """An optional PK build may finish during reload. Already observed builds must survive."""
+    for key in ("segment_rows", "segment_layout", "index_id", "index_files"):
+        assert current[key] == previous[key], (key, current[key], previous[key])
+    for sid, build in previous["pk_builds"].items():
+        assert current["pk_builds"].get(sid) == build, (sid, current["pk_builds"].get(sid), build)
 
 
 def _snapshot_segment_rows(segments, expected, layout, view, *, legacy_queryview=False):
@@ -2046,7 +2059,9 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 continue
-            legacy_queryview = is_milvus_30(client, remaining)
+            legacy_queryview = is_milvus_30(
+                client._get_connection(), deadline=deadline, context=client._generate_call_context()
+            )
         serving = _snapshot_segment_rows(observed, expected, layout, "QueryView", legacy_queryview=legacy_queryview)
         if strict:
             readiness = strict_pk_snapshot(collection_id, expected, deadline)

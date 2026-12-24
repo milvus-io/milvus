@@ -6,8 +6,15 @@ import time
 
 import numpy as np
 from common import common_func as cf
-from common.compaction_utils import expected_pk_policy, management_get, strict_pk_snapshot, wait_for_strict_pk_indexes
+from common.compaction_utils import (
+    call_compaction_rpc,
+    expected_pk_policy,
+    management_get,
+    strict_pk_snapshot,
+    wait_for_strict_pk_indexes,
+)
 from pymilvus import DataType, MilvusException, SegmentState
+from pymilvus.client.grpc_handler import GrpcHandler
 
 
 def pk_value(dtype, i, prefix="k"):
@@ -135,9 +142,17 @@ def assert_index_coverage(index, field, kind, rows):
 def wait_for_user_pk_coverage(client, name, kind, rows, timeout=180):
     """Finished alone need not include segments flushed after CreateIndex."""
     deadline = time.monotonic() + timeout
+    handler, context = client._get_connection(), client._generate_call_context()
     index = None
-    while (remaining := deadline - time.monotonic()) > 0:
-        index = client.describe_index(name, "user_pk", timeout=min(10, remaining))
+    while (now := time.monotonic()) < deadline:
+        index = call_compaction_rpc(
+            handler,
+            GrpcHandler.describe_index,
+            name,
+            "user_pk",
+            context=context,
+            deadline=min(deadline, now + 10),
+        )
         assert index and (index["field_name"], index["index_type"]) == ("id", kind), index
         assert index["state"] != "Failed", f"user_pk build failed: {index}"
         if (
