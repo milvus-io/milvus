@@ -4105,6 +4105,36 @@ func TestGarbageCollector_recycleSnapshots_OrphanCleanup(t *testing.T) {
 	})
 }
 
+func TestCheckDroppedSegmentGC_CompactedImportInputs(t *testing.T) {
+	catalog := catalogmocks.NewGenericCatalog(t)
+	m := &meta.Meta{Catalog: catalog, MetaStore: metacache.NewMetaStore(catalog)}
+	gc := NewGarbageCollector(m, meta.NewMockHandler(), GcOption{
+		StreamingNodeCatalog: MockCheckpointCatalog(t, 1000),
+		DropTolerance:        0,
+	})
+	input := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID:            202,
+		InsertChannel: "import-sort",
+		State:         commonpb.SegmentState_Dropped,
+		IsImporting:   true,
+		Compacted:     true,
+		Level:         datapb.SegmentLevel_L1,
+		DmlPosition:   &msgpb.MsgPosition{ChannelName: "import-sort", Timestamp: 1000},
+	}}
+	child := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 203}}
+	indexed := typeutil.NewUniqueSet(child.GetID())
+	assert.False(t, gc.checkDroppedSegmentGC(input, child, typeutil.NewUniqueSet(), 2000))
+	assert.False(t, gc.checkDroppedSegmentGC(input, child, indexed, 999))
+	assert.True(t, gc.checkDroppedSegmentGC(input, child, indexed, 2000))
+	assert.True(t, gc.checkDroppedSegmentGC(input, nil, indexed, 2000))
+
+	// Restore releases the retired L0 input only after publication is durable.
+	input.Level = datapb.SegmentLevel_L0
+	assert.False(t, gc.checkDroppedSegmentGC(input, nil, indexed, 2000))
+	input.IsImporting = false
+	assert.True(t, gc.checkDroppedSegmentGC(input, nil, indexed, 2000))
+}
+
 func TestCheckDroppedSegmentGC_CommitTimestamp(t *testing.T) {
 	checkpointCatalog := MockCheckpointCatalog(t, 1000)
 

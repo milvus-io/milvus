@@ -42,18 +42,32 @@ func TestVectorPruningUsesPartitionCandidatesAndMatchingField(t *testing.T) {
 	req := &internalpb.SearchRequest{FieldId: 101, MetricType: "L2", Topk: 1, PlaceholderGroup: placeholder(0)}
 	stats[2].SegmentStats[13] = storage.SegmentStats{NumRows: 100, FieldStats: []storage.FieldStats{{FieldID: 101, Type: schemapb.DataType_FloatVector}}}
 	candidates := map[int64][]int64{2: {10, 11, 12, 13}}
+
+	// Exact brute-force FLAT indexes or omitted/empty indexType must retain all segments without approximate pruning.
 	excluded, flags := Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5)
-	require.Equal(t, map[int64]struct{}{11: {}}, excluded) // unknown 12 and centroid-less 13 retained; stale 99 not budgeted
-	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering), flags)
+	require.Empty(t, excluded)
+	require.Equal(t, NoPruningFlags, flags)
+	for _, exactOrEmpty := range []string{"", "FLAT", "BIN_FLAT", "SVS_FLAT", "GPU_FAISS_FLAT", "GPU_BRUTE_FORCE", "GPU_CUVS_BRUTE_FORCE"} {
+		excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5, exactOrEmpty)
+		require.Empty(t, excluded, "indexType=%q", exactOrEmpty)
+		require.Equal(t, NoPruningFlags, flags, "indexType=%q", exactOrEmpty)
+	}
+
+	// Both explicit ANN indexes and AUTOINDEX use the unified blacklist and prune ineligible segments.
+	for _, supported := range []string{"HNSW", "AUTOINDEX"} {
+		excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5, supported)
+		require.Equal(t, map[int64]struct{}{11: {}}, excluded, "indexType=%q", supported) // unknown 12 and centroid-less 13 retained; stale 99 not budgeted
+		require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering), flags, "indexType=%q", supported)
+	}
 	req.PlaceholderGroup = placeholder(0, 100)
-	excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5)
+	excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5, "HNSW")
 	require.Empty(t, excluded)
 	require.Equal(t, NoPruningFlags, flags)
 	req.FieldId = 102
-	excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5)
+	excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5, "HNSW")
 	require.Empty(t, excluded)
 	require.Equal(t, NoPruningFlags, flags)
-	excluded, flags = Exclude(t.Context(), schema, stats, candidates, nil, &internalpb.RetrieveRequest{}, 0.5)
+	excluded, flags = Exclude(t.Context(), schema, stats, candidates, nil, &internalpb.RetrieveRequest{}, 0.5, "HNSW")
 	require.Empty(t, excluded)
 	require.Equal(t, NoPruningFlags, flags)
 }

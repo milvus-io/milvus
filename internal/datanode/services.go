@@ -283,15 +283,7 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 			sortFields,
 		)
 	case datapb.CompactionType_ClusteringCompaction:
-		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
-			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
-		}
-		task = compactor.NewClusteringCompactionTask(
-			taskCtx,
-			binlogIO,
-			req,
-			compactionParams,
-		)
+		return merr.Status(merr.WrapErrClusteringCompactionClusterNotSupport("legacy clustering compaction is no longer supported")), nil
 	case datapb.CompactionType_SortCompaction:
 		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
 			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
@@ -309,6 +301,11 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 		)
 	case datapb.CompactionType_BumpSchemaVersionCompaction:
 		task = compactor.NewBumpSchemaVersionCompactionTask(taskCtx, cm, req, compactionParams)
+	case datapb.CompactionType_ClusterShuffleCompaction:
+		if req.GetPreAllocatedSegmentIDs() == nil || req.GetPreAllocatedSegmentIDs().GetBegin() == 0 {
+			return merr.Status(merr.WrapErrServiceInternalMsg("invalid pre-allocated segmentID range")), nil
+		}
+		task = compactor.NewClusterShuffleCompactionTask(taskCtx, binlogIO, req, compactionParams)
 	default:
 		mlog.Warn(context.TODO(), "Unknown compaction type", mlog.String("type", req.GetType().String()))
 		return merr.Status(merr.WrapErrServiceInternalMsg("Unknown compaction type: %v", req.GetType().String())), nil
@@ -788,15 +785,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 	}
 
 	total := taskCapacityForMachine(machine)
-	used := node.taskScheduler.TaskQueue.GetUsingResource().
-		Add(node.compactionExecutor.Resource()).
-		Add(node.importScheduler.Resource()).
-		Add(node.importV3Scheduler.Resource()).
-		Add(node.externalCollectionManager.Resource()).
-		Add(node.pkindexCompactionResource())
-	if node.snapshotExportExecutor != nil {
-		used = used.Add(node.snapshotExportExecutor.resource())
-	}
+	used := node.usedTaskResource()
 	available := total.Sub(used)
 
 	mlog.Info(ctx, "query slots done",
@@ -845,6 +834,34 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 // other roles share the process. Both dimensions have a positive floor.
 func nodeTaskCapacity() taskcommon.Resource {
 	return taskCapacityForMachine(machineCapacity())
+}
+
+func (node *DataNode) usedTaskResource() taskcommon.Resource {
+	var used taskcommon.Resource
+	if node.taskScheduler != nil && node.taskScheduler.TaskQueue != nil {
+		used = used.Add(node.taskScheduler.TaskQueue.GetUsingResource())
+	}
+	if node.compactionExecutor != nil {
+		used = used.Add(node.compactionExecutor.Resource())
+	}
+	if node.importScheduler != nil {
+		used = used.Add(node.importScheduler.Resource())
+	}
+	if node.importV3Scheduler != nil {
+		used = used.Add(node.importV3Scheduler.Resource())
+	}
+	if node.externalCollectionManager != nil {
+		used = used.Add(node.externalCollectionManager.Resource())
+	}
+	used = used.Add(node.pkindexCompactionResource())
+	if node.snapshotExportExecutor != nil {
+		used = used.Add(node.snapshotExportExecutor.resource())
+	}
+	return used
+}
+
+func (node *DataNode) availableTaskResource() taskcommon.Resource {
+	return nodeTaskCapacity().Sub(node.usedTaskResource())
 }
 
 func machineCapacity() taskcommon.Resource {
@@ -903,7 +920,8 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 	if err != nil {
 		return merr.Status(merr.Wrap(err, "invalid task resource in create task properties")), nil
 	}
-	if resource.IsZero() {
+	hasExplicitResource := !resource.IsZero()
+	if !hasExplicitResource {
 		// Older coordinators use CreateTask with only task_slot. Normalize once
 		// here so all worker schedulers receive the same positive memory price.
 		if slot, slotErr := properties.GetTaskSlot(); slotErr == nil && slot > 0 {
@@ -977,7 +995,34 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
 			return merr.Status(err), nil
 		}
+		if !hasExplicitResource && req.GetCandidateSnapshot() != nil {
+			resource = taskcommon.Resource{CPU: max(resource.CPU, 1)}
+		}
 		return node.createAnalyzeTask(ctx, req, resource)
+	case taskcommon.ClusterStatsRefresh:
+		req := &workerpb.ClusterRefreshRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return invalidTaskPayload("ClusterRefresh", err), nil
+		}
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "invalid cluster id")), nil
+		}
+		if req.GetClusterID() == "" {
+			req.ClusterID = clusterID
+		} else if req.GetClusterID() != clusterID {
+			return merr.Status(merr.WrapErrServiceInternalMsg("cluster refresh task clusterID mismatch")), nil
+		}
+		taskID, err := properties.GetTaskID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "invalid task id")), nil
+		}
+		if req.GetTaskId() == 0 {
+			req.TaskId = taskID
+		} else if req.GetTaskId() != taskID {
+			return merr.Status(merr.WrapErrServiceInternalMsg("cluster refresh task taskID mismatch")), nil
+		}
+		return node.createClusterRefreshTask(ctx, req, resource)
 	case taskcommon.RefreshExternalCollection:
 		req := &datapb.RefreshExternalCollectionTaskRequest{}
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
@@ -1183,6 +1228,8 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 			resProperties.AppendReason(results[0].GetFailReason())
 		}
 		return wrapQueryTaskResult(resp, resProperties)
+	case taskcommon.ClusterStatsRefresh:
+		return node.queryClusterRefreshTask(ctx, clusterID, taskID)
 	case taskcommon.RefreshExternalCollection:
 		// Query task state from external collection manager
 		info := node.externalCollectionManager.Get(clusterID, taskID)
@@ -1297,6 +1344,12 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 			TaskIDs:   []int64{taskID},
 			JobType:   jobType,
 		})
+	case taskcommon.ClusterStatsRefresh:
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		return node.dropClusterRefreshTask(ctx, clusterID, taskID)
 	case taskcommon.RefreshExternalCollection:
 		// Drop external collection task from external collection manager
 		clusterID, err := properties.GetClusterID()

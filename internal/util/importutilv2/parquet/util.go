@@ -398,6 +398,8 @@ func isArrowDataTypeConvertible(src arrow.DataType, dst arrow.DataType, field *s
 		return dstType == arrow.LIST && dst.(*arrow.ListType).Elem().ID() == arrow.UINT8
 	case arrow.LIST:
 		return dstType == arrow.LIST && isArrowDataTypeConvertible(src.(*arrow.ListType).Elem(), dst.(*arrow.ListType).Elem(), field, false)
+	case arrow.LARGE_LIST:
+		return dstType == arrow.LIST && isArrowDataTypeConvertible(src.(*arrow.LargeListType).Elem(), dst.(*arrow.ListType).Elem(), field, false)
 	case arrow.FIXED_SIZE_LIST:
 		return allowFixedSizeList && isFixedSizeListImportTarget(field) &&
 			dstType == arrow.LIST &&

@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/function/chain/expr"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	searchoptimizers "github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
@@ -50,11 +51,33 @@ type Server struct {
 
 	// pkindexManager is nil when the primary key index is off.
 	pkindexManager *snpkindex.Manager
+	closeQueryHook func()
+}
+
+func (s *Server) initQueryHook() {
+	hook, err := searchoptimizers.LoadQueryHook()
+	if err != nil {
+		if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
+			panic(fmt.Sprintf("streamingnode load query hook failed, %+v", err))
+		}
+		return
+	}
+	if hook == nil {
+		return
+	}
+	if err := searchoptimizers.InitQueryHook(hook); err != nil {
+		if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
+			panic(fmt.Sprintf("streamingnode init query hook failed, %+v", err))
+		}
+		return
+	}
+	s.closeQueryHook = searchoptimizers.WatchQueryHook(context.TODO(), hook, "streamingNodeQueryHook")
 }
 
 // Init initializes the streamingnode server.
 func (s *Server) init() {
 	mlog.Info(context.TODO(), "init streamingnode server...")
+	s.initQueryHook()
 	// Install on-demand resource loading before WAL recovery registers function runners.
 	fileresource.InitManager(resource.Resource().ChunkManager(), fileresource.GetLocalMode())
 	fileresource.SetResourceFetcher(resource.Resource().ChunkManager(), fetchFileResources)
@@ -84,6 +107,10 @@ func (s *Server) WaitForWALMigration(ctx context.Context) error {
 // Stop stops the streamingnode server.
 func (s *Server) Stop() {
 	mlog.Info(context.TODO(), "stopping streamingnode server...")
+	if s.closeQueryHook != nil {
+		s.closeQueryHook()
+		s.closeQueryHook = nil
+	}
 	if s.sqScheduler != nil {
 		s.sqScheduler.Close()
 	}

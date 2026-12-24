@@ -18,15 +18,20 @@ package analyze
 
 import (
 	"context"
+	"maps"
+	"strconv"
 	"sync"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
@@ -37,7 +42,6 @@ type AnalyzeMeta struct {
 	Catalog metastore.GenericCatalog
 
 	// taskID -> analyzeStats
-	// TODO: when to mark as dropped?
 	Tasks map[int64]*indexpb.AnalyzeTask
 }
 
@@ -88,6 +92,27 @@ func (m *AnalyzeMeta) GetTask(taskID int64) *indexpb.AnalyzeTask {
 	return m.Tasks[taskID]
 }
 
+func (m *AnalyzeMeta) registeredTask(ctx context.Context, id int64) (*indexpb.AnalyzeTask, error) {
+	m.Lock()
+	defer m.Unlock()
+	if t := m.Tasks[id]; t != nil {
+		return t, nil
+	}
+	v, _, err := m.Catalog.Get(ctx, metastore.AnalyzeTaskType, []string{strconv.FormatInt(id, 10)})
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	t := v.(*indexpb.AnalyzeTask)
+	if t.GetTaskID() != id {
+		return nil, merr.WrapErrDataIntegrityMsg("Analyze catalog key %d has task %d", id, t.GetTaskID())
+	}
+	m.Tasks[id] = t
+	return t, nil
+}
+
 func (m *AnalyzeMeta) AddAnalyzeTask(task *indexpb.AnalyzeTask) error {
 	m.Lock()
 	defer m.Unlock()
@@ -97,11 +122,6 @@ func (m *AnalyzeMeta) AddAnalyzeTask(task *indexpb.AnalyzeTask) error {
 	return m.saveTask(task)
 }
 
-// dropTaskFromMemoryLocked removes taskID from in-memory state only, issuing
-// no catalog write. The caller must hold m's write lock. It is used by
-// callers (e.g. partition-stats-and-analyze-task cleanup) that persist the
-// drop via a composite catalog.Update and must not mutate memory until that
-// write has already succeeded.
 func (m *AnalyzeMeta) DropTaskFromMemoryLocked(taskID int64) {
 	delete(m.Tasks, taskID)
 }
@@ -118,8 +138,81 @@ func (m *AnalyzeMeta) UpdateVersion(taskID int64, nodeID int64) error {
 	cloneT := proto.Clone(t).(*indexpb.AnalyzeTask)
 	cloneT.Version++
 	cloneT.NodeID = nodeID
+	if cloneT.CandidateSnapshot != nil {
+		if rotated, ok := metautil.RotateClusterStatsSnapshotAttemptPath(cloneT.CandidateSnapshot); ok {
+			cloneT.CandidateSnapshot.Path = rotated
+		}
+	}
 	mlog.Info(m.Ctx, "update task version", mlog.FieldTaskID(taskID), mlog.Int64("newVersion", cloneT.Version),
 		mlog.FieldNodeID(nodeID))
+	return m.saveTask(cloneT)
+}
+
+// WithLiveFinishedTaskForPublish serializes ClusterStatsInit V=1 publication against concurrent
+// AbortClusterTask calls under AnalyzeMeta.Lock(), requiring the originating AnalyzeTask to still
+// exist in both memory and durable catalog in an unaborted, unreconciled Finished state (and attaching
+// an UnchangedSince CAS predicate when the catalog backend supports revisions).
+func (m *AnalyzeMeta) WithLiveFinishedTaskForPublish(
+	ctx context.Context,
+	taskID int64,
+	publishFn func(analyzeAction metastore.UpdateAction, applyFn func()) error,
+) (live bool, preReadErr error, publishErr error) {
+	if m == nil || taskID <= 0 {
+		return false, nil, nil
+	}
+	m.Lock()
+	defer m.Unlock()
+
+	t, ok := m.Tasks[taskID]
+	if !ok || t == nil || t.GetReconciled() || t.GetState() != indexpb.JobState_JobStateFinished {
+		return false, nil, nil
+	}
+
+	var rev metastore.Revision
+	if m.Catalog != nil {
+		if ctx == nil {
+			ctx = m.Ctx
+		}
+		persisted, r, err := m.Catalog.Get(ctx, metastore.AnalyzeTaskType, []string{strconv.FormatInt(taskID, 10)})
+		if errors.Is(err, merr.ErrIoKeyNotFound) {
+			m.DropTaskFromMemoryLocked(taskID)
+			return false, nil, nil
+		}
+		if err != nil {
+			return false, err, nil
+		}
+		if pt, ok := persisted.(*indexpb.AnalyzeTask); ok && (pt.GetReconciled() || pt.GetState() != indexpb.JobState_JobStateFinished) {
+			m.Tasks[taskID] = pt
+			return false, nil, nil
+		}
+		rev = r
+	}
+
+	cloneT := proto.Clone(t).(*indexpb.AnalyzeTask)
+	cloneT.Reconciled = true
+	action := metastore.SaveAnalyzeTask(cloneT)
+	if rev > 0 {
+		action = action.If(metastore.UnchangedSince(rev))
+	}
+	applyFn := func() {
+		m.Tasks[taskID] = cloneT
+	}
+	if err := publishFn(action, applyFn); err != nil {
+		return true, nil, err
+	}
+	return true, nil, nil
+}
+
+func (m *AnalyzeMeta) MarkReconciled(taskID int64) error {
+	m.Lock()
+	defer m.Unlock()
+
+	t, ok := m.Tasks[taskID]
+	if !ok || t.GetReconciled() {
+		return nil
+	}
+	cloneT := proto.Clone(t).(*indexpb.AnalyzeTask)
+	cloneT.Reconciled = true
 	return m.saveTask(cloneT)
 }
 
@@ -158,12 +251,26 @@ func (m *AnalyzeMeta) UpdateState(taskID int64, state indexpb.JobState, failReas
 }
 
 func (m *AnalyzeMeta) FinishTask(taskID int64, result *workerpb.AnalyzeResult) error {
+	if result == nil {
+		return merr.WrapErrServiceInternalMsg("nil analyze result for taskID: %d", taskID)
+	}
 	m.Lock()
 	defer m.Unlock()
 
 	t, ok := m.Tasks[taskID]
 	if !ok {
 		return merr.WrapErrServiceInternalMsg("there is no task with taskID: %d", taskID)
+	}
+	if result.GetVersion() != 0 && t.GetVersion() != 0 && result.GetVersion() != t.GetVersion() {
+		return merr.WrapErrDataIntegrityMsg("stale Analyze result for task %d", taskID)
+	}
+	if t.GetState() == indexpb.JobState_JobStateFinished || t.GetState() == indexpb.JobState_JobStateFailed {
+		if t.GetState() == result.GetState() &&
+			t.GetCentroidsFile() == result.GetCentroidsFile() &&
+			t.GetFailReason() == result.GetFailReason() {
+			return nil
+		}
+		return merr.WrapErrDataIntegrityMsg("conflicting terminal Analyze result for task %d", taskID)
 	}
 
 	mlog.Info(m.Ctx, "finish task meta...", mlog.FieldTaskID(taskID), mlog.String("state", result.GetState().String()),
@@ -173,6 +280,9 @@ func (m *AnalyzeMeta) FinishTask(taskID int64, result *workerpb.AnalyzeResult) e
 	cloneT.State = result.GetState()
 	cloneT.FailReason = result.GetFailReason()
 	cloneT.CentroidsFile = result.GetCentroidsFile()
+	if result.GetPublishedSnapshot() != nil {
+		cloneT.PublishedSnapshot = proto.Clone(result.GetPublishedSnapshot()).(*clusteringpb.ClusterSnapshotRef)
+	}
 	return m.saveTask(cloneT)
 }
 
@@ -180,7 +290,7 @@ func (m *AnalyzeMeta) GetAllTasks() map[int64]*indexpb.AnalyzeTask {
 	m.RLock()
 	defer m.RUnlock()
 
-	return m.Tasks
+	return maps.Clone(m.Tasks)
 }
 
 func (m *AnalyzeMeta) CheckCleanAnalyzeTask(taskID UniqueID) (bool, *indexpb.AnalyzeTask) {

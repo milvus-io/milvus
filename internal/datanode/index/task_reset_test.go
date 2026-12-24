@@ -51,8 +51,16 @@ func (f *fakeAnalyze) Delete() error {
 	return nil
 }
 
+func (f *fakeAnalyze) GetTrainedResult() ([]float32, []int64, int64, error) {
+	return nil, nil, 0, nil
+}
+
 func (f *fakeAnalyze) GetResult(size int) (string, int64, []string, []int64, error) {
 	return "", 0, nil, nil, nil
+}
+
+func (f *fakeAnalyze) GetClusterInitResult() ([]float32, []int32, int64, error) {
+	return nil, nil, 0, nil
 }
 
 // processTask skips PostExecute whenever the task context is canceled, and

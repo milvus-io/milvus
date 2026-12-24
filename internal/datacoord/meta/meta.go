@@ -21,10 +21,12 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -40,6 +42,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
+	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -47,12 +50,15 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -149,11 +155,53 @@ type Meta struct {
 	//   - supersededSegmentToGroup: superseded (parent)      -> groupID
 	//   - segmentChangeSuccessors: predecessor groupID -> number of persisted
 	//     successor groups; a predecessor cannot be deleted while this is nonzero.
-	segmentChangeGroups      map[int64]*model.SegmentChangeGroup
-	stagedSegmentToGroup     map[int64]int64
-	supersededSegmentToGroup map[int64]int64
-	segmentChangeSuccessors  map[int64]int
-	groupNotifications       groupNotificationQueue
+	segmentChangeGroups       map[int64]*model.SegmentChangeGroup
+	stagedSegmentToGroup      map[int64]int64
+	supersededSegmentToGroup  map[int64]int64
+	unpublishedSegmentToGroup map[int64]int64
+	segmentChangeSuccessors   map[int64]int
+	groupNotifications        groupNotificationQueue
+
+	specialGroupsMu           sync.RWMutex
+	specialGroups             map[ClusterScopeKey]int64
+	clusterDeltaMu            sync.Mutex
+	clusterDeltaLedger        *ClusterDeltaLedger
+	clusterSnapshotCacheMu    sync.Mutex
+	clusterSnapshotCache      map[string]*clusterutil.Snapshot
+	clusterSnapshotCacheOrder []string
+	clusterMaintNotifier      atomic.Value // stores func(int64)
+}
+
+// SetClusterMaintenanceNotifier registers a non-blocking callback invoked when a collection's
+// schema, index, segment readiness, or cluster delta ledger changes.
+func (m *Meta) SetClusterMaintenanceNotifier(fn func(collectionID int64)) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.clusterMaintNotifier.Store(fn)
+}
+
+// NotifyClusterMaintenance schedules an asynchronous Cluster Index maintenance evaluation for collectionID.
+func (m *Meta) NotifyClusterMaintenance(collectionID int64) {
+	if m == nil || collectionID <= 0 {
+		return
+	}
+	if fn, ok := m.clusterMaintNotifier.Load().(func(int64)); ok && fn != nil {
+		fn(collectionID)
+	}
+}
+
+// DeltaLedger returns the pure inline double-buffer CompactionDelta ledger for this Meta instance.
+func (m *Meta) DeltaLedger() *ClusterDeltaLedger {
+	if m == nil {
+		return nil
+	}
+	m.clusterDeltaMu.Lock()
+	defer m.clusterDeltaMu.Unlock()
+	if m.clusterDeltaLedger == nil {
+		m.clusterDeltaLedger = NewClusterDeltaLedger()
+	}
+	return m.clusterDeltaLedger
 }
 
 // collectionInfo is DataCoord's name for the collection metadata held in the
@@ -183,6 +231,19 @@ func (m *Meta) CloseManifestCommitExecutor() {
 	}
 }
 
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // NewMeta creates meta from provided `kv.TxnKV`
 func NewMeta(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader) (*Meta, error) {
 	return NewMetaWithPrefetch(ctx, catalog, chunkManager, metaStore, broker, loadDomainMetas, nil)
@@ -190,10 +251,22 @@ func NewMeta(ctx context.Context, catalog metastore.GenericCatalog, chunkManager
 
 // NewMetaWithPrefetch accepts catalog records read before DataCoord initialization.
 func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader, prefetched *metacache.RecoveryRead) (*Meta, error) {
+	if isNilInterface(catalog) {
+		catalog = nil
+	}
+	if isNilInterface(chunkManager) {
+		chunkManager = nil
+	}
+	if isNilInterface(broker) {
+		broker = nil
+	}
 	// RootCoord has loaded the collection view before DataCoord starts, so
 	// its IDs (Dropping included) drive per-collection loading in both
 	// MetaStore.LoadFromCatalog and indexMeta.
-	collectionIDs := metaStore.GetCollectionIDs()
+	var collectionIDs []int64
+	if !isNilInterface(metaStore) {
+		collectionIDs = metaStore.GetCollectionIDs()
+	}
 
 	var (
 		indexCatalog SegmentIndexCatalog
@@ -203,20 +276,21 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	// Construct meta struct first. MetaStore.LoadFromCatalog runs in parallel with domain meta loading.
 	commitConcurrency := paramtable.Get().DataCoordCfg.ManifestCommitConcurrency.GetAsInt()
 	mt := &Meta{
-		ManifestCommitExecutor:   NewManifestCommitExecutor(commitConcurrency),
-		Ctx:                      ctx,
-		Catalog:                  catalog,
-		MetaStore:                metaStore,
-		Segments:                 NewSegmentsInfo(metaStore),
-		segmentLocks:             lock.NewKeyLock[int64](),
-		segmentManifestLocks:     lock.NewKeyLock[int64](),
-		ChannelSync:              NewChannelSync(),
-		ChunkManager:             chunkManager,
-		Broker:                   broker,
-		segmentChangeGroups:      make(map[int64]*model.SegmentChangeGroup),
-		stagedSegmentToGroup:     make(map[int64]int64),
-		supersededSegmentToGroup: make(map[int64]int64),
-		segmentChangeSuccessors:  make(map[int64]int),
+		ManifestCommitExecutor:    NewManifestCommitExecutor(commitConcurrency),
+		Ctx:                       ctx,
+		Catalog:                   catalog,
+		MetaStore:                 metaStore,
+		Segments:                  NewSegmentsInfo(metaStore),
+		segmentLocks:              lock.NewKeyLock[int64](),
+		segmentManifestLocks:      lock.NewKeyLock[int64](),
+		ChannelSync:               NewChannelSync(),
+		ChunkManager:              chunkManager,
+		Broker:                    broker,
+		segmentChangeGroups:       make(map[int64]*model.SegmentChangeGroup),
+		stagedSegmentToGroup:      make(map[int64]int64),
+		supersededSegmentToGroup:  make(map[int64]int64),
+		unpublishedSegmentToGroup: make(map[int64]int64),
+		segmentChangeSuccessors:   make(map[int64]int),
 	}
 
 	initialized := false
@@ -228,11 +302,13 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 
 	g, _ := errgroup.WithContext(ctx)
 
-	g.Go(func() error {
-		var err error
-		indexCatalog, protection, err = loadDomainMetas(ctx, collectionIDs)
-		return err
-	})
+	if loadDomainMetas != nil {
+		g.Go(func() error {
+			var err error
+			indexCatalog, protection, err = loadDomainMetas(ctx, collectionIDs)
+			return err
+		})
+	}
 
 	var (
 		scg  map[int64]*model.SegmentChangeGroup
@@ -241,12 +317,14 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	)
 
 	// MetaStore.LoadFromCatalog loads segments + channel checkpoints in parallel with domain meta loading.
-	g.Go(func() error {
-		if prefetched != nil {
-			return metaStore.LoadFromRecovery(ctx, mt.segmentLoadNormalizer(), prefetched)
-		}
-		return metaStore.LoadFromCatalog(ctx, collectionIDs, mt.segmentLoadNormalizer())
-	})
+	if !isNilInterface(metaStore) {
+		g.Go(func() error {
+			if prefetched != nil {
+				return metaStore.LoadFromRecovery(ctx, mt.segmentLoadNormalizer(), prefetched)
+			}
+			return metaStore.LoadFromCatalog(ctx, collectionIDs, mt.segmentLoadNormalizer())
+		})
+	}
 
 	if err := g.Wait(); err != nil {
 		return nil, err
@@ -254,9 +332,17 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 
 	// Segments entered the store directly, so seed the DataCoord-side state
 	// (compaction relations, per-segment transient state) they skipped.
-	mt.Segments.RebuildFromStore()
+	if !isNilInterface(metaStore) {
+		mt.Segments.RebuildFromStore()
+	}
 
 	// Install the index catalog and compaction protection after all goroutines complete
+	if isNilInterface(indexCatalog) {
+		indexCatalog = nil
+	}
+	if isNilInterface(protection) {
+		protection = nil
+	}
 	mt.IndexCatalog = indexCatalog
 	if indexCatalog != nil {
 		indexCatalog.SetCollectionSchemaGetter(func(collectionID UniqueID) *schemapb.CollectionSchema {
@@ -293,6 +379,66 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	mt.stagedSegmentToGroup = stag
 	mt.supersededSegmentToGroup = sup
 	mt.rebuildSegmentChangeSuccessorsLocked()
+	var rawLedgerEntries []metastore.ClusterDeltaLedgerEntry
+	hasLedgerCatalog := false
+	if ledgerCatalog, ok := catalog.(interface {
+		ListClusterDeltaLedgers(context.Context) ([]datacoordkv.PersistedClusterDeltaLedger, error)
+	}); ok {
+		hasLedgerCatalog = true
+		persisted, err := ledgerCatalog.ListClusterDeltaLedgers(ctx)
+		if err != nil {
+			return nil, err
+		}
+		rawLedgerEntries = make([]metastore.ClusterDeltaLedgerEntry, 0, len(persisted))
+		for _, item := range persisted {
+			rawLedgerEntries = append(rawLedgerEntries, metastore.ClusterDeltaLedgerEntry{
+				Scope:  item.Scope,
+				Ledger: item.Ledger,
+			})
+		}
+	} else if entryCatalog, ok := catalog.(interface {
+		ListClusterDeltaLedgers(context.Context) ([]metastore.ClusterDeltaLedgerEntry, error)
+	}); ok {
+		hasLedgerCatalog = true
+		var err error
+		rawLedgerEntries, err = entryCatalog.ListClusterDeltaLedgers(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if hasLedgerCatalog {
+		if !isNilInterface(metaStore) {
+			liveEntries := make([]metastore.ClusterDeltaLedgerEntry, 0, len(rawLedgerEntries))
+			orphanColls := make(map[int64]struct{})
+			for _, entry := range rawLedgerEntries {
+				if entry.Scope == nil {
+					continue
+				}
+				collID := entry.Scope.GetCollectionId()
+				if collID > 0 && mt.GetCollection(collID) == nil {
+					orphanColls[collID] = struct{}{}
+					continue
+				}
+				liveEntries = append(liveEntries, entry)
+			}
+			for orphanCollID := range orphanColls {
+				if delErr := catalog.Update(ctx, metastore.DeleteCollectionClusterDeltaLedgers(orphanCollID)); delErr != nil {
+					mlog.Warn(ctx, "failed to prune dropped-collection cluster delta ledgers during NewMeta recovery",
+						mlog.Int64("collectionID", orphanCollID), mlog.Err(delErr))
+				}
+			}
+			rawLedgerEntries = liveEntries
+		}
+		mt.DeltaLedger().LoadPersisted(rawLedgerEntries)
+	}
+	for _, grp := range mt.segmentChangeGroups {
+		if grp == nil || grp.IsTerminal() || grp.SourceJobID <= 0 {
+			continue
+		}
+		if grp.HasCluster() && grp.Cluster.Scope() != nil && grp.Cluster.EffectiveBaseVersion() > 0 {
+			mt.DeltaLedger().RegisterInflight(grp.Cluster.Scope(), grp.SourceJobID, grp.Cluster.EffectiveBaseVersion())
+		}
+	}
 
 	initialized = true
 	return mt, nil
@@ -2685,7 +2831,7 @@ func getCompactionFallbackPositions(compactFromSegInfos []*SegmentInfo) (fallbac
 	return fallbackStart, fallbackDml
 }
 
-func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, error) {
+func (m *Meta) clusterCompactionOutputs(t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, []*SegmentInfo, error) {
 	compactFromSegIDs := make([]int64, 0)
 	compactFromSegInfos := make([]*SegmentInfo, 0)
 	compactToSegInfos := make([]*SegmentInfo, 0)
@@ -2693,7 +2839,7 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 	for _, segmentID := range t.GetInputSegments() {
 		segment := m.Segments.GetSegment(segmentID)
 		if segment == nil {
-			return nil, merr.WrapErrSegmentNotFound(segmentID)
+			return nil, nil, merr.WrapErrSegmentNotFound(segmentID)
 		}
 
 		// Re-validate segment health to prevent race condition with drop collection
@@ -2703,7 +2849,7 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 				mlog.Int64("planID", t.GetPlanID()),
 				mlog.Int64("segmentID", segmentID),
 				mlog.String("state", segment.GetState().String()))
-			return nil, merr.WrapErrSegmentNotFound(segmentID, "input segment was dropped")
+			return nil, nil, merr.WrapErrSegmentNotFound(segmentID, "input segment was dropped")
 		}
 
 		cloned := segment.Clone()
@@ -2717,19 +2863,19 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 	for _, seg := range result.GetSegments() {
 		// Clustering keeps its inputs live, so a retry can reach this path
 		// after its output (or a later revision of it) was persisted.
-		if existing := m.Segments.GetSegment(seg.GetSegmentID()); existing != nil && existing.GetStorageVersion() == storage.StorageV3 && existing.GetManifestPath() != "" {
+		if existing := m.Segments.GetSegment(seg.GetSegmentID()); t.GetType() == datapb.CompactionType_ClusteringCompaction && existing != nil && existing.GetStorageVersion() == storage.StorageV3 && existing.GetManifestPath() != "" {
 			if !segmentIDSetEqual(existing.GetCompactionFrom(), compactFromSegIDs) || existing.GetNumOfRows() != seg.GetNumOfRows() {
-				return nil, merr.WrapErrDataIntegrityMsg("conflicting clustering output for segment %d", seg.GetSegmentID())
+				return nil, nil, merr.WrapErrDataIntegrityMsg("conflicting clustering output for segment %d", seg.GetSegmentID())
 			}
 			cmp, err := packed.CompareManifestPath(seg.GetManifest(), existing.GetManifestPath())
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if cmp > 0 {
-				return nil, merr.WrapErrDataIntegrityMsg("clustering replay changed the published manifest for segment %d", seg.GetSegmentID())
+				return nil, nil, merr.WrapErrDataIntegrityMsg("clustering replay changed the published manifest for segment %d", seg.GetSegmentID())
 			}
 			if err := checkCompactionFieldSizeReplay(existing.SegmentInfo, seg); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			compactToSegInfos = append(compactToSegInfos, existing)
 			continue
@@ -2745,6 +2891,14 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 			MaxRowNum:                   compactFromSegInfos[0].MaxRowNum,
 			Binlogs:                     seg.GetInsertLogs(),
 			Statslogs:                   seg.GetField2StatslogPaths(),
+			ClusterGroupId:              seg.GetClusterGroupId(),
+			VectorClusterLogs:           compactResultClusterStatsLogs(seg),
+			ClusterSnapshotVersion:      seg.GetClusterSnapshotVersion(),
+			IsSorted:                    seg.GetIsSorted(),
+			IsSortedByNamespace:         seg.GetIsSortedByNamespace(),
+			Bm25Statslogs:               seg.GetBm25Logs(),
+			TextStatsLogs:               seg.GetTextStatsLogs(),
+			Deltalogs:                   seg.GetDeltalogs(),
 			CreatedByCompaction:         true,
 			CompactionFrom:              compactFromSegIDs,
 			TransformStartAfterTimetick: MinSegmentTransformStart(compactFromSegInfos),
@@ -2766,11 +2920,93 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 		// are populated correctly there (the compactor sees the stats
 		// blob size); the receiver does not recompute.
 		if err := m.installReportedStats(segmentInfo, seg.GetStats()); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		segment := NewSegmentInfo(segmentInfo)
 		newOutputs = append(newOutputs, segment)
 		compactToSegInfos = append(compactToSegInfos, segment)
+	}
+	return compactToSegInfos, newOutputs, nil
+}
+
+// StageClusterCompactionResult creates the post-hoc SegmentChangeGroup once
+// after a ClusterShuffleCompaction worker succeeds.
+func (m *Meta) StageClusterCompactionResult(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) (*model.SegmentChangeGroup, error) {
+	if result.GetPlanID() != t.GetPlanID() || result.GetState() != datapb.CompactionTaskState_completed {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid cluster worker result for plan %d", t.GetPlanID())
+	}
+	if t.GetType() != datapb.CompactionType_ClusterShuffleCompaction {
+		return nil, merr.WrapErrDataIntegrityMsg("only ClusterShuffleCompaction stages cluster segment changes (got %s)", t.GetType())
+	}
+	outputs, _, err := m.clusterCompactionOutputs(t, result)
+	if err != nil {
+		return nil, err
+	}
+	routeSnap := t.GetRouteSnapshot()
+	if routeSnap == nil || routeSnap.GetVersion() <= 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("cluster shuffle plan %d missing route snapshot version", t.GetPlanID())
+	}
+	routeSnap = proto.Clone(routeSnap).(*clusteringpb.ClusterSnapshotRef)
+
+	scope := &clusteringpb.ClusterScope{
+		CollectionId: t.GetCollectionID(),
+		PartitionId:  t.GetPartitionID(),
+		Channel:      t.GetChannel(),
+		FieldId:      t.GetClusteringKeyField().GetFieldID(),
+	}
+	var repairGroupIDs []int64
+	for _, gid := range t.GetTargetClusterGroupIds() {
+		if gid > 0 {
+			repairGroupIDs = append(repairGroupIDs, gid)
+		}
+	}
+	slices.Sort(repairGroupIDs)
+	repairGroupIDs = slices.Compact(repairGroupIDs)
+
+	g := &model.SegmentChangeGroup{
+		GroupID:              t.GetPlanID(),
+		SourceJobID:          t.GetPlanID(),
+		Source:               model.SegmentChangeSourceClusterShuffle,
+		CollectionID:         t.GetCollectionID(),
+		PartitionID:          t.GetPartitionID(),
+		VChannel:             t.GetChannel(),
+		SupersededSegmentIDs: append([]int64(nil), t.GetInputSegments()...),
+		Cluster: &model.ClusterChangeState{
+			ClusterScope:        proto.Clone(scope).(*clusteringpb.ClusterScope),
+			BaseSnapshotVersion: routeSnap.GetVersion(),
+			ExpectedSnapshot:    routeSnap,
+			SpecialGroupID:      m.GetClusterSpecialGroupID(scope),
+			RepairGroupIDs:      repairGroupIDs,
+			Delta:               buildClusterDeltaCommit(scope, routeSnap.GetVersion(), result),
+		},
+	}
+	for _, out := range outputs {
+		g.NewSegmentIDs = append(g.NewSegmentIDs, out.GetID())
+		out.IsInvisible = true
+	}
+	if existing := m.GetSegmentChangeGroup(ctx, g.CollectionID, g.GroupID); existing != nil {
+		return existing, nil
+	}
+	staged, _, err := m.StageAdmittedChange(ctx, g, true, func(pack *UpdateSegmentPack) bool {
+		for _, out := range outputs {
+			pack.Segments[out.GetID()] = out.Clone()
+			pack.Increments[out.GetID()] = metastore.BinlogsIncrement{Segment: out.SegmentInfo}
+		}
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range t.GetInputSegments() {
+		m.Segments.SetIsCompacting(id, true)
+	}
+	return staged, nil
+}
+
+func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, error) {
+	compactToSegInfos, newOutputs, err := m.clusterCompactionOutputs(t, result)
+	if err != nil {
+		return nil, err
 	}
 	if len(newOutputs) == 0 {
 		return compactToSegInfos, nil
@@ -2799,6 +3035,8 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 func (m *Meta) completeMixCompactionMutation(
 	t *datapb.CompactionTask,
 	result *datapb.CompactionPlanResult,
+	hasBorrowedView bool,
+	borrowedView *viewpb.DataViewOfCollection,
 ) ([]*SegmentInfo, error) {
 	var compactFromSegIDs []int64
 	var compactFromSegInfos []*SegmentInfo
@@ -2837,12 +3075,32 @@ func (m *Meta) completeMixCompactionMutation(
 	if t.GetSchema() == nil {
 		return nil, merr.WrapErrIllegalCompactionPlan("mix compaction task schema is nil")
 	}
+	outputLevel, err := clusterutil.MixOutputLevel(compactFromSegInfos)
+	if err != nil {
+		return nil, err
+	}
+	source := compactFromSegInfos[0]
+	if !clusterutil.HasClusterOwnership(source) {
+		outputLevel = datapb.SegmentLevel_L1
+	}
+	if clusterutil.HasClusterOwnership(source) && (source.GetCollectionID() != t.GetCollectionID() || source.GetPartitionID() != t.GetPartitionID() || source.GetInsertChannel() != t.GetChannel()) {
+		return nil, merr.WrapErrDataIntegrityMsg("Mix task %d does not own the input cluster scope", t.GetPlanID())
+	}
+	minClusterSnapVer := minPositiveClusterSnapshotVersion(compactFromSegInfos)
+	expectedMinClusterSnapVer := minClusteredInputSnapshotVersion(compactFromSegInfos)
 	outputSchemaVersion := t.GetSchema().GetVersion()
 
 	fallbackStart, fallbackDml := getCompactionFallbackPositions(compactFromSegInfos)
 
 	compactToSegments := make([]*SegmentInfo, 0)
 	for _, compactToSegment := range result.GetSegments() {
+		if err := clusterutil.ValidateMixOutputCluster(compactFromSegInfos[0], compactToSegment, compactToSegment.GetNumOfRows(), compactToSegment.GetManifest() != "", expectedMinClusterSnapVer); err != nil {
+			return nil, err
+		}
+		outSnapVer := compactToSegment.GetClusterSnapshotVersion()
+		if compactToSegment.GetClusterGroupId() > 0 && minClusterSnapVer > 0 {
+			outSnapVer = minClusterSnapVer
+		}
 		startPos, dmlPos := RecalculateSegmentPosition(compactToSegment.GetInsertLogs(), t.GetChannel(), fallbackStart, fallbackDml)
 		compactToProto := &datapb.SegmentInfo{
 			ID:                          compactToSegment.GetSegmentID(),
@@ -2854,6 +3112,9 @@ func (m *Meta) completeMixCompactionMutation(
 			MaxRowNum:                   compactFromSegInfos[0].MaxRowNum,
 			Binlogs:                     compactToSegment.GetInsertLogs(),
 			Statslogs:                   compactToSegment.GetField2StatslogPaths(),
+			ClusterGroupId:              compactToSegment.GetClusterGroupId(),
+			VectorClusterLogs:           compactResultClusterStatsLogs(compactToSegment),
+			ClusterSnapshotVersion:      outSnapVer,
 			Deltalogs:                   compactToSegment.GetDeltalogs(),
 			Bm25Statslogs:               compactToSegment.GetBm25Logs(),
 			TextStatsLogs:               compactToSegment.GetTextStatsLogs(),
@@ -2862,7 +3123,7 @@ func (m *Meta) completeMixCompactionMutation(
 			TransformStartAfterTimetick: MinSegmentTransformStart(compactFromSegInfos),
 			LastExpireTime:              tsoutil.ComposeTSByTime(time.Unix(t.GetStartTime(), 0)),
 			CreateTs:                    compactionTaskCreateTS(t),
-			Level:                       datapb.SegmentLevel_L1,
+			Level:                       outputLevel,
 			StorageVersion:              compactToSegment.GetStorageVersion(),
 			StartPosition:               startPos,
 			DmlPosition:                 dmlPos,
@@ -2895,10 +3156,11 @@ func (m *Meta) completeMixCompactionMutation(
 		)
 		compactToSegments = append(compactToSegments, compactToSegmentInfo)
 	}
-	if m.canStageCompactionOutputs(t, compactToSegments) {
+	deltaCommit := m.extractCompactionClusterDelta(t, compactFromSegInfos, result)
+	if m.canStageCompactionOutputs(t, compactToSegments) || deltaCommit != nil {
 		// Persist outputs and their group together. Originals remain live and
 		// reserved until the inspector commits the group's publication.
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, compactToSegments); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, compactToSegments, deltaCommit); err != nil {
 			return nil, err
 		}
 		return compactToSegments, nil
@@ -2933,6 +3195,7 @@ func (m *Meta) completeMixCompactionMutation(
 		mlog.Warn(m.Ctx, "fail to update compaction segments", mlog.Err(err))
 		return nil, err
 	}
+	m.DeltaLedger().UnregisterTaskEverywhere(t.GetPlanID())
 	m.Segments.PublishSegments(append(append([]*SegmentInfo{}, compactFromSegInfos...), compactToSegments...))
 
 	mlog.Info(m.Ctx, "meta update: alter in memory meta after compaction - complete")
@@ -3084,6 +3347,21 @@ func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.Compact
 			m.NotifyQueryViewSegmentUpdates(ctx, newSegments)
 		}
 	}()
+	// Borrow DataView BEFORE acquiring segmentLocks to preserve strict global lock ordering
+	// (DataView collection lock -> segmentLocks -> groupMu -> commitLocks[scope]).
+	var borrowedView *viewpb.DataViewOfCollection
+	hasBorrowedView := false
+	if m.DataViewManager != nil && t.GetCollectionID() > 0 {
+		lease, err := m.DataViewManager.Latest(ctx, t.GetCollectionID())
+		if err != nil {
+			return nil, err
+		}
+		hasBorrowedView = true
+		if lease != nil {
+			defer lease.Deref()
+			borrowedView = lease.DataView()
+		}
+	}
 	defer m.LockSegments(compactionSegmentIDs(t, result)...)()
 	if segments, applied, err := m.stagedCompactionResultLocked(t, result); applied || err != nil {
 		return segments, err
@@ -3094,13 +3372,13 @@ func (m *Meta) CompleteCompactionMutation(ctx context.Context, t *datapb.Compact
 	} else {
 		switch t.GetType() {
 		case datapb.CompactionType_MixCompaction:
-			newSegments, retErr = m.completeMixCompactionMutation(t, result)
+			newSegments, retErr = m.completeMixCompactionMutation(t, result, hasBorrowedView, borrowedView)
 		case datapb.CompactionType_ClusteringCompaction:
 			newSegments, retErr = m.completeClusterCompactionMutation(t, result)
 		case datapb.CompactionType_SortCompaction:
 			newSegments, retErr = m.CompleteSortCompactionMutation(t, result)
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
-			newSegments, retErr = m.CompleteBumpSchemaVersionCompactionMutation(t, result)
+			newSegments, retErr = m.completeBumpSchemaVersionCompactionMutation(t, result, hasBorrowedView, borrowedView)
 		default:
 			retErr = merr.WrapErrIllegalCompactionPlan("illegal compaction type")
 		}
@@ -3439,7 +3717,7 @@ func (m *Meta) CompleteSortCompactionMutation(
 	// enclosing producer registers the final publication group.
 	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && !oldSegment.GetIsImporting() &&
 		(!oldSegment.GetCreatedByCompaction() || !oldSegment.GetIsInvisible()) {
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{segment}); err != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{segment}, nil); err != nil {
 			return nil, err
 		}
 		return []*SegmentInfo{segment}, nil
@@ -3466,6 +3744,15 @@ func (m *Meta) CompleteSortCompactionMutation(
 func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	t *datapb.CompactionTask,
 	result *datapb.CompactionPlanResult,
+) ([]*SegmentInfo, error) {
+	return m.completeBumpSchemaVersionCompactionMutation(t, result, false, nil)
+}
+
+func (m *Meta) completeBumpSchemaVersionCompactionMutation(
+	t *datapb.CompactionTask,
+	result *datapb.CompactionPlanResult,
+	hasBorrowedView bool,
+	borrowedView *viewpb.DataViewOfCollection,
 ) ([]*SegmentInfo, error) {
 	// Schema bump compaction has one input and one result.
 	if len(t.GetInputSegments()) != 1 {
@@ -3506,7 +3793,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 		if resultSegment.GetStorageVersion() < storage.StorageV3 {
 			return nil, merr.WrapErrIllegalCompactionPlan("schema bump compaction result should contain a StorageV3 segment")
 		}
-		return m.completeBumpSchemaVersionReplacementMutation(t, oldSegment, resultSegment, newSchemaVersion)
+		return m.completeBumpSchemaVersionReplacementMutation(t, oldSegment, result, resultSegment, newSchemaVersion, hasBorrowedView, borrowedView)
 	}
 
 	resultManifest := resultSegment.GetManifest()
@@ -3514,7 +3801,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 		return nil, merr.WrapErrIllegalCompactionPlan("schema bump compaction result should contain a StorageV3 manifest")
 	}
 	if resultSegment.GetSegmentID() != segmentID {
-		return m.completeBumpSchemaVersionReplacementMutation(t, oldSegment, resultSegment, newSchemaVersion)
+		return m.completeBumpSchemaVersionReplacementMutation(t, oldSegment, result, resultSegment, newSchemaVersion, hasBorrowedView, borrowedView)
 	}
 
 	currentManifest := oldSegment.GetManifestPath()
@@ -3588,6 +3875,14 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 			mlog.Int32("oldSchemaVersion", oldSegment.GetSchemaVersion()),
 			mlog.Int32("newSchemaVersion", newSchemaVersion))
 	}
+	if clusterutil.HasClusterOwnership(cloned) && t.GetSchema() != nil && m.isBoundClusteringFieldRemovedFromSchema(oldSegment, t.GetSchema(), hasBorrowedView, borrowedView) {
+		cloned.ClusterGroupId = 0
+		cloned.VectorClusterLogs = nil
+		cloned.ClusterSnapshotVersion = 0
+		if cloned.GetLevel() == datapb.SegmentLevel_L2 {
+			cloned.Level = datapb.SegmentLevel_L1
+		}
+	}
 
 	cloned.StorageVersion = resultSegment.GetStorageVersion()
 	// Statistics semantics depend on the adoption path: this branch updates an
@@ -3638,6 +3933,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 		mlog.Warn(m.Ctx, "fail to alter segment for schema bump compaction", mlog.Err(err))
 		return nil, err
 	}
+	m.DeltaLedger().UnregisterTaskEverywhere(t.GetPlanID())
 
 	// Update in-memory meta
 	m.Segments.SetSegment(segmentID, cloned)
@@ -3646,15 +3942,146 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	return []*SegmentInfo{cloned}, nil
 }
 
+func compactResultClusterStatsLogs(seg *datapb.CompactionSegment) []*datapb.FieldBinlog {
+	if seg.GetManifest() != "" {
+		return nil
+	}
+	return seg.GetVectorClusterLogs()
+}
+
+func minPositiveClusterSnapshotVersion(segs []*SegmentInfo) int64 {
+	var minVer int64
+	for _, s := range segs {
+		if s == nil {
+			continue
+		}
+		if v := s.GetClusterSnapshotVersion(); v > 0 && (minVer == 0 || v < minVer) {
+			minVer = v
+		}
+	}
+	return minVer
+}
+
+func minClusteredInputSnapshotVersion(segs []*SegmentInfo) int64 {
+	hasClustered := false
+	var minVer int64
+	for _, s := range segs {
+		if s == nil || !clusterutil.HasClusterOwnership(s) {
+			continue
+		}
+		v := s.GetClusterSnapshotVersion()
+		if !hasClustered || v < minVer {
+			minVer = v
+			hasClustered = true
+		}
+	}
+	return minVer
+}
+
+func (m *Meta) isBoundClusteringFieldRemovedFromSchema(
+	seg *SegmentInfo,
+	newSchema *schemapb.CollectionSchema,
+	hasBorrowedView bool,
+	borrowedView *viewpb.DataViewOfCollection,
+) bool {
+	if seg == nil || newSchema == nil {
+		return false
+	}
+	var boundFieldID int64
+	for _, fl := range seg.GetVectorClusterLogs() {
+		if fl != nil && fl.GetFieldID() > 0 {
+			boundFieldID = fl.GetFieldID()
+			break
+		}
+	}
+	if boundFieldID <= 0 && m != nil {
+		boundFieldID = m.ActiveClusterScopeFieldID(seg.GetCollectionID(), seg.GetPartitionID(), seg.GetInsertChannel())
+	}
+	if boundFieldID <= 0 && m != nil {
+		extractViewScopeField := func(view *viewpb.DataViewOfCollection) int64 {
+			if view == nil {
+				return 0
+			}
+			for _, shard := range view.GetShards() {
+				if shard.GetVchannel() != seg.GetInsertChannel() {
+					continue
+				}
+				for _, part := range shard.GetPartitions() {
+					if part.GetPartitionId() != seg.GetPartitionID() {
+						continue
+					}
+					if len(part.GetClusterStats()) == 1 {
+						return part.GetClusterStats()[0].GetScope().GetFieldId()
+					}
+				}
+			}
+			return 0
+		}
+		if hasBorrowedView {
+			boundFieldID = extractViewScopeField(borrowedView)
+		} else if m.DataViewManager != nil {
+			ctx := m.Ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if lease, err := m.DataViewManager.Latest(ctx, seg.GetCollectionID()); err == nil && lease != nil {
+				boundFieldID = extractViewScopeField(lease.DataView())
+				lease.Deref()
+			}
+		}
+	}
+	if boundFieldID <= 0 && m != nil {
+		if coll := m.GetCollection(seg.GetCollectionID()); coll != nil && coll.Schema != nil {
+			if f := m.ResolveScopeClusteringKeyField(seg.GetCollectionID(), seg.GetPartitionID(), seg.GetInsertChannel(), coll.Schema, seg); f != nil {
+				boundFieldID = f.GetFieldID()
+			}
+		}
+	}
+	if boundFieldID > 0 {
+		return typeutil.GetFieldByID(newSchema, boundFieldID) == nil
+	}
+	for _, f := range newSchema.GetFields() {
+		if f == nil {
+			continue
+		}
+		if f.GetIsClusteringKey() {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 	t *datapb.CompactionTask,
 	oldSegment *SegmentInfo,
+	result *datapb.CompactionPlanResult,
 	resultSegment *datapb.CompactionSegment,
 	schemaVersion int32,
+	hasBorrowedView bool,
+	borrowedView *viewpb.DataViewOfCollection,
 ) ([]*SegmentInfo, error) {
 	idRange := t.GetPreAllocatedSegmentIDs()
 	if idRange == nil || idRange.GetBegin() >= idRange.GetEnd() || resultSegment.GetSegmentID() != idRange.GetBegin() {
 		return nil, merr.WrapErrIllegalCompactionPlanMsg("schema bump replacement result segment ID %d does not match the pre-allocated segment ID range", resultSegment.GetSegmentID())
+	}
+	exemplar := clusterutil.SegmentClusterMetadata(oldSegment)
+	outputLevel := oldSegment.GetLevel()
+	if clusterutil.HasClusterOwnership(oldSegment) && t.GetSchema() != nil && m.isBoundClusteringFieldRemovedFromSchema(oldSegment, t.GetSchema(), hasBorrowedView, borrowedView) {
+		exemplar = &datapb.SegmentInfo{}
+		if outputLevel == datapb.SegmentLevel_L2 {
+			outputLevel = datapb.SegmentLevel_L1
+		}
+	}
+	expectedMinSnapVer := minClusteredInputSnapshotVersion([]*SegmentInfo{oldSegment})
+	if !clusterutil.HasClusterOwnership(exemplar) {
+		expectedMinSnapVer = 0
+	}
+	if err := clusterutil.ValidateMixOutputCluster(exemplar, resultSegment, resultSegment.GetNumOfRows(), resultSegment.GetManifest() != "", expectedMinSnapVer); err != nil {
+		return nil, err
+	}
+	outSnapVer := resultSegment.GetClusterSnapshotVersion()
+	if resultSegment.GetClusterGroupId() > 0 && oldSegment.GetClusterSnapshotVersion() > 0 {
+		outSnapVer = oldSegment.GetClusterSnapshotVersion()
 	}
 
 	dropped := oldSegment.Clone()
@@ -3673,7 +4100,7 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		DmlPosition:                 dmlPos,
 		IsImporting:                 oldSegment.GetIsImporting(),
 		State:                       commonpb.SegmentState_Flushed,
-		Level:                       oldSegment.GetLevel(),
+		Level:                       outputLevel,
 		LastLevel:                   oldSegment.GetLastLevel(),
 		PartitionStatsVersion:       oldSegment.GetPartitionStatsVersion(),
 		LastPartitionStatsVersion:   oldSegment.GetLastPartitionStatsVersion(),
@@ -3683,6 +4110,9 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		NumOfRows:                   resultSegment.GetNumOfRows(),
 		Binlogs:                     resultSegment.GetInsertLogs(),
 		Statslogs:                   resultSegment.GetField2StatslogPaths(),
+		ClusterGroupId:              resultSegment.GetClusterGroupId(),
+		VectorClusterLogs:           compactResultClusterStatsLogs(resultSegment),
+		ClusterSnapshotVersion:      outSnapVer,
 		TextStatsLogs:               resultSegment.GetTextStatsLogs(),
 		Bm25Statslogs:               resultSegment.GetBm25Logs(),
 		Deltalogs:                   resultSegment.GetDeltalogs(),
@@ -3702,8 +4132,9 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		newSegment.State = commonpb.SegmentState_Dropped
 		newSegment.DroppedAt = uint64(time.Now().UnixNano())
 	}
-	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() {
-		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{newSegment}); err != nil {
+	deltaCommit := m.extractCompactionClusterDelta(t, []*SegmentInfo{oldSegment}, result)
+	if Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() || deltaCommit != nil {
+		if err := m.stageCompactionOutputsLocked(m.Ctx, t, []*SegmentInfo{newSegment}, deltaCommit); err != nil {
 			return nil, err
 		}
 		return []*SegmentInfo{newSegment}, nil
@@ -3716,10 +4147,54 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 		mlog.Warn(m.Ctx, "fail to alter replacement segments for schema bump compaction", mlog.Err(err))
 		return nil, err
 	}
+	m.DeltaLedger().UnregisterTaskEverywhere(t.GetPlanID())
 
 	m.Segments.PublishSegments([]*SegmentInfo{dropped, newSegment})
 	mlog.Info(m.Ctx, "meta update: alter in memory meta after schema bump full rewrite replacement - complete")
 	return []*SegmentInfo{newSegment}, nil
+}
+
+func (m *Meta) extractCompactionClusterDelta(t *datapb.CompactionTask, compactFrom []*SegmentInfo, result *datapb.CompactionPlanResult) *model.ClusterDeltaCommit {
+	if t == nil || result == nil {
+		return nil
+	}
+	if result.GetClusterDeltaLogId() <= 0 && len(result.GetGroupRowDeltas()) == 0 && result.GetChangedRows() <= 0 {
+		return nil
+	}
+	partID := t.GetPartitionID()
+	ch := t.GetChannel()
+	baseVer := minPositiveClusterSnapshotVersion(compactFrom)
+	if len(compactFrom) > 0 && compactFrom[0] != nil {
+		if partID <= 0 {
+			partID = compactFrom[0].GetPartitionID()
+		}
+		if ch == "" {
+			ch = compactFrom[0].GetInsertChannel()
+		}
+	}
+	f := m.ResolveScopeClusteringKeyField(t.GetCollectionID(), partID, ch, t.GetSchema(), compactFrom...)
+	if f == nil {
+		return nil
+	}
+	if baseVer <= 0 && t.GetRouteSnapshot() != nil {
+		baseVer = t.GetRouteSnapshot().GetVersion()
+	}
+	if t.GetCollectionID() <= 0 || partID <= 0 || ch == "" {
+		return nil
+	}
+	scope := &clusteringpb.ClusterScope{
+		CollectionId: t.GetCollectionID(),
+		PartitionId:  partID,
+		Channel:      ch,
+		FieldId:      f.GetFieldID(),
+	}
+	commit := buildClusterDeltaCommit(scope, baseVer, result)
+	if commit != nil && t.GetRouteSnapshot() != nil {
+		if av, ok := metautil.ParseClusterSnapshotRefAnalyzeVersion(t.GetRouteSnapshot()); ok && av > 0 {
+			commit.AnalyzeVersion = av
+		}
+	}
+	return commit
 }
 
 func (m *Meta) GetSegmentsMetrics(collectionID int64) []*metricsinfo.Segment {

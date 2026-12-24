@@ -2234,6 +2234,15 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 	if err := s.meta.DropPartitionSegmentsInChannel(ctx, channel, partitionIDs); err != nil {
 		return err
 	}
+	if s.clusterMaintenance != nil {
+		s.clusterMaintenance.AbortPartitionTasks(ctx, collectionID, partitionIDs...)
+	}
+	s.meta.ClearClusterPartitionsState(collectionID, partitionIDs...)
+	if _, err := s.meta.DeltaLedger().DropPartitionsWithCatalog(ctx, s.meta.Catalog, collectionID, partitionIDs...); err != nil {
+		mlog.Warn(ctx, "failed to delete partition cluster delta ledgers",
+			mlog.FieldCollectionID(collectionID), mlog.Int64s("partitionIDs", partitionIDs), mlog.Err(err))
+		return err
+	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
 	// DataView snapshot asynchronously - the recompute reads the dropped state.
 	s.meta.RecomputeDataView(ctx, collectionID)
@@ -2256,6 +2265,22 @@ func (s *Server) DropSegmentsByTime(ctx context.Context, collectionID int64, flu
 			mlog.Warn(ctx, "TruncateChannelByTime failed", mlog.Err(err))
 			return err
 		}
+	}
+	if s.clusterMaintenance != nil {
+		s.clusterMaintenance.AbortCollectionTasks(ctx, collectionID)
+	}
+	if s.meta.DataViewManager != nil {
+		if err := s.meta.DataViewManager.ClearCollectionClusterStats(ctx, collectionID); err != nil {
+			mlog.Warn(ctx, "ClearCollectionClusterStats failed during DropSegmentsByTime",
+				mlog.Int64("collectionID", collectionID), mlog.Err(err))
+			return err
+		}
+	}
+	s.meta.ClearClusterCollectionState(collectionID)
+	if _, err := s.meta.DeltaLedger().DropCollectionWithCatalog(ctx, s.meta.Catalog, collectionID); err != nil {
+		mlog.Warn(ctx, "failed to delete collection cluster delta ledgers during DropSegmentsByTime",
+			mlog.Int64("collectionID", collectionID), mlog.Err(err))
+		return err
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
 	// DataView snapshot asynchronously - the recompute reads the dropped state.

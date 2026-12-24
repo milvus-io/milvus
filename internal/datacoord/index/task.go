@@ -260,6 +260,9 @@ func (it *indexBuildTask) SetJobInfo(result *workerpb.IndexTaskInfo) error {
 	if !published {
 		return it.finishUnpublishedTask(it.meta.Ctx, result)
 	}
+	if result.GetState() == commonpb.IndexState_Finished {
+		it.meta.NotifyClusterMaintenance(it.CollectionID)
+	}
 	it.SetState(indexpb.JobState(result.GetState()), result.GetFailReason())
 	return nil
 }
@@ -270,6 +273,7 @@ func (it *indexBuildTask) finishUnpublishedTask(ctx context.Context, result *wor
 	}
 	if result.GetState() == commonpb.IndexState_Finished {
 		it.meta.RecomputeDataView(ctx, it.CollectionID)
+		it.meta.NotifyClusterMaintenance(it.CollectionID)
 	} else if it.IndexID < 0 && result.GetState() == commonpb.IndexState_Failed {
 		// Wake both consumers only after the failure is durable. They
 		// recheck the current policy and build before taking action.
@@ -935,6 +939,8 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
 	fieldSize, readBasis := taskresource.IndexFieldSizes(segment, schema, field)
 	req := &workerpb.CreateJobRequest{
+		ClusterGroupId:            segment.GetClusterGroupId(),
+		VectorClusterLogs:         segment.GetVectorClusterLogs(),
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
 		BuildID:                   it.BuildID,

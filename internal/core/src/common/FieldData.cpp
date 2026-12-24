@@ -492,11 +492,17 @@ FieldDataImpl<Type, is_type_entire_row>::FillFieldData(
                     binary_array->length(),
                     binary_array->offset());
             }
-            auto array_info =
-                GetDataInfoFromArray<arrow::FixedSizeBinaryArray,
-                                     arrow::Type::type::FIXED_SIZE_BINARY>(
-                    array);
-            return FillFieldData(array_info.first, array_info.second);
+            if (array->type()->id() != arrow::Type::type::FIXED_SIZE_BINARY ||
+                static_cast<int64_t>(array->type()->byte_width()) !=
+                    static_cast<int64_t>(dim_ * sizeof(Type)) ||
+                array->null_count() != 0) {
+                ThrowInfo(ErrorCode::DataFormatBroken,
+                          "inconsistent non-nullable vector array layout");
+            }
+            auto fixed_array =
+                std::dynamic_pointer_cast<arrow::FixedSizeBinaryArray>(array);
+            return FillFieldData(fixed_array->GetValue(0),
+                                 fixed_array->length());
         }
         case DataType::VECTOR_SPARSE_U32_F32: {
             if (!(array->type()->id() == arrow::Type::type::BINARY)) {

@@ -33,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/externalrefresh"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
-	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvcatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -499,72 +498,6 @@ func TestSegmentChangeExternalRefreshMixedPatchKeepsLegacyApply(t *testing.T) {
 	for _, id := range []int64{1001, 2002} {
 		require.Equal(t, origin, m.GetSegment(t.Context(), id).GetTransformStartAfterTimetick())
 	}
-}
-
-func TestSegmentChangeClusteringPublication(t *testing.T) {
-	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
-	m, task, result := seedMixProducer(t)
-	statsMeta, err := partitionstats.NewPartitionStatsMeta(t.Context(), m.Catalog)
-	require.NoError(t, err)
-	m.PartitionStats = statsMeta
-	task.Type = datapb.CompactionType_ClusteringCompaction
-	task.State = datapb.CompactionTaskState_indexing
-	task.ResultSegments = []int64{1001}
-	task.TmpSegments = []int64{1001}
-	output := meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1", State: commonpb.SegmentState_Flushed,
-		IsInvisible: true, CreatedByCompaction: true, NumOfRows: 84, IsSorted: true, Level: datapb.SegmentLevel_L2, Binlogs: result.Segments[0].InsertLogs,
-	})
-	require.NoError(t, m.AddSegment(t.Context(), output))
-	ct := ctask.NewClusteringCompactionTask(task, meta.NewMockAllocator(t), m, newSegmentChangeTaskMeta(t, m), nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
-	require.NoError(t, ct.CompleteTaskForTest())
-	require.Equal(t, datapb.CompactionTaskState_indexing, ct.GetTaskProto().GetState())
-	require.Empty(t, statsMeta.ListAllPartitionStatsInfos())
-	require.ElementsMatch(t, []int64{2001, 2002}, segmentChangeViewIDs(t, m))
-	inspector := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
-	inspector.checkAllGroups(t.Context())
-	inspector.checkAllGroups(t.Context())
-	g := m.GetSegmentChangeGroup(t.Context(), 10, 5000)
-	require.Equal(t, model.SegmentChangeStateCommitted, g.State)
-	require.Equal(t, []int64{1001}, segmentChangeViewIDs(t, m))
-	require.Equal(t, int64(5000), m.GetSegment(t.Context(), 1001).GetPartitionStatsVersion())
-	infos, err := metastore.ListValues[*datapb.PartitionStatsInfo](t.Context(), m.Catalog, metastore.PartitionStatsInfoType, nil)
-	require.NoError(t, err)
-	require.Len(t, infos, 1)
-	require.Equal(t, []int64{1001}, infos[0].GetSegmentIDs())
-	version, err := metastore.GetCurrentPartitionStatsVersion(t.Context(), m.Catalog, 10, 100, "ch-1")
-	require.NoError(t, err)
-	require.Equal(t, int64(5000), version)
-	require.NoError(t, ct.CompleteTaskForTest())
-	require.Equal(t, datapb.CompactionTaskState_completed, ct.GetTaskProto().GetState())
-}
-
-func TestSegmentChangeClusteringEmptyStats(t *testing.T) {
-	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
-	m, task, _ := seedMixProducer(t)
-	statsMeta, err := partitionstats.NewPartitionStatsMeta(t.Context(), m.Catalog)
-	require.NoError(t, err)
-	m.PartitionStats = statsMeta
-	task.Type = datapb.CompactionType_ClusteringCompaction
-	task.State = datapb.CompactionTaskState_indexing
-	task.ResultSegments = []int64{1001}
-	task.TmpSegments = []int64{1001}
-	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1", State: commonpb.SegmentState_Dropped, IsInvisible: true, Level: datapb.SegmentLevel_L2})))
-	ct := ctask.NewClusteringCompactionTask(task, meta.NewMockAllocator(t), m, newSegmentChangeTaskMeta(t, m), nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
-	require.NoError(t, ct.CompleteTaskForTest())
-	inspector := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
-	inspector.checkAllGroups(t.Context())
-	inspector.checkAllGroups(t.Context())
-	infos, err := metastore.ListValues[*datapb.PartitionStatsInfo](t.Context(), m.Catalog, metastore.PartitionStatsInfoType, nil)
-	require.NoError(t, err)
-	require.Len(t, infos, 1)
-	require.Empty(t, infos[0].GetSegmentIDs(), "zero-row results are not partition stats members")
-	require.Empty(t, segmentChangeViewIDs(t, m))
-	require.NoError(t, ct.CompleteTaskForTest())
-	require.True(t, ct.Clean())
-	infos, err = metastore.ListValues[*datapb.PartitionStatsInfo](t.Context(), m.Catalog, metastore.PartitionStatsInfoType, nil)
-	require.NoError(t, err)
-	require.Len(t, infos, 1)
 }
 
 func TestSegmentChangeImportFence(t *testing.T) {

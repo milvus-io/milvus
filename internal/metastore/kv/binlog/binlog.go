@@ -66,6 +66,10 @@ func CompressCompactionBinlogs(binlogs []*datapb.CompactionSegment) error {
 		if err != nil {
 			return err
 		}
+		err = CompressFieldBinlogs(binlog.GetVectorClusterLogs())
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -122,6 +126,12 @@ func DecompressCompactionBinlogsWithRootPath(rootPath string, binlogs []*datapb.
 		if err != nil {
 			return err
 		}
+		if binlog.GetManifest() == "" {
+			err = DecompressBinLogWithRootPath(rootPath, storage.ClusterStatsBinlog, collectionID, partitionID, segmentID, binlog.GetVectorClusterLogs())
+			if err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -149,6 +159,12 @@ func DecompressBinLogs(s *datapb.SegmentInfo) error {
 	err = DecompressBinLog(storage.BM25Binlog, collectionID, partitionID, segmentID, s.GetBm25Statslogs())
 	if err != nil {
 		return err
+	}
+	if s.GetManifestPath() == "" {
+		err = DecompressBinLog(storage.ClusterStatsBinlog, collectionID, partitionID, segmentID, s.GetVectorClusterLogs())
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -212,6 +228,8 @@ func BuildLogPathWithRootPath(chunkManagerRootPath string, binlogType storage.Bi
 		return metautil.BuildStatsLogPath(chunkManagerRootPath, collectionID, partitionID, segmentID, fieldID, logID), nil
 	case storage.BM25Binlog:
 		return metautil.BuildBm25LogPath(chunkManagerRootPath, collectionID, partitionID, segmentID, fieldID, logID), nil
+	case storage.ClusterStatsBinlog:
+		return metautil.BuildVectorClusterLogPath(chunkManagerRootPath, collectionID, partitionID, segmentID, fieldID, logID), nil
 	}
 	// should not happen
 	return "", merr.WrapErrParameterInvalidMsg("invalid binlog type")

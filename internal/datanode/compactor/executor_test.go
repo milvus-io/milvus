@@ -158,9 +158,9 @@ func TestCompactionExecutor(t *testing.T) {
 				expectedSlotUsage: paramtable.Get().DataCoordCfg.L0DeleteCompactionSlotUsage.GetAsInt64(),
 			},
 			{
-				name:              "ClusteringCompaction",
-				compactionType:    datapb.CompactionType_ClusteringCompaction,
-				expectedSlotUsage: paramtable.Get().DataCoordCfg.ClusteringCompactionSlotUsage.GetAsInt64(),
+				name:              "ClusterShuffleCompaction",
+				compactionType:    datapb.CompactionType_ClusterShuffleCompaction,
+				expectedSlotUsage: paramtable.Get().DataCoordCfg.MixCompactionSlotUsage.GetAsInt64(),
 			},
 			{
 				name:              "BumpSchemaVersionCompaction",
@@ -647,7 +647,7 @@ func TestCompactionAttemptLatency(t *testing.T) {
 		{datapb.CompactionType_MixCompaction, datapb.CompactionTaskState_completed, nil, metrics.SuccessLabel},
 		{datapb.CompactionType_SortCompaction, datapb.CompactionTaskState_failed, nil, metrics.FailLabel},
 		{datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionTaskState_unknown, context.Canceled, metrics.CancelLabel},
-		{datapb.CompactionType_ClusteringCompaction, datapb.CompactionTaskState_unknown, context.DeadlineExceeded, "timeout"},
+		{datapb.CompactionType_ClusterShuffleCompaction, datapb.CompactionTaskState_unknown, context.DeadlineExceeded, "timeout"},
 		{datapb.CompactionType_BumpSchemaVersionCompaction, datapb.CompactionTaskState_unknown, errors.New("failed"), metrics.FailLabel},
 	} {
 		e := NewExecutor()

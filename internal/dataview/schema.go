@@ -55,6 +55,7 @@ func (m *dataViewManager) advanceSchemaLocked(ctx context.Context, state *collec
 		}
 	}
 	next := canonicalDataViewClone(base)
+	pruneDroppedClusterScopes(next, m.clusterScopeLive)
 	var stats map[int64]SegmentStats
 	if project != nil {
 		if err := rebuildSegments(next, segments); err != nil {

@@ -466,9 +466,8 @@ type commonConfig struct {
 	BloomFilterApplyBatchSize ParamItem `refreshable:"true"`
 	PanicWhenPluginFail       ParamItem `refreshable:"false"`
 
-	UsePartitionKeyAsClusteringKey ParamItem `refreshable:"true"`
-	UseVectorAsClusteringKey       ParamItem `refreshable:"true"`
-	EnableVectorClusteringKey      ParamItem `refreshable:"true"`
+	// Deprecated: superseded by dataCoord.clusterIndex.*; retained for legacy config compatibility.
+	EnableVectorClusteringKey ParamItem `refreshable:"true"`
 
 	// GC
 	GCEnabled         ParamItem `refreshable:"false"`
@@ -1432,8 +1431,8 @@ is still running cannot be loaded or compacted until every role is upgraded.`,
 	p.Stv2SystemColumnIncludeClusteringKey = ParamItem{
 		Key:          "common.storage.stv2.splitSystemColumn.includeClusteringKey",
 		Version:      "2.6.2",
-		DefaultValue: "true",
-		Doc:          "whether split system column policy include clustering key field",
+		DefaultValue: "false",
+		Doc:          "Include clustering keys in the system column group. When disabled, regular column grouping rules apply.",
 		Export:       false,
 	}
 	p.Stv2SystemColumnIncludeClusteringKey.Init(base.mgr)
@@ -1716,24 +1715,6 @@ The default matches the milvus-storage default.`,
 		Doc:          "panic or not when plugin fail to init",
 	}
 	p.PanicWhenPluginFail.Init(base.mgr)
-
-	p.UsePartitionKeyAsClusteringKey = ParamItem{
-		Key:          "common.usePartitionKeyAsClusteringKey",
-		Version:      "2.4.6",
-		Doc:          "if true, do clustering compaction and segment prune on partition key field",
-		DefaultValue: "false",
-		Export:       true,
-	}
-	p.UsePartitionKeyAsClusteringKey.Init(base.mgr)
-
-	p.UseVectorAsClusteringKey = ParamItem{
-		Key:          "common.useVectorAsClusteringKey",
-		Version:      "2.4.6",
-		Doc:          "if true, do clustering compaction and segment prune on vector field",
-		DefaultValue: "false",
-		Export:       true,
-	}
-	p.UseVectorAsClusteringKey.Init(base.mgr)
 
 	p.EnableVectorClusteringKey = ParamItem{
 		Key:          "common.enableVectorClusteringKey",
@@ -4983,6 +4964,7 @@ type queryNodeConfig struct {
 
 	MemoryIndexLoadPredictMemoryUsageFactor ParamItem `refreshable:"true"`
 	EnableSegmentPrune                      ParamItem `refreshable:"true"`
+	EnableClusterIndexPrune                 ParamItem `refreshable:"true"`
 	DefaultSegmentFilterRatio               ParamItem `refreshable:"true"`
 	UseStreamComputing                      ParamItem `refreshable:"false"`
 	QueryStreamBatchSize                    ParamItem `refreshable:"false"`
@@ -6682,6 +6664,14 @@ user-task-polling:
 		Export:       true,
 	}
 	p.EnableSegmentPrune.Init(base.mgr)
+	p.EnableClusterIndexPrune = ParamItem{
+		Key:          "queryNode.enableClusterIndexPrune",
+		Version:      "3.1.0",
+		DefaultValue: "true",
+		Doc:          "use published Cluster Index snapshots to prune segments in search/query",
+		Export:       true,
+	}
+	p.EnableClusterIndexPrune.Init(base.mgr)
 	p.DefaultSegmentFilterRatio = ParamItem{
 		Key:          "queryNode.defaultSegmentFilterRatio",
 		Version:      "2.4.0",
@@ -6925,7 +6915,7 @@ type dataCoordConfig struct {
 	MultiScalarIndexEnable              ParamItem `refreshable:"true"`
 	MultiScalarIndexMaxNumPerField      ParamItem `refreshable:"true"`
 
-	// Clustering Compaction
+	// Deprecated: legacy Clustering Compaction (superseded by ClusterIndex* under dataCoord.clusterIndex.*)
 	ClusteringCompactionEnable                 ParamItem `refreshable:"true"`
 	ClusteringCompactionAutoEnable             ParamItem `refreshable:"true"`
 	ClusteringCompactionTriggerInterval        ParamItem `refreshable:"true"`
@@ -6941,6 +6931,46 @@ type dataCoordConfig struct {
 	ClusteringCompactionMinClusterSizeRatio    ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxClusterSizeRatio    ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxClusterSize         ParamItem `refreshable:"true"`
+
+	// Cluster Index (dataCoord.clusterIndex.*)
+	ClusterIndexInitDataSizeMultiplierLimit   ParamItem `refreshable:"true"`
+	ClusterIndexAnalyzeMaxMemoryRatio         ParamItem `refreshable:"true"`
+	ClusterIndexPreferSegmentSizeRatio        ParamItem `refreshable:"true"`
+	ClusterIndexGroupSplitSizeMultiplier      ParamItem `refreshable:"true"`
+	ClusterIndexGroupDeleteRatio              ParamItem `refreshable:"true"`
+	ClusterIndexMaxActiveGroups               ParamItem `refreshable:"true"`
+	ClusterIndexShuffleL1Ratio                ParamItem `refreshable:"true"`
+	ClusterIndexShuffleL1MaxWait              ParamItem `refreshable:"true"`
+	ClusterIndexShuffleL1MaxBatchSegments     ParamItem `refreshable:"true"`
+	ClusterIndexShuffleCrossGroupThreshold    ParamItem `refreshable:"true"`
+	ClusterIndexShuffleCrossClusterThreshold  ParamItem `refreshable:"true"`
+	ClusterIndexShuffleL2BatchRatio           ParamItem `refreshable:"true"`
+	ClusterIndexShuffleL2MaxInflightRatio     ParamItem `refreshable:"true"`
+	ClusterIndexShuffleL2MaxBatchSegments     ParamItem `refreshable:"true"`
+	ClusterIndexRefreshPatrolInterval         ParamItem `refreshable:"true"`
+	ClusterIndexRefreshDeltaRatio             ParamItem `refreshable:"true"`
+	ClusterIndexRefreshMinDeltaRows           ParamItem `refreshable:"true"`
+	ClusterIndexMaxPendingDeltaFiles          ParamItem `refreshable:"true"`
+	ClusterIndexSnapshotGCRetainVersions      ParamItem `refreshable:"true"`
+	ClusterIndexSnapshotGCRetainDuration      ParamItem `refreshable:"true"`
+	ClusterIndexVectorType                    ParamItem `refreshable:"true"`
+	ClusterIndexVectorTrainSampleRatio        ParamItem `refreshable:"true"`
+	ClusterIndexVectorScalarSampleRows        ParamItem `refreshable:"true"`
+	ClusterIndexVectorScalarSampleRatio       ParamItem `refreshable:"true"`
+	ClusterIndexVectorScalarSampleMaxBytes    ParamItem `refreshable:"true"`
+	ClusterIndexVectorScalarFallbackPassRatio ParamItem `refreshable:"true"`
+	ClusterIndexVectorCentroidGrowthExponent  ParamItem `refreshable:"true"`
+	ClusterIndexVectorMinCentroids            ParamItem `refreshable:"true"`
+	ClusterIndexVectorMaxCentroids            ParamItem `refreshable:"true"`
+	ClusterIndexVectorCentroidSplitRatio      ParamItem `refreshable:"true"`
+	ClusterIndexVectorCentroidDeleteRatio     ParamItem `refreshable:"true"`
+	ClusterIndexVectorEnableRouting           ParamItem `refreshable:"true"`
+	ClusterIndexVectorHeadTopK                ParamItem `refreshable:"true"`
+	ClusterIndexVectorIndexType               ParamItem `refreshable:"true"`
+
+	ClusterIndexVectorIndexParams          ParamItem `refreshable:"true"`
+	ClusterIndexVectorAnalyzeParams        ParamItem `refreshable:"true"`
+	ClusterIndexVectorCompactionPlanParams ParamItem `refreshable:"true"`
 
 	// LevelZero Segment
 	LevelZeroCompactionTriggerMinSize        ParamItem `refreshable:"true"`
@@ -8055,6 +8085,342 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export:       true,
 	}
 	p.ClusteringCompactionMaxClusterSize.Init(base.mgr)
+
+	p.ClusterIndexInitDataSizeMultiplierLimit = ParamItem{
+		Key:          "dataCoord.clusterIndex.initDataSizeMultiplierLimit",
+		Version:      "3.1.0",
+		DefaultValue: "10",
+		Doc:          "Minimum sorted L1 data size (multiplier of max segment size) required at ClusterStatsInit admission.",
+		Export:       true,
+	}
+	p.ClusterIndexInitDataSizeMultiplierLimit.Init(base.mgr)
+
+	p.ClusterIndexPreferSegmentSizeRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.preferSegmentSizeRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.9",
+		Doc:          "Preferred target segment size ratio relative to max segment size for initial cluster grouping.",
+		Export:       true,
+	}
+	p.ClusterIndexPreferSegmentSizeRatio.Init(base.mgr)
+
+	p.ClusterIndexGroupSplitSizeMultiplier = ParamItem{
+		Key:          "dataCoord.clusterIndex.groupSplitSizeMultiplier",
+		Version:      "3.1.0",
+		DefaultValue: "2.0",
+		Doc:          "Multiplier on maxSegmentRows defining R_max_group for online Group Split.",
+		Export:       true,
+	}
+	p.ClusterIndexGroupSplitSizeMultiplier.Init(base.mgr)
+
+	p.ClusterIndexGroupDeleteRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.groupDeleteRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.10",
+		Doc:          "Fraction of R_max_seg below which lineage-free groups shrink or merge.",
+		Export:       true,
+	}
+	p.ClusterIndexGroupDeleteRatio.Init(base.mgr)
+
+	p.ClusterIndexMaxActiveGroups = ParamItem{
+		Key:          "dataCoord.clusterIndex.maxActiveGroups",
+		Version:      "3.1.0",
+		DefaultValue: "384",
+		Formatter: func(v string) string {
+			val, err := strconv.Atoi(v)
+			if err != nil || val < 1 {
+				return "1"
+			}
+			if val > 384 {
+				return "384"
+			}
+			return strconv.Itoa(val)
+		},
+		Doc:    "Maximum active writable groups per ClusterScope (plus 16 reserved turnover slots, 400 total).",
+		Export: true,
+	}
+	p.ClusterIndexMaxActiveGroups.Init(base.mgr)
+
+	p.ClusterIndexShuffleL1Ratio = ParamItem{
+		Key:          "dataCoord.clusterIndex.shuffleL1Ratio",
+		Version:      "3.1.0",
+		DefaultValue: "0.10",
+		Doc:          "Minimum pending sorted L1 row ratio pendingL1 / (pendingL1 + currentL2) to trigger L1 Shuffle.",
+		Export:       true,
+	}
+	p.ClusterIndexShuffleL1Ratio.Init(base.mgr)
+
+	p.ClusterIndexShuffleL1MaxWait = ParamItem{
+		Key:          "dataCoord.clusterIndex.shuffleL1MaxWait",
+		Version:      "3.1.0",
+		DefaultValue: "86400",
+		Doc:          "Maximum wait duration in seconds (default 24h) before pending sorted L1 segments automatically trigger L1 Shuffle.",
+		Export:       true,
+	}
+	p.ClusterIndexShuffleL1MaxWait.Init(base.mgr)
+
+	p.ClusterIndexShuffleL1MaxBatchSegments = ParamItem{
+		Key:          "dataCoord.clusterIndex.shuffleL1MaxBatchSegments",
+		Version:      "3.1.0",
+		DefaultValue: "128",
+		Formatter: func(v string) string {
+			val, err := strconv.Atoi(v)
+			if err != nil || val < 1 {
+				return "1"
+			}
+			return strconv.Itoa(val)
+		},
+		Doc:    "Maximum input L1 segments packed into a single L1 Shuffle batch.",
+		Export: true,
+	}
+	p.ClusterIndexShuffleL1MaxBatchSegments.Init(base.mgr)
+
+	p.ClusterIndexShuffleCrossGroupThreshold = ParamItem{
+		Key:          "dataCoord.clusterIndex.shuffleCrossGroupThreshold",
+		Version:      "3.1.0",
+		DefaultValue: "0.05",
+		Doc:          "Cross-group migration ratio threshold (cross_group_ratio) to trigger L2 Shuffle.",
+		Export:       true,
+	}
+	p.ClusterIndexShuffleCrossGroupThreshold.Init(base.mgr)
+
+	p.ClusterIndexShuffleCrossClusterThreshold = ParamItem{
+		Key:          "dataCoord.clusterIndex.shuffleCrossClusterThreshold",
+		Version:      "3.1.0",
+		DefaultValue: "0.15",
+		Doc:          "Cross-cluster switch ratio threshold (cross_cluster_ratio) to trigger Vector L2 Shuffle.",
+		Export:       true,
+	}
+	p.ClusterIndexShuffleCrossClusterThreshold.Init(base.mgr)
+
+	p.ClusterIndexShuffleL2BatchRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.shuffleL2BatchRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.05",
+		Formatter: func(v string) string {
+			val, err := strconv.ParseFloat(v, 64)
+			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+				return "0.05"
+			}
+			if val > 1.0 {
+				return "1.0"
+			}
+			return v
+		},
+		Doc:    "Per-batch source-row slicing cap as a fraction of scope L2 rows for multi-group L2 Shuffle (not an accumulation threshold).",
+		Export: true,
+	}
+	p.ClusterIndexShuffleL2BatchRatio.Init(base.mgr)
+
+	p.ClusterIndexShuffleL2MaxInflightRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.shuffleL2MaxInflightRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.10",
+		Formatter: func(v string) string {
+			val, err := strconv.ParseFloat(v, 64)
+			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+				return "0.10"
+			}
+			if val > 1.0 {
+				return "1.0"
+			}
+			return v
+		},
+		Doc:    "Per-scope in-flight plus awaiting-handoff L2 Shuffle source-row cap as a fraction of scope L2 rows.",
+		Export: true,
+	}
+	p.ClusterIndexShuffleL2MaxInflightRatio.Init(base.mgr)
+
+	p.ClusterIndexShuffleL2MaxBatchSegments = ParamItem{
+		Key:          "dataCoord.clusterIndex.shuffleL2MaxBatchSegments",
+		Version:      "3.1.0",
+		DefaultValue: "128",
+		Formatter: func(v string) string {
+			val, err := strconv.Atoi(v)
+			if err != nil || val < 1 {
+				return "1"
+			}
+			return strconv.Itoa(val)
+		},
+		Doc:    "Maximum input L2 segments packed into a single multi-group L2 Shuffle batch.",
+		Export: true,
+	}
+	p.ClusterIndexShuffleL2MaxBatchSegments.Init(base.mgr)
+
+	p.ClusterIndexRefreshPatrolInterval = ParamItem{
+		Key:          "dataCoord.clusterIndex.refreshPatrolInterval",
+		Version:      "3.1.0",
+		DefaultValue: "60",
+		Doc:          "Interval in seconds for ClusterStatsRefresh patrol checks.",
+		Export:       true,
+	}
+	p.ClusterIndexRefreshPatrolInterval.Init(base.mgr)
+
+	p.ClusterIndexRefreshDeltaRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.refreshDeltaRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.15",
+		Doc:          "Changed rows / max(1, current_L2_rows) ratio threshold for ClusterStatsRefresh.",
+		Export:       true,
+	}
+	p.ClusterIndexRefreshDeltaRatio.Init(base.mgr)
+
+	p.ClusterIndexRefreshMinDeltaRows = ParamItem{
+		Key:          "dataCoord.clusterIndex.refreshMinDeltaRows",
+		Version:      "3.1.0",
+		DefaultValue: "10000",
+		Doc:          "Minimum open_batch changed rows required alongside refreshDeltaRatio.",
+		Export:       true,
+	}
+	p.ClusterIndexRefreshMinDeltaRows.Init(base.mgr)
+
+	p.ClusterIndexMaxPendingDeltaFiles = ParamItem{
+		Key:          "dataCoord.clusterIndex.maxPendingDeltaFiles",
+		Version:      "3.1.0",
+		DefaultValue: "512",
+		Doc:          "Maximum pending CompactionDelta files in open_batch before triggering ClusterStatsRefresh.",
+		Export:       true,
+	}
+	p.ClusterIndexMaxPendingDeltaFiles.Init(base.mgr)
+
+	p.ClusterIndexSnapshotGCRetainVersions = ParamItem{
+		Key:          "dataCoord.clusterIndex.snapshotGCRetainVersions",
+		Version:      "3.1.0",
+		DefaultValue: "2",
+		Doc:          "Number of recent historical ClusterStatsSnapshot versions retained per scope.",
+		Export:       true,
+	}
+	p.ClusterIndexSnapshotGCRetainVersions.Init(base.mgr)
+
+	p.ClusterIndexSnapshotGCRetainDuration = ParamItem{
+		Key:          "dataCoord.clusterIndex.snapshotGCRetainDuration",
+		Version:      "3.1.0",
+		DefaultValue: "600",
+		Doc:          "Retention duration in seconds for unreferenced ClusterStatsSnapshot directories.",
+		Export:       true,
+	}
+	p.ClusterIndexSnapshotGCRetainDuration.Init(base.mgr)
+
+	p.ClusterIndexAnalyzeMaxMemoryRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.analyzeMaxMemoryRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.50",
+		Doc:          "Maximum fraction of worker Pod memory (hardware.GetMemoryCount) allowed for sampled training input in Cluster Index Analyze, in (0, 1].",
+		Export:       true,
+	}
+	p.ClusterIndexAnalyzeMaxMemoryRatio.Init(base.mgr)
+
+	p.initClusterIndexVectorParams(base)
+
+	p.ClusterIndexVectorTrainSampleRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.trainSampleRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.10",
+		Doc:          "Fraction of input rows sampled for initial K-Means training, in (0, 1].",
+		Export:       true,
+	}
+	p.ClusterIndexVectorTrainSampleRatio.Init(base.mgr)
+
+	p.ClusterIndexVectorScalarSampleRows = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.scalarSampleRows",
+		Version:      "3.1.0",
+		DefaultValue: "512",
+		Doc:          "Maximum scalar candidates per vector Init or Refresh snapshot (0 disables sampling, capped at 8192).",
+		Export:       true,
+	}
+	p.ClusterIndexVectorScalarSampleRows.Init(base.mgr)
+
+	p.ClusterIndexVectorScalarSampleRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.scalarSampleRatio",
+		Version:      "3.1.0",
+		DefaultValue: "1.0",
+		Doc:          "Fraction of physical rows sampled before applying scalarSampleRows, in [0, 1].",
+		Export:       true,
+	}
+	p.ClusterIndexVectorScalarSampleRatio.Init(base.mgr)
+
+	p.ClusterIndexVectorScalarSampleMaxBytes = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.scalarSampleMaxBytes",
+		Version:      "3.1.0",
+		DefaultValue: "4194304",
+		Formatter: func(v string) string {
+			val, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil || val < 0 {
+				return "4194304"
+			}
+			if val > 64<<20 {
+				return strconv.FormatInt(64<<20, 10)
+			}
+			return strconv.FormatInt(val, 10)
+		},
+		Doc:    "Maximum uncompressed or compressed scalar sample size in bytes per vector Init or Refresh snapshot (default 4 MiB, 0 disables sampling, capped at 64 MiB).",
+		Export: true,
+	}
+	p.ClusterIndexVectorScalarSampleMaxBytes.Init(base.mgr)
+
+	p.ClusterIndexVectorScalarFallbackPassRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.scalarFallbackPassRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.01",
+		Formatter: func(v string) string {
+			val, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+				return "0.01"
+			}
+			if val > 1.0 {
+				return "1.0"
+			}
+			return v
+		},
+		Doc:    "Minimum estimated scalar filter pass ratio below which vector routing skips headTopK probing and segment pruning (default 0.01, 0 disables fallback).",
+		Export: true,
+	}
+	p.ClusterIndexVectorScalarFallbackPassRatio.Init(base.mgr)
+
+	p.ClusterIndexVectorCentroidGrowthExponent = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.centroidGrowthExponent",
+		Version:      "3.1.0",
+		DefaultValue: "0.301",
+		Doc:          "Power-law exponent k in target centroid curve K*(N) = clamp(100K * (N / 100M)^k, minCentroids, maxCentroids).",
+		Export:       true,
+	}
+	p.ClusterIndexVectorCentroidGrowthExponent.Init(base.mgr)
+
+	p.ClusterIndexVectorMinCentroids = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.minCentroids",
+		Version:      "3.1.0",
+		DefaultValue: "1000",
+		Doc:          "Minimum target centroids K_min for Vector Cluster Index.",
+		Export:       true,
+	}
+	p.ClusterIndexVectorMinCentroids.Init(base.mgr)
+
+	p.ClusterIndexVectorMaxCentroids = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.maxCentroids",
+		Version:      "3.1.0",
+		DefaultValue: "1000000",
+		Doc:          "Maximum target centroids K_max for Vector Cluster Index.",
+		Export:       true,
+	}
+	p.ClusterIndexVectorMaxCentroids.Init(base.mgr)
+
+	p.ClusterIndexVectorCentroidSplitRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.centroidSplitRatio",
+		Version:      "3.1.0",
+		DefaultValue: "5.0",
+		Doc:          "Overload multiplier L_split = 5.0 * L_target above which writable centroids split.",
+		Export:       true,
+	}
+	p.ClusterIndexVectorCentroidSplitRatio.Init(base.mgr)
+
+	p.ClusterIndexVectorCentroidDeleteRatio = ParamItem{
+		Key:          "dataCoord.clusterIndex.vector.centroidDeleteRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.05",
+		Doc:          "Residual shrink multiplier L_del = 0.05 * L_target below which unprotected centroids are disabled.",
+		Export:       true,
+	}
+	p.ClusterIndexVectorCentroidDeleteRatio.Init(base.mgr)
 
 	p.EnableGarbageCollection = ParamItem{
 		Key:          "dataCoord.enableGarbageCollection",
@@ -10300,9 +10666,30 @@ type streamingConfig struct {
 	// Replication pending message queue configuration
 	ReplicationPendingMessagesQueueLength  ParamItem `refreshable:"true"`
 	ReplicationPendingMessagesQueueMaxSize ParamItem `refreshable:"true"`
+
+	// Cluster Index StreamingNode unpinned HeadIndex cache budget
+	ClusterHeadCacheCapacity ParamItem `refreshable:"true"`
+	ClusterHeadMaxMemoryMB   ParamItem `refreshable:"true"`
 }
 
 func (p *streamingConfig) init(base *BaseTable) {
+	p.ClusterHeadCacheCapacity = ParamItem{
+		Key:          "streaming.clusterHeadCacheCapacity",
+		Version:      "3.1.0",
+		DefaultValue: "256",
+		Doc:          "Maximum number of unpinned HeadSnapshotBinding entries retained in StreamingNode LRU cache.",
+		Export:       true,
+	}
+	p.ClusterHeadCacheCapacity.Init(base.mgr)
+
+	p.ClusterHeadMaxMemoryMB = ParamItem{
+		Key:          "streaming.clusterHeadMaxMemoryMB",
+		Version:      "3.1.0",
+		DefaultValue: "512",
+		Doc:          "Soft memory budget in MiB for unpinned HeadSnapshotBinding entries in StreamingNode LRU cache.",
+		Export:       true,
+	}
+	p.ClusterHeadMaxMemoryMB.Init(base.mgr)
 	p.SchemaCacheTTL = ParamItem{Key: "streaming.schemaCacheTTL", Version: "3.0.5", DefaultValue: "900", Doc: "Idle lifetime in seconds of cached schema bodies. Non-positive values disable schema body retention.", Export: true}
 	p.SchemaCacheTTL.Init(base.mgr)
 

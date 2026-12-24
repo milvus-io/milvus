@@ -14,8 +14,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build test
+package datacoord
 
-package task
+import (
+	"context"
 
-func (t *ClusteringCompactionTask) CompleteTaskForTest() error { return t.completeTask() }
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+)
+
+// ListAllClusterRecoveryDataViews returns all persisted DataViews across all collections
+// in strict unmarshal mode so cluster snapshot GC never misses referenced snapshots.
+func (kc *Catalog) ListAllClusterRecoveryDataViews(ctx context.Context) ([]*viewpb.DataViewOfCollection, error) {
+	return kc.listDataViewsWithPrefix(ctx, DataViewPrefix+"/", true)
+}

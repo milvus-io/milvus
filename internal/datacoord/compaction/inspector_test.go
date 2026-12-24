@@ -709,14 +709,14 @@ func (s *CompactionPlanHandlerSuite) TestSchedule_BumpSchemaVersionBlocksCluster
 		PartitionID: 10,
 		NodeID:      102,
 	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())))
-	s.NoError(s.handler.submitTask(ctask.NewClusteringCompactionTask(&datapb.CompactionTask{
+	s.NoError(s.handler.submitTask(ctask.NewClusterShuffleTask(&datapb.CompactionTask{
 		PlanID:      2,
-		Type:        datapb.CompactionType_ClusteringCompaction,
+		Type:        datapb.CompactionType_ClusterShuffleCompaction,
 		State:       datapb.CompactionTaskState_pipelining,
 		Channel:     "ch-1",
 		PartitionID: 10,
 		NodeID:      102,
-	}, nil, s.mockMeta, s.compactionTaskMeta, nil, nil, nil, nil, s.mockHandler, nil, index.NewTestVersionManager())))
+	}, nil, s.mockMeta, s.compactionTaskMeta, s.mockHandler, index.NewTestVersionManager())))
 
 	gotTasks := s.handler.schedule()
 	s.Equal([]UniqueID{1}, lo.Map(gotTasks, func(t ctask.CompactionTask, _ int) int64 {
@@ -730,6 +730,7 @@ func (s *CompactionPlanHandlerSuite) TestRemoveTasksByChannel() {
 	ch := "ch1"
 
 	s.handler.scheduler.(*task.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Return()
+	s.handler.scheduler.(*task.MockGlobalScheduler).EXPECT().AbortAndRemoveTask(int64(19531)).Return().Once()
 
 	t1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID:  19530,
@@ -1212,24 +1213,21 @@ func (s *CompactionPlanHandlerSuite) TestCleanCompaction() {
 	}
 }
 
-func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompaction() {
+func (s *CompactionPlanHandlerSuite) TestCleanClusterShuffleCompaction() {
 	s.SetupTest()
 
-	task := ctask.NewClusteringCompactionTask(
+	task := ctask.NewClusterShuffleTask(
 		&datapb.CompactionTask{
 			PlanID:        1,
 			TriggerID:     1,
 			CollectionID:  1001,
-			Type:          datapb.CompactionType_ClusteringCompaction,
+			Type:          datapb.CompactionType_ClusterShuffleCompaction,
 			State:         datapb.CompactionTaskState_failed,
 			NodeID:        1,
 			InputSegments: []UniqueID{1, 2},
 		},
-		nil, s.mockMeta, s.compactionTaskMeta, nil, nil, nil, s.mockCleaner, s.mockHandler, nil, index.NewTestVersionManager())
-	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).Return(nil)
-	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Once()
-	s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	s.mockCleaner.EXPECT().CleanPartitionStatsInfo(mock.Anything, mock.Anything).Return(nil)
+		nil, s.mockMeta, s.compactionTaskMeta, s.mockHandler, index.NewTestVersionManager())
+	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Once()
 	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 
 	s.handler.executingTasks[1] = task
@@ -1241,7 +1239,7 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompaction() {
 	s.Equal(0, len(s.handler.cleaningTasks))
 }
 
-func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompactionCommitFail() {
+func (s *CompactionPlanHandlerSuite) TestCleanClusterShuffleCompactionCommitFail() {
 	s.SetupTest()
 
 	cluster := session.NewMockCluster(s.T())
@@ -1254,12 +1252,12 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompactionCommitFail() {
 		}
 	})
 
-	task := ctask.NewClusteringCompactionTask(&datapb.CompactionTask{
+	task := ctask.NewClusterShuffleTask(&datapb.CompactionTask{
 		PlanID:        1,
 		TriggerID:     1,
 		CollectionID:  1001,
 		Channel:       "ch-1",
-		Type:          datapb.CompactionType_ClusteringCompaction,
+		Type:          datapb.CompactionType_ClusterShuffleCompaction,
 		State:         datapb.CompactionTaskState_executing,
 		NodeID:        1,
 		InputSegments: []UniqueID{1, 2},
@@ -1272,9 +1270,8 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompactionCommitFail() {
 			IsClusteringKey: true,
 		},
 	},
-		nil, s.mockMeta, s.compactionTaskMeta, nil, nil, nil, s.mockCleaner, s.mockHandler, nil, index.NewTestVersionManager())
+		nil, s.mockMeta, s.compactionTaskMeta, s.mockHandler, index.NewTestVersionManager())
 
-	s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).Return(nil)
 	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 	cluster.EXPECT().QueryCompaction(UniqueID(1), &datapb.CompactionStateRequest{PlanID: 1}).Return(
 		&datapb.CompactionPlanResult{
@@ -1287,8 +1284,7 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompactionCommitFail() {
 				},
 			},
 		}, nil).Once()
-	s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil)
-	s.mockMeta.EXPECT().CompleteCompactionMutation(mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
+	s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(errors.New("mock error"))
 
 	s.handler.submitTask(task)
 	s.handler.schedule()
@@ -1299,9 +1295,7 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompactionCommitFail() {
 	s.Equal(0, len(s.handler.executingTasks))
 	s.Equal(1, len(s.handler.cleaningTasks))
 
-	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Once()
-	s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	s.mockCleaner.EXPECT().CleanPartitionStatsInfo(mock.Anything, mock.Anything).Return(nil)
+	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Once()
 	s.handler.cleanFailedTasks()
 	s.Equal(0, len(s.handler.cleaningTasks))
 }
@@ -1309,42 +1303,32 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompactionCommitFail() {
 // test inspector should keep clean the failed task until it become cleaned
 func (s *CompactionPlanHandlerSuite) TestKeepClean() {
 	s.SetupTest()
+	s.mockCatalog = mocks.NewGenericCatalog(s.T())
+	s.compactionTaskMeta = ctask.NewCompactionTaskMetaOverCatalog(s.mockCatalog)
 
-	tests := []struct {
-		task ctask.CompactionTask
-	}{
-		{
-			ctask.NewClusteringCompactionTask(&datapb.CompactionTask{
-				PlanID:        1,
-				TriggerID:     1,
-				Type:          datapb.CompactionType_ClusteringCompaction,
-				State:         datapb.CompactionTaskState_failed,
-				NodeID:        1,
-				InputSegments: []UniqueID{1, 2},
-			},
-				nil, s.mockMeta, s.compactionTaskMeta, nil, nil, nil, s.mockCleaner, s.mockHandler, nil, index.NewTestVersionManager()),
-		},
-	}
-	for _, test := range tests {
-		task := test.task
-		s.mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).Return(nil)
-		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return()
-		s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-		s.mockCleaner.EXPECT().CleanPartitionStatsInfo(mock.Anything, mock.Anything).Return(errors.New("mock error")).Once()
-		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
+	task := ctask.NewClusterShuffleTask(&datapb.CompactionTask{
+		PlanID:        1,
+		TriggerID:     1,
+		Type:          datapb.CompactionType_ClusterShuffleCompaction,
+		State:         datapb.CompactionTaskState_failed,
+		NodeID:        1,
+		InputSegments: []UniqueID{1, 2},
+	}, nil, s.mockMeta, s.compactionTaskMeta, s.mockHandler, index.NewTestVersionManager())
 
-		s.handler.executingTasks[1] = task
+	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(errors.New("mock error")).Once()
+	s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
+	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Once()
 
-		s.Equal(1, len(s.handler.executingTasks))
-		s.handler.checkCompaction()
-		s.Equal(0, len(s.handler.executingTasks))
-		s.Equal(1, len(s.handler.cleaningTasks))
-		s.handler.cleanFailedTasks()
-		s.Equal(1, len(s.handler.cleaningTasks))
-		s.mockCleaner.EXPECT().CleanPartitionStatsInfo(mock.Anything, mock.Anything).Return(nil).Once()
-		s.handler.cleanFailedTasks()
-		s.Equal(0, len(s.handler.cleaningTasks))
-	}
+	s.handler.executingTasks[1] = task
+
+	s.Equal(1, len(s.handler.executingTasks))
+	s.handler.checkCompaction()
+	s.Equal(0, len(s.handler.executingTasks))
+	s.Equal(1, len(s.handler.cleaningTasks))
+	s.handler.cleanFailedTasks()
+	s.Equal(1, len(s.handler.cleaningTasks))
+	s.handler.cleanFailedTasks()
+	s.Equal(0, len(s.handler.cleaningTasks))
 }
 
 func getInsertLogPath(rootPath string, segmentID typeutil.UniqueID) string {
@@ -1369,9 +1353,9 @@ func TestCheckDelay(t *testing.T) {
 		StartTime: time.Now().Add(-100 * time.Minute).Unix(),
 	}, nil, nil, nil)
 	handler.checkDelay(t2)
-	t3 := ctask.NewClusteringCompactionTask(&datapb.CompactionTask{
+	t3 := ctask.NewClusterShuffleTask(&datapb.CompactionTask{
 		StartTime: time.Now().Add(-100 * time.Minute).Unix(),
-	}, nil, nil, nil, nil, nil, nil, nil, nil, nil, index.NewTestVersionManager())
+	}, nil, nil, nil, nil, index.NewTestVersionManager())
 	handler.checkDelay(t3)
 	t4 := ctask.NewBumpSchemaVersionTask(&datapb.CompactionTask{
 		StartTime: time.Now().Add(-100 * time.Minute).Unix(),
@@ -1396,11 +1380,11 @@ func TestGetCompactionTasksNum(t *testing.T) {
 		}, nil, nil, nil),
 	)
 	queueTasks.Enqueue(
-		ctask.NewClusteringCompactionTask(&datapb.CompactionTask{
+		ctask.NewClusterShuffleTask(&datapb.CompactionTask{
 			StartTime:    time.Now().Add(-100 * time.Minute).Unix(),
 			CollectionID: 10,
-			Type:         datapb.CompactionType_ClusteringCompaction,
-		}, nil, nil, nil, nil, nil, nil, nil, nil, nil, index.NewTestVersionManager()),
+			Type:         datapb.CompactionType_ClusterShuffleCompaction,
+		}, nil, nil, nil, nil, index.NewTestVersionManager()),
 	)
 	executingTasks := make(map[int64]ctask.CompactionTask, 0)
 	executingTasks[1] = ctask.NewMixCompactionTask(&datapb.CompactionTask{

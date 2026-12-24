@@ -71,6 +71,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -194,6 +195,7 @@ type Server struct {
 	indexInspector                   *index.IndexInspector
 	manifestIndexBackfillInspector   *index.ManifestIndexBackfillInspector
 	analyzeInspector                 *analyze.AnalyzeInspector
+	clusterMaintenance               compaction.ClusterMaintenance
 	talonPrewarmInspector            *TalonPrewarmInspector
 	segmentChangeInspector           *segmentChangeInspector
 	externalCollectionRefreshManager externalrefresh.ExternalCollectionRefreshManager
@@ -656,6 +658,12 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 		ImportJobAlive: func(ctx context.Context, jobID int64) bool {
 			return s.importMeta.GetJob(ctx, jobID) != nil
 		},
+		ActiveRefreshRefs: func() ([]*clusteringpb.ClusterSnapshotRef, []*clusteringpb.ClusterSnapshotRef) {
+			if s.clusterMaintenance != nil {
+				return s.clusterMaintenance.ActiveRefreshSnapshots()
+			}
+			return nil, nil
+		},
 	})
 }
 
@@ -972,6 +980,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	if err := retry.Do(s.ctx, func() error {
 		options := []dataview.Option{
 			dataview.WithRecoveryConcurrency(paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()),
+			dataview.WithClusterScopeValidator(recoveredMeta.ClusterScopeLive),
 			dataview.WithFrontierProjector(func(ctx context.Context, collectionID int64) (map[string]uint64, error) {
 				return transformFrontierBounds(ctx, recoveredMeta, recoveredImports, collectionID)
 			}),
@@ -1065,6 +1074,22 @@ func (s *Server) watchCollectionMetrics() {
 	s.metaStore.OnCollectionRemoved(func(collectionID int64) {
 		update(func() { created.Remove(collectionID) })
 		metrics.CleanupDataCoordWithCollectionID(collectionID)
+		if s.clusterMaintenance != nil {
+			s.clusterMaintenance.AbortCollectionTasks(s.ctx, collectionID)
+			s.clusterMaintenance.ClearCollectionState(collectionID)
+		}
+		if s.meta != nil {
+			s.meta.ClearClusterCollectionState(collectionID)
+			dropErr := retry.Do(s.ctx, func() error {
+				_, err := s.meta.DeltaLedger().DropCollectionWithCatalog(s.ctx, s.meta.Catalog, collectionID)
+				return err
+			}, retry.Attempts(3), retry.Sleep(100*time.Millisecond), retry.MaxSleepTime(500*time.Millisecond),
+				retry.RetryErr(func(error) bool { return true }))
+			if dropErr != nil {
+				mlog.Warn(s.ctx, "failed to delete collection cluster delta ledgers on collection removal; startup recovery will prune residual keys",
+					mlog.Int64("collectionID", collectionID), mlog.Err(dropErr))
+			}
+		}
 	})
 	for _, coll := range s.metaStore.GetCollections() {
 		if coll.IsCreated() {
@@ -1086,12 +1111,18 @@ func (s *Server) watchCollectionAlters() {
 			meta.NotifyCollectionIndexBuild(s.notifyIndexChan, updated.ID)
 		}
 		meta.NotifyCollectionStatsBuild(s.notifyStatsChan, updated.ID)
+		if s.meta != nil {
+			s.meta.NotifyClusterMaintenance(updated.ID)
+		}
 	})
 }
 
 func (s *Server) initAnalyzeInspector() {
 	if s.analyzeInspector == nil {
 		s.analyzeInspector = analyze.NewAnalyzeInspector(s.ctx, s.meta, s.analyzeMeta, s.globalScheduler)
+		if s.clusterMaintenance != nil {
+			s.analyzeInspector.SetOnStatsTaskComplete(s.clusterMaintenance.SignalWakeAll)
+		}
 	}
 }
 
@@ -1143,8 +1174,18 @@ func (s *Server) initCompaction() error {
 		return err
 	}
 	s.compactionInspector = cph
-	s.compactionTriggerManager = compaction.NewCompactionTriggerManager(s.allocator, s.handler, s.compactionInspector, s.meta, s.indexMeta, s.compactionTaskMeta, s.partitionStatsMeta, s.compactionTargetMeta, s.indexEngineVersionManager)
-	s.compactionTriggerManager.InitForceMergeMemoryQuerier(s.nodeManager, s.mixCoord, s.session)
+	triggerMgr := compaction.NewCompactionTriggerManager(s.allocator, s.handler, s.compactionInspector, s.meta, s.indexMeta, s.compactionTaskMeta, s.partitionStatsMeta, s.compactionTargetMeta, s.indexEngineVersionManager)
+	triggerMgr.InitForceMergeMemoryQuerier(s.nodeManager, s.mixCoord, s.session)
+	// Do not pass s.analyzeInspector here: initCompaction runs before initAnalyzeInspector
+	// during Server.Init, so s.analyzeInspector is a typed-nil *analyze.AnalyzeInspector
+	// until initAnalyzeInspector registers the callback after constructing it.
+	var analyzeCallbackRegistrar interface{ SetOnStatsTaskComplete(func()) }
+	if s.analyzeInspector != nil {
+		analyzeCallbackRegistrar = s.analyzeInspector
+	}
+	s.clusterMaintenance = triggerMgr.InitClusterMaintenance(s.analyzeMeta, s.globalScheduler, analyzeCallbackRegistrar)
+	s.meta.SetClusterMaintenanceNotifier(s.clusterMaintenance.NotifyCollection)
+	s.compactionTriggerManager = triggerMgr
 	s.compactionTrigger = compaction.NewCompactionTrigger(s.meta, s.indexMeta, s.compactionInspector, s.allocator, s.handler, s.indexEngineVersionManager)
 	return nil
 }
@@ -1242,6 +1283,9 @@ func (s *Server) startTaskScheduler() {
 		s.manifestIndexBackfillInspector.Start()
 	}
 	s.analyzeInspector.Start()
+	if s.clusterMaintenance != nil {
+		s.clusterMaintenance.Start()
+	}
 	s.segmentChangeInspector.Start()
 	// Note: externalCollectionInspector.Start() is called in startServerLoop as a goroutine
 	s.startCollectMetaMetrics(s.serverLoopCtx)
@@ -1433,6 +1477,7 @@ func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 			meta.NotifySegmentStatsBuild(segmentID)
 		}
 	}
+	s.meta.NotifyClusterMaintenance(seg.GetCollectionID())
 
 	// Insert / delta counts come from Statistics. Stats array is iterated
 	// because Statistics doesn't carry a per-segment stat-file count — V3
@@ -1571,6 +1616,9 @@ func (s *Server) Stop() error {
 	}
 	mlog.Info(s.ctx, "datacoord manifest index backfill inspector stopped")
 
+	if s.clusterMaintenance != nil {
+		s.clusterMaintenance.Stop()
+	}
 	s.analyzeInspector.Stop()
 	mlog.Info(s.ctx, "datacoord analyze inspector stopped")
 

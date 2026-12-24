@@ -17,8 +17,11 @@
 package ddl
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -29,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -95,6 +99,7 @@ type CreateIndexTask struct {
 	newExtraParams []*commonpb.KeyValuePair
 
 	collectionID                     UniqueID
+	collectionSchema                 *schemapb.CollectionSchema
 	functionSchema                   *schemapb.FunctionSchema
 	fieldSchema                      *schemapb.FieldSchema
 	userAutoIndexMetricTypeSpecified bool
@@ -150,20 +155,33 @@ func (cit *CreateIndexTask) parseFunctionParamsToIndex(indexParamsMap map[string
 }
 
 func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
-	cit.newExtraParams = cit.req.GetExtraParams()
-	if err := indexparamcheck.ValidateIndexParamsSize(cit.newExtraParams...); err != nil {
+	if err := indexparamcheck.ValidateIndexParamsSize(cit.req.GetExtraParams()...); err != nil {
 		return err
 	}
+	strippedExtraParams, clusteringSpec, err := extractAndParseClusteringExtraParam(cit.req.GetExtraParams())
+	if err != nil {
+		return err
+	}
+	if clusteringSpec != nil {
+		if err := validateIndexClusteringTargetAndProjection(cit.collectionSchema, cit.fieldSchema, clusteringSpec); err != nil {
+			return err
+		}
+	}
+	cit.newExtraParams = strippedExtraParams
 
 	isVecIndex := typeutil.IsVectorType(cit.fieldSchema.DataType)
 	isTextField := typeutil.IsTextType(cit.fieldSchema.DataType)
-	indexParamsMap, err := indexparamcheck.ExpandIndexParams(cit.req.GetExtraParams())
+	indexParamsMap, err := indexparamcheck.ExpandIndexParams(strippedExtraParams)
 	if err != nil {
 		return err
 	}
 	// Whether the metric came from the USER (before any autoindex config merge)
 	// — a config-injected metric is not a user choice.
-	_, userMetricSpecified := indexParamsMap[common.MetricTypeKey]
+	userMetric, userMetricSpecified := indexParamsMap[common.MetricTypeKey]
+	if isVecIndex && (cit.fieldSchema.GetIsClusteringKey() || clusteringSpec != nil) &&
+		(!userMetricSpecified || strings.TrimSpace(userMetric) == "") {
+		return merr.WrapErrParameterInvalid("valid index params", "invalid index params", "metric type not set for vector index")
+	}
 
 	if jsonCastType, exist := indexParamsMap[common.JSONCastTypeKey]; exist {
 		indexParamsMap[common.JSONCastTypeKey] = strings.ToUpper(strings.TrimSpace(jsonCastType))
@@ -503,6 +521,12 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		return merr.WrapErrParameterInvalid("valid index params", "invalid index params", err.Error())
 	}
 
+	if clusteringSpec != nil {
+		if err := validateIndexClusteringResolvedIndexType(cit.fieldSchema, indexParamsMap[common.IndexTypeKey]); err != nil {
+			return err
+		}
+	}
+
 	typeParams := cit.fieldSchema.GetTypeParams()
 	typeParamsMap := make(map[string]string)
 	for _, pair := range typeParams {
@@ -538,6 +562,7 @@ func (cit *CreateIndexTask) getIndexedFieldAndFunction(ctx context.Context) erro
 		mlog.Error(ctx, "failed to get collection schema", mlog.Err(err))
 		return merr.Wrap(err, "failed to get collection schema")
 	}
+	cit.collectionSchema = schema.CollectionSchema
 
 	field, err := schema.SchemaHelper.GetFieldFromNameDefaultJSON(cit.req.GetFieldName())
 	if err != nil {
@@ -555,6 +580,144 @@ func (cit *CreateIndexTask) getIndexedFieldAndFunction(ctx context.Context) erro
 	}
 	cit.fieldSchema = field
 	return nil
+}
+
+type indexClusteringSpec struct {
+	ProjectionFields *[]string `json:"projection_fields"`
+}
+
+func extractAndParseClusteringExtraParam(extraParams []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, *indexClusteringSpec, error) {
+	stripped := make([]*commonpb.KeyValuePair, 0, len(extraParams))
+	var rawClustering []byte
+	found := false
+
+	for _, kv := range extraParams {
+		if kv.GetKey() == common.ClusteringExtraParamKey {
+			if found {
+				return nil, nil, merr.WrapErrParameterInvalidMsg("duplicated index param (key=%s) found", common.ClusteringExtraParamKey)
+			}
+			found = true
+			rawClustering = []byte(strings.TrimSpace(kv.GetValue()))
+			continue
+		}
+		if kv.GetKey() == common.ParamsKey {
+			var rawMap map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(kv.GetValue()), &rawMap); err == nil {
+				if nestedRaw, ok := rawMap[common.ClusteringExtraParamKey]; ok {
+					if found {
+						return nil, nil, merr.WrapErrParameterInvalidMsg("duplicated index param (key=%s) found", common.ClusteringExtraParamKey)
+					}
+					found = true
+					trimmedNested := bytes.TrimSpace(nestedRaw)
+					var nestedStr string
+					if len(trimmedNested) > 0 && trimmedNested[0] == '"' {
+						if err := json.Unmarshal(trimmedNested, &nestedStr); err != nil {
+							return nil, nil, merr.WrapErrParameterInvalidMsg("invalid clustering index parameter: %v", err)
+						}
+						rawClustering = []byte(strings.TrimSpace(nestedStr))
+					} else {
+						rawClustering = trimmedNested
+					}
+					delete(rawMap, common.ClusteringExtraParamKey)
+					reencoded, marshalErr := json.Marshal(rawMap)
+					if marshalErr != nil {
+						return nil, nil, merr.WrapErrParameterInvalidMsg("failed to re-encode index params: %v", marshalErr)
+					}
+					stripped = append(stripped, &commonpb.KeyValuePair{Key: kv.GetKey(), Value: string(reencoded)})
+					continue
+				}
+			}
+		}
+		stripped = append(stripped, kv)
+	}
+
+	if !found {
+		return stripped, nil, nil
+	}
+	if len(rawClustering) == 0 || rawClustering[0] != '{' {
+		return nil, nil, merr.WrapErrParameterInvalidMsg("clustering index parameter must be a JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawClustering))
+	dec.DisallowUnknownFields()
+	var spec indexClusteringSpec
+	if err := dec.Decode(&spec); err != nil {
+		return nil, nil, merr.WrapErrParameterInvalidMsg("invalid clustering index parameter: %v", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, nil, merr.WrapErrParameterInvalidMsg("invalid trailing data in clustering index parameter")
+	}
+	if spec.ProjectionFields == nil {
+		return nil, nil, merr.WrapErrParameterInvalidMsg("clustering index parameter must specify projection_fields")
+	}
+	if len(*spec.ProjectionFields) == 0 {
+		return nil, nil, merr.WrapErrParameterInvalidMsg("clustering.projection_fields must not be empty")
+	}
+	return stripped, &spec, nil
+}
+
+func validateIndexClusteringTargetAndProjection(
+	schema *schemapb.CollectionSchema,
+	targetField *schemapb.FieldSchema,
+	spec *indexClusteringSpec,
+) error {
+	if targetField == nil {
+		return merr.WrapErrParameterInvalidMsg("target field is nil")
+	}
+	if targetField.GetIsPrimaryKey() || targetField.GetIsDynamic() || targetField.GetIsFunctionOutput() || typeutil.IsStructSubField(targetField.GetName()) {
+		return merr.WrapErrParameterInvalidMsg("clustering projection is not supported on field %s", targetField.GetName())
+	}
+	if !typeutil.IsClusteringKeyType(targetField.GetDataType()) {
+		return merr.WrapErrParameterInvalidMsg("clustering projection field %s has unsupported data type %s", targetField.GetName(), targetField.GetDataType().String())
+	}
+
+	topLevelFields := make(map[string]*schemapb.FieldSchema)
+	pkFieldName := ""
+	for _, f := range schema.GetFields() {
+		if f.GetName() == common.RowIDFieldName || f.GetName() == common.TimeStampFieldName || f.GetIsDynamic() {
+			continue
+		}
+		topLevelFields[f.GetName()] = f
+		if f.GetIsPrimaryKey() {
+			pkFieldName = f.GetName()
+		}
+	}
+
+	seen := make(map[string]struct{}, len(*spec.ProjectionFields))
+	hasPK := pkFieldName == ""
+	hasTarget := false
+	for _, name := range *spec.ProjectionFields {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || trimmed != name {
+			return merr.WrapErrParameterInvalidMsg("clustering.projection_fields contains empty or whitespace-padded field name %q", name)
+		}
+		if _, dup := seen[name]; dup {
+			return merr.WrapErrParameterInvalidMsg("clustering.projection_fields contains duplicate field %q", name)
+		}
+		seen[name] = struct{}{}
+		if _, ok := topLevelFields[name]; !ok {
+			return merr.WrapErrParameterInvalidMsg("clustering.projection_fields references unknown field %q", name)
+		}
+		if name == pkFieldName {
+			hasPK = true
+		}
+		if name == targetField.GetName() {
+			hasTarget = true
+		}
+	}
+	if !hasPK {
+		return merr.WrapErrParameterInvalidMsg("clustering.projection_fields must include primary key field %q", pkFieldName)
+	}
+	if !hasTarget {
+		return merr.WrapErrParameterInvalidMsg("clustering.projection_fields must include indexed field %q", targetField.GetName())
+	}
+	return nil
+}
+
+func validateIndexClusteringResolvedIndexType(targetField *schemapb.FieldSchema, resolvedIndexType string) error {
+	if typeutil.IsVectorType(targetField.GetDataType()) && !clusterquery.IsClusterSupportedVectorIndexType(resolvedIndexType) {
+		return merr.WrapErrParameterInvalidMsg("clustering projection on vector field %s does not support index type %s", targetField.GetName(), resolvedIndexType)
+	}
+	return merr.Wrap(merr.ErrServiceUnimplemented, "independent clustering projection via materialized view is not yet enabled")
 }
 
 func checkTrain(ctx context.Context, field *schemapb.FieldSchema, indexParams map[string]string, checkVecIndexWithDataType func(name string, dataType, elementType schemapb.DataType) bool) error {

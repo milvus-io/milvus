@@ -48,7 +48,6 @@ struct VectorSearchParams {
     tracer::TraceContext trace_ctx_;
 };
 
-/** @brief Vector operations use the context bound by IIndex::CreateReader. */
 class IVectorReader {
  public:
     virtual ~IVectorReader() = default;
@@ -76,6 +75,15 @@ class IVectorReader {
 
     virtual bool
     IsDiskIndex() const {
+        return false;
+    }
+
+    // Verifies that the loaded vector index's logical entity count matches the
+    // expected segment row count carried by ClusterSearchHints. Readers that do
+    // not support cluster search hints return false so mismatched or unsupported
+    // readers safely fall back to full-segment search.
+    virtual bool
+    MatchesClusterExpectedRows(int64_t /*expected_rows*/) const {
         return false;
     }
 

@@ -414,6 +414,7 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 
 // RecordBuilder gathers rows into owned Arrow columns for one output batch.
 type RecordBuilder struct {
+	clusterData *VectorClusterRecordData
 	fields      []*schemapb.FieldSchema
 	arrowFields []arrow.Field
 	builders    []array.Builder
@@ -447,6 +448,9 @@ func (b *RecordBuilder) Append(rec Record, start, end int) error {
 		// Empty ranges still validate defaults, but must not read columns or
 		// change the row count.
 		return b.prepareAppendDefaults()
+	}
+	if err := b.appendClusterRows(rec, start, end); err != nil {
+		return err
 	}
 	if b.columns == nil {
 		b.columns = make([]arrow.Array, len(b.fields))
@@ -530,6 +534,9 @@ func (b *RecordBuilder) SelectedRowsWithin(rec Record, rows []int, limit uint64)
 	}
 	defer clear(b.columns)
 	var fixed uint64
+	if GetRecordVectorClusterData(rec) != nil {
+		fixed += 4
+	}
 	for i, field := range b.fields {
 		col, ok := TryRecordColumn(rec, field.GetFieldID())
 		if !ok {
@@ -580,7 +587,13 @@ func (b *RecordBuilder) SelectedRowsWithin(rec Record, rows []int, limit uint64)
 // AppendSelected appends selected rows in column order. The caller provides
 // valid source row positions and a common physical representation for TEXT.
 func (b *RecordBuilder) AppendSelected(rec Record, rows []int) error {
+	if len(rows) == 0 {
+		return b.prepareAppendDefaults()
+	}
 	if err := b.prepareAppendDefaults(); err != nil {
+		return err
+	}
+	if err := b.appendClusterSelectedRows(rec, rows); err != nil {
 		return err
 	}
 	for i, field := range b.fields {
@@ -672,10 +685,15 @@ func (b *RecordBuilder) GetMemorySize() uint64 {
 	// Count allocated Arrow buffers, including null slots, validity/offset
 	// buffers and spare capacity. Payload bytes alone can severely undercount
 	// wide nullable schemas. This excludes batches already handed to writers.
-	return uint64(b.allocator.AllocatedBytes())
+	n := uint64(b.allocator.AllocatedBytes())
+	if d := b.clusterData; d != nil {
+		n += uint64(cap(d.Stats.ClusterIDs)) * 4
+	}
+	return n
 }
 
 func (b *RecordBuilder) Release() {
+	b.clusterData = nil
 	for _, builder := range b.builders {
 		builder.Release()
 	}
@@ -727,6 +745,11 @@ func (b *RecordBuilder) Build() Record {
 		dataType := builder.Type()
 		builder.Release()
 		b.builders[i] = array.NewBuilder(b.allocator, dataType)
+	}
+	if b.clusterData != nil {
+		data := b.clusterData
+		b.clusterData = nil
+		return &clusterRecord{Record: rec, data: data}
 	}
 	return rec
 }

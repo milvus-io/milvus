@@ -733,18 +733,36 @@ func NewEmptyArrayOfVectorRow(dim int64, elementType schemapb.DataType) (*schema
 }
 
 // IsClusteringKeyType returns true if the data type is supported as a clustering key.
-// Supported scalar types: Int8, Int16, Int32, Int64, Float, Double, VarChar, String, Timestamptz.
-// Supported vector types: FloatVector.
+// Supported scalar types: Bool, Int8, Int16, Int32, Int64, Float, Double, VarChar, String, Timestamptz.
+// Supported vector types: FloatVector, Float16Vector, BFloat16Vector.
 func IsClusteringKeyType(dataType schemapb.DataType) bool {
 	switch dataType {
-	case schemapb.DataType_Int8, schemapb.DataType_Int16,
+	case schemapb.DataType_Bool,
+		schemapb.DataType_Int8, schemapb.DataType_Int16,
 		schemapb.DataType_Int32, schemapb.DataType_Int64,
 		schemapb.DataType_Float, schemapb.DataType_Double,
 		schemapb.DataType_VarChar, schemapb.DataType_String,
 		schemapb.DataType_Timestamptz:
 		return true
 	default:
-		return dataType == schemapb.DataType_FloatVector
+		return IsDenseFloatVectorType(dataType)
+	}
+}
+
+// IsLegacyClusteringKeyType reports whether dataType is supported by the legacy
+// partition_stats ClusteringCompactionPolicy / clusteringCompactionTask / C++ Analyze pipeline
+// (which excludes Bool, Float16Vector, and BFloat16Vector).
+func IsLegacyClusteringKeyType(dataType schemapb.DataType) bool {
+	switch dataType {
+	case schemapb.DataType_Int8, schemapb.DataType_Int16,
+		schemapb.DataType_Int32, schemapb.DataType_Int64,
+		schemapb.DataType_Float, schemapb.DataType_Double,
+		schemapb.DataType_VarChar, schemapb.DataType_String,
+		schemapb.DataType_Timestamptz,
+		schemapb.DataType_FloatVector:
+		return true
+	default:
+		return false
 	}
 }
 

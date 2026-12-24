@@ -61,3 +61,77 @@ func TestPKLookupWritePolicy(t *testing.T) {
 	seg.IsSortedByNamespace = true
 	require.True(t, readiness.PKLookupReady(seg))
 }
+
+func TestPKLookupClusterL2WritePolicy(t *testing.T) {
+	key := &Params.DataCoordCfg.SegmentPKReadyPolicy
+	old := key.GetValue()
+	t.Cleanup(func() { require.NoError(t, Params.Save(key.Key, old)) })
+	require.NoError(t, Params.Save(key.Key, "auto"))
+
+	pk := &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
+	coll := &CollectionInfo{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk}}}
+	policy := NewPKLookupPolicy(coll)
+
+	// Legacy ClusteringCompaction L2 output (no ClusterGroupId ownership) keeps legacy sort protocol.
+	legacyL2 := &SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 10, Level: datapb.SegmentLevel_L2, NumOfRows: 100,
+		IsInvisible: true, CreatedByCompaction: true, CompactionFrom: []int64{1},
+	}}
+	require.False(t, policy.Builds(legacyL2))
+	require.True(t, policy.AllowsSort(legacyL2, nil))
+
+	// Staged Cluster Index L2 output (ClusterShuffleCompaction or L2 MixCompaction) builds PK lookup index directly.
+	stagedClusterL2 := &SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 11, Level: datapb.SegmentLevel_L2, NumOfRows: 100, ClusterGroupId: 501, ClusterSnapshotVersion: 1,
+		IsInvisible: true, CreatedByCompaction: true, CompactionFrom: []int64{1},
+	}}
+	require.True(t, policy.Builds(stagedClusterL2))
+	require.False(t, policy.AllowsSort(stagedClusterL2, nil))
+
+	// Published visible Cluster Index L2 segment stays eligible for PK lookup readiness & L2 MixCompaction.
+	visibleClusterL2 := &SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 12, Level: datapb.SegmentLevel_L2, NumOfRows: 100, ClusterGroupId: 501, ClusterSnapshotVersion: 1,
+	}}
+	require.True(t, policy.Builds(visibleClusterL2))
+
+	// Under sorted mode: non-clustering collections keep physical sort (Builds == false),
+	// whereas Cluster Index collections (IsClusteringKey == true) still build STL_SORT
+	// so unsorted Shuffle outputs never stall waiting for disabled SortCompaction.
+	require.NoError(t, Params.Save(key.Key, "sorted"))
+	sortedPolicy := NewPKLookupPolicy(coll)
+	stagedL1 := &SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 13, Level: datapb.SegmentLevel_L1, NumOfRows: 100,
+		IsInvisible: true, CreatedByCompaction: true, CompactionFrom: []int64{1},
+	}}
+	require.False(t, sortedPolicy.Builds(stagedL1))
+
+	clusterColl := &CollectionInfo{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		pk,
+		{FieldID: 101, IsClusteringKey: true, DataType: schemapb.DataType_Int64},
+	}}}
+	require.True(t, NewPKLookupPolicy(clusterColl).Builds(stagedClusterL2))
+
+	// Under either mode, terminal PK lookup failure surfaces PKLookupFailure == true on cluster L2
+	// so segmentChangeInspector aborts & rolls back the staged group rather than falling back to SortCompaction.
+	require.NoError(t, Params.Save(key.Key, "auto"))
+	eitherReadiness := &segmentReadiness{
+		collectionID:  1,
+		RequireSorted: true,
+		pkPolicy:      NewPKLookupPolicy(coll),
+		indexMeta:     stubFailedPKLookupCatalog{failReason: "oom"},
+	}
+	reason, failed := eitherReadiness.PKLookupFailure(stagedClusterL2)
+	require.True(t, failed)
+	require.Equal(t, "oom", reason)
+	_, l1Failed := eitherReadiness.PKLookupFailure(stagedL1)
+	require.False(t, l1Failed, "non-cluster L1 falls back to SortCompaction under either mode")
+}
+
+type stubFailedPKLookupCatalog struct {
+	SegmentIndexCatalog
+	failReason string
+}
+
+func (s stubFailedPKLookupCatalog) GetPKLookupIndexFailure(_, _, _ int64) (string, bool) {
+	return s.failReason, s.failReason != ""
+}

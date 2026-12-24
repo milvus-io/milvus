@@ -424,6 +424,111 @@ func Analyze(rawDataSize int64) taskcommon.Resource {
 	}
 }
 
+const (
+	defaultClusterStatsInitSampleRatio    = 0.10
+	defaultClusterStatsInitMaxMemoryRatio = 0.50
+)
+
+// ClusterStatsInitSampleRatio resolves the fraction of target field data sampled by ClusterStatsInit.
+func ClusterStatsInitSampleRatio(sampleRatio float64) float64 {
+	if sampleRatio <= 0 || sampleRatio > 1 || math.IsNaN(sampleRatio) || math.IsInf(sampleRatio, 0) {
+		sampleRatio = paramtable.Get().DataCoordCfg.ClusterIndexVectorTrainSampleRatio.GetAsFloat()
+	}
+	if sampleRatio <= 0 || sampleRatio > 1 || math.IsNaN(sampleRatio) || math.IsInf(sampleRatio, 0) {
+		sampleRatio = defaultClusterStatsInitSampleRatio
+	}
+	return sampleRatio
+}
+
+// ClusterStatsInitMaxMemoryRatio resolves the configurable Pod memory fraction cap (default 50%)
+// for ClusterStatsInit sampled training input.
+func ClusterStatsInitMaxMemoryRatio(maxMemoryRatio float64) float64 {
+	if maxMemoryRatio <= 0 || maxMemoryRatio > 1 || math.IsNaN(maxMemoryRatio) || math.IsInf(maxMemoryRatio, 0) {
+		maxMemoryRatio = paramtable.Get().DataCoordCfg.ClusterIndexAnalyzeMaxMemoryRatio.GetAsFloat()
+	}
+	if maxMemoryRatio <= 0 || maxMemoryRatio > 1 || math.IsNaN(maxMemoryRatio) || math.IsInf(maxMemoryRatio, 0) {
+		maxMemoryRatio = defaultClusterStatsInitMaxMemoryRatio
+	}
+	return maxMemoryRatio
+}
+
+// ClusterStatsInitSampleBytes returns min(sampleRatio * fieldSize, maxMemoryRatio * podMemory)
+// when podMemory > 0, or sampleRatio * fieldSize when worker Pod memory is evaluated per-node.
+func ClusterStatsInitSampleBytes(fieldSize, podMemory int64, sampleRatio, maxMemoryRatio float64) int64 {
+	sampled := scaled(max(fieldSize, 0), ClusterStatsInitSampleRatio(sampleRatio))
+	if podMemory > 0 {
+		sampled = min(sampled, scaled(podMemory, ClusterStatsInitMaxMemoryRatio(maxMemoryRatio)))
+	}
+	return sampled
+}
+
+// ClusterStatsInitWithPodMemory prices ClusterStatsInit for a worker whose Pod memory is podMemory
+// (computed via hardware.GetMemoryCount).
+func ClusterStatsInitWithPodMemory(fieldSize, podMemory int64, sampleRatio, maxMemoryRatio float64) taskcommon.Resource {
+	r := Analyze(ClusterStatsInitSampleBytes(fieldSize, podMemory, sampleRatio, maxMemoryRatio))
+	if podMemory > 0 {
+		share := ClusterStatsInitMaxMemoryRatio(maxMemoryRatio) * max(paramtable.Get().DataCoordCfg.TaskResourceAnalyzeMemoryFactor.GetAsFloat(), 0)
+		r.Memory = min(r.Memory, scaled(podMemory, share))
+	}
+	return r
+}
+
+// ClusterStatsInitNodeMemoryShare bounds ClusterStatsInit on each candidate worker node
+// to analyzeMaxMemoryRatio * analyzeMemoryFactor of that worker's Pod memory (hardware.GetMemoryCount).
+func ClusterStatsInitNodeMemoryShare() float64 {
+	return ClusterStatsInitMaxMemoryRatio(0) * max(paramtable.Get().DataCoordCfg.TaskResourceAnalyzeMemoryFactor.GetAsFloat(), 0)
+}
+
+// ClusterStatsInit prices Cluster Index V=1 initialization at the sampled fraction
+// (trainSampleRatio, default 10%) of the single target clustering-key column;
+// per-worker Pod memory capping (analyzeMaxMemoryRatio, default 50%) is applied via NodeMemoryShare.
+func ClusterStatsInit(fieldSize int64, sampleRatio float64) taskcommon.Resource {
+	return Analyze(ClusterStatsInitSampleBytes(fieldSize, 0, sampleRatio, 0))
+}
+
+const (
+	// clusterRefreshMinTransientBytes bounds the 16-way range-backed delta readers (~64 MiB),
+	// the bounded split sample reservoir (64 MiB), and projected segment batch decode buffers.
+	clusterRefreshMinTransientBytes = 128 * 1024 * 1024
+	// clusterRefreshCentroidScalarOverheadBytes covers CentroidRow struct/slice headers (~96 B)
+	// plus Knowhere HNSW (M=16) HeadIndex graph link & neighbor lists (~288 B) per centroid.
+	clusterRefreshCentroidScalarOverheadBytes = 384
+)
+
+// ClusterStatsRefresh prices the standalone 4-step ClusterStatsRefresh task from both
+// transient reader/split/decode buffers (segBytes) and snapshot centroid workspace geometry
+// (FP32 centroids [4B] + FP64 accumulator [8B] + flat/HeadIndex copy [4B] = 16*dim + 384 B per centroid).
+func ClusterStatsRefresh(segBytes, numCentroids, dim int64) taskcommon.Resource {
+	if segBytes <= 0 {
+		segBytes = paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
+	}
+	transientBytes := max(segBytes, int64(clusterRefreshMinTransientBytes))
+	var centroidWorkspaceBytes int64
+	if numCentroids > 0 && dim > 0 {
+		perCentroid := int64(clusterRefreshCentroidScalarOverheadBytes)
+		if dim <= (math.MaxInt64-perCentroid)/16 {
+			perCentroid += 16 * dim
+		} else {
+			perCentroid = math.MaxInt64
+		}
+		if numCentroids <= math.MaxInt64/perCentroid {
+			centroidWorkspaceBytes = numCentroids * perCentroid
+		} else {
+			centroidWorkspaceBytes = math.MaxInt64
+		}
+	}
+	totalBytes := transientBytes
+	if centroidWorkspaceBytes > math.MaxInt64-totalBytes {
+		totalBytes = math.MaxInt64
+	} else {
+		totalBytes += centroidWorkspaceBytes
+	}
+	return taskcommon.Resource{
+		CPU:    max(paramtable.Get().DataCoordCfg.TaskResourceAnalyzeCPU.GetAsInt64(), 1),
+		Memory: ClampMemory(totalBytes),
+	}
+}
+
 // Snapshot delete reservations are independent of the row working set.
 func importResource(basis, fixedBytes int64, cpu, factor *paramtable.ParamItem) taskcommon.Resource {
 	return taskcommon.Resource{

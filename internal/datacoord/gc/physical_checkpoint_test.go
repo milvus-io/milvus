@@ -61,6 +61,7 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 		missing, corrupt, readError, removed bool
 		legacy, zeroDML                      bool
 		commitTick                           uint64
+		compactedImport                      bool
 		wantRetained                         bool
 	}{
 		{name: "behind despite newer control and historical checkpoints", tick: 119, wantRetained: true},
@@ -77,6 +78,8 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 		{name: "removed channel covered", tick: 120, removed: true},
 		{name: "import commit is not covered", tick: 120, commitTick: 130, wantRetained: true},
 		{name: "import commit is covered", tick: 130, commitTick: 130},
+		{name: "retired L1 sort input waits for replay", tick: 120, commitTick: 130, compactedImport: true, wantRetained: true},
+		{name: "retired L1 sort input is reclaimable", tick: 130, commitTick: 130, compactedImport: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := "gc-physical-checkpoint-" + uuid.NewString()
@@ -128,6 +131,7 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 				seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
 					ID: id, CollectionID: 1, PartitionID: 2, InsertChannel: channel,
 					State: commonpb.SegmentState_Dropped, Level: datapb.SegmentLevel_L1,
+					IsImporting: tc.compactedImport, Compacted: tc.compactedImport,
 					DroppedAt: uint64(time.Now().Add(-time.Hour).UnixNano()), CommitTimestamp: tc.commitTick,
 					DmlPosition: &msgpb.MsgPosition{Timestamp: 120},
 					Binlogs:     []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 10, EntriesNum: 1}}}},

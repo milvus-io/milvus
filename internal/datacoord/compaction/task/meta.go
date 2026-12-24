@@ -19,6 +19,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -27,9 +28,11 @@ import (
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -63,6 +66,7 @@ type CompactionTaskMeta struct {
 	// currently only clustering compaction task is stored in persist meta
 	CompactionTasks map[int64]map[int64]*datapb.CompactionTask // triggerID -> planID
 	taskStats       *expirable.LRU[UniqueID, *metricsinfo.CompactionTask]
+	clusterShuffles map[meta.ClusterScopeKey]map[int64][]int64 // scope -> planID -> sorted targetGroupIDs (empty=L1, non-empty=L2)
 }
 
 func NewCompactionTaskMeta(ctx context.Context, catalog metastore.GenericCatalog) (*CompactionTaskMeta, error) {
@@ -72,6 +76,7 @@ func NewCompactionTaskMeta(ctx context.Context, catalog metastore.GenericCatalog
 		catalog:         catalog,
 		CompactionTasks: make(map[int64]map[int64]*datapb.CompactionTask, 0),
 		taskStats:       expirable.NewLRU[UniqueID, *metricsinfo.CompactionTask](512, nil, time.Minute*15),
+		clusterShuffles: make(map[meta.ClusterScopeKey]map[int64][]int64),
 	}
 	if err := csm.reloadFromKV(); err != nil {
 		return nil, err
@@ -208,4 +213,183 @@ func (csm *CompactionTaskMeta) TaskStatsJSON() string {
 		return ""
 	}
 	return string(ret)
+}
+
+func normalizeTargetGroupIDs(targetGroupIDs []int64) []int64 {
+	var clean []int64
+	for _, gid := range targetGroupIDs {
+		if gid > 0 {
+			clean = append(clean, gid)
+		}
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	slices.Sort(clean)
+	return slices.Compact(clean)
+}
+
+// AdmitClusterShuffle admits a ClusterShuffleCompaction plan:
+//   - L1 Shuffle (no positive targetGroupIDs): no per-scope concurrency cap.
+//   - L2 Shuffle (one or more positive targetGroupIDs): strictly single-flight per (scope, gid) across all targetGroupIDs.
+func (csm *CompactionTaskMeta) AdmitClusterShuffle(scope *clusteringpb.ClusterScope, planID int64, targetGroupIDs ...int64) bool {
+	if csm == nil || scope == nil || planID <= 0 {
+		return false
+	}
+	targets := normalizeTargetGroupIDs(targetGroupIDs)
+	key := meta.MakeClusterScopeKey(scope)
+	csm.Lock()
+	defer csm.Unlock()
+	if csm.clusterShuffles == nil {
+		csm.clusterShuffles = make(map[meta.ClusterScopeKey]map[int64][]int64)
+	}
+	byPlan := csm.clusterShuffles[key]
+	if byPlan == nil {
+		byPlan = make(map[int64][]int64)
+		csm.clusterShuffles[key] = byPlan
+	}
+	if len(targets) > 0 {
+		for existingPlan, existingTargets := range byPlan {
+			if existingPlan == planID {
+				continue
+			}
+			for _, gid := range targets {
+				if slices.Contains(existingTargets, gid) {
+					return false
+				}
+			}
+		}
+	}
+	byPlan[planID] = targets
+	return true
+}
+
+// TrackClusterShuffle seeds an active ClusterShuffleCompaction plan during restart recovery.
+func (csm *CompactionTaskMeta) TrackClusterShuffle(scope *clusteringpb.ClusterScope, planID int64, targetGroupIDs ...int64) {
+	if csm == nil || scope == nil || planID <= 0 {
+		return
+	}
+	targets := normalizeTargetGroupIDs(targetGroupIDs)
+	key := meta.MakeClusterScopeKey(scope)
+	csm.Lock()
+	defer csm.Unlock()
+	if csm.clusterShuffles == nil {
+		csm.clusterShuffles = make(map[meta.ClusterScopeKey]map[int64][]int64)
+	}
+	byPlan := csm.clusterShuffles[key]
+	if byPlan == nil {
+		byPlan = make(map[int64][]int64)
+		csm.clusterShuffles[key] = byPlan
+	}
+	byPlan[planID] = targets
+}
+
+// ReleaseClusterShuffle removes planID from active ClusterShuffleCompaction tracking.
+func (csm *CompactionTaskMeta) ReleaseClusterShuffle(scope *clusteringpb.ClusterScope, planID int64) {
+	if csm == nil || planID <= 0 {
+		return
+	}
+	csm.Lock()
+	defer csm.Unlock()
+	if scope != nil {
+		key := meta.MakeClusterScopeKey(scope)
+		if byPlan := csm.clusterShuffles[key]; byPlan != nil {
+			delete(byPlan, planID)
+			if len(byPlan) == 0 {
+				delete(csm.clusterShuffles, key)
+			}
+		}
+		return
+	}
+	for key, byPlan := range csm.clusterShuffles {
+		delete(byPlan, planID)
+		if len(byPlan) == 0 {
+			delete(csm.clusterShuffles, key)
+		}
+	}
+}
+
+func (csm *CompactionTaskMeta) ActiveL1ClusterShufflePlanIDs(scope *clusteringpb.ClusterScope) map[int64]struct{} {
+	out := make(map[int64]struct{})
+	if csm == nil || scope == nil {
+		return out
+	}
+	key := meta.MakeClusterScopeKey(scope)
+	csm.RLock()
+	defer csm.RUnlock()
+	for planID, targets := range csm.clusterShuffles[key] {
+		if len(targets) == 0 {
+			out[planID] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (csm *CompactionTaskMeta) ActiveL2ClusterShuffleGroupPlans(scope *clusteringpb.ClusterScope) map[int64]int64 {
+	out := make(map[int64]int64)
+	if csm == nil || scope == nil {
+		return out
+	}
+	key := meta.MakeClusterScopeKey(scope)
+	csm.RLock()
+	defer csm.RUnlock()
+	for planID, targets := range csm.clusterShuffles[key] {
+		for _, target := range targets {
+			if target > 0 {
+				out[target] = planID
+			}
+		}
+	}
+	return out
+}
+
+func (csm *CompactionTaskMeta) HasActiveL2ClusterShuffleForGroup(scope *clusteringpb.ClusterScope, groupID int64) bool {
+	if csm == nil || scope == nil || groupID <= 0 {
+		return false
+	}
+	key := meta.MakeClusterScopeKey(scope)
+	csm.RLock()
+	defer csm.RUnlock()
+	for _, targets := range csm.clusterShuffles[key] {
+		if slices.Contains(targets, groupID) {
+			return true
+		}
+	}
+	return false
+}
+
+// ActiveL2ClusterShuffleInputSegments returns input segment IDs of active L2 ClusterShuffleCompaction tasks on scope.
+func (csm *CompactionTaskMeta) ActiveL2ClusterShuffleInputSegments(scope *clusteringpb.ClusterScope) map[int64]struct{} {
+	out := make(map[int64]struct{})
+	if csm == nil || scope == nil {
+		return out
+	}
+	key := meta.MakeClusterScopeKey(scope)
+	csm.RLock()
+	defer csm.RUnlock()
+	byPlan := csm.clusterShuffles[key]
+	if len(byPlan) == 0 {
+		return out
+	}
+	l2Plans := make(map[int64]struct{}, len(byPlan))
+	for planID, targets := range byPlan {
+		if len(targets) > 0 {
+			l2Plans[planID] = struct{}{}
+		}
+	}
+	if len(l2Plans) == 0 {
+		return out
+	}
+	for _, triggerTasks := range csm.CompactionTasks {
+		for planID, t := range triggerTasks {
+			if _, ok := l2Plans[planID]; ok && t != nil {
+				for _, segID := range t.GetInputSegments() {
+					if segID > 0 {
+						out[segID] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	return out
 }

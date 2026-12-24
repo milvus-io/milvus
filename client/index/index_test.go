@@ -76,3 +76,18 @@ func TestWithExtraIndexParamsReservedKeys(t *testing.T) {
 	assert.EqualValues(t, entity.L2, result[MetricTypeKey])
 	assert.Equal(t, "64", result["refine_k"])
 }
+
+func TestWithClusteringProjectionFields(t *testing.T) {
+	base := NewHNSWIndex(entity.COSINE, 16, 200)
+	projection := []string{"id", "text_vector", "category_id", "price"}
+	wrapped := WithClusteringProjectionFields(base, projection...)
+	projection[0] = "mutated"
+
+	result := wrapped.Params()
+	assert.EqualValues(t, HNSW, wrapped.IndexType())
+	assert.EqualValues(t, HNSW, result[IndexTypeKey])
+	assert.EqualValues(t, entity.COSINE, result[MetricTypeKey])
+	assert.JSONEq(t, `{"projection_fields":["id","text_vector","category_id","price"]}`, result[ClusteringKey])
+	_, existsOnBase := base.Params()[ClusteringKey]
+	assert.False(t, existsOnBase)
+}
