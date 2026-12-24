@@ -103,6 +103,7 @@ func (l *inflightLoads) usedBytes() uint64 {
 type inflightLoadError struct {
 	error
 	maxOtherBytes uint64
+	weight        uint64 // Recheck against a resized window.
 	waitForGPU    bool
 	ratio         float64 // A new ratio can make a cached GPU waiter oversized.
 }
@@ -112,10 +113,17 @@ func (e *inflightLoadError) Unwrap() error { return e.error }
 func (e *inflightLoadError) ByteLimited() bool { return !e.waitForGPU }
 
 func (e *inflightLoadError) CanRetryAfter(r scheduler.InflightHint) bool {
-	if e.waitForGPU {
-		return r.CheckGPU && r.UsedBytes <= e.maxOtherBytes
+	if (e.waitForGPU && !r.CheckGPU) || (!e.waitForGPU && !r.CheckBytes) {
+		return false
 	}
-	return r.CheckBytes && r.UsedBytes <= e.maxOtherBytes
+	// A smaller window may have made this an idle-only load.
+	if r.UsedBytes == 0 {
+		return true
+	}
+	if r.LimitBytes != 0 {
+		return e.weight <= r.LimitBytes && r.UsedBytes <= r.LimitBytes-e.weight
+	}
+	return r.UsedBytes <= e.maxOtherBytes
 }
 
 // A concurrent release may have counted a charge that just rolled back.
@@ -190,12 +198,12 @@ func (l *inflightLoads) check(candidate inflightLoads, weight, totalMemory uint6
 		if ratio != 0 {
 			room = limit - weight
 		}
-		return &inflightLoadError{error: errGPULoadBusy, waitForGPU: true, maxOtherBytes: room, ratio: ratio}
+		return &inflightLoadError{error: errGPULoadBusy, waitForGPU: true, maxOtherBytes: room, weight: weight, ratio: ratio}
 	}
 	if ratio == 0 || (candidate.carry == 0 && candidate.bytes <= limit) {
 		return nil
 	}
-	return &inflightLoadError{error: errInflightLimit, maxOtherBytes: limit - weight}
+	return &inflightLoadError{error: errInflightLimit, maxOtherBytes: limit - weight, weight: weight}
 }
 
 type loadLedger struct {
@@ -321,7 +329,7 @@ func (p *segmentLoadPacer) admit(ctx context.Context, duf *diskUsageFetcher, seg
 		if retryGPU, gpuErr := loadingUsage.checkGPU(); gpuErr != nil {
 			if retryGPU && p.gpuBusy() {
 				// Wait for the active GPU load without spending a physical retry.
-				gpuErr = &inflightLoadError{error: gpuErr, waitForGPU: true, maxOtherBytes: math.MaxUint64}
+				gpuErr = &inflightLoadError{error: gpuErr, waitForGPU: true, maxOtherBytes: math.MaxUint64, weight: loadingUsage.InflightBytes}
 			} else if !retryGPU {
 				gpuErr = withCompetingReservation(gpuErr, LoadResource{})
 			}

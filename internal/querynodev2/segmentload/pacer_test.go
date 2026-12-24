@@ -1182,3 +1182,21 @@ func TestTieredDiskCapacityShrinksDuringReservation(t *testing.T) {
 	require.Zero(t, loader.pacer.inflight)
 	require.Zero(t, loader.pacer.ledger)
 }
+
+func TestInflightRefusalUsesUpdatedWindow(t *testing.T) {
+	e := inflightLoadError{weight: 60, maxOtherBytes: 40}
+	hint := scheduler.InflightHint{CheckBytes: true, UsedBytes: 50}
+	require.False(t, e.CanRetryAfter(hint))
+	hint.LimitBytes = 110
+	require.True(t, e.CanRetryAfter(hint))
+	hint.LimitBytes = 59
+	require.False(t, e.CanRetryAfter(hint))
+	e.waitForGPU = true
+	hint.LimitBytes = 110
+	require.False(t, e.CanRetryAfter(hint))
+	hint.CheckGPU = true
+	require.True(t, e.CanRetryAfter(hint))
+	hint.LimitBytes = 40
+	hint.UsedBytes = 0
+	require.True(t, e.CanRetryAfter(hint), "recheck an idle-only load after a shrink")
+}
