@@ -723,6 +723,11 @@ func (c *Checker) CheckSortingJob(job ImportJob) {
 		return
 	}
 
+	if !c.Meta.GetCollection(job.GetCollectionID()).IsCreated() {
+		c.CheckCollection(job.GetCollectionID(), []ImportJob{job})
+		return
+	}
+
 	// Check and trigger stats tasks.
 	var (
 		taskCnt = 0

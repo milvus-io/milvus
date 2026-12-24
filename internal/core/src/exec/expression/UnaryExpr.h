@@ -26,6 +26,7 @@
 #include "common/EasyAssert.h"
 #include "common/Types.h"
 #include "common/Vector.h"
+#include "exec/expression/ActiveRows.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/Element.h"
 #include "segcore/SegmentInterface.h"
@@ -163,17 +164,13 @@ struct UnaryElementFuncForMatch {
                 local_matcher = std::make_unique<LikePatternMatcher>(val);
                 m = local_matcher.get();
             }
-            bool has_bitmap_input = !bitmap_input.empty();
-            for (int i = 0; i < size; ++i) {
-                if (has_bitmap_input && !bitmap_input[i + start_cursor]) {
-                    continue;
-                }
+            ForEachActiveRow(bitmap_input, start_cursor, size, [&](int i) {
                 if constexpr (filter_type == FilterType::random) {
                     res[i] = (*m)(src[offsets ? offsets[i] : i]);
                 } else {
                     res[i] = (*m)(src[i]);
                 }
-            }
+            });
         } else {
             ThrowInfo(OpTypeInvalid,
                       "Match operation only supports string type");
@@ -244,26 +241,21 @@ struct UnaryElementFuncForRegexMatch {
                 m = local_matcher.get();
             }
 
-            bool has_bitmap_input = !bitmap_input.empty();
             if (searcher) {
-                for (int i = 0; i < size; ++i) {
-                    if (has_bitmap_input && !bitmap_input[i + start_cursor])
-                        continue;
+                ForEachActiveRow(bitmap_input, start_cursor, size, [&](int i) {
                     auto idx = (filter_type == FilterType::random && offsets)
                                    ? offsets[i]
                                    : i;
                     res[i] = searcher->contains(src[idx]) && (*m)(src[idx]);
-                }
+                });
             } else {
-                for (int i = 0; i < size; ++i) {
-                    if (has_bitmap_input && !bitmap_input[i + start_cursor])
-                        continue;
+                ForEachActiveRow(bitmap_input, start_cursor, size, [&](int i) {
                     if constexpr (filter_type == FilterType::random) {
                         res[i] = (*m)(src[offsets ? offsets[i] : i]);
                     } else {
                         res[i] = (*m)(src[i]);
                     }
-                }
+                });
             }
         } else {
             ThrowInfo(OpTypeInvalid,
@@ -405,10 +397,7 @@ struct UnaryElementFunc {
         if (has_bitmap_input) {
             if constexpr (std::is_same_v<T, std::string_view> ||
                           std::is_same_v<T, std::string>) {
-                for (int i = 0; i < size; ++i) {
-                    if (!bitmap_input[i + start_cursor]) {
-                        continue;
-                    }
+                ForEachActiveRow(bitmap_input, start_cursor, size, [&](int i) {
                     if constexpr (op == proto::plan::OpType::Equal) {
                         res[i] = src[i] == val;
                     } else if constexpr (op == proto::plan::OpType::NotEqual) {
@@ -435,7 +424,7 @@ struct UnaryElementFunc {
                                   "unsupported op_type:{} for UnaryElementFunc",
                                   op);
                     }
-                }
+                });
                 return;
             }
         }
@@ -532,7 +521,6 @@ struct UnaryElementFuncForArray {
                const TargetBitmapView& bitmap_input,
                size_t start_cursor,
                const int32_t* offsets = nullptr) {
-        bool has_bitmap_input = !bitmap_input.empty();
         // Pre-construct LikePatternMatcher/PartialRegexMatcher before the loop
         // to avoid re-parsing the pattern on every row.
         [[maybe_unused]] std::optional<LikePatternMatcher> matcher;
@@ -551,17 +539,14 @@ struct UnaryElementFuncForArray {
             AssertInfo(index >= 0,
                        "array element predicate requires nested path");
         }
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, start_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[i + start_cursor]) {
-                continue;
+                return;
             }
             if constexpr (op == proto::plan::OpType::Equal ||
                           op == proto::plan::OpType::NotEqual) {
@@ -570,14 +555,14 @@ struct UnaryElementFuncForArray {
                     if (!SameArray(src[offset], val, index, same)) {
                         res[i] = false;
                         valid_res[i] = false;
-                        continue;
+                        return;
                     }
                     res[i] = (op == proto::plan::OpType::Equal) == same;
                 } else {
                     if (!HasArrayElementAt(src[offset], index)) {
                         res[i] = false;
                         valid_res[i] = false;
-                        continue;
+                        return;
                     }
                     auto array_data =
                         src[offset].template get_data_unchecked<GetType>(index);
@@ -608,7 +593,7 @@ struct UnaryElementFuncForArray {
                     if (!HasArrayElementAt(src[offset], index)) {
                         res[i] = false;
                         valid_res[i] = false;
-                        continue;
+                        return;
                     }
                     auto array_data =
                         src[offset].template get_data_unchecked<GetType>(index);
@@ -628,7 +613,7 @@ struct UnaryElementFuncForArray {
                     if (!HasArrayElementAt(src[offset], index)) {
                         res[i] = false;
                         valid_res[i] = false;
-                        continue;
+                        return;
                     }
                     auto array_data =
                         src[offset].template get_data_unchecked<GetType>(index);
@@ -643,7 +628,7 @@ struct UnaryElementFuncForArray {
                           "UnaryElementFuncForArray",
                           op);
             }
-        }
+        });
     }
 };
 
@@ -912,7 +897,8 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
         int64_t batch_size,
         int32_t consistency_level,
         const query::PlanOptions& plan_options = {},
-        bool enable_sub_expr_cache_write = true)
+        bool enable_sub_expr_cache_write = true,
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -925,7 +911,8 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
                       consistency_level,
                       false,
                       false,
-                      plan_options),
+                      plan_options,
+                      snapshot),
           expr_(expr),
           enable_sub_expr_cache_write_(enable_sub_expr_cache_write) {
         // Pre-warm the LIKE matcher for general Match: the FMINDEX Match

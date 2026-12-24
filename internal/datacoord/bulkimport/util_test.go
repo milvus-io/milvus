@@ -19,6 +19,7 @@ package bulkimport
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path"
@@ -2472,4 +2473,16 @@ func TestImportUtil_CapSegmentMaxSizeByRows(t *testing.T) {
 	// maxRows 0 disables the cap
 	require.NoError(t, params.Save(params.DataCoordCfg.SegmentMaxRows.Key, "0"))
 	require.Equal(t, gb, CapSegmentMaxSizeByRows(newJob(nil, age), gb, 44_000_000*12, 44_000_000))
+	// maxRows x row size past the int64 range keeps the byte target: the
+	// product is not converted to an integer.
+	for _, huge := range []string{"9223372036854775807", "9223372036854775", "4611686018427387904"} {
+		require.NoError(t, params.Save(params.DataCoordCfg.SegmentMaxRows.Key, huge))
+		require.Equal(t, gb, CapSegmentMaxSizeByRows(newJob(nil, age), gb, 44_000_000*12, 44_000_000), "maxRows=%s", huge)
+		require.Equal(t, gb, CapSegmentMaxSizeByRows(newJob(nil, age), gb, 1_000_000*2048, 1_000_000), "maxRows=%s", huge)
+		require.Equal(t, int64(math.MaxInt64), CapSegmentMaxSizeByRows(newJob(nil, age), math.MaxInt64, 1_000_000*2048, 1_000_000), "maxRows=%s", huge)
+	}
+	// a tiny cap and a byte target that is not positive still yield a positive target
+	require.NoError(t, params.Save(params.DataCoordCfg.SegmentMaxRows.Key, "1"))
+	require.Equal(t, int64(1), CapSegmentMaxSizeByRows(newJob(nil, age), gb, 10, 100))
+	require.Equal(t, int64(1), CapSegmentMaxSizeByRows(newJob(nil, age), 0, 44_000_000*12, 44_000_000))
 }

@@ -44,6 +44,7 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		return nil, err
 	}
 	writer.SetSegmentMaxRows(plan.GetMaxSegmentRows())
+	writer.reusedLOBs = newReusedLOBs(lobContext)
 	budget := compactionBudget(plan, compactionParams.TaskMemoryBytes)
 	writer.setWriteBudget(budget.WriteBufferBytes(1))
 	// MergeSort owns the asynchronous record handoff, including segment finalization.
@@ -118,11 +119,10 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 	}
 
 	var predicate func(r storage.Record, ri, i int) bool
-	segmentTotalRows := make([]int64, len(binlogs))
 	switch pkField.DataType {
 	case schemapb.DataType_Int64:
 		predicate = func(r storage.Record, ri, i int) bool {
-			segmentTotalRows[ri]++
+			lineage.recordRead(ri, 1)
 			pk := r.Column(pkField.FieldID).(*array.Int64).Value(i)
 			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
 			expireTs := int64(-1)
@@ -136,7 +136,7 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 		}
 	case schemapb.DataType_VarChar:
 		predicate = func(r storage.Record, ri, i int) bool {
-			segmentTotalRows[ri]++
+			lineage.recordRead(ri, 1)
 			pk := r.Column(pkField.FieldID).(*array.String).Value(i)
 			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
 			expireTs := int64(-1)
@@ -177,16 +177,6 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 			log.Warn(ctx, "failed to abort writer after merge sort error", mlog.Err(abortErr))
 		}
 		return nil, err
-	}
-
-	if lobContext != nil && lobContext.HasReuseAllFields() {
-		for i, segment := range binlogs {
-			totalDeleted := int64(segmentFilters[i].GetDeletedCount() + segmentFilters[i].GetExpiredCount())
-			lobContext.SetSegmentRowStats(segment.GetSegmentID(), segmentTotalRows[i], totalDeleted)
-			if lineage != nil {
-				lineage.sources[i].read = segmentTotalRows[i]
-			}
-		}
 	}
 
 	if err := writer.Close(); err != nil {

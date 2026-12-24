@@ -175,7 +175,8 @@ func TestSQPollGPUHandoff(t *testing.T) {
 	require.Equal(t, 3, q.dispatches) // The GPU worker keeps the second refine task.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	require.Zero(t, s.slots)
+	require.Zero(t, s.slots.active)
+	require.Zero(t, s.slots.gpuActive)
 }
 
 func TestSQPollCancellationDuringTransition(t *testing.T) {
@@ -281,7 +282,8 @@ func TestSQPollShutdownDuringFanout(t *testing.T) {
 			receive(t, stopped)
 			owners.Wait()
 			require.Zero(t, s.queue.len())
-			require.Zero(t, s.slots)
+			require.Zero(t, s.slots.active)
+			require.Zero(t, s.slots.gpuActive)
 			require.Empty(t, s.handles)
 		})
 	}

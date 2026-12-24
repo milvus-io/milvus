@@ -161,7 +161,7 @@ collections, a queue-wait refusal is returned to the caller.
 
 QueryNode always submits QueryView Search and Query tasks to its read
 scheduler (including when `maxQueueWaitRatio` is `0`, which disables only
-queue-wait refusals while keeping `MaxReadConcurrency` and queue-capacity
+queue-wait refusals while keeping execution slots and queue-capacity
 limits active). The view retains its selected segment handles until the task
 completes or the queue refuses it. The scheduler executes those exact handles
 and keeps each view's Search separate from other tasks. StreamingNode growing
