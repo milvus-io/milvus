@@ -39,6 +39,7 @@
 #include "index/ParamUtils.h"
 #include "index/Utils.h"
 #include "indexbuilder/BuildInputMaterializer.h"
+#include "indexbuilder/ClusterStatsInput.h"
 #include "indexbuilder/VectorBuildMaterializer.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "milvus-storage/common/extend_status.h"
@@ -677,6 +678,25 @@ BuildSession::NormalizeAndValidateRequest() {
     AssertInfo(!req_.staging_parent.empty(),
                "index-build staging parent is not configured");
 
+    if (req_.expected_cluster_group_id < 0 ||
+        (req_.vector_cluster_log_files.empty() &&
+         req_.expected_cluster_group_id != 0)) {
+        ThrowInfo(DataFormatBroken,
+                  "unexpected cluster group id {} without cluster stats files",
+                  req_.expected_cluster_group_id);
+    }
+    if (!req_.vector_cluster_log_files.empty()) {
+        const auto type = field_spec_.field_type;
+        if ((type != DataType::VECTOR_FLOAT &&
+             type != DataType::VECTOR_FLOAT16 &&
+             type != DataType::VECTOR_BFLOAT16) ||
+            (req_.family != index::families::kVectorMem &&
+             req_.family != index::families::kVectorDisk)) {
+            ThrowInfo(DataFormatBroken,
+                      "cluster stats require a dense float vector field");
+        }
+    }
+
     if (req_.output.generation == storage::Generation::V3) {
         AssertInfo(!req_.output.packed_file_name.empty(),
                    "V3 index-build output requires a packed file name");
@@ -1149,6 +1169,13 @@ BuildSession::Materialize() {
             if (below_min_effective_rows(materializer->ValidParentRows())) {
                 return nullptr;
             }
+            if (!req_.vector_cluster_log_files.empty()) {
+                materializer->SetClusterData(
+                    ReadClusterStats(*file_manager_context_.chunkManagerPtr,
+                                     req_.vector_cluster_log_files,
+                                     req_.expected_rows,
+                                     req_.expected_cluster_group_id));
+            }
             if (materializer->RequiresEngineBuild() &&
                 vector_side_input.has_value()) {
                 auto scalar_info =
@@ -1186,6 +1213,13 @@ BuildSession::Materialize() {
             if (below_min_effective_rows(
                     materializer->PrimaryLayout().PhysicalRows())) {
                 return nullptr;
+            }
+            if (!req_.vector_cluster_log_files.empty()) {
+                materializer->SetClusterData(
+                    ReadClusterStats(*file_manager_context_.chunkManagerPtr,
+                                     req_.vector_cluster_log_files,
+                                     req_.expected_rows,
+                                     req_.expected_cluster_group_id));
             }
             if (vector_side_input.has_value()) {
                 auto scalar_info =
