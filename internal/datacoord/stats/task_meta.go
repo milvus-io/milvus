@@ -36,6 +36,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+const (
+	statsTaskPageSize = 1000
+	// A batch stays within etcd's default txn op limit; Update chunks smaller limits.
+	statsTaskDeleteBatchSize = 64
+)
+
 type StatsTaskMeta struct {
 	ctx     context.Context
 	catalog metastore.GenericCatalog
@@ -47,7 +53,7 @@ type StatsTaskMeta struct {
 	// segmentID + SubJobType -> statsTask
 	segmentID2Tasks *typeutil.ConcurrentMap[string, *indexpb.StatsTask]
 
-	deprecatedSortTaskIDs []int64
+	hasDeprecatedSortTasks bool
 }
 
 func NewStatsTaskMeta(ctx context.Context, catalog metastore.GenericCatalog) (*StatsTaskMeta, error) {
@@ -70,72 +76,114 @@ func createSecondaryIndexKey(segmentID UniqueID, subJobType string) string {
 
 func (stm *StatsTaskMeta) reloadFromKV() error {
 	record := timerecord.NewTimeRecorder("statsTaskMeta-reloadFromKV")
-	statsTasks, err := metastore.ListValues[*indexpb.StatsTask](stm.ctx, stm.catalog, metastore.StatsTaskType, nil)
-	if err != nil {
-		mlog.Error(stm.ctx, "statsTaskMeta reloadFromKV load stats tasks failed", mlog.Err(err))
-		return err
-	}
-
-	deprecatedSortTaskIDs := make([]int64, 0, len(statsTasks))
-	for _, t := range statsTasks {
-		if t.GetSubJobType() == indexpb.StatsSubJob_Sort {
-			deprecatedSortTaskIDs = append(deprecatedSortTaskIDs, t.GetTaskID())
-			continue
+	hasDeprecatedSortTasks := false
+	after := ""
+	for {
+		// Read pages without a pinned revision so a long legacy backlog scan
+		// does not fail startup if etcd compacts its snapshot mid-walk.
+		listed, err := stm.catalog.List(stm.ctx, metastore.StatsTaskType, nil, metastore.ListOptions{
+			Limit: statsTaskPageSize,
+			After: after,
+		})
+		if err != nil {
+			mlog.Error(stm.ctx, "statsTaskMeta reloadFromKV load stats tasks failed", mlog.Err(err))
+			return err
 		}
-		stm.tasks.Insert(t.GetTaskID(), t)
+		for _, value := range listed.Values {
+			t := value.(*indexpb.StatsTask)
+			if t.GetSubJobType() == indexpb.StatsSubJob_Sort {
+				hasDeprecatedSortTasks = true
+				continue
+			}
+			stm.tasks.Insert(t.GetTaskID(), t)
 
-		secondaryKey := createSecondaryIndexKey(t.GetSegmentID(), t.GetSubJobType().String())
-		stm.segmentID2Tasks.Insert(secondaryKey, t)
+			secondaryKey := createSecondaryIndexKey(t.GetSegmentID(), t.GetSubJobType().String())
+			stm.segmentID2Tasks.Insert(secondaryKey, t)
+		}
+		if listed.Next == "" {
+			break
+		}
+		after = listed.Next
 	}
 
-	stm.deprecatedSortTaskIDs = deprecatedSortTaskIDs
+	stm.hasDeprecatedSortTasks = hasDeprecatedSortTasks
 	mlog.Info(stm.ctx, "statsTaskMeta reloadFromKV done",
 		mlog.Duration("duration", record.ElapseSpan()),
-		mlog.Int("deprecatedSortTasks", len(deprecatedSortTaskIDs)))
+		mlog.Bool("deprecatedSortTasks", hasDeprecatedSortTasks))
 	return nil
 }
 
 func (stm *StatsTaskMeta) StartCleanupDeprecatedSortTasks(ctx context.Context, wg *sync.WaitGroup) {
-	taskIDs := stm.deprecatedSortTaskIDs
-	if len(taskIDs) == 0 {
+	if !stm.hasDeprecatedSortTasks {
 		return
 	}
-	stm.deprecatedSortTaskIDs = nil
+	stm.hasDeprecatedSortTasks = false
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		stm.cleanupDeprecatedSortTasks(ctx, taskIDs)
+		stm.cleanupDeprecatedSortTasks(ctx)
 	}()
 }
 
-func (stm *StatsTaskMeta) cleanupDeprecatedSortTasks(ctx context.Context, taskIDs []int64) {
-	total := len(taskIDs)
-	mlog.Info(ctx, "start cleaning up deprecated sort tasks", mlog.Int("total", total))
+func (stm *StatsTaskMeta) cleanupDeprecatedSortTasks(ctx context.Context) {
+	mlog.Info(ctx, "start cleaning up deprecated sort tasks")
 	cleaned := 0
-	for _, id := range taskIDs {
+	lastProgress := 0
+	after := ""
+	for {
 		select {
 		case <-ctx.Done():
-			mlog.Info(ctx, "deprecated sort task cleanup aborted",
-				mlog.Int("cleaned", cleaned),
-				mlog.Int("remaining", total-cleaned))
+			mlog.Info(ctx, "deprecated sort task cleanup aborted", mlog.Int("cleaned", cleaned))
 			return
 		default:
 		}
-		if err := stm.catalog.Update(ctx, metastore.DropStatsTask(id)); err != nil {
-			mlog.RatedWarn(ctx, rate.Limit(10), "drop deprecated sort task failed",
-				mlog.FieldTaskID(id), mlog.Err(err))
-			continue
+		listed, err := stm.catalog.List(ctx, metastore.StatsTaskType, nil, metastore.ListOptions{
+			Limit: statsTaskPageSize,
+			After: after,
+		})
+		if err != nil {
+			mlog.Warn(ctx, "list stats tasks for deprecated sort task cleanup failed",
+				mlog.Int("cleaned", cleaned), mlog.Err(err))
+			return
 		}
-		cleaned++
-		if cleaned%10000 == 0 {
-			mlog.Info(ctx, "deprecated sort task cleanup progress",
-				mlog.Int("cleaned", cleaned),
-				mlog.Int("total", total))
+		batch := make([]metastore.UpdateAction, 0, min(statsTaskDeleteBatchSize, len(listed.Values)))
+		for _, value := range listed.Values {
+			t := value.(*indexpb.StatsTask)
+			if t.GetSubJobType() != indexpb.StatsSubJob_Sort {
+				continue
+			}
+			batch = append(batch, metastore.DropStatsTask(t.GetTaskID()))
+			if len(batch) == statsTaskDeleteBatchSize {
+				cleaned += stm.dropDeprecatedSortTaskBatch(ctx, batch)
+				batch = batch[:0]
+				if cleaned-lastProgress >= 10000 {
+					mlog.Info(ctx, "deprecated sort task cleanup progress", mlog.Int("cleaned", cleaned))
+					lastProgress = cleaned
+				}
+				if ctx.Err() != nil {
+					mlog.Info(ctx, "deprecated sort task cleanup aborted", mlog.Int("cleaned", cleaned))
+					return
+				}
+			}
 		}
+		if len(batch) > 0 {
+			cleaned += stm.dropDeprecatedSortTaskBatch(ctx, batch)
+		}
+		if listed.Next == "" {
+			break
+		}
+		after = listed.Next
 	}
-	mlog.Info(ctx, "deprecated sort task cleanup finished",
-		mlog.Int("cleaned", cleaned),
-		mlog.Int("total", total))
+	mlog.Info(ctx, "deprecated sort task cleanup finished", mlog.Int("cleaned", cleaned))
+}
+
+func (stm *StatsTaskMeta) dropDeprecatedSortTaskBatch(ctx context.Context, batch []metastore.UpdateAction) int {
+	if err := stm.catalog.Update(ctx, batch...); err != nil {
+		mlog.Warn(ctx, "drop deprecated sort task batch failed",
+			mlog.Int("batchSize", len(batch)), mlog.Err(err))
+		return 0
+	}
+	return len(batch)
 }
 
 func (stm *StatsTaskMeta) UpdateMetrics() {

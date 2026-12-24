@@ -49,7 +49,7 @@ func TestMetaPrefetchReplacesRecoveryScans(t *testing.T) {
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil)
 	catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil).Maybe()
 	catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil)
-	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, []string(nil), mock.Anything).Return(metastore.ListResult{}, nil)
 	catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil)
 	catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil)
 	catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, []string(nil), metastore.ListOptions{}).Return(metastore.ListResult{}, nil)

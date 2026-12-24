@@ -80,7 +80,7 @@ func (s *statsTaskMetaSuite) Test_Method() {
 					SubJobType: indexpb.StatsSubJob_Sort,
 				},
 			}), nil)
-			catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.StatsTaskType)).Return(nil).Times(2)
+			catalog.EXPECT().Update(mock.Anything, mocks.DropOf(metastore.StatsTaskType), mocks.DropOf(metastore.StatsTaskType)).Return(nil).Once()
 
 			m, err := NewStatsTaskMeta(context.Background(), catalog)
 			s.NoError(err)
@@ -93,13 +93,13 @@ func (s *statsTaskMetaSuite) Test_Method() {
 			_, ok = m.tasks.Get(int64(3))
 			s.False(ok)
 
-			s.Equal([]int64{1, 3}, m.deprecatedSortTaskIDs)
+			s.True(m.hasDeprecatedSortTasks)
 
 			var wg sync.WaitGroup
 			m.StartCleanupDeprecatedSortTasks(context.Background(), &wg)
 			wg.Wait()
 
-			s.Nil(m.deprecatedSortTaskIDs)
+			s.False(m.hasDeprecatedSortTasks)
 		})
 	})
 
