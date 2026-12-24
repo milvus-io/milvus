@@ -514,8 +514,15 @@ func (sm *SnapshotMeta) SaveSnapshot(ctx context.Context, snapshot *snapshotstor
 	// Hold the per-snapshot lock across all object and catalog writes so
 	// pending GC skips an active save without blocking the GC loop.
 	snapshotID := snapshot.SnapshotInfo.GetId()
-	lock := sm.getPinLock(snapshotID)
-	lock.Lock()
+	var lock *sync.Mutex
+	for {
+		lock = sm.getPinLock(snapshotID)
+		lock.Lock()
+		if cur, ok := sm.pinLocks.Get(snapshotID); ok && cur == lock {
+			break
+		}
+		lock.Unlock()
+	}
 	saved := false
 	defer func() {
 		if !saved {
@@ -1092,12 +1099,17 @@ func (sm *SnapshotMeta) hasInMemorySnapshot(id UniqueID) bool {
 // deletes exact snapshot objects while holding the lock, and drops the marker.
 func (sm *SnapshotMeta) CleanupPendingSnapshot(ctx context.Context, candidate *datapb.SnapshotInfo) (bool, error) {
 	id := candidate.GetId()
+	collectionID := candidate.GetCollectionId()
 	lock := sm.getPinLock(id)
 	if !lock.TryLock() {
+		mlog.Info(ctx, "skipped pending snapshot cleanup: active save holds snapshot lock",
+			mlog.Int64("snapshotID", id), mlog.Int64("collectionID", collectionID))
 		return false, nil
 	}
 	if cur, ok := sm.pinLocks.Get(id); !ok || cur != lock {
 		lock.Unlock()
+		mlog.Info(ctx, "skipped pending snapshot cleanup: snapshot lock entry detached",
+			mlog.Int64("snapshotID", id), mlog.Int64("collectionID", collectionID))
 		return false, nil
 	}
 	defer func() {
@@ -1109,20 +1121,29 @@ func (sm *SnapshotMeta) CleanupPendingSnapshot(ctx context.Context, candidate *d
 		lock.Unlock()
 	}()
 
-	current, exists, err := sm.catalog.GetSnapshot(ctx, candidate.GetCollectionId(), id)
+	current, exists, err := sm.catalog.GetSnapshot(ctx, collectionID, id)
 	if err != nil {
 		return false, merr.Wrap(err, "failed to revalidate pending snapshot")
 	}
 	if !exists {
+		mlog.Info(ctx, "skipped pending snapshot cleanup: catalog record no longer exists",
+			mlog.Int64("snapshotID", id), mlog.Int64("collectionID", collectionID))
 		return false, nil
 	}
-	if current.GetId() != id || current.GetCollectionId() != candidate.GetCollectionId() ||
+	if current.GetId() != id || current.GetCollectionId() != collectionID ||
 		current.GetState() != datapb.SnapshotState_SnapshotStatePending ||
 		current.GetPendingStartTime() != candidate.GetPendingStartTime() {
+		mlog.Info(ctx, "skipped pending snapshot cleanup: catalog state or pending start time changed",
+			mlog.Int64("snapshotID", id),
+			mlog.Int64("collectionID", collectionID),
+			mlog.String("currentState", current.GetState().String()))
 		return false, nil
 	}
 
 	manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(sm.chunkManager.RootPath(), current.GetCollectionId(), id)
+	// LocalChunkManager and RemoteChunkManager return nil when a prefix matches
+	// no objects. Retain PENDING on any error (including ErrIoKeyNotFound) so a
+	// first-error NotFound from parallel removal cannot mask another worker's failure.
 	if err := sm.chunkManager.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
 		return false, merr.Wrap(err, "failed to remove pending snapshot manifests")
 	}

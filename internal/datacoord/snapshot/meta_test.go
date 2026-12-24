@@ -5293,3 +5293,60 @@ func TestSnapshotMeta_CleanupPendingSnapshot(t *testing.T) {
 		}
 	})
 }
+
+func TestSnapshotMeta_SaveSnapshotRetriesDetachedLock(t *testing.T) {
+	ctx := t.Context()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	cat := kv_datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	var calls atomic.Int32
+	var origGetPinLock func(*SnapshotMeta, UniqueID) *sync.Mutex
+	pLock := mockey.Mock((*SnapshotMeta).getPinLock).Origin(&origGetPinLock).To(func(s *SnapshotMeta, id UniqueID) *sync.Mutex {
+		l := origGetPinLock(s, id)
+		if calls.Add(1) == 1 {
+			// Simulate concurrent removal before lock.Lock() completes.
+			s.pinLocks.Remove(id)
+		}
+		return l
+	}).Build()
+	defer pLock.UnPatch()
+
+	inWrite, releaseWrite := make(chan struct{}), make(chan struct{})
+	var origSave func(*snapshotstorage.SnapshotWriter, context.Context, *snapshotstorage.SnapshotData) (string, error)
+	pWrite := mockey.Mock((*snapshotstorage.SnapshotWriter).Save).Origin(&origSave).To(
+		func(w *snapshotstorage.SnapshotWriter, callCtx context.Context, data *snapshotstorage.SnapshotData) (string, error) {
+			close(inWrite)
+			<-releaseWrite
+			return origSave(w, callCtx, data)
+		}).Build()
+	defer pWrite.UnPatch()
+
+	data := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Id: 5002, CollectionId: 100, Name: "detached_retry"},
+		Collection:   &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "c100"}},
+		Segments:     []*datapb.SegmentDescription{{SegmentId: 1000}},
+	}
+	saveDone := make(chan error, 1)
+	go func() { saveDone <- sm.SaveSnapshot(ctx, data) }()
+	<-inWrite
+
+	require.Equal(t, int32(2), calls.Load())
+	// While SaveSnapshot is writing, the re-acquired registered lock must fence GC.
+	cleaned, cleanupErr := sm.CleanupPendingSnapshot(ctx, &datapb.SnapshotInfo{
+		Id:               5002,
+		CollectionId:     100,
+		State:            datapb.SnapshotState_SnapshotStatePending,
+		PendingStartTime: data.SnapshotInfo.GetPendingStartTime(),
+	})
+	require.NoError(t, cleanupErr)
+	require.False(t, cleaned)
+
+	close(releaseWrite)
+	require.NoError(t, <-saveDone)
+	stored, exists, err := cat.GetSnapshot(ctx, 100, 5002)
+	require.NoError(t, err)
+	require.True(t, exists && stored.GetState() == datapb.SnapshotState_SnapshotStateCommitted)
+}

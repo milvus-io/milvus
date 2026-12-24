@@ -2426,7 +2426,6 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 				continue
 			}
 			if !cleaned {
-				snapshotLog.Info(ctx, "skipped pending snapshot cleanup after revalidation")
 				continue
 			}
 
