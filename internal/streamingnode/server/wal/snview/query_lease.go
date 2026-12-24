@@ -144,7 +144,7 @@ func (s *snShardView) advancePendingDownLocked(version qviews.QueryViewVersion, 
 	if !entry.pendingDown {
 		return
 	}
-	if entry.queryRefs > 0 {
+	if entry.queryRefs > 0 || len(entry.iteratorLeases) != 0 {
 		return
 	}
 	if remaining := time.Until(entry.leaseExpireAt); remaining > 0 {
@@ -169,6 +169,7 @@ func (s *snShardView) advancePendingDownLocked(version qviews.QueryViewVersion, 
 }
 
 func (entry *snViewEntry) cancelPendingDown() {
+	entry.clearIteratorLeases()
 	entry.pendingDown = false
 	if entry.downTimer != nil {
 		entry.downTimer.Stop()
@@ -180,6 +181,7 @@ func (entry *snViewEntry) cancelPendingDown() {
 // references still gate Down through advancePendingDownLocked.
 // Caller holds the shard mutex.
 func (entry *snViewEntry) disableServingLease() {
+	entry.clearIteratorLeases()
 	entry.leaseDisabled = true
 	entry.leaseExpireAt = time.Time{}
 	if entry.downTimer != nil {

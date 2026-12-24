@@ -143,6 +143,12 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	}
 
 	shardID := qviews.FromProtoShardID(req.GetShardId())
+	if pin := req.GetIteratorView(); pin != nil {
+		if !req.GetLegacySearchRequest().GetIsIterator() || req.GetBarrierMvcc() == 0 ||
+			(pin.GetVersion() == nil && (pin.GetLeaseId() != "" || pin.GetReplicaId() != 0)) {
+			return nil, viewerror.NewUnknownError("invalid search iterator view request")
+		}
+	}
 	var schemaVersion int32
 	switch request := req.GetRequest().(type) {
 	case *viewpb.GetQueryPlanRequest_LegacySearchRequest:
@@ -158,8 +164,10 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, nil, snview.PlanningOptions{BypassHandoff: true})
 	} else {
 		lease, err = views.AcquireUpViewForPlanning(ctx, shardID, &schemaVersion, snview.PlanningOptions{
-			BypassHandoff: req.GetBypassHandoff() || requestIgnoresGrowing(req),
-			PrimaryOnly:   req.GetPrimaryOnly(),
+			BypassHandoff:   req.GetBypassHandoff() || requestIgnoresGrowing(req),
+			PrimaryOnly:     req.GetPrimaryOnly() || req.GetIteratorView() != nil,
+			IteratorView:    req.GetIteratorView(),
+			IteratorBarrier: req.GetBarrierMvcc(),
 		})
 	}
 	leaseTimer.End(err)
@@ -192,6 +200,7 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	if err != nil {
 		return nil, err
 	}
+	primary.IteratorLeaseId = lease.IteratorLeaseID
 	response = &viewpb.GetQueryPlanResponse{Primary: primary}
 	if mirror := lease.Mirror; mirror != nil && mirror.Meta.GetSchemaVersion() == schemaVersion && mirror.Meta.GetCollectionId() == lease.Meta.GetCollectionId() {
 		target, err := w.buildPlannedQueryForLease(ctx, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)

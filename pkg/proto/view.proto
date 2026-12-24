@@ -369,6 +369,23 @@ message GetQueryPlanRequest {
     bool bypass_handoff = 10;
     // Keep the primary handoff route and omit any mirror plan.
     bool primary_only = 11;
+    // SearchIterator V2: empty on open, exact replica/version/lease on resume.
+    SearchIteratorView iterator_view = 12;
+}
+
+message SearchIteratorView {
+    int64 replica_id = 1;
+    QueryViewVersion version = 2;
+    string lease_id = 3;
+}
+
+// Proxy-only envelope. The SDK echoes the opaque cursor; segcore still sees
+// the original distance/PK/element boundary, not the per-vchannel leases.
+message SearchIteratorSnapshot {
+    string position = 1;
+    int64 collection_id = 2;
+    uint64 barrier_mvcc = 3;
+    map<string, SearchIteratorView> views = 4;
 }
 
 message GetMVCCTimestampRequest {
@@ -387,6 +404,8 @@ message PlannedQuery {
     ExecutionSummary execution_summary = 3;
     // Consumed by QueryViewClient; not part of the reusable worker plan.
     QueryPlanClientOptimizeInfo client_optimize_info = 4;
+    // Only a planner that retained this exact view can confirm the lease.
+    string iterator_lease_id = 5;
 }
 
 // MirrorExecution attaches a secondary target plan and its execution policy.

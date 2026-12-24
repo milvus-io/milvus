@@ -168,6 +168,7 @@ func newShardViewQueryClient(
 
 // ShardSearchRequest contains the parameters for a shard-level search execution.
 type ShardSearchRequest struct {
+	iteratorView    *viewpb.SearchIteratorView
 	TotalChannelNum int32
 	VChannel        string
 	Req             *internalpb.SearchRequest
@@ -196,7 +197,8 @@ type ShardQueryRequest struct {
 // Replica resolution is handled internally. Results are fed into the provided reducer.
 // Returns the ShardPlan for potential requery.
 func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchRequest) (*ShardPlan, error) {
-	if cfg := s.replicaSelectionConfig(); cfg.LatencyWeighted || cfg.HedgeEnabled {
+	// A second replica cannot satisfy a pin, and racing opens would leave unused leases.
+	if cfg := s.replicaSelectionConfig(); req.iteratorView == nil && (cfg.LatencyWeighted || cfg.HedgeEnabled) {
 		return s.searchWithReplicaSelection(ctx, req, cfg)
 	}
 	return s.executeShard(ctx, req.VChannel, s.searchParams(req, false))
@@ -210,6 +212,7 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 		consistencyLevel: input.ConsistencyLevel,
 		mvcc:             req.MVCC,
 		barrierMVCC:      req.BarrierMVCC,
+		iteratorView:     req.iteratorView,
 		retryErrors:      req.retryErrors,
 		buildPlanReq: func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
@@ -331,6 +334,7 @@ func (s *shardViewQueryClient) SearchStreams(
 			consistencyLevel: req.Req.GetConsistencyLevel(),
 			mvcc:             req.MVCC,
 			barrierMVCC:      req.BarrierMVCC,
+			iteratorView:     req.iteratorView,
 			retryErrors:      req.retryErrors,
 			retryState:       retry,
 			cancelStreams:    cancelWorkers,
@@ -700,6 +704,7 @@ func (s *shardViewQueryClient) QueryStream(
 // shardExecParams parameterizes the per-shard Phase 1 + Phase 2 execution.
 // Search and Query use executeShard with these callbacks.
 type shardExecParams struct {
+	iteratorView     *viewpb.SearchIteratorView
 	newAttempt       func() *shardBranchAttempt
 	commit           func(branchResult) error // Foreground only, after selecting a buffered winner.
 	tryClaimExtra    func() bool
@@ -821,9 +826,15 @@ func (s *shardViewQueryClient) executeShard(
 		}
 		return loadCheck.check(ctx)
 	}
-	route, err := s.replicas.route(vchannel)
-	if err != nil {
-		return nil, err
+	pin := params.iteratorView
+	resume := pin.GetVersion() != nil
+	var route *replicaRoute
+	if !resume {
+		var err error
+		route, err = s.replicas.route(vchannel)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if retry.tried == nil {
 		retry.tried = make(map[qviews.Replica]bool)
@@ -847,14 +858,20 @@ func (s *shardViewQueryClient) executeShard(
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if !retryOverload && s.maxRetries > 0 && retry.attempt >= s.maxRetries && !route.hasUntried(retry.tried) {
-			return nil, retry.lastErr
-		}
-
 		var candidate qviews.Replica
 		var sessionsUpdated bool
 		var err error
-		if retryOverload {
+		if resume {
+			// Retry transport failures on the same replica, even if discovery
+			// now advertises a newer version. Never hedge or rotate a cursor.
+			if retry.attempt >= max(1, s.maxRetries) {
+				return nil, retry.lastErr
+			}
+			candidate = qviews.Replica{ReplicaID: pin.ReplicaId, MaxUpViewVersion: qviews.FromProtoQueryViewVersion(pin.Version)}
+			clear(retry.deadNodes)
+		} else if !retryOverload && s.maxRetries > 0 && retry.attempt >= s.maxRetries && !route.hasUntried(retry.tried) {
+			return nil, retry.lastErr
+		} else if retryOverload {
 			var found bool
 			candidate, found = route.alternative(retry.lastReplica, retry.tried, nil)
 			if !found {
@@ -875,7 +892,7 @@ func (s *shardViewQueryClient) executeShard(
 			return nil, err
 		}
 		retry.tried[candidate] = false
-		if _, failed := retry.previousReplicas[candidate.ReplicaID]; failed && route.hasUntried(retry.tried) {
+		if _, failed := retry.previousReplicas[candidate.ReplicaID]; !resume && failed && route.hasUntried(retry.tried) {
 			// Prefer another replica after a receive failure, without banning this one.
 			retry.attempt--
 			continue
@@ -886,7 +903,11 @@ func (s *shardViewQueryClient) executeShard(
 
 		// Phase 1: GetQueryPlan with consistency routing.
 		planReq := params.buildPlanReq(targetShardID)
-		planReq.BypassHandoff = retry.attempt > 0 || len(params.retryErrors) > 0
+		planReq.BypassHandoff = !resume && (retry.attempt > 0 || len(params.retryErrors) > 0)
+		if pin != nil {
+			planReq.IteratorView = pin
+			planReq.PrimaryOnly = true
+		}
 		planTimer := clientPlan.Begin()
 		response, source, err := s.executeGetQueryPlan(ctx, targetShardID, planReq, params)
 		planTimer.End(err)
@@ -909,6 +930,13 @@ func (s *shardViewQueryClient) executeShard(
 
 		primary := response.GetPrimary()
 		plan := primary.GetPlan()
+		// Old planners may silently ignore the new field. Require an explicit
+		// acknowledgement before accepting even an inline or empty response.
+		if pin != nil && (primary.GetIteratorLeaseId() == "" || plan.GetVersion() == nil ||
+			!proto.Equal(plan.GetShardId(), planReq.GetShardId()) || response.GetMirror() != nil ||
+			(resume && (primary.IteratorLeaseId != pin.LeaseId || !proto.Equal(plan.Version, pin.Version)))) {
+			return nil, merr.Wrap(merr.ErrSnapshotNotFound, "planner did not confirm search iterator view")
+		}
 		// Handoff (or an exact old schema) may select a version below the
 		// advertised maximum. Failure of that version does not exclude the
 		// maximum: retry planning within the existing budget without waiting
@@ -967,6 +995,7 @@ func (s *shardViewQueryClient) executeShard(
 func retainShardPlan(response *viewpb.PlannedQuery, shardID qviews.ShardID, workNodes []qviews.WorkNode, walReplica *types.PChannelInfoAssigned) *ShardPlan {
 	plan := response.GetPlan()
 	retained := &ShardPlan{
+		IteratorLeaseID:  response.GetIteratorLeaseId(),
 		walReplica:       walReplica,
 		ShardID:          shardID,
 		Version:          plan.Version,

@@ -29,6 +29,99 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+func TestIteratorViewOpenRetainsSuccessfulStreamPlan(t *testing.T) {
+	setupTestReplicaRouting(t)
+	channel := "by-dev-rootcoord-dml_0_100v0"
+	attempts := 0
+	planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		assert.NotNil(t, req.IteratorView)
+		assert.Nil(t, req.IteratorView.GetVersion())
+		assert.True(t, req.PrimaryOnly)
+		attempts++
+		plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
+		id := "unused"
+		if attempts > 1 {
+			plan.Version.QueryVersion++
+			id = "successful"
+		}
+		return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan, IteratorLeaseId: id}}, nil
+	}}
+	service := &legacyServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+		if req.GetVersion().GetQueryVersion() == 1 {
+			return &fakeSearchStream{recv: []fakeSearchStreamRecv{{err: status.Error(codes.Unavailable, "before first chunk")}}}, nil
+		}
+		return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: newTestSearchChunk(1, []int64{10}, []float32{0.9})}}}, nil
+	}}
+	client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 2}, planner, service, &legacyResolver{vchannels: []string{channel}})
+	result, err := client.Legacy().Search(t.Context(), &LegacySearchRequest{
+		Req:            &internalpb.SearchRequest{CollectionID: 100, IsIterator: true, Nq: 1, Topk: 1, MetricType: "IP"},
+		AllowStreaming: true, ReduceStreamChunkBytes: 128, BarrierMVCC: 42,
+		IteratorSnapshot: &viewpb.SearchIteratorSnapshot{},
+	})
+	require.NoError(t, err)
+	_, err = result.Stream.Recv()
+	require.NoError(t, err)
+	require.NoError(t, result.Stream.Close())
+	require.Equal(t, 2, attempts)
+	require.Equal(t, "successful", result.GetPlans()[0].IteratorLeaseID)
+	require.EqualValues(t, 2, result.GetPlans()[0].Version.QueryVersion)
+}
+
+func TestIteratorViewRetryUsesOnlyPinnedReplica(t *testing.T) {
+	setupTestReplicaRouting(t)
+	shard := qviews.ShardID{ReplicaID: 73, VChannel: "by-dev-rootcoord-dml_0_100v0"}
+	pin := &viewpb.SearchIteratorView{ReplicaId: shard.ReplicaID, Version: &viewpb.QueryViewVersion{QueryVersion: 1}, LeaseId: "lease"}
+	for _, stream := range []bool{false, true} {
+		var requests []*viewpb.GetQueryPlanRequest
+		primary := &viewpb.PlannedQuery{Plan: legacySearchPlan(shard, qviews.NewQueryNode(11)), IteratorLeaseId: pin.LeaseId}
+		planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, id qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			assert.Equal(t, shard, id)
+			requests = append(requests, proto.CloneOf(req))
+			if len(requests) == 1 {
+				return nil, status.Error(codes.Unavailable, "transient planning failure")
+			}
+			return &viewpb.GetQueryPlanResponse{Primary: proto.CloneOf(primary)}, nil
+		}}
+		service := &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{
+			shard.VChannel: newTestSearchChunk(1, []int64{10}, []float32{0.9}),
+		}}
+		client := NewLegacyViewQueryClient(ViewQueryClientConfig{MaxRetries: 2}, planner, service, &legacyResolver{vchannels: []string{shard.VChannel}})
+		req := &LegacySearchRequest{
+			Req:            &internalpb.SearchRequest{CollectionID: 100, IsIterator: true, Nq: 1, Topk: 1, MetricType: "IP"},
+			AllowStreaming: stream, ReduceStreamChunkBytes: 128, BarrierMVCC: 42,
+			IteratorSnapshot: &viewpb.SearchIteratorSnapshot{Position: "c1:position", Views: map[string]*viewpb.SearchIteratorView{shard.VChannel: pin}},
+		}
+		result, err := client.Legacy().Search(t.Context(), req)
+		require.NoError(t, err)
+		if stream {
+			_, err = result.Stream.Recv()
+			require.NoError(t, err)
+			require.NoError(t, result.Stream.Close())
+		}
+		require.Len(t, requests, 2)
+		for _, planReq := range requests {
+			require.True(t, planReq.PrimaryOnly)
+			require.False(t, planReq.BypassHandoff)
+			require.True(t, proto.Equal(pin, planReq.IteratorView))
+			require.EqualValues(t, 42, planReq.GetBarrierMvcc())
+		}
+		require.Equal(t, pin.LeaseId, result.GetPlans()[0].IteratorLeaseID)
+
+		primary.Plan.Version.QueryVersion++
+		_, err = client.Legacy().Search(t.Context(), req)
+		require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+		primary.Plan.Version.QueryVersion--
+		primary.IteratorLeaseId = ""
+		_, err = client.Legacy().Search(t.Context(), req)
+		require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+		require.Len(t, requests, 4)
+		req.IteratorSnapshot.Views = nil
+		_, err = client.Legacy().Search(t.Context(), req)
+		require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+		require.Len(t, requests, 4, "reject a changed topology before planning")
+	}
+}
+
 func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}

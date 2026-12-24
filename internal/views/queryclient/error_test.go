@@ -41,6 +41,7 @@ func TestToMilvusErrorPreservesBusinessStatus(t *testing.T) {
 		merr.SegcoreError(int32(merr.CodeInvalidParameter), "invalid ef"),
 		merr.Wrap(merr.WrapErrFieldNotFound(100), "query field"),
 		merr.WrapErrCollectionNotLoaded(1),
+		merr.Wrap(merr.ErrSnapshotNotFound, "search iterator view unavailable; restart the iterator"),
 		merr.WrapErrServiceNotReadyMsg("preparing"),
 		merr.WrapErrServiceUnavailableMsg("retry later"),
 	} {

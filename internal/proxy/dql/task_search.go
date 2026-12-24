@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -152,7 +153,8 @@ type SearchTask struct {
 
 	resolvedTimezoneStr string
 
-	isIterator bool
+	isIterator       bool
+	iteratorSnapshot *viewpb.SearchIteratorSnapshot // V2 view pins; unchanged across whole-request retries.
 	// we always remove pk field from output fields, as search result already contains pk field.
 	// if the user explicitly set pk field in output fields, we add it back to the result.
 	userRequestedPkFieldExplicitly bool
@@ -1181,8 +1183,12 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	_, hasGroupByFields := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
 	t.legacyGroupByWire = hasGroupByField && !hasGroupByFields && t.request.GetSearchAggregation() == nil
 
+	params, snapshot, err := iteratorPageParams(t.request.GetSearchParams(), t.GetCollectionID(), t.request.GetGuaranteeTimestamp())
+	if err != nil {
+		return err
+	}
 	plan, queryInfo, offset, isIterator, orderByFields, searchType, err := t.tryGeneratePlan(
-		t.request.GetSearchParams(),
+		params,
 		t.request.GetDsl(),
 		t.request.GetExprTemplateValues(),
 		nil,
@@ -1192,6 +1198,14 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if info := queryInfo.GetSearchIteratorV2Info(); info != nil && info.LastBound == nil {
+		// Only a new iterator may open leases. Legacy c1 and last-bound-only
+		// continuations have no way to identify their original views.
+		snapshot = &viewpb.SearchIteratorSnapshot{}
+	} else if snapshot != nil && info == nil {
+		return merr.WrapErrParameterInvalidMsg("view cursor requires SearchIterator V2")
+	}
+	t.iteratorSnapshot = snapshot
 	t.orderByFields = orderByFields
 
 	t.SearchType = searchType
@@ -1665,6 +1679,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		result, err := legacy.Search(ctx, &queryclient.LegacySearchRequest{
 			Req:                    searchRequest,
+			IteratorSnapshot:       t.iteratorSnapshot,
 			BarrierMVCC:            t.MvccTimestamp,
 			AllowStreaming:         enableReduceStream,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
@@ -2314,16 +2329,15 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 		if iterInfo := t.queryInfos[0].GetSearchIteratorV2Info(); iterInfo != nil {
 			bound := getLastBound(t.result, iterInfo.LastBound, metricType)
 			hasPK, pkBytes, elemIdx := lastPageCursorState(t.result.Results)
+			position := encodeSearchIterCursor(bound, primaryFieldSchema.GetDataType(), hasPK, pkBytes, elemIdx)
+			cursor, err := t.iteratorPageCursor(position)
+			if err != nil {
+				return err
+			}
 			t.result.Results.SearchIteratorV2Results = &schemapb.SearchIteratorV2Results{
 				Token:     iterInfo.GetToken(),
 				LastBound: bound,
-				Cursor: encodeSearchIterCursor(
-					bound,
-					primaryFieldSchema.GetDataType(),
-					hasPK,
-					pkBytes,
-					elemIdx,
-				),
+				Cursor:    cursor,
 			}
 		}
 	}
