@@ -230,6 +230,35 @@ segments. A DataVersion change requires fresh view metadata but does not by
 itself require relocating every surviving SegmentID. Placement retention and
 materialization compatibility are separate decisions.
 
+### Must placement
+
+For each unplaced segment, evaluate every eligible node against the current
+partial assignment. Keep the true maximum gain fixed. Only nodes satisfying
+`maxGain - gain <= scoreEpsilon` (1e-9) compete in the tie-break. Comparing
+each contender to the previous winner could admit a chain of progressively
+worse scores outside this band.
+
+1. With `ResourceGroupWeight > 0`, prefer the smallest projected logical size
+   `base[node] + rows[node]`. This includes the current shard's retained and
+   newly placed segments. The incoming segment adds the same size everywhere.
+   With `ResourceGroupWeight == 0`, skip this comparison.
+2. Prefer the smallest deterministic SplitMix64 value for the collection,
+   replica, stable 64-bit VChannel hash and node. The VChannel distinguishes
+   zero-size shards in one replica even when every projected load is equal.
+3. Break any remaining tie by smaller node ID.
+
+This spreads small collections inside the default 100,000-unit RG tolerance
+when gains tie. Fanout and reuse costs still affect gain. A small shard can
+stay on one node while the next collection chooses a lighter node.
+
+Ordinary planning subtracts the shard's old contribution and updates the
+batch projection after accepting a replacement. Published-schema recovery
+uses the same Must rule for retained membership. Each recovery starts from
+the pinned node totals minus that shard's contribution. It does not carry
+earlier recovery placements forward as batch deltas.
+
+### Optional optimization
+
 For optional work, search bounded candidates:
 
 - Move one segment between eligible nodes.

@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -134,6 +135,18 @@ struct IndexCapabilityEntry {
     PkIndexType pk_index_type{PkIndexType::UNKNOWN};
 };
 
+struct StaticIndexCapability {
+    std::string family;
+    DataType value_type{DataType::NONE};
+    index::ReaderCaps caps;
+};
+
+struct CapabilityResolveOption {
+    // Target JSON path when selecting for a JSON expression; unrelated lazy
+    // typed JSON path entries stay cold instead of inspecting remote metadata.
+    std::optional<std::string_view> json_path;
+};
+
 struct IndexRegistration {
     IndexKey key;
     IndexKind kind{IndexKind::Scalar};
@@ -142,6 +155,8 @@ struct IndexRegistration {
     // Meaningful only when the registration is the DataCoord-declared PK lookup
     // index; otherwise UNKNOWN.
     PkIndexType pk_index_type{PkIndexType::UNKNOWN};
+    // Set for scalar indexes (eager or lazy) that can serve raw column values.
+    bool has_raw_data{false};
 
     bool
     IsInterimVector() const {

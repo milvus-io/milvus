@@ -54,6 +54,7 @@
 #include "query/PlanNode.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/OutputFields.h"
+#include "storage/LoadContext.h"
 #include "storage/Util.h"
 
 namespace milvus::segcore {
@@ -141,14 +142,8 @@ SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
     // Use a per-call OpContext for storage_usage; sharing op_ctx across
     // segments would make each segment's search_storage_cost_ accumulate
     // every prior segment's bytes.
-    milvus::OpContext local_ctx;
-    local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
-    if (op_ctx != nullptr) {
-        local_ctx.cancellation_token = op_ctx->cancellation_token;
-        local_ctx.runtime_load_priority =
-            op_ctx->runtime_load_priority.value_or(
-                milvus::proto::common::LoadPriority::HIGH);
-    }
+    storage::LoadContext read(op_ctx);
+    auto& local_ctx = read.ctx;
     auto field_data = bulk_subscript(
         &local_ctx, pk_field_id, results.seg_offsets_.data(), size);
     results.pk_type_ = DataType(field_data->type());
@@ -446,8 +441,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     // Carry the upstream cancel_token down into FillTargetEntry so the
     // take()/Arrow-convert path can short-circuit on abort.
     milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    fte_op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     fte_op_ctx.cancellation_token = cancel_token;
     // Size estimation is complete. Field reads use their own protection.
     lck.unlock();
@@ -484,6 +478,15 @@ SegmentInternalInterface::RetrieveWithSnapshot(
         get_entry_cost / 1000);
 
     milvus::futures::throwIfCancelled(cancel_token);
+    // A filter can select only long values from a mostly NULL growing field.
+    // Check the fields actually returned, excluding deferred projections.
+    if (type() == SegmentType::Growing && result_rows > 0) {
+        const auto& fields = results->fields_data();
+        check_decoded_size =
+            std::any_of(fields.begin(), fields.end(), [](const auto& field) {
+                return IsVariableDataType(static_cast<DataType>(field.type()));
+            });
+    }
     // Physical widths and group averages do not bound the serialized output.
     if (check_decoded_size && !plan->plan_node_->has_percentile_ &&
         results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
@@ -904,8 +907,7 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     // Carry the upstream cancel_token down into the take() + Arrow-convert
     // path so RetrieveByOffsets on external fields can short-circuit.
     milvus::OpContext fte_op_ctx;
-    fte_op_ctx.runtime_load_priority =
-        milvus::proto::common::LoadPriority::HIGH;
+    fte_op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
     fte_op_ctx.cancellation_token = cancel_token;
     FillTargetEntryWithSnapshot(snapshot,
                                 trace_ctx,
@@ -1076,12 +1078,7 @@ SegmentInternalInterface::get_field_avg_size(FieldId field_id) const {
     // Retrieve already holds mutex_; acquiring it again may deadlock
     // when a writer is waiting.
     if (IsVariableDataType(data_type)) {
-        if (variable_fields_avg_size_.find(field_id) ==
-            variable_fields_avg_size_.end()) {
-            return 0;
-        }
-
-        return variable_fields_avg_size_.at(field_id).second;
+        return GetVariableFieldStatsUnlocked(field_id).AvgSize();
     } else {
         return field_meta.get_sizeof();
     }
@@ -1110,15 +1107,9 @@ SegmentInternalInterface::set_field_avg_size(const FieldMeta& field_meta,
     if (IsVariableDataType(data_type)) {
         AssertInfo(num_rows > 0,
                    "The num rows of field data should be greater than 0");
-        if (variable_fields_avg_size_.find(field_id) ==
-            variable_fields_avg_size_.end()) {
-            variable_fields_avg_size_.emplace(field_id, std::make_pair(0, 0));
-        }
-
-        auto& field_info = variable_fields_avg_size_.at(field_id);
-        auto size = field_info.first * field_info.second + field_size;
-        field_info.first = field_info.first + num_rows;
-        field_info.second = size / field_info.first;
+        auto& stats = variable_field_stats_[field_id];
+        stats.rows += num_rows;
+        stats.total_bytes += field_size;
     }
 }
 
@@ -1156,8 +1147,7 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
             continue;
         }
         milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
         auto sibling =
             bulk_subscript(&op_ctx, sibling_id, row_ids.data(), count);
         const auto& validity = GetFieldDataRowValidData(*sibling);
@@ -1198,8 +1188,7 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
             lengths[i] = range.second - range.first;
         }
         milvus::OpContext op_ctx;
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
+        op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::High;
         auto sibling = bulk_subscript(&op_ctx, sibling_id, row_ids, count);
         const auto& validity = GetFieldDataRowValidData(*sibling);
         return CreateNullStructSubFieldDataArray(

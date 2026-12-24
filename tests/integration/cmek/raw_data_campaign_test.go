@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"testing"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -51,10 +52,15 @@ type rawDataCampaign struct {
 	loadFields []string
 	search     bool
 	shardsNum  int32
+	checkRows  func(*rawDataSuite, context.Context, string)
 }
 
 // prepareRawDataCollection creates a collection that can accept more batches.
 func (s *rawDataSuite) prepareRawDataCollection(ctx context.Context, c rawDataCampaign) *milvuspb.DescribeCollectionResponse {
+	return s.prepareRawDataCollectionFor(ctx, s.T(), c)
+}
+
+func (s *rawDataSuite) prepareRawDataCollectionFor(ctx context.Context, owner *testing.T, c rawDataCampaign) *milvuspb.DescribeCollectionResponse {
 	collection := "cmek_raw_" + c.name + "_" + funcutil.GenRandomStr()
 	shardsNum := c.shardsNum
 	if shardsNum == 0 {
@@ -68,7 +74,7 @@ func (s *rawDataSuite) prepareRawDataCollection(ctx context.Context, c rawDataCa
 	})
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	dbName := s.dbName
-	s.T().Cleanup(func() { s.cleanupRawCollectionInDB(dbName, collection) })
+	owner.Cleanup(func() { s.cleanupRawCollectionInDB(dbName, collection) })
 	description, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{DbName: s.dbName, CollectionName: collection})
 	s.Require().NoError(merr.CheckRPCCall(description, err))
 	expectedEZ := ""
@@ -181,6 +187,11 @@ func (s *rawDataSuite) assertRawDataOracle(ctx context.Context, collection strin
 	})
 	s.Require().NoError(merr.CheckRPCCall(count, err))
 	s.Require().Equal(int64(rawDataRows), count.GetFieldsData()[0].GetScalars().GetLongData().GetData()[0])
+
+	if c.checkRows != nil {
+		c.checkRows(s, ctx, collection)
+		return
+	}
 
 	query, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
 		DbName: s.dbName, CollectionName: collection,

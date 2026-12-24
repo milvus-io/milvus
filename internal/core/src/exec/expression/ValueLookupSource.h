@@ -40,9 +40,15 @@ class ValueLookupSource final {
                       OpContext* op_ctx,
                       FieldId field_id,
                       DataType data_type,
-                      int64_t active_count) {
+                      int64_t active_count,
+                      const segcore::SegmentReadSnapshot* snapshot = nullptr) {
+        if (segment->PreferRawColumnForValueLookup(
+                field_id, data_type, snapshot)) {
+            return;
+        }
         const auto capabilities =
-            segment->ResolveIndexCapability(op_ctx, field_id);
+            snapshot ? snapshot->ResolveIndexCapability(op_ctx, field_id)
+                     : segment->ResolveIndexCapability(op_ctx, field_id);
         const auto decision =
             DetermineExecPath({.field_id = field_id,
                                .reader = RequiredReader::ValueLookup,
@@ -66,7 +72,9 @@ class ValueLookupSource final {
             reader = &growing_pin_.Reader();
             covered_end_ = std::min(active_count, growing_pin_.CoveredRowEnd());
         } else {
-            index_reader_ = segment->CreateIndexReader(op_ctx, *decision.key);
+            index_reader_ =
+                snapshot ? snapshot->CreateIndexReader(op_ctx, *decision.key)
+                         : segment->CreateIndexReader(op_ctx, *decision.key);
             if (!index_reader_) {
                 return;
             }

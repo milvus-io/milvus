@@ -73,7 +73,8 @@ func initMetaCache(ctx context.Context, mixCoord types.MixCoordClient) (Cache, e
 
 	err = privilege.InitPrivilegeCache(ctx, mixCoord)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to init privilege cache", mlog.Err(err))
+		metaCache.Close()
+		mlog.Error(ctx, "failed to init privilege cache", mlog.Err(err))
 		return nil, err
 	}
 

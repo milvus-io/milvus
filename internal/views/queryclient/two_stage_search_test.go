@@ -13,12 +13,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -537,6 +539,176 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 			require.Equal(t, []int32{2, 2, 2}, counts)
 		})
 	}
+}
+
+type testFilterPolicyHook struct {
+	gotInput  extension.FilterStrategyInput
+	decision  bool
+	runCalled bool
+}
+
+func (h *testFilterPolicyHook) Run(params map[string]any) error {
+	h.runCalled = true
+	params["search_param"] = `{"level":5,"ef":301}`
+	return nil
+}
+func (*testFilterPolicyHook) Init(string) error                        { return nil }
+func (*testFilterPolicyHook) InitTuningConfig(map[string]string) error { return nil }
+func (*testFilterPolicyHook) DeleteTuningConfig(string) error          { return nil }
+func (*testFilterPolicyHook) CalculateEffectiveSegmentNum([]int64, int64) int {
+	return 1
+}
+
+func (h *testFilterPolicyHook) ShouldUseInFilter(in extension.FilterStrategyInput) (bool, int32) {
+	h.gotInput = in
+	if !in.AutoFilterEnabled {
+		return in.ExplicitHint == "in_filter", 0
+	}
+	return h.decision, 24
+}
+
+func (*testFilterPolicyHook) DecideSegmentInFilter(extension.SegmentInFilterInput) bool {
+	return false
+}
+
+func TestTwoStageSearchBypassesFilterStageWhenAutoInFilterHits(t *testing.T) {
+	enableTwoStageSearch(t)
+	cfg := &paramtable.Get().AutoIndexConfig
+	oldEnable := cfg.Enable.GetValue()
+	oldAutoFilter := cfg.AutoFilterStrategyEnable.GetValue()
+	require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, "true"))
+	require.NoError(t, paramtable.Get().Save(cfg.AutoFilterStrategyEnable.Key, "true"))
+	t.Cleanup(func() {
+		require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, oldEnable))
+		require.NoError(t, paramtable.Get().Save(cfg.AutoFilterStrategyEnable.Key, oldAutoFilter))
+	})
+
+	serializedPlan, err := proto.Marshal(&planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				QueryInfo: &planpb.QueryInfo{
+					Topk:           100,
+					GroupByFieldId: -1,
+					SearchParams:   `{"level":1}`,
+				},
+				Predicates: &planpb.Expr{
+					Expr: &planpb.Expr_UnaryRangeExpr{
+						UnaryRangeExpr: &planpb.UnaryRangeExpr{
+							ColumnInfo: &planpb.ColumnInfo{
+								FieldId:  103,
+								DataType: schemapb.DataType_VarChar,
+							},
+							Op:    planpb.OpType_Match,
+							Value: &planpb.GenericValue{Val: &planpb.GenericValue_StringVal{StringVal: "%d_%_"}},
+						},
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	planResponse := twoStageResponse(t, id).Primary
+	planResponse.ClientOptimizeInfo.SearchOptimization.FieldIndexTypes = map[int64]*viewpb.FieldIndexTypes{
+		103: {IndexTypes: []string{"STL_SORT"}},
+	}
+	planResponse.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
+		LegacySearchRequest: &internalpb.SearchRequest{
+			CollectionID:       77,
+			FieldId:            101,
+			Topk:               100,
+			SearchType:         internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER,
+			SerializedExprPlan: serializedPlan,
+		},
+	}
+
+	hook := &testFilterPolicyHook{decision: true}
+	// nil service proves Stage 1 SearchOnView RPC is completely skipped when auto in-filter hits
+	client := newShardViewQueryClient(1, nil, nil)
+	client.queryHook = hook
+
+	var stage searchOptimization
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), planResponse, id, 1, &stage, nil))
+	require.False(t, stage.stages[0].completed)
+	require.True(t, hook.gotInput.AutoFilterEnabled)
+	require.Equal(t, "HNSW", hook.gotInput.IndexType)
+	require.NotNil(t, hook.gotInput.ScalarIndexTypes)
+	require.Equal(t, []string{"STL_SORT"}, hook.gotInput.ScalarIndexTypes(103))
+	require.Nil(t, hook.gotInput.ScalarIndexTypes(999))
+	require.NotNil(t, hook.gotInput.Anns)
+	require.True(t, hook.runCalled)
+
+	// When AutoIndexConfig.Enable=false and client.queryHook is nil, ActiveInFilterHook
+	// still resolves auto in-filter strategy when autoFilterStrategy.enable=true without invoking hook.Run.
+	require.NoError(t, paramtable.Get().Save(cfg.Enable.Key, "false"))
+	activeHook := &testFilterPolicyHook{decision: true}
+	optimizers.SetActiveInFilterHookForTest(activeHook)
+	t.Cleanup(func() { optimizers.SetActiveInFilterHookForTest(nil) })
+	autoOffResp := twoStageResponse(t, id).Primary
+	autoOffResp.ClientOptimizeInfo.SearchOptimization.FieldIndexTypes = map[int64]*viewpb.FieldIndexTypes{
+		103: {IndexTypes: []string{"STL_SORT"}},
+	}
+	autoOffResp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
+		LegacySearchRequest: &internalpb.SearchRequest{
+			CollectionID:       77,
+			FieldId:            101,
+			Topk:               100,
+			SearchType:         internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER,
+			SerializedExprPlan: serializedPlan,
+		},
+	}
+	client.queryHook = nil
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), autoOffResp, id, 1, &stage, nil))
+	require.False(t, stage.stages[0].completed)
+	require.Equal(t, "HNSW", activeHook.gotInput.IndexType)
+	require.Equal(t, []string{"STL_SORT"}, activeHook.gotInput.ScalarIndexTypes(103))
+	require.False(t, activeHook.runCalled)
+	var autoOffPlan planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(autoOffResp.GetPlan().GetLegacySearchRequest().GetSerializedExprPlan(), &autoOffPlan))
+	require.Contains(t, autoOffPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_in_filter")
+
+	// Nil SearchOptimization or Hybrid IsAdvanced requests skip InFilterQueryHook and sanitize spoofed flags.
+	spoofedPlan, err := proto.Marshal(&planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				QueryInfo:  &planpb.QueryInfo{Topk: 100, GroupByFieldId: -1, SearchParams: `{"ef":100,"__auto_in_filter":true,"__auto_in_filter_sample_rows":64}`},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	nilOptResp := twoStageResponse(t, id).Primary
+	nilOptResp.ClientOptimizeInfo.SearchOptimization = nil
+	nilOptResp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
+		LegacySearchRequest: &internalpb.SearchRequest{CollectionID: 77, FieldId: 101, Topk: 100, SerializedExprPlan: spoofedPlan},
+	}
+	nilHook := &testFilterPolicyHook{decision: true}
+	client.queryHook = nilHook
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), nilOptResp, id, 1, &stage, nil))
+	require.False(t, nilHook.runCalled)
+	require.Nil(t, nilHook.gotInput.Anns)
+	var outPlan planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(nilOptResp.GetPlan().GetLegacySearchRequest().GetSerializedExprPlan(), &outPlan))
+	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_in_filter")
+
+	hybridResp := twoStageResponse(t, id).Primary
+	hybridResp.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{
+		LegacySearchRequest: &internalpb.SearchRequest{
+			CollectionID: 77,
+			IsAdvanced:   true,
+			SubReqs:      []*internalpb.SubSearchRequest{{FieldId: 101, Topk: 100, SerializedExprPlan: spoofedPlan}},
+		},
+	}
+	require.NoError(t, client.prepareSearchOptimization(t.Context(), hybridResp, id, 1, &stage, nil))
+	require.False(t, nilHook.runCalled)
+	require.Nil(t, nilHook.gotInput.Anns)
+	require.NoError(t, proto.Unmarshal(hybridResp.GetPlan().GetLegacySearchRequest().GetSubReqs()[0].GetSerializedExprPlan(), &outPlan))
+	require.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), "__auto_in_filter")
 }
 
 type tuningHook struct {

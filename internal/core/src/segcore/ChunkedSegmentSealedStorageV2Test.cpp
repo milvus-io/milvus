@@ -95,6 +95,7 @@
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/packed/writer.h"
 #include "milvus-storage/transaction/transaction.h"
+#include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "mmap/VortexColumn.h"
 #include "pb/plan.pb.h"
@@ -138,7 +139,7 @@ UniqueManifestTestPath(const std::string& prefix) {
 }
 
 bool
-IsLazyColumnForTest(const std::shared_ptr<ChunkStorage>& column) {
+IsLazyColumnForTest(const std::shared_ptr<ColumnInterface>& column) {
     auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
     EXPECT_NE(proxy, nullptr);
     return proxy != nullptr && proxy->IsLazy();
@@ -1360,16 +1361,16 @@ TEST_P(TestLazyManifest, LazyManifestPreservesInitialMultiFieldTask) {
     ASSERT_NE(segment_impl, nullptr);
 
     auto int64_column =
-        segment_impl->TestGetPublishedStateSnapshot()->runtime->fields.at(
+        segment_impl->TestGetPublishedStateSnapshot()->runtime->GetChunkColumn(
             fields.at("int64"));
     auto string_column =
-        segment_impl->TestGetPublishedStateSnapshot()->runtime->fields.at(
+        segment_impl->TestGetPublishedStateSnapshot()->runtime->GetChunkColumn(
             fields.at("string1"));
     ASSERT_NE(int64_column, nullptr);
     ASSERT_NE(string_column, nullptr);
     auto snapshot = segment_impl->TestGetPublishedStateSnapshot();
 
-    const std::vector<std::pair<FieldId, std::shared_ptr<ChunkStorage>>>
+    const std::vector<std::pair<FieldId, std::shared_ptr<ColumnInterface>>>
         lazy_columns = {
             {fields.at("int64"), int64_column},
             {fields.at("string1"), string_column},
@@ -1502,7 +1503,8 @@ TEST_P(TestLazyManifest, LazyManifestDefersTextMatchAfterIndexCreation) {
                          MakeV3ManifestLoadInfo(test_data_b, segment_id));
 
     auto reopened_snapshot = segment_impl->TestGetPublishedStateSnapshot();
-    auto reopened_column = reopened_snapshot->runtime->fields.at(text_field);
+    auto reopened_column =
+        reopened_snapshot->runtime->GetChunkColumn(text_field);
     ASSERT_NE(reopened_column, nullptr);
     EXPECT_TRUE(IsLazyColumnForTest(reopened_column));
     int64_t offset = 0;
@@ -1545,7 +1547,7 @@ TEST_P(TestLazyManifest,
 
     auto snapshot = segment_impl->TestGetPublishedStateSnapshot();
     ASSERT_NE(snapshot->runtime, nullptr);
-    auto column = snapshot->runtime->fields.at(fields.at("int64"));
+    auto column = snapshot->runtime->GetChunkColumn(fields.at("int64"));
     ASSERT_NE(column, nullptr);
     EXPECT_TRUE(IsLazyColumnForTest(column));
     int64_t first_offset = 0;
@@ -1623,7 +1625,7 @@ TEST_P(TestLazyManifest, LazyManifestFirstNonCancellationFailureIsRetryable) {
     });
 
     auto column =
-        segment_impl->TestGetPublishedStateSnapshot()->runtime->fields.at(
+        segment_impl->TestGetPublishedStateSnapshot()->runtime->GetChunkColumn(
             field_id);
     ASSERT_NE(column, nullptr);
     int64_t first_offset = 0;
@@ -1718,7 +1720,7 @@ TEST_P(TestLazyManifest,
         dynamic_cast<ChunkedSegmentSealedImpl*>(manifest_segment.get());
     ASSERT_NE(segment_impl, nullptr);
     auto column =
-        segment_impl->TestGetPublishedStateSnapshot()->runtime->fields.at(
+        segment_impl->TestGetPublishedStateSnapshot()->runtime->GetChunkColumn(
             fields.at("int64"));
     ASSERT_NE(column, nullptr);
     int64_t first_offset = 0;
@@ -2038,7 +2040,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
             : public storagev2translator::PkIndexTranslator {
          public:
             CheckingPkTranslator(int64_t id,
-                                 std::shared_ptr<ChunkStorage> column,
+                                 std::shared_ptr<ColumnInterface> column,
                                  DataType type,
                                  bool query,
                                  bool& loaded)
@@ -2056,7 +2058,7 @@ TEST_P(TestLazyManifest, UnsortedPkInPreservesQueryLoadPriority) {
                     EXPECT_NE(ctx, nullptr);
                     if (ctx)
                         EXPECT_EQ(ctx->runtime_load_priority,
-                                  proto::common::LoadPriority::HIGH);
+                                  LoadSchedulingPriority::High);
                 } else {
                     EXPECT_TRUE(ctx == nullptr ||
                                 !ctx->runtime_load_priority.has_value());
@@ -2165,7 +2167,7 @@ TEST_P(TestLazyManifest, LazyManifestSystemFieldTaskUsesRegularLoad) {
         auto pk_column = snapshot->runtime->fields.at(pk);
         auto timestamp_column = snapshot->runtime->fields.at(TimestampFieldID);
         for (const auto& [field_id, column] :
-             std::vector<std::pair<FieldId, std::shared_ptr<ChunkStorage>>>{
+             std::vector<std::pair<FieldId, std::shared_ptr<ColumnInterface>>>{
                  {RowFieldID, row_id_column},
                  {pk, pk_column},
                  {TimestampFieldID, timestamp_column}}) {
@@ -2857,7 +2859,7 @@ TEST_P(TestLazyManifest, LazyManifestReopenRebindsGeneration) {
     EXPECT_NE(new_snapshot->runtime->timestamp_index_slot,
               old_snapshot->runtime->timestamp_index_slot);
 
-    auto read_value = [](const std::shared_ptr<ChunkStorage>& column,
+    auto read_value = [](const std::shared_ptr<ColumnInterface>& column,
                          int64_t offset) {
         auto take =
             column->Take(nullptr,
@@ -2927,7 +2929,7 @@ TEST_P(TestLazyManifest, LazyManifestSchemaOnlyDropKeepsSurvivorTask) {
     ASSERT_NE(old_snapshot, nullptr);
     ASSERT_NE(old_snapshot->runtime, nullptr);
     auto old_survivor = old_snapshot->runtime->fields.at(survivor_field);
-    auto old_dropped = old_snapshot->runtime->fields.at(dropped_field);
+    auto old_dropped = old_snapshot->runtime->GetChunkColumn(dropped_field);
     auto old_peer = old_snapshot->runtime->fields.at(peer_field);
     ASSERT_NE(old_survivor, nullptr);
     ASSERT_NE(old_dropped, nullptr);
@@ -2973,7 +2975,7 @@ TEST_P(TestLazyManifest, LazyManifestSchemaOnlyDropKeepsSurvivorTask) {
 
     // A schema-only drop removes the dropped facade from the new runtime but
     // keeps the unchanged physical Task for surviving fields.
-    auto read_int64 = [](const std::shared_ptr<ChunkStorage>& column,
+    auto read_int64 = [](const std::shared_ptr<ColumnInterface>& column,
                          int64_t offset) {
         auto take =
             column->Take(nullptr,
@@ -3834,18 +3836,12 @@ TEST_P(TestChunkSegmentStorageV2, TestColumnExprWithScalarIndexValueLookup) {
 
 // A system PK lookup index load (DataCoord-declared pk_indexed, STL_SORT
 // marker in the system-reserved index-param key) and a user scalar index on
-// the SAME primary-key field must not corrupt each other (design 20261119
-// §Bonus, review #4830548591). The system load is replace-tolerant: it erases
-// only user (UNKNOWN pk_index_type) registrations and never erases a coexisting
-// PK lookup registration. A later user scalar index on the PK field is skipped
-// entirely whenever a PK access path (sorted column or registered PK lookup
-// index) exists.
+// the SAME primary-key field coexist under distinct index identities without
+// corrupting each other: both registrations remain present (one UNKNOWN, one
+// STL_SORT), and PK lookups continue using the system STL_SORT index.
 TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
-    // The review scenario is an UNSORTED pk_indexed segment: a user scalar
-    // index on the PK field and the system PK lookup index on the same field
-    // must coexist. The fixture's default `segment` is sorted by PK, which
-    // would skip the user index via the legacy is_sorted_by_pk_ gate, so the
-    // test builds its own unsorted segments (one per scenario).
+    // Build unsorted segments so user scalar indexes and the system PK lookup
+    // index on the PK field are tested in both load orders.
     const auto pk_field_id = fields.at("pk");
     auto pk_registrations = [&](const segcore::SegmentSealedUPtr& seg)
         -> std::vector<segcore::IndexRegistration> {
@@ -3855,6 +3851,41 @@ TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
         }
         auto snapshot = segment_impl->TestGetPublishedStateSnapshot();
         return snapshot->runtime->indexes.Entries(pk_field_id);
+    };
+
+    auto expect_coexistence = [&](const segcore::SegmentSealedUPtr& seg) {
+        auto regs = pk_registrations(seg);
+        ASSERT_EQ(regs.size(), 2u);
+        size_t unknown_count = 0;
+        size_t stl_sort_count = 0;
+        for (const auto& reg : regs) {
+            if (reg.pk_index_type == PkIndexType::UNKNOWN) {
+                ++unknown_count;
+            } else if (reg.pk_index_type == PkIndexType::STL_SORT) {
+                ++stl_sort_count;
+            }
+        }
+        EXPECT_EQ(unknown_count, 1u);
+        EXPECT_EQ(stl_sort_count, 1u);
+
+        auto* segment_impl = dynamic_cast<ChunkedSegmentSealedImpl*>(seg.get());
+        ASSERT_NE(segment_impl, nullptr);
+        EXPECT_TRUE(segment_impl->HasPkIndex());
+        const auto caps = seg->ResolveIndexCapability(nullptr, pk_field_id);
+        ASSERT_EQ(caps.entries().size(), 2u);
+        size_t cap_stl_sort = 0;
+        for (const auto& entry : caps.entries()) {
+            if (entry.pk_index_type == PkIndexType::STL_SORT) {
+                ++cap_stl_sort;
+            }
+        }
+        EXPECT_EQ(cap_stl_sort, 1u);
+
+        if (GetParam()) {
+            EXPECT_TRUE(seg->Contain(string_data.front()));
+        } else {
+            EXPECT_TRUE(seg->Contain(int_pk_data.front()));
+        }
     };
 
     // A plain user scalar index on the PK field: never carries the PK lookup
@@ -3907,37 +3938,30 @@ TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
         return info;
     };
 
-    // Scenario B: user scalar index first (the fresh unsorted segment has no
-    // PK access path yet, so it is not skipped), then the system PK lookup
-    // index replaces it without asserting and without leaving a stale UNKNOWN
-    // registration.
+    // Scenario B: user scalar index first, then the system PK lookup index.
+    // Both coexist under distinct index identities without replacing each other.
     {
         auto segment_b = CreateSegment(false);
         auto user = make_user_pk_index();
         ASSERT_NO_THROW(segment_b->LoadIndex(user));
         auto before = pk_registrations(segment_b);
-        ASSERT_EQ(before.size(), 1);
+        ASSERT_EQ(before.size(), 1u);
         EXPECT_EQ(before.front().pk_index_type, PkIndexType::UNKNOWN);
 
         auto system = make_system_pk_index();
         ASSERT_NO_THROW(segment_b->LoadIndex(system));
-        auto after = pk_registrations(segment_b);
-        ASSERT_EQ(after.size(), 1);
-        EXPECT_EQ(after.front().pk_index_type, PkIndexType::STL_SORT);
+        expect_coexistence(segment_b);
     }
 
-    // Scenario A: the system PK lookup index is loaded first; a later user
-    // scalar index on the PK field is skipped (PK access path exists), so the
-    // PK lookup registration survives untouched and no second entry appears.
+    // Scenario A: system PK lookup index first, then a user scalar index on
+    // the same PK field. Both coexist without corrupting the PK lookup index.
     {
         auto segment_a = CreateSegment(false);
         auto system = make_system_pk_index();
         ASSERT_NO_THROW(segment_a->LoadIndex(system));
         auto user = make_user_pk_index();
         ASSERT_NO_THROW(segment_a->LoadIndex(user));
-        auto after = pk_registrations(segment_a);
-        ASSERT_EQ(after.size(), 1);
-        EXPECT_EQ(after.front().pk_index_type, PkIndexType::STL_SORT);
+        expect_coexistence(segment_a);
     }
 }
 
@@ -3949,7 +3973,11 @@ TEST_P(TestChunkSegmentStorageV2,
     for (const bool indexed : {false, true}) {
         if (indexed) {
             LoadString1ScalarIndex(index::INVERTED_INDEX_TYPE);
-            ASSERT_FALSE(segment->HasRawData(fields.at("string1").get()));
+            auto* sealed =
+                dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+            ASSERT_NE(sealed, nullptr);
+            ASSERT_FALSE(sealed->IndexHasRawData(fields.at("string1")));
+            ASSERT_TRUE(segment->HasRawData(fields.at("string1").get()));
         }
         auto config = std::make_shared<exec::QueryConfig>(
             std::unordered_map<std::string, std::string>{
@@ -4020,8 +4048,7 @@ TEST_P(TestChunkSegmentStorageV2,
 TEST_P(TestChunkSegmentStorageV2, ColumnGetterReadsRawFieldWithoutAnIndex) {
     auto column = segment->GetColumn(fields.at("int64"));
     ASSERT_NE(column, nullptr);
-    auto getter = column->OpenGetter<int64_t>(
-        nullptr, ColumnInterface::GetterPinPolicy::Transient);
+    ColumnGetter<int64_t> getter(nullptr, *column, GetterPinPolicy::Transient);
     EXPECT_EQ(getter.GetOwn(7), 7);
 }
 
@@ -4035,7 +4062,10 @@ TEST_P(TestChunkSegmentStorageV2, IndexOnlyFieldDoesNotExposeRawColumn) {
 TEST_P(TestChunkSegmentStorageV2,
        TestColumnExprOffsetInputFallsBackWhenScalarIndexHasNoRawData) {
     LoadInt64ScalarIndex(index::INVERTED_INDEX_TYPE);
-    ASSERT_FALSE(segment->HasRawData(fields.at("int64").get()));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    ASSERT_FALSE(sealed->IndexHasRawData(fields.at("int64")));
+    ASSERT_TRUE(segment->HasRawData(fields.at("int64").get()));
 
     auto query_config = std::make_shared<exec::QueryConfig>(
         std::unordered_map<std::string, std::string>{
@@ -4109,7 +4139,10 @@ TEST_P(TestChunkSegmentStorageV2,
 TEST_P(TestChunkSegmentStorageV2,
        TestCompareExprSkippedCursorWithScalarIndexWithoutRawData) {
     LoadInt64ScalarIndex(index::INVERTED_INDEX_TYPE);
-    ASSERT_FALSE(segment->HasRawData(fields.at("int64").get()));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    ASSERT_FALSE(sealed->IndexHasRawData(fields.at("int64")));
+    ASSERT_TRUE(segment->HasRawData(fields.at("int64").get()));
 
     proto::plan::GenericValue threshold;
     threshold.set_int64_val(12000);
@@ -5624,9 +5657,9 @@ TEST_P(TestLazyManifest, DriverPrefetchSearchMatchesNoPrefetch) {
     ASSERT_TRUE(vector_column->IsLazy());
     ASSERT_FALSE(vector_column->IsMaterialized());
     auto timestamps = std::make_shared<PrefetchWorkerRecordingColumn>(
-        runtime->fields.at(TimestampFieldID));
-    auto vectors = std::make_shared<PrefetchWorkerRecordingColumn>(
-        runtime->fields.at(vec));
+        runtime->GetChunkColumn(TimestampFieldID));
+    auto vectors =
+        std::make_shared<PrefetchWorkerRecordingColumn>(vector_column);
     runtime->fields.insert_or_assign(TimestampFieldID, timestamps);
     runtime->fields.insert_or_assign(vec, vectors);
     sealed->TestPublishRuntimeResourceState(std::move(runtime));
@@ -7313,7 +7346,7 @@ TEST(LazyManifest, RawDropAndMmapReplacementRefundOnlyChargedFields) {
     auto fork = segment.PinReadState();
     fork->DropFieldData(a);
     EXPECT_EQ(fork->GetMemoryUsageInBytes(), before - charged);
-    const auto& placeholder = state->runtime->fields.at(b);
+    const auto& placeholder = state->runtime->GetChunkColumn(b);
     auto pins = placeholder->GetAllChunks(nullptr);
     ASSERT_GT(placeholder->DataByteSize(), 0);
     const auto next = WriteVortexGroup(

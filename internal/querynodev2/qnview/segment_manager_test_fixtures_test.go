@@ -4,7 +4,9 @@ package qnview
 
 import (
 	"context"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -67,10 +69,11 @@ func (s *fakeReadableTransformSegment) Collection() *segments.Collection {
 }
 
 type fakeTransformRegistration struct {
-	waitCh       chan struct{}
-	waitErr      error
-	unregistered bool
-	onFailure    func(error)
+	appliedTimeTick atomic.Uint64
+	waitCh          chan struct{}
+	waitErr         error
+	unregistered    bool
+	onFailure       func(error)
 }
 
 func newFakeTransformRegistration() *fakeTransformRegistration {
@@ -85,6 +88,8 @@ func (r *fakeTransformRegistration) WaitCatchup(ctx context.Context) error {
 		return r.waitErr
 	}
 }
+
+func (r *fakeTransformRegistration) AppliedTimeTick() uint64 { return r.appliedTimeTick.Load() }
 
 func (r *fakeTransformRegistration) Unregister() {
 	r.unregistered = true
@@ -184,6 +189,7 @@ func (m *fakeQueryViewCollectionRuntimeManager) Acquire(_ context.Context, view 
 
 type fakeCollectionRuntimeGuard struct {
 	mu             sync.Mutex
+	extraPins      int
 	released       bool
 	collectionID   int64
 	databaseName   string
@@ -193,9 +199,19 @@ type fakeCollectionRuntimeGuard struct {
 	updateErr      error
 }
 
+func (g *fakeCollectionRuntimeGuard) Retain() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.extraPins++
+}
+
 func (g *fakeCollectionRuntimeGuard) Release() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.extraPins > 0 {
+		g.extraPins--
+		return
+	}
 	g.released = true
 }
 
@@ -230,6 +246,8 @@ type instantTransformRegistration struct{}
 func (instantTransformRegistration) WaitCatchup(context.Context) error {
 	return nil
 }
+
+func (instantTransformRegistration) AppliedTimeTick() uint64 { return math.MaxUint64 }
 
 func (instantTransformRegistration) Unregister() {}
 

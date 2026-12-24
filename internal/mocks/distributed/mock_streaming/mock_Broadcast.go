@@ -69,6 +69,67 @@ func (_c *MockBroadcast_Ack_Call) RunAndReturn(run func(context.Context, message
 	return _c
 }
 
+// Observe provides a mock function with given fields: ctx, msgs
+func (_m *MockBroadcast) Observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
+	_va := make([]interface{}, len(msgs))
+	for _i := range msgs {
+		_va[_i] = msgs[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Observe")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, ...message.ImmutableMessage) error); ok {
+		r0 = rf(ctx, msgs...)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockBroadcast_Observe_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Observe'
+type MockBroadcast_Observe_Call struct {
+	*mock.Call
+}
+
+// Observe is a helper method to define mock.On call
+//   - ctx context.Context
+//   - msgs ...message.ImmutableMessage
+func (_e *MockBroadcast_Expecter) Observe(ctx interface{}, msgs ...interface{}) *MockBroadcast_Observe_Call {
+	return &MockBroadcast_Observe_Call{Call: _e.mock.On("Observe",
+		append([]interface{}{ctx}, msgs...)...)}
+}
+
+func (_c *MockBroadcast_Observe_Call) Run(run func(ctx context.Context, msgs ...message.ImmutableMessage)) *MockBroadcast_Observe_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]message.ImmutableMessage, len(args)-1)
+		for i, a := range args[1:] {
+			if a != nil {
+				variadicArgs[i] = a.(message.ImmutableMessage)
+			}
+		}
+		run(args[0].(context.Context), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockBroadcast_Observe_Call) Return(_a0 error) *MockBroadcast_Observe_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockBroadcast_Observe_Call) RunAndReturn(run func(context.Context, ...message.ImmutableMessage) error) *MockBroadcast_Observe_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewMockBroadcast creates a new instance of MockBroadcast. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewMockBroadcast(t interface {

@@ -606,17 +606,7 @@ func (kv *etcdKV) WalkPrefixPage(ctx context.Context, prefix, after string, limi
 	if after != "" {
 		from = kv.GetPath(after) + "\x00"
 	}
-	opts := []clientv3.OpOption{
-		clientv3.WithSort(clientv3.SortByKey, clientv3.SortAscend),
-		clientv3.WithLimit(int64(limit)),
-		clientv3.WithRange(clientv3.GetPrefixRangeEnd(fullPrefix)),
-	}
-	if revision > 0 {
-		opts = append(opts, clientv3.WithRev(revision))
-	}
-	ctx1, cancel := getContextWithTimeout(ctx, kv.requestTimeout)
-	resp, err := kv.getEtcdMeta(ctx1, from, opts...)
-	cancel()
+	resp, err := kv.getRangePage(ctx, from, clientv3.GetPrefixRangeEnd(fullPrefix), limit, revision)
 	if err != nil {
 		return 0, false, err
 	}

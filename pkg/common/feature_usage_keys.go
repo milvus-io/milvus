@@ -58,11 +58,11 @@ var officialFeatureKeys = func() map[string]struct{} {
 		DatabaseForceDenyFlushDDLKey, DatabaseForceDenyCompactionDDLKey,
 
 		// field properties
-		FieldDescriptionKey,
+		FieldDescriptionKey, EnableMatchKey, MultiAnalyzerParamKey,
 
 		// common properties
 		MmapEnabledKey, LocalFormatKey, LoadPriorityKey, PartitionKeyIsolationKey,
-		FieldSkipLoadKey, IndexOffsetCacheEnabledKey,
+		FieldSkipLoadKey, IndexOffsetCacheEnabledKey, IndexVisibleKey,
 		IndexNonEncoding, EnableDynamicSchemaKey,
 		CollectionExternalSource, CollectionExternalSpec,
 		TimezoneKey, AllowInsertAutoIDKey, DisableFuncRuntimeCheck, MaxFieldIDKey,
@@ -71,7 +71,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 		WarmupVectorFieldKey, WarmupVectorIndexKey,
 
 		// field type params without a constant in this package
-		"enable_match", "multi_analyzer_params", "element_type",
+		"element_type",
 
 		// Knowhere index parameters (no constants in this package)
 		"M", "efConstruction", "ef", "nlist", "nprobe", "nbits", "m",

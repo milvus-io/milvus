@@ -21,6 +21,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -31,10 +33,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/milvus-io/milvus/pkg/v3/config"
@@ -294,6 +298,46 @@ func TestClientManager_GetConn_RebuildOnConfigChange(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotSame(t, conn1, conn3)
 	assert.Equal(t, connectivity.Shutdown, conn1.GetState())
+}
+
+func TestTransportCredentials(t *testing.T) {
+	creds, err := transportCredentials(&clientConfig{endpoint: "localhost:8080"})
+	require.NoError(t, err)
+	assert.Equal(t, "insecure", creds.Info().SecurityProtocol)
+
+	creds, err = transportCredentials(&clientConfig{endpoint: "localhost:8080", enableTLS: true, serverNameOverride: "example.com"})
+	require.NoError(t, err)
+	assert.Equal(t, "tls", creds.Info().SecurityProtocol)
+
+	_, err = transportCredentials(&clientConfig{
+		endpoint:  "localhost:8080",
+		enableTLS: true,
+		caPemPath: filepath.Join(t.TempDir(), "missing.pem"),
+	})
+	assert.Error(t, err)
+}
+
+func TestClientManager_GetConn_TLSWithoutCertFile(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	// gRPC requires the server to offer h2 during the TLS handshake.
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	conf, err := loadConfig(map[string]string{
+		"endpoint":  srv.Listener.Addr().String(),
+		"enableTLS": "true",
+	})
+	require.NoError(t, err)
+	mgr := &clientManager{}
+	defer mgr.Close()
+
+	conn, err := mgr.GetConn(conf)
+	require.NoError(t, err)
+	client := NewZilliClientForTests("test-deployment", "test-cluster", "test-db", conn, 5000)
+	_, err = client.Embedding(context.Background(), []string{"hello"}, nil)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.ErrorContains(t, err, "certificate")
 }
 
 func TestDefaultClientConfig(t *testing.T) {

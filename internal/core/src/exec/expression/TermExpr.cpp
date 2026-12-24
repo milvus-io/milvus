@@ -33,6 +33,7 @@
 #include "common/bson_view.h"
 #include "common/type_c.h"
 #include "common/ScopedTimer.h"
+#include "exec/expression/ActiveRows.h"
 #include "exec/expression/Element.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/JsonNumberComparison.h"
@@ -148,7 +149,11 @@ PhyTermFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     result = ExecVisitorImplTemplateArray<int64_t>(context);
                     break;
                 case proto::plan::GenericValue::ValCase::kFloatVal:
-                    result = ExecVisitorImplTemplateArray<double>(context);
+                    if (expr_->column_.element_type_ == DataType::FLOAT) {
+                        result = ExecVisitorImplTemplateArray<float>(context);
+                    } else {
+                        result = ExecVisitorImplTemplateArray<double>(context);
+                    }
                     break;
                 case proto::plan::GenericValue::ValCase::kStringVal:
                     result = ExecVisitorImplTemplateArray<std::string>(context);
@@ -228,7 +233,7 @@ PhyTermFilterExpr::InitPkCacheOffset() {
     }
 
     cached_bits_.resize(active_count_, false);
-    segment_->search_ids(cached_bits_, *id_array, op_ctx_);
+    segment_->search_ids(cached_bits_, *id_array, op_ctx_, snapshot_);
     cached_bits_inited_ = true;
 }
 
@@ -331,21 +336,17 @@ PhyTermFilterExpr::ExecTermArrayVariableInField(EvalCtx& context) {
             }
             return false;
         };
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
+                return;
             }
             res[i] = executor(offset);
-        }
+        });
         processed_cursor += size;
     };
 
@@ -431,28 +432,24 @@ PhyTermFilterExpr::ExecTermArrayFieldInVariable(EvalCtx& context) {
                 processed_cursor += size;
                 return;
             }
-            bool has_bitmap_input = !bitmap_input.empty();
-            for (int i = 0; i < size; ++i) {
+            ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
                 auto offset = i;
                 if constexpr (filter_type == FilterType::random) {
                     offset = (offsets) ? offsets[i] : i;
                 }
                 if (valid_data && !valid_data[offset]) {
                     res[i] = valid_res[i] = false;
-                    continue;
+                    return;
                 }
                 if (!HasArrayElementAt(data[offset], index)) {
                     res[i] = false;
                     valid_res[i] = false;
-                    continue;
-                }
-                if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                    continue;
+                    return;
                 }
                 auto value =
                     data[offset].template get_data_unchecked<GetType>(index);
                 res[i] = term_set->In(ValueType(value));
-            }
+            });
             processed_cursor += size;
         };
     };
@@ -532,26 +529,22 @@ PhyTermFilterExpr::ExecTermJsonVariableInField(EvalCtx& context) {
             }
             return std::make_pair(true, false);
         };
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (size_t i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
+                return;
             }
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
             res[i] = matched;
-        }
+        });
         processed_cursor += size;
     };
     int64_t processed_size;
@@ -809,25 +802,20 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
             return;
         }
         auto executor = [&](size_t i) {
-            if constexpr (std::is_same_v<GetType, std::int64_t>) {
-                auto x_num = data[i].at_numeric(pointer);
-                if (x_num.error()) {
+            if constexpr (std::is_same_v<GetType, std::int64_t> ||
+                          std::is_same_v<GetType, double>) {
+                auto extracted =
+                    ExtractJsonNumberWithUint64DoubleFallback(data[i], pointer);
+                if (!extracted.has_value()) {
                     return std::make_pair(false, false);
                 }
-                auto n = x_num.value();
-                if (n.is_int64()) {
-                    return std::make_pair(true,
-                                          terms->In(ValueType(n.get_int64())));
-                }
-                // uint64 or double → compare as double, consistent with
-                // index/stats paths.
-                auto dval = n.is_uint64() ? static_cast<double>(n.get_uint64())
-                                          : n.get_double();
-                // if the term set is {1}, and the value is 1.1, we should
-                // not return true.
+                auto converted = extracted->is_int64
+                                     ? ConvertJsonNumberExact<ValueType>(
+                                           extracted->int64_val)
+                                     : ConvertJsonNumberExact<ValueType>(
+                                           extracted->double_val);
                 return std::make_pair(
-                    true,
-                    std::floor(dval) == dval && terms->In(ValueType(dval)));
+                    true, converted.has_value() && terms->In(*converted));
             } else {
                 auto x = data[i].template at<GetType>(pointer);
                 if (x.error()) {
@@ -836,31 +824,27 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
                 return std::make_pair(true, terms->In(ValueType(x.value())));
             }
         };
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (size_t i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](size_t i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
             if (terms->Empty()) {
                 res[i] = false;
-                continue;
+                return;
             }
 
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
-            }
             auto [valid, matched] = executor(offset);
             if (!valid) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
             res[i] = matched;
-        }
+        });
         processed_cursor += size;
     };
     int64_t processed_size;
@@ -1154,7 +1138,6 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
             processed_cursor += size;
             return;
         }
-        bool has_bitmap_input = !bitmap_input.empty();
 
         // ── Path 1: SIMD batch (numeric, sequential, within threshold) ──
         if constexpr (filter_type == FilterType::sequential) {
@@ -1162,12 +1145,9 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
                 simd_filter_fn(data, size, res);
                 ApplyValidMask(valid_data, res, valid_res, size);
                 // Apply bitmap mask
-                if (has_bitmap_input) {
-                    for (int i = 0; i < size; ++i) {
-                        if (!bitmap_input[i + processed_cursor]) {
-                            res[i] = false;
-                        }
-                    }
+                if (!bitmap_input.empty()) {
+                    res.inplace_and(bitmap_input.view(processed_cursor, size),
+                                    size);
                 }
                 processed_cursor += size;
                 return;
@@ -1175,18 +1155,14 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
         }
 
         // ── Path 2: Per-row (string, bool, large numeric, random access) ──
-        // Check validity and bitmap first, then direct lookup without variant.
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[i + processed_cursor]) {
-                continue;
+                return;
             }
             // Direct lookup: skip variant construction
             if constexpr (std::is_same_v<T, std::string> ||
@@ -1204,7 +1180,7 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
                 res[i] = vals->In(MultiElement::ValueType(std::in_place_type<T>,
                                                           data[offset]));
             }
-        }
+        });
         processed_cursor += size;
     };
 
@@ -1305,21 +1281,17 @@ PhyTermFilterExpr::DetermineExecPath() {
         return;
     }
 
+    if (data_type == DataType::JSON &&
+        std::any_of(
+            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
+                return JsonNumericBoundRequiresPreciseInt64Comparison(val);
+            })) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+
     auto req = MakeIndexRequirement(RequiredReader::Predicate);
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    if (data_type == DataType::JSON && !expr_->vals_.empty() &&
-        expr_->vals_[0].val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val) {
-        if (std::any_of(expr_->vals_.begin(),
-                        expr_->vals_.end(),
-                        [this](const auto& val) {
-                            return !IsInt64SafeForJsonDoubleIndex(
-                                val.int64_val());
-                        })) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
-        }
-    }
     SelectAndCreateIndexReader(req);
 }
 

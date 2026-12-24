@@ -197,21 +197,20 @@ func (s *Inspector) reconcileOrphanImportSegments() {
 			}
 		}
 	}
+
+	// RangeReused overwrites the wrapper on each visit. Keep only orphan IDs.
 	var orphanIDs []int64
-	for _, segment := range s.meta.GetAllSegmentsUnsafe() {
-		if !segment.GetIsImporting() {
-			continue
+	s.meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
+		// Leave DroppedAt intact for segments already awaiting GC.
+		if !segment.GetIsImporting() || segment.GetState() == commonpb.SegmentState_Dropped {
+			return true
 		}
-		// Dropped segments are already owned by the generic GC; re-dropping them
-		// here would reset DroppedAt and keep them out of GC indefinitely.
-		if segment.GetState() == commonpb.SegmentState_Dropped {
-			continue
+		id := segment.GetID()
+		if _, ok := referenced[id]; !ok {
+			orphanIDs = append(orphanIDs, id)
 		}
-		if _, ok := referenced[segment.GetID()]; ok {
-			continue
-		}
-		orphanIDs = append(orphanIDs, segment.GetID())
-	}
+		return true
+	})
 	if len(orphanIDs) == 0 {
 		return
 	}

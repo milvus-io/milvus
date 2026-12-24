@@ -16,10 +16,98 @@
 
 #pragma once
 
+#include <charconv>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
+#include "common/EasyAssert.h"
+#include "common/Types.h"
+#include "index/Meta.h"
+#include "nlohmann/json.hpp"
+
 namespace milvus::index::sort_format {
+
+// Engine 7 and later select globally sorted STL_SORT blocks within the existing V3 container.
+inline constexpr int32_t kMinBlockedEngineVersion = 7;
+inline constexpr uint32_t kBlockedFormatVersion = 1;
+inline constexpr std::string_view kForwardBlocks = "sort_forward_blocks";
+inline constexpr std::string_view kStartOrdinal = "start_ordinal";
+inline constexpr std::string_view kStartRow = "start_row";
+inline constexpr size_t kDefaultBlockBytes = 8ULL << 20;
+inline constexpr size_t kReadBatchBytes = 8ULL << 20;
+inline constexpr size_t kMaxConcurrentBatches = 4;
+inline constexpr size_t kRowsPerBlock = 16384;
+inline constexpr std::string_view kBlockVersion = "sort_block_version";
+inline constexpr std::string_view kBlocks = "sort_blocks";
+inline constexpr std::string_view kValueType = "sort_value_type";
+inline constexpr std::string_view kValidCount = "valid_count";
+inline constexpr std::string_view kBounds = "bounds";
+
+// Select the typed numeric decoder; TIMESTAMPTZ shares the int64
+// representation.
+template <typename F>
+decltype(auto)
+DispatchPackedNumeric(DataType type, F&& function) {
+    switch (type) {
+        case DataType::BOOL:
+            return function.template operator()<bool>();
+        case DataType::INT8:
+            return function.template operator()<int8_t>();
+        case DataType::INT16:
+            return function.template operator()<int16_t>();
+        case DataType::INT32:
+            return function.template operator()<int32_t>();
+        case DataType::INT64:
+        case DataType::TIMESTAMPTZ:
+            return function.template operator()<int64_t>();
+        case DataType::FLOAT:
+            return function.template operator()<float>();
+        case DataType::DOUBLE:
+            return function.template operator()<double>();
+        default:
+            ThrowInfo(DataTypeInvalid,
+                      "unsupported sorted value type {}",
+                      static_cast<int>(type));
+    }
+}
+
+inline int32_t
+EngineVersion(const nlohmann::json& params) {
+    const auto it = params.find(SCALAR_INDEX_ENGINE_VERSION);
+    if (it == params.end()) {
+        return 0;
+    }
+    int64_t version = -1;
+    if (it->is_string()) {
+        const auto& str = it->get_ref<const std::string&>();
+        const auto end = str.data() + str.size();
+        const auto parsed = std::from_chars(str.data(), end, version);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            ThrowInfo(DataFormatBroken, "malformed sorted engine version");
+        }
+    } else if (it->is_number_integer()) {
+        if (it->is_number_unsigned() && it->get<uint64_t>() > INT32_MAX) {
+            ThrowInfo(Unsupported,
+                      "unsupported sorted engine version {}",
+                      it->dump());
+        }
+        version = it->get<int64_t>();
+    }
+    if (version < 0) {
+        ThrowInfo(
+            DataFormatBroken, "invalid sorted engine version {}", it->dump());
+    }
+    if (version > INT32_MAX) {
+        ThrowInfo(Unsupported, "unsupported sorted engine version {}", version);
+    }
+    return static_cast<int32_t>(version);
+}
+
+inline std::string
+BlockEntry(size_t block, std::string_view name) {
+    return "sort_" + std::to_string(block) + "_" + std::string(name);
+}
 
 inline constexpr std::string_view kIndexData = "index_data";
 inline constexpr std::string_view kIndexLength = "index_length";
@@ -29,6 +117,12 @@ inline constexpr std::string_view kLegacyNested = "is_nested_index";
 inline constexpr std::string_view kNested = "is_nested";
 inline constexpr std::string_view kValidBitset = "valid_bitset";
 inline constexpr std::string_view kIdxToOffsets = "idx_to_offsets";
+// Optional numeric metadata of the single-cell V3 layout. When true, every
+// null row of idx_to_offsets holds -1 and every valid row holds a position in
+// [0, index_length). Builders write it only for maps they build with this
+// property. Older builders did not write it, and their maps can break either
+// half of it, so a loader checks the map of a file without it.
+inline constexpr std::string_view kIdxToOffsetsExact = "idx_to_offsets_exact";
 inline constexpr std::string_view kVersion = "version";
 
 // Version 1 and 2 share one byte layout. String and posting offsets are stored

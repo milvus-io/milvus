@@ -572,10 +572,15 @@ both Raw and Vortex. `ArrayValueView` preserves element-nullable values without
 a separate validity read. Ngram range refinement and full-column text-index and
 geometry-cache construction use Scan; Grep and BSON postings use Take.
 For whole scalar ARRAY rows, `ReadArrayLengths` accepts either a segment row
-range or an offset list and synchronously emits ordered lengths (including
-duplicate positions). A NULL row is encoded as -1, an empty array as zero;
-NULL elements occupy a slot. Raw reads its length/offset tables without
-materializing element views; Vortex may decode a bounded range or Take first.
+range or an offset list and synchronously emits ordered, bounded batches of
+lengths (including duplicate positions). Each batch carries its first input
+position, an int64 length per row and a row validity view that is empty when
+every row is valid; the length of a NULL row is unspecified, an empty array
+has length zero, and NULL elements occupy a slot. The column owns both
+buffers for the duration of the callback, so a caller can compare a whole
+batch with one vectorized kernel. Raw copies its length/offset tables without
+materializing element views and passes a Cell's validity bitmap without
+copying it; Vortex may decode a bounded range or Take first.
 Callers that already need values read the length from their view instead.
 VECTOR_ARRAY and nested element/subscript reads are not part of this contract.
 Incremental scalar group-by and JSON shredding use Getter. Growing scalar
