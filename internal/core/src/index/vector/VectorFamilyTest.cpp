@@ -1056,6 +1056,44 @@ TEST_F(VectorSideInputFixture, MRLRejectsPartitionKeyIsolationWithTwoGroups) {
     }
 }
 
+TEST(VectorFamilyEdgeTest, KnowhereEngineMoveAssignPreservesMRLState) {
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    KnowhereEngine target(DataType::VECTOR_FLOAT,
+                          DataType::NONE,
+                          knowhere::IndexEnum::INDEX_HNSW,
+                          "L2",
+                          version);
+    EXPECT_FALSE(target.IsMRLEnabled());
+    EXPECT_FALSE(target.IsMRLRefineEnabled());
+
+    KnowhereEngine mrl_source(DataType::VECTOR_FLOAT,
+                              DataType::NONE,
+                              knowhere::IndexEnum::INDEX_HNSW,
+                              "L2",
+                              version);
+    ASSERT_TRUE(ConfigureMRL(
+        mrl_source,
+        8,
+        Config{{MRL_DIM_KEY, 4}, {WITH_MRL_REFINE_KEY, true}}));
+    ASSERT_TRUE(mrl_source.IsMRLEnabled());
+    ASSERT_TRUE(mrl_source.IsMRLRefineEnabled());
+
+    target = std::move(mrl_source);
+    EXPECT_TRUE(target.IsMRLEnabled());
+    EXPECT_TRUE(target.IsMRLRefineEnabled());
+    EXPECT_FALSE(mrl_source.IsMRLEnabled());
+    EXPECT_FALSE(mrl_source.IsMRLRefineEnabled());
+
+    KnowhereEngine plain_source(DataType::VECTOR_FLOAT,
+                                DataType::NONE,
+                                knowhere::IndexEnum::INDEX_HNSW,
+                                "L2",
+                                version);
+    target = std::move(plain_source);
+    EXPECT_FALSE(target.IsMRLEnabled());
+    EXPECT_FALSE(target.IsMRLRefineEnabled());
+}
+
 TEST(VectorFamilyEdgeTest, InterimIVFPQChunksBuildAddAndFilteredSearch) {
     auto values = FloatData();
     Profile profile{"InterimIVFPQ",
