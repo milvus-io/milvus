@@ -533,6 +533,16 @@
         },
         {
             "MessageSpecializedType": {
+                "HeaderType": "messagespb.CreateAllSnapshotsMessageHeader",
+                "BodyType": "messagespb.CreateAllSnapshotsMessageBody"
+            },
+            "MessageTypeWithVersion": {
+                "MessageType": "MessageTypeCreateAllSnapshots",
+                "Version": 2
+            }
+        },
+        {
+            "MessageSpecializedType": {
                 "HeaderType": "messagespb.CreateSnapshotMessageHeader",
                 "BodyType": "messagespb.CreateSnapshotMessageBody"
             },

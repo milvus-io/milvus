@@ -160,10 +160,12 @@ func DropRefreshTask(taskID int64) UpdateAction {
 	return drop(&datapb.ExternalCollectionRefreshTask{TaskId: taskID})
 }
 
-// Snapshots, at {collectionID}/{snapshotID}, and export snapshot jobs.
+// Snapshots, at {collectionID}/{snapshotID}, batch snapshot jobs, and export snapshot jobs.
 var (
 	SnapshotType = registerProtoType("datacoord-meta/snapshot", 2,
 		func(v *datapb.SnapshotInfo) []string { return []string{id(v.GetCollectionId()), id(v.GetId())} })
+	BatchSnapshotJobType = registerProtoType("datacoord-meta/batch-snapshot-job", 1,
+		func(v *datapb.BatchSnapshotJob) []string { return []string{id(v.GetJobId())} })
 	ExportSnapshotJobType = registerProtoType("datacoord-meta/export-snapshot-job", 1,
 		func(v *datapb.ExportSnapshotJob) []string { return []string{id(v.GetJobId())} })
 )
@@ -172,6 +174,77 @@ func SaveSnapshot(snapshot *datapb.SnapshotInfo) UpdateAction { return save(snap
 
 func DropSnapshot(collectionID, snapshotID int64) UpdateAction {
 	return drop(&datapb.SnapshotInfo{CollectionId: collectionID, Id: snapshotID})
+}
+
+func SaveBatchSnapshotJob(job *datapb.BatchSnapshotJob) UpdateAction { return save(job) }
+
+func DropBatchSnapshotJob(jobID int64) UpdateAction {
+	return drop(&datapb.BatchSnapshotJob{JobId: jobID})
+}
+
+// BatchSnapshotInvalidation records a destructive DDL invalidation for a
+// collection covered by an active batch snapshot job.
+type BatchSnapshotInvalidation struct {
+	JobID        int64
+	CollectionID int64
+	Operation    string
+}
+
+// BatchSnapshotInvalidationType is the model type of batch snapshot
+// invalidation markers, stored as raw operation strings at
+// datacoord-meta/batch-snapshot-invalidation/{jobID}/{collectionID}.
+var BatchSnapshotInvalidationType = RegisterModelType(ModelType{
+	Root:   "datacoord-meta/batch-snapshot-invalidation",
+	Depth:  2,
+	GoType: reflect.TypeOf((*BatchSnapshotInvalidation)(nil)),
+	Coordinate: func(v any) []string {
+		inv := v.(*BatchSnapshotInvalidation)
+		return []string{id(inv.JobID), id(inv.CollectionID)}
+	},
+	Marshal: func(v any) ([]byte, error) {
+		return []byte(v.(*BatchSnapshotInvalidation).Operation), nil
+	},
+	Unmarshal: func(coordinate []string, value []byte) (any, error) {
+		if len(coordinate) != 2 {
+			return nil, merr.WrapErrDataIntegrityMsg("invalid batch snapshot invalidation key %v", coordinate)
+		}
+		jobID, err := strconv.ParseInt(coordinate[0], 10, 64)
+		if err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "invalid batch snapshot job ID")
+		}
+		collectionID, err := strconv.ParseInt(coordinate[1], 10, 64)
+		if err != nil {
+			return nil, merr.WrapErrDataIntegrity(err, "invalid batch snapshot collection ID")
+		}
+		return &BatchSnapshotInvalidation{
+			JobID:        jobID,
+			CollectionID: collectionID,
+			Operation:    string(value),
+		}, nil
+	},
+})
+
+func SaveBatchSnapshotInvalidation(jobID, collectionID int64, operation string) UpdateAction {
+	return save(&BatchSnapshotInvalidation{JobID: jobID, CollectionID: collectionID, Operation: operation})
+}
+
+// DropBatchSnapshotInvalidations returns an UpdateAction that removes every
+// invalidation marker belonging to jobID.
+func DropBatchSnapshotInvalidations(jobID int64) UpdateAction {
+	return UpdateAction{Type: ActionDelete, Entry: Subtree{Type: BatchSnapshotInvalidationType, Coordinate: []string{id(jobID)}}}
+}
+
+// ListBatchSnapshotInvalidations lists the invalidation markers of job jobID.
+func ListBatchSnapshotInvalidations(ctx context.Context, c GenericCatalog, jobID int64) (map[int64]string, error) {
+	listed, err := ListValues[*BatchSnapshotInvalidation](ctx, c, BatchSnapshotInvalidationType, []string{id(jobID)})
+	if err != nil {
+		return nil, err
+	}
+	invalid := make(map[int64]string, len(listed))
+	for _, inv := range listed {
+		invalid[inv.CollectionID] = inv.Operation
+	}
+	return invalid, nil
 }
 
 func SaveExportSnapshotJob(job *datapb.ExportSnapshotJob) UpdateAction { return save(job) }

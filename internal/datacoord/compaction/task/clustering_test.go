@@ -26,6 +26,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
 
@@ -1257,4 +1258,54 @@ func (s *ClusteringCompactionTaskSuite) TestProcessIndexingWaitsForJSONCastSchem
 			s.Equal(datapb.CompactionTaskState_completed, task.GetTaskProto().GetState())
 		})
 	}
+}
+
+func TestClusteringCompactionTask_RetryOnErrorIgnoresCompactionBlocked(t *testing.T) {
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	taskMeta := NewCompactionTaskMetaOverCatalog(mt.Catalog)
+	task := NewClusteringCompactionTask(&datapb.CompactionTask{
+		PlanID:       77,
+		TriggerID:    1,
+		CollectionID: 10,
+		PartitionID:  1,
+		Channel:      "ch-1",
+		Type:         datapb.CompactionType_ClusteringCompaction,
+		State:        datapb.CompactionTaskState_indexing,
+	}, nil, mt, taskMeta, nil, nil, nil, nil, nil, nil, nil)
+	require.NoError(t, taskMeta.SaveCompactionTask(t.Context(), task.GetTaskProto()))
+
+	for i := 0; i < 5; i++ {
+		task.retryOnError(merr.WrapErrCompactionBlocked("batch snapshot active"))
+	}
+	require.Equal(t, datapb.CompactionTaskState_indexing, task.GetTaskProto().GetState())
+	require.Zero(t, task.GetTaskProto().GetRetryTimes())
+	require.Empty(t, task.GetTaskProto().GetFailReason())
+}
+
+type nonPublisherCompactionMeta struct {
+	meta.CompactionMeta
+}
+
+func (nonPublisherCompactionMeta) CompactionContext() context.Context {
+	return context.Background()
+}
+
+func (nonPublisherCompactionMeta) StageAdmittedChange(context.Context, *model.SegmentChangeGroup, bool, ...meta.UpdateOperator) (*model.SegmentChangeGroup, bool, error) {
+	return nil, false, nil
+}
+
+func TestClusteringCompactionTask_CompleteTaskRequiresPublisher(t *testing.T) {
+	task := NewClusteringCompactionTask(&datapb.CompactionTask{
+		PlanID:       78,
+		TriggerID:    1,
+		CollectionID: 10,
+		PartitionID:  1,
+		Channel:      "ch-1",
+		Type:         datapb.CompactionType_ClusteringCompaction,
+		State:        datapb.CompactionTaskState_indexing,
+	}, nil, nonPublisherCompactionMeta{}, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	err := task.completeTask()
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }

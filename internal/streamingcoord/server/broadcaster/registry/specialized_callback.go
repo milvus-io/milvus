@@ -71,6 +71,7 @@ var (
 	RegisterRemoveFileResourceV2AckCallback = registerMessageAckCallback[*message.RemoveFileResourceMessageHeader, *message.RemoveFileResourceMessageBody]
 
 	// Snapshot
+	RegisterCreateAllSnapshotsV2AckCallback        = registerMessageAckCallback[*message.CreateAllSnapshotsMessageHeader, *message.CreateAllSnapshotsMessageBody]
 	RegisterCreateSnapshotV2AckCallback            = registerMessageAckCallback[*message.CreateSnapshotMessageHeader, *message.CreateSnapshotMessageBody]
 	RegisterDropSnapshotV2AckCallback              = registerMessageAckCallback[*message.DropSnapshotMessageHeader, *message.DropSnapshotMessageBody]
 	RegisterRestoreSnapshotV2AckCallback           = registerMessageAckCallback[*message.RestoreSnapshotMessageHeader, *message.RestoreSnapshotMessageBody]
@@ -148,6 +149,7 @@ func resetMessageAckCallbacks() {
 		message.MessageTypeRemoveFileResourceV2: syncutil.NewFuture[messageInnerAckCallback](),
 
 		// Snapshot
+		message.MessageTypeCreateAllSnapshotsV2:        syncutil.NewFuture[messageInnerAckCallback](),
 		message.MessageTypeCreateSnapshotV2:            syncutil.NewFuture[messageInnerAckCallback](),
 		message.MessageTypeDropSnapshotV2:              syncutil.NewFuture[messageInnerAckCallback](),
 		message.MessageTypeRestoreSnapshotV2:           syncutil.NewFuture[messageInnerAckCallback](),

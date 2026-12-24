@@ -89,7 +89,16 @@ type CompactionMeta interface {
 	GetFileResources(ctx context.Context, resourceIDs ...int64) ([]*internalpb.FileResourceInfo, error)
 }
 
-var _ CompactionMeta = (*Meta)(nil)
+// ClusteringSegmentPublisher publishes clustering compaction outputs and
+// retires inputs under Meta's snapshot barrier lock.
+type ClusteringSegmentPublisher interface {
+	PublishClusteringSegments(ctx context.Context, collectionID, planID int64, inputSegmentIDs, resultSegmentIDs []int64, onVisible func() error) error
+}
+
+var (
+	_ CompactionMeta             = (*Meta)(nil)
+	_ ClusteringSegmentPublisher = (*Meta)(nil)
+)
 
 type Meta struct {
 	Ctx     context.Context
@@ -138,6 +147,11 @@ type Meta struct {
 	// groupMu guards segmentChangeGroups and its reverse indexes. A write that
 	// also writes segments takes it after their writer locks.
 	groupMu sync.RWMutex
+	// snapshotBarrierMu orders batch snapshot barrier installation (write lock)
+	// with final visible-segment/manifest publication (read lock) without
+	// blocking unrelated groupMu writers. Lock order across Meta is strictly:
+	// segment manifest lock -> fieldIndexLock -> segment writer locks -> groupMu -> snapshotBarrierMu.
+	snapshotBarrierMu sync.RWMutex
 	// segmentChangeGroups is the in-memory table of SegmentChangeGroup, keyed by
 	// groupID and guarded by groupMu (the group record composes into the same
 	// catalog txn as segment writes). The reverse
@@ -150,6 +164,7 @@ type Meta struct {
 	//   - segmentChangeSuccessors: predecessor groupID -> number of persisted
 	//     successor groups; a predecessor cannot be deleted while this is nonzero.
 	segmentChangeGroups      map[int64]*model.SegmentChangeGroup
+	collectionToGroups       map[int64]map[int64]*model.SegmentChangeGroup
 	stagedSegmentToGroup     map[int64]int64
 	supersededSegmentToGroup map[int64]int64
 	segmentChangeSuccessors  map[int64]int
@@ -214,6 +229,7 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 		ChunkManager:             chunkManager,
 		Broker:                   broker,
 		segmentChangeGroups:      make(map[int64]*model.SegmentChangeGroup),
+		collectionToGroups:       make(map[int64]map[int64]*model.SegmentChangeGroup),
 		stagedSegmentToGroup:     make(map[int64]int64),
 		supersededSegmentToGroup: make(map[int64]int64),
 		segmentChangeSuccessors:  make(map[int64]int),
@@ -292,6 +308,7 @@ func NewMetaWithPrefetch(ctx context.Context, catalog metastore.GenericCatalog, 
 	mt.segmentChangeGroups = scg
 	mt.stagedSegmentToGroup = stag
 	mt.supersededSegmentToGroup = sup
+	mt.rebuildCollectionToGroupsLocked()
 	mt.rebuildSegmentChangeSuccessorsLocked()
 
 	initialized = true
@@ -826,6 +843,7 @@ type UpdateSegmentPack struct {
 	Increments                  map[int64]metastore.BinlogsIncrement
 	fromSaveBinlogPathSegmentID int64 // if true, the operator is from save binlog paths
 	l0ManifestUpdates           []*L0ManifestUpdate
+	l0CompactionCollectionID    *int64
 	err                         error
 }
 
@@ -836,7 +854,173 @@ func (p *UpdateSegmentPack) Fail(err error) bool {
 	return false
 }
 
+// LockBatchSnapshotHandoff orders a new durable Pending barrier with final
+// compaction and external-refresh publications via snapshotBarrierMu so
+// unrelated change-group writes never contend on groupMu.
+func (m *Meta) LockBatchSnapshotHandoff() func() {
+	m.snapshotBarrierMu.Lock()
+	return m.snapshotBarrierMu.Unlock
+}
+
+// MarkL0Compaction applies the snapshot gate at publication under the segment writer locks.
+func MarkL0Compaction(collectionID int64) UpdateOperator {
+	return func(p *UpdateSegmentPack) bool {
+		p.l0CompactionCollectionID = &collectionID
+		return true
+	}
+}
+
+// MarkSnapshotMaterializationBarrier applies the in-progress snapshot
+// materialization gate (active batch snapshot or pending per-collection
+// snapshot) at publication under the segment writer locks and
+// snapshotBarrierMu.RLock(), without blocking on post-commit snapshot TTL
+// compaction protection or unloaded RefIndex.
+func MarkSnapshotMaterializationBarrier(collectionID int64) UpdateOperator {
+	return MarkL0Compaction(collectionID)
+}
+
+// MarkExternalRefresh applies the snapshot materialization barrier to direct
+// (non-SegmentChangeGroup) external-collection refresh publications.
+func MarkExternalRefresh(collectionID int64) UpdateOperator {
+	return MarkSnapshotMaterializationBarrier(collectionID)
+}
+
+func (m *Meta) checkCompactionPublicationBlocked(collectionID int64, inputSegmentIDs []int64) error {
+	if m.IsCollectionCompactionBlocked(collectionID) {
+		return merr.WrapErrCompactionBlocked(
+			fmt.Sprintf("collection %d has pending snapshot or unloaded snapshot RefIndex", collectionID))
+	}
+	for _, segmentID := range inputSegmentIDs {
+		if m.IsSegmentCompactionProtected(segmentID) {
+			return merr.WrapErrCompactionBlocked(
+				fmt.Sprintf("input segment %d is protected by a snapshot", segmentID))
+		}
+	}
+	return nil
+}
+
+// PublishClusteringSegments serializes the direct (non-SegmentChangeGroup)
+// clustering visibility flip (mark outputs visible -> onVisible -> drop inputs)
+// against LockBatchSnapshotHandoff and snapshot segment capture.
+// Lock order is strictly segment writer locks -> groupMu (acquired and released
+// during visibility validation) -> snapshotBarrierMu.RLock().
+func (m *Meta) PublishClusteringSegments(
+	ctx context.Context,
+	collectionID, planID int64,
+	inputSegmentIDs, resultSegmentIDs []int64,
+	onVisible func() error,
+) error {
+	allIDs := make([]int64, 0, len(resultSegmentIDs)+len(inputSegmentIDs))
+	allIDs = append(allIDs, resultSegmentIDs...)
+	allIDs = append(allIDs, inputSegmentIDs...)
+	slices.Sort(allIDs)
+	allIDs = slices.Compact(allIDs)
+
+	var notified []*SegmentInfo
+	defer func() {
+		if len(notified) > 0 {
+			m.NotifyQueryViewSegmentUpdates(ctx, notified)
+		}
+	}()
+
+	unlockSegments := m.LockSegments(allIDs...)
+	defer unlockSegments()
+
+	publicationStarted := false
+	visibleByID := make(map[int64]*SegmentInfo, len(resultSegmentIDs))
+	visibleUpdates := make([]*SegmentInfo, 0, len(resultSegmentIDs))
+	visiblePBs := make([]*datapb.SegmentInfo, 0, len(resultSegmentIDs))
+	for _, segID := range resultSegmentIDs {
+		if _, dup := visibleByID[segID]; dup {
+			continue
+		}
+		seg := m.Segments.GetSegment(segID)
+		if seg == nil {
+			mlog.Warn(ctx, "meta update: clustering result segment not found when marking visible",
+				mlog.Int64("segmentID", segID))
+			continue
+		}
+		if !seg.GetIsInvisible() && seg.GetPartitionStatsVersion() == planID {
+			publicationStarted = true
+			continue
+		}
+		cloned := seg.Clone()
+		cloned.IsInvisible = false
+		cloned.PartitionStatsVersion = planID
+		visibleByID[segID] = cloned
+		visibleUpdates = append(visibleUpdates, cloned)
+		visiblePBs = append(visiblePBs, cloned.SegmentInfo)
+	}
+
+	droppedByID := make(map[int64]*SegmentInfo, len(inputSegmentIDs))
+	droppedUpdates := make([]*SegmentInfo, 0, len(inputSegmentIDs))
+	droppedPBs := make([]*datapb.SegmentInfo, 0, len(inputSegmentIDs))
+	for _, segID := range inputSegmentIDs {
+		if _, dup := droppedByID[segID]; dup {
+			continue
+		}
+		seg := m.Segments.GetSegment(segID)
+		if seg == nil || seg.GetState() == commonpb.SegmentState_Dropped {
+			continue
+		}
+		cloned := seg.Clone()
+		UpdateSegState(cloned, commonpb.SegmentState_Dropped)
+		droppedByID[segID] = cloned
+		droppedUpdates = append(droppedUpdates, cloned)
+		droppedPBs = append(droppedPBs, cloned.SegmentInfo)
+	}
+
+	// Validate change-group visibility under groupMu BEFORE acquiring snapshotBarrierMu
+	// so lock order remains strictly segment writer locks -> groupMu -> snapshotBarrierMu.
+	if err := m.validateSegmentChangeVisibility(visibleByID); err != nil {
+		return err
+	}
+	if err := m.validateSegmentChangeVisibility(droppedByID); err != nil {
+		return err
+	}
+
+	m.snapshotBarrierMu.RLock()
+	defer m.snapshotBarrierMu.RUnlock()
+	// When any output chunk was already flipped visible before a crash during a
+	// chunked >maxEtcdTxnNum write, finish publishing remaining outputs and
+	// retiring inputs instead of stranding dual generations behind a later barrier.
+	if !publicationStarted {
+		if err := m.checkCompactionPublicationBlocked(collectionID, inputSegmentIDs); err != nil {
+			return err
+		}
+	}
+
+	// Publish visible outputs and retired inputs in a single catalog write before
+	// onVisible so a failed stats/task update cannot leave both generations
+	// visible to a subsequent snapshot.
+	combinedPBs := make([]*datapb.SegmentInfo, 0, len(visiblePBs)+len(droppedPBs))
+	combinedPBs = append(combinedPBs, visiblePBs...)
+	combinedPBs = append(combinedPBs, droppedPBs...)
+	if len(combinedPBs) > 0 {
+		if err := metastore.AlterSegments(ctx, m.Catalog, combinedPBs); err != nil {
+			mlog.Warn(ctx, "publishClusteringSegments AlterSegments fail", mlog.Err(err))
+			return merr.Wrapf(err, "publishClusteringSegments AlterSegments for plan %d", planID)
+		}
+		combinedUpdates := make([]*SegmentInfo, 0, len(visibleUpdates)+len(droppedUpdates))
+		combinedUpdates = append(combinedUpdates, visibleUpdates...)
+		combinedUpdates = append(combinedUpdates, droppedUpdates...)
+		m.publishUpdatedSegments(combinedUpdates)
+		notified = append(notified, combinedUpdates...)
+	}
+
+	if onVisible != nil {
+		if err := onVisible(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *UpdateSegmentPack) Validate() error {
+	if id := p.l0CompactionCollectionID; id != nil && p.Meta.IsCollectionL0CompactionBlocked(*id) {
+		return merr.WrapErrCompactionBlocked("batch or per-collection snapshot in progress")
+	}
+
 	if p.fromSaveBinlogPathSegmentID != 0 {
 		segment, ok := p.Segments[p.fromSaveBinlogPathSegmentID]
 		if !ok {
@@ -2086,6 +2270,14 @@ func (m *Meta) UpdateSegmentsInfoWithoutNotify(ctx context.Context, operators ..
 		return nil, nil
 	}
 
+	if updatePack.l0CompactionCollectionID != nil {
+		m.snapshotBarrierMu.RLock()
+		defer m.snapshotBarrierMu.RUnlock()
+		if m.IsCollectionL0CompactionBlocked(*updatePack.l0CompactionCollectionID) {
+			return nil, merr.WrapErrCompactionBlocked("batch or per-collection snapshot in progress")
+		}
+	}
+
 	segments := lo.MapToSlice(updatePack.Segments, func(_ int64, segment *SegmentInfo) *datapb.SegmentInfo { return segment.SegmentInfo })
 	increments := lo.Values(updatePack.Increments)
 
@@ -2786,6 +2978,11 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 	for _, seg := range compactToInfos {
 		binlogs = append(binlogs, metastore.BinlogsIncrement{Segment: seg})
 	}
+	m.snapshotBarrierMu.RLock()
+	defer m.snapshotBarrierMu.RUnlock()
+	if err := m.checkCompactionPublicationBlocked(t.GetCollectionID(), t.GetInputSegments()); err != nil {
+		return nil, err
+	}
 	// only add new segments
 	if err := metastore.AlterSegments(m.Ctx, m.Catalog, compactToInfos, binlogs...); err != nil {
 		mlog.Warn(m.Ctx, "fail to alter compactTo segments", mlog.Err(err))
@@ -2929,6 +3126,11 @@ func (m *Meta) completeMixCompactionMutation(
 		return nil, err
 	}
 	actions = append(actions, retirements...)
+	m.snapshotBarrierMu.RLock()
+	defer m.snapshotBarrierMu.RUnlock()
+	if err := m.checkCompactionPublicationBlocked(t.GetCollectionID(), t.GetInputSegments()); err != nil {
+		return nil, err
+	}
 	if err := m.Catalog.Update(m.Ctx, actions...); err != nil {
 		mlog.Warn(m.Ctx, "fail to update compaction segments", mlog.Err(err))
 		return nil, err
@@ -2946,12 +3148,11 @@ func (m *Meta) ValidateSegmentStateBeforeCompleteCompactionMutation(t *datapb.Co
 		return nil // The output/group transaction already owns this mutation.
 	}
 
-	// Snapshot compaction protection exists to keep the sealed-segment list stable during
-	// backfill — if an L1/L2 segment gets merged away mid-backfill, the backfill breaks.
-	// L0 segments are transient delete-log carriers, not part of that stable list, and
-	// L0 compaction only appends deltalogs to L1/L2 targets without touching L1/L2 binlogs.
-	// So L0 delete compaction is outside the protection's concern and must not be blocked.
-	if t.GetType() != datapb.CompactionType_Level0DeleteCompaction && t.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction {
+	if t.GetType() == datapb.CompactionType_Level0DeleteCompaction || t.GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction {
+		if m.IsCollectionL0CompactionBlocked(t.GetCollectionID()) {
+			return merr.WrapErrCompactionBlocked("batch or per-collection snapshot in progress")
+		}
+	} else {
 		// Check if compaction is blocked for this collection (snapshot pending or RefIndex not loaded).
 		if m.IsCollectionCompactionBlocked(t.GetCollectionID()) {
 			mlog.Info(m.Ctx, "compaction rejected: collection has pending snapshot or unloaded RefIndex",
@@ -2983,7 +3184,8 @@ func (m *Meta) ValidateSegmentStateBeforeCompleteCompactionMutation(t *datapb.Co
 		}
 	}
 
-	mutationApplied := m.compactionMutationAppliedLocked(t.GetInputSegments())
+	mutationApplied := m.compactionMutationAppliedLocked(t.GetInputSegments()) ||
+		(t.GetType() == datapb.CompactionType_ClusteringCompaction && m.clusteringOutputsVisibleLocked(t.GetResultSegments()))
 	for _, segmentID := range t.GetInputSegments() {
 		segment := m.Segments.GetSegment(segmentID)
 		if !IsSegmentHealthy(segment) {
@@ -3013,6 +3215,19 @@ func (m *Meta) compactionMutationAppliedLocked(inputSegments []int64) bool {
 	for _, segmentID := range inputSegments {
 		segment := m.Segments.GetSegment(segmentID)
 		if segment == nil || !segment.GetCompacted() {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Meta) clusteringOutputsVisibleLocked(resultSegments []int64) bool {
+	if len(resultSegments) == 0 {
+		return false
+	}
+	for _, segmentID := range resultSegments {
+		segment := m.Segments.GetSegment(segmentID)
+		if segment == nil || segment.GetIsInvisible() || segment.GetState() == commonpb.SegmentState_Dropped {
 			return false
 		}
 	}
@@ -3266,6 +3481,13 @@ func (m *Meta) IsCollectionCompactionBlocked(collectionID int64) bool {
 	return m.CompactionProtection.IsCollectionCompactionBlocked(collectionID)
 }
 
+func (m *Meta) IsCollectionL0CompactionBlocked(collectionID int64) bool {
+	if m.CompactionProtection == nil {
+		return false
+	}
+	return m.CompactionProtection.IsCollectionL0CompactionBlocked(collectionID)
+}
+
 // GetCompactableSegmentGroupByCollection returns eligible L0 segments grouped by collection.
 // Collections with eligible L1/L2 segments retain an empty entry for the L0
 // policy's active/idle bookkeeping, without allocating wrappers for those segments.
@@ -3453,6 +3675,11 @@ func (m *Meta) CompleteSortCompactionMutation(
 		mlog.Int64("num rows", segment.GetNumOfRows()),
 		mlog.Int64("segment size", segment.GetSegmentSize()),
 		mlog.Int64s("expirQuantiles", segment.GetExpirQuantiles()))
+	m.snapshotBarrierMu.RLock()
+	defer m.snapshotBarrierMu.RUnlock()
+	if err := m.checkCompactionPublicationBlocked(t.GetCollectionID(), t.GetInputSegments()); err != nil {
+		return nil, err
+	}
 	if err := metastore.AlterSegments(m.Ctx, m.Catalog, []*datapb.SegmentInfo{cloned.SegmentInfo, segment.SegmentInfo}, metastore.BinlogsIncrement{Segment: segment.SegmentInfo}); err != nil {
 		mlog.Warn(m.Ctx, "fail to alter segments and new segment", mlog.Err(err))
 		return nil, err
@@ -3633,6 +3860,12 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	mlog.Info(m.Ctx, "meta update: prepare for complete schema bump compaction mutation - complete",
 		mlog.Int64("num rows", cloned.GetNumOfRows()))
 
+	m.snapshotBarrierMu.RLock()
+	defer m.snapshotBarrierMu.RUnlock()
+	if err := m.checkCompactionPublicationBlocked(t.GetCollectionID(), t.GetInputSegments()); err != nil {
+		return nil, err
+	}
+
 	// Save to catalog
 	if err := metastore.AlterSegments(m.Ctx, m.Catalog, []*datapb.SegmentInfo{cloned.SegmentInfo}, binlogsIncrement); err != nil {
 		mlog.Warn(m.Ctx, "fail to alter segment for schema bump compaction", mlog.Err(err))
@@ -3711,6 +3944,12 @@ func (m *Meta) completeBumpSchemaVersionReplacementMutation(
 
 	binlogsIncrement := metastore.BinlogsIncrement{Segment: newSegment.SegmentInfo}
 	mlog.Info(m.Ctx, "meta update: prepare replacement for schema bump full rewrite", mlog.Int64("num rows", newSegment.GetNumOfRows()))
+
+	m.snapshotBarrierMu.RLock()
+	defer m.snapshotBarrierMu.RUnlock()
+	if err := m.checkCompactionPublicationBlocked(t.GetCollectionID(), t.GetInputSegments()); err != nil {
+		return nil, err
+	}
 
 	if err := metastore.AlterSegments(m.Ctx, m.Catalog, []*datapb.SegmentInfo{dropped.SegmentInfo, newSegment.SegmentInfo}, binlogsIncrement); err != nil {
 		mlog.Warn(m.Ctx, "fail to alter replacement segments for schema bump compaction", mlog.Err(err))

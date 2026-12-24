@@ -85,7 +85,7 @@ func TestSnapshotCandidatesAndPublishShareOneMetadataBoundary(t *testing.T) {
 	protection := snapshot.CreateTestSnapshotMetaLoaded(t)
 	m.CompactionProtection = protection
 	protection.SetSnapshotPending(10)
-	require.ErrorIs(t, m.CommitSegmentChangeGroupForTest(ctx, ready, 1), merr.ErrServiceUnavailable,
+	require.ErrorIs(t, m.CommitSegmentChangeGroupForTest(ctx, ready, 1), merr.ErrCompactionBlocked,
 		"the final metadata write must honor snapshot protection even after publish preflight")
 	require.Equal(t, []int64{2001}, ids())
 	protection.ClearSnapshotPending(10)

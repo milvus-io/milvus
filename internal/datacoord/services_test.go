@@ -79,6 +79,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -8483,6 +8484,161 @@ func TestNotifyDropPartitionIsShardLocal(t *testing.T) {
 	require.Error(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
 }
 
+type createAllSnapshotsService interface {
+	CreateAllSnapshots(context.Context, *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error)
+}
+
+func TestServer_CreateAllSnapshots_Admission(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name    string
+		state   commonpb.StateCode
+		request *datapb.CreateAllSnapshotsRequest
+		want    error
+	}{
+		{"unhealthy", commonpb.StateCode_Abnormal, &datapb.CreateAllSnapshotsRequest{Name: "batch"}, merr.ErrServiceNotReady},
+		{"empty name", commonpb.StateCode_Healthy, &datapb.CreateAllSnapshotsRequest{}, merr.ErrParameterInvalid},
+		{"negative protection", commonpb.StateCode_Healthy, &datapb.CreateAllSnapshotsRequest{Name: "batch", CompactionProtectionSeconds: -1}, merr.ErrParameterInvalid},
+		{"excess protection", commonpb.StateCode_Healthy, &datapb.CreateAllSnapshotsRequest{Name: "batch", CompactionProtectionSeconds: paramtable.Get().DataCoordCfg.SnapshotMaxCompactionProtectionSeconds.GetAsInt64() + 1}, merr.ErrParameterInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldEnabled := paramtable.Get().DataCoordCfg.SnapshotBatchCreateEnabled.SwapTempValue("true")
+			defer paramtable.Get().DataCoordCfg.SnapshotBatchCreateEnabled.SwapTempValue(oldEnabled)
+			s := &Server{}
+			s.stateCode.Store(tc.state)
+			api, ok := any(s).(createAllSnapshotsService)
+			require.True(t, ok)
+			status, err := api.CreateAllSnapshots(t.Context(), tc.request)
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(status.GetStatus()), tc.want)
+		})
+	}
+	t.Run("disabled by default config", func(t *testing.T) {
+		oldEnabled := paramtable.Get().DataCoordCfg.SnapshotBatchCreateEnabled.SwapTempValue("false")
+		defer paramtable.Get().DataCoordCfg.SnapshotBatchCreateEnabled.SwapTempValue(oldEnabled)
+		s := &Server{}
+		s.stateCode.Store(commonpb.StateCode_Healthy)
+		resp, err := s.CreateAllSnapshots(t.Context(), &datapb.CreateAllSnapshotsRequest{Name: "batch"})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrOperationNotSupported)
+	})
+}
+
+func TestServer_CreateAllSnapshots_Broadcast(t *testing.T) {
+	paramtable.Init()
+	oldEnabled := paramtable.Get().DataCoordCfg.SnapshotBatchCreateEnabled.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotBatchCreateEnabled.SwapTempValue(oldEnabled)
+	for _, tc := range []struct {
+		name            string
+		collections     []*meta.CollectionInfo
+		reserved        bool
+		full            bool
+		duplicate       bool
+		replicating     bool
+		replicationErr  error
+		allocationError error
+		startError      error
+		broadcastError  error
+		want            error
+		wantBroadcast   bool
+	}{
+		{name: "empty"},
+		{name: "allocation unavailable", allocationError: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "multiple databases", collections: []*meta.CollectionInfo{{ID: 20, DatabaseName: "db2"}, {ID: 10, DatabaseName: "db1"}}, wantBroadcast: true},
+		{name: "replicating cluster", collections: []*meta.CollectionInfo{{ID: 10}}, replicating: true, want: merr.ErrOperationNotSupported},
+		{name: "replication role error", collections: []*meta.CollectionInfo{{ID: 10}}, replicationErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "duplicate", collections: []*meta.CollectionInfo{{ID: 10}}, duplicate: true, want: merr.ErrParameterInvalid},
+		{name: "active same name", reserved: true, want: merr.ErrParameterInvalid},
+		{name: "active other name", full: true, want: merr.ErrServiceResourceInsufficient},
+		{name: "admission failure", startError: broadcast.ErrNotPrimary, want: merr.Error(merr.Status(broadcast.ErrNotPrimary))},
+		{name: "broadcast failure", collections: []*meta.CollectionInfo{{ID: 10}}, broadcastError: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable, wantBroadcast: true},
+		{name: "broadcast not created releases reservation", collections: []*meta.CollectionInfo{{ID: 10}}, broadcastError: broadcaster.ErrBroadcastTaskNotCreated, want: merr.ErrServiceInternal, wantBroadcast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			jobs, err := snapshot.NewBatchSnapshotMeta(ctx, &testBatchCatalog{})
+			require.NoError(t, err)
+			a := &batchSnapshotAllocator{}
+			defer mockey.Mock((*batchSnapshotAllocator).AllocID).Return(int64(42), tc.allocationError).Build().UnPatch()
+			defer mockey.Mock((*batchSnapshotAllocator).AllocTimestamp).Return(uint64(1234), nil).Build().UnPatch()
+			s := &Server{meta: meta.NewMetaWithCollections(tc.collections...), domainMetas: domainMetas{snapshotMeta: &snapshot.SnapshotMeta{}}, allocator: a}
+			s.batchSnapshotManager = snapshot.NewBatchSnapshotManager(ctx, jobs, s.meta, nil)
+			if tc.reserved || tc.full {
+				name := "other"
+				if tc.reserved {
+					name = "batch"
+				}
+				require.NoError(t, s.batchSnapshotManager.SubmitJob(ctx, &datapb.BatchSnapshotJob{
+					JobId:        1,
+					SnapshotName: name,
+					State:        datapb.BatchSnapshotJobState_BatchSnapshotJobPending,
+				}))
+			}
+			s.stateCode.Store(commonpb.StateCode_Healthy)
+			api, ok := any(s).(createAllSnapshotsService)
+			require.True(t, ok)
+			defer mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+				require.Equal(t, []message.ResourceKey{message.NewExclusiveClusterResourceKey()}, keys)
+				return &embeddedBroadcastAPI{}, tc.startError
+			}).Build().UnPatch()
+			defer mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build().UnPatch()
+			defer mockey.Mock(ddl.GetReplicationRole).Return(replicateutil.RolePrimary, tc.replicating, tc.replicationErr).Build().UnPatch()
+			defer mockey.Mock((*snapshot.SnapshotMeta).HasSnapshotName).Return(tc.duplicate).Build().UnPatch()
+			defer mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{Channels: []string{"p0", "p1"}, ControlChannel: funcutil.GetControlChannel("p0")}).Build().UnPatch()
+			called := false
+			defer mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(func(_ *embeddedBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+				called = true
+				require.Equal(t, message.MessageTypeCreateAllSnapshots, msg.MessageType())
+				require.Equal(t, uint64(1234), msg.BarrierTimeTick())
+				require.True(t, msg.IsUnreplicable())
+				require.True(t, msg.IsPChannelLevel())
+				require.Equal(t, message.BroadcastAckModeNone, msg.BroadcastHeader().AckMode)
+				require.ElementsMatch(t, []string{funcutil.GetControlChannel("p0"), "p1"}, msg.BroadcastHeader().VChannels)
+				// Pre-broadcast reservation must already be durable with a short lease
+				// and blocking compaction before any PChannel fence is appended.
+				pre := s.batchSnapshotManager.GetJob(42)
+				require.NotNil(t, pre)
+				require.Empty(t, pre.PchannelFences)
+				require.LessOrEqual(t, pre.DeadlineTime-pre.StartTime, uint64(snapshot.PreBroadcastLeaseTimeout.Milliseconds()))
+				require.True(t, s.batchSnapshotManager.IsCollectionProtected(999, 5000))
+				body := &messagespb.CreateAllSnapshotsMessageBody{}
+				require.NoError(t, proto.Unmarshal(msg.Payload(), body))
+				require.Empty(t, msg.Payload())
+				return &types2.BroadcastAppendResult{}, tc.broadcastError
+			}).Build().UnPatch()
+			status, err := api.CreateAllSnapshots(t.Context(), &datapb.CreateAllSnapshotsRequest{Name: "batch", Description: "daily", CompactionProtectionSeconds: 60})
+			require.NoError(t, err)
+			if tc.want != nil {
+				if broadcaster.IsBroadcastTaskNotCreated(tc.broadcastError) {
+					require.Error(t, merr.Error(status.GetStatus()))
+					require.Zero(t, status.JobId, "non-created broadcast must not expose active job_id")
+					require.Equal(t, datapb.BatchSnapshotJobState_BatchSnapshotJobFailed, s.batchSnapshotManager.GetJob(42).GetState(), "non-created broadcast must immediately fail pre-broadcast reservation")
+					require.False(t, s.batchSnapshotManager.IsCollectionProtected(999, 5000), "failed pre-broadcast reservation must immediately release protection")
+					require.Zero(t, s.batchSnapshotManager.ActiveCount())
+				} else {
+					require.ErrorIs(t, merr.Error(status.GetStatus()), tc.want)
+					if tc.reserved {
+						require.EqualValues(t, 1, status.JobId, "duplicate batch name must expose existing job_id for timeout recovery")
+					}
+					if tc.broadcastError != nil {
+						require.EqualValues(t, 42, status.JobId, "ambiguous broadcast error must expose allocated job_id")
+					}
+				}
+			} else {
+				require.NoError(t, merr.Error(status.GetStatus()))
+				require.EqualValues(t, 42, status.JobId)
+				if len(tc.collections) == 0 {
+					resp, err := s.GetCreateAllSnapshotsState(ctx, &datapb.GetCreateAllSnapshotsStateRequest{JobId: 42})
+					require.NoError(t, err)
+					require.EqualValues(t, 100, resp.GetInfo().GetProgress())
+					require.Equal(t, datapb.BatchSnapshotJobState_BatchSnapshotJobCompleted, resp.GetInfo().GetState())
+				}
+			}
+			require.Equal(t, tc.wantBroadcast, called)
+		})
+	}
+}
+
 func TestServerDescribeMaterializationBoundaries(t *testing.T) {
 	paramtable.Init()
 	flag := &paramtable.Get().DataCoordCfg.SnapshotMaterializeOnDescribe
@@ -8546,4 +8702,152 @@ func TestServerDescribeMaterializationBoundaries(t *testing.T) {
 			require.Equal(t, datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV, info.GetStorageMode())
 		})
 	}
+}
+
+func TestServer_GetCreateAllSnapshotsState(t *testing.T) {
+	ctx := t.Context()
+	s := &Server{}
+	s.stateCode.Store(commonpb.StateCode_Abnormal)
+	req := &datapb.GetCreateAllSnapshotsStateRequest{JobId: 42}
+	result, err := s.GetCreateAllSnapshotsState(ctx, req)
+	require.NoError(t, err)
+	require.Error(t, merr.Error(result.GetStatus()))
+	jobs, err := snapshot.NewBatchSnapshotMeta(ctx, &testBatchCatalog{})
+	require.NoError(t, err)
+	s.batchSnapshotManager = snapshot.NewBatchSnapshotManager(ctx, jobs, nil, nil)
+	defer s.batchSnapshotManager.Close()
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+	result, err = s.GetCreateAllSnapshotsState(ctx, req)
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(result.Status), merr.ErrParameterInvalid)
+	start := uint64(time.Now().Add(-time.Second).UnixMilli())
+	require.NoError(t, s.batchSnapshotManager.SubmitJob(ctx, &datapb.BatchSnapshotJob{JobId: 42, SnapshotName: "daily", StartTime: start, State: datapb.BatchSnapshotJobState_BatchSnapshotJobExecuting, TotalCollections: 10, SucceededCollections: 3, SkippedCollections: 1, FailedCollections: 2, Reason: "collection failed", Progress: 60}))
+	result, err = s.GetCreateAllSnapshotsState(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(result.Status))
+	info := result.Info
+	require.GreaterOrEqual(t, info.TimeCost, uint64(1000))
+	require.Equal(t, start, info.StartTime)
+	require.EqualValues(t, 10, info.TotalCollections)
+	require.EqualValues(t, 3, info.SucceededCollections)
+	require.EqualValues(t, 1, info.SkippedCollections)
+	require.EqualValues(t, 2, info.FailedCollections)
+	require.EqualValues(t, 60, info.Progress)
+	require.Equal(t, "collection failed", info.Reason)
+}
+
+func TestServer_BatchSnapshotDDLBeforeSegmentRetirement(t *testing.T) {
+	for _, tc := range []struct {
+		operation string
+		run       func(context.Context, *Server) error
+	}{
+		{"TruncateCollection", func(ctx context.Context, s *Server) error {
+			return s.DropSegmentsByTime(ctx, 42, map[string]uint64{"p_42v0": 200})
+		}},
+		{"DropPartition", func(ctx context.Context, s *Server) error {
+			return s.NotifyDropPartition(ctx, "p_42v0", 42, []int64{2})
+		}},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			ctx := t.Context()
+			collections, err := meta.NewMemoryMeta(t)
+			require.NoError(t, err)
+			collections.MetaStore.PutCollection(&meta.CollectionInfo{ID: 42, CreatedAt: 1})
+			seg := meta.BuildSegment(42, 2, 3, "p_42v0")
+			seg.State = commonpb.SegmentState_Flushed
+			require.NoError(t, collections.AddSegment(ctx, seg))
+			jobs, err := snapshot.NewBatchSnapshotMeta(ctx, collections.Catalog)
+			require.NoError(t, err)
+			s := &Server{meta: collections, batchSnapshotManager: snapshot.NewBatchSnapshotManager(ctx, jobs, collections, nil)}
+			defer s.batchSnapshotManager.Close()
+			s.stateCode.Store(commonpb.StateCode_Healthy)
+			require.NoError(t, s.batchSnapshotManager.SubmitJob(ctx, &datapb.BatchSnapshotJob{JobId: 1, State: datapb.BatchSnapshotJobState_BatchSnapshotJobPending, CchannelFreezeTs: 100}))
+			t.Run("marker unavailable", func(t *testing.T) {
+				defer mockey.Mock((*datacoordkv.Catalog).Update).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+				require.ErrorIs(t, tc.run(ctx, s), merr.ErrServiceUnavailable)
+				require.Equal(t, commonpb.SegmentState_Flushed, collections.Segments.GetSegment(3).GetState())
+			})
+			require.NoError(t, tc.run(ctx, s))
+			require.Equal(t, commonpb.SegmentState_Dropped, collections.Segments.GetSegment(3).GetState())
+			markers, err := metastore.ListBatchSnapshotInvalidations(ctx, collections.Catalog, 1)
+			require.NoError(t, err)
+			require.Equal(t, map[int64]string{42: tc.operation}, markers)
+		})
+	}
+}
+
+func TestBatchSnapshotRecoveryInstallsBarrierBeforeWorkers(t *testing.T) {
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 25, CreatedAt: 10, State: etcdpb.CollectionState_CollectionRestoring})
+	mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 26, CreatedAt: 10, State: etcdpb.CollectionState_CollectionDropping})
+	mt.MetaStore.PutCollection(&meta.CollectionInfo{ID: 42, CreatedAt: 150})
+	require.NoError(t, mt.Catalog.Update(ctx, metastore.SaveBatchSnapshotJob(&datapb.BatchSnapshotJob{JobId: 2, State: datapb.BatchSnapshotJobState_BatchSnapshotJobExecuting, CursorCollectionId: 10, CchannelFreezeTs: 100})))
+	sm := snapshot.CreateTestSnapshotMetaLoaded(t)
+	s := &Server{ctx: ctx, meta: mt, catalog: mt.Catalog, metaStore: mt.MetaStore, domainMetas: domainMetas{snapshotMeta: sm}}
+	t.Run("catalog failure", func(t *testing.T) {
+		defer mockey.Mock((*datacoordkv.Catalog).List).Return(metastore.ListResult{}, merr.ErrServiceUnavailable).Build().UnPatch()
+		require.ErrorIs(t, s.initMeta(nil), merr.ErrServiceUnavailable)
+		require.Nil(t, sm.BatchJobs)
+	})
+	require.NoError(t, s.initMeta(nil))
+	require.True(t, sm.IsCollectionL0CompactionBlocked(11))
+	require.False(t, sm.IsCollectionL0CompactionBlocked(25), "restoring collections must not be blocked by active batch snapshot barriers")
+	require.True(t, sm.IsCollectionL0CompactionBlocked(26), "dropping collections created before freeze stay covered by the barrier")
+	require.False(t, sm.IsCollectionL0CompactionBlocked(42))
+	require.False(t, sm.IsCollectionL0CompactionBlocked(9))
+	require.True(t, sm.IsSegmentGCBlocked(-1, 12))
+
+	// invalidateBatchSnapshotCollection must share the same effective createdAt rule
+	// so rolling back a CollectionRestoring collection does not write spurious markers.
+	s.batchSnapshotManager = snapshot.NewBatchSnapshotManager(ctx, sm.BatchJobs, mt, nil)
+	defer s.batchSnapshotManager.Close()
+	require.NoError(t, s.invalidateBatchSnapshotCollection(ctx, 25, snapshot.DropCollectionOperation))
+	markers, err := metastore.ListBatchSnapshotInvalidations(ctx, mt.Catalog, 2)
+	require.NoError(t, err)
+	require.Empty(t, markers)
+}
+
+func TestBatchSnapshotRPCsServiceNotReady(t *testing.T) {
+	ctx := t.Context()
+	paramtable.Init()
+	oldEnabled := paramtable.Get().DataCoordCfg.SnapshotBatchCreateEnabled.SwapTempValue("true")
+	defer paramtable.Get().DataCoordCfg.SnapshotBatchCreateEnabled.SwapTempValue(oldEnabled)
+	s := &Server{}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+
+	createResp, err := s.CreateAllSnapshots(ctx, &datapb.CreateAllSnapshotsRequest{Name: "daily"})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(createResp.GetStatus()), merr.ErrServiceNotReady)
+
+	stateResp, err := s.GetCreateAllSnapshotsState(ctx, &datapb.GetCreateAllSnapshotsStateRequest{JobId: 1})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(stateResp.GetStatus()), merr.ErrServiceNotReady)
+}
+
+func TestServerHandler_GenSnapshotRejectsTornSchemaAndIndex(t *testing.T) {
+	ctx := t.Context()
+	coll := &meta.CollectionInfo{
+		ID: 10,
+		Schema: &schemapb.CollectionSchema{
+			Name:    "c1",
+			Version: 2,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			},
+		},
+		VChannelNames: []string{"ch0"},
+	}
+	mt, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	mt.AddCollection(coll)
+	idxMeta := &index.IndexMeta{}
+	defer mockey.Mock((*index.IndexMeta).GetIndexesForCollection).Return([]*model.Index{
+		{CollectionID: 10, IndexID: 1, FieldID: 999, IndexName: "orphan_json_idx"},
+	}).Build().UnPatch()
+
+	h := &ServerHandler{s: &Server{meta: mt, domainMetas: domainMetas{indexMeta: idxMeta}}}
+	_, err = h.GenSnapshot(ctx, 10, []*msgpb.MsgPosition{{ChannelName: "ch0", Timestamp: 100}})
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 }

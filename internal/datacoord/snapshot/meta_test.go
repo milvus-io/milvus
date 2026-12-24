@@ -967,6 +967,7 @@ func TestSnapshotMeta_Reload_Success_WithMockey(t *testing.T) {
 
 	// Assert
 	assert.NoError(t, err)
+	assert.True(t, sm.HasSnapshotName(snapshotInfo.Name))
 	// Verify snapshot info was inserted into map immediately
 	info, exists := sm.SnapshotID2Info.Get(snapshotData.SnapshotInfo.Id)
 	assert.True(t, exists)
@@ -1260,6 +1261,7 @@ func TestSnapshotMeta_SaveSnapshot_Success_WithMockey(t *testing.T) {
 
 	// Assert
 	assert.NoError(t, err)
+	assert.True(t, sm.HasSnapshotName(snapshotData.SnapshotInfo.Name))
 	assert.Equal(t, 2, catalogSaveCalls, "2PC should call catalog.SaveSnapshot twice")
 	// Verify snapshot info was inserted
 	info, exists := sm.SnapshotID2Info.Get(snapshotData.SnapshotInfo.GetId())
@@ -1400,6 +1402,7 @@ func TestSnapshotMeta_DropSnapshot_Success_WithMockey(t *testing.T) {
 
 	// Assert
 	assert.NoError(t, err)
+	assert.False(t, sm.HasSnapshotName(snapshotName))
 	// Verify snapshot was removed from both maps and secondary indexes
 	_, exists := sm.SnapshotID2Info.Get(snapshotData.SnapshotInfo.GetId())
 	assert.False(t, exists)
@@ -2812,6 +2815,7 @@ func TestSnapshotMeta_SaveSnapshotWithProtection(t *testing.T) {
 	cleanup := saveTestSnapshots(t, sm, snapshot)
 	defer cleanup()
 
+	assert.False(t, sm.IsCollectionL0CompactionBlocked(snapshot.SnapshotInfo.CollectionId))
 	// Segments from the snapshot should be protected
 	for _, seg := range snapshot.Segments {
 		assert.True(t, sm.IsSegmentCompactionProtected(seg.GetSegmentId()),

@@ -52,6 +52,7 @@ type Collection struct {
 	ShardsNum            int32
 	StartPositions       []*commonpb.KeyDataPair
 	CreateTime           uint64
+	RestoreCompletedTs   uint64
 	ConsistencyLevel     commonpb.ConsistencyLevel
 	Aliases              []string // TODO: deprecate this.
 	Properties           []*commonpb.KeyValuePair
@@ -95,6 +96,7 @@ func (c *Collection) ShallowClone() *Collection {
 		ShardsNum:            c.ShardsNum,
 		ConsistencyLevel:     c.ConsistencyLevel,
 		CreateTime:           c.CreateTime,
+		RestoreCompletedTs:   c.RestoreCompletedTs,
 		StartPositions:       c.StartPositions,
 		Aliases:              c.Aliases,
 		Properties:           c.Properties,
@@ -138,6 +140,7 @@ func (c *Collection) Clone() *Collection {
 		ShardsNum:            c.ShardsNum,
 		ConsistencyLevel:     c.ConsistencyLevel,
 		CreateTime:           c.CreateTime,
+		RestoreCompletedTs:   c.RestoreCompletedTs,
 		StartPositions:       common.CloneKeyDataPairs(c.StartPositions),
 		Aliases:              common.CloneStringList(c.Aliases),
 		Properties:           common.CloneKeyValuePairs(c.Properties),
@@ -305,6 +308,7 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 		ShardsNum:            coll.ShardsNum,
 		ConsistencyLevel:     coll.ConsistencyLevel,
 		CreateTime:           coll.CreateTime,
+		RestoreCompletedTs:   coll.RestoreCompletedTs,
 		StartPositions:       coll.StartPositions,
 		State:                coll.State,
 		Properties:           coll.Properties,
@@ -411,6 +415,7 @@ func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.Collectio
 		UpdateTimestamp:      coll.UpdateTimestamp,
 		ShardInfos:           shardInfos,
 		ShardModulus:         coll.ShardModulus,
+		RestoreCompletedTs:   coll.RestoreCompletedTs,
 	}
 
 	if c.withPartitions {

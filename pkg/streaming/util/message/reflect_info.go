@@ -73,6 +73,7 @@ const (
 	MessageTypeAlterIndex                MessageType = MessageType(messagespb.MessageType_AlterIndex)
 	MessageTypeDropIndex                 MessageType = MessageType(messagespb.MessageType_DropIndex)
 	MessageTypeFlushAll                  MessageType = MessageType(messagespb.MessageType_FlushAll)
+	MessageTypeCreateAllSnapshots        MessageType = MessageType(messagespb.MessageType_CreateAllSnapshots)
 	MessageTypeCreateSnapshot            MessageType = MessageType(messagespb.MessageType_CreateSnapshot)
 	MessageTypeDropSnapshot              MessageType = MessageType(messagespb.MessageType_DropSnapshot)
 	MessageTypeRestoreSnapshot           MessageType = MessageType(messagespb.MessageType_RestoreSnapshot)
@@ -210,6 +211,8 @@ type (
 	DropIndexMessageBody                   = messagespb.DropIndexMessageBody
 	FlushAllMessageHeader                  = messagespb.FlushAllMessageHeader
 	FlushAllMessageBody                    = messagespb.FlushAllMessageBody
+	CreateAllSnapshotsMessageHeader        = messagespb.CreateAllSnapshotsMessageHeader
+	CreateAllSnapshotsMessageBody          = messagespb.CreateAllSnapshotsMessageBody
 	CreateSnapshotMessageHeader            = messagespb.CreateSnapshotMessageHeader
 	CreateSnapshotMessageBody              = messagespb.CreateSnapshotMessageBody
 	DropSnapshotMessageHeader              = messagespb.DropSnapshotMessageHeader
@@ -2713,6 +2716,56 @@ var MustAsBroadcastFlushAllMessageV2 = MustAsSpecializedBroadcastMessage[*FlushA
 // NewFlushAllMessageBuilderV2 creates a new message builder for FlushAllMessageV2
 var NewFlushAllMessageBuilderV2 = newMutableMessageBuilder[*FlushAllMessageHeader, *FlushAllMessageBody]
 
+// Type aliases for CreateAllSnapshotsMessageV2
+type (
+	MutableCreateAllSnapshotsMessageV2           = specializedMutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+	ImmutableCreateAllSnapshotsMessageV2         = SpecializedImmutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+	OwnedImmutableCreateAllSnapshotsMessageV2    = SpecializedOwnedImmutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+	RetainedImmutableCreateAllSnapshotsMessageV2 = SpecializedRetainedImmutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+	BroadcastCreateAllSnapshotsMessageV2         = SpecializedBroadcastMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+	BroadcastResultCreateAllSnapshotsMessageV2   = BroadcastResult[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+	AckResultCreateAllSnapshotsMessageV2         = AckResult[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+)
+
+// MessageTypeWithVersion for CreateAllSnapshotsMessageV2
+var MessageTypeCreateAllSnapshotsV2 = MessageTypeWithVersion{
+	MessageType: MessageTypeCreateAllSnapshots,
+	Version:     VersionV2,
+}
+
+// MessageSpecializedType for CreateAllSnapshotsMessageV2
+var SpecializedTypeCreateAllSnapshotsV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*CreateAllSnapshotsMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*CreateAllSnapshotsMessageHeader)(nil)),
+}
+
+// AsMutableCreateAllSnapshotsMessageV2 converts a BasicMessage to MutableCreateAllSnapshotsMessageV2
+var AsMutableCreateAllSnapshotsMessageV2 = asSpecializedMutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+
+// MustAsMutableCreateAllSnapshotsMessageV2 converts a BasicMessage to MutableCreateAllSnapshotsMessageV2, panics on error
+var MustAsMutableCreateAllSnapshotsMessageV2 = mustAsSpecializedMutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+
+// AsImmutableCreateAllSnapshotsMessageV2 converts an ImmutableMessage to ImmutableCreateAllSnapshotsMessageV2
+var AsImmutableCreateAllSnapshotsMessageV2 = asSpecializedImmutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+
+// MustAsImmutableCreateAllSnapshotsMessageV2 converts an ImmutableMessage to ImmutableCreateAllSnapshotsMessageV2, panics on error
+var MustAsImmutableCreateAllSnapshotsMessageV2 = MustAsSpecializedImmutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+
+// MustAsOwnedImmutableCreateAllSnapshotsMessageV2 converts an OwnedImmutableMessage to OwnedImmutableCreateAllSnapshotsMessageV2, panics on error
+var MustAsOwnedImmutableCreateAllSnapshotsMessageV2 = MustAsSpecializedOwnedImmutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+
+// MustAsRetainedImmutableCreateAllSnapshotsMessageV2 converts a RetainedImmutableMessage to RetainedImmutableCreateAllSnapshotsMessageV2, panics on error
+var MustAsRetainedImmutableCreateAllSnapshotsMessageV2 = MustAsSpecializedRetainedImmutableMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+
+// AsBroadcastCreateAllSnapshotsMessageV2 converts a BasicMessage to BroadcastCreateAllSnapshotsMessageV2
+var AsBroadcastCreateAllSnapshotsMessageV2 = asSpecializedBroadcastMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+
+// MustAsBroadcastCreateAllSnapshotsMessageV2 converts a BasicMessage to BroadcastCreateAllSnapshotsMessageV2, panics on error
+var MustAsBroadcastCreateAllSnapshotsMessageV2 = MustAsSpecializedBroadcastMessage[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+
+// NewCreateAllSnapshotsMessageBuilderV2 creates a new message builder for CreateAllSnapshotsMessageV2
+var NewCreateAllSnapshotsMessageBuilderV2 = newMutableMessageBuilder[*CreateAllSnapshotsMessageHeader, *CreateAllSnapshotsMessageBody]
+
 // Type aliases for CreateSnapshotMessageV2
 type (
 	MutableCreateSnapshotMessageV2           = specializedMutableMessage[*CreateSnapshotMessageHeader, *CreateSnapshotMessageBody]
@@ -3434,6 +3487,7 @@ var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.BeginTxnMessageHeader{}):                  MessageTypeBeginTxn,
 	reflect.TypeOf(&messagespb.CommitImportMessageHeader{}):              MessageTypeCommitImport,
 	reflect.TypeOf(&messagespb.CommitTxnMessageHeader{}):                 MessageTypeCommitTxn,
+	reflect.TypeOf(&messagespb.CreateAllSnapshotsMessageHeader{}):        MessageTypeCreateAllSnapshots,
 	reflect.TypeOf(&messagespb.CreateCollectionMessageHeader{}):          MessageTypeCreateCollection,
 	reflect.TypeOf(&messagespb.CreateDatabaseMessageHeader{}):            MessageTypeCreateDatabase,
 	reflect.TypeOf(&messagespb.CreateIndexMessageHeader{}):               MessageTypeCreateIndex,
@@ -3518,6 +3572,7 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 	MessageTypeBeginTxnV2:                  SpecializedTypeBeginTxnV2,
 	MessageTypeCommitImportV2:              SpecializedTypeCommitImportV2,
 	MessageTypeCommitTxnV2:                 SpecializedTypeCommitTxnV2,
+	MessageTypeCreateAllSnapshotsV2:        SpecializedTypeCreateAllSnapshotsV2,
 	MessageTypeCreateCollectionV1:          SpecializedTypeCreateCollectionV1,
 	MessageTypeCreateDatabaseV2:            SpecializedTypeCreateDatabaseV2,
 	MessageTypeCreateIndexV2:               SpecializedTypeCreateIndexV2,
@@ -3586,6 +3641,7 @@ var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWit
 	SpecializedTypeBeginTxnV2:                  MessageTypeBeginTxnV2,
 	SpecializedTypeCommitImportV2:              MessageTypeCommitImportV2,
 	SpecializedTypeCommitTxnV2:                 MessageTypeCommitTxnV2,
+	SpecializedTypeCreateAllSnapshotsV2:        MessageTypeCreateAllSnapshotsV2,
 	SpecializedTypeCreateCollectionV1:          MessageTypeCreateCollectionV1,
 	SpecializedTypeCreateDatabaseV2:            MessageTypeCreateDatabaseV2,
 	SpecializedTypeCreateIndexV2:               MessageTypeCreateIndexV2,

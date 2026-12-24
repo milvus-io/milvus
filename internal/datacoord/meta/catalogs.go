@@ -120,6 +120,8 @@ type CompactionProtection interface {
 	// IsCollectionCompactionBlocked reports whether compaction of the collection is blocked:
 	// a snapshot's RefIndex is not loaded yet, or a snapshot of the collection is being created.
 	IsCollectionCompactionBlocked(collectionID int64) bool
+	// L0 delete application only waits for materialization, regardless of snapshot TTL.
+	IsCollectionL0CompactionBlocked(collectionID int64) bool
 }
 
 // DomainMetaLoader builds the per-domain metas. newMeta runs it in parallel

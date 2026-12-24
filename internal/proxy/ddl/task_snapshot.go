@@ -18,6 +18,7 @@ package ddl
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -31,15 +32,17 @@ import (
 )
 
 const (
-	CreateSnapshotTaskName          = "CreateSnapshotTask"
-	DropSnapshotTaskName            = "DropSnapshotTask"
-	DescribeSnapshotTaskName        = "DescribeSnapshotTask"
-	ListSnapshotsTaskName           = "ListSnapshotsTask"
-	RestoreSnapshotTaskName         = "RestoreSnapshotTask"
-	GetRestoreSnapshotStateTaskName = "GetRestoreSnapshotStateTask"
-	ListRestoreSnapshotJobsTaskName = "ListRestoreSnapshotJobsTask"
-	PinSnapshotDataTaskName         = "PinSnapshotDataTask"
-	UnpinSnapshotDataTaskName       = "UnpinSnapshotDataTask"
+	CreateSnapshotTaskName             = "CreateSnapshotTask"
+	GetCreateAllSnapshotsStateTaskName = "GetCreateAllSnapshotsStateTask"
+	CreateAllSnapshotsTaskName         = "CreateAllSnapshotsTask"
+	DropSnapshotTaskName               = "DropSnapshotTask"
+	DescribeSnapshotTaskName           = "DescribeSnapshotTask"
+	ListSnapshotsTaskName              = "ListSnapshotsTask"
+	RestoreSnapshotTaskName            = "RestoreSnapshotTask"
+	GetRestoreSnapshotStateTaskName    = "GetRestoreSnapshotStateTask"
+	ListRestoreSnapshotJobsTaskName    = "ListRestoreSnapshotJobsTask"
+	PinSnapshotDataTaskName            = "PinSnapshotDataTask"
+	UnpinSnapshotDataTaskName          = "UnpinSnapshotDataTask"
 )
 
 // snapshotCreateUTCTimestamp extracts Unix milliseconds from a snapshot's WAL
@@ -116,24 +119,34 @@ func (cst *CreateSnapshotTask) OnEnqueue() error {
 	return nil
 }
 
-func (cst *CreateSnapshotTask) PreExecute(ctx context.Context) error {
-	// Validate snapshot_name using standard naming rules
-	if err := ValidateSnapshotName(cst.req.GetName()); err != nil {
+func validateCreateSnapshotParams(name, description string, compactionProtectionSeconds int64) error {
+	if err := ValidateSnapshotName(name); err != nil {
 		return err
 	}
 
 	maxDescriptionLength := paramtable.Get().ProxyCfg.MaxSnapshotDescriptionLength.GetAsInt()
-	if len(cst.req.GetDescription()) > maxDescriptionLength {
+	if len(description) > maxDescriptionLength {
 		return merr.WrapErrParameterInvalidMsg("the length of a snapshot description must not exceed %d bytes", maxDescriptionLength)
 	}
 
-	// Validate compaction protection duration
 	maxCompactionProtectionSeconds := paramtable.Get().DataCoordCfg.SnapshotMaxCompactionProtectionSeconds.GetAsInt64()
-	if cst.req.GetCompactionProtectionSeconds() < 0 {
+	if compactionProtectionSeconds < 0 {
 		return merr.WrapErrParameterInvalidMsg("compaction_protection_seconds must be non-negative")
 	}
-	if cst.req.GetCompactionProtectionSeconds() > maxCompactionProtectionSeconds {
+	if compactionProtectionSeconds > maxCompactionProtectionSeconds {
 		return merr.WrapErrParameterInvalidMsg("compaction_protection_seconds must not exceed %d", maxCompactionProtectionSeconds)
+	}
+
+	return nil
+}
+
+func (cst *CreateSnapshotTask) PreExecute(ctx context.Context) error {
+	if err := validateCreateSnapshotParams(
+		cst.req.GetName(),
+		cst.req.GetDescription(),
+		cst.req.GetCompactionProtectionSeconds(),
+	); err != nil {
+		return err
 	}
 
 	collectionID, err := cst.GetMetaCache().GetCollectionID(ctx, cst.req.GetDbName(), cst.req.GetCollectionName())
@@ -171,6 +184,209 @@ func (cst *CreateSnapshotTask) Execute(ctx context.Context) error {
 func (cst *CreateSnapshotTask) PostExecute(ctx context.Context) error {
 	return nil
 }
+
+type CreateAllSnapshotsTask struct {
+	baseTask
+	Condition
+	req      *milvuspb.CreateAllSnapshotsRequest
+	ctx      context.Context
+	mixCoord types.MixCoordClient
+	result   atomic.Pointer[milvuspb.CreateAllSnapshotsResponse]
+}
+
+func (cst *CreateAllSnapshotsTask) TraceCtx() context.Context {
+	return cst.ctx
+}
+
+func (cst *CreateAllSnapshotsTask) ID() UniqueID {
+	return cst.req.GetBase().GetMsgID()
+}
+
+func (cst *CreateAllSnapshotsTask) SetID(uid UniqueID) {
+	cst.req.GetBase().MsgID = uid
+}
+
+func (cst *CreateAllSnapshotsTask) Name() string {
+	return CreateAllSnapshotsTaskName
+}
+
+func (cst *CreateAllSnapshotsTask) Type() commonpb.MsgType {
+	return cst.req.GetBase().GetMsgType()
+}
+
+func (cst *CreateAllSnapshotsTask) BeginTs() Timestamp {
+	return cst.req.GetBase().GetTimestamp()
+}
+
+func (cst *CreateAllSnapshotsTask) EndTs() Timestamp {
+	return cst.req.GetBase().GetTimestamp()
+}
+
+func (cst *CreateAllSnapshotsTask) SetTs(ts Timestamp) {
+	cst.req.Base.Timestamp = ts
+}
+
+func (cst *CreateAllSnapshotsTask) OnEnqueue() error {
+	if cst.req == nil {
+		cst.req = &milvuspb.CreateAllSnapshotsRequest{}
+	}
+	if cst.req.Base == nil {
+		cst.req.Base = commonpbutil.NewMsgBase()
+	}
+	cst.req.Base.MsgType = commonpb.MsgType_CreateAllSnapshots
+	cst.req.Base.SourceID = paramtable.GetNodeID()
+	return nil
+}
+
+func (cst *CreateAllSnapshotsTask) PreExecute(ctx context.Context) error {
+	return validateCreateSnapshotParams(
+		cst.req.GetName(),
+		cst.req.GetDescription(),
+		cst.req.GetCompactionProtectionSeconds(),
+	)
+}
+
+func (cst *CreateAllSnapshotsTask) Execute(ctx context.Context) error {
+	mlog.Info(ctx, "proxy create all snapshots",
+		mlog.String("snapshotName", cst.req.GetName()),
+	)
+
+	result, err := cst.mixCoord.CreateAllSnapshots(ctx, &datapb.CreateAllSnapshotsRequest{
+		Base: commonpbutil.NewMsgBase(
+			commonpbutil.WithMsgType(commonpb.MsgType_CreateAllSnapshots),
+		),
+		Name:                        cst.req.GetName(),
+		Description:                 cst.req.GetDescription(),
+		CompactionProtectionSeconds: cst.req.GetCompactionProtectionSeconds(),
+	})
+	if err = merr.CheckRPCCall(result, err); err != nil {
+		if result != nil && result.GetJobId() > 0 {
+			cst.result.Store(&milvuspb.CreateAllSnapshotsResponse{Status: result.GetStatus(), JobId: result.GetJobId()})
+		}
+		return err
+	}
+	cst.result.Store(&milvuspb.CreateAllSnapshotsResponse{Status: result.GetStatus(), JobId: result.GetJobId()})
+	return nil
+}
+
+func (cst *CreateAllSnapshotsTask) PostExecute(ctx context.Context) error {
+	return nil
+}
+
+type GetCreateAllSnapshotsStateTask struct {
+	baseTask
+	Condition
+	req      *milvuspb.GetCreateAllSnapshotsStateRequest
+	ctx      context.Context
+	mixCoord types.MixCoordClient
+	result   *milvuspb.GetCreateAllSnapshotsStateResponse
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) TraceCtx() context.Context {
+	return grst.ctx
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) ID() UniqueID {
+	return grst.req.GetBase().GetMsgID()
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) SetID(uid UniqueID) {
+	grst.req.GetBase().MsgID = uid
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) Name() string {
+	return GetCreateAllSnapshotsStateTaskName
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) Type() commonpb.MsgType {
+	return grst.req.GetBase().GetMsgType()
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) BeginTs() Timestamp {
+	return grst.req.GetBase().GetTimestamp()
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) EndTs() Timestamp {
+	return grst.req.GetBase().GetTimestamp()
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) SetTs(ts Timestamp) {
+	grst.req.Base.Timestamp = ts
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) OnEnqueue() error {
+	if grst.req == nil {
+		return merr.WrapErrParameterInvalidMsg("batch snapshot state request is required")
+	}
+	if grst.req.Base == nil {
+		grst.req.Base = commonpbutil.NewMsgBase()
+	}
+	grst.req.Base.MsgType = commonpb.MsgType_GetCreateAllSnapshotsState
+	grst.req.Base.SourceID = paramtable.GetNodeID()
+	return nil
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) PreExecute(ctx context.Context) error {
+	if grst.req.GetJobId() <= 0 {
+		return merr.WrapErrParameterInvalidMsg("positive batch snapshot job ID required")
+	}
+	return nil
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) Execute(ctx context.Context) error {
+	mlog.Info(ctx, "proxy get batch snapshot state",
+		mlog.FieldJobID(grst.req.GetJobId()),
+	)
+
+	result, err := grst.mixCoord.GetCreateAllSnapshotsState(ctx, &datapb.GetCreateAllSnapshotsStateRequest{
+		Base: commonpbutil.NewMsgBase(
+			commonpbutil.WithMsgType(commonpb.MsgType_GetCreateAllSnapshotsState),
+		),
+		JobId: grst.req.GetJobId(),
+	})
+	if err = merr.CheckRPCCall(result, err); err != nil {
+		grst.result = &milvuspb.GetCreateAllSnapshotsStateResponse{
+			Status: merr.Status(err),
+		}
+		return err
+	}
+
+	info := result.GetInfo()
+	grst.result = &milvuspb.GetCreateAllSnapshotsStateResponse{Status: result.GetStatus()}
+	if info != nil {
+		grst.result.Info = &milvuspb.BatchSnapshotJobInfo{
+			JobId:                info.JobId,
+			SnapshotName:         info.SnapshotName,
+			State:                batchSnapshotJobStateToPB(info.State),
+			Progress:             info.Progress,
+			Reason:               info.Reason,
+			StartTime:            info.StartTime,
+			TimeCost:             info.TimeCost,
+			TotalCollections:     info.TotalCollections,
+			SucceededCollections: info.SucceededCollections,
+			SkippedCollections:   info.SkippedCollections,
+			FailedCollections:    info.FailedCollections,
+		}
+	}
+	return nil
+}
+
+func batchSnapshotJobStateToPB(state datapb.BatchSnapshotJobState) milvuspb.BatchSnapshotJobState {
+	switch state {
+	case datapb.BatchSnapshotJobState_BatchSnapshotJobPending:
+		return milvuspb.BatchSnapshotJobState_BatchSnapshotJobPending
+	case datapb.BatchSnapshotJobState_BatchSnapshotJobExecuting:
+		return milvuspb.BatchSnapshotJobState_BatchSnapshotJobExecuting
+	case datapb.BatchSnapshotJobState_BatchSnapshotJobCompleted:
+		return milvuspb.BatchSnapshotJobState_BatchSnapshotJobCompleted
+	case datapb.BatchSnapshotJobState_BatchSnapshotJobFailed:
+		return milvuspb.BatchSnapshotJobState_BatchSnapshotJobFailed
+	default:
+		return milvuspb.BatchSnapshotJobState_BatchSnapshotJobNone
+	}
+}
+
+func (grst *GetCreateAllSnapshotsStateTask) PostExecute(ctx context.Context) error { return nil }
 
 type DropSnapshotTask struct {
 	baseTask

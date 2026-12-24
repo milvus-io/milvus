@@ -76,7 +76,7 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 			return nil, err
 		}
 		collection := policy.Meta.GetCollection(collID)
-		if collection == nil || HasPendingTruncate(collID) {
+		if collection == nil || HasPendingTruncate(collID) || policy.Meta.IsCollectionL0CompactionBlocked(collID) {
 			continue
 		}
 		if collection.IsExternal() {
@@ -116,6 +116,9 @@ func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, coll
 	if collection == nil {
 		log.Warn(ctx, "collection not found in meta")
 		return nil, 0, merr.WrapErrCollectionNotLoaded(collectionID, "collection not found")
+	}
+	if policy.Meta.IsCollectionL0CompactionBlocked(collectionID) {
+		return nil, 0, nil
 	}
 	if collection.IsExternal() {
 		log.Info(ctx, "skip trigger l0 compaction for external collection")

@@ -763,3 +763,34 @@ func TestDescribeCollection_SchemaMatchesDeepCopy(t *testing.T) {
 	require.NotNil(t, text)
 	assert.Equal(t, schemapb.FieldState_FieldCreating, text.GetState())
 }
+
+func TestBatchSnapshotCreatedCountUsesDDLState(t *testing.T) {
+	mt := newViewTestMetaTable(t, nil)
+	mt.ddLock.Lock()
+	mt.increaseAvailableCollectionCountLocked(viewTestDBID)
+	mt.increaseAvailableCollectionCountLocked(viewTestDBID)
+	mt.increaseAvailableCollectionCountLocked(viewTestDBID)
+	mt.increaseAvailableCollectionCountLocked(viewTestDBID)
+	// CreatedCollectionCount must never take ddLock (non-blocking CollectionSource contract).
+	got := mt.CollectionSource().CreatedCollectionCount()
+	mt.ddLock.Unlock()
+	require.Equal(t, 4, got)
+}
+
+func TestCollectionView_PreservesRestoringState(t *testing.T) {
+	mt := newViewTestMetaTable(t, nil)
+	coll := newViewTestCollection()
+	coll.State = pb.CollectionState_CollectionRestoring
+
+	mt.ddLock.Lock()
+	mt.setCollectionLocked(coll)
+	mt.ddLock.Unlock()
+
+	view, ok := mt.CollectionSource().GetCollection(viewTestCollID)
+	require.True(t, ok)
+	assert.Equal(t, pb.CollectionState_CollectionRestoring, view.State)
+	assert.False(t, view.IsCreated())
+	_, byName := mt.CollectionSource().GetCollectionByName(viewTestDBName, coll.Name)
+	assert.False(t, byName)
+	assert.Equal(t, 0, mt.CollectionSource().CreatedCollectionCount())
+}

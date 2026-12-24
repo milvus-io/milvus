@@ -26,7 +26,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	globaltask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
@@ -248,4 +250,128 @@ func TestLoadMetaQueuesUnfinishedTaskWithoutRestamping(t *testing.T) {
 	restored, err := inspector.queueTasks.Dequeue()
 	require.NoError(t, err)
 	require.True(t, proto.Equal(plan, restored.GetTaskProto()))
+}
+
+type blockedRecoveryMeta struct {
+	meta.CompactionMeta
+}
+
+func (blockedRecoveryMeta) GetCompactionChangeGroup(*datapb.CompactionTask) (*model.SegmentChangeGroup, error) {
+	return nil, nil
+}
+
+func (blockedRecoveryMeta) ValidateSegmentStateBeforeCompleteCompactionMutation(*datapb.CompactionTask) error {
+	return merr.WrapErrCompactionBlocked("batch snapshot active")
+}
+
+func (blockedRecoveryMeta) ReserveGroupSort(*datapb.CompactionTask) bool {
+	return false
+}
+
+func (blockedRecoveryMeta) CheckAndSetSegmentsCompacting(context.Context, []int64) (bool, bool) {
+	return true, true
+}
+
+func TestLoadMetaRetainsTaskBlockedBySnapshotBarrier(t *testing.T) {
+	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(nil)
+	plan := &datapb.CompactionTask{
+		PlanID: 11, CollectionID: 100, Type: datapb.CompactionType_MixCompaction,
+		State: datapb.CompactionTaskState_pipelining, InputSegments: []int64{1}, CreateTs: 123, StartTime: 45,
+	}
+	taskMeta.SaveCompactionTaskMemory(plan)
+	inspector := &Inspector{
+		meta: blockedRecoveryMeta{}, compactionTaskMeta: taskMeta, stopCh: make(chan struct{}),
+		queueTasks: NewCompactionQueue(8, func(ctask.CompactionTask) int { return 0 }),
+	}
+	defer inspector.Stop()
+	require.NoError(t, inspector.LoadMeta())
+	require.Equal(t, 1, inspector.queueTasks.Len(), "temporary snapshot barrier during restart must retain durable compaction task")
+}
+
+type blockedSnapshotCollection struct {
+	meta.CompactionProtection
+	collectionID int64
+}
+
+func (b blockedSnapshotCollection) IsCollectionCompactionBlocked(id int64) bool {
+	return id == b.collectionID
+}
+
+type noopGlobalScheduler struct {
+	globaltask.GlobalScheduler
+	enqueued []globaltask.Task
+}
+
+func (s *noopGlobalScheduler) Enqueue(t globaltask.Task) {
+	s.enqueued = append(s.enqueued, t)
+}
+
+func TestLoadMetaReconcilesPartialDirectClusteringPublishBeforeSnapshot(t *testing.T) {
+	for _, withBarrier := range []bool{true, false} {
+		name := "without_snapshot_barrier"
+		if withBarrier {
+			name = "with_active_snapshot_barrier"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			m, err := meta.NewMemoryMeta(t)
+			require.NoError(t, err)
+			// Simulate crash between clustering output chunks: output 200 is already
+			// visible, output 201 is still invisible, and inputs 100 & 101 remain live.
+			require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 100, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+			})))
+			require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 101, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+			})))
+			require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 200, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+				CreatedByCompaction: true, IsInvisible: false, PartitionStatsVersion: 99,
+			})))
+			require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 201, CollectionID: 10, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+				CreatedByCompaction: true, IsInvisible: true,
+			})))
+			if withBarrier {
+				// An active batch snapshot barrier is already recovered before LoadMeta runs.
+				m.CompactionProtection = blockedSnapshotCollection{collectionID: 10}
+			}
+
+			taskMeta := ctask.NewCompactionTaskMetaOverCatalog(nil)
+			plan := &datapb.CompactionTask{
+				PlanID:         99,
+				CollectionID:   10,
+				PartitionID:    1,
+				Type:           datapb.CompactionType_ClusteringCompaction,
+				State:          datapb.CompactionTaskState_indexing,
+				InputSegments:  []int64{100, 101},
+				ResultSegments: []int64{200, 201},
+				CreateTs:       123,
+				StartTime:      45,
+			}
+			taskMeta.SaveCompactionTaskMemory(plan)
+
+			sched := &noopGlobalScheduler{}
+			inspector := &Inspector{
+				meta: m, compactionTaskMeta: taskMeta, scheduler: sched,
+				executingTasks: make(map[int64]ctask.CompactionTask), stopCh: make(chan struct{}),
+				queueTasks: NewCompactionQueue(8, func(ctask.CompactionTask) int { return 0 }),
+			}
+			defer inspector.Stop()
+			require.NoError(t, inspector.LoadMeta())
+
+			// Startup LoadMeta must finish publishing output 201 and retiring inputs 100 & 101
+			// and restore task 99 to executingTasks so partition stats and completion still run.
+			require.Contains(t, inspector.executingTasks, int64(99))
+			require.Len(t, sched.enqueued, 1)
+			candidates := m.SnapshotCandidateSegments(10)
+			gotIDs := make([]int64, 0, len(candidates))
+			for _, seg := range candidates {
+				gotIDs = append(gotIDs, seg.GetID())
+			}
+			require.ElementsMatch(t, []int64{200, 201}, gotIDs, "snapshot candidates after LoadMeta must contain only complete output generation")
+			require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(100).GetState())
+			require.Equal(t, commonpb.SegmentState_Dropped, m.Segments.GetSegment(101).GetState())
+		})
+	}
 }

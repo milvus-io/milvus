@@ -567,6 +567,14 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 			return err
 		}
 
+		if commitMutatesVisibleData(commit) {
+			m.snapshotBarrierMu.RLock()
+			defer m.snapshotBarrierMu.RUnlock()
+			if m.IsCollectionL0CompactionBlocked(segment.GetCollectionID()) {
+				return merr.WrapErrCompactionBlocked("batch or per-collection snapshot in progress")
+			}
+		}
+
 		if err := m.Catalog.UpdateAtomic(ctx, actions...); err != nil {
 			return merr.Wrap(err, "publish segment manifest")
 		}
@@ -597,6 +605,13 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 		deferredIndexMetric()
 	}
 	return manifestUpdates, nil
+}
+
+func commitMutatesVisibleData(commit SegmentManifestCommit) bool {
+	if commit.CatalogMutation.NewSegment != nil || commit.Mutation.Updates == nil {
+		return false
+	}
+	return len(commit.Mutation.Updates.ColumnGroups) > 0 || len(commit.Mutation.Updates.DropColumns) > 0
 }
 
 func validateSegmentIndexMutations(commit SegmentManifestCommit) ([]int64, error) {

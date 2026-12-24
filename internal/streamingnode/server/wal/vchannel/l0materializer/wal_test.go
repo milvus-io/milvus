@@ -58,6 +58,9 @@ func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 		"FlushAll": func() message.MutableMessage {
 			return message.NewFlushAllMessageBuilderV2().WithVChannel("v1").WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).MustBuildMutable()
 		},
+		"CreateAllSnapshots": func() message.MutableMessage {
+			return message.NewCreateAllSnapshotsMessageBuilderV2().WithVChannel("p1_vcchan").WithHeader(&message.CreateAllSnapshotsMessageHeader{}).WithBody(&message.CreateAllSnapshotsMessageBody{}).MustBuildMutable()
+		},
 		"DropCollection": func() message.MutableMessage {
 			return message.NewDropCollectionMessageBuilderV1().WithVChannel("v1").WithHeader(&message.DropCollectionMessageHeader{}).WithBody(&msgpb.DropCollectionRequest{}).MustBuildMutable()
 		},
@@ -326,4 +329,28 @@ func TestWALPressurePromotionEndsAtCapturedTarget(t *testing.T) {
 	last := (*tasks)[3].(*walMaterializeTask)
 	require.True(t, promoted[&last.priority], "pressure also applies before initial submission")
 	require.NoError(t, last.Execute(context.Background()))
+}
+
+func TestWALMaterializerCreateAllSnapshotsSkipsIdleVChannel(t *testing.T) {
+	m, tasks, _ := testWALMaterializer(t, 0, 1<<20)
+	calledOnMaterialized := false
+	m.onMaterialized = func(uint64) {
+		calledOnMaterialized = true
+	}
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	msg := message.NewCreateAllSnapshotsMessageBuilderV2().
+		WithVChannel("p1_vcchan").
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 1}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{}).
+		MustBuildMutable().
+		WithTimeTick(100).
+		WithLastConfirmed(rmq.NewRmqID(99)).
+		IntoImmutableMessage(rmq.NewRmqID(100))
+
+	walObserve(m, tracker, msg)
+
+	require.Empty(t, *tasks, "idle VChannel must not enqueue an L0 task for CreateAllSnapshots")
+	require.False(t, calledOnMaterialized, "idle VChannel must not dirty VChannelMeta for CreateAllSnapshots")
+	require.Equal(t, uint64(100), tracker.CompletedPoint().TimeTick)
+	require.Equal(t, uint64(100), m.MaterializedTimeTick())
 }

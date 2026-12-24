@@ -3218,10 +3218,10 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 	// Get pending timeout from config
 	pendingTimeout := paramtable.Get().DataCoordCfg.SnapshotPendingTimeout.GetAsDuration(time.Minute)
 
-	// Get all pending snapshots that have exceeded timeout
-	pendingSnapshots, err := snapshotMeta.GetPendingSnapshots(ctx, pendingTimeout)
+	// Get pending (timed-out) and deleting snapshots in a single catalog scan.
+	pendingSnapshots, deletingSnapshots, err := snapshotMeta.GetPendingAndDeletingSnapshots(ctx, pendingTimeout)
 	if err != nil {
-		log.Warn(ctx, "failed to get pending snapshots", mlog.Err(err))
+		log.Warn(ctx, "failed to get pending and deleting snapshots", mlog.Err(err))
 		return
 	}
 
@@ -3283,10 +3283,7 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 
 	// Clean up DELETING snapshots (two-phase delete cleanup)
 	// These are snapshots that were marked for deletion but S3 cleanup failed
-	deletingSnapshots, err := snapshotMeta.GetDeletingSnapshots(ctx)
-	if err != nil {
-		log.Warn(ctx, "failed to get deleting snapshots", mlog.Err(err))
-	} else if len(deletingSnapshots) > 0 {
+	if len(deletingSnapshots) > 0 {
 		log.Info(ctx, "found deleting snapshots to cleanup", mlog.Int("count", len(deletingSnapshots)))
 		deletingCleanedCount := 0
 

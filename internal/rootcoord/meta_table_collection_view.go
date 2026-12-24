@@ -56,10 +56,13 @@ func (mt *MetaTable) collectionDBNameLocked(coll *model.Collection) string {
 // to DataCoord and QueryCoord. The caller must hold ddLock.
 func (mt *MetaTable) buildCollectionViewLocked(coll *model.Collection) *metacache.CollectionInfo {
 	dbName := mt.collectionDBNameLocked(coll)
-	// Only Created and Dropping are visible: a legacy Creating collection is
-	// a tombstone pending removal, like a Dropping one.
+	// Preserve Created and Restoring so downstream barriers can distinguish an
+	// in-progress restore from a dropping collection; a legacy Creating collection
+	// remains a tombstone pending removal, like a Dropping one.
 	state := pb.CollectionState_CollectionCreated
-	if !coll.Available() {
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		state = pb.CollectionState_CollectionRestoring
+	} else if !coll.Available() {
 		state = pb.CollectionState_CollectionDropping
 	}
 	var partitions, dropping []int64
@@ -94,6 +97,7 @@ func (mt *MetaTable) buildCollectionViewLocked(coll *model.Collection) *metacach
 		DatabaseID:         coll.DBID,
 		StartPositions:     coll.StartPositions,
 		CreatedAt:          coll.CreateTime,
+		RestoreCompletedTs: coll.RestoreCompletedTs,
 		UpdateTimestamp:    coll.UpdateTimestamp,
 		ShardsNum:          shardsNum,
 		ConsistencyLevel:   coll.ConsistencyLevel,
@@ -112,6 +116,10 @@ type collectionSource MetaTable
 
 func (s *collectionSource) GetCollection(collectionID int64) (*metacache.CollectionInfo, bool) {
 	return s.collViews.Get(collectionID)
+}
+
+func (s *collectionSource) CreatedCollectionCount() int {
+	return int(s.availableCollectionCountAtomic.Load())
 }
 
 func (s *collectionSource) GetCollections() []*metacache.CollectionInfo {

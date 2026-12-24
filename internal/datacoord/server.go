@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"sync"
@@ -72,6 +73,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -162,6 +164,7 @@ type Server struct {
 	restoreCollectionManager snapshot.RestoreCollectionManager
 
 	snapshotManager       snapshot.SnapshotManager
+	batchSnapshotManager  *snapshot.BatchSnapshotManager
 	snapshotExportManager *snapshot.SnapshotExportManager
 
 	compactionTrigger        compaction.Trigger
@@ -496,6 +499,8 @@ func (s *Server) initDataCoord() (initErr error) {
 	s.copySegmentChecker.(*copysegment.Checker).CompactionTasks = s.compactionTaskMeta
 	s.copySegmentChecker.(*copysegment.Checker).SnapshotSource = s.snapshotMeta
 	s.snapshotManager = snapshotManager
+	s.batchSnapshotManager = snapshot.NewBatchSnapshotManager(s.ctx, s.snapshotMeta.BatchJobs, s.meta, snapshotManager)
+	s.batchSnapshotManager.Checkpoints = kvstreamingnode.NewCataLog(s.kv)
 	snapshotExportMeta, err := snapshot.NewSnapshotExportMeta(s.ctx, s.meta.Catalog)
 	if err != nil {
 		return err
@@ -869,6 +874,29 @@ func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.Chun
 	}
 }
 
+func batchCollectionCreatedAt(coll *meta.CollectionInfo) uint64 {
+	if coll == nil {
+		return 0
+	}
+	if coll.State == etcdpb.CollectionState_CollectionCreating || coll.State == etcdpb.CollectionState_CollectionRestoring {
+		return math.MaxUint64
+	}
+	return max(coll.CreatedAt, coll.RestoreCompletedTs)
+}
+
+// Recover the durable barriers before reconciling or starting any background writer.
+func recoverBatchSnapshotJobs(ctx context.Context, collections *meta.Meta, snapshots *snapshot.SnapshotMeta) error {
+	jobs, err := snapshot.NewBatchSnapshotMeta(ctx, collections.Catalog)
+	if err != nil {
+		return err
+	}
+	snapshots.BatchJobs = jobs
+	snapshots.BatchCollectionCreatedAt = func(id int64) uint64 {
+		return batchCollectionCreatedAt(collections.GetCollection(id))
+	}
+	return nil
+}
+
 func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// MixCoord injects the shared catalog and MetaStore. A standalone
 	// DataCoord (e.g. in tests) builds its own over the local KV.
@@ -879,6 +907,9 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		s.metaStore = metacache.NewMetaStore(s.catalog, metacache.WithChunkManagerRootPath(chunkManager.RootPath()))
 	}
 	if s.meta != nil {
+		if s.snapshotMeta != nil && s.snapshotMeta.BatchJobs == nil {
+			return recoverBatchSnapshotJobs(s.ctx, s.meta, s.snapshotMeta)
+		}
 		return nil
 	}
 	// List the persisted DataViews while the phases below recover SegmentMeta
@@ -942,6 +973,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 			recoveredMeta.CloseManifestCommitExecutor()
 		}
 	}()
+	// Retry each recovery phase independently: a later metadata error must
+	// not repeat newMeta's successful object-storage manifest scan.
+	if err := retry.Do(s.ctx, func() error { return recoverBatchSnapshotJobs(s.ctx, recoveredMeta, recoveredDomainMetas.snapshotMeta) }, retry.Attempts(connMetaMaxRetryTime)); err != nil {
+		return err
+	}
 	var recoveredImports bulkimport.ImportMeta
 	if err := retry.Do(s.ctx, func() error {
 		var err error
@@ -1177,6 +1213,9 @@ func (s *Server) startCompaction() {
 }
 
 func (s *Server) startServerLoop() {
+	if s.batchSnapshotManager != nil {
+		s.batchSnapshotManager.Start()
+	}
 	if Params.DataCoordCfg.EnableCompaction.GetAsBool() {
 		s.startCompaction()
 	}
@@ -1506,6 +1545,9 @@ func (s *Server) initMixCoord() error {
 //
 //	stop message stream client and stop server loops
 func (s *Server) Stop() error {
+	if s.batchSnapshotManager != nil {
+		s.batchSnapshotManager.Close()
+	}
 	// Init can create the client without reaching Start. Release it even when
 	// the state guard below skips the rest of component shutdown.
 	if s.talonPrewarmInspector != nil {

@@ -687,6 +687,7 @@ func (kc *Catalog) alterModifyCollection(ctx context.Context, oldColl *model.Col
 	oldCollClone.StartPositions = newColl.StartPositions
 	oldCollClone.ShardsNum = newColl.ShardsNum
 	oldCollClone.CreateTime = newColl.CreateTime
+	oldCollClone.RestoreCompletedTs = newColl.RestoreCompletedTs
 	oldCollClone.ConsistencyLevel = newColl.ConsistencyLevel
 	oldCollClone.State = newColl.State
 	oldCollClone.Properties = newColl.Properties

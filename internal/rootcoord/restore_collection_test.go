@@ -40,8 +40,10 @@ import (
 )
 
 func TestRestoreCollectionVisibilityAfterDurableCompletion(t *testing.T) {
-	collection := &model.Collection{CollectionID: 10, DBID: 1, DBName: "default", Name: "restored", State: etcdpb.CollectionState_CollectionRestoring}
-	mt := &MetaTable{catalog: &kvrootcoord.Catalog{}, collID2Meta: map[int64]*model.Collection{10: collection}}
+	collection := &model.Collection{CollectionID: 10, DBID: 1, DBName: "default", Name: "restored", CreateTime: 50, UpdateTimestamp: 50, State: etcdpb.CollectionState_CollectionRestoring}
+	tsoAlloc := newMockTsoAllocator()
+	tsoAlloc.GenerateTSOF = func(count uint32) (uint64, error) { return 200, nil }
+	mt := &MetaTable{catalog: &kvrootcoord.Catalog{}, tsoAllocator: tsoAlloc, collID2Meta: map[int64]*model.Collection{10: collection}}
 	_, err := mt.GetCollectionByID(t.Context(), "default", 10, typeutil.MaxTimestamp, false)
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	internal, err := mt.GetCollectionByID(t.Context(), "default", 10, typeutil.MaxTimestamp, true)
@@ -62,6 +64,9 @@ func TestRestoreCollectionVisibilityAfterDurableCompletion(t *testing.T) {
 	view, ok := mt.collViews.Get(10)
 	require.True(t, ok)
 	require.Equal(t, etcdpb.CollectionState_CollectionCreated, view.State, "completion publishes the view")
+	require.Equal(t, uint64(50), view.CreatedAt, "completion preserves public CreateTime")
+	require.Equal(t, uint64(200), view.RestoreCompletedTs, "completion records RestoreCompletedTs to the completion TSO")
+	require.Equal(t, uint64(50), view.UpdateTimestamp, "completion must not advance WAL replay UpdateTimestamp past StreamingNode prefetched TSOs")
 }
 
 func structSubFieldOriginTestSchema(name string) *schemapb.CollectionSchema {

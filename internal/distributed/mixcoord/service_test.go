@@ -978,3 +978,39 @@ func Test_NewServer(t *testing.T) {
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 	})
 }
+
+func TestCreateAllSnapshotsForwarding(t *testing.T) {
+	ctx := t.Context()
+	req := &datapb.CreateAllSnapshotsRequest{Name: "daily"}
+	dependency := &mockMix{}
+	server := &Server{mixCoord: dependency}
+	expected := &datapb.CreateAllSnapshotsResponse{Status: &commonpb.Status{Reason: "forwarded"}, JobId: 42}
+	expectedError := errors.New("transport unavailable")
+	defer mockey.Mock((*mockMix).CreateAllSnapshots).To(func(actual *mockMix, actualCtx context.Context, actualReq *datapb.CreateAllSnapshotsRequest) (*datapb.CreateAllSnapshotsResponse, error) {
+		assert.Same(t, dependency, actual)
+		assert.Equal(t, ctx, actualCtx)
+		assert.Same(t, req, actualReq)
+		return expected, expectedError
+	}).Build().UnPatch()
+	response, err := server.CreateAllSnapshots(ctx, req)
+	assert.Same(t, expected, response)
+	assert.ErrorIs(t, err, expectedError)
+}
+
+func TestGetCreateAllSnapshotsStateForwarding(t *testing.T) {
+	ctx := t.Context()
+	req := &datapb.GetCreateAllSnapshotsStateRequest{JobId: 42}
+	dependency := &mockMix{}
+	server := &Server{mixCoord: dependency}
+	expected := &datapb.GetCreateAllSnapshotsStateResponse{Status: &commonpb.Status{Reason: "forwarded"}}
+	expectedError := errors.New("transport unavailable")
+	defer mockey.Mock((*mockMix).GetCreateAllSnapshotsState).To(func(actual *mockMix, actualCtx context.Context, actualReq *datapb.GetCreateAllSnapshotsStateRequest) (*datapb.GetCreateAllSnapshotsStateResponse, error) {
+		assert.Same(t, dependency, actual)
+		assert.Equal(t, ctx, actualCtx)
+		assert.Same(t, req, actualReq)
+		return expected, expectedError
+	}).Build().UnPatch()
+	response, err := server.GetCreateAllSnapshotsState(ctx, req)
+	assert.Same(t, expected, response)
+	assert.ErrorIs(t, err, expectedError)
+}

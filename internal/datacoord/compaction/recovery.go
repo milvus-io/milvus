@@ -22,6 +22,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -41,11 +42,25 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 		return nil, err
 	}
 	if group == nil {
+		// If a direct (non-SegmentChangeGroup) chunked clustering publish crashed
+		// after making an initial output chunk visible, converge the remaining
+		// outputs and input retirements synchronously before background snapshot
+		// workers or RPCs can observe dual generations.
+		published, err := c.reconcilePartialClusteringPublish(t)
+		if err != nil {
+			return nil, err
+		}
+		if published {
+			// Outputs are published and inputs are already retired; skip
+			// re-claiming dropped inputs so LoadMeta restores the task to
+			// finish partition stats and completion instead of discarding it.
+			return task, nil
+		}
 		// No output transaction exists yet. Retain the original input and
 		// snapshot validation, including admission of unfinished inner sorts.
 		// Do not apply the new-task L0 exclusion here: executing L0 tasks must
 		// remain tracked, and schedule() handles stale queued L0 tasks.
-		if err := c.claimCompactionInputs(t); err != nil {
+		if err := c.claimCompactionInputs(t, true); err != nil {
 			return nil, err
 		}
 		return task, nil
@@ -67,6 +82,65 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 	task.SetTask(restored)
 	c.meta.SetSegmentsCompacting(context.TODO(), t.GetInputSegments(), true)
 	return task, nil
+}
+
+// reconcilePartialClusteringPublish finishes an interrupted direct chunked
+// PublishClusteringSegments write during startup LoadMeta so neither a
+// recovered nor a newly started snapshot can observe partial outputs alongside
+// still-live inputs. Returns published=true when publication had already begun
+// (and is now fully converged).
+func (c *Inspector) reconcilePartialClusteringPublish(t *datapb.CompactionTask) (bool, error) {
+	if t.GetType() != datapb.CompactionType_ClusteringCompaction || len(t.GetResultSegments()) == 0 {
+		return false, nil
+	}
+	switch t.GetState() {
+	case datapb.CompactionTaskState_failed, datapb.CompactionTaskState_timeout, datapb.CompactionTaskState_completed, datapb.CompactionTaskState_cleaned:
+		return false, nil
+	}
+	publisher, ok := c.meta.(meta.ClusteringSegmentPublisher)
+	if !ok {
+		return false, nil
+	}
+	ctx := context.TODO()
+	anyVisible := false
+	needsPublish := false
+	for _, segID := range t.GetResultSegments() {
+		seg := c.meta.GetSegment(ctx, segID)
+		if seg == nil {
+			continue
+		}
+		if !seg.GetIsInvisible() && seg.GetPartitionStatsVersion() == t.GetPlanID() {
+			anyVisible = true
+		} else {
+			needsPublish = true
+		}
+	}
+	if !anyVisible {
+		return false, nil
+	}
+	if !needsPublish {
+		for _, segID := range t.GetInputSegments() {
+			if seg := c.meta.GetSegment(ctx, segID); seg != nil && seg.GetState() != commonpb.SegmentState_Dropped {
+				needsPublish = true
+				break
+			}
+		}
+	}
+	if !needsPublish {
+		return true, nil
+	}
+	if err := publisher.PublishClusteringSegments(
+		ctx,
+		t.GetCollectionID(),
+		t.GetPlanID(),
+		t.GetInputSegments(),
+		t.GetResultSegments(),
+		nil,
+	); err != nil {
+		return false, err
+	}
+	c.meta.RecomputeCompactionDataView(ctx, t.GetCollectionID())
+	return true, nil
 }
 
 func (c *Inspector) LoadMeta() error {

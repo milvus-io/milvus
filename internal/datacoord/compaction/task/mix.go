@@ -197,6 +197,9 @@ func (t *MixCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			mlog.Info(context.TODO(), "compaction result is empty, all data may have been deleted")
 		}
 		err = t.Meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
+		if errors.Is(err, merr.ErrCompactionBlocked) {
+			return
+		}
 		if err != nil {
 			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
 			return

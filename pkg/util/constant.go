@@ -159,6 +159,7 @@ var (
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeTransferNode.String()),
 
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeFlushAll.String()),
+			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeCreateAllSnapshots.String()),
 
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeCreateDatabase.String()),
 			MetaStore2API(commonpb.ObjectPrivilege_PrivilegeDropDatabase.String()),
@@ -319,6 +320,7 @@ var (
 		commonpb.ObjectPrivilege_PrivilegeFlush.String(),
 		commonpb.ObjectPrivilege_PrivilegeUpdateReplicateConfiguration.String(),
 		commonpb.ObjectPrivilege_PrivilegeCreateSnapshot.String(),
+		commonpb.ObjectPrivilege_PrivilegeCreateAllSnapshots.String(),
 		commonpb.ObjectPrivilege_PrivilegeDropSnapshot.String(),
 		commonpb.ObjectPrivilege_PrivilegeDescribeSnapshot.String(),
 		commonpb.ObjectPrivilege_PrivilegeListSnapshots.String(),
@@ -441,6 +443,7 @@ var (
 
 	ClusterAdminPrivileges = append(ClusterReadWritePrivileges,
 		ConvertPrivileges([]string{
+			commonpb.ObjectPrivilege_PrivilegeCreateAllSnapshots.String(),
 			commonpb.ObjectPrivilege_PrivilegeBackupRBAC.String(),
 			commonpb.ObjectPrivilege_PrivilegeRestoreRBAC.String(),
 			commonpb.ObjectPrivilege_PrivilegeCreateDatabase.String(),

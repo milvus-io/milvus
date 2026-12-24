@@ -203,7 +203,7 @@ func (m *Manager) ObserveMessage(ctx context.Context, msg message.ImmutableMessa
 		m.dispatchTransformMessageLocked(msg, entry)
 	}
 	typ := msg.MessageType()
-	flush := typ == message.MessageTypeAlterWAL || typ == message.MessageTypeFlushAll
+	flush := typ == message.MessageTypeAlterWAL || typ == message.MessageTypeFlushAll || typ == message.MessageTypeCreateAllSnapshots
 	if flush && len(m.pending) == 0 {
 		// A payload-free marker can arrive after its last record was sealed.
 		// Tie its acknowledgement to that chunk, independently of later records.

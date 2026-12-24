@@ -83,6 +83,7 @@ message CollectionInfo {
   uint64 UpdateTimestamp = 16;
   repeated CollectionShardInfo shard_infos = 17; // same length with virtual_channel_names, order one by one.
   uint32 shard_modulus = 18;
+  uint64 restore_completed_ts = 19; // TSO when RestoreSnapshot transitioned collection from Restoring to Created.
 }
 
 message CollectionShardInfo {

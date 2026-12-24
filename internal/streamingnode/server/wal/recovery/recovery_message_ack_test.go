@@ -20,10 +20,12 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
@@ -625,6 +627,191 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	for _, meta := range snapshot.VChannelBaseMetas {
 		require.Equal(t, uint64(20), meta.GetTransformMaterializedTimeTick(), "Ack must follow dirty metadata installation")
 	}
+}
+
+func TestBroadcastCreateAllSnapshotsWaitsForEveryVChannel(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
+	tasks := make(chan nodescheduler.Task, 4)
+	submit := mockey.Mock(mockey.GetMethod(storage.taskScheduler, "Submit")).To(func(task nodescheduler.Task, _ ...nodescheduler.Option) nodescheduler.TaskHandle {
+		tasks <- task
+		return nil
+	}).Build()
+	defer submit.UnPatch()
+	defer storage.closeRecoveryResources()
+	summary := walsummary.NewManager(walsummary.ManagerConfig{})
+	lifecycle := segment.NewSegmentLifecycleWriter(nil, 1)
+	var committed []int64
+	commit := mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1SegmentWithTransformStart")).To(func(_ context.Context, meta *streamingpb.SegmentAssignmentMeta, _ uint64) (*viewpb.DataVersion, error) {
+		committed = append(committed, meta.GetSegmentId())
+		return &viewpb.DataVersion{StreamingVersion: 1}, nil
+	}).Build()
+	defer commit.UnPatch()
+	manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
+		PChannel: storage.channel.Name,
+		VChannelMetas: map[string]*streamingpb.VChannelMeta{
+			"v1": {Vchannel: "v1", State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, TransformMaterializedTimeTick: 10},
+			"v2": {Vchannel: "v2", State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, TransformMaterializedTimeTick: 10},
+		},
+		Segments: map[int64]*streamingpb.SegmentAssignmentMeta{
+			1: {SegmentId: 1, PartitionId: 1, Vchannel: "v1", State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, CheckpointTimeTick: 10, Stat: &streamingpb.SegmentAssignmentStat{CreateSegmentTimeTick: 5}},
+			2: {SegmentId: 2, PartitionId: 2, Vchannel: "v2", State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, CheckpointTimeTick: 10, Stat: &streamingpb.SegmentAssignmentStat{CreateSegmentTimeTick: 5}},
+		},
+		SegmentLifecycle: lifecycle,
+		SummaryManager:   summary, Runtime: moduleapi.Runtime{Scheduler: storage.taskScheduler, Notifier: storage},
+	})
+	require.NoError(t, err)
+	storage.vchannelManager = manager
+	storage.summaryManager = summary
+	acked := make(chan struct{})
+	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
+		close(acked)
+		return nil
+	}
+	raw := newBroadcastAckMessageWith(t, message.NewCreateAllSnapshotsMessageBuilderV2().
+		WithClusterLevelBroadcast(message.ClusterChannels{
+			Channels: []string{storage.channel.Name}, ControlChannel: funcutil.GetControlChannel(storage.channel.Name),
+		}, message.OptBuildBroadcastAckSyncUp()).
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 1}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{}), 1, 20)
+	storage.observeMessage(ctx, raw)
+	require.Len(t, tasks, 2, "only growing L1 segments need flush; idle VChannels skip L0 materializer tasks")
+	for i := 0; i < 2; i++ {
+		task := <-tasks
+		require.NoError(t, task.Execute(ctx))
+		if i < 1 {
+			select {
+			case <-acked:
+				t.Fatal("BroadcastAck fired before all VChannel L1 work finished")
+			default:
+			}
+		}
+	}
+	require.ElementsMatch(t, []int64{1, 2}, committed)
+	select {
+	case <-acked:
+	case <-time.After(time.Second):
+		t.Fatal("all VChannel completions did not wake BroadcastAck")
+	}
+	require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick == 20 }, time.Second, time.Millisecond)
+	require.Equal(t, uint64(10), storage.GetCheckpoint(ctx).TimeTick, "Ack must not wait for global checkpoint publication")
+	if batch := storage.consumeDirtySnapshot(); batch != nil {
+		snapshot, err := storage.buildRecoverySnapshot(batch)
+		require.NoError(t, err)
+		require.Empty(t, snapshot.VChannelBaseMetas, "idle VChannels must not dirty VChannelMeta on CreateAllSnapshots")
+	}
+}
+
+func TestCreateAllSnapshotsAckNoneGatesPersistedV2Checkpoint(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{
+		MessageID: rmq.NewRmqID(1),
+		TimeTick:  10,
+		Magic:     utility.RecoveryMagicRecoveryStorageV2,
+	})
+	tasks := make(chan nodescheduler.Task, 8)
+	submit := mockey.Mock(mockey.GetMethod(storage.taskScheduler, "Submit")).To(func(task nodescheduler.Task, _ ...nodescheduler.Option) nodescheduler.TaskHandle {
+		tasks <- task
+		return nil
+	}).Build()
+	defer submit.UnPatch()
+	defer storage.closeRecoveryResources()
+
+	summary := walsummary.NewManager(walsummary.ManagerConfig{})
+	summaryAck := mockey.Mock((*walsummary.Manager).LastAcked).Return(uint64(30)).Build()
+	defer summaryAck.UnPatch()
+
+	lifecycle := segment.NewSegmentLifecycleWriter(nil, 1)
+	var committed []int64
+	commit := mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1SegmentWithTransformStart")).To(func(_ context.Context, meta *streamingpb.SegmentAssignmentMeta, _ uint64) (*viewpb.DataVersion, error) {
+		committed = append(committed, meta.GetSegmentId())
+		return &viewpb.DataVersion{StreamingVersion: 1}, nil
+	}).Build()
+	defer commit.UnPatch()
+
+	l0Mat := mockey.Mock((*l0materializer.SyncMaterializer).Materialize).Return(nil).Build()
+	defer l0Mat.UnPatch()
+
+	manager, err := vchannel.NewPChannelRecoveryManager(vchannel.PChannelManagerConfig{
+		PChannel: storage.channel.Name,
+		VChannelMetas: map[string]*streamingpb.VChannelMeta{
+			"v1": {Vchannel: "v1", State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, TransformMaterializedTimeTick: 10},
+			"v2": {Vchannel: "v2", State: streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, TransformMaterializedTimeTick: 10},
+		},
+		Segments: map[int64]*streamingpb.SegmentAssignmentMeta{
+			1: {SegmentId: 1, PartitionId: 1, Vchannel: "v1", State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, CheckpointTimeTick: 10, Stat: &streamingpb.SegmentAssignmentStat{CreateSegmentTimeTick: 5}},
+		},
+		SegmentLifecycle:   lifecycle,
+		L0Materializer:     &l0materializer.SyncMaterializer{},
+		L0MaterializeBytes: 1 << 20, // keep delete buffered until CreateAllSnapshots barrier
+		SummaryManager:     summary,
+		Runtime:            moduleapi.Runtime{Scheduler: storage.taskScheduler, Notifier: storage},
+	})
+	require.NoError(t, err)
+	storage.vchannelManager = manager
+	storage.summaryManager = summary
+	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { return nil }
+
+	var savedCP *streamingpb.WALCheckpoint
+	save := mockey.Mock((*recoveryStorageImpl).saveRecoverySnapshot).To(func(_ *recoveryStorageImpl, _ context.Context, snap *metastore.WALRecoverySnapshot) error {
+		if snap.ConsumeCheckpoint != nil {
+			savedCP = proto.Clone(snap.ConsumeCheckpoint).(*streamingpb.WALCheckpoint)
+		}
+		return nil
+	}).Build()
+	defer save.UnPatch()
+
+	// Buffer an L0 delete on v2 at timetick 15 (stays pending until CreateAllSnapshots).
+	rawDel := message.MustAsImmutableDeleteMessageV1(newRecoveryTestDeleteMessage(t, "v2", 15))
+	delMsg := message.NewDeleteMessageBuilderV1().WithVChannel("v2").WithHeader(rawDel.Header()).WithBody(rawDel.MustBody()).
+		MustBuildMutable().WithTimeTick(15).WithLastConfirmed(rmq.NewRmqID(14)).IntoImmutableMessage(rmq.NewRmqID(15))
+	storage.observeMessage(ctx, delMsg)
+
+	// Production CreateAllSnapshots message uses BroadcastAckModeNone at timetick 20.
+	rawFence := message.NewCreateAllSnapshotsMessageBuilderV2().
+		WithUnreplicable().
+		WithClusterLevelBroadcast(message.ClusterChannels{
+			Channels: []string{storage.channel.Name}, ControlChannel: funcutil.GetControlChannel(storage.channel.Name),
+		}, message.OptBuildBroadcastAckMode(message.BroadcastAckModeNone)).
+		WithHeader(&message.CreateAllSnapshotsMessageHeader{JobId: 1}).
+		WithBody(&message.CreateAllSnapshotsMessageBody{}).
+		MustBuildBroadcast().
+		WithBroadcastID(1).
+		SplitIntoMutableMessage()[0].
+		WithTimeTick(20).
+		WithLastConfirmed(rmq.NewRmqID(19)).
+		IntoImmutableMessage(rmq.NewRmqID(20))
+	storage.observeMessage(ctx, rawFence)
+
+	tick := message.NewTimeTickMessageBuilderV1().WithAllVChannel().
+		WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+		MustBuildMutable().WithTimeTick(30).WithLastConfirmed(rmq.NewRmqID(29)).IntoImmutableMessage(rmq.NewRmqID(30))
+	storage.observeMessage(ctx, tick)
+
+	// Expect exactly 2 tasks: L1 flush on v1 + L0 materializer on v2 (idle L0 on v1 skipped).
+	require.Len(t, tasks, 2, "must enqueue L1 flush for v1 and L0 flush for v2 only")
+
+	// Before either task finishes, persisted V2 checkpoint must remain below fence (20).
+	require.NoError(t, storage.persistDirtySnapshot(ctx, mlog.DebugLevel))
+	require.Less(t, storage.GetCheckpoint(ctx).TimeTick, uint64(20))
+
+	// Completing only 1 of 2 tasks must still keep persisted V2 checkpoint below fence (20).
+	firstTask := <-tasks
+	require.NoError(t, firstTask.Execute(ctx))
+	require.NoError(t, storage.persistDirtySnapshot(ctx, mlog.DebugLevel))
+	require.Less(t, storage.GetCheckpoint(ctx).TimeTick, uint64(20), "checkpoint must not cross fence while either L1 or L0 is unfinished")
+
+	// Completing the second task and persisting advances V2 WALCheckpoint past fence (20).
+	secondTask := <-tasks
+	require.NoError(t, secondTask.Execute(ctx))
+	require.Equal(t, []int64{1}, committed)
+	require.Eventually(t, func() bool { return storage.ackTracker.CompletedPoint().TimeTick >= 20 }, time.Second, time.Millisecond)
+	require.NoError(t, storage.persistDirtySnapshot(ctx, mlog.DebugLevel))
+	require.NotNil(t, savedCP)
+	require.GreaterOrEqual(t, savedCP.GetTimeTick(), uint64(20))
+	require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, savedCP.GetRecoveryMagic())
+	require.GreaterOrEqual(t, storage.GetCheckpoint(ctx).TimeTick, uint64(20))
+	require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, storage.GetCheckpoint(ctx).Magic)
 }
 
 func TestDeletePinsGlobalCheckpointEvenAfterSummaryPersistence(t *testing.T) {

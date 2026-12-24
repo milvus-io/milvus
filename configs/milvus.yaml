@@ -1115,10 +1115,16 @@ dataCoord:
       maxConcurrent: 16 # Maximum number of compaction tasks in flight across all vchannels.
       targetFileSize: 134217728 # An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.
   snapshot:
+    batchCreateEnabled: false # Enable CreateAllSnapshots after all coordinators and streaming nodes are upgraded.
+    batchCreateChunkSize: 256 # Maximum number of collections per batch snapshot checkpoint.
+    batchCreateJobTimeout: 3600 # Batch snapshot job deadline in seconds.
+    batchCreateJobRetention: 86400 # Retention of terminal batch snapshot jobs in seconds.
+    batchCreateMaxConcurrentJobs: 1 # Maximum number of active batch snapshot jobs.
+    batchCreateConcurrency: 16 # Maximum number of snapshots created concurrently by CreateAllSnapshots.
     inlineV3MetadataEnabled: false # Inline eligible StorageV3 segment metadata in snapshot metadata.json when dataCoord.index.writeSegmentIndexToManifest is enabled. Enable only after upgrading all snapshot readers.
     enableSmallSnapshotOptimize: false # Store eligible small snapshot metadata payloads in MetaKV instead of object storage. Enable only after all DataCoord nodes support MetaKV snapshot reads.
     smallSnapshotMaxBytes: 524288 # Maximum serialized snapshot payload size, in bytes, eligible for MetaKV storage. Defaults to 512 KiB.
-    smallSnapshotMaxTotalBytes: 0 # Logical byte budget for MetaKV snapshot payloads. Zero means unlimited; negative, invalid, or overflowing values are treated as zero.
+    smallSnapshotMaxTotalBytes: 268435456 # Logical byte budget for MetaKV snapshot payloads (default 256 MiB). Zero means unlimited; negative, invalid, or overflowing values fall back to default.
     materializeOnDescribe: false # Publish a read-only object-storage copy when DescribeSnapshot requests a materialized location while keeping MetaKV authoritative.
     pendingTimeout: 60 # Timeout in minutes for pending snapshots before GC cleanup
     maxCompactionProtectionSeconds: 604800 # Maximum allowed compaction protection duration in seconds (default 604800 = 7 days)

@@ -2213,3 +2213,98 @@ func TestHybridSnapshotStore_OrphanCleanupDefersConcurrentSave(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, exists)
 }
+
+func TestSnapshotMeta_ReconcileFencesPendingAndAdoptsLateCAS(t *testing.T) {
+	t.Run("late Phase-2 CAS beats PENDING->DELETING fence and is adopted", func(t *testing.T) {
+		ctx := t.Context()
+		cat := newMemSnapshotCatalog()
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		defer sm.Close()
+
+		data := newTestSmallSnapshotData(100, 99, "late_cas")
+		pending := cloneSnapshotInfo(data.SnapshotInfo)
+		pending.State = datapb.SnapshotState_SnapshotStatePending
+		pending.StorageMode = datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage
+		require.NoError(t, cat.SaveSnapshot(ctx, pending))
+		sm.recordPendingProtection(99, 0, []int64{1001}, []int64{2001})
+
+		// Write real S3 metadata so adoption can load its references.
+		s3Path, err := sm.writer.Save(ctx, data)
+		require.NoError(t, err)
+		committed := cloneSnapshotInfo(pending)
+		committed.State = datapb.SnapshotState_SnapshotStateCommitted
+		committed.S3Location = s3Path
+
+		// Simulate an in-flight Phase-2 CAS landing right after readback sees PENDING:
+		// our fencing SaveSnapshotCAS(PENDING -> DELETING) hits ErrNotMet because
+		// the competing commit already transitioned the record to COMMITTED.
+		var origCAS func(*memSnapshotCatalog, context.Context, *datapb.SnapshotInfo, *datapb.SnapshotInfo) error
+		casPatch := mockey.Mock((*memSnapshotCatalog).SaveSnapshotCAS).Origin(&origCAS).
+			To(func(c *memSnapshotCatalog, callCtx context.Context, expected, updated *datapb.SnapshotInfo) error {
+				if expected.GetId() == 99 && updated.GetState() == datapb.SnapshotState_SnapshotStateDeleting {
+					require.NoError(t, c.SaveSnapshot(callCtx, committed))
+					return errors.Mark(merr.WrapErrIoFailedReason("late commit won"), predicates.ErrNotMet)
+				}
+				return origCAS(c, callCtx, expected, updated)
+			}).Build()
+		defer casPatch.UnPatch()
+
+		adopted, err := sm.ReconcileCommittedSnapshot(ctx, 100, 99)
+		require.NoError(t, err)
+		require.True(t, adopted, "reconcile must adopt the late-winning COMMITTED snapshot")
+		got, err := sm.GetSnapshot(ctx, 100, "late_cas")
+		require.NoError(t, err)
+		require.Equal(t, int64(99), got.GetId())
+		require.False(t, sm.HasPendingProtection(99))
+	})
+
+	t.Run("missing record is fenced with DELETING tombstone against late MetaKV commit", func(t *testing.T) {
+		ctx := t.Context()
+		cat := newMemSnapshotCatalog()
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		defer sm.Close()
+
+		sm.recordPendingProtection(101, 0, []int64{1001}, []int64{2001})
+		adopted, err := sm.ReconcileCommittedSnapshot(ctx, 100, 101)
+		require.NoError(t, err)
+		require.False(t, adopted)
+		require.False(t, sm.HasPendingProtection(101))
+
+		// Verify a durable DELETING tombstone exists and blocks a late KeyNotExist write.
+		rec, exists, err := cat.LoadSnapshot(ctx, 100, 101)
+		require.NoError(t, err)
+		require.True(t, exists)
+		require.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, rec.GetState())
+
+		late := &datapb.SnapshotInfo{
+			Id: 101, CollectionId: 100, Name: "late_metakv",
+			State:       datapb.SnapshotState_SnapshotStateCommitted,
+			StorageMode: datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV,
+		}
+		err = cat.SaveSnapshotWithPayload(ctx, late, []byte("payload"))
+		require.True(t, errors.Is(err, predicates.ErrNotMet), "late KeyNotExist commit must be fenced by DELETING tombstone: %v", err)
+	})
+
+	t.Run("adoptCommittedFromCatalog honors caller deadline instead of WithoutCancel", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		cat := newMemSnapshotCatalog()
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = cat
+		defer sm.Close()
+
+		expectedDeadline, _ := ctx.Deadline()
+		patch := mockey.Mock((*memSnapshotCatalog).LoadSnapshot).To(func(_ *memSnapshotCatalog, callCtx context.Context, _, _ int64) (*datapb.SnapshotInfo, bool, error) {
+			gotDeadline, ok := callCtx.Deadline()
+			require.True(t, ok)
+			require.False(t, gotDeadline.After(expectedDeadline), "must not extend caller deadline with WithoutCancel")
+			return nil, false, context.DeadlineExceeded
+		}).Build()
+		defer patch.UnPatch()
+
+		_, _, _, _, err := sm.getStore().adoptCommittedFromCatalog(ctx, 100, 102, &snapshotstorage.SnapshotData{}, false)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}

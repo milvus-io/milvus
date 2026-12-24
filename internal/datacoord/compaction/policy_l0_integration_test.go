@@ -30,9 +30,11 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -654,4 +656,20 @@ func (s *L0CompactionPolicySuite) TestLevelZeroCompactionViewAppend() {
 	seg3 := &view.SegmentView{ID: 102, Level: datapb.SegmentLevel_L0}
 	cv.Append(seg2, seg3)
 	s.Equal(3, len(cv.L0Segments))
+}
+
+func (s *L0CompactionPolicySuite) TestPendingSnapshotBlocksL0() {
+	ctx := s.T().Context()
+	sm := snapshot.CreateTestSnapshotMetaLoaded(s.T())
+	s.l0Policy.Meta.CompactionProtection = sm
+	sm.SetSnapshotPending(s.collection.ID)
+	defer sm.ClearSnapshotPending(s.collection.ID)
+	views, _, err := s.l0Policy.TriggerOneCollection(ctx, s.collection.ID)
+	s.Require().NoError(err)
+	s.Empty(views)
+	task := &datapb.CompactionTask{CollectionID: s.collection.ID, Type: datapb.CompactionType_Level0DeleteCompaction}
+	s.ErrorIs(s.l0Policy.Meta.ValidateSegmentStateBeforeCompleteCompactionMutation(task), merr.ErrCompactionBlocked)
+	pack := &meta.UpdateSegmentPack{Meta: s.l0Policy.Meta}
+	s.True(meta.MarkL0Compaction(s.collection.ID)(pack))
+	s.ErrorIs(pack.Validate(), merr.ErrCompactionBlocked)
 }

@@ -78,6 +78,7 @@ enum MessageType {
     PrepareShardSplit            = 53;
     SwitchShardSplit             = 54;
     RetireSplitSource            = 55;
+    CreateAllSnapshots           = 56;
 
     // AlterWAL is used to alter the wal configuration to the current cluster.
     AlterWAL             = 700;
@@ -1190,4 +1191,13 @@ message RemoveFileResourceMessageHeader {}
 message RemoveFileResourceMessageBody {
     int64 resource_id = 1;
     string name = 2;
+}
+
+message CreateAllSnapshotsMessageHeader {
+    reserved 1, 2, 3;
+    int64 job_id = 4;
+}
+
+message CreateAllSnapshotsMessageBody {
+    reserved 1;
 }
