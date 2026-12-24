@@ -208,6 +208,9 @@ func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshots
 		if h.hasPinnedSnapshotAncestor(info.GetCompactionFrom(), seen) {
 			continue
 		}
+		if info.GetStorageVersion() != storage.StorageV3 || info.GetManifestPath() == "" {
+			return merr.WrapErrOperationNotSupportedMsg("snapshot segment %d requires a committed StorageV3 revision", id)
+		}
 		_, version, err := packed.UnmarshalManifestPath(info.ManifestPath)
 		if err != nil {
 			return merr.WrapErrDataIntegrityMsg("invalid manifest for imported snapshot base %d", id)

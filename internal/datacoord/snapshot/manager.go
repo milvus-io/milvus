@@ -497,7 +497,8 @@ func (sm *Manager) createSnapshot(ctx context.Context, header *message.CreateSna
 			sm.clearLegacyPendingID(collectionID, name)
 			return 0, merr.WrapErrParameterInvalidMsg("snapshot name %s already exists", name)
 		}
-		if existing.GetId() == snapshotID && existing.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+		if existing.GetId() == snapshotID && existing.GetState() == datapb.SnapshotState_SnapshotStateCommitted &&
+			(ack == nil || existing.GetReplicable() == ack.replicable) {
 			return snapshotID, nil
 		}
 		if ack == nil {

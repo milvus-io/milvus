@@ -757,6 +757,9 @@ func TestSnapshotLateImportEligibility(t *testing.T) {
 	})
 	for _, edit := range []func(*meta.SegmentInfo){
 		func(seg *meta.SegmentInfo) { seg.StorageVersion = storage.StorageV2 },
+		func(seg *meta.SegmentInfo) { seg.StorageVersion, seg.ManifestPath = storage.StorageV2, "" },
+		func(seg *meta.SegmentInfo) { seg.StorageVersion, seg.ManifestPath = storage.StorageV2, "bad" },
+		func(seg *meta.SegmentInfo) { seg.ManifestPath = "" },
 		func(seg *meta.SegmentInfo) { seg.ManifestPath = packed.MarshalManifestPath("import", 0) },
 	} {
 		add(12, edit)
