@@ -70,14 +70,14 @@ func RecoverBalancer(
 		reqCh:                  make(chan *request, 5),
 		backgroundTaskNotifier: syncutil.NewAsyncTaskNotifier[struct{}](),
 		freezeNodes:            typeutil.NewConcurrentSet[int64](),
-		primaryRGChangedCh:     make(chan struct{}, 1),
+		balanceConfigChangedCh: make(chan struct{}, 1),
 	}
 	b.publishDesiredWriters()
 	b.SetLogger(logger)
 	if err := manager.MarkStreamingHasEnabled(ctx); err != nil {
 		return nil, err
 	}
-	b.watchPrimaryResourceGroupChanges()
+	b.watchBalanceConfigChanges()
 	go b.execute()
 	return b, nil
 }
@@ -98,20 +98,27 @@ type balancerImpl struct {
 	reqCh                  chan *request                         // reqCh is the request channel, send the operation to background task.
 	backgroundTaskNotifier *syncutil.AsyncTaskNotifier[struct{}] // backgroundTaskNotifier is used to conmunicate with the background task.
 	freezeNodes            *typeutil.ConcurrentSet[int64]        // freezeNodes is the nodes that will be frozen, no more wal will be assigned to these nodes and wal will be removed from these nodes.
-	primaryRGChangedCh     chan struct{}                         // primaryRGChangedCh wakes the balance loop when streaming.primaryResourceGroup changes.
-	primaryRGChangeHandler config.EventHandler
+	balanceConfigChangedCh chan struct{}
+	unwatchBalanceConfig   func()
 }
 
-func (b *balancerImpl) watchPrimaryResourceGroupChanges() {
-	key := paramtable.Get().StreamingCfg.PrimaryResourceGroup.Key
-	handler := config.NewHandler("streamingcoord.balancer.primary-rg", func(_ *config.Event) {
+func (b *balancerImpl) watchBalanceConfigChanges() {
+	params := paramtable.Get()
+	cfg := &params.StreamingCfg
+	handler := config.NewHandler("streamingcoord.balancer.config", func(_ *config.Event) {
+		// Config writes can run on the balance loop itself. Coalesce notifications
+		// without waiting for the loop, which reads the effective values on wakeup.
 		select {
-		case b.primaryRGChangedCh <- struct{}{}:
+		case b.balanceConfigChangedCh <- struct{}{}:
 		default:
 		}
 	})
-	b.primaryRGChangeHandler = handler
-	paramtable.Get().Watch(key, handler)
+	params.Watch(cfg.PrimaryResourceGroup.Key, handler)
+	params.Watch(cfg.WALBalancerPolicyAllowRebalance.Key, handler)
+	b.unwatchBalanceConfig = func() {
+		params.Unwatch(cfg.PrimaryResourceGroup.Key, handler)
+		params.Unwatch(cfg.WALBalancerPolicyAllowRebalance.Key, handler)
+	}
 }
 
 // RegisterStreamingEnabledNotifier registers a notifier into the balancer.
@@ -312,8 +319,8 @@ func (b *balancerImpl) sendRequestAndWaitFinish(ctx context.Context, newReq *req
 
 // Close close the balancer.
 func (b *balancerImpl) Close() {
-	if b.primaryRGChangeHandler != nil {
-		paramtable.Get().Unwatch(paramtable.Get().StreamingCfg.PrimaryResourceGroup.Key, b.primaryRGChangeHandler)
+	if b.unwatchBalanceConfig != nil {
+		b.unwatchBalanceConfig()
 	}
 	b.lifetime.SetState(typeutil.LifetimeStateStopped)
 	b.provider.Close()
@@ -380,11 +387,13 @@ func (b *balancerImpl) execute() {
 		case <-channelChanged.WaitChan():
 			// balance triggered by channel changed.
 			channelChanged.Sync()
-		case <-b.primaryRGChangedCh:
+		case <-b.balanceConfigChangedCh:
+			cfg := &paramtable.Get().StreamingCfg
 			b.Logger().Info(
 				b.backgroundTaskNotifier.Context(),
-				"balance triggered by primary resource group config change",
-				mlog.String("primaryResourceGroup", paramtable.Get().StreamingCfg.PrimaryResourceGroup.GetValue()),
+				"balance triggered by config change",
+				mlog.String("primaryResourceGroup", cfg.PrimaryResourceGroup.GetValue()),
+				mlog.Bool("allowRebalance", cfg.WALBalancerPolicyAllowRebalance.GetAsBool()),
 			)
 		case newChannels, ok := <-b.provider.NewIncomingChannels():
 			if !ok {

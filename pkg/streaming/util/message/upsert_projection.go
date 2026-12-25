@@ -271,7 +271,7 @@ func buildDeleteEffectsPayload(ctx context.Context, src, dst *messageImpl, isUps
 		return 0, 0, errors.Wrap(ErrMalformedBody, err.Error())
 	}
 	payload = append(payload, suffix...)
-	if err := dst.replaceUpsertPayload(payload); err != nil {
+	if err := dst.replaceBodyPayload(payload); err != nil {
 		return 0, 0, err
 	}
 	var deleteRows uint64
@@ -305,12 +305,16 @@ func (m *messageImpl) rawMessageImpl() *messageImpl {
 	return m
 }
 
-func (m *messageImpl) replaceUpsertPayload(payload []byte) error {
+func (m *messageImpl) replaceBodyPayload(payload []byte) error {
 	var cipherHeader string
 	if ch, err := m.decodeCipherHeader(); err != nil {
 		return err
 	} else if ch != nil {
-		encryptor, key, err := mustGetCipher().GetEncryptor(ch.EzId, ch.CollectionId)
+		cipher, err := getCipher()
+		if err != nil {
+			return err
+		}
+		encryptor, key, err := cipher.GetEncryptor(ch.EzId, ch.CollectionId)
 		if err != nil {
 			return err
 		}

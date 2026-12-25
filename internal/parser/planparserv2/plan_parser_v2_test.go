@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	clientroaring "github.com/milvus-io/milvus/client/v3/membership/roaringfilter"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/normalization"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -4732,6 +4733,45 @@ func TestExpr_StructIndexNestedArrayAsArray(t *testing.T) {
 	assertExprErrorContains(t, helper, `array_length(struct_array[0][deeper]) == 1`, deeperErr)
 	assertExprErrorContains(t, helper, `array_length(struct_array[0][sub_int]) == 1`,
 		"array_length on struct_array[index][sub_field] requires an Array<scalar> struct sub-field")
+}
+
+func TestNormalizeNestedEmptyArrayMembership(t *testing.T) {
+	helper := newStructRowFilterSchema(t)
+	empty := generateTemplateArrayValue(schemapb.DataType_VarChar, []string{})
+	values := map[string]*schemapb.TemplateValue{
+		"v": generateTemplateValue(schemapb.DataType_Array,
+			generateTemplateArrayValue(schemapb.DataType_Array, []*schemapb.TemplateArrayValue{empty})),
+	}
+	for _, tc := range []struct {
+		expr   string
+		params map[string]*schemapb.TemplateValue
+		negate bool
+	}{
+		{"struct_array[nested] in [[]]", nil, false},
+		{"struct_array[nested] not in [[]]", nil, true},
+		{"struct_array[nested] in {v}", values, false},
+		{"struct_array[nested] not in {v}", values, true},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			// Capture the bound predicate before the legacy rewriter mutates it.
+			var bound *planpb.Expr
+			_, err := CreateRetrievePlanArgs(helper, tc.expr, tc.params, &ParserVisitorArgs{
+				OnParsedExpr: func(expr *planpb.Expr) { bound = proto.Clone(expr).(*planpb.Expr) },
+			})
+			require.NoError(t, err)
+			got := normalization.Normalize(bound)
+			if tc.negate {
+				require.Equal(t, planpb.UnaryExpr_Not, got.GetUnaryExpr().GetOp())
+				got = got.GetUnaryExpr().GetChild()
+			}
+			length := got.GetBinaryArithOpEvalRangeExpr()
+			require.NotNil(t, length)
+			require.Equal(t, int64(10001), length.GetColumnInfo().GetFieldId())
+			require.Equal(t, planpb.ArithOpType_ArrayLength, length.GetArithOp())
+			require.Equal(t, planpb.OpType_Equal, length.GetOp())
+			require.Equal(t, &planpb.GenericValue_Int64Val{Int64Val: 0}, length.GetValue().GetVal())
+		})
+	}
 }
 
 func TestExpr_StructSubFieldRowFilterRejections(t *testing.T) {

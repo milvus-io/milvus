@@ -367,6 +367,14 @@ Join(const std::vector<T>& items, const std::string& delimiter) {
     return ss.str();
 }
 
+// True spellings accepted by Go's strconv.ParseBool. Use for parameters
+// where an unrecognized string is treated as disabled.
+constexpr bool
+IsGoBoolTrue(std::string_view value) {
+    return value == "true" || value == "True" || value == "TRUE" ||
+           value == "1" || value == "t" || value == "T";
+}
+
 inline bool
 IsInteger(const std::string& str) {
     if (str.empty())

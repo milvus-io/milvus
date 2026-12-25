@@ -1399,6 +1399,11 @@ CheckArrayIndexEqualityReadsOnlyCandidates(const std::string& index_type,
                             EXPECT_EQ(segment.data_resource_reads,
                                       target.front() == 1 ? 1 : 0);
                             EXPECT_EQ(segment.materialized_array_rows, 0);
+                        } else {
+                            // An empty literal has no index key. Both equality
+                            // and inequality must scan the original rows.
+                            EXPECT_EQ(*callback_calls, 0);
+                            EXPECT_GT(segment.data_resource_reads, 0);
                         }
                     }
                 }
@@ -5420,6 +5425,9 @@ RunElementNullableRowFilters(SegmentInternalInterface* segment,
         {"b == []",
          unary(b, OpType::Equal, ElementNullIntArray({})),
          {0, 1, 0, -1, 0}},
+        {"b != []",
+         unary(b, OpType::NotEqual, ElementNullIntArray({})),
+         {1, 0, 1, -1, 1}},
         {"b != [5, 6]",
          unary(b, OpType::NotEqual, ElementNullIntArray({5, 6})),
          {1, 1, 1, -1, 0}},
@@ -5628,6 +5636,10 @@ RunElementNullableParsedRowFilters(SegmentInternalInterface* segment,
         {"s[b] == [5, 6]", {0, 0, 0, -1, 1}},
         {"s[b] != [5, 6]", {1, 1, 1, -1, 0}},
         {"s[b] == [1, 0, 3]", {0, 0, 0, -1, 0}},
+        {"s[b] == []", {0, 1, 0, -1, 0}},
+        {"s[b] != []", {1, 0, 1, -1, 1}},
+        {"arr in [[], [1]]", {0, 1, 0, -1, 0}},
+        {"arr not in [[], [1]]", {1, 0, 1, -1, 1}},
         // array_length
         {"array_length(s[b]) == 1", {0, 0, 1, -1, 0}},
         {"array_length(s[vec]) == 3", {1, 0, 0, -1, 0}},

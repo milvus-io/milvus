@@ -380,6 +380,7 @@ type AggregationFieldMap struct {
 	core                       *Core
 	keyCount                   int
 	resultPositions            []int
+	OrderPositions             []int
 	batchWidth                 int
 	userOriginalOutputFields   []string
 }
@@ -401,6 +402,12 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 }
 
 func (p *AggregationPlan) FieldMap(originalUserOutputFields, groupByFields []string) (*AggregationFieldMap, error) {
+	return p.OrderedFieldMap(originalUserOutputFields, groupByFields, len(originalUserOutputFields))
+}
+
+// OrderedFieldMap binds sort expressions after the visible projection. Only
+// returned columns contribute to the output size and response metadata.
+func (p *AggregationPlan) OrderedFieldMap(originalUserOutputFields, groupByFields []string, visible int) (*AggregationFieldMap, error) {
 	numGroupingKeys := len(groupByFields)
 
 	groupByFieldMap := make(map[string]int, len(groupByFields))
@@ -408,19 +415,22 @@ func (p *AggregationPlan) FieldMap(originalUserOutputFields, groupByFields []str
 		groupByFieldMap[field] = i
 	}
 
-	// Batch selection compacts the scalar columns and appends batch results.
-	// Keep final result positions separate from the underlying partial refs.
+	// ReduceForFinal keeps batch states out of the physical columns, so renumber
+	// the scalar refs. Logical positions stay separate from these refs.
 	scalar := p.executor
 	var batchOutputs []aggregateOutputBinding
-	batchNames := make(map[string]bool)
+	batchNames := make(map[string]int)
+	batchIndices := make(map[any]int)
 	for _, b := range p.executor.outputs {
-		if _, deferred := b.operator.(deferredAggregate); deferred {
-			name := b.operator.OriginalName()
-			if batchNames[name] {
-				continue
+		if op, deferred := b.operator.(deferredAggregate); deferred {
+			key := op.resultKey()
+			idx, ok := batchIndices[key]
+			if !ok {
+				idx = len(batchOutputs)
+				batchIndices[key] = idx
+				batchOutputs = append(batchOutputs, b)
 			}
-			batchNames[name] = true
-			batchOutputs = append(batchOutputs, b)
+			batchNames[b.operator.OriginalName()] = idx
 		}
 	}
 	if len(batchOutputs) > 0 {
@@ -443,14 +453,13 @@ func (p *AggregationPlan) FieldMap(originalUserOutputFields, groupByFields []str
 	}
 	positions := make(map[string]int)
 	for i, b := range scalar.outputs {
-		name := b.operator.OriginalName()
+		name := CanonicalExpression(b.operator.OriginalName())
 		if _, ok := positions[name]; ok {
 			return nil, merr.WrapErrServiceInternalMsg("duplicate aggregate plan for %s", name)
 		}
 		positions[name] = numGroupingKeys + i
 	}
-	for i, b := range batchOutputs {
-		name := b.operator.OriginalName()
+	for name, i := range batchNames {
 		positions[name] = numGroupingKeys + len(scalar.outputs) + i
 	}
 	batch, err := bindBatchFinalizer(batchOutputs)
@@ -465,9 +474,14 @@ func (p *AggregationPlan) FieldMap(originalUserOutputFields, groupByFields []str
 		if idx, exist := groupByFieldMap[outputField]; exist {
 			// Group by field maps to a single index
 			resultPositions[i] = idx
-			minRowBytes++
-		} else if idx, exist := positions[outputField]; exist {
+			if i < visible {
+				minRowBytes++
+			}
+		} else if idx, exist := positions[CanonicalExpression(outputField)]; exist {
 			resultPositions[i] = idx
+			if i >= visible {
+				continue
+			}
 			// Count repeated projections even when they share physical states.
 			pos := idx - numGroupingKeys
 			if pos < len(scalar.outputs) {
@@ -506,10 +520,11 @@ func (p *AggregationPlan) FieldMap(originalUserOutputFields, groupByFields []str
 		maxOutputSize:            paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64(),
 		core:                     scalar,
 		physical:                 physical,
-		resultPositions:          resultPositions,
+		resultPositions:          resultPositions[:visible],
+		OrderPositions:           resultPositions[visible:],
 		batchWidth:               len(batchOutputs),
 		keyCount:                 numGroupingKeys,
-		userOriginalOutputFields: originalUserOutputFields,
+		userOriginalOutputFields: originalUserOutputFields[:visible],
 		batchFinalizer:           batch,
 	}, nil
 }

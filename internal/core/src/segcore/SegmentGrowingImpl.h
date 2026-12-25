@@ -74,7 +74,6 @@
 #include "milvus-storage/reader.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
-#include "pb/segcore.pb.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentInterface.h"
@@ -518,6 +517,25 @@ class SegmentGrowingImpl : public SegmentGrowing {
             registrations.push_back(RegistrationFromCapability(entry));
         }
         return registrations;
+    }
+
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        std::vector<
+            std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+            result;
+        const auto capability = growing_indexes_.Capability(field_id);
+        result.reserve(capability.entries().size());
+        for (const auto& entry : capability.entries()) {
+            result.emplace_back(RegistrationFromCapability(entry),
+                                StaticIndexCapability{
+                                    .family = entry.family,
+                                    .value_type = entry.value_type,
+                                    .caps = entry.caps,
+                                });
+        }
+        return result;
     }
 
     index::IIndexReaderBasePtr

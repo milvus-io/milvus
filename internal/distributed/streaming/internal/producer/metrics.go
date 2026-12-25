@@ -125,7 +125,7 @@ func (g produceMetricsGuard) Finish(err error) {
 
 // parseError parses the error to status.
 func parseError(err error) string {
-	if err == nil {
+	if err == nil || status.AsStreamingError(err).IsIgnoredOperation() {
 		return metrics.WALStatusOK
 	}
 	if status.IsCanceled(err) {

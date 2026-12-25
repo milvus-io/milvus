@@ -5506,7 +5506,7 @@ func TestDML(t *testing.T) {
 	}, nil).Times(6)
 	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{Status: commonErrorStatus}, nil).Times(4)
 	mp.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
-		if matchCountRule(req.OutputFields) {
+		if proxy.MatchCountRule(req.OutputFields) {
 			for _, pair := range req.QueryParams {
 				if pair.GetKey() == proxy.LimitKey {
 					return nil, errors.New("mock error")
@@ -5674,6 +5674,7 @@ func TestRESTV2QueryDefaultLimit(t *testing.T) {
 
 	const omitted = `{"collectionName":"book","filter":"book_id > 0"}`
 	const explicit = `{"collectionName":"book","filter":"book_id > 0","limit":10}`
+	const grouped = `{"collectionName":"book","groupByFields":["word_count"],"orderByFields":["count(*):desc"],"offset":1`
 	for _, tc := range []struct {
 		name         string
 		defaultLimit string
@@ -5688,6 +5689,21 @@ func TestRESTV2QueryDefaultLimit(t *testing.T) {
 		{name: "explicit with default 100", defaultLimit: "100", body: explicit, wantLimits: []string{"10"}},
 		{name: "zero with default 100", defaultLimit: "100", body: `{"collectionName":"book","filter":"book_id > 0","limit":0}`},
 		{name: "count with default 100", defaultLimit: "100", body: `{"collectionName":"book","outputFields":["count(*)"]}`},
+		{name: "plain null", defaultLimit: "100", body: `{"collectionName":"book","limit":null}`, wantLimits: []string{"100"}},
+		{name: "group key zero", defaultLimit: "100", body: `{"collectionName":"book","groupByFields":["word_count"],"orderByFields":["word_count"],"limit":0}`},
+		{name: "grouped omitted", body: grouped + `}`},
+		{name: "grouped omitted with default", defaultLimit: "100", body: grouped + `}`, wantLimits: []string{"100"}},
+		{name: "grouped null with default", defaultLimit: "100", body: grouped + `,"limit":null}`, wantLimits: []string{"100"}},
+		{name: "grouped positive", defaultLimit: "100", body: grouped + `,"limit":2}`, wantLimits: []string{"2"}},
+		{name: "grouped zero", body: grouped + `,"limit":0}`, wantLimits: []string{"0"}},
+		{name: "grouped zero with default", defaultLimit: "100", body: grouped + `,"limit":0}`, wantLimits: []string{"0"}},
+		{name: "grouped negative with default", defaultLimit: "100", body: grouped + `,"limit":-1}`, wantLimits: []string{"-1"}},
+		{
+			name:         "percentile order forwards zero for validation",
+			defaultLimit: "100",
+			body:         `{"collectionName":"book","groupByFields":["book_id"],"orderByFields":["percentile_cont(word_count, 0.95):desc"],"limit":0}`,
+			wantLimits:   []string{"0"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.defaultLimit != "" {
@@ -5825,6 +5841,53 @@ func TestRESTV2SearchDefaultLimit(t *testing.T) {
 					checkLimit(t, hybrid.GetRequests()[0].GetSearchParams(), common.TopKKey, tc.wantSub)
 				})
 			}
+		})
+	}
+}
+
+func TestRESTV2GroupedAggregateOrderProjection(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	quota := &params.QuotaConfig.QuotaAndLimitsEnabled
+	old := quota.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(quota.Key, old)) })
+	require.NoError(t, params.Save(quota.Key, "false"))
+
+	const grouped = `"groupByFields":["word_count"],"orderByFields":["word_count:asc","COUNT(*):desc"]`
+	for _, tc := range []struct {
+		name string
+		args string
+		want []string
+	}{
+		{"omitted", grouped, nil},
+		{"omitted with percentile order", `"groupByFields":["book_id"],"orderByFields":["approx_percentile(word_count, 0.95, 512):desc","book_id"]`, nil},
+		{"grouped null", grouped + `,"outputFields":null`, nil},
+		{"empty", grouped + `,"outputFields":[]`, []string{}},
+		{"explicit wildcard", grouped + `,"outputFields":["*"]`, []string{"*"}},
+		{"uppercase wildcard", grouped + `,"OutputFields":["*"]`, []string{"*"}},
+		{"explicit output", grouped + `,"outputFields":["count(*)"]`, []string{"count(*)"}},
+		{"group key order", `"groupByFields":["word_count"],"orderByFields":["word_count:asc"]`, []string{"*"}},
+		{"plain omitted", `"orderByFields":["word_count:asc"]`, []string{"*"}},
+		{"plain empty", `"outputFields":[]`, []string{}},
+		{"plain null", `"outputFields":null`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				CollectionName: DefaultCollectionName,
+				Schema:         generateCollectionSchema(schemapb.DataType_Int64, false, true),
+				Status:         &StatusSuccess,
+			}, nil).Once()
+			var output []string
+			mp.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+				output = req.GetOutputFields()
+				return &milvuspb.QueryResults{Status: commonSuccessStatus}, nil
+			}).Once()
+			validateTestCases(t, initHTTPServerV2(mp, false), []requestBodyTestCase{{
+				path:        QueryAction,
+				requestBody: []byte(`{"collectionName":"book","limit":1,` + tc.args + `}`),
+			}}, false)
+			require.Equal(t, tc.want, output)
 		})
 	}
 }

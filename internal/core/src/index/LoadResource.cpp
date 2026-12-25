@@ -645,8 +645,8 @@ LegacyScalarIndexLoadResourceAsync(
                 resident,
                 SaturatingMultiply(ValidityBitmapBytes(rows), cardinality));
         }
-        if (GetValueFromConfig<bool>(config, ENABLE_OFFSET_CACHE)
-                .value_or(false)) {
+        const auto cache = params.find(ENABLE_OFFSET_CACHE);
+        if (cache != params.end() && IsGoBoolTrue(cache->second)) {
             resident = SaturatingAdd(
                 resident,
                 SaturatingMultiply(

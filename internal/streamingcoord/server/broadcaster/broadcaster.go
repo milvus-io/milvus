@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -50,7 +51,12 @@ type Broadcaster interface {
 	LegacyAck(ctx context.Context, broadcastID uint64, vchannel string) error
 
 	// Ack acknowledges the message at the specified vchannel.
-	Ack(ctx context.Context, msg message.ImmutableMessage) error
+	// extra is the result that the consumer attached to the ack; nil if none.
+	// The first ack of a vchannel decides its extra.
+	Ack(ctx context.Context, msg message.ImmutableMessage, extra *anypb.Any) error
+
+	// Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
+	Observe(ctx context.Context, msgs ...message.ImmutableMessage) error
 
 	// HasPendingBroadcast reports whether a collection has an unfinished broadcast
 	// of any requested type. Omitting the types matches all collection broadcasts.

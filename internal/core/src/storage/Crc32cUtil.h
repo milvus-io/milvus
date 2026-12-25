@@ -131,7 +131,7 @@ Crc32cToHex(uint32_t crc) {
 
 inline uint32_t
 Crc32cFromHex(const std::string& hex) {
-    uint32_t crc;
+    uint32_t crc = 0;
     const auto result =
         std::from_chars(hex.data(), hex.data() + hex.size(), crc, 16);
     if (hex.size() != 8 || result.ec != std::errc{} ||

@@ -166,21 +166,47 @@ func TestFrameworkHybridExecutionOptions(t *testing.T) {
 	defer mockey.Mock((*sq.PinnedSegments).IDs).Return([]int64{1}).Build().UnPatch()
 	defer mockey.Mock((*execution.PreparedViewSearch).Release).Return().Build().UnPatch()
 	stop := viewerror.NewViewInvalidated("stop after preparing both plans")
-	var fields []int64
+	var plans []*querypb.SearchRequest
+	var prepared *execution.PreparedViewSearch
 	defer mockey.Mock(execution.PrepareViewSearch).To(func(_ context.Context, _ *segments.Collection, plan *querypb.SearchRequest, _ []segments.Segment, _ int64) (*execution.PreparedViewSearch, error) {
-		fields = append(fields, plan.Req.FieldId)
+		plans = append(plans, plan)
 		if plan.Req.FieldId == 101 {
-			require.True(t, plan.EnableExprCache)
-			require.False(t, plan.FilterOnly)
-			return &execution.PreparedViewSearch{}, nil
+			prepared = &execution.PreparedViewSearch{}
+			return prepared, nil
 		}
-		require.False(t, plan.EnableExprCache)
-		require.True(t, plan.FilterOnly)
 		return nil, stop
 	}).Build().UnPatch()
-	_, err = server.SearchOnView(t.Context(), req)
-	require.ErrorIs(t, err, stop)
-	require.Equal(t, []int64{101, 102}, fields)
+	for _, tc := range []struct {
+		name          string
+		parent, child *viewpb.SearchExecutionOptions
+		collect       bool
+	}{
+		{"override parent filter", &viewpb.SearchExecutionOptions{FilterOnly: true, ReturnHitLocations: true}, &viewpb.SearchExecutionOptions{EnableExprCache: true}, true},
+		{"cache keeps parent opt-in", &viewpb.SearchExecutionOptions{ReturnHitLocations: true}, &viewpb.SearchExecutionOptions{EnableExprCache: true}, true},
+		{"child opt-in", nil, &viewpb.SearchExecutionOptions{ReturnHitLocations: true}, true},
+		{"child filter", &viewpb.SearchExecutionOptions{ReturnHitLocations: true}, &viewpb.SearchExecutionOptions{FilterOnly: true}, false},
+		{"no opt-in", nil, &viewpb.SearchExecutionOptions{EnableExprCache: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plans = nil
+			req.ExecutionOptions = tc.parent
+			req.SubExecutionOptions[0] = tc.child
+			_, err := server.SearchOnView(t.Context(), req)
+			require.ErrorIs(t, err, stop)
+			require.Len(t, plans, 2)
+			require.EqualValues(t, 101, plans[0].Req.FieldId)
+			require.Equal(t, tc.child.GetEnableExprCache(), plans[0].EnableExprCache)
+			require.Equal(t, tc.child.GetFilterOnly(), plans[0].FilterOnly)
+			require.EqualValues(t, 102, plans[1].Req.FieldId)
+			require.Equal(t, tc.parent.GetEnableExprCache(), plans[1].EnableExprCache)
+			require.Equal(t, tc.parent.GetFilterOnly(), plans[1].FilterOnly)
+			want := &execution.PreparedViewSearch{}
+			if tc.collect {
+				want.CollectHitLocations()
+			}
+			require.Equal(t, want, prepared)
+		})
+	}
 }
 
 // The provider is substituted; native scan/scoring, SQScheduler stages, reduction

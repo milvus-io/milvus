@@ -100,6 +100,9 @@ class PhyExistsFilterExpr : public SegmentExpr {
         return expr_->column_;
     }
 
+    std::optional<ExprIndexRequirement>
+    GetIndexRequirement() const override;
+
     void
     DetermineExecPath() override;
 

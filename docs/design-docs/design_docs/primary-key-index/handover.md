@@ -71,11 +71,11 @@ packages:  server/pkindex  ──▶  pkindex/dedup  ──▶  pkindex/{codec, 
   `WriteIntent`, and the in-flight set that is also the key lock) over the
   `engine.RW` of a vchannel. It reads the engine for its probes and never
   writes it. `Index.Apply` reports the writes of the observe to it (`Observe`),
-  which retires the entries of the in-flight set, and `ObserveTimeTick` reports
-  every observed TimeTick to every index, also an idle one (`Observe` without
-  keys), which removes the in-doubt entries up to it. The `Index` owns one
+  which retires the entries of the in-flight set, and `ObserveTimeTick` /
+  `ObserveVolatileTimeTick` report observed TimeTicks to every index (`Observe`
+  without keys) so `WaitUntil` waiters unblock promptly. The `Index` owns one
   `Decider` and the shard interceptor decides every write through
-  `PChannelIndexManager.Lookup(vchannel)`. The package knows neither the
+  `pkIndexWALAdapter.Lookup(vchannel)`. The package knows neither the
   `Index` nor the WAL.
 - `internal/pkindex.Store` is the shared 2-method object-storage interface
   (`UploadFile`, `DownloadFile`) implemented by `internal/pkindex/objstore.Store`
@@ -92,7 +92,7 @@ The handover owns the types that it exchanges with the manifest service:
 | Type | Fields |
 |---|---|
 | `ManifestView` | `Version`, `SSTBasePath`, `CheckpointTimeTick`, `SSTs []sst.Info` |
-| `FlushArgs` | `CollectionID`, `VChannel`, `PChannelTerm`, `AddSSTs []sst.Info`, `CheckpointTimeTick` |
+| `FlushArgs` | `CollectionID`, `IndexID`, `VChannel`, `PChannelTerm`, `AddSSTs []sst.Info`, `CheckpointTimeTick`, `ResetTimeTick` |
 
 ```go
 type Committer interface {
@@ -124,8 +124,8 @@ One more sentinel is not fatal but changes the retry:
   under new IDs (see [New IDs after a reclaim](#new-ids-after-a-reclaim)).
 
 Every other error is retryable. The handover code does not look at merr
-codes. The adapter over the manifest service client translates them, in a
-later change (see [Not done in this change](#not-done-in-this-change)):
+codes. `NewManifestServiceCommitter` (`internal/streamingnode/server/pkindex/manifest_service.go`)
+adapts `datacoord/pkindex/client.Client` and translates them:
 
 | Manifest service code | Handover error |
 |---|---|
@@ -134,9 +134,9 @@ later change (see [Not done in this change](#not-done-in-this-change)):
 | `ServiceInternal`, `ParameterInvalid`, `DataIntegrity`, `IoPermissionDenied`, `IoBucketNotFound`, `IoInvalidCredentials`, `IoEntityTooLarge` | `ErrRejected` |
 | `ServiceUnavailable`, `ServiceNotReady`, a timeout, a cancel | retryable, unchanged |
 
-The streaming node computes the SST base path of a vchannel itself, with
-`pkindex.SSTBasePath(rootPath, collectionID, vchannel)`:
-`<rootPath>/pk_index/<collectionID>/<vchannel>/sst`, where `rootPath` is
+The streaming node computes the SST base path of an index itself, with
+`pkindex.SSTBasePath(rootPath, collectionID, indexID, vchannel)`:
+`<rootPath>/pk_index/<collectionID>/<indexID>/<vchannel>/sst`, where `rootPath` is
 `ChunkManager.RootPath()`. The handover uploads under the computed path. The
 manifest records its own `SSTBasePath`, and the install downloads with it.
 When the two differ, the commit is `ErrRejected`.
@@ -150,9 +150,12 @@ master from the manifest service change (#54170).
 
 `NewManager` panics without a `Committer`. An `Index` that can not commit is
 never recovered: the WAL checkpoint would not wait for it, and a reopen of the
-WAL would lose the writes before the checkpoint. This change does not inject a
-`Committer` (see
-[Wiring into the streaming node](#wiring-into-the-streaming-node)).
+WAL would lose the writes before the checkpoint. `ServerBuilder.Build` always
+wires `NewManifestServiceCommitter` (lazily initialized on first use) into
+`pkindex.Open`.
+A handover after a collection truncate also sends `ResetTimeTick` (even with
+zero new SSTs) so the manifest service replaces the manifest's SST list (see
+[lifecycle](lifecycle.md#truncate-reset-the-index-in-place)).
 
 ### Wiring into the WAL
 
@@ -164,9 +167,10 @@ the primary key index:
   returns a `WriteIntent`. A vchannel without an index (it closed between the
   lookup of the target and the call) gives the on-shutdown error of the
   streaming node.
-- After the append, the interceptor calls `WriteIntent.Appended`,
-  `WriteIntent.NotAppended` or `WriteIntent.InDoubt`. None of them marks the
-  `Index` dirty: the observe does, when it applies the message.
+- After the append, the interceptor calls `WriteIntent.Appended` or
+  `WriteIntent.NotAppended`. Neither marks the `Index` dirty: the observe does,
+  when it applies the message. Physical WAL append failures synchronously
+  fence / mark the WAL unavailable at `wal_adaptor`.
 - The observe of the WAL recovery storage applies every persisted message to
   the index: it translates the message into a `Write` and calls
   `PChannelIndexManager.Apply(vchannel, write)`, in time tick order, one
@@ -210,25 +214,20 @@ the primary key index:
 
 ### Wiring into the streaming node
 
-When `streaming.pkindex.enabled` is true, `pkindex.Open` builds the `Manager`
-at streaming node start (taking the `pkindex.Store`, storage root path, ID
-allocator callbacks, and `Committer` from the server builder). `Open` reads the
+`pkindex.Open` always builds the `Manager` at streaming node start (taking the
+`pkindex.Store`, storage root path, ID allocator callbacks, and lazy
+`NewManifestServiceCommitter` from the server builder), regardless of
+`streaming.pkindex.enabled`, so existing primary key indexes keep recovering and
+deduplicating across restarts, migrations, and CDC replication. `Open` reads the
 config, warns if the soft open-file limit is low, creates the node-level shared
-engine caches, and hands ownership of them to the `Manager` so `Manager.Close`
-releases them on stop. The WAL interceptors get the `Manager` as a streaming
-node resource.
+engine caches (allocated lazily on first index open), and hands ownership of
+them to the `Manager` so `Manager.Close` releases them on stop. The WAL
+interceptors get the `Manager` as a streaming node resource.
 
-The `Manager` gets no `Committer` in this change. A later change builds the
-adapter over the merged manifest service client and injects it. Until then, a streaming node with
-`streaming.pkindex.enabled` set to true panics at start, and the code marks
-the place with a TODO. The switch is false by default, and the product entry
-for the index does not exist yet, so production does not see the difference.
-
-The interceptor does not read `streaming.pkindex.enabled`. It uses the index
-only when the streaming node built the `Manager`. Without a `Manager`, it
-passes every message through. The param can not change at runtime (see
-[Configuration](#configuration)), so the `Manager` exists exactly when the
-param was true at start.
+`streaming.pkindex.enabled` only gates creating *new* primary key indexes on
+Proxy and DataCoord. The streaming node interceptor does not read
+`streaming.pkindex.enabled`; it activates per-vchannel whenever the vchannel's
+recovery metadata carries an active `pk_index`.
 
 On stop, the `Manager` and the caches close after the WAL manager.
 The WAL interceptors close their channels first.
@@ -708,7 +707,7 @@ Metrics:
 
 | Key | Default | Refreshable | Meaning |
 |---|---|---|---|
-| `streaming.pkindex.enabled` | `false` | No, forbidden at runtime | Experimental. Turns the index on. |
+| `streaming.pkindex.enabled` | `false` | No, forbidden at runtime | Experimental. Gates creating new `KV` (`unique=true`) primary key indexes on Proxy/DataCoord; existing indexes always recover on streaming nodes. |
 | `streaming.pkindex.blockCacheSize` | `512m` | No, forbidden at runtime | Block cache that all indexes on one streaming node share. |
 | `streaming.pkindex.maxOpenFiles` | `4096` | No, forbidden at runtime | Table cache size that all indexes on one streaming node share. |
 | `streaming.pkindex.handover.activeBytes` | `64m` | Yes, at the next observed TimeTick | Size trigger. |
@@ -724,9 +723,9 @@ The local data directory is always `<localStorage.path>/pk_index/_streaming`
 `pk_index/_compaction`). The first backoff wait (1 s) is a constant.
 
 The config system does not apply a change of the three keys that are
-forbidden at runtime. A read returns the value from start. The
-streaming node builds the `Manager` only when `enabled` is true, and the
-interceptor uses the index only when the `Manager` exists.
+forbidden at runtime. A read returns the value from start. The streaming node
+always builds the `Manager` with lazy caches so existing indexes keep recovering,
+while `streaming.pkindex.enabled` gates creating new primary key indexes.
 
 ## Not done in this change
 

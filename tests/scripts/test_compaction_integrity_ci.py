@@ -180,6 +180,7 @@ def test_execution_guard_is_scoped_to_integrity_workloads(marked, opt_in, worker
                 "--tags",
                 "CompactionIntegrityUnit",
                 "--",
+                "common/compaction_index_readiness_helper_tests.py",
                 "milvus_client/compaction_integrity_helper_tests.py",
                 "milvus_client/test_milvus_client_data_integrity.py",
                 "milvus_client/test_milvus_client_continuous_data_integrity.py",
@@ -282,3 +283,60 @@ def test_sdk_helpers_are_isolated_and_all_oracle_units_are_selectable():
         assert any(
             ast.unparse(decorator) == "pytest.mark.tags('CompactionIntegrityUnit')" for decorator in node.decorator_list
         ), node.name
+
+
+@pytest.mark.parametrize(
+    "policy,override,ready,expected",
+    [
+        (None, "", 1, "http://10.0.0.1:9091"),
+        ("pk_indexed", "", 1, "http://10.0.0.1:9091"),
+        ("none", "", 0, ""),
+        ("sorted", "", 0, ""),
+        ("pk_indexed", "http://coord:9091", 0, "http://coord:9091"),
+        ("either", "", 0, None),
+        ("pk_indexed", "", 2, None),
+    ],
+)
+def test_operator_mixcoord_endpoint(tmp_path, policy, override, ready, expected):
+    pytest_stub = tmp_path / "pytest"
+    pytest_stub.write_text('#!/bin/bash\necho "$MILVUS_MIXCOORD_MANAGEMENT_URI"\n')
+    pytest_stub.chmod(0o755)
+    status = {"conditions": [{"type": "Ready", "status": "True"}], "podIP": "10.0.0.1"}
+    pods = [{"status": status}] * ready + [
+        {"metadata": {"deletionTimestamp": "now"}, "status": status},
+        {"status": dict(status, conditions=[])},
+    ]
+    # Model the 4am runner, including on hosts without GNU timeout.
+    timeout = tmp_path / "timeout"
+    timeout.write_text('#!/bin/bash\n[[ "$1 $2" == "10s kubectl" ]] || exit 1\nshift\nexec "$@"\n')
+    timeout.chmod(0o755)
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        "assert not any(arg.startswith('--request-timeout') for arg in sys.argv)\n"
+        "assert 'app.kubernetes.io/instance=foo,app.kubernetes.io/component=mixcoord' in sys.argv\n"
+        "assert sys.argv[sys.argv.index('-n')+1]=='qa'\n"
+        f"print({json.dumps({'items': pods})!r})\n"
+    )
+    kubectl.chmod(0o755)
+    env = dict(
+        os.environ,
+        PATH=f"{tmp_path}:{os.environ['PATH']}",
+        MILVUS_IMAGE="registry:5000/milvus:master",
+        MILVUS_NAMESPACE="qa",
+        MILVUS_MIXCOORD_MANAGEMENT_URI=override,
+    )
+    env.pop("MILVUS_EXPECTED_PK_POLICY", None)
+    if policy is not None:
+        env["MILVUS_EXPECTED_PK_POLICY"] = policy
+    result = subprocess.run(
+        ["bash", ROOT / "tests/scripts/ci_compaction_integrity.sh", "--host", "foo-milvus.qa.svc.cluster.local"],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    if expected is None:
+        assert result.returncode and "expected one ready MixCoord" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected

@@ -126,9 +126,11 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
 
 1. **Open indexes (`Recover`)**: creates `PChannelIndexManager` with
    `Seed = checkpoint.TimeTick` (driver not started yet) and sequentially
-   opens an `Index` for each `NORMAL` vchannel in `VChannelMeta` with a
-   non-autoID `Int64` or `VarChar` primary key. `openIndex` wipes only the
-   `engine/` directory and keeps `sst/` for warm start.
+   opens an `Index` for each `NORMAL` vchannel in `VChannelMeta` whose
+   `CollectionInfo.PkIndex` is set (matching its `IndexId`, `FieldId`, and
+   `CheckpointTimeTick`). `openIndex` stores local files under
+   `<root>/<vchannel>/<indexID>/{engine,sst}`, wipes only `engine/`, and keeps
+   `sst/` for warm start.
 2. **Manifest lookup (`lookupManifests`)**: synchronously batches
    `Committer.GetRecoveryManifests` (up to `MaxRecoveryManifests = 1000`
    refs per call) without claiming the pchannel (fencing happens on
@@ -146,10 +148,11 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
      For `Upsert V2`, only `DeleteEffects` with `Scope == AllPartitions`
      produce tombstones (`PartitionId`-scoped effects are skipped).
    - **Legacy Insert V1**: retained for historical WAL replay compatibility.
-   - **Delete**: writes tombstones only when `PartitionID == common.AllPartitionsID`.
-     Single-partition deletes are skipped so a delete in one partition
-     cannot remove a key still alive in another partition, preserving the
-     invariant that the index is a superset of live primary keys.
+   - **Delete**: writes tombstones for all post-enable `Delete` messages
+     (both `AllPartitions` deletes and write-path-verified single-partition
+     deletes, whose surviving keys were already matched against their stored
+     `PartitionID` on the write path). Pre-enable / pre-checkpoint messages are
+     skipped before `writeOf`.
    - **Transactions (`MessageTypeTxn`)**: preserved for oversized split
      deletes and historical WAL replay; all bodies are merged into a single
      `pkindex.Write` at `Commit().TimeTick()`, applied in one engine batch
@@ -159,23 +162,35 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
    - **TimeTick, MVCCBarrier, AlterWAL & RecoveryBarrier**: persisted
      TimeTicks, `MVCCBarrier`, `RecoveryBarrier`, and linked `WALSwitch`
      (`AlterWAL`) messages call `ObserveTimeTick(tt, tail)` (advancing
-     `lastObserved`, retiring in-doubt entries on every `Decider`, and
-     evaluating handover triggers); `AlterWAL` also calls `RequestFlushAll`.
-     Non-persisted TimeTick confirmation barriers (`message.IsTimeTickConfirmBarrier`,
-     covering both `TimeTick` and `MVCCBarrier`) call
-     `ObserveVolatileTimeTick(tt)`, which only calls `Decider.Observe(tt, nil)`
-     to release `WaitUntil` waiters without moving `lastObserved` or `LastAcked`.
+     persisted `lastObserved` and `observedTT`, waking `WaitObserved` and
+     `Decider.Observe`, and evaluating handover triggers); `AlterWAL` also
+     calls `RequestFlushAll`. Non-persisted TimeTick confirmation barriers
+     (`message.IsTimeTickConfirmBarrier`, covering both `TimeTick` and
+     `MVCCBarrier`) call `ObserveVolatileTimeTick(tt)`, which advances
+     `observedTT` (waking `WaitObserved`) and calls `Decider.Observe(tt, nil)`
+     to release `WaitUntil` waiters without moving persisted `lastObserved` or
+     `LastAcked`.
    - **CDC secondary promotion**: when `AlterReplicateConfig` transitions a
      cluster from secondary to primary, `ReplicateManager` invokes
-     `Recovery.WaitUntilAll(promotionTT)` so native writes wait for live
-     observe to apply all previously replicated writes before deciding.
+     `pkIndexWALAdapter.OnPromote(promotionTT)` (pchannel-wide `WaitObserved`
+     barrier) so native writes wait for live observe to process all previously
+     replicated DDL and DML messages up to promotion before deciding.
    - **ManualFlush & FlushAll**: call `RequestFlush` / `RequestFlushAll`.
-   - **CreateCollection / DropCollection**: live `CreateCollection` opens
-     the index synchronously in `shardInterceptor.handleCreateCollection`
-     after append succeeds (under the vchannel exclusive lock) and observe
-     performs get-or-create. `DropCollection` removes the target in observe
-     and returns an `after` closure to close the index and remove its local
-     directory outside `r.mu`.
+   - **CreateIndex / DropIndex / TruncateCollection / DropCollection**:
+     `CreateIndex(KV)` on a data vchannel marks the vchannel pending on the
+     append path (`pkIndexWALAdapter.OnCreateIndexPending`) so concurrent
+     writes wait outside the WAL lock via `*redo.WaitRequiredError`
+     (`WaitObserved`) until observe decides. In observe, `vchannel` decides
+     whether `ever_written == NEVER` and sets `pk_index`, after which
+     `observeCreateIndex` opens the `Index` and marks it ready. `DropIndex(KV)`
+     records a drop barrier on append (`OnDropIndexAppended`) so writes stop
+     using the dropped index immediately, and observe detaches it
+     (`observeDropIndex`), returning an `after` closure to close the index and
+     remove `<root>/<vchannel>/<indexID>` outside `r.mu`.
+     `TruncateCollection` resets the open index in place via `ResetIndex` (see
+     [ddl.md](ddl.md) and [lifecycle.md](lifecycle.md)). `DropCollection`
+     detaches any index on the vchannel and removes `<root>/<vchannel>` in the
+     `after` closure.
 4. **Background install (`Run` + `installTask`)**: at the recovery barrier,
    `Run` submits one `installTask` per surviving index with a manifest to
    `nodeScheduler` (configured with `nodescheduler.WithBackoff`) and starts
@@ -230,7 +245,7 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
 ## Out of Scope / Follow-up
 
 - Switching index enablement from `CreateCollection` to
-  `CreateIndex(index_type="PRIMARY_KEY")` with per-vchannel `ever_written`
+  `CreateIndex(index_type="KV", unique="true")` with per-vchannel `ever_written`
   tracking and `DropIndex` / `TruncateCollection` lifecycle handling.
 - Injecting the concrete manifest service RPC `Committer` adapter in
   `streamingnode/server/pkindex.go`.

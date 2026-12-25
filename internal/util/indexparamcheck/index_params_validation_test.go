@@ -146,6 +146,91 @@ func TestValidateIndexParams(t *testing.T) {
 		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
+
+	t.Run("kv_unique_validation", func(t *testing.T) {
+		// Valid KV with unique=true (flat UserIndexParams or JSON params or empty UserIndexParams).
+		for _, userParams := range [][]*commonpb.KeyValuePair{
+			nil,
+			{{Key: common.IndexTypeKey, Value: IndexKV}, {Key: common.IndexUniqueKey, Value: "true"}},
+			{{Key: common.IndexTypeKey, Value: IndexKV}, {Key: common.ParamsKey, Value: `{"unique": true}`}},
+		} {
+			idx := &model.Index{
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: IndexKV},
+					{Key: common.IndexUniqueKey, Value: "true"},
+				},
+				UserIndexParams: userParams,
+			}
+			assert.NoError(t, ValidateIndexParams(idx, false))
+		}
+
+		// KV missing unique in IndexParams.
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: IndexKV}},
+		}, false), merr.ErrParameterInvalid)
+
+		// KV with unique=false in IndexParams.
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "false"},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		// KV with invalid unique in UserIndexParams (flat and JSON).
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "false"},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.ParamsKey, Value: `{"unique": false}`},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		// Contradictory UserIndexParams with both flat unique=true and nested params unique=false.
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.ParamsKey, Value: `{"unique": false}`},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		// Non-KV with unique=true in IndexParams or UserIndexParams.
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexINVERTED},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexINVERTED},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexINVERTED},
+				{Key: common.ParamsKey, Value: `{"unique": true}`},
+			},
+		}, false), merr.ErrParameterInvalid)
+	})
 }
 
 func TestExpandSortBlockParams(t *testing.T) {

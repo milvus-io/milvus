@@ -533,14 +533,15 @@ func (buffer *GroupAggBuffer) result(retain map[int]retainedColumn) (*PartialAgg
 // FinalAggregationResult is presentation data and cannot be passed to Merge.
 // Only the final consumer (Proxy) may finalize an aggregate contribution.
 type FinalAggregationResult struct {
+	// Physical columns: [group keys, scalar states].
 	fieldDatas       []*schemapb.FieldData
 	allRetrieveCount int64
-	stateInputs      map[int]retainedColumn
+	// Batch states, by position in the physical plan. fieldDatas omits them.
+	stateInputs map[int]retainedColumn
 }
 
-func (r *FinalAggregationResult) GetFieldDatas() []*schemapb.FieldData { return r.fieldDatas }
-func (r *FinalAggregationResult) GetAllRetrieveCount() int64           { return r.allRetrieveCount }
-func (r *PartialAggregationResult) IsEmpty() bool                      { return len(r.fieldDatas) == 0 }
+func (r *FinalAggregationResult) GetAllRetrieveCount() int64 { return r.allRetrieveCount }
+func (r *PartialAggregationResult) IsEmpty() bool            { return len(r.fieldDatas) == 0 }
 
 // DecodePartial validates the wire columns and canonicalizes a zero-row payload
 // to Empty. NULL rows and real zero values remain Values.

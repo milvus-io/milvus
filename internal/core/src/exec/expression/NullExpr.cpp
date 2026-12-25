@@ -123,23 +123,37 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
 }
 
-void
-PhyNullExpr::DetermineExecPath() {
+std::optional<ExprIndexRequirement>
+PhyNullExpr::GetIndexRequirement() const {
     // A field without null elements produces a constant result without
-    // touching raw data or pinning an index. Subscript null checks read array
-    // elements from raw data.
+    // touching raw data or pinning an index. Array subscript checks read
+    // raw values, and legacy ARRAY indexes without a validity sidecar cannot
+    // distinguish an empty array from a NULL array.
     if ((expr_->column_.element_level_ && !is_element_nullable_) ||
-        IsArraySubscript() || IsVectorDataType(expr_->column_.data_type_)) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        IsArraySubscript() || IsVectorDataType(expr_->column_.data_type_) ||
+        expr_->column_.data_type_ == DataType::JSON ||
+        (!expr_->column_.element_level_ &&
+         expr_->column_.data_type_ == DataType::ARRAY)) {
+        return std::nullopt;
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Null);
     req.value_type = expr_->column_.element_level_
                          ? expr_->column_.element_type_
                          : expr_->column_.data_type_;
-    SelectAndCreateIndexReader(req);
-    if (expr_->column_.element_level_ != SelectedIndexIsNested()) {
+    return req;
+}
+
+void
+PhyNullExpr::DetermineExecPath() {
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+    SelectAndCreateIndexReader(*req);
+    if (exec_path_ == ExprExecPath::ScalarIndex &&
+        expr_->column_.element_level_ != SelectedIndexIsNested()) {
         ClearSelectedIndex();
         exec_path_ = ExprExecPath::RawData;
     }
