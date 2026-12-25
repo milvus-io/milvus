@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/pkg/v2/kv"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
@@ -950,6 +951,26 @@ func (suite *SegmentCheckerTestSuite) TestLoadPriorityUserLoad() {
 
 	// segment is NOT in currentTarget, collection is Loading -> User-initiated load -> Use replica's priority (HIGH)
 	suite.Equal(commonpb.LoadPriority_HIGH, loadPriorities[0], "segment should use replica's priority (HIGH) for user-initiated load")
+
+	// A LOW load must stay LOW if its replica moves before the initial load completes.
+	for _, tc := range []struct {
+		group    string
+		priority commonpb.LoadPriority
+	}{
+		{"RG1", commonpb.LoadPriority_LOW},
+		{"RG2", commonpb.LoadPriority_HIGH},
+	} {
+		replicas, err := suite.meta.SpawnWithReplicaConfig(ctx, meta.SpawnWithReplicaConfigParams{
+			CollectionID: collectionID,
+			Configs: []*messagespb.LoadReplicaConfig{
+				{ReplicaId: replicaID + 1, ResourceGroupName: tc.group, Priority: tc.priority},
+			},
+		})
+		suite.Require().NoError(err)
+		suite.Require().Len(replicas, 1)
+		_, priorities, _, _ := suite.checker.getSealedSegmentDiff(ctx, collectionID, replicas[0], nil)
+		suite.Equal([]commonpb.LoadPriority{commonpb.LoadPriority_LOW}, priorities)
+	}
 }
 
 func (suite *SegmentCheckerTestSuite) TestLoadPriorityRefresh() {

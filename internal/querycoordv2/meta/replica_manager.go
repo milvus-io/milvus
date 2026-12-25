@@ -226,13 +226,10 @@ func (m *ReplicaManager) SpawnWithReplicaConfig(ctx context.Context, params Spaw
 	for _, config := range params.Configs {
 		if existedReplica, ok := m.flatReplicas.Get(config.GetReplicaId()); ok &&
 			existedReplica.GetCollectionID() == params.CollectionID {
-			// Kept replicas retain their priority. A transfer reuses the ID
-			// but must persist the priority selected for the destination.
+			// A transfer changes placement only. Older load configs may
+			// carry the request priority instead of the replica's priority.
 			mutableReplica := existedReplica.CopyForWrite()
-			if existedReplica.GetResourceGroup() != config.GetResourceGroupName() {
-				mutableReplica.SetResourceGroup(config.GetResourceGroupName())
-				mutableReplica.SetLoadPriority(config.GetPriority())
-			}
+			mutableReplica.SetResourceGroup(config.GetResourceGroupName())
 			replicas = append(replicas, mutableReplica.IntoReplica())
 			continue
 		}

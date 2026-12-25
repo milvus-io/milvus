@@ -315,10 +315,6 @@ func (replica *mutableReplica) SetResourceGroup(resourceGroup string) {
 	replica.replicaPB.ResourceGroup = resourceGroup
 }
 
-func (replica *mutableReplica) SetLoadPriority(priority commonpb.LoadPriority) {
-	replica.replicaPB.LoadPriority = priority
-}
-
 // SetWaitRGReadyAt sets the timestamp from which this replica should wait for
 // its resource group to be fully ready before the first node assignment.
 // Pass zero time to clear the wait.
