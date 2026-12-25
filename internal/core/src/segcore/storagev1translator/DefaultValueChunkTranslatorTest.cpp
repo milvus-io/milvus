@@ -60,7 +60,6 @@ MakeDefaultValueChunkTranslatorForTest(
         use_mmap,
         mmap_populate,
         /*warmup_policy=*/"",
-        MmapChunkWritebackMode::Disabled,
         std::move(struct_offsets));
 }
 

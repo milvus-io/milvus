@@ -53,8 +53,7 @@ TEST_P(ChunkTranslatorAwaitTest, DownloadYieldsAndDrainsBeforeCancellation) {
             GetParam(),
             true,
             proto::common::LoadPriority::LOW,
-            "disable",
-            MmapChunkWritebackMode::Disabled);
+            "disable");
         const std::vector<cachinglayer::cid_t> cids{0};
         std::promise<void> started;
         auto started_future = started.get_future();

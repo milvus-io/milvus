@@ -45,7 +45,6 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
     bool use_mmap,
     bool mmap_populate,
     const std::string& warmup_policy,
-    MmapChunkWritebackMode writeback_mode,
     std::shared_ptr<const IStructElementOffsets> struct_offsets)
     : total_rows_(field_data_info.row_count),
       segment_id_(segment_id),
@@ -53,7 +52,6 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
           fmt::format("seg_{}_f_{}_def", segment_id, field_data_info.field_id)),
       use_mmap_(use_mmap),
       mmap_populate_(mmap_populate),
-      writeback_mode_(writeback_mode),
       mmap_dir_path_(field_data_info.mmap_dir_path),
       field_meta_(field_meta),
       struct_offsets_(std::move(struct_offsets)),
@@ -385,8 +383,7 @@ DefaultValueChunkTranslator::build_buffer_for_rows(
                                            array_vec,
                                            mmap_populate_,
                                            filepath.string(),
-                                           proto::common::LoadPriority::HIGH,
-                                           writeback_mode_);
+                                           proto::common::LoadPriority::HIGH);
     }
 }
 

@@ -6899,44 +6899,6 @@ TEST(SealedSegmentCowState,
     EXPECT_EQ(resolved, "disable");
 }
 
-TEST(SealedSegmentCowState, FieldTranslatorsRequireExplicitMmapWritebackMode) {
-    using storagev1translator::ChunkTranslator;
-    using storagev1translator::DefaultValueChunkTranslator;
-    using storagev2translator::GroupChunkTranslator;
-
-    EXPECT_FALSE(
-        (std::is_constructible_v<ChunkTranslator,
-                                 int64_t,
-                                 FieldMeta,
-                                 FieldDataInfo,
-                                 std::vector<ChunkTranslator::FileInfo>,
-                                 bool,
-                                 bool,
-                                 proto::common::LoadPriority,
-                                 std::string>));
-    EXPECT_FALSE((std::is_constructible_v<DefaultValueChunkTranslator,
-                                          int64_t,
-                                          FieldMeta,
-                                          FieldDataInfo,
-                                          bool,
-                                          bool,
-                                          std::string>));
-    EXPECT_FALSE((std::is_constructible_v<
-                  GroupChunkTranslator,
-                  int64_t,
-                  GroupChunkType,
-                  std::unordered_map<FieldId, FieldMeta>,
-                  FieldDataInfo,
-                  milvus_storage::ArrowFileSystemPtr,
-                  std::vector<std::string>,
-                  std::vector<milvus_storage::RowGroupMetadataVector>,
-                  bool,
-                  bool,
-                  int64_t,
-                  proto::common::LoadPriority,
-                  std::string>));
-}
-
 TEST(SealedSegmentCowState,
      StagedStorageV2ColumnGroupUsesVectorIndexWarmupForNoIndexVector) {
     auto async_load_guard = SetLoadAsyncReadForTest(false);
@@ -7763,15 +7725,12 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
 
     const auto saved_scalar_mmap = mmap_config.scalar_field_enable_mmap;
     const auto saved_populate = mmap_config.mmap_populate;
-    const auto saved_writeback = mmap_config.mmap_writeback;
     auto restore_field_policy = folly::makeGuard([&] {
         mmap_config.scalar_field_enable_mmap = saved_scalar_mmap;
         mmap_config.mmap_populate = saved_populate;
-        mmap_config.mmap_writeback = saved_writeback;
     });
     mmap_config.scalar_field_enable_mmap = true;
     mmap_config.mmap_populate = true;
-    mmap_config.mmap_writeback = true;
     LoadDiff policy_diff;
     policy_diff.column_groups_to_load = {{2, {FieldId(101)}}};
     policy_diff.binlogs_to_load = {{{FieldId(101)}, {}}};
@@ -7780,7 +7739,6 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
         sealed->TestPrepareLoadActions(load_info, policy_diff, schema);
     mmap_config.scalar_field_enable_mmap = false;
     mmap_config.mmap_populate = false;
-    mmap_config.mmap_writeback = false;
     // Whole-group expansion supplies 102. Only 104 needs a default column.
     EXPECT_EQ(captured.fields_to_fill_default,
               std::vector<FieldId>{FieldId(104)});
@@ -7798,7 +7756,6 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
           &captured.default_field_policies.at(FieldId(104))}) {
         EXPECT_TRUE(policy->enable_mmap);
         EXPECT_TRUE(policy->mmap_populate);
-        EXPECT_TRUE(policy->mmap_writeback);
         EXPECT_FALSE(policy->warmup_policy.empty());
     }
     EXPECT_EQ(captured.default_field_policies.at(FieldId(104)).warmup_policy,
