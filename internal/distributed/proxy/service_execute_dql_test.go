@@ -946,3 +946,101 @@ func TestServerExecuteDQLDoesNotRecordChildSearchGRPCLatency(t *testing.T) {
 	require.Equal(t, beforeSearchLatency, grpcLatencySampleCount(t, "Search", metrics.SuccessLabel, metrics.CauseNA))
 	require.Equal(t, beforeSearchCount+2, testutil.ToFloat64(searchSuccess))
 }
+
+// Observe the cost delivered to the limiter, including rejected attempts.
+// Search metrics are recorded later and cannot establish the cost of a refusal.
+func TestExecuteDQLGRPCChargesNormalizedNQOnRetry(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	auth := &params.CommonCfg.AuthorizationEnabled
+	quota := &params.QuotaConfig.QuotaAndLimitsEnabled
+	previousAuth := auth.SwapTempValue("false")
+	previousQuota := quota.SwapTempValue("true")
+	t.Cleanup(func() {
+		quota.SwapTempValue(previousQuota)
+		auth.SwapTempValue(previousAuth)
+	})
+
+	runner := proxy.NewExecuteDQLTestProxy(t, 1, 1)
+	cache := proxy.InitEmptyMetaCacheForTest()
+	cache.SeedDBInfoForTest(util.DefaultDBName, &metacache.DatabaseInfo{DBID: 1})
+	cache.SeedCollectionForTest(util.DefaultDBName, "vectors", 11)
+	cache.SeedCollectionForTest(util.DefaultDBName, "keys", 12)
+	type charge struct {
+		collection int64
+		nq         int
+	}
+	// One worker makes the item and retry sequence deterministic.
+	charges := make(chan charge, 4)
+	type admission struct {
+		collection string
+		nq         int64
+		ids        []int64
+		pkAttempts int32
+	}
+	admitted := make(chan admission, 2)
+	var pkAttempts atomic.Int32
+	component := &executeDQLTestProxy{
+		cache: cache,
+		run:   runner.RunExecuteDQL,
+		search: func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			select {
+			case admitted <- admission{
+				collection: req.GetCollectionName(),
+				nq:         req.GetNq(),
+				ids:        req.GetIds().GetIntId().GetData(),
+				pkAttempts: pkAttempts.Load(),
+			}:
+			default:
+				t.Error("unexpected additional Search")
+			}
+			return &milvuspb.SearchResults{Status: merr.Success()}, nil
+		},
+		limiter: executeDQLTestLimiter{check: func(db int64, targets map[int64][]int64, kind internalpb.RateType, nq int) error {
+			assert.Equal(t, int64(1), db)
+			assert.Equal(t, internalpb.RateType_DQLSearch, kind)
+			assert.Len(t, targets, 1)
+			for id := range targets {
+				select {
+				case charges <- charge{id, nq}:
+				default:
+					t.Error("unexpected additional quota check")
+				}
+				if id == 12 && pkAttempts.Add(1) <= 2 {
+					return merr.WrapErrServiceRateLimit(10)
+				}
+			}
+			return nil
+		}},
+	}
+	client := startExecuteDQLTestProxy(t, component)
+	vectors, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+		Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
+	}}})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	resp, err := client.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
+		MaxConcurrency: 1,
+		Requests: executeDQLSearchRequests(
+			&milvuspb.SearchRequest{CollectionName: "vectors", SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: vectors}},
+			&milvuspb.SearchRequest{CollectionName: "keys", Nq: 9, SearchInput: &milvuspb.SearchRequest_Ids{
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 1}}}},
+			}},
+		),
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Len(t, resp.GetResults(), 2)
+	for _, item := range resp.GetResults() {
+		require.NoError(t, merr.Error(item.GetStatus()))
+		require.NotNil(t, item.GetSearch())
+	}
+	require.Len(t, admitted, 2)
+	require.Equal(t, admission{collection: "vectors", nq: 3}, <-admitted)
+	require.Equal(t, admission{collection: "keys", nq: 2, ids: []int64{7, 1}, pkAttempts: 3}, <-admitted)
+	require.Len(t, charges, 4)
+	for _, want := range []charge{{11, 3}, {12, 2}, {12, 2}, {12, 2}} {
+		require.Equal(t, want, <-charges)
+	}
+}
