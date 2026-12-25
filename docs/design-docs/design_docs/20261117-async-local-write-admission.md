@@ -2,8 +2,8 @@
 
 ## Scope
 
-Synchronous and asynchronous positioned writes share one byte budget.
-The [positioned writer design](20261119-io-uring-positioned-writer.md) describes
+Sequential and positioned writes share one byte budget.
+The [local writer design](20261119-io-uring-positioned-writer.md) describes
 the pool and io_uring backends.
 
 ## Rate allowance
@@ -15,12 +15,13 @@ bytes. Limited grants retain the existing alignment and priority-ratio rules;
 unlimited priorities receive the full request.
 
 A `WaitState` belongs to one logical write and survives all its partial grants.
-The synchronous positioned-write helper now uses `AcquireWithWait` with that state.
+The blocking file worker uses `AcquireWithWait` with that state.
 Each chunk worker retains its state across successive blocks. Concurrent workers
 keep separate counters so they do not charge each other for overlapping waits.
 
-When tokens are exhausted, the sync path sleeps the thread and the async path
-awaits a cancellable Folly timer. Neither holds the limiter mutex while waiting.
+When tokens are exhausted, blocking pool appends and chunk batches sleep
+on their worker. Positioned and native asynchronous writes await a
+cancellable Folly timer. Neither holds the limiter mutex while waiting.
 After 20 unsuccessful attempts or 5 seconds of accumulated requested waits,
 a writer may borrow one refill at its priority ratio, rounded down to alignment
 with a minimum of one aligned block. All writers share a single outstanding
@@ -48,5 +49,5 @@ local I/O pool independently of the native ring.
 
 `WriteAdmissionTest` covers shared token accounting, partial aligned grants,
 retry exhaustion, accumulated waits across partial grants, executor progress
-while waiting, and explicit/inherited cancellation. Existing FileWriter tests cover actual buffered and
-direct writes, error paths, and concurrent configuration.
+while waiting, and explicit/inherited cancellation. The file writer tests
+cover actual buffered and direct writes, error paths and concurrent configuration.

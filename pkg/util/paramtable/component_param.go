@@ -6507,11 +6507,11 @@ user-task-polling:
 	}
 	initWriter(&p.DiskWriteMode, "writeMode", "Mode", "buffered", "Local file write mode (buffered or direct).")
 	initWriter(&p.DiskWriteBackend, "writeBackend", "", "pool",
-		"Positioned writes use pool or io_uring. Changes apply to newly opened files. Unavailable kernels use pool.")
+		"Local writes use pool or io_uring. Changes apply to subsequent loads. Unsupported kernels use pool.")
 	initWriter(&p.DiskWriteLowPriorityIdle, "writeLowPriorityIdle", "", "true",
 		"Use IDLE for LOW io_uring writes. Disable to leave request priority at zero.")
 	initWriter(&p.DiskWriteBufferSizeKb, "writeBufferSizeKb", "BufferSizeKb", "64",
-		"Per-writer buffer in KiB for buffered and direct writes at all priorities. Clamped to [4, 65536] and rounded up to a multiple of 4 KiB.")
+		"Buffer size in KiB for each sequential writer in buffered and direct modes at all priorities. Clamped to [4, 65536] and rounded up to a multiple of 4 KiB.")
 	initLimit := func(item *ParamItem, key, value, doc string) {
 		initWriter(item, "rateLimiter."+key, "RateLimiter."+key, value, doc)
 	}

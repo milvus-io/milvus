@@ -1,9 +1,10 @@
 # Asynchronous file writes for QueryNode loads
 
-QueryNode uses one `FileWriter` for sequential streams and known-size files.
-The two backends share range validation, direct I/O alignment,
-[write rate admission](20261117-async-local-write-admission.md)
-and error handling.
+QueryNode uses `SequentialFileWriter` for append streams and
+`PositionedFileWriter` for known-size files. The [local file writer
+interfaces](20261223-local-file-writer-interfaces.md) share a file handle,
+[write rate admission](20261117-async-local-write-admission.md) and error
+handling across both backends.
 
 ## Configuration
 
@@ -33,18 +34,19 @@ may lose the submitting priority.
 Chunk loaders select the backend once per load. Packed and legacy index loads
 use the same selection for staging, opening files, publishing and cleanup.
 Cleanup skips unopened targets so it cannot retry failed ring initialization.
-Standalone writers select the backend when opened.
+Standalone callers select a backend before opening a writer. The writer
+keeps the load priority and sequence through close.
 
-- For streams of unknown size, use `OpenSequentialAsync` and serialize
-  `WriteAsync` calls on the file. The writer
-  buffers partial blocks and submits each block at the number of bytes already
+- For streams of unknown size, use `SequentialFileWriter::OpenAsync` and
+  serialize `WriteAsync` calls on the file. The writer buffers partial blocks
+  and submits each block at the number of bytes already
   written. Only a completed block advances the offset. A failed block write
   invalidates the stream. Synchronous callers use `Write` and
   `Finish` with the same pinned backend.
-- Pass the exact size, including zero, to `OpenPositionedAsync`.
-  Use `WriteAtAsync` for disjoint ranges
-  or `WriteChunkAsync` for a complete chunk. These writers allocate no sequential
-  buffer. The caller keeps each source alive through completion.
+- Pass the exact size, including zero, to `PositionedFileWriter::OpenAsync`.
+  Use `WriteAtAsync` for disjoint ranges. Only `MmapChunkTarget` can write a
+  complete chunk and map it through the same descriptor. Positioned writers
+  allocate no sequential buffer. Keep each source alive through completion.
 
 1. Prepare the directory on the selected worker. Open the file through the
    selected backend. Cancellation before submission leaves an existing file
@@ -62,11 +64,11 @@ Standalone writers select the backend when opened.
    file length. Neither requires unrelated metadata updates. Once finalization
    begins, cancellation cannot interrupt the sync. A failed sync fails the
    write and releases the descriptor through cleanup.
-4. Map a chunk through its original descriptor before closing. A failed close
-   unmaps the region. The target retains cleanup responsibility until the
+4. Verify the length with `fstat` and map a nonempty chunk through its
+   original descriptor before closing. A failed close unmaps the region. The target retains cleanup responsibility until the
    chunk guard is installed. Close ignores cancellation. A close completion,
    including an error, consumes the descriptor. If submission failed before
-   acceptance the destructor still owns the descriptor.
+   acceptance, the writer closes the descriptor during cleanup.
 
 Native writes and mmap chunk finalization bypass the local pool.
 Directory operations, mapping and necessary truncation remain synchronous.
@@ -75,9 +77,11 @@ Other users of the pool include local reads and third-party index operations.
 Both index readers await each slice callback before releasing its input and
 admission lease. A failure cancels pending work. All started slices drain
 before cleanup. Checksums are combined in entry order. Pool-backed index
-writes schedule `pwrite` on the local executor. Pool open, close, sequential
-and chunk writes run inline on their worker so a single occupied worker
-never waits for a task queued behind itself.
+writes schedule `pwrite` on the local executor. Independent async open and
+finish requests also use that executor. An append that fits the buffer needs
+no dispatch. A larger append queues one batch covering all of its blocks.
+A chunk finalizer performs its blocking file work on its current worker.
+Native io_uring submissions bypass the local file pool.
 
 ## Chunk materialization
 
@@ -89,12 +93,13 @@ stay alive through finalization. The plan exposes contiguous byte ranges
 directly and assembles mixed ranges, booleans, zeros and legacy ARRAY rows
 on demand.
 
-`FileWriter` checks the plan against the declared file size before
+`PositionedFileWriter` checks the plan against the declared file size before
 writing blocks of up to 1 MiB. A pool worker writes the blocks inline. For
 multi-block plans, io_uring uses two workers. Each claims its next block
 when its previous write completes. A worker borrows contiguous bytes when
 alignment permits and allocates a reusable buffer on the first block that
-needs assembly. If a worker fails, it cancels its peer. Both drain before
+needs assembly. Direct I/O reuses this buffer to pad the tail. If a worker
+fails, it cancels its peer. Both drain before
 the plan releases any borrowed data.
 
 Cells in a read window or synchronous batch finalize sequentially. Admission
