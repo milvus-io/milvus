@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -285,6 +286,33 @@ func TestForcePromoteOnPrimaryCluster(t *testing.T) {
 	})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "force promote can only be used on secondary clusters")
+}
+
+func TestForcePromoteRejectsMissingConfiguration(t *testing.T) {
+	useTestClusterPrefix(t)
+	balance.ResetBalancer()
+	balance.Register(mock_balancer.NewMockBalancer(t))
+	t.Cleanup(balance.ResetBalancer)
+
+	broadcast.ResetBroadcaster()
+
+	api := mock_broadcaster.NewMockBroadcastAPI(t)
+	api.EXPECT().Close().Return().Once()
+
+	mb := mock_broadcaster.NewMockBroadcaster(t)
+	mb.EXPECT().WithSecondaryClusterResourceKey(mock.Anything).Return(api, nil).Once()
+	mb.EXPECT().Close().Return().Once()
+	broadcast.Register(mb)
+	t.Cleanup(broadcast.ResetBroadcaster)
+
+	resp, err := NewAssignmentService().UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
+		ForcePromote: true,
+	})
+
+	assert.Nil(t, resp)
+	assert.ErrorContains(t, err, "force promote requires a replicate configuration")
+	assert.True(t, status.AsStreamingError(err).IsInvalidArgument())
+	api.AssertNotCalled(t, "Broadcast", mock.Anything, mock.Anything)
 }
 
 func TestForcePromoteSuccess(t *testing.T) {
