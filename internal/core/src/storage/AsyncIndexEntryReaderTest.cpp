@@ -407,8 +407,10 @@ ReadEntriesForTest(AsyncIndexEntryReader& reader,
                    folly::CancellationToken token = {}) {
     milvus::index::IndexLoadPlan plan;
     plan.entries = std::move(entries);
+    const auto order = GetLoadOrder(
+        co_await folly::coro::co_current_executor, nullptr, priority);
     co_await reader.ReadEntriesAsync(
-        plan.entries, priority, AsyncFileIO::GetBackend(), token);
+        plan.entries, priority, {order, AsyncFileIO::GetBackend()}, token);
     co_return std::move(plan);
 }
 

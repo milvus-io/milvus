@@ -64,10 +64,11 @@ RunPackedIndexLoad(PackedIndexSource& source,
         co_await folly::coro::co_current_cancellation_token;
     const auto token =
         folly::cancellation_token_merge(operation_token, caller_token);
-    const auto backend = storage::AsyncFileIO::GetBackend();
-    const auto order = storage::GetLoadOrder(
-        co_await folly::coro::co_current_executor, context, priority);
-    options.local_writes = storage::LocalFileWriteContext{order, backend};
+    const storage::LocalFileWriteContext writes{
+        storage::GetLoadOrder(
+            co_await folly::coro::co_current_executor, context, priority),
+        storage::AsyncFileIO::GetBackend()};
+    options.local_writes = writes;
     if (const auto* sync =
             std::get_if<std::shared_ptr<storage::IndexEntryReader>>(
                 &source.reader)) {
@@ -81,7 +82,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
             entry_reader.Directory(), entry_reader.IndexMeta(), options);
         const auto files = storage::CollectIndexFileTargets(plan.entries);
         for (const auto& file : files) {
-            co_await file->PrepareAsync(priority, backend, token);
+            co_await file->PrepareAsync(priority, writes, token);
         }
         const bool combined =
             plan.coalesce &&
@@ -217,16 +218,16 @@ RunPackedIndexLoad(PackedIndexSource& source,
             plan.emplace(make_plan(
                 entry_reader.Directory(), entry_reader.IndexMeta(), options));
         },
-        order,
-        backend);
+        writes.order,
+        writes.backend);
     try {
         storage::ThrowIfCancelled(token, "read packed index");
         // The reader drains issued reads/writes before propagating failure;
         // plan targets must remain alive until this await completes.
         if (!plan->coalesce || !(co_await entry_reader.TryReadContiguousAsync(
-                                   plan->entries, priority, token))) {
+                                   plan->entries, writes.order, token))) {
             co_await entry_reader.ReadEntriesAsync(
-                plan->entries, priority, backend, token);
+                plan->entries, priority, writes, token);
         }
         storage::ThrowIfCancelled(token, "initialize packed index");
         // Each family switches only its blocking file phases; CPU conversion
@@ -257,8 +258,8 @@ RunPackedIndexLoad(PackedIndexSource& source,
             }
             plan.reset();
         },
-        order,
-        backend);
+        writes.order,
+        writes.backend);
     if (failure) {
         std::rethrow_exception(failure);
     }

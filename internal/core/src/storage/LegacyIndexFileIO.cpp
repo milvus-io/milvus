@@ -814,10 +814,13 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     const auto* disk = std::get_if<FileEntryTarget>(&target);
+    const auto order = GetLoadOrder(
+        co_await folly::coro::co_current_executor, nullptr, priority);
     std::exception_ptr failure;
     try {
         if (disk) {
-            co_await disk->staging->PrepareAsync(priority, backend, token);
+            co_await disk->staging->PrepareAsync(
+                priority, {order, backend}, token);
         }
         co_await StreamLegacyIndexFilesAsync(
             files, chunk_manager, fs, target, priority, token);
@@ -835,8 +838,6 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     }
     if (failure) {
         if (disk && disk->staging->Prepared()) {
-            const auto order = GetLoadOrder(
-                co_await folly::coro::co_current_executor, nullptr, priority);
             co_await RunLocalFileWriteAsync(
                 [&] { disk->staging->Cleanup(); }, order, backend);
         }

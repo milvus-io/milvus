@@ -117,8 +117,10 @@ AsyncIndexEntryReader::Open(std::shared_ptr<milvus::InputStream> input,
     entries_to_read.push_back(
         {MILVUS_V3_META_ENTRY_NAME,
          MemoryEntryTarget{data, data->data(), data->size()}});
+    const auto order = GetLoadOrder(
+        co_await folly::coro::co_current_executor, nullptr, priority);
     co_await reader->ReadEntriesAsync(
-        entries_to_read, priority, AsyncFileIO::GetBackend(), token);
+        entries_to_read, priority, {order, AsyncFileIO::GetBackend()}, token);
     if (!data->empty()) {
         try {
             reader->metadata_ =
@@ -542,16 +544,10 @@ IndexEntryReader::TryReadContiguousAsync(
 folly::coro::Task<bool>
 AsyncIndexEntryReader::TryReadContiguousAsync(
     const std::vector<EntryLoadPlan>& entries,
-    proto::common::LoadPriority priority,
+    LoadOrder order,
     folly::CancellationToken token) const {
-    const auto* executor = co_await folly::coro::co_current_executor;
-    co_return co_await TryReadContiguous(
-        *input_,
-        Directory(),
-        entries,
-        GetLoadOrder(executor, nullptr, priority),
-        std::move(token),
-        true);
+    return TryReadContiguous(
+        *input_, Directory(), entries, order, std::move(token), true);
 }
 
 // Keeps failure-cleanup ownership in the caller until every issued slice has
@@ -560,7 +556,7 @@ folly::coro::Task<void>
 AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     const std::vector<EntryLoadPlan>& entries,
     proto::common::LoadPriority priority,
-    AsyncFileIO::Backend backend,
+    LocalFileWriteContext writes,
     const std::vector<std::shared_ptr<IndexFileTarget>>& cleanup_targets,
     folly::CancellationToken cancellation_token) {
     auto caller_cancellation_token =
@@ -570,15 +566,14 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     ThrowIfCancelled(operation_cancellation_token,
                      "AsyncIndexEntryReader::PlanValidation");
     ValidatePlan(Directory(), entries);
-    const auto order = GetLoadOrder(
-        co_await folly::coro::co_current_executor, nullptr, priority);
+    const auto& order = writes.order;
     auto work_executor =
         ResolveLoadExecutor({}, order.priority, order.sequence);
     AssertInfo(static_cast<bool>(work_executor),
                "Shared LoadExecutor is unavailable");
     for (const auto& target : cleanup_targets) {
         co_await target->PrepareAsync(
-            priority, backend, operation_cancellation_token);
+            priority, writes, operation_cancellation_token);
         ThrowIfCancelled(operation_cancellation_token,
                          "AsyncIndexEntryReader::PrepareTarget");
     }
@@ -741,25 +736,23 @@ folly::coro::Task<void>
 AsyncIndexEntryReader::ReadEntriesAsync(
     const std::vector<EntryLoadPlan>& entries,
     proto::common::LoadPriority priority,
-    AsyncFileIO::Backend backend,
+    LocalFileWriteContext writes,
     folly::CancellationToken cancellation_token) {
     const auto cleanup_targets = CollectIndexFileTargets(entries);
     std::exception_ptr failure;
     try {
         co_await ReadEntriesAsyncImpl(
-            entries, priority, backend, cleanup_targets, cancellation_token);
+            entries, priority, writes, cleanup_targets, cancellation_token);
         co_return;
     } catch (...) {
         failure = std::current_exception();
     }
     // Never retry a failed backend initialization just to clean up unopened files.
     if (std::ranges::any_of(cleanup_targets, &IndexFileTarget::Prepared)) {
-        const auto order = GetLoadOrder(
-            co_await folly::coro::co_current_executor, nullptr, priority);
         co_await RunLocalFileWriteAsync(
             [&] { CleanupUncommittedFileTargets(cleanup_targets); },
-            order,
-            backend);
+            writes.order,
+            writes.backend);
     }
     std::rethrow_exception(failure);
 }
