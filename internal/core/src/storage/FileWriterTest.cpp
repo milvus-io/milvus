@@ -34,6 +34,7 @@
 #include "common/EasyAssert.h"
 #include "gtest/gtest.h"
 #include "storage/FileWriter.h"
+#include "storage/MmapManager.h"
 #include "storage/LoadSequence.h"
 #include "storage/ThreadPool.h"
 #include "test_utils/Constants.h"
@@ -45,6 +46,11 @@ namespace milvus::storage {
 
 class FileWriterTestAccessor {
  public:
+    static void
+    SetSyncFileDataHook(MmapChunkTarget& target, std::function<void()> hook) {
+        SetSyncFileDataHook(*target.file_writer_, std::move(hook));
+    }
+
     static bool
     ShouldFdatasyncOnFinish(const FileWriter& writer) {
         return writer.fdatasync_on_finish_ && !writer.use_direct_io_;
@@ -425,17 +431,35 @@ TEST_F(FileWriterTest, WriteAfterFailedPooledWriteIsRejected) {
 
 TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    auto& manager = MmapManager::GetInstance();
+    const bool previous = manager.IsWritebackEnabled();
+    auto restore =
+        folly::makeGuard([&] { manager.SetWritebackEnabled(previous); });
+    manager.SetWritebackEnabled(true);
+    int syncs = 0;
 
     std::string filename = (test_dir_ / "mmap_chunk_target").string();
     MmapChunkTarget target(filename,
                            /*populate=*/false,
                            kBufferSize,
-                           io::Priority::LOW,
-                           MmapChunkWritebackMode::FdatasyncOnFinish);
+                           io::Priority::LOW);
+
+    FileWriterTestAccessor::SetSyncFileDataHook(target, [&] { ++syncs; });
+    manager.SetWritebackEnabled(false);
+    MmapChunkTarget second((test_dir_ / "writeback_off").string(),
+                           false,
+                           kBufferSize,
+                           io::Priority::LOW);
+    FileWriterTestAccessor::SetSyncFileDataHook(second, [&] { ++syncs; });
 
     std::string test_data = "mmap writeback";
     target.write(test_data.data(), test_data.size());
     auto* data = target.release();
+    EXPECT_EQ(syncs, 1);
+    manager.SetWritebackEnabled(true);
+    second.write(test_data.data(), test_data.size());
+    ASSERT_NE(second.release(), nullptr);
+    EXPECT_EQ(syncs, 1);
     ASSERT_NE(data, nullptr);
     EXPECT_EQ(std::string(data, test_data.size()), test_data);
     target.TransferOwnership();
@@ -452,8 +476,7 @@ TEST_F(FileWriterTest, MmapChunkTargetCleansUpFileWhenReleaseFails) {
         MmapChunkTarget target(filename,
                                /*populate=*/false,
                                /*cap=*/0,
-                               io::Priority::LOW,
-                               MmapChunkWritebackMode::FdatasyncOnFinish);
+                               io::Priority::LOW);
         ASSERT_TRUE(std::filesystem::exists(filename));
         EXPECT_ANY_THROW(target.release());
     }

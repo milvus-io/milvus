@@ -154,6 +154,11 @@ InitAzureForceFlatNamespace(bool enabled) {
     }
 }
 
+void
+SetMmapWriteback(bool enabled) {
+    milvus::storage::MmapManager::GetInstance().SetWritebackEnabled(enabled);
+}
+
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config) {
     try {

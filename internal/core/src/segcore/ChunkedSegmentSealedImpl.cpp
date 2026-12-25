@@ -248,7 +248,6 @@ struct ColumnGroupMaterializationParams {
     OrdinaryStructProjections struct_projections;
     bool use_mmap;
     bool mmap_populate;
-    MmapChunkWritebackMode writeback_mode;
     std::string mmap_dir_path;
     milvus::proto::common::LoadPriority load_priority;
     std::string cache_key_suffix;
@@ -292,7 +291,6 @@ CreateColumnGroupTranslator(const ColumnGroupMaterializationParams& context,
             context.fallback_bytes_per_row,
             context.insert_channel,
             std::move(column_size_estimate),
-            context.writeback_mode,
             context.physical_column_to_field_id,
             context.struct_projections);
     return translator;
@@ -361,13 +359,6 @@ FormatRuntimeFieldIds(
     }
     std::sort(ids.begin(), ids.end());
     return fmt::format("{}", ids);
-}
-
-static MmapChunkWritebackMode
-CreateMmapChunkWritebackMode(const storage::MmapConfig& mmap_config) {
-    return mmap_config.GetMmapWriteback()
-               ? MmapChunkWritebackMode::FdatasyncOnFinish
-               : MmapChunkWritebackMode::Disabled;
 }
 
 static void
@@ -2667,7 +2658,6 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
         .struct_projections = std::move(struct_projections),
         .use_mmap = use_mmap,
         .mmap_populate = mmap_config.GetMmapPopulate(),
-        .writeback_mode = CreateMmapChunkWritebackMode(mmap_config),
         .mmap_dir_path = std::move(mmap_dir_path),
         .load_priority = segment_load_info.GetPriority(),
         .cache_key_suffix = std::to_string(milvus_field_ids.front().get()),
@@ -3164,7 +3154,6 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
     size_t num_rows = storage::GetNumRowsForLoadInfo(load_info);
     ArrowSchemaPtr arrow_schema = schema_snapshot->ConvertToArrowSchema();
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-    auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
 
     for (auto& [id, info] : load_info.field_infos) {
         AssertInfo(info.row_count > 0,
@@ -3259,8 +3248,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                 mmap_config.GetMmapPopulate(),
                 milvus_field_ids.size(),
                 load_info.load_priority,
-                warmup_policy,
-                writeback_mode);
+                warmup_policy);
         auto chunked_column_group =
             std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
@@ -3360,7 +3348,6 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
     SCOPE_CGO_CALL_METRIC();
 
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-    auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
 
     size_t num_rows = storage::GetNumRowsForLoadInfo(load_info);
     auto* staged_runtime = committer.runtime();
@@ -3489,8 +3476,7 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                         info.enable_mmap,
                         mmap_config.GetMmapPopulate(),
                         load_info.load_priority,
-                        info.warmup_policy,
-                        writeback_mode);
+                        info.warmup_policy);
 
             auto data_type = field_meta.get_data_type();
             auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
@@ -8701,7 +8687,6 @@ ChunkedSegmentSealedImpl::fill_empty_field(
         schema_snapshot->MmapEnabled(field_id);
     auto is_vector = IsVectorDataType(field_meta.get_data_type());
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-    auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
     bool global_use_mmap = is_vector ? mmap_config.GetVectorFieldEnableMmap()
                                      : mmap_config.GetScalarFieldEnableMmap();
     bool use_mmap = field_has_setting ? field_mmap_enabled : global_use_mmap;
@@ -8748,7 +8733,6 @@ ChunkedSegmentSealedImpl::fill_empty_field(
             use_mmap,
             mmap_config.GetMmapPopulate(),
             warmup_policy,
-            writeback_mode,
             struct_offsets,
             schema_snapshot->ShouldLoadField(field_id));
     auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
@@ -8921,7 +8905,6 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
             schema_snapshot->MmapEnabled(field_id);
         auto is_vector = IsVectorDataType(field_meta.get_data_type());
         auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-        auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
         bool global_use_mmap = is_vector
                                    ? mmap_config.GetVectorFieldEnableMmap()
                                    : mmap_config.GetScalarFieldEnableMmap();
@@ -8973,7 +8956,6 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
                 use_mmap,
                 mmap_config.GetMmapPopulate(),
                 warmup_policy,
-                writeback_mode,
                 struct_offsets,
                 schema_snapshot->ShouldLoadField(field_id));
         auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
@@ -9396,7 +9378,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
     }
 
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-    auto writeback_mode = CreateMmapChunkWritebackMode(mmap_config);
     bool global_use_mmap = is_vector ? mmap_config.GetVectorFieldEnableMmap()
                                      : mmap_config.GetScalarFieldEnableMmap();
     auto use_mmap = has_mmap_setting ? mmap_enabled : global_use_mmap;
@@ -9466,7 +9447,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             segment_load_info.GetEstimatedBytesPerRow(),
             segment_load_info.GetInsertChannel(),
             std::move(column_size_estimate),
-            writeback_mode,
             std::move(physical_column_to_field_id),
             std::move(struct_projections));
     auto chunked_column_group =

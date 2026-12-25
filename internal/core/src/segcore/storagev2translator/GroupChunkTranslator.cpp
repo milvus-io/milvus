@@ -78,8 +78,7 @@ GroupChunkTranslator::GroupChunkTranslator(
     bool mmap_populate,
     int64_t num_fields,
     milvus::proto::common::LoadPriority load_priority,
-    const std::string& warmup_policy,
-    MmapChunkWritebackMode writeback_mode)
+    const std::string& warmup_policy)
     : segment_id_(segment_id),
       group_chunk_type_(group_chunk_type),
       key_([&]() {
@@ -141,7 +140,6 @@ GroupChunkTranslator::GroupChunkTranslator(
                                        return field.second.get_data_type() ==
                                               DataType::ARRAY;
                                    })),
-      writeback_mode_(writeback_mode),
       load_priority_(load_priority) {
     AssertInfo(insert_files_.size() == row_group_meta_list_.size(),
                "[StorageV2] Files must match row group metadata");
@@ -532,8 +530,7 @@ GroupChunkTranslator::load_group_chunk(
                                     array_vecs,
                                     mmap_populate_,
                                     filepath.string(),
-                                    priority,
-                                    writeback_mode_);
+                                    priority);
     }
     return std::make_unique<milvus::GroupChunk>(std::move(chunks));
 }
