@@ -17,6 +17,7 @@ from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
 from common.compaction_utils import (
     imported_mix_outputs,
+    is_schema_bump_enabled,
     reload_compaction_outputs,
     wait_for_stable_flushed_segments,
     wait_for_strict_pk_indexes,
@@ -1714,6 +1715,8 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         assert actual_version in (2, 3), old_segments
         if actual_version != storage_version:
             pytest.skip(f"{source_type} requires Storage V{storage_version}, got Storage V{actual_version}")
+        # V3 schema bump can replace segments even with collection auto-compaction disabled.
+        check_segment_ids = storage_version == 2 or not is_schema_bump_enabled()
         old_segment_id = old_segments[0].segment_id
 
         # Replay the DDL on the target so both collections retain the same physical field IDs.
@@ -1743,12 +1746,18 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self.flush(client, source)
         before_drop = self._wait_for_flushed_segments(client, source, 3)
         input_segment_ids = {segment.segment_id for segment in before_drop}
-        assert {old_segment_id} < input_segment_ids, before_drop
+        assert len(input_segment_ids) >= 2, before_drop
+        # Adding nullable fields preserves the original ID. A delayed sort can replace an unsorted segment.
+        if check_segment_ids or old_segments[0].is_sorted:
+            assert old_segment_id in input_segment_ids, before_drop
 
         for collection in (source, target):
             self.drop_collection_field(client, collection, "clips[label]")
         segments = self._wait_for_flushed_segments(client, source, 3)
-        assert {segment.segment_id for segment in segments} == input_segment_ids, segments
+        # Dropping a field can rewrite each segment, but must preserve its row count in this fixture.
+        assert sorted(s.num_rows for s in segments) == sorted(s.num_rows for s in before_drop)
+        if check_segment_ids:
+            assert {segment.segment_id for segment in segments} == input_segment_ids, segments
         assert {segment.storage_version for segment in segments} == {storage_version}, segments
 
         options = {"backup": "true"}
