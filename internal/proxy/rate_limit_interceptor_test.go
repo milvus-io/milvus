@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
@@ -31,6 +32,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/util"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
+	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v2/util/ratelimitutil"
 )
 
 type limiterMock struct {
@@ -575,4 +578,63 @@ func TestGetInfo(t *testing.T) {
 			assert.Equal(t, 1, cost)
 		}
 	})
+}
+
+// With partition name regular expressions enabled, a search or query names its
+// partitions by pattern. The limiter must get the partitions that the pattern
+// matches, as the DQL task resolves them: a literal lookup fails, and a failed
+// lookup lets the request pass without any quota check.
+func TestRateLimitInterceptor_RegexpPartitionQuota(t *testing.T) {
+	for _, param := range []*paramtable.ParamItem{
+		&Params.QuotaConfig.QuotaAndLimitsEnabled,
+		&Params.ProxyCfg.PartitionNameRegexp,
+	} {
+		originalValue := param.GetValue()
+		require.NoError(t, Params.Save(param.Key, "true"))
+		t.Cleanup(func() { assert.NoError(t, Params.Save(param.Key, originalValue)) })
+	}
+
+	const dbID, collectionID, firstPartitionID, secondPartitionID int64 = 100, 10, 20, 21
+	ctx := context.Background()
+	cache := NewMockCache(t)
+	cache.EXPECT().GetDatabaseInfo(ctx, "db1").Return(&databaseInfo{dbID: dbID}, nil)
+	cache.EXPECT().GetCollectionID(ctx, "db1", "foo").Return(collectionID, nil)
+	cache.EXPECT().GetPartitions(ctx, "db1", "foo").Return(map[string]int64{
+		"p1": firstPartitionID,
+		"p2": secondPartitionID,
+		"p3": 22,
+	}, nil)
+	originalCache := globalMetaCache
+	globalMetaCache = cache
+	t.Cleanup(func() { globalMetaCache = originalCache })
+
+	for _, req := range []proto.Message{
+		&milvuspb.SearchRequest{DbName: "db1", CollectionName: "foo", PartitionNames: []string{"p[12]", "p2"}, Nq: 1},
+		&milvuspb.QueryRequest{DbName: "db1", CollectionName: "foo", PartitionNames: []string{"p[12]", "p2"}},
+	} {
+		gotDBID, collections, _, tokens, err := GetRequestInfo(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, dbID, gotDBID)
+		assert.ElementsMatch(t, []int64{firstPartitionID, secondPartitionID}, collections[collectionID])
+		assert.Equal(t, 1, tokens)
+	}
+
+	// a pattern that matches nothing is not a rate limit decision
+	_, _, _, _, err := GetRequestInfo(ctx, &milvuspb.SearchRequest{DbName: "db1", CollectionName: "foo", PartitionNames: []string{"q.*"}, Nq: 1})
+	require.Error(t, err)
+
+	req := &milvuspb.SearchRequest{DbName: "db1", CollectionName: "foo", PartitionNames: []string{"p[12]", "p2"}, Nq: 1}
+	limiter := NewSimpleLimiter(0, 0)
+	partition := limiter.rateLimiter.GetOrCreatePartitionLimiters(
+		dbID, collectionID, secondPartitionID, newDatabaseLimiter, newCollectionLimiters, newPartitionLimiters)
+	partition.GetLimiters().Insert(internalpb.RateType_DQLSearch, ratelimitutil.NewLimiter(0, 0))
+	interceptor := RateLimitInterceptor(limiter)
+	response, err := interceptor(ctx, req, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+		t.Fatal("search must be rejected by the matched partition's quota")
+		return nil, nil
+	})
+	require.NoError(t, err)
+	result, ok := response.(*milvuspb.SearchResults)
+	require.True(t, ok)
+	assert.ErrorIs(t, merr.Error(result.GetStatus()), merr.ErrServiceQuotaExceeded)
 }

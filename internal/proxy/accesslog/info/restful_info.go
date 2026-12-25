@@ -265,7 +265,9 @@ func (i *RestfulInfo) AnnsField() string {
 func (i *RestfulInfo) NQ() string {
 	// Not req.GetNq(): a request that does not declare nq only gets the field
 	// filled by the search task, so the line of a request refused before the
-	// task (rate limit, privilege, unknown collection) would show 0.
+	// task (rate limit, privilege) would show 0. A RESTful request on an
+	// unknown collection is refused before its placeholder group is built, and
+	// still shows 0.
 	if req, ok := i.req.(*milvuspb.SearchRequest); ok {
 		return fmt.Sprint(requestutil.SearchRequestNq(req))
 	}

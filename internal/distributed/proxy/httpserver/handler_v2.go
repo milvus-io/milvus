@@ -637,11 +637,13 @@ func wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Context, req any, ch
 	}
 
 	if err != nil {
-		// Expose the exact classification (incl. boundary InputError marks) to
-		// the REST access log.
-		ginCtx.Set(ContextErrorType, merr.GetErrorType(err).String())
 		log.Ctx(ctx).Warn("high level restful api, grpc call failed", zap.Error(err))
 		if !ignoreErr {
+			// Expose the exact classification (incl. boundary InputError marks)
+			// to the REST access log. Not for a call whose failure the handler
+			// tolerates: the request may still succeed, and its access log
+			// line must not carry the error type of that call.
+			ginCtx.Set(ContextErrorType, merr.GetErrorType(err).String())
 			HTTPAbortReturn(ginCtx, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 		}
 	}
