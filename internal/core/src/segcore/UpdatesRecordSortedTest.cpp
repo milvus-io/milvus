@@ -92,6 +92,34 @@ TEST_F(UpdatesRecordSortedTest, SetNullClearsArithmeticOperand) {
     EXPECT_EQ(batch.Data()[1], 42);
 }
 
+TEST_F(UpdatesRecordSortedTest, FloatingPointTypesAndNulls) {
+    auto f = schema.AddDebugField("f", DataType::FLOAT, true);
+    auto d = schema.AddDebugField("d", DataType::DOUBLE, true);
+    UpdateAssignment a{f, {}}, b{d, {}};
+    a.literal.mutable_scalar_value()->set_float_data(1.25f);
+    b.literal.mutable_scalar_value()->set_double_data(
+        std::numeric_limits<double>::infinity());
+    EXPECT_ANY_THROW(record.Apply(schema, 8, {0}, 100, {a, b}));
+    EXPECT_FALSE(record.HasUpdates(f));
+    EXPECT_ANY_THROW(record.Apply(schema, 8, {0}, 100, {{d, a.literal}}));
+    a.literal.mutable_scalar_value()->set_float_data(
+        std::numeric_limits<float>::quiet_NaN());
+    EXPECT_ANY_THROW(record.Apply(schema, 8, {0}, 100, {a}));
+    a.literal.mutable_scalar_value()->set_float_data(-1.25f);
+    b.literal.mutable_scalar_value()->set_double_data(1.0000000000000002);
+    EXPECT_ANY_THROW(record.Apply(schema, 8, {0}, 100, {{f, b.literal}}));
+    record.Apply(schema, 8, {0}, 100, {a, b});
+    a.literal.set_set_null(true);
+    b.literal.set_set_null(true);
+    record.Apply(schema, 8, {0}, 200, {a, b});
+    EXPECT_EQ(std::get<float>(*record.Lookup(f, 0, 100)), -1.25f);
+    EXPECT_EQ(std::get<double>(*record.Lookup(d, 0, 100)), 1.0000000000000002);
+    for (auto field : {f, d}) {
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(
+            *record.Lookup(field, 0, 200)));
+    }
+}
+
 TEST_F(UpdatesRecordSortedTest, RejectMalformedArrayBeforePublishing) {
     auto field =
         schema.AddDebugArrayField("list", DataType::INT64, false, true);
@@ -468,6 +496,74 @@ TEST(UpdatesRecordSortedRetrieveTest, RealSealedRangeMVCCAndOutputLookup) {
         nullptr, plan.get(), 200, DEFAULT_MAX_OUTPUT_SIZE, false);
     ASSERT_EQ(result->offset_size(), 1);
     EXPECT_EQ(result->offset(0), 1);
+}
+
+TEST(UpdatesRecordSortedRetrieveTest, FloatingPointFiltersAndOutput) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto f = schema->AddDebugField("f", DataType::FLOAT);
+    auto d = schema->AddDebugField("d", DataType::DOUBLE);
+    schema->set_primary_field_id(pk);
+    constexpr int64_t rows = 8;
+    auto data = DataGen(schema, rows);
+    for (auto& field : *data.raw_->mutable_fields_data()) {
+        auto* values = field.mutable_scalars();
+        for (int i = 0; i < rows; ++i) {
+            if (field.field_id() == pk.get())
+                values->mutable_long_data()->set_data(i, i);
+            else if (field.field_id() == f.get())
+                values->mutable_float_data()->set_data(i, 0);
+            else
+                values->mutable_double_data()->set_data(i, 0);
+        }
+    }
+    std::fill(data.timestamps_.begin(), data.timestamps_.end(), 10);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    std::array<double, rows> base{};
+    auto index =
+        BuildTestScalarIndex<double>(index::families::kSort, rows, base.data());
+    LoadIndexInfo load;
+    load.field_id = d.get();
+    load.field_type = DataType::DOUBLE;
+    load.index_params = GenIndexParams(index.get(), index::families::kSort);
+    SetTestIndexMetadata(load, *index, index::families::kSort);
+    load.index = CreateTestIndex("update-double", std::move(index));
+    segment->LoadIndex(load);
+    ASSERT_TRUE(segment->HasIndex(d));
+    IdArray ids;
+    ids.mutable_int_id()->add_data(3);
+    UpdateAssignment a{f, {}}, b{d, {}};
+    a.literal.mutable_scalar_value()->set_float_data(1.25f);
+    b.literal.mutable_scalar_value()->set_double_data(1.0000000000000002);
+    segment->ApplyUpdates(ids, 100, {a, b});
+
+    for (auto field : {f, d}) {
+        proto::plan::PlanNode node;
+        node.add_output_field_ids(pk.get());
+        node.add_output_field_ids(f.get());
+        node.add_output_field_ids(d.get());
+        auto* query = node.mutable_query();
+        query->set_limit(rows);
+        auto* range = query->mutable_predicates()->mutable_binary_range_expr();
+        range->mutable_column_info()->set_field_id(field.get());
+        range->mutable_column_info()->set_data_type(
+            field == f ? proto::schema::Float : proto::schema::Double);
+        range->mutable_lower_value()->set_float_val(1);
+        range->mutable_upper_value()->set_float_val(2);
+        range->set_lower_inclusive(true);
+        range->set_upper_inclusive(false);
+        auto plan = milvus::query::ProtoParser(schema).CreateRetrievePlan(node);
+        auto before = segment->Retrieve(
+            nullptr, plan.get(), 99, DEFAULT_MAX_OUTPUT_SIZE, false);
+        EXPECT_EQ(before->offset_size(), 0);
+        auto result = segment->Retrieve(
+            nullptr, plan.get(), 100, DEFAULT_MAX_OUTPUT_SIZE, false);
+        ASSERT_EQ(result->offset_size(), 1);
+        EXPECT_EQ(result->offset(0), 3);
+        EXPECT_EQ(result->fields_data(1).scalars().float_data().data(0), 1.25f);
+        EXPECT_EQ(result->fields_data(2).scalars().double_data().data(0),
+                  1.0000000000000002);
+    }
 }
 
 TEST(UpdatesRecordSortedRetrieveTest, WarmBaseCacheCannotHideVisibleUpdates) {

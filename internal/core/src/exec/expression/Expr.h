@@ -710,7 +710,8 @@ class SegmentExpr : public Expr {
                               TargetBitmapView valid,
                               const TargetBitmapView* mask,
                               const Args&... args) {
-        if constexpr (std::is_integral_v<T> || std::is_same_v<T, std::string> ||
+        if constexpr (std::is_arithmetic_v<T> ||
+                      std::is_same_v<T, std::string> ||
                       std::is_same_v<T, std::string_view>) {
             if (updated_base_lookup_ && updated_base_lookup_->HasReader()) {
                 using Source =
@@ -1616,7 +1617,7 @@ class SegmentExpr : public Expr {
         TargetBitmapView res,
         TargetBitmapView valid_res,
         const ValTypes&... values) {
-        if constexpr (CanOverlay<T> && (std::is_integral_v<T> ||
+        if constexpr (CanOverlay<T> && (std::is_arithmetic_v<T> ||
                                         std::is_same_v<T, std::string> ||
                                         std::is_same_v<T, std::string_view>)) {
             if (next_patch < patches.size() &&

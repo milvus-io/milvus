@@ -2066,6 +2066,14 @@ SetOutputCell(const FieldMeta& meta,
             scalars->mutable_long_data()->set_data(
                 position, valid ? std::get<int64_t>(value) : 0);
             break;
+        case DataType::FLOAT:
+            scalars->mutable_float_data()->set_data(
+                position, valid ? std::get<float>(value) : 0);
+            break;
+        case DataType::DOUBLE:
+            scalars->mutable_double_data()->set_data(
+                position, valid ? std::get<double>(value) : 0);
+            break;
         case DataType::TIMESTAMPTZ:
             scalars->mutable_timestamptz_data()->set_data(
                 position, valid ? std::get<int64_t>(value) : 0);

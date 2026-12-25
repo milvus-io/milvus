@@ -224,13 +224,12 @@ MultiFieldDataGetter::MultiFieldDataGetter(
                                                T,
                                                segcore::UpdateString>)
                             return *item;
-                        else if constexpr (std::is_same_v<
-                                               T,
-                                               segcore::UpdateArray>) {
-                            ThrowInfo(UnexpectedError,
-                                      "array in scalar search group key");
-                        } else
+                        else if constexpr (std::is_integral_v<T>)
                             return item;
+                        else
+                            ThrowInfo(
+                                UnexpectedError,
+                                "unsupported update type in search group key");
                     },
                     *value);
             };

@@ -363,6 +363,12 @@ UpdateReadBinding::CorrectOriginalIndex(
         case DataType::INT64:
             return std::make_unique<CorrectedIndexReader<int64_t>>(*this,
                                                                    original);
+        case DataType::FLOAT:
+            return std::make_unique<CorrectedIndexReader<float>>(*this,
+                                                                 original);
+        case DataType::DOUBLE:
+            return std::make_unique<CorrectedIndexReader<double>>(*this,
+                                                                  original);
         case DataType::TIMESTAMPTZ:
             return std::make_unique<CorrectedIndexReader<int64_t>>(*this,
                                                                    original);

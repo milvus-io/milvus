@@ -39,6 +39,8 @@ using UpdateValue = std::variant<std::monostate,
                                  int16_t,
                                  int32_t,
                                  int64_t,
+                                 float,
+                                 double,
                                  UpdateString,
                                  UpdateArray>;
 

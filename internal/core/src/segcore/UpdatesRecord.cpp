@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -433,6 +434,8 @@ using Log = std::variant<TypedLog<bool>,
                          TypedLog<int16_t>,
                          TypedLog<int32_t>,
                          TypedLog<int64_t>,
+                         TypedLog<float>,
+                         TypedLog<double>,
                          TypedLog<UpdateString>,
                          TypedLog<UpdateArray>>;
 
@@ -500,6 +503,16 @@ Decode(const FieldMeta& meta, const proto::schema::UpdateLiteral& literal) {
         case DataType::INT64:
             RequireUpdate(null || v.has_long_data(), "expected INT64");
             return v.long_data();
+        case DataType::FLOAT:
+            RequireUpdate(
+                null || (v.has_float_data() && std::isfinite(v.float_data())),
+                "expected finite FLOAT");
+            return v.float_data();
+        case DataType::DOUBLE:
+            RequireUpdate(
+                null || (v.has_double_data() && std::isfinite(v.double_data())),
+                "expected finite DOUBLE");
+            return v.double_data();
         case DataType::TIMESTAMPTZ:
             RequireUpdate(null || v.has_timestamptz_data(),
                           "expected TIMESTAMPTZ");
