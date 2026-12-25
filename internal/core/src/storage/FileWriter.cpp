@@ -250,8 +250,9 @@ io::WriteRateLimiter::AcquireAsync(
 FileWriter::FileWriter(std::string filename, io::Priority priority)
     : FileWriter(std::move(filename),
                  std::nullopt,
-                 FileWriterOptions{priority, AsyncFileIO::GetBackend()}) {
-    Open();
+                 FileWriterOptions{priority, AsyncFileIO::GetBackend()},
+                 FileWriterConfig::Get()) {
+    folly::coro::blockingWait(file_.OpenAsync());
 }
 
 FileWriter::FileWriter(std::string filename,
@@ -260,15 +261,9 @@ FileWriter::FileWriter(std::string filename,
                        std::optional<WriteMode> mode)
     : FileWriter(std::move(filename),
                  file_size,
-                 FileWriterOptions{priority, AsyncFileIO::GetBackend(), mode}) {
-    Open();
-}
-
-void
-FileWriter::Open() {
-    auto& io = AsyncFileIO::GetInstance(async_backend_);
-    SetDescriptor(folly::coro::blockingWait(
-        io.Open(filename_.c_str(), OpenFlags(), ResolveOrder(nullptr))));
+                 FileWriterOptions{priority, AsyncFileIO::GetBackend(), mode},
+                 FileWriterConfig::Get()) {
+    folly::coro::blockingWait(file_.OpenAsync());
 }
 
 folly::coro::Task<std::unique_ptr<FileWriter>>
@@ -288,49 +283,42 @@ folly::coro::Task<std::unique_ptr<FileWriter>>
 FileWriter::OpenAsync(std::string filename,
                       std::optional<size_t> file_size,
                       FileWriterOptions options) {
-    auto writer = std::unique_ptr<FileWriter>(
-        new FileWriter(std::move(filename), file_size, options));
-    auto& io = AsyncFileIO::GetInstance(writer->async_backend_);
-    const auto load_order =
-        writer->ResolveOrder(co_await folly::coro::co_current_executor);
-    const int result = co_await io.Open(
-        writer->filename_.c_str(), writer->OpenFlags(), load_order);
-    if (result == -ECANCELED &&
-        (co_await folly::coro::co_current_cancellation_token)
-            .isCancellationRequested()) {
-        ThrowInfo(ErrorCode::FollyCancel,
-                  "File open cancelled: {}",
-                  writer->filename_);
-    }
-    writer->SetDescriptor(result);
+    auto writer = std::unique_ptr<FileWriter>(new FileWriter(
+        std::move(filename), file_size, options, FileWriterConfig::Get()));
+    co_await writer->file_.OpenAsync();
     co_return writer;
 }
 
 FileWriter::FileWriter(std::string filename,
                        std::optional<size_t> file_size,
-                       FileWriterOptions options)
-    : filename_(std::move(filename)),
+                       FileWriterOptions options,
+                       const FileWriterConfig& config)
+    : file_(std::move(filename), options, config.mode),
       file_size_(file_size.value_or(0)),
-      async_backend_(options.backend),
-      order_(options.order),
-      priority_(options.priority),
-      rate_limiter_(io::WriteRateLimiter::GetInstance()) {
+      capacity_(file_size ? 0 : config.buffer_size) {
     AssertInfo(
         file_size_ <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
         "Positioned file size exceeds off_t range: {}",
         file_size_);
-    const auto config = FileWriterConfig::Get();
-    use_direct_io_ = options.mode ? *options.mode == WriteMode::DIRECT
-                                  : priority_ != io::Priority::HIGH &&
-                                        config.mode == WriteMode::DIRECT;
-    if (!file_size)
-        capacity_ = config.buffer_size;
     if (capacity_ != 0)
         buffer_ = AllocateAlignedBuffer(capacity_);
 }
 
+detail::FileHandle::FileHandle(std::string filename,
+                               const FileWriterOptions& options,
+                               WriteMode configured_mode)
+    : filename_(std::move(filename)),
+      use_direct_io_(options.mode ? *options.mode == WriteMode::DIRECT
+                                  : options.priority != io::Priority::HIGH &&
+                                        configured_mode == WriteMode::DIRECT),
+      async_backend_(options.backend),
+      order_(options.order),
+      priority_(options.priority),
+      rate_limiter_(io::WriteRateLimiter::GetInstance()) {
+}
+
 LoadOrder
-FileWriter::ResolveOrder(const folly::Executor* executor) const {
+detail::FileHandle::ResolveOrder(const folly::Executor* executor) const {
     if (order_)
         return *order_;
     return GetLoadOrder(executor,
@@ -339,8 +327,8 @@ FileWriter::ResolveOrder(const folly::Executor* executor) const {
                                                         : proto::common::LOW);
 }
 
-int
-FileWriter::OpenFlags() const {
+folly::coro::Task<void>
+detail::FileHandle::OpenAsync() {
     auto open_flags = O_CREAT | O_RDWR | O_TRUNC;
     if (use_direct_io_) {
 #ifndef __APPLE__
@@ -348,11 +336,14 @@ FileWriter::OpenFlags() const {
 #endif
     }
 
-    return open_flags;
-}
-
-void
-FileWriter::SetDescriptor(int result) {
+    const auto order = ResolveOrder(co_await folly::coro::co_current_executor);
+    const int result = co_await AsyncFileIO::GetInstance(async_backend_)
+                           .Open(filename_.c_str(), open_flags, order);
+    if (result == -ECANCELED &&
+        (co_await folly::coro::co_current_cancellation_token)
+            .isCancellationRequested()) {
+        ThrowInfo(ErrorCode::FollyCancel, "File open cancelled: {}", filename_);
+    }
     if (result < 0) {
         ThrowInfo(ErrorCode::FileCreateFailed,
                   "Failed to open file: {}, error: {}",
@@ -364,23 +355,23 @@ FileWriter::SetDescriptor(int result) {
     if (use_direct_io_) {
         auto ret = fcntl(fd_, F_NOCACHE, 1);
         if (ret == -1) {
+            const auto error = errno;
             Cleanup();
             ThrowInfo(ErrorCode::FileCreateFailed,
                       "Failed to set F_NOCACHE on file: {}, error: {}",
                       filename_,
-                      strerror(errno));
+                      strerror(error));
         }
     }
 #endif
 }
 
-FileWriter::~FileWriter() {
+detail::FileHandle::~FileHandle() {
     Cleanup();
 }
 
 void
-FileWriter::Cleanup() noexcept {
-    buffer_.reset();
+detail::FileHandle::Cleanup() noexcept {
     if (fd_ != -1) {
         close(fd_);
         fd_ = -1;
@@ -389,13 +380,16 @@ FileWriter::Cleanup() noexcept {
 
 bool
 FileWriter::TryBuffer(const void* data, size_t size) {
-    AssertInfo(
-        capacity_ != 0, "Cannot append to a positioned file: {}", filename_);
-    AssertInfo(fd_ != -1 && !finished_, "File is not open: {}", filename_);
+    AssertInfo(capacity_ != 0,
+               "Cannot append to a positioned file: {}",
+               file_.filename_);
+    AssertInfo(file_.fd_ != -1 && !file_.finished_,
+               "File is not open: {}",
+               file_.filename_);
     if (size == 0)
         return true;
     AssertInfo(
-        data != nullptr, "Cannot write null data to file: {}", filename_);
+        data != nullptr, "Cannot write null data to file: {}", file_.filename_);
     if (size > capacity_ - buffered_)
         return false;
     milvus::fastmem::FastMemcpy(
@@ -414,7 +408,8 @@ folly::coro::Task<void>
 FileWriter::WriteAsync(const void* data, size_t size) {
     if ((co_await folly::coro::co_current_cancellation_token)
             .isCancellationRequested())
-        ThrowInfo(ErrorCode::FollyCancel, "Append cancelled: {}", filename_);
+        ThrowInfo(
+            ErrorCode::FollyCancel, "Append cancelled: {}", file_.filename_);
     if (TryBuffer(data, size))
         co_return;
 
@@ -446,7 +441,7 @@ FileWriter::WriteAsync(const void* data, size_t size) {
 
 folly::coro::Task<void>
 FileWriter::AppendBlockAsync(const void* data, size_t size) {
-    const auto bytes = use_direct_io_ ? RoundUpToAlignment(size) : size;
+    const auto bytes = file_.use_direct_io_ ? RoundUpToAlignment(size) : size;
     if (bytes > size)
         memset(static_cast<char*>(buffer_.get()) + size, 0, bytes - size);
     try {
@@ -454,18 +449,19 @@ FileWriter::AppendBlockAsync(const void* data, size_t size) {
             bytes <= static_cast<size_t>(std::numeric_limits<off_t>::max()) -
                          file_size_,
             "Append exceeds off_t range: {}",
-            filename_);
+            file_.filename_);
         const auto token = co_await folly::coro::co_current_cancellation_token;
         io::WriteRateLimiter::WaitState waits;
-        if (AsyncFileIO::GetInstance(async_backend_).UsingIoUring() ||
-            write_hook_for_test_) {
-            co_await WriteAllAsync(file_size_, data, bytes, token, waits);
+        if (AsyncFileIO::GetInstance(file_.async_backend_).UsingIoUring() ||
+            file_.write_hook_for_test_) {
+            co_await file_.WriteAllAsync(file_size_, data, bytes, token, waits);
         } else {
-            WriteInline(file_size_, data, bytes, token, waits);
+            file_.WriteInline(file_size_, data, bytes, token, waits);
         }
     } catch (...) {
         // A partially written append cannot be retried at its original offset.
-        Cleanup();
+        buffer_.reset();
+        file_.Cleanup();
         throw;
     }
     file_size_ += size;
@@ -484,15 +480,16 @@ FileWriter::PreparedWrite
 FileWriter::PrepareWrite(size_t file_offset,
                          const void* data,
                          size_t size) const {
-    AssertInfo(
-        capacity_ == 0, "Cannot position a sequential write: {}", filename_);
-    AssertInfo(!finished_, "Cannot write after Finish() has been called");
-    AssertInfo(fd_ != -1, "File is not open: {}", filename_);
+    AssertInfo(capacity_ == 0,
+               "Cannot position a sequential write: {}",
+               file_.filename_);
+    AssertInfo(!file_.finished_, "Cannot write after Finish() has been called");
+    AssertInfo(file_.fd_ != -1, "File is not open: {}", file_.filename_);
     if (size == 0) {
         return {data, 0};
     }
     AssertInfo(
-        data != nullptr, "Cannot write null data to file: {}", filename_);
+        data != nullptr, "Cannot write null data to file: {}", file_.filename_);
     AssertInfo(
         file_offset <= file_size_ && size <= file_size_ - file_offset,
         "Positioned write exceeds file size: offset {}, size {}, file size {}",
@@ -533,11 +530,11 @@ FileWriter::PrepareWrite(size_t file_offset,
 
 // A blocking caller may already own the only local file worker.
 void
-FileWriter::WriteInline(size_t offset,
-                        const void* data,
-                        size_t size,
-                        const folly::CancellationToken& token,
-                        io::WriteRateLimiter::WaitState& waits) {
+detail::FileHandle::WriteInline(size_t offset,
+                                const void* data,
+                                size_t size,
+                                const folly::CancellationToken& token,
+                                io::WriteRateLimiter::WaitState& waits) {
     while (size) {
         const auto bytes = rate_limiter_.AcquireWithWait(
             size,
@@ -565,20 +562,21 @@ FileWriter::WriteAtAsync(size_t file_offset,
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     if (token.isCancellationRequested())
-        ThrowInfo(
-            ErrorCode::FollyCancel, "Write to file '{}' cancelled", filename_);
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "Write to file '{}' cancelled",
+                  file_.filename_);
     const auto write = PrepareWrite(file_offset, data, size);
     io::WriteRateLimiter::WaitState waits;
-    co_await WriteAllAsync(
+    co_await file_.WriteAllAsync(
         file_offset, write.data, write.size, std::move(token), waits);
 }
 
 folly::coro::Task<void>
-FileWriter::WriteAllAsync(size_t file_offset,
-                          const void* data,
-                          size_t size,
-                          folly::CancellationToken token,
-                          io::WriteRateLimiter::WaitState& waits) {
+detail::FileHandle::WriteAllAsync(size_t file_offset,
+                                  const void* data,
+                                  size_t size,
+                                  folly::CancellationToken token,
+                                  io::WriteRateLimiter::WaitState& waits) {
     const auto report_cancelled = [this] {
         ThrowInfo(
             ErrorCode::FollyCancel, "Write to file '{}' cancelled", filename_);
@@ -654,7 +652,8 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
         co_return;
 
     const auto token = co_await folly::coro::co_current_cancellation_token;
-    const bool uring = AsyncFileIO::GetInstance(async_backend_).UsingIoUring();
+    const bool uring =
+        AsyncFileIO::GetInstance(file_.async_backend_).UsingIoUring();
     const auto capacity =
         RoundUpToAlignment(std::min(kChunkBlockBytes, file_size_));
     auto prepare_block = [&](size_t offset,
@@ -679,11 +678,11 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
             const auto bytes = std::min(kChunkBlockBytes, file_size_ - offset);
             const auto write = prepare_block(offset, bytes, scratch);
             if (uring) {
-                co_await WriteAllAsync(
+                co_await file_.WriteAllAsync(
                     offset, write.data, write.size, token, waits);
             } else {
                 // The finalizer may occupy the only local file worker.
-                WriteInline(offset, write.data, write.size, token, waits);
+                file_.WriteInline(offset, write.data, write.size, token, waits);
             }
             offset += bytes;
         }
@@ -707,7 +706,7 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
                     const auto bytes =
                         std::min(kChunkBlockBytes, file_size_ - offset);
                     const auto write = prepare_block(offset, bytes, scratch);
-                    co_await WriteAllAsync(
+                    co_await file_.WriteAllAsync(
                         offset, write.data, write.size, write_token, waits);
                 }
             } catch (...) {
@@ -735,21 +734,27 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
 
 void
 FileWriter::SetFdatasyncOnFinish() {
-    fdatasync_on_finish_ = true;
+    file_.fdatasync_on_finish_ = true;
 }
 
 folly::coro::Task<void>
 FileWriter::BeginFinish(bool fully_written) {
-    AssertInfo(!finished_, "Finish() has already been called");
-    AssertInfo(fd_ != -1, "Cannot finish a failed write: {}", filename_);
+    AssertInfo(!file_.finished_, "Finish() has already been called");
+    AssertInfo(
+        file_.fd_ != -1, "Cannot finish a failed write: {}", file_.filename_);
     if (buffered_)
         co_await AppendBlockAsync(buffer_.get(), buffered_);
     buffer_.reset();
+    co_await file_.BeginFinish(file_size_, fully_written);
+}
+
+folly::coro::Task<void>
+detail::FileHandle::BeginFinish(size_t file_size, bool fully_written) {
     // Index entries may leave holes. Complete chunk plans need truncation
     // only when a direct write padded the tail beyond the logical size.
     if ((!fully_written ||
-         (use_direct_io_ && (file_size_ & FileWriterConfig::ALIGNMENT_MASK))) &&
-        ftruncate(fd_, file_size_) != 0) {
+         (use_direct_io_ && (file_size & FileWriterConfig::ALIGNMENT_MASK))) &&
+        ftruncate(fd_, file_size) != 0) {
         const auto error = errno;
         Cleanup();
         ThrowInfo(ErrorCode::FileWriteFailed,
@@ -796,7 +801,7 @@ FileWriter::Finish() {
 }
 
 folly::coro::Task<void>
-FileWriter::CloseAsync() {
+detail::FileHandle::CloseAsync() {
     const int result =
         co_await AsyncFileIO::GetInstance(async_backend_)
             .Close(fd_,
@@ -812,10 +817,10 @@ FileWriter::CloseAsync() {
 folly::coro::Task<void>
 FileWriter::FinishAsync() {
     // Sequential Finish stays idempotent after close, even if close failed.
-    if (capacity_ && finished_ && fd_ == -1)
+    if (capacity_ && file_.finished_ && file_.fd_ == -1)
         co_return;
     co_await BeginFinish(capacity_ != 0);
-    co_await CloseAsync();
+    co_await file_.CloseAsync();
 }
 
 folly::coro::Task<void>
@@ -826,11 +831,11 @@ FileWriter::FinishAsync(proto::common::LoadPriority priority,
         co_await FinishAsync();
     };
     const auto order =
-        order_
-            ? *order_
+        file_.order_
+            ? *file_.order_
             : GetLoadOrder(
                   co_await folly::coro::co_current_executor, nullptr, priority);
-    co_await RunLocalFileWriteAsync(finish(), order, async_backend_);
+    co_await RunLocalFileWriteAsync(finish(), order, file_.async_backend_);
 }
 
 folly::coro::Task<char*>
@@ -842,7 +847,7 @@ FileWriter::FinishAndMapAsync(bool populate) {
     if (populate)
         flags |= MAP_POPULATE;
 #endif
-    auto* data = mmap(nullptr, file_size_, PROT_READ, flags, fd_, 0);
+    auto* data = mmap(nullptr, file_size_, PROT_READ, flags, file_.fd_, 0);
     if (data == MAP_FAILED) {
         ThrowInfo(ErrorCode::MmapError,
                   "failed to map: {}, map_size={}",
@@ -850,7 +855,7 @@ FileWriter::FinishAndMapAsync(bool populate) {
                   file_size_);
     }
     auto unmap = folly::makeGuard([&] { munmap(data, file_size_); });
-    co_await CloseAsync();
+    co_await file_.CloseAsync();
     unmap.dismiss();
     co_return static_cast<char*>(data);
 }

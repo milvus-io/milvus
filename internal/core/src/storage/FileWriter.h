@@ -292,6 +292,70 @@ struct FileWriterConfig {
     NormalizeBufferSize(size_t buffer_size);
 };
 
+class FileWriter;
+class AsyncFileWriterTestAccessor;
+
+namespace detail {
+
+class FileHandle {
+    friend class storage::FileWriter;
+    friend class storage::FileWriterTestAccessor;
+    friend class storage::AsyncFileWriterTestAccessor;
+    friend class milvus::ChunkWritePlanTestAccessor;
+
+    FileHandle(std::string filename,
+               const FileWriterOptions& options,
+               WriteMode configured_mode);
+    ~FileHandle();
+    FileHandle(const FileHandle&) = delete;
+    FileHandle&
+    operator=(const FileHandle&) = delete;
+
+    LoadOrder
+    ResolveOrder(const folly::Executor* executor) const;
+    folly::coro::Task<void>
+    OpenAsync();
+    folly::coro::Task<void>
+    BeginFinish(size_t file_size, bool fully_written);
+    folly::coro::Task<void>
+    CloseAsync();
+
+    void
+    WriteInline(size_t offset,
+                const void* data,
+                size_t size,
+                const folly::CancellationToken& token,
+                io::WriteRateLimiter::WaitState& waits);
+
+    folly::coro::Task<void>
+    WriteAllAsync(size_t offset,
+                  const void* data,
+                  size_t size,
+                  folly::CancellationToken token,
+                  io::WriteRateLimiter::WaitState& waits);
+
+    // Per-writer completion injection for short-write/cancellation tests.
+    std::function<folly::coro::Task<int>(int, const void*, size_t, size_t)>
+        write_hook_for_test_;
+    std::function<int()> sync_file_data_hook_for_test_;
+
+    void
+    Cleanup() noexcept;
+
+    int fd_{-1};
+    const std::string filename_;
+    const bool use_direct_io_;
+    bool finished_{false};
+    bool fdatasync_on_finish_{false};
+    const AsyncFileIO::Backend async_backend_;
+    const std::optional<LoadOrder> order_;
+
+    const io::Priority priority_;
+    io::WriteRateLimiter& rate_limiter_;
+};
+
+}  // namespace detail
+
 // Omit the size for sequential writes, or declare a size (including zero)
 // for concurrent writes to disjoint ranges. Drain all writes before finishing.
 class FileWriter {
@@ -316,8 +380,6 @@ class FileWriter {
     OpenPositionedAsync(std::string filename,
                         size_t file_size,
                         FileWriterOptions options);
-
-    ~FileWriter();
 
     FileWriter(const FileWriter&) = delete;
     FileWriter&
@@ -376,46 +438,23 @@ class FileWriter {
     folly::coro::Task<void>
     AppendBlockAsync(const void* data, size_t size);
 
-    void
-    WriteInline(size_t offset,
-                const void* data,
-                size_t size,
-                const folly::CancellationToken& token,
-                io::WriteRateLimiter::WaitState& waits);
-
-    folly::coro::Task<void>
-    WriteAllAsync(size_t offset,
-                  const void* data,
-                  size_t size,
-                  folly::CancellationToken token,
-                  io::WriteRateLimiter::WaitState& waits);
-
     FileWriter(std::string filename,
                std::optional<size_t> file_size,
-               FileWriterOptions options);
-    void
-    Open();
+               FileWriterOptions options,
+               const FileWriterConfig& config);
     static folly::coro::Task<std::unique_ptr<FileWriter>>
     OpenAsync(std::string filename,
               std::optional<size_t> file_size,
               FileWriterOptions options);
 
-    LoadOrder
-    ResolveOrder(const folly::Executor* executor) const;
-    int
-    OpenFlags() const;
-    void
-    SetDescriptor(int result);
     folly::coro::Task<void>
     BeginFinish(bool fully_written);
-    folly::coro::Task<void>
-    CloseAsync();
 
     bool
     CanWriteWithoutCopy(size_t offset,
                         const void* data,
                         size_t size) const noexcept {
-        return !use_direct_io_ ||
+        return !file_.use_direct_io_ ||
                ((offset | reinterpret_cast<uintptr_t>(data) | size) &
                 FileWriterConfig::ALIGNMENT_MASK) == 0;
     }
@@ -425,30 +464,13 @@ class FileWriter {
     PreparedWrite
     PrepareWrite(size_t file_offset, const void* data, size_t size) const;
 
-    // Per-writer completion injection for short-write/cancellation tests.
-    std::function<folly::coro::Task<int>(int, const void*, size_t, size_t)>
-        write_hook_for_test_;
-    std::function<int()> sync_file_data_hook_for_test_;
-
-    void
-    Cleanup() noexcept;
-
-    int fd_{-1};
-    std::string filename_{""};
+    detail::FileHandle file_;
     // Declared length for positioned writes, committed bytes for appends.
     size_t file_size_;
     // Only sequential writers have a nonzero capacity.
     size_t capacity_{0};
     size_t buffered_{0};
     std::unique_ptr<void, decltype(&std::free)> buffer_{nullptr, std::free};
-    bool use_direct_io_;
-    bool finished_{false};
-    bool fdatasync_on_finish_{false};
-    const AsyncFileIO::Backend async_backend_;
-    const std::optional<LoadOrder> order_;
-
-    io::Priority priority_;
-    io::WriteRateLimiter& rate_limiter_;
 };
 
 }  // namespace milvus::storage
