@@ -116,6 +116,92 @@ func TestMinioHandler_NewMinioClientIAMForbiddenRetry(t *testing.T) {
 	assert.NotEqual(t, gotRequests[0].addr, gotRequests[1].addr)
 }
 
+func TestMinioHandler_CloseUploadsQueuedFiles(t *testing.T) {
+	const files = 8
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var uploaded []string
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			once.Do(func() {
+				close(started)
+				<-release
+			})
+			mu.Lock()
+			uploaded = append(uploaded, path.Base(r.URL.Path))
+			mu.Unlock()
+		}
+		w.Header().Set("ETag", `"etag"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3.Close()
+
+	client, err := minio.New(strings.TrimPrefix(s3.URL, "http://"), &minio.Options{Region: "us-east-1"})
+	require.NoError(t, err)
+	handler := &minioHandler{bucketName: "bucket", rootPath: "accesslog/", client: client}
+	handler.start(files)
+
+	dir := t.TempDir()
+	var want []string
+	for i := 0; i < files; i++ {
+		name := fmt.Sprintf("accesslog-%d.log", i)
+		require.NoError(t, os.WriteFile(path.Join(dir, name), []byte("log"), 0o600))
+		handler.Update(path.Join(dir, name), name)
+		want = append(want, name)
+	}
+
+	// close while the first upload is in flight and the others are still queued
+	<-started
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		handler.Close()
+	}()
+	<-handler.closeCh
+	close(release)
+	<-closed
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, want, uploaded)
+}
+
+func TestMinioHandler_CloseDoesNotHangOnStuckStorage(t *testing.T) {
+	origTimeout := closeUploadTimeout
+	closeUploadTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { closeUploadTimeout = origTimeout })
+
+	stop := make(chan struct{})
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-stop
+	}))
+	defer s3.Close()
+	defer close(stop)
+
+	client, err := minio.New(strings.TrimPrefix(s3.URL, "http://"), &minio.Options{Region: "us-east-1"})
+	require.NoError(t, err)
+	handler := &minioHandler{bucketName: "bucket", rootPath: "accesslog/", client: client}
+
+	file := path.Join(t.TempDir(), "accesslog.log")
+	require.NoError(t, os.WriteFile(file, []byte("log"), 0o600))
+	handler.taskCh = make(chan task, 1)
+	handler.taskCh <- task{objectName: file, filePath: "accesslog.log"}
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		handler.drain()
+	}()
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("drain did not stop after closeUploadTimeout")
+	}
+}
+
 func TestMinHandler_Basic(t *testing.T) {
 	var Params paramtable.ComponentParam
 	Params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
@@ -223,6 +309,6 @@ func createAndUpdateFile(handler *minioHandler, t time.Time, rootPath, prefix, e
 		return err
 	}
 
-	handler.update(oldFilePath, oldFileName)
+	handler.update(context.Background(), oldFilePath, oldFileName)
 	return nil
 }

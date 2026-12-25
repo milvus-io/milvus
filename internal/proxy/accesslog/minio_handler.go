@@ -33,6 +33,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+// closeUploadTimeout bounds how long Close spends uploading the files that are
+// still queued, so an unreachable MinIO cannot hang the shutdown on them.
+var closeUploadTimeout = 30 * time.Second
+
 type config struct {
 	address           string
 	bucketName        string
@@ -146,10 +150,29 @@ func (c *minioHandler) scheduler() {
 			mlog.Info(context.TODO(), "Update access log file to minIO",
 				mlog.String("object name", task.objectName),
 				mlog.String("file path", task.filePath))
-			c.update(task.objectName, task.filePath)
+			c.update(context.Background(), task.objectName, task.filePath)
 			c.Retention()
 		case <-c.closeCh:
+			c.drain()
 			mlog.Warn(context.TODO(), "close minio logger handler")
+			return
+		}
+	}
+}
+
+// drain uploads the files which were queued before the handler was closed.
+func (c *minioHandler) drain() {
+	ctx, cancel := context.WithTimeout(context.Background(), closeUploadTimeout)
+	defer cancel()
+	for {
+		select {
+		case task := <-c.taskCh:
+			if err := c.update(ctx, task.objectName, task.filePath); err != nil {
+				mlog.Warn(ctx, "failed to upload access log file on close",
+					mlog.String("object name", task.objectName),
+					mlog.Err(err))
+			}
+		default:
 			return
 		}
 	}
@@ -177,9 +200,9 @@ func (c *minioHandler) Update(objectName string, filePath string) {
 }
 
 // update log file to minio
-func (c *minioHandler) update(objectName string, filePath string) error {
+func (c *minioHandler) update(ctx context.Context, objectName string, filePath string) error {
 	path := join(c.rootPath, filePath)
-	_, err := c.client.FPutObject(context.Background(), c.bucketName, path, objectName, minio.PutObjectOptions{})
+	_, err := c.client.FPutObject(ctx, c.bucketName, path, objectName, minio.PutObjectOptions{})
 	return err
 }
 
