@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
@@ -117,6 +118,26 @@ func TestSendFirstTimeTickReturnsMessageOnSuccess(t *testing.T) {
 	assert.True(t, msg.MessageID().EQ(rmq.NewRmqID(1)))
 	assert.Equal(t, message.MessageTypeRecoveryBarrier, msg.MessageType())
 	assert.Equal(t, int32(1), walImpls.appendCount.Load())
+}
+
+func TestRecoveryBarrierDropsCachedLogIDs(t *testing.T) {
+	resource.InitForTest(t)
+	next := resource.Resource().IDAllocator()
+	previous := idalloc.NewIDAllocator(resource.Resource().MixCoordClient())
+	// The new owner already has an ID range from writing another channel.
+	_, err := next.Allocate(t.Context())
+	require.NoError(t, err)
+	lastLogID, err := previous.Allocate(t.Context())
+	require.NoError(t, err)
+
+	w := newFirstTimeTickWALImpls(func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return rmq.NewRmqID(2), nil
+	})
+	_, err = sendFirstTimeTick(t.Context(), w, rmq.NewRmqID(1))
+	require.NoError(t, err)
+	newLogID, err := next.Allocate(t.Context())
+	require.NoError(t, err)
+	require.Greater(t, newLogID, lastLogID)
 }
 
 func TestRecoveryBarrierFlushesOnlyLegacyWriters(t *testing.T) {

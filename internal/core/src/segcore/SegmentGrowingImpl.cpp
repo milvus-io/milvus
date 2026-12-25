@@ -2610,8 +2610,10 @@ SegmentGrowingImpl::load_column_group_data_internal(
             id_,
             column_group_id.get(),
             "SegmentGrowingImpl::load_column_group_data_internal()");
-        auto insert_files = info.insert_files;
-        storage::SortByPath(insert_files);
+        // Growing snapshots list files in flush order. A new StreamingNode
+        // can still have older log IDs cached, so sorting each group by ID
+        // can pair a primary key with another row's values.
+        const auto& insert_files = info.insert_files;
         auto fs = milvus::segcore::GetDefaultArrowFileSystem();
         auto column_group_info = FieldDataInfo(
             column_group_id.get(), num_rows, "", false, infos.shard);
