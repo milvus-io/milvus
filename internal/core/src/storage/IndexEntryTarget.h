@@ -69,7 +69,7 @@ struct IndexFileTarget {
             std::optional<LocalFileWriteContext> writes = std::nullopt);
     folly::coro::Task<void>
     PrepareAsync(proto::common::LoadPriority priority,
-                 AsyncFileIO::Backend backend,
+                 LocalFileWriteContext writes,
                  folly::CancellationToken token);
     bool
     Prepared() const noexcept {
