@@ -2713,6 +2713,9 @@ type AccessLogConfig struct {
 }
 
 type proxyConfig struct {
+	EnableReduceStream     ParamItem `refreshable:"true"`
+	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
+
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
 
@@ -2810,6 +2813,24 @@ func positiveProxyLimitFormatter(defaultValue string) func(string) string {
 }
 
 func (p *proxyConfig) init(base *BaseTable) {
+	p.EnableReduceStream = ParamItem{
+		Key:          "proxy.reduceStream.enabled",
+		Version:      "3.0.8",
+		DefaultValue: "false",
+		Doc:          "Enable streaming reduction for eligible Query, Search, and Hybrid Search requests.",
+		Export:       true,
+	}
+	p.EnableReduceStream.Init(base.mgr)
+	p.ReduceStreamChunkBytes = ParamItem{
+		Key:          "proxy.reduceStream.chunkBytes",
+		Version:      "3.0.8",
+		DefaultValue: "262144",
+		Formatter:    positiveProxyLimitFormatter("262144"),
+		Doc:          "Target reducible-payload bytes per Chunk for streaming reduction.",
+		Export:       true,
+	}
+	p.ReduceStreamChunkBytes.Init(base.mgr)
+
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",
 		Version:      "3.0.6",
@@ -4473,7 +4494,7 @@ Set to 0 to disable the penalty period.`,
 		Key:          "queryCoord.autoscale.precheckEnabled",
 		Version:      "3.0.0",
 		DefaultValue: "false",
-		Doc:          "Whether QueryCoord performs load resource precheck before committing load configuration changes and publishes demand counters after successful broadcasts. With tiered eviction enabled, only demand estimation is performed; capacity checks are skipped.",
+		Doc:          "Whether QueryCoord performs load resource precheck before committing load configuration changes and publishes demand counters after successful load broadcasts and completed bulk imports. With tiered eviction enabled, only demand estimation is performed; capacity checks are skipped.",
 		Export:       true,
 	}
 	p.AutoscalePrecheckEnabled.Init(base.mgr)
@@ -4587,6 +4608,7 @@ type queryNodeConfig struct {
 	StorageUsageTrackingEnabled     ParamItem `refreshable:"true"`
 	TieredRejectRemoteVectorOutput  ParamItem `refreshable:"true"`
 	TieredLazyColumnGroupEnabled    ParamItem `refreshable:"true"`
+	TieredLazyIndexSlotEnabled      ParamItem `refreshable:"true"`
 
 	KnowhereScoreConsistency ParamItem `refreshable:"false"`
 
@@ -4910,6 +4932,15 @@ Defaults to "sync".`,
 		Export:       true,
 	}
 	p.TieredLazyColumnGroupEnabled.Init(base.mgr)
+
+	p.TieredLazyIndexSlotEnabled = ParamItem{
+		Key:          "queryNode.segcore.tieredStorage.lazyIndexSlotEnabled",
+		Version:      "3.0.9",
+		DefaultValue: "false",
+		Doc:          "When warmup is disabled, create sealed index translators and cache slots on first access. Changes apply to subsequent loads.",
+		Export:       true,
+	}
+	p.TieredLazyIndexSlotEnabled.Init(base.mgr)
 
 	p.TieredEvictionEnabled = ParamItem{
 		Key:          "queryNode.segcore.tieredStorage.evictionEnabled",
@@ -9235,8 +9266,8 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 	p.EnableDeferredBloomFilter = ParamItem{
 		Key:          "dataNode.compaction.enableDeferredBloomFilter",
 		Version:      "3.0.0",
-		DefaultValue: "false",
-		Doc:          "Enable deferred Bloom filter sizing for mix compactions estimated to produce multiple output segments. Read by DataCoord and passed to DataNode in the compaction plan. Single-output estimates use the existing path.",
+		DefaultValue: "true",
+		Doc:          "DataCoord reads this flag and passes it to DataNode via plan.JsonParams to size blocked Bloom filters from the rows written by Mix, Sort, and BumpSchemaVersion compactions.",
 		Export:       true,
 	}
 	p.EnableDeferredBloomFilter.Init(base.mgr)

@@ -137,15 +137,20 @@ MemFileManagerImpl::LoadFile(const std::string& filename) noexcept {
 std::map<std::string, std::unique_ptr<DataCodec>>
 MemFileManagerImpl::LoadIndexToMemory(
     const std::vector<std::string>& remote_files,
-    milvus::proto::common::LoadPriority priority) {
+    milvus::proto::common::LoadPriority priority,
+    const folly::CancellationToken& token) {
     std::map<std::string, std::unique_ptr<DataCodec>> file_to_index_data;
     auto parallel_degree =
         static_cast<uint64_t>(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
     std::vector<std::string> batch_files;
 
     auto LoadBatchIndexFiles = [&]() {
-        auto index_datas = GetObjectData(
-            rcm_.get(), batch_files, milvus::PriorityForLoad(priority));
+        auto index_datas = GetObjectData(rcm_.get(),
+                                         batch_files,
+                                         milvus::PriorityForLoad(priority),
+                                         /*is_field_data=*/true,
+                                         /*array_type=*/std::nullopt,
+                                         token);
         size_t idx = 0;
         storage::ProcessFuturesInOrder(
             index_datas, [&](std::unique_ptr<DataCodec> codec) {

@@ -30,8 +30,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1758,7 +1761,10 @@ func getQueryNode() *mocks.MockQueryNode {
 
 func getQueryNodeClient() *mocks.MockQueryNodeClient {
 	qn := &mocks.MockQueryNodeClient{}
-
+	// Legacy unary-mock tests expect Search/Query directly; report Unimplemented
+	// on stream RPCs so ReduceStream exercises its transparent unary fallback.
+	qn.EXPECT().SearchStream(mock.Anything).Return(nil, status.Error(codes.Unimplemented, "unary mock")).Maybe()
+	qn.EXPECT().QueryReduceStream(mock.Anything).Return(nil, status.Error(codes.Unimplemented, "unary mock")).Maybe()
 	return qn
 }
 

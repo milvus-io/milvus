@@ -477,6 +477,7 @@ func InitTieredStorage(params *paramtable.ComponentParam) error {
 	prefetchPoolThreads := C.uint32_t(hardware.GetCPUNum() * params.CommonCfg.LowPriorityThreadCoreCoefficient.GetAsInt())
 
 	C.SegcoreSetLazyColumnGroupEnabled(lazyColumnGroupEnabled)
+	C.SegcoreSetLazyIndexSlotEnabled(C.bool(params.QueryNodeCfg.TieredLazyIndexSlotEnabled.GetAsBool()))
 	C.ConfigureTieredStorage(scalarFieldCacheWarmupPolicy,
 		vectorFieldCacheWarmupPolicy,
 		scalarIndexCacheWarmupPolicy,
@@ -502,6 +503,10 @@ func InitTieredStorage(params *paramtable.ComponentParam) error {
 
 func getLazyColumnGroupEnabled() bool {
 	return bool(C.SegcoreGetLazyColumnGroupEnabled())
+}
+
+func getLazyIndexSlotEnabled() bool {
+	return bool(C.SegcoreGetLazyIndexSlotEnabled())
 }
 
 func UpdateTieredStorageConfig(params *paramtable.ComponentParam) error {
@@ -539,6 +544,7 @@ func UpdateTieredStorageConfig(params *paramtable.ComponentParam) error {
 	rejectRemoteVectorOutput := C.bool(params.QueryNodeCfg.TieredRejectRemoteVectorOutput.GetAsBool())
 
 	C.SegcoreSetLazyColumnGroupEnabled(lazyColumnGroupEnabled)
+	C.SegcoreSetLazyIndexSlotEnabled(C.bool(params.QueryNodeCfg.TieredLazyIndexSlotEnabled.GetAsBool()))
 	C.UpdateTieredStorageConfig(
 		loadingTimeoutMs,
 		warmupLoadingTimeoutMs,
@@ -905,6 +911,7 @@ func SetupCoreConfigChangelCallback() {
 		paramtable.Get().QueryNodeCfg.TieredWarmupScalarIndex.RegisterCallback(updateTieredStorageConfigCallback)
 		paramtable.Get().QueryNodeCfg.TieredWarmupVectorIndex.RegisterCallback(updateTieredStorageConfigCallback)
 		paramtable.Get().QueryNodeCfg.TieredLazyColumnGroupEnabled.RegisterCallback(updateTieredStorageConfigCallback)
+		paramtable.Get().QueryNodeCfg.TieredLazyIndexSlotEnabled.RegisterCallback(updateTieredStorageConfigCallback)
 	})
 }
 

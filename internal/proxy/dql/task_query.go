@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
+	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -435,9 +436,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		timezone          string
 		extractTimeFields []string
 	)
-	reduceStopForBestStr, err := funcutil.GetAttrByKeyFromRepeatedKV(ReduceStopForBestKey, queryParamsPair)
-	// if reduce_stop_for_best is provided
-	if err == nil {
+	if reduceStopForBestStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(ReduceStopForBestKey, queryParamsPair); ok {
 		reduceStopForBest, err = strconv.ParseBool(reduceStopForBestStr)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("true or false", reduceStopForBestStr,
@@ -445,9 +444,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	isIteratorStr, err := funcutil.GetAttrByKeyFromRepeatedKV(IteratorField, queryParamsPair)
-	// if reduce_stop_for_best is provided
-	if err == nil {
+	if isIteratorStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, queryParamsPair); ok {
 		isIterator, err = strconv.ParseBool(isIteratorStr)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("true or false", isIteratorStr,
@@ -455,8 +452,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	collectionIdStr, err := funcutil.GetAttrByKeyFromRepeatedKV(CollectionID, queryParamsPair)
-	if err == nil {
+	if collectionIdStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, queryParamsPair); ok {
 		collectionID, err = strconv.ParseInt(collectionIdStr, 0, 64)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("int value for collection_id", CollectionID,
@@ -475,9 +471,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 
 	limit = typeutil.Unlimited
 	isLimitProvided := false
-	limitStr, err := funcutil.GetAttrByKeyFromRepeatedKV(LimitKey, queryParamsPair)
-	// if limit is provided
-	if err == nil {
+	if limitStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(LimitKey, queryParamsPair); ok {
 		isLimitProvided = true
 		limit, err = strconv.ParseInt(limitStr, 0, 64)
 		if err != nil {
@@ -485,9 +479,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 	if isLimitProvided {
-		offsetStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OffsetKey, queryParamsPair)
-		// if offset is provided
-		if err == nil {
+		if offsetStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OffsetKey, queryParamsPair); ok {
 			offset, err = strconv.ParseInt(offsetStr, 0, 64)
 			if err != nil {
 				return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", OffsetKey, offsetStr)
@@ -504,17 +496,15 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		return nil, merr.WrapErrParameterInvalidMsg("unknown or invalid IANA Time Zone ID: %s", timezone)
 	}
 
-	extractTimeFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(TimefieldsKey, queryParamsPair)
-	if err == nil {
+	if extractTimeFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(TimefieldsKey, queryParamsPair); ok {
 		extractTimeFields = strings.FieldsFunc(extractTimeFieldsStr, func(r rune) bool {
 			return r == ',' || r == ' '
 		})
 	}
 
 	// parse group by fields
-	groupByFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, queryParamsPair)
 	var groupByFields []string
-	if err == nil {
+	if groupByFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, queryParamsPair); ok {
 		splitFields := strings.Split(groupByFieldsStr, ",")
 		for _, field := range splitFields {
 			trimmed := strings.TrimSpace(field)
@@ -525,9 +515,8 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 	}
 
 	// parse order by fields (e.g., "price:desc,rating:asc"). Only colon-separated format is supported.
-	orderByFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OrderByFieldsKey, queryParamsPair)
 	var orderByFields []string
-	if err == nil {
+	if orderByFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OrderByFieldsKey, queryParamsPair); ok {
 		splitFields := strings.Split(orderByFieldsStr, ",")
 		for _, field := range splitFields {
 			trimmed := strings.TrimSpace(field)
@@ -1023,9 +1012,6 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 func (t *QueryTask) Execute(ctx context.Context) error {
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute query %d", t.ID()))
 	defer tr.CtxElapse(ctx, "done")
-	log := mlog.With(mlog.Int64("collection", t.GetCollectionID()),
-		mlog.Int64s("partitionIDs", t.GetPartitionIDs()),
-		mlog.String("requestType", t.getQueryLabel()))
 
 	t.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
 	// Built once, ahead of the namespace fast path below, so that the fast
@@ -1040,10 +1026,23 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 		Exec:           t.queryShard,
 		SkipChannel:    t.skipRequeryChannel,
 		StatsClass:     "query/" + t.resolvedConsistencyLevel.String(),
-		Hedgeable:      true,
 		PreferredNodes: t.preferredNodes,
-		ReadOnly:       true,
 	}
+	cfg := &paramtable.Get().ProxyCfg
+	if cfg.EnableReduceStream.GetAsBool() && !t.reQuery && queryutil.SupportsQueryReduceStream(t.RetrieveRequest) {
+		return t.executeQueryStream(ctx, workload, cfg.ReduceStreamChunkBytes.GetAsInt64())
+	}
+	// Only the unary callback publishes through shardclient.CommitAttempt and
+	// completes before LBPolicyImpl.Execute's errgroup cancels its derived ctx.
+	workload.Hedgeable = true
+	workload.ReadOnly = true
+	return t.executeQuery(ctx, workload)
+}
+
+func (t *QueryTask) executeQuery(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
+	log := mlog.With(mlog.Int64("collection", t.GetCollectionID()),
+		mlog.Int64s("partitionIDs", t.GetPartitionIDs()),
+		mlog.String("requestType", t.getQueryLabel()))
 	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
 		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
 		if err != nil {
@@ -1213,8 +1212,7 @@ func (t *QueryTask) skipRequeryChannel(channel string) bool {
 	return t.fastSkip && len(t.channelsMvcc) > 0 && !present
 }
 
-func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
-	ctx = retry.WithMaxAttemptsContext(ctx, 1)
+func (t *QueryTask) shardQueryRequest(nodeID int64, channel string) *querypb.QueryRequest {
 	needOverrideMvcc := false
 	mvccTs := t.MvccTimestamp
 	if len(t.channelsMvcc) > 0 {
@@ -1231,10 +1229,18 @@ func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.Query
 		retrieveReq.GuaranteeTimestamp = mvccTs
 	}
 	retrieveReq.ConsistencyLevel = t.ConsistencyLevel
-	req := &querypb.QueryRequest{
+	return &querypb.QueryRequest{
 		Req:         retrieveReq,
 		DmlChannels: []string{channel},
 		Scope:       querypb.DataScope_All,
+	}
+}
+
+func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
+	ctx = retry.WithMaxAttemptsContext(ctx, 1)
+	req := t.shardQueryRequest(nodeID, channel)
+	if req == nil {
+		return nil
 	}
 
 	log := mlog.With(mlog.Int64("collection", t.GetCollectionID()),

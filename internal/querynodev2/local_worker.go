@@ -18,10 +18,14 @@ package querynodev2
 
 import (
 	"context"
+	"io"
+	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
+	"github.com/milvus-io/milvus/internal/util/queryutil"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamrpc"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -82,6 +86,67 @@ func (w *LocalWorker) SearchSegments(ctx context.Context, req *querypb.SearchReq
 		resource.MsgPins.Release(resp) // no-op if not pinned
 	}
 	return resp, nil
+}
+
+func (w *LocalWorker) SearchSegmentsStream(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32) (searchreducestream.ReduceStream, error) {
+	if req.GetReq() == nil || len(req.GetDmlChannels()) != 1 || chunkBytes <= 0 || req.GetReq().GetIsAdvanced() || req.GetFilterOnly() {
+		return nil, merr.WrapErrServiceInternalMsg("invalid SearchStream request")
+	}
+	resp, err := w.SearchSegments(ctx, req)
+	if err := merr.CheckRPCCall(resp, err); err != nil {
+		return nil, err
+	}
+	return &localReduceStream[internalpb.SearchResults]{result: resp}, nil
+}
+
+func (w *LocalWorker) QuerySegmentsReduceStream(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32) (queryutil.ReduceStream, error) {
+	if len(req.GetDmlChannels()) != 1 || chunkBytes <= 0 {
+		return nil, merr.WrapErrServiceInternalMsg("unsupported QueryReduceStream request")
+	}
+	resp, err := w.QuerySegments(ctx, req)
+	if err := merr.CheckRPCCall(resp, err); err != nil {
+		return nil, err
+	}
+	return &localReduceStream[internalpb.RetrieveResults]{result: resp}, nil
+}
+
+// localReduceStream delivers an in-process worker result directly without
+// spawning an InMemoryStreamer goroutine or splitting into sub-Chunks.
+type localReduceStream[T any] struct {
+	mu     sync.Mutex
+	result *T
+	closed bool
+}
+
+func (s *localReduceStream[T]) Recv() (*T, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, io.ErrClosedPipe
+	}
+	if s.result != nil {
+		result := s.result
+		s.result = nil
+		return result, nil
+	}
+	return nil, io.EOF
+}
+
+func (s *localReduceStream[T]) TryRecv() (*T, bool, error) {
+	chunk, err := s.Recv()
+	return chunk, true, err
+}
+
+func (s *localReduceStream[T]) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.result = nil
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *localReduceStream[T]) Interrupt() (*T, error) {
+	return nil, merr.ErrServiceUnimplemented
 }
 
 func (w *LocalWorker) QueryStreamSegments(ctx context.Context, req *querypb.QueryRequest, srv streamrpc.QueryStreamServer) error {

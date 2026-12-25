@@ -42,6 +42,7 @@
 #include "storage/PluginLoader.h"
 #include "storage/RemoteInputStream.h"
 #include "storage/RemoteOutputStream.h"
+#include "storage/StatusToErrorCode.h"
 #include "pb/index_coord.pb.h"
 #include "storage/Types.h"
 
@@ -229,9 +230,11 @@ class FileManagerImpl : public milvus::FileManager {
                                               : GetRemoteTextLogPrefix();
         remote_file_path += "/" + local_file_name;
         auto remote_file = fs_->OpenInputFile(remote_file_path);
-        AssertInfo(remote_file.ok(),
-                   "failed to open remote file, reason: {}",
-                   remote_file.status().ToString());
+        if (!remote_file.ok()) {
+            ThrowInfo(ArrowStatusToErrorCode(remote_file.status()),
+                      "failed to open remote file, reason: {}",
+                      remote_file.status().ToString());
+        }
         return std::static_pointer_cast<milvus::InputStream>(
             std::make_shared<milvus::storage::RemoteInputStream>(
                 std::move(remote_file.ValueOrDie())));

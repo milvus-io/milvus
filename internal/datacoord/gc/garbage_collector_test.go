@@ -40,6 +40,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -4155,4 +4156,191 @@ func TestRecycleDroppedSegmentsDuringRestore(t *testing.T) {
 	mt.HasActiveCopySegmentJob = nil
 	gc.RecycleDroppedSegments(ctx, nil)
 	require.Nil(t, mt.GetSegment(ctx, 1))
+}
+
+type pendingSnapshotTestBroker struct {
+	broker2.Broker
+}
+
+func (*pendingSnapshotTestBroker) HasCollection(context.Context, int64) (bool, error) {
+	return true, nil
+}
+
+func TestGarbageCollector_PendingSnapshotConcurrencyAndAmbiguousCommit(t *testing.T) {
+	paramtable.Init()
+	oldTimeout := paramtable.Get().DataCoordCfg.SnapshotPendingTimeout.SwapTempValue("0")
+	defer paramtable.Get().DataCoordCfg.SnapshotPendingTimeout.SwapTempValue(oldTimeout)
+
+	newEnv := func(t *testing.T) (*datacoord.Catalog, *storage.LocalChunkManager, *snapshot.SnapshotMeta, *GarbageCollector) {
+		ctx := t.Context()
+		cat := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm, err := snapshot.NewSnapshotMeta(ctx, cat, cm)
+		require.NoError(t, err)
+		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm, SnapshotMeta: sm, Broker: &pendingSnapshotTestBroker{}})
+		t.Cleanup(func() { gc.Close(); sm.Close() })
+		return cat, cm, sm, gc
+	}
+	newData := func(name string) *snapshotstorage.SnapshotData {
+		return &snapshotstorage.SnapshotData{
+			SnapshotInfo: &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, Name: name},
+			Collection:   &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "c100"}},
+			Segments:     []*datapb.SegmentDescription{{SegmentId: 1000}},
+		}
+	}
+
+	t.Run("active_save_skipped_without_blocking_and_commits", func(t *testing.T) {
+		ctx := t.Context()
+		cat, cm, sm, gc := newEnv(t)
+		inWrite, releaseWrite := make(chan struct{}), make(chan struct{})
+		var origSave func(*snapshotstorage.SnapshotWriter, context.Context, *snapshotstorage.SnapshotData) (string, error)
+		p := mockey.Mock((*snapshotstorage.SnapshotWriter).Save).Origin(&origSave).To(
+			func(w *snapshotstorage.SnapshotWriter, callCtx context.Context, data *snapshotstorage.SnapshotData) (string, error) {
+				close(inWrite)
+				<-releaseWrite
+				return origSave(w, callCtx, data)
+			}).Build()
+		defer p.UnPatch()
+
+		saveDone := make(chan error, 1)
+		go func() { saveDone <- sm.SaveSnapshot(ctx, newData("active")) }()
+		<-inWrite
+		gc.recycleSnapshots(ctx, nil) // Skips busy writer without blocking.
+		close(releaseWrite)
+		require.NoError(t, <-saveDone)
+
+		gc.recycleSnapshots(ctx, nil)
+		stored, exists, err := cat.GetSnapshot(ctx, 100, 5000)
+		require.NoError(t, err)
+		require.True(t, exists && stored.GetState() == datapb.SnapshotState_SnapshotStateCommitted)
+		manifestDir, metaPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+		require.FileExists(t, snapshotstorage.GetSegmentManifestPath(manifestDir, 1000))
+		require.FileExists(t, metaPath)
+	})
+
+	t.Run("ambiguous_commit_reply_lost_not_cleaned", func(t *testing.T) {
+		ctx := t.Context()
+		cat, cm, sm, gc := newEnv(t)
+		var capturedPending *datapb.SnapshotInfo
+		func() {
+			var origSave func(*datacoord.Catalog, context.Context, *datapb.SnapshotInfo) error
+			pSave := mockey.Mock((*datacoord.Catalog).SaveSnapshot).Origin(&origSave).To(
+				func(c *datacoord.Catalog, callCtx context.Context, info *datapb.SnapshotInfo) error {
+					if info.GetState() == datapb.SnapshotState_SnapshotStatePending {
+						capturedPending = proto.Clone(info).(*datapb.SnapshotInfo)
+						return origSave(c, callCtx, info)
+					}
+					if err := origSave(c, callCtx, info); err != nil {
+						return err
+					}
+					return context.DeadlineExceeded
+				}).Build()
+			defer pSave.UnPatch()
+			require.ErrorIs(t, sm.SaveSnapshot(ctx, newData("lost_reply")), context.DeadlineExceeded)
+		}()
+		require.NotNil(t, capturedPending)
+		_, inMem := sm.SnapshotID2Info.Get(5000)
+		require.False(t, inMem)
+
+		pPending := mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return([]*datapb.SnapshotInfo{capturedPending}, nil).Build()
+		defer pPending.UnPatch()
+		gc.recycleSnapshots(ctx, nil)
+		stored, exists, err := cat.GetSnapshot(ctx, 100, 5000)
+		require.NoError(t, err)
+		require.True(t, exists && stored.GetState() == datapb.SnapshotState_SnapshotStateCommitted)
+		_, metaPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+		require.FileExists(t, metaPath)
+	})
+
+	t.Run("failed_save_fenced_during_write_and_converges_after_io_retry", func(t *testing.T) {
+		ctx := t.Context()
+		cat, cm, sm, gc := newEnv(t)
+		inWrite, releaseWrite := make(chan struct{}), make(chan struct{})
+		manifestDir, metaPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+		manifestPath := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+
+		func() {
+			var origSave func(*snapshotstorage.SnapshotWriter, context.Context, *snapshotstorage.SnapshotData) (string, error)
+			pWrite := mockey.Mock((*snapshotstorage.SnapshotWriter).Save).Origin(&origSave).To(
+				func(w *snapshotstorage.SnapshotWriter, callCtx context.Context, data *snapshotstorage.SnapshotData) (string, error) {
+					close(inWrite)
+					<-releaseWrite
+					return origSave(w, callCtx, data)
+				}).Build()
+			defer pWrite.UnPatch()
+			var origCatalogSave func(*datacoord.Catalog, context.Context, *datapb.SnapshotInfo) error
+			pPhase2Err := mockey.Mock((*datacoord.Catalog).SaveSnapshot).Origin(&origCatalogSave).To(
+				func(c *datacoord.Catalog, callCtx context.Context, info *datapb.SnapshotInfo) error {
+					if info.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+						return context.Canceled
+					}
+					return origCatalogSave(c, callCtx, info)
+				}).Build()
+			defer pPhase2Err.UnPatch()
+
+			saveDone := make(chan error, 1)
+			go func() { saveDone <- sm.SaveSnapshot(ctx, newData("failed_phase2")) }()
+			<-inWrite
+			// GC while writer is active must skip and keep the PENDING marker intact.
+			gc.recycleSnapshots(ctx, nil)
+			close(releaseWrite)
+			require.ErrorIs(t, <-saveDone, context.Canceled)
+		}()
+
+		// First post-failure GC hits transient S3 error and retains PENDING for retry.
+		func() {
+			pFail := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).Return(errors.New("transient s3 err")).Build()
+			defer pFail.UnPatch()
+			gc.recycleSnapshots(ctx, nil)
+		}()
+		stored, exists, err := cat.GetSnapshot(ctx, 100, 5000)
+		require.NoError(t, err)
+		require.True(t, exists && stored.GetState() == datapb.SnapshotState_SnapshotStatePending)
+		require.FileExists(t, manifestPath)
+		require.FileExists(t, metaPath)
+
+		// Next GC cycle removes both S3 files and the catalog marker with zero leak.
+		gc.recycleSnapshots(ctx, nil)
+		_, exists, err = cat.GetSnapshot(ctx, 100, 5000)
+		require.NoError(t, err)
+		require.False(t, exists)
+		require.NoFileExists(t, manifestPath)
+		require.NoFileExists(t, metaPath)
+	})
+
+	t.Run("partial_prefix_delete_not_found_retains_pending_and_retries_remaining_object", func(t *testing.T) {
+		ctx := t.Context()
+		cat, cm, _, gc := newEnv(t)
+		pending := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, Name: "partial_404", State: datapb.SnapshotState_SnapshotStatePending, PendingStartTime: 1}
+		require.NoError(t, cat.SaveSnapshot(ctx, pending))
+		manifestDir, metaPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+		manifestA := snapshotstorage.GetSegmentManifestPath(manifestDir, 1000)
+		manifestB := snapshotstorage.GetSegmentManifestPath(manifestDir, 1001)
+		require.NoError(t, cm.Write(ctx, manifestA, []byte("a")))
+		require.NoError(t, cm.Write(ctx, manifestB, []byte("b")))
+		require.NoError(t, cm.Write(ctx, metaPath, []byte("meta")))
+
+		func() {
+			pPartial := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).To(
+				func(c *storage.LocalChunkManager, callCtx context.Context, _ string) error {
+					require.NoError(t, c.Remove(callCtx, manifestA))
+					return merr.WrapErrIoKeyNotFound(manifestA)
+				}).Build()
+			defer pPartial.UnPatch()
+			gc.recycleSnapshots(ctx, nil)
+		}()
+		stored, exists, err := cat.GetSnapshot(ctx, 100, 5000)
+		require.NoError(t, err)
+		require.True(t, exists && stored.GetState() == datapb.SnapshotState_SnapshotStatePending)
+		require.NoFileExists(t, manifestA)
+		require.FileExists(t, manifestB)
+		require.FileExists(t, metaPath)
+
+		gc.recycleSnapshots(ctx, nil)
+		_, exists, err = cat.GetSnapshot(ctx, 100, 5000)
+		require.NoError(t, err)
+		require.False(t, exists)
+		require.NoFileExists(t, manifestB)
+		require.NoFileExists(t, metaPath)
+	})
 }

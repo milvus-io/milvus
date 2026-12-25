@@ -781,6 +781,18 @@ func (h *HandlersV2) checkAuthorizationV2(ctx context.Context, c *gin.Context, i
 	return nil
 }
 
+// authorizeRequest keeps the caller's context when the check is skipped.
+// On success checkAuthorizationV2 puts the caller's roles on the Gin request.
+func (h *HandlersV2) authorizeRequest(ctx context.Context, c *gin.Context, req any, checkAuth, ignoreErr bool) (context.Context, error) {
+	if !checkAuth {
+		return ctx, nil
+	}
+	if err := h.checkAuthorizationV2(ctx, c, ignoreErr, req); err != nil {
+		return ctx, err
+	}
+	return c.Request.Context(), nil
+}
+
 func (h *HandlersV2) wrapperProxy(ctx context.Context, c *gin.Context, req any, checkAuth bool, ignoreErr bool, fullMethod string, handler func(reqCtx context.Context, req any) (any, error)) (interface{}, error) {
 	return h.wrapperProxyWithLimit(ctx, c, req, checkAuth, ignoreErr, fullMethod, false, nil, handler)
 }
@@ -790,12 +802,9 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 		span := trace.SpanFromContext(ctx)
 		span.AddEvent(baseGetter.GetBase().GetMsgType().String())
 	}
-	if checkAuth {
-		err := h.checkAuthorizationV2(ctx, ginCtx, ignoreErr, req)
-		if err != nil {
-			return nil, err
-		}
-		ctx = ginCtx.Request.Context()
+	ctx, err := h.authorizeRequest(ctx, ginCtx, req, checkAuth, ignoreErr)
+	if err != nil {
+		return nil, err
 	}
 	if checkLimit {
 		_, err := CheckLimiter(ctx, req, pxy)
@@ -2402,6 +2411,11 @@ func (h *HandlersV2) buildSearchRequest(ctx context.Context, c *gin.Context, htt
 		return nil, nil, abortRESTSearchError(c, err)
 	}
 	c.Set(ContextRequest, req)
+	// Guard schema validation, then recheck at dispatch in case an alias changed.
+	ctx, err = h.authorizeRequest(ctx, c, req, h.checkAuth, false)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
 	if err != nil {
@@ -2535,6 +2549,10 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		}
 	}
 
+	ctx, err = h.authorizeRequest(ctx, c, req, h.checkAuth, false)
+	if err != nil {
+		return nil, err
+	}
 	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
 	if err != nil {
 		// has already throw http in GetCollectionSchema if fails to get schema
@@ -2858,10 +2876,11 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 		if enStr, ok := httpReq.Params["enableDynamicField"]; ok {
 			enableDynamic, err = strconv.ParseBool(fmt.Sprintf("%v", enStr))
 			if err != nil {
+				err = merr.WrapErrParameterInvalidErr(err, "the value for enableDynamicField must be a boolean")
 				mlog.Warn(ctx, "high level restful api, parse enableDynamicField fail", mlog.Err(err), requestLogField)
 				HTTPAbortReturn(c, http.StatusOK, gin.H{
 					HTTPReturnCode:    merr.Code(err),
-					HTTPReturnMessage: "parse enableDynamicField fail, err:" + err.Error(),
+					HTTPReturnMessage: err.Error(),
 				})
 				return nil, err
 			}

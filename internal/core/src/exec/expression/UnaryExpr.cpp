@@ -1617,10 +1617,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
         auto op_type = expr_->op_type_;
         PkType pk = value_arg_.GetValue<IndexInnerType>();
         if (op_type == proto::plan::NotEqual) {
-            segment_->pk_range(op_ctx_, proto::plan::Equal, pk, cache_view);
+            segment_->pk_range(
+                op_ctx_, proto::plan::Equal, pk, cache_view, snapshot_);
             cache_view.flip();
         } else {
-            segment_->pk_range(op_ctx_, op_type, pk, cache_view);
+            segment_->pk_range(op_ctx_, op_type, pk, cache_view, snapshot_);
         }
     }
 
@@ -2349,7 +2350,9 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
             [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> exec::ExprCacheHelper::ComputeResult {
-                auto pw = segment_->GetTextIndex(op_ctx_, field_id_);
+                auto pw = snapshot_
+                              ? snapshot_->GetTextIndex(op_ctx_, field_id_)
+                              : segment_->GetTextIndex(op_ctx_, field_id_);
                 auto index = pw.get();
                 TargetBitmap res;
                 if (op_type == proto::plan::OpType::TextMatch) {
@@ -2730,7 +2733,7 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
     using U =
         std::conditional_t<std::is_same_v<T, std::string_view>, std::string, T>;
     auto op_type = expr_->op_type_;
-    auto skip_index = segment_->GetSkipIndex();
+    auto skip_index = GetSkipIndex();
     U val = GetValueFromProto<U>(expr_->val_);
 
     std::vector<int64_t> chunks_may_hit;
@@ -2741,7 +2744,7 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
         chunks_may_hit.push_back(i);
     }
 
-    segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+    PrefetchChunks(field_id_, chunks_may_hit);
 }
 
 }  // namespace exec

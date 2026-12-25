@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/dml"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -3077,8 +3078,8 @@ func TestCreateCollection(t *testing.T) {
 		path: path,
 		requestBody: []byte(`{"collectionName": "` + DefaultCollectionName + `", "dimension": 2, "idType": "Varchar",` +
 			`"params": {"max_length": 256, "enableDynamicField": 100, "shardsNum": 2, "consistencyLevel": "unknown", "ttlSeconds": 3600}}`),
-		errMsg:  "parse enableDynamicField fail, err:strconv.ParseBool: parsing \"100\": invalid syntax",
-		errCode: 65535,
+		errMsg:  "the value for enableDynamicField must be a boolean: strconv.ParseBool: parsing \"100\": invalid syntax",
+		errCode: 1100,
 	})
 
 	for _, testcase := range postTestCases {
@@ -5088,6 +5089,88 @@ func newRESTV2ServerForRBACTest(t *testing.T, pxy types.ProxyComponent) http.Han
 	})
 	h.RegisterRoutesToV2(appV2)
 	return DQLStreamingHTTPHandler(ginHandler)
+}
+
+func TestRESTV2SearchAuthorization(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	for _, key := range []string{params.CommonCfg.AuthorizationEnabled.Key, params.ProxyCfg.ResolveAliasForPrivilege.Key} {
+		require.NoError(t, params.Save(key, "true"))
+		t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	}
+
+	const (
+		username = "search_reader"
+		role     = "search_role"
+		db       = "db1"
+		alias    = "books_alias"
+		hybrid   = `{"collectionName":"%s","search":[{"data":[[0.1,0.2]]}],"rerank":{"strategy":"rrf","params":{"k":1}},"limit":3}`
+	)
+	proxy.InitEmptyMetaCacheForTest()
+	policy := privilege.GetPrivilegeCache()
+	require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
+		OpType: typeutil.CacheGrantPrivilege,
+		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), DefaultCollectionName, commonpb.ObjectPrivilege_PrivilegeSearch.String(), db),
+	}))
+	require.NoError(t, policy.RefreshPolicyInfo(t.Context(), typeutil.CacheOp{
+		OpType: typeutil.CacheAddUserToRole,
+		OpKey:  funcutil.EncodeUserRoleCache(username, role),
+	}))
+
+	// The same requests are invalid for multiple vectors and an Int64 key,
+	// but valid for a single vector and a VarChar key.
+	multi, err := metacache.NewSchemaInfo(generateCollectionSchemaWithVectorFields())
+	require.NoError(t, err)
+	single, err := metacache.NewSchemaInfo(generateCollectionSchema(schemapb.DataType_VarChar, false, true))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, action, body, message string
+		code                        int32
+	}{
+		{"search", SearchAction, `{"collectionName":"%s","data":[[0.1,0.2]],"limit":3}`, "multiple vector fields", merr.Code(merr.ErrIncorrectParameterFormat)},
+		{"search by ids", SearchAction, `{"collectionName":"%s","ids":["abc"]}`, "invalid int64 id", merr.Code(merr.ErrParameterInvalid)},
+		{"hybrid search", HybridSearchAction, hybrid, "multiple vector fields", merr.Code(merr.ErrIncorrectParameterFormat)},
+		{"advanced search", AdvancedSearchAction, hybrid, "multiple vector fields", merr.Code(merr.ErrIncorrectParameterFormat)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := proxy.NewMockCache(t)
+			engine := newRESTV2ServerForRBACTest(t, proxyComponentWithMetaCache{ProxyComponent: mocks.NewMockProxy(t), metaCache: cache})
+			post := func(database, collection string, status int) ReturnErrMsg {
+				t.Helper()
+				body := fmt.Sprintf(tc.body, collection)
+				req := httptest.NewRequest(http.MethodPost, versionalV2(EntityCategory, tc.action), strings.NewReader(body))
+				req.SetBasicAuth(username, "pwd")
+				req.Header.Set(HTTPHeaderDBName, database)
+				w := httptest.NewRecorder()
+				engine.ServeHTTP(w, req)
+				require.Equal(t, status, w.Code, w.Body.String())
+				var ret ReturnErrMsg
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &ret))
+				return ret
+			}
+
+			cache.EXPECT().ResolveCollectionAlias(mock.Anything, mock.Anything, DefaultCollectionName).Return(DefaultCollectionName, nil).Twice()
+			cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, DefaultCollectionName).Return(multi, nil).Once()
+			denied := post(util.DefaultDBName, DefaultCollectionName, http.StatusForbidden)
+			assert.Contains(t, denied.Message, commonpb.ObjectPrivilege_PrivilegeSearch.String())
+			cache.AssertNumberOfCalls(t, "GetCollectionSchema", 0)
+
+			allowed := post(db, DefaultCollectionName, http.StatusOK)
+			assert.Equal(t, tc.code, allowed.Code)
+			assert.Contains(t, allowed.Message, tc.message)
+
+			// Retarget the alias during schema lookup. Dispatch must recheck Search.
+			target := DefaultCollectionName
+			cache.EXPECT().ResolveCollectionAlias(mock.Anything, db, alias).RunAndReturn(
+				func(context.Context, string, string) (string, error) { return target, nil },
+			).Twice()
+			cache.EXPECT().GetCollectionSchema(mock.Anything, db, alias).Run(
+				func(context.Context, string, string) { target = "other_books" },
+			).Return(single, nil).Once()
+			changed := post(db, alias, http.StatusForbidden)
+			assert.Contains(t, changed.Message, commonpb.ObjectPrivilege_PrivilegeSearch.String())
+		})
+	}
 }
 
 // TestRESTV2AliasRBAC guards the alias-resolution wiring of the REST v2
@@ -8184,4 +8267,27 @@ func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
 	assert.EqualValues(t, 0, data["upsertCount"])
 	assert.Equal(t, []interface{}{}, data["upsertIds"])
 	assert.Equal(t, []interface{}{}, data["succIndex"])
+}
+
+func TestCreateCollectionQuickInvalidEnableDynamicField(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	proxy := &externalCollectionRESTProxy{}
+	engine := initHTTPServerV2(proxy, false)
+	req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionCategory, CreateAction),
+		strings.NewReader(`{"collectionName":"invalid_dynamic","dimension":128,"params":{"enableDynamicField":"invalid_bool"}}`))
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var response ReturnErrMsg
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, int32(1100), response.Code)
+	assert.Contains(t, response.Message, "enableDynamicField")
+	assert.Contains(t, response.Message, "invalid_bool")
+	assert.Contains(t, response.Message, "invalid syntax")
+	assert.Nil(t, proxy.createReq)
+	assert.Empty(t, proxy.createIndexReqs)
 }

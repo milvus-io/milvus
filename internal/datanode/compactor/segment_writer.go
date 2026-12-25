@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -41,6 +42,7 @@ type MultiSegmentWriter struct {
 
 	writer           *storage.BinlogValueWriter
 	currentSegmentID typeutil.UniqueID
+	reusedLOBs       reusedLOBs
 
 	maxRows     int64
 	segmentSize int64
@@ -96,6 +98,15 @@ func (alloc *compactionAlloactor) isSegmentIDBudgetExhausted() bool {
 
 func (alloc *compactionAlloactor) markSegmentIDBudgetExhausted() {
 	alloc.segmentIDBudgetExhausted = true
+}
+
+func withDeferredBloomFilter(opts []storage.RwOption, enabled bool, rows int64) []storage.RwOption {
+	if !enabled {
+		return opts
+	}
+	config := storage.DefaultPkStatsConfig(rows)
+	config.UseDeferredBloomFilter = true
+	return append(opts, storage.WithPkStatsConfig(config))
 }
 
 func NewMultiSegmentWriter(ctx context.Context, binlogIO io.BinlogIO, allocator *compactionAlloactor, segmentSize int64,
@@ -183,14 +194,32 @@ func (w *MultiSegmentWriter) sealWriter() error {
 	if w.writer == nil {
 		return nil
 	}
+	// Detach this output's references before the next segment starts counting.
+	files, err := w.reusedLOBs.takeFiles()
+	if err != nil {
+		_ = w.Abort()
+		return err
+	}
+	storageConfig := w.params.StorageConfig
 	writer, id := w.writer, w.currentSegmentID
 	ctx, channel, size, version := w.ctx, w.channel, w.segmentSize, w.storageVersion
 	finish := func() (*datapb.CompactionSegment, error) {
 		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version)
 		if err != nil {
 			storage.AbortBinlogWriter(writer.BinlogRecordWriter)
+			return nil, err
 		}
-		return result, err
+		if len(files) > 0 {
+			// GenerateJSONParams selects V3 for TEXT. Reuse requires its manifest.
+			if result.GetManifest() == "" {
+				return nil, merr.WrapErrServiceInternalMsg("missing manifest for segment %d with reused TEXT LOBs", id)
+			}
+			result.Manifest, err = compaction.WriteLobFilesToManifest(result.GetManifest(), files, storageConfig)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return result, nil
 	}
 	// Replay reuses the current writer slot. Resident text indexes need
 	// the current segment's columns until the index build completes.
@@ -317,6 +346,10 @@ func (w *MultiSegmentWriter) Write(r storage.Record) error {
 		return err
 	}
 	if err := w.writer.Write(r); err != nil {
+		return err
+	}
+	// Count only the rows accepted by this output.
+	if err := w.reusedLOBs.count(r); err != nil {
 		return err
 	}
 	if w.textIndexes != nil {

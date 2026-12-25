@@ -22,6 +22,8 @@
 #include <mutex>
 
 #include "common/PrometheusClient.h"
+#include "exec/expression/Expr.h"
+#include "exec/QueryContext.h"
 #include "exec/operator/search-groupby/GroupMembership.h"
 #include "exec/operator/search-groupby/SearchGroupByOperator.h"
 #include "common/Consts.h"
@@ -1162,6 +1164,109 @@ TEST(GroupMembershipTest, GrowingMmapStringUsesElementView) {
     for (size_t i = 0; i < values.size(); ++i) {
         EXPECT_EQ((*bitmap)[i], values[i] == values[0]);
     }
+}
+
+TEST(ExpressionSnapshotTest, ColumnAndLazyPredicateSurviveIndexReplacement) {
+    constexpr int64_t rows = 120;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("nullable_group", DataType::INT64, true);
+    schema->set_primary_field_id(pk);
+    auto data = segcore::DataGen(schema, rows, 42, 0, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto values = data.get_col<int64_t>(field);
+    auto valid = data.get_col_valid(field);
+    auto make_index = [&](const int64_t* input) {
+        auto index = std::make_unique<CountingScalarIndex>();
+        index->Build(rows, input, valid.data());
+        segcore::LoadIndexInfo info;
+        info.field_id = field.get();
+        info.field_type = DataType::INT64;
+        info.index_params = GenIndexParams(index.get());
+        info.cache_index =
+            CreateTestCacheIndex("group-snapshot", std::move(index));
+        return info;
+    };
+
+    // Keep snapshots without a read lease so the same segment can publish.
+    auto raw = segment->CaptureReadSnapshot();
+    auto first = make_index(values.data());
+    const auto index_id = first.index_id;
+    segment->LoadIndex(first);
+    segment->DropFieldData(field);
+    auto indexed = segment->CaptureReadSnapshot();
+    // Defer the first predicate evaluation until a different index with the
+    // same key has been published. Only the newer reader matches the sentinel.
+    constexpr int64_t sentinel = 987654321;
+    proto::plan::GenericValue bound;
+    bound.set_int64_val(sentinel);
+    auto predicate = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(
+            field, DataType::INT64, std::vector<std::string>{}, true),
+        proto::plan::Equal,
+        bound);
+    QueryContext old_query(
+        "pinned-predicate", segment.get(), rows, MAX_TIMESTAMP);
+    old_query.set_read_snapshot(indexed);
+    auto deferred = CompileExpression(predicate, &old_query, {}, false);
+    std::vector<int64_t> replacement(rows, sentinel);
+    auto second = make_index(replacement.data());
+    second.index_id = index_id;
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->TestLoadIndex(second, true, nullptr);
+
+    auto logical = std::make_shared<expr::ColumnExpr>(expr::ColumnInfo(
+        field, DataType::INT64, std::vector<std::string>{}, true));
+    auto check = [&](const auto& snapshot, const int64_t* expected) {
+        QueryContext query("pinned-column", segment.get(), rows, MAX_TIMESTAMP);
+        query.set_read_snapshot(snapshot);
+        auto physical = CompileExpression(logical, &query, {}, false);
+        ExecContext exec(&query);
+        EvalCtx ctx(&exec);
+        VectorPtr result;
+        physical->Eval(ctx, result);
+        auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(column->size(), rows);
+        for (int64_t row = 0; row < rows; ++row) {
+            EXPECT_EQ(column->ValidAt(row), valid[row]) << row;
+            if (valid[row]) {
+                EXPECT_EQ(column->ValueAt<int64_t>(row), expected[row]) << row;
+            }
+        }
+    };
+    check(raw, values.data());
+    check(indexed, values.data());
+    auto latest = segment->CaptureReadSnapshot();
+    check(latest, replacement.data());
+
+    auto evaluate = [&](QueryContext& query,
+                        const ExprPtr& physical,
+                        const int64_t* expected) {
+        ExecContext exec(&query);
+        EvalCtx ctx(&exec);
+        VectorPtr result;
+        physical->Eval(ctx, result);
+        auto bitmap = std::dynamic_pointer_cast<ColumnVector>(result);
+        ASSERT_NE(bitmap, nullptr);
+        ASSERT_EQ(bitmap->size(), rows);
+        TargetBitmapView matches(bitmap->GetRawData(), rows);
+        for (int64_t row = 0; row < rows; ++row) {
+            EXPECT_EQ(bitmap->ValidAt(row), valid[row]) << row;
+            if (valid[row]) {
+                EXPECT_EQ(bool(matches[row]), expected[row] == sentinel) << row;
+            }
+        }
+    };
+    evaluate(old_query, deferred, values.data());
+    QueryContext new_query(
+        "latest-predicate", segment.get(), rows, MAX_TIMESTAMP);
+    new_query.set_read_snapshot(latest);
+    evaluate(new_query,
+             CompileExpression(predicate, &new_query, {}, false),
+             replacement.data());
 }
 
 TEST(GroupMembershipTest, PinnedGroupSourcesSurviveReplacement) {

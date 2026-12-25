@@ -2467,3 +2467,57 @@ func TestCatalog_ExportSnapshotTasks(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, jobs, 1, "tasks are removed before their owning job")
 }
+
+type snapshotGetMetaKV struct {
+	basekv.MetaKv
+	values  map[string]string
+	loadErr error
+}
+
+func (m *snapshotGetMetaKV) Load(_ context.Context, key string) (string, error) {
+	if m.loadErr != nil {
+		return "", m.loadErr
+	}
+	if v, ok := m.values[key]; ok {
+		return v, nil
+	}
+	return "", merr.WrapErrIoKeyNotFound(key)
+}
+
+func (m *snapshotGetMetaKV) Save(_ context.Context, k, v string) error {
+	m.values[k] = v
+	return nil
+}
+
+func TestCatalog_GetSnapshot(t *testing.T) {
+	ctx := t.Context()
+	kv := &snapshotGetMetaKV{values: make(map[string]string)}
+	catalog := &Catalog{MetaKv: kv}
+
+	got, exists, err := catalog.GetSnapshot(ctx, 100, 1)
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.Nil(t, got)
+
+	kv.loadErr = merr.ErrServiceUnavailable
+	_, _, err = catalog.GetSnapshot(ctx, 100, 1)
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	kv.loadErr = nil
+
+	kv.values[buildSnapshotKey(100, 1)] = "bad-proto"
+	_, _, err = catalog.GetSnapshot(ctx, 100, 1)
+	require.Error(t, err)
+
+	want := &datapb.SnapshotInfo{
+		Id:               1,
+		CollectionId:     100,
+		Name:             "s1",
+		State:            datapb.SnapshotState_SnapshotStatePending,
+		PendingStartTime: 10,
+	}
+	require.NoError(t, catalog.SaveSnapshot(ctx, want))
+	got, exists, err = catalog.GetSnapshot(ctx, 100, 1)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.True(t, proto.Equal(want, got))
+}

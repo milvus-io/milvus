@@ -5529,9 +5529,9 @@ TEST(SealedSegmentCowState,
                 final_delta,
                 [&] {
                     auto published = sealed->TestGetPublishedStateSnapshot();
-                    ASSERT_EQ(
-                        published->runtime->vector_indexings.at(vec)->indexing_,
-                        published_cache_index);
+                    ASSERT_EQ(published->runtime->vector_indexings.at(vec)
+                                  ->indexing_.Peek(),
+                              published_cache_index);
                     EXPECT_FALSE(
                         published_warmup_token.isCancellationRequested());
                     if (fail_before_publish) {
@@ -5550,14 +5550,16 @@ TEST(SealedSegmentCowState,
     stage_replacement(true);
     EXPECT_FALSE(published_warmup_token.isCancellationRequested());
     auto after_rollback = sealed->TestGetPublishedStateSnapshot();
-    ASSERT_EQ(after_rollback->runtime->vector_indexings.at(vec)->indexing_,
-              published_cache_index);
+    ASSERT_EQ(
+        after_rollback->runtime->vector_indexings.at(vec)->indexing_.Peek(),
+        published_cache_index);
 
     stage_replacement(false);
     EXPECT_TRUE(published_warmup_token.isCancellationRequested());
     auto after_publish = sealed->TestGetPublishedStateSnapshot();
-    ASSERT_NE(after_publish->runtime->vector_indexings.at(vec)->indexing_,
-              published_cache_index);
+    ASSERT_NE(
+        after_publish->runtime->vector_indexings.at(vec)->indexing_.Peek(),
+        published_cache_index);
 }
 
 TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
@@ -5589,12 +5591,12 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     ASSERT_NE(before->runtime, nullptr);
     ASSERT_TRUE(before->runtime->scalar_indexings.count(payload) > 0);
     auto published_before_replace =
-        before->runtime->scalar_indexings.at(payload);
+        before->runtime->scalar_indexings.at(payload).Peek();
     ASSERT_EQ(published_before_replace, first_cache_index);
 
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
     ASSERT_TRUE(runtime->scalar_indexings.count(payload) > 0);
-    auto stale_runtime_index = runtime->scalar_indexings.at(payload);
+    auto stale_runtime_index = runtime->scalar_indexings.at(payload).Peek();
     ASSERT_EQ(stale_runtime_index, first_cache_index);
 
     LoadIndexInfo replacement_index;
@@ -5612,7 +5614,7 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
 
     ASSERT_TRUE(runtime->scalar_indexings.count(payload) > 0);
     EXPECT_EQ(runtime->scalar_indexings.size(), 1);
-    auto updated_runtime_index = runtime->scalar_indexings.at(payload);
+    auto updated_runtime_index = runtime->scalar_indexings.at(payload).Peek();
     EXPECT_EQ(updated_runtime_index, replacement_cache_index);
     EXPECT_NE(updated_runtime_index, stale_runtime_index);
 
@@ -5620,7 +5622,7 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     ASSERT_NE(staged_only, nullptr);
     ASSERT_NE(staged_only->runtime, nullptr);
     ASSERT_TRUE(staged_only->runtime->scalar_indexings.count(payload) > 0);
-    EXPECT_EQ(staged_only->runtime->scalar_indexings.at(payload),
+    EXPECT_EQ(staged_only->runtime->scalar_indexings.at(payload).Peek(),
               first_cache_index);
 
     ChunkedSegmentSealedImpl::StateDelta delta;
@@ -5634,7 +5636,8 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     ASSERT_NE(next->runtime, nullptr);
     EXPECT_EQ(next->runtime->scalar_indexings.size(), 1);
     ASSERT_TRUE(next->runtime->scalar_indexings.count(payload) > 0);
-    auto published_runtime_index = next->runtime->scalar_indexings.at(payload);
+    auto published_runtime_index =
+        next->runtime->scalar_indexings.at(payload).Peek();
     EXPECT_EQ(published_runtime_index, replacement_cache_index);
     EXPECT_NE(published_runtime_index, stale_runtime_index);
     EXPECT_EQ(next->runtime->ngram_fields.count(payload), 0);
@@ -5835,7 +5838,8 @@ TEST(SealedSegmentCowState, JsonIndexStagesAndFollowsSnapshotLifetime) {
 
     auto published = sealed->TestGetPublishedStateSnapshot();
     ASSERT_EQ(published->runtime->json_indices.size(), 1);
-    EXPECT_EQ(published->runtime->json_indices.front().index, loaded_index);
+    EXPECT_EQ(published->runtime->json_indices.front().index.Peek(),
+              loaded_index);
     EXPECT_TRUE(sealed->HasJsonIndex(json));
 }
 
@@ -5861,9 +5865,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
              is_ngram ? index::NGRAM_INDEX_TYPE : index::INVERTED_INDEX_TYPE},
             {JSON_PATH, std::move(path)},
         };
-        if (!is_ngram) {
-            info.index_params[JSON_CAST_TYPE] = "DOUBLE";
-        }
+        info.index_params[JSON_CAST_TYPE] = is_ngram ? "VARCHAR" : "DOUBLE";
         auto indexing =
             GenScalarIndexing<int64_t>(values.size(), values.data());
         info.cache_index =
@@ -5909,10 +5911,11 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
         [&] {
             ASSERT_EQ(runtime->json_indices.size(), 1);
             EXPECT_EQ(runtime->json_indices.front().nested_path, "b");
-            EXPECT_EQ(runtime->json_indices.front().index, sibling_index);
+            EXPECT_EQ(runtime->json_indices.front().index.Peek(),
+                      sibling_index);
             ASSERT_EQ(runtime->ngram_indexings.count(json), 1);
             ASSERT_EQ(runtime->ngram_indexings.at(json).count("a"), 1);
-            EXPECT_EQ(runtime->ngram_indexings.at(json).at("a"),
+            EXPECT_EQ(runtime->ngram_indexings.at(json).at("a").Peek(),
                       replacement_index);
             EXPECT_TRUE(GetFieldBit(staged->index_ready_bitset, json));
 
@@ -5923,9 +5926,10 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
     auto published = sealed->TestGetPublishedStateSnapshot();
     ASSERT_EQ(published->runtime->json_indices.size(), 1);
     EXPECT_EQ(published->runtime->json_indices.front().nested_path, "b");
-    EXPECT_EQ(published->runtime->json_indices.front().index, sibling_index);
+    EXPECT_EQ(published->runtime->json_indices.front().index.Peek(),
+              sibling_index);
     ASSERT_EQ(published->runtime->ngram_indexings.count(json), 1);
-    EXPECT_EQ(published->runtime->ngram_indexings.at(json).at("a"),
+    EXPECT_EQ(published->runtime->ngram_indexings.at(json).at("a").Peek(),
               replacement_index);
     EXPECT_TRUE(GetFieldBit(published->index_ready_bitset, json));
 
@@ -5935,7 +5939,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
         current->runtime->json_indices.end(),
         [](const auto& index) { return index.nested_path == "a"; });
     ASSERT_NE(old_path, current->runtime->json_indices.end());
-    EXPECT_EQ(old_path->index, original_index);
+    EXPECT_EQ(old_path->index.Peek(), original_index);
 }
 
 TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
@@ -5960,9 +5964,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
              is_ngram ? index::NGRAM_INDEX_TYPE : index::INVERTED_INDEX_TYPE},
             {JSON_PATH, std::move(path)},
         };
-        if (!is_ngram) {
-            info.index_params[JSON_CAST_TYPE] = "DOUBLE";
-        }
+        info.index_params[JSON_CAST_TYPE] = is_ngram ? "VARCHAR" : "DOUBLE";
         auto indexing =
             GenScalarIndexing<int64_t>(values.size(), values.data());
         info.cache_index =
@@ -5981,7 +5983,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
     auto current = sealed->TestGetPublishedStateSnapshot();
     ASSERT_EQ(current->runtime->json_indices.size(), 1);
     ASSERT_EQ(current->runtime->ngram_indexings.count(json), 1);
-    EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a"),
+    EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a").Peek(),
               original_index);
     EXPECT_TRUE(GetFieldBit(current->index_ready_bitset, json));
 
@@ -6015,11 +6017,11 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
                 runtime->json_indices.end(),
                 [](const auto& index) { return index.nested_path == "a"; });
             ASSERT_NE(replacement_path, runtime->json_indices.end());
-            EXPECT_EQ(replacement_path->index, replacement_index);
+            EXPECT_EQ(replacement_path->index.Peek(), replacement_index);
             EXPECT_FALSE(GetFieldBit(staged->index_ready_bitset, json));
 
             ASSERT_EQ(current->runtime->ngram_indexings.count(json), 1);
-            EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a"),
+            EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a").Peek(),
                       original_index);
         });
 
@@ -6031,17 +6033,17 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
         published->runtime->json_indices.end(),
         [](const auto& index) { return index.nested_path == "b"; });
     ASSERT_NE(sibling_path, published->runtime->json_indices.end());
-    EXPECT_EQ(sibling_path->index, sibling_index);
+    EXPECT_EQ(sibling_path->index.Peek(), sibling_index);
     auto replacement_path = std::find_if(
         published->runtime->json_indices.begin(),
         published->runtime->json_indices.end(),
         [](const auto& index) { return index.nested_path == "a"; });
     ASSERT_NE(replacement_path, published->runtime->json_indices.end());
-    EXPECT_EQ(replacement_path->index, replacement_index);
+    EXPECT_EQ(replacement_path->index.Peek(), replacement_index);
     EXPECT_FALSE(GetFieldBit(published->index_ready_bitset, json));
 
     ASSERT_EQ(current->runtime->ngram_indexings.count(json), 1);
-    EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a"),
+    EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a").Peek(),
               original_index);
 }
 

@@ -3057,9 +3057,57 @@ class JsonStatsReadSnapshot : public segcore::SegmentReadSnapshot {
           field_(field),
           column_(std::move(column)) {
     }
+    bool
+    HasIndex(FieldId field_id) const override {
+        return source_->HasIndex(field_id);
+    }
+
+    std::shared_ptr<const SkipIndex>
+    GetSkipIndex() const override {
+        return source_->GetSkipIndex();
+    }
+
+    bool
+    HasJsonIndex(FieldId field_id) const override {
+        return source_->HasJsonIndex(field_id);
+    }
+
+    cachinglayer::PinWrapper<index::TextMatchIndex*>
+    GetTextIndex(OpContext* op_ctx, FieldId field_id) const override {
+        return source_->GetTextIndex(op_ctx, field_id);
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return source_->GetFieldMeta(field_id);
+    }
+
+    cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndex(OpContext* op_ctx, FieldId field_id) const override {
+        return source_->GetNgramIndex(op_ctx, field_id);
+    }
+
+    cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndexForJson(OpContext* op_ctx,
+                         FieldId field_id,
+                         const std::string& nested_path) const override {
+        return source_->GetNgramIndexForJson(op_ctx, field_id, nested_path);
+    }
+
+    bool
+    HasRawData(FieldId field_id) const override {
+        return source_->HasRawData(field_id);
+    }
+
+    std::vector<cachinglayer::PinWrapper<const index::IndexBase*>>
+    PinJsonIndex(OpContext* op_ctx,
+                 FieldId field_id,
+                 const std::string& path,
+                 DataType data_type,
+                 bool any_type,
+                 bool is_array) const override {
+        return source_->PinJsonIndex(
+            op_ctx, field_id, path, data_type, any_type, is_array);
     }
 
     bool

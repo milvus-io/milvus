@@ -305,16 +305,16 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     struct RuntimeResourceState;
 
+    using TextIndexSlot = SealedIndexSlot<index::TextMatchIndex>;
     using TextIndexVariant =
-        std::variant<std::shared_ptr<milvus::index::TextMatchIndexHolder>,
-                     std::shared_ptr<milvus::cachinglayer::CacheSlot<
-                         milvus::index::TextMatchIndex>>>;
+        std::variant<std::shared_ptr<index::TextMatchIndexHolder>,
+                     TextIndexSlot>;
 
     struct JsonIndex {
         FieldId field_id;
         std::string nested_path;
         JsonCastType cast_type{JsonCastType::UNKNOWN};
-        index::CacheIndexBasePtr index;
+        IndexSlot index;
     };
 
     struct RuntimeResourceState {
@@ -325,14 +325,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             struct_to_element_offsets;
         std::unordered_map<FieldId, std::shared_ptr<StructElementOffsetsSealed>>
             struct_element_offsets_map;
-        std::unordered_map<FieldId, index::CacheIndexBasePtr> scalar_indexings;
+        std::unordered_map<FieldId, IndexSlot> scalar_indexings;
         std::unordered_map<FieldId, SealedIndexingEntryPtr> vector_indexings;
         std::unordered_map<FieldId, std::shared_ptr<const VecIndexConfig>>
             vec_binlog_config;
         std::unordered_set<FieldId> ngram_fields;
-        std::unordered_map<
-            FieldId,
-            std::unordered_map<std::string, index::CacheIndexBasePtr>>
+        std::unordered_map<FieldId, std::unordered_map<std::string, IndexSlot>>
             ngram_indexings;
         std::unordered_map<FieldId, std::string> text_lob_paths;
         std::unordered_map<FieldId, TextIndexVariant> text_indexes;
@@ -465,7 +463,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const override;
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     void
     search_sorted_pk_range(
@@ -476,12 +475,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<const PublishedSegmentState>& snapshot) const;
 
     void
-    pk_binary_range(milvus::OpContext* op_ctx,
-                    const PkType& lower_pk,
-                    bool lower_inclusive,
-                    const PkType& upper_pk,
-                    bool upper_inclusive,
-                    BitsetTypeView& bitset) const override;
+    pk_binary_range(
+        milvus::OpContext* op_ctx,
+        const PkType& lower_pk,
+        bool lower_inclusive,
+        const PkType& upper_pk,
+        bool upper_inclusive,
+        BitsetTypeView& bitset,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     std::unique_ptr<DataArray>
     get_vector(milvus::OpContext* op_ctx,
@@ -511,7 +512,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     search_pks(BitsetType& bitset,
                const std::vector<PkType>& pks,
-               milvus::OpContext* op_ctx) const;
+               milvus::OpContext* op_ctx,
+               const SegmentReadSnapshot* read_snapshot = nullptr) const;
 
     void
     search_batch_pks(
@@ -595,6 +597,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // and avoiding a second reference to the published state. Returns nullptr
     // when the snapshot is null; callers then fall back to
     // CapturePublishedState().
+    std::shared_ptr<const PublishedSegmentState>
+    StateForRead(const SegmentReadSnapshot* snapshot) const;
+
     static std::shared_ptr<const PublishedSegmentState>
     ToPublishedState(
         const std::shared_ptr<const SegmentReadSnapshot>& snapshot);
@@ -701,18 +706,22 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                         TargetBitmapView valid_result) const override;
 
     void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     std::shared_ptr<ChunkedColumnInterface>
     GetChunkedColumn(FieldId field_id) const override {
@@ -1488,9 +1497,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                      Timestamp timestamp) const override;
 
     void
-    search_ids(BitsetType& bitset,
-               const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const override;
+    search_ids(
+        BitsetType& bitset,
+        const IdArray& id_array,
+        milvus::OpContext* op_ctx = nullptr,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const override;
 
     class StagedStateCommitter;
 
@@ -1621,8 +1632,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     CaptureReaderSnapshot() const;
 
     static SealedIndexingEntryPtr
-    BuildVectorIndexEntry(const MetricType& metric_type,
-                          index::CacheIndexBasePtr indexing);
+    BuildVectorIndexEntry(const MetricType& metric_type, IndexSlot indexing);
 
     static bool
     RuntimeVectorIndexReady(const RuntimeResourceState* runtime,
@@ -1717,7 +1727,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         void
         StageVectorIndexMutationLocked(FieldId field_id,
                                        const MetricType& metric_type,
-                                       index::CacheIndexBasePtr indexing,
+                                       IndexSlot indexing,
                                        bool drop_existing) {
             if (drop_existing) {
                 RetireVectorIndexingLocked(field_id);
@@ -1767,9 +1777,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             }
             segment_.PublishStateOnline(std::move(next), op_ctx, publish_mode);
             for (auto& entry : retired_indexings) {
-                if (entry != nullptr && entry->indexing_ != nullptr) {
-                    entry->indexing_->CancelWarmup();
-                }
+                entry->indexing_.CancelWarmup();
             }
             for (auto& indexing : retired_cache_indexings) {
                 if (indexing != nullptr) {
@@ -1924,9 +1932,28 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     PublishReopenState(const SchemaPtr& sch,
                        const std::shared_ptr<const SegmentLoadInfo>& published);
 
-    bool
-    HasRawDataFromState(const PublishedSegmentState& state,
-                        FieldId field_id) const;
+    static cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndexFromState(const PublishedSegmentState& state,
+                           OpContext* op_ctx,
+                           FieldId field_id);
+
+    static cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndexForJsonFromState(const PublishedSegmentState& state,
+                                  OpContext* op_ctx,
+                                  FieldId field_id,
+                                  const std::string& nested_path);
+
+    static bool
+    HasRawDataFromState(const PublishedSegmentState& state, FieldId field_id);
+
+    static std::vector<PinWrapper<const index::IndexBase*>>
+    PinJsonIndexFromState(const PublishedSegmentState& state,
+                          OpContext* op_ctx,
+                          FieldId field_id,
+                          const std::string& path,
+                          DataType data_type,
+                          bool any_type,
+                          bool is_array);
 
     bool
     IndexHasRawDataFromState(const PublishedSegmentState& state,
@@ -1936,9 +1963,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to end
     // instead of re-capturing the published state per helper. Public entry
     // points keep their frozen signatures and delegate with a fresh capture.
-    bool
-    HasIndexFromState(const PublishedSegmentState& state,
-                      FieldId field_id) const;
+    static bool
+    HasJsonIndexFromState(const PublishedSegmentState& state, FieldId field_id);
+
+    static cachinglayer::PinWrapper<index::TextMatchIndex*>
+    GetTextIndexFromState(
+        const std::shared_ptr<const PublishedSegmentState>& snapshot,
+        OpContext* op_ctx,
+        FieldId field_id);
+
+    static bool
+    HasIndexFromState(const PublishedSegmentState& state, FieldId field_id);
 
     static std::vector<PinWrapper<const index::IndexBase*>>
     PinIndexFromState(
@@ -1955,7 +1990,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
             auto iter = runtime.scalar_indexings.find(field_id);
             if (iter != runtime.scalar_indexings.end()) {
-                auto ca = SemiInlineGet(iter->second->PinCells(op_ctx, {0}));
+                auto ca = iter->second.Pin(op_ctx);
                 auto index = ca->get_cell_of(0);
                 return {
                     PinWrapper<const index::IndexBase*>(std::move(ca), index)};
@@ -2421,6 +2456,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
 #ifdef MILVUS_UNIT_TEST
  public:
+    void
+    TestApplyLoadDiff(LoadDiff& diff) {
+        std::lock_guard<std::mutex> guard(reopen_mutex_);
+        auto info = *CaptureLoadInfoSnapshot();
+        ApplyLoadDiff(nullptr, info, diff);
+    }
+
     // Test-only: inject a mock Reader for unit testing take() paths.
     void
     SetReaderForTesting(std::unique_ptr<milvus_storage::api::Reader> r) {

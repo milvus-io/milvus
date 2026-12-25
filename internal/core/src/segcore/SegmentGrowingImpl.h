@@ -129,10 +129,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
                     milvus::OpContext* op_ctx = nullptr) override;
 
     void
-    load_field_data_internal(const LoadFieldDataInfo& load_info);
+    load_field_data_internal(const LoadFieldDataInfo& load_info,
+                             milvus::OpContext* op_ctx = nullptr);
 
     void
-    load_column_group_data_internal(const LoadFieldDataInfo& load_info);
+    load_column_group_data_internal(const LoadFieldDataInfo& load_info,
+                                    milvus::OpContext* op_ctx = nullptr);
 
     void
     load_field_data_common(FieldId field_id,
@@ -505,7 +507,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const override;
+               milvus::OpContext* op_ctx = nullptr,
+               const SegmentReadSnapshot* = nullptr) const override;
 
     bool
     HasIndex(FieldId field_id) const override {
@@ -628,7 +631,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const override {
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* = nullptr) const override {
         insert_record_.search_pk_range(pk, op, bitset);
     }
 
@@ -718,18 +722,22 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         TargetBitmapView valid_result) const override;
 
     void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
     void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
  protected:
     int64_t
@@ -901,9 +909,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * and loads each column group into the growing segment.
      *
      * @param manifest_path JSON string containing base_path and version fields
+     * @param op_ctx Optional operation context for cooperative cancellation
      */
     void
-    LoadColumnsGroups(std::string manifest_path);
+    LoadColumnsGroups(std::string manifest_path,
+                      milvus::OpContext* op_ctx = nullptr);
 
     /**
      * @brief Load a single column group and return field data
@@ -914,6 +924,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * @param column_groups Metadata about all available column groups
      * @param properties Storage properties for accessing the data
      * @param index Index of the column group to load
+     * @param op_ctx Optional operation context for cooperative cancellation
      * @return Map of field IDs to their corresponding field data vectors
      */
     std::unordered_map<FieldId, std::vector<FieldDataPtr>>
@@ -922,7 +933,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
         const std::shared_ptr<const milvus_storage::api::Properties>&
             properties,
         int64_t index,
-        int64_t row_limit);
+        int64_t row_limit,
+        milvus::OpContext* op_ctx = nullptr);
 
     void
     InitializeStructElementOffsets();

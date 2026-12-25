@@ -56,7 +56,8 @@ func (p Params) MarshalLogObject(enc mlog.ObjectEncoder) error {
 
 type Params struct {
 	// TaskMemoryBytes is the worker's actual allocation, never a plan setting.
-	TaskMemoryBytes           int64                  `json:"-"`
+	TaskMemoryBytes int64 `json:"-"`
+	// DataCoord snapshots this flag for Mix, Sort, and BumpSchemaVersion writers. An omitted field decodes to false.
 	EnableDeferredBloomFilter bool                   `json:"enable_deferred_bloom_filter,omitempty"`
 	StorageVersion            int64                  `json:"storage_version,omitempty"`
 	StorageFormat             string                 `json:"storage_format,omitempty"`

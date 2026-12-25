@@ -63,6 +63,7 @@ enum class ExprExecPath {
 inline std::vector<PinWrapper<const index::IndexBase*>>
 PinIndex(milvus::OpContext* op_ctx,
          const segcore::SegmentInternalInterface* segment,
+         const segcore::SegmentReadSnapshot* snapshot,
          const FieldMeta& field_meta,
          const std::vector<std::string>& path = {},
          DataType data_type = DataType::NONE,
@@ -70,6 +71,14 @@ PinIndex(milvus::OpContext* op_ctx,
          bool is_array = false) {
     if (field_meta.get_data_type() == DataType::JSON) {
         auto pointer = milvus::Json::pointer(path);
+        if (snapshot) {
+            return snapshot->PinJsonIndex(op_ctx,
+                                          field_meta.get_id(),
+                                          pointer,
+                                          data_type,
+                                          any_type,
+                                          is_array);
+        }
         return segment->PinJsonIndex(op_ctx,
                                      field_meta.get_id(),
                                      pointer,
@@ -77,7 +86,8 @@ PinIndex(milvus::OpContext* op_ctx,
                                      any_type,
                                      is_array);
     } else {
-        return segment->PinIndex(op_ctx, field_meta.get_id());
+        return snapshot ? snapshot->PinIndex(op_ctx, field_meta.get_id())
+                        : segment->PinIndex(op_ctx, field_meta.get_id());
     }
 }
 
@@ -479,9 +489,11 @@ class SegmentExpr : public Expr {
                 int32_t consistency_level,
                 bool allow_any_json_cast_type = false,
                 bool is_json_contains = false,
-                const query::PlanOptions& plan_options = {})
+                const query::PlanOptions& plan_options = {},
+                const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
+          snapshot_(snapshot),
           field_id_(field_id),
           nested_path_(nested_path),
           value_type_(value_type),
@@ -503,7 +515,8 @@ class SegmentExpr : public Expr {
 
     void
     InitSegmentExpr() {
-        auto schema = segment_->get_schema_snapshot();
+        auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                : segment_->get_schema_snapshot();
         auto& field_meta = (*schema)[field_id_];
         field_type_ = field_meta.get_data_type();
         is_native_list_array_ = field_meta.get_data_type() == DataType::ARRAY &&
@@ -532,7 +545,8 @@ class SegmentExpr : public Expr {
         // Snapshot field-data availability together with num_data_chunk_.
         // Execution-path selection may happen after a concurrent reopen/load;
         // both decisions must observe the same construction-time view.
-        has_field_data_at_init_ = segment_->HasFieldData(field_id_);
+        has_field_data_at_init_ = snapshot_ ? snapshot_->HasFieldData(field_id_)
+                                            : segment_->HasFieldData(field_id_);
         if (has_field_data_at_init_) {
             if (segment_->is_chunked()) {
                 num_data_chunk_ = NumChunkData(field_id_);
@@ -555,10 +569,12 @@ class SegmentExpr : public Expr {
             return;
         }
         pinned_index_initialized_ = true;
-        auto schema = segment_->get_schema_snapshot();
+        auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                : segment_->get_schema_snapshot();
         auto& field_meta = (*schema)[field_id_];
         pinned_index_ = PinIndex(op_ctx_,
                                  segment_,
+                                 snapshot_,
                                  field_meta,
                                  nested_path_,
                                  value_type_,
@@ -869,7 +885,8 @@ class SegmentExpr : public Expr {
             }
             if (UseIndexCursor()) {
                 MoveCursorForIndex();
-                if (segment_->HasFieldData(field_id_)) {
+                if (snapshot_ ? snapshot_->HasFieldData(field_id_)
+                              : segment_->HasFieldData(field_id_)) {
                     MoveCursorForData();
                 }
             } else if (exec_path_ == ExprExecPath::JsonStats) {
@@ -1370,7 +1387,7 @@ class SegmentExpr : public Expr {
             }
         }
 
-        auto skip_index = segment_->GetSkipIndex();
+        auto skip_index = GetSkipIndex();
 
         // Read arbitrary offsets from non-owning view columns. Input order is
         // preserved, while adjacent candidates in the same chunk share one
@@ -2009,7 +2026,8 @@ class SegmentExpr : public Expr {
             AssertInfo(reader != nullptr, "element index type mismatch");
             return GetCachedIndexValidBitmap(const_cast<Index*>(reader));
         };
-        auto schema = segment_->get_schema_snapshot();
+        auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                : segment_->get_schema_snapshot();
         const auto element_type = (*schema)[field_id_].get_element_type();
         switch (element_type) {
             case DataType::BOOL:
@@ -2160,7 +2178,7 @@ class SegmentExpr : public Expr {
                    "StructElementOffsets not found for field {}",
                    field_id_.get());
 
-        auto skip_index = segment_->GetSkipIndex();
+        auto skip_index = GetSkipIndex();
 
         // The element ids arriving here come from
         // RowOffsetsToElementOffsets, which emits each row's element ids
@@ -2338,7 +2356,7 @@ class SegmentExpr : public Expr {
                 return int64_t{end_range.first - start_range.first};
             };
 
-            auto skip_index = segment_->GetSkipIndex();
+            auto skip_index = GetSkipIndex();
             const bool chunk_active =
                 !use_skip || !skip_func(*skip_index, field_id_, i);
             if (!chunk_active) {
@@ -2415,7 +2433,7 @@ class SegmentExpr : public Expr {
             if (size == 0)
                 continue;  //do not go empty-loop at the bound of the chunk
 
-            auto skip_index = segment_->GetSkipIndex();
+            auto skip_index = GetSkipIndex();
             auto process_chunk = [&](const T* data, ValidityView valid_data) {
                 auto skipped =
                     skip_func && skip_func(*skip_index, field_id_, i);
@@ -2530,7 +2548,7 @@ class SegmentExpr : public Expr {
             for (size_t i = current_data_chunk_; i < num_data_chunk_; i++) {
                 pf_chunk_ids.push_back(i);
             }
-            segment_->prefetch_chunks(op_ctx_, field_id_, pf_chunk_ids);
+            PrefetchChunks(field_id_, pf_chunk_ids);
             prefetched_ = true;
         }
 
@@ -2549,7 +2567,7 @@ class SegmentExpr : public Expr {
                 int64_t offset = start_offset + j;
                 segment_offsets_array[j] = static_cast<int32_t>(offset);
             }
-            auto skip_index = segment_->GetSkipIndex();
+            auto skip_index = GetSkipIndex();
             if (!skip_func || !skip_func(*skip_index, field_id_, i)) {
                 if constexpr (std::is_same_v<T, std::string_view> ||
                               std::is_same_v<T, Json> ||
@@ -2996,7 +3014,8 @@ class SegmentExpr : public Expr {
                 // when T is ArrayView, the ScalarIndex<T> shall be ScalarIndex<ElementType>
                 // NOT ScalarIndex<ArrayView>
                 if constexpr (std::is_same_v<T, ArrayView>) {
-                    auto schema = segment_->get_schema_snapshot();
+                    auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                            : segment_->get_schema_snapshot();
                     auto element_type = (*schema)[field_id_].get_element_type();
                     switch (element_type) {
                         case DataType::BOOL: {
@@ -3070,7 +3089,8 @@ class SegmentExpr : public Expr {
                 // when T is ArrayView, the ScalarIndex<T> shall be ScalarIndex<ElementType>
                 // NOT ScalarIndex<ArrayView>
                 if constexpr (std::is_same_v<T, ArrayView>) {
-                    auto schema = segment_->get_schema_snapshot();
+                    auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                            : segment_->get_schema_snapshot();
                     auto element_type = (*schema)[field_id_].get_element_type();
                     switch (element_type) {
                         case DataType::BOOL: {
@@ -3243,8 +3263,10 @@ class SegmentExpr : public Expr {
         // field type to avoid widening HasIndex() semantics -- which
         // ReorderConjunctExpr and other callers rely on remaining narrow.
         bool has = (field_type_ == DataType::JSON)
-                       ? segment_->HasJsonIndex(field_id_)
-                       : segment_->HasIndex(field_id_);
+                       ? (snapshot_ ? snapshot_->HasJsonIndex(field_id_)
+                                    : segment_->HasJsonIndex(field_id_))
+                       : (snapshot_ ? snapshot_->HasIndex(field_id_)
+                                    : segment_->HasIndex(field_id_));
         return has && !CanUseNgramIndex();
     }
 
@@ -3628,10 +3650,27 @@ class SegmentExpr : public Expr {
         raw_data_prefetch_deferred_ = false;
     }
 
+    std::shared_ptr<const SkipIndex>
+    GetSkipIndex() const {
+        return snapshot_ ? snapshot_->GetSkipIndex() : segment_->GetSkipIndex();
+    }
+
+    void
+    PrefetchChunks(FieldId field_id,
+                   const std::vector<int64_t>& chunk_ids) const {
+        if (!snapshot_) {
+            segment_->prefetch_chunks(op_ctx_, field_id, chunk_ids);
+            return;
+        }
+        if (auto column = snapshot_->GetDataScanResources(field_id)) {
+            column->PrefetchChunks(op_ctx_, chunk_ids);
+        }
+    }
+
     void
     PrefetchRawData(FieldId field_id) {
         const auto first_chunk = RawDataPrefetchStartChunk();
-        if (first_chunk == 0) {
+        if (!snapshot_ && first_chunk == 0) {
             segment_->prefetch_chunks(op_ctx_, field_id);
             return;
         }
@@ -3641,7 +3680,7 @@ class SegmentExpr : public Expr {
         for (size_t i = first_chunk; i < num_data_chunk_; ++i) {
             chunk_ids.push_back(i);
         }
-        segment_->prefetch_chunks(op_ctx_, field_id, chunk_ids);
+        PrefetchChunks(field_id, chunk_ids);
     }
 
     void

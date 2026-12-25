@@ -178,7 +178,7 @@ PhyTermFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
 template <typename T>
 bool
 PhyTermFilterExpr::CanSkipSegment() {
-    auto skip_index = segment_->GetSkipIndex();
+    auto skip_index = GetSkipIndex();
     T min, max;
     for (auto i = 0; i < expr_->vals_.size(); i++) {
         auto val = GetValueFromProto<T>(expr_->vals_[i]);
@@ -237,7 +237,7 @@ PhyTermFilterExpr::InitPkCacheOffset() {
     }
 
     cached_bits_.resize(active_count_, false);
-    segment_->search_ids(cached_bits_, *id_array, op_ctx_);
+    segment_->search_ids(cached_bits_, *id_array, op_ctx_, snapshot_);
     cached_bits_inited_ = true;
 }
 
@@ -1392,7 +1392,7 @@ PhyTermFilterExpr::PrefetchRawData() {
 template <typename T>
 void
 PhyTermFilterExpr::PrefetchRawData() {
-    auto skip_index = segment_->GetSkipIndex();
+    auto skip_index = GetSkipIndex();
 
     std::vector<T> elements;
     elements.reserve(expr_->vals_.size());
@@ -1414,7 +1414,7 @@ PhyTermFilterExpr::PrefetchRawData() {
         }
     }
 
-    segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+    PrefetchChunks(field_id_, chunks_may_hit);
 }
 
 }  //namespace exec

@@ -68,7 +68,7 @@ func planImportV3(jc *importV3JobContext) error {
 		if err != nil {
 			return err
 		}
-		if err := validateReshardManifest(manifest); err != nil {
+		if err := validateReshardManifest(manifest, task.GetRunId()); err != nil {
 			return err
 		}
 		for _, f := range manifest.GetFragments() {

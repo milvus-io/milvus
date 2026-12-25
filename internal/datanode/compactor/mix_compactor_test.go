@@ -29,6 +29,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
@@ -1622,11 +1623,11 @@ func TestMixCompactionDeferredBloomFilterSelection(t *testing.T) {
 		outputs   int64
 		want      bool
 	}{
-		{name: "default multi output", inputSize: 1001, outputs: 2},
+		{name: "default multi output", inputSize: 1001, outputs: 2, want: true},
 		{name: "disabled multi output", enabled: "false", inputSize: 1001, outputs: 2},
-		{name: "enabled unknown output", enabled: "true"},
-		{name: "below segment boundary", enabled: "true", inputSize: 999, outputs: 1},
-		{name: "at segment boundary", enabled: "true", inputSize: 1000, outputs: 1},
+		{name: "enabled unknown output", enabled: "true", want: true},
+		{name: "below segment boundary", enabled: "true", inputSize: 999, outputs: 1, want: true},
+		{name: "at segment boundary", enabled: "true", inputSize: 1000, outputs: 1, want: true},
 		{name: "above segment boundary", enabled: "true", inputSize: 1001, outputs: 2, want: true},
 		{name: "at second boundary", enabled: "true", inputSize: 2000, outputs: 2, want: true},
 		{name: "above second boundary", enabled: "true", inputSize: 2001, outputs: 3, want: true},
@@ -1681,4 +1682,35 @@ func TestMixCompactionDeferredBloomFilterSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Build the plan while DataCoord has deferred sizing disabled, then enable it
+// locally before DataNode executes the plan.
+func setupPlanWithDeferredBloomFilterDisabled(t *testing.T, setup func()) {
+	t.Helper()
+	pt := paramtable.Get()
+	key := pt.DataNodeCfg.EnableDeferredBloomFilter.Key
+	require.NoError(t, pt.Save(key, "false"))
+	t.Cleanup(func() { pt.Reset(key) })
+	setup()
+	require.NoError(t, pt.Save(key, "true"))
+}
+
+func expectPkStatsCollector(t *testing.T, rows int64, enabled bool) {
+	t.Helper()
+	var want *storage.PkStatsConfig
+	if enabled {
+		config := storage.DefaultPkStatsConfig(rows)
+		config.UseDeferredBloomFilter = true
+		want = &config
+	}
+	var original func(int64, *schemapb.CollectionSchema, int64, *storage.PkStatsConfig) (*storage.PkStatsCollector, error)
+	patch := mockey.Mock(storage.NewPkStatsCollector).To(func(id int64, schema *schemapb.CollectionSchema, capacity int64, config *storage.PkStatsConfig) (*storage.PkStatsCollector, error) {
+		assert.Equal(t, want, config)
+		return original(id, schema, capacity, config)
+	}).Origin(&original).Build()
+	t.Cleanup(func() {
+		assert.Equal(t, 1, patch.Times())
+		patch.UnPatch()
+	})
 }

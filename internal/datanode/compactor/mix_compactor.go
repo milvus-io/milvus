@@ -76,7 +76,7 @@ type mixCompactionTask struct {
 	lobContextInitialized bool
 
 	// estimatedOutputSegmentCount is the estimated number of output segments
-	// computed during preCompact, used for LOB compaction strategy decision
+	// computed during preCompact for logging.
 	estimatedOutputSegmentCount int64
 }
 
@@ -170,13 +170,7 @@ func (t *mixCompactionTask) buildWriterOptions(ctx context.Context) []storage.Rw
 		storage.WithUseLoonFFI(t.compactionParams.UseLoonFFI),
 		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
 	}
-	// Enable deferred sizing only when multiple outputs are expected to avoid hash caching overhead for single-output compactions.
-	// An inaccurate estimate affects memory usage, not correctness.
-	if t.compactionParams.EnableDeferredBloomFilter && t.estimatedOutputSegmentCount > 1 {
-		pkStatsConfig := storage.DefaultPkStatsConfig(t.maxRows)
-		pkStatsConfig.UseDeferredBloomFilter = true
-		writerOpts = append(writerOpts, storage.WithPkStatsConfig(pkStatsConfig))
-	}
+	writerOpts = withDeferredBloomFilter(writerOpts, t.compactionParams.EnableDeferredBloomFilter, t.maxRows)
 
 	if t.lobContext != nil && t.lobContext.ShouldRewriteAnyField() {
 		// LOB base path at partition level, sharing the manifest root rule so
@@ -231,6 +225,7 @@ func (t *mixCompactionTask) mergeSplit(
 	if err != nil {
 		return nil, err
 	}
+	mWriter.reusedLOBs = newReusedLOBs(t.lobContext)
 
 	deletedRowCount := int64(0)
 	expiredRowCount := int64(0)
@@ -247,7 +242,10 @@ func (t *mixCompactionTask) mergeSplit(
 	for _, seg := range t.plan.GetSegmentBinlogs() {
 		del, exp, err := t.writeSegment(ctx, seg, mWriter, pkField, writerSchema, readBufferSize)
 		if err != nil {
-			_ = mWriter.Abort()
+			if abortErr := mWriter.Abort(); abortErr != nil {
+				mlog.Warn(ctx, "failed to abort writer after merge split error",
+					mlog.Int64("planID", t.GetPlanID()), mlog.Err(abortErr))
+			}
 			return nil, err
 		}
 		deletedRowCount += del
@@ -324,7 +322,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	defer materializer.Close()
 
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
-	var totalRowsRead int64
 
 	records := storage.NewRecordIterator(reader)
 	defer records.Release()
@@ -347,8 +344,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			mlog.Warn(ctx, "compact wrong, failed to materialize record", mlog.Err(err))
 			return
 		}
-
-		totalRowsRead += int64(r.Len())
 
 		var (
 			pkArray = r.Column(pkField.FieldID)
@@ -446,13 +441,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	deletedRowCount = int64(entityFilter.GetDeletedCount())
 	expiredRowCount = int64(entityFilter.GetExpiredCount())
 
-	// track segment row statistics for LOB compaction in REUSE_ALL mode
-	// this is used to update LOB file valid_rows based on per-segment deletion ratio
-	if t.lobContext != nil && t.lobContext.HasReuseAllFields() {
-		totalDeleted := deletedRowCount + expiredRowCount
-		t.lobContext.SetSegmentRowStats(seg.GetSegmentID(), totalRowsRead, totalDeleted)
-	}
-
 	metrics.DataNodeCompactionDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(deltalogDeleteEntriesCount))
 	metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(entityFilter.GetMissingDeleteCount()))
 
@@ -519,11 +507,6 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 	}
 
 	mlog.Info(context.TODO(), "compact done", mlog.Duration("compact elapse", time.Since(compactStart)), mlog.Any("res", res))
-
-	// apply LOB compaction for TEXT columns (REUSE_ALL mode)
-	if err := t.applyLOBCompaction(ctx, res); err != nil {
-		return nil, err
-	}
 
 	// Unsorted outputs are intermediate segments. Their final sort builds the index.
 	textIndexStart := time.Now()
@@ -593,61 +576,6 @@ func GetBM25FieldIDs(coll *schemapb.CollectionSchema) []int64 {
 	})
 }
 
-// applyLOBCompaction handles TEXT column LOB file merging for REUSE_ALL strategy.
-// this is called after compaction completes to update output manifests with merged LOB file references.
-// it uses t.lobContext which was initialized by initLOBCompactionContext before compaction.
-//
-// This function handles two scenarios:
-//   - REUSE_ALL: all TEXT fields reuse existing LOB files, merge LOB file references
-//   - REWRITE_ALL: all TEXT fields are rewritten, LOB files handled by segment writer
-//
-// NOTE: SetSegmentRowStats() must be called during compaction iteration to track deleted rows per segment.
-func (t *mixCompactionTask) applyLOBCompaction(ctx context.Context, outputSegments []*datapb.CompactionSegment) error {
-	if t.lobContext == nil {
-		return nil
-	}
-
-	if !t.lobContext.HasReuseAllFields() {
-		mlog.Info(context.TODO(), "all TEXT fields use REWRITE_ALL, no LOB file merging needed")
-		return nil
-	}
-
-	// merge LOB file references for REUSE_ALL fields to output manifests
-	outputManifests := make(map[int64]string)
-	for _, seg := range outputSegments {
-		if seg.GetManifest() != "" {
-			outputManifests[seg.GetSegmentID()] = seg.GetManifest()
-		}
-	}
-
-	if len(outputManifests) == 0 {
-		return nil
-	}
-
-	updatedManifests, err := compaction.ApplyLobCompactionToManifests(t.lobContext, outputManifests, t.compactionParams.StorageConfig)
-	if err != nil {
-		return err
-	}
-
-	// update output segments with new manifest paths (version changed after LOB commit)
-	for _, seg := range outputSegments {
-		if newManifest, ok := updatedManifests[seg.GetSegmentID()]; ok {
-			seg.Manifest = newManifest
-		}
-	}
-
-	reuseAllFieldIDs := t.lobContext.GetReuseAllFieldIDs()
-	rewriteAllFieldIDs := t.lobContext.GetRewriteAllFieldIDs()
-	mlog.Info(context.TODO(), "LOB file references merged to output manifests",
-		mlog.Int("outputSegmentCount", len(outputManifests)),
-		mlog.Int64s("reuseAllFieldIDs", reuseAllFieldIDs),
-		mlog.Int64s("rewriteAllFieldIDs", rewriteAllFieldIDs),
-		mlog.Any("updatedManifests", updatedManifests),
-	)
-
-	return nil
-}
-
 // initLOBCompactionContext initializes the LOB compaction context for TEXT columns.
 // this is called before compaction starts to determine REUSE_ALL vs REWRITE_ALL strategy.
 func (t *mixCompactionTask) initLOBCompactionContext(ctx context.Context) error {
@@ -703,13 +631,10 @@ func (t *mixCompactionTask) initLOBCompactionContext(ctx context.Context) error 
 		t.lobContext.AddSegmentLobFiles(segID, files)
 	}
 
-	// set compaction type to check for forced strategy
-	// for mix compaction:
-	//   - if 1 segment splits into N segments: force REWRITE_ALL
-	//   - otherwise: compute strategy based on hole ratio
+	// Mix tracks references after rotation, so the split estimate does not
+	// constrain the per-field hole-ratio decision.
 	sourceSegmentCount := len(t.plan.GetSegmentBinlogs())
-	targetSegmentCount := int(t.estimatedOutputSegmentCount)
-	t.lobContext.SetCompactionType(datapb.CompactionType_MixCompaction, sourceSegmentCount, targetSegmentCount)
+	t.lobContext.SetCompactionType(datapb.CompactionType_MixCompaction, sourceSegmentCount, 0)
 
 	t.lobContext.ComputeStrategies(textFieldIDs, t.compactionParams.LOBHoleRatioThreshold)
 	outputPartitionBase := storage.SegmentPartitionBasePath(
@@ -738,7 +663,7 @@ func (t *mixCompactionTask) initLOBCompactionContext(ctx context.Context) error 
 			}()),
 			mlog.Bool("isForced", t.lobContext.IsForced),
 			mlog.Int("sourceSegmentCount", sourceSegmentCount),
-			mlog.Int("targetSegmentCount", targetSegmentCount),
+			mlog.Int("targetSegmentCount", int(t.estimatedOutputSegmentCount)),
 			mlog.Float64("holeRatio", decision.OverallHoleRatio),
 			mlog.Int64("validRows", decision.TotalValidRows),
 			mlog.Int64("totalRows", decision.TotalRows),
