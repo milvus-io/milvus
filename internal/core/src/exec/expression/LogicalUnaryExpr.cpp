@@ -16,6 +16,8 @@
 
 #include "LogicalUnaryExpr.h"
 
+#include <algorithm>
+
 #include "common/EasyAssert.h"
 #include "common/Tracer.h"
 #include "common/ValueOp.h"
@@ -32,7 +34,13 @@ PhyLogicalUnaryExpr::Eval(EvalCtx& context, VectorPtr& result) {
                "logical unary expr must has one input, but now {}",
                inputs_.size());
 
-    inputs_[0]->Eval(context, result);
+    auto* exec_ctx = context.get_exec_context();
+    auto* explain =
+        exec_ctx != nullptr ? exec_ctx->get_explain().get() : nullptr;
+    EvalChildWithExplain(inputs_[0], context, result, explain);
+    if (result == nullptr) {
+        return;
+    }
     if (expr_->op_type_ == milvus::expr::LogicalUnaryExpr::OpType::LogicalNot) {
         common::ThreeValuedLogicOp::Not(GetColumnVector(result));
     }

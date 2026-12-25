@@ -55,6 +55,11 @@ func ExplainSearch(ctx context.Context, node taskmodel.TaskNode, request *milvus
 	if request.GetHighlighter().GetType() == commonpb.HighlightType_Semantic {
 		return nil, merr.WrapErrParameterInvalidMsg("explain does not support semantic highlighting")
 	}
+	if hasExplain, err := hasExplainParams(request.GetSearchParams()); err != nil {
+		return nil, err
+	} else if hasExplain {
+		return nil, merr.WrapErrParameterInvalidMsg("explain_dql returns a static plan without executing; pass %s/%s on Search instead", ExplainKey, ExplainFormatKey)
+	}
 	task := NewSearchTask(ctx, node, nil, request, false, false, nil)
 	task.planOnly = true
 	// The scheduler stamps a non-strong read with the local clock instead of

@@ -31,6 +31,17 @@ class PlanNodeVisitor;
 
 struct PlanOptions {
     bool expr_use_json_stats = true;
+    // Ordered (field_id, index_id) hints from the query. Empty means rule-based
+    // selection only.
+    std::vector<IndexHintOption> index_hints;
+    bool index_hint_strict = false;
+    proto::plan::ExplainLevel explain_level =
+        proto::plan::ExplainLevel::ExplainLevelNone;
+
+    bool
+    explain_enabled() const noexcept {
+        return explain_level != proto::plan::ExplainLevel::ExplainLevelNone;
+    }
     // Non-null when execution features are requested. Operators share their
     // query context's recorder. Segment scans merge theirs into the plan recorder.
     std::shared_ptr<FeatureRecorder> feature_recorder;

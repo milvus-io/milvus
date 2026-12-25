@@ -26,10 +26,12 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
+	"github.com/milvus-io/milvus/internal/util/explain"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/searchutil/hitlocation"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/explainpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -50,14 +52,21 @@ func ReduceSearchOnQueryNode(ctx context.Context, results []*internalpb.SearchRe
 }
 
 func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResults, info *reduce.ResultInfo) (*internalpb.SearchResults, error) {
+	allResults := results
 	results = lo.Filter(results, func(result *internalpb.SearchResults, _ int) bool {
 		return result != nil && (result.GetSlicedBlob() != nil || result.GetResultData() != nil)
 	})
 
 	if len(results) == 1 {
 		mlog.Debug(ctx, "Shortcut return ReduceSearchResults", mlog.Any("result info", info))
+		if len(allResults) > 1 {
+			if mergedExplain := mergeExplains(allResults); mergedExplain != nil {
+				results[0].Explain = mergedExplain
+			}
+		}
 		return results[0], nil
 	}
+	mergedExplain := mergeExplains(allResults)
 
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, "ReduceSearchResults")
 	defer sp.End()
@@ -153,6 +162,7 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 	searchResults.ScannedRemoteBytes = storageCost.ScannedRemoteBytes
 	searchResults.ScannedTotalBytes = storageCost.ScannedTotalBytes
 	searchResults.FeatureBits = orFeatureBits(results)
+	searchResults.Explain = mergedExplain
 	return searchResults, nil
 }
 
@@ -220,6 +230,26 @@ func orFeatureBits[T interface{ GetFeatureBits() uint64 }](results []T) uint64 {
 		bits |= r.GetFeatureBits()
 	}
 	return bits
+}
+
+// mergeExplains folds the execution explain payloads of results that make up
+// one request into a single merged ExecutionExplain, or nil when none recorded.
+func mergeExplains[T interface {
+	GetExplain() *explainpb.ExecutionExplain
+}](results []T) *explainpb.ExecutionExplain {
+	var explains []*explainpb.ExecutionExplain
+	for _, r := range results {
+		if exp := r.GetExplain(); exp != nil {
+			explains = append(explains, exp)
+		}
+	}
+	if len(explains) == 0 {
+		return nil
+	}
+	if len(explains) == 1 {
+		return explains[0]
+	}
+	return explain.Merge(explains...)
 }
 
 // ColdReadFeatureBit is the execution feature bit for a request that read

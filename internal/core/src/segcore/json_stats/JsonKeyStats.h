@@ -211,7 +211,7 @@ class JsonKeyStats {
                                                             index);
     }
 
-    void
+    int64_t
     ExecuteForSharedData(
         milvus::OpContext* op_ctx,
         cachinglayer::PinWrapper<BsonInvertedIndex*>& bson_index_cache,
@@ -222,16 +222,18 @@ class JsonKeyStats {
             bson_index_cache = GetBsonIndex(op_ctx);
         }
         if (bson_index_cache.get() == nullptr || shared_column_ == nullptr) {
-            return;
+            return 0;
         }
+        int64_t scanned = 0;
         bson_index_cache.get()->TermQuery(
             path,
-            [this, &func, op_ctx](const uint32_t* row_id_array,
-                                  const uint32_t* offset_array,
-                                  const int64_t array_len) {
+            [this, &func, &scanned, op_ctx](const uint32_t* row_id_array,
+                                            const uint32_t* offset_array,
+                                            const int64_t array_len) {
                 if (array_len == 0) {
                     return;
                 }
+                scanned += array_len;
                 TakeOptions options;
                 options.offsets = OffsetView::From(row_id_array, array_len);
                 options.target_type = TargetType::StringView;
@@ -250,6 +252,7 @@ class JsonKeyStats {
                         offset_array[i]);
                 }
             });
+        return scanned;
     }
 
     int64_t
