@@ -41,6 +41,40 @@ class ThreadPoolTest : public testing::Test {
 };
 
 #ifdef __linux__
+TEST_F(ThreadPoolTest, NestedSubmissionPreservesWorkerNice) {
+    const int baseline = getpriority(PRIO_PROCESS, 0);
+    if (baseline < 0 || baseline == 19) {
+        GTEST_SKIP();
+    }
+    ThreadPool middle(0.25, "middle", 19);
+    auto high =
+        middle
+            .Submit([baseline] {
+                return std::make_unique<ThreadPool>(0.25, "high", baseline);
+            })
+            .get();
+
+    std::promise<int> started;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto blocker = high->Submit([&started, gate] {
+        started.set_value(getpriority(PRIO_PROCESS, 0));
+        gate.wait();
+    });
+    EXPECT_EQ(started.get_future().get(), baseline);
+
+    high->Resize(2);
+    auto nested = middle.Submit([&] {
+        EXPECT_EQ(getpriority(PRIO_PROCESS, 0), 19);
+        return high->Submit([] { return getpriority(PRIO_PROCESS, 0); }).get();
+    });
+    auto status = nested.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    blocker.get();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(nested.get(), baseline);
+}
+
 TEST_F(ThreadPoolTest, NiceAppliesToInitialAndAdditionalWorkers) {
     const int caller = getpriority(PRIO_PROCESS, 0);
     const int target = std::max(10, caller);

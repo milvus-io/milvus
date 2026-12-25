@@ -37,6 +37,16 @@ std::array<int, 3> worker_nice{10, 10, 10};
 void
 ThreadPools::SetWorkerNice(int high, int middle, int low) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+#ifdef __linux__
+    // Start before a lower-priority load can initialize a shared pool.
+    try {
+        ThreadPool::WorkerCreator();
+    } catch (const std::exception& e) {
+        // Do not propagate a startup failure across the C API. Init retries.
+        LOG_WARN("Storage worker creator will retry on first use: {}",
+                 e.what());
+    }
+#endif
     worker_nice[HIGH] = high;
     worker_nice[MIDDLE] = middle;
     worker_nice[LOW] = low;
