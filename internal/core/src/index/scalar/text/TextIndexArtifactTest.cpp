@@ -574,8 +574,7 @@ TEST(TextIndexArtifactTest, PackedTargetsRetainMmapFilesAfterPlanRelease) {
                     file->staging->Prepare(storage::io::Priority::MIDDLE);
                     folly::coro::blockingWait(file->staging->WriteAtAsync(
                         0, bytes.data(), bytes.size()));
-                    folly::coro::blockingWait(file->staging->FinishAsync(
-                        milvus::proto::common::LOW, {}));
+                    folly::coro::blockingWait(file->staging->FinishAsync({}));
                 } else {
                     const auto& memory =
                         std::get<storage::MemoryEntryTarget>(entry.target);

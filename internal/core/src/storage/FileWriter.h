@@ -310,16 +310,17 @@ class FileHandle {
 
     FileHandle(std::string filename,
                const FileWriterOptions& options,
-               WriteMode configured_mode);
+               WriteMode configured_mode,
+               const folly::Executor* executor);
     ~FileHandle();
     FileHandle(const FileHandle&) = delete;
     FileHandle&
     operator=(const FileHandle&) = delete;
 
-    LoadOrder
-    ResolveOrder(const folly::Executor* executor) const;
     folly::coro::Task<void>
-    OpenAsync();
+    RunAsync(folly::coro::Task<void> operation) const;
+    folly::coro::Task<void>
+    OpenInlineAsync();
     folly::coro::Task<void>
     BeginFinish(size_t file_size, bool fully_written);
     folly::coro::Task<void>
@@ -353,7 +354,7 @@ class FileHandle {
     bool finished_{false};
     const bool fdatasync_on_finish_;
     const AsyncFileIO::Backend async_backend_;
-    const std::optional<LoadOrder> order_;
+    const LoadOrder order_;
 
     const io::Priority priority_;
     io::WriteRateLimiter& rate_limiter_;
@@ -393,7 +394,8 @@ class SequentialFileWriter {
 
     SequentialFileWriter(std::string filename,
                          const FileWriterOptions& options,
-                         const FileWriterConfig& config);
+                         const FileWriterConfig& config,
+                         const folly::Executor* executor);
     bool
     TryBuffer(const void* data, size_t size);
     folly::coro::Task<void>
@@ -434,20 +436,16 @@ class PositionedFileWriter {
     void
     Finish();
 
-    // Finish inline when the caller already owns the local I/O worker.
     [[nodiscard]] folly::coro::Task<void>
     FinishAsync();
-
-    // Schedule on the backend pinned at open and check cancellation after
-    // queueing, before starting finalization.
-    [[nodiscard]] folly::coro::Task<void>
-    FinishAsync(proto::common::LoadPriority priority,
-                folly::CancellationToken token);
 
  private:
     friend class AsyncFileWriterTestAccessor;
     friend class milvus::ChunkWritePlanTestAccessor;
     friend class milvus::MmapChunkTarget;
+
+    folly::coro::Task<void>
+    FinishInlineAsync();
 
     // Borrows the complete plan until all writes drain, including on failure.
     [[nodiscard]] folly::coro::Task<void>
@@ -460,7 +458,8 @@ class PositionedFileWriter {
 
     PositionedFileWriter(std::string filename,
                          size_t file_size,
-                         const FileWriterOptions& options);
+                         const FileWriterOptions& options,
+                         const folly::Executor* executor);
 
     bool
     CanWriteWithoutCopy(size_t offset,

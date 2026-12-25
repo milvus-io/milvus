@@ -92,12 +92,13 @@ IndexFileTarget::WriteAtAsync(size_t offset,
 }
 
 folly::coro::Task<void>
-IndexFileTarget::FinishAsync(proto::common::LoadPriority priority,
-                             folly::CancellationToken token) {
+IndexFileTarget::FinishAsync(folly::CancellationToken token) {
     if (finished_)
         co_return;
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-    co_await writer_->FinishAsync(priority, std::move(token));
+    token = folly::cancellation_token_merge(
+        token, co_await folly::coro::co_current_cancellation_token);
+    co_await folly::coro::co_withCancellation(token, writer_->FinishAsync());
     writer_.reset();
     finished_ = true;
 }

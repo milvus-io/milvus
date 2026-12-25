@@ -249,24 +249,30 @@ io::WriteRateLimiter::AcquireAsync(
 
 SequentialFileWriter::SequentialFileWriter(std::string filename,
                                            const FileWriterOptions& options,
-                                           const FileWriterConfig& config)
-    : file_(std::move(filename), options, config.mode),
+                                           const FileWriterConfig& config,
+                                           const folly::Executor* executor)
+    : file_(std::move(filename), options, config.mode, executor),
       capacity_(config.buffer_size),
       buffer_(AllocateAlignedBuffer(capacity_)) {
 }
 
 std::unique_ptr<SequentialFileWriter>
 SequentialFileWriter::Open(std::string filename, FileWriterOptions options) {
-    return folly::coro::blockingWait(OpenAsync(std::move(filename), options));
+    auto writer =
+        std::unique_ptr<SequentialFileWriter>(new SequentialFileWriter(
+            std::move(filename), options, FileWriterConfig::Get(), nullptr));
+    folly::coro::blockingWait(writer->file_.OpenInlineAsync());
+    return writer;
 }
 
 folly::coro::Task<std::unique_ptr<SequentialFileWriter>>
 SequentialFileWriter::OpenAsync(std::string filename,
                                 FileWriterOptions options) {
+    const auto* executor = co_await folly::coro::co_current_executor;
     auto writer =
         std::unique_ptr<SequentialFileWriter>(new SequentialFileWriter(
-            std::move(filename), options, FileWriterConfig::Get()));
-    co_await writer->file_.OpenAsync();
+            std::move(filename), options, FileWriterConfig::Get(), executor));
+    co_await writer->file_.RunAsync(writer->file_.OpenInlineAsync());
     co_return writer;
 }
 
@@ -274,24 +280,31 @@ std::unique_ptr<PositionedFileWriter>
 PositionedFileWriter::Open(std::string filename,
                            size_t file_size,
                            FileWriterOptions options) {
-    return folly::coro::blockingWait(
-        OpenAsync(std::move(filename), file_size, options));
+    auto writer =
+        std::unique_ptr<PositionedFileWriter>(new PositionedFileWriter(
+            std::move(filename), file_size, options, nullptr));
+    folly::coro::blockingWait(writer->file_.OpenInlineAsync());
+    return writer;
 }
 
 folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
 PositionedFileWriter::OpenAsync(std::string filename,
                                 size_t file_size,
                                 FileWriterOptions options) {
-    auto writer = std::unique_ptr<PositionedFileWriter>(
-        new PositionedFileWriter(std::move(filename), file_size, options));
-    co_await writer->file_.OpenAsync();
+    const auto* executor = co_await folly::coro::co_current_executor;
+    auto writer =
+        std::unique_ptr<PositionedFileWriter>(new PositionedFileWriter(
+            std::move(filename), file_size, options, executor));
+    co_await writer->file_.RunAsync(writer->file_.OpenInlineAsync());
     co_return writer;
 }
 
 PositionedFileWriter::PositionedFileWriter(std::string filename,
                                            size_t file_size,
-                                           const FileWriterOptions& options)
-    : file_(std::move(filename), options, FileWriterConfig::Get().mode),
+                                           const FileWriterOptions& options,
+                                           const folly::Executor* executor)
+    : file_(
+          std::move(filename), options, FileWriterConfig::Get().mode, executor),
       file_size_(file_size) {
     AssertInfo(
         file_size_ <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
@@ -301,30 +314,31 @@ PositionedFileWriter::PositionedFileWriter(std::string filename,
 
 detail::FileHandle::FileHandle(std::string filename,
                                const FileWriterOptions& options,
-                               WriteMode configured_mode)
+                               WriteMode configured_mode,
+                               const folly::Executor* executor)
     : filename_(std::move(filename)),
       use_direct_io_(options.mode ? *options.mode == WriteMode::DIRECT
                                   : options.priority != io::Priority::HIGH &&
                                         configured_mode == WriteMode::DIRECT),
       fdatasync_on_finish_(options.fdatasync_on_finish),
       async_backend_(options.backend),
-      order_(options.order),
+      order_(options.order ? *options.order
+                           : GetLoadOrder(executor,
+                                          nullptr,
+                                          options.priority == io::Priority::HIGH
+                                              ? proto::common::HIGH
+                                              : proto::common::LOW)),
       priority_(options.priority),
       rate_limiter_(io::WriteRateLimiter::GetInstance()) {
 }
 
-LoadOrder
-detail::FileHandle::ResolveOrder(const folly::Executor* executor) const {
-    if (order_)
-        return *order_;
-    return GetLoadOrder(executor,
-                        nullptr,
-                        priority_ == io::Priority::HIGH ? proto::common::HIGH
-                                                        : proto::common::LOW);
+folly::coro::Task<void>
+detail::FileHandle::RunAsync(folly::coro::Task<void> operation) const {
+    return RunLocalFileWriteAsync(std::move(operation), order_, async_backend_);
 }
 
 folly::coro::Task<void>
-detail::FileHandle::OpenAsync() {
+detail::FileHandle::OpenInlineAsync() {
     auto open_flags = O_CREAT | O_RDWR | O_TRUNC;
     if (use_direct_io_) {
 #ifndef __APPLE__
@@ -332,9 +346,8 @@ detail::FileHandle::OpenAsync() {
 #endif
     }
 
-    const auto order = ResolveOrder(co_await folly::coro::co_current_executor);
     const int result = co_await AsyncFileIO::GetInstance(async_backend_)
-                           .Open(filename_.c_str(), open_flags, order);
+                           .Open(filename_.c_str(), open_flags, order_);
     if (result == -ECANCELED &&
         (co_await folly::coro::co_current_cancellation_token)
             .isCancellationRequested()) {
@@ -764,9 +777,8 @@ detail::FileHandle::BeginFinish(size_t file_size, bool fully_written) {
     auto& io = AsyncFileIO::GetInstance(async_backend_);
     int error = 0;
     if (io.UsingIoUring()) {
-        const auto order = ResolveOrder(co_await folly::coro::co_current_executor);
         do {
-            error = -(co_await io.SyncData(fd_, order));
+            error = -(co_await io.SyncData(fd_, order_));
         } while (error == EINTR);
     } else {
         // The priority guard is thread-local. Never suspend inside it.
@@ -791,15 +803,13 @@ detail::FileHandle::BeginFinish(size_t file_size, bool fully_written) {
 
 void
 PositionedFileWriter::Finish() {
-    folly::coro::blockingWait(FinishAsync());
+    folly::coro::blockingWait(FinishInlineAsync());
 }
 
 folly::coro::Task<void>
 detail::FileHandle::CloseAsync() {
     const int result =
-        co_await AsyncFileIO::GetInstance(async_backend_)
-            .Close(fd_,
-                   ResolveOrder(co_await folly::coro::co_current_executor));
+        co_await AsyncFileIO::GetInstance(async_backend_).Close(fd_, order_);
     if (result < 0) {
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to close file: {}, error: {}",
@@ -810,23 +820,15 @@ detail::FileHandle::CloseAsync() {
 
 folly::coro::Task<void>
 PositionedFileWriter::FinishAsync() {
-    co_await file_.BeginFinish(file_size_, false);
-    co_await file_.CloseAsync();
+    return file_.RunAsync(FinishInlineAsync());
 }
 
 folly::coro::Task<void>
-PositionedFileWriter::FinishAsync(proto::common::LoadPriority priority,
-                                  folly::CancellationToken token) {
-    auto finish = [&]() -> folly::coro::Task<void> {
-        ThrowIfCancelled(token, "PositionedFileWriter::Finish");
-        co_await FinishAsync();
-    };
-    const auto order =
-        file_.order_
-            ? *file_.order_
-            : GetLoadOrder(
-                  co_await folly::coro::co_current_executor, nullptr, priority);
-    co_await RunLocalFileWriteAsync(finish(), order, file_.async_backend_);
+PositionedFileWriter::FinishInlineAsync() {
+    ThrowIfCancelled(co_await folly::coro::co_current_cancellation_token,
+                     "PositionedFileWriter::Finish");
+    co_await file_.BeginFinish(file_size_, false);
+    co_await file_.CloseAsync();
 }
 
 folly::coro::Task<char*>

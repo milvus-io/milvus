@@ -189,7 +189,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
             }
         }
         for (const auto& file : files) {
-            co_await file->FinishAsync(priority, token);
+            co_await file->FinishAsync(token);
         }
         storage::ThrowIfCancelled(token, "initialize packed index");
         auto reader = co_await detail::FinishPackedLoad<Result>(
