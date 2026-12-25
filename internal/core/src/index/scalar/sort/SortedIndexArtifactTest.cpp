@@ -2688,9 +2688,7 @@ TEST(SortedIndexArtifactTest, BlockedStringQueriesSpanBlocksAndRejectDamage) {
     const auto lowest = BlockedKey(0);
     const auto highest = BlockedKey(kOrdinals - 1);
 
-    // Ranges over more than rows / 32 ordinals scan the forward blocks once
-    // all of them are cached; a cold reader writes the posting rows of every
-    // dictionary block in the range.
+    // Check the same ranges before and after loading the validity map.
     auto check_ranges =
         [&](const IScalarPredicateReader<std::string_view>& pred) {
             expect_rows(pred.Range(lowest, true, highest, true),
@@ -2746,10 +2744,9 @@ TEST(SortedIndexArtifactTest, BlockedStringQueriesSpanBlocksAndRejectDamage) {
                             [&](std::string_view v) { return !in_keys(v); });
                 expect_rows(pred.Range("v105", CompareOp::NotEqual),
                             [](std::string_view v) { return v != "v105"; });
-                // NotIn read the validity of every forward block.
-                check_ranges(pred);
                 expect_rows(nulls.IsNotNull(),
                             [](std::string_view) { return true; });
+                check_ranges(pred);
                 EXPECT_EQ(nulls.IsNull().count(),
                           rows - nulls.IsNotNull().count());
                 const int64_t edges[] = {0,
@@ -2850,8 +2847,11 @@ TEST(SortedIndexArtifactTest, BlockedStringQueriesSpanBlocksAndRejectDamage) {
             expect_rows(pred.Range(highest, CompareOp::Equal),
                         [&](std::string_view v) { return v == highest; });
             EXPECT_TRUE(pk.Contain(key));
-            // NotIn cached every forward block, so the covering range scans
-            // them without reading a posting.
+            // NotIn can throw on the damaged posting before loading validity.
+            // Warm the mixed forward blocks so the full range can use validity
+            // without reading that posting again.
+            const auto& nulls = dynamic_cast<const INullReader&>(*reader);
+            ASSERT_TRUE(nulls.IsNotNull() == data.validity);
             expect_rows(pred.Range(lowest, true, highest, true),
                         [](std::string_view) { return true; });
             // A posting row past the mask is skipped.
