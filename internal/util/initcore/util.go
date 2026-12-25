@@ -217,7 +217,8 @@ func InitStorageRuntime() error {
 		// Set storage worker priorities once, before any pool can be created.
 		common := &paramtable.Get().CommonCfg
 		C.SetStoragePoolNice(C.int(common.HighPriorityNice.GetAsInt()),
-			C.int(common.MiddlePriorityNice.GetAsInt()), C.int(common.LowPriorityNice.GetAsInt()))
+			C.int(common.MiddlePriorityNice.GetAsInt()), C.int(common.LowPriorityNice.GetAsInt()),
+			C.int(common.AsyncLoadNice.GetAsInt()))
 		status := C.InitStorageRuntime(C.int(cpuThreads), C.int(ioThreads))
 		initStorageRuntimeErr = HandleCStatus(&status, "configure storage runtime failed")
 		if initStorageRuntimeErr != nil {

@@ -17,28 +17,20 @@
 #include "storage/AsyncLoadExecutor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <mutex>
 #include "common/EasyAssert.h"
-#include "folly/executors/thread_factory/NamedThreadFactory.h"
-#include "folly/executors/thread_factory/PriorityThreadFactory.h"
+#include "storage/StorageThreadFactory.h"
 #include "storage/LoadScheduling.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::storage {
 namespace {
 
-// Linux nice is per-thread; other platforms may apply it process-wide.
-std::shared_ptr<folly::ThreadFactory>
-MakeAsyncLoadThreadFactory() {
-    auto factory = std::make_shared<folly::NamedThreadFactory>("SEGC_ALOAD_");
-#ifdef __linux__
-    return std::make_shared<folly::PriorityThreadFactory>(std::move(factory),
-                                                          /* nice */ 19);
-#else
-    return factory;
-#endif
-}
+// Set before InitCpuNum. Do not construct DefaultExecutorState here since
+// its initial thread count depends on the configured CPU count.
+std::atomic<int> async_load_nice{10};
 
 // Keeps configuration lazy and serializes resizes separately from executor
 // acquisition, so a finishing worker can acquire a keep-alive during shrink.
@@ -57,6 +49,11 @@ GetDefaultExecutorState() {
 
 }  // namespace
 
+void
+SetAsyncLoadWorkerNice(int nice) {
+    async_load_nice.store(nice);
+}
+
 // Returns the process-wide executor shared by async-load operations.
 [[nodiscard]] folly::Executor::KeepAlive<>
 GetDefaultAsyncLoadExecutor() {
@@ -71,7 +68,7 @@ GetDefaultAsyncLoadExecutor() {
              FLAGS_dynamic_cputhreadpoolexecutor
                  ? 0
                  : static_cast<size_t>(state.initial_threads)},
-            MakeAsyncLoadThreadFactory());
+            MakeStorageThreadFactory("SEGC_ALOAD_", async_load_nice.load()));
         return *state.executor;
     }();
     return folly::getKeepAliveToken(&executor);

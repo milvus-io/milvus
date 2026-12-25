@@ -376,6 +376,7 @@ type commonConfig struct {
 	HighPriorityNice                    ParamItem `refreshable:"false"`
 	MiddlePriorityNice                  ParamItem `refreshable:"false"`
 	LowPriorityNice                     ParamItem `refreshable:"false"`
+	AsyncLoadNice                       ParamItem `refreshable:"false"`
 	ThreadPoolMaxThreadsSize            ParamItem `refreshable:"true"`
 	CGOFutureReadyNotifierEnabled       ParamItem `refreshable:"true"`
 	EnableMaterializedView              ParamItem `refreshable:"false"`
@@ -977,6 +978,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 	initPoolNice(&p.HighPriorityNice, "highPriorityNice", "10")
 	initPoolNice(&p.MiddlePriorityNice, "middlePriorityNice", "10")
 	initPoolNice(&p.LowPriorityNice, "lowPriorityNice", "19")
+	initPoolNice(&p.AsyncLoadNice, "asyncLoadNice", "10")
 
 	p.ThreadPoolMaxThreadsSize = ParamItem{
 		Key:          "common.threadCoreCoefficient.maxThreadsSize",

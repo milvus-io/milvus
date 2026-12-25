@@ -2770,6 +2770,7 @@ func TestStoragePoolNice(t *testing.T) {
 		{"highPriorityNice", &cfg.HighPriorityNice, 10},
 		{"middlePriorityNice", &cfg.MiddlePriorityNice, 10},
 		{"lowPriorityNice", &cfg.LowPriorityNice, 19},
+		{"asyncLoadNice", &cfg.AsyncLoadNice, 10},
 	} {
 		key, item := tc.key, tc.item
 		require.Equal(t, "common.threadCoreCoefficient."+key, item.Key)
@@ -2789,6 +2790,7 @@ func TestStorageRuntimeThreadPoolsRequireRestart(t *testing.T) {
 		&params.CommonCfg.HighPriorityNice,
 		&params.CommonCfg.MiddlePriorityNice,
 		&params.CommonCfg.LowPriorityNice,
+		&params.CommonCfg.AsyncLoadNice,
 		&params.CommonCfg.ArrowCPUThreadPoolCoefficient,
 		&params.CommonCfg.ArrowCPUThreadPoolMaxCapacity,
 		&params.CommonCfg.ArrowIOThreadPoolCoefficient,
