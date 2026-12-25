@@ -19,6 +19,7 @@
 #include "folly/ScopeGuard.h"
 #include "common/OpContext.h"
 #include "folly/coro/WithCancellation.h"
+#include "storage/AsyncFileIO.h"
 #include "storage/LoadScheduling.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPools.h"
@@ -34,24 +35,24 @@ RunLegacyLoad(LegacyIndexSource& source,
     auto options = fixed_options;
     options.op_ctx = context;
     const auto priority = milvus::ResolveLoadPriority(options.op_ctx);
-    auto set_context = [](storage::FileSource& source,
-                          proto::common::LoadPriority priority,
-                          folly::CancellationToken token) {
-        if (auto* remote = dynamic_cast<storage::V1RemoteSource*>(&source)) {
-            remote->SetLoadContext(priority, std::move(token));
-        }
-    };
+    const auto writes = storage::AsyncFileIO::CaptureWriteContext(
+        co_await folly::coro::co_current_executor, context, priority);
+    options.local_writes = writes;
     const auto operation_token =
         context ? context->cancellation_token : folly::CancellationToken{};
     const auto token = folly::cancellation_token_merge(
         operation_token, co_await folly::coro::co_current_cancellation_token);
     auto run = [&]() -> folly::coro::Task<Result> {
         storage::ThrowIfCancelled(token, "load legacy index");
-        set_context(*source.source, priority, token);
+        auto* remote =
+            dynamic_cast<storage::V1RemoteSource*>(source.source.get());
+        if (remote)
+            remote->SetLoadContext(priority, token, writes);
         // Detach this call's token on both success and failure so a cancelled
         // attempt cannot poison a later sequential Load on the same source.
         auto reset = folly::makeGuard([&] {
-            set_context(*source.source, proto::common::LoadPriority::HIGH, {});
+            if (remote)
+                remote->SetLoadContext(proto::common::LoadPriority::HIGH, {});
         });
         auto reader = co_await load(*source.source, options, source.use_async);
         AssertInfo(reader != nullptr, "Legacy loader returned null result");
@@ -65,8 +66,10 @@ RunLegacyLoad(LegacyIndexSource& source,
     }
     co_return co_await folly::coro::co_withCancellation(
         token,
-        folly::coro::co_withExecutor(storage::ResolveLoadExecutor({}, context),
-                                     run()));
+        folly::coro::co_withExecutor(
+            storage::ResolveLoadExecutor(
+                {}, writes.order.priority, writes.order.sequence),
+            run()));
 }
 
 }  // namespace milvus::index

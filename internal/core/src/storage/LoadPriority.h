@@ -18,7 +18,7 @@
 
 #include <cstdint>
 #include "cachinglayer/LoadAdmissionController.h"
-#include "common/LoadSchedulingPriority.h"
+#include "storage/LocalFileWriteContext.h"
 #include "common/OpContext.h"
 #include "pb/common.pb.h"
 

@@ -128,7 +128,7 @@ class SealedJsonTakeTest
                 info.path = path;
                 files.push_back(std::move(info));
             } else {
-                auto chunk = create_chunk(meta, {array}, false);
+                auto chunk = CreateChunk(meta, {array}, false);
                 if (backend() == 1) {
                     std::unordered_map<FieldId, std::shared_ptr<Chunk>> fields;
                     fields.emplace(field_, std::move(chunk));

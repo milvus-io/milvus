@@ -455,7 +455,7 @@ CreateNullableArrayColumn(const std::vector<std::vector<int64_t>>& first_rows,
             EXPECT_TRUE(builder.AppendNull().ok());
             std::shared_ptr<arrow::Array> array;
             EXPECT_TRUE(builder.Finish(&array).ok());
-            chunks.push_back(create_chunk(field_meta, {array}));
+            chunks.push_back(CreateChunk(field_meta, {array}));
         }
     }
 
@@ -564,7 +564,7 @@ CreateArrayLengthColumn(const std::vector<int64_t>& rows_per_cell,
             }
             EXPECT_TRUE(builder.Finish(&array).ok());
         }
-        chunks.push_back(create_chunk(field_meta, {array}));
+        chunks.push_back(CreateChunk(field_meta, {array}));
     }
     auto fetched = std::make_shared<std::set<cachinglayer::cid_t>>();
     auto translator = std::make_unique<CountingChunkTranslator>(

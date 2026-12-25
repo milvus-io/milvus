@@ -173,7 +173,7 @@ StreamLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
                             folly::CancellationToken token = {});
 
 // Fill an existing packed-load target from legacy payloads. File targets are
-// prepared and finished on LocalFileIOPool, but remain uncommitted until the
+// prepared and finished asynchronously, but remain uncommitted until the
 // caller finishes opening the engine. Issued writes retain slice admission.
 folly::coro::Task<void>
 ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
@@ -181,6 +181,7 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
                           const milvus_storage::ArrowFileSystemPtr& fs,
                           const EntryTarget& target,
                           proto::common::LoadPriority priority,
+                          LocalFileWriteContext writes,
                           folly::CancellationToken token = {});
 
 }  // namespace milvus::storage

@@ -837,9 +837,10 @@ TEST(ScalarIndexV3ResourceTest,
                     ASSERT_TRUE(baseline.overhead->memory->max_runtime_unit
                                     .has_value());
                     EXPECT_GT(*baseline.overhead->memory->max_runtime_unit, 0);
-                    EXPECT_LE(*baseline.overhead->memory->max_runtime_unit,
-                              2 * storage::DefaultStreamSliceSize() +
-                                  2 * storage::FileWriter::ALIGNMENT_MASK);
+                    EXPECT_LE(
+                        *baseline.overhead->memory->max_runtime_unit,
+                        2 * storage::DefaultStreamSliceSize() +
+                            2 * storage::FileWriterConfig::ALIGNMENT_MASK);
                 }
                 for (const size_t limit :
                      {size_t{1}, size_t{0}, size_t{1024 * 1024}}) {
@@ -1072,11 +1073,11 @@ TEST(ScalarIndexV3ResourceTest, BitmapMmapConstructionRemainsPrivate) {
         EXPECT_GT(resources.request.final_disk_cost, 0);
         EXPECT_EQ(resources.overhead.has_value(), async);
         EXPECT_EQ(resources.shared_overhead.memory_bytes > 0, async);
-        EXPECT_GE(
-            resources.request.max_memory_cost -
-                resources.request.final_memory_cost -
-                resources.shared_overhead.memory_bytes,
-            2 * kBitmapFrozenBatchBytes + storage::FileWriter::MAX_BUFFER_SIZE);
+        EXPECT_GE(resources.request.max_memory_cost -
+                      resources.request.final_memory_cost -
+                      resources.shared_overhead.memory_bytes,
+                  2 * kBitmapFrozenBatchBytes +
+                      storage::FileWriterConfig::MAX_BUFFER_SIZE);
         EXPECT_EQ(resources.shared_overhead.file_bytes, 0);
     }
 }
@@ -1332,7 +1333,7 @@ TEST(ScalarIndexV3ResourceTest,
         EXPECT_GT(current, 0);
         EXPECT_LE(current,
                   2 * storage::DefaultStreamSliceSize() +
-                      2 * storage::FileWriter::ALIGNMENT_MASK);
+                      2 * storage::FileWriterConfig::ALIGNMENT_MASK);
         EXPECT_LT(current,
                   storage::MaxEntryStreamTaskBytes() *
                       storage::kFileStreamBufferMultiplier);

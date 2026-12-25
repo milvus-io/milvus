@@ -66,6 +66,15 @@ PositiveBytes(int64_t bytes, int64_t fallback) {
 }  // namespace
 
 int64_t
+CellLoadingOverhead(int64_t bytes, bool has_array, int64_t scratch) {
+    const int64_t multiplier = has_array ? 2 : 1;
+    if (bytes > (std::numeric_limits<int64_t>::max() - scratch) / multiplier) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return bytes * multiplier + scratch;
+}
+
+int64_t
 FieldDataLoadBatchTargetBytes() {
     return PositiveBytes(FIELD_DATA_LOAD_BATCH_TARGET_BYTES.load(),
                          kDefaultFieldDataLoadBatchTargetBytes);
@@ -90,21 +99,30 @@ FieldDataReadWindowBytes() {
                          kDefaultFieldDataReadWindowBytes);
 }
 
-namespace {
-
-size_t
-CellLoadingOverheadBytes(const CellSpec& cell) {
-    auto loading_overhead_size = cell.loading_overhead_size > 0
-                                     ? cell.loading_overhead_size
-                                     : cell.memory_size;
-    AssertInfo(loading_overhead_size > 0,
-               "[StorageV2] Cell loading overhead size must be positive, "
-               "cid={}, got {}, memory_size={}",
-               cell.cid,
-               loading_overhead_size,
-               cell.memory_size);
-    return static_cast<size_t>(loading_overhead_size);
+CellBatchSizer::Charge
+CellBatchSizer::Add(const CellSpec& cell) {
+    const size_t overhead = cell.loading_overhead_size > 0
+                                ? cell.loading_overhead_size
+                                : cell.memory_size;
+    const auto peak = std::max(peak_scratch_, cell.write_scratch_bytes);
+    auto charge = SaturatingAdd(overhead, peak - peak_scratch_);
+    // Async windows split on input bytes. Sync batches split on transient bytes.
+    const bool start =
+        cell.file_idx != file_ || cell.local_rg_offset != end_ ||
+        (async_ ? static_cast<size_t>(cell.memory_size) : charge) > remaining_;
+    if (start) {
+        remaining_ = limit_;
+        charge = SaturatingAdd(overhead, cell.write_scratch_bytes);
+    }
+    peak_scratch_ = start ? cell.write_scratch_bytes : peak;
+    remaining_ -= std::min(
+        remaining_, async_ ? static_cast<size_t>(cell.memory_size) : charge);
+    file_ = cell.file_idx;
+    end_ = cell.local_rg_offset + cell.rg_count;
+    return {start, charge};
 }
+
+namespace {
 
 int64_t
 BatchReaderMemoryLimit(int64_t batch_loaded_memory_bytes,
@@ -381,35 +399,22 @@ PlanCellLoadBatches(std::vector<CellSpec> cell_specs,
         static_cast<size_t>(std::max<int64_t>(memory_limit, 1));
     std::vector<CellLoadBatch> batches;
     CellLoadBatch current{};
+    CellBatchSizer sizer(batch_limit_bytes);
 
     for (const auto& spec : cell_specs) {
-        const auto cell_loading_overhead_bytes = CellLoadingOverheadBytes(spec);
-        const bool batch_full =
-            current.batch_loading_overhead_bytes > batch_limit_bytes ||
-            cell_loading_overhead_bytes >
-                batch_limit_bytes -
-                    std::min(current.batch_loading_overhead_bytes,
-                             batch_limit_bytes);
-        const bool should_split =
-            !current.cells.empty() &&
-            (spec.file_idx != current.file_idx ||
-             spec.local_rg_offset != current.rg_offset + current.rg_count ||
-             batch_full);
-        if (should_split) {
+        const auto [start, charge] = sizer.Add(spec);
+        if (start && !current.cells.empty()) {
             batches.push_back(std::move(current));
             current = {};
         }
         if (current.cells.empty()) {
             current.file_idx = spec.file_idx;
             current.rg_offset = spec.local_rg_offset;
-            current.rg_count = 0;
-            current.batch_loaded_memory_bytes = 0;
-            current.batch_loading_overhead_bytes = 0;
         }
         current.rg_count += spec.rg_count;
         current.batch_loaded_memory_bytes += spec.memory_size;
-        current.batch_loading_overhead_bytes = SaturatingAdd(
-            current.batch_loading_overhead_bytes, cell_loading_overhead_bytes);
+        current.batch_loading_overhead_bytes =
+            SaturatingAdd(current.batch_loading_overhead_bytes, charge);
         current.cells.push_back(spec);
     }
     if (!current.cells.empty()) {

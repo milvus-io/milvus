@@ -50,7 +50,7 @@ Loading proceeds in five stages:
 2. Let the scalar index choose the entries it needs and their destinations:
    allocated memory or local files. `PlanLoad` returns an `IndexLoadPlan` that
    owns those destinations and the index-specific initialization context.
-3. Call `reader->ReadEntriesAsync(plan.entries, priority)` to prepare destinations and read slices
+3. Call `reader->ReadEntriesAsync(plan.entries, priority, backend, token)` to prepare destinations and read slices
    under shared admission. The reader places bytes at their destination offsets
    and verifies checksums. It returns `void`; successful completion means the
    original plan targets are filled and file writers are closed.
@@ -95,7 +95,9 @@ internal index. `LoadUnifiedAsync` is a private implementation of `LoadUnified`.
 The synchronous path keeps `IndexEntryReader` and its HIGH/LOW worker pools.
 Queued stream slices use the operation's Urgent, High or Low admission class
 and sequence ID. The reader copies these values and the merged cancellation
-token for each load and clears them before reuse. The async path uses
+token for each load and clears them before reuse. A read worker can suspend
+while a file write completes. Bitmap consumes slices in order. Other packed
+plans allow concurrent writes to disjoint ranges. The async path uses
 `AsyncIndexEntryReader` for both directory and entry reads. Both
 readers reuse pure footer validation and directory parsing in `IndexEntryFormat`,
 which directly constructs `IndexEntryDirectory` during `Open`. Each `EntryMeta`
@@ -132,11 +134,11 @@ executor.
 | `InputStream::ReadAtAsync` on a native remote file | Storage backend asynchronous I/O fills the destination; completion resumes the coroutine |
 | `InputStream::ReadAtAsync` on a generic Arrow file | Arrow `ReadAsync`; copy the returned buffer into the destination |
 | Memory stream read | Immediate memory copy; no I/O |
-| Create directories and positioned file writers | `LocalFileIOPool` |
-| Write file slices with disk permits and bandwidth limiting; close writers after all writes drain | `LocalFileIOPool` |
+| Create directories and open files | `LocalFileIOPool` or the load executor with native open |
+| Write file slices and close files after all writes drain | `LocalFileIOPool` or the shared io_uring executor |
 | Deserialize, open engines/read-only mappings, restore query state | Shared `AsyncLoadExecutor` |
 | Convert Bitmap postings to frozen representation | Shared `AsyncLoadExecutor` |
-| Write Bitmap's derived frozen file and release file-backed staging resources | `LocalFileIOPool` |
+| Append Bitmap's frozen postings | `LocalFileIOPool` or the shared io_uring executor |
 
 The shared executor lives in `storage/AsyncLoadExecutor`, alongside admission and
 local file I/O. A positive `queryNode.segcore.load.executorPoolSizeFactor`
@@ -205,10 +207,10 @@ Engine restoration waits until all selected inputs are complete and verified.
 ## Example: Sort with mmap enabled
 
 `ScalarIndexSort` plans memory for validity metadata and file destinations for
-sorted values and row-offset lookup data. Local file workers create
-`PositionedFileWriter` instances. Each file slice reads into a temporary buffer,
-then awaits a positioned write on `LocalFileIOPool`. The write uses the shared
-disk-write permit and bandwidth limiter. Memory destinations still receive reads
+sorted values and row-offset lookup data. Each file slice reads into a
+temporary buffer, then awaits a positioned write through
+[`FileWriter`](20261119-io-uring-positioned-writer.md). Both backends use
+the shared bandwidth limiter. Memory destinations still receive reads
 directly; file downloads do not use writable mmap.
 
 Marisa's local CSR file pads the first entry to a 4 KiB boundary. Slice writes
@@ -216,7 +218,7 @@ include zero padding only within their reserved entry region. All files follow
 the writer's existing configured mode and priority rules.
 Aligned layouts retain the configured direct-I/O behavior.
 
-After all reads, CRC checks, and writes finish, local file workers close the
+After all reads, CRC checks, and writes finish, the loader closes the
 writers. The async worker opens the read-only mappings and restores the Sort
 index's lookup state. A successful load retains those files. A failed or
 canceled load removes its temporary targets after outstanding work has drained.
@@ -274,7 +276,7 @@ placement finish and temporary buffers are released. Memory-target plain slices
 charge their length; encrypted slices charge twice the ciphertext length plus
 plaintext length. File targets add one plaintext-slice buffer and up to 8190 bytes
 of padding across the slice buffer and direct-I/O scratch buffer to this bound. The lease covers waiting for a local worker,
-waiting for a disk-write permit, and the complete positioned write. Remote-read
+waiting for the rate limiter, and the complete positioned write. Remote-read
 scratch and direct-write scratch are used in separate phases.
 Final destinations are reserved separately. Magic/footer and directory reads
 bypass admission; the metadata entry is admitted like other payloads.
@@ -373,7 +375,7 @@ completion, async open with cached size and typed failures, shared admission
 with one async worker, cancellation/draining (including stream retries),
 checksum and target validation, file cleanup, index-specific restoration, and
 resource estimates. They include packed heap/mmap round trips and checks that
-engine restoration uses the async executor while file work uses the local pool.
+engine restoration uses the async executor and file writes use the selected backend.
 Existing synchronous and field-data tests provide compatibility coverage.
 
 Native I/O failures are simulated with test readers. Real object-storage fault

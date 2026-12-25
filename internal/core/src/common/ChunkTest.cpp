@@ -353,8 +353,8 @@ TEST(chunk, test_int64_field) {
                          DataType::INT64,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto fixed_chunk = static_cast<FixedWidthChunk*>(chunk.get());
     auto span = fixed_chunk->Span();
     EXPECT_EQ(span.row_count(), data.size());
@@ -395,8 +395,8 @@ TEST(chunk, test_timestmamptz_field) {
                          DataType::TIMESTAMPTZ,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto fixed_chunk = static_cast<FixedWidthChunk*>(chunk.get());
     auto span = fixed_chunk->Span();
     EXPECT_EQ(span.row_count(), data.size());
@@ -438,8 +438,8 @@ TEST(chunk, test_variable_field) {
                          DataType::STRING,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto string_chunk = static_cast<StringChunk*>(chunk.get());
     auto views = string_chunk->StringViews(std::nullopt);
     for (size_t i = 0; i < data.size(); ++i) {
@@ -483,8 +483,8 @@ TEST(chunk, test_variable_field_nullable) {
                          DataType::STRING,
                          true,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto string_chunk = static_cast<StringChunk*>(chunk.get());
     auto views = string_chunk->StringViews(std::nullopt);
     for (size_t i = 0; i < data.size(); ++i) {
@@ -517,7 +517,7 @@ TEST(chunk, test_variable_field_sliced_binary_batches) {
                          DataType::STRING,
                          true,
                          std::nullopt);
-    auto chunk = create_chunk(field_meta, array_vec);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto string_chunk = static_cast<StringChunk*>(chunk.get());
     auto [views, valid] = string_chunk->StringViews(std::nullopt);
 
@@ -585,8 +585,8 @@ TEST(chunk, test_json_field) {
                              DataType::JSON,
                              false,
                              std::nullopt);
-        arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-        auto chunk = create_chunk(field_meta, array_vec);
+        arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+        auto chunk = CreateChunk(field_meta, array_vec);
         auto json_chunk = static_cast<JSONChunk*>(chunk.get());
         {
             auto [views, valid] = json_chunk->StringViews(std::nullopt);
@@ -615,8 +615,8 @@ TEST(chunk, test_json_field) {
                              DataType::JSON,
                              true,
                              std::nullopt);
-        arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-        auto chunk = create_chunk(field_meta, array_vec);
+        arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+        auto chunk = CreateChunk(field_meta, array_vec);
         auto json_chunk = static_cast<JSONChunk*>(chunk.get());
         {
             auto [views, valid] = json_chunk->StringViews(std::nullopt);
@@ -677,7 +677,7 @@ TEST(chunk, test_json_field_sliced_binary_batches) {
 
     FieldMeta field_meta(
         FieldName("a"), milvus::FieldId(1), DataType::JSON, true, std::nullopt);
-    auto chunk = create_chunk(field_meta, array_vec);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto json_chunk = static_cast<JSONChunk*>(chunk.get());
     auto [views, valid] = json_chunk->StringViews(std::nullopt);
 
@@ -720,7 +720,7 @@ TEST(chunk, test_geometry_field_sliced_binary_batches) {
                          DataType::GEOMETRY,
                          true,
                          std::nullopt);
-    auto chunk = create_chunk(field_meta, array_vec);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto geometry_chunk = static_cast<GeometryChunk*>(chunk.get());
     auto [views, valid] = geometry_chunk->StringViews(std::nullopt);
 
@@ -776,8 +776,8 @@ TEST(chunk, test_null_int64) {
                          DataType::INT64,
                          true,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto fixed_chunk = static_cast<FixedWidthChunk*>(chunk.get());
     auto span = fixed_chunk->Span();
     EXPECT_EQ(span.row_count(), data.size());
@@ -838,8 +838,8 @@ TEST(chunk, test_array) {
                          false,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto array_chunk = static_cast<ArrayChunk*>(chunk.get());
     auto [views, valid] = array_chunk->Views(std::nullopt);
     EXPECT_EQ(views.size(), 1);
@@ -902,8 +902,8 @@ TEST(chunk, test_null_array) {
                          true,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto array_chunk = static_cast<ArrayChunk*>(chunk.get());
     auto [views, valid] = array_chunk->Views(std::nullopt);
 
@@ -976,8 +976,8 @@ TEST(chunk, test_array_views) {
                          true,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto array_chunk = static_cast<ArrayChunk*>(chunk.get());
     {
         auto [views, valid] = array_chunk->Views(std::nullopt);
@@ -1062,8 +1062,8 @@ TEST(chunk, test_sparse_float) {
                          "IP",
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto vec_chunk = static_cast<SparseFloatVectorChunk*>(chunk.get());
     auto vec = vec_chunk->Vec();
     for (size_t i = 0; i < n_rows; ++i) {
@@ -1118,8 +1118,8 @@ TEST(chunk, test_lower_bound_string) {
                          DataType::STRING,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto string_chunk = static_cast<StringChunk*>(chunk.get());
 
     // Test cases for lower_bound_string
@@ -1194,8 +1194,8 @@ TEST(chunk, test_upper_bound_string) {
                          DataType::STRING,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto string_chunk = static_cast<StringChunk*>(chunk.get());
 
     // Test cases for upper_bound_string
@@ -1263,8 +1263,8 @@ TEST(chunk, test_binary_search_methods_edge_cases) {
                          DataType::STRING,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto string_chunk = static_cast<StringChunk*>(chunk.get());
 
     // Test with single element
@@ -1310,8 +1310,8 @@ TEST(chunk, test_binary_search_methods_duplicates) {
                          DataType::STRING,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto string_chunk = static_cast<StringChunk*>(chunk.get());
 
     // Test with duplicates
@@ -1360,8 +1360,8 @@ TEST(chunk, test_binary_search_methods_comparison) {
                          DataType::STRING,
                          false,
                          std::nullopt);
-    arrow::ArrayVector array_vec = read_single_column_batches(rb_reader);
-    auto chunk = create_chunk(field_meta, array_vec);
+    arrow::ArrayVector array_vec = ReadSingleColumnBatches(rb_reader);
+    auto chunk = CreateChunk(field_meta, array_vec);
     auto string_chunk = static_cast<StringChunk*>(chunk.get());
 
     // Test that upper_bound >= lower_bound for any target
@@ -1426,7 +1426,7 @@ TEST(chunk, test_create_group_chunk_basic) {
         s = arrow_reader->GetRecordBatchReader(&rb_reader);
         EXPECT_TRUE(s.ok());
 
-        array_vecs.push_back(read_single_column_batches(rb_reader));
+        array_vecs.push_back(ReadSingleColumnBatches(rb_reader));
     }
 
     // Process VARCHAR field
@@ -1451,7 +1451,7 @@ TEST(chunk, test_create_group_chunk_basic) {
         s = arrow_reader->GetRecordBatchReader(&rb_reader);
         EXPECT_TRUE(s.ok());
 
-        array_vecs.push_back(read_single_column_batches(rb_reader));
+        array_vecs.push_back(ReadSingleColumnBatches(rb_reader));
     }
 
     // Process DOUBLE field
@@ -1476,7 +1476,7 @@ TEST(chunk, test_create_group_chunk_basic) {
         s = arrow_reader->GetRecordBatchReader(&rb_reader);
         EXPECT_TRUE(s.ok());
 
-        array_vecs.push_back(read_single_column_batches(rb_reader));
+        array_vecs.push_back(ReadSingleColumnBatches(rb_reader));
     }
 
     // Create field metadata
@@ -1498,7 +1498,7 @@ TEST(chunk, test_create_group_chunk_basic) {
                                                     std::nullopt)};
 
     // Create group chunk without mmap
-    auto chunks = create_group_chunk(field_ids, field_metas, array_vecs);
+    auto chunks = CreateGroupChunk(field_ids, field_metas, array_vecs);
 
     // Verify all chunks were created
     EXPECT_EQ(chunks.size(), 3);
@@ -1576,7 +1576,7 @@ TEST(chunk, test_create_group_chunk_with_mmap) {
         s = arrow_reader->GetRecordBatchReader(&rb_reader);
         EXPECT_TRUE(s.ok());
 
-        array_vecs.push_back(read_single_column_batches(rb_reader));
+        array_vecs.push_back(ReadSingleColumnBatches(rb_reader));
     }
 
     // Process FLOAT field
@@ -1601,7 +1601,7 @@ TEST(chunk, test_create_group_chunk_with_mmap) {
         s = arrow_reader->GetRecordBatchReader(&rb_reader);
         EXPECT_TRUE(s.ok());
 
-        array_vecs.push_back(read_single_column_batches(rb_reader));
+        array_vecs.push_back(ReadSingleColumnBatches(rb_reader));
     }
 
     // Create field metadata
@@ -1623,7 +1623,7 @@ TEST(chunk, test_create_group_chunk_with_mmap) {
         boost::filesystem::remove(mmap_file);
     }
     auto chunks =
-        create_group_chunk(field_ids, field_metas, array_vecs, true, mmap_file);
+        CreateGroupChunk(field_ids, field_metas, array_vecs, true, mmap_file);
 
     // Verify all chunks were created
     EXPECT_EQ(chunks.size(), 2);
@@ -1708,7 +1708,7 @@ TEST(chunk, test_create_group_chunk_nullable_fields) {
         s = arrow_reader->GetRecordBatchReader(&rb_reader);
         EXPECT_TRUE(s.ok());
 
-        array_vecs.push_back(read_single_column_batches(rb_reader));
+        array_vecs.push_back(ReadSingleColumnBatches(rb_reader));
     }
 
     // Process VARCHAR field
@@ -1733,7 +1733,7 @@ TEST(chunk, test_create_group_chunk_nullable_fields) {
         s = arrow_reader->GetRecordBatchReader(&rb_reader);
         EXPECT_TRUE(s.ok());
 
-        array_vecs.push_back(read_single_column_batches(rb_reader));
+        array_vecs.push_back(ReadSingleColumnBatches(rb_reader));
     }
 
     std::vector<FieldId> field_ids = {FieldId(30), FieldId(31)};
@@ -1748,7 +1748,7 @@ TEST(chunk, test_create_group_chunk_nullable_fields) {
                                                     true,
                                                     std::nullopt)};
 
-    auto chunks = create_group_chunk(field_ids, field_metas, array_vecs);
+    auto chunks = CreateGroupChunk(field_ids, field_metas, array_vecs);
 
     EXPECT_EQ(chunks.size(), 2);
 

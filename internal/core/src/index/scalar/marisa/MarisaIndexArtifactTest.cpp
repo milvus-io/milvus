@@ -806,10 +806,11 @@ ExpectUnvisitedMarisaMappings() {
     for (const auto& entry : plan.entries) {
         const auto& bytes = artifact.entries.at(entry.name);
         const auto& file = std::get<storage::FileEntryTarget>(entry.target);
-        file.staging->WriteAt(file.offset, bytes.data(), bytes.size());
+        folly::coro::blockingWait(file.staging->WriteAtAsync(
+            file.offset, bytes.data(), bytes.size()));
     }
     for (const auto& file : files) {
-        file->Finish();
+        folly::coro::blockingWait(file->FinishAsync({}));
     }
     const auto& ids =
         std::get<storage::FileEntryTarget>(plan.At(MARISA_STR_IDS).target);
@@ -835,7 +836,7 @@ ExpectUnvisitedMarisaMappings() {
 TEST(MarisaIndexArtifactDeathTest,
      MmapFinalizationDoesNotTouchPersistedTables) {
     if (static_cast<size_t>(::sysconf(_SC_PAGESIZE)) >
-        storage::FileWriter::ALIGNMENT_BYTES) {
+        storage::FileWriterConfig::ALIGNMENT_BYTES) {
         GTEST_SKIP() << "CSR postings must start beyond the first mapped page";
     }
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";

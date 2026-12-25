@@ -81,21 +81,22 @@ class DefaultValueChunkTranslator
     }
 
     int64_t
-    value_size() const;
+    ValueSize() const;
 
     // preferred bytes per cell when splitting default-value column
     static constexpr int64_t kTargetCellBytes = 64 * 1024;  // 64KB
 
  private:
-    // Build a ChunkBuffer for the given number of rows
     // Parent struct row validity of a backfilled struct sub-field row.
     bool
-    struct_row_is_valid(int64_t row) const;
+    StructRowIsValid(int64_t row) const;
 
     milvus::ChunkBuffer
-    build_buffer_for_rows(int64_t row_begin,
-                          int64_t num_rows,
-                          const std::string& suffix) const;
+    BuildBufferForRows(int64_t row_begin,
+                       int64_t num_rows,
+                       const std::string& suffix,
+                       proto::common::LoadPriority priority,
+                       const ChunkWriteContext& context) const;
 
     // total rows of this field in the segment
     int64_t total_rows_{0};

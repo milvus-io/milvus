@@ -144,7 +144,8 @@ class V1RemoteSource final : public FileSource {
     // Set per-load state only between fully drained sequential operations.
     void
     SetLoadContext(proto::common::LoadPriority priority,
-                   folly::CancellationToken token);
+                   folly::CancellationToken token,
+                   std::optional<LocalFileWriteContext> writes = std::nullopt);
 
     folly::coro::Task<int64_t>
     EntrySizeAsync(std::string_view name, bool use_async = true) override;

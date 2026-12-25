@@ -16,16 +16,18 @@
 
 #include "storage/IndexEntryTarget.h"
 
-#include <limits>
+#include <filesystem>
 #include <unistd.h>
+#include "storage/EntryStreamUtils.h"
+#include "storage/LocalFileIOPool.h"
+#include "folly/coro/WithCancellation.h"
 
 namespace milvus::storage {
 
-IndexFileTarget::IndexFileTarget(
-    std::string path,
-    size_t file_size,
-    bool retain_on_success,
-    std::optional<FileWriter::WriteMode> write_mode)
+IndexFileTarget::IndexFileTarget(std::string path,
+                                 size_t file_size,
+                                 bool retain_on_success,
+                                 std::optional<WriteMode> write_mode)
     : path(std::move(path)),
       file_size(file_size),
       retain_on_success(retain_on_success),
@@ -37,32 +39,68 @@ IndexFileTarget::~IndexFileTarget() {
 }
 
 void
-IndexFileTarget::Prepare(io::Priority priority) {
-    if (Prepared()) {
+IndexFileTarget::Prepare(io::Priority priority,
+                         std::optional<LocalFileWriteContext> writes) {
+    if (Prepared())
         return;
-    }
-    AssertInfo(
-        file_size <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
-        "Staging file '{}' size {} exceeds off_t range",
-        path,
-        file_size);
-    writer_ = std::make_unique<PositionedFileWriter>(
-        path, file_size, priority, write_mode);
+    const FileWriterOptions options{
+        .priority = priority,
+        .backend = writes ? writes->backend : AsyncFileIO::GetBackend(),
+        .mode = write_mode,
+        .order = writes ? std::optional{writes->order} : std::nullopt};
+    writer_ = PositionedFileWriter::Open(path, file_size, options);
 }
 
-void
-IndexFileTarget::WriteAt(size_t offset, const void* data, size_t bytes) {
-    AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-    writer_->WriteAt(offset, data, bytes);
+folly::coro::Task<void>
+IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
+                              LocalFileWriteContext writes,
+                              folly::CancellationToken token) {
+    if (Prepared())
+        co_return;
+    auto open = [&]() -> folly::coro::Task<void> {
+        ThrowIfCancelled(token, "IndexFileTarget::Prepare");
+        auto parent = std::filesystem::path(path).parent_path();
+        if (!parent.empty()) {
+            std::error_code error;
+            std::filesystem::create_directories(parent, error);
+            if (error) {
+                ThrowInfo(ErrorCode::FileCreateFailed,
+                          "Failed to create index directory '{}': {}",
+                          parent.string(),
+                          error.message());
+            }
+        }
+
+        writer_ = co_await folly::coro::co_withCancellation(
+            token,
+            PositionedFileWriter::OpenAsync(
+                path,
+                file_size,
+                {.priority = io::GetPriorityFromLoadPriority(priority),
+                 .backend = writes.backend,
+                 .mode = write_mode,
+                 .order = writes.order}));
+    };
+    co_await RunLocalFileWriteAsync(open(), writes.order, writes.backend);
 }
 
-void
-IndexFileTarget::Finish() {
-    if (finished_) {
-        return;
-    }
+folly::coro::Task<void>
+IndexFileTarget::WriteAtAsync(size_t offset,
+                              const void* data,
+                              size_t bytes,
+                              folly::CancellationToken token) {
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-    writer_->Finish();
+    return writer_->WriteAtAsync(offset, data, bytes, std::move(token));
+}
+
+folly::coro::Task<void>
+IndexFileTarget::FinishAsync(folly::CancellationToken token) {
+    if (finished_)
+        co_return;
+    AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
+    token = folly::cancellation_token_merge(
+        token, co_await folly::coro::co_current_cancellation_token);
+    co_await folly::coro::co_withCancellation(token, writer_->FinishAsync());
     writer_.reset();
     finished_ = true;
 }

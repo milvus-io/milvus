@@ -65,13 +65,14 @@ class AsyncIndexEntryReader {
     folly::coro::Task<void>
     ReadEntriesAsync(const std::vector<EntryLoadPlan>& entries,
                      proto::common::LoadPriority priority,
+                     LocalFileWriteContext writes,
                      folly::CancellationToken token = {});
 
     // Read adjacent plain entries in bounded ranges. Returns false without
     // I/O for encrypted or oversized plans and partial staging-file targets.
     folly::coro::Task<bool>
     TryReadContiguousAsync(const std::vector<EntryLoadPlan>& entries,
-                           proto::common::LoadPriority priority,
+                           LoadOrder order,
                            folly::CancellationToken token) const;
 
  private:
@@ -90,6 +91,7 @@ class AsyncIndexEntryReader {
     ReadEntriesAsyncImpl(
         const std::vector<EntryLoadPlan>& entries,
         proto::common::LoadPriority priority,
+        LocalFileWriteContext writes,
         const std::vector<std::shared_ptr<IndexFileTarget>>& cleanup_targets,
         folly::CancellationToken token);
 

@@ -3891,8 +3891,8 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                                      std::nullopt);
                 std::shared_ptr<milvus::ArrowDataWrapper> r;
                 while (field_data_info.arrow_reader_channel->pop(r)) {
-                    auto array_vec = read_single_column_batches(r->reader);
-                    auto chunk = create_chunk(field_meta, array_vec);
+                    auto array_vec = ReadSingleColumnBatches(r->reader);
+                    auto chunk = CreateChunk(field_meta, array_vec);
                     auto chunk_ptr = static_cast<FixedWidthChunk*>(chunk.get());
                     milvus::fastmem::FastMemcpy(
                         timestamps.data() + offset,

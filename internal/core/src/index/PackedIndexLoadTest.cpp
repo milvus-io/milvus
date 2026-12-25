@@ -222,13 +222,14 @@ TEST(ScalarIndexV3LoadTest, TypedStorageCleanupPrecedesFailedPlanCleanup) {
 }
 
 TEST(ScalarIndexV3AsyncTest, HeapAndMmapPreserveValuesAndNulls) {
-    const auto previous_mode = storage::FileWriter::GetMode();
+    const auto previous_mode = storage::FileWriterConfig::Get().mode;
     auto restore_mode = folly::makeGuard([&] {
-        storage::FileWriter::Configure(previous_mode,
-                                       storage::FileWriter::GetBufferSize());
+        storage::FileWriterConfig::Configure(
+            previous_mode, storage::FileWriterConfig::Get().buffer_size);
     });
-    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
-                                   storage::FileWriter::GetBufferSize());
+    storage::FileWriterConfig::Configure(
+        storage::WriteMode::DIRECT,
+        storage::FileWriterConfig::Get().buffer_size);
     milvus::OpContext context;
     context.runtime_load_priority = LoadSchedulingPriority::Low;
     for (bool use_async : {false, true}) {
@@ -811,7 +812,16 @@ TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
                                          context.sequence_id + 1);
         uint8_t value = 0;
         uint8_t next = 0;
-        auto plan = [&](const auto&, const auto&, const auto&) {
+        const auto backend = storage::AsyncFileIO::GetBackend();
+        auto plan = [&](const auto&, const auto&, const auto& options) {
+            EXPECT_TRUE(options.local_writes.has_value());
+            if (options.local_writes) {
+                EXPECT_EQ(options.local_writes->order.priority,
+                          LoadSchedulingPriority::Urgent);
+                EXPECT_EQ(options.local_writes->order.sequence,
+                          context.sequence_id);
+                EXPECT_EQ(options.local_writes->backend, backend);
+            }
             IndexLoadPlan result;
             result.worker_writes = worker_writes;
             result.entries.push_back(
@@ -856,13 +866,14 @@ TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
 
 TEST(ScalarIndexV3LoadTest,
      BitmapCreateDefersTargetsAndCreatesIndependentReaders) {
-    const auto old_mode = storage::FileWriter::GetMode();
+    const auto old_mode = storage::FileWriterConfig::Get().mode;
     auto restore_mode = folly::makeGuard([old_mode] {
-        storage::FileWriter::Configure(old_mode,
-                                       storage::FileWriter::GetBufferSize());
+        storage::FileWriterConfig::Configure(
+            old_mode, storage::FileWriterConfig::Get().buffer_size);
     });
-    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
-                                   storage::FileWriter::GetBufferSize());
+    storage::FileWriterConfig::Configure(
+        storage::WriteMode::DIRECT,
+        storage::FileWriterConfig::Get().buffer_size);
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("BitmapVarchar");
     std::vector<std::string> values;
@@ -1026,9 +1037,9 @@ TEST(ScalarIndexV3LoadTest, BitmapFrozenConversionYieldsBetweenBatches) {
                     const auto& file =
                         std::get<storage::FileEntryTarget>(entry.target);
                     file.staging->Prepare(storage::io::Priority::HIGH);
-                    file.staging->WriteAt(
-                        file.offset, bytes.data(), bytes.size());
-                    file.staging->Finish();
+                    folly::coro::blockingWait(file.staging->WriteAtAsync(
+                        file.offset, bytes.data(), bytes.size()));
+                    folly::coro::blockingWait(file.staging->FinishAsync({}));
                 }
             }
             auto task = LoaderTestAccess::
@@ -1354,7 +1365,7 @@ TEST(ScalarIndexV3ErrorCodeTest, MmapFailureKeepsItsCodeAndCleansTargets) {
                     std::get_if<storage::FileEntryTarget>(&entry.target)) {
                 paths.push_back(file->staging->path);
                 file->staging->Prepare(storage::io::Priority::HIGH);
-                file->staging->Finish();
+                folly::coro::blockingWait(file->staging->FinishAsync({}));
             }
         }
         ASSERT_EQ(paths.size(), 2);

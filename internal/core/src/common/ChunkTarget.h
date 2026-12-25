@@ -11,6 +11,7 @@
 
 #pragma once
 #include <memory>
+#include <optional>
 #include <sys/mman.h>
 
 #ifndef MAP_POPULATE
@@ -23,6 +24,7 @@
 #include <utility>
 #include "common/EasyAssert.h"
 #include "storage/FileWriter.h"
+#include "common/ChunkWritePlan.h"
 
 namespace milvus {
 class ChunkTarget {
@@ -31,35 +33,48 @@ class ChunkTarget {
 
     virtual ~ChunkTarget() = default;
 
-    /**
-     * @brief write data to the target at the current position
-     * @param data the data to write
-     * @param size the size of the data to write
-     */
+    // Memory targets copy immediately. File targets borrow the bytes until
+    // Release() completes, so keep their owners alive for that long.
     virtual void
-    write(const void* data, size_t size) = 0;
+    WriteView(const void* data, size_t size) = 0;
+
+    virtual void
+    KeepAlive(std::shared_ptr<const void>) {
+    }
+
+    virtual void
+    WriteZeros(size_t size);
+
+    virtual void
+    WriteBooleans(const uint8_t* bits, size_t offset, size_t count);
 
     /**
      * @brief finish writing and return the data pointer to the caller
      * @note owning targets retain fallback cleanup until TransferOwnership()
      *       is called after the caller has installed its own owner
-     * @note no write() should be called after release()
+     * @note do not write after Release()
      * @return the data pointer
      */
     virtual char*
-    release() = 0;
+    Release() = 0;
 
     /**
      * @brief get the current position of the target
      * @return the current position
      */
     virtual size_t
-    tell() = 0;
+    Tell() = 0;
 };
 
 enum class MmapChunkWritebackMode {
     Disabled,
     FdatasyncOnFinish,
+};
+
+struct ChunkWriteContext {
+    folly::CancellationToken token;
+    // Standalone chunks select a backend when opening the file.
+    std::optional<storage::LocalFileWriteContext> writes{};
 };
 
 class MmapChunkTarget : public ChunkTarget {
@@ -69,41 +84,76 @@ class MmapChunkTarget : public ChunkTarget {
                              size_t cap,
                              storage::io::Priority io_prio,
                              MmapChunkWritebackMode writeback_mode =
-                                 MmapChunkWritebackMode::Disabled)
-        : file_path_(std::move(file_path)), cap_(cap), populate_(populate) {
-        file_writer_ =
-            std::make_unique<storage::FileWriter>(file_path_, io_prio);
-        if (writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish) {
-            file_writer_->SetFdatasyncOnFinish();
-        }
-    }
+                                 MmapChunkWritebackMode::Disabled,
+                             const ChunkWriteContext& context = {});
+
+    // Like ReleaseAsync, runs inside the caller's file finalization batch.
+    static folly::coro::Task<std::shared_ptr<MmapChunkTarget>>
+    CreateAsync(std::string file_path,
+                bool populate,
+                size_t cap,
+                storage::io::Priority io_prio,
+                MmapChunkWritebackMode writeback_mode,
+                ChunkWriteContext context);
 
     ~MmapChunkTarget() override;
 
     void
-    write(const void* data, size_t size) override;
+    WriteView(const void* data, size_t size) override;
+    void
+    KeepAlive(std::shared_ptr<const void> owner) override;
+    void
+    WriteZeros(size_t size) override;
+    void
+    WriteBooleans(const uint8_t* bits, size_t offset, size_t count) override;
 
     char*
-    release() override;
+    Release() override;
+
+    [[nodiscard]] folly::coro::Task<char*>
+    ReleaseAsync();
 
     // Disarm fallback cleanup after ChunkMmapGuard owns the mapping and path.
     void
     TransferOwnership() noexcept;
 
     size_t
-    tell() override;
+    Tell() override;
 
  private:
-    void
-    flush();
+    friend class ArrayChunkWriter;
+    friend class ChunkBitmap;
+    friend class ChunkWritePlanTestAccessor;
 
-    std::unique_ptr<storage::FileWriter> file_writer_{nullptr};
+    MmapChunkTarget(std::string file_path,
+                    bool populate,
+                    size_t cap,
+                    folly::CancellationToken token)
+        : token_(std::move(token)),
+          file_path_(std::move(file_path)),
+          cap_(cap),
+          populate_(populate) {
+        if (cap_ == 0) {
+            ThrowInfo(ErrorCode::MmapError,
+                      "Cannot map an empty chunk: {}",
+                      file_path_);
+        }
+    }
+
+    // Borrows the prepared ARRAY writer, retained by KeepAlive().
+    void
+    WriteArrayPayload(const ArrayChunkWriter& writer, size_t size);
+
+    void
+    CheckWrite(size_t size) const;
+
+    std::unique_ptr<storage::PositionedFileWriter> file_writer_{nullptr};
+    folly::CancellationToken token_;
+    std::optional<ChunkWritePlan> plan_{std::in_place};
     std::string file_path_{};
     size_t cap_{0};
-    size_t size_{0};
     bool populate_{false};
     char* mapped_data_{nullptr};
-    bool owns_file_{true};
 };
 
 class MemChunkTarget : public ChunkTarget {
@@ -130,17 +180,17 @@ class MemChunkTarget : public ChunkTarget {
     operator=(const MemChunkTarget&) = delete;
 
     void
-    write(const void* data, size_t size) override;
+    WriteView(const void* data, size_t size) override;
 
     char*
-    release() override;
+    Release() override;
 
     // Disarm fallback cleanup only after ChunkMmapGuard owns the mapping.
     void
     TransferOwnership() noexcept;
 
     size_t
-    tell() override;
+    Tell() override;
 
  private:
     char* data_{nullptr};

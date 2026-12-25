@@ -1567,11 +1567,12 @@ ExpectUntouchedMmapFiles(const char* backend_name) {
             std::memcpy(memory->data, bytes.data(), bytes.size());
         } else {
             const auto& file = std::get<storage::FileEntryTarget>(entry.target);
-            file.staging->WriteAt(file.offset, bytes.data(), bytes.size());
+            folly::coro::blockingWait(file.staging->WriteAtAsync(
+                file.offset, bytes.data(), bytes.size()));
         }
     }
     for (const auto& file : files) {
-        file->Finish();
+        folly::coro::blockingWait(file->FinishAsync({}));
     }
     const auto& offsets = std::get<storage::FileEntryTarget>(
         plan.At(sort_format::kIdxToOffsets).target);

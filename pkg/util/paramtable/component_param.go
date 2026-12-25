@@ -4951,6 +4951,8 @@ type queryNodeConfig struct {
 	DeletePoolSizeFactor ParamItem `refreshable:"true"`
 
 	DiskWriteMode                   ParamItem `refreshable:"true"`
+	DiskWriteBackend                ParamItem `refreshable:"true"`
+	DiskWriteLowPriorityIdle        ParamItem `refreshable:"true"`
 	DiskWriteBufferSizeKb           ParamItem `refreshable:"true"`
 	LocalFileIOThreadPoolSizeFactor ParamItem `refreshable:"true"`
 
@@ -5060,6 +5062,8 @@ func formatDurationWithMillisecondFallback(v string) string {
 
 // DiskWriterSettings holds the values passed to one native configuration update.
 type DiskWriterSettings struct {
+	Backend             string
+	LowPriorityIdle     bool
 	Mode                string
 	BufferSizeKb        uint64
 	Workers             int
@@ -5075,6 +5079,8 @@ type DiskWriterSettings struct {
 // change while the primary key used to validate cached values stays unchanged.
 func (p *queryNodeConfig) ResolveDiskWriterSettings() DiskWriterSettings {
 	return DiskWriterSettings{
+		Backend:             p.DiskWriteBackend.GetValue(),
+		LowPriorityIdle:     getAsBool(p.DiskWriteLowPriorityIdle.GetValue()),
 		Mode:                p.DiskWriteMode.GetValue(),
 		BufferSizeKb:        getAsUint64(p.DiskWriteBufferSizeKb.GetValue()),
 		Workers:             p.LocalFileIOWorkers(),
@@ -6485,21 +6491,27 @@ user-task-polling:
 	}
 	p.LoadFieldDataCellTargetSizeBytes.Init(base.mgr)
 
-	// Preserve the existing disk writer keys as fallbacks during migration.
 	initWriter := func(item *ParamItem, key, legacy, value, doc string) {
 		*item = ParamItem{
 			Key:          localFileIOPrefix + key,
-			FallbackKeys: []string{"common.diskWrite" + legacy},
-			Version:      "2.6.0",
+			Version:      "3.1.0",
 			DefaultValue: value,
 			Doc:          doc,
 			Export:       false,
 		}
+		if legacy != "" {
+			item.Version = "2.6.0"
+			item.FallbackKeys = []string{"common.diskWrite" + legacy}
+		}
 		item.Init(base.mgr)
 	}
 	initWriter(&p.DiskWriteMode, "writeMode", "Mode", "buffered", "Local file write mode (buffered or direct).")
+	initWriter(&p.DiskWriteBackend, "writeBackend", "", "pool",
+		"Local writes use pool or io_uring. Changes apply to subsequent loads. Unsupported kernels use pool.")
+	initWriter(&p.DiskWriteLowPriorityIdle, "writeLowPriorityIdle", "", "true",
+		"Use IDLE for LOW io_uring writes. Disable to leave request priority at zero.")
 	initWriter(&p.DiskWriteBufferSizeKb, "writeBufferSizeKb", "BufferSizeKb", "64",
-		"Per-writer buffer in KiB for buffered and direct writes at all priorities. Clamped to [4, 65536] and rounded up to a multiple of 4 KiB.")
+		"Buffer size in KiB for each sequential writer in buffered and direct modes at all priorities. Clamped to [4, 65536] and rounded up to a multiple of 4 KiB.")
 	initLimit := func(item *ParamItem, key, value, doc string) {
 		initWriter(item, "rateLimiter."+key, "RateLimiter."+key, value, doc)
 	}
