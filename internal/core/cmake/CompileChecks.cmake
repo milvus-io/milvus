@@ -19,11 +19,43 @@ include_guard(GLOBAL)
 # Apply after target creation so new first-party targets inherit the checks
 # without changing third-party build flags or generated protobuf sources.
 function(milvus_enable_cpp_compile_checks directory)
-    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
-       NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    if(directory STREQUAL "${MILVUS_SOURCE_DIR}/src/pb")
         return()
     endif()
-    if(directory STREQUAL "${MILVUS_SOURCE_DIR}/src/pb")
+
+    set(check_flags)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+        list(APPEND check_flags
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=return-type>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=delete-non-virtual-dtor>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=uninitialized>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=sizeof-pointer-memaccess>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=memset-transposed-args>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=shift-count-overflow>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=div-by-zero>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=format>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=misleading-indentation>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=switch>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=pessimizing-move>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=non-virtual-dtor>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=vla>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=implicit-fallthrough>")
+    endif()
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        list(APPEND check_flags
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=return-local-addr>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Wno-error=maybe-uninitialized>")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
+        list(APPEND check_flags
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=overloaded-virtual>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=return-stack-address>")
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        list(APPEND check_flags
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=narrowing>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=invalid-pch>")
+    endif()
+    if(NOT check_flags)
         return()
     endif()
 
@@ -31,9 +63,7 @@ function(milvus_enable_cpp_compile_checks directory)
     foreach(target IN LISTS targets)
         get_target_property(type "${target}" TYPE)
         if(type MATCHES "^(OBJECT_LIBRARY|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|EXECUTABLE)$")
-            target_compile_options("${target}" PRIVATE
-                "$<$<COMPILE_LANGUAGE:CXX>:-Werror=narrowing>"
-                "$<$<COMPILE_LANGUAGE:CXX>:-Werror=invalid-pch>")
+            target_compile_options("${target}" PRIVATE ${check_flags})
         endif()
     endforeach()
     get_property(children DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)

@@ -360,7 +360,7 @@ ReadAnnotation(const Config& params) {
     if (state == kLegacyUnknown) {
         return JsonProjectionCompleteness::LegacyUnknown;
     }
-    AssertInfo(false, "typed JSON completeness annotation is invalid");
+    ThrowInfo(UnexpectedError, "typed JSON completeness annotation is invalid");
 }
 
 /** @brief Remove temporary JSON sidecars when their per-load owner is released. */
