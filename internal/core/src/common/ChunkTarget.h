@@ -88,6 +88,7 @@ class MmapChunkTarget : public ChunkTarget {
                                  MmapChunkWritebackMode::Disabled,
                              const ChunkWriteContext& context = {});
 
+    // Like ReleaseAsync, runs inside the caller's file finalization batch.
     static folly::coro::Task<std::shared_ptr<MmapChunkTarget>>
     CreateAsync(std::string file_path,
                 bool populate,

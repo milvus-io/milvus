@@ -1581,6 +1581,31 @@ TEST_F(FileWriterAsyncTest, QueueCancellationPreservesExistingFile) {
     EXPECT_EQ(Read(), "preserve");
 }
 
+TEST_F(FileWriterAsyncTest, ChunkBatchCanRunOnOnlyFileWorker) {
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(1);
+    auto result = std::async(std::launch::async, [&] {
+        blockingWait(RunLocalFileIOAsync(
+            [&] {
+                auto target = blockingWait(MmapChunkTarget::CreateAsync(
+                    Path(),
+                    false,
+                    4096,
+                    io::Priority::HIGH,
+                    MmapChunkWritebackMode::Disabled,
+                    {.backend = AsyncFileIO::Backend::Pool}));
+                target->WriteView("abc", 3);
+                EXPECT_EQ(std::string(target->Release(), 3), "abc");
+            },
+            proto::common::HIGH));
+    });
+    const auto ready = result.wait_for(std::chrono::seconds(3));
+    if (ready != std::future_status::ready)
+        pool.Configure(2);  // Unblock the queue on regression before joining.
+    result.get();
+    EXPECT_EQ(ready, std::future_status::ready);
+}
+
 TEST_F(FileWriterAsyncTest, SyncCallsCanUseOnlyFileWorker) {
     LocalFileIOPool::GetInstance().Configure(1);
     const std::string bytes(FileWriterConfig::Get().buffer_size + 7, 'x');
