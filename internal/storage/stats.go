@@ -570,27 +570,36 @@ func (m *BM25Stats) Deserialize(bs []byte) error {
 	return nil
 }
 
-func (m *BM25Stats) BuildIDF(tf []byte) (idf []byte) {
+func (m *BM25Stats) BuildIDF(tf []byte) []byte {
+	return buildBM25IDF(tf, m.numRow, m.rowsWithToken.get)
+}
+
+func buildBM25IDF[T int32 | int64](tf []byte, rows int64, df func(uint32) T) (idf []byte) {
 	numElements := typeutil.SparseFloatRowElementCount(tf)
 	idf = make([]byte, len(tf))
 	for idx := 0; idx < numElements; idx++ {
 		key := typeutil.SparseFloatRowIndexAt(tf, idx)
 		value := typeutil.SparseFloatRowValueAt(tf, idx)
-		typeutil.SparseFloatRowSetAt(idf, idx, key, bm25TermIDF(value, m.numRow, m.rowsWithToken.get(key)))
+		typeutil.SparseFloatRowSetAt(idf, idx, key, bm25TermIDF(value, rows, df(key)))
 	}
 	return idf
 }
 
 // bm25TermIDF weights a query term by its IDF given the total row count and the rows containing the term.
-func bm25TermIDF(value float32, numRow int64, nq int32) float32 {
-	return value * float32(math.Log(1+(float64(numRow)-float64(nq)+0.5)/(float64(nq)+0.5)))
+func bm25TermIDF[T int32 | int64](value float32, numRow int64, nq T) float32 {
+	// Subtract before converting to float64 so adjacent large document counts remain distinct.
+	return value * float32(math.Log1p((float64(numRow-int64(nq))+0.5)/(float64(nq)+0.5)))
 }
 
 func (m *BM25Stats) GetAvgdl() float64 {
-	if m.numRow == 0 || m.numToken == 0 {
+	return bm25Avgdl(m.numRow, m.numToken)
+}
+
+func bm25Avgdl(rows, tokens int64) float64 {
+	if rows == 0 || tokens == 0 {
 		return 0
 	}
-	return float64(m.numToken) / float64(m.numRow)
+	return float64(tokens) / float64(rows)
 }
 
 // DeserializeBloomFilterStats auto-detects compound vs default stats format

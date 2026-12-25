@@ -138,7 +138,10 @@ enum MessageType {
 message FlushMessageBody {}
 
 // ManualFlushMessageBody is the body of manual flush message.
-message ManualFlushMessageBody {}
+message ManualFlushMessageBody {
+    // DataCoord supplies registered formats only for local activation flushes.
+    repeated data.GlobalStatsDiffTarget global_stats_targets = 1;
+}
 
 // CreateSegmentMessageBody is the body of create segment message.
 message CreateSegmentMessageBody {}

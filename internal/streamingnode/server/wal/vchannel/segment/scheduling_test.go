@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -154,7 +155,7 @@ func (failingLifecycle) EnsureGrowingSegment(context.Context, *streamingpb.Segme
 	return retry.Unrecoverable(merr.WrapErrParameterInvalid("v2", "v3"))
 }
 
-func (failingLifecycle) CommitL1Segment(context.Context, *streamingpb.SegmentAssignmentMeta) (*viewpb.DataVersion, error) {
+func (failingLifecycle) CommitL1Segment(context.Context, *streamingpb.SegmentAssignmentMeta, uint64, []*datapb.GlobalStatsDelta) (*viewpb.DataVersion, error) {
 	return nil, retry.Unrecoverable(merr.WrapErrParameterInvalid("v2", "v3"))
 }
 

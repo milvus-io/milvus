@@ -7,13 +7,63 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
+
+func TestSchemaDDLDoesNotActivateGlobalStats(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields:    []*schemapb.FieldSchema{{FieldID: 102, DataType: schemapb.DataType_SparseFloatVector}, {FieldID: 103, DataType: schemapb.DataType_SparseFloatVector}},
+		Functions: []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{102}}},
+	}
+	raw := message.NewCreateCollectionMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionSchema: schema}).MustBuildMutable().
+		WithTimeTick(10).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(10))
+	view := NewVChannelViewFromCreateCollectionMessage(message.MustAsImmutableCreateCollectionMessageV1(raw))
+	require.Empty(t, view.globalStatsStarts())
+
+	next := proto.CloneOf(schema)
+	next.Version++
+	next.Functions = append(next.Functions, &schemapb.FunctionSchema{Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{103}})
+	alter := message.NewAlterCollectionMessageBuilderV2().WithVChannel("v1").
+		WithHeader(&message.AlterCollectionMessageHeader{CollectionId: 1, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}}}).
+		WithBody(&message.AlterCollectionMessageBody{Updates: &message.AlterCollectionMessageUpdates{Schema: next}}).
+		MustBuildMutable().WithTimeTick(20).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(20))
+	require.True(t, view.ObserveAlterCollectionMessageV2(message.MustAsImmutableAlterCollectionMessageV2(alter)))
+	snapshot, _ := view.ConsumeDirtyAndGetSnapshot()
+	require.Empty(t, NewVChannelViewFromMeta(snapshot).globalStatsStarts())
+}
+
+func TestBM25GlobalStatsManualFlushReplay(t *testing.T) {
+	view := NewVChannelViewFromMeta(restoreSchemaTestMeta())
+	flush := func(tt uint64, targets ...*datapb.GlobalStatsDiffTarget) {
+		raw := message.NewManualFlushMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1}).
+			WithBody(&message.ManualFlushMessageBody{GlobalStatsTargets: targets}).
+			MustBuildMutable().WithTimeTick(tt).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+		view.observeGlobalStatsFlush(message.MustAsImmutableManualFlushMessageV2(raw))
+	}
+	target := &datapb.GlobalStatsDiffTarget{FieldId: 100, Format: "map"}
+	flush(31)
+	require.Empty(t, view.globalStatsStarts())
+	flush(40, target)
+	snapshot, schemas := view.ConsumeDirtyAndGetSnapshot()
+	require.False(t, schemas)
+	require.EqualValues(t, 40, snapshot.GetCheckpointTimeTick())
+	view = NewVChannelViewFromMeta(snapshot)
+	flush(40, target)
+	flush(50, target, &datapb.GlobalStatsDiffTarget{FieldId: 200, Format: "map"})
+	require.Len(t, view.globalStatsStarts(), 2)
+	require.EqualValues(t, 50, view.globalStatsStarts()[1].StartTimeTick)
+	require.EqualValues(t, 40, view.globalStatsStarts()[0].StartTimeTick)
+}
 
 func TestWritePathRecoveryStateSharesSchemaAcrossHistoryChanges(t *testing.T) {
 	view := NewVChannelViewFromMeta(restoreSchemaTestMeta())

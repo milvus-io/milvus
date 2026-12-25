@@ -19,9 +19,11 @@ package segment
 import (
 	"context"
 	"math"
+	"path"
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -35,14 +37,17 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // setupV3TestEnv prepares a real local loon-backed StorageV3 environment:
@@ -148,6 +153,7 @@ func crashTestPack(collectionID, partitionID, segmentID int64, vchannel string, 
 			SegmentId:        segmentID,
 			Vchannel:         vchannel,
 			StorageVersion:   storage.StorageV3,
+			Stat:             &streamingpb.SegmentAssignmentStat{ModifiedRows: 1, Level: datapb.SegmentLevel_L1},
 			PersistedStorage: &streamingpb.L1SegmentPersistedStorage{},
 		},
 		CollectionID: collectionID,
@@ -217,7 +223,7 @@ func TestFlushInsertBuffer_V3PersistsBM25Statslogs(t *testing.T) {
 			OutputFieldIds: []int64{102},
 		}},
 	}
-	sparseData := testutils.GenerateSparseFloatVectors(1)
+	sparseData := &schemapb.SparseFloatArray{Dim: 2, Contents: [][]byte{typeutil.CreateSparseFloatRow([]uint32{1}, []float32{1})}}
 
 	mutable, err := message.NewInsertMessageBuilderV1().
 		WithVChannel(vchannel).
@@ -281,8 +287,9 @@ func TestFlushInsertBuffer_V3PersistsBM25Statslogs(t *testing.T) {
 		allocator:     allocator.NewLocalAllocator(1, math.MaxInt64),
 		storageConfig: storageConfig,
 	}
-	result, err := writer.FlushInsertBuffer(context.Background(),
-		crashTestPack(collectionID, partitionID, segmentID, vchannel, timeTick, schema, insert))
+	first := crashTestPack(collectionID, partitionID, segmentID, vchannel, timeTick, schema, insert)
+	first.GlobalBM25Fields = []int64{102}
+	result, err := writer.FlushInsertBuffer(context.Background(), first)
 	require.NoError(t, err)
 	require.NotEmpty(t, result.PersistedStorage.GetBinlogs(), "flush must produce binlogs")
 
@@ -300,6 +307,63 @@ func TestFlushInsertBuffer_V3PersistsBM25Statslogs(t *testing.T) {
 	require.EqualValues(t, 1, sizes.GetRowCount())
 	require.EqualValues(t, 11, sizes.GetFields()[101].GetPayloadBytes())
 	require.EqualValues(t, len(sparseData.Contents[0]), sizes.GetFields()[102].GetPayloadBytes())
+	require.Regexp(t, "^[0-9]+$", path.Base(bm25Entry.Paths[0]))
+
+	second := crashTestPack(collectionID, partitionID, segmentID, vchannel, timeTick+1, schema, insert)
+	second.Meta.PersistedStorage = result.PersistedStorage
+	second.Meta.Stat.ModifiedRows = 2
+	second.GlobalBM25Fields = first.GlobalBM25Fields
+	// A valid fragment can overflow only when the next insert is appended.
+	dataWithMaxTokens := result.BM25Delta[102].SerializeGlobalMap()
+	common.Endian.PutUint64(dataWithMaxTokens[12:], math.MaxInt64)
+	second.BM25Stats = map[int64]*storage.BM25Stats{102: storage.NewBM25Stats()}
+	require.NoError(t, second.BM25Stats[102].Deserialize(dataWithMaxTokens))
+	_, err = writer.FlushInsertBuffer(t.Context(), second)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.False(t, retry.IsRecoverable(err))
+
+	second.BM25Stats = result.BM25Delta
+	writeErr := merr.WrapErrServiceUnavailableMsg("object storage unavailable")
+	writer.writeFn = func(context.Context, *growingBulkWriteRequest) (*growingBulkWriteResult, error) {
+		return nil, writeErr
+	}
+	_, err = writer.FlushInsertBuffer(context.Background(), second)
+	require.ErrorIs(t, err, writeErr)
+	require.True(t, retry.IsRecoverable(err))
+	require.Equal(t, int64(1), second.BM25Stats[102].NumRow(), "failed writes cannot mutate the committed aggregate")
+	writer.writeFn = nil
+	result2, err := writer.FlushInsertBuffer(context.Background(), second)
+	require.NoError(t, err)
+	require.Same(t, second.BM25Stats[102], result2.BM25Stats[102], "sync retains the aggregate without cloning it")
+	require.Equal(t, int64(1), result2.BM25Stats[102].NumRow(), "writing a pack does not commit its contribution")
+	require.Equal(t, int64(1), result2.BM25Delta[102].NumRow())
+	result2.BM25Stats[102].Merge(result2.BM25Delta[102])
+	require.Equal(t, int64(2), result2.BM25Stats[102].NumRow())
+	second.Meta.PersistedStorage = result2.PersistedStorage
+	finalManifest := result2.PersistedStorage.ManifestPath
+	globals, err := writer.FlushGlobalStats(context.Background(), second.Meta, second.GlobalBM25Fields, result2.BM25Stats)
+	require.NoError(t, err)
+	require.Len(t, globals, 1)
+	data, err := packed.ReadFile(storageConfig, storage.GlobalBM25DiffPath(cm.RootPath(), collectionID, vchannel, globals[0].GetFieldId(), globals[0].GetFileIds()[0]))
+	require.NoError(t, err)
+	require.Equal(t, result2.BM25Stats[102].SerializeGlobalMap(), data)
+	recovered, err := writer.FlushGlobalStats(context.Background(), second.Meta, second.GlobalBM25Fields, nil)
+	require.NoError(t, err)
+	require.NotEqual(t, globals[0].FileIds[0], recovered[0].FileIds[0])
+	recoveredData, err := packed.ReadFile(storageConfig, storage.GlobalBM25DiffPath(cm.RootPath(), collectionID, vchannel, recovered[0].GetFieldId(), recovered[0].GetFileIds()[0]))
+	require.NoError(t, err)
+	require.Equal(t, data, recoveredData)
+	require.Equal(t, finalManifest, second.Meta.PersistedStorage.ManifestPath, "empty final flush needs no manifest revision")
+
+	// Retirement may remove the fragment or the manifest itself before a final commit replay.
+	require.NoError(t, cm.Remove(t.Context(), bm25Entry.Paths[0]))
+	_, err = writer.FlushGlobalStats(t.Context(), second.Meta, second.GlobalBM25Fields, nil)
+	require.True(t, errors.Is(err, errBM25SourceMissing), "%v", err)
+	manifestFile, err := packed.ManifestFilePath(finalManifest)
+	require.NoError(t, err)
+	require.NoError(t, cm.Remove(t.Context(), manifestFile))
+	_, err = writer.FlushGlobalStats(t.Context(), second.Meta, second.GlobalBM25Fields, nil)
+	require.True(t, errors.Is(err, errBM25SourceMissing), "%v", err)
 }
 
 func TestFieldLogicalSizesSurviveGrowingCheckpointRetryAndRecovery(t *testing.T) {

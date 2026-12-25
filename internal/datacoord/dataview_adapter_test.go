@@ -23,17 +23,23 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/ddl"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestDataViewAdapterRequiresInitializedManager(t *testing.T) {
@@ -136,27 +142,63 @@ func TestGlobalStatsGateReprojectsIdleCollection(t *testing.T) {
 	store := meta.NewMetaStoreWithCollections(catalog)
 	schema := meta.GlobalStatsTestSchema(102)
 	store.PutCollection(&meta.CollectionInfo{ID: 1, Schema: schema, VChannelNames: []string{"v1", "v2"}})
-	mt, err := meta.NewMeta(ctx, catalog, nil, store, nil, meta.NoDomainMetas)
-	require.NoError(t, err)
-	t.Cleanup(mt.CloseManifestCommitExecutor)
 	projections := 0
-	manager, err := dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) {
-		return true, nil
-	}, mt.LoadableProjection, nil, nil, dataview.WithGlobalStatsProjector(func(ctx context.Context, id int64, prev *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, []*viewpb.GlobalStatsInfo, error) {
-		projections++
-		return mt.LoadableProjectionWithGlobalStats(ctx, id, prev)
-	}))
+	sn := mock_metastore.NewMockStreamingNodeCataLog(t)
+	recoverServer := func() *Server {
+		mt, err := meta.NewMeta(ctx, catalog, nil, store, nil, meta.NoDomainMetas)
+		require.NoError(t, err)
+		t.Cleanup(mt.CloseManifestCommitExecutor)
+		mt.StreamingNodeCatalog = sn
+		manager, err := dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) {
+			return true, nil
+		}, mt.LoadableProjection, nil, nil, dataview.WithGlobalStatsProjector(func(ctx context.Context, id int64, prev *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, []*viewpb.GlobalStatsInfo, error) {
+			projections++
+			return mt.LoadableProjectionWithGlobalStats(ctx, id, prev)
+		}))
+		require.NoError(t, err)
+		return &Server{meta: mt, dataViewManager: manager}
+	}
+	server := recoverServer()
+	_, err := server.CreateCollectionDataViewWithTransformStarts(ctx, dataViewCreationResult(schema))
 	require.NoError(t, err)
-	server := &Server{meta: mt, dataViewManager: manager}
-	_, err = server.CreateCollectionDataViewWithTransformStarts(ctx, dataViewCreationResult(schema))
-	require.NoError(t, err)
-	old, err := manager.Latest(ctx, 1)
+	old, err := server.dataViewManager.Latest(ctx, 1)
 	require.NoError(t, err)
 	defer old.Deref()
 	require.Empty(t, old.DataView().GetGlobalStatsLoadInfo())
 
+	coll := server.meta.GetCollection(1)
+	require.NoError(t, server.registerGlobalStats(ctx, coll), "uninitialized fields need no WAL notification")
+	base := &streamingpb.VChannelMeta{}
+	for _, channel := range coll.VChannelNames {
+		sn.EXPECT().GetVChannelBase(mock.Anything, funcutil.ToPhysicalChannel(channel), channel).Return(base, nil)
+	}
+	bc := meta.NewMockBroadcastAPIImpl()
+	lock := mockey.Mock((*ddl.Callbacks).StartLocalFlushBroadcast).Return(bc, nil).Build()
+	defer lock.UnPatch()
 	gate.SwapTempValue("true")
-	require.NoError(t, server.registerGlobalStats(ctx, mt.GetCollection(1)))
+	bc.BroadcastErr = merr.WrapErrServiceUnavailableMsg("flush unavailable")
+	require.ErrorIs(t, server.registerGlobalStats(ctx, coll), merr.ErrServiceUnavailable)
+	failedKey := message.IdempotencyKeyOf(bc.CapturedMsg)
+	require.NotEmpty(t, failedKey)
+
+	// Crash after registration but before the writer has persisted a start.
+	// Recovery must still notify the writer when new registrations are disabled.
+	gate.SwapTempValue("false")
+	server = recoverServer()
+	manager := server.dataViewManager
+	bc.CapturedMsg = nil
+	bc.BroadcastErr = nil
+	require.NoError(t, server.registerGlobalStats(ctx, coll))
+	msg := message.MustAsBroadcastManualFlushMessageV2(bc.CapturedMsg)
+	require.True(t, msg.IsUnreplicable())
+	require.Equal(t, failedKey, message.IdempotencyKeyOf(bc.CapturedMsg))
+	require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
+	require.ElementsMatch(t, coll.VChannelNames, msg.BroadcastHeader().VChannels)
+	targets := msg.MustBody().GetGlobalStatsTargets()
+	require.Len(t, targets, 1)
+	require.EqualValues(t, 102, targets[0].FieldId)
+	require.Equal(t, "map", targets[0].Format)
+	require.Empty(t, targets[0].GlobalIds)
 	current, err := manager.Latest(ctx, 1)
 	require.NoError(t, err)
 	defer current.Deref()
@@ -167,13 +209,21 @@ func TestGlobalStatsGateReprojectsIdleCollection(t *testing.T) {
 		require.Len(t, shard.GetGlobalStats(), 1)
 		require.Zero(t, shard.GetGlobalStats()[0].GetVersion())
 	}
+	base.GlobalStatsStarts = []*streamingpb.GlobalStatsStart{{FieldId: 102, Format: "map", StartTimeTick: 100}}
+	bc.CapturedMsg = nil
 	before := projections
-	require.NoError(t, server.registerGlobalStats(ctx, mt.GetCollection(1)))
+	require.NoError(t, server.registerGlobalStats(ctx, coll))
+	require.Nil(t, bc.CapturedMsg, "restart must not flush an already active collection")
 	require.Equal(t, before, projections, "an already registered View must skip segment projection")
 	same, err := manager.Latest(ctx, 1)
 	require.NoError(t, err)
 	defer same.Deref()
 	require.Equal(t, current.DataView().GetDataVersion(), same.DataView().GetDataVersion())
+
+	// A new output on the same collection needs a different broadcast.
+	next := append(targets, &datapb.GlobalStatsDiffTarget{FieldId: 103, Format: "map"})
+	require.NoError(t, server.broadcastManualFlush(ctx, bc, coll, 0, next...))
+	require.NotEqual(t, failedKey, message.IdempotencyKeyOf(bc.CapturedMsg))
 }
 
 func TestGlobalStatsRegistrationOnCreateAlterAndRecovery(t *testing.T) {
