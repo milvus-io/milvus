@@ -721,7 +721,7 @@ DecodeFrozenPostings(const uint8_t* data,
         file.reset();
     };
     if (use_async && file) {
-        co_await storage::RunLocalFileWriteAsync(cleanup, priority, backend);
+        co_await storage::RunLocalFileWriteAsync(cleanup, order, backend);
     } else {
         cleanup();
     }

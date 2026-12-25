@@ -470,7 +470,7 @@ DefaultValueChunkTranslator::get_cells_async(
     if (struct_offsets_ && use_mmap_ && !mmap_dir_path_.empty()) {
         CellResults result;
         co_await storage::RunLocalFileWriteAsync(
-            [&] { result = load(); }, priority, context.backend);
+            [&] { result = load(); }, order, context.backend);
         co_return result;
     }
     co_return load();

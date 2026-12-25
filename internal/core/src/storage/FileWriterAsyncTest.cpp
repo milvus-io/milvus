@@ -1667,7 +1667,6 @@ TEST_F(FileWriterAsyncTest, PoolWritesHonorExplicitLoadOrder) {
     const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
     ASSERT_GE(fd, 0);
     auto close_file = folly::makeGuard([&] { close(fd); });
-    auto& pool = LocalFileIOPool::GetInstance();
     auto release = BlockFileWorker();
 
     auto& backend = AsyncFileIO::GetInstance(AsyncFileIO::Backend::Pool);
@@ -1689,15 +1688,27 @@ TEST_F(FileWriterAsyncTest, PoolWritesHonorExplicitLoadOrder) {
     auto earlier = submit("a", 0, 1);
     executor.drain();
     // The read between the two sequence numbers must see only the first byte.
-    std::promise<std::string> between;
-    ResolveLoadExecutor(pool.GetExecutor(), LoadSchedulingPriority::High, 2)
-        ->add([&] { between.set_value(Read()); });
+    std::string between;
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    auto cleanup =
+        folly::coro::co_withExecutor(
+            &executor,
+            folly::coro::co_withCancellation(
+                cancel.getToken(),
+                RunLocalFileWriteAsync([&] { between = Read(); },
+                                       {LoadSchedulingPriority::High, 2},
+                                       AsyncFileIO::Backend::Pool)))
+            .start();
+    executor.drain();
     release.set_value();
     executor.waitFor(earlier);
     executor.waitFor(later);
     EXPECT_EQ(std::move(earlier).get(), 1);
     EXPECT_EQ(std::move(later).get(), 1);
-    EXPECT_EQ(between.get_future().get(), "a");
+    executor.waitFor(cleanup);
+    std::move(cleanup).get();
+    EXPECT_EQ(between, "a");
     EXPECT_EQ(Read(), "ab");
 }
 

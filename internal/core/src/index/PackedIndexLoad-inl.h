@@ -26,6 +26,7 @@
 #include "folly/coro/WithCancellation.h"
 #include "common/OpContext.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/ThreadPools.h"
 
@@ -64,6 +65,8 @@ RunPackedIndexLoad(PackedIndexSource& source,
     const auto token =
         folly::cancellation_token_merge(operation_token, caller_token);
     const auto backend = storage::AsyncFileIO::GetBackend();
+    const auto order = storage::GetLoadOrder(
+        co_await folly::coro::co_current_executor, context, priority);
     if (const auto* sync =
             std::get_if<std::shared_ptr<storage::IndexEntryReader>>(
                 &source.reader)) {
@@ -209,10 +212,11 @@ RunPackedIndexLoad(PackedIndexSource& source,
     // A failed plan owns no files to clean up.
     co_await storage::RunLocalFileWriteAsync(
         [&] {
+            storage::ThrowIfCancelled(token, "plan packed index");
             plan.emplace(make_plan(
                 entry_reader.Directory(), entry_reader.IndexMeta(), options));
         },
-        priority,
+        order,
         backend);
     try {
         storage::ThrowIfCancelled(token, "read packed index");
@@ -252,7 +256,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
             }
             plan.reset();
         },
-        priority,
+        order,
         backend);
     if (failure) {
         std::rethrow_exception(failure);

@@ -754,9 +754,11 @@ AsyncIndexEntryReader::ReadEntriesAsync(
     }
     // Never retry a failed backend initialization just to clean up unopened files.
     if (std::ranges::any_of(cleanup_targets, &IndexFileTarget::Prepared)) {
+        const auto order = GetLoadOrder(
+            co_await folly::coro::co_current_executor, nullptr, priority);
         co_await RunLocalFileWriteAsync(
             [&] { CleanupUncommittedFileTargets(cleanup_targets); },
-            priority,
+            order,
             backend);
     }
     std::rethrow_exception(failure);
