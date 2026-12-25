@@ -240,7 +240,7 @@ func TestMetaTable_DropCollectionCatalogFailureAndRetry(t *testing.T) {
 	}
 }
 
-func TestMetaTable_CollectionGCCleansGrantsAfterRecreation(t *testing.T) {
+func TestMetaTable_CollectionGCPreservesGrantsAfterRecreation(t *testing.T) {
 	ctx := context.Background()
 	meta, catalog := newCollectionGCMeta(t, pb.CollectionState_CollectionDropping)
 	catalog.On("CreateCollection", mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
@@ -251,8 +251,8 @@ func TestMetaTable_CollectionGCCleansGrantsAfterRecreation(t *testing.T) {
 	catalog.On("DropCollection", mock.Anything, mock.MatchedBy(func(coll *model.Collection) bool {
 		return coll.CollectionID == 100
 	}), mock.Anything).Return(nil).Once()
-	catalog.On("DeleteGrantByCollectionName", mock.Anything, util.DefaultTenant, util.DefaultDBName, "first").Return(nil).Once()
 	require.NoError(t, meta.RemoveCollection(ctx, 100, 30))
+	catalog.AssertNotCalled(t, "DeleteGrantByCollectionName", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	assert.Equal(t, int64(300), meta.GetCollectionID(ctx, util.DefaultDBName, "first"))
 	assert.NotContains(t, meta.collID2Meta, int64(100))
 }

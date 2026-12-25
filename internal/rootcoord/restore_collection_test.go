@@ -28,12 +28,15 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	memkv "github.com/milvus-io/milvus/internal/kv/mem"
 	kvrootcoord "github.com/milvus-io/milvus/internal/metastore/kv/rootcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -316,4 +319,121 @@ func TestCheckRestoreTargetAbsent(t *testing.T) {
 			require.ErrorIs(t, err, tc.wantErr)
 		})
 	}
+}
+
+func TestRestoreIntoDroppingCollectionPreservesGrantsAfterGC(t *testing.T) {
+	newInMemoryCore := func(t *testing.T) (*Core, *MetaTable) {
+		t.Helper()
+		channel.ResetStaticPChannelStatsManager()
+		channel.RecoverPChannelStatsManager(nil)
+		t.Cleanup(channel.ResetStaticPChannelStatsManager)
+
+		mt := &MetaTable{
+			ctx:     t.Context(),
+			catalog: kvrootcoord.NewCatalog(memkv.NewMemoryKV()),
+			dbName2Meta: map[string]*model.Database{
+				util.DefaultDBName: {ID: util.DefaultDBID, Name: util.DefaultDBName, State: etcdpb.DatabaseState_DatabaseCreated},
+			},
+			collID2Meta:        map[int64]*model.Collection{},
+			partitionName2ID:   map[int64]map[string]int64{},
+			fileResourceRefCnt: map[int64]int{},
+			names:              newNameDb(),
+			aliases:            newNameDb(),
+		}
+		return &Core{meta: mt}, mt
+	}
+
+	newCollection := func(id int64, state etcdpb.CollectionState, ts uint64) *model.Collection {
+		return &model.Collection{
+			CollectionID:    id,
+			DBID:            util.DefaultDBID,
+			DBName:          util.DefaultDBName,
+			Name:            "target",
+			State:           state,
+			CreateTime:      ts,
+			UpdateTimestamp: ts,
+			ShardsNum:       1,
+			Fields: []*model.Field{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			},
+			Partitions: []*model.Partition{
+				{
+					CollectionID:  id,
+					PartitionID:   id*10 + 1,
+					PartitionName: "_default",
+					State:         etcdpb.PartitionState_PartitionCreated,
+				},
+			},
+		}
+	}
+
+	grantSearch := func(t *testing.T, ctx context.Context, mt *MetaTable) {
+		t.Helper()
+		require.NoError(t, mt.OperatePrivilege(ctx, util.DefaultTenant, &milvuspb.GrantEntity{
+			Role:       &milvuspb.RoleEntity{Name: "reader"},
+			Object:     &milvuspb.ObjectEntity{Name: commonpb.ObjectType_Collection.String()},
+			ObjectName: "target",
+			DbName:     util.DefaultDBName,
+			Grantor: &milvuspb.GrantorEntity{
+				User:      &milvuspb.UserEntity{Name: util.UserRoot},
+				Privilege: &milvuspb.PrivilegeEntity{Name: util.PrivilegeNameForMetastore("Search")},
+			},
+		}, milvuspb.OperatePrivilegeType_Grant))
+	}
+
+	listReaderGrants := func(t *testing.T, ctx context.Context, mt *MetaTable) []*milvuspb.GrantEntity {
+		t.Helper()
+		grants, err := mt.SelectGrant(ctx, util.DefaultTenant, &milvuspb.GrantEntity{
+			Role:   &milvuspb.RoleEntity{Name: "reader"},
+			DbName: util.DefaultDBName,
+		})
+		require.NoError(t, err)
+		return grants
+	}
+
+	t.Run("PreservesRestoredGrantsAfterOldCollectionGC", func(t *testing.T) {
+		ctx := t.Context()
+		core, mt := newInMemoryCore(t)
+
+		require.NoError(t, mt.AddCollection(ctx, newCollection(10, etcdpb.CollectionState_CollectionCreated, 100)))
+		require.NoError(t, mt.DropCollection(ctx, 10, 150))
+
+		// Dropping collection must not block restoring into the same name.
+		require.ErrorIs(t, core.CheckRestoreTargetAbsent(ctx, util.DefaultDBName, "target"), merr.ErrCollectionNotFound)
+
+		// Restore target as ID 20 and grant Search before GC removes ID 10.
+		require.NoError(t, mt.AddCollection(ctx, newCollection(20, etcdpb.CollectionState_CollectionRestoring, 200)))
+		require.NoError(t, core.CompleteRestoreCollection(ctx, 20))
+		grantSearch(t, ctx, mt)
+		require.Len(t, listReaderGrants(t, ctx, mt), 1)
+
+		// GC removes old collection ID 10 without deleting ID 20's binding or grants.
+		require.NoError(t, mt.RemoveCollection(ctx, 10, 300))
+
+		coll, err := mt.GetCollectionByName(ctx, util.DefaultDBName, "target", typeutil.MaxTimestamp, false)
+		require.NoError(t, err)
+		require.Equal(t, int64(20), coll.CollectionID)
+		require.NotContains(t, mt.collID2Meta, int64(10))
+
+		grants := listReaderGrants(t, ctx, mt)
+		require.Len(t, grants, 1)
+		require.Equal(t, "target", grants[0].GetObjectName())
+		require.Equal(t, "Search", grants[0].GetGrantor().GetPrivilege().GetName())
+	})
+
+	t.Run("CleansGrantsWhenNameNotReused", func(t *testing.T) {
+		ctx := t.Context()
+		_, mt := newInMemoryCore(t)
+
+		require.NoError(t, mt.AddCollection(ctx, newCollection(10, etcdpb.CollectionState_CollectionCreated, 100)))
+		require.NoError(t, mt.DropCollection(ctx, 10, 150))
+
+		// Simulate a leftover grant when DropCollection's best-effort cleanup failed.
+		grantSearch(t, ctx, mt)
+		require.Len(t, listReaderGrants(t, ctx, mt), 1)
+
+		require.NoError(t, mt.RemoveCollection(ctx, 10, 300))
+		require.NotContains(t, mt.collID2Meta, int64(10))
+		require.Empty(t, listReaderGrants(t, ctx, mt))
+	})
 }

@@ -925,19 +925,22 @@ func (mt *MetaTable) RemoveCollection(ctx context.Context, collectionID UniqueID
 		return err
 	}
 
-	if err := mt.catalog.DeleteGrantByCollectionName(ctx1, util.DefaultTenant, coll.DBName, coll.Name); err != nil {
-		mlog.Warn(ctx, "failed to delete grants for dropped collection, skipping",
-			mlog.String("dbName", coll.DBName), mlog.String("collectionName", coll.Name), mlog.Err(err))
+	// We cannot delete the name or grants directly, since a newer collection
+	// with the same name may have been created or restored before GC runs.
+	dbName := coll.DBName
+	if dbName == "" {
+		dbName = util.DefaultDBName
+	}
+	if currentID, exists := mt.names.get(dbName, coll.Name); !exists || currentID == collectionID {
+		if err := mt.catalog.DeleteGrantByCollectionName(ctx1, util.DefaultTenant, coll.DBName, coll.Name); err != nil {
+			mlog.Warn(ctx, "failed to delete grants for dropped collection, skipping",
+				mlog.String("dbName", coll.DBName), mlog.String("collectionName", coll.Name), mlog.Err(err))
+		}
 	}
 
 	allNames := common.CloneStringList(aliases)
 	allNames = append(allNames, coll.Name)
 
-	// We cannot delete the name directly, since newly collection with same name may be created.
-	dbName := coll.DBName
-	if dbName == "" {
-		dbName = util.DefaultDBName
-	}
 	mt.removeAllNamesIfMatchedInternal(ctx, dbName, collectionID, allNames)
 	mt.removeCollectionByIDInternal(ctx, collectionID)
 	removed = true
