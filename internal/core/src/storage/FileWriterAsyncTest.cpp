@@ -196,11 +196,13 @@ TEST_F(FileWriterAsyncTest, NativeAppendBypassesBusyLocalWorker) {
     started.get_future().wait();
     auto done = std::async(std::launch::async, [&] {
         auto writer = blockingWait(FileWriter::OpenSequentialAsync(
-            Path(), {io::Priority::HIGH, AsyncFileIO::GetBackend()}));
+            Path(),
+            {.priority = io::Priority::HIGH,
+             .backend = AsyncFileIO::GetBackend(),
+             .fdatasync_on_finish = true}));
         EXPECT_EQ(AsyncFileWriterTestAccessor::Backend(*writer),
                   AsyncFileIO::Backend::IoUring);
         AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
-        writer->SetFdatasyncOnFinish();
         const std::string data(FileWriterConfig::Get().buffer_size + 1, 'x');
         blockingWait(writer->WriteAsync(data.data(), data.size()));
         blockingWait(writer->FinishAsync());
@@ -760,10 +762,15 @@ TEST_F(FileWriterAsyncTest, PoolSyncRestoresThreadIoPriority) {
         ASSERT_EQ(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, previous), 0);
         for (auto priority :
              {io::Priority::HIGH, io::Priority::MIDDLE, io::Priority::LOW}) {
-            FileWriter writer(Path(), 1, priority, Mode::BUFFERED);
-            writer.SetFdatasyncOnFinish();
-            blockingWait(writer.WriteAtAsync(0, "x", 1));
-            EXPECT_EQ(writer.Finish(), 1);
+            auto writer = blockingWait(FileWriter::OpenPositionedAsync(
+                Path(),
+                1,
+                {.priority = priority,
+                 .backend = AsyncFileIO::Backend::Pool,
+                 .mode = Mode::BUFFERED,
+                 .fdatasync_on_finish = true}));
+            blockingWait(writer->WriteAtAsync(0, "x", 1));
+            EXPECT_EQ(writer->Finish(), 1);
             EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0), previous);
         }
     }
@@ -775,14 +782,19 @@ TEST_F(FileWriterAsyncTest, OnlyBufferedWritesSyncBeforeMapping) {
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
         for (auto mode : {Mode::BUFFERED, Mode::DIRECT}) {
-            FileWriter writer(Path(), 4096, io::Priority::LOW, mode);
-            writer.SetFdatasyncOnFinish();
+            auto writer = blockingWait(
+                FileWriter::OpenPositionedAsync(Path(),
+                                                4096,
+                                                {.priority = io::Priority::LOW,
+                                                 .backend = backend,
+                                                 .mode = mode,
+                                                 .fdatasync_on_finish = true}));
             // An eventfd cannot be synced or mapped. Direct I/O reaches mmap.
-            auto& fd = AsyncFileWriterTestAccessor::Descriptor(writer);
+            auto& fd = AsyncFileWriterTestAccessor::Descriptor(*writer);
             ASSERT_EQ(close(fd), 0);
             fd = eventfd(0, EFD_CLOEXEC);
             ASSERT_GE(fd, 0);
-            ExpectCode([&] { blockingWait(writer.FinishAndMapAsync(false)); },
+            ExpectCode([&] { blockingWait(writer->FinishAndMapAsync(false)); },
                        mode == Mode::BUFFERED ? ErrorCode::FileWriteFailed
                                               : ErrorCode::MmapError);
             if (mode == Mode::BUFFERED)

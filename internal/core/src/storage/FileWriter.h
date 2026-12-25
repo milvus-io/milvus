@@ -268,6 +268,8 @@ struct FileWriterOptions {
     AsyncFileIO::Backend backend;
     std::optional<WriteMode> mode{};
     std::optional<LoadOrder> order{};
+    // Sync buffered data before mapping or closing. Direct I/O skips this step.
+    bool fdatasync_on_finish{false};
 };
 
 struct FileWriterConfig {
@@ -346,7 +348,7 @@ class FileHandle {
     const std::string filename_;
     const bool use_direct_io_;
     bool finished_{false};
-    bool fdatasync_on_finish_{false};
+    const bool fdatasync_on_finish_;
     const AsyncFileIO::Backend async_backend_;
     const std::optional<LoadOrder> order_;
 
@@ -404,10 +406,6 @@ class FileWriter {
     // Borrows the complete plan until all writes drain, including on failure.
     [[nodiscard]] folly::coro::Task<void>
     WriteChunkAsync(const ChunkWritePlan& plan);
-
-    // Sync buffered data before mapping or closing. Direct I/O skips this step.
-    void
-    SetFdatasyncOnFinish();
 
     size_t
     Finish();

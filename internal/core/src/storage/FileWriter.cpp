@@ -311,6 +311,7 @@ detail::FileHandle::FileHandle(std::string filename,
       use_direct_io_(options.mode ? *options.mode == WriteMode::DIRECT
                                   : options.priority != io::Priority::HIGH &&
                                         configured_mode == WriteMode::DIRECT),
+      fdatasync_on_finish_(options.fdatasync_on_finish),
       async_backend_(options.backend),
       order_(options.order),
       priority_(options.priority),
@@ -730,11 +731,6 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
     if (token.isCancellationRequested()) {
         ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
     }
-}
-
-void
-FileWriter::SetFdatasyncOnFinish() {
-    file_.fdatasync_on_finish_ = true;
 }
 
 folly::coro::Task<void>
