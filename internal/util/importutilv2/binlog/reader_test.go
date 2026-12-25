@@ -2409,36 +2409,55 @@ func TestStorageV3Reader_CMEKWithoutTextUsesPackedReaderContext(t *testing.T) {
 	require.Zero(t, parsePatch.Times())
 }
 
-func TestStorageV3Reader_CMEKWithTextIsUnsupported(t *testing.T) {
+func TestStorageV3Reader_CMEKWithTextForwardsContextAndResolvesLob(t *testing.T) {
 	patchStorageV3TestFieldIDs(t, 100, 101)
-	openPatch := mockey.Mock(storage.NewManifestRecordReader).To(func(_ context.Context, _ string,
-		_ *schemapb.CollectionSchema, _ ...storage.RwOption,
-	) (storage.RecordReader, error) {
-		t.Fatal("encrypted TEXT must be rejected before opening the data reader")
-		return nil, nil
-	}).Build()
-	defer openPatch.UnPatch()
+	fragmentsPatch := mockey.Mock(packed.ReadFragmentsFromManifest).Return([]packed.Fragment(nil), nil).Build()
+	defer fragmentsPatch.UnPatch()
+	lobPatch := mockey.Mock(packed.GetManifestLobFiles).Return([]packed.LobFileInfo(nil), nil).Build()
+	defer lobPatch.UnPatch()
+	deltaPatch := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return([]string(nil), nil).Build()
+	defer deltaPatch.UnPatch()
+
+	expectedContext := &indexcgopb.StoragePluginContext{
+		EncryptionZoneId: 10,
+		EncryptionKey:    "encoded-source-key",
+	}
 	for _, nullable := range []bool{false, true} {
 		t.Run(fmt.Sprintf("present_text_nullable=%t", nullable), func(t *testing.T) {
+			var capturedPlugin *indexcgopb.StoragePluginContext
+			var capturedTextCols []packed.TextColumnConfig
+			openPatch := mockey.Mock(packed.NewFFISegmentReader).To(
+				func(_ string, _ *arrow.Schema, _ []string, _ int64, _ *indexpb.StorageConfig,
+					textColumns []packed.TextColumnConfig, gotPlugin *indexcgopb.StoragePluginContext,
+				) (*packed.FFISegmentReader, error) {
+					capturedTextCols = textColumns
+					capturedPlugin = gotPlugin
+					return nil, merr.ErrIoKeyNotFound
+				},
+			).Build()
+			defer openPatch.UnPatch()
+
 			_, err := NewStorageV3ManifestReader(
 				context.Background(),
 				nil,
 				&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-					{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-					{FieldID: 101, DataType: schemapb.DataType_Text, Nullable: nullable},
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: 101, Name: "text", DataType: schemapb.DataType_Text, Nullable: nullable},
 				}},
 				&indexpb.StorageConfig{},
 				packed.MarshalManifestPath("snapshot/files/segment/10", 7),
 				0,
 				math.MaxUint64,
 				1024,
-				SourceEncryption{Encrypted: true},
+				SourceEncryption{Encrypted: true, PluginContext: expectedContext},
 				nil,
 				0,
 				nil,
 			)
-			assert.ErrorIs(t, err, merr.ErrOperationNotSupported)
-			assert.ErrorContains(t, err, "TEXT/LOB")
+			assert.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+			assert.Same(t, expectedContext, capturedPlugin)
+			require.Len(t, capturedTextCols, 1)
+			assert.Equal(t, int64(101), capturedTextCols[0].FieldID)
 		})
 	}
 }

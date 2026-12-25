@@ -447,40 +447,13 @@ func NewManifestRecordReader(ctx context.Context, manifestPath string, neededSch
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
-	// WithResolveTextLob selects milvus-storage SegmentReader, whose current C
-	// API cannot receive the source backup's key-retriever context. Reject the
-	// explicit source key here even when cluster encryption is disabled; letting
-	// it fall through would silently discard the key before opening the backup.
-	// CMEK sources without TEXT/LOB use PackedReader and remain supported.
-	if rwOptions.resolveTextLob && rwOptions.pluginContext != nil {
-		return nil, merr.WrapErrOperationNotSupportedMsg(
-			"CMEK-protected StorageV3 import does not support TEXT/LOB fields",
-		)
-	}
 
-	var pluginContext *indexcgopb.StoragePluginContext
 	// In snapshot-source import, neededSchema describes the destination
 	// collection. WithPluginContext marks that the source context has already
 	// been resolved, including an explicit nil for a plaintext source, so target
 	// CMEK properties are never reused to read the source. Destination encryption
 	// is applied independently by the import write path.
-	if !rwOptions.resolveTextLob && (rwOptions.pluginContextSet || hookutil.IsClusterEncryptionEnabled()) {
-		if rwOptions.pluginContextSet {
-			pluginContext = rwOptions.pluginContext
-		} else {
-			ez := hookutil.GetEzByCollProperties(neededSchema.GetProperties(), rwOptions.collectionID)
-			if ez != nil {
-				unsafe := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
-				if len(unsafe) > 0 {
-					pluginContext = &indexcgopb.StoragePluginContext{
-						EncryptionZoneId: ez.EzID,
-						CollectionId:     ez.CollectionID,
-						EncryptionKey:    base64.StdEncoding.EncodeToString(unsafe),
-					}
-				}
-			}
-		}
-	}
+	_, pluginContext := binlogReaderEncryption(neededSchema, rwOptions)
 	// External-source reads (e.g. parquet) are not milvus manifests carrying
 	// default-aware internal field IDs and are out of scope for #52771; keep the
 	// original pass-through. An internal manifest reads only its physically-present
@@ -526,6 +499,7 @@ func NewTextDecodedManifestRecordReader(
 	if err := rwOptions.validate(); err != nil {
 		return nil, err
 	}
+	_, pluginContext := binlogReaderEncryption(neededSchema, rwOptions)
 	present := rwOptions.presentFields
 	if present == nil {
 		var err error
@@ -544,6 +518,7 @@ func NewTextDecodedManifestRecordReader(
 		rwOptions.bufferSize,
 		rwOptions.storageConfig,
 		textColumnConfigs,
+		pluginContext,
 	)
 	if err != nil {
 		return nil, err

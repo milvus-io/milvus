@@ -80,6 +80,16 @@ func TestPackedImportRequiresCipherCapability(t *testing.T) {
 	writer, err := NewFFIPackedWriter(root, schema, groups, cfg, keyset)
 	require.ErrorIs(t, err, merr.ErrSegcoreUnsupported)
 	require.Nil(t, writer)
+
+	segWriter, err := NewFFISegmentWriter(schema, &SegmentWriterConfig{SegmentPath: filepath.Join(root, "seg")}, cfg, keyset)
+	require.ErrorIs(t, err, merr.ErrSegcoreUnsupported)
+	require.Nil(t, segWriter)
+
+	segReader, err := NewFFISegmentReader(MarshalManifestPath(filepath.Join(root, "seg"), 1), schema, []string{"pk"}, 1<<20, cfg, nil, keyset)
+	require.ErrorIs(t, err, ErrLoonPermanent)
+	require.ErrorContains(t, err, "missing cipher plugin")
+	require.Nil(t, segReader)
+
 	_, err = os.Stat(paths[0])
 	require.True(t, os.IsNotExist(err))
 }

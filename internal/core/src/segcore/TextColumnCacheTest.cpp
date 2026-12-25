@@ -419,5 +419,40 @@ TEST(TextColumnCache, ReadBatchViewsAsyncFastPathForPureLobAndMixedBatch) {
     EXPECT_EQ(factory_calls->load(std::memory_order_relaxed), 1);
 }
 
+TEST(TextColumnCache, KeyRetrieverForwardedAndIsolatedInCache) {
+    auto tracker = std::make_shared<BlockingCallTracker>();
+    std::vector<bool> seen_has_retriever;
+    std::string retrieved_meta;
+    TextColumnCache cache(
+        TextColumnCacheConfig{},
+        [&](std::shared_ptr<arrow::fs::FileSystem>,
+            const LobColumnConfig& config)
+            -> arrow::Result<std::unique_ptr<LobColumnReader>> {
+            seen_has_retriever.push_back(
+                static_cast<bool>(config.key_retriever));
+            if (config.key_retriever) {
+                retrieved_meta = config.key_retriever("probe-meta");
+            }
+            return std::unique_ptr<LobColumnReader>(
+                std::make_unique<InstrumentedLobColumnReader>(tracker));
+        });
+    auto properties = std::make_shared<const milvus_storage::api::Properties>();
+    const std::string lob_base_path = "/tmp/text-column-cache-cmek";
+
+    auto plain1 = cache.GetOrCreateReader(lob_base_path, nullptr, properties);
+    auto plain2 = cache.GetOrCreateReader(lob_base_path, nullptr, properties);
+    EXPECT_EQ(plain1, plain2);
+
+    auto retriever = [](const std::string& meta) { return "key:" + meta; };
+    auto enc1 =
+        cache.GetOrCreateReader(lob_base_path, nullptr, properties, retriever);
+    auto enc2 =
+        cache.GetOrCreateReader(lob_base_path, nullptr, properties, retriever);
+    EXPECT_NE(plain1, enc1);
+    EXPECT_EQ(enc1, enc2);
+    EXPECT_EQ(seen_has_retriever, (std::vector<bool>{false, true}));
+    EXPECT_EQ(retrieved_meta, "key:probe-meta");
+}
+
 }  // namespace
 }  // namespace milvus::segcore

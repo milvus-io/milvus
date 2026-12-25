@@ -591,8 +591,9 @@ func NewTextDecodedManifestReader(
 	bufferSize int64,
 	storageConfig *indexpb.StorageConfig,
 	textColumnConfigs []packed.TextColumnConfig,
+	storagePluginContext *indexcgopb.StoragePluginContext,
 ) (*ManifestReader, error) {
-	return newManifestReader(manifest, schema, bufferSize, storageConfig, nil, packed.ExternalSpecContext{}, textColumnConfigs)
+	return newManifestReader(manifest, schema, bufferSize, storageConfig, storagePluginContext, packed.ExternalSpecContext{}, textColumnConfigs)
 }
 
 func newManifestReader(
@@ -608,15 +609,6 @@ func newManifestReader(
 	rwOptions := DefaultReaderOptions()
 	for _, opt := range option {
 		opt(rwOptions)
-	}
-	// milvus-storage SegmentReader resolves TEXT LOB values, but its current C
-	// API has no key-retriever plugin context. Reject this exact combination so
-	// the caller never silently drops a source key. CMEK sources without
-	// TEXT/LOB stay on PackedReader, which accepts storagePluginContext below.
-	if rwOptions.resolveTextLob && storagePluginContext != nil {
-		return nil, merr.WrapErrOperationNotSupportedMsg(
-			"CMEK-protected StorageV3 import does not support TEXT/LOB fields",
-		)
 	}
 	columnResolver := typeutil.NewStorageColumnResolver(schema, typeutil.WithStorageColumnExternalSpec(extfs.Spec))
 	arrowSchema, err := ConvertToArrowSchemaWithNameResolver(
@@ -706,7 +698,7 @@ func (mr *ManifestReader) init() error {
 	}
 	if len(mr.textColumnConfigs) > 0 {
 		reader, err := packed.NewFFISegmentReader(mr.manifest, mr.arrowSchema, mr.neededColumns,
-			mr.bufferSize, mr.storageConfig, mr.textColumnConfigs)
+			mr.bufferSize, mr.storageConfig, mr.textColumnConfigs, mr.storagePluginContext)
 		if err != nil {
 			return err
 		}
