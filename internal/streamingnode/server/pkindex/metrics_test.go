@@ -19,6 +19,8 @@ package pkindex
 import (
 	"context"
 	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,8 +29,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -196,4 +200,73 @@ func TestPKIndexStorageAndCacheMetrics(t *testing.T) {
 	assert.False(t, metrics.StreamingNodePKIndexActiveL0Files.DeleteLabelValues(nodeID, ch.info.Name))
 	assert.False(t, metrics.StreamingNodePKIndexCommittedRuns.DeleteLabelValues(nodeID, ch.info.Name))
 	assert.False(t, metrics.StreamingNodePKIndexLocalDiskBytes.DeleteLabelValues(nodeID, ch.info.Name))
+}
+
+func TestPKIndexCacheMetricsConcurrentClose(t *testing.T) {
+	nodeID := paramtable.GetStringNodeID()
+
+	shared := engine.NewSharedResources(engine.SharedConfig{CacheBytes: 8 << 20})
+	committer := newFakeCommitter()
+	committer.assign(testTerm)
+	var nextID atomic.Int64
+	nextID.Store(1000)
+	params := defaultTestParams()
+	mgr := NewManager(ManagerConfig{
+		Root:            t.TempDir(),
+		Shared:          shared,
+		AllocID:         func(context.Context) (int64, error) { return nextID.Add(1), nil },
+		Store:           newFakeStore(),
+		StorageRootPath: testStorageRoot,
+		Committer:       committer,
+		Sched:           syncScheduler{},
+		Params:          func() Params { return params },
+	})
+	mgr.ownShared = true
+
+	ch := mgr.New(PChannelConfig{PChannel: types.PChannelInfo{Name: "test-close-race_0", Term: testTerm}})
+	ch.start(false)
+	idx, _, err := ch.OpenIndex(context.Background(), IndexSpec{
+		VChannel:     "v0",
+		CollectionID: testCollectionID,
+		IndexID:      testIndexID,
+		PKDataType:   100, // unused by test writes below
+	})
+	require.NoError(t, err)
+	waitReady(t, idx)
+	insert(t, ch, idx, 10, 1, 2, 3)
+	ch.ObserveTimeTick(tsAt(time.Minute), WALTailSnapshot{})
+	ch.step(farFuture)
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
+	ch.updateMetrics()
+	assert.Greater(t, testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheBytes.WithLabelValues(nodeID)), float64(0))
+
+	// Hammer updateMetrics concurrently with Manager.Close() (which releases
+	// the owned Pebble block cache) to verify there is no post-Release race.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					ch.updateMetrics()
+					mgr.updateCacheMetrics()
+				}
+			}
+		}()
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	mgr.Close()
+	close(stop)
+	wg.Wait()
+
+	// Post-close calls must remain safe no-ops and block cache bytes must be zeroed.
+	ch.updateMetrics()
+	mgr.updateCacheMetrics()
+	assert.Zero(t, testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheBytes.WithLabelValues(nodeID)))
 }
