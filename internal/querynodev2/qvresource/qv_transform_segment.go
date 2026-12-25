@@ -108,11 +108,12 @@ func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *s
 		if block.GetPartitionId() != common.AllPartitionsID && block.GetPartitionId() != s.PartitionID() {
 			continue
 		}
-		body := block.GetUpdate()
-		if len(body.GetAssignments()) == 0 {
+		assignments := block.GetAssignments()
+		if len(assignments) == 0 {
 			return merr.WrapErrDataIntegrityMsg("transform update has no assignments")
 		}
-		pks, err := parseTransformPrimaryKeys(body.GetPrimaryKeys())
+		ids := block.GetPrimaryKeys()
+		pks, err := parseTransformPrimaryKeys(ids)
 		if err != nil {
 			return err
 		}
@@ -121,12 +122,12 @@ func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *s
 			continue
 		}
 		if candidates.Len() != pks.Len() {
-			ids, err := storage.ParsePrimaryKeysBatch2IDs(candidates)
+			ids, err = storage.ParsePrimaryKeysBatch2IDs(candidates)
 			if err != nil {
 				return err
 			}
-			body = &messagespb.UpdateMessageBody{PrimaryKeys: ids, Assignments: body.Assignments}
 		}
+		body := &messagespb.UpdateMessageBody{PrimaryKeys: ids, Assignments: assignments}
 		if err := s.segment.ApplyUpdates(ctx, entry.GetTimeTick(), body); err != nil {
 			return err
 		}
