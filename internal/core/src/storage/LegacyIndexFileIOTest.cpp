@@ -656,12 +656,13 @@ TEST_F(LegacyIndexFileIOTest,
         (directory.get() / "joined").string(), 8, true, WriteMode::BUFFERED);
     const EntryTarget target = FileEntryTarget{file, 0, 8};
     // LOW uses the global DIRECT policy without the explicit target override.
-    Run(ReadLegacyIndexFilesAsync(files,
-                                  manager,
-                                  {},
-                                  target,
-                                  proto::common::LoadPriority::LOW,
-                                  AsyncFileIO::GetBackend()));
+    Run(ReadLegacyIndexFilesAsync(
+        files,
+        manager,
+        {},
+        target,
+        proto::common::LoadPriority::LOW,
+        {{milvus::LoadSchedulingPriority::Low, 0}, AsyncFileIO::GetBackend()}));
     std::vector<uint8_t> actual(8);
     ASSERT_EQ(manager->Size(file->path), actual.size());
     manager->Read(file->path, actual.data(), actual.size());

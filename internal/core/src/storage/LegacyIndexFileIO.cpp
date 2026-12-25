@@ -809,18 +809,15 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
                           const milvus_storage::ArrowFileSystemPtr& fs,
                           const EntryTarget& target,
                           proto::common::LoadPriority priority,
-                          AsyncFileIO::Backend backend,
+                          LocalFileWriteContext writes,
                           folly::CancellationToken token) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     const auto* disk = std::get_if<FileEntryTarget>(&target);
-    const auto order = GetLoadOrder(
-        co_await folly::coro::co_current_executor, nullptr, priority);
     std::exception_ptr failure;
     try {
         if (disk) {
-            co_await disk->staging->PrepareAsync(
-                priority, {order, backend}, token);
+            co_await disk->staging->PrepareAsync(priority, writes, token);
         }
         co_await StreamLegacyIndexFilesAsync(
             files, chunk_manager, fs, target, priority, token);
@@ -838,8 +835,9 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     }
     if (failure) {
         if (disk && disk->staging->Prepared()) {
-            co_await RunLocalFileWriteAsync(
-                [&] { disk->staging->Cleanup(); }, order, backend);
+            co_await RunLocalFileWriteAsync([&] { disk->staging->Cleanup(); },
+                                            writes.order,
+                                            writes.backend);
         }
         std::rethrow_exception(failure);
     }

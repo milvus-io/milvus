@@ -428,6 +428,7 @@ class V1RemoteSource::Impl {
           remote_paths(std::move(paths)),
           load_priority(LoadPriority(options)),
           cancellation_token(CancellationToken(options)),
+          local_writes(options.local_writes),
           storage_namespace(storage_namespace),
           layout(layout),
           memory_manager(std::make_shared<MemFileManagerImpl>(context)) {
@@ -737,7 +738,7 @@ class V1RemoteSource::Impl {
     folly::coro::Task<void>
     WritePhysicalAsync(const std::vector<LegacyIndexFile>& files,
                        const std::string& path,
-                       AsyncFileIO::Backend backend) {
+                       LocalFileWriteContext writes) {
         const auto bytes = PayloadBytes(files);
         // Logical entries must remain byte-for-byte concatenated for knowhere.
         // Use buffered positioned writes when an internal boundary is unaligned.
@@ -757,7 +758,7 @@ class V1RemoteSource::Impl {
                                            context.fs,
                                            target,
                                            load_priority,
-                                           backend,
+                                           writes,
                                            cancellation_token);
         file->Commit();
     }
@@ -770,9 +771,8 @@ class V1RemoteSource::Impl {
             cancellation_token,
             co_await folly::coro::co_current_cancellation_token);
         ThrowIfCancelled(token, "V1/V2 artifact materialization");
-        const auto backend = AsyncFileIO::GetBackend();
-        const auto order = GetLoadOrder(
-            co_await folly::coro::co_current_executor, nullptr, load_priority);
+        const auto writes =
+            LocalWrites(co_await folly::coro::co_current_executor);
         std::vector<StagedLocalFile> staged;
         staged.reserve(paths.size());
         std::exception_ptr failure;
@@ -797,8 +797,8 @@ class V1RemoteSource::Impl {
                         staged.emplace_back(path);
                     }
                 },
-                order,
-                backend);
+                writes.order,
+                writes.backend);
             for (size_t i = 0; i < paths.size(); ++i) {
                 std::vector<LegacyIndexFile> files;
                 for (const auto& name : entries[i]) {
@@ -809,8 +809,7 @@ class V1RemoteSource::Impl {
                                  std::make_move_iterator(sources.begin()),
                                  std::make_move_iterator(sources.end()));
                 }
-                co_await WritePhysicalAsync(
-                    files, staged[i].Staging(), backend);
+                co_await WritePhysicalAsync(files, staged[i].Staging(), writes);
             }
             ThrowIfCancelled(token, "V1/V2 artifact publication");
             co_await RunLocalFileWriteAsync(
@@ -818,15 +817,15 @@ class V1RemoteSource::Impl {
                     ThrowIfCancelled(token, "V1/V2 artifact publication");
                     CommitAll(staged);
                 },
-                order,
-                backend);
+                writes.order,
+                writes.backend);
         } catch (...) {
             failure = std::current_exception();
         }
         if (failure) {
             if (!staged.empty()) {
                 co_await RunLocalFileWriteAsync(
-                    [&] { staged.clear(); }, order, backend);
+                    [&] { staged.clear(); }, writes.order, writes.backend);
             }
             std::rethrow_exception(failure);
         }
@@ -960,10 +959,20 @@ class V1RemoteSource::Impl {
         co_return result;
     }
 
-    FileWriterOptions
-    WriteOptions() const {
-        return {io::GetPriorityFromLoadPriority(load_priority),
+    LocalFileWriteContext
+    LocalWrites(const folly::Executor* executor) const {
+        if (local_writes)
+            return *local_writes;
+        return {GetLoadOrder(executor, nullptr, load_priority),
                 AsyncFileIO::GetBackend()};
+    }
+
+    FileWriterOptions
+    WriteOptions(const folly::Executor* executor) const {
+        const auto writes = LocalWrites(executor);
+        return {.priority = io::GetPriorityFromLoadPriority(load_priority),
+                .backend = writes.backend,
+                .order = writes.order};
     }
 
     // Stream decoded physical slices into an already-open staged output.
@@ -1002,6 +1011,7 @@ class V1RemoteSource::Impl {
     std::vector<std::string> normalized_paths;
     milvus::proto::common::LoadPriority load_priority;
     folly::CancellationToken cancellation_token;
+    std::optional<LocalFileWriteContext> local_writes;
     ArtifactStorageNamespace storage_namespace;
     V1SourceLayout layout;
     std::shared_ptr<MemFileManagerImpl> memory_manager;
@@ -1012,9 +1022,11 @@ class V1RemoteSource::Impl {
 
 void
 V1RemoteSource::SetLoadContext(proto::common::LoadPriority priority,
-                               folly::CancellationToken token) {
+                               folly::CancellationToken token,
+                               std::optional<LocalFileWriteContext> writes) {
     impl_->load_priority = priority;
     impl_->cancellation_token = std::move(token);
+    impl_->local_writes = writes;
 }
 
 V1RemoteSource::V1RemoteSource(const FileManagerContext& context,
@@ -1099,8 +1111,9 @@ V1RemoteSource::ReadEntryToLocalFileAsync(std::string_view name,
     ThrowIfCancelled(token, "V1/V2 artifact load");
     if (!use_async) {
         StagedLocalFile staged(path);
-        auto output =
-            SequentialFileWriter::Open(staged.Staging(), impl_->WriteOptions());
+        auto output = SequentialFileWriter::Open(
+            staged.Staging(),
+            impl_->WriteOptions(co_await folly::coro::co_current_executor));
         co_await impl_->Append(name, *output, token);
         output->Finish(token);
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
@@ -1124,8 +1137,9 @@ V1RemoteSource::ReadEntriesToLocalFileAsync(
     ThrowIfCancelled(token, "V1/V2 artifact load");
     if (!use_async) {
         StagedLocalFile staged(path);
-        auto output =
-            SequentialFileWriter::Open(staged.Staging(), impl_->WriteOptions());
+        auto output = SequentialFileWriter::Open(
+            staged.Staging(),
+            impl_->WriteOptions(co_await folly::coro::co_current_executor));
         for (const auto& name : names) {
             co_await impl_->Append(name, *output, token);
         }
@@ -1158,7 +1172,8 @@ V1RemoteSource::ReadEntriesToLocalDirAsync(
         std::set<std::string> targets;
         paths.reserve(names.size());
         staged.reserve(names.size());
-        const auto options = impl_->WriteOptions();
+        const auto options =
+            impl_->WriteOptions(co_await folly::coro::co_current_executor);
         for (const auto& name : names) {
             auto path =
                 (std::filesystem::path(directory) / SourceBaseName(name))

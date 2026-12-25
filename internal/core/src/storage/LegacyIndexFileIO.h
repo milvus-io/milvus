@@ -181,7 +181,7 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
                           const milvus_storage::ArrowFileSystemPtr& fs,
                           const EntryTarget& target,
                           proto::common::LoadPriority priority,
-                          AsyncFileIO::Backend backend,
+                          LocalFileWriteContext writes,
                           folly::CancellationToken token = {});
 
 }  // namespace milvus::storage
