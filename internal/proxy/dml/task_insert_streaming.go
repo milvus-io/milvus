@@ -42,8 +42,8 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 	rows := &splitWriteRows{}
 	routeRetry := newSplitRouteRetry(it.routeUpdateTS)
 	var committedResps types.AppendResponses
-	projectPartialCommitErr := func(err error, msg string) error {
-		if len(committedResps.Responses) > 0 && !it.idempotencyEnabled && triggersAutomaticClientReplay(err) {
+	projectPartialCommitErr := func(err error, sameRoundCommitted bool, msg string) error {
+		if (len(committedResps.Responses) > 0 || sameRoundCommitted) && !it.idempotencyEnabled && triggersAutomaticClientReplay(err) {
 			mlog.Warn(ctx, msg, mlog.FieldCollectionID(collID), mlog.Err(err))
 			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, msg)
 		}
@@ -66,7 +66,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 		msgs, err := packInsertOrUpsertMessages(ctx, it.GetMetaCache(), channelNames, it.insertMsg, it.result.GetIDs(), it.partitionKeys, it.schema, it.schemaVersion, ez, nil, message.IdempotencyKey(it.idempotencyKey), nil, 0, message.MessageTypeInsert, it.writeRoute, rows)
 		if err != nil {
 			mlog.Warn(ctx, "failed to pack Insert WAL messages", mlog.Err(err))
-			err = projectPartialCommitErr(err, "insert repack failed after partial shard commit")
+			err = projectPartialCommitErr(err, false, "insert repack failed after partial shard commit")
 			it.result.Status = merr.Status(err)
 			return err
 		}
@@ -74,13 +74,14 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 			IdempotencyKey: it.idempotencyKey,
 		})
 		invalidateMismatchedWriteSchema(ctx, it.GetMetaCache(), collID, resp)
-		refused, appendErr := splitRejections(msgs, resp)
+		outcome := evaluateSplitAppend(msgs, resp, false)
+		refused, appendErr := outcome.refused, outcome.err
 		if appendErr != nil {
 			mlog.Warn(ctx, "append messages to wal failed", mlog.Err(appendErr))
 			if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
 				appendErr = merr.ErrCollectionSchemaMismatch
 			}
-			appendErr = projectPartialCommitErr(appendErr, "insert failed after partial shard commit during split retry")
+			appendErr = projectPartialCommitErr(appendErr, outcome.hasCommitted, "insert failed after partial shard commit")
 			it.result.Status = merr.Status(appendErr)
 			return nil
 		}
@@ -92,7 +93,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 			}
 			info, err := routeRetry.refresh(ctx, it.GetMetaCache(), collID)
 			if err != nil {
-				err = projectPartialCommitErr(err, "insert split route refresh failed after partial shard commit")
+				err = projectPartialCommitErr(err, false, "insert split route refresh failed after partial shard commit")
 				it.result.Status = merr.Status(err)
 				return err
 			}
@@ -103,7 +104,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 			if err := it.restabilizePendingAutoIDForSplitRetry(channelNames, rows.pendingOffsets()); err != nil {
 				mlog.Warn(ctx, "failed to restabilize idempotent autoID assignment after split refresh",
 					mlog.FieldCollectionID(collID), mlog.Err(err))
-				err = projectPartialCommitErr(err, "insert idempotent autoID restabilization failed after partial shard commit")
+				err = projectPartialCommitErr(err, false, "insert idempotent autoID restabilization failed after partial shard commit")
 				it.result.Status = merr.Status(err)
 				return err
 			}

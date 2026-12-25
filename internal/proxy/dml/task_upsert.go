@@ -2140,7 +2140,7 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 	}
 
 	// check collection exists
-	collID, err := it.GetMetaCache().GetCollectionID(context.Background(), it.req.GetDbName(), collectionName)
+	collID, err := it.GetMetaCache().GetCollectionID(ctx, it.req.GetDbName(), collectionName)
 	if err != nil {
 		log.Warn(ctx, "fail to get collection id", mlog.Err(err))
 		return err
