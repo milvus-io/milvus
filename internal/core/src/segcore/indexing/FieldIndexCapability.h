@@ -54,6 +54,12 @@ class IndexIdentity {
     Kind
     kind() const;
 
+    // Segment-local IDs live in a separate unsigned namespace.
+    const int64_t*
+    prebuilt_id() const {
+        return std::get_if<int64_t>(&value_);
+    }
+
     bool
     operator==(const IndexIdentity& other) const;
 

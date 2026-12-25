@@ -640,7 +640,17 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     std::pair<std::vector<OffsetMap::OffsetType>, bool>
     find_first_n(int64_t limit, const BitsetTypeView& bitset) const override {
-        return insert_record_.pk2offset_->find_first_n(limit, bitset);
+        auto result = insert_record_.pk2offset_->find_first_n(limit, bitset);
+        if (tracer::IsTraceEnabled()) {
+            auto span = tracer::GetRootSpan();
+            if (span && span->IsRecording()) {
+                span->SetAttribute("segment_id", get_segment_id());
+                span->SetAttribute("pk_lookup.path", "growing_pk2offset");
+                span->SetAttribute("pk_lookup.returned",
+                                   static_cast<int64_t>(result.first.size()));
+            }
+        }
+        return result;
     }
 
     std::tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>

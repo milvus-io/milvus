@@ -1310,6 +1310,56 @@ TEST(SortedIndexReaderTest, PkLookupContainVarchar) {
     EXPECT_FALSE(pk->Contain("mango"));
 }
 
+// Check a single reader across point, bitmap and ordered operations.
+// The bitmap addresses physical rows, while the result order depends on T.
+template <typename T>
+void
+CheckUniquePkOffsets(const char* name,
+                     const std::array<T, 4>& values,
+                     T missing,
+                     const std::vector<int64_t>& ordered) {
+    const std::array<ScalarBuildBatch<T>, 1> batches{
+        ScalarBuildBatch<T>{values, {}}};
+    const auto& backend = ScalarReaderBackends().Get<T>(name);
+    auto artifact = backend.Build(ScalarBuildInput<T>{batches});
+    auto reader =
+        OpenV3(backend, SerializeV3(*artifact), {.row_count = values.size()});
+    const auto* pk = dynamic_cast<const IPkLookupReader<T>*>(reader.get());
+    ASSERT_NE(pk, nullptr);
+    const std::array<T, 3> terms{values[3], missing, values[1]};
+    const auto in = pk->In(terms.size(), terms.data());
+    const auto range = pk->Range(values[1], true, values[0], false);
+    ASSERT_EQ(in.size(), values.size());
+    ASSERT_EQ(range.size(), values.size());
+    EXPECT_FALSE(pk->Contain(missing));
+    TargetBitmap excluded(values.size(), false);
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_TRUE(pk->Contain(values[i]));
+        EXPECT_EQ(in[i], i == 1 || i == 3);
+        EXPECT_EQ(range[i], i == 1 || i == 3);
+    }
+    const auto [all, more] = pk->FindFirstN(0, excluded.view());
+    EXPECT_EQ(all, ordered);
+    EXPECT_FALSE(more);
+    // Exclude both non-matches and then mask the first matching row.
+    excluded.set(0);
+    excluded.set(2);
+    const auto [page, next] = pk->FindFirstN(1, excluded.view());
+    EXPECT_EQ(page, (std::vector<int64_t>{1}));
+    EXPECT_TRUE(next);
+    excluded.set(1);
+    const auto [last, done] = pk->FindFirstN(1, excluded.view());
+    EXPECT_EQ(last, (std::vector<int64_t>{3}));
+    EXPECT_FALSE(done);
+}
+
+TEST(SortedIndexReaderTest, PkLookupUniqueOffsetsAfterReload) {
+    CheckUniquePkOffsets<int64_t>(
+        "SortedInt64", {30, 2, 100, 20}, 99, {1, 3, 0, 2});
+    CheckUniquePkOffsets<std::string_view>(
+        "SortedVarchar", {"30", "2", "100", "20"}, "99", {2, 1, 3, 0});
+}
+
 TEST(SortedIndexReaderTest, PkLookupFindFirstNIsPkOrdered) {
     // Rows are built in input order 0..4; STL_SORT orders the data by value,
     // so the PK-ordered row sequence is (1,row1),(3,row2),(3,row3),(5,row0),
