@@ -78,8 +78,10 @@ equivalence. Review these externally visible differences before cutover:
   disjunction can be rejected even when simplification yields that same equality.
   A multi-tenant predicate must not cross the isolation boundary.
 
-**Empty-array execution cost.** Ordinary whole-array comparisons with `[]`
-are executable without lowering.
+**Empty-array execution cost.** Ordinary single-level array comparisons with
+`[]` are executable without lowering. Segcore rejects whole nested-array
+equality, so normalization must lower empty candidates in nested-array
+membership to `array_length(field) == 0` before optional optimization.
 The legacy length comparison can read only lengths and validity on supporting
 columns, whereas direct equality may read array payloads. Before cutover,
 compare both forms on cold arrays, including NULL rows, in both optimizer

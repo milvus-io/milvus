@@ -229,33 +229,35 @@ func newArrayEquality(col *planpb.ColumnInfo, val *planpb.GenericValue) *planpb.
 	return normalizeEmptyArrayUnaryRange(expr, unary)
 }
 
-// Compare whole-array length with zero only when the native array views
-// disagree on the empty literal. Leave the bound literal untouched.
+// Use length zero when native equality cannot reliably compare a whole array with [].
 func normalizeEmptyArrayUnaryRange(original *planpb.Expr, unaryRange *planpb.UnaryRangeExpr) *planpb.Expr {
-	if unaryRange == nil || unaryRange.GetColumnInfo() == nil {
-		return original
-	}
-	columnInfo := unaryRange.GetColumnInfo()
-	if columnInfo.GetDataType() != schemapb.DataType_Array ||
-		len(columnInfo.GetNestedPath()) != 0 || columnInfo.GetIsElementLevel() {
-		return original
-	}
-	if unaryRange.GetOp() != planpb.OpType_Equal && unaryRange.GetOp() != planpb.OpType_NotEqual {
-		return original
-	}
+	col := unaryRange.GetColumnInfo()
+	op := unaryRange.GetOp()
 	array := unaryRange.GetValue().GetArrayVal()
-	// ArrayView rejects same_type=false even for an empty literal, whereas
-	// ArrayValueView checks zero length first. Ordinary empties agree on both.
-	if array == nil || array.GetSameType() || len(array.GetArray()) != 0 {
-		return original
-	}
 
+	isWholeArray := col.GetDataType() == schemapb.DataType_Array &&
+		len(col.GetNestedPath()) == 0 && !col.GetIsElementLevel()
+	isEquality := op == planpb.OpType_Equal || op == planpb.OpType_NotEqual
+	isEmptyLiteral := array != nil && len(array.GetArray()) == 0
+
+	// Segcore rejects whole nested-array equality, and its array views
+	// disagree on empty literals with same_type=false.
+	needsLengthCheck := col.GetElementType() == schemapb.DataType_Array || !array.GetSameType()
+
+	if isWholeArray && isEquality && isEmptyLiteral && needsLengthCheck {
+		return newArrayLengthComparison(col, op)
+	}
+	return original
+}
+
+// Compare the array length with zero using the original == or != operator.
+func newArrayLengthComparison(col *planpb.ColumnInfo, op planpb.OpType) *planpb.Expr {
 	return &planpb.Expr{
 		Expr: &planpb.Expr_BinaryArithOpEvalRangeExpr{
 			BinaryArithOpEvalRangeExpr: &planpb.BinaryArithOpEvalRangeExpr{
-				ColumnInfo: columnInfo,
+				ColumnInfo: col,
 				ArithOp:    planpb.ArithOpType_ArrayLength,
-				Op:         unaryRange.GetOp(),
+				Op:         op,
 				Value: &planpb.GenericValue{
 					Val: &planpb.GenericValue_Int64Val{Int64Val: 0},
 				},
