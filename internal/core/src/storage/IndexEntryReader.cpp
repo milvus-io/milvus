@@ -995,7 +995,8 @@ IndexEntryReader::ReadEntrySlicesAsync(
         VerifyRangeCrcs(
             state.meta.name, state.meta.expected_crc, state.range_crcs);
         if (state.writer)
-            co_await state.writer->FinishAsync();
+            co_await folly::coro::co_withCancellation(
+                token, state.writer->FinishAsync());
     }
 }
 
