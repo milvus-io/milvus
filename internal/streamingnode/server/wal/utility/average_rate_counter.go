@@ -29,6 +29,7 @@ const numBuckets = 20 // max error ~5% (1/numBuckets)
 // It is safe for concurrent use.
 type AverageRateCounter struct {
 	mu       sync.Mutex
+	now      func() time.Time
 	window   time.Duration
 	buckets  []int64
 	total    int64 // running sum of all bucket bytes
@@ -39,11 +40,16 @@ type AverageRateCounter struct {
 // NewAverageRateCounter creates a new rate counter with the given window duration.
 // The window determines how far back in time to look when calculating the rate.
 func NewAverageRateCounter(window time.Duration) *AverageRateCounter {
+	return newAverageRateCounterWithNow(window, time.Now)
+}
+
+func newAverageRateCounterWithNow(window time.Duration, now func() time.Time) *AverageRateCounter {
 	return &AverageRateCounter{
+		now:      now,
 		window:   window,
 		buckets:  make([]int64, numBuckets),
 		current:  0,
-		lastTick: time.Now(),
+		lastTick: now(),
 	}
 }
 
@@ -52,8 +58,7 @@ func (r *AverageRateCounter) Add(bytes int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	now := time.Now()
-	r.advanceTime(now)
+	r.advanceTime(r.now())
 	r.buckets[r.current] += bytes
 	r.total += bytes
 }
@@ -63,8 +68,7 @@ func (r *AverageRateCounter) Rate() float64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	now := time.Now()
-	r.advanceTime(now)
+	r.advanceTime(r.now())
 
 	return float64(r.total) / r.window.Seconds()
 }
