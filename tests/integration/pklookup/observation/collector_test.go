@@ -45,7 +45,7 @@ func TestReadCollector(t *testing.T) {
 		return &common.KeyValue{Key: key, Value: &common.AnyValue{Value: &common.AnyValue_IntValue{IntValue: val}}}
 	}
 	sample := &trace.Span{TraceId: bytes.Repeat([]byte{0x42}, 16), Name: "Find Limit Pk", Attributes: []*common.KeyValue{
-		num("segment_id", 7), num("manifest_version", 3), num("readable_version", 90), num("pk_lookup.index_id", -100), num("pk_lookup.returned", 2), str("pk_lookup.path", "system_reader"),
+		num("segment_id", 7), num("manifest_version", 3), num("pk_lookup.index_id", -100), num("pk_lookup.returned", 2), str("pk_lookup.path", "system_reader"),
 	}}
 	packet := &collector.ExportTraceServiceRequest{ResourceSpans: []*trace.ResourceSpans{{
 		Resource:   &resource.Resource{Attributes: []*common.KeyValue{str("service.name", "segcore"), num("NodeID", 4)}},
@@ -82,7 +82,7 @@ func TestReadCollector(t *testing.T) {
 	got, err := c.await(ctx, id, 7)
 	require.NoError(t, c.confirm(id, []int64{7}))
 	require.NoError(t, err)
-	require.Equal(t, Read{Node: 4, Segment: 7, Manifest: 3, Readable: 90, IndexID: -100, Returned: 2, Path: "system_reader"}, got)
+	require.Equal(t, Read{Node: 4, Segment: 7, Manifest: 3, IndexID: -100, Returned: 2, Path: "system_reader"}, got)
 	// An explicit zero is harmless. An absent, mistyped or ambiguous
 	// count must fail even if the extra span arrives after confirmation.
 	for _, tc := range []struct {
@@ -95,7 +95,7 @@ func TestReadCollector(t *testing.T) {
 		{"duplicate", []*common.KeyValue{num("pk_lookup.returned", 0), num("pk_lookup.returned", 1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sample.Attributes = append([]*common.KeyValue{num("segment_id", 8), num("readable_version", 0), str("pk_lookup.path", "system_reader")}, tc.attrs...)
+			sample.Attributes = append([]*common.KeyValue{num("segment_id", 8), str("pk_lookup.path", "system_reader")}, tc.attrs...)
 			send()
 			require.Contains(t, c.ambiguousReads(), id)
 			_, _, err := c.AwaitProbe(ctx, id, []Read{got}, false)
@@ -103,11 +103,8 @@ func TestReadCollector(t *testing.T) {
 			c.calls[id] = c.calls[id][:1]
 		})
 	}
-	require.Negative(t, readableVersion(nil))
-	require.Negative(t, readableVersion([]*common.KeyValue{str("readable_version", "0")}))
-	require.Negative(t, readableVersion([]*common.KeyValue{num("readable_version", 0), num("readable_version", 1)}))
 	// A second span for the accepted segment must also fail the probe.
-	sample.Attributes = []*common.KeyValue{num("segment_id", 8), num("readable_version", 0), str("pk_lookup.path", "system_reader"), num("pk_lookup.returned", 0)}
+	sample.Attributes = []*common.KeyValue{num("segment_id", 8), str("pk_lookup.path", "system_reader"), num("pk_lookup.returned", 0)}
 	send()
 	require.Empty(t, c.ambiguousReads())
 	sample.Attributes = []*common.KeyValue{num("segment_id", 7), num("manifest_version", 2), str("pk_lookup.path", "pk2offset")}
@@ -318,7 +315,7 @@ func TestPinnedReadCannotResetFreshReader(t *testing.T) {
 }
 
 func TestWrongReaderIdentity(t *testing.T) {
-	want := Read{Segment: 7, Node: 4, Returned: 1, Manifest: 5, Path: "system_reader", IndexID: -100, Readable: 2}
+	want := Read{Segment: 7, Node: 4, Returned: 1, Manifest: 5, Path: "system_reader", IndexID: -100}
 	for _, field := range []string{"user", "missing", "version"} {
 		bad := want
 		switch field {
@@ -327,7 +324,7 @@ func TestWrongReaderIdentity(t *testing.T) {
 		case "missing":
 			bad.IndexID = 0
 		case "version":
-			bad.Readable--
+			bad.Manifest++
 		}
 		c := Collector{calls: map[string][]Read{"bad": {bad}}}
 		_, _, err := c.AwaitProbe(t.Context(), "bad", []Read{want}, true)

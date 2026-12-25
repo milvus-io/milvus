@@ -39,7 +39,7 @@ through `MILVUS_FAILPOINT_WORK_DIR`.
 - Match sampled native `Find Limit Pk` spans to the query and segment.
   Check the growing map on StreamingNode and the sealed fallback, system
   reader or sorted path on QueryNode. Check the selected index ID and
-  published versions so a user index cannot satisfy a system reader assertion.
+  manifest revision so a user index cannot satisfy a system reader assertion.
 - Cross-check DataCoord metadata against Storage V3 manifests, index files,
   stats and object digests. Check that unrelated artifacts survive publication
   and that replacement segments retire obsolete field references.

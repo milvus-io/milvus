@@ -5846,7 +5846,6 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
         auto state = CapturePublishedState();
         if (state && state->runtime == runtime && state->load_info) {
             const auto& info = *state->load_info;
-            span->SetAttribute("readable_version", info.GetReadableVersion());
             if (auto revision =
                     ::ParseLoonManifestPath(info.GetManifestPath())) {
                 span->SetAttribute("manifest_version", revision->version);
