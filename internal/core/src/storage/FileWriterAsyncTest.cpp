@@ -193,19 +193,15 @@ TEST_F(FileWriterAsyncTest, SequentialWritesKeepOffsetsAndTrimTail) {
 
 template <typename T>
 concept CanAppend = requires(T& writer) {
-    writer.Write("x", 1);
-    writer.WriteAsync("x", 1);
-};
+                        writer.Write("x", 1);
+                        writer.WriteAsync("x", 1);
+                    };
 
 template <typename T>
-concept CanWriteAt = requires(T& writer) {
-    writer.WriteAtAsync(0, "x", 1);
-};
+concept CanWriteAt = requires(T& writer) { writer.WriteAtAsync(0, "x", 1); };
 
 template <typename T>
-concept CanMap = requires(T& writer) {
-    writer.FinishAndMapAsync(false);
-};
+concept CanMap = requires(T& writer) { writer.FinishAndMapAsync(false); };
 
 static_assert(CanAppend<SequentialFileWriter> &&
               !CanWriteAt<SequentialFileWriter>);

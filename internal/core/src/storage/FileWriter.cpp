@@ -832,8 +832,9 @@ detail::FileHandle::BeginFinish(size_t file_size, bool fully_written) {
         const ScopedWritebackPriority writeback_priority(priority_);
         int ret;
         do {
-            ret = sync_file_data_hook_for_test_ ? sync_file_data_hook_for_test_()
-                                                : SyncData(fd_);
+            ret = sync_file_data_hook_for_test_
+                      ? sync_file_data_hook_for_test_()
+                      : SyncData(fd_);
         } while (ret == -1 && errno == EINTR);
         if (ret != 0)
             error = errno;
