@@ -854,7 +854,8 @@ PlanSortedFile(IndexLoadPlan& plan,
     auto file =
         std::make_shared<storage::IndexFileTarget>(local.Path(), bytes, true);
     file->Prepare(storage::io::GetPriorityFromLoadPriority(
-        milvus::ResolveLoadPriority(opts.op_ctx)));
+                      milvus::ResolveLoadPriority(opts.op_ctx)),
+                  opts.local_writes);
     static_cast<void>(local.Release());
     plan.entries.push_back(
         {std::string(name), storage::FileEntryTarget{file, 0, bytes}});

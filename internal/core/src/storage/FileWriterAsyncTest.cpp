@@ -371,6 +371,30 @@ TEST_F(FileWriterAsyncTest, DirectChunkStripsAlignedPadding) {
     }
 }
 
+TEST_F(FileWriterAsyncTest, PreopenedIndexKeepsBackendAndUrgentSequence) {
+    const LocalFileWriteContext writes{{LoadSchedulingPriority::Urgent, 1},
+                                       AsyncFileIO::Backend::Pool};
+    AsyncFileIO::SetBackend(AsyncFileIO::Backend::IoUring);
+    IndexFileTarget target(Path(), 4096, false, Mode::BUFFERED);
+    target.Prepare(io::Priority::HIGH, writes);
+    auto release = BlockFileWorker();
+    std::promise<size_t> observed;
+    ResolveLoadExecutor(LocalFileIOPool::GetInstance().GetExecutor(),
+                        LoadSchedulingPriority::Urgent,
+                        2)
+        ->add([&] { observed.set_value(std::filesystem::file_size(Path())); });
+    folly::ManualExecutor executor;
+    auto task =
+        folly::coro::co_withExecutor(&executor, target.FinishAsync({})).start();
+    executor.drain();
+    EXPECT_FALSE(task.isReady());
+    EXPECT_EQ(std::filesystem::file_size(Path()), 0);
+    release.set_value();
+    executor.waitFor(task);
+    std::move(task).get();
+    EXPECT_EQ(observed.get_future().get(), 4096);
+}
+
 TEST_F(FileWriterAsyncTest, AsyncIndexPreservesUnwrittenTail) {
     for (auto backend :
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {

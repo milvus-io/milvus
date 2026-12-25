@@ -40,7 +40,7 @@ class IoUringExecutor;
  */
 class AsyncFileIO {
  public:
-    enum class Backend { Pool, IoUring };
+    using Backend = LocalFileBackend;
 
     // A load snapshots the backend once for all files, including failure cleanup.
     static void

@@ -65,7 +65,8 @@ struct IndexFileTarget {
 
     // Opens the writer once; validates the size before touching the file.
     void
-    Prepare(io::Priority priority);
+    Prepare(io::Priority priority,
+            std::optional<LocalFileWriteContext> writes = std::nullopt);
     folly::coro::Task<void>
     PrepareAsync(proto::common::LoadPriority priority,
                  AsyncFileIO::Backend backend,

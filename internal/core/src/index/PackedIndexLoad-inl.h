@@ -67,6 +67,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
     const auto backend = storage::AsyncFileIO::GetBackend();
     const auto order = storage::GetLoadOrder(
         co_await folly::coro::co_current_executor, context, priority);
+    options.local_writes = storage::LocalFileWriteContext{order, backend};
     if (const auto* sync =
             std::get_if<std::shared_ptr<storage::IndexEntryReader>>(
                 &source.reader)) {

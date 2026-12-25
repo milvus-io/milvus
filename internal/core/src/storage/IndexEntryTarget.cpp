@@ -40,11 +40,16 @@ IndexFileTarget::~IndexFileTarget() {
 }
 
 void
-IndexFileTarget::Prepare(io::Priority priority) {
-    if (!Prepared()) {
-        writer_ = PositionedFileWriter::Open(
-            path, file_size, {priority, AsyncFileIO::GetBackend(), write_mode});
-    }
+IndexFileTarget::Prepare(io::Priority priority,
+                         std::optional<LocalFileWriteContext> writes) {
+    if (Prepared())
+        return;
+    const FileWriterOptions options{
+        .priority = priority,
+        .backend = writes ? writes->backend : AsyncFileIO::GetBackend(),
+        .mode = write_mode,
+        .order = writes ? std::optional{writes->order} : std::nullopt};
+    writer_ = PositionedFileWriter::Open(path, file_size, options);
 }
 
 folly::coro::Task<void>

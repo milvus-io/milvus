@@ -18,7 +18,7 @@
 
 #include <cstdint>
 #include "cachinglayer/LoadAdmissionController.h"
-#include "common/LoadSchedulingPriority.h"
+#include "storage/LocalFileWriteContext.h"
 #include "common/OpContext.h"
 #include "pb/common.pb.h"
 
@@ -46,14 +46,3 @@ ResolveLoadPriority(const OpContext* ctx,
 }
 
 }  // namespace milvus
-
-namespace milvus::storage {
-
-// Snapshot before entering synchronous finalization, where blockingWait
-// installs an executor without the original load binding.
-struct LoadOrder {
-    LoadSchedulingPriority priority{LoadSchedulingPriority::High};
-    uint64_t sequence{0};
-};
-
-}  // namespace milvus::storage

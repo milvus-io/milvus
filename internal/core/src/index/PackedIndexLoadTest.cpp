@@ -812,7 +812,16 @@ TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
                                          context.sequence_id + 1);
         uint8_t value = 0;
         uint8_t next = 0;
-        auto plan = [&](const auto&, const auto&, const auto&) {
+        const auto backend = storage::AsyncFileIO::GetBackend();
+        auto plan = [&](const auto&, const auto&, const auto& options) {
+            EXPECT_TRUE(options.local_writes.has_value());
+            if (options.local_writes) {
+                EXPECT_EQ(options.local_writes->order.priority,
+                          LoadSchedulingPriority::Urgent);
+                EXPECT_EQ(options.local_writes->order.sequence,
+                          context.sequence_id);
+                EXPECT_EQ(options.local_writes->backend, backend);
+            }
             IndexLoadPlan result;
             result.worker_writes = worker_writes;
             result.entries.push_back(
