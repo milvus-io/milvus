@@ -1140,8 +1140,10 @@ func TestSearchPostExecuteViewRetry(t *testing.T) {
 				DbName: "db", CollectionName: "collection", Nq: 1,
 				SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
 				SearchParams: []*commonpb.KeyValuePair{
-					{Key: "anns_field", Value: "vector"}, {Key: "topk", Value: "1"},
-					{Key: "metric_type", Value: "IP"}, {Key: "params", Value: "{}"},
+					{Key: "anns_field", Value: "vector"},
+					{Key: "topk", Value: "1"},
+					{Key: "metric_type", Value: "IP"},
+					{Key: "params", Value: "{}"},
 				},
 			}
 			if tc.partition {
