@@ -534,3 +534,19 @@ func TestContextTopKWorkerReplacement(t *testing.T) {
 		})
 	}
 }
+
+func TestSetNeighborFilterAvoidsTemplateParamCollision(t *testing.T) {
+	userVal := &schemapb.TemplateValue{Val: &schemapb.TemplateValue_Int64Val{Int64Val: 42}}
+	q := &milvuspb.QueryRequest{
+		ExprTemplateValues: map[string]*schemapb.TemplateValue{
+			"neighborIDs": userVal,
+		},
+	}
+	p := neighborPlan{primary: "id", scope: "tenant == {neighborIDs}"}
+	setNeighborFilter(q, p, []int64{1, 2})
+
+	require.Equal(t, userVal, q.ExprTemplateValues["neighborIDs"])
+	require.Contains(t, q.ExprTemplateValues, "neighborIDs_0")
+	require.Equal(t, []int64{1, 2}, q.ExprTemplateValues["neighborIDs_0"].GetArrayVal().GetLongData().GetData())
+	require.Equal(t, "(tenant == {neighborIDs}) and id in {neighborIDs_0}", q.Expr)
+}

@@ -1016,6 +1016,16 @@ field	milvus.proto.plan.ColumnInfo.nullable
 field	milvus.proto.plan.CompareExpr.left_column_info
 field	milvus.proto.plan.CompareExpr.op
 field	milvus.proto.plan.CompareExpr.right_column_info
+field	milvus.proto.plan.ContextTopK.Anchor.group
+field	milvus.proto.plan.ContextTopK.Anchor.pk
+field	milvus.proto.plan.ContextTopK.Anchor.sequence
+field	milvus.proto.plan.ContextTopK.after
+field	milvus.proto.plan.ContextTopK.anchors
+field	milvus.proto.plan.ContextTopK.before
+field	milvus.proto.plan.ContextTopK.group_field_ids
+field	milvus.proto.plan.ContextTopK.pk_field_id
+field	milvus.proto.plan.ContextTopK.predicates
+field	milvus.proto.plan.ContextTopK.sequence_field_id
 field	milvus.proto.plan.ElementFilterExpr.element_expr
 field	milvus.proto.plan.ElementFilterExpr.predicate
 field	milvus.proto.plan.ElementFilterExpr.struct_name
@@ -1078,6 +1088,7 @@ field	milvus.proto.plan.PercentileScan.targets
 field	milvus.proto.plan.PercentileTarget.collect_after
 field	milvus.proto.plan.PercentileTarget.edges
 field	milvus.proto.plan.PercentileTarget.group_key
+field	milvus.proto.plan.PlanNode.context_topk
 field	milvus.proto.plan.PlanNode.dynamic_fields
 field	milvus.proto.plan.PlanNode.namespace
 field	milvus.proto.plan.PlanNode.output_field_ids

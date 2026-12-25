@@ -335,8 +335,7 @@ SelectContextOffsets(const proto::plan::ContextTopK& spec,
         std::copy(a.group().begin(), a.group().end(), group.begin());
         anchors.push_back({group, a.sequence(), a.pk(), -1});
     }
-    exec::ContextTopK selector(
-        std::move(anchors), spec.before(), spec.after());
+    exec::ContextTopK selector(std::move(anchors), spec.before(), spec.after());
 
     std::vector<int64_t> offsets;
     offsets.reserve(block_size);
@@ -355,14 +354,13 @@ SelectContextOffsets(const proto::plan::ContextTopK& spec,
         auto read = [&](int64_t field) {
             auto col = segment->bulk_subscript(
                 ctx, FieldId(field), offsets.data(), offsets.size());
-            AssertInfo(col && col->scalars().long_data().data_size() ==
-                                  offsets.size(),
-                       "Incomplete context key column");
+            AssertInfo(
+                col && col->scalars().long_data().data_size() == offsets.size(),
+                "Incomplete context key column");
             return col;
         };
         std::vector<std::unique_ptr<DataArray>> groups;
-        for (auto id : spec.group_field_ids())
-            groups.push_back(read(id));
+        for (auto id : spec.group_field_ids()) groups.push_back(read(id));
         auto sequence = read(spec.sequence_field_id());
         auto keys = read(spec.pk_field_id());
         for (size_t i = 0; i < offsets.size(); ++i) {
@@ -427,8 +425,11 @@ ExecPlanNodeVisitor::setupRetrieveResult(
             AssertInfo(!query_context->bitset_is_element_level() &&
                            !retrieve_candidate_budget_,
                        "Context selection requires row-level visibility");
-            tmp_retrieve_result.result_offsets_ = SelectContextOffsets(
-                *node.context_topk_, view, segment, query_context->get_op_context());
+            tmp_retrieve_result.result_offsets_ =
+                SelectContextOffsets(*node.context_topk_,
+                                     view,
+                                     segment,
+                                     query_context->get_op_context());
             tmp_retrieve_result.has_more_result = false;
         } else if (query_context->bitset_is_element_level()) {
             // Element-level query: bitset is element-level, need to convert to (doc_id, element_index)
