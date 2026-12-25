@@ -195,8 +195,35 @@ add_executable(storage_trace_test EXCLUDE_FROM_ALL
 target_link_libraries(storage_trace_test PRIVATE
         GTest::gtest_main milvus_conan_deps milvus-storage)
 
+add_library(milvus_test_shared_utils OBJECT
+        test_utils/cachinglayer_test_utils.cpp
+        test_utils/GenExprProto.cpp
+        )
+
+target_link_libraries(milvus_test_shared_utils PRIVATE
+        milvus_core
+        milvus_conan_deps
+        knowhere
+        milvus-storage
+        )
+
+add_library(milvus_test_utils OBJECT
+        test_utils/DataGen.cpp
+        test_utils/storage_test_utils.cpp
+        )
+
+target_link_libraries(milvus_test_utils PRIVATE
+        GTest::gtest
+        milvus_core
+        milvus_conan_deps
+        knowhere
+        milvus-storage
+        )
+
 add_executable(all_tests
         ${MILVUS_TEST_FILES}
+        $<TARGET_OBJECTS:milvus_test_utils>
+        $<TARGET_OBJECTS:milvus_test_shared_utils>
         )
 
 target_link_libraries(all_tests
@@ -233,7 +260,12 @@ endif()
 
 install(TARGETS all_tests DESTINATION unittest)
 
-add_executable(index_tests init_gtest.cpp ${INDEX_TEST_FILES} ${INDEX_TEST_SUPPORT_FILES})
+add_executable(index_tests
+        init_gtest.cpp
+        ${INDEX_TEST_FILES}
+        ${INDEX_TEST_SUPPORT_FILES}
+        $<TARGET_OBJECTS:milvus_test_shared_utils>
+        )
 
 # The serialization test constructs an IndexNode subclass in Milvus.
 set_source_files_properties(

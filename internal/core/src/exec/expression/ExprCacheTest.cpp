@@ -49,6 +49,7 @@
 #include "exec/expression/ExprCacheHelper.h"
 #include "monitor/Monitor.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"

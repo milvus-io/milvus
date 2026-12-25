@@ -24,9 +24,11 @@
 
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
+#include "plan/PlanNode.h"
 #include "query/PlanImpl.h"
 #include "query/PlanProto.h"
 #include "segcore/SegmentGrowing.h"
+#include "segcore/SegmentGrowingImpl.h"
 #include "segcore/plan_c.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/GenExprProto.h"

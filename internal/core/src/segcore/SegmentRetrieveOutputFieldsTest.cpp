@@ -49,6 +49,7 @@
 #include "storage/ThreadPools.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/cachinglayer_test_utils.h"
+#include "test_utils/index_test_utils.h"
 #include "test_utils/output_field_test_utils.h"
 #include "test_utils/storage_test_utils.h"
 
