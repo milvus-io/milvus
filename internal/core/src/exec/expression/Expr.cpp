@@ -617,6 +617,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
     }
     result->SetResultCacheAllowed(expr->IsResultCacheAllowed());
     result->SetLogicalExpression(expr);
+
+    result->SetQueryTimestamp(context->get_query_timestamp());
     if (plan_options.feature_recorder) {
         result->SetFeatureRecorder(plan_options.feature_recorder.get(),
                                    *context->get_read_schema());

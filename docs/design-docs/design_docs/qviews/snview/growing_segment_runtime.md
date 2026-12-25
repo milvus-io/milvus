@@ -23,7 +23,7 @@ The purpose of `GrowingRuntime` is to:
 1. own all growing-side segment resources for one vchannel;
 2. load historical visible segment data from `VChannelWALView.SegmentSnapshot`;
 3. create a bounded vchannel subscription on
-   `VChannelWALView.TransformLogStream` and apply its historical deletes;
+   `VChannelWALView.TransformLogStream` and apply historical deletes and updates;
 4. apply live resource events forwarded by `QueryRuntime`;
 5. retain flushed segment markers needed for recovery replay idempotency;
 6. release growing segment state no longer needed by active QueryViews.
@@ -39,7 +39,7 @@ catchup, and the transition to `Ready`.
 | `VChannelRecoveryModule` | VChannel-local owner of QueryView references. Creates the vchannel `QueryRuntime` and submits its initialization task through the PChannel manager scheduler. | It does not build individual growing segments directly. |
 | `QueryRuntime` | VChannel-level singleton runtime. Owns one live-event buffer and one consumer, calls `GrowingRuntime.Prepare`, forwards live events, and calls `GrowingRuntime.Advance`. | It does not own single-segment resource handles directly. |
 | `GrowingRuntime` | QueryRuntime module that owns the vchannel segment map and segment-level dispatch. | It does not decide resource references or call WAL modules directly. |
-| `GrowingSegment` | Owns one segment's local resource handle and applies segment-scoped persisted data, inserts, deletes, and sealed metadata. | It does not own vchannel-level message dispatch or DataVersion watermarks. |
+| `GrowingSegment` | Owns one segment's local resource handle and applies segment-scoped persisted data, inserts, deletes, updates, and sealed metadata. | It does not own vchannel-level message dispatch or DataVersion watermarks. |
 | `VChannelWALView` | Provides no-gap WAL input for the selected base DataVersion. | Its contract is defined in [StreamingNode VChannel WAL View Design](../../wal/streamingnode_vchannel_wal_view.md). |
 | `SegmentView` | Owns segment metadata, visible snapshot construction, and segment metadata GC. | It is consumed only through `VChannelWALView`; runtime components do not call it directly. |
 | `WALSummary` | Owns summary storage consumed through the PChannel-level transform stream. | `GrowingRuntime.Prepare` creates and closes its own bounded vchannel subscription. |
@@ -147,7 +147,7 @@ DataVersion.
    `VChannelWALView.SegmentSnapshot.Segments`.
 8. Persisted segment data is loaded before snapshot insert messages are replayed
    for the same segment.
-9. The bounded delete replay subscription is drained, applied, and closed
+9. The bounded TransformLog replay subscription is drained, applied, and closed
    before `Prepare` returns; the shared PChannel stream remains open.
 10. `SealedAtDataVersion` updates after the WALView capture point are delivered
     by resource events from `QueryRuntime`.
@@ -248,6 +248,7 @@ type GrowingSegment interface {
     LoadPersisted(ctx context.Context, storage *streamingpb.L1SegmentPersistedStorage) error
     ApplyInsert(ctx context.Context, msg message.ImmutableMessage)
     ApplyDelete(ctx context.Context, entry *streamingpb.TransformLogEntry)
+    ApplyUpdate(ctx context.Context, ts uint64, body *messagespb.UpdateMessageBody) error
     MarkSealed(sealedAt qviews.DataVersion)
 
     Close()
@@ -280,7 +281,7 @@ QueryRuntime.Initialize
   -> load SegmentSnapshot.FlushedSegments as non-queryable flushed segment markers
   -> load persisted segment data
   -> replay snapshot inserts
-  -> subscribe and drain bounded vchannel DeleteReplay
+  -> replay bounded vchannel TransformLog entries (DELETE and UPDATE)
   -> mark GrowingRuntime Ready
 ```
 
@@ -304,12 +305,16 @@ controlled by the `QueryRuntime` initialization scheduler, not by
 ```text
 QueryRuntime.applyLiveEvent(event)
   -> GrowingRuntime.ApplyLiveEvent(event)
-  -> dispatch by event type and segment ID
-  -> GrowingSegment.ApplyInsert / ApplyDelete / MarkSealed / Close
+  -> dispatch inserts by segment ID and mutations by partition
+  -> GrowingSegment.ApplyInsert / ApplyDelete / ApplyUpdate / MarkSealed / Close
 ```
 
 `QueryRuntime` owns event ordering. `GrowingRuntime` assumes calls come from the
 single `QueryRuntime` consumer and are already serialized in WAL order.
+
+Live UPDATE and TransformLog replay both pass the primary keys and assignments
+to Segcore on each matching segment. All blocks in a transaction use the
+commit TimeTick. An apply error stops dispatch before either frontier advances.
 
 Recovery baseline events are defined by
 [RecoveryBarrier](../../../../agent_guides/streaming-system/message/message-semantic-recovery-barrier.md).
@@ -392,7 +397,7 @@ The singleton's physical coverage may be wider than a particular view. When a
 new load config adds partitions, GrowingRuntime captures a fresh WAL view and
 installs a bounded live-event queue under the VChannel owner lock. It loads only
 previously uncovered partitions, including persisted data, pending inserts and
-bounded TransformLog delete replay. The serving dispatcher must reach the
+bounded TransformLog replay. The serving dispatcher must reach the
 snapshot frontiers before the staged segments can be merged; this prevents
 queued prefix inserts from being applied twice. The captured live tail is then
 drained, and publication is atomic with live-event delivery. Failed preparation
@@ -411,7 +416,7 @@ preparation both succeed.
 Ordered consumption of `MVCCBarrier` produces a VChannel `QueryBarrierEvent`,
 a memory-only complete-prefix notification,
 serialized behind ordinary resource events. GrowingRuntime applies preceding
-Insert/Delete/transaction events before advancing both applied frontiers. The
+Insert/Delete/Update/transaction events before advancing both applied frontiers. The
 event is retained during partition refresh when newer than its captured snapshot.
 VChannel query-view capture includes established barrier coverage, so a rebuilt
 runtime performs bounded Transform replay through the same base. This progress

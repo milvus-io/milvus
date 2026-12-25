@@ -251,6 +251,7 @@ TEST(SearchResultExport, SplitNQPreservesElementRowsAndGroupBoundaries) {
     raw.seg_offsets_ = {10, 20, 20};
     raw.distances_ = {0.5f, 0.4f, 0.3f};
     raw.element_indices_ = {2, 4, 7};
+    raw.query_timestamp_ = 123;
     raw.group_size_ = 2;
     raw.composite_group_by_values_.emplace(3);
     raw.topk_per_nq_prefix_sum_ = {0, 1, 1, 3};
@@ -263,6 +264,8 @@ TEST(SearchResultExport, SplitNQPreservesElementRowsAndGroupBoundaries) {
         static_cast<milvus::SearchResult*>(outputs[0]));
     std::unique_ptr<milvus::SearchResult> second(
         static_cast<milvus::SearchResult*>(outputs[1]));
+    EXPECT_EQ(first->query_timestamp_, raw.query_timestamp_);
+    EXPECT_EQ(second->query_timestamp_, raw.query_timestamp_);
     EXPECT_EQ(first->element_indices_, (std::vector<int32_t>{2}));
     EXPECT_EQ(second->element_indices_, (std::vector<int32_t>{4, 7}));
     EXPECT_EQ(second->seg_offsets_, (std::vector<int64_t>{20, 20}));

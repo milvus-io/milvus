@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 )
 
 func TestRuntimeAcquireGrowingSegmentHandlesFiltersPartitions(t *testing.T) {
@@ -64,6 +65,7 @@ var _ segcore.CSegment = fakeCSegment{}
 type fakeCSegment struct {
 	id           int64
 	releaseCount *atomic.Int32
+	applyUpdates func(uint64, *messagespb.UpdateMessageBody) error
 }
 
 func (s fakeCSegment) ID() int64 {
@@ -108,6 +110,17 @@ func (fakeCSegment) RetrieveByOffsets(context.Context, *segcore.RetrievePlanWith
 
 func (fakeCSegment) Delete(context.Context, *segcore.DeleteRequest) (*segcore.DeleteResult, error) {
 	return nil, nil
+}
+
+func (s fakeCSegment) ApplyUpdates(_ context.Context, ts uint64, body *messagespb.UpdateMessageBody) error {
+	if s.applyUpdates != nil {
+		return s.applyUpdates(ts, body)
+	}
+	return nil
+}
+
+func (fakeCSegment) GCUpdates(context.Context, uint64) error {
+	return nil
 }
 
 func (fakeCSegment) Load(context.Context) error {

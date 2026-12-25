@@ -145,7 +145,7 @@ func TestPartitionDeleteNoopInputs(t *testing.T) {
 		PartitionID: 10,
 		PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{}}},
 	}).MustBuildMutable().WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(100))
-	require.NoError(t, r.applyLiveDeleteMessage(ctx, empty))
+	require.NoError(t, r.applyLiveMutationMessage(ctx, empty))
 	require.NoError(t, r.applyTransformLogEntry(ctx, nil))
 	require.NoError(t, r.applyTransformLogEntry(ctx, &streamingpb.TransformLogEntry{}))
 	require.Zero(t, patch.Times(), "empty deletes must not reach segcore")

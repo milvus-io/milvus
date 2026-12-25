@@ -52,19 +52,21 @@ class PhyColumnExpr : public Expr {
                   const segcore::SegmentInternalInterface* segment,
                   int64_t active_count,
                   int64_t batch_size,
-                  const segcore::SegmentReadSnapshot* snapshot = nullptr)
+                  const segcore::SegmentReadSnapshot* snapshot = nullptr,
+                  std::optional<ValueLookupSource> lookup = std::nullopt)
         : Expr(expr->type(), std::move(input), name, op_ctx),
           segment_(segment),
           active_count_(active_count),
           snapshot_(snapshot),
           batch_size_(batch_size),
           expr_(expr),
-          value_lookup_(segment,
-                        op_ctx,
-                        expr->GetColumn().field_id_,
-                        expr->GetColumn().data_type_,
-                        active_count,
-                        snapshot) {
+          value_lookup_(lookup ? std::move(*lookup)
+                               : ValueLookupSource(segment,
+                                                   op_ctx,
+                                                   expr->GetColumn().field_id_,
+                                                   expr->GetColumn().data_type_,
+                                                   active_count,
+                                                   snapshot)) {
         AssertInfo(
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",
@@ -73,6 +75,25 @@ class PhyColumnExpr : public Expr {
 
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
+
+    void
+    SetQueryTimestamp(Timestamp timestamp) override {
+        const auto field = expr_->GetColumn().field_id_;
+        const auto& records = segment_->GetUpdatesRecord();
+        if (records.HasUpdates(field))
+            updates_.emplace(segcore::UpdateReadBinding{
+                records,
+                field,
+                timestamp,
+                expr_->type(),
+                snapshot_ ? snapshot_->GetFieldMeta(field).is_nullable()
+                          : segment_->get_field_meta(field).is_nullable()});
+    }
+
+    bool
+    IsCacheable() const override {
+        return !updates_ && Expr::IsCacheable();
+    }
 
     void
     SetSnapshot(const segcore::SegmentReadSnapshot* snapshot) override {
@@ -141,6 +162,7 @@ class PhyColumnExpr : public Expr {
     int64_t batch_size_;
     std::shared_ptr<const milvus::expr::ColumnExpr> expr_;
     ValueLookupSource value_lookup_;
+    std::optional<segcore::UpdateReadBinding> updates_;
 };
 
 }  //namespace exec

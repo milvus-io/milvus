@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -28,6 +29,9 @@ import (
 
 type transformTestCore struct {
 	segcore.CSegment
+	updatedBodies []*messagespb.UpdateMessageBody
+	updatedTS     []uint64
+	updateErr     error
 	deletedPKs    storage.PrimaryKeys
 	deletedTS     []uint64
 	deleteStarted chan struct{}
@@ -48,6 +52,12 @@ func (s *transformTestCore) Delete(ctx context.Context, req *segcore.DeleteReque
 		}
 	}
 	return &segcore.DeleteResult{}, nil
+}
+
+func (s *transformTestCore) ApplyUpdates(_ context.Context, ts uint64, body *messagespb.UpdateMessageBody) error {
+	s.updatedTS = append(s.updatedTS, ts)
+	s.updatedBodies = append(s.updatedBodies, body)
+	return s.updateErr
 }
 
 func newTransformTestSegment(t *testing.T, pk pkoracle.Candidate) (*queryViewTransformSegment, *transformTestCore) {
@@ -118,11 +128,17 @@ func TestQueryViewTransformSegment_AppliesAllPartitionsDelete(t *testing.T) {
 	assert.Equal(t, []uint64{99, 99}, segment.deletedTS)
 }
 
-type transformTestCandidate struct{ pkoracle.Candidate }
+type transformTestCandidate struct {
+	pkoracle.Candidate
+	hits []bool
+}
 
 func (transformTestCandidate) PkCandidateExist() bool { return true }
 
-func (transformTestCandidate) BatchPkExist(*storage.BatchLocationsCache) []bool {
+func (c transformTestCandidate) BatchPkExist(*storage.BatchLocationsCache) []bool {
+	if c.hits != nil {
+		return c.hits
+	}
 	return []bool{false, true, false}
 }
 
@@ -266,4 +282,59 @@ func TestQueryViewTransformSegment_ReturnsErrorForMalformedDeletePrimaryKeys(t *
 	})
 	require.Error(t, err)
 	assert.Nil(t, segment.deletedPKs)
+}
+
+func TestQueryViewTransformSegment_UpdateProtocolAndScope(t *testing.T) {
+	for _, scope := range []int64{100, common.AllPartitionsID, 101} {
+		wrapped, segment := newTransformTestSegment(t, transformTestCandidate{})
+		literal := &schemapb.UpdateLiteral{Value: &schemapb.UpdateLiteral_SetNull{SetNull: true}}
+		block := &streamingpb.TransformUpdateBlock{
+			PartitionId: scope,
+			PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
+			Assignments: []*messagespb.UpdateAssignment{{FieldId: 102, Literal: literal}},
+		}
+		entry := &streamingpb.TransformLogEntry{TimeTick: 99, Entry: &streamingpb.TransformLogEntry_Update{
+			Update: &streamingpb.TransformUpdateEntry{Blocks: []*streamingpb.TransformUpdateBlock{block}},
+		}}
+		require.NoError(t, wrapped.ApplyTransform(context.Background(), entry))
+		if scope == 101 {
+			require.Empty(t, segment.updatedBodies)
+			continue
+		}
+		require.Equal(t, []uint64{99}, segment.updatedTS)
+		require.Equal(t, []int64{2}, segment.updatedBodies[0].GetPrimaryKeys().GetIntId().GetData())
+		require.Same(t, literal, segment.updatedBodies[0].GetAssignments()[0].GetLiteral())
+		require.Equal(t, []int64{1, 2, 3}, block.GetPrimaryKeys().GetIntId().GetData())
+	}
+}
+func TestQueryViewTransformSegment_UpdateFailureDoesNotContinue(t *testing.T) {
+	wrapped, segment := newTransformTestSegment(t, nil)
+	segment.updateErr = assert.AnError
+	block := &streamingpb.TransformUpdateBlock{
+		PartitionId: 100,
+		PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+		Assignments: []*messagespb.UpdateAssignment{{FieldId: 102}},
+	}
+	entry := &streamingpb.TransformLogEntry{TimeTick: 99, Entry: &streamingpb.TransformLogEntry_Update{Update: &streamingpb.TransformUpdateEntry{Blocks: []*streamingpb.TransformUpdateBlock{block, block}}}}
+	require.ErrorIs(t, wrapped.ApplyTransform(context.Background(), entry), assert.AnError)
+	require.Len(t, segment.updatedBodies, 1)
+	require.Same(t, block.GetPrimaryKeys(), segment.updatedBodies[0].GetPrimaryKeys())
+	require.Equal(t, block.GetAssignments(), segment.updatedBodies[0].GetAssignments())
+	block.PrimaryKeys = &schemapb.IDs{}
+	require.NotPanics(t, func() { require.Error(t, wrapped.ApplyTransform(context.Background(), entry)) })
+	require.Len(t, segment.updatedBodies, 1)
+}
+
+func TestQueryViewTransformSegment_SkipsUpdateWithoutPKCandidates(t *testing.T) {
+	wrapped, segment := newTransformTestSegment(t, transformTestCandidate{hits: []bool{false}})
+	block := &streamingpb.TransformUpdateBlock{
+		PartitionId: 100,
+		PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"missing"}}}},
+		Assignments: []*messagespb.UpdateAssignment{{FieldId: 102}},
+	}
+	entry := &streamingpb.TransformLogEntry{TimeTick: 99, Entry: &streamingpb.TransformLogEntry_Update{
+		Update: &streamingpb.TransformUpdateEntry{Blocks: []*streamingpb.TransformUpdateBlock{block}},
+	}}
+	require.NoError(t, wrapped.ApplyTransform(context.Background(), entry))
+	require.Empty(t, segment.updatedBodies)
 }

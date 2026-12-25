@@ -655,7 +655,9 @@ BuildSearchResultFullBatch(CSearchResult c_search_result,
                 field_id,
                 field_meta,
                 search_result->seg_offsets_.data(),
-                size);
+                size,
+                nullptr,
+                search_result->query_timestamp_);
         }
         search_result->search_storage_cost_.scanned_remote_bytes +=
             op_ctx.storage_usage.scanned_cold_bytes.load();
@@ -1293,6 +1295,8 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
                 OrderedSegmentFields& materialized) {
                 SearchResult output;
                 output.segment_ = segment;
+                output.query_timestamp_ =
+                    materialized.search_result->query_timestamp_;
                 output.seg_offsets_ = materialized.segment_offsets;
                 output.distances_.resize(output.seg_offsets_.size());
                 output.read_snapshot_ =
@@ -1451,7 +1455,9 @@ FillFieldsOrderedAsArrowRecordBatchImpl(
                             field_id,
                             field_meta,
                             materialized.segment_offsets.data(),
-                            materialized.segment_offsets.size());
+                            materialized.segment_offsets.size(),
+                            nullptr,
+                            materialized.search_result->query_timestamp_);
                     });
                 for (auto& fetched : fetched_fields) {
                     materialized.fields[fetched.field_id] =
@@ -1590,6 +1596,7 @@ SplitSearchResultByNQ(CSearchResult input,
             part->segment_ = src.segment_;
             part->read_lease_ = src.read_lease_;
             part->read_snapshot_ = src.read_snapshot_;
+            part->query_timestamp_ = src.query_timestamp_;
             part->resource_pins_ = src.resource_pins_;
             part->growing_index_pin_ = src.growing_index_pin_;
             part->valid_count_ = src.valid_count_;

@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -34,13 +35,13 @@ import (
 // LoadManifest owns the manifest and its Go projections for a physical load.
 // It is shared only by operations using one segment's primary storage.
 type LoadManifest struct {
-	path       string
-	native     *C.LoonManifest
-	stats      map[string]ManifestStat
-	deltaPaths []string
-	indexOnce  sync.Once
-	indexes    []ManifestIndexInfo
-	indexErr   error
+	path      string
+	native    *C.LoonManifest
+	stats     map[string]ManifestStat
+	deltaLogs []*datapb.FieldBinlog
+	indexOnce sync.Once
+	indexes   []ManifestIndexInfo
+	indexErr  error
 }
 
 func OpenLoadManifest(ctx context.Context, path string, config *indexpb.StorageConfig) (*LoadManifest, error) {
@@ -75,7 +76,7 @@ func (m *LoadManifest) decode(ctx context.Context) error {
 		return err
 	}
 	m.stats = stats
-	m.deltaPaths = deltaLogPaths(deltas)
+	m.deltaLogs = deltas
 	return ctx.Err()
 }
 
@@ -151,7 +152,12 @@ func lobFileSizeEntriesFromC(cLobFiles *C.LoonLobFiles) ([]lobFileSizeEntry, boo
 }
 
 func (m *LoadManifest) DeltaPaths() []string {
-	return m.deltaPaths
+	return deltaLogPaths(m.deltaLogs)
+}
+
+// DeltaLogs includes physical row counts for validating manifest delta files.
+func (m *LoadManifest) DeltaLogs() []*datapb.FieldBinlog {
+	return m.deltaLogs
 }
 
 func (m *LoadManifest) Matches(path string) bool {

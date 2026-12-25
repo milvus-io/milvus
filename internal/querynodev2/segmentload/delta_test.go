@@ -20,23 +20,32 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path/filepath"
 	"testing"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type eofRecordReader struct{}
@@ -191,8 +200,8 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3PlaceholderSkipsPathRead() {
 	readerCalled := atomic.NewInt32(0)
 	manifestCalled := atomic.NewInt32(0)
 
-	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-		func(manifestPath string, storageConfig *indexpb.StorageConfig, stages ...uint32) ([]string, error) {
+	patchManifest := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
+		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ packed.ExternalSpecContext, stages ...uint32) ([]*datapb.FieldBinlog, error) {
 			manifestCalled.Inc()
 			suite.Equal([]uint32{2}, stages, "only the manifest read selects the Talon stage")
 			// Return empty paths — no delta data in manifest.
@@ -229,7 +238,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3PlaceholderSkipsPathRead() {
 	err = loader.loadTestDeltalogs(ctx, segment, v3LoadInfo)
 	suite.NoError(err)
 	suite.EqualValues(1, manifestCalled.Load(),
-		"GetDeltaLogPathsFromManifest must be called for V3 segments")
+		"GetDeltaLogsFromManifestWithExtfs must be called for V3 segments")
 	suite.EqualValues(0, readerCalled.Load(),
 		"NewDeltalogReader must not be called when manifest returns no paths")
 }
@@ -402,8 +411,8 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV1StillUsesPathRead() {
 	readerCalled := atomic.NewInt32(0)
 	manifestCalled := atomic.NewInt32(0)
 
-	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
+	patchManifest := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
+		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ packed.ExternalSpecContext, _ ...uint32) ([]*datapb.FieldBinlog, error) {
 			manifestCalled.Inc()
 			return nil, nil
 		},
@@ -433,7 +442,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV1StillUsesPathRead() {
 	suite.Greater(readerCalled.Load(), int32(0),
 		"NewDeltalogReader must be invoked for V1 segments")
 	suite.EqualValues(0, manifestCalled.Load(),
-		"GetDeltaLogPathsFromManifest must not be called when ManifestPath is empty")
+		"GetDeltaLogsFromManifestWithExtfs must not be called when ManifestPath is empty")
 }
 
 func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3ParentLoadsChildManifestDeltas() {
@@ -444,8 +453,8 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3ParentLoadsChildManifestDelt
 	childManifest := `{"ver":2,"base_path":"files/insert_log/1/2/1001"}`
 	calledManifests := make([]string, 0, 2)
 
-	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
+	patchManifest := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
+		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ packed.ExternalSpecContext, _ ...uint32) ([]*datapb.FieldBinlog, error) {
 			calledManifests = append(calledManifests, manifestPath)
 			return nil, nil
 		},
@@ -471,8 +480,8 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsLegacyParentLoadsChildManifest
 	childManifestCalls := atomic.NewInt32(0)
 	childManifest := `{"ver":3,"base_path":"files/insert_log/1/2/1002"}`
 
-	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
+	patchManifest := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
+		func(manifestPath string, storageConfig *indexpb.StorageConfig, _ packed.ExternalSpecContext, _ ...uint32) ([]*datapb.FieldBinlog, error) {
 			suite.Equal(childManifest, manifestPath)
 			childManifestCalls.Inc()
 			return nil, nil
@@ -525,8 +534,8 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsCanceledDuringManifestRead() {
 	defer cancel()
 	segment := newLoadedTestSegment(suite.T(), suite.schema, &querypb.SegmentLoadInfo{CollectionID: suite.collectionID, SegmentID: suite.segmentID})
 	var lookups []string
-	defer mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-		func(path string, _ *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
+	defer mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
+		func(path string, _ *indexpb.StorageConfig, _ packed.ExternalSpecContext, _ ...uint32) ([]*datapb.FieldBinlog, error) {
 			lookups = append(lookups, path)
 			cancel()
 			return nil, nil
@@ -545,7 +554,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsChildManifestReadError() {
 	ctx := context.Background()
 
 	segment := newLoadedTestSegment(suite.T(), suite.schema, &querypb.SegmentLoadInfo{CollectionID: suite.collectionID, SegmentID: suite.segmentID})
-	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return(nil, errors.New("manifest read failed")).Build()
+	patchManifest := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).Return(nil, errors.New("manifest read failed")).Build()
 	defer patchManifest.UnPatch()
 
 	err := suite.loader.loadTestDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
@@ -556,4 +565,131 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsChildManifestReadError() {
 	})
 	suite.Error(err)
 	suite.Contains(err.Error(), "manifest read failed")
+}
+
+// Exercise the production file codec and native sealed segment together.
+// Only manifest discovery and the storage root are local to this test.
+func (suite *SegmentLoaderSuite) TestLoadDeltaData_HistoricalUpdates() {
+	t := suite.T()
+	ctx := t.Context()
+	binlogs, stats, err := mock_segcore.SaveBinLog(ctx, suite.collectionID, suite.partitionID, suite.segmentID, 100, suite.schema, suite.chunkManager)
+	require.NoError(t, err)
+	info := &querypb.SegmentLoadInfo{
+		CollectionID: suite.collectionID, PartitionID: suite.partitionID, SegmentID: suite.segmentID,
+		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
+		BinlogPaths:   binlogs, Statslogs: stats, NumOfRows: 100,
+	}
+	loaded, err := suite.loadSealed(ctx, info)
+	require.NoError(t, err)
+	local := loaded[0].(*segments.LocalSegment)
+	collection := suite.manager.Collection.Get(suite.collectionID)
+	field := typeutil.GetFieldByName(suite.schema, "int32Field")
+	require.NotNil(t, field)
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	defer mockey.Mock(packed.CreateStorageConfig).Return(cfg).Build().UnPatch()
+	layout := deltacodec.Layout{
+		CollectionID: info.CollectionID, PartitionID: info.PartitionID, VChannel: info.InsertChannel,
+		PKType: schemapb.DataType_Int64, Fields: []deltacodec.Field{{ID: field.FieldID, Type: field.DataType}},
+	}
+	row := func(ts uint64, value int32) deltacodec.Row {
+		return deltacodec.Row{
+			Operation: deltacodec.Update, TimeTick: ts,
+			PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 9999}}}},
+			Assignments: []*messagespb.UpdateAssignment{{FieldId: field.FieldID, Literal: &schemapb.UpdateLiteral{
+				Value: &schemapb.UpdateLiteral_ScalarValue{ScalarValue: &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: value}}},
+			}}},
+		}
+	}
+	write := func(name string, rows ...deltacodec.Row) *datapb.Binlog {
+		path := filepath.Join(cfg.RootPath, name)
+		file, err := storage.WriteMutationDeltaBinlog(ctx, path, storage.MutationDelta{Layout: layout, Rows: rows}, cfg, nil)
+		require.NoError(t, err)
+		file.TimestampFrom, file.TimestampTo = rows[0].TimeTick, rows[len(rows)-1].TimeTick
+		return file
+	}
+	expr, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}, OutputFieldIds: []int64{field.FieldID}})
+	require.NoError(t, err)
+	check := func(ts uint64, want ...int32) {
+		t.Helper()
+		plan, err := segcore.NewRetrievePlan(collection.GetCCollection(), expr, ts, 100, 0, 0, 0)
+		require.NoError(t, err)
+		defer plan.Delete()
+		res, err := local.RetrieveByOffsets(ctx, &segcore.RetrievePlanWithOffsets{RetrievePlan: plan, Offsets: []int64{1, 2, 3}})
+		require.NoError(t, err)
+		require.Len(t, res.GetFieldsData(), 1)
+		require.Equal(t, want, res.GetFieldsData()[0].GetScalars().GetIntData().GetData())
+	}
+	older := write("older", row(100, 18))
+	newer := write("newer", row(200, 35))
+	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{newer, older}}}
+	// A later DELETE for a different key must not suppress either UPDATE.
+	deletes := storage.NewInt64PrimaryKeys(1)
+	deletes.AppendRaw(80)
+	delta, err := storage.NewDeltaDataWithData(deletes, []uint64{500})
+	require.NoError(t, err)
+	require.NoError(t, local.LoadDeltaData(ctx, delta))
+	older.UpdateKeys++
+	err = suite.loader.loadTestDeltalogs(ctx, local, info)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorContains(t, err, "expected 1 rows and 4 keys")
+	check(250, 1, 2, 3)
+	older.UpdateKeys--
+	info.CommitTimestamp = 100
+	require.NoError(t, suite.loader.loadTestDeltalogs(ctx, local, info))
+	check(100, 1, 2, 3)
+	check(200, 35, 35, 3)
+	info.CommitTimestamp = 0
+	require.NoError(t, suite.loader.loadTestDeltalogs(ctx, local, info))
+	check(99, 1, 2, 3)
+	check(100, 18, 18, 3)
+	check(199, 18, 18, 3)
+	check(200, 35, 35, 3)
+
+	// The TransformLog suffix can overlap the file prefix on replay.
+	apply := func(r deltacodec.Row) error {
+		return local.ApplyUpdates(ctx, r.TimeTick, &messagespb.UpdateMessageBody{PrimaryKeys: r.PrimaryKeys, Assignments: r.Assignments})
+	}
+	require.NoError(t, apply(row(200, 35)))
+	require.Error(t, apply(row(200, 99)))
+	require.NoError(t, apply(row(300, 44)))
+	require.NoError(t, suite.loader.loadTestDeltalogs(ctx, local, info))
+	check(250, 35, 35, 3)
+	check(300, 44, 44, 3)
+
+	// Reload after the preparing collection has been detached. Read both
+	// kinds of deltas, including an UPDATE after a DELETE in the same manifest.
+	require.NoError(t, local.FinalizeLoad(ctx))
+	delPath := filepath.Join(cfg.RootPath, "delete")
+	writer, err := storage.NewDeltalogWriter(ctx, info.CollectionID, info.PartitionID, info.SegmentID, 1,
+		layout.PKType, delPath, storage.WithVersion(storage.StorageV2), storage.WithStorageConfig(cfg))
+	require.NoError(t, err)
+	rec, _, _, err := storage.BuildDeleteRecord([]storage.PrimaryKey{storage.NewInt64PrimaryKey(81)}, []uint64{450})
+	require.NoError(t, err)
+	defer rec.Release()
+	require.NoError(t, writer.Write(rec))
+	require.NoError(t, writer.Close())
+	parent := write("parent", row(350, 45))
+	child := write("child", row(400, 51))
+	info.Deltalogs = nil
+	info.ManifestPath = "parent"
+	info.ChildManifestPaths = []string{"child"}
+	defer mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(func(path string, _ *indexpb.StorageConfig, _ packed.ExternalSpecContext, _ ...uint32) ([]*datapb.FieldBinlog, error) {
+		files := []*datapb.Binlog{older, child}
+		if path == "parent" {
+			files = []*datapb.Binlog{newer, {LogPath: delPath, EntriesNum: 1}, parent, {}}
+		}
+		return []*datapb.FieldBinlog{{Binlogs: files}}, nil
+	}).Build().UnPatch()
+	// A short child file must fail before the parent DELETE or UPDATE is applied.
+	child.EntriesNum++
+	require.ErrorIs(t, suite.loader.loadTestDeltalogs(ctx, local, info), merr.ErrDataIntegrity)
+	require.EqualValues(t, 99, local.RowNum())
+	check(400, 44, 44, 3)
+	child.EntriesNum--
+	require.NoError(t, suite.loader.loadTestDeltalogs(ctx, local, info))
+	require.EqualValues(t, 98, local.RowNum())
+	check(349, 44, 44, 3)
+	check(399, 45, 45, 3)
+	check(400, 51, 51, 3)
+	require.EqualValues(t, 500, local.LastDeltaTimestamp())
 }

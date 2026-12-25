@@ -17,8 +17,9 @@ type sealedRuntimeMetadata struct {
 }
 
 // DeltaStorageMetadata captures the decoding and storage settings needed
-// for historical deletes after the preparing collection has been detached.
+// for historical mutations after the preparing collection has been detached.
 type DeltaStorageMetadata struct {
+	Schema            *schemapb.CollectionSchema
 	PrimaryKeyType    schemapb.DataType
 	External          bool
 	MilvusTable       bool
@@ -30,6 +31,7 @@ type DeltaStorageMetadata struct {
 func newDeltaStorageMetadata(schema *schemapb.CollectionSchema) DeltaStorageMetadata {
 	resolver := typeutil.NewStorageColumnResolver(schema)
 	return DeltaStorageMetadata{
+		Schema:            schema,
 		PrimaryKeyType:    GetPkField(schema).GetDataType(),
 		External:          typeutil.IsExternalCollection(schema),
 		MilvusTable:       resolver.IsMilvusTable(),
