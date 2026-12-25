@@ -54,6 +54,42 @@ func extractPKsFromDeleteWithContext(ctx context.Context, msg message.BasicMessa
 	return keys, true, err
 }
 
+// extractUpdatePKs validates live UPDATE bodies before append. Recovery only needs the PKs.
+func extractUpdatePKs(ctx context.Context, msg message.BasicMessage) (primarykey.Keys, error) {
+	if immutable, ok := msg.(message.ImmutableMessage); ok {
+		update, err := message.AsImmutableUpdateMessageV2(immutable)
+		if err != nil {
+			return primarykey.Keys{}, status.NewUnrecoverableError("decode recovered update failed: %v", err)
+		}
+		body, err := decodeRecoveredBody(ctx, "update", update)
+		if err != nil {
+			return primarykey.Keys{}, err
+		}
+		return primarykey.KeysOfIDs(body.GetPrimaryKeys())
+	}
+	update, err := message.AsMutableUpdateMessageV2(msg.(message.MutableMessage))
+	if err != nil {
+		return primarykey.Keys{}, status.NewInvalidArgument("invalid UPDATE message: %s", err)
+	}
+	body, err := update.Body(ctx)
+	if errors.Is(err, message.ErrMalformedBody) {
+		return primarykey.Keys{}, status.NewInvalidArgument("invalid UPDATE payload: %s", err)
+	}
+	if err != nil {
+		return primarykey.Keys{}, err
+	}
+	if len(body.GetAssignments()) == 0 {
+		return primarykey.Keys{}, status.NewInvalidArgument("UPDATE requires at least one assignment")
+	}
+	for _, assignment := range body.GetAssignments() {
+		literal := assignment.GetLiteral()
+		if !literal.GetSetNull() && literal.GetScalarValue().GetData() == nil && literal.GetArrayValue().GetData() == nil {
+			return primarykey.Keys{}, status.NewInvalidArgument("UPDATE field %d requires a scalar, an array or set_null=true", assignment.GetFieldId())
+		}
+	}
+	return primarykey.KeysOfIDs(body.GetPrimaryKeys())
+}
+
 // extractPKsFromInsert extracts the PK column identified by fieldID from one
 // partial-update insert chunk.
 func extractPKsFromInsert(msg message.MutableMessage, fieldID int64) ([]any, error) {

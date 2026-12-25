@@ -78,6 +78,7 @@ enum MessageType {
     PrepareShardSplit            = 53;
     SwitchShardSplit             = 54;
     RetireSplitSource            = 55;
+    Update                       = 56;
 
     // AlterWAL is used to alter the wal configuration to the current cluster.
     AlterWAL             = 700;
@@ -360,6 +361,24 @@ message UpsertAllInsertedKeys {}
 
 // Presence selects all collection partitions within the message's VChannel.
 message UpsertAllPartitions {}
+
+// Routing and schema metadata; PKs and assignments stay in the payload.
+message UpdateMessageHeader {
+    int64 collection_id = 1;
+    optional int32 schema_version = 2;
+    // AllPartitionsID (-1) or a concrete partition ID. No implicit zero scope.
+    int64 partition_id = 3;
+}
+
+message UpdateAssignment {
+    int64 field_id = 1;
+    schema.UpdateLiteral literal = 2;
+}
+
+message UpdateMessageBody {
+    schema.IDs primary_keys = 1;
+    repeated UpdateAssignment assignments = 2;
+}
 
 // FlushMessageHeader just nothing.
 message FlushMessageHeader {

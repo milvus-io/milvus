@@ -372,3 +372,17 @@ func TestWaitSnapshotTargetedPublication(t *testing.T) {
 	}
 	require.Zero(t, cm.throughNotifier.WaiterCount())
 }
+
+func TestUpdatePublishesTransformAtCommittedPrefix(t *testing.T) {
+	cm := NewQueryMVCCManager(10)
+	cm.ApplyRecoveryBarrier("v", 10)
+	update := createQueryTestMessage(t, 20, "v", message.MessageTypeUpdate, false, true)
+	cm.ObserveAppend(update)
+	require.EqualValues(t, 20, cm.Minimum("v", true))
+	_, ready := cm.Snapshot("v", 20)
+	require.False(t, ready)
+	publishQueryTestPrefix(t, cm, 20, update)
+	actual, ready := cm.Snapshot("v", 20)
+	require.True(t, ready)
+	require.Equal(t, QueryVChannelMVCC{20, 20}, actual)
+}

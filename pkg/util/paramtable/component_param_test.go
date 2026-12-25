@@ -346,6 +346,59 @@ func TestCommonConfigCollectionLevelMetricsMode(t *testing.T) {
 	assert.Equal(t, metrics.CollectionLevelMetricsModeAggregate, aggregateConfig.CollectionLevelMetricsMode.GetValue())
 }
 
+func TestPKUpdateStartupSetting(t *testing.T) {
+	for _, initial := range []bool{false, true} {
+		t.Run(strconv.FormatBool(initial), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("MILVUSCONF", dir)
+			filename := filepath.Join(dir, "pk-update.yaml")
+			write := func(enabled bool, count int) {
+				data := fmt.Sprintf("proxy:\n  pkUpdate:\n    enabled: %t\n    maxPkCount: %d\n", enabled, count)
+				require.NoError(t, os.WriteFile(filename+".tmp", []byte(data), 0o600))
+				require.NoError(t, os.Rename(filename+".tmp", filename))
+			}
+			start := func() (*BaseTable, *proxyConfig) {
+				base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{filepath.Base(filename)}), Interval(20*time.Millisecond))
+				t.Cleanup(base.mgr.Close)
+				cfg := &proxyConfig{}
+				cfg.init(base)
+				return base, cfg
+			}
+			write(initial, 42)
+			base, cfg := start()
+			gate := &cfg.PKUpdateEnabled
+			require.Equal(t, initial, gate.GetAsBool())
+			require.Equal(t, 42, cfg.PKUpdateMaxPKCount.GetAsInt())
+			write(!initial, 43)
+			require.Eventually(t, func() bool {
+				return base.Get(gate.Key) == strconv.FormatBool(!initial) && cfg.PKUpdateMaxPKCount.GetAsInt() == 43
+			}, 5*time.Second, 10*time.Millisecond)
+			require.Equal(t, initial, gate.GetAsBool())
+			base.mgr.EvictCachedValue(gate.Key)
+			require.Equal(t, initial, gate.GetAsBool())
+			_, restarted := start()
+			require.Equal(t, !initial, restarted.PKUpdateEnabled.GetAsBool())
+			require.Equal(t, 43, restarted.PKUpdateMaxPKCount.GetAsInt())
+		})
+	}
+	t.Run("defaults", func(t *testing.T) {
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+		t.Cleanup(base.mgr.Close)
+		cfg := &proxyConfig{}
+		cfg.init(base)
+		require.False(t, cfg.PKUpdateEnabled.GetAsBool())
+		for _, value := range []string{"0", "-1", "invalid"} {
+			require.NoError(t, base.Save(cfg.PKUpdateMaxPKCount.Key, value))
+			require.Equal(t, 10000, cfg.PKUpdateMaxPKCount.GetAsInt())
+		}
+		require.False(t, cfg.PKUpdateEnabled.Export)
+		require.True(t, cfg.PKUpdateEnabled.Forbidden)
+		field, ok := reflect.TypeOf(cfg).Elem().FieldByName("PKUpdateEnabled")
+		require.True(t, ok)
+		require.Equal(t, "false", field.Tag.Get("refreshable"))
+	})
+}
+
 func TestProxyQueryViewStreamingConfig(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
 	t.Cleanup(base.mgr.Close)

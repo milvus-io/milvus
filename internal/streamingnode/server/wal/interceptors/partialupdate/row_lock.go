@@ -476,10 +476,15 @@ func (i *appendInterceptor) extractOrdinaryWriteSet(ctx context.Context, msg mes
 			return set, status.NewUnrecoverableError("partial update dropped collection has empty collection id")
 		}
 		set.droppedCollectionID = collectionID
-	} else if msg.MessageType() == message.MessageTypeUpsert {
-		set.pks, err = extractPKsFromInsertOrUpsert(ctx, msg, i.pkDescriptorGetter)
-	} else if msg.MessageType() == message.MessageTypeInsert {
-		set.pks, err = extractPKsFromOrdinaryInsertWithContext(ctx, msg, i.pkDescriptorGetter)
+	} else {
+		switch msg.MessageType() {
+		case message.MessageTypeUpdate:
+			set.pks, err = extractUpdatePKs(ctx, msg)
+		case message.MessageTypeUpsert:
+			set.pks, err = extractPKsFromInsertOrUpsert(ctx, msg, i.pkDescriptorGetter)
+		case message.MessageTypeInsert:
+			set.pks, err = extractPKsFromOrdinaryInsertWithContext(ctx, msg, i.pkDescriptorGetter)
+		}
 	}
 	return set, err
 }

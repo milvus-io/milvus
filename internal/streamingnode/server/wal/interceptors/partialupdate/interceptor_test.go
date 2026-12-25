@@ -3,6 +3,7 @@ package partialupdate
 import (
 	"context"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,12 +12,14 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -912,6 +915,147 @@ func TestPartialUpdateInterceptorRejectsTxnCASAttemptMismatchBeforeAppend(t *tes
 
 	requireUnrecoverable(t, err)
 	require.False(t, called)
+}
+
+func TestPKUpdateBodyDirectWAL(t *testing.T) {
+	paramtable.Init()
+	for _, enable := range []bool{false, true} {
+		t.Run("cas="+strconv.FormatBool(enable), func(t *testing.T) {
+			params := paramtable.Get()
+			gate := &params.StreamingCfg.PartialUpdateEnableCAS
+			old := gate.SwapTempValue(strconv.FormatBool(enable))
+			defer gate.SwapTempValue(old)
+			manager := mock_shards.NewMockShardManager(t)
+			manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(7), nil).Maybe()
+			env := newPartialUpdateChainTestEnvWithShardManager(t.Context(), t, nil, func(*txn.TxnManager) shards.ShardManager { return manager }, true)
+			require.Equal(t, enable, env.partial.enableCAS)
+			for _, replicated := range []bool{false, true} {
+				for _, name := range []string{"empty-assignments", "missing-literal", "empty-literal", "false-null", "empty-pks", "nil-pks", "corrupt", "empty-scalar", "empty-array", "nil-block", "valid-null", "valid-scalar", "valid-array"} {
+					t.Run("replicated="+strconv.FormatBool(replicated)+"/"+name, func(t *testing.T) {
+						a := &messagespb.UpdateAssignment{FieldId: 101, Literal: &schemapb.UpdateLiteral{Value: &schemapb.UpdateLiteral_SetNull{SetNull: true}}}
+						body := &message.UpdateMessageBody{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{77}}}}, Assignments: []*messagespb.UpdateAssignment{a}}
+						valid := false
+						switch name {
+						case "empty-assignments":
+							body.Assignments = nil
+						case "missing-literal":
+							a.Literal = nil
+						case "empty-literal":
+							a.Literal.Value = nil
+						case "false-null":
+							a.Literal.Value = &schemapb.UpdateLiteral_SetNull{SetNull: false}
+						case "empty-pks":
+							body.PrimaryKeys.GetIntId().Data = nil
+						case "nil-pks":
+							body.PrimaryKeys = nil
+						case "empty-scalar":
+							a.Literal.Value = &schemapb.UpdateLiteral_ScalarValue{ScalarValue: &schemapb.ValueField{}}
+						case "empty-array":
+							a.Literal.Value = &schemapb.UpdateLiteral_ArrayValue{ArrayValue: &schemapb.ScalarField{}}
+						case "nil-block":
+							body.Assignments = append(body.Assignments, nil)
+						case "valid-null":
+							valid = true
+						case "valid-scalar":
+							valid = true
+							a.Literal.Value = &schemapb.UpdateLiteral_ScalarValue{ScalarValue: &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 0}}}
+						case "valid-array":
+							valid = true
+							a.Literal.Value = &schemapb.UpdateLiteral_ArrayValue{ArrayValue: &schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{}}}}
+							body.PrimaryKeys = &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a"}}}}
+						}
+						header := &message.UpdateMessageHeader{CollectionId: 10, SchemaVersion: proto.Int32(7), PartitionId: -1}
+						msg := message.NewUpdateMessageBuilderV2().WithVChannel("p1_10v0").WithHeader(header).WithBody(body).MustBuildMutable()
+						if name == "corrupt" {
+							msg = message.WithTestMessageBody(msg, []byte{0xff})
+						}
+						if replicated {
+							msg.WithReplicateHeader(newChainTestReplicateHeader(1, 100))
+						}
+						calls := 0
+						_, err := env.append(msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+							calls++
+							return env.nextMessageID(), nil
+						})
+						if valid {
+							require.NoError(t, err)
+							require.Equal(t, 1, calls)
+						} else {
+							require.Zero(t, calls)
+							require.Error(t, err)
+							require.True(t, status.AsStreamingError(err).IsUnrecoverable(), err)
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateBodyDecodedOncePerAppend(t *testing.T) {
+	const channel = "p1_10v0"
+	manager := mock_shards.NewMockShardManager(t)
+	manager.EXPECT().CheckIfCollectionSchemaVersionMatch(&message.InsertMessageHeader{
+		CollectionId: 10, SchemaVersion: proto.Int32(7),
+	}).Return(int32(7), nil).Times(3)
+	manager.EXPECT().CheckIfPartitionExists(shards.PartitionUniqueKey{CollectionID: 10, PartitionID: 20}).Return(nil).Once()
+	env := newPartialUpdateChainTestEnvWithShardManager(t.Context(), t, nil, func(*txn.TxnManager) shards.ShardManager {
+		return manager
+	}, true)
+
+	var decodes atomic.Int32
+	var unmarshal func([]byte, proto.Message) error
+	patch := mockey.Mock(proto.Unmarshal).Origin(&unmarshal).To(func(data []byte, dst proto.Message) error {
+		if _, ok := dst.(*message.UpdateMessageBody); ok {
+			decodes.Add(1)
+		}
+		return unmarshal(data, dst)
+	}).Build()
+	defer patch.UnPatch()
+
+	for _, tc := range []struct {
+		name        string
+		pk          int64
+		txn         bool
+		replicated  bool
+		partitionID int64
+	}{
+		{name: "ordinary", pk: 7, partitionID: -1},
+		{name: "transaction", pk: 9, txn: true, partitionID: 20},
+		{name: "replicated", pk: 11, replicated: true, partitionID: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := &message.UpdateMessageHeader{CollectionId: 10, SchemaVersion: proto.Int32(7), PartitionId: tc.partitionID}
+			body := &message.UpdateMessageBody{
+				PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{tc.pk}}}},
+				Assignments: []*messagespb.UpdateAssignment{{FieldId: 101, Literal: &schemapb.UpdateLiteral{
+					Value: &schemapb.UpdateLiteral_SetNull{SetNull: true},
+				}}},
+			}
+			msg := message.NewUpdateMessageBuilderV2().WithVChannel(channel).WithHeader(header).WithBody(body).MustBuildMutable()
+			if tc.replicated {
+				msg.WithReplicateHeader(newChainTestReplicateHeader(1, 100))
+			}
+			if tc.txn {
+				begin := message.NewBeginTxnMessageBuilderV2().WithVChannel(channel).
+					WithHeader(&message.BeginTxnMessageHeader{KeepaliveMilliseconds: time.Second.Milliseconds()}).
+					WithBody(&message.BeginTxnMessageBody{}).MustBuildMutable()
+				result, err := env.append(begin, nil)
+				require.NoError(t, err)
+				msg = msg.WithTxnContext(*result.TxnCtx)
+			}
+			before := decodes.Load()
+			_, err := env.append(msg, nil)
+			require.NoError(t, err)
+			if tc.txn {
+				require.False(t, env.hasPKVersionAfter(channel, tc.pk, 0))
+				_, err = env.append(newCommitTxnMessage(channel, msg.TxnContext().TxnID, 0), nil)
+				require.NoError(t, err)
+			}
+			require.True(t, env.hasPKVersionAfter(channel, tc.pk, 0))
+			require.EqualValues(t, 1, decodes.Load()-before)
+		})
+	}
 }
 
 type partialUpdateChainTestEnv struct {
