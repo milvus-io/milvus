@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
@@ -44,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -53,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -1317,7 +1320,7 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 type requeryOperator struct {
 	hits              *queryclient.SearchHitMaterialization
 	userDynamicFields []string
-	rerankMeta        rerankMeta
+	allDynamicFields  bool
 	readSchema        *schemaInfo
 	queryViewPlans    []queryclient.ShardPlan
 
@@ -1338,11 +1341,11 @@ type requeryOperator struct {
 	node taskmodel.TaskNode
 }
 
-// requeryOutputFields is shared by Phase 1 dependency validation and field refill.
-// These internal dependencies do not change the final user output projection.
+// requeryOutputFields includes internal sort and highlight dependencies. Only
+// legacy PK requery also supplies the hybrid rerank inputs.
 func (t *SearchTask) requeryOutputFields() ([]string, error) {
 	outputFieldNames := typeutil.NewSet(t.translatedOutputFields...)
-	if t.GetIsAdvanced() && t.rerankMeta != nil {
+	if t.physicalHits == nil && t.GetIsAdvanced() && t.rerankMeta != nil {
 		outputFieldNames.Insert(t.rerankMeta.GetInputFieldNames()...)
 	}
 	// Union order_by field names with output fields for requery
@@ -1384,7 +1387,9 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		dbName = t.request.GetDbName()
 	}
 	return &requeryOperator{
-		hits: t.physicalHits, userDynamicFields: t.userDynamicFields, rerankMeta: t.rerankMeta,
+		hits:               t.physicalHits,
+		userDynamicFields:  t.userDynamicFields,
+		allDynamicFields:   len(t.userDynamicFields) == 0 && slices.Contains(t.translatedOutputFields, common.MetaFieldName),
 		readSchema:         t.schema,
 		queryViewPlans:     t.queryViewPlans,
 		traceCtx:           t.TraceCtx(),
@@ -1418,7 +1423,12 @@ func (op *requeryOperator) run(ctx context.Context, span trace.Span, inputs ...a
 		if err != nil {
 			return nil, err
 		}
-		dynamic = rerankDynamicFields(typeutil.NewSet(append(dynamic, op.userDynamicFields...)...).Collect(), op.rerankMeta)
+		if op.allDynamicFields {
+			// An internal sort or highlight key must not narrow a requested full root.
+			dynamic = nil
+		} else {
+			dynamic = typeutil.NewSet(append(dynamic, op.userDynamicFields...)...).Collect()
+		}
 		return []any{&searchHitProjection{materialization: op.hits, fields: fields, dynamic: dynamic}, storageCostFromLastOp}, nil
 	}
 	if typeutil.GetSizeOfIDs(allIDs) == 0 {
@@ -1501,6 +1511,9 @@ func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *sc
 }
 
 type organizeOperator struct {
+	node               taskmodel.TaskNode
+	partitionIDs       []int64
+	isIterator         bool
 	traceCtx           context.Context
 	primaryFieldSchema *schemapb.FieldSchema
 	schema             *schemapb.CollectionSchema
@@ -1517,6 +1530,9 @@ func newOrganizeOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		return nil, err
 	}
 	return &organizeOperator{
+		node:               t.node,
+		partitionIDs:       t.GetPartitionIDs(),
+		isIterator:         t.GetIsIterator(),
 		traceCtx:           t.TraceCtx(),
 		primaryFieldSchema: pkField,
 		schema:             t.schema.CollectionSchema,
@@ -1555,6 +1571,13 @@ func (op *organizeOperator) run(ctx context.Context, span trace.Span, inputs ...
 		}
 		fields, err := projection.read(ctx, inputs[2])
 		if err != nil {
+			if op.node != nil {
+				err = QueryViewLoadError(ctx, op.node, op.collectionID, op.partitionIDs, err)
+			}
+			if op.isIterator && errors.Is(err, merr.ErrCollectionNotLoaded) {
+				// Auto-loading a new collection cannot restore the iterator's original view.
+				err = retry.Unrecoverable(err)
+			}
 			return nil, err
 		}
 		return []any{fields}, nil
@@ -3810,15 +3833,17 @@ var searchWithOrderByPipe = &pipelineDef{
 	},
 }
 
+func (t *SearchTask) usesOrderByPipeline() bool {
+	return !t.GetIsAdvanced() && len(t.orderByFields) > 0
+}
+
 func newBuiltInPipeline(t *SearchTask) (*pipeline, error) {
 	if t.aggCtx != nil {
 		return newPipeline(searchWithAggPipe, t)
 	}
 
-	hasOrderBy := len(t.orderByFields) > 0
-
 	// Common search with order_by: reduce without offset, then order and slice.
-	if !t.GetIsAdvanced() && hasOrderBy {
+	if t.usesOrderByPipeline() {
 		return newPipeline(searchWithOrderByPipe, t)
 	}
 
@@ -3839,17 +3864,13 @@ func newBuiltInPipeline(t *SearchTask) (*pipeline, error) {
 		return newPipeline(hybridSearchPipe, t)
 	}
 	if t.GetIsAdvanced() && t.needRequery {
-		if t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldIDs()) > 0 {
-			// When the function score need field data, we need to requery to fetch the field data before rerank.
-			// The requery will fetch the field data of all search results,
-			// so there's some memory overhead.
+		// QueryView sub-search plans already return the L2 inputs. Keep the
+		// pre-rank PK lookup only for the legacy path without physical hits.
+		if t.physicalHits == nil && t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldIDs()) > 0 {
 			return newPipeline(hybridSearchWithRequeryAndRerankByFieldDataPipe, t)
-		} else {
-			// Otherwise, rerank first and requery only the rows emitted by the reranker.
-			// Hybrid Function Chains use their explicit Limit or the request limit
-			// before requery; legacy paths use their server-built limit.
-			return newPipeline(hybridSearchWithRequeryPipe, t)
 		}
+		// Apply the chain or request limit before projecting the winners.
+		return newPipeline(hybridSearchWithRequeryPipe, t)
 	}
 	return nil, merr.WrapErrServiceInternal("unsupported pipeline")
 }

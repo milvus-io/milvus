@@ -8134,6 +8134,7 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}},
 			{FieldID: 102, Name: "title", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "256"}}},
+			{FieldID: 103, Name: "v", DataType: schemapb.DataType_Int64},
 		},
 	}
 	schemaInfo := mustNewSchemaInfo(schema)
@@ -8167,6 +8168,55 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 			tr:                     timerecord.NewTimeRecorder("test"),
 			queryInfos:             []*planpb.QueryInfo{{}},
 		}
+	}
+
+	for _, stream := range []bool{false, true} {
+		t.Run("scalar_order_by/stream="+strconv.FormatBool(stream), func(t *testing.T) {
+			params := paramtable.Get()
+			policy, enabled := params.CommonCfg.SearchRequeryPolicy.GetValue(), params.ProxyCfg.EnableReduceStream.GetValue()
+			t.Cleanup(func() {
+				require.NoError(t, params.Save(params.CommonCfg.SearchRequeryPolicy.Key, policy))
+				require.NoError(t, params.Save(params.ProxyCfg.EnableReduceStream.Key, enabled))
+			})
+			require.NoError(t, params.Save(params.CommonCfg.SearchRequeryPolicy.Key, "OutputVector"))
+			require.NoError(t, params.Save(params.ProxyCfg.EnableReduceStream.Key, strconv.FormatBool(stream)))
+			task := buildTask([]string{"v"})
+			task.Base = &commonpb.MsgBase{Timestamp: 1}
+			task.Nq, task.request.Nq = 2, 2
+			task.OutputFieldsId, task.userOutputFields = []int64{103}, []string{"v"}
+			task.request.SearchParams[1].Value = "1"
+			task.request.SearchParams[2].Value = metric.IP
+			task.request.SearchParams = append(task.request.SearchParams,
+				&commonpb.KeyValuePair{Key: OffsetKey, Value: "1"},
+				&commonpb.KeyValuePair{Key: OrderByFieldsKey, Value: "v:asc"})
+			require.NoError(t, task.initSearchRequest(ctx))
+			require.True(t, task.needRequery)
+
+			// PK 7 has different physical winners across the two queries.
+			// Their sort keys fall on opposite sides of PK 8's key.
+			chunk := newFinalSearchChunk([]int64{7, 8, 7, 8}, []float32{9, 8, 9, 8}, "v1")
+			chunk.NumQueries, chunk.TopK = 2, 2
+			chunk.ResultData.NumQueries, chunk.ResultData.TopK, chunk.ResultData.Topks = 2, 2, []int64{2, 2}
+			chunk.HitLocations = &internalpb.SearchHitLocations{
+				SegmentIds: []int64{11, 11, 11, 11}, SegmentOffsets: []int64{30, 20, 10, 20}, SourceIndices: make([]uint32, 4),
+			}
+			result := &queryclient.LegacySearchResult{Hits: queryclient.NewSearchHitMaterialization(&offsetTestReader{})}
+			if stream {
+				result.Stream = &searchTaskReduceStream{chunks: []*internalpb.SearchResults{chunk}}
+			} else {
+				result.Results = []*internalpb.SearchResults{chunk}
+			}
+			legacy := &fakeLegacyQueryClient{searchResult: result}
+			task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: legacy}
+			require.NoError(t, task.Execute(ctx))
+			require.Equal(t, stream, legacy.lastSearchRequest.AllowStreaming)
+			require.True(t, legacy.lastSearchRequest.ReturnHitLocations)
+			require.NoError(t, task.PostExecute(ctx))
+			got := task.result.GetResults()
+			require.Equal(t, []int64{7, 8}, got.GetIds().GetIntId().GetData())
+			require.Len(t, got.FieldsData, 1)
+			require.Equal(t, []int64{30, 20}, got.FieldsData[0].GetScalars().GetLongData().GetData())
+		})
 	}
 
 	tests := []struct {

@@ -1288,6 +1288,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 
 	if t.aggCtx != nil {
 		t.needRequery = false
+	} else if t.usesOrderByPipeline() {
+		// ORDER BY reads sort keys for all candidates before applying offset.
+		t.needRequery = true
 	} else {
 		allFields := typeutil.GetAllFieldSchemas(t.schema.CollectionSchema)
 		vectorOutputFields := lo.Filter(allFields, func(field *schemapb.FieldSchema, _ int) bool {
@@ -1667,7 +1670,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			AllowStreaming:         enableReduceStream,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
 			RetryErrors:            retryErrors,
-			ReturnHitLocations:     t.needRequery && t.aggCtx == nil,
+			ReturnHitLocations:     t.aggCtx == nil && (t.needRequery || t.usesOrderByPipeline()),
 		})
 		if err != nil {
 			if enableReduceStream && ctx.Err() != nil {

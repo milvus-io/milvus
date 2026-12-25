@@ -72,7 +72,7 @@ func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, 
 
 		timing.Ready()
 		again, err = execute(ctx)
-		if autoLoad && ctx.Err() == nil && errors.Is(err, merr.ErrCollectionNotLoaded) {
+		if autoLoad && ctx.Err() == nil && errors.Is(err, merr.ErrCollectionNotLoaded) && retry.IsRecoverable(err) {
 			timing.RetryWait()
 			return true, err
 		}

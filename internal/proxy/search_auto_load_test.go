@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -370,6 +371,9 @@ type dqlRetryServer struct {
 	injected       atomic.Bool
 	plans          atomic.Int32
 	searches       atomic.Int32
+	reads          atomic.Int32
+	readFault      error
+	releaseOnRead  bool
 	queries        atomic.Int32
 	failPhase      string
 	retrieveResult *internalpb.RetrieveResults
@@ -407,12 +411,40 @@ func (s *dqlRetryServer) GetQueryPlan(_ context.Context, req *viewpb.GetQueryPla
 	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 }
 
-func (s *dqlRetryServer) SearchOnView(context.Context, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+func (s *dqlRetryServer) SearchOnView(_ context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	s.searches.Add(1)
 	if err := s.failure("search"); err != nil {
 		return nil, err
 	}
-	return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+	result := &internalpb.SearchResults{Status: merr.Success()}
+	if req.GetExecutionOptions().GetReturnHitLocations() {
+		result.NumQueries, result.TopK, result.MetricType = 1, 1, "IP"
+		result.ResultData = &schemapb.SearchResultData{
+			NumQueries: 1, TopK: 1, Topks: []int64{1}, Scores: []float32{1},
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+		}
+		result.HitLocations = &internalpb.SearchHitLocations{SegmentIds: []int64{11}, SegmentOffsets: []int64{0}}
+		if req.GetLegacyReq().GetIsAdvanced() {
+			result.IsAdvanced = true
+			result.SubResults = []*internalpb.SubSearchResults{{
+				NumQueries: 1, TopK: 1, MetricType: "IP", ResultData: result.ResultData, HitLocations: result.HitLocations,
+			}}
+			result.ResultData, result.HitLocations = nil, nil
+		}
+	}
+	return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
+}
+
+func (s *dqlRetryServer) ReadHitsOnView(context.Context, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	if s.reads.Add(1) == 1 {
+		if s.releaseOnRead {
+			s.loaded.Store(false)
+		}
+		return nil, s.readFault
+	}
+	return &viewpb.ReadHitsOnViewResponse{LegacyResults: &internalpb.RetrieveResults{
+		Status: merr.Success(), FieldsData: autoLoadTestRow()[1:],
+	}}, nil
 }
 
 func (s *dqlRetryServer) QueryOnView(context.Context, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
@@ -477,7 +509,8 @@ type dqlRetryServiceClient struct {
 }
 
 func (c *dqlRetryServiceClient) ReadHitsOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
-	return c.client.ReadHitsOnView(ctx, req)
+	resp, err := c.client.ReadHitsOnView(ctx, req)
+	return resp, viewerror.ConvertViewError("ReadHitsOnView", err)
 }
 
 func (c *dqlRetryServiceClient) SearchOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -1069,51 +1102,77 @@ func TestDQLQueryRetryCountsRequestOnce(t *testing.T) {
 }
 
 func TestSearchPostExecuteViewRetry(t *testing.T) {
+	expired := viewerror.NewGRPCStatusFromViewError(viewerror.NewViewInvalidated("expired")).Err()
+	missing := viewerror.NewGRPCStatusFromViewError(viewerror.NewViewNotFound("gone")).Err()
 	for _, tc := range []struct {
-		name             string
-		hybrid, iterator bool
-		fault            error
-		want             int32
+		name                                           string
+		fault                                          error
+		hybrid, iterator, release, partition, autoLoad bool
+		wantErr                                        error
 	}{
-		{"SearchExpired", false, false, viewerror.NewViewInvalidated("expired"), 2},
-		{"HybridExpired", true, false, viewerror.NewViewInvalidated("expired"), 2},
-		{"Missing", false, false, viewerror.NewViewNotFound("gone"), 2},
-		{"IteratorExpired", false, true, viewerror.NewViewInvalidated("expired"), 1},
-		{"Shutdown", false, false, viewerror.NewOnShutdownError("shutdown"), 1},
-		{"Unavailable", false, false, grpcstatus.Error(codes.Unavailable, "unavailable"), 1},
+		{name: "SearchExpired", fault: expired},
+		{name: "HybridExpired", fault: expired, hybrid: true},
+		{name: "Missing", fault: missing},
+		{name: "Shutdown", fault: viewerror.NewGRPCStatusFromViewError(viewerror.NewOnShutdownError("shutdown")).Err()},
+		{name: "NotPrimary", fault: viewerror.NewGRPCStatusFromViewError(viewerror.NewNotPrimaryError("moved")).Err()},
+		{name: "Unavailable", fault: grpcstatus.Error(codes.Unavailable, "unavailable")},
+		{name: "IteratorExpired", fault: expired, iterator: true, wantErr: merr.ErrQueryViewNotReady},
+		{name: "PartitionReleased", fault: missing, partition: true, wantErr: merr.ErrPartitionNotLoaded},
+		{name: "IteratorPartitionReleased", fault: missing, partition: true, iterator: true, wantErr: merr.ErrPartitionNotLoaded},
+		{name: "CollectionReleased", fault: missing, release: true, wantErr: merr.ErrCollectionNotLoaded},
+		{name: "CollectionReloaded", fault: missing, release: true, autoLoad: true},
+		{name: "IteratorCollectionReleased", fault: missing, release: true, autoLoad: true, iterator: true, wantErr: merr.ErrCollectionNotLoaded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node, client := newDQLRetryProxy(t, "hot")
-			require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
-			var posts atomic.Int32
-			pre := mockey.Mock((*searchTask).PreExecute).To(func(st *searchTask, _ context.Context) error { st.CollectionID = 100; st.Nq = 1; return nil }).Build()
-			defer pre.UnPatch()
-			res := mockey.Mock((*searchTask).Result).Return(&milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{NumQueries: 1}}).Build()
-			defer res.UnPatch()
-			post := mockey.Mock((*searchTask).PostExecute).To(func(st *searchTask, ctx context.Context) error {
-				if posts.Add(1) == 1 {
-					return queryclient.ToMilvusError(tc.fault)
-				}
-				return nil
-			}).Build()
-			defer post.UnPatch()
+			client.server.readFault, client.server.releaseOnRead = tc.fault, tc.release
+			if !tc.autoLoad {
+				require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
+			} else if !tc.iterator {
+				client.expectAutoLoad(t)
+			}
 			require.NoError(t, node.sched.Start())
+			placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+				Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 16)},
+			}}})
+			require.NoError(t, err)
+			req := &milvuspb.SearchRequest{
+				DbName: "db", CollectionName: "collection", Nq: 1,
+				SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
+				SearchParams: []*commonpb.KeyValuePair{
+					{Key: "anns_field", Value: "vector"}, {Key: "topk", Value: "1"},
+					{Key: "metric_type", Value: "IP"}, {Key: "params", Value: "{}"},
+				},
+			}
+			if tc.partition {
+				req.PartitionNames = []string{"p"}
+				node.metaCache.(*MockCache).EXPECT().GetPartitions(mock.Anything, "db", "collection").Return(map[string]int64{"p": 20}, nil)
+			}
+			if tc.iterator {
+				req.SearchParams = append(req.SearchParams, &commonpb.KeyValuePair{Key: IteratorField, Value: "true"})
+			}
 			var rsp *milvuspb.SearchResults
-			var err error
 			if tc.hybrid {
-				rsp, err = node.HybridSearch(node.ctx, &milvuspb.HybridSearchRequest{DbName: "db", CollectionName: "collection"})
+				rsp, err = node.HybridSearch(node.ctx, &milvuspb.HybridSearchRequest{
+					DbName: "db", CollectionName: "collection", Requests: []*milvuspb.SearchRequest{req},
+					OutputFields: []string{"vector"}, RankParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "1"}},
+				})
 			} else {
-				req := &milvuspb.SearchRequest{DbName: "db", CollectionName: "collection", Nq: 1}
-				if tc.iterator {
-					req.SearchParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
-				}
+				req.OutputFields = []string{"vector"}
 				rsp, err = node.Search(node.ctx, req)
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.want, posts.Load())
-			require.Equal(t, tc.want, client.server.plans.Load())
-			require.Equal(t, tc.want, client.server.searches.Load())
-			require.Equal(t, tc.want == 2, merr.Ok(rsp.GetStatus()))
+			want := int32(2)
+			if tc.wantErr != nil {
+				want = 1
+				require.ErrorIs(t, merr.Error(rsp.GetStatus()), tc.wantErr)
+			} else {
+				require.NoError(t, merr.Error(rsp.GetStatus()))
+				require.Len(t, rsp.GetResults().GetFieldsData(), 1)
+			}
+			require.Equal(t, want, client.server.reads.Load())
+			require.Equal(t, want, client.server.plans.Load())
+			require.Equal(t, want, client.server.searches.Load())
 		})
 	}
 }
