@@ -9,6 +9,9 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <filesystem>
@@ -30,6 +33,8 @@
 #include "common/ChunkTarget.h"
 #include "common/EasyAssert.h"
 #include "storage/FileWriter.h"
+#include "storage/MmapManager.h"
+#include "folly/ScopeGuard.h"
 #include "test_utils/Constants.h"
 
 using namespace milvus;
@@ -98,6 +103,47 @@ ReadFile(const std::string& filename) {
 }  // namespace
 
 // Test basic file writing functionality with buffered IO
+#ifdef __linux__
+TEST_F(FileWriterTest, SharedWorkersDoNotInheritSubmitterNice) {
+    using namespace std::chrono_literals;
+    const int expected = getpriority(PRIO_PROCESS, 0);
+    if (expected >= 19 || std::thread::hardware_concurrency() < 2) {
+        GTEST_SKIP();
+    }
+    FileWriteWorkerPool pool;
+    pool.SetWorker(1);
+    auto submit_low = [&] {
+        auto result = std::make_shared<std::promise<int>>();
+        auto future = result->get_future();
+        std::thread submitter([&] {
+            ASSERT_EQ(setpriority(PRIO_PROCESS, 0, 19), 0);
+            ASSERT_TRUE(pool.AddTask(
+                [result] { result->set_value(getpriority(PRIO_PROCESS, 0)); }));
+        });
+        submitter.join();
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(future.get(), expected);
+    };
+    submit_low();
+
+    // Grow while idle, then occupy one worker so the next submission
+    // must run on the other one.
+    pool.SetWorker(2);
+    auto started = std::make_shared<std::promise<void>>();
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    ASSERT_TRUE(pool.AddTask([started, gate] {
+        started->set_value();
+        gate.wait();
+    }));
+    EXPECT_EQ(started->get_future().wait_for(5s), std::future_status::ready);
+    submit_low();
+    release.set_value();
+    pool.SetWorker(1);
+    pool.SetWorker(0);
+}
+#endif
+
 TEST_F(FileWriterTest, BasicWriteWithBufferedIO) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
 
@@ -396,12 +442,16 @@ TEST_F(FileWriterTest, WritePropagatesPooledFailure) {
 TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
 
+    auto& config = MmapManager::GetInstance().GetMmapConfig();
+    const bool previous = config.mmap_writeback;
+    auto restore = folly::makeGuard([&] { config.mmap_writeback = previous; });
+    config.mmap_writeback = true;
+
     std::string filename = (test_dir_ / "mmap_chunk_target").string();
     MmapChunkTarget target(filename,
                            /*populate=*/false,
                            kBufferSize,
-                           io::Priority::LOW,
-                           MmapChunkWritebackMode::FdatasyncOnFinish);
+                           io::Priority::LOW);
 
     std::string test_data = "mmap writeback";
     target.write(test_data.data(), test_data.size());
@@ -422,8 +472,7 @@ TEST_F(FileWriterTest, MmapChunkTargetCleansUpFileWhenReleaseFails) {
         MmapChunkTarget target(filename,
                                /*populate=*/false,
                                /*cap=*/0,
-                               io::Priority::LOW,
-                               MmapChunkWritebackMode::FdatasyncOnFinish);
+                               io::Priority::LOW);
         ASSERT_TRUE(std::filesystem::exists(filename));
         EXPECT_ANY_THROW(target.release());
     }

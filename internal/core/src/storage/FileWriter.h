@@ -387,7 +387,7 @@ class FileWriteWorkerPool {
         std::lock_guard configure_lock(configure_mutex_);
         const auto threads = static_cast<size_t>(nr_worker);
         if (threads == 0) {
-            std::unique_ptr<folly::CPUThreadPoolExecutor> retired;
+            std::unique_ptr<WriterExecutor> retired;
             {
                 std::lock_guard lock(executor_mutex_);
                 retired = std::move(executor_);
@@ -396,9 +396,8 @@ class FileWriteWorkerPool {
                 retired->join();
             }
         } else if (!executor_) {
-            auto next = std::make_unique<folly::CPUThreadPoolExecutor>(
-                threads,
-                std::make_shared<folly::NamedThreadFactory>("MILVUS_FL_WR_"));
+            auto next = std::make_unique<WriterExecutor>();
+            next->Resize(threads);
             std::lock_guard lock(executor_mutex_);
             executor_ = std::move(next);
         } else {
@@ -406,7 +405,7 @@ class FileWriteWorkerPool {
             if (executor_->numThreads() == threads) {
                 return;
             }
-            executor_->setNumThreads(threads);
+            executor_->Resize(threads);
         }
         LOG_INFO("Set the number of write worker to {}", nr_worker);
     }
@@ -434,7 +433,42 @@ class FileWriteWorkerPool {
     }
 
  private:
-    std::unique_ptr<folly::CPUThreadPoolExecutor> executor_;
+    class WriterExecutor final : public folly::CPUThreadPoolExecutor {
+     public:
+        WriterExecutor()
+            : folly::CPUThreadPoolExecutor(
+                  std::make_pair(size_t{1}, size_t{1}),
+                  std::make_shared<folly::NamedThreadFactory>(
+                      "MILVUS_FL_WR_")) {
+        }
+
+        void
+        Resize(size_t count) {
+            const auto previous = numThreads();
+            if (count <= previous) {
+                setNumThreads(count);
+                return;
+            }
+            // This Folly version can throw after enqueueing a write if
+            // submission needs to start a thread. Keep all workers active
+            // and create them only on the configuring thread.
+            try {
+                std::unique_lock lock(threadListLock_);
+                for (size_t n = previous + 1; n <= count; ++n) {
+                    // Folly 2023 cannot roll back a partially created batch.
+                    addThreads(1);
+                    activeThreads_.store(n);
+                    minThreads_.store(n);
+                    maxThreads_.store(n);
+                }
+            } catch (...) {
+                setNumThreads(previous);
+                throw;
+            }
+        }
+    };
+
+    std::unique_ptr<WriterExecutor> executor_;
     std::mutex configure_mutex_;
     mutable std::mutex executor_mutex_;
 };
