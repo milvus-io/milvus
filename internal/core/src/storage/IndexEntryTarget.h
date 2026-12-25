@@ -51,14 +51,13 @@ struct IndexFileTarget {
     const bool retain_on_success;
     // Legacy byte concatenation can require BUFFERED writes when physical
     // payload boundaries are unaligned. Nullopt retains the global policy.
-    const std::optional<FileWriter::WriteMode> write_mode;
+    const std::optional<WriteMode> write_mode;
 
     // Describes the destination without opening it.
-    IndexFileTarget(
-        std::string path,
-        size_t file_size,
-        bool retain_on_success,
-        std::optional<FileWriter::WriteMode> write_mode = std::nullopt);
+    IndexFileTarget(std::string path,
+                    size_t file_size,
+                    bool retain_on_success,
+                    std::optional<WriteMode> write_mode = std::nullopt);
     IndexFileTarget(const IndexFileTarget&) = delete;
     IndexFileTarget&
     operator=(const IndexFileTarget&) = delete;

@@ -741,11 +741,11 @@ class V1RemoteSource::Impl {
         const auto bytes = PayloadBytes(files);
         // Logical entries must remain byte-for-byte concatenated for knowhere.
         // Use buffered positioned writes when an internal boundary is unaligned.
-        std::optional<FileWriter::WriteMode> mode;
+        std::optional<WriteMode> mode;
         size_t offset = 0;
         for (const auto& file : files) {
             if ((offset & FileWriter::ALIGNMENT_MASK) != 0) {
-                mode = FileWriter::WriteMode::BUFFERED;
+                mode = WriteMode::BUFFERED;
                 break;
             }
             offset += file.info.payload_bytes;

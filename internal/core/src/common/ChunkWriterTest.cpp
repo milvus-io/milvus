@@ -52,6 +52,7 @@ using milvus::MMAP_ARRAY_PADDING;
 using milvus::VectorArrayChunk;
 using milvus::VectorArrayChunkWriter;
 using milvus::storage::FileWriter;
+using milvus::storage::WriteMode;
 
 namespace {
 
@@ -774,8 +775,7 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
         for (auto backend :
              {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
             AsyncFileIO::SetBackend(backend);
-            for (auto mode : {FileWriter::WriteMode::BUFFERED,
-                              FileWriter::WriteMode::DIRECT}) {
+            for (auto mode : {WriteMode::BUFFERED, WriteMode::DIRECT}) {
                 FileWriter::Configure(mode, FileWriter::GetBufferSize());
                 auto target = std::make_shared<CountingMmapTarget>(
                     std::string(directory) + "/data",

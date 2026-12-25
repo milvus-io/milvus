@@ -631,8 +631,7 @@ TEST_F(LegacyIndexFileIOTest,
        UnalignedConcatenationUsesExplicitBufferedTarget) {
     test::TmpPath directory;
     const auto previous_mode = FileWriter::GetMode();
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
-                          FileWriter::GetBufferSize());
+    FileWriter::Configure(WriteMode::DIRECT, FileWriter::GetBufferSize());
     LocalFileIOPool::GetInstance().Configure(1);
     auto restore = folly::makeGuard([&] {
         LocalFileIOPool::GetInstance().Configure(0);
@@ -651,11 +650,8 @@ TEST_F(LegacyIndexFileIOTest,
         files.push_back(
             {path, Run(InspectLegacyIndexFileAsync(*source, kPriority))});
     }
-    auto file =
-        std::make_shared<IndexFileTarget>((directory.get() / "joined").string(),
-                                          8,
-                                          true,
-                                          FileWriter::WriteMode::BUFFERED);
+    auto file = std::make_shared<IndexFileTarget>(
+        (directory.get() / "joined").string(), 8, true, WriteMode::BUFFERED);
     const EntryTarget target = FileEntryTarget{file, 0, 8};
     // LOW uses the global DIRECT policy without the explicit target override.
     Run(ReadLegacyIndexFilesAsync(files,

@@ -1919,8 +1919,7 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamToFileWritesEntry) {
     auto restore = folly::makeGuard([&] {
         FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
     });
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
-                          FileWriter::GetBufferSize());
+    FileWriter::Configure(WriteMode::DIRECT, FileWriter::GetBufferSize());
     const std::string file_path = kV3FilePath + "_stream_to_file";
     const size_t entry_size = 3 * 1024 * 1024 + 19;
     auto data = GeneratePattern(entry_size);
@@ -2426,8 +2425,7 @@ TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
     auto restore_mode = folly::makeGuard([&] {
         FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
     });
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
-                          FileWriter::GetBufferSize());
+    FileWriter::Configure(WriteMode::DIRECT, FileWriter::GetBufferSize());
     auto& budget = LoadAdmissionController::GetInstance();
     const auto previous = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(previous); });
@@ -2604,8 +2602,7 @@ TEST_F(IndexEntryWriterV3Test,
     auto restore = folly::makeGuard([&] {
         FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
     });
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
-                          FileWriter::GetBufferSize());
+    FileWriter::Configure(WriteMode::DIRECT, FileWriter::GetBufferSize());
     const auto path = kV3FilePath + "_positioned_concat";
     const auto first = GeneratePattern(kMinStreamSliceSize + 1);
     const auto second = GeneratePattern(997);
@@ -2621,7 +2618,7 @@ TEST_F(IndexEntryWriterV3Test,
     FileWriter writer(local,
                       first.size() + second.size(),
                       io::Priority::LOW,
-                      FileWriter::WriteMode::BUFFERED);
+                      WriteMode::BUFFERED);
     folly::coro::blockingWait(reader->ReadEntryStreamAtAsync(
         "first", [&](size_t offset, const uint8_t* data, size_t len) {
             return writer.WriteAtAsync(offset, data, len);

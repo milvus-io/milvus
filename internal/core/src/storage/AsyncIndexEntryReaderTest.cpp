@@ -1294,8 +1294,7 @@ TEST_F(AsyncIndexEntryReaderTest,
     auto& pool = LocalFileIOPool::GetInstance();
     pool.Configure(1);
     const auto old_mode = FileWriter::GetMode();
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
-                          FileWriter::GetBufferSize());
+    FileWriter::Configure(WriteMode::DIRECT, FileWriter::GetBufferSize());
     auto restore = folly::makeGuard([&] {
         FileWriter::Configure(old_mode, FileWriter::GetBufferSize());
         pool.Configure(0);
@@ -1370,8 +1369,7 @@ TEST_F(AsyncIndexEntryReaderTest,
 TEST_F(AsyncIndexEntryReaderTest, SharedFilePadsEntryBoundaries) {
     milvus::test::ScopedLoadTransientBudget budget_guard(0);
     const auto old_mode = FileWriter::GetMode();
-    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
-                          FileWriter::GetBufferSize());
+    FileWriter::Configure(WriteMode::DIRECT, FileWriter::GetBufferSize());
     auto restore = folly::makeGuard(
         [&] { FileWriter::Configure(old_mode, FileWriter::GetBufferSize()); });
     const auto a = GeneratePattern(33);

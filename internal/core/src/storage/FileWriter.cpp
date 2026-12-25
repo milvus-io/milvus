@@ -249,7 +249,7 @@ io::WriteRateLimiter::AcquireAsync(
 FileWriter::FileWriter(std::string filename, io::Priority priority)
     : FileWriter(std::move(filename),
                  std::nullopt,
-                 OpenOptions{priority, AsyncFileIO::GetBackend()}) {
+                 FileWriterOptions{priority, AsyncFileIO::GetBackend()}) {
     Open();
 }
 
@@ -259,7 +259,7 @@ FileWriter::FileWriter(std::string filename,
                        std::optional<WriteMode> mode)
     : FileWriter(std::move(filename),
                  file_size,
-                 OpenOptions{priority, AsyncFileIO::GetBackend(), mode}) {
+                 FileWriterOptions{priority, AsyncFileIO::GetBackend(), mode}) {
     Open();
 }
 
@@ -271,21 +271,22 @@ FileWriter::Open() {
 }
 
 folly::coro::Task<std::unique_ptr<FileWriter>>
-FileWriter::OpenSequentialAsync(std::string filename, OpenOptions options) {
+FileWriter::OpenSequentialAsync(std::string filename,
+                                FileWriterOptions options) {
     return OpenAsync(std::move(filename), std::nullopt, options);
 }
 
 folly::coro::Task<std::unique_ptr<FileWriter>>
 FileWriter::OpenPositionedAsync(std::string filename,
                                 size_t file_size,
-                                OpenOptions options) {
+                                FileWriterOptions options) {
     return OpenAsync(std::move(filename), file_size, options);
 }
 
 folly::coro::Task<std::unique_ptr<FileWriter>>
 FileWriter::OpenAsync(std::string filename,
                       std::optional<size_t> file_size,
-                      OpenOptions options) {
+                      FileWriterOptions options) {
     auto writer = std::unique_ptr<FileWriter>(
         new FileWriter(std::move(filename), file_size, options));
     auto& io = AsyncFileIO::GetInstance(writer->async_backend_);
@@ -306,7 +307,7 @@ FileWriter::OpenAsync(std::string filename,
 
 FileWriter::FileWriter(std::string filename,
                        std::optional<size_t> file_size,
-                       OpenOptions options)
+                       FileWriterOptions options)
     : filename_(std::move(filename)),
       file_size_(file_size.value_or(0)),
       async_backend_(options.backend),
@@ -848,7 +849,7 @@ FileWriter::FinishAndMapAsync(bool populate) {
 }
 
 std::mutex FileWriter::config_mutex_;
-FileWriter::WriteMode FileWriter::mode_ = FileWriter::WriteMode::BUFFERED;
+WriteMode FileWriter::mode_ = WriteMode::BUFFERED;
 size_t FileWriter::buffer_size_ = DEFAULT_BUFFER_SIZE;
 
 void
@@ -891,7 +892,7 @@ FileWriter::NormalizeBufferSize(size_t buffer_size) {
     return buffer_size;
 }
 
-FileWriter::WriteMode
+WriteMode
 FileWriter::GetMode() {
     std::lock_guard lock(config_mutex_);
     return mode_;

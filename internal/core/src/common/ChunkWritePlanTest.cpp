@@ -111,7 +111,7 @@ class ChunkWritePlanFileTest : public testing::Test {
         std::filesystem::remove_all(dir_);
     }
     std::filesystem::path dir_;
-    FileWriter::WriteMode old_mode_;
+    WriteMode old_mode_;
     AsyncFileIO::Backend old_backend_;
 };
 
@@ -120,8 +120,7 @@ TEST_F(ChunkWritePlanFileTest,
     for (auto backend :
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
-        for (auto mode :
-             {FileWriter::WriteMode::BUFFERED, FileWriter::WriteMode::DIRECT}) {
+        for (auto mode : {WriteMode::BUFFERED, WriteMode::DIRECT}) {
             FileWriter::Configure(mode, FileWriter::GetBufferSize());
             const auto path = (dir_ / "data").string();
             auto source = std::make_shared<std::string>(
@@ -192,8 +191,7 @@ TEST_F(ChunkWritePlanFileTest, BackendSwitchBetweenDispatchAndOpen) {
 
 TEST_F(ChunkWritePlanFileTest, PoolTargetCanFinishInsideItsOnlyWorker) {
     AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
-    FileWriter::Configure(FileWriter::WriteMode::BUFFERED,
-                          FileWriter::GetBufferSize());
+    FileWriter::Configure(WriteMode::BUFFERED, FileWriter::GetBufferSize());
     LocalFileIOPool::GetInstance().Configure(1);
     folly::coro::blockingWait(RunLocalFileIOAsync(
         [&] {
