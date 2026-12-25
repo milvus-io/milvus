@@ -117,10 +117,7 @@ func (t *RefreshExternalCollectionTask) prepareMilvusTableL0Deltalogs(
 				if err := ensureContext(ctx); err != nil {
 					return nil, err
 				}
-				entries = append(entries, packed.DeltaLogEntry{
-					Path:       sourcePath,
-					NumEntries: binlog.GetEntriesNum(),
-				})
+				entries = append(entries, packed.DeltaLogEntryFromBinlog(binlog))
 			}
 		}
 	}
@@ -735,6 +732,8 @@ func (t *RefreshExternalCollectionTask) writeMilvusTableVirtualPKDeltalog(
 	return packed.DeltaLogEntry{
 		Path:       targetPath,
 		NumEntries: int64(len(virtualPKs)),
+		FileSize:   storage.PackedDeltalogFileSize(writer),
+		MemorySize: int64(writer.GetWrittenUncompressed()),
 	}, nil
 }
 

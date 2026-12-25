@@ -89,6 +89,8 @@ func testManifestFieldIDsFromColumns(columnNames []*string, numColumns int) (map
 func testManifestDeltaLogs(paths []*string, entries []uint32, count uint32) ([]*datapb.FieldBinlog, error) {
 	var manifest C.LoonManifest
 	manifest.delta_logs.num_delta_logs = C.uint32_t(count)
+	manifest.delta_logs.file_sizes = unsafe.SliceData(make([]C.int64_t, count))
+	manifest.delta_logs.memory_sizes = unsafe.SliceData(make([]C.int64_t, count))
 	var cPaths []*C.char
 	if len(paths) > 0 {
 		cPaths = make([]*C.char, len(paths))

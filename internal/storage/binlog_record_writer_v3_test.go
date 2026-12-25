@@ -156,6 +156,8 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 	bfMemorySize, err := strconv.ParseInt(bfStat.Metadata["memory_size"], 10, 64)
 	require.NoError(t, err)
 	require.Positive(t, bfMemorySize)
+	assert.Equal(t, bfMemorySize, bfStat.FileSize)
+	assert.Equal(t, bfMemorySize, bfStat.MemorySize)
 	assert.True(t, strings.Contains(bfStat.Paths[0], "/_stats/bloom_filter.100/"))
 	assert.NotContains(t, bfStat.Paths[0], "stats_log")
 
@@ -163,6 +165,10 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 	bm25Stat, ok := stats[bm25Key]
 	require.True(t, ok, "TEXT manifest writer must register BM25 stats under %q", bm25Key)
 	require.NotEmpty(t, bm25Stat.Paths)
+	bm25Bytes, err := packed.ReadFile(cfg, bm25Stat.Paths[0])
+	require.NoError(t, err)
+	assert.EqualValues(t, len(bm25Bytes), bm25Stat.FileSize)
+	assert.EqualValues(t, len(bm25Bytes), bm25Stat.MemorySize)
 	assert.True(t, strings.Contains(bm25Stat.Paths[0], "/_stats/bm25.102/"))
 	assert.NotContains(t, bm25Stat.Paths[0], "stats_log")
 

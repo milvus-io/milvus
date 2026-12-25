@@ -83,12 +83,12 @@ func TestL0CompactionCommitsDeltalogsToV3Manifest(t *testing.T) {
 
 	deltaPath := basePath + "/_delta/9001"
 	deltalogs := []*datapb.FieldBinlog{{
-		Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: deltaPath, EntriesNum: 3, MemorySize: 128}},
+		Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: deltaPath, EntriesNum: 3, LogSize: 81, MemorySize: 128}},
 	}}
 	commit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).To(
 		func(_ context.Context, _ *packed.ManifestIOContext, baseManifest string, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (packed.ManifestUpdateResult, error) {
 			require.Equal(t, oldManifest, baseManifest)
-			require.Equal(t, []packed.DeltaLogEntry{{Path: deltaPath, NumEntries: 3}}, updates.DeltaLogs)
+			require.Equal(t, []packed.DeltaLogEntry{{Path: deltaPath, NumEntries: 3, FileSize: 81, MemorySize: 128}}, updates.DeltaLogs)
 			return meta.MockManifestUpdateResult(newManifest, updates), nil
 		},
 	).Build()

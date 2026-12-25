@@ -678,14 +678,14 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_VirtualPKColum
 			task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 			task.columns = []string{"101", "103"}
 			targetLogs := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
-				{LogPath: basePath + "/_delta/88", EntriesNum: 7},
+				{LogPath: basePath + "/_delta/88", EntriesNum: 7, LogSize: 96, MemorySize: 112},
 				{LogPath: basePath + "/_delta/89", EntriesNum: 0},
 			}}}
 			sourceLogs := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
 				{LogID: 88, LogPath: "s3://source/segment/_delta/88", EntriesNum: 9},
 				{LogID: 89, LogPath: "s3://source/segment/_delta/89", EntriesNum: 2},
 			}}}
-			want := []packed.DeltaLogEntry{{Path: basePath + "/_delta/88", NumEntries: 7}, {Path: basePath + "/_delta/89"}}
+			want := []packed.DeltaLogEntry{{Path: basePath + "/_delta/88", NumEntries: 7, FileSize: 96, MemorySize: 112}, {Path: basePath + "/_delta/89"}}
 			if tc.empty {
 				targetLogs, sourceLogs, want = nil, nil, nil
 			}

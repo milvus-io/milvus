@@ -599,6 +599,7 @@ func TestAddL0DeltalogsAndUpdateManifestOperator(t *testing.T) {
 			LogID:      9001,
 			LogPath:    basePath + "/_delta/9001",
 			EntriesNum: 3,
+			LogSize:    91,
 			MemorySize: 128,
 		}},
 	}}
@@ -610,6 +611,8 @@ func TestAddL0DeltalogsAndUpdateManifestOperator(t *testing.T) {
 			require.Len(t, deltaLogs, 1)
 			require.Equal(t, basePath+"/_delta/9001", deltaLogs[0].Path)
 			require.EqualValues(t, 3, deltaLogs[0].NumEntries)
+			require.EqualValues(t, 91, deltaLogs[0].FileSize)
+			require.EqualValues(t, 128, deltaLogs[0].MemorySize)
 			return newManifest, nil
 		},
 	)

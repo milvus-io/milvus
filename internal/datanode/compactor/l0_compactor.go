@@ -246,11 +246,8 @@ func (target *l0Target) finish() error {
 	}
 	target.result.NumOfRows = out.log.EntriesNum
 	out.log.MemorySize = int64(out.writer.GetWrittenUncompressed())
-	// Packed deltalogs have one column group. Close records its file size.
-	if packed, ok := out.writer.(interface {
-		GetColumnGroupWrittenCompressed(typeutil.UniqueID) uint64
-	}); ok {
-		out.log.LogSize = int64(packed.GetColumnGroupWrittenCompressed(0))
+	if size := storage.PackedDeltalogFileSize(out.writer); size > 0 {
+		out.log.LogSize = size
 	}
 	return nil
 }

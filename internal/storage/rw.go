@@ -862,6 +862,17 @@ func NewDeltalogWriter(
 	}
 }
 
+// PackedDeltalogFileSize returns the single column group's stored bytes after
+// Close. Legacy writers report their size through the uploader instead.
+func PackedDeltalogFileSize(writer RecordWriter) int64 {
+	if w, ok := writer.(interface {
+		GetColumnGroupWrittenCompressed(typeutil.UniqueID) uint64
+	}); ok {
+		return int64(w.GetColumnGroupWrittenCompressed(0))
+	}
+	return 0
+}
+
 func NewDeltalogReader(
 	ctx context.Context,
 	pkType schemapb.DataType,
