@@ -191,8 +191,11 @@ func (c *Checker) Start() {
 				case datapb.CopySegmentJobState_CopySegmentJobFailed:
 					c.CheckFailedJob(job)
 				}
-				// Check timeout for all states
-				c.tryTimeoutJob(job)
+				// Check timeout for all states (skip legacy jobs already attempted
+				// above so a failing group abort does not wait twice in one tick).
+				if !isLegacyUpgradeCopyJob(job) {
+					c.tryTimeoutJob(job)
+				}
 				// Check GC for terminal states (Completed/Failed)
 				c.checkGC(job)
 			}
@@ -604,6 +607,29 @@ func (c *Checker) checkCopyingJob(job CopySegmentJob) {
 // error cannot hold Meta.groupMu indefinitely or block graceful shutdown.
 var legacyAbortGroupTimeout = 10 * time.Second
 
+func abortCopyProducerChange(ctx context.Context, mt *meta.Meta, taskID int64, reason string) error {
+	if mt == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	g := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, taskID, "")
+	if g == nil || g.State == model.SegmentChangeStateCommitted {
+		return nil
+	}
+	abortCtx, cancel := context.WithTimeout(ctx, legacyAbortGroupTimeout)
+	err := mt.AbortProducerChange(abortCtx, g, reason)
+	cancel()
+	if err != nil {
+		if fresh := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, taskID, ""); fresh != nil && fresh.State == model.SegmentChangeStateCommitted {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 func abortLegacyCopyGroups(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta, jobID int64) error {
 	if mt == nil {
 		return nil
@@ -612,17 +638,7 @@ func abortLegacyCopyGroups(ctx context.Context, mt *meta.Meta, copyMeta CopySegm
 		ctx = context.TODO()
 	}
 	for _, t := range copyMeta.GetTasksByJobID(ctx, jobID) {
-		g := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "")
-		if g == nil || g.State == model.SegmentChangeStateCommitted {
-			continue
-		}
-		abortCtx, cancel := context.WithTimeout(ctx, legacyAbortGroupTimeout)
-		err := mt.AbortProducerChange(abortCtx, g, "copy job failed")
-		cancel()
-		if err != nil {
-			if fresh := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), ""); fresh != nil && fresh.State == model.SegmentChangeStateCommitted {
-				continue
-			}
+		if err := abortCopyProducerChange(ctx, mt, t.GetTaskId(), "copy job failed"); err != nil {
 			return err
 		}
 	}
@@ -787,8 +803,7 @@ func (c *Checker) CheckFailedJob(job CopySegmentJob) {
 	allTasks := c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId())
 	if c.Meta != nil {
 		for _, t := range allTasks {
-			g := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "")
-			if err := c.Meta.AbortProducerChange(c.Ctx, g, "copy job failed"); err != nil {
+			if err := abortCopyProducerChange(c.Ctx, c.Meta, t.GetTaskId(), "copy job failed"); err != nil {
 				log.Warn(c.Ctx, "cannot reclaim failed copy group", mlog.Err(err))
 				return
 			}

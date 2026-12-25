@@ -338,11 +338,11 @@ func (s *Inspector) ProcessFailed(task CopySegmentTask) {
 		if group.State == model.SegmentChangeStateCommitted {
 			return
 		}
-		abortCtx, cancel := context.WithTimeout(ctx, legacyAbortGroupTimeout)
-		err := s.Meta.AbortProducerChange(abortCtx, group, "copy task failed")
-		cancel()
-		if err != nil {
+		if err := abortCopyProducerChange(ctx, s.Meta, task.GetTaskId(), "copy task failed"); err != nil {
 			mlog.Warn(ctx, "cannot reclaim failed copy publication", mlog.FieldTaskID(task.GetTaskId()), mlog.Err(err))
+			return
+		}
+		if fresh := s.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); fresh != nil && fresh.State == model.SegmentChangeStateCommitted {
 			return
 		}
 	}
@@ -379,12 +379,25 @@ func (s *Inspector) releaseTerminalWorker(task CopySegmentTask) {
 	if s.Cluster == nil || task.GetNodeId() == meta.NullNodeID {
 		return
 	}
-	state := task.GetTaskState()
-	if state != taskcommon.Failed && state != taskcommon.Finished {
+	isTerminal := func() bool {
+		state := task.GetTaskState()
+		return state == taskcommon.Failed || state == taskcommon.Finished
+	}
+	if !isTerminal() {
 		return
 	}
 	if s.Scheduler != nil {
 		s.Scheduler.RemoveTask(task.GetTaskId())
+		// Recheck after draining any in-flight QueryTaskOnWorker callback:
+		// a completed reply whose CleanupRequired persistence failed flips
+		// GetTaskState() back to InProgress and must keep polling.
+		if !isTerminal() {
+			s.Scheduler.Enqueue(task)
+			return
+		}
+	}
+	if task.GetNodeId() == meta.NullNodeID {
+		return
 	}
 	task.DropTaskOnWorker(s.Cluster)
 }

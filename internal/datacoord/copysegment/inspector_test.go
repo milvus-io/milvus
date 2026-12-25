@@ -36,6 +36,7 @@ import (
 type recordingCopyScheduler struct {
 	task2.GlobalScheduler
 	enqueuedTaskIDs []int64
+	removedTaskIDs  []int64
 	abortedTaskIDs  []int64
 }
 
@@ -46,7 +47,7 @@ func (r *recordingCopyScheduler) Enqueue(t task2.Task) {
 }
 
 func (r *recordingCopyScheduler) RemoveTask(taskID int64) {
-	r.abortedTaskIDs = append(r.abortedTaskIDs, taskID)
+	r.removedTaskIDs = append(r.removedTaskIDs, taskID)
 }
 
 func (r *recordingCopyScheduler) AbortAndRemoveTask(taskID int64) {

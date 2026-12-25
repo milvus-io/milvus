@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	task2 "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -45,7 +46,7 @@ type stubCopyCluster struct {
 	createCalls int
 	queryFn     func(nodeID int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error)
 	dropFn      func(nodeID int64, taskID int64) error
-	dropCalls   int
+	dropCalls   atomic.Int32
 }
 
 func (s *stubCopyCluster) CreateCopySegment(_ int64, _ *datapb.CopySegmentRequest, _ int64, _ bool, _ taskcommon.Resource) error {
@@ -61,7 +62,7 @@ func (s *stubCopyCluster) QueryCopySegment(nodeID int64, in *datapb.QueryCopySeg
 }
 
 func (s *stubCopyCluster) DropCopySegment(nodeID int64, taskID int64) error {
-	s.dropCalls++
+	s.dropCalls.Add(1)
 	if s.dropFn != nil {
 		return s.dropFn(nodeID, taskID)
 	}
@@ -320,6 +321,9 @@ func TestLegacyUpgradeInspectorDropsSegmentsReleasesWorkersAndUnblocksGC(t *test
 	require.False(t, m.GetSegment(ctx, 302).GetIsImporting())
 
 	inspector.runCleanupOnce(ctx)
+	require.ElementsMatch(t, []int64{3001, 3002}, sched.removedTaskIDs, "releaseTerminalWorker must use RemoveTask")
+	require.Empty(t, sched.abortedTaskIDs, "releaseTerminalWorker must not call AbortAndRemoveTask")
+	require.Equal(t, int32(2), deadCluster.dropCalls.Load(), "each assigned task must issue exactly one Drop RPC per round")
 	require.Equal(t, int64(meta.NullNodeID), copyMeta.GetTask(ctx, 3001).GetNodeId())
 	require.Equal(t, int64(meta.NullNodeID), copyMeta.GetTask(ctx, 3002).GetNodeId())
 
@@ -360,12 +364,12 @@ func TestInspectorMasterTaskDropRetryAndNonPreemption(t *testing.T) {
 
 	// Before any scheduler DropTaskOnWorker attempt fails, Inspector leaves ordinary tasks alone.
 	inspector.runCleanupOnce(ctx)
-	require.Zero(t, cluster.dropCalls)
+	require.Equal(t, int32(0), cluster.dropCalls.Load())
 	require.Equal(t, int64(10), copyMeta.GetTask(ctx, 4001).GetNodeId())
 
 	// Failed scheduler drop arms dropRetryPending.
 	failedTask.DropTaskOnWorker(cluster)
-	require.Equal(t, 1, cluster.dropCalls)
+	require.Equal(t, int32(1), cluster.dropCalls.Load())
 	require.True(t, failedTask.dropRetryPending.Load())
 
 	// Retry hits catalog clear-NodeID failure; dropRetryPending stays armed.
@@ -378,13 +382,13 @@ func TestInspectorMasterTaskDropRetryAndNonPreemption(t *testing.T) {
 	).Build()
 	inspector.runCleanupOnce(ctx)
 	catFail.UnPatch()
-	require.Equal(t, 2, cluster.dropCalls)
+	require.Equal(t, int32(2), cluster.dropCalls.Load())
 	require.Equal(t, int64(10), copyMeta.GetTask(ctx, 4001).GetNodeId())
 	require.True(t, failedTask.dropRetryPending.Load())
 
 	// Next Inspector pass clears NodeId and disarms dropRetryPending.
 	inspector.runCleanupOnce(ctx)
-	require.Equal(t, 3, cluster.dropCalls)
+	require.Equal(t, int32(3), cluster.dropCalls.Load())
 	require.Equal(t, int64(meta.NullNodeID), copyMeta.GetTask(ctx, 4001).GetNodeId())
 	require.False(t, failedTask.dropRetryPending.Load())
 }
@@ -744,4 +748,205 @@ func TestLegacyUpgradeAbortBoundsReclaimFailureAndReleasesLock(t *testing.T) {
 		require.NotNil(t, g)
 		require.Equal(t, model.SegmentChangeStateAborted, g.State)
 	})
+
+	t.Run("check_failed_job_and_cleanup_rejected_copy_bound_reclaim", func(t *testing.T) {
+		oldTimeout := legacyAbortGroupTimeout
+		legacyAbortGroupTimeout = 80 * time.Millisecond
+		t.Cleanup(func() { legacyAbortGroupTimeout = oldTimeout })
+
+		ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 703, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, IsImporting: true, NumOfRows: 10,
+		})))
+		_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+			GroupID: 7003, SourceJobID: 7003,
+			Source: model.SegmentChangeSourceCopySegment, CollectionID: 200, NewSegmentIDs: []int64{703},
+		}, true)
+		require.NoError(t, err)
+		require.True(t, staged)
+
+		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 3, TargetSegmentId: 703, PartitionId: 10}}
+		job := &Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 702, CollectionId: 200,
+				State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+				CreatesCollection: false,
+				IdMappings:        mappings,
+			},
+			Tr: timerecord.NewTimeRecorder("bounded-check-failed"),
+		}
+		require.NoError(t, copyMeta.AddJob(ctx, job))
+		task := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t7003"), Times: taskcommon.NewTimes()}
+		task.Task.Store(&datapb.CopySegmentTask{
+			TaskId: 7003, JobId: 702, CollectionId: 200, NodeId: meta.NullNodeID,
+			State: datapb.CopySegmentTaskState_CopySegmentTaskFailed, CleanupRequired: true, IdMappings: mappings,
+		})
+		require.NoError(t, copyMeta.AddTask(ctx, task))
+
+		checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+		defer checker.Close()
+
+		var calls atomic.Int32
+		var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+		catPatch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+			func(c *kvdatacoord.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+				if calls.Add(1) == 1 {
+					return origUpdate(c, callCtx, actions...)
+				}
+				return merr.ErrServiceUnavailable
+			},
+		).Build()
+		defer catPatch.UnPatch()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			checker.CheckFailedJob(job)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("CheckFailedJob did not exit within bounded reclaim timeout")
+		}
+		g := m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 7003, "")
+		require.NotNil(t, g)
+		require.Equal(t, model.SegmentChangeStateAborted, g.State)
+
+		cleanupDone := make(chan error, 1)
+		go func() {
+			cleanupDone <- CleanupRejectedCopy(ctx, task, m, copyMeta)
+		}()
+		select {
+		case cleanupErr := <-cleanupDone:
+			require.Error(t, cleanupErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("CleanupRejectedCopy did not exit within bounded reclaim timeout")
+		}
+		// groupMu must be unlocked after both bounded retries return.
+		require.NotNil(t, m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 7003, ""))
+	})
+}
+
+func TestInspectorReleaseTerminalWorkerPreservesInFlightCleanupRetry(t *testing.T) {
+	oldScheduleInterval := Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue("20")
+	defer Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue(oldScheduleInterval)
+
+	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 801, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Importing, IsImporting: true,
+	})))
+	mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 801, PartitionId: 10}}
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId: 800, CollectionId: 200,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: false,
+			IdMappings:        mappings,
+		},
+		Tr: timerecord.NewTimeRecorder("inflight-cleanup-retry"),
+	}
+	require.NoError(t, copyMeta.AddJob(ctx, job))
+
+	task := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t8001"), Times: taskcommon.NewTimes()}
+	task.Task.Store(&datapb.CopySegmentTask{
+		TaskId:          8001,
+		JobId:           800,
+		CollectionId:    200,
+		NodeId:          10,
+		State:           datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		CleanupPrefixes: []string{"files/insert_log/200/10/801/"},
+		IdMappings:      mappings,
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, task))
+
+	queryEntered := make(chan struct{})
+	releaseQuery := make(chan struct{})
+	var queryCalls atomic.Int32
+	cluster := &stubCopyCluster{
+		queryFn: func(_ int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+			if queryCalls.Add(1) == 1 {
+				close(queryEntered)
+				<-releaseQuery
+			}
+			return &datapb.QueryCopySegmentResponse{
+				TaskID: in.GetTaskID(),
+				State:  datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+			}, nil
+		},
+	}
+
+	sched := task2.NewGlobalTaskScheduler(ctx, cluster)
+	sched.Enqueue(task)
+	sched.Start()
+	schedStopped := false
+	stopSched := func() {
+		if !schedStopped {
+			schedStopped = true
+			sched.Stop()
+		}
+	}
+	defer stopSched()
+
+	select {
+	case <-queryEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scheduler did not start in-flight QueryTaskOnWorker")
+	}
+
+	// While QueryTaskOnWorker holds the scheduler read lock, Checker marks the task Failed.
+	checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+	defer checker.Close()
+	checker.CheckFailedJob(job)
+	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, copyMeta.GetTask(ctx, 8001).GetState())
+
+	// Inspector enters releaseTerminalWorker, observes Failed, and blocks on sched.RemoveTask.
+	inspector := NewCopySegmentInspector(ctx, m, copyMeta, sched, cluster).(*Inspector)
+	defer inspector.Close()
+	releaseDone := make(chan struct{})
+	go func() {
+		defer close(releaseDone)
+		inspector.releaseTerminalWorker(task)
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	// Fail the first CleanupRequired persistence so QueryTaskOnWorker leaves
+	// cleanupAdmissionPending=true (GetTaskState()==InProgress) for retry.
+	var failUpdate atomic.Bool
+	failUpdate.Store(true)
+	var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+	catPatch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+		func(c *kvdatacoord.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+			if failUpdate.Load() {
+				return merr.ErrServiceUnavailable
+			}
+			return origUpdate(c, callCtx, actions...)
+		},
+	).Build()
+	defer func() {
+		stopSched()
+		catPatch.UnPatch()
+	}()
+
+	close(releaseQuery)
+	select {
+	case <-releaseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("releaseTerminalWorker did not return after QueryTaskOnWorker finished")
+	}
+
+	// releaseTerminalWorker must have re-enqueued the task and skipped DropTaskOnWorker.
+	require.Equal(t, int32(0), cluster.dropCalls.Load(), "must not drop worker while CleanupRequired retry is pending")
+	require.Equal(t, int64(10), copyMeta.GetTask(ctx, 8001).GetNodeId())
+	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
+
+	// Allow CleanupRequired persistence to succeed; the re-enqueued poll must persist
+	// CleanupRequired=true and then release the worker cleanly.
+	failUpdate.Store(false)
+	require.Eventually(t, func() bool {
+		cur := copyMeta.GetTask(ctx, 8001)
+		return cur != nil && cur.GetCleanupRequired() && cur.GetNodeId() == meta.NullNodeID && cluster.dropCalls.Load() >= 1
+	}, 3*time.Second, 20*time.Millisecond)
+	stopSched()
 }

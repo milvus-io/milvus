@@ -37,6 +37,8 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvcatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -466,15 +468,41 @@ func TestSegmentChangeCopyPublication(t *testing.T) {
 	require.False(t, copyMeta.GetTask(t.Context(), task.GetTaskId()).GetCleanupRequired())
 }
 
+func newLegacyCopySegmentChangeMeta(t *testing.T) (*meta.Meta, []*datapb.FieldBinlog) {
+	t.Helper()
+	catalog := kvcatalog.NewCatalog(meta.NewMetaMemoryKV(), "")
+	m, err := meta.NewMeta(t.Context(), catalog, nil, meta.NewMetaStoreWithCollections(catalog, 10), nil, meta.NoDomainMetas)
+	require.NoError(t, err)
+	t.Cleanup(m.CloseManifestCommitExecutor)
+	m.AddCollection(&meta.CollectionInfo{ID: 10, Schema: readinessVectorSchema(), VChannelNames: []string{"ch-1"}})
+	manager := dataview.NewManager(m.Catalog, nil)
+	m.DataViewManager = manager
+	_, err = manager.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
+	require.NoError(t, err)
+	_, err = manager.RecomputeNow(t.Context(), 10, m.LoadableProjection)
+	require.NoError(t, err)
+	logs := []*datapb.FieldBinlog{{FieldID: 2, Binlogs: []*datapb.Binlog{{LogID: 11, EntriesNum: 84}}}}
+	return m, logs
+}
+
+func reloadLegacyCopySegmentChangeMeta(t *testing.T, old *meta.Meta) *meta.Meta {
+	t.Helper()
+	m, err := meta.NewMeta(t.Context(), old.Catalog, nil, meta.NewMetaStoreWithCollections(old.Catalog, 10), nil, meta.NoDomainMetas)
+	require.NoError(t, err)
+	t.Cleanup(m.CloseManifestCommitExecutor)
+	m.AddCollection(&meta.CollectionInfo{ID: 10, Schema: readinessVectorSchema(), VChannelNames: []string{"ch-1"}})
+	return m
+}
+
 func TestSegmentChangeLegacyCopyCheckerAbortsReadyGroupBeforePublish(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
-	m, _, result := seedMixProducer(t)
+	m, insertLogs := newLegacyCopySegmentChangeMeta(t)
 	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7000,
 	})))
 	require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
-		meta.UpdateBinlogsOperator(1001, result.Segments[0].InsertLogs, nil, nil, nil),
+		meta.UpdateBinlogsOperator(1001, insertLogs, nil, nil, nil),
 	))
 
 	task := copysegment.CreateTestCopyTask(10, 1001)
@@ -543,7 +571,7 @@ func TestSegmentChangeLegacyCopyCheckerAbortsReadyGroupBeforePublish(t *testing.
 		State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7001,
 	})))
 	require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
-		meta.UpdateBinlogsOperator(1002, result.Segments[0].InsertLogs, nil, nil, nil),
+		meta.UpdateBinlogsOperator(1002, insertLogs, nil, nil, nil),
 	))
 	task2 := copysegment.CreateTestCopyTask(10, 1002).(*copysegment.Task)
 	task2.Task.Load().TaskId = 2002
@@ -589,13 +617,13 @@ func (s *stubLostCopyCluster) QueryCopySegment(nodeID int64, _ *datapb.QueryCopy
 
 func TestSegmentChangeLegacyCopyCommittedSurvivesCleanerAndRestart(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
-	m, _, result := seedMixProducer(t)
+	m, insertLogs := newLegacyCopySegmentChangeMeta(t)
 	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 1003, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7002,
 	})))
 	require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
-		meta.UpdateBinlogsOperator(1003, result.Segments[0].InsertLogs, nil, nil, nil),
+		meta.UpdateBinlogsOperator(1003, insertLogs, nil, nil, nil),
 	))
 
 	task := copysegment.CreateTestCopyTask(10, 1003).(*copysegment.Task)
@@ -651,7 +679,7 @@ func TestSegmentChangeLegacyCopyCommittedSurvivesCleanerAndRestart(t *testing.T)
 	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 1003).GetState())
 
 	// Simulate coordinator restart from persisted catalog, run cleaner + inspector again.
-	reloadedMeta := reloadSegmentChangeMeta(t, m)
+	reloadedMeta := reloadLegacyCopySegmentChangeMeta(t, m)
 	reloadedCopyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), reloadedMeta.Catalog, reloadedMeta, nil, nil, nil)
 	require.NoError(t, err)
 	reloadedCleaner := &segmentChangeCleaner{mt: reloadedMeta, copyMeta: reloadedCopyMeta}
@@ -674,13 +702,13 @@ func TestSegmentChangeLegacyCopyWorkerLossAndLateSyncAbortSiblingGroup(t *testin
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 
 	t.Run("lost_worker_aborts_sibling_ready_group", func(t *testing.T) {
-		m, _, result := seedMixProducer(t)
+		m, insertLogs := newLegacyCopySegmentChangeMeta(t)
 		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID: 1004, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7003,
 		})))
 		require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
-			meta.UpdateBinlogsOperator(1004, result.Segments[0].InsertLogs, nil, nil, nil),
+			meta.UpdateBinlogsOperator(1004, insertLogs, nil, nil, nil),
 		))
 		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID: 1005, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
@@ -742,13 +770,13 @@ func TestSegmentChangeLegacyCopyWorkerLossAndLateSyncAbortSiblingGroup(t *testin
 	})
 
 	t.Run("late_sync_aborts_sibling_ready_group", func(t *testing.T) {
-		m, _, result := seedMixProducer(t)
+		m, insertLogs := newLegacyCopySegmentChangeMeta(t)
 		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID: 1006, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7004,
 		})))
 		require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
-			meta.UpdateBinlogsOperator(1006, result.Segments[0].InsertLogs, nil, nil, nil),
+			meta.UpdateBinlogsOperator(1006, insertLogs, nil, nil, nil),
 		))
 		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID: 1007, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
@@ -812,6 +840,119 @@ func TestSegmentChangeLegacyCopyWorkerLossAndLateSyncAbortSiblingGroup(t *testin
 				"sibling READY group must be aborted before late sync exposes Failed job")
 		}
 	})
+}
+
+func TestSegmentChangeLegacyCopyReclaimTimeoutAllowsShutdownWithInFlightQuery(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+	oldScheduleInterval := Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue("10")
+	defer Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue(oldScheduleInterval)
+
+	oldTimeout := segmentChangeReclaimTimeout
+	segmentChangeReclaimTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { segmentChangeReclaimTimeout = oldTimeout })
+
+	m, insertLogs := newLegacyCopySegmentChangeMeta(t)
+	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1008, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7005,
+	})))
+	require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+		meta.UpdateBinlogsOperator(1008, insertLogs, nil, nil, nil),
+	))
+	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1009, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Importing, IsImporting: true,
+	})))
+
+	copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
+	require.NoError(t, err)
+
+	// Persist an ABORTED legacy copy group (the exact state left after Checker's
+	// bounded AbortProducerChange times out on a persistent catalog failure).
+	group, staged, err := m.StageAdmittedChange(t.Context(), &model.SegmentChangeGroup{
+		GroupID: 5001, SourceJobID: 5001,
+		Source: model.SegmentChangeSourceCopySegment, CollectionID: 10, NewSegmentIDs: []int64{1008}, PreserveMemberTimestamps: true,
+	}, true)
+	require.NoError(t, err)
+	require.True(t, staged)
+	aborted := group.Clone()
+	aborted.State = model.SegmentChangeStateAborted
+	aborted.FailReason = "copy job failed"
+	require.NoError(t, m.UpdateSegmentChangeGroup(t.Context(), aborted))
+
+	// Another copy task is InProgress on GlobalTaskScheduler and will call
+	// resumeCopyPublication -> Meta.ProducerChangeGroup (acquiring Meta.groupMu.RLock).
+	otherTask := copysegment.CreateTestCopyTask(10, 1009).(*copysegment.Task)
+	otherTask.Ctx = t.Context()
+	otherTask.Meta = m
+	otherTask.CopyMeta = copyMeta
+	otherTask.Task.Load().TaskId = 5002
+	otherTask.Task.Load().JobId = 501
+	otherTask.Task.Load().NodeId = 10
+	otherTask.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+	otherJob := &copysegment.Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId: 501, CollectionId: 10,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: true,
+			IdMappings:        otherTask.GetIdMappings(),
+		},
+	}
+	require.NoError(t, copyMeta.AddJob(t.Context(), otherJob))
+	require.NoError(t, copyMeta.AddTask(t.Context(), otherTask))
+
+	// Fail all catalog writes so ReclaimSegmentChangeGroup retries until deadline.
+	reclaimEntered := make(chan struct{})
+	var enteredOnce atomic.Bool
+	var origUpdate func(*kvcatalog.Catalog, context.Context, ...metastore.UpdateAction) error
+	catPatch := mockey.Mock((*kvcatalog.Catalog).Update).Origin(&origUpdate).To(
+		func(c *kvcatalog.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+			if enteredOnce.CompareAndSwap(false, true) {
+				close(reclaimEntered)
+			}
+			return merr.ErrServiceUnavailable
+		},
+	).Build()
+	defer catPatch.UnPatch()
+
+	// Use a context that is NOT canceled before scheduler.Stop() returns — matching
+	// DataCoord Server.Stop() ordering (globalScheduler.Stop before segmentChangeInspector.Stop).
+	scInspector := newSegmentChangeInspector(t.Context(), m, &stubSegmentChangeAllocator{})
+	reclaimDone := make(chan struct{})
+	go func() {
+		defer close(reclaimDone)
+		scInspector.checkAllGroups(t.Context())
+	}()
+
+	select {
+	case <-reclaimEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("segmentChangeInspector did not enter ReclaimSegmentChangeGroup")
+	}
+
+	// Start scheduler with an in-flight copy query contending on Meta.groupMu.RLock,
+	// then call Stop() while catalog writes continue failing.
+	sched := task.NewGlobalTaskScheduler(t.Context(), &stubLostCopyCluster{})
+	sched.Enqueue(otherTask)
+	sched.Start()
+	time.Sleep(25 * time.Millisecond)
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		sched.Stop()
+	}()
+
+	select {
+	case <-reclaimDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("segmentChangeInspector.checkAllGroups did not exit within bounded reclaim timeout")
+	}
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("globalTaskScheduler.Stop deadlocked waiting behind segmentChangeInspector reclaim")
+	}
 }
 
 func TestSegmentChangeExternalRefreshMembership(t *testing.T) {

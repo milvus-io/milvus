@@ -842,8 +842,11 @@ func CleanupRejectedCopy(ctx context.Context, task CopySegmentTask, mt *meta.Met
 		if group.State == model.SegmentChangeStateCommitted {
 			return copyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskCleanup(false))
 		}
-		if err := mt.AbortProducerChange(ctx, group, "copy task rejected"); err != nil {
+		if err := abortCopyProducerChange(ctx, mt, task.GetTaskId(), "copy task rejected"); err != nil {
 			return err
+		}
+		if fresh := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); fresh != nil && fresh.State == model.SegmentChangeStateCommitted {
+			return copyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskCleanup(false))
 		}
 	}
 	for _, mapping := range task.GetIdMappings() {

@@ -419,8 +419,15 @@ func (i *segmentChangeInspector) applyTerminalTransition(ctx context.Context, g 
 		mlog.String("reason", reason))
 }
 
+// segmentChangeReclaimTimeout bounds each ReclaimSegmentChangeGroup call so a
+// persistent catalog write error cannot hold Meta.groupMu indefinitely and
+// block in-flight scheduler queries or DataCoord shutdown.
+var segmentChangeReclaimTimeout = 10 * time.Second
+
 func (i *segmentChangeInspector) reclaimGroup(ctx context.Context, g *model.SegmentChangeGroup) {
-	if err := i.mt.ReclaimSegmentChangeGroup(ctx, g); err != nil {
+	reclaimCtx, cancel := context.WithTimeout(ctx, segmentChangeReclaimTimeout)
+	defer cancel()
+	if err := i.mt.ReclaimSegmentChangeGroup(reclaimCtx, g); err != nil {
 		mlog.Warn(ctx, "segment change member reclamation failed, will retry",
 			mlog.Int64("groupID", g.GroupID), mlog.Err(err))
 	}
