@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
@@ -199,7 +200,7 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 		firstReady, secondReady, firstFailed := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
 		first.view.req.OnReady = func(map[int64][]int64) { firstReady <- struct{}{} }
 		second.view.req.OnReady = func(map[int64][]int64) { secondReady <- struct{}{} }
-		first.view.req.OnUnrecoverable = func() { firstFailed <- struct{}{} }
+		first.view.req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { firstFailed <- struct{}{} }
 
 		f.caughtUp = false
 		f.wake()

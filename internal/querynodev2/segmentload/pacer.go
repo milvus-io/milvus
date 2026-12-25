@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -321,6 +322,8 @@ func (p *segmentLoadPacer) admit(ctx context.Context, duf *diskUsageFetcher, seg
 			if retryGPU && p.gpuBusy() {
 				// Wait for the active GPU load without spending a physical retry.
 				gpuErr = &inflightLoadError{error: gpuErr, waitForGPU: true, maxOtherBytes: math.MaxUint64}
+			} else if !retryGPU {
+				gpuErr = withCompetingReservation(gpuErr, LoadResource{})
 			}
 			retry, err = retryGPU, gpuErr
 		}
@@ -346,7 +349,10 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	}
 	resource := demand.peak(limit)
 	if resource.MemorySize > math.MaxInt64 || resource.DiskSize > math.MaxInt64 {
-		return nil, false, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "load estimate exceeds signed cache resource range")
+		return nil, false, withCompetingReservation(
+			merr.WrapErrSegmentRequestResourceFailed("memory/disk", "load estimate exceeds signed cache resource range"),
+			LoadResource{},
+		)
 	}
 	tieredEvictionEnabled := paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()
 	record := loadResourceRecord{
@@ -433,10 +439,16 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	} else {
 		// Final admission adds a positive process RSS to the standalone peak.
 		if resource.MemorySize >= limits.MemorySize {
-			return nil, false, merr.WrapErrSegmentRequestResourceFailed("Memory")
+			return nil, false, &resourceAdmissionError{
+				error:  merr.WrapErrSegmentRequestResourceFailed("Memory"),
+				reason: viewpb.SegmentPerparingFailure_MemoryLimitExceeded,
+			}
 		}
 		if resource.DiskSize > limits.DiskSize {
-			return nil, false, merr.WrapErrSegmentRequestResourceFailed("Disk")
+			return nil, false, &resourceAdmissionError{
+				error:  merr.WrapErrSegmentRequestResourceFailed("Disk"),
+				reason: viewpb.SegmentPerparingFailure_DiskLimitExceeded,
+			}
 		}
 	}
 	pending := p.inflight
@@ -455,14 +467,14 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	reserved := p.ledger.reserved()
 	current := addLoadResources(reserved, physical)
 	if current.MemorySize >= totalMemory {
-		return nil, true, merr.WrapErrServiceMemoryLimitExceeded(float32(current.MemorySize), float32(totalMemory))
+		return nil, true, withCompetingReservation(merr.WrapErrServiceMemoryLimitExceeded(float32(current.MemorySize), float32(totalMemory)), reserved)
 	} else if current.DiskSize >= diskCap {
-		return nil, true, merr.WrapErrServiceDiskLimitExceeded(float32(current.DiskSize), float32(diskCap))
+		return nil, true, withCompetingReservation(merr.WrapErrServiceDiskLimitExceeded(float32(current.DiskSize), float32(diskCap)), reserved)
 	}
 
 	if tieredEvictionEnabled && !record.cacheReserved {
 		memUsage, diskUsage := current.MemorySize, current.DiskSize
-		return nil, true, merr.WrapErrSegmentRequestResourceFailed("memory/disk",
+		return nil, true, withCompetingReservation(merr.WrapErrSegmentRequestResourceFailed("memory/disk",
 			fmt.Sprintf("failed to reserve loading resource from caching layer, predictMemUsage = %v MB, predictDiskUsage = %v MB, memUsage = %v MB, diskUsage = %v MB, memoryThresholdFactor = %f, diskThresholdFactor = %f",
 				logutil.ToMB(float64(memUsage+resource.MemorySize)),
 				logutil.ToMB(float64(diskUsage+resource.DiskSize)),
@@ -470,12 +482,12 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 				logutil.ToMB(float64(diskUsage)),
 				paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat(),
 				paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat(),
-			))
+			)), reserved)
 	}
 
 	next := p.ledger
 	if !next.total.add(record.demand) {
-		return nil, false, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "in-flight load demand overflow")
+		return nil, false, withCompetingReservation(merr.WrapErrSegmentRequestResourceFailed("memory/disk", "in-flight load demand overflow"), reserved)
 	}
 	// Keep each high-water mark only while that resource has shared demand.
 	if demand.shared.MemorySize != 0 {
@@ -490,7 +502,7 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 		mlog.Float64("committedDiskSize(MB)", logutil.ToMB(float64(reserved.DiskSize))),
 	)
 	if retry, err := checkLoadingResource(ctx, logger, loadingUsage, totalMemory, physical, current, limits, total); err != nil {
-		return nil, retry, err
+		return nil, retry, withCompetingReservation(err, reserved)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -523,10 +535,16 @@ func (u *loadEstimate) checkGPU() (bool, error) {
 // Eviction cannot make an oversized non-evictable peak fit on this node.
 func checkTieredPeak(peak LoadResource, totalMemory, diskCap uint64) error {
 	if peak.MemorySize > totalMemory {
-		return merr.WrapErrSegmentRequestResourceFailed("Memory")
+		return &resourceAdmissionError{
+			error:  merr.WrapErrSegmentRequestResourceFailed("Memory"),
+			reason: viewpb.SegmentPerparingFailure_MemoryLimitExceeded,
+		}
 	}
 	if peak.DiskSize > diskCap {
-		return merr.WrapErrSegmentRequestResourceFailed("Disk")
+		return &resourceAdmissionError{
+			error:  merr.WrapErrSegmentRequestResourceFailed("Disk"),
+			reason: viewpb.SegmentPerparingFailure_DiskLimitExceeded,
+		}
 	}
 	return nil
 }
@@ -581,7 +599,10 @@ func checkLoadingResource(
 				mlog.Float64("totalMemMB", logutil.ToMB(float64(totalMem))),
 				mlog.Float64("thresholdFactor", paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat()),
 			)
-			return true, merr.WrapErrSegmentRequestResourceFailed("Memory")
+			return true, &resourceAdmissionError{
+				error:  merr.WrapErrSegmentRequestResourceFailed("Memory"),
+				reason: viewpb.SegmentPerparingFailure_MemoryLimitExceeded,
+			}
 		}
 
 		if predictDiskUsage > limits.DiskSize {
@@ -592,7 +613,10 @@ func checkLoadingResource(
 				mlog.Float64("totalDiskMB", logutil.ToMB(float64(uint64(paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsInt64())))),
 				mlog.Float64("thresholdFactor", paramtable.Get().QueryNodeCfg.MaxDiskUsagePercentage.GetAsFloat()),
 			)
-			return true, merr.WrapErrSegmentRequestResourceFailed("Disk")
+			return true, &resourceAdmissionError{
+				error:  merr.WrapErrSegmentRequestResourceFailed("Disk"),
+				reason: viewpb.SegmentPerparingFailure_DiskLimitExceeded,
+			}
 		}
 	}
 
@@ -607,4 +631,59 @@ func (loader *Loader) admitUsage(ctx context.Context, info *querypb.SegmentLoadI
 		return nil, retry, err
 	}
 	return admission, false, nil
+}
+
+// resourceAdmissionError preserves the existing merr code while carrying
+// in-process admission metadata (dimension and competing reservations) to
+// QueryView preparation.
+type resourceAdmissionError struct {
+	error
+	reason    viewpb.SegmentPerparingFailure_Reason
+	competing bool
+}
+
+func (e *resourceAdmissionError) Unwrap() error { return e.error }
+func (e *resourceAdmissionError) ResourceFailureReason() viewpb.SegmentPerparingFailure_Reason {
+	return e.reason
+}
+func (e *resourceAdmissionError) CompetingReservation() bool { return e.competing }
+
+func withCompetingReservation(err error, reserved LoadResource) error {
+	if err == nil {
+		return nil
+	}
+	var admission *resourceAdmissionError
+	if errors.As(err, &admission) {
+		switch admission.reason {
+		case viewpb.SegmentPerparingFailure_MemoryLimitExceeded:
+			admission.competing = reserved.MemorySize > 0
+		case viewpb.SegmentPerparingFailure_DiskLimitExceeded:
+			admission.competing = reserved.DiskSize > 0
+		default:
+			admission.competing = reserved.MemorySize > 0 || reserved.DiskSize > 0
+		}
+		return err
+	}
+	switch {
+	case errors.Is(err, merr.ErrServiceMemoryLimitExceeded):
+		return &resourceAdmissionError{
+			error:     err,
+			reason:    viewpb.SegmentPerparingFailure_MemoryLimitExceeded,
+			competing: reserved.MemorySize > 0,
+		}
+	case errors.Is(err, merr.ErrServiceDiskLimitExceeded):
+		return &resourceAdmissionError{
+			error:     err,
+			reason:    viewpb.SegmentPerparingFailure_DiskLimitExceeded,
+			competing: reserved.DiskSize > 0,
+		}
+	case errors.Is(err, merr.ErrSegmentRequestResourceFailed):
+		return &resourceAdmissionError{
+			error:     err,
+			reason:    viewpb.SegmentPerparingFailure_ResourceReservationFailed,
+			competing: reserved.MemorySize > 0 || reserved.DiskSize > 0,
+		}
+	default:
+		return err
+	}
 }
