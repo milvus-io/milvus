@@ -384,7 +384,7 @@ func (s *propagationJSONSuite) TestSharedKeys() {
 			var shape map[string]json.RawMessage
 			s.Require().NoError(json.Unmarshal(raw, &shape))
 			for key := range shape {
-				s.Require().Contains([]string{"version", "layout_type_map", "num_rows", "num_shredding_columns"}, key, "unexpected metadata field")
+				s.Require().Contains([]string{"version", "layout_type_map", "num_rows", "num_shredding_columns", "preserves_empty_strings"}, key, "unexpected metadata field")
 			}
 		}
 	}
