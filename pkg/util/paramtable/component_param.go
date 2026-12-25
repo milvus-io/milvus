@@ -156,6 +156,15 @@ func (p *ComponentParam) Init(bt *BaseTable) {
 	})
 }
 
+// NewComponentParamForConfigGeneration collects parameter definitions without
+// creating the server's storage directory or measuring the build host's disk.
+func NewComponentParamForConfigGeneration(bt *BaseTable) *ComponentParam {
+	p := &ComponentParam{}
+	p.QueryNodeCfg.skipDiskCapacityProbe = true
+	p.Init(bt)
+	return p
+}
+
 // init initialize the global param table
 
 func (p *ComponentParam) init(bt *BaseTable) {
@@ -516,8 +525,9 @@ type commonConfig struct {
 	FileResourceCacheTTL        ParamItem `refreshable:"false"`
 
 	// group by
-	PercentileBuckets ParamItem `refreshable:"true"`
-	GroupByMaxGroups  ParamItem `refreshable:"false"`
+	PercentileBuckets  ParamItem `refreshable:"true"`
+	PercentileMaxCells ParamItem `refreshable:"true"`
+	GroupByMaxGroups   ParamItem `refreshable:"false"`
 }
 
 // TalonNamespace returns the cloud namespace shared by Talon reads and prewarming.
@@ -2105,6 +2115,20 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 	p.GroupByMaxGroups.Init(base.mgr)
 	p.PercentileBuckets = ParamItem{Key: "common.percentile.defaultBuckets", Version: "3.1.0", DefaultValue: "1024", Doc: "Equal-depth summary buckets per segment, group and input field.", Export: true}
 	p.PercentileBuckets.Init(base.mgr)
+	p.PercentileMaxCells = ParamItem{
+		Key:          "common.percentile.maxCells",
+		Version:      "3.1.0",
+		DefaultValue: "1000000",
+		Doc:          "Maximum percentile values finalized per query. Each distinct percentile used for sorting counts once per group. Other distinct percentiles count once per returned row. Invalid or non-positive values use the default.",
+		Export:       true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.PercentileMaxCells.DefaultValue
+			}
+			return v
+		},
+	}
+	p.PercentileMaxCells.Init(base.mgr)
 }
 
 type gpuConfig struct {
@@ -4770,6 +4794,8 @@ Set to 0 to disable the penalty period.`,
 // /////////////////////////////////////////////////////////////////////////////
 // --- querynode ---
 type queryNodeConfig struct {
+	skipDiskCapacityProbe bool
+
 	MaterializeCodec           ParamItem `refreshable:"true"`
 	MaterializeZstdMinBodySize ParamItem `refreshable:"true"`
 
@@ -6121,6 +6147,9 @@ A nonpositive ratio disables both queue wait checks. RPC deadlines and capacity 
 		Version: "2.2.0",
 		Formatter: func(v string) string {
 			if len(v) == 0 {
+				if p.skipDiskCapacityProbe {
+					return ""
+				}
 				// use local storage path to check correct device
 				localStoragePath := storage.startupPath()
 				if _, err := os.Stat(localStoragePath); os.IsNotExist(err) {
@@ -10728,8 +10757,8 @@ If the wal implementation is woodpecker, the minimum threshold is 3s`,
 		Key:       "streaming.pkindex.enabled",
 		Version:   "3.0.0",
 		Forbidden: true,
-		Doc: `Experimental. Whether the streaming node maintains a primary key index on the write path,
-so that a row write of an existing primary key carries an all-partitions delete effect for the old row. Off by default.`,
+		Doc: `Experimental. Whether creating new primary key indexes (index_type="KV", unique=true) is allowed.
+Existing primary key indexes keep recovering and deduplicating on streaming nodes regardless of this switch. Off by default.`,
 		DefaultValue: "false",
 		Export:       false,
 	}

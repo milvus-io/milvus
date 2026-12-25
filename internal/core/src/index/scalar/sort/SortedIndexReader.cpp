@@ -62,22 +62,52 @@ ReadUint64(const uint8_t* data) {
     return value;
 }
 
-size_t
+// The checks below run once per visited value or posting row. Their throws
+// are kept out of line, so the checks inline into query loops as plain
+// comparisons.
+
+[[noreturn, gnu::noinline, gnu::cold]] void
+ThrowByteSizeOverflow(std::string_view label) {
+    ThrowInfo(DataFormatBroken, "sorted string {} byte size overflows", label);
+}
+
+[[noreturn, gnu::noinline, gnu::cold]] void
+ThrowTruncated(std::string_view label) {
+    ThrowInfo(DataFormatBroken, "truncated sorted string {}", label);
+}
+
+[[noreturn, gnu::noinline, gnu::cold]] void
+ThrowIndexOutOfRange(std::string_view kind, size_t index) {
+    ThrowInfo(UnexpectedError,
+              "sorted string {} index {} is out of range",
+              kind,
+              index);
+}
+
+inline size_t
 CheckedBytes(size_t count, size_t width, std::string_view label) {
     if (width != 0 && count > std::numeric_limits<size_t>::max() / width) {
-        ThrowInfo(
-            DataFormatBroken, "sorted string {} byte size overflows", label);
+        ThrowByteSizeOverflow(label);
     }
     return count * width;
 }
 
-void
+inline void
 RequireBytes(size_t offset,
              size_t bytes,
              size_t limit,
              std::string_view label) {
     if (offset > limit || bytes > limit - offset) {
-        ThrowInfo(DataFormatBroken, "truncated sorted string {}", label);
+        ThrowTruncated(label);
+    }
+}
+
+// Checks a caller-provided dictionary index. Query loops derive their indexes
+// from UniqueCount(), so this never fails for them.
+inline void
+RequireIndex(size_t index, size_t count, std::string_view kind) {
+    if (index >= count) {
+        ThrowIndexOutOfRange(kind, index);
     }
 }
 
@@ -222,17 +252,13 @@ class HeapStringLayout final : public SortedStringLayout {
 
     std::string_view
     Value(size_t index) const override {
-        AssertInfo(index < values_.size(),
-                   "sorted string value index {} is out of range",
-                   index);
+        RequireIndex(index, values_.size(), "value");
         return values_[index];
     }
 
     SortedStringPostingView
     Posting(size_t index) const override {
-        AssertInfo(index < postings_.size(),
-                   "sorted string posting index {} is out of range",
-                   index);
+        RequireIndex(index, postings_.size(), "posting");
         return {reinterpret_cast<const uint8_t*>(postings_[index].data()),
                 postings_[index].size()};
     }
@@ -285,9 +311,7 @@ class PackedStringLayout final : public SortedStringLayout {
 
     std::string_view
     Value(size_t index) const override {
-        AssertInfo(index < descriptor_.unique_count,
-                   "sorted string value index {} is out of range",
-                   index);
+        RequireIndex(index, descriptor_.unique_count, "value");
         const auto relative = descriptor_.string_table.Unwrap(
             index,
             ReadUint32(data_ + descriptor_.string_offsets +
@@ -313,9 +337,7 @@ class PackedStringLayout final : public SortedStringLayout {
 
     SortedStringPostingView
     Posting(size_t index) const override {
-        AssertInfo(index < descriptor_.unique_count,
-                   "sorted string posting index {} is out of range",
-                   index);
+        RequireIndex(index, descriptor_.unique_count, "posting");
         const auto relative = descriptor_.posting_table.Unwrap(
             index,
             ReadUint32(data_ + descriptor_.posting_offsets +
@@ -381,8 +403,26 @@ class PackedStringLayout final : public SortedStringLayout {
     PackedDescriptor descriptor_;
 };
 
+// Runs `fn` on the concrete layout. Both factory layouts are final, so the
+// Value() and Posting() calls that `fn` makes per visited value are direct
+// calls the compiler can inline, and a query pays one dynamic dispatch instead
+// of one per value. Any other SortedStringLayout runs through its virtual
+// interface.
+template <typename Fn>
+decltype(auto)
+VisitLayout(const SortedStringLayout& layout, Fn&& fn) {
+    if (const auto* packed = dynamic_cast<const PackedStringLayout*>(&layout)) {
+        return fn(*packed);
+    }
+    if (const auto* heap = dynamic_cast<const HeapStringLayout*>(&layout)) {
+        return fn(*heap);
+    }
+    return fn(layout);
+}
+
+template <typename Layout>
 size_t
-LowerBound(const SortedStringLayout& layout, std::string_view value) {
+LowerBound(const Layout& layout, std::string_view value) {
     size_t left = 0;
     size_t right = layout.UniqueCount();
     while (left < right) {
@@ -396,8 +436,9 @@ LowerBound(const SortedStringLayout& layout, std::string_view value) {
     return left;
 }
 
+template <typename Layout>
 size_t
-UpperBound(const SortedStringLayout& layout, std::string_view value) {
+UpperBound(const Layout& layout, std::string_view value) {
     size_t left = 0;
     size_t right = layout.UniqueCount();
     while (left < right) {
@@ -411,8 +452,9 @@ UpperBound(const SortedStringLayout& layout, std::string_view value) {
     return left;
 }
 
+template <typename Layout>
 std::pair<size_t, size_t>
-PrefixRange(const SortedStringLayout& layout, std::string_view prefix) {
+PrefixRange(const Layout& layout, std::string_view prefix) {
     if (prefix.empty()) {
         return {0, layout.UniqueCount()};
     }
@@ -445,31 +487,61 @@ SetNumericRow(TargetBitmap& result, size_t row, bool value) {
     result[row] = value;
 }
 
+[[noreturn, gnu::noinline, gnu::cold]] void
+ThrowStringRowOutOfRange(size_t row, size_t count) {
+    ThrowInfo(
+        DataFormatBroken, "sorted string row {} exceeds count {}", row, count);
+}
+
+// Returns row `i` of a posting. Callers keep `i` below posting.size, the
+// bound SortedStringPostingView::At() asserts.
+inline uint32_t
+PostingRow(const SortedStringPostingView& posting, size_t i) {
+    return ReadUint32(posting.data + i * sizeof(uint32_t));
+}
+
+// A persisted posting row must address a row of the result.
+inline size_t
+StringRow(uint32_t stored, size_t count) {
+    const auto row = static_cast<size_t>(stored);
+    if (row >= count) {
+        ThrowStringRowOutOfRange(row, count);
+    }
+    return row;
+}
+
+// Sets (kSet) or clears the rows of one posting. The loop writes through a
+// view and a copy of the posting, so a bit store cannot change the word
+// pointer, the row count or the loop bound, and none is reloaded per row.
+template <bool kSet>
 void
-SetPosting(TargetBitmap& result, const SortedStringPostingView& posting) {
+WritePosting(TargetBitmap& result, const SortedStringPostingView posting) {
+    TargetBitmapView rows(result);
+    const auto count = rows.size();
     for (size_t i = 0; i < posting.size; ++i) {
-        const auto row = posting.At(i);
-        if (static_cast<size_t>(row) >= result.size()) {
-            ThrowInfo(DataFormatBroken,
-                      "sorted string row {} exceeds count {}",
-                      row,
-                      result.size());
+        const auto row = StringRow(PostingRow(posting, i), count);
+        if constexpr (kSet) {
+            rows.set(row);
+        } else {
+            rows.reset(row);
         }
-        result.set(row);
     }
 }
 
+// Sets (set) or clears the rows of postings [first, end).
+template <typename Layout>
 void
-ClearPosting(TargetBitmap& result, const SortedStringPostingView& posting) {
-    for (size_t i = 0; i < posting.size; ++i) {
-        const auto row = posting.At(i);
-        if (static_cast<size_t>(row) >= result.size()) {
-            ThrowInfo(DataFormatBroken,
-                      "sorted string row {} exceeds count {}",
-                      row,
-                      result.size());
+WritePostings(TargetBitmap& result,
+              const Layout& layout,
+              size_t first,
+              size_t end,
+              bool set) {
+    for (size_t i = first; i < end; ++i) {
+        if (set) {
+            WritePosting<true>(result, layout.Posting(i));
+        } else {
+            WritePosting<false>(result, layout.Posting(i));
         }
-        result.reset(row);
     }
 }
 
@@ -573,6 +645,28 @@ MaskNullPositions(TargetBitmap scanned,
     return scanned;
 }
 
+// Rows whose values have unique ordinals [begin, end).
+template <typename Layout>
+TargetBitmap
+SelectValues(const Layout& layout,
+             size_t count,
+             const int32_t* positions,
+             size_t begin,
+             size_t end) {
+    // Check the posting count alone first, so a layout that sums rows one
+    // posting at a time is never asked to sum more than the scan budget.
+    if (positions != nullptr && begin < end &&
+        (StringScanPays(count, end - begin, 0) ||
+         StringScanPays(count, end - begin, layout.PostingRows(begin, end)))) {
+        return ScanPositions(positions, count, begin, end);
+    }
+    TargetBitmap result(count, false);
+    for (size_t i = begin; i < end; ++i) {
+        WritePosting<true>(result, layout.Posting(i));
+    }
+    return result;
+}
+
 }  // namespace
 
 SortedMmapOwner::SortedMmapOwner(char* data,
@@ -648,13 +742,6 @@ SortedStringOffsetTable::Scan(const uint8_t* table, size_t count) {
     return result;
 }
 
-uint64_t
-SortedStringOffsetTable::Unwrap(size_t index, uint32_t stored) const {
-    const auto wraps = static_cast<uint64_t>(
-        std::upper_bound(wraps_.begin(), wraps_.end(), index) - wraps_.begin());
-    return static_cast<uint64_t>(stored) + (wraps << 32);
-}
-
 uint32_t
 SortedStringPostingView::At(size_t index) const {
     AssertInfo(
@@ -679,19 +766,16 @@ SortedStringLayout::BuildOffsets(size_t total_num_rows) const {
                   "sorted string unique count exceeds int32 domain");
     }
     std::vector<int32_t> result(total_num_rows, -1);
-    for (size_t value = 0; value < UniqueCount(); ++value) {
-        const auto posting = Posting(value);
-        for (size_t i = 0; i < posting.size; ++i) {
-            const auto row = posting.At(i);
-            if (static_cast<size_t>(row) >= total_num_rows) {
-                ThrowInfo(DataFormatBroken,
-                          "sorted string row {} exceeds count {}",
-                          row,
-                          total_num_rows);
+    VisitLayout(*this, [&](const auto& layout) {
+        for (size_t value = 0; value < layout.UniqueCount(); ++value) {
+            const auto posting = layout.Posting(value);
+            for (size_t i = 0; i < posting.size; ++i) {
+                const auto row =
+                    StringRow(PostingRow(posting, i), total_num_rows);
+                result[row] = static_cast<int32_t>(value);
             }
-            result[row] = static_cast<int32_t>(value);
         }
-    }
+    });
     return result;
 }
 
@@ -1478,12 +1562,14 @@ SortedStorageView<std::string_view>::MarkMembership(
     size_t n,
     const std::string_view* values,
     bool match) const {
-    detail::VisitSortedStringMatches(
-        layout_->UniqueCount(),
-        n,
-        values,
-        [&](size_t i) { return layout_->Value(i); },
-        [&](size_t i) { MarkRange(result, i, i + 1, match); });
+    VisitLayout(*layout_, [&](const auto& layout) {
+        detail::VisitSortedStringMatches(
+            layout.UniqueCount(),
+            n,
+            values,
+            [&](size_t i) { return layout.Value(i); },
+            [&](size_t i) { WritePostings(result, layout, i, i + 1, match); });
+    });
 }
 
 TargetBitmap
@@ -1494,48 +1580,53 @@ SortedStorageView<std::string_view>::Membership(size_t count,
                                                 size_t n,
                                                 const std::string_view* values,
                                                 bool match) const {
-    auto result = match ? TargetBitmap(count, false) : validity.clone();
-    // Matched unique ordinals, ascending; looking them up reads no postings.
-    std::vector<size_t> matched;
-    detail::VisitSortedStringMatches(
-        layout_->UniqueCount(),
-        n,
-        values,
-        [&](size_t i) { return layout_->Value(i); },
-        [&](size_t i) { matched.push_back(i); });
-    if (matched.empty()) {
-        return result;
-    }
-    if (positions != nullptr) {
-        detail::SortedRanges ranges;
-        size_t rows = 0;
+    return VisitLayout(*layout_, [&](const auto& layout) {
+        auto result = match ? TargetBitmap(count, false) : validity.clone();
+        // Matched unique ordinals, ascending; looking them up reads no
+        // postings.
+        std::vector<size_t> matched;
+        detail::VisitSortedStringMatches(
+            layout.UniqueCount(),
+            n,
+            values,
+            [&](size_t i) { return layout.Value(i); },
+            [&](size_t i) { matched.push_back(i); });
+        if (matched.empty()) {
+            return result;
+        }
+        if (positions != nullptr) {
+            detail::SortedRanges ranges;
+            size_t rows = 0;
+            for (const auto i : matched) {
+                detail::AppendSortedRange(ranges, i, i + 1);
+                rows += layout.PostingRows(i, i + 1);
+            }
+            if (StringScanPays(count, matched.size(), rows, ranges.size())) {
+                return match ? ScanPositionRanges(positions, count, ranges)
+                             : ScanPositionRangesComplement(
+                                   positions, count, validity, ranges);
+            }
+        }
         for (const auto i : matched) {
-            detail::AppendSortedRange(ranges, i, i + 1);
-            rows += layout_->PostingRows(i, i + 1);
+            const auto posting = layout.Posting(i);
+            if (match) {
+                WritePosting<true>(result, posting);
+            } else {
+                WritePosting<false>(result, posting);
+            }
         }
-        if (StringScanPays(count, matched.size(), rows, ranges.size())) {
-            return match ? ScanPositionRanges(positions, count, ranges)
-                         : ScanPositionRangesComplement(
-                               positions, count, validity, ranges);
-        }
-    }
-    for (const auto i : matched) {
-        const auto posting = layout_->Posting(i);
-        if (match) {
-            SetPosting(result, posting);
-        } else {
-            ClearPosting(result, posting);
-        }
-    }
-    return result;
+        return result;
+    });
 }
 
 bool
 SortedStorageView<std::string_view>::Contain(
     const std::string_view& value) const {
-    const auto index = LowerBound(*layout_, value);
-    return index < layout_->UniqueCount() && layout_->Value(index) == value &&
-           layout_->Posting(index).size > 0;
+    return VisitLayout(*layout_, [&](const auto& layout) {
+        const auto index = LowerBound(layout, value);
+        return index < layout.UniqueCount() && layout.Value(index) == value &&
+               layout.Posting(index).size > 0;
+    });
 }
 
 std::pair<std::vector<int64_t>, bool>
@@ -1551,25 +1642,27 @@ SortedStorageView<std::string_view>::AppendPkOffsets(
     std::vector<int64_t>& rows,
     std::optional<std::string>&) const {
     // A complete posting list belongs to exactly one dictionary block.
-    const auto count = layout_->UniqueCount();
-    for (size_t i = 0; i < count; ++i) {
-        const auto posting = layout_->Posting(i);
-        int64_t latest = -1;
-        for (size_t j = 0; j < posting.size; ++j) {
-            const int64_t row = posting.At(j);
-            if (static_cast<size_t>(row) < mask.size() && !mask[row] &&
-                row > latest) {
-                latest = row;
+    return VisitLayout(*layout_, [&](const auto& layout) {
+        const auto count = layout.UniqueCount();
+        for (size_t i = 0; i < count; ++i) {
+            const auto posting = layout.Posting(i);
+            int64_t latest = -1;
+            for (size_t j = 0; j < posting.size; ++j) {
+                const int64_t row = PostingRow(posting, j);
+                if (static_cast<size_t>(row) < mask.size() && !mask[row] &&
+                    row > latest) {
+                    latest = row;
+                }
+            }
+            if (latest >= 0) {
+                if (rows.size() == cap) {
+                    return true;
+                }
+                rows.push_back(latest);
             }
         }
-        if (latest >= 0) {
-            if (rows.size() == cap) {
-                return true;
-            }
-            rows.push_back(latest);
-        }
-    }
-    return false;
+        return false;
+    });
 }
 
 TargetBitmap
@@ -1579,46 +1672,50 @@ SortedStorageView<std::string_view>::Range(size_t count,
                                            bool,
                                            const std::string_view& value,
                                            CompareOp op) const {
-    if (op == CompareOp::Equal || op == CompareOp::NotEqual) {
-        const bool equal = op == CompareOp::Equal;
-        auto result = equal ? TargetBitmap(count, false) : validity.clone();
-        const auto index = LowerBound(*layout_, value);
-        if (index >= layout_->UniqueCount() || layout_->Value(index) != value) {
+    return VisitLayout(*layout_, [&](const auto& layout) {
+        if (op == CompareOp::Equal || op == CompareOp::NotEqual) {
+            const bool equal = op == CompareOp::Equal;
+            auto result = equal ? TargetBitmap(count, false) : validity.clone();
+            const auto index = LowerBound(layout, value);
+            if (index >= layout.UniqueCount() || layout.Value(index) != value) {
+                return result;
+            }
+            const auto posting = layout.Posting(index);
+            if (positions != nullptr &&
+                StringScanPays(count, 1, posting.size)) {
+                return equal
+                           ? ScanPositions(positions, count, index, index + 1)
+                           : ScanPositionsComplement(
+                                 positions, count, validity, index, index + 1);
+            }
+            if (equal) {
+                WritePosting<true>(result, posting);
+            } else {
+                WritePosting<false>(result, posting);
+            }
             return result;
         }
-        const auto posting = layout_->Posting(index);
-        if (positions != nullptr && StringScanPays(count, 1, posting.size)) {
-            return equal ? ScanPositions(positions, count, index, index + 1)
-                         : ScanPositionsComplement(
-                               positions, count, validity, index, index + 1);
+        size_t begin = 0;
+        size_t end = layout.UniqueCount();
+        switch (op) {
+            case CompareOp::GreaterThan:
+                begin = UpperBound(layout, value);
+                break;
+            case CompareOp::GreaterEqual:
+                begin = LowerBound(layout, value);
+                break;
+            case CompareOp::LessThan:
+                end = LowerBound(layout, value);
+                break;
+            case CompareOp::LessEqual:
+                end = UpperBound(layout, value);
+                break;
+            case CompareOp::Equal:
+            case CompareOp::NotEqual:
+                break;
         }
-        if (equal) {
-            SetPosting(result, posting);
-        } else {
-            ClearPosting(result, posting);
-        }
-        return result;
-    }
-    size_t begin = 0;
-    size_t end = layout_->UniqueCount();
-    switch (op) {
-        case CompareOp::GreaterThan:
-            begin = UpperBound(*layout_, value);
-            break;
-        case CompareOp::GreaterEqual:
-            begin = LowerBound(*layout_, value);
-            break;
-        case CompareOp::LessThan:
-            end = LowerBound(*layout_, value);
-            break;
-        case CompareOp::LessEqual:
-            end = UpperBound(*layout_, value);
-            break;
-        case CompareOp::Equal:
-        case CompareOp::NotEqual:
-            break;
-    }
-    return SelectValues(count, positions, begin, end);
+        return SelectValues(layout, count, positions, begin, end);
+    });
 }
 
 TargetBitmap
@@ -1633,37 +1730,21 @@ SortedStorageView<std::string_view>::Range(size_t count,
     if (hi < lo || (lo == hi && !(lo_inc && hi_inc))) {
         return TargetBitmap(count, false);
     }
-    const auto begin =
-        lo_inc ? LowerBound(*layout_, lo) : UpperBound(*layout_, lo);
-    const auto end =
-        hi_inc ? UpperBound(*layout_, hi) : LowerBound(*layout_, hi);
-    return SelectValues(count, positions, begin, end);
-}
-
-TargetBitmap
-SortedStorageView<std::string_view>::SelectValues(size_t count,
-                                                  const int32_t* positions,
-                                                  size_t begin,
-                                                  size_t end) const {
-    // Check the posting count alone first, so a layout that sums rows one
-    // posting at a time is never asked to sum more than the scan budget.
-    if (positions != nullptr && begin < end &&
-        (StringScanPays(count, end - begin, 0) ||
-         StringScanPays(
-             count, end - begin, layout_->PostingRows(begin, end)))) {
-        return ScanPositions(positions, count, begin, end);
-    }
-    TargetBitmap result(count, false);
-    for (size_t i = begin; i < end; ++i) {
-        SetPosting(result, layout_->Posting(i));
-    }
-    return result;
+    return VisitLayout(*layout_, [&](const auto& layout) {
+        const auto begin =
+            lo_inc ? LowerBound(layout, lo) : UpperBound(layout, lo);
+        const auto end =
+            hi_inc ? UpperBound(layout, hi) : LowerBound(layout, hi);
+        return SelectValues(layout, count, positions, begin, end);
+    });
 }
 
 size_t
 SortedStorageView<std::string_view>::Bound(const std::string_view& key,
                                            bool upper) const {
-    return upper ? UpperBound(*layout_, key) : LowerBound(*layout_, key);
+    return VisitLayout(*layout_, [&](const auto& layout) {
+        return upper ? UpperBound(layout, key) : LowerBound(layout, key);
+    });
 }
 
 void
@@ -1671,13 +1752,9 @@ SortedStorageView<std::string_view>::MarkRange(TargetBitmap& result,
                                                size_t first,
                                                size_t end,
                                                bool set) const {
-    for (size_t i = first; i < end; ++i) {
-        if (set) {
-            SetPosting(result, layout_->Posting(i));
-        } else {
-            ClearPosting(result, layout_->Posting(i));
-        }
-    }
+    VisitLayout(*layout_, [&](const auto& layout) {
+        WritePostings(result, layout, first, end, set);
+    });
 }
 
 std::string_view
@@ -1704,55 +1781,58 @@ void
 SortedStorageView<std::string_view>::MarkPattern(TargetBitmap& result,
                                                  std::string_view pattern,
                                                  PatternOp op) const {
-    if (op == PatternOp::PrefixMatch) {
-        const auto range = PrefixRange(*layout_, pattern);
-        for (size_t i = range.first; i < range.second; ++i) {
-            SetPosting(result, layout_->Posting(i));
+    VisitLayout(*layout_, [&](const auto& layout) {
+        if (op == PatternOp::PrefixMatch) {
+            const auto range = PrefixRange(layout, pattern);
+            for (size_t i = range.first; i < range.second; ++i) {
+                WritePosting<true>(result, layout.Posting(i));
+            }
+            return;
         }
-        return;
-    }
 
-    if (op == PatternOp::Match) {
-        const std::string owned(pattern);
-        const auto prefix = extract_fixed_prefix_from_pattern(owned);
-        const auto range = PrefixRange(*layout_, prefix);
-        LikePatternMatcher matcher(owned);
-        for (size_t i = range.first; i < range.second; ++i) {
-            if (matcher(layout_->Value(i))) {
-                SetPosting(result, layout_->Posting(i));
+        if (op == PatternOp::Match) {
+            const std::string owned(pattern);
+            const auto prefix = extract_fixed_prefix_from_pattern(owned);
+            const auto range = PrefixRange(layout, prefix);
+            LikePatternMatcher matcher(owned);
+            for (size_t i = range.first; i < range.second; ++i) {
+                if (matcher(layout.Value(i))) {
+                    WritePosting<true>(result, layout.Posting(i));
+                }
+            }
+            return;
+        }
+
+        if (op == PatternOp::RegexMatch) {
+            PartialRegexMatcher matcher{std::string(pattern)};
+            for (size_t i = 0; i < layout.UniqueCount(); ++i) {
+                if (matcher(layout.Value(i))) {
+                    WritePosting<true>(result, layout.Posting(i));
+                }
+            }
+            return;
+        }
+
+        if (op != PatternOp::PostfixMatch && op != PatternOp::InnerMatch) {
+            ThrowInfo(OpTypeInvalid,
+                      "invalid pattern operator for sorted string index");
+        }
+
+        for (size_t i = 0; i < layout.UniqueCount(); ++i) {
+            const auto value = layout.Value(i);
+            bool matches = false;
+            if (op == PatternOp::PostfixMatch) {
+                matches =
+                    value.size() >= pattern.size() &&
+                    value.substr(value.size() - pattern.size()) == pattern;
+            } else if (op == PatternOp::InnerMatch) {
+                matches = value.find(pattern) != std::string_view::npos;
+            }
+            if (matches) {
+                WritePosting<true>(result, layout.Posting(i));
             }
         }
-        return;
-    }
-
-    if (op == PatternOp::RegexMatch) {
-        PartialRegexMatcher matcher{std::string(pattern)};
-        for (size_t i = 0; i < layout_->UniqueCount(); ++i) {
-            if (matcher(layout_->Value(i))) {
-                SetPosting(result, layout_->Posting(i));
-            }
-        }
-        return;
-    }
-
-    if (op != PatternOp::PostfixMatch && op != PatternOp::InnerMatch) {
-        ThrowInfo(OpTypeInvalid,
-                  "invalid pattern operator for sorted string index");
-    }
-
-    for (size_t i = 0; i < layout_->UniqueCount(); ++i) {
-        const auto value = layout_->Value(i);
-        bool matches = false;
-        if (op == PatternOp::PostfixMatch) {
-            matches = value.size() >= pattern.size() &&
-                      value.substr(value.size() - pattern.size()) == pattern;
-        } else if (op == PatternOp::InnerMatch) {
-            matches = value.find(pattern) != std::string_view::npos;
-        }
-        if (matches) {
-            SetPosting(result, layout_->Posting(i));
-        }
-    }
+    });
 }
 
 }  // namespace sorted_reader_detail

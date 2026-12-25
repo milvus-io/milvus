@@ -1,6 +1,7 @@
 package agg
 
 import (
+	"context"
 	"math"
 	"testing"
 
@@ -183,6 +184,71 @@ func TestFinalizeBorrowsIdentityColumnsAndProjectsDerivedResults(t *testing.T) {
 	cols[1].ValidData = []bool{false, false}
 	_, err = m.Finalize(cols)
 	require.ErrorContains(t, err, "invalid variance state")
+}
+
+func TestFinalizeOrderedReusesSelectedSum(t *testing.T) {
+	// Two logical sums share a physical column. Only the first is a sort key.
+	plan, err := CompileAggregationPlan([]LogicalAggregate{
+		&SumAggregate{fieldID: 2, originalName: "sum"},
+		&SumAggregate{fieldID: 2, originalName: "total"},
+		NewAvgAggregate(2, "avg"),
+	})
+	require.NoError(t, err)
+	m, err := plan.OrderedFieldMap([]string{"sum", "total", "avg", "sum", "avg"}, []string{"id"}, 3)
+	require.NoError(t, err)
+	sum := genEmptyLongFieldData(schemapb.DataType_Int64, []int64{6, 6, 15})
+	r := &FinalAggregationResult{fieldDatas: []*schemapb.FieldData{
+		genEmptyLongFieldData(schemapb.DataType_Int64, []int64{1, 2, 3}),
+		sum,
+		genEmptyLongFieldData(schemapb.DataType_Int64, []int64{2, 1, 3}),
+	}}
+	selectRows := func(ctx context.Context, keys []*schemapb.FieldData, topK int64) ([]int, error) {
+		require.Same(t, t.Context(), ctx)
+		require.EqualValues(t, 2, topK)
+		require.Same(t, sum, keys[0])
+		require.Equal(t, []float64{3, 6, 5}, keys[1].GetScalars().GetDoubleData().Data)
+		return []int{2, 0}, nil // sum DESC, avg ASC
+	}
+	fields, err := m.FinalizeOrdered(t.Context(), r, m.OrderPositions, 2, 0, nil, selectRows)
+	require.NoError(t, err)
+	require.Equal(t, []int64{15, 6}, fields[0].GetScalars().GetLongData().Data)
+	require.Equal(t, []float64{5, 3}, fields[2].GetScalars().GetDoubleData().Data)
+	require.Same(t, fields[0].GetScalars().GetLongData(), fields[1].GetScalars().GetLongData())
+}
+
+func TestReduceForFinalReusesSinglePartial(t *testing.T) {
+	reducer := NewGroupAggReducer([]int64{2}, []*planpb.Aggregate{{Op: planpb.AggregateOp_count}}, -1, makeTestSchema())
+	partial := func(keys, counts []int64) *PartialAggregationResult {
+		p, err := reducer.DecodePartial([]*schemapb.FieldData{
+			genEmptyLongFieldData(schemapb.DataType_Int64, keys),
+			genEmptyLongFieldData(schemapb.DataType_Int64, counts),
+		}, 1)
+		require.NoError(t, err)
+		return p
+	}
+	reduce := func(results ...*PartialAggregationResult) *FinalAggregationResult {
+		final, err := reducer.ReduceForFinal(t.Context(), results)
+		require.NoError(t, err)
+		require.Len(t, final.fieldDatas, 2)
+		require.EqualValues(t, len(results), final.GetAllRetrieveCount())
+		return final
+	}
+	first, empty := partial([]int64{7, 8}, []int64{1, 2}), partial(nil, nil)
+
+	final := reduce(empty, first, empty)
+	for i, column := range first.fieldDatas {
+		require.Same(t, column, final.fieldDatas[i])
+	}
+
+	// Two partials can contain the same group and still have to be merged.
+	final = reduce(first, partial([]int64{8, 9}, []int64{5, 3}))
+	require.Equal(t, []int64{7, 8, 9}, final.fieldDatas[0].GetScalars().GetLongData().GetData())
+	require.Equal(t, []int64{1, 7, 3}, final.fieldDatas[1].GetScalars().GetLongData().GetData())
+
+	for _, column := range reduce(empty).fieldDatas {
+		require.NotNil(t, column.GetScalars().GetLongData())
+		require.Empty(t, column.GetScalars().GetLongData().GetData())
+	}
 }
 
 func TestRepeatedGroupsRunDependentRulesInOrder(t *testing.T) {

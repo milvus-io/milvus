@@ -15,6 +15,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+const narrowYieldTurns = 1
+
 // SQScheduler dispatches ready Search and Query tasks on one worker. Scans,
 // reductions and other stages share its execution slots.
 type SQScheduler struct {
@@ -25,15 +27,18 @@ type SQScheduler struct {
 	queue         pendingQueue
 	handles       map[*SQHandle]struct{}
 	slots         executionSlots
-	cpuAdmission  admissionQueue
-	gpuAdmission  admissionQueue
-	lastCleanup   atomic.Pointer[time.Time]
-	canceled      chan *SQHandle
-	stop          chan struct{}
-	closed        bool
-	wg            sync.WaitGroup
-	serverID      int64
-	metrics       *metrics.SQSchedulerMetrics
+
+	cpuNarrowTurns, gpuNarrowTurns         int
+	narrowCPUAdmission, narrowGPUAdmission admissionQueue
+	wideCPUAdmission, wideGPUAdmission     admissionQueue
+
+	lastCleanup atomic.Pointer[time.Time]
+	canceled    chan *SQHandle
+	stop        chan struct{}
+	closed      bool
+	wg          sync.WaitGroup
+	serverID    int64
+	metrics     *metrics.SQSchedulerMetrics
 }
 
 // A physical task claims one segment from each logical member. Each member
@@ -149,7 +154,7 @@ func (s *SQScheduler) dispatchLoop() {
 	for !s.closed {
 		var head *stageTask
 		if s.slots.available(false) {
-			head = s.queue.peek(s.slots.gpuAvailable())
+			head = s.queue.peek(s.slots.gpuAvailable(), s.cpuNarrowTurns > 0, s.gpuNarrowTurns > 0)
 		}
 		if head == nil {
 			s.changed.Wait()
@@ -207,9 +212,21 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 		task.ctx, task.cancel = context.WithCancelCause(context.WithoutCancel(r.ctx))
 	}
 	s.slots.acquire(r.gpu)
+	// Account for the primary before removing a possible wide NQ follower.
+	// A FIFO narrow claim leaves this resource's yield available.
+	turns := &s.cpuNarrowTurns
+	if r.gpu {
+		turns = &s.gpuNarrowTurns
+	}
+	if !r.owner.narrow {
+		*turns = narrowYieldTurns
+	} else if *turns > 0 && s.queue.passedStartedWide(r.gpu, r.owner.rank) {
+		*turns--
+	}
 	for _, entry := range members {
 		s.queue.remove(entry)
 		task.claim(entry)
+		entry.request.owner.started = true
 		s.observeExit(entry.request, 1, "dispatched")
 	}
 	s.observeDepth()

@@ -55,6 +55,7 @@ message Manifest {
   uint64 checkpoint_time_tick = 5; // SSTs cover all WAL messages at or below it
   repeated SSTRef ssts = 6;        // newest first
   string sst_base_path = 7;        // object key prefix of the SST files
+  int64 index_id = 8;              // ID of the primary key index
 }
 
 message SSTRef {
@@ -110,10 +111,15 @@ Rules of the model:
 
 | Store | Key | Value |
 |---|---|---|
-| Meta kv | `<metaRoot>/pkindex-meta/manifest/<collectionID>/<vchannel>` | `ManifestPointer` |
-| Object storage | `<rootPath>/pk_index/<collectionID>/<vchannel>/manifest/<version>-<uuid>.pb` | `Manifest` body |
-| Object storage | `<rootPath>/pk_index/<collectionID>/<vchannel>/sst/<id>.sst` | SST file |
+| Meta kv | `<metaRoot>/pkindex-meta/manifest/<collectionID>/<indexID>/<vchannel>` | `ManifestPointer` |
+| Object storage | `<rootPath>/pk_index/<collectionID>/<indexID>/<vchannel>/manifest/<version>-<uuid>.pb` | `Manifest` body |
+| Object storage | `<rootPath>/pk_index/<collectionID>/<indexID>/<vchannel>/sst/<id>.sst` | SST file |
 
+- The index ID level keeps a dropped index and a new index of the same
+  collection apart. Index IDs come from the global ID allocator and are not
+  reused. See [lifecycle](lifecycle.md#object-layout-and-gc-by-index-id).
+  No release has the layout without the index ID, so there is no
+  compatibility with it.
 - The pointer keys come from `PointerKey` in
   `internal/datacoord/pkindex/manifest`.
 - StreamingCoord stores the desired `WALReplicaTopology` at
@@ -122,8 +128,8 @@ Rules of the model:
   manifest service. In MixCoord both coordinators use the same meta kv and root.
 - `pk_index` is `common.PKIndexPath`. No other storage prefix starts with it, so
   the existing orphan scans do not see these objects.
-- `sst_base_path` is `<rootPath>/pk_index/<collectionID>/<vchannel>/sst`. The
-  function `pkindex.SSTBasePath(rootPath, collectionID, vchannel)` in
+- `sst_base_path` is `<rootPath>/pk_index/<collectionID>/<indexID>/<vchannel>/sst`. The
+  function `pkindex.SSTBasePath(rootPath, collectionID, indexID, vchannel)` in
   `internal/pkindex/objpath.go` builds it. That file builds all object
   keys of the primary key index. The writer of the SSTs, the manifest writer
   and GC all use it, so they cannot disagree. The first version records the
@@ -183,7 +189,14 @@ Notes:
 - A flush with an old checkpoint and another term is a regression. If it were
   accepted as a retry, a new owner with a bug would get a success for SSTs that
   are not in the manifest.
-- A flush with no SSTs only moves the checkpoint.
+- A flush with no SSTs only moves the checkpoint (or, when `reset_time_tick`
+  is set for a collection truncate, replaces the manifest SST list with the
+  flush's SSTs — empty when no writes followed the truncate; see
+  [lifecycle](lifecycle.md#truncate-reset-the-index-in-place)).
+- Whole-index cleanup calls `Manager.DropIndex(ctx, collectionID, indexID, vchannels)`
+  to delete manifest pointers under each vchannel lock, clear cache, and notify
+  `Observer.ManifestDropped`, after which GC removes objects under
+  `pk_index/<collectionID>/<indexID>/`.
 - The duplicate check and the reclaimed check run only when the checkpoint
   moves forward. So `ErrSSTReclaimed` means that the flush did not take
   effect: an applied flush returns its version on a retry, also after GC

@@ -271,7 +271,11 @@ func present(t *testing.T, idx *Index, pks ...int64) []dedup.PK {
 func presentPKs(t *testing.T, idx *Index, keys []dedup.PK) []dedup.PK {
 	ctx := context.Background()
 	require.True(t, idx.Ready())
-	g, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: keys})
+	var partIDs []int64
+	if len(keys) > 0 {
+		partIDs = []int64{0}
+	}
+	g, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: keys, PartitionIDs: partIDs})
 	require.NoError(t, err)
 	defer g.NotAppended()
 	return g.CompanionDeletePKs()
@@ -366,28 +370,88 @@ func TestObserveAppliesReplicatedMessagesAndSkipsTheControlChannel(t *testing.T)
 	assert.Nil(t, m.get(control))
 }
 
-func TestObserveCreatesAndDropsCollections(t *testing.T) {
+func createIndexMsg(vchannel string, collectionID, indexID int64, indexType string, tt uint64) message.ImmutableMessage {
+	return at(message.NewCreateIndexMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.CreateIndexMessageHeader{
+			CollectionId: collectionID,
+			FieldId:      testPKFieldID,
+			IndexId:      indexID,
+			IndexType:    indexType,
+		}).
+		WithBody(&message.CreateIndexMessageBody{}).
+		MustBuildMutable(), tt)
+}
+
+func dropIndexMsg(vchannel string, collectionID int64, indexIDs []int64, indexType string, tt uint64) message.ImmutableMessage {
+	return at(message.NewDropIndexMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.DropIndexMessageHeader{
+			CollectionId: collectionID,
+			IndexIds:     indexIDs,
+			IndexType:    indexType,
+		}).
+		WithBody(&message.DropIndexMessageBody{}).
+		MustBuildMutable(), tt)
+}
+
+func truncateCollectionMsg(vchannel string, collectionID int64, tt uint64) message.ImmutableMessage {
+	return at(message.NewTruncateCollectionMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: collectionID}).
+		WithBody(&message.TruncateCollectionMessageBody{}).
+		MustBuildMutable(), tt)
+}
+
+func TestObserveCreatesAndDropsIndexes(t *testing.T) {
 	ctx := context.Background()
 	env := NewFakeEnv(t, t.TempDir())
-	rec, err := Recover(ctx, env.Manager, RecoveryParam{PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}}})
+	states := map[string]VChannelState{}
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel: types.PChannelInfo{Name: "p", Term: 1},
+			VChannelState: func(vch string) (VChannelState, bool) {
+				st, ok := states[vch]
+				return st, ok
+			},
+		},
+	})
 	require.NoError(t, err)
 	t.Cleanup(func() { rec.Close(ctx) })
 	m := env.Manager.GetForTest("p")
 
-	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 11))
+	// CreateCollection alone does not open an Index.
+	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 10))
+	assert.Nil(t, m.get("v2"))
+
+	// CreateIndex(KV) opens the Index when VChannelState enabled it at tt.
+	states["v2"] = VChannelState{
+		EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
+		PKIndex: &streamingpb.PKIndexOfVChannel{
+			IndexId:            testIndexID,
+			FieldId:            testPKFieldID,
+			CheckpointTimeTick: 11,
+		},
+		Schema: testMeta("v2", 2, schemapb.DataType_Int64, false).GetCollectionInfo().GetSchemas()[0].GetSchema(),
+	}
+	rec.ObserveMessage(ctx, createIndexMsg("v2", 2, testIndexID, common.KVIndexType, 11))
 	idx := m.get("v2")
 	require.NotNil(t, idx)
-	assert.True(t, idx.Ready(), "a collection created in this term has no manifest")
+	assert.True(t, idx.Ready(), "an index enabled in this term has no manifest")
 	rec.ObserveMessage(ctx, insertMsg("v2", 12, 7, 1))
 	assert.Equal(t, []dedup.PK{dedup.Int64PK(1)}, present(t, idx, 1))
 
-	after := rec.ObserveMessage(ctx, dropCollectionMsg("v2", 2, 13))
+	// TruncateCollection resets the Index in place.
+	rec.ObserveMessage(ctx, truncateCollectionMsg("v2", 2, 13))
+	assert.Empty(t, present(t, idx, 1))
+
+	// DropIndex detaches immediately and returns close closure.
+	after := rec.ObserveMessage(ctx, dropIndexMsg("v2", 2, []int64{testIndexID}, common.KVIndexType, 14))
 	require.NotNil(t, after)
-	assert.NotNil(t, m.get("v2"), "the caller closes the index after the observe")
+	assert.Nil(t, m.get("v2"), "DetachIndex removes the index immediately so a new CreateIndex can open")
 	after(ctx)
-	assert.Nil(t, m.get("v2"))
-	assert.Nil(t, rec.ObserveMessage(ctx, dropCollectionMsg("v3", 3, 14)), "never seen: nothing happens")
-	assert.Nil(t, rec.ObserveMessage(ctx, insertMsg("v2", 15, 7, 1)), "dropped: nothing happens")
+	assert.Nil(t, rec.ObserveMessage(ctx, dropCollectionMsg("v3", 3, 15)), "never seen: nothing happens")
+	assert.Nil(t, rec.ObserveMessage(ctx, insertMsg("v2", 16, 7, 1)), "dropped: nothing happens")
 	require.NoError(t, rec.Run(ctx))
 }
 
@@ -421,8 +485,7 @@ func TestObserveClosesADroppedIndexAfterTheWritesBeforeTheDrop(t *testing.T) {
 	rec.ObserveMessage(ctx, insertMsg("v1", 13, 7, 2)) // after the drop: skipped
 	rec.ObserveMessage(ctx, timeTickMsg(14))
 	assert.Empty(t, fatals)
-	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 15))
-	assert.NotNil(t, m.get("v2"), "the observe did not stop")
+	assert.Equal(t, uint64(14), m.LastObserved(), "the observe did not stop")
 }
 
 // TestObserveAppliesATransactionInOneBatch checks rule A and batching for a
@@ -437,7 +500,7 @@ func TestObserveAppliesATransactionInOneBatch(t *testing.T) {
 	idx := env.Manager.GetForTest("p").get("v1")
 	a := idx.Decider()
 
-	g, err := a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1), dedup.Int64PK(2)}})
+	g, err := a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1), dedup.Int64PK(2)}, PartitionIDs: []int64{2}})
 	require.NoError(t, err)
 	g.Appended(12)
 	require.Equal(t, 2, dedup.InflightLenForTest(a))
@@ -521,10 +584,10 @@ func TestObserveRetiresTheInFlightEntriesOfTheWrite(t *testing.T) {
 	a := idx.Decider()
 
 	// the interceptor decided two writes and the WAL accepted them at 11 and 12
-	g, err := a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}})
+	g, err := a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}, PartitionIDs: []int64{2}})
 	require.NoError(t, err)
 	g.Appended(11)
-	g, err = a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(2)}})
+	g, err = a.Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(2)}, PartitionIDs: []int64{2}})
 	require.NoError(t, err)
 	g.Appended(12)
 	require.Equal(t, 2, dedup.InflightLenForTest(a))
@@ -565,8 +628,16 @@ func TestObserveWritesTheEngineBeforeItMovesTheObservedTimeTick(t *testing.T) {
 func TestObserveFlushRequestsACoveringHandover(t *testing.T) {
 	ctx := context.Background()
 	env := NewFakeEnv(t, t.TempDir())
-	rec := recoverV1(t, env, env.Manager.cfg.Sched)
-	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 11))
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}, Seed: 10},
+		Metas: map[string]*streamingpb.VChannelMeta{
+			"v1": testMeta("v1", 1, schemapb.DataType_Int64, false),
+			"v2": testMeta("v2", 2, schemapb.DataType_Int64, false),
+		},
+		Sched: env.Manager.cfg.Sched,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { rec.Close(ctx) })
 	require.NoError(t, rec.Run(ctx))
 	m := env.Manager.GetForTest("p")
 
@@ -581,8 +652,16 @@ func TestObserveFlushRequestsACoveringHandover(t *testing.T) {
 func TestObserveHandlesMVCCBarrierAndAlterWAL(t *testing.T) {
 	ctx := context.Background()
 	env := NewFakeEnv(t, t.TempDir())
-	rec := recoverV1(t, env, env.Manager.cfg.Sched)
-	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 11))
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}, Seed: 10},
+		Metas: map[string]*streamingpb.VChannelMeta{
+			"v1": testMeta("v1", 1, schemapb.DataType_Int64, false),
+			"v2": testMeta("v2", 2, schemapb.DataType_Int64, false),
+		},
+		Sched: env.Manager.cfg.Sched,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { rec.Close(ctx) })
 	require.NoError(t, rec.Run(ctx))
 	m := env.Manager.GetForTest("p")
 
@@ -637,7 +716,7 @@ func TestObserveDropCollectionCancelsInFlightInstall(t *testing.T) {
 	}
 
 	assert.Nil(t, env.Manager.GetForTest("p").get("v1"))
-	_, err = os.Stat(indexDir(root, "v1"))
+	_, err = os.Stat(vchannelDir(root, "v1"))
 	assert.True(t, os.IsNotExist(err), "dropped vchannel directory must stay removed after install stops: %v", err)
 }
 
@@ -792,7 +871,7 @@ func TestCloseWipesTheVChannelAfterACorruptedWrite(t *testing.T) {
 	rec := recoverV1WithFatal(t, env, func(err error) { fatals = append(fatals, err) })
 	require.NoError(t, rec.Run(ctx))
 	idx := env.Manager.GetForTest("p").get("v1")
-	dir := indexDir(env.Manager.cfg.Root, "v1")
+	dir := vchannelDir(env.Manager.cfg.Root, "v1")
 	_, err := os.Stat(dir)
 	require.NoError(t, err)
 
@@ -935,8 +1014,11 @@ func TestObserveInsertV2MultiPartition(t *testing.T) {
 	rec.ObserveMessage(ctx, newInsertV2Msg("v1", 11, parts, []uint32{0, 1, 0}, 10, 20, 30))
 
 	assert.Equal(t, int64(101), segmentOf(t, idx, 10))
+	assert.Equal(t, int64(2), partitionOf(t, idx, 10))
 	assert.Equal(t, int64(202), segmentOf(t, idx, 20))
+	assert.Equal(t, int64(3), partitionOf(t, idx, 20))
 	assert.Equal(t, int64(101), segmentOf(t, idx, 30))
+	assert.Equal(t, int64(2), partitionOf(t, idx, 30))
 }
 
 func TestObserveUpsertV2AndDeletePartitionScope(t *testing.T) {
@@ -947,23 +1029,26 @@ func TestObserveUpsertV2AndDeletePartitionScope(t *testing.T) {
 	idx := env.Manager.GetForTest("p").get("v1")
 
 	singlePart := []*messagespb.PartitionSegmentAssignment{
-		{PartitionId: 2, Rows: 3, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 10}},
+		{PartitionId: 2, Rows: 4, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 10}},
 	}
-	rec.ObserveMessage(ctx, newInsertV2Msg("v1", 11, singlePart, nil, 1, 2, 3))
+	rec.ObserveMessage(ctx, newInsertV2Msg("v1", 11, singlePart, nil, 1, 2, 3, 4))
 	require.Equal(t, int64(10), segmentOf(t, idx, 1))
+	require.Equal(t, int64(2), partitionOf(t, idx, 1))
 	require.Equal(t, int64(10), segmentOf(t, idx, 2))
 	require.Equal(t, int64(10), segmentOf(t, idx, 3))
+	require.Equal(t, int64(10), segmentOf(t, idx, 4))
 
-	// Partition-scoped standalone Delete must NOT erase keys from the index.
-	rec.ObserveMessage(ctx, at(newDeleteWithPartition("v1", 2, 1), 12))
-	assert.Equal(t, int64(10), segmentOf(t, idx, 1), "single-partition delete must not write tombstone")
+	// D14: single-partition standalone Delete in WAL is already verified by
+	// primary Decider(KindDelete), so observe blind-writes tombstones for it.
+	rec.ObserveMessage(ctx, at(newDeleteWithPartition("v1", 2, 4), 12))
+	assert.Equal(t, int64(0), segmentOf(t, idx, 4), "single-partition delete in WAL writes tombstone")
 
 	// Upsert V2 with:
 	// - AllPartitions delete of pk 2 (deleted, not re-inserted -> gone)
-	// - AllPartitions delete of pk 3 (re-inserted into seg 20 -> survives at seg 20)
-	// - Partition-scoped delete of pk 1 (must be ignored -> pk 1 stays at seg 10)
+	// - AllPartitions delete of pk 3 (re-inserted into seg 20, part 5 -> survives at seg 20, part 5)
+	// - Partition-scoped delete of pk 1 (must still be ignored -> pk 1 stays at seg 10, part 2)
 	upsertPart := []*messagespb.PartitionSegmentAssignment{
-		{PartitionId: 2, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 20}},
+		{PartitionId: 5, Rows: 1, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 20}},
 	}
 	effects := []*messagespb.UpsertDeleteEffect{
 		{
@@ -978,8 +1063,51 @@ func TestObserveUpsertV2AndDeletePartitionScope(t *testing.T) {
 	rec.ObserveMessage(ctx, newUpsertV2Msg("v1", 13, upsertPart, nil, effects, 3))
 
 	assert.Equal(t, int64(10), segmentOf(t, idx, 1), "partition-scoped upsert delete effect must not write tombstone")
+	assert.Equal(t, int64(2), partitionOf(t, idx, 1))
 	assert.Equal(t, int64(0), segmentOf(t, idx, 2), "AllPartitions upsert delete effect without put removes key")
 	assert.Equal(t, int64(20), segmentOf(t, idx, 3), "Upsert put overwrites AllPartitions tombstone in same batch")
+	assert.Equal(t, int64(5), partitionOf(t, idx, 3))
+}
+
+func TestObserveSkipsPreEnableSerializedExprPlanDelete(t *testing.T) {
+	ctx := context.Background()
+	env := NewFakeEnv(t, t.TempDir())
+	meta := testMeta("v1", 1, schemapb.DataType_Int64, false)
+	meta.CollectionInfo.PkIndex.CheckpointTimeTick = 30
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}, Seed: 5},
+		Metas:          map[string]*streamingpb.VChannelMeta{"v1": meta},
+		Sched:          env.Manager.cfg.Sched,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { rec.Close(ctx) })
+
+	// Replay a historical Delete with SerializedExprPlan at tt=10 < EnableTimeTick=30:
+	// must skip cleanly BEFORE r.writeOf without panicking!
+	exprDel := at(message.NewDeleteMessageBuilderV1().
+		WithVChannel("v1").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+		WithBody(&msgpb.DeleteRequest{
+			Base:               &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete},
+			CollectionID:       1,
+			PartitionID:        common.AllPartitionsID,
+			SerializedExprPlan: []byte("expr-plan"),
+		}).
+		MustBuildMutable(), 10)
+	require.NotPanics(t, func() {
+		rec.ObserveMessage(ctx, exprDel)
+		rec.ObserveMessage(ctx, txnMsg(t, "v1", 15, 99, message.NewDeleteMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{
+				Base:               &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete},
+				CollectionID:       1,
+				PartitionID:        common.AllPartitionsID,
+				SerializedExprPlan: []byte("expr-plan-txn"),
+			}).
+			MustBuildMutable()))
+	})
+	require.NoError(t, rec.Run(ctx))
 }
 
 func TestObserveVolatileTimeTickWakesWaitUntilWithoutMovingLastObserved(t *testing.T) {
@@ -991,7 +1119,7 @@ func TestObserveVolatileTimeTickWakesWaitUntilWithoutMovingLastObserved(t *testi
 	idx := m.get("v1")
 
 	idx.Decider().WaitUntil(25)
-	_, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}})
+	_, err := idx.Decider().Decide(ctx, dedup.DecideRequest{PKs: []dedup.PK{dedup.Int64PK(1)}, PartitionIDs: []int64{2}})
 	var waitErr *dedup.WaitError
 	require.ErrorAs(t, err, &waitErr)
 	assert.Equal(t, uint64(25), waitErr.TimeTick)

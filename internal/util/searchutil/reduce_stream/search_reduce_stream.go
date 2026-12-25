@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/util/searchutil/hitlocation"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
@@ -81,6 +82,12 @@ func (b *orderedChildBuffer) reducibleByteSize(u searchReduceUnit) (int, error) 
 		return 0, err
 	}
 	size := idsSize + 4 + int(b.sizeRow(row)) // Include one float32 score.
+	if u.result.GetHitLocations() != nil {
+		size += 16 // Segment ID and row offset.
+		if len(u.result.HitLocations.SourceIndices) > 0 {
+			size += 4
+		}
+	}
 	if indices := data.GetElementIndices(); indices != nil {
 		if row >= int64(len(indices.GetData())) {
 			return 0, merr.WrapErrServiceInternalMsg("Search Unit element index %d is out of range", row)
@@ -117,6 +124,9 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 	}
 
 	hitCount := typeutil.GetSizeOfIDs(data.GetIds())
+	if err := hitlocation.Validate(chunk.GetHitLocations(), hitCount); err != nil {
+		return nil, err
+	}
 	if len(data.GetScores()) != hitCount {
 		return nil, merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
 	}
@@ -827,6 +837,7 @@ func buildSearchChunk(
 	isRecallEvaluation bool,
 	fieldIndexComputers map[*schemapb.SearchResultData]*typeutil.FieldDataIdxComputer,
 ) (*internalpb.SearchResults, error) {
+	var selected hitlocation.Builder
 	first := units[0]
 	templateFields := first.data.GetFieldsData()
 	for _, unit := range units {
@@ -885,6 +896,7 @@ func buildSearchChunk(
 			typeutil.AppendFieldData(data.FieldsData, unit.data.GetFieldsData(), unit.rowIndex, fieldIndexes...)
 		}
 
+		selected.Append(unit.result.HitLocations, unit.rowIndex)
 		typeutil.AppendPKs(data.Ids, unit.pk())
 		data.Scores = append(data.Scores, unit.score())
 		data.Topks[unit.queryIndex]++
@@ -904,6 +916,7 @@ func buildSearchChunk(
 	}
 
 	return &internalpb.SearchResults{
+		HitLocations:       selected.Locations(),
 		Base:               first.result.GetBase(),
 		Status:             merr.Success(),
 		ReqID:              first.result.GetReqID(),

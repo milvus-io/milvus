@@ -8,6 +8,10 @@ type executionSlots struct {
 	limit, active, gpuActive int
 }
 
+func (p *executionSlots) capacity() int {
+	return max(1, p.limit)
+}
+
 func (p *executionSlots) available(gpu bool) bool {
 	return p.active < p.limit && (!gpu || p.gpuAvailable())
 }

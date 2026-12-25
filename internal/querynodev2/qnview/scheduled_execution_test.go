@@ -780,7 +780,8 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		})
 	}
 	t.Run("pruned requests share individual segments and refine independent NQ ranges", func(t *testing.T) {
-		// A single-segment member leads on segment 1 and follows a wide member on segment 3.
+		// With one slot, segment 1 starts both wide followers. The last single-segment
+		// request can then pass the started wide head and lead segment 3 before segment 2.
 		sets := [][]int{{0}, {0, 1}, {0, 2}, {1, 2}, {2}}
 		selections := make([][]sealedSearchInput, len(sets))
 		expected := make([]*schemapb.SearchResultData, len(sets))
@@ -878,7 +879,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, proto.Equal(expected[i], out[0]), "group %d: %v vs %v", i, expected[i], out[0])
 		}
-		require.Equal(t, []physicalScan{{1, 4}, {2, 2}, {3, 4}}, scans)
+		require.Equal(t, []physicalScan{{1, 4}, {3, 4}, {2, 2}}, scans)
 		require.Zero(t, borrows.Load())
 	})
 	t.Run("cancel a queued member before batching", func(t *testing.T) {

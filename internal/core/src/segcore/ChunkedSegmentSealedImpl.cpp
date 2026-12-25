@@ -1181,6 +1181,15 @@ ChunkedSegmentSealedImpl::IndexRegistrations(FieldId field_id) const {
                               : std::vector<IndexRegistration>{};
 }
 
+std::vector<std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+ChunkedSegmentSealedImpl::PeekIndexCapabilities(FieldId field_id) const {
+    auto runtime = CaptureRuntimeResourceState();
+    return runtime != nullptr
+               ? runtime->indexes.PeekCapabilities(field_id)
+               : std::vector<std::pair<IndexRegistration,
+                                       std::optional<StaticIndexCapability>>>{};
+}
+
 index::IIndexReaderBasePtr
 ChunkedSegmentSealedImpl::CreateIndexReader(milvus::OpContext* op_ctx,
                                             const IndexKey& key) const {
@@ -1931,6 +1940,12 @@ class ChunkedSegmentSealedImpl::SealedReadSnapshot
     std::vector<IndexRegistration>
     IndexRegistrations(FieldId field_id) const override {
         return state_->runtime->indexes.Entries(field_id);
+    }
+
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        return state_->runtime->indexes.PeekCapabilities(field_id);
     }
 
     const FieldMeta&

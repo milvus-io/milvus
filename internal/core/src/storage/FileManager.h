@@ -43,7 +43,6 @@
 #include "storage/PluginLoader.h"
 #include "storage/RemoteInputStream.h"
 #include "storage/RemoteOutputStream.h"
-#include "pb/index_coord.pb.h"
 #include "storage/Types.h"
 
 namespace milvus::storage {
@@ -310,24 +309,25 @@ class FileManagerImpl : public milvus::FileManager {
     std::unique_ptr<IndexEntryWriter>
     CreateIndexEntryWriterUnified(const std::string& filename,
                                   bool is_index_file = true) {
-        if (plugin_context_) {
-            auto cipher_plugin = PluginLoader::GetInstance().getCipherPlugin();
-            if (cipher_plugin) {
-                auto local_file_name = GetFileName(filename);
-                auto remote_path = is_index_file ? GetRemoteIndexObjectPrefix()
-                                                 : GetRemoteTextLogPrefix();
-                remote_path += "/" + local_file_name;
-                return std::make_unique<IndexEntryEncryptedLocalWriter>(
-                    remote_path,
-                    fs_,
-                    cipher_plugin,
-                    plugin_context_->ez_id,
-                    plugin_context_->collection_id,
-                    GetLocalTempDir());
-            }
+        if (!plugin_context_) {
+            return std::make_unique<IndexEntryDirectStreamWriter>(
+                CreateOutputStream(filename, is_index_file));
         }
-        return std::make_unique<IndexEntryDirectStreamWriter>(
-            CreateOutputStream(filename, is_index_file));
+        auto cipher_plugin = PluginLoader::GetInstance().getCipherPlugin();
+        if (!cipher_plugin) {
+            ThrowInfo(ErrorCode::ConfigInvalid,
+                      "Cipher plugin required to write an encrypted V3 index");
+        }
+        auto remote_path = is_index_file ? GetRemoteIndexObjectPrefix()
+                                         : GetRemoteTextLogPrefix();
+        remote_path += "/" + GetFileName(filename);
+        return std::make_unique<IndexEntryEncryptedLocalWriter>(
+            remote_path,
+            fs_,
+            cipher_plugin,
+            plugin_context_->ez_id,
+            plugin_context_->collection_id,
+            GetLocalTempDir());
     }
 
     virtual std::string
@@ -349,33 +349,7 @@ class FileManagerImpl : public milvus::FileManager {
     }
 
     virtual std::string
-    GetRemoteIndexObjectPrefix() const {
-        boost::filesystem::path prefix = rcm_->GetRootPath();
-        if (index_meta_.index_store_path_version ==
-            ::milvus::proto::index::IndexStorePathVersion::
-                INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED) {
-            AssertInfo(!index_meta_.index_file_prefix.empty(),
-                       "segment-rooted index requires an artifact prefix");
-            return index_meta_.index_file_prefix;
-        }
-        if (index_meta_.index_store_path_version >=
-            ::milvus::proto::index::IndexStorePathVersion::
-                INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED) {
-            // {root}/index_v1/{coll}/{part}/{seg}/{build}/{ver}
-            return NormalizePath(prefix / std::string(INDEX_ROOT_PATH_V1) /
-                                 std::to_string(field_meta_.collection_id) /
-                                 std::to_string(field_meta_.partition_id) /
-                                 std::to_string(field_meta_.segment_id) /
-                                 std::to_string(index_meta_.build_id) /
-                                 std::to_string(index_meta_.index_version));
-        }
-        // {root}/index_files/{build}/{ver}/{part}/{seg}
-        return NormalizePath(prefix / std::string(INDEX_ROOT_PATH) /
-                             std::to_string(index_meta_.build_id) /
-                             std::to_string(index_meta_.index_version) /
-                             std::to_string(field_meta_.partition_id) /
-                             std::to_string(field_meta_.segment_id));
-    }
+    GetRemoteIndexObjectPrefix() const;
 
     virtual std::string
     GetRemoteTextLogPrefix() const {

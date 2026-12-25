@@ -877,7 +877,7 @@ func TestOrderByTopKCancellation(t *testing.T) {
 					_, err := op.Run(ctx, nil, input)
 					require.ErrorIs(t, err, cause)
 
-					// The deferred aggregation pipeline calls the selector directly.
+					// Grouped aggregate ordering in the Proxy calls the selector directly.
 					ctx = &orderCancelContext{Context: t.Context(), err: cause}
 					_, err = SelectTopKRowIndices(ctx, input, op.orderByFields, op.fieldPositions, op.topK)
 					require.ErrorIs(t, err, cause)

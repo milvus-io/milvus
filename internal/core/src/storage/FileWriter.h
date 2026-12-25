@@ -310,7 +310,7 @@ class FileWriter {
     // longer what the caller wrote, so Finish() must not report success
     bool write_failed_{false};
     // Used by FileWriterTestAccessor to block the sync point deterministically.
-    std::function<void()> sync_file_data_hook_for_test_;
+    std::function<int()> sync_file_data_hook_for_test_;
 
     static size_t
     NormalizeBufferSize(size_t buffer_size);

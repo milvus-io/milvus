@@ -51,6 +51,53 @@ func TestManagerPreparationFailureBackoffAndUpReset(t *testing.T) {
 	m.mu.Unlock()
 }
 
+func TestPublishedRecoveryPreservesReportedFailureBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		node int64
+	}{
+		{"same node", 1},
+		{"rotate to another node", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syncer := newMockSyncer()
+			m := newTestManager(t, newMockCatalog(), syncer)
+			m.PublishSchema(0)
+			require.NoError(t, m.AddPreparing(t.Context(), testBuilder(1, 1, 1)))
+			source := testVersion(1, 1, 1)
+			simulateCapacityFailure(t, syncer, testQN1, source)
+			m.mu.Lock()
+			before := m.prepareBackoff
+			m.mu.Unlock()
+			require.Equal(t, initialPreparationBackoff, before.delay)
+			require.False(t, before.notBefore.IsZero())
+
+			repair := testBuilder(1, 1, 1).SetAssignments(map[int64]map[int64][]int64{tc.node: {10: {1001}}})
+			require.NoError(t, m.AddPublishedRecovery(t.Context(), repair, source))
+			m.mu.Lock()
+			after := m.prepareBackoff
+			m.mu.Unlock()
+			require.Equal(t, before, after)
+		})
+	}
+}
+
+func TestPublishedRecoveryEvacuatesUpWithoutWaiting(t *testing.T) {
+	up := testBuilder(1, 1, 1).Build()
+	up.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	m := newTestManager(t, newMockCatalog(), newMockSyncer(), up)
+	m.PublishSchema(0)
+	m.mu.Lock()
+	m.prepareBackoff.onFailure(testVersion(1, 0, 1), time.Now())
+	m.mu.Unlock()
+	repair := testBuilder(1, 1, 1).SetAssignments(map[int64]map[int64][]int64{2: {10: {1001}}})
+	require.NoError(t, m.AddPublishedRecovery(t.Context(), repair, testVersion(1, 1, 1)))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	require.True(t, m.prepareBackoff.notBefore.IsZero())
+	require.Equal(t, initialPreparationBackoff, m.prepareBackoff.delay)
+}
+
 func TestManagerDelayedAdmissionReleaseAndPreemption(t *testing.T) {
 	catalog, syncer := newMockCatalog(), newMockSyncer()
 	m := newTestManager(t, catalog, syncer)
@@ -78,6 +125,7 @@ func TestManagerDelayedAdmissionReleaseAndPreemption(t *testing.T) {
 func TestManagerNodeLossClearsDeadlineWithoutCountingFailure(t *testing.T) {
 	catalog, syncer := newMockCatalog(), newMockSyncer()
 	m := newTestManager(t, catalog, syncer)
+	m.PublishSchema(0)
 	require.NoError(t, m.AddPreparing(context.Background(), testBuilder(1, 1, 1)))
 	m.mu.Lock()
 	m.prepareBackoff.onFailure(testVersion(1, 0, 1), time.Now())
@@ -87,9 +135,15 @@ func TestManagerNodeLossClearsDeadlineWithoutCountingFailure(t *testing.T) {
 	require.NotNil(t, lost)
 	lost(testQN1)
 	m.mu.Lock()
+	deadline := m.prepareBackoff.notBefore
+	m.mu.Unlock()
+	require.True(t, deadline.IsZero())
+	repair := testBuilder(1, 1, 1).SetAssignments(map[int64]map[int64][]int64{2: {10: {1001}}})
+	require.NoError(t, m.AddPublishedRecovery(t.Context(), repair, testVersion(1, 1, 1)))
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	require.True(t, m.prepareBackoff.notBefore.IsZero())
 	require.Equal(t, initialPreparationBackoff, m.prepareBackoff.delay)
-	m.mu.Unlock()
 }
 
 func TestDirtyViewDeadlineDoesNotBlockOtherShardsAndCanBeSuperseded(t *testing.T) {
