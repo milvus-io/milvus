@@ -236,17 +236,20 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 				metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
 				continue
 			}
-			c.refreshIndex(parentCtx, cand.idx, ans, nodeID)
+			if c.refreshIndex(parentCtx, cand.idx, ans, nodeID) {
+				return
+			}
 		}
 	}
 }
 
 // refreshIndex installs a newer manifest version on idx under the per-Index
 // singleflight guard (shared with handover). Any failure is logged and never
-// triggers OnFatal.
-func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Index, ans RecoveryManifest, nodeID string) {
+// triggers OnFatal. It returns true when the rest of the refresh pass should
+// stop (e.g., object storage timed out reading a manifest body).
+func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Index, ans RecoveryManifest, nodeID string) (stopPass bool) {
 	if !idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh) {
-		return
+		return false
 	}
 	defer func() {
 		idx.schedule.running.Store(scheduleIdle)
@@ -258,7 +261,7 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	}()
 
 	if !idx.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return
+		return false
 	}
 	defer idx.lifetime.Done()
 	idxCtx, cancel := context.WithCancel(idx.ctx)
@@ -267,13 +270,13 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	defer stop()
 
 	if idx.schedule.stopped.Load() || idx.hasPending() {
-		return
+		return false
 	}
 	idx.sstStore.mu.Lock()
 	epoch := idx.sstStore.resetEpoch
 	if idx.resetTT.Load() > idx.LastCommittedTimeTick() {
 		idx.sstStore.mu.Unlock()
-		return
+		return false
 	}
 	idx.refreshCancel = cancel
 	idx.sstStore.mu.Unlock()
@@ -285,15 +288,16 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	before := idx.sstStore.version()
 	if ans.Version <= before {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
-		return
+		return false
 	}
 
 	readCtx, readCancel := context.WithTimeout(idxCtx, manifestRefreshTimeout)
 	m, err := c.m.cfg.Committer.ReadManifest(readCtx, ans.BodyKey)
+	readTimedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(readCtx.Err(), context.DeadlineExceeded)
 	readCancel()
 	if err != nil {
 		if idxCtx.Err() != nil {
-			return
+			return false
 		}
 		// A missing body (ErrCorrupted) can happen when rapid compactions + GC
 		// reclaim an older manifest between pointer lookup and body read. Never
@@ -301,24 +305,24 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 		idx.logger.Warn(parentCtx, "periodic primary key index manifest body read failed, will retry next interval",
 			mlog.Int64("targetVersion", ans.Version), mlog.String("bodyKey", ans.BodyKey), mlog.Err(err))
-		return
+		return readTimedOut
 	}
 	if m.Version != ans.Version {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 		idx.logger.Warn(parentCtx, "periodic primary key index manifest version mismatch, skipping refresh",
 			mlog.Int64("pointerVersion", ans.Version), mlog.Int64("bodyVersion", m.Version),
 			mlog.String("bodyKey", ans.BodyKey))
-		return
+		return false
 	}
 	if m.Version <= before {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
-		return
+		return false
 	}
 	if m.SSTBasePath != idx.sstStore.sstBasePath {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 		idx.logger.Warn(parentCtx, "periodic primary key index manifest sst base path mismatch, skipping refresh",
 			mlog.String("got", m.SSTBasePath), mlog.String("want", idx.sstStore.sstBasePath))
-		return
+		return false
 	}
 
 	if err := idx.sstStore.installIfNewer(idxCtx, idx.eng, m, nil, installGuard{
@@ -327,12 +331,12 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 		resetTT:    &idx.resetTT,
 	}); err != nil {
 		if idxCtx.Err() != nil || errors.Is(err, errResetDuringCommit) {
-			return
+			return false
 		}
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 		idx.logger.Warn(parentCtx, "periodic primary key index manifest install failed, will retry next interval",
 			mlog.Int64("targetVersion", m.Version), mlog.Err(err))
-		return
+		return false
 	}
 
 	if idx.sstStore.version() > before {
@@ -343,4 +347,5 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	} else {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
 	}
+	return false
 }

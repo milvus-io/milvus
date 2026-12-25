@@ -1297,6 +1297,62 @@ func TestInstallCommittedErrorHonorsKeepDownloadsOnError(t *testing.T) {
 	})
 }
 
+func TestManifestRefreshStopsPassOnReadManifestTimeout(t *testing.T) {
+	orig := manifestRefreshTimeout
+	manifestRefreshTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { manifestRefreshTimeout = orig })
+
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx0 := env.add(ch, "v0")
+	idx1 := env.add(ch, "v1")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	require.NoError(t, ch.Apply(ctx, "v1", Write{Puts: puts(20, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 1, idx0.sstStore.version())
+	require.EqualValues(t, 1, idx1.sstStore.version())
+
+	// Publish version 2 for both vchannels.
+	for _, vc := range []string{"v0", "v1"} {
+		v1 := env.client.manifest(vc)
+		env.client.SetManifest(vc, &FakeManifest{
+			View: ManifestView{
+				Version:            2,
+				SSTBasePath:        v1.SSTBasePath,
+				CheckpointTimeTick: v1.CheckpointTimeTick,
+				SSTs:               v1.SSTs,
+			},
+			LastFlushTerm: ch.info.Term,
+		})
+	}
+
+	var readCalls atomic.Int32
+	env.mgr.cfg.Committer = &readCommitter{
+		Committer: env.client,
+		reads: map[string]func(context.Context) (ManifestView, error){
+			FakeRecoveryManifest("v0", env.client.manifests["v0"]).BodyKey: func(rctx context.Context) (ManifestView, error) {
+				readCalls.Add(1)
+				<-rctx.Done()
+				return ManifestView{}, rctx.Err()
+			},
+			FakeRecoveryManifest("v1", env.client.manifests["v1"]).BodyKey: func(rctx context.Context) (ManifestView, error) {
+				readCalls.Add(1)
+				<-rctx.Done()
+				return ManifestView{}, rctx.Err()
+			},
+		},
+	}
+
+	ch.refreshManifests(ctx)
+
+	assert.EqualValues(t, 1, readCalls.Load(), "ReadManifest timeout must abort the rest of the refresh pass")
+	assert.EqualValues(t, 1, idx0.sstStore.version())
+	assert.EqualValues(t, 1, idx1.sstStore.version())
+}
+
 func TestStepDoesNotClearStallSinceWhenSubmitHandoverLosesCAS(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, syncScheduler{})
