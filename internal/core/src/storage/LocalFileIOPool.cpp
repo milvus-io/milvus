@@ -40,9 +40,10 @@ RunOnFileWorker(folly::coro::Task<void> operation,
         worker = GetDefaultAsyncLoadExecutor();
     // Writes check cancellation on the worker before touching the file.
     // Blocking callbacks include cleanup and must run even after cancellation.
-    const auto token = kind == FileTask::WriteBatch
-                           ? co_await folly::coro::co_current_cancellation_token
-                           : folly::CancellationToken{};
+    // GCC 12 can release the token twice with co_await inside a ternary.
+    folly::CancellationToken token;
+    if (kind == FileTask::WriteBatch)
+        token = co_await folly::coro::co_current_cancellation_token;
     if (kind == FileTask::WriteBatch &&
         IsCurrentLoadExecutor(
             co_await folly::coro::co_current_executor, worker, order)) {
