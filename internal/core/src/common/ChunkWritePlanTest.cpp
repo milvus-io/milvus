@@ -32,9 +32,9 @@
 namespace milvus {
 class ChunkWritePlanTestAccessor {
  public:
-    static bool
-    UsingIoUring(const MmapChunkTarget& target) {
-        return target.file_writer_->UsingIoUring();
+    static storage::AsyncFileIO::Backend
+    Backend(const MmapChunkTarget& target) {
+        return target.file_writer_->async_backend_;
     }
 };
 
@@ -167,7 +167,7 @@ TEST_F(ChunkWritePlanFileTest, BackendSwitchBetweenDispatchAndOpen) {
                                                          : Backend::Pool);
         EXPECT_EQ(bool(GetLocalFileWriteExecutor(context.backend)), !native);
         auto check = [&](MmapChunkTarget& target) {
-            EXPECT_EQ(ChunkWritePlanTestAccessor::UsingIoUring(target), native);
+            EXPECT_EQ(ChunkWritePlanTestAccessor::Backend(target), backend);
             target.WriteView("ok", 2);
             EXPECT_EQ(std::string(target.Release(), 2), "ok");
         };

@@ -592,11 +592,10 @@ DecodeFrozenPostings(const uint8_t* data,
     const auto* end = data + size;
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     const auto backend = storage::AsyncFileIO::GetBackend();
-    const bool use_pool =
-        use_async && !storage::AsyncFileIO::GetInstance(backend).UsingIoUring();
     auto run_write = [&](folly::coro::Task<void> work) {
-        if (use_pool)
-            return storage::RunLocalFileIOAsync(std::move(work), priority);
+        if (use_async)
+            return storage::RunLocalFileWriteAsync(
+                std::move(work), priority, backend);
         return work;
     };
     std::optional<TemporaryFileGuard> file;
@@ -690,23 +689,21 @@ DecodeFrozenPostings(const uint8_t* data,
                 roaring::Roaring::frozenView(
                     result.owner->Data() + location.first, location.second));
         }
+        co_return result;
     } catch (...) {
         failure = std::current_exception();
     }
     auto cleanup = [&] {
-        if (failure)
-            result = {};
+        result = {};
         writer.reset();
         file.reset();
     };
-    if (use_pool) {
-        co_await storage::RunLocalFileIOAsync(cleanup, priority);
+    if (use_async && file) {
+        co_await storage::RunLocalFileWriteAsync(cleanup, priority, backend);
     } else {
         cleanup();
     }
-    if (failure)
-        std::rethrow_exception(failure);
-    co_return result;
+    std::rethrow_exception(failure);
 }
 
 // Recover validity from posting membership when the artifact has no validity

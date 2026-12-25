@@ -60,6 +60,16 @@ GetLocalFileWriteExecutor(AsyncFileIO::Backend backend) {
 }
 
 folly::coro::Task<void>
+RunLocalFileWriteAsync(folly::coro::Task<void> operation,
+                       proto::common::LoadPriority priority,
+                       AsyncFileIO::Backend backend) {
+    if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
+        return operation;
+    }
+    return RunLocalFileIOAsync(std::move(operation), priority);
+}
+
+folly::coro::Task<void>
 RunLocalFileWriteAsync(std::function<void()> operation,
                        proto::common::LoadPriority priority,
                        AsyncFileIO::Backend backend) {

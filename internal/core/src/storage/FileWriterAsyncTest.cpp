@@ -70,7 +70,7 @@ class AsyncFileWriterTestAccessor {
     WriteByte(FileWriter& writer,
               size_t offset,
               io::WriteRateLimiter::WaitState& waits) {
-        if (writer.UsingIoUring()) {
+        if (AsyncFileIO::GetInstance(Backend(writer)).UsingIoUring()) {
             folly::coro::blockingWait(
                 writer.WriteAllAsync(offset, "x", 1, {}, waits));
         } else {
@@ -197,7 +197,8 @@ TEST_F(FileWriterAsyncTest, NativeAppendBypassesBusyLocalWorker) {
     auto done = std::async(std::launch::async, [&] {
         auto writer = blockingWait(FileWriter::OpenSequentialAsync(
             Path(), {io::Priority::HIGH, AsyncFileIO::GetBackend()}));
-        EXPECT_TRUE(writer->UsingIoUring());
+        EXPECT_EQ(AsyncFileWriterTestAccessor::Backend(*writer),
+                  AsyncFileIO::Backend::IoUring);
         AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
         writer->SetFdatasyncOnFinish();
         const std::string data(FileWriter::GetBufferSize() + 1, 'x');
@@ -311,6 +312,35 @@ TEST_F(FileWriterAsyncTest, AsyncIndexPreservesUnwrittenTail) {
         blockingWait(target.FinishAsync(proto::common::HIGH, {}));
         EXPECT_EQ(Read(), "a" + std::string(4096, '\0'));
     }
+}
+
+TEST_F(FileWriterAsyncTest,
+       QueuedIndexFinishUsesPinnedPoolAndChecksCancellation) {
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(1);
+    IndexFileTarget target(Path(), 4096, false, Mode::BUFFERED);
+    blockingWait(target.PrepareAsync(
+        proto::common::HIGH, AsyncFileIO::Backend::Pool, {}));
+
+    std::promise<void> started, release;
+    pool.GetExecutor()->add([&started, wait = release.get_future()] {
+        started.set_value();
+        wait.wait();
+    });
+    started.get_future().wait();
+    folly::CancellationSource cancel;
+    folly::ManualExecutor executor;
+    auto task = folly::coro::co_withExecutor(
+                    &executor,
+                    target.FinishAsync(proto::common::HIGH, cancel.getToken()))
+                    .start();
+    executor.drain();
+    EXPECT_FALSE(task.isReady());
+    cancel.requestCancellation();
+    release.set_value();
+    executor.waitFor(task);
+    ExpectCode([&] { std::move(task).get(); }, ErrorCode::FollyCancel);
+    EXPECT_EQ(std::filesystem::file_size(Path()), 0);
 }
 
 TEST_F(FileWriterAsyncTest, CancelledChunkReleaseRemovesPartialFile) {
@@ -1291,7 +1321,7 @@ TEST_F(FileWriterAsyncTest, EmptyAndInvalidRanges) {
 
 TEST_F(FileWriterAsyncTest, SyncCallsKeepNativeBackendAfterSwitch) {
     FileWriter writer(Path(), io::Priority::HIGH);
-    if (!writer.UsingIoUring())
+    if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())
         GTEST_SKIP();
     AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
     size_t submitted = 0;
@@ -1303,7 +1333,8 @@ TEST_F(FileWriterAsyncTest, SyncCallsKeepNativeBackendAfterSwitch) {
             co_return pwrite(fd, data, bytes, offset);
         });
     writer.Write("data", 4);
-    EXPECT_TRUE(writer.UsingIoUring());
+    EXPECT_EQ(AsyncFileWriterTestAccessor::Backend(writer),
+              AsyncFileIO::Backend::IoUring);
     EXPECT_EQ(writer.Finish(), 4);
     EXPECT_EQ(submitted, 1);
     EXPECT_EQ(Read(), "data");
