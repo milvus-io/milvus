@@ -126,8 +126,8 @@ TEST_F(ChunkWritePlanFileTest,
                                         FileWriterConfig::Get().buffer_size);
             const auto path = (dir_ / "data").string();
             auto source = std::make_shared<std::string>(
-                2 * FileWriter::kChunkBlockBytes + 37, 'a');
-            (*source)[FileWriter::kChunkBlockBytes] = 'b';
+                2 * ChunkWritePlan::kBlockBytes + 37, 'a');
+            (*source)[ChunkWritePlan::kBlockBytes] = 'b';
             const std::string expected = "header" + *source;
             const auto cap = (expected.size() + 4095) & ~size_t{4095};
             std::weak_ptr<std::string> weak = source;
@@ -198,7 +198,7 @@ TEST_F(ChunkWritePlanFileTest, PoolTargetCanFinishInsideItsOnlyWorker) {
     LocalFileIOPool::GetInstance().Configure(1);
     folly::coro::blockingWait(RunLocalFileIOAsync(
         [&] {
-            std::string data(2 * FileWriter::kChunkBlockBytes + 1, 'x');
+            std::string data(2 * ChunkWritePlan::kBlockBytes + 1, 'x');
             data.back() = 'y';
             MmapChunkTarget target((dir_ / "nested").string(),
                                    false,

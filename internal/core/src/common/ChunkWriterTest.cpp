@@ -38,6 +38,7 @@
 #include "common/Chunk.h"
 #include "common/ChunkTarget.h"
 #include "common/ChunkWriter.h"
+#include "common/ChunkWritePlan.h"
 #include "folly/ScopeGuard.h"
 #include "storage/AsyncFileIO.h"
 #include "storage/FileWriter.h"
@@ -46,12 +47,12 @@
 #include "gtest/gtest.h"
 #include "test_utils/Constants.h"
 
+using milvus::ChunkWritePlan;
 using milvus::DataType;
 using milvus::MemChunkTarget;
 using milvus::MMAP_ARRAY_PADDING;
 using milvus::VectorArrayChunk;
 using milvus::VectorArrayChunkWriter;
-using milvus::storage::FileWriter;
 using milvus::storage::FileWriterConfig;
 using milvus::storage::WriteMode;
 
@@ -661,7 +662,7 @@ TEST(ChunkWriterPlanTest, EstimatesRetainedTablesOncePerChunk) {
     using namespace milvus;
     EXPECT_EQ(ChunkWriteMemoryEstimate::MmapBufferBytes(0), 0);
     EXPECT_EQ(ChunkWriteMemoryEstimate::MmapBufferBytes(12),
-              FileWriter::kMaxChunkBufferBytes);
+              ChunkWritePlan::kMaxBufferBytes);
     std::unordered_map<FieldId, FieldMeta> fields;
     for (bool nullable : {false, true}) {
         const FieldId id(1302 + nullable);
@@ -687,7 +688,7 @@ TEST(ChunkWriterPlanTest, EstimatesRetainedTablesOncePerChunk) {
     EXPECT_FALSE(vectors.HasArray());
     for (size_t rows : {0, 1, 250000}) {
         EXPECT_EQ(vectors.MmapBytes(rows),
-                  FileWriter::kMaxChunkBufferBytes +
+                  ChunkWritePlan::kMaxBufferBytes +
                       (2 * rows + 1 + 3 * rows + 1) * sizeof(uint32_t) +
                       (rows + 1) * sizeof(uint64_t));
     }
@@ -710,7 +711,7 @@ TEST(ChunkWriterPlanTest, EstimatesRetainedTablesOncePerChunk) {
 
 TEST(ChunkWriterPlanTest, SlicedValiditySpansTwoWriteBlocks) {
     using namespace milvus;
-    const size_t block = FileWriter::kChunkBlockBytes;
+    const size_t block = ChunkWritePlan::kBlockBytes;
     const auto bits = arrow::Buffer::FromString(std::string(block + 4, '\x96'));
     const auto length = block * 8 + 9;
     arrow::BooleanArray values(length, bits, bits);
@@ -750,7 +751,7 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
     ASSERT_TRUE(binary_builder.AppendNull().ok());
     ASSERT_TRUE(
         binary_builder
-            .Append(std::string(2 * FileWriter::kChunkBlockBytes + 13, 'x'))
+            .Append(std::string(2 * ChunkWritePlan::kBlockBytes + 13, 'x'))
             .ok());
     ASSERT_TRUE(binary_builder.Append("tail").ok());
     std::shared_ptr<arrow::Array> binary;
@@ -827,10 +828,10 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
         if (element_type == DataType::VARCHAR) {
             // With five rows, the second payload's offsets straddle a block.
             row.mutable_string_data()->add_data(
-                std::string(FileWriter::kChunkBlockBytes - 51, 'x'));
+                std::string(ChunkWritePlan::kBlockBytes - 51, 'x'));
         } else {
             row.mutable_int_data()->mutable_data()->Resize(
-                FileWriter::kChunkBlockBytes / sizeof(int32_t) + 3, 123);
+                ChunkWritePlan::kBlockBytes / sizeof(int32_t) + 3, 123);
         }
         ASSERT_TRUE(array_builder.Append(row.SerializeAsString()).ok());
         ASSERT_TRUE(array_builder.AppendNull().ok());
