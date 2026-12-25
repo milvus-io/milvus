@@ -364,6 +364,37 @@ func TestInflightRecoveryWhileDraining(t *testing.T) {
 	}
 }
 
+func TestInflightProbeSurvivesPeriodicMisses(t *testing.T) {
+	l := newControlledLoader(t, false, "enforce")
+	p := &l.pacer
+	valid := true
+	defer mockey.Mock(loadresource.LoadAdmissionPressure).To(func() (float64, time.Duration, bool) {
+		return 0, 0, valid
+	}).Build().UnPatch()
+	active, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	defer active.admission.Release()
+	p.window.target = 48 << 20
+	// Simulate a scrape colliding with every 60th tick (15 seconds).
+	for tick := 1; tick <= 170; tick++ {
+		valid = tick%60 != 0
+		if tick%60 == 1 && tick > 1 {
+			p.window.sampledAt = time.Now().Add(-2 * inflightSamplePeriod)
+		}
+		p.window.interval.refused = true
+		hint := p.sampleInflight("enforce", inflightRatio(), p.window.ceiling)
+		if !valid {
+			require.Equal(t, inflightHistory{probes: tick / 60 * 2}, p.window.history)
+		}
+		if hint.CheckBytes {
+			require.Equal(t, 161, tick) // Two full windows per 15s, then two after the last gap.
+			require.EqualValues(t, 64<<20, hint.LimitBytes)
+			return
+		}
+	}
+	t.Fatal("periodic misses prevented recovery")
+}
+
 func TestInflightSampleRejectsOldAndMissingCapacity(t *testing.T) {
 	paramtable.Init()
 	setInflightRatio(t, "1")

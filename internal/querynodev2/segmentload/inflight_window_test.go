@@ -116,6 +116,24 @@ func TestInflightWindowDiscardsDemandAcrossSampleGap(t *testing.T) {
 	require.Equal(t, uint64(64<<20), w.target)
 }
 
+func TestInflightProbeRejectsPressureAndLongGaps(t *testing.T) {
+	paramtable.Init()
+	policy := loadInflightPolicy()
+	now := time.Now()
+	for _, tc := range []struct {
+		gap         time.Duration
+		utilization float64
+	}{
+		{2 * inflightSamplePeriod, 1},
+		{3 * inflightSamplePeriod, 0},
+	} {
+		w := inflightWindow{ceiling: 128 << 20, target: 48 << 20, sampledAt: now}
+		w.history = inflightHistory{probes: probeWindows - 1, healthy: recoverySamples - 1, refused: true}
+		w.sample(now.Add(tc.gap), tc.utilization, 0, inflightInterval{refused: true}, policy)
+		require.Zero(t, w.history)
+	}
+}
+
 func TestInflightWindowResetAndBounds(t *testing.T) {
 	paramtable.Init()
 	policy := loadInflightPolicy()

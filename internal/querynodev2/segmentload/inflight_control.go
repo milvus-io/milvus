@@ -201,7 +201,7 @@ func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCe
 	if valid {
 		w.sample(now, utilization, wait, activity, policy)
 	} else {
-		w.history = inflightHistory{}
+		w.history.resetStreak()
 	}
 	used, target := p.inflight.usedBytes(), w.target
 	gpuFree := p.inflight.gpuLoads == 0

@@ -441,9 +441,11 @@ M but exceeds W. This check does not increment the refusal counter.
   70% and queue age below 5 ms, if demand went unmet and usage peaked
   at 80% of W or higher. Add `max(16 MiB, M × increaseRatio)`, capped at M.
 * **Probe** when two loads cannot fit together and usage stays below 80%.
-  Six consecutive, non-overlapping healthy windows with unmet byte demand
-  allow the same increase after about 30 seconds. A window without demand
-  resets this count.
+  Six non-overlapping healthy windows with unmet byte demand allow the
+  same increase after about 30 seconds of healthy samples. A single missed
+  tick discards the partial window but preserves completed windows if the
+  next sample is healthy. Longer gaps, renewed pressure or a complete window
+  without demand reset the probe count.
 
 A failed snapshot, unavailable capacity or sample taking over 250 ms resets
 the consecutive sample counts. A gap over 375 ms also discards the interval.

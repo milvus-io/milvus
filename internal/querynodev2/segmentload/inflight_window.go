@@ -61,6 +61,12 @@ type inflightHistory struct {
 	probes    int
 }
 
+// A missed tick breaks the current streak, but completed probe windows
+// still count if the next sample confirms that the queue is healthy.
+func (h *inflightHistory) resetStreak() {
+	*h = inflightHistory{probes: h.probes}
+}
+
 func (w *inflightWindow) stale(now time.Time) bool {
 	last := w.sampledAt
 	if last.IsZero() {
@@ -72,7 +78,8 @@ func (w *inflightWindow) stale(now time.Time) bool {
 // A positive oldest wait implies a pending native request. Saturation alone
 // is normal during a load and must not reduce the window.
 func (w *inflightWindow) sample(now time.Time, utilization float64, oldestWait time.Duration, activity inflightInterval, policy inflightPolicy) {
-	gap := !w.sampledAt.IsZero() && now.Sub(w.sampledAt) > inflightSamplePeriod*3/2
+	elapsed := now.Sub(w.sampledAt)
+	gap := !w.sampledAt.IsZero() && elapsed > inflightSamplePeriod*3/2
 	w.sampledAt = now
 	floor := policy.floor(w.capacity, w.ceiling)
 	if w.target < floor {
@@ -81,12 +88,16 @@ func (w *inflightWindow) sample(now time.Time, utilization float64, oldestWait t
 		w.history = inflightHistory{}
 		return
 	}
+	h := &w.history
+	healthy := utilization < 0.70 && oldestWait < 5*time.Millisecond
 	if gap {
-		// A refusal or peak from before the gap cannot start a new streak.
-		w.history = inflightHistory{}
+		// Discard the interval across the gap. Only tolerate one missed tick.
+		if !healthy || elapsed > inflightSamplePeriod*5/2 {
+			h.probes = 0
+		}
+		h.resetStreak()
 		return
 	}
-	h := &w.history
 	next := w.target
 	switch {
 	case utilization >= 0.85 && oldestWait >= policy.pressureWait && activity.overlapped:
@@ -96,7 +107,7 @@ func (w *inflightWindow) sample(now time.Time, utilization float64, oldestWait t
 			peak := min(w.target, max(peaks[0], peaks[1], activity.peak))
 			next = max(floor, peak-min(peak, inflightLimit(peak, policy.decreaseRatio)))
 		}
-	case utilization < 0.70 && oldestWait < 5*time.Millisecond:
+	case healthy:
 		h.busyPeaks = [2]uint64{}
 		h.healthy++
 		h.peak = max(h.peak, activity.peak)
@@ -112,7 +123,7 @@ func (w *inflightWindow) sample(now time.Time, utilization float64, oldestWait t
 			} else {
 				h.probes = 0
 			}
-			*h = inflightHistory{probes: h.probes}
+			h.resetStreak()
 		}
 	default:
 		*h = inflightHistory{}
