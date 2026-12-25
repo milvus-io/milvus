@@ -39,6 +39,8 @@ func (c *Callbacks) createIndexV2AckCallback(ctx context.Context, result message
 		idx.State, idx.FailReason = index.PKIndexStateOf(result.Results)
 	}
 	if err := c.IndexMeta.CreateIndex(ctx, idx); err != nil {
+		return err
+	}
 	if index.IsPKIndex(idx) && idx.State == commonpb.IndexState_Failed && c.NotifyPKIndexFailed != nil {
 		c.NotifyPKIndexFailed(ctx, idx.CollectionID, idx.IndexID)
 	}
