@@ -85,6 +85,7 @@ func TestAsyncManifestRecordsAndPassesManifestSize(t *testing.T) {
 	if cfg.GetStorageType() == "local" {
 		t.Skip("local storage records no manifest size")
 	}
+	EnsureTestBucket(t, cfg)
 	io := NewManifestIOContext(2)
 	defer io.Close()
 	ctx := context.Background()

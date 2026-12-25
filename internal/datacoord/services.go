@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/segment"
 	"github.com/milvus-io/milvus/internal/dataview"
@@ -1274,10 +1275,12 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 	}
 
 	ret := make([]UniqueID, 0, len(segmentIDs))
+	infos := make([]*milvuspb.PersistentSegmentInfo, 0, len(segmentIDs))
 	for _, id := range segmentIDs {
 		seg := s.meta.GetHealthySegment(ctx, id)
 		if seg != nil && statesDict[seg.GetState()] {
 			ret = append(ret, id)
+			infos = append(infos, segmentutil.ToPersistentSegmentInfo(seg.SegmentInfo))
 		}
 	}
 
@@ -1292,10 +1295,12 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 		)
 		for _, seg := range droppedSegments {
 			ret = append(ret, seg.GetID())
+			infos = append(infos, segmentutil.ToPersistentSegmentInfo(seg.SegmentInfo))
 		}
 	}
 
 	resp.Segments = ret
+	resp.Infos = infos
 	return resp, nil
 }
 
@@ -2352,6 +2357,12 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
+	// A restore of the snapshot would copy the rows without the writes of the
+	// WAL, so a collection with a primary key index has no snapshot.
+	if index.HasLivePKIndex(s.indexMeta, req.GetCollectionId()) {
+		recordDuration = false
+		return merr.Status(index.ErrPKIndexRejects("snapshot", req.GetCollectionId())), nil
+	}
 
 	// Double-check after acquiring lock — another goroutine may have created it.
 	// Same error-handling discipline as the pre-lock check above: only treat
@@ -3166,13 +3177,25 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimpor
 	// that may already be durable goes on: a job with the commit fence, or one
 	// already Committing or Completed. Any other job is rejected, and the
 	// import checker fails it.
-	if !s.meta.GetCollection(job.GetCollectionID()).IsCreated() {
+	mayBeDurable := func() bool {
+		if s.importMeta == nil {
+			return false
+		}
 		current := s.importMeta.GetJob(ctx, job.GetJobID())
-		mayBeDurable := current != nil &&
+		return current != nil &&
 			(current.GetCommitBroadcastStarted() || bulkimport.UnfailableJobStates.Contain(current.GetState()))
-		if !mayBeDurable {
+	}
+	if !s.meta.GetCollection(job.GetCollectionID()).IsCreated() {
+		if !mayBeDurable() {
 			return merr.WrapErrCollectionNotFound(job.GetCollectionID(), "collection dropped before import commit")
 		}
+	}
+	// Reject committing an import into a collection that now has a live
+	// KV primary key index (for example after a TruncateCollection raced with an
+	// already-created Pending/PreImporting import job), unless the commit
+	// broadcast may already be durable.
+	if index.HasLivePKIndex(s.indexMeta, job.GetCollectionID()) && !mayBeDurable() {
+		return index.ErrPKIndexRejects("import commit", job.GetCollectionID())
 	}
 	if err := s.prepareImportPublication(ctx, job); err != nil {
 		return err

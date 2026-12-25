@@ -47,11 +47,14 @@
 #include "nlohmann/json_fwd.hpp"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
-#include "pb/segcore.pb.h"
 #include "BitUtil.h"
 #include "type_c.h"
 
 namespace milvus {
+
+namespace proto::segcore {
+class InsertRecord;
+}
 
 using idx_t = int64_t;
 using offset_t = int32_t;

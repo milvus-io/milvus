@@ -34,6 +34,8 @@ class VectorDiskArtifact final : public storage::Artifact {
 
     ~VectorDiskArtifact() override = default;
 
+    using storage::Artifact::Serialize;
+
     // The sink owns physical slicing and publication. Paths remain owned by
     // this artifact for the duration of serialization.
     void

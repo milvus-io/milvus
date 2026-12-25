@@ -382,14 +382,39 @@ func TestPercentileSlotIsIndependentOfRepeatedFieldID(t *testing.T) {
 	require.Equal(t, []int64{1}, fields[3].GetScalars().GetLongData().GetData())
 }
 
+func TestPercentileMergeSegmentBounds(t *testing.T) {
+	merger := newPercentileMerger()
+	// Two segments in one source, plus a third sharing maxima with both.
+	sources := percentileSources{
+		{4, 1, 2, 2, 2, 5, 2, 3, -3, 2, -1, 2, 2, 1},
+		{3, 2, 3, 2, 1, 2, 1, 5, 1},
+	}
+	b, err := merger.readBounds(sources)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), b.n)
+	require.Equal(t, int64(-3), b.min)
+	require.Equal(t, int64(2), b.initialUpper)
+	require.Equal(t, []bucketBoundary{{-1, 2, 3}, {2, 7, 8}, {5, 10, 10}}, b.points)
+
+	b, err = merger.readBounds(nil)
+	require.NoError(t, err)
+	require.Zero(t, b.n)
+	require.Empty(t, b.points)
+	b, err = merger.readBounds(percentileSources{{1, 9, 1, 9, 1}})
+	require.NoError(t, err)
+	require.Equal(t, []bucketBoundary{{9, 1, 1}}, b.points)
+}
+
 func TestPercentileRejectsTruncatedRecords(t *testing.T) {
-	_, err := readBounds(percentileSources{{3, 1, 2, 2, 1}})
+	_, err := newPercentileMerger().readBounds(percentileSources{{3, 1, 2, 2, 1}})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	_, err = readBounds(percentileSources{{1, 1, 1, 1, 0}})
+	_, err = newPercentileMerger().readBounds(percentileSources{{1, 1, 1, 1, 0}})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	_, err = readBounds(percentileSources{{3, 1, 1, 3, 2}})
+	_, err = newPercentileMerger().readBounds(percentileSources{{3, 1, 1, 3, 2}})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	_, err = readBounds(percentileSources{
+	_, err = newPercentileMerger().readBounds(percentileSources{{2, 1, 2, 2, 1, 1, 1}})
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	_, err = newPercentileMerger().readBounds(percentileSources{
 		{math.MaxInt64, 1, 1, 1, math.MaxInt64},
 		{1, 1, 1, 1, 1},
 	})
@@ -465,14 +490,14 @@ func TestPercentileDiscreteRankUsesFloat64Product(t *testing.T) {
 	for i := range samples {
 		samples[i] = int64(i + 1)
 	}
-	bounds, err := readBounds(percentileSources{testSummary(samples, 100)})
+	bounds, err := newPercentileMerger().readBounds(percentileSources{testSummary(samples, 100)})
 	require.NoError(t, err)
 	target := bounds.target(&PercentileAggregate{p: 0.07})
 	require.Equal(t, int64(8), target.k)
 }
 
 func TestPercentileContinuousFractionUsesRoundedPosition(t *testing.T) {
-	bounds, err := readBounds(percentileSources{{2400, 100, 1, 2499, 2400}})
+	bounds, err := newPercentileMerger().readBounds(percentileSources{{2400, 100, 1, 2499, 2400}})
 	require.NoError(t, err)
 	target := bounds.target(&PercentileAggregate{p: 0.01, continuous: true})
 	require.Equal(t, int64(24), target.k)
@@ -487,7 +512,7 @@ func TestPercentileOneSamplePerBucket(t *testing.T) {
 		{testSummary([]int64{100, 200, 300, 400}, 4)},
 		{testSummary([]int64{100}, 4), testSummary([]int64{200}, 4), testSummary([]int64{300}, 4), testSummary([]int64{400}, 4)},
 	} {
-		bounds, err := readBounds(sources)
+		bounds, err := newPercentileMerger().readBounds(sources)
 		require.NoError(t, err)
 		for _, tc := range []struct {
 			percentile PercentileAggregate
@@ -524,7 +549,7 @@ func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
 			sources = append(sources, testSummary(raw, buckets))
 		}
 		slices.Sort(all)
-		bounds, err := readBounds(sources)
+		bounds, err := newPercentileMerger().readBounds(sources)
 		require.NoError(t, err)
 		var targets []rankTarget
 		for _, p := range []float64{0, 0.1, 0.25, 0.49, 0.5, 0.51, 0.9, 1} {

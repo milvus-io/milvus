@@ -43,7 +43,6 @@
 #include "storage/PluginLoader.h"
 #include "storage/RemoteInputStream.h"
 #include "storage/RemoteOutputStream.h"
-#include "pb/index_coord.pb.h"
 #include "storage/Types.h"
 
 namespace milvus::storage {
@@ -349,33 +348,7 @@ class FileManagerImpl : public milvus::FileManager {
     }
 
     virtual std::string
-    GetRemoteIndexObjectPrefix() const {
-        boost::filesystem::path prefix = rcm_->GetRootPath();
-        if (index_meta_.index_store_path_version ==
-            ::milvus::proto::index::IndexStorePathVersion::
-                INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED) {
-            AssertInfo(!index_meta_.index_file_prefix.empty(),
-                       "segment-rooted index requires an artifact prefix");
-            return index_meta_.index_file_prefix;
-        }
-        if (index_meta_.index_store_path_version >=
-            ::milvus::proto::index::IndexStorePathVersion::
-                INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED) {
-            // {root}/index_v1/{coll}/{part}/{seg}/{build}/{ver}
-            return NormalizePath(prefix / std::string(INDEX_ROOT_PATH_V1) /
-                                 std::to_string(field_meta_.collection_id) /
-                                 std::to_string(field_meta_.partition_id) /
-                                 std::to_string(field_meta_.segment_id) /
-                                 std::to_string(index_meta_.build_id) /
-                                 std::to_string(index_meta_.index_version));
-        }
-        // {root}/index_files/{build}/{ver}/{part}/{seg}
-        return NormalizePath(prefix / std::string(INDEX_ROOT_PATH) /
-                             std::to_string(index_meta_.build_id) /
-                             std::to_string(index_meta_.index_version) /
-                             std::to_string(field_meta_.partition_id) /
-                             std::to_string(field_meta_.segment_id));
-    }
+    GetRemoteIndexObjectPrefix() const;
 
     virtual std::string
     GetRemoteTextLogPrefix() const {

@@ -186,12 +186,15 @@ task table ──InFlightOutputs──▶ GC
 
 ### Inspector
 
-`Inspector` keeps a summary of each vchannel that it knows. It learns of a
-manifest through the `manifest.Observer` interface from two sources:
+`Inspector` keeps a summary of each `(collectionID, indexID, vchannel)` target
+(`manifest.Target`) that it knows. It learns of manifests through the
+`manifest.Observer` interface:
 
-- The manifest manager calls `ManifestChanged` after each commit.
+- The manifest manager calls `ManifestChanged` after each commit and
+  `ManifestDropped` when `DropIndex` removes a target's pointer (the inspector
+  drops its summary, dirty flag, and cooldown for that target).
 - The GC calls `ManifestChanged` with each current manifest that a round
-  reads. The GC does not report a vchannel whose layout check fails.
+  reads. The GC does not report a target whose layout check fails.
 - With `dataCoord.enableGarbageCollection=false` or an invalid GC configuration,
   DataCoord disables the GC. The inspector then learns only from commits.
 
@@ -311,7 +314,7 @@ still write objects under the old IDs.
 
 `Inspector.InFlightOutputs` is the `gc.InFlightOutputs` source of the GC. It
 returns a snapshot of the current half-open ID range of the task of the
-vchannel, or an empty range. GC tests each scanned SST ID against this range;
+`(collectionID, indexID, vchannel)` target, or an empty range. GC tests each scanned SST ID against this range;
 it does not expand unused reserved IDs into a slice or live-map entries.
 The GC reads this range before the pointer, so a commit between the two reads
 cannot lose its outputs. A task records its range only after the dispatch succeeds. Thus a
@@ -616,10 +619,7 @@ A failed task never deletes its outputs. The GC is the only delete path.
   operating limit when disabling GC. It does not affect query correctness,
   but compaction targets for those vchannels are not enforced. There is no
   independent startup scan.
-- **Collection cleanup.** Nothing on this branch deletes a manifest pointer.
-  A dropped collection keeps its manifest, and the inspector keeps planning
-  for it. The cleanup of the primary key index after a collection drop is
-  follow-up work.
+- **Collection and dropped-index cleanup.** Dropped-index GC (`internal/datacoord/pkindex/gc/index_gc.go`) removes manifest pointers and objects of dropped collections/indexes after their tolerance window and notifies `ManifestDropped` so the inspector drops the target's summary, dirty flag, and cooldown.
 - **Larger ID range after exhaustion.** A task that runs out of output IDs
   fails. The next plan uses the same range formula.
 
