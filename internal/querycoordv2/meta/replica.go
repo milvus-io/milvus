@@ -77,7 +77,6 @@ type Replica struct {
 	// always keep consistent with replicaPB.RoSqNodes.
 	// node used by replica but cannot add more channel on it.
 	// include the rebalance node.
-	loadPriority commonpb.LoadPriority
 
 	// waitRGReadyAt is an in-memory only timestamp (not persisted).
 	// When non-zero, the first node assignment for this replica should wait until
@@ -108,28 +107,16 @@ func NewReplica(replica *querypb.Replica, nodes ...typeutil.UniqueSet) *Replica 
 // newReplica creates a new replica from pb.
 func newReplica(replica *querypb.Replica) *Replica {
 	return &Replica{
-		replicaPB:    proto.Clone(replica).(*querypb.Replica),
-		rwNodes:      typeutil.NewUniqueSet(replica.Nodes...),
-		roNodes:      typeutil.NewUniqueSet(replica.RoNodes...),
-		rwSQNodes:    typeutil.NewUniqueSet(replica.RwSqNodes...),
-		roSQNodes:    typeutil.NewUniqueSet(replica.RoSqNodes...),
-		loadPriority: commonpb.LoadPriority_HIGH,
-	}
-}
-
-func NewReplicaWithPriority(replica *querypb.Replica, priority commonpb.LoadPriority) *Replica {
-	return &Replica{
-		replicaPB:    proto.Clone(replica).(*querypb.Replica),
-		rwNodes:      typeutil.NewUniqueSet(replica.Nodes...),
-		roNodes:      typeutil.NewUniqueSet(replica.RoNodes...),
-		rwSQNodes:    typeutil.NewUniqueSet(replica.RwSqNodes...),
-		roSQNodes:    typeutil.NewUniqueSet(replica.RoSqNodes...),
-		loadPriority: priority,
+		replicaPB: proto.Clone(replica).(*querypb.Replica),
+		rwNodes:   typeutil.NewUniqueSet(replica.Nodes...),
+		roNodes:   typeutil.NewUniqueSet(replica.RoNodes...),
+		rwSQNodes: typeutil.NewUniqueSet(replica.RwSqNodes...),
+		roSQNodes: typeutil.NewUniqueSet(replica.RoSqNodes...),
 	}
 }
 
 func (replica *Replica) LoadPriority() commonpb.LoadPriority {
-	return replica.loadPriority // TODO: the load priority doesn't persisted into the replica recovery info.
+	return replica.replicaPB.GetLoadPriority()
 }
 
 // NeedWaitRGReady returns whether this replica should wait for its resource group
@@ -305,7 +292,6 @@ func (replica *Replica) CopyForWrite() *mutableReplica {
 			roNodes:        typeutil.NewUniqueSet(replica.replicaPB.RoNodes...),
 			rwSQNodes:      typeutil.NewUniqueSet(replica.replicaPB.RwSqNodes...),
 			roSQNodes:      typeutil.NewUniqueSet(replica.replicaPB.RoSqNodes...),
-			loadPriority:   replica.LoadPriority(),
 			waitRGReadyAt:  replica.waitRGReadyAt,
 			queryInvisible: replica.queryInvisible,
 		},
@@ -327,6 +313,10 @@ type mutableReplica struct {
 // SetResourceGroup sets the resource group name of the replica.
 func (replica *mutableReplica) SetResourceGroup(resourceGroup string) {
 	replica.replicaPB.ResourceGroup = resourceGroup
+}
+
+func (replica *mutableReplica) SetLoadPriority(priority commonpb.LoadPriority) {
+	replica.replicaPB.LoadPriority = priority
 }
 
 // SetWaitRGReadyAt sets the timestamp from which this replica should wait for

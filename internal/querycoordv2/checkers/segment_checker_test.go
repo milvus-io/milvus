@@ -709,11 +709,12 @@ func (suite *SegmentCheckerTestSuite) TestLoadPriority() {
 	replicaID := int64(1)
 
 	// prepare replica
-	replica := meta.NewReplicaWithPriority(&querypb.Replica{
+	replica := meta.NewReplica(&querypb.Replica{
 		ID:           replicaID,
 		CollectionID: collectionID,
 		Nodes:        []int64{1, 2},
-	}, commonpb.LoadPriority_LOW)
+		LoadPriority: commonpb.LoadPriority_LOW,
+	})
 	suite.meta.Put(ctx, replica)
 
 	// prepare segments
@@ -808,11 +809,12 @@ func (suite *SegmentCheckerTestSuite) TestLoadPriorityHandoff() {
 	suite.meta.PutCollection(ctx, collection)
 
 	// prepare replica with HIGH priority (to verify handoff overrides it to LOW)
-	replica := meta.NewReplicaWithPriority(&querypb.Replica{
+	replica := meta.NewReplica(&querypb.Replica{
 		ID:           replicaID,
 		CollectionID: collectionID,
 		Nodes:        []int64{1, 2},
-	}, commonpb.LoadPriority_HIGH)
+		LoadPriority: commonpb.LoadPriority_HIGH,
+	})
 	suite.meta.Put(ctx, replica)
 
 	// prepare segments
@@ -903,11 +905,12 @@ func (suite *SegmentCheckerTestSuite) TestLoadPriorityUserLoad() {
 	suite.meta.PutCollection(ctx, collection)
 
 	// prepare replica with HIGH priority
-	replica := meta.NewReplicaWithPriority(&querypb.Replica{
+	replica := meta.NewReplica(&querypb.Replica{
 		ID:           replicaID,
 		CollectionID: collectionID,
 		Nodes:        []int64{1, 2},
-	}, commonpb.LoadPriority_HIGH)
+		LoadPriority: commonpb.LoadPriority_HIGH,
+	})
 	suite.meta.Put(ctx, replica)
 
 	// prepare a new segment (not in currentTarget)
@@ -965,11 +968,12 @@ func (suite *SegmentCheckerTestSuite) TestLoadPriorityRefresh() {
 	suite.meta.UpdateCollection(ctx, collectionID, meta.SetNotifierCollectionOp(refreshNotifier))
 
 	// prepare replica with HIGH priority
-	replica := meta.NewReplicaWithPriority(&querypb.Replica{
+	replica := meta.NewReplica(&querypb.Replica{
 		ID:           replicaID,
 		CollectionID: collectionID,
 		Nodes:        []int64{1, 2},
-	}, commonpb.LoadPriority_HIGH)
+		LoadPriority: commonpb.LoadPriority_HIGH,
+	})
 	suite.meta.Put(ctx, replica)
 
 	// prepare a new segment (not in currentTarget) - simulates imported segment
