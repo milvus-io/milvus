@@ -118,6 +118,27 @@ func TestCollectAnalyzerInfosMultiAnalyzerAdmission(t *testing.T) {
 	}
 }
 
+func TestMultiAnalyzerRejectsInvalidMatchFlag(t *testing.T) {
+	field := &schemapb.FieldSchema{FieldID: 100, Name: "body", DataType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.MaxLengthKey, Value: "128"},
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.EnableMatchKey, Value: "TrUe"},
+		}}
+	coll := &model.Collection{Fields: []*model.Field{field}, Properties: updateMaxFieldIDProperty(nil, 100)}
+	multi := &commonpb.KeyValuePair{Key: common.MultiAnalyzerParamKey, Value: "{}"}
+	_, err := buildAlterCollectionFieldSchema(coll, &milvuspb.AlterCollectionFieldRequest{
+		FieldName: "body", Properties: []*commonpb.KeyValuePair{multi},
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, common.EnableMatchKey)
+
+	field.TypeParams = append(field.TypeParams, multi)
+	_, err = collectAnalyzerInfos(coll.ToCollectionSchemaPB(), false)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, common.EnableMatchKey)
+}
+
 func TestDormantMultiAnalyzerDefinitions(t *testing.T) {
 	paramtable.Init()
 	for _, tc := range []struct {

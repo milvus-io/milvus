@@ -730,6 +730,98 @@ func TestDDLCallbacksBroadcastAlterCollectionSchema(t *testing.T) {
 	require.False(t, autoBoundIndexInfo.GetIsAutoIndex())
 }
 
+func TestMinHashMultiAnalyzerAdmission(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	task := &createCollectionTask{Core: &Core{}}
+	const valid = `{"by_field":"lang","analyzers":{"default":{"type":"standard"}}}`
+	coll := &model.Collection{
+		Fields: []*model.Field{
+			{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "128"}}},
+			{FieldID: 101, Name: "lang", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "16"}}},
+		},
+		Properties: updateMaxFieldIDProperty(nil, 101),
+	}
+	add := func(coll *model.Collection, kind schemapb.FunctionType, name, input string) (*schemapb.CollectionSchema, error) {
+		output := &schemapb.FieldSchema{Name: name + "_out", DataType: schemapb.DataType_SparseFloatVector}
+		if kind == schemapb.FunctionType_MinHash {
+			output.DataType = schemapb.DataType_BinaryVector
+			output.TypeParams = []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4096"}}
+		}
+		schema, _, err := buildAlterSchemaAddSchema(coll, &schemautil.AlterSchemaAddPlan{
+			Kind: schemautil.AlterSchemaAddFunctionField, Field: output,
+			Function: &schemapb.FunctionSchema{Name: name, Type: kind, InputFieldNames: []string{input}, OutputFieldNames: []string{output.Name}},
+		})
+		return schema, err
+	}
+	conflict := func(err error) {
+		t.Helper()
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "MinHash input field text cannot use multi_analyzer_params")
+	}
+	signature, err := add(coll, schemapb.FunctionType_MinHash, "signature", "text")
+	require.NoError(t, err)
+	require.NoError(t, task.admitCollectionAnalyzers(ctx, signature))
+	legacy := &model.Collection{Fields: signature.Fields, Functions: model.UnmarshalFunctionModels(signature.Functions), Properties: signature.Properties}
+	multi := &commonpb.KeyValuePair{Key: common.MultiAnalyzerParamKey, Value: valid}
+	_, err = buildAlterCollectionFieldSchema(legacy, &milvuspb.AlterCollectionFieldRequest{
+		FieldName: "text", Properties: []*commonpb.KeyValuePair{multi},
+	})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "MinHash")
+
+	// Key presence conflicts even for character shingles without enable_analyzer.
+	for _, raw := range []string{"", "{", valid} {
+		schema := legacy.ToCollectionSchemaPB()
+		schema.Fields[0].TypeParams = append(schema.Fields[0].TypeParams, &commonpb.KeyValuePair{Key: common.MultiAnalyzerParamKey, Value: raw})
+		schema.Functions[0].Params = []*commonpb.KeyValuePair{{Key: "token_level", Value: "char"}}
+		conflict(task.admitCollectionAnalyzers(ctx, schema))
+	}
+
+	// A preset allows BM25 and a MinHash on another field.
+	coll.Fields[0].TypeParams = append(coll.Fields[0].TypeParams, multi, &commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"})
+	require.NoError(t, task.admitCollectionAnalyzers(ctx, coll.ToCollectionSchemaPB()))
+	_, err = add(coll, schemapb.FunctionType_MinHash, "signature", "text")
+	conflict(err)
+	bm25, err := add(coll, schemapb.FunctionType_BM25, "bm25", "text")
+	require.NoError(t, err)
+	active := &model.Collection{Fields: bm25.Fields, Functions: model.UnmarshalFunctionModels(bm25.Functions), Properties: bm25.Properties}
+	_, err = add(active, schemapb.FunctionType_MinHash, "signature", "text")
+	conflict(err)
+	both, err := add(active, schemapb.FunctionType_MinHash, "signature", "lang")
+	require.NoError(t, err)
+	infos, err := collectAnalyzerInfos(both, false)
+	require.NoError(t, err)
+	require.Len(t, infos, 1)
+	require.Equal(t, "default", infos[0].GetName())
+	both.Functions[1].InputFieldNames[0] = "text"
+	require.NoError(t, task.assignFieldAndFunctionID(both))
+	conflict(task.admitCollectionAnalyzers(ctx, both))
+
+	// A direct RootCoord request can bind the last of two same-name fields.
+	duplicate := legacy.ToCollectionSchemaPB()
+	bound := model.CloneField(coll.Fields[0])
+	duplicate.Fields = append(duplicate.Fields, bound)
+	require.NoError(t, task.assignFieldAndFunctionID(duplicate))
+	require.Equal(t, []int64{bound.FieldID}, duplicate.Functions[0].InputFieldIds)
+	conflict(task.admitCollectionAnalyzers(ctx, duplicate))
+
+	// Existing bindings survive unrelated DDL and local restore, but cannot gain new consumers.
+	legacy.Fields[0] = model.CloneField(coll.Fields[0])
+	_, err = add(legacy, schemapb.FunctionType_MinHash, "second", "text")
+	conflict(err)
+	_, err = add(legacy, schemapb.FunctionType_BM25, "bm25", "text")
+	conflict(err)
+	_, err = buildAlterCollectionFieldSchema(legacy, &milvuspb.AlterCollectionFieldRequest{
+		FieldName: "text", Properties: []*commonpb.KeyValuePair{{Key: common.FieldDescriptionKey, Value: "updated"}},
+	})
+	require.NoError(t, err)
+	task.fromSnapshot, task.preserveFieldID = true, true
+	conflict(task.admitCollectionAnalyzers(ctx, legacy.ToCollectionSchemaPB()))
+	task.restoreAnalyzerDefinitions = true
+	require.NoError(t, task.admitCollectionAnalyzers(ctx, legacy.ToCollectionSchemaPB()))
+}
+
 func TestDDLCallbacksAlterCollectionSchemaAnalyzerFileResourceRefs(t *testing.T) {
 	core := initStreamingSystemAndCore(t)
 

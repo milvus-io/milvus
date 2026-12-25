@@ -455,6 +455,13 @@ func buildAlterSchemaAddSchema(coll *model.Collection, plan *schemautil.AlterSch
 			function.OutputFieldIds[idx] = fieldID
 		}
 		schema.Functions = append(schema.Functions, function)
+		// An existing field can have a dormant multi-analyzer definition.
+		// Recheck only the inputs of the new function against the updated schema.
+		for _, id := range function.GetInputFieldIds() {
+			if err := validateMultiAnalyzerAdmission(schema, typeutil.GetFieldByID(schema, id), false); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	schema.Version = coll.SchemaVersion + 1
