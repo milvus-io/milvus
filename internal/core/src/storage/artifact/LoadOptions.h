@@ -17,9 +17,11 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "nlohmann/json.hpp"
+#include "storage/LocalFileWriteContext.h"
 
 namespace milvus {
 struct OpContext;
@@ -61,6 +63,10 @@ struct LoadOptions {
     // not widen the contract. Forward-declared rather than included so this
     // header stays free of folly/tracer includes.
     milvus::OpContext* op_ctx{nullptr};
+
+    // Assigned by the load driver before planning. Standalone calls select
+    // their own backend and scheduling order at entry.
+    std::optional<LocalFileWriteContext> local_writes{};
 };
 
 }  // namespace milvus::storage

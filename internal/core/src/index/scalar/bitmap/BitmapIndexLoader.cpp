@@ -592,9 +592,15 @@ DecodeFrozenPostings(const uint8_t* data,
     const auto* cursor = data;
     const auto* end = data + size;
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
-    const auto backend = storage::AsyncFileIO::GetBackend();
-    const auto order = storage::GetLoadOrder(
-        co_await folly::coro::co_current_executor, opts.op_ctx, priority);
+    auto writes = opts.local_writes;
+    if (!writes) {
+        writes = storage::LocalFileWriteContext{
+            storage::GetLoadOrder(co_await folly::coro::co_current_executor,
+                                  opts.op_ctx,
+                                  priority),
+            storage::AsyncFileIO::GetBackend()};
+    }
+    const auto& [order, backend] = *writes;
     auto run_write = [&](folly::coro::Task<void> work) {
         if (use_async)
             return storage::RunLocalFileWriteAsync(
@@ -1254,7 +1260,8 @@ BitmapIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
             file.Path(), bytes, false);
         // The plan must own even an unprepared temporary file on failure.
         state->file->Prepare(storage::io::GetPriorityFromLoadPriority(
-            milvus::ResolveLoadPriority(opts.op_ctx)));
+                                 milvus::ResolveLoadPriority(opts.op_ctx)),
+                             opts.local_writes);
         static_cast<void>(file.ReleasePath());
         plan.entries.push_back(
             {BITMAP_INDEX_DATA,
