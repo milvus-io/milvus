@@ -41,14 +41,23 @@ func TestOpenFileLimitShort(t *testing.T) {
 	assert.Equal(t, uint64(engine.DefaultMaxOpenFiles+openFileReserve), need)
 }
 
-func TestOpenOff(t *testing.T) {
+func TestOpenIgnoresPKIndexEnabledFlag(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
+	localRoot := t.TempDir()
 	params.Save(params.StreamingCfg.PKIndexEnabled.Key, "false")
 	defer params.Reset(params.StreamingCfg.PKIndexEnabled.Key)
+	params.Save(params.LocalStorageCfg.Path.Key, localRoot)
+	defer params.Reset(params.LocalStorageCfg.Path.Key)
 
-	mgr := Open(context.Background(), OpenDeps{})
-	assert.Nil(t, mgr)
+	mgr := Open(context.Background(), OpenDeps{
+		Store:           newFakeStore(),
+		StorageRootPath: fakeStorageRoot,
+		AllocID:         func(context.Context) (int64, error) { return 1, nil },
+		Committer:       newFakeCommitter(),
+	})
+	require.NotNil(t, mgr)
+	mgr.Close()
 }
 
 func TestOpenOnPanicsWithoutCommitter(t *testing.T) {

@@ -55,7 +55,7 @@ func TestMetaCacheMissRefreshesSchemaBeforePublication(t *testing.T) {
 	defer p.UnPatch()
 	_, err = cache.UpdateByName(t.Context(), "default", "c")
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-	require.Empty(t, cache.collections)
+	require.Zero(t, cache.CollectionCountForTest())
 	refreshErr = nil
 	info, err := cache.UpdateByName(t.Context(), "default", "c")
 	require.NoError(t, err)

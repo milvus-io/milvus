@@ -40,6 +40,7 @@
 
 #include "folly/CancellationToken.h"
 #include "folly/ScopeGuard.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
@@ -56,6 +57,8 @@
 #include "storage/ThreadPools.h"
 
 using namespace milvus::storage;
+using milvus::LoadSchedulingPriority;
+using milvus::cachinglayer::LoadAdmissionController;
 
 namespace {
 

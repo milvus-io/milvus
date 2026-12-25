@@ -5934,6 +5934,12 @@ TEST_P(MatchExprStructText,
         std::vector<bool> committed;
     };
     const std::vector<Expectation> compound_cases{
+        // The nested AND must preserve uncommitted text as UNKNOWN before
+        // the OR and the exact-count quantifier consume it.
+        {R"(match_exact(reviews, (text_match($[body], "nonexistent") && $[score] != 999) || $[score] == 1, threshold=1))",
+         {false, true, false, true, false},
+         {true, true, true, true, false},
+         {false, true, false, true, true}},
         {R"(match_any(reviews, text_match($[body], "nonexistent") || $[score] == 1))",
          {false, true, false, true, true},
          {true, true, true, true, true},
@@ -6557,4 +6563,57 @@ TEST(MatchExprElementNullableScalarIndex,
             }
         }
     }
+}
+
+// Short rows are evaluated together instead of with one call per row.
+TEST(MatchExprElementRuns, ShortRowsAreEvaluatedTogether) {
+    // Visits the rows as a scan does and returns the size of each call.
+    const auto visit = []<typename T>(const std::vector<Array>& rows,
+                                      std::vector<T>& seen) {
+        std::vector<T> value_buffer;
+        FixedVector<bool> valid_buffer;
+        std::vector<int> sizes;
+        const auto consume = [&](const T* data, ValidityView, int size) {
+            sizes.push_back(size);
+            seen.insert(seen.end(), data, data + size);
+        };
+        for (const auto& row : rows) {
+            exec::SegmentExpr::VisitArrayElementRun<T>(
+                row, 0, row.length(), value_buffer, valid_buffer, consume);
+        }
+        exec::SegmentExpr::FlushElements(value_buffer, consume);
+        return sizes;
+    };
+
+    // Rows have 0 to 3 elements, except for one long row.
+    std::vector<Array> string_rows;
+    std::vector<Array> number_rows;
+    std::vector<std::string> strings;
+    std::vector<int64_t> numbers;
+    for (int i = 0; i < 1000; ++i) {
+        proto::schema::ScalarField string_row;
+        proto::schema::ScalarField number_row;
+        string_row.mutable_string_data();
+        number_row.mutable_long_data();
+        for (int j = 0; j < (i == 900 ? 256 : i % 4); ++j) {
+            numbers.push_back(numbers.size());
+            strings.push_back(std::to_string(numbers.back()));
+            number_row.mutable_long_data()->add_data(numbers.back());
+            string_row.mutable_string_data()->add_data(strings.back());
+        }
+        string_rows.emplace_back(string_row);
+        number_rows.emplace_back(number_row);
+    }
+
+    std::vector<std::string_view> seen_strings;
+    EXPECT_EQ(visit(string_rows, seen_strings), (std::vector<int>{1026, 730}));
+    EXPECT_EQ(
+        std::vector<std::string>(seen_strings.begin(), seen_strings.end()),
+        strings);
+
+    // The long row is evaluated in place.
+    std::vector<int64_t> seen_numbers;
+    EXPECT_EQ(visit(number_rows, seen_numbers),
+              (std::vector<int>{1026, 324, 256, 150}));
+    EXPECT_EQ(seen_numbers, numbers);
 }

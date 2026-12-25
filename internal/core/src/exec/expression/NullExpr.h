@@ -37,7 +37,8 @@ class PhyNullExpr : public SegmentExpr {
                 const segcore::SegmentInternalInterface* segment,
                 int64_t active_count,
                 int64_t batch_size,
-                int32_t consistency_level)
+                int32_t consistency_level,
+                const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -47,7 +48,11 @@ class PhyNullExpr : public SegmentExpr {
                       DataType::NONE,
                       active_count,
                       batch_size,
-                      consistency_level),
+                      consistency_level,
+                      false,
+                      false,
+                      {},
+                      snapshot),
           expr_(expr) {
         // DetermineExecPath();
     }
@@ -82,6 +87,12 @@ class PhyNullExpr : public SegmentExpr {
     bool
     IsSource() const override {
         return true;
+    }
+
+    bool
+    IsNullOnlyOffsetLookup() const override {
+        return null_reader_ != nullptr && (!selected_index_entry_.has_value() ||
+                                           !selected_index_entry_->caps.nested);
     }
 
     std::optional<milvus::expr::ColumnInfo>

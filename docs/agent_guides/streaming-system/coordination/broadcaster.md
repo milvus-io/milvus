@@ -16,12 +16,13 @@ The ordinary broadcast entrance rejects non-primary clusters with `ErrNotPrimary
 
 ## Broadcast Flow
 
-1. **Lock**: Acquire ResourceKey locks in sorted order (Domain, then Key). SharedCluster is added automatically.
+1. **Lock**: Acquire ResourceKey locks in sorted order (Domain, then Key). An exclusive request wins over a shared request for the same resource. SharedCluster is added unless a cluster key is already present.
 2. **Persist**: Stamp BroadcastID, ResourceKeys and the CChannel into the broadcast header, create task in PENDING state, persist to catalog. Once persisted, the broadcast is guaranteed to eventually complete even across crashes.
 3. **Append**: `broadcastScheduler` dispatches the task to a worker that calls `AppendMessages()` to write to all target PChannels. Local Flush aborts incomplete receiving transactions instead of waiting for their source Commit, so ForcePromote uses the existing worker pool.
 4. **FastAck**: With `AckMode == BroadcastAckModeNone`, the broadcaster self-acks all VChannels using the append results. With SYNC_UP or BARRIER, it waits for the StreamingNode consumer ACK on each VChannel.
+   An ack can carry a consumer result in `BroadcastAckRequest.extra` (`google.protobuf.Any`). The task stores it in the `AckedCheckpoint.extra` of the VChannel and persists it with the task. The first ack of a VChannel decides the extra, and a repeated ack does not change it. The ack callback reads it from `message.AppendResult.Extra`, also after a StreamingCoord restart. FastAck and legacy acks carry no extra. Today only the StreamingNode ack of a `KV` (primary key) CreateIndex on a data VChannel carries one (`CreateIndexAckResult`).
 5. **AckCallback**: CChannel ACK enqueues the task into `ackCallbackScheduler`; a broadcast without CChannel is enqueued when all target VChannels have ACKed. The callback executes only after all VChannels are ACKed. For tasks with conflicting ResourceKeys, callbacks execute in CChannel TimeTick order. Callbacks retry with exponential backoff until success.
-6. **Tombstone & GC**: After callbacks complete, task transitions to TOMBSTONE. `tombstoneScheduler` removes checkpoint-eligible tasks when their TTL expires or their count exceeds `maxCount`, evicting smaller BroadcastIDs first for count pressure (see below).
+6. **Tombstone & GC**: After AckAll succeeds, the scheduler retries TOMBSTONE persistence independently. Only a successful save releases DDL admission locks and wakes callers. `tombstoneScheduler` removes checkpoint-eligible tasks when their TTL expires or their count exceeds `maxCount`, evicting smaller BroadcastIDs first for count pressure (see below).
 
 Both `ackCallbackScheduler` and `tombstoneScheduler` use unbounded
 `typeutil.MultipartQueue` inboxes. A short mutex protects enqueue and queue
@@ -29,13 +30,16 @@ exchange; task inspection, resource locking, callbacks, and GC run outside that
 mutex. ACK enqueue and callback completion send coalesced, nonblocking wakeups.
 The ACK loop drains its inbox before each scheduling pass, appending new tasks
 after existing blocked tasks to preserve FIFO scheduling for conflicting keys.
-Each pass retries every blocked task: a held key fails `FastLock` with a plain
-sentinel error, and the pass logs one rate-limited summary of blocked tasks.
+Each pass retries every blocked task: a task that cannot acquire
+all its keys keeps its place on every conflicting key for this pass. For
+example, if (A,B) waits on A, (B,C) waits behind it and a writer on C also
+waits. Compatible shared readers and disjoint tasks can proceed. The pass
+logs one rate-limited summary of blocked tasks.
 Tombstone GC remains timer-driven.
 
 ## Idempotent Broadcast
 
-A broadcast message carrying the `_ik` idempotency key property is additionally indexed by that key. A later broadcast presenting the same key short-circuits: it creates no task, **waits for the original broadcast's ack callback to complete**, and returns the ORIGINAL broadcast's result, with the original message in `BroadcastAppendResult.Duplicated`. The lookup and the registration are one critical section on the manager's lock, so two concurrent same-key requests cannot both miss regardless of which resource keys they hold. The wait is what makes the duplicate answer equivalent to a fresh one: the original is not always serialized in front of the retry by a resource lock — a retry that raced a rename holds the stale name's lock, and a task recovered from a replicated WAL holds no lock at all — and without the wait such a retry would be answered with a broadcastID whose effects (for import, the job created in the ack callback) do not exist yet. After the wait, `AppendResults` is rebuilt from the original's persisted per-vchannel checkpoints and is never nil, so a caller that only reads append results cannot tell a duplicate from a fresh broadcast. The wait is bounded by the request context; a caller whose context expires gets its own timeout, not an unbacked ID.
+A broadcast message carrying the `_ik` idempotency key property is additionally indexed by that key. A later broadcast presenting the same key short-circuits: it creates no task, **waits for the original broadcast's ack callback to complete**, and returns the ORIGINAL broadcast's result, with the original message in `BroadcastAppendResult.Duplicated`. The lookup and the registration are one critical section on the manager's lock, so two concurrent same-key requests cannot both miss regardless of which resource keys they hold. The wait is what makes the duplicate answer equivalent to a fresh one: the original is not always serialized in front of the retry by a resource lock — a retry that raced a rename holds the stale name's lock, and a replicated task bypasses DDL admission locks — and without the wait such a retry would be answered with a broadcastID whose effects (for import, the job created in the ack callback) do not exist yet. After the wait, `AppendResults` is rebuilt from the original's persisted per-vchannel checkpoints and is never nil, so a caller that only reads append results cannot tell a duplicate from a fresh broadcast. The wait is bounded by the request context; a caller whose context expires gets its own timeout, not an unbacked ID.
 
 **The scope is an identity chosen by the caller, not the broadcast's lock keys.** It is `(messageType, the scope the caller bound the key to)`, where the scope is built by one of `message.New{Cluster,Database,Collection}ScopedIdempotencyKey` and carries an object **ID**. `messageType` is added by the broadcaster, because CreateIndex and DropIndex on one collection would otherwise share a scope and the second would be silently swallowed. The scope itself comes from the caller, because only the caller knows what its operation acts on.
 
@@ -191,15 +195,28 @@ broadcasts and committed transactions beyond it and the transition to live repla
 ## Import Completion
 
 Import, CommitImport, and RollbackImport include CChannel alongside the business
-VChannels so replicated callbacks share an ordered copy. CommitImport uses
-FastAck and completes in the DataCoord callback: persist Committing to protect
-against timeout, update segment visibility with each business VChannel's own
-commit TimeTick, synchronously publish the resulting DataView, then persist
+VChannels so replicated callbacks share an ordered copy. Coordinator-owned
+CommitImport uses SYNC_UP so query MVCC publication precedes consuming ACK.
+An ACK can arrive on a replica before the ImportJob exists. The broadcaster
+publishes each business VChannel's TimeTick to its pending index only after
+`SaveBroadcastTask` succeeds. Recovery rebuilds the index from durable
+`BroadcastTask.AckedCheckpoints`. `PendingCommitImportAckTimeTick` reads only
+this index and returns the earliest nonzero position for the collection, job
+and channel across overlapping broadcasts. A missing position yields zero.
+
+DataCoord AckAll persists Committing and `ImportJob.TransformCommitTimeticks`
+in one write before staging, publication or the legacy consumer-owned return.
+Retries preserve the earliest nonzero fence per channel. Until the broadcast
+reaches durable TOMBSTONE, Transform projection takes the earlier nonzero
+fence from the index and the job. Coordinator-owned AckAll then updates
+segment visibility with each business VChannel's own
+commit TimeTick, synchronously publishes the resulting DataView, then persists
 Completed. QueryView readiness is waited by Load/Refresh, not this callback.
 Failures keep the broadcast task
 retryable. New Import jobs persist `commit_by_coordinator=true`; no StreamingNode
 per-channel RPC or L0 materialization is required for these jobs. Absent/false
-flags retain legacy completion: BroadcastAckModule calls HandleCommitVchannel
+flags retain legacy FastAck so the callback can enter Committing.
+BroadcastAckModule calls HandleCommitVchannel
 before Ack on each business VChannel, and the checker completes the job after
 all channel commits. The RPC is a no-op for new jobs when sent by old nodes.
 Both the RPC and the callback treat a job that importMeta no longer holds as
@@ -211,7 +228,7 @@ See [Import commit ownership](../../../design-docs/design_docs/wal/broadcast_ack
 
 ## Resource Key Locking
 
-Each ResourceKey has: **Domain** (resource type), **Key** (entity identifier), **Shared** (read vs exclusive). Every broadcast automatically acquires SharedCluster.
+Each ResourceKey has: **Domain** (resource type), **Key** (entity identifier), **Shared** (read vs exclusive). Local broadcasts acquire SharedCluster unless they already specify a cluster key.
 
 Domains: `Cluster`, `DBName`, `CollectionName`, `Privilege`, `SnapshotName`.
 
@@ -236,7 +253,7 @@ REPLICATED → TOMBSTONE → DONE (removed from catalog)
 ```
 
 - **PENDING**: Created, awaiting WAL append and ACK. After append, FastAck self-acks all VChannels immediately in NONE mode. SYNC_UP and BARRIER wait for consuming-side ACK.
-- **REPLICATED**: Task created on secondary cluster from replicated ImmutableMessage (no resource lock held). Execution order guaranteed by CChannel TimeTick ordering in `ackCallbackScheduler`.
+- **REPLICATED**: Task created on secondary cluster from replicated ImmutableMessage without DDL admission locks. Execution order guaranteed by CChannel TimeTick ordering in `ackCallbackScheduler`.
 - **TOMBSTONE**: All ACK callbacks complete, resource locks released. Awaiting GC.
 - **DONE**: Removed from catalog.
 
@@ -255,8 +272,119 @@ flushed-segment listing. See [Flush API completion](../../../design-docs/design_
 
 ## Consuming ACK order
 
-StreamingNode preserves FIFO order within each VChannel and the CChannel.
-A PChannel-level copy orders every lane on its PChannel. BARRIER also fences
-later L1/L0 output in the copy's scope until its local ACK succeeds. Ordinary
-control copies have no data fence. Coordinator resource keys continue to order
-callback execution. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
+StreamingNode preserves FIFO order within each business VChannel and the
+CChannel. Ordinary PChannel-level copies wait for earlier consuming ACKs
+and gate later ordinary copies until their own ACK. BARRIER fences later
+L1/L0 output in scope until its local ACK succeeds. Ordinary control copies have no
+data fence. Coordinator resource keys continue to order callbacks.
+See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).
+
+### ForcePromote repair
+
+A standby may have only one shard of a collection creation or restore.
+A later BARRIER on that shard cannot pin a DataView until the collection is
+Created. Waiting for this ACK before promotion would prevent the coordinator
+from repairing the missing shard. The BARRIER can also hold back a flush
+needed by another replicated broadcast that has never sent an ACK.
+
+Before acknowledging ForcePromote, each StreamingNode calls the dedicated
+`Observe` RPC with **every unfinished earlier replicated copy** on its
+PChannel in WAL order, including copies still waiting for exclusive ownership.
+The node normally sends one batch and splits large backlogs at an estimated
+4 MiB per batch. The coordinator validates the whole request, groups copies
+by BroadcastID in first-seen order and saves each task's newly observed
+VChannels in one catalog write per batch. The first observation or consuming
+ACK registers the task on the standby. The coordinator stores the local WAL
+position in `BroadcastTask.observed_checkpoints` (field 5)
+in the existing `streamingcoord-meta/broadcast-task/<broadcastID>` row.
+Each slot corresponds to one entry in `BroadcastHeader.VChannels`.
+A missing slot or zero TimeTick means there is no observation.
+
+The node clones each pending owner under the queue lock and releases the
+lock before the RPC. It retains every clone until the RPC returns.
+This keeps the replay checkpoint behind each copy and prevents tombstone
+GC even if its consuming ACK completes concurrently.
+A retry resumes at the failed batch and skips completed copies. A retry of
+the promotion ACK alone never resends successful batches. Only ForcePromote
+may overtake ordinary ACKs. A replayed FlushAll continues to gate later
+ordinary copies, including repair appends.
+
+| VChannel state | Durable evidence | Repair action |
+| --- | --- | --- |
+| Missing | No ACK or observation | Append the missing copy |
+| Observed | Observation checkpoint only | Wait for the original copy to finish consuming |
+| Acked | ACK bitmap or checkpoint | Skip the copy |
+
+An observation never downgrades an ACK, runs AckOnce, pins a DataView or
+schedules AckAll. The consuming ACK clears the observation and records the
+ACK checkpoint, including the pinned DataVersion for a BARRIER business copy.
+
+After all promotion ACKs, the coordinator snapshots incomplete PENDING and
+REPLICATED tasks excluding active promotions and sorts them in ascending
+BroadcastID order:
+
+1. Persist `Ignore=true` via `MarkIgnore` for every superseded
+   AlterReplicateConfig before any supplement can unblock it.
+2. Process tasks serially in ascending BroadcastID order. Strip replication
+   headers only from missing copies and submit them to the broadcast
+   scheduler; when all copies were already observed or ACKed, wait directly
+   for durable TOMBSTONE. Every pre-promotion task reaches durable TOMBSTONE
+   before the final ForcePromote callback publishes the new configuration.
+
+After repair, the final ForcePromote callback acquires `ExclusiveCluster`
+with non-blocking `FastLock` attempts. It waits for a key release or a short
+retry interval and stops on cancellation. This lets unrelated `SharedCluster`
+callbacks run while an earlier reader still holds the cluster key. Each
+AckAll retry reads the current broadcast message so an older configuration
+sees a concurrent `MarkIgnore` update.
+
+**Rolling upgrades fail closed.** An older coordinator returns
+`Unimplemented` for `Observe`. No copy is acknowledged by that request,
+and ForcePromote waits until each pending copy is observed or consumed.
+Upgrade coordinators first, including failover targets, to keep promotion
+available during the rollout. Older StreamingNodes retain their ACK ordering.
+Coordinator downgrade is unsafe while unfinished etcd tasks carry
+`observed_checkpoints` or a superseded ForcePromote carries `Ignore=true`.
+Wait for those tasks to reach durable TOMBSTONE before downgrading.
+See [WAL observation order](../../../design-docs/design_docs/wal/broadcast_ack_module.md#3-wal-observation-order).
+
+## Coordinator ACK lifecycle
+
+No production DDL registers a business AckOnce callback, including
+TruncateCollection and CommitImport. The generic hook remains available for
+framework tests. BARRIER preparation serializes duplicate attempts on the
+same task and VChannel. Pinning runs outside the task mutex, so other
+VChannels and the CChannel can advance. Retries reuse the channel's original
+position and any pinned version even if the catalog response was lost.
+
+A durable CChannel ACK establishes the task's place in AckAll scheduling.
+The callback waits for all durable positions and any recovered references.
+AckAll may retry using the same pins. On success the task retries only the
+TOMBSTONE write and releases the pins once it is durable. A restart before that write
+can replay AckAll, so callback effects must remain idempotent. Shutdown waits
+for running callbacks before releasing outstanding references.
+
+TruncateCollection V2 and DropPartition V1 use SYNC_UP. Each business ACK
+records its local WAL cut after prefix flush. Neither has an AckOnce callback.
+Both retire segments in CChannel-ordered AckAll after earlier
+CommitImport publication and the restore check. Truncate applies each
+persisted shard TimeTick, skips uncommitted imports (including pre-staged
+groups awaiting a commit fence with `CommitTS == 0`) and waits for QueryView
+handoff. DropPartition retires all segments in the target partition on
+each acknowledged business shard, including uncommitted imports.
+See [retirement and replay](../../../design-docs/design_docs/wal/broadcast_ack_module.md#truncate-and-partition-drop).
+
+Compaction uses `broadcast.HasPendingBroadcast(collectionID, message.MessageTypeTruncateCollection)`
+to skip manual and automatic merges during a truncate. The `pendingBroadcastIndex`
+starts tracking a BroadcastID at primary registration or, on a standby, at
+the first observation or consuming ACK. Tracking ends when TOMBSTONE
+persistence succeeds. Recovery rebuilds the index before scheduling
+tasks. A failed save keeps the entry, and completing one of two overlapping
+truncates leaves the other in place. Tombstone GC can run later. During rolling
+upgrades auto compaction still honors `CollectionOnTruncatingKey` and AckAll
+clears that legacy property.
+
+BARRIER business copies pin the DataView before saving the ACK. Recovery must
+reacquire every recorded version for unfinished tasks, regardless of message
+type. Legacy checkpoints with no version retain only the original cut.
+See the [DataView pin and recovery contract](../../../design-docs/design_docs/wal/broadcast_ack_module.md#coordinator-dataview-pins).

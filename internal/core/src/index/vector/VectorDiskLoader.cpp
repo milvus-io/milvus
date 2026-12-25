@@ -473,13 +473,8 @@ OpenEngine(bool use_async,
         {
             auto engine_task = [&] {
                 const auto status = engine.native_index.Deserialize(
-                    knowhere::BinarySet{}, config, input);
+                    knowhere::BinarySet{}, config, input, opts.op_ctx);
                 selected_handle->RethrowFirstFailure();
-                // The knowhere deserialize API has no OpContext entrance. FileSource
-                // observes its captured cancellation/priority while materializing
-                // sidecars/non-stream files. Stream backends retain their storage input
-                // through the engine backing owner; neither source nor opts.op_ctx is
-                // retained by the reader.
                 if (status != knowhere::Status::success) {
                     ThrowDeserializeError(status);
                 }

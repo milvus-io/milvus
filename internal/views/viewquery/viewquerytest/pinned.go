@@ -19,6 +19,10 @@ func (p provider) OpenScope(context.Context, viewquery.ReadScope) (*viewquery.Op
 	return &viewquery.OpenedReadScope{Release: func() {}, Pin: func(context.Context, *viewpb.SegmentSelection) (*sq.PinnedSegments, error) { return p.reads, nil }}, nil
 }
 
+func HitReader(s *sq.SQScheduler, reads *sq.PinnedSegments) *viewquery.Framework {
+	return viewquery.NewFramework(provider{reads}, optimizer.NewNoopLocalOptimizer(), s)
+}
+
 func Search(ctx context.Context, s *sq.SQScheduler, reads *sq.PinnedSegments, req *querypb.SearchRequest, mvcc *viewpb.QueryPlanMVCC) (*internalpb.SearchResults, error) {
 	server := viewquery.NewFramework(provider{reads}, optimizer.NewNoopLocalOptimizer(), s)
 	out, err := server.SearchOnView(ctx, &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: reads.VChannel}, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}, Mvcc: mvcc, LegacyReq: req.Req, ExecutionOptions: &viewpb.SearchExecutionOptions{FilterOnly: req.FilterOnly, EnableExprCache: req.EnableExprCache}})

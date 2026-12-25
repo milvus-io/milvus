@@ -104,6 +104,34 @@ class SegmentReadSnapshot {
  public:
     virtual ~SegmentReadSnapshot() = default;
 
+    // Choose the data source and open it against this same generation.
+    // The returned metadata is borrowed for the lifetime of this snapshot.
+    virtual bool
+    HasIndex(FieldId field_id) const = 0;
+
+    virtual std::vector<IndexRegistration>
+    IndexRegistrations(FieldId field_id) const = 0;
+
+    virtual const FieldMeta&
+    GetFieldMeta(FieldId field_id) const = 0;
+
+    virtual bool
+    IsPrimaryField(FieldId field_id) const = 0;
+
+    virtual bool
+    HasPkIndex() const = 0;
+
+    virtual bool
+    HasFieldData(FieldId field_id) const = 0;
+
+    virtual FieldIndexCapability
+    ResolveIndexCapability(OpContext* op_ctx,
+                           FieldId field_id,
+                           CapabilityResolveOption option = {}) const = 0;
+
+    virtual index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx, const IndexKey& key) const = 0;
+
     virtual exec::ExprCacheGenerationPtr
     GetExprCacheGeneration() const {
         return nullptr;
@@ -244,6 +272,11 @@ class SegmentInterface {
         return primary.has_value() && primary->get() == id.get();
     }
 
+    virtual bool
+    is_sorted_by_pk() const {
+        return false;
+    }
+
     virtual int64_t
     get_deleted_count() const = 0;
 
@@ -291,7 +324,8 @@ class SegmentInterface {
     // inspect registrations must use IndexRegistrations instead.
     virtual FieldIndexCapability
     ResolveIndexCapability(milvus::OpContext* op_ctx,
-                           FieldId field_id) const = 0;
+                           FieldId field_id,
+                           CapabilityResolveOption option = {}) const = 0;
 
     // Reads registrations without initializing lazy indexes. Used for lifecycle
     // operations, vector-index lookup, and feature accounting.
@@ -363,6 +397,14 @@ class SegmentInterface {
     virtual bool
     IsIndexRefineEnabled(FieldId field_id) const {
         return IsIndexRefineEnabled(nullptr, field_id);
+    }
+
+    virtual bool
+    SupportsFilterStrategy(milvus::OpContext* op_ctx,
+                           FieldId field_id,
+                           knowhere::FilterStrategy strategy,
+                           bool* out_is_disk_index = nullptr) const {
+        return strategy == knowhere::FilterStrategy::Pre;
     }
 
     virtual void
@@ -451,19 +493,23 @@ class SegmentInternalInterface : public SegmentInterface {
 
     // Applies validity for a contiguous segment-level logical-row range.
     virtual void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const = 0;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     // Offsets are segment-level row offsets. valid_result must have count bits.
     virtual void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const = 0;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     virtual std::shared_ptr<ColumnInterface>
     GetColumn(FieldId field_id) const {
@@ -700,6 +746,11 @@ class SegmentInternalInterface : public SegmentInterface {
     virtual bool
     HasIndex(FieldId field_id) const = 0;
 
+    virtual bool
+    HasPkIndex() const {
+        return false;
+    }
+
     bool
     FieldAccessible(FieldId field_id) const {
         return FieldAccessible(field_id, CaptureReadSnapshot());
@@ -708,6 +759,27 @@ class SegmentInternalInterface : public SegmentInterface {
     bool
     FieldAccessible(FieldId field_id,
                     const SegmentReadSnapshotPtr& snapshot) const;
+
+    // Sorted or PK-indexed INT64 primary keys keep their raw column resident
+    // and register user scalar indexes as cold slots until explicitly
+    // requested; row-wise value lookups read the raw column directly instead of
+    // waking cold slots.
+    bool
+    PreferRawColumnForValueLookup(
+        FieldId field_id,
+        DataType data_type,
+        const SegmentReadSnapshot* snapshot = nullptr) const {
+        if (type() != SegmentType::Sealed || data_type != DataType::INT64) {
+            return false;
+        }
+        if (snapshot) {
+            return snapshot->IsPrimaryField(field_id) &&
+                   (is_sorted_by_pk() || snapshot->HasPkIndex()) &&
+                   snapshot->HasFieldData(field_id);
+        }
+        return is_primary_field(field_id) &&
+               (is_sorted_by_pk() || HasPkIndex()) && HasFieldData(field_id);
+    }
 
     // Returns whether the segment's loaded manifest contains the storage
     // column. Non-manifest segment types default to true.
@@ -860,7 +932,8 @@ class SegmentInternalInterface : public SegmentInterface {
     virtual void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const = 0;
+               milvus::OpContext* op_ctx = nullptr,
+               const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     /**
      * Sort all candidates in ascending order, and then return the limit smallest.
@@ -1058,15 +1131,18 @@ class SegmentInternalInterface : public SegmentInterface {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const = 0;
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     virtual void
-    pk_binary_range(milvus::OpContext* op_ctx,
-                    const PkType& lower_pk,
-                    bool lower_inclusive,
-                    const PkType& upper_pk,
-                    bool upper_inclusive,
-                    BitsetTypeView& bitset) const = 0;
+    pk_binary_range(
+        milvus::OpContext* op_ctx,
+        const PkType& lower_pk,
+        bool lower_inclusive,
+        const PkType& upper_pk,
+        bool upper_inclusive,
+        BitsetTypeView& bitset,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
  protected:
     // mutex protecting rw options on schema_
@@ -1075,9 +1151,25 @@ class SegmentInternalInterface : public SegmentInterface {
     milvus::proto::segcore::SegmentLoadInfo load_info_;
 
     mutable std::shared_mutex mutex_;
-    // fieldID -> std::pair<num_rows, avg_size>
-    std::unordered_map<FieldId, std::pair<int64_t, int64_t>>
-        variable_fields_avg_size_;  // bytes;
+    // Keep exact totals so the average is independent of batch boundaries.
+    struct VariableFieldStats {
+        int64_t rows = 0;
+        int64_t total_bytes = 0;
+
+        int64_t
+        AvgSize() const {
+            return rows == 0 ? 0 : total_bytes / rows;
+        }
+    };
+    std::unordered_map<FieldId, VariableFieldStats> variable_field_stats_;
+
+    // The caller holds mutex_ when concurrent updates are possible.
+    VariableFieldStats
+    GetVariableFieldStatsUnlocked(FieldId field_id) const {
+        auto it = variable_field_stats_.find(field_id);
+        return it == variable_field_stats_.end() ? VariableFieldStats{}
+                                                 : it->second;
+    }
 
     std::unordered_map<FieldId, std::shared_ptr<index::JsonKeyStats>>
         json_stats_;

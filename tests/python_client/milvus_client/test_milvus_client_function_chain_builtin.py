@@ -13,12 +13,15 @@ from pymilvus import (
     Function,
     FunctionChain,
     FunctionChainStage,
+    FunctionScore,
     FunctionType,
     RRFRanker,
     SearchAggregation,
     TopHits,
     WeightedRanker,
 )
+from pymilvus.client.prepare import Prepare
+from pymilvus.client.utils import check_status
 from pymilvus.exceptions import ParamError
 from pymilvus.function_chain import col, fn
 from pymilvus.function_chain.chain import FunctionChainExpr
@@ -1259,3 +1262,499 @@ class TestMilvusClientFunctionChainScoreConsumers(TestMilvusClientV2Base):
                     ), context
                     if normalize:
                         assert all(0 <= hit["distance"] <= 1 for hit in hits), context
+
+
+class TestMilvusClientFunctionChainBoost(TestMilvusClientV2Base):
+    """Public Boost chains use the same numerical contract as FunctionScore."""
+
+    skip_global_role_cleanup = True
+    queries = [[1.0, 0.0], [0.5, 0.0]]
+
+    def _boost_collection(self, client, storage, with_decay=False, dynamic=False, with_parts=False):
+        name = cf.gen_unique_str("fc_boost")
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=dynamic)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("label", DataType.VARCHAR, max_length=32)
+        if with_decay:
+            schema.add_field("age", DataType.DOUBLE, nullable=True)
+        if with_parts:
+            parts = client.create_struct_field_schema()
+            parts.add_field("sub_int", DataType.INT64)
+            parts.add_field("vec", DataType.FLOAT_VECTOR, dim=2)
+            schema.add_field("parts", DataType.ARRAY, element_type=DataType.STRUCT, struct_schema=parts, max_capacity=4)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=2)
+        index = self.prepare_index_params(client)[0]
+        index.add_index(field_name="vector", index_type="FLAT", metric_type="IP")
+        if with_parts:
+            index.add_index(field_name="parts[vec]", index_type="FLAT", metric_type="IP")
+        self.create_collection(
+            client, name, schema=schema, index_params=index, shards_num=1, consistency_level="Strong"
+        )
+        # Separate partitions keep flushed batches in distinct segments even if
+        # compaction runs. Mixed mode leaves the second partition unflushed.
+        rows = [{"id": i, "label": f"row_{i}", "vector": [float(i), 0.0]} for i in range(1, 7)]
+        if with_parts:
+            for row in rows:
+                row["parts"] = [{"sub_int": row["id"], "vec": row["vector"]}]
+        if dynamic:
+            for row in rows:
+                row.update(RowID=row["id"], Timestamp=7 - row["id"])
+        if with_decay:
+            for row, age in zip(rows, [0.0, 2.0, None, 4.0, 6.0, 8.0]):
+                row["age"] = age
+        for batch, partition in enumerate(("first", "second")):
+            self.create_partition(client, name, partition)
+            inserted = self.insert(client, name, rows[batch * 3 : (batch + 1) * 3], partition_name=partition)[0]
+            assert inserted["insert_count"] == 3
+            if storage == "sealed" or (storage == "mixed" and batch == 0):
+                self.flush(client, name)
+        self.load_collection(client, name)
+        return name, rows
+
+    @staticmethod
+    def _boost_chain(specs, function_mode, boost_mode, stage=L0):
+        chain = FunctionChain(stage)
+        columns = []
+        for i, (weight, predicate, _) in enumerate(specs):
+            params = {"weight": weight}
+            if predicate is not None:
+                params["filter"] = predicate
+            output = f"boost_{i}"
+            # Use the generic public expression API until fn.boost_score exists.
+            chain.map(output, FunctionChainExpr("boost_score", params=params))
+            columns.append(output)
+        combined = columns[0]
+        if len(columns) > 1:
+            combined = "combined_boost"
+            chain.map(
+                combined,
+                FunctionChainExpr(
+                    "num_combine",
+                    args=tuple(col(c) for c in columns),
+                    params={"mode": function_mode, "null_policy": "skip"},
+                ),
+            )
+        chain.map(
+            "$score",
+            FunctionChainExpr(
+                "num_combine",
+                args=(col("$score"), col(combined)),
+                params={"mode": boost_mode, "null_policy": "skip"},
+            ),
+        )
+        return chain
+
+    @staticmethod
+    def _legacy_boost(specs, function_mode, boost_mode):
+        functions = []
+        for i, (weight, predicate, _) in enumerate(specs):
+            params = {"reranker": "boost", "weight": str(weight)}
+            if predicate is not None:
+                params["filter"] = predicate
+            functions.append(
+                Function(
+                    name=f"boost_{i}",
+                    function_type=FunctionType.RERANK,
+                    input_field_names=[],
+                    output_field_names=[],
+                    params=params,
+                )
+            )
+        return FunctionScore(functions=functions, params={"function_mode": function_mode, "boost_mode": boost_mode})
+
+    def _boost_search(self, client, name, **kwargs):
+        return self.search(
+            client,
+            name,
+            data=self.queries,
+            anns_field="vector",
+            search_params={"metric_type": "IP"},
+            limit=6,
+            output_fields=["label"],
+            **kwargs,
+        )[0]
+
+    def _assert_boost_oracle(self, result, specs, function_mode, boost_mode):
+        assert len(result) == len(self.queries)
+        for query, hits in zip(self.queries, result):
+            assert len(hits) == 6
+            assert {hit["id"] for hit in hits} == set(range(1, 7))
+            actual_scores = [hit["distance"] for hit in hits]
+            assert actual_scores == sorted(actual_scores, reverse=True)
+            for hit in hits:
+                pk = hit["id"]
+                base = pk * query[0]
+                # Explicit ID sets are an independent oracle for each predicate.
+                weights = [weight for weight, _, matched in specs if matched is None or pk in matched]
+                if not weights:
+                    expected = base  # all boost outputs NULL: skip preserves the original score
+                else:
+                    boost = sum(weights) if function_mode == "sum" else math.prod(weights)
+                    expected = base + boost if boost_mode == "sum" else base * boost
+                assert hit["distance"] == pytest.approx(expected, rel=2e-6, abs=1e-6)
+                assert hit["entity"] == {"label": f"row_{pk}"}
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("storage", ["sealed", "growing"])
+    @pytest.mark.parametrize("api", ["legacy", "chain"])
+    def test_boost_rejects_plan_level_filters(self, storage, api):
+        """Both Boost APIs must reject plan-level filters before segcore scoring."""
+        client = self._client()
+        name, _ = self._boost_collection(client, storage, with_parts=True)
+        try:
+
+            def options(specs):
+                if api == "legacy":
+                    return {"ranker": self._legacy_boost(specs, "sum", "sum")}
+                return {"function_chains": self._boost_chain(specs, "sum", "sum")}
+
+            control = [(10.0, "id == 1", {1})]
+            hits = self._boost_search(client, name, **options(control))
+            self._assert_boost_oracle(hits, control, "sum", "sum")
+
+            for expr in ("random_sample(0.5)", "element_filter(parts, $[sub_int] > 0)"):
+                operator = expr.split("(")[0]
+                for predicate in (expr, f"id > 0 AND {expr}"):
+                    request = Prepare.search_requests_with_expr(
+                        collection_name=name,
+                        anns_field="vector",
+                        param={"metric_type": "IP", "params": {}},
+                        limit=6,
+                        data=self.queries,
+                        **options([(10.0, predicate, None)]),
+                    )
+                    status = client._get_connection()._stub.Search(request, timeout=30).status
+                    assert status.code == 1100, status
+                    assert f"{operator} is not supported in boost filter" in status.reason, status
+                    assert status.extra_info.get("is_input_error") == "true", status
+                    assert not status.retriable, status
+        finally:
+            self.drop_collection(client, name)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("storage", ["sealed", "growing"])
+    @pytest.mark.parametrize("dynamic", [False, True])
+    def test_function_chain_user_field_visibility(self, storage, dynamic):
+        """L0/L1 cannot read system columns. Boost filters can still read dynamic keys."""
+        client = self._client()
+        name, _ = self._boost_collection(client, storage, dynamic=dynamic)
+        try:
+
+            def assert_input_error(chain, code):
+                # Inspect the wire status to distinguish an input error from a system error.
+                request = Prepare.search_requests_with_expr(
+                    collection_name=name,
+                    anns_field="vector",
+                    param={"metric_type": "IP", "params": {}},
+                    limit=6,
+                    data=self.queries,
+                    function_chains=chain,
+                )
+                status = client._get_connection()._stub.Search(request, timeout=30).status
+                assert status.code == code, status
+                assert status.extra_info.get("is_input_error") == "true", status
+                assert not status.retriable, status
+
+            def boost(**params):
+                return FunctionChain(L0).map(
+                    "$score", FunctionChainExpr("boost_score", params={"weight": 1.0, **params})
+                )
+
+            for field, matched in (("RowID", {1, 2}), ("Timestamp", {5, 6})):
+                for stage in (L0, L1):
+                    chain = FunctionChain(stage).map("$score", fn.num_combine(col("$score"), col(field), mode="sum"))
+                    assert_input_error(chain, 1100 if dynamic else 2201)
+                predicate = f"{field} <= 2"
+                if dynamic:
+                    specs = [(10.0, predicate, matched)]
+                    hits = self._boost_search(client, name, function_chains=self._boost_chain(specs, "sum", "sum"))
+                    self._assert_boost_oracle(hits, specs, "sum", "sum")
+                else:
+                    assert_input_error(boost(filter=predicate), 2201)
+                assert_input_error(boost(random_score={"field": field}), 1700)
+            assert_input_error(boost(random_score={"field": "missing_field"}), 1700)
+        finally:
+            self.drop_collection(client, name)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "scenario,expected_error",
+        [
+            ("mixed_siblings", None),
+            ("l2_with_legacy", None),
+            ("l2_with_chain", None),
+            ("same_ann", "sub-search[0] function_score cannot be used with function_chains"),
+            ("boost_in_l2", "only L0 rerank"),
+            ("top_legacy_with_chain", "function_score cannot be used with function_chains in sub-search[1]"),
+        ],
+    )
+    def test_hybrid_boost_interface_scope(self, scenario, expected_error):
+        """Each ANN leg owns its Boost. L2 merges the two independently scored result sets."""
+        client = self._client()
+        name, _ = self._boost_collection(client, "sealed")
+        try:
+            # AnnSearchRequest has no legacy ranker argument. Build the wire requests
+            # with PyMilvus and send invalid combinations through to the server.
+            legacy = self._legacy_boost([(20.0, "id == 1", None)], "sum", "sum")
+            chain = self._boost_chain([(12.0, "id == 2", None)], "sum", "sum")
+            legs = [
+                Prepare.search_requests_with_expr(
+                    collection_name=name,
+                    anns_field="vector",
+                    param={"metric_type": "IP", "params": {}},
+                    limit=6,
+                    data=[[1.0, 0.0]],
+                )
+                for _ in range(2)
+            ]
+            merge = FunctionChain(L2).merge("weighted", weights=[0.5, 0.5], norm_score=False)
+            if scenario == "boost_in_l2":
+                merge.map("$score", FunctionChainExpr("boost_score", params={"weight": 2.0}))
+            use_l2 = scenario in ("l2_with_legacy", "l2_with_chain", "boost_in_l2")
+            request = Prepare.hybrid_search_request_with_ranker(
+                collection_name=name,
+                reqs=legs,
+                limit=6,
+                rerank=None if use_l2 else WeightedRanker(0.5, 0.5, norm_score=False),
+                function_chains=merge if use_l2 else None,
+            )
+            if scenario in ("mixed_siblings", "l2_with_legacy", "same_ann"):
+                request.requests[0].function_score.CopyFrom(Prepare.function_score_schema(legacy))
+            if scenario in ("mixed_siblings", "l2_with_chain", "top_legacy_with_chain"):
+                request.requests[1].function_chains.append(chain.to_proto())
+            if scenario == "same_ann":
+                request.requests[0].function_chains.append(chain.to_proto())
+            if scenario == "top_legacy_with_chain":
+                request.function_score.CopyFrom(Prepare.function_score_schema(legacy))
+
+            response = client._get_connection()._stub.HybridSearch(request, timeout=30)
+            if expected_error:
+                assert response.status.code == 1100, response.status
+                assert expected_error in response.status.reason, response.status
+                return
+
+            check_status(response.status)
+            # Both legs have IP = id. A bonus on just one leg contributes half its value.
+            scores = {i: float(i) for i in range(1, 7)}
+            if scenario in ("mixed_siblings", "l2_with_legacy"):
+                scores[1] += 10
+            if scenario in ("mixed_siblings", "l2_with_chain"):
+                scores[2] += 6
+            expected_ids = sorted(scores, key=scores.get, reverse=True)
+            assert list(response.results.ids.int_id.data) == expected_ids
+            assert list(response.results.scores) == pytest.approx([scores[i] for i in expected_ids])
+        finally:
+            self.drop_collection(client, name)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("storage", ["growing", "sealed", "mixed"])
+    @pytest.mark.parametrize("boost_mode", ["sum", "multiply"])
+    @pytest.mark.parametrize("case", ["filtered", "zero_weight", "no_filter"])
+    def test_boost_chain_matches_legacy_and_oracle(self, storage, boost_mode, case):
+        """Validate both wire paths, filter NULLs, zero weight, ordering and segment bindings."""
+        specs = {
+            "filtered": [(3.0, "id in [1, 4]", {1, 4})],
+            "zero_weight": [(0.0, "id in [1, 4]", {1, 4})],
+            "no_filter": [(2.0, None, None)],
+        }[case]
+        client = self._client()
+        name, _ = self._boost_collection(client, storage)
+        try:
+            chain_result = self._boost_search(client, name, function_chains=self._boost_chain(specs, "sum", boost_mode))
+            legacy_result = self._boost_search(client, name, ranker=self._legacy_boost(specs, "sum", boost_mode))
+            for result in (chain_result, legacy_result):
+                self._assert_boost_oracle(result, specs, "sum", boost_mode)
+            for current, legacy in zip(chain_result, legacy_result):
+                assert {hit["id"]: hit["distance"] for hit in current} == pytest.approx(
+                    {hit["id"]: hit["distance"] for hit in legacy}, rel=2e-6, abs=1e-6
+                )
+        finally:
+            self.drop_collection(client, name)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("function_mode", ["sum", "multiply"])
+    @pytest.mark.parametrize("boost_mode", ["sum", "multiply"])
+    def test_boost_chain_multiple_scorers(self, function_mode, boost_mode):
+        """Exercise both/one/no filter matches and independent score-combine modes."""
+        specs = [(2.0, "id in [1, 3, 4]", {1, 3, 4}), (3.0, "id in [3, 5]", {3, 5})]
+        client = self._client()
+        name, _ = self._boost_collection(client, "sealed")
+        try:
+            current = self._boost_search(
+                client, name, function_chains=self._boost_chain(specs, function_mode, boost_mode)
+            )
+            legacy = self._boost_search(client, name, ranker=self._legacy_boost(specs, function_mode, boost_mode))
+            for result in (current, legacy):
+                self._assert_boost_oracle(result, specs, function_mode, boost_mode)
+        finally:
+            self.drop_collection(client, name)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "stage,params,err_code,message",
+        [
+            (L0, {}, 1100, 'missing required parameter "weight"'),
+            (L0, {"weight": 1.0, "filter": "id >"}, 2201, "parse scorer filter failed"),
+            (L1, {"weight": 1.0}, 1100, "only L0 rerank"),
+            (L1, {"weight": 1.0, "filter": "id >"}, 1100, "only L0 rerank"),
+        ],
+        ids=["missing_weight", "invalid_filter", "l1", "l1_before_filter_parse"],
+    )
+    def test_boost_chain_invalid_request(self, stage, params, err_code, message):
+        """Preserve filter parse codes; reject unsupported placement before parsing filters."""
+        client = self._client()
+        name, _ = self._boost_collection(client, "sealed")
+        try:
+            chain = FunctionChain(stage).map("$score", FunctionChainExpr("boost_score", params=params))
+            response = self._boost_search(
+                client,
+                name,
+                function_chains=chain,
+                check_task=CheckTasks.err_res,
+                check_items={"err_code": err_code, "err_msg": message},
+            )
+            assert response.code == err_code
+            # A rejected request must not poison subsequent valid preparation/execution.
+            specs = [(2.0, None, None)]
+            result = self._boost_search(client, name, function_chains=self._boost_chain(specs, "sum", "sum"))
+            self._assert_boost_oracle(result, specs, "sum", "sum")
+        finally:
+            self.drop_collection(client, name)
+
+    @staticmethod
+    def _boost_f32(value):
+        return struct.unpack("f", struct.pack("f", value))[0]
+
+    @staticmethod
+    def _assert_mixed_boost_scores(result, expected_by_query):
+        assert len(result) == len(expected_by_query)
+        for hits, expected in zip(result, expected_by_query):
+            assert len(hits) == len(expected)
+            assert {hit["id"] for hit in hits} == set(expected)
+            scores = [hit["distance"] for hit in hits]
+            assert scores == sorted(scores, reverse=True)
+            # Do not impose an undocumented ID tie-break on equal rounded scores.
+            for hit in hits:
+                assert hit["distance"] == pytest.approx(expected[hit["id"]], rel=2e-6, abs=1e-6)
+                assert hit["entity"] == {"label": f"row_{hit['id']}"}
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("storage", ["growing", "sealed", "mixed"])
+    @pytest.mark.parametrize("mode", ["sum", "multiply"])
+    def test_boost_chain_interleaves_builtin_expressions(self, storage, mode):
+        """Two prepared Boosts interleave with scalar decay, weighted combine and rounding."""
+        client = self._client()
+        name, _ = self._boost_collection(client, storage, with_decay=True)
+        try:
+            chain = FunctionChain(L0)
+            chain.map(
+                "early_boost",
+                FunctionChainExpr(
+                    "boost_score",
+                    params={"weight": 2.5, "filter": "id in [1, 3, 5]"},
+                ),
+            )
+            chain.map("freshness", fn.decay(col("age"), function="exp", origin=0, scale=2))
+            chain.map(
+                "work",
+                FunctionChainExpr(
+                    "num_combine",
+                    args=(col("$score"), col("freshness")),
+                    params={"mode": "weighted", "weights": [1.0, 3.0], "null_policy": "skip"},
+                ),
+            )
+            # Reading and replacing a temporary column exercises its lifetime.
+            chain.map(
+                "work",
+                FunctionChainExpr(
+                    "num_combine",
+                    args=(col("work"), col("early_boost")),
+                    params={"mode": mode, "null_policy": "skip"},
+                ),
+            )
+            chain.map(
+                "late_boost",
+                FunctionChainExpr(
+                    "boost_score",
+                    params={"weight": 1.75, "filter": "id in [3, 4, 5]"},
+                ),
+            )
+            chain.map(
+                "work",
+                FunctionChainExpr(
+                    "num_combine",
+                    args=(col("work"), col("late_boost")),
+                    params={"mode": "sum", "null_policy": "skip"},
+                ),
+            )
+            chain.map("$score", fn.round_decimal(col("work"), decimal=2))
+            # Decay factors are hand-derived for age [0, 2, NULL, 4, 6, 8].
+            factors = {1: 1.0, 2: 0.5, 3: None, 4: 0.25, 5: 0.125, 6: 0.0625}
+            expected = []
+            for query in self.queries:
+                scores = {}
+                for pk, factor in factors.items():
+                    value = self._boost_f32(pk * query[0] + (0 if factor is None else 3 * factor))
+                    if pk in {1, 3, 5}:
+                        value = self._boost_f32(value + 2.5 if mode == "sum" else value * 2.5)
+                    if pk in {3, 4, 5}:
+                        value = self._boost_f32(value + 1.75)
+                    scores[pk] = self._boost_f32(math.floor(value * 100 + 0.5) / 100)
+                expected.append(scores)
+            result = self._boost_search(client, name, function_chains=chain)
+            self._assert_mixed_boost_scores(result, expected)
+        finally:
+            self.drop_collection(client, name)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("storage", ["growing", "sealed", "mixed"])
+    @pytest.mark.parametrize("policy", ["skip", "as_zero"])
+    def test_boost_chain_nulls_through_decay_and_round(self, storage, policy):
+        """Boost output feeds another expr; NULL survives decay, combine and round until recovery."""
+        client = self._client()
+        name, _ = self._boost_collection(client, storage, with_decay=True)
+        try:
+            chain = FunctionChain(L0)
+            chain.map(
+                "raw_boost",
+                FunctionChainExpr(
+                    "boost_score",
+                    params={"weight": 2.0, "filter": "id in [1, 3, 5]"},
+                ),
+            )
+            chain.map("decayed_boost", fn.decay(col("raw_boost"), function="exp", origin=0, scale=2))
+            chain.map("freshness", fn.decay(col("age"), function="exp", origin=0, scale=2))
+            chain.map(
+                "signal",
+                FunctionChainExpr(
+                    "num_combine",
+                    args=(col("decayed_boost"), col("freshness")),
+                    params={"mode": "multiply", "null_policy": "propagate"},
+                ),
+            )
+            chain.map("signal", fn.round_decimal(col("signal"), decimal=2))
+            chain.map(
+                "$score",
+                FunctionChainExpr(
+                    "num_combine",
+                    args=(col("$score"), col("signal")),
+                    params={"mode": "multiply", "null_policy": policy},
+                ),
+            )
+            # ID 3 matches Boost but has NULL age; IDs 2/4/6 miss Boost.
+            # Only ID 1 (0.5*1) and ID 5 (0.5*0.125 -> 0.06) have a signal.
+            expected = []
+            for query in self.queries:
+                scores = {}
+                for pk in range(1, 7):
+                    base = pk * query[0]
+                    if pk in {1, 5}:
+                        signal = self._boost_f32(0.5 if pk == 1 else 0.06)
+                        scores[pk] = self._boost_f32(base * signal)
+                    else:
+                        scores[pk] = base if policy == "skip" else 0.0
+                expected.append(scores)
+            result = self._boost_search(client, name, function_chains=chain)
+            self._assert_mixed_boost_scores(result, expected)
+        finally:
+            self.drop_collection(client, name)

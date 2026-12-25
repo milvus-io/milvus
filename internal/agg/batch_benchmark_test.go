@@ -77,3 +77,54 @@ func BenchmarkGroupedPartialMerge(b *testing.B) {
 		}
 	}
 }
+
+// Keep input rows and state width fixed across different key distributions.
+func BenchmarkGroupedStateGrowth(b *testing.B) {
+	const groups = 100000
+	aggs := make([]*planpb.Aggregate, 20)
+	for i := range aggs {
+		aggs[i] = &planpb.Aggregate{Op: planpb.AggregateOp_count, FieldId: 101}
+	}
+	const size = groups / 20
+	for _, tc := range []struct {
+		name       string
+		partials   int
+		span       func(int) (int, int)
+		wantGroups int
+	}{
+		{"single", 1, func(int) (int, int) { return 0, groups }, groups},
+		{"disjoint", 20, func(i int) (int, int) { return i * size, size }, groups},
+		{"skewed", 2, func(i int) (int, int) {
+			if i == 0 {
+				return 0, 1
+			}
+			return 1, groups - 1
+		}, groups},
+		{"overlap", 20, func(i int) (int, int) { return i * size / 2, size }, groups/2 + size/2},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			r := NewGroupAggReducer([]int64{100}, aggs, -1, buildTestSchema())
+			parts := make([]*PartialAggregationResult, tc.partials)
+			for i := range parts {
+				start, rows := tc.span(i)
+				p := buildAggResult(int64(start), rows)
+				// The input is read-only. Each physical count owns a separate output column.
+				for j := 1; j < len(aggs); j++ {
+					p.fieldDatas = append(p.fieldDatas, p.fieldDatas[1])
+				}
+				parts[i] = p
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				buffer := r.NewBuffer()
+				if err := buffer.Merge(b.Context(), parts); err != nil {
+					b.Fatal(err)
+				}
+				if buffer.totalGroupCount != int64(tc.wantGroups) {
+					b.Fatalf("got %d groups, want %d", buffer.totalGroupCount, tc.wantGroups)
+				}
+			}
+		})
+	}
+}

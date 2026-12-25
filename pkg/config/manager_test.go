@@ -19,9 +19,12 @@ package config
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1673,4 +1676,169 @@ func TestProcessImmutableConfigsRendererKeyAbsentFromSources(t *testing.T) {
 	v, err := etcdSource.GetConfigurationByKey(formatKey("render.absent"))
 	assert.NoError(t, err)
 	assert.Equal(t, "woodpecker", v)
+}
+
+func TestManager_CacheEpochInvalidation(t *testing.T) {
+	t.Run("evict_and_runtime_mutations_advance_epoch", func(t *testing.T) {
+		mgr := NewManager()
+		require.NoError(t, mgr.AddSource(&mapSource{
+			name:    "base-source",
+			configs: map[string]string{"knowhere.HNSW.search.ef": "32"},
+		}))
+		mgr.RegisterConfigPrefix("knowhere.")
+
+		e0 := mgr.CacheEpoch()
+		mgr.EvictCachedValue("k")
+		e1 := mgr.CacheEpoch()
+		assert.Greater(t, e1, e0)
+
+		mgr.SetConfig("knowhere.HNSW.search.ef", "64")
+		e2 := mgr.CacheEpoch()
+		assert.Greater(t, e2, e1)
+		assert.Equal(t, "64", mgr.GetEffectiveBy(WithPrefix("knowhere."), RemovePrefix("knowhere."))["HNSW.search.ef"])
+
+		// Direct Manager.ResetConfig restores underlying source value and advances epoch.
+		mgr.ResetConfig("knowhere.HNSW.search.ef")
+		e3 := mgr.CacheEpoch()
+		assert.Greater(t, e3, e2)
+		assert.Equal(t, "32", mgr.GetEffectiveBy(WithPrefix("knowhere."), RemovePrefix("knowhere."))["HNSW.search.ef"])
+
+		mgr.SetMapConfig("knowhere.TEST.search.k", "10")
+		e4 := mgr.CacheEpoch()
+		assert.Greater(t, e4, e3)
+
+		mgr.DeleteConfig("knowhere.TEST.search.k")
+		e5 := mgr.CacheEpoch()
+		assert.Greater(t, e5, e4)
+	})
+
+	t.Run("add_source_advances_epoch", func(t *testing.T) {
+		mgr := NewManager()
+		mgr.RegisterConfigPrefix("knowhere.")
+
+		e0 := mgr.CacheEpoch()
+		require.NoError(t, mgr.AddSource(&mapSource{
+			name:    "added-source",
+			configs: map[string]string{"knowhere.HNSW.search.ef": "64"},
+		}))
+		assert.Greater(t, mgr.CacheEpoch(), e0)
+		assert.Equal(t, map[string]string{"HNSW.search.ef": "64"},
+			mgr.GetEffectiveBy(WithPrefix("knowhere."), RemovePrefix("knowhere.")))
+	})
+
+	t.Run("on_event_advances_epoch_before_exact_key_watcher", func(t *testing.T) {
+		mgr := NewManager()
+		src := &mapSource{
+			name:    "dynamic-source",
+			configs: map[string]string{"knowhere.HNSW.search.ef": "32"},
+		}
+		require.NoError(t, mgr.AddSource(src))
+		mgr.RegisterConfigPrefix("knowhere.")
+
+		eBefore := mgr.CacheEpoch()
+		var observedEpoch uint64
+		var observedVal string
+		mgr.Dispatcher.Register("knowhere.HNSW.search.ef", NewHandler("exact.watcher", func(e *Event) {
+			observedEpoch = mgr.CacheEpoch()
+			observedVal = mgr.GetEffectiveBy(WithPrefix("knowhere."), RemovePrefix("knowhere."))["HNSW.search.ef"]
+		}))
+
+		src.configs["knowhere.HNSW.search.ef"] = "128"
+		mgr.OnEvent(&Event{
+			EventSource: src.GetSourceName(),
+			EventType:   UpdateType,
+			Key:         "knowhere.HNSW.search.ef",
+			Value:       "128",
+		})
+		assert.Greater(t, observedEpoch, eBefore)
+		assert.Equal(t, "128", observedVal)
+	})
+
+	t.Run("create_preserves_typed_cache_until_prefix_handler", func(t *testing.T) {
+		const key = "proxy.metaCache.evictionEnabled"
+		mgr := NewManager()
+		src := &mapSource{name: "dynamic-source", configs: map[string]string{}}
+		require.NoError(t, mgr.AddSource(src))
+
+		// A reader can cache the default after the source publishes a new key
+		// but before the manager has indexed it.
+		formatted := FormatKey(key)
+		src.configs[formatted] = "true"
+		mgr.EvictCacheValueByFormat(formatted)
+		require.True(t, mgr.CASCachedValue(key, "false", false))
+		before := mgr.CacheEpoch()
+		var called bool
+		mgr.Dispatcher.Register(key, NewHandler("exact.watcher", func(*Event) {
+			called = true
+			assert.Greater(t, mgr.CacheEpoch(), before)
+			cached, ok := mgr.GetCachedValue(key)
+			assert.True(t, ok)
+			assert.Equal(t, false, cached)
+			_, value, err := mgr.GetConfig(key)
+			assert.NoError(t, err)
+			assert.Equal(t, "true", value)
+		}))
+
+		mgr.OnEvent(&Event{EventSource: src.name, EventType: CreateType, Key: formatted, Value: "true"})
+		require.True(t, called)
+		_, ok := mgr.GetCachedValue(key)
+		assert.False(t, ok)
+	})
+
+	t.Run("register_config_prefix_and_key_advance_epoch", func(t *testing.T) {
+		mgr := NewManager()
+		mgr.SetMapConfig("dynamic.member", "val1")
+
+		e0 := mgr.CacheEpoch()
+		assert.Empty(t, mgr.GetEffectiveBy(WithPrefix("dynamic."), RemovePrefix("dynamic.")))
+
+		mgr.RegisterConfigPrefix("dynamic.")
+		e1 := mgr.CacheEpoch()
+		assert.Greater(t, e1, e0)
+		assert.Equal(t, map[string]string{"member": "val1"},
+			mgr.GetEffectiveBy(WithPrefix("dynamic."), RemovePrefix("dynamic.")))
+
+		mgr.RegisterConfigKey("some.scalar.key")
+		assert.Greater(t, mgr.CacheEpoch(), e1)
+	})
+
+	t.Run("concurrent_read_write_race", func(t *testing.T) {
+		mgr := NewManager()
+		mgr.RegisterConfigPrefix("knowhere.")
+		src := &mapSource{
+			name:    "race-src",
+			configs: map[string]string{"knowhere.HNSW.search.ef": "16"},
+		}
+		require.NoError(t, mgr.AddSource(src))
+
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var lastEpoch atomic.Uint64
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						e := mgr.CacheEpoch()
+						lastEpoch.Store(e)
+						_ = mgr.GetEffectiveBy(WithPrefix("knowhere."), RemovePrefix("knowhere."))
+					}
+				}
+			}()
+		}
+
+		for i := 0; i < 100; i++ {
+			val := fmt.Sprintf("%d", i)
+			mgr.SetConfig("knowhere.HNSW.search.ef", val)
+			mgr.SetMapConfig("knowhere.TEST.search.k", val)
+			mgr.DeleteConfig("knowhere.TEST.search.k")
+			mgr.ResetConfig("knowhere.HNSW.search.ef")
+		}
+		close(stop)
+		wg.Wait()
+	})
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -289,6 +290,12 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	if err := c.ValidateSnapshotPartitionTargets(ctx, collectionID, partitionIDs, options); err != nil {
 		return 0, false, err
 	}
+	// The imported rows do not go through the inserts of the WAL, so the
+	// primary key index would miss their keys. The check runs under the
+	// collection lock, which a CreateIndex also takes.
+	if index.HasLivePKIndex(c.IndexMeta, collectionID) {
+		return 0, false, index.ErrPKIndexRejects("import", collectionID)
+	}
 
 	coll, err := c.Meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
@@ -430,12 +437,29 @@ func ValidateSnapshotImportMessageSize(msg message.BroadcastMutableMessage) erro
 func (c *Callbacks) RegisterImportCallbacks() {
 	registry.RegisterImportV1AckCallback(c.ImportV1AckCallback)
 	registry.RegisterCommitImportV2AckCallback(c.CommitImportV2AckCallback)
-	registry.RegisterCommitImportV2AckOnceCallback(c.CommitImportV2AckOnceCallback)
 	registry.RegisterRollbackImportV2AckCallback(c.RollbackImportV2AckCallback)
 	registry.RegisterUpdateImportV2AckCallback(c.UpdateImportAckCallback)
 }
 
-// commitImportV2AckCallback handles the ack callback for the CommitImport WAL message.
+func updateImportCommitFences(results map[string]*message.AppendResult) bulkimport.UpdateJobAction {
+	return func(job bulkimport.ImportJob) {
+		stored := job.(*bulkimport.Job)
+		if stored.TransformCommitTimeticks == nil {
+			stored.TransformCommitTimeticks = make(map[string]uint64)
+		}
+		for channel, result := range results {
+			if funcutil.IsControlChannel(channel) || result.TimeTick == 0 {
+				continue
+			}
+			// A retried broadcast can have a later fence than the original.
+			if old := stored.TransformCommitTimeticks[channel]; old == 0 || result.TimeTick < old {
+				stored.TransformCommitTimeticks[channel] = result.TimeTick
+			}
+		}
+	}
+}
+
+// CommitImportV2AckCallback handles the ack callback for the CommitImport WAL message.
 // For coordinator-owned jobs it makes all segments visible (commit timestamp and is_importing=false)
 // synchronously publishes their DataView before transitioning to Completed.
 // QueryView readiness belongs to Load/Refresh. Committing durably protects
@@ -460,18 +484,20 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 		return merr.WrapErrImportSysFailedMsg("job %d not found, waiting for import job creation", jobID)
 	}
 	switch job.GetState() {
-	case internalpb.ImportJobState_Uncommitted:
-		// Protect visibility updates from timeout/cleanup, including a crash
-		// after segment persistence but before the final Completed write.
-		if err := c.ImportMeta.UpdateJob(ctx, jobID, bulkimport.UpdateJobState(internalpb.ImportJobState_Committing)); err != nil {
+	case internalpb.ImportJobState_Uncommitted, internalpb.ImportJobState_Committing:
+		// Transfer the durable broadcast fences to the job atomically with
+		// Committing, including retries and legacy consumer-owned commits.
+		if err := c.ImportMeta.UpdateJob(ctx, jobID,
+			bulkimport.UpdateJobState(internalpb.ImportJobState_Committing),
+			updateImportCommitFences(result.Results),
+		); err != nil {
 			return err
 		}
-		if c.ImportMeta.GetJob(ctx, jobID).GetState() == internalpb.ImportJobState_Failed {
+		job = c.ImportMeta.GetJob(ctx, jobID)
+		if job.GetState() == internalpb.ImportJobState_Failed {
 			// A concurrent timeout won before the commit phase was persisted.
 			return nil
 		}
-	case internalpb.ImportJobState_Committing:
-		// Retry the same callback after an interrupted commit.
 	case internalpb.ImportJobState_Completed:
 		if header.GetCommitByCoordinator() {
 			// Also repair a replay of a job completed by the asynchronous producer.
@@ -801,32 +827,4 @@ func (c *Callbacks) UpdateImportAckCallback(ctx context.Context, result message.
 	mlog.Info(ctx, "UpdateImport applied to import job",
 		mlog.FieldJobID(jobID), mlog.Int("fileCount", len(ranges)), mlog.Int64("totalReservedIDs", totalReserved))
 	return nil
-}
-
-// CommitImportV2AckOnceCallback durably installs each channel's commit fence
-// before FastAck/consumer Ack allows the full publication callback to run.
-// Before this fence is known, pendingTransformBounds freezes the accepted W.
-// This also covers replicated commits arriving before local tasks finish.
-func (c *Callbacks) CommitImportV2AckOnceCallback(ctx context.Context, result message.AckResultCommitImportMessageV2) error {
-	msg := result.Message
-	if funcutil.IsControlChannel(msg.VChannel()) {
-		return nil
-	}
-	jobID := msg.Header().GetJobId()
-	job := c.ImportMeta.GetJob(ctx, jobID)
-	if job == nil {
-		return merr.WrapErrServiceNotReadyMsg("import job %d is not registered", jobID)
-	}
-	return c.ImportMeta.UpdateJob(ctx, jobID, func(job bulkimport.ImportJob) {
-		stored := job.(*bulkimport.Job)
-		if stored.TransformCommitTimeticks == nil {
-			stored.TransformCommitTimeticks = make(map[string]uint64)
-		}
-		// A retried broadcast may use a later fence. Retain the earliest until
-		// publication so the previous successful append remains protected.
-		old := stored.TransformCommitTimeticks[msg.VChannel()]
-		if old == 0 || msg.TimeTick() < old {
-			stored.TransformCommitTimeticks[msg.VChannel()] = msg.TimeTick()
-		}
-	})
 }

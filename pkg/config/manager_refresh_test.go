@@ -20,7 +20,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -256,15 +255,7 @@ func captureConfigLogs(t *testing.T) *syncBuffer {
 }
 
 func TestConfigMutationLogsDoNotExposeRequestNames(t *testing.T) {
-	endpoints := os.Getenv("ETCD_ENDPOINTS")
-	if endpoints == "" {
-		endpoints = "localhost:2379"
-	}
-	info := &EtcdInfo{Endpoints: strings.Split(endpoints, ","), KeyPrefix: "test-config-logs-" + t.Name()}
-	client, err := newEtcdClient(info)
-	require.NoError(t, err)
-	t.Cleanup(func() { client.Close() })
-	source, err := NewEtcdSource(client, info)
+	source, err := NewEtcdSource(newEmbeddedEtcdClient(t), &EtcdInfo{KeyPrefix: "test-config-logs"})
 	require.NoError(t, err)
 	mgr := NewManager()
 	mgr.RegisterConfigPrefix("public.group.")

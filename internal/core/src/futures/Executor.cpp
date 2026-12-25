@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -67,14 +66,14 @@ getSearchFanoutCPUExecutor() {
             executor->join();
             delete executor;
         };
-        const auto threads = static_cast<size_t>(
-            std::max(1, static_cast<int>(std::round(milvus::CPU_NUM * 2.0f))));
+        const auto threads =
+            static_cast<size_t>(std::max(1, milvus::CPU_NUM)) * 2;
         std::unique_ptr<folly::CPUThreadPoolExecutor,
                         decltype(drain_and_delete)>
             executor(new folly::CPUThreadPoolExecutor(
                          std::pair<size_t, size_t>{threads, 1},
                          std::make_shared<folly::NamedThreadFactory>(
-                             "SRCH_FAN_POOL")),
+                             "SEGC_SQ_FAN_")),
                      drain_and_delete);
         executor->setThreadDeathTimeout(std::chrono::seconds(2));
         executor->addTaskObserver(std::make_unique<SearchFanoutTaskMetrics>());
@@ -104,20 +103,17 @@ getSearchFanoutCPUExecutor() {
 }
 
 void
-setSearchFanoutThreadCoreCoefficient(float coefficient) {
-    if (coefficient <= 0) {
-        LOG_ERROR("Failed to resize search fanout pool, coefficient:{}",
-                  coefficient);
+setSearchFanoutThreadNum(int threads) {
+    if (threads <= 0) {
+        LOG_ERROR("Invalid search fanout thread count: {}", threads);
         return;
     }
     // Serialize resizes without locking pool acquisition.
     static std::mutex resize_mutex;
     std::lock_guard lock(resize_mutex);
-    const auto threads = std::max(
-        1, static_cast<int>(std::round(milvus::CPU_NUM * coefficient)));
     getSearchFanoutCPUExecutor()->setNumThreads(threads);
     monitor::internal_storage_pool_capacity_search_fanout.Set(threads);
-    LOG_INFO("set search fanout thread pool core coefficient: {}", coefficient);
+    LOG_INFO("set search fanout thread count: {}", threads);
 }
 
 folly::CPUThreadPoolExecutor*
@@ -126,7 +122,7 @@ getSearchCPUExecutor() {
     static folly::CPUThreadPoolExecutor executor(
         thread_num,
         folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(kNumPriority),
-        std::make_shared<folly::NamedThreadFactory>("MILVUS_SEARCH_"));
+        std::make_shared<folly::NamedThreadFactory>("SEGC_SQ_"));
     return &executor;
 }
 
@@ -136,7 +132,7 @@ getLoadCPUExecutor() {
     static folly::CPUThreadPoolExecutor executor(
         thread_num,
         folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(kNumPriority),
-        std::make_shared<folly::NamedThreadFactory>("MILVUS_LOAD_"));
+        std::make_shared<folly::NamedThreadFactory>("SEGC_LOAD_"));
     return &executor;
 }
 
@@ -147,8 +143,7 @@ getJsonStatsBuildExecutor() {
         std::pair<size_t, size_t>{max_thread_num, kJsonStatsBuildMinThreads},
         folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(
             kJsonStatsBuildNumPriority),
-        std::make_shared<folly::NamedThreadFactory>(
-            "MILVUS_JSON_STATS_BUILD_"));
+        std::make_shared<folly::NamedThreadFactory>("SEGC_JSON_"));
     return &executor;
 }
 

@@ -30,7 +30,7 @@ func TestPartialAggregationIdentity(t *testing.T) {
 				values, err := r.DecodePartial(fields, 0) // zero accounting does not erase a real row
 				require.NoError(t, err)
 				require.False(t, values.IsEmpty())
-				for _, inputs := range [][]*PartialAggregationResult{{empty, values}, {values, empty}, {empty, values, decoded}} {
+				for _, inputs := range [][]*PartialAggregationResult{{empty, values}, {values, empty}, {empty, values, decoded}, {values, decoded, empty}} {
 					result, err := r.Merge(t.Context(), inputs)
 					require.NoError(t, err)
 					require.False(t, result.IsEmpty())
@@ -39,6 +39,8 @@ func TestPartialAggregationIdentity(t *testing.T) {
 					require.Equal(t, int64(7*(len(inputs)-1)), result.allRetrieveCount)
 				}
 			}
+			_, err = r.Merge(t.Context(), []*PartialAggregationResult{decoded, decoded, nil})
+			require.ErrorContains(t, err, "nil aggregate partial")
 			identity, err := r.Merge(t.Context(), []*PartialAggregationResult{empty, empty})
 			require.NoError(t, err)
 			require.True(t, identity.IsEmpty())

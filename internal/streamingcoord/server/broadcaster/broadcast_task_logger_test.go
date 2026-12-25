@@ -16,7 +16,7 @@ func TestBroadcastTasksShareLoggerAndKeepMessageFields(t *testing.T) {
 	metrics := newBroadcasterMetrics()
 	bm := &broadcastTaskManager{mu: &sync.Mutex{}, tasks: make(map[uint64]*broadcastTask)}
 	for _, id := range []uint64{101, 202} {
-		task := newBroadcastTaskFromProto(createTruncateBroadcastTask(id, []string{"v1"}), metrics, nil)
+		task := newBroadcastTaskFromProto(createCommitImportBroadcastTask(id, []string{"v1"}), metrics, nil)
 		task.SetLogger(logger)
 		// Recovery must not retain a separately encoded logger for each task.
 		require.Same(t, logger, task.Logger())

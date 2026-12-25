@@ -8,6 +8,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -506,6 +507,42 @@ func (r *retentionProbe) OldestDataVersion(vc string) (qviews.DataVersion, bool)
 	return qviews.DataVersion{}, true
 }
 
+func TestFrozenSnapshotPrepareRejectsUnsafeReplay(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	resource.InitForTest(t, resource.OptChunkManager(cm))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	channel := types.PChannelInfo{Name: t.Name(), Term: 2}
+	cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10, Magic: utility.RecoveryMagicRecoveryStorageV2}
+	for _, stage := range []string{"summary", "modules", "missing replay anchor"} {
+		t.Run(stage, func(t *testing.T) {
+			summary, err := walsummary.ReadSnapshot(t.Context(), walsummary.NewStore(cm, channel.Name, channel.Term), channel.Term)
+			require.NoError(t, err)
+			snapshot := &FrozenSnapshot{Checkpoint: cp.IntoProto(), summary: summary}
+			defer snapshot.Close()
+			buffer := replica.NewBuffer(10, replica.WithL1MaxBytes(0))
+			defer buffer.Close()
+			cursor, _, err := buffer.Pin(true)
+			require.NoError(t, err)
+			defer cursor.Close()
+			buffer.Observe([]message.ImmutableMessage{message.NewTimeTickMessageBuilderV1().
+				WithAllVChannel().WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+				MustBuildMutable().WithTimeTick(11).WithLastConfirmed(cp.MessageID).
+				IntoImmutableMessage(walimplstest.NewTestMessageID(2))}, 11)
+			want := context.DeadlineExceeded
+			switch stage {
+			case "summary":
+				defer mockey.Mock((*recoveryStorageImpl).newSummaryManager).Return(nil, want).Build().UnPatch()
+			case "modules":
+				defer mockey.Mock((*recoveryStorageImpl).initRecoveryModules).Return(want).Build().UnPatch()
+			default:
+				want = merr.ErrServiceUnavailable
+			}
+			require.ErrorIs(t, snapshot.Prepare(t.Context(), channel, cursor, nil), want)
+			require.True(t, snapshot.staged.taskScheduler.staging.Load())
+		})
+	}
+}
+
 func TestFrozenSnapshotStagedBroadcastAck(t *testing.T) {
 	for _, activate := range []bool{false, true} {
 		t.Run(map[bool]string{false: "discard", true: "activate"}[activate], func(t *testing.T) {
@@ -530,7 +567,10 @@ func TestFrozenSnapshotStagedBroadcastAck(t *testing.T) {
 			var newModule func(moduleapi.Runtime) *broadcastAckModule
 			defer mockey.Mock(newBroadcastAckModule).Origin(&newModule).To(func(runtime moduleapi.Runtime) *broadcastAckModule {
 				m := newModule(runtime)
-				m.ack = func(_ context.Context, msg message.ImmutableMessage) error { events <- msg.TimeTick(); return nil }
+				m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
+					events <- msg.TimeTick()
+					return nil
+				}
 				return m
 			}).Build().UnPatch()
 			defer mockey.Mock(commitLegacyImportVChannel).To(func(_ context.Context, req *datapb.HandleCommitVchannelRequest) error {
@@ -570,4 +610,69 @@ func TestFrozenSnapshotStagedBroadcastAck(t *testing.T) {
 			require.Eventually(t, func() bool { return staged.flushBarrier.Allows("v1", 21) }, time.Second, time.Millisecond)
 		})
 	}
+}
+
+type minStartRangeReader struct {
+	minStart message.MessageID
+	msgs     []message.ImmutableMessage
+}
+
+func (r minStartRangeReader) ReadRange(_ context.Context, start message.MessageID, after, through uint64, _ string) ([]message.ImmutableMessage, error) {
+	if start.LT(r.minStart) {
+		return nil, merr.WrapErrServiceUnavailable("replica replay start position was truncated")
+	}
+	var out []message.ImmutableMessage
+	for _, m := range r.msgs {
+		if m.TimeTick() > after && m.TimeTick() <= through {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func TestFrozenSnapshotPrepareAdvancesStaleReplicaCheckpoint(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	resource.InitForTest(t, resource.OptChunkManager(cm))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+
+	channel := types.PChannelInfo{Name: t.Name(), Term: 2}
+	cp1ID := walimplstest.NewTestMessageID(10)
+	cp2ID := walimplstest.NewTestMessageID(20)
+	cp2 := &utility.WALCheckpoint{MessageID: cp2ID, TimeTick: 20, Magic: utility.RecoveryMagicRecoveryStorageV2}
+
+	tickMsg := func(tt uint64, id int64) message.ImmutableMessage {
+		return message.NewTimeTickMessageBuilderV1().
+			WithAllVChannel().WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+			MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(walimplstest.NewTestMessageID(id)).
+			IntoImmutableMessage(walimplstest.NewTestMessageID(id))
+	}
+	m20, m30 := tickMsg(20, 20), tickMsg(30, 30)
+	reader := minStartRangeReader{minStart: cp2ID, msgs: []message.ImmutableMessage{m20, m30}}
+
+	// Case 1: RO buffer lags at stale cp1 (10), evicted (10, 30], and physical WAL was
+	// truncated to cp2 (20). Prepare must advance buffer & cursor to cp2 and succeed.
+	summary, err := walsummary.ReadSnapshot(t.Context(), walsummary.NewStore(cm, channel.Name, channel.Term), channel.Term)
+	require.NoError(t, err)
+	b := replica.NewBuffer(10, replica.WithCheckpointID(cp1ID), replica.WithRangeReader(reader), replica.WithL1MaxBytes(0))
+	defer b.Close()
+	b.Observe([]message.ImmutableMessage{m20, m30}, 30)
+	cursor, _, err := b.Pin(true)
+	require.NoError(t, err)
+	defer cursor.Close()
+
+	snapshot := &FrozenSnapshot{Checkpoint: cp2.IntoProto(), summary: summary}
+	defer snapshot.Close()
+	require.NoError(t, snapshot.Prepare(t.Context(), channel, cursor, nil))
+
+	// Case 2: RO scanner lags behind catalog checkpoint (b.through=15 < cp2.TimeTick=20).
+	bLag := replica.NewBuffer(10, replica.WithCheckpointID(cp1ID), replica.WithRangeReader(reader), replica.WithL1MaxBytes(0))
+	defer bLag.Close()
+	bLag.Observe([]message.ImmutableMessage{tickMsg(15, 15)}, 15)
+	cLag, _, err := bLag.Pin(true)
+	require.NoError(t, err)
+	defer cLag.Close()
+
+	snapshotLag := &FrozenSnapshot{Checkpoint: cp2.IntoProto(), summary: summary}
+	defer snapshotLag.Close()
+	require.NoError(t, snapshotLag.Prepare(t.Context(), channel, cLag, nil))
 }

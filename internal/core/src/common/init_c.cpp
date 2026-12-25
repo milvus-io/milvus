@@ -29,7 +29,7 @@
 
 #include "common/CGoCatch.h"
 #include "common/Common.h"
-#include "common/Tracer.h"
+#include "common/StorageTrace.h"
 #include "exec/expression/ExprCache.h"
 #include "exec/expression/ExprCacheFlight.h"
 #include "log/Log.h"
@@ -316,39 +316,32 @@ LogOpenSSLFIPSStatus() {
     });
 }
 
+namespace {
+void
+ConfigureTrace(const CTraceConfig* config) {
+    milvus::tracer::ConfigureTrace({config->exporter,
+                                    config->sampleFraction,
+                                    config->jaegerURL,
+                                    config->otlpEndpoint,
+                                    config->otlpMethod,
+                                    config->otlpHeaders,
+                                    config->oltpSecure,
+                                    config->nodeID});
+}
+}  // namespace
+
 void
 InitTrace(CTraceConfig* config) {
-    auto traceConfig = milvus::tracer::TraceConfig{config->exporter,
-                                                   config->sampleFraction,
-                                                   config->jaegerURL,
-                                                   config->otlpEndpoint,
-                                                   config->otlpMethod,
-                                                   config->otlpHeaders,
-                                                   config->oltpSecure,
-                                                   config->nodeID};
     try {
-        std::call_once(
-            traceFlag,
-            [](const milvus::tracer::TraceConfig& c) {
-                milvus::tracer::initTelemetry(c);
-            },
-            traceConfig);
+        std::call_once(traceFlag, ConfigureTrace, config);
     }
     CGO_CATCH_AND_LOG("InitTrace")
 }
 
 void
 SetTrace(CTraceConfig* config) {
-    auto traceConfig = milvus::tracer::TraceConfig{config->exporter,
-                                                   config->sampleFraction,
-                                                   config->jaegerURL,
-                                                   config->otlpEndpoint,
-                                                   config->otlpMethod,
-                                                   config->otlpHeaders,
-                                                   config->oltpSecure,
-                                                   config->nodeID};
     try {
-        milvus::tracer::initTelemetry(traceConfig);
+        ConfigureTrace(config);
     }
     CGO_CATCH_AND_LOG("SetTrace")
 }

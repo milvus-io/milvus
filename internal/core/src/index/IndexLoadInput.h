@@ -71,7 +71,9 @@ struct LegacyIndexSource {
  *
  * The reader alternative fixes the transport mode. Directory and metadata are
  * properties of this source, not capabilities of every index loader.
- * @pre The selected reader is non-null and is not used concurrently.
+ * @pre The selected reader is non-null. Sync loads require exclusive access
+ * during SetLoadContext. Async loads may share the opened directory and
+ * positional stream when their plans have disjoint destinations.
  */
 struct PackedIndexSource {
     std::variant<std::shared_ptr<storage::IndexEntryReader>,

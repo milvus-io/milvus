@@ -16,9 +16,11 @@ On a vchannel for which `PKIndexLookup.Lookup(vchannel)` returns an active `PKIn
 
 - **Autocommit `Insert V2` and `Upsert V2`**: Admitted through the primary key index write path.
 - **Intra-batch duplicate primary keys**: Rejected with `InvalidArgument` (unrecoverable) before entering the in-flight queue.
-- **Transactional `Insert` / `Upsert` (`TxnContext != nil`)**: Rejected with `UnrecoverableError`. The WAL transaction pipeline itself remains intact for other message types (such as oversized split deletes and legacy replay). Local `partial_update` CAS writes currently still wrap in a WAL transaction on `master` until autocommit CAS lands (e.g., #56431), so enabling `partial_update` on a PK-index collection requires autocommit CAS (or Proxy-side rejection prior to that); `WithUpsertDeleteEffects` preserves field-3 `PartialUpdateCas` in anticipation of autocommit CAS messages.
+- **Transactional `Insert` / `Upsert` (`TxnContext != nil`)**: Rejected with `UnrecoverableError`. The WAL transaction pipeline itself remains intact for historical WAL replay and 3.0 rolling-upgrade/replication compatibility (standalone 3.1 deletes send `maxDeleteSize`-split batches as independent autocommit waves rather than WAL transactions). Single-body local `partial_update` CAS `Upsert V2` writes now use autocommit on `master`, and `WithUpsertDeleteEffects` preserves field-3 `PartialUpdateCas` unchanged.
 - **Legacy `Insert V1` (`Version != VersionV2`)**: Rejected with `UnrecoverableError`.
-- **Autocommit `Delete`**: Bypasses write-path decision and appends directly. A concurrent insert before the delete is observed may receive a harmless redundant delete effect; once recovery observe applies an `AllPartitions` delete, the key is removed from the engine.
+- **Autocommit `Delete`**:
+  - **All-partitions `Delete` (`PartitionID == common.AllPartitionsID`)**: Bypasses write-path decision and appends directly; recovery observe writes tombstones for the deleted keys.
+  - **Single-partition `Delete` (`PartitionID != common.AllPartitionsID`)**: Verified through the primary key index write path (`Decider.Decide` with `KindDelete`, comparing each key's stored `PartitionID`). If zero keys match the target partition, append returns `IgnoreOperation` without writing to the WAL (and Proxy allocates a fresh post-append TSO for `sessionTS`); if all keys match with no intra-batch duplicates, the original message passes through with zero copy; if only a subset matches or intra-batch duplicates exist, `shard` derives a filtered immutable message via `message.WithFilteredDeleteBody` (with cipher re-encryption when enabled). `SerializedExprPlan` and transactional single-partition deletes are rejected.
 - **Replicated messages (`ReplicateHeader != nil`) and control-channel messages**: Bypass write-path decision.
 
 ## Architecture and Interceptor Placement
@@ -39,8 +41,8 @@ The primary key index integrates at three existing boundaries without adding a n
      - Release runs in LIFO order (`RowLock` first, then `PKIndexGuard`, then vchannel unlock), so `PKIndexGuard`'s release callback observes the final append error and assigned `TimeTick`.
 
 2. **`redo` interceptor (`WaitRequiredError`)**:
-   - When the primary key index is not yet ready (initial table installation) or must wait for recovery observe to catch up to a barrier `TimeTick`, `Decide` returns `*dedup.WaitError` without registering any keys in the in-flight set.
-   - `PKIndexGuard.Acquire` translates it into `*redo.WaitRequiredError`. If a single vchannel's decider closes during `Wait` (for example after `DropCollection`), `Wait` returns `nil` so `redo` re-enters `waitUntilGrowingSegmentReady` and surfaces a vchannel-scoped `UnrecoverableError` instead of fencing the whole PChannel.
+   - When the primary key index is not yet ready (initial table installation) or must wait for recovery observe to catch up to a barrier `TimeTick`, `Decide` returns `*dedup.WaitError` without registering any keys in the in-flight set. Likewise, when a `KV` (`unique=true`) `CreateIndex` is pending observe on the vchannel (via `OnCreateIndexPending`) or a post-`SwitchOver` promotion barrier is active (via `OnPromote`), `pkIndexWALAdapter.Lookup` returns a wait error calling `PChannelIndexManager.WaitObserved(ctx, vchannel, tt)` (see [DDL](ddl.md)).
+   - `PKIndexGuard.Acquire` translates both into `*redo.WaitRequiredError`. If a single vchannel's decider closes during `Wait` (for example after `DropCollection` or `DropIndex`), `Wait` returns `nil` so `redo` re-enters safely without fencing the whole PChannel.
    - `lock` releases the vchannel and global locks on return; `redo` catches `*redo.WaitRequiredError`, suspends any outer admission lock via `interceptors.WaitOutsideAppend`, waits (respecting caller cancellation and `GracefulClose`), and retries the append loop.
 
 3. **`shard` interceptor (derived promotion and delete-effect merge) & `timetick` handoff**:
@@ -70,22 +72,22 @@ Together, Rules A and B guarantee that no committed key can fall through the gap
 To prevent two concurrent writers of the same primary key from both missing each other and omitting a companion delete, `inflightSet` maintains a per-key FIFO queue where completed entries (`tt > 0`) always precede pending entries (`tt == 0`):
 
 1. `enqueue(pks)` appends a new `inflightWrite` entry to each key's queue under a short mutex and inspects the tail in O(1) to collect any immediately preceding unsettled entry (`ahead`).
-2. `waitAhead(ctx, w, ahead)` blocks outside the mutex until every predecessor entry settles (either `Appended`, `NotAppended`, or `InDoubt`). If `ctx` is canceled while waiting, the entry marks itself canceled and removes itself only after its own predecessors settle, preserving transitive ordering for waiters behind it.
-3. Once all predecessors settle, `Decide` checks the in-flight set head in O(1) (`queue[0] != w`, seeing any committed or in-doubt predecessor) and probes the engine for remaining keys.
+2. `waitAhead(ctx, w, ahead)` blocks outside the mutex until every predecessor entry settles (`Appended` or `NotAppended`). If `ctx` is canceled while waiting, the entry marks itself canceled and removes itself only after its own predecessors settle, preserving transitive ordering for waiters behind it.
+3. Once all predecessors settle, `Decide` checks the newest settled predecessor in the key queue in O(1) (`items[pending-1]`, tracking both `KindPut` with `PartitionID` and `KindDelete`) and probes the engine (`17`-byte `codec.PKEntry` carrying `SegmentID` + `PartitionID`) for remaining keys.
 4. Because `Decide` runs before `TimeTick` allocation, a later writer on the same key is guaranteed to start timestamp allocation only after the earlier writer's append has completed and obtained an earlier `TimeTick`.
 
-### Intent Resolution (`Appended` / `NotAppended` / `InDoubt`)
+### Intent Resolution (`Appended` / `NotAppended`)
 
 Every `WriteIntent` returned by `Decide` must be resolved exactly once by `lock`'s deferred release callback:
 
-- **`Appended(tt)`** (`appendErr == nil`): Marks the entry committed with its WAL `TimeTick` and unblocks waiters. The keys remain visible in the in-flight set until `Observe(tt, pks)` removes them.
-- **`NotAppended()`** (error occurred before the message could reach the WAL: `rejectedBeforeAppend` in `shard`, `ErrRedo`, `PreparationRequiredError`, or `TimeTick` unchanged/unset): Removes the entry immediately and unblocks waiters.
-- **`InDoubt(tt)`** (error occurred after dispatch to the WAL with assigned `tt`): Unblocks waiters immediately and keeps the keys visible as "may exist" until `Observe` advances past `tt` (at which point either the write was observed into the engine or its `TimeTick` passed without landing).
+- **`Appended(tt)`** (`appendErr == nil`): Marks the entry committed with its WAL `TimeTick` (for `KindDelete` with partial matches, `commitSubset` commits only the surviving filtered keys) and unblocks waiters. The keys remain visible in the in-flight set until `Observe(tt, pks)` removes them.
+- **`NotAppended()`** (`appendErr != nil`): Removes the entry immediately and unblocks waiters. Physical WAL append failures synchronously fence / mark the WAL unavailable at `wal_adaptor` rather than keeping an `InDoubt` intent, so no subsequent write can read stale state after an uncertain append outcome.
 
 ## Observability
 
 - **Metrics**:
   - `milvus_streamingnode_pkindex_probed_keys_total{node_id, result="hit"|"miss"}`
   - `milvus_streamingnode_pkindex_companion_delete_keys_total{node_id}` (incremented only on durable append)
+  - `milvus_streamingnode_pkindex_delete_filtered_keys_total{node_id}` (keys filtered out by single-partition delete verification)
   - `milvus_streamingnode_pkindex_decide_duration_seconds{node_id}`
   - `milvus_streamingnode_pkindex_lock_wait_duration_seconds{node_id}`

@@ -24,7 +24,7 @@ type coordinator struct {
 }
 
 func NewFramework(provider SegmentHandleProvider, optimizer optimizer.LocalOptimizer, scheduler *sq.SQScheduler) *Framework {
-	f := &Framework{execution: &coordinator{provider, optimizer, scheduler}}
+	f := &Framework{provider: provider, execution: &coordinator{provider, optimizer, scheduler}}
 	if scheduler != nil {
 		f.onFull = scheduler.CleanupQueued
 	}
@@ -90,6 +90,9 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		if len(req.SubSelections) != 0 && len(req.SubSelections) != len(input.SubReqs) {
 			return nil, merr.WrapErrServiceInternalMsg("hybrid segment selections do not match subrequests")
 		}
+		if len(req.SubExecutionOptions) != 0 && len(req.SubExecutionOptions) != len(input.SubReqs) {
+			return nil, merr.WrapErrServiceInternalMsg("hybrid execution options do not match subrequests")
+		}
 		requests, err = BuildSubSearchRequests(input)
 		if err != nil {
 			return nil, err
@@ -124,8 +127,12 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		scope.SchemaVersion = &search.SchemaVersion
 		scope.SkipGrowing = search.IgnoreGrowing
 		scope.Selection = subSelection(req, i)
+		options := req.ExecutionOptions
+		if input.IsAdvanced && len(req.SubExecutionOptions) > 0 && req.SubExecutionOptions[i] != nil {
+			options = req.SubExecutionOptions[i]
+		}
 		acquire := workerQueryAcquire.Begin()
-		reads, excluded, err := optimizeAndPin(ctx, f.provider, scope, search, f.optimizer.OptimizeSearch, req.ExecutionOptions.GetFilterOnly())
+		reads, excluded, err := optimizeAndPin(ctx, f.provider, scope, search, f.optimizer.OptimizeSearch, options.GetFilterOnly())
 		pruned[i] = excluded
 		acquire.End(err)
 		if err != nil {
@@ -137,7 +144,7 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 			continue
 		}
 		search.MvccTimestamp = reads.ReadTimestamp
-		plan := &querypb.SearchRequest{Req: search, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope, FilterOnly: req.ExecutionOptions.GetFilterOnly(), EnableExprCache: req.ExecutionOptions.GetEnableExprCache()}
+		plan := &querypb.SearchRequest{Req: search, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope, FilterOnly: options.GetFilterOnly(), EnableExprCache: options.GetEnableExprCache()}
 		var selected []segments.Segment
 		if search.GetCollectSearchReadUsage() {
 			selected = reads.Selected()
@@ -146,6 +153,10 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		if err != nil {
 			reads.Release()
 			return nil, err
+		}
+		// A cache-only subquery override must preserve the proxy's request-wide opt-in.
+		if (req.ExecutionOptions.GetReturnHitLocations() || options.GetReturnHitLocations()) && !options.GetFilterOnly() {
+			prepared.CollectHitLocations()
 		}
 		inputs = append(inputs, sq.SearchSegmentsInput{Reads: reads, Plan: plan, Prepared: prepared})
 		indices = append(indices, i)
