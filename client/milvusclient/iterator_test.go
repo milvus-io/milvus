@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"strconv"
 	"strings"
@@ -348,6 +349,79 @@ func (s *SearchIteratorSuite) TestNext() {
 	_, err = iter.Next(ctx)
 	s.Error(err)
 	s.ErrorIs(err, io.EOF)
+}
+
+func (s *SearchIteratorSuite) TestSearchIteratorReusedOption() {
+	ctx := context.Background()
+	opt := NewSearchIteratorOption("books", entity.FloatVector(make([]float32, 128))).
+		WithANNSField("Vector").WithBatchSize(2)
+	opt.SearchOption().WithFilter("ID > 0")
+	params := maps.Clone(opt.annRequest.searchParam)
+	topK := opt.annRequest.topK
+	checkOption := func() {
+		s.T().Helper()
+		s.Equal(params, opt.annRequest.searchParam)
+		s.Equal(topK, opt.annRequest.topK)
+	}
+
+	s.mock.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionID: 42,
+		Schema:       s.schema.ProtoMessage(),
+	}, nil).Twice()
+
+	expectSearch := func(batchSize string, resume bool, token string, bound float32, cursor string) {
+		s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			p := entity.KvPairsMap(req.GetSearchParams())
+			s.Equal("ID > 0", req.GetDsl())
+			s.Equal("42", p[CollectionIDKey])
+			s.Equal(batchSize, p[IteratorSearchBatchSizeKey])
+			s.Equal(batchSize, p[spTopK])
+			if resume {
+				s.Equal("A", p[IteratorSearchIDKey])
+				s.Equal("c1:A", p[IteratorSearchCursorKey])
+				s.Equal("0.5", p[IteratorSearchLastBoundKey])
+			} else {
+				s.NotContains(p, IteratorSearchIDKey)
+				s.NotContains(p, IteratorSearchCursorKey)
+				s.NotContains(p, IteratorSearchLastBoundKey)
+			}
+			return &milvuspb.SearchResults{
+				Status: merr.Success(),
+				Results: &schemapb.SearchResultData{
+					NumQueries: 1,
+					TopK:       1,
+					Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+					Scores:     []float32{bound},
+					Topks:      []int64{1},
+					SearchIteratorV2Results: &schemapb.SearchIteratorV2Results{
+						Token: token, LastBound: bound, Cursor: cursor,
+					},
+				},
+			}, nil
+		}).Once()
+	}
+
+	// A and B must each start with a fresh probe and first page.
+	start := func(token string, bound float32) SearchIterator {
+		s.T().Helper()
+		expectSearch("1", false, "probe", 0, "")
+		it, err := s.client.SearchIterator(ctx, opt)
+		s.Require().NoError(err)
+		checkOption()
+		expectSearch("2", false, token, bound, "c1:"+token)
+		_, err = it.Next(ctx)
+		s.Require().NoError(err)
+		checkOption()
+		return it
+	}
+	a := start("A", 0.5)
+	start("B", 0.75)
+
+	// Advancing B must not change where A resumes.
+	expectSearch("2", true, "A", 0.9, "c1:A2")
+	_, err := a.Next(ctx)
+	s.Require().NoError(err)
+	checkOption()
 }
 
 func (s *SearchIteratorSuite) TestNextClearsStaleCursorOnEmptyCursorResponse() {
