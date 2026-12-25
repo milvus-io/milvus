@@ -972,10 +972,30 @@ func TestExecuteDQLGRPCChargesNormalizedNQOnRetry(t *testing.T) {
 	}
 	// One worker makes the item and retry sequence deterministic.
 	charges := make(chan charge, 4)
+	type admission struct {
+		collection string
+		nq         int64
+		ids        []int64
+		pkAttempts int32
+	}
+	admitted := make(chan admission, 2)
 	var pkAttempts atomic.Int32
 	component := &executeDQLTestProxy{
 		cache: cache,
 		run:   runner.RunExecuteDQL,
+		search: func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			select {
+			case admitted <- admission{
+				collection: req.GetCollectionName(),
+				nq:         req.GetNq(),
+				ids:        req.GetIds().GetIntId().GetData(),
+				pkAttempts: pkAttempts.Load(),
+			}:
+			default:
+				t.Error("unexpected additional Search")
+			}
+			return &milvuspb.SearchResults{Status: merr.Success()}, nil
+		},
 		limiter: executeDQLTestLimiter{check: func(db int64, targets map[int64][]int64, kind internalpb.RateType, nq int) error {
 			assert.Equal(t, int64(1), db)
 			assert.Equal(t, internalpb.RateType_DQLSearch, kind)
@@ -1016,7 +1036,9 @@ func TestExecuteDQLGRPCChargesNormalizedNQOnRetry(t *testing.T) {
 		require.NoError(t, merr.Error(item.GetStatus()))
 		require.NotNil(t, item.GetSearch())
 	}
-	require.EqualValues(t, 2, component.searchCalls.Load())
+	require.Len(t, admitted, 2)
+	require.Equal(t, admission{collection: "vectors", nq: 3}, <-admitted)
+	require.Equal(t, admission{collection: "keys", nq: 2, ids: []int64{7, 1}, pkAttempts: 3}, <-admitted)
 	require.Len(t, charges, 4)
 	for _, want := range []charge{{11, 3}, {12, 2}, {12, 2}, {12, 2}} {
 		require.Equal(t, want, <-charges)
