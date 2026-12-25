@@ -60,12 +60,15 @@ type Collection struct {
 	UpdateTimestamp      uint64
 	SchemaVersion        int32
 	ShardInfos           map[string]*ShardInfo
+	ShardModulus         uint32
 	FileResourceIds      []int64
 	ExternalSource       string
 	ExternalSpec         string
 }
 
 type ShardInfo struct {
+	State                pb.ShardState
+	Residues             []uint32
 	PChannelName         string // the pchannel name of the shard, it is the same with the physical channel name.
 	VChannelName         string // the vchannel name of the shard, it is the same with the virtual channel name.
 	LastTruncateTimeTick uint64 // the last truncate time tick of the shard, if the shard is not truncated, the value is 0.
@@ -101,6 +104,7 @@ func (c *Collection) ShallowClone() *Collection {
 		UpdateTimestamp:      c.UpdateTimestamp,
 		SchemaVersion:        c.SchemaVersion,
 		ShardInfos:           c.ShardInfos,
+		ShardModulus:         c.ShardModulus,
 		FileResourceIds:      c.FileResourceIds,
 		ExternalSource:       c.ExternalSource,
 		ExternalSpec:         c.ExternalSpec,
@@ -114,6 +118,8 @@ func (c *Collection) Clone() *Collection {
 			VChannelName:         channelName,
 			PChannelName:         shardInfo.PChannelName,
 			LastTruncateTimeTick: shardInfo.LastTruncateTimeTick,
+			State:                shardInfo.State,
+			Residues:             slices.Clone(shardInfo.Residues),
 		}
 	}
 	return &Collection{
@@ -141,6 +147,7 @@ func (c *Collection) Clone() *Collection {
 		UpdateTimestamp:      c.UpdateTimestamp,
 		SchemaVersion:        c.SchemaVersion,
 		ShardInfos:           shardInfos,
+		ShardModulus:         c.ShardModulus,
 		FileResourceIds:      slices.Clone(c.FileResourceIds),
 		ExternalSource:       c.ExternalSource,
 		ExternalSpec:         c.ExternalSpec,
@@ -270,18 +277,16 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 	}
 	shardInfos := make(map[string]*ShardInfo, len(coll.VirtualChannelNames))
 	for idx, channelName := range coll.VirtualChannelNames {
-		if len(coll.ShardInfos) == 0 {
-			shardInfos[channelName] = &ShardInfo{
-				VChannelName:         channelName,
-				PChannelName:         coll.PhysicalChannelNames[idx],
-				LastTruncateTimeTick: 0,
-			}
-		} else {
-			shardInfos[channelName] = &ShardInfo{
-				VChannelName:         channelName,
-				PChannelName:         coll.PhysicalChannelNames[idx],
-				LastTruncateTimeTick: coll.ShardInfos[idx].LastTruncateTimeTick,
-			}
+		var info *pb.CollectionShardInfo
+		if len(coll.ShardInfos) > 0 {
+			info = coll.ShardInfos[idx]
+		}
+		shardInfos[channelName] = &ShardInfo{
+			VChannelName:         channelName,
+			PChannelName:         coll.PhysicalChannelNames[idx],
+			LastTruncateTimeTick: info.GetLastTruncateTimeTick(),
+			State:                info.GetState(),
+			Residues:             slices.Clone(info.GetResidues()),
 		}
 	}
 
@@ -307,6 +312,7 @@ func UnmarshalCollectionModel(coll *pb.CollectionInfo) *Collection {
 		UpdateTimestamp:      coll.UpdateTimestamp,
 		SchemaVersion:        coll.Schema.Version,
 		ShardInfos:           shardInfos,
+		ShardModulus:         coll.ShardModulus,
 		FileResourceIds:      coll.Schema.GetFileResourceIds(),
 		ExternalSource:       coll.Schema.ExternalSource,
 		ExternalSpec:         coll.Schema.ExternalSpec,
@@ -376,11 +382,13 @@ func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.Collectio
 		collSchema.StructArrayFields = structArrayFields
 	}
 
-	shardInfos := make([]*pb.CollectionShardInfo, len(coll.ShardInfos))
+	shardInfos := make([]*pb.CollectionShardInfo, len(coll.VirtualChannelNames))
 	for idx, channelName := range coll.VirtualChannelNames {
 		if shard, ok := coll.ShardInfos[channelName]; ok {
 			shardInfos[idx] = &pb.CollectionShardInfo{
 				LastTruncateTimeTick: shard.LastTruncateTimeTick,
+				State:                shard.State,
+				Residues:             slices.Clone(shard.Residues),
 			}
 		} else {
 			shardInfos[idx] = &pb.CollectionShardInfo{
@@ -402,6 +410,7 @@ func marshalCollectionModelWithConfig(coll *Collection, c *config) *pb.Collectio
 		Properties:           coll.Properties,
 		UpdateTimestamp:      coll.UpdateTimestamp,
 		ShardInfos:           shardInfos,
+		ShardModulus:         coll.ShardModulus,
 	}
 
 	if c.withPartitions {

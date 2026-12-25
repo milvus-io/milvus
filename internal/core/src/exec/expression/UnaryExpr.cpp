@@ -1473,10 +1473,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
         auto op_type = expr_->op_type_;
         PkType pk = value_arg_.GetValue<IndexInnerType>();
         if (op_type == proto::plan::NotEqual) {
-            segment_->pk_range(op_ctx_, proto::plan::Equal, pk, cache_view);
+            segment_->pk_range(
+                op_ctx_, proto::plan::Equal, pk, cache_view, snapshot_);
             cache_view.flip();
         } else {
-            segment_->pk_range(op_ctx_, op_type, pk, cache_view);
+            segment_->pk_range(op_ctx_, op_type, pk, cache_view, snapshot_);
         }
     }
 

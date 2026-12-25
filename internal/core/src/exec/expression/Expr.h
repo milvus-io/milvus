@@ -946,7 +946,8 @@ class SegmentExpr : public Expr {
             }
             if (UseIndexCursor()) {
                 MoveCursorForIndex();
-                if (segment_->HasFieldData(field_id_)) {
+                if (snapshot_ ? snapshot_->HasFieldData(field_id_)
+                              : segment_->HasFieldData(field_id_)) {
                     MoveCursorForData();
                 }
             } else if (exec_path_ == ExprExecPath::JsonStats) {
@@ -2741,7 +2742,10 @@ class SegmentExpr : public Expr {
                 // NOT ScalarIndex<ArrayView>
                 if constexpr (std::is_same_v<T, ArrayView>) {
                     auto element_type =
-                        segment_->get_field_meta(field_id_).get_element_type();
+                        snapshot_ ? snapshot_->GetFieldMeta(field_id_)
+                                        .get_element_type()
+                                  : segment_->get_field_meta(field_id_)
+                                        .get_element_type();
                     switch (element_type) {
                         case DataType::BOOL: {
                             return ProcessIndexChunksForValid<bool>();
@@ -2826,7 +2830,10 @@ class SegmentExpr : public Expr {
                 // NOT ScalarIndex<ArrayView>
                 if constexpr (std::is_same_v<T, ArrayView>) {
                     auto element_type =
-                        segment_->get_field_meta(field_id_).get_element_type();
+                        snapshot_ ? snapshot_->GetFieldMeta(field_id_)
+                                        .get_element_type()
+                                  : segment_->get_field_meta(field_id_)
+                                        .get_element_type();
                     switch (element_type) {
                         case DataType::BOOL: {
                             return ProcessChunksForValidByOffsets<bool>(
@@ -3117,8 +3124,10 @@ class SegmentExpr : public Expr {
                              ? std::optional<std::string_view>(req.json_path)
                              : std::nullopt,
         };
-        auto capabilities = segment_->ResolveIndexCapability(
-            op_ctx_, field_id_, resolve_option);
+        auto capabilities = snapshot_ ? snapshot_->ResolveIndexCapability(
+                                            op_ctx_, field_id_, resolve_option)
+                                      : segment_->ResolveIndexCapability(
+                                            op_ctx_, field_id_, resolve_option);
         auto decision = exec::DetermineExecPath(req, capabilities);
         exec_path_ = decision.path;
         if (!decision.key.has_value()) {
@@ -3143,7 +3152,8 @@ class SegmentExpr : public Expr {
                        "growing index metadata does not match reader caps");
         } else {
             selected_index_reader_ =
-                segment_->CreateIndexReader(op_ctx_, *decision.key);
+                snapshot_ ? snapshot_->CreateIndexReader(op_ctx_, *decision.key)
+                          : segment_->CreateIndexReader(op_ctx_, *decision.key);
             if (!selected_index_reader_) {
                 ClearSelectedIndex();
                 exec_path_ = ExprExecPath::RawData;
@@ -3538,7 +3548,9 @@ class SegmentExpr : public Expr {
     // resolving lazy metadata. JSON indexes must cover this expression's path.
     bool
     HasIndexForThisPath() const {
-        const auto registrations = segment_->IndexRegistrations(field_id_);
+        const auto registrations =
+            snapshot_ ? snapshot_->IndexRegistrations(field_id_)
+                      : segment_->IndexRegistrations(field_id_);
         const auto path = field_type_ == DataType::JSON
                               ? milvus::Json::pointer(nested_path_)
                               : std::string{};

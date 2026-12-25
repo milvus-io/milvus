@@ -6,14 +6,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
+	streamingserviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // TestBroadcastLeavesGuardsWithTheTaskWhenTheAckWaitFails pins who owns the resource
@@ -112,4 +121,205 @@ func TestUnreplicableBroadcastRejectsReplicableMessage(t *testing.T) {
 	guards, err := locker.FastLock(key)
 	require.NoError(t, err, "the caller's Close() must release the resource key")
 	guards.Unlock()
+}
+
+func TestBroadcast_PreRegistrationOnShutdownWrapsAsRetryableServiceUnavailable(t *testing.T) {
+	locker := newResourceKeyLocker()
+	collKey := message.NewExclusiveCollectionNameResourceKey("db1", "coll1")
+	guards := locker.Lock(collKey)
+
+	bm := &broadcastTaskManager{
+		lifetime: typeutil.NewLifetime(),
+		mu:       &sync.Mutex{},
+		tasks:    map[uint64]*broadcastTask{},
+	}
+	bm.lifetime.SetState(typeutil.LifetimeStateStopped)
+
+	api := &broadcasterWithRK{
+		broadcaster:    bm,
+		broadcastID:    1,
+		controlChannel: "by-dev-rootcoord-dml_0_vcchan",
+		guards:         guards,
+	}
+
+	_, err := api.Broadcast(context.Background(), createNewBroadcastMsg([]string{"v1"}, collKey))
+	require.Error(t, err)
+	require.True(t, errors.Is(err, merr.ErrServiceUnavailable))
+	require.Equal(t, merr.Code(merr.ErrServiceUnavailable), merr.Code(err))
+	require.True(t, merr.IsRetryableErr(err))
+	require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+	require.True(t, IsBroadcastTaskNotCreated(err))
+	require.True(t, status.AsStreamingError(err).IsOnShutdown())
+	require.Empty(t, bm.tasks)
+
+	// Coordinator gRPC wire round-trip via merr.Status -> merr.Error preserves
+	// retriable ErrServiceUnavailable so Proxy grpcclient can retry and fail over.
+	st := merr.Status(err)
+	require.Equal(t, merr.Code(merr.ErrServiceUnavailable), st.GetCode())
+	require.True(t, st.GetRetriable())
+	decoded := merr.Error(st)
+	require.True(t, merr.IsRetryableErr(decoded))
+	require.True(t, errors.Is(decoded, merr.ErrServiceUnavailable))
+	require.Equal(t, merr.SystemError, merr.GetErrorType(decoded))
+
+	// Streaming gRPC server interceptor still extracts the inner StreamingError
+	// and preserves STREAMING_CODE_ON_SHUTDOWN on the streamingpb wire.
+	interceptor := streamingserviceinterceptor.NewServiceUnaryServerInterceptor()
+	_, grpcErr := interceptor(
+		context.Background(),
+		nil,
+		&grpc.UnaryServerInfo{FullMethod: streamingpb.StreamingCoordBroadcastService_Broadcast_FullMethodName},
+		func(ctx context.Context, req interface{}) (interface{}, error) {
+			return nil, err
+		},
+	)
+	require.Error(t, grpcErr)
+	wireErr := status.ConvertStreamingError("Broadcast", grpcErr)
+	require.True(t, status.AsStreamingError(wireErr).IsOnShutdown())
+
+	// Resource key locks were already released before returning; Close is a no-op.
+	api.Close()
+	nextGuards, lockErr := locker.FastLock(collKey)
+	require.NoError(t, lockErr)
+	nextGuards.Unlock()
+}
+
+func TestBroadcast_PostRegistrationSchedulerShutdownNotWrapped(t *testing.T) {
+	paramtable.Init()
+	logger := mlog.With()
+	scheduler := newBroadcasterScheduler(nil, logger)
+	scheduler.Close()
+
+	locker := newResourceKeyLocker()
+	collKey := message.NewExclusiveCollectionNameResourceKey("db1", "coll1")
+	guards := locker.Lock(collKey)
+
+	bm := &broadcastTaskManager{
+		lifetime:           typeutil.NewLifetime(),
+		ctx:                context.Background(),
+		mu:                 &sync.Mutex{},
+		tasks:              map[uint64]*broadcastTask{},
+		schemaTasks:        newSchemaTaskIndex(),
+		idempotencyIndex:   newIdempotencyIndex(),
+		metrics:            newBroadcasterMetrics(),
+		broadcastScheduler: scheduler,
+	}
+	bm.SetLogger(logger)
+
+	api := &broadcasterWithRK{
+		broadcaster:    bm,
+		broadcastID:    2,
+		controlChannel: "by-dev-rootcoord-dml_0_vcchan",
+		guards:         guards,
+	}
+
+	_, err := api.Broadcast(context.Background(), createNewBroadcastMsg([]string{"v1"}, collKey))
+	require.Error(t, err)
+	require.False(t, IsBroadcastTaskNotCreated(err))
+	require.True(t, status.AsStreamingError(err).IsOnShutdown())
+	require.False(t, merr.IsRetryableErr(err))
+	require.False(t, errors.Is(err, merr.ErrServiceUnavailable))
+}
+
+func TestBroadcast_CanceledContextNotWrapped(t *testing.T) {
+	paramtable.Init()
+	logger := mlog.With()
+	ownerMsg := newImportMsgWithKey("canceled-wait-owner").WithBroadcastID(10)
+	ownerTask := newBroadcastTaskFromBroadcastMessage(ownerMsg, newBroadcasterMetrics(), nil)
+
+	locker := newResourceKeyLocker()
+	collKey := message.NewExclusiveCollectionNameResourceKey("db1", "coll1")
+	guards := locker.Lock(collKey)
+
+	bm := &broadcastTaskManager{
+		lifetime:         typeutil.NewLifetime(),
+		ctx:              context.Background(),
+		mu:               &sync.Mutex{},
+		tasks:            map[uint64]*broadcastTask{10: ownerTask},
+		idempotencyIndex: newIdempotencyIndex(),
+	}
+	bm.SetLogger(logger)
+	bm.idempotencyIndex.Add(ownerTask.IdempotencyScope(), 10)
+
+	api := &broadcasterWithRK{
+		broadcaster:    bm,
+		broadcastID:    11,
+		controlChannel: "by-dev-rootcoord-dml_0_vcchan",
+		guards:         guards,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := api.Broadcast(ctx, newImportMsgWithKey("canceled-wait-owner"))
+	require.Error(t, err)
+	require.True(t, errors.Is(err, context.Canceled))
+	require.False(t, merr.IsRetryableErr(err))
+	require.False(t, errors.Is(err, merr.ErrServiceUnavailable))
+	require.False(t, status.AsStreamingError(err).IsOnShutdown())
+
+	api.Close()
+	nextGuards, lockErr := locker.FastLock(collKey)
+	require.NoError(t, lockErr)
+	nextGuards.Unlock()
+}
+
+func TestBroadcast_PreRegistrationCanceledContextNotWrapped(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		makeCtx func() (context.Context, context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "canceled",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "deadline_exceeded",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			locker := newResourceKeyLocker()
+			collKey := message.NewExclusiveCollectionNameResourceKey("db1", "coll1")
+			guards := locker.Lock(collKey)
+
+			bm := &broadcastTaskManager{
+				lifetime: typeutil.NewLifetime(),
+				mu:       &sync.Mutex{},
+				tasks:    map[uint64]*broadcastTask{},
+			}
+			bm.lifetime.SetState(typeutil.LifetimeStateStopped)
+
+			api := &broadcasterWithRK{
+				broadcaster:    bm,
+				broadcastID:    12,
+				controlChannel: "by-dev-rootcoord-dml_0_vcchan",
+				guards:         guards,
+			}
+
+			ctx, cancel := tc.makeCtx()
+			defer cancel()
+			_, err := api.Broadcast(ctx, createNewBroadcastMsg([]string{"v1"}, collKey))
+			require.Error(t, err)
+			require.True(t, errors.Is(err, tc.wantErr))
+			require.True(t, IsBroadcastTaskNotCreated(err))
+			require.False(t, merr.IsRetryableErr(err))
+			require.False(t, errors.Is(err, merr.ErrServiceUnavailable))
+			require.False(t, status.AsStreamingError(err).IsOnShutdown())
+			require.Empty(t, bm.tasks)
+
+			api.Close()
+			nextGuards, lockErr := locker.FastLock(collKey)
+			require.NoError(t, lockErr)
+			nextGuards.Unlock()
+		})
+	}
 }

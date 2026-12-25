@@ -153,6 +153,11 @@ class ColumnInterface {
     virtual size_t
     NumRows() const = 0;
 
+    // Bytes attributed to this field for sealed load accounting. Backends
+    // without a chargeable sealed representation explicitly return zero.
+    virtual size_t
+    DataByteSize() const = 0;
+
     // A partially indexed field can retain only a suffix in raw storage.
     virtual bool
     CoversRowPrefix(OpContext* ctx, size_t rows) const = 0;

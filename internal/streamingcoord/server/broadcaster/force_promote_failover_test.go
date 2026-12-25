@@ -156,7 +156,7 @@ func (w *walController) ackMessage(broadcastID uint64, vchannel string) {
 		IntoImmutableMessage(walimplstest.NewTestMessageID(w.idCounter.Inc()))
 
 	for ctx.Err() == nil {
-		if err := bc.Ack(ctx, msg); err == nil {
+		if err := bc.Ack(ctx, msg, nil); err == nil {
 			return
 		}
 		select {

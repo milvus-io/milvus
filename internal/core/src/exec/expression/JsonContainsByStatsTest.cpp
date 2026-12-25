@@ -3191,6 +3191,16 @@ class JsonStatsReadSnapshot : public segcore::SegmentReadSnapshot {
         return source_->IsPrimaryField(field_id);
     }
 
+    bool
+    HasIndex(FieldId field_id) const override {
+        return source_->HasIndex(field_id);
+    }
+
+    std::vector<segcore::IndexRegistration>
+    IndexRegistrations(FieldId field_id) const override {
+        return source_->IndexRegistrations(field_id);
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return source_->GetFieldMeta(field_id);

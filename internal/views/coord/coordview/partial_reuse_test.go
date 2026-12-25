@@ -21,6 +21,7 @@ func TestPartialReadyResourcesSurvivePrepareFailure(t *testing.T) {
 	sm.qnReadySegments[1] = []int64{1000}
 	mgr := &ShardViewManager{views: map[qviews.QueryViewVersion]*CoordQueryViewStateMachine{sm.Version(): sm}}
 	before := mgr.Stats()
+	require.False(t, before.HasUnrecoverable)
 	require.NotNil(t, before.PreparingPlacement)
 	require.Equal(t, int64(1000), before.PreparingPlacement.PartitionSizes[10][1])
 	require.Equal(t, int64(1001), before.PreparingPlacement.PartitionSizes[10][2])
@@ -29,11 +30,13 @@ func TestPartialReadyResourcesSurvivePrepareFailure(t *testing.T) {
 	require.Empty(t, before.Resources[2])
 	sm.EnterUnrecoverable()
 	failed := mgr.Stats()
+	require.True(t, failed.HasUnrecoverable)
 	require.Nil(t, failed.PreparingPlacement)
 	require.Contains(t, failed.Resources[1], key)
 	require.Empty(t, failed.Resources[2])
 	require.NotNil(t, before.PreparingPlacement, "previous publications remain immutable")
 	sm.EnterDropping()
+	require.False(t, mgr.Stats().HasUnrecoverable)
 	require.Empty(t, mgr.Stats().Resources, "teardown without handover is not guaranteed reusable")
 }
 

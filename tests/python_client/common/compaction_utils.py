@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -12,7 +13,7 @@ import requests
 from pymilvus.client.call_context import _api_level_md
 from pymilvus.client.grpc_handler import GrpcHandler
 from pymilvus.client.prepare import Prepare
-from pymilvus.client.types import SegmentInfo, Status
+from pymilvus.client.types import CompactionTaskState, CompactionType, SegmentInfo, Status
 from pymilvus.client.utils import check_status
 from pymilvus.decorators import IGNORE_RETRY_CODES
 from pymilvus.exceptions import ErrorCode, MilvusException
@@ -74,6 +75,39 @@ def reload_collection_with_deadline(client, collection_name, remaining, poll_int
         if progress >= 100:
             return
         time.sleep(min(poll_interval, budget))
+
+
+def imported_mix_outputs(before, groups, plans):
+    """Follow successful Mix plans in dependency order across both import jobs."""
+    active = {sid: {sid} for sid in before}
+    pending = [
+        plan
+        for plan in plans
+        if plan.compaction_type == CompactionType.MixCompaction
+        and plan.state in (CompactionTaskState.Completed, CompactionTaskState.Cleaned)
+        and not plan.failure_reason
+    ]
+    joined = False
+    retired = set()
+    while pending:
+        deferred = []
+        for plan in pending:
+            sources, targets = set(plan.sources), set(plan.targets)
+            assert sources and targets, plan
+            assert len(sources) == len(plan.sources), f"duplicate Mix source: {plan}"
+            assert len(targets) == len(plan.targets), f"duplicate Mix target: {plan}"
+            if not sources <= active.keys():
+                deferred.append(plan)
+                continue
+            origin = set().union(*(active.pop(sid) for sid in sources))
+            retired.update(sources)
+            assert targets.isdisjoint(retired | active.keys()), plan
+            joined |= all(origin & group for group in groups)
+            active.update(dict.fromkeys(targets, origin))
+        assert len(deferred) < len(pending), f"unresolved Mix inputs: {deferred}"
+        pending = deferred
+    assert joined, f"no successful Mix connects both import jobs: {groups}, {plans}"
+    return set(active), retired
 
 
 def reload_compaction_outputs(
@@ -378,11 +412,20 @@ def _index_coverage(descriptions, names, required_rows, collection_name):
     return ready and progress.keys() == names, progress
 
 
-def _pk_ready_segment_ids(collection_id, timeout):
-    """Read DataCoord's PK gate for this collection. User index progress excludes system indexes."""
+def is_milvus_30(handler, *, deadline, context):
+    """3.0 omits QueryView storage_version and has no system PK readiness policy."""
+    version = call_compaction_rpc(
+        handler, GrpcHandler.get_server_version, deadline=min(deadline, time.monotonic() + 5), context=context
+    )
+    # Release tags and dated 3.0 branch builds only. Unknown and development
+    # versions (including master builds reporting 3.0.0-beta) stay strict.
+    return bool(re.fullmatch(r"v?3\.0(?:\.\d+|-\d{8}-[a-fA-F0-9]+)?", version))
+
+
+def management_get(path, params, timeout, endpoint=None):
     from common.common_func import param_info
 
-    endpoint = os.environ.get("MILVUS_MANAGEMENT_URI")
+    endpoint = endpoint or os.environ.get("MILVUS_MANAGEMENT_URI")
     if not endpoint:
         uri = param_info.param_uri or f"http://{param_info.param_host}:{param_info.param_port}"
         address = urlsplit(uri if "://" in uri else f"//{uri}")
@@ -393,24 +436,192 @@ def _pk_ready_segment_ids(collection_id, timeout):
         endpoint = f"{scheme}://{host}:9091"
     token = param_info.param_token
     response = requests.get(
-        endpoint.rstrip("/") + "/api/v1/_dc/segments",
-        params={"in": "dc", "collection_id": collection_id},
+        endpoint.rstrip("/") + path,
+        params=params,
         headers={"X-Milvus-Admin-Request": "true"},
         auth=tuple(token.split(":", 1)) if token and ":" in token else None,
         allow_redirects=False,
         timeout=timeout,
     )
     response.raise_for_status()
-    return {
-        int(s["segment_id"])
-        for s in response.json()
-        if int(s["collection_id"]) == collection_id
-        and s.get("state") == "Flushed"
-        and s.get("level") == "L1"
-        and not s.get("is_invisible")
-        and not s.get("is_importing")
-        and s.get("pk_lookup_ready") is True
-    }
+    return response.json()
+
+
+def _mixcoord_settings(keys, timeout):
+    """Read requested configuration keys from the coordinator, including absent defaults."""
+    endpoint = os.environ.get("MILVUS_MIXCOORD_MANAGEMENT_URI")
+    if not endpoint and os.getenv("MILVUS_CLUSTER_ENABLED") == "true":
+        raise AssertionError(
+            "BLOCKED set MILVUS_MIXCOORD_MANAGEMENT_URI to the MixCoord management endpoint "
+            "(port 9091) reachable from the test runner"
+        )
+    path = "/management/config/get"
+    params = {"keys": ",".join(keys)}
+    deadline = time.monotonic() + timeout
+    try:
+        payload = management_get(path, params, timeout, endpoint)
+    except requests.HTTPError as exc:
+        # Some Helm runners invoke pytest directly with only the service FQDN.
+        # Standalone serves this route itself. A distributed Proxy returns 404.
+        if endpoint or os.getenv("MILVUS_MANAGEMENT_URI") or exc.response is None or exc.response.status_code != 404:
+            raise
+        address = urlsplit(exc.response.url)
+        host = address.hostname or ""
+        remaining = deadline - time.monotonic()
+        if not re.fullmatch(r"[a-z0-9-]+-milvus\.[a-z0-9-]+\.svc\.cluster\.local", host) or remaining <= 0:
+            raise
+        service, namespace = host.split(".", 1)
+        endpoint = f"{address.scheme}://{service}-mixcoord.{namespace}:9091"
+        payload = management_get(path, params, remaining, endpoint)
+    return payload["configs"]
+
+
+def _setting(configs, key, default=None):
+    items = [item for item in configs if item["key"] == key]
+    if len(items) != 1:
+        raise ValueError(f"cannot verify {key}")
+    item = items[0]
+    # Only an explicitly absent setting permits the ParamItem default.
+    if item.get("error", "").endswith("key not found"):
+        return default
+    if item.get("error") or not item.get("value"):
+        raise ValueError(f"cannot verify {key}")
+    return item["value"]
+
+
+def _go_bool(key, value):
+    # strconv.ParseBool accepts only these exact spellings. Fail closed
+    # instead of mistaking a malformed switch for a positive PK signal.
+    if value in {"1", "t", "T", "true", "True", "TRUE"}:
+        return True
+    if value in {"0", "f", "F", "false", "False", "FALSE"}:
+        return False
+    raise ValueError(f"invalid setting for {key}: {value!r}")
+
+
+def writes_segment_indexes_to_manifest(timeout):
+    key = "dataCoord.index.writeSegmentIndexToManifest"
+    return _go_bool(key, _setting(_mixcoord_settings([key], timeout), key, "true"))
+
+
+def expected_pk_policy():
+    """A typo in the requested policy must never disable strict import checks."""
+    policy = os.getenv("MILVUS_EXPECTED_PK_POLICY", "either")
+    if policy not in {"either", "sorted", "pk_indexed", "none"}:
+        raise ValueError(f"invalid MILVUS_EXPECTED_PK_POLICY={policy!r}")
+    return policy
+
+
+def pk_ready_policy(timeout):
+    """Resolve auto on MixCoord, including the deprecated sort switch fallback."""
+    policy = "dataCoord.segmentPKReadyPolicy"
+    compact = "dataCoord.enableCompaction"
+    sort = "dataCoord.sortCompaction.enable"
+    legacy = "dataCoord.statsTask.enable"
+    keys = (policy, compact, sort, legacy)
+    configs = _mixcoord_settings(keys, timeout)
+    mode = _setting(configs, policy, "auto")
+    if mode != "auto":
+        return mode
+    enabled = _go_bool(compact, _setting(configs, compact, "true"))
+    # ParamItem.readValue checks the fallback when the primary raw value
+    # equals its default, even if milvus.yaml explicitly supplied it.
+    key = legacy if _setting(configs, sort, "true") == "true" else sort
+    sorting = _go_bool(key, _setting(configs, key, "true"))
+    return "either" if enabled and sorting else "none"
+
+
+def pk_lookup_snapshot(collection_id, timeout, *, expected_rows=None):
+    """Read DataCoord's PK gate for this collection. User index progress excludes system indexes."""
+    segments = management_get("/api/v1/_dc/segments", {"in": "dc", "collection_id": collection_id}, timeout)
+    ready, rows = {}, {}
+    for s in segments:
+        if (
+            int(s["collection_id"]) != collection_id
+            or s.get("state") != "Flushed"
+            or s.get("level") != "L1"
+            or s.get("is_invisible")
+            or s.get("is_importing")
+        ):
+            continue
+        sid = int(s["segment_id"])
+        assert sid not in ready, f"duplicate L1 inventory entry for {sid}"
+        ready[sid] = s.get("pk_lookup_ready")
+        if expected_rows is not None:
+            rows[sid] = int(s.get("num_of_rows", 0))
+    if expected_rows is not None:
+        assert rows == expected_rows, f"L1 inventory changed: expected={expected_rows}, observed={rows}"
+    return ready
+
+
+def _pk_sample_once(collection_id, segment_ids, deadline, expected_policy, expected_rows):
+    """Bracket a positive DC sample with the refreshable MixCoord policy."""
+
+    def read_policy():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        mode = pk_ready_policy(min(10, remaining))
+        if expected_policy is not None:
+            # Either mode probes only unsorted inputs. Both policies require
+            # an actual index there. Still reject policy changes across a sample.
+            allowed = ("either", "pk_indexed") if expected_policy == "either" else (expected_policy,)
+            assert mode in allowed, f"expected {expected_policy}, MixCoord reports {mode}"
+        return mode
+
+    policy = read_policy()
+    remaining = deadline - time.monotonic()
+    # For manual Mix, the effective policy decides if unsorted inputs are
+    # eligible. In particular, "none" can return true without a PK index.
+    if policy not in ("either", "pk_indexed") or remaining <= 0:
+        return policy, {}
+    # Compare physical inventory and readiness from a single DataCoord response.
+    kwargs = {} if expected_rows is None else {"expected_rows": expected_rows}
+    ready = pk_lookup_snapshot(collection_id, min(10, remaining), **kwargs)
+    if time.monotonic() >= deadline:
+        return policy, {}
+    malformed = [sid for sid in segment_ids if sid in ready and not isinstance(ready[sid], bool)]
+    assert not malformed, f"BLOCKED missing DataCoord PK readiness for {malformed}"
+    if all(ready.get(sid) is True for sid in segment_ids):
+        if read_policy() != policy or time.monotonic() >= deadline:
+            return policy, {}
+    return policy, ready
+
+
+def _pk_sample(collection_id, segment_ids, deadline, expected_policy=None, expected_rows=None):
+    # Never reuse a positive DC response after a failed policy recheck.
+    for attempt in range(3):
+        try:
+            return _pk_sample_once(collection_id, segment_ids, deadline, expected_policy, expected_rows)
+        except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
+            raise
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == 2:
+                raise
+            delay = 0.2 * (2**attempt)
+            if time.monotonic() + delay >= deadline:
+                return None, {}
+            time.sleep(delay)
+
+
+def strict_pk_snapshot(collection_id, segment_ids, deadline, expected_policy="pk_indexed", *, expected_rows=None):
+    _, ready = _pk_sample(collection_id, segment_ids, deadline, expected_policy, expected_rows)
+    return ready
+
+
+def wait_for_strict_pk_indexes(collection_id, segment_ids, timeout=660):
+    """Strict runs require a system lookup even for sorted segments."""
+    if expected_pk_policy() != "pk_indexed":
+        return
+    assert segment_ids
+    deadline = time.monotonic() + timeout
+    ready = {}
+    while time.monotonic() < deadline:
+        ready = strict_pk_snapshot(collection_id, segment_ids, deadline)
+        if time.monotonic() < deadline and all(ready.get(sid) is True for sid in segment_ids):
+            return
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise AssertionError(f"collection {collection_id} expected PK indexes on {segment_ids}, observed {ready}")
 
 
 def wait_for_stable_flushed_segments(
@@ -434,7 +645,12 @@ def wait_for_compaction_eligible_segments(
     index_names=(),
     expected_rows=None,
 ):
-    """Wait for stable PK-ready sources and any requested user indexes under one deadline."""
+    """Wait for stable Mix inputs and any requested user indexes under one deadline.
+
+    For unsorted inputs, set MILVUS_MIXCOORD_MANAGEMENT_URI when MixCoord
+    has a separate management endpoint. The query gate alone can pass under
+    the none policy without a usable system index.
+    """
     required_indexes = set(index_names)
     if index_name is not None:
         required_indexes.add(index_name)
@@ -465,6 +681,9 @@ def _wait_for_segments(
 ):
     deadline = time.monotonic() + timeout
     pending_pk = set()
+    policy = None
+    expected_policy = expected_pk_policy()
+    sort_only = None
     # DescribeIndex with an empty name returns all indexes for the same DataCoord view.
     request_name = next(iter(required_indexes)) if len(required_indexes) == 1 else ""
     previous_snapshot = None
@@ -493,7 +712,15 @@ def _wait_for_segments(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                pending_pk -= _pk_ready_segment_ids(latest_segments[0].collection_id, remaining)
+                if sort_only is None:
+                    sort_only = expected_policy == "sorted" or (
+                        expected_policy == "either" and is_milvus_30(handler, deadline=deadline, context=context)
+                    )
+                if sort_only:
+                    policy = "sorted"
+                else:
+                    policy, ready = _pk_sample(latest_segments[0].collection_id, pending_pk, deadline)
+                    pending_pk -= {sid for sid, value in ready.items() if value is True}
                 all_segments_eligible = not pending_pk
             if all_segments_eligible and required_indexes:
                 remaining = deadline - time.monotonic()
@@ -578,7 +805,7 @@ def _wait_for_segments(
         f"Segments for {collection_name} did not become stable {target} "
         f"(Flushed, L1) within {timeout} seconds; "
         f"last snapshot: {previous_snapshot}"
-        + (f"; pending PK lookup: {sorted(pending_pk)}" if pending_pk else "")
+        + (f"; pending PK lookup: {sorted(pending_pk)}, policy={policy}" if pending_pk else "")
         + (f"; expected rows: {expected_rows}" if expected_rows is not None else "")
         + (f"; index {request_name or sorted(required_indexes)}: {latest_index}" if required_indexes else "")
     )

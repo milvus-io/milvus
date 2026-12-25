@@ -168,10 +168,10 @@ func TestManifestPKFinalEstimateSurvivesFinalization(t *testing.T) {
 			local := &LocalSegment{baseSegment: newTestBaseSegment(7, 2)}
 			local.collection, local.segmentType = collection, SegmentTypeSealed
 			local.loadInfo.Store(info)
-			require.NoError(t, FinalizeLoad(packed.WithLoadManifest(t.Context(), manifest), local))
+			require.NoError(t, local.FinalizeLoad(packed.WithLoadManifest(t.Context(), manifest)))
 			manifest.Close()
 			require.Empty(t, local.LoadInfo().GetStatslogs())
-			require.NoError(t, local.DetachPreparingCollection())
+			require.Nil(t, local.GetCollection())
 			usage := local.ResourceUsageEstimate()
 			require.Equal(t, control.MemoryBytes+tc.want, usage.MemorySize)
 			require.Equal(t, control.DiskBytes, usage.DiskSize)
@@ -199,8 +199,8 @@ func TestFinalizeLoadKeepsEstimateStatsOutOfLoadingMetadata(t *testing.T) {
 	local.collection, local.segmentType = collection, SegmentTypeSealed
 	local.loadInfo.Store(info)
 	original := proto.Clone(info)
-	var estimate func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo, resourceEstimateFactor) (*ResourceUsage, error)
-	patch := mockey.Mock(estimateLogicalResourceUsageOfSegment).Origin(&estimate).To(func(actualCtx context.Context, schema *schemapb.CollectionSchema, input *querypb.SegmentLoadInfo, factor resourceEstimateFactor) (*ResourceUsage, error) {
+	var estimate func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo, loadresource.SegmentFinalEstimateOptions) (*ResourceUsage, error)
+	patch := mockey.Mock(estimateLogicalResourceUsageOfSegment).Origin(&estimate).To(func(actualCtx context.Context, schema *schemapb.CollectionSchema, input *querypb.SegmentLoadInfo, factor loadresource.SegmentFinalEstimateOptions) (*ResourceUsage, error) {
 		require.Same(t, ctx, actualCtx)
 		require.NotSame(t, info, input)
 		require.EqualValues(t, 700, input.GetStatslogs()[0].GetBinlogs()[0].GetMemorySize())
@@ -210,7 +210,7 @@ func TestFinalizeLoadKeepsEstimateStatsOutOfLoadingMetadata(t *testing.T) {
 		return estimate(actualCtx, schema, input, factor)
 	}).Build()
 	defer patch.UnPatch()
-	require.NoError(t, FinalizeLoad(ctx, local))
+	require.NoError(t, local.FinalizeLoad(ctx))
 	require.Equal(t, 1, patch.Times())
 	require.True(t, proto.Equal(original, info))
 	require.Empty(t, local.LoadInfo().GetStatslogs())
@@ -243,7 +243,7 @@ func TestFinalizeLoadFailurePreservesMetadata(t *testing.T) {
 			local.collection, local.segmentType = collection, SegmentTypeSealed
 			local.loadInfo.Store(info)
 			original := proto.Clone(info)
-			require.ErrorIs(t, FinalizeLoad(ctx, local), want)
+			require.ErrorIs(t, local.FinalizeLoad(ctx), want)
 			require.Same(t, info, local.LoadInfo())
 			require.True(t, proto.Equal(original, info))
 			require.Nil(t, local.resourceUsageCache.Load())
@@ -425,11 +425,10 @@ func TestManifestTextFinalEstimateSurvivesFinalization(t *testing.T) {
 			local := &LocalSegment{baseSegment: newTestBaseSegment(7, 2)}
 			local.collection, local.segmentType = collection, SegmentTypeSealed
 			local.loadInfo.Store(info)
-			require.NoError(t, FinalizeLoad(packed.WithLoadManifest(t.Context(), manifest), local))
+			require.NoError(t, local.FinalizeLoad(packed.WithLoadManifest(t.Context(), manifest)))
 			manifest.Close()
 			require.NotNil(t, local.resourceUsageCache.Load())
 			require.Empty(t, local.LoadInfo().GetTextStatsLogs())
-			require.NoError(t, local.DetachPreparingCollection())
 			require.Nil(t, local.GetCollection())
 			usage := local.ResourceUsageEstimate()
 			memory, disk := control.MemoryBytes+64, control.DiskBytes

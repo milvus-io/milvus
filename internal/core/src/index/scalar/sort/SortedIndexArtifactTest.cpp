@@ -23,6 +23,7 @@
 #include <future>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <string_view>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include "index/contracts/query/INullReader.h"
+#include "index/contracts/query/IPatternMatchReader.h"
 #include "index/contracts/query/IPkLookupReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/Meta.h"
@@ -1213,6 +1215,97 @@ TEST(SortedIndexArtifactTest, V3NumericPublishesCompleteAuxiliaryState) {
         persisted.entries.contains(std::string(sort_format::kValidBitset)));
 }
 
+// Whether `persisted` carries the exact-map marker of the single-cell layout.
+bool
+MarkedExact(const TestArtifactData& persisted) {
+    const auto it =
+        persisted.metadata.find(std::string(sort_format::kIdxToOffsetsExact));
+    return it != persisted.metadata.end() && it->second == true;
+}
+
+// The builder marks a single-cell numeric map exact where each coordinate
+// holds at most one value: rows of a scalar field or of a JSON path, and
+// elements of a nested field. Each null coordinate of such a map holds -1 and
+// each valid one a position in [0, index_length). String maps, the blocked
+// layout and the V1/V2 layout, which persists no map, are not marked; for
+// ARRAY rows see SortedIndexLegacyOffsetsTest.ArrayMapIsNotChecked.
+TEST(SortedIndexArtifactTest, ExactOffsetsMarkerCoversOneValueMaps) {
+    const auto numbers = [] {
+        ScalarTestData<int64_t> data({30, 10, 20, 10, 40});
+        data.validity.reset(1);
+        data.validity.reset(4);
+        return data;
+    };
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("SortedInt64");
+    const auto validity = numbers().validity.clone();
+    const auto single = SerializeV3(*BuildSorted(backend, numbers()));
+    EXPECT_TRUE(MarkedExact(single));
+    const auto& bytes =
+        single.entries.at(std::string(sort_format::kIdxToOffsets));
+    std::vector<int32_t> offsets(bytes.size() / sizeof(int32_t));
+    std::memcpy(offsets.data(), bytes.data(), offsets.size() * sizeof(int32_t));
+    const auto length =
+        single.metadata.at(std::string(sort_format::kIndexLength))
+            .get<int64_t>();
+    ASSERT_EQ(offsets.size(), validity.size());
+    for (size_t row = 0; row < offsets.size(); ++row) {
+        if (validity[row]) {
+            EXPECT_GE(offsets[row], 0) << row;
+            EXPECT_LT(offsets[row], length) << row;
+        } else {
+            EXPECT_EQ(offsets[row], -1) << row;
+        }
+    }
+
+    ScalarTestData<double> json_values({2.5, 0.5, 1.5});
+    json_values.validity.reset(0);
+    EXPECT_TRUE(MarkedExact(SerializeV3(*BuildSorted(
+        ScalarReaderBackends().Get<double>("JsonProjectedSortedDouble"),
+        std::move(json_values)))));
+
+    const auto& nested =
+        ScalarReaderBackends().Get<int64_t>("SortedInt64Nested");
+    auto nested_params = nested.BuildParams();
+    nested_params["nullable"] = true;
+    nested_params[ELEMENT_NULLABLE] = true;
+    ScalarTestData<int64_t> elements({10, 0, 20});
+    elements.domain = Domain::Element;
+    elements.validity_present = true;
+    elements.validity.reset(1);
+    const ScalarTestInput<int64_t> element_input(elements);
+    auto builder =
+        BuilderRegistry<ScalarBuildInput<int64_t>>::Instance().Create(
+            families::kSort, nested_params);
+    ASSERT_NE(builder, nullptr);
+    const auto nested_persisted =
+        SerializeV3(*std::move(*builder).Build(element_input.View()));
+    EXPECT_EQ(nested_persisted.metadata.at(std::string(sort_format::kNested)),
+              true);
+    EXPECT_TRUE(MarkedExact(nested_persisted));
+
+    ScalarTestData<std::string_view> strings({"b", "a", "c"});
+    strings.validity.reset(1);
+    const auto string_persisted = SerializeV3(*BuildSorted(
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar"),
+        std::move(strings)));
+    EXPECT_TRUE(string_persisted.entries.contains(
+        std::string(sort_format::kIdxToOffsets)));
+    EXPECT_FALSE(MarkedExact(string_persisted));
+
+    const auto blocked =
+        BuildRows(numbers(), 7, backend.LoadParams({.row_count = 5}));
+    EXPECT_TRUE(
+        blocked.metadata.contains(std::string(sort_format::kBlockVersion)));
+    EXPECT_FALSE(MarkedExact(blocked));
+
+    const auto legacy = SerializeV1V2(*BuildSorted(backend, numbers()));
+    EXPECT_FALSE(
+        legacy.entries.contains(std::string(sort_format::kIdxToOffsets)));
+    EXPECT_FALSE(
+        legacy.entries.contains(std::string(sort_format::kIdxToOffsetsExact)));
+    EXPECT_FALSE(MarkedExact(legacy));
+}
+
 TEST(SortedIndexArtifactTest, MissingRequiredEntryIsRejected) {
     const auto& backend =
         ScalarReaderBackends().Get<int64_t>("SortedInt64NonNull");
@@ -1540,6 +1633,572 @@ TEST(SortedIndexArtifactTest, StringValueBoundsAreCheckedWhenConsumed) {
     const std::string_view key = "a";
     ExpectSegcoreError(ErrorCode::DataFormatBroken,
                        [&] { static_cast<void>(predicate->In(1, &key)); });
+}
+
+// Offsets of the sections of a packed string payload whose offsets do not
+// wrap.
+struct PackedStringSections {
+    size_t string_offsets{0};
+    size_t string_data{0};
+    size_t posting_offsets{0};
+    size_t posting_data{0};
+    size_t payload_end{0};
+};
+
+uint32_t
+ReadPayloadU32(const std::vector<uint8_t>& payload, size_t offset) {
+    uint32_t value = 0;
+    EXPECT_LE(offset + sizeof(value), payload.size());
+    if (offset + sizeof(value) <= payload.size()) {
+        std::memcpy(&value, payload.data() + offset, sizeof(value));
+    }
+    return value;
+}
+
+void
+WritePayloadU32(std::vector<uint8_t>& payload, size_t offset, uint32_t value) {
+    ASSERT_LE(offset + sizeof(value), payload.size());
+    std::memcpy(payload.data() + offset, &value, sizeof(value));
+}
+
+PackedStringSections
+LocatePackedStrings(const std::vector<uint8_t>& payload) {
+    PackedStringSections sections;
+    const auto unique = ReadPayloadU32(payload, 0);
+    EXPECT_GT(unique, 0);
+    if (unique == 0) {
+        return sections;
+    }
+    sections.string_offsets = sizeof(uint32_t);
+    sections.string_data = sections.string_offsets + unique * sizeof(uint32_t);
+    const auto last_value =
+        sections.string_data +
+        ReadPayloadU32(
+            payload, sections.string_offsets + (unique - 1) * sizeof(uint32_t));
+    sections.posting_offsets =
+        last_value + sizeof(uint32_t) + ReadPayloadU32(payload, last_value);
+    sections.posting_data =
+        sections.posting_offsets + unique * sizeof(uint32_t);
+    sections.payload_end = payload.size() - sizeof(uint64_t);
+    return sections;
+}
+
+// Rows of the damaged string payloads: "apple", "banana" and "cherry" hold
+// one row each, "zebra" holds the rest. A query that matches only one of the
+// first three values writes its posting rows instead of scanning the
+// row -> position map.
+constexpr uint32_t kDamagedPayloadRows = 512;
+
+// One damaged field of the first dictionary entry, "apple". Loading checks
+// only the last entry of each section, so the damage is found when a query
+// reads the entry.
+struct StringPayloadDamage {
+    const char* name;
+    bool damages_value;
+    // The posting offset table also gives the row estimate that chooses
+    // between writing posting rows and scanning the row -> position map.
+    bool damages_posting_offset;
+    void (*apply)(std::vector<uint8_t>&, const PackedStringSections&);
+};
+
+const StringPayloadDamage kStringPayloadDamages[] = {
+    {"value offset past its section",
+     true,
+     false,
+     [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
+         WritePayloadU32(
+             payload, at.string_offsets, std::numeric_limits<uint32_t>::max());
+     }},
+    {"value length past its section",
+     true,
+     false,
+     [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
+         WritePayloadU32(
+             payload,
+             at.string_offsets,
+             static_cast<uint32_t>(at.posting_offsets - at.string_data - 2));
+     }},
+    {"value bytes past their section",
+     true,
+     false,
+     [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
+         WritePayloadU32(
+             payload, at.string_data, std::numeric_limits<uint32_t>::max());
+     }},
+    {"posting offset past the payload",
+     false,
+     true,
+     [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
+         WritePayloadU32(
+             payload, at.posting_offsets, std::numeric_limits<uint32_t>::max());
+     }},
+    {"posting length past the payload",
+     false,
+     true,
+     [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
+         WritePayloadU32(
+             payload,
+             at.posting_offsets,
+             static_cast<uint32_t>(at.payload_end - at.posting_data - 2));
+     }},
+    {"posting rows past the payload",
+     false,
+     false,
+     [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
+         WritePayloadU32(payload, at.posting_data, uint32_t{1} << 30);
+     }},
+    {"posting row equal to the row count",
+     false,
+     false,
+     [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
+         WritePayloadU32(
+             payload, at.posting_data + sizeof(uint32_t), kDamagedPayloadRows);
+     }},
+    {"posting row at the uint32 maximum",
+     false,
+     false,
+     [](std::vector<uint8_t>& payload, const PackedStringSections& at) {
+         WritePayloadU32(payload,
+                         at.posting_data + sizeof(uint32_t),
+                         std::numeric_limits<uint32_t>::max());
+     }},
+};
+
+// The V3 artifact persists validity and reverse offsets, so loading it reads
+// only the payload header and the last entry of each section. Every query
+// that reads the damaged entry must fail with DataFormatBroken instead of
+// reading outside the payload or writing outside its result.
+TEST(SortedIndexArtifactTest, StringPayloadDamageIsRejectedWhenConsumed) {
+    for (const auto* name :
+         {"SortedVarcharNonNull", "SortedVarcharNonNullMmap"}) {
+        for (const auto& damage : kStringPayloadDamages) {
+            SCOPED_TRACE(::testing::Message() << name << ": " << damage.name);
+            const auto& backend =
+                ScalarReaderBackends().Get<std::string_view>(name);
+            std::vector<ScalarTestValue<std::string_view>> rows(
+                kDamagedPayloadRows, "zebra");
+            rows[0] = "apple";
+            rows[1] = "banana";
+            rows[2] = "cherry";
+            ScalarTestData<std::string_view> data(rows);
+            data.validity_present = false;
+            auto persisted =
+                SerializeV3(*BuildSorted(backend, std::move(data)));
+            auto& payload =
+                persisted.entries.at(std::string(sort_format::kIndexData));
+            const auto sections = LocatePackedStrings(payload);
+            damage.apply(payload, sections);
+            if (::testing::Test::HasFailure()) {
+                return;
+            }
+            auto reader =
+                OpenV3(backend, persisted, {.row_count = kDamagedPayloadRows});
+            const auto* predicate =
+                dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                    reader.get());
+            const auto* pattern =
+                dynamic_cast<const IPatternMatchReader*>(reader.get());
+            ASSERT_NE(predicate, nullptr);
+            ASSERT_NE(pattern, nullptr);
+
+            const std::string_view apple = "apple";
+            const std::string_view banana = "banana";
+            auto expect_broken = [&](auto&& query) {
+                ExpectSegcoreError(ErrorCode::DataFormatBroken,
+                                   [&] { static_cast<void>(query()); });
+            };
+            // These queries read the posting of every value they match.
+            expect_broken(
+                [&] { return predicate->Range(apple, CompareOp::Equal); });
+            expect_broken(
+                [&] { return predicate->Range(apple, CompareOp::NotEqual); });
+            expect_broken([&] {
+                return pattern->PatternMatch("ap", PatternOp::PrefixMatch);
+            });
+            expect_broken(
+                [&] { return pattern->PatternMatch("a%", PatternOp::Match); });
+            expect_broken([&] {
+                return pattern->PatternMatch("le", PatternOp::PostfixMatch);
+            });
+            expect_broken([&] {
+                return pattern->PatternMatch("ppl", PatternOp::InnerMatch);
+            });
+            expect_broken([&] {
+                return pattern->PatternMatch("pp", PatternOp::RegexMatch);
+            });
+            // These queries estimate the matched rows from the posting offset
+            // table before reading a posting. A damaged offset makes the
+            // estimate meaningless, and the query may scan the
+            // row -> position map without reading the posting.
+            if (!damage.damages_posting_offset) {
+                expect_broken([&] { return predicate->In(1, &apple); });
+                expect_broken([&] { return predicate->NotIn(1, &apple); });
+                expect_broken([&] {
+                    return predicate->Range(banana, CompareOp::LessThan);
+                });
+                expect_broken([&] {
+                    return predicate->Range(apple, true, banana, true);
+                });
+            }
+
+            if (!damage.damages_value) {
+                // Queries that do not read the damaged posting still answer,
+                // both by writing posting rows and by scanning.
+                EXPECT_EQ(predicate->In(1, &banana).count(), 1);
+                EXPECT_EQ(predicate->Range(banana, CompareOp::Equal).count(),
+                          1);
+                EXPECT_EQ(
+                    pattern->PatternMatch("ch", PatternOp::PrefixMatch).count(),
+                    1);
+                EXPECT_EQ(
+                    predicate->Range(banana, CompareOp::GreaterEqual).count(),
+                    kDamagedPayloadRows - 1);
+            }
+        }
+    }
+}
+
+// A dictionary index at or past UniqueCount() is a caller error, not damaged
+// data, so both layouts report it as UnexpectedError.
+TEST(SortedIndexArtifactTest, StringLayoutRejectsIndexPastUniqueCount) {
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarcharNonNull");
+    ScalarTestData<std::string_view> data({"apple", "banana"});
+    data.validity_present = false;
+    auto persisted = SerializeV3(*BuildSorted(backend, std::move(data)));
+    const std::shared_ptr<const SortedStringLayout> layouts[] = {
+        SortedStringLayout::FromHeap({"apple", "banana"}, {{0}, {1}}, 2),
+        SortedStringLayout::FromPackedHeap(
+            persisted.entries.at(std::string(sort_format::kIndexData)))};
+    for (const auto& layout : layouts) {
+        ASSERT_EQ(layout->UniqueCount(), 2);
+        EXPECT_EQ(layout->Value(1), "banana");
+        EXPECT_EQ(layout->Posting(1).size, 1);
+        ExpectSegcoreError(ErrorCode::UnexpectedError,
+                           [&] { static_cast<void>(layout->Value(2)); });
+        ExpectSegcoreError(ErrorCode::UnexpectedError,
+                           [&] { static_cast<void>(layout->Posting(2)); });
+    }
+}
+
+std::string
+BlockedKey(size_t ordinal) {
+    const auto digits = std::to_string(ordinal);
+    return "v" + std::string(3 - digits.size(), '0') + digits;
+}
+
+// Partial loading answers string queries one dictionary block at a time.
+// Queries span several dictionary blocks, null rows sit on both sides of every
+// forward block edge, and every load configuration answers as the v6 reader
+// and a scan of the rows do. A damaged posting row in one dictionary block
+// fails every query that writes that posting, and only those.
+TEST(SortedIndexArtifactTest, BlockedStringQueriesSpanBlocksAndRejectDamage) {
+    constexpr size_t kForwardRows = 1025;
+    constexpr size_t rows = 4 * kForwardRows + 7;
+    constexpr size_t kOrdinals = 211;
+    std::vector<std::string> values;
+    for (size_t row = 0; row < rows; ++row) {
+        values.push_back(BlockedKey(row * 37 % kOrdinals));
+    }
+    ScalarTestData<std::string_view> data(values);
+    data.batch_sizes = {700, 2000, rows - 2700};
+    data.validity.reset(0);
+    data.validity.reset(rows - 1);
+    for (size_t edge = kForwardRows; edge < rows; edge += kForwardRows) {
+        data.validity.reset(edge - 1);
+        data.validity.reset(edge);
+    }
+    for (size_t row = 0; row < rows; row += 13) {
+        data.validity.reset(row);
+    }
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarchar");
+    auto params = backend.LoadParams({.row_count = rows});
+    params["sort_block_rows"] = kForwardRows;
+    auto legacy_params = params;
+    legacy_params[SCALAR_INDEX_ENGINE_VERSION] = 6;
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    const auto legacy =
+        OpenSortedRows(
+            MakePackedArtifactBuffer(BuildRows(data, 6, legacy_params)),
+            legacy_params)
+            ->CreateReader(nullptr);
+    const auto& legacy_pk =
+        dynamic_cast<const IPkLookupReader<std::string_view>&>(*legacy);
+    auto artifact = BuildRows(data, 7, params);
+    const auto& blocks = artifact.metadata.at("sort_blocks");
+    ASSERT_GE(blocks.size(), 3);
+    ASSERT_EQ(artifact.metadata.at("sort_forward_blocks").size(), 5);
+    const auto second_block = blocks[1]["start_ordinal"].get<size_t>();
+    ASSERT_GT(second_block, 0);
+
+    auto expect_rows = [&](const TargetBitmap& actual, auto hit) {
+        ASSERT_EQ(actual.size(), rows);
+        for (size_t row = 0; row < rows; ++row) {
+            ASSERT_EQ(bool(actual[row]),
+                      data.validity[row] && hit(std::string_view(values[row])))
+                << row;
+        }
+    };
+    // Per value in order, the largest valid row that the mask passes.
+    auto brute_first_n = [&](int64_t limit,
+                             const BitsetTypeView& mask,
+                             std::optional<size_t> lost_row) {
+        std::map<std::string_view, int64_t> latest;
+        for (size_t row = 0; row < rows; ++row) {
+            if (data.validity[row] && row < mask.size() && !mask[row] &&
+                row != lost_row) {
+                latest[values[row]] = static_cast<int64_t>(row);
+            }
+        }
+        std::vector<int64_t> offsets;
+        for (const auto& entry : latest) {
+            offsets.push_back(entry.second);
+        }
+        const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
+        const bool more = offsets.size() > cap;
+        if (more) {
+            offsets.resize(cap);
+        }
+        return std::make_pair(offsets, more);
+    };
+    auto check_first_n = [&](const IPkLookupReader<std::string_view>& pk,
+                             std::optional<size_t> lost_row) {
+        TargetBitmap mask(rows + 3, false);
+        for (int mode = 0; mode < 3; ++mode) {
+            if (mode == 1) {
+                for (size_t row = 0; row < rows; ++row) {
+                    if (row % 3 == 0 || row >= 3000) {
+                        mask.set(row + 3);
+                    }
+                }
+            } else if (mode == 2) {
+                mask.set();
+            }
+            for (size_t size : {size_t{1500}, rows}) {
+                const auto view = mask.view(3, size);
+                for (int64_t limit : {int64_t{-1},
+                                      int64_t{0},
+                                      int64_t{1},
+                                      static_cast<int64_t>(second_block) - 1,
+                                      static_cast<int64_t>(second_block),
+                                      static_cast<int64_t>(second_block) + 1,
+                                      int64_t{500}}) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << mode << "/" << size << "/" << limit);
+                    const auto actual = pk.FindFirstN(limit, view);
+                    EXPECT_EQ(actual, brute_first_n(limit, view, lost_row));
+                    if (!lost_row) {
+                        EXPECT_EQ(actual, legacy_pk.FindFirstN(limit, view));
+                    }
+                }
+            }
+        }
+    };
+
+    struct PatternCase {
+        std::string_view pattern;
+        PatternOp op;
+        bool (*hit)(std::string_view);
+    };
+    const PatternCase patterns[] = {
+        {"v1",
+         PatternOp::PrefixMatch,
+         [](std::string_view v) { return v.substr(0, 2) == "v1"; }},
+        {"v%7",
+         PatternOp::Match,
+         [](std::string_view v) { return v.back() == '7'; }},
+        {"v1_5",
+         PatternOp::Match,
+         [](std::string_view v) { return v[1] == '1' && v[3] == '5'; }},
+        {"2[01]",
+         PatternOp::RegexMatch,
+         [](std::string_view v) {
+             return v.find("20") != std::string_view::npos ||
+                    v.find("21") != std::string_view::npos;
+         }},
+        {"7",
+         PatternOp::PostfixMatch,
+         [](std::string_view v) { return v.back() == '7'; }},
+        {"11",
+         PatternOp::InnerMatch,
+         [](std::string_view v) {
+             return v.find("11") != std::string_view::npos;
+         }},
+    };
+    const auto lowest = BlockedKey(0);
+    const auto highest = BlockedKey(kOrdinals - 1);
+
+    // Ranges over more than rows / 32 ordinals scan the forward blocks once
+    // all of them are cached; a cold reader writes the posting rows of every
+    // dictionary block in the range.
+    auto check_ranges =
+        [&](const IScalarPredicateReader<std::string_view>& pred) {
+            expect_rows(pred.Range(lowest, true, highest, true),
+                        [](std::string_view) { return true; });
+            expect_rows(
+                pred.Range("v050", false, "v160", true),
+                [](std::string_view v) { return "v050" < v && v <= "v160"; });
+            expect_rows(pred.Range("v100", CompareOp::GreaterEqual),
+                        [](std::string_view v) { return v >= "v100"; });
+            expect_rows(pred.Range("v120", CompareOp::LessThan),
+                        [](std::string_view v) { return v < "v120"; });
+            expect_rows(pred.Range(highest, CompareOp::LessEqual),
+                        [](std::string_view) { return true; });
+            expect_rows(pred.Range("v105", CompareOp::Equal),
+                        [](std::string_view v) { return v == "v105"; });
+            EXPECT_EQ(pred.Range("v100", true, "v100", false).count(), 0);
+        };
+
+    auto packed = MakePackedArtifactBuffer(artifact);
+    for (bool async : {false, true}) {
+        for (bool mmap : {false, true}) {
+            for (bool warmup : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << async << mmap << warmup);
+                auto input = std::make_shared<storage::RemoteInputStream>(
+                    std::make_shared<arrow::io::BufferReader>(packed));
+                auto reader =
+                    OpenSortedStream(input, params, async, mmap, warmup)
+                        ->CreateReader(nullptr);
+                const auto& pred = dynamic_cast<
+                    const IScalarPredicateReader<std::string_view>&>(*reader);
+                const auto& patterns_reader =
+                    dynamic_cast<const IPatternMatchReader&>(*reader);
+                const auto& pk =
+                    dynamic_cast<const IPkLookupReader<std::string_view>&>(
+                        *reader);
+                const auto& lookup =
+                    dynamic_cast<const IScalarValueReader<std::string_view>&>(
+                        *reader);
+                const auto& nulls = dynamic_cast<const INullReader&>(*reader);
+                check_ranges(pred);
+                for (const auto& c : patterns) {
+                    SCOPED_TRACE(c.pattern);
+                    expect_rows(patterns_reader.PatternMatch(c.pattern, c.op),
+                                c.hit);
+                }
+                const std::vector<std::string_view> keys{
+                    highest, lowest, "v105", "missing", "v105", "v073"};
+                const auto in_keys = [&](std::string_view v) {
+                    return std::find(keys.begin(), keys.end(), v) != keys.end();
+                };
+                expect_rows(pred.In(keys.size(), keys.data()), in_keys);
+                expect_rows(pred.NotIn(keys.size(), keys.data()),
+                            [&](std::string_view v) { return !in_keys(v); });
+                expect_rows(pred.Range("v105", CompareOp::NotEqual),
+                            [](std::string_view v) { return v != "v105"; });
+                // NotIn read the validity of every forward block.
+                check_ranges(pred);
+                expect_rows(nulls.IsNotNull(),
+                            [](std::string_view) { return true; });
+                EXPECT_EQ(nulls.IsNull().count(),
+                          rows - nulls.IsNotNull().count());
+                const int64_t edges[] = {0,
+                                         1,
+                                         1023,
+                                         1024,
+                                         1025,
+                                         1026,
+                                         2049,
+                                         2050,
+                                         4099,
+                                         4100,
+                                         rows - 2,
+                                         rows - 1};
+                for (const auto row : edges) {
+                    const auto value = lookup.Lookup(row);
+                    ASSERT_EQ(value.has_value(), bool(data.validity[row]))
+                        << row;
+                    if (value) {
+                        EXPECT_EQ(*value, values[row]) << row;
+                    }
+                }
+                int64_t next = 0;
+                lookup.Gather(
+                    edges,
+                    std::size(edges),
+                    [&](int64_t i, const std::string_view* v, bool valid) {
+                        ASSERT_EQ(next++, i);
+                        ASSERT_EQ(valid, bool(data.validity[edges[i]]));
+                        if (valid) {
+                            EXPECT_EQ(*v, values[edges[i]]);
+                        }
+                    });
+                EXPECT_EQ(next, static_cast<int64_t>(std::size(edges)));
+                EXPECT_TRUE(pk.Contain("v105"));
+                EXPECT_FALSE(pk.Contain("v1050"));
+                EXPECT_FALSE(pk.Contain(""));
+                check_first_n(pk, std::nullopt);
+            }
+        }
+    }
+
+    // Point the first posting row of the second dictionary block past the
+    // row count. Loading checks only the last entry of each section.
+    auto& payload = artifact.entries.at(
+        sort_format::BlockEntry(1, sort_format::kIndexData));
+    const auto block = SortedStringLayout::FromPackedHeap(payload);
+    const std::string damaged(block->Value(0));
+    const size_t lost_row = block->Posting(0).At(0);
+    WritePayloadU32(
+        payload,
+        LocatePackedStrings(payload).posting_data + sizeof(uint32_t),
+        static_cast<uint32_t>(rows));
+    const auto broken = MakePackedArtifactBuffer(artifact);
+    for (bool async : {false, true}) {
+        for (bool mmap : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "damaged " << async << mmap);
+            auto reader = OpenSortedRows(broken, params, async, mmap)
+                              ->CreateReader(nullptr);
+            const auto& pred =
+                dynamic_cast<const IScalarPredicateReader<std::string_view>&>(
+                    *reader);
+            const auto& patterns_reader =
+                dynamic_cast<const IPatternMatchReader&>(*reader);
+            const auto& pk =
+                dynamic_cast<const IPkLookupReader<std::string_view>&>(*reader);
+            const std::string_view key = damaged;
+            auto expect_broken = [&](auto&& query) {
+                ExpectSegcoreError(ErrorCode::DataFormatBroken,
+                                   [&] { static_cast<void>(query()); });
+            };
+            // Cold: the covering range writes the postings of every block.
+            expect_broken(
+                [&] { return pred.Range(lowest, true, highest, true); });
+            expect_broken([&] { return pred.Range(key, CompareOp::Equal); });
+            expect_broken([&] { return pred.In(1, &key); });
+            expect_broken([&] { return pred.NotIn(1, &key); });
+            expect_broken([&] {
+                return patterns_reader.PatternMatch(key,
+                                                    PatternOp::PrefixMatch);
+            });
+            expect_broken([&] {
+                return patterns_reader.PatternMatch(key, PatternOp::Match);
+            });
+            expect_broken([&] {
+                return patterns_reader.PatternMatch(key, PatternOp::RegexMatch);
+            });
+            expect_broken([&] {
+                return patterns_reader.PatternMatch(key,
+                                                    PatternOp::PostfixMatch);
+            });
+            expect_broken([&] {
+                return patterns_reader.PatternMatch(key, PatternOp::InnerMatch);
+            });
+            // The other dictionary blocks still answer.
+            expect_rows(pred.Range(lowest, CompareOp::Equal),
+                        [&](std::string_view v) { return v == lowest; });
+            expect_rows(pred.Range(highest, CompareOp::Equal),
+                        [&](std::string_view v) { return v == highest; });
+            EXPECT_TRUE(pk.Contain(key));
+            // NotIn cached every forward block, so the covering range scans
+            // them without reading a posting.
+            expect_rows(pred.Range(lowest, true, highest, true),
+                        [](std::string_view) { return true; });
+            // A posting row past the mask is skipped.
+            check_first_n(pk, lost_row);
+        }
+    }
 }
 
 std::vector<uint8_t>

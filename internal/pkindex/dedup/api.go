@@ -15,9 +15,11 @@
 // limitations under the License.
 
 // Package dedup is the write path decision of the primary key index of one
-// vchannel: which keys of an autocommit row write already exist and need an
-// all-partitions delete effect. It reads the engine of the vchannel and never
-// writes it: the observe of the WAL recovery writes it.
+// vchannel: for autocommit row writes (KindPut), which keys already exist and
+// need an all-partitions delete effect; for autocommit single-partition deletes
+// (KindDelete), which keys currently reside in the target partition. It reads
+// the engine of the vchannel and never writes it: the observe of the WAL
+// recovery writes it.
 package dedup
 
 import (
@@ -34,9 +36,10 @@ type Decider interface {
 	// set and waits for the earlier writes of the same keys before reading the
 	// index. The returned WriteIntent holds that registration, which is the
 	// lock of those keys until the caller reports the outcome of the downstream
-	// append with exactly one of Appended, NotAppended and InDoubt, exactly
-	// once. A panic between Decide and that call ends the process, like every
-	// panic on the append path.
+	// append with exactly one of Appended and NotAppended, exactly once.
+	// A zero-match KindDelete releases its registration immediately inside
+	// Decide before returning. A panic between Decide and resolution ends the
+	// process, like every panic on the append path.
 	//
 	// While the index is not ready (Config.Ready) or the writes of the
 	// vchannel must wait for observe (WaitUntil), Decide returns a *WaitError
@@ -49,8 +52,7 @@ type Decider interface {
 	// Observe tells the decider that observe applied every write up to tt to
 	// the engine. pks are the keys of the write at tt, none for a TimeTick. It
 	// removes the committed entries of pks from the in-flight set (rule A: the
-	// engine first, then the set), raises the observed time tick and removes
-	// the in-doubt entries that it passed.
+	// engine first, then the set) and raises the observed time tick.
 	Observe(tt uint64, pks []PK)
 
 	// WaitUntil makes writes of the vchannel wait until observe reaches tt.
@@ -108,35 +110,69 @@ func (e *WaitError) Wait(ctx context.Context) error {
 	return e.d.inflight.waitObserved(ctx, e.TimeTick, e.d.stop, e.d.vchannel)
 }
 
-// DecideRequest describes one autocommit row write in primary key index terms.
+// WriteKind selects the decision mode of Decide.
+type WriteKind uint8
+
+const (
+	// KindPut is an autocommit Insert V2 or Upsert V2 row write.
+	// Zero value defaults to KindPut.
+	KindPut WriteKind = iota
+
+	// KindDelete is an autocommit single-partition Delete.
+	// AllPartitions Delete does not enter Decider or inflightSet.
+	KindDelete
+)
+
+// DecideRequest describes one autocommit write in primary key index terms.
 type DecideRequest struct {
+	Kind WriteKind
+
+	// PKs are the distinct primary keys of this write, in request order.
+	// Callers must ensure PKs contains no duplicates; passing duplicate PKs
+	// returns an internal error without registering any key.
 	PKs []PK
+
+	// PartitionIDs is used when Kind == KindPut: either a single element
+	// broadcast to all keys in PKs (common single-partition batch), or one
+	// partition ID per key (len == len(PKs)). Must be empty when len(PKs) == 0.
+	// Ignored for KindDelete.
+	PartitionIDs []int64
+
+	// PartitionID is used when Kind == KindDelete: the concrete target
+	// partition ID to verify against. Ignored for KindPut.
+	PartitionID int64
 }
 
 // WriteIntent is a decision that has not been confirmed yet. It belongs to one
 // append and must not be shared between goroutines.
 //
-// CompanionDeletePKs returns the keys of the write that already exist and need
-// an all-partitions delete effect at the same visibility time tick.
+// CompanionDeletePKs returns the keys of a KindPut write that already exist
+// (in any partition) and need an all-partitions delete effect at the same
+// visibility time tick.
 //
-// LockWait returns how long Decide waited for the earlier writes of the same keys.
+// MatchedIndices returns the strictly ascending indices into req.PKs of a
+// KindDelete write whose live row currently resides in req.PartitionID.
 //
-// Appended reports that the write is in the WAL at time tick tt. It does not
-// write the engine: observe applies the appended message. It fills in the time
-// tick, releasing the lock of its keys while keeping them in the in-flight set
-// until observe applies them.
+// LockWait returns how long Decide waited for earlier pending writes of the
+// same keys.
 //
-// NotAppended reports that the append failed and is known not to be in the WAL,
-// a redo for example. The registration is removed immediately and the lock is
-// released.
+// Appended reports that the write is durably in the WAL at time tick tt (tt > 0).
+// It does not write the engine: observe applies the appended message. For
+// KindPut it keeps all req.PKs in the in-flight set until observe applies them;
+// for KindDelete it keeps only the matched keys and immediately drops unmatched
+// keys. Panics if called on a zero-match KindDelete intent or with tt == 0 when
+// a write is registered.
 //
-// InDoubt reports that the append failed but may be in the WAL at a time tick
-// up to tt. tt must not be 0. The keys stay present in the in-flight set until
-// observe passes tt, and no longer block other writes.
+// NotAppended reports that the write did not enter the WAL (pre-physical
+// rejection, IgnoreOperation, or fenced/unavailable WAL). The registration is
+// removed immediately and the lock is released.
 type WriteIntent struct {
 	d                  *decider
-	companionDeletePKs []PK
-	write              *inflightWrite // the registration in the in-flight set; nil when req.PKs is empty
+	kind               WriteKind
+	companionDeletePKs []PK  // KindPut: PKs that already exist (any partition)
+	matchedIndices     []int // KindDelete: strictly ascending indices into req.PKs matching PartitionID
+	write              *inflightWrite
+	zeroMatch          bool // KindDelete with len(req.PKs) > 0 and len(matchedIndices) == 0 (already aborted)
 	lockWait           time.Duration
 	resolved           bool
 }
@@ -165,24 +201,4 @@ func (p PK) Encode() []byte {
 		return codec.EncodeVarcharPK(p.s)
 	}
 	return codec.EncodeInt64PK(p.i)
-}
-
-// lockKey returns the key of the primary key in the in-flight set: the value of
-// an int64 key, or the 64-bit FNV-1a hash of a varchar key. Two varchar keys
-// with the same hash share one key in the set. That only adds a wait for the
-// other key and a companion delete of a key that may not exist, both safe.
-func (p PK) lockKey() uint64 {
-	if !p.varchar {
-		return uint64(p.i)
-	}
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for i := 0; i < len(p.s); i++ {
-		h ^= uint64(p.s[i])
-		h *= prime64
-	}
-	return h
 }

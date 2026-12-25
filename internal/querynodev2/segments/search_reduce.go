@@ -36,7 +36,7 @@ func getSearchResultDedupKey(data *schemapb.SearchResultData, idx int64, pk inte
 	}, nil
 }
 
-type SearchCommonReduce struct{}
+type SearchCommonReduce struct{ selectRow func(int, int64) }
 
 // reduceFieldsData presizes the output columns for at most rowCap rows.
 func reduceFieldsData(searchResultData []*schemapb.SearchResultData, rowCap int64) []*schemapb.FieldData {
@@ -158,6 +158,9 @@ func (scr *SearchCommonReduce) ReduceSearchResultData(ctx context.Context, searc
 				fieldsData := searchResultData[sel].FieldsData
 				fieldIdxs := idxComputers[sel].Compute(idx)
 				retSize += typeutil.AppendFieldData(ret.FieldsData, fieldsData, idx, fieldIdxs...)
+				if scr.selectRow != nil {
+					scr.selectRow(sel, idx)
+				}
 				typeutil.AppendPKs(ret.Ids, id)
 				ret.Scores = append(ret.Scores, score)
 				if searchResultData[sel].ElementIndices != nil && ret.ElementIndices != nil {
@@ -187,7 +190,7 @@ func (scr *SearchCommonReduce) ReduceSearchResultData(ctx context.Context, searc
 	return ret, nil
 }
 
-type SearchGroupByReduce struct{}
+type SearchGroupByReduce struct{ selectRow func(int, int64) }
 
 func (sbr *SearchGroupByReduce) ReduceSearchResultData(ctx context.Context, searchResultData []*schemapb.SearchResultData, info *reduce.ResultInfo) (*schemapb.SearchResultData, error) {
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, "ReduceSearchResultData")
@@ -315,6 +318,11 @@ func (sbr *SearchGroupByReduce) ReduceSearchResultData(ctx context.Context, sear
 			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
 		}
 	}
+	if sbr.selectRow != nil {
+		for _, ref := range acceptedRows {
+			sbr.selectRow(ref.ResultIdx, ref.RowIdx)
+		}
+	}
 	if err := writeGroupByOutput(ret, acceptedRows, searchResultData, info); err != nil {
 		return ret, merr.Wrap(err, "failed to construct group by output")
 	}
@@ -329,10 +337,14 @@ func (sbr *SearchGroupByReduce) ReduceSearchResultData(ctx context.Context, sear
 }
 
 func InitSearchReducer(info *reduce.ResultInfo) SearchReduce {
+	return searchReducerWithSelection(info, nil)
+}
+
+func searchReducerWithSelection(info *reduce.ResultInfo, selectRow func(int, int64)) SearchReduce {
 	if info.HasGroupBy() {
-		return &SearchGroupByReduce{}
+		return &SearchGroupByReduce{selectRow: selectRow}
 	}
-	return &SearchCommonReduce{}
+	return &SearchCommonReduce{selectRow: selectRow}
 }
 
 // reduceGroupEntry tracks one composite-key bucket during SearchGroupByReduce.

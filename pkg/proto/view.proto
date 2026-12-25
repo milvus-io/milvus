@@ -81,6 +81,15 @@ message DataViewOfCollection {
     DataVersion minimum_handoff_data_version = 5;
 }
 
+// SplitSource anchors a target shard's Standby QueryView to its parent source shard
+// for pre-cutover dual-source TransformLog subscription, SN shadow growing tailing,
+// and tail-drain crash recovery until all post-switch tail data is materialized.
+message SplitSource {
+    string parent_vchannel = 1;
+    uint64 growing_start_after_timetick = 2;
+    uint64 switch_timetick = 3; // 0 before ordered SwitchShardSplit; T_switch after cutover.
+}
+
 // DataViewOfShard groups loadable segments by partition for one vchannel.
 message DataViewOfShard {
     string vchannel = 1;
@@ -93,6 +102,7 @@ message DataViewOfShard {
     uint64 compacted_transform_start_after_timetick = 4;
     // Collection StreamingVersion of this shard's latest Growing-to-Sealed publication.
     int64 required_streaming_version = 5;
+    SplitSource split_source = 6; // Present while this target depends on its parent shard.
 }
 
 message DataViewOfPartition {
@@ -147,6 +157,7 @@ message QueryViewMeta {
     int64 required_streaming_version = 10;
     // Copied from the selected DataView. Absent or zero means this View's own DataVersion.
     DataVersion minimum_handoff_data_version = 11;
+    SplitSource split_source = 12; // Parent anchor for dual-source TransformLog & shadow growing.
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.
@@ -168,6 +179,22 @@ message ClusteredPartitionStats {
 message QueryViewOfQueryNode {
     int64 node_id = 1;
     repeated QueryViewOfPartition partitions = 2;
+    // QN report only: explicitly failed preparation requirements for this View.
+    // Absence is not failure; other segments may still be preparing or awaiting
+    // readiness notification. Empty on reports without specific failure facts.
+    repeated SegmentPerparingFailure failed_segments = 3;
+}
+
+message SegmentPerparingFailure {
+    enum Reason {
+        Unknown = 0;
+        MemoryLimitExceeded = 1;
+        DiskLimitExceeded = 2;
+        ResourceReservationFailed = 3;
+        UnsupportedCapability = 4;
+    }
+    int64 segment_id = 1;
+    Reason reason = 2;
 }
 
 // QueryViewVersion is ordered lexicographically by
@@ -211,7 +238,16 @@ message SyncResponse {
         SyncQueryViewsResponse views = 1;
         SyncCloseResponse close = 2;
         ViewFeedbackReport view_feedback = 3;
+        NodeResourceWatermarks resource_watermarks = 4;
     }
+}
+
+// Node-wide admission pressure, independent of QueryView state or identity.
+// 100 means the loader admission limit is reached, not necessarily host capacity.
+// Missing reports mean unknown; an explicitly reported zero means no pressure.
+message NodeResourceWatermarks {
+    double memory = 1;
+    double disk = 2;
 }
 
 // SyncQueryViewsResponse reports the follower's latest local states.

@@ -3119,190 +3119,12 @@ func TestSnapshotManager_BuildPartitionMapping_DroppingPartition(t *testing.T) {
 	assert.Nil(t, result)
 }
 
-// --- Test validateCMEKCompatibility ---
-
-func TestSnapshotManager_ValidateCMEKCompatibility_NonEncryptedSnapshot(t *testing.T) {
-	ctx := context.Background()
-
-	// Non-encrypted snapshot (no cipher.ezID in properties)
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "other_key", Value: "other_value"},
-				},
-			},
-		},
-	}
-
-	// Target database: non-encrypted database
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name:       "target_db",
-			Properties: []*commonpb.KeyValuePair{},
-		}),
-	}
-
-	// Should pass - non-encrypted snapshot to non-encrypted database
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.NoError(t, err)
-}
-
-func TestSnapshotManager_ValidateCMEKCompatibility_SameEZDatabase(t *testing.T) {
-	ctx := context.Background()
-
-	// Encrypted snapshot with ezID = 12345
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "cipher.ezID", Value: "12345"},
-				},
-			},
-		},
-	}
-
-	// Target database: same ezID
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name: "target_db",
-			Properties: []*commonpb.KeyValuePair{
-				{Key: "cipher.ezID", Value: "12345"},
-				{Key: "cipher.key", Value: "encrypted_root_key"},
-			},
-		}),
-	}
-
-	// Should pass - same encryption zone
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.NoError(t, err)
-}
-
-func TestSnapshotManager_ValidateCMEKCompatibility_NonEncryptedDatabase(t *testing.T) {
-	ctx := context.Background()
-
-	// Encrypted snapshot with ezID = 12345
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "cipher.ezID", Value: "12345"},
-				},
-			},
-		},
-	}
-
-	// Target database: non-encrypted database
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name:       "target_db",
-			Properties: []*commonpb.KeyValuePair{
-				// No cipher.enabled property or set to false
-			},
-		}),
-	}
-
-	// Should fail - cannot restore encrypted snapshot to non-encrypted database
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, merr.ErrParameterInvalid))
-	assert.Contains(t, err.Error(), "non-encrypted database")
-}
-
-func TestSnapshotManager_ValidateCMEKCompatibility_DifferentEZDatabase(t *testing.T) {
-	ctx := context.Background()
-
-	// Encrypted snapshot with ezID = 12345
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "cipher.ezID", Value: "12345"},
-				},
-			},
-		},
-	}
-
-	// Target database: different ezID (67890)
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name: "target_db",
-			Properties: []*commonpb.KeyValuePair{
-				{Key: "cipher.enabled", Value: "true"},
-				{Key: "cipher.ezID", Value: "67890"},
-				{Key: "cipher.key", Value: "test-root-key"},
-			},
-		}),
-	}
-
-	// Should fail - different encryption zone
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, merr.ErrParameterInvalid))
-	assert.Contains(t, err.Error(), "different encryption zone")
-	assert.Contains(t, err.Error(), "12345")
-	assert.Contains(t, err.Error(), "67890")
-}
-
 func TestSnapshotManager_ValidateCMEKCompatibility_DatabaseNotFound(t *testing.T) {
-	ctx := context.Background()
-
-	// Encrypted snapshot with ezID = 12345
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "cipher.ezID", Value: "12345"},
-				},
-			},
-		},
-	}
-
-	// The target database does not exist.
 	sm := &Manager{meta: meta.NewMetaWithDatabases()}
-
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.ErrorIs(t, err, merr.ErrDatabaseNotFound)
-	assert.Contains(t, err.Error(), "failed to describe target database")
-}
-
-func TestSnapshotManager_ValidateCMEKCompatibility_NonEncryptedToEncrypted(t *testing.T) {
-	ctx := context.Background()
-
-	// Non-encrypted snapshot (no cipher.ezID in properties)
-	snapshotData := &snapshotstorage.SnapshotData{
-		Collection: &datapb.CollectionDescription{
-			Schema: &schemapb.CollectionSchema{
-				Properties: []*commonpb.KeyValuePair{
-					{Key: "other_key", Value: "other_value"},
-				},
-			},
-		},
-	}
-
-	// Target database: encrypted database
-	sm := &Manager{
-		meta: meta.NewMetaWithDatabases(&metacache.DatabaseInfo{
-			Name: "target_db",
-			Properties: []*commonpb.KeyValuePair{
-				{Key: "cipher.enabled", Value: "true"},
-				{Key: "cipher.ezID", Value: "12345"},
-				{Key: "cipher.key", Value: "test-root-key"},
-			},
-		}),
-	}
-
-	// Should fail - cannot restore non-encrypted collection to CMEK-encrypted database
-	err := sm.validateCMEKCompatibility(ctx, snapshotData, "target_db")
-
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, merr.ErrParameterInvalid))
-	assert.Contains(t, err.Error(), "cannot restore non-encrypted collection to CMEK-encrypted database")
+	data := &snapshotstorage.SnapshotData{Collection: &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{}}}
+	err := sm.validateCMEKCompatibility(data, "target_db")
+	require.ErrorIs(t, err, merr.ErrDatabaseNotFound)
+	require.ErrorContains(t, err, "failed to describe target database")
 }
 
 // --- Test RestoreCollection ---
@@ -6049,8 +5871,6 @@ func TestRestoreExternalSnapshot_BroadcastCarriesExternalSpec(t *testing.T) {
 		}).Build()
 	defer mockReadExternal.UnPatch()
 
-	mockValidateCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-	defer mockValidateCMEK.UnPatch()
 	phase0Lock := meta.NewMockBroadcastAPIImpl()
 	mockRestoreCollection := mockey.Mock((*Manager).RestoreCollection).To(
 		func(
@@ -6521,17 +6341,13 @@ func TestRestoreExternalSnapshot_SerializesSameTarget(t *testing.T) {
 		}).Build()
 	defer mockResolve.UnPatch()
 
-	mockValidateTarget := mockey.Mock((*Manager).validateRestoreTargetAbsent).Return(nil).Build()
-	defer mockValidateTarget.UnPatch()
 	mockReadExternal := mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).
 		Return(snapshotData, nil).Build()
 	defer mockReadExternal.UnPatch()
-	mockValidateCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
-	defer mockValidateCMEK.UnPatch()
 	mockFinishRestore := mockey.Mock((*Manager).finishRestoreSnapshot).Return(int64(77), nil).Build()
 	defer mockFinishRestore.UnPatch()
 
-	sm := &Manager{snapshotMeta: &SnapshotMeta{}}
+	sm := &Manager{meta: NewRestoreAbsentTargetMeta(), snapshotMeta: &SnapshotMeta{}}
 	callRestore := func() error {
 		_, err := sm.RestoreExternalSnapshot(
 			ctx,
@@ -6734,6 +6550,130 @@ func TestRestoreSnapshot_PinOwnershipOnFailure(t *testing.T) {
 	}
 }
 
+func TestRestoreSnapshot_CMEKAdmission(t *testing.T) {
+	t.Run("local", func(t *testing.T) { testRestoreSnapshotCMEKAdmission(t, true) })
+	t.Run("external", func(t *testing.T) { testRestoreSnapshotCMEKAdmission(t, false) })
+}
+
+func testRestoreSnapshotCMEKAdmission(t *testing.T, local bool) {
+	t.Helper()
+	ez := func(values ...string) []*commonpb.KeyValuePair {
+		var props []*commonpb.KeyValuePair
+		for _, value := range values {
+			props = append(props, &commonpb.KeyValuePair{Key: common.EncryptionEzIDKey, Value: value})
+		}
+		return props
+	}
+	encryptedDB := append(ez("17"), &commonpb.KeyValuePair{Key: common.EncryptionRootKeyKey, Value: "root"})
+	for _, tc := range []struct {
+		name                             string
+		schema, collection, db           []*commonpb.KeyValuePair
+		missingCollection, missingSchema bool
+		want                             error
+	}{
+		{name: "missing collection", missingCollection: true, want: merr.ErrParameterInvalid},
+		{name: "missing schema", missingSchema: true, want: merr.ErrParameterInvalid},
+		{name: "plain", collection: []*commonpb.KeyValuePair{{Key: "other", Value: "1"}}},
+		{name: "plain to encrypted", db: encryptedDB, want: merr.ErrParameterInvalid},
+		{name: "same zone", schema: ez("17"), db: encryptedDB, want: merr.ErrOperationNotSupported},
+		{name: "mirrored ID", schema: ez("17"), collection: ez("17"), db: encryptedDB, want: merr.ErrOperationNotSupported},
+		{name: "different zone", schema: ez("18"), db: encryptedDB, want: merr.ErrOperationNotSupported},
+		{name: "encrypted to plain", schema: ez("17"), want: merr.ErrOperationNotSupported},
+		{name: "collection only", collection: ez("17"), want: merr.ErrOperationNotSupported},
+		{name: "empty", schema: ez(""), want: merr.ErrParameterInvalid},
+		{name: "non-numeric", collection: ez("abc"), want: merr.ErrParameterInvalid},
+		{name: "zero", schema: ez("0"), want: merr.ErrParameterInvalid},
+		{name: "leading plus", schema: ez("+17"), want: merr.ErrParameterInvalid},
+		{name: "negative", collection: ez("-1"), want: merr.ErrParameterInvalid},
+		{name: "overflow", schema: ez("9223372036854775808"), want: merr.ErrParameterInvalid},
+		{name: "duplicate schema", schema: ez("17", "17"), want: merr.ErrParameterInvalid},
+		{name: "duplicate collection", collection: ez("17", "18"), want: merr.ErrParameterInvalid},
+		{name: "conflict", schema: ez("17"), collection: ez("18"), want: merr.ErrParameterInvalid},
+		{name: "malformed mirror", schema: ez("17"), collection: ez(""), want: merr.ErrParameterInvalid},
+		{name: "orphan key", collection: []*commonpb.KeyValuePair{{Key: common.EncryptionRootKeyKey, Value: "root"}}, want: merr.ErrParameterInvalid},
+		{name: "conflicting flag", schema: ez("17"), collection: []*commonpb.KeyValuePair{{Key: common.EncryptionEnabledKey, Value: "false"}}, want: merr.ErrParameterInvalid},
+		{name: "unexpected cipher key", schema: []*commonpb.KeyValuePair{{Key: "cipher.unknown", Value: "1"}}, want: merr.ErrParameterInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := createTestSnapshotDataForMeta()
+			data.Collection.Schema.Properties = tc.schema
+			data.Collection.Properties = tc.collection
+			if tc.missingSchema {
+				data.Collection.Schema = nil
+			}
+			if tc.missingCollection {
+				data.Collection = nil
+			}
+			sm := &Manager{
+				meta:         meta.NewMetaWithDatabases(&metacache.DatabaseInfo{Name: "db", Properties: tc.db}),
+				snapshotMeta: &SnapshotMeta{},
+			}
+			finish := mockey.Mock((*Manager).finishRestoreSnapshot).Return(int64(77), nil).Build()
+			defer finish.UnPatch()
+			create := mockey.Mock((*Manager).RestoreCollection).Return(int64(1), nil).Build()
+			defer create.UnPatch()
+			closed := 0
+			phase0 := &mockBroadcastAPI{
+				closeFn:     func() { closed++ },
+				broadcastFn: func() { t.Fatal("unexpected phase-0 broadcast") },
+			}
+			start := func(context.Context, int64, string) (broadcaster.BroadcastAPI, error) {
+				t.Fatal("unexpected broadcast")
+				return nil, nil
+			}
+			rollback := func(context.Context, string, string) error {
+				t.Fatal("unexpected rollback")
+				return nil
+			}
+			ctx := context.Background()
+			var jobID int64
+			var err error
+			if local {
+				var released []int64
+				defer mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(func(_ *SnapshotMeta, _ context.Context, id int64) (int64, string, int, error) {
+					released = append(released, id)
+					return 100, "snap", 0, nil
+				}).Build().UnPatch()
+				defer mockey.Mock((*SnapshotMeta).PinSnapshot).Return(int64(42), 1, nil).Build().UnPatch()
+				defer mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(data, nil).Build().UnPatch()
+				jobID, err = sm.RestoreSnapshot(ctx, 100, "snap", "target", "db",
+					func(context.Context, int64, string, string, string) (broadcaster.BroadcastAPI, error) {
+						return phase0, nil
+					}, start, rollback, nil)
+				if tc.want != nil {
+					assert.Equal(t, []int64{42}, released)
+				} else {
+					assert.Empty(t, released)
+				}
+			} else {
+				defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{}, nil).Build().UnPatch()
+				defer mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).Return(data, nil).Build().UnPatch()
+				jobID, err = sm.RestoreExternalSnapshot(ctx, "s3://bucket/snapshot.json", "target", "db", "",
+					func(context.Context, string, string) (broadcaster.BroadcastAPI, error) { return phase0, nil },
+					start, rollback, nil)
+			}
+			require.Equal(t, 1, closed)
+			key := restoreTarget{dbName: "db", collectionName: "target"}
+			require.True(t, sm.restoreTargetLock.TryLock(key))
+			sm.restoreTargetLock.Unlock(key)
+			if tc.want == nil {
+				require.NoError(t, err)
+				require.Equal(t, int64(77), jobID)
+				require.Equal(t, 1, finish.Times())
+				return
+			}
+			require.ErrorIs(t, err, tc.want)
+			if tc.want == merr.ErrOperationNotSupported {
+				require.ErrorContains(t, err, "bulk import")
+				require.ErrorContains(t, err, "source_type=snapshot")
+			}
+			require.Zero(t, jobID)
+			require.Zero(t, finish.Times())
+			require.Zero(t, create.Times())
+		})
+	}
+}
+
 func TestRestoreExternalSnapshot_PreparationFailuresReleaseLocks(t *testing.T) {
 	for _, stage := range []string{"empty URI", "phase zero lock", "snapshot read", "CMEK", "nameless snapshot"} {
 		t.Run(stage, func(t *testing.T) {
@@ -6747,17 +6687,15 @@ func TestRestoreExternalSnapshot_PreparationFailuresReleaseLocks(t *testing.T) {
 			}
 			mResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{}, nil).Build()
 			defer mResolve.UnPatch()
-			var readErr, cmekErr error
+			var readErr error
 			if stage == "snapshot read" {
 				readErr = merr.ErrDataIntegrity
 			}
 			if stage == "CMEK" {
-				cmekErr = merr.ErrParameterInvalid
+				data.Collection.Schema = nil
 			}
 			mRead := mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).Return(data, readErr).Build()
 			defer mRead.UnPatch()
-			mCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(cmekErr).Build()
-			defer mCMEK.UnPatch()
 			closed := 0
 			mFinish := mockey.Mock((*Manager).finishRestoreSnapshot).To(
 				func(_ *Manager, _ context.Context, _ *mlog.Logger, _ *snapshotstorage.SnapshotData,
@@ -9025,4 +8963,192 @@ func TestSnapshotManager_RestoreData_LegacyFingerprintPreservedForReload(t *test
 	matched, err := snapshotstorage.VerifySnapshotFingerprint(original, capturedFingerprint)
 	require.NoError(t, err)
 	assert.True(t, matched)
+}
+
+func TestSnapshotManager_RestoreExternalData_PermanentReadErrorRedactsJobLogsAndPreservesCreatesCollection(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug", Format: "json"})
+
+	secretKey := "test-access-id"
+	secretVal := "test-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}, nil).Build()
+	defer mockResolve.UnPatch()
+
+	// A byte limit in the middle of a multibyte path used to make the
+	// failed job impossible to marshal in the restore callback.
+	longPath := strings.Repeat("路径/", 200)
+	rawErr := merr.WrapErrIoPermissionDenied(
+		longPath+"metadata/1.json",
+		errors.New("S3 403 InvalidAccessKeyId access_key_id="+secretKey+" access_key_value="+secretVal),
+	)
+	mockReadSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, rawErr).Build()
+	defer mockReadSnapshot.UnPatch()
+
+	var captured *datapb.CopySegmentJob
+	mockGetJob := mockey.Mock((*copysegment.Meta).GetJob).Return(nil).Build()
+	defer mockGetJob.UnPatch()
+	mockAddJob := mockey.Mock((*copysegment.Meta).AddJob).To(
+		func(_ *copysegment.Meta, _ context.Context, job copysegment.CopySegmentJob) error {
+			captured = job.(*copysegment.Job).CopySegmentJob
+			return nil
+		}).Build()
+	defer mockAddJob.UnPatch()
+
+	sm := &Manager{
+		snapshotMeta:    &SnapshotMeta{},
+		copySegmentMeta: &copysegment.Meta{},
+	}
+
+	jobID, err := sm.restoreData(
+		context.Background(),
+		100,
+		"snap1",
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		200,
+		701,
+		0,
+		true,
+		externalSpec,
+		"",
+		&restorePublication{createsCollection: true},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, int64(701), jobID)
+	require.NotNil(t, captured)
+	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, captured.GetState())
+	assert.True(t, captured.GetCreatesCollection())
+	assert.NotContains(t, captured.GetReason(), secretKey)
+	assert.NotContains(t, captured.GetReason(), secretVal)
+	assert.Contains(t, captured.GetReason(), "<redacted>")
+	require.Contains(t, captured.GetReason(), longPath)
+	_, err = proto.Marshal(captured)
+	require.NoError(t, err)
+
+	info := sm.buildRestoreInfo(&copysegment.Job{CopySegmentJob: captured})
+	assert.NotContains(t, info.GetReason(), secretKey)
+	assert.NotContains(t, info.GetReason(), secretVal)
+
+	logs := sink.String()
+	assert.Contains(t, logs, `"error":"failed to read external snapshot data`)
+	assert.NotContains(t, logs, `"reason":`)
+	assert.NotContains(t, logs, secretKey)
+	assert.NotContains(t, logs, secretVal)
+}
+
+func TestSnapshotManager_RestoreExternalData_TransientReadErrorRedactsChainAndLogs(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug"})
+
+	secretKey := "test-access-id"
+	secretVal := "test-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}, nil).Build()
+	defer mockResolve.UnPatch()
+
+	transientErr := merr.WrapErrIoTooManyRequests("s3://bucket/path", errors.New("503 timeout access_key_id="+secretKey+" access_key_value="+secretVal))
+	mockReadSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, transientErr).Build()
+	defer mockReadSnapshot.UnPatch()
+
+	mockGetJob := mockey.Mock((*copysegment.Meta).GetJob).Return(nil).Build()
+	defer mockGetJob.UnPatch()
+
+	sm := &Manager{
+		snapshotMeta:    &SnapshotMeta{},
+		copySegmentMeta: &copysegment.Meta{},
+	}
+
+	jobID, err := sm.RestoreExternalData(
+		context.Background(),
+		100,
+		"snap1",
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		200,
+		702,
+		externalSpec,
+		"",
+	)
+	require.Error(t, err)
+	assert.Zero(t, jobID)
+	assert.True(t, errors.Is(err, merr.ErrIoTooManyRequests))
+	assert.Equal(t, merr.Code(merr.ErrIoTooManyRequests), merr.Code(err))
+	assert.True(t, merr.IsRetryableErr(err))
+
+	wrappedForAck := merr.Wrap(err, "ack callback failed")
+	mlog.Warn(t.Context(), "ack callback retry", mlog.Err(wrappedForAck))
+
+	status := merr.Status(wrappedForAck)
+	for _, surface := range []string{
+		err.Error(),
+		fmt.Sprintf("%+v", err),
+		errors.Cause(err).Error(),
+		wrappedForAck.Error(),
+		fmt.Sprintf("%+v", wrappedForAck),
+		status.GetReason(),
+		status.GetDetail(),
+		sink.String(),
+	} {
+		assert.NotContains(t, surface, secretKey)
+		assert.NotContains(t, surface, secretVal)
+	}
+	assert.Contains(t, err.Error(), "<redacted>")
+}
+
+func TestSnapshotManager_RestoreExternalSnapshot_PreflightRedactsReadError(t *testing.T) {
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug"})
+
+	secretKey := "preflight-access-id"
+	secretVal := "preflight-access-value"
+	externalSpec := `{"extfs":{"access_key_id":"` + secretKey + `","access_key_value":"` + secretVal + `"}}`
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	mockResolve := mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}, nil).Build()
+	defer mockResolve.UnPatch()
+
+	rawErr := merr.WrapErrIoPermissionDenied("root/snapshots/100/metadata/1.json", errors.New("403 ak="+secretKey+" sk="+secretVal))
+	mockReadSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, rawErr).Build()
+	defer mockReadSnapshot.UnPatch()
+
+	sm := &Manager{
+		snapshotMeta: &SnapshotMeta{},
+	}
+	mockAbsent := mockey.Mock((*Manager).validateRestoreTargetAbsent).Return(nil).Build()
+	defer mockAbsent.UnPatch()
+
+	_, err := sm.RestoreExternalSnapshot(
+		context.Background(),
+		"s3://bucket/root/snapshots/100/metadata/1.json",
+		"target_coll",
+		"default",
+		externalSpec,
+		func(_ context.Context, _, _ string) (broadcaster.BroadcastAPI, error) {
+			return &mockBroadcastAPI{closeFn: func() {}}, nil
+		},
+		nil,
+		nil,
+		nil,
+	)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, merr.ErrIoPermissionDenied))
+	for _, surface := range []string{
+		err.Error(),
+		fmt.Sprintf("%+v", merr.Wrap(err, "rpc failed")),
+		merr.Status(err).GetReason(),
+		sink.String(),
+	} {
+		assert.NotContains(t, surface, secretKey)
+		assert.NotContains(t, surface, secretVal)
+	}
+	assert.Contains(t, err.Error(), "<redacted>")
 }
