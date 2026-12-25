@@ -946,3 +946,79 @@ func TestServerExecuteDQLDoesNotRecordChildSearchGRPCLatency(t *testing.T) {
 	require.Equal(t, beforeSearchLatency, grpcLatencySampleCount(t, "Search", metrics.SuccessLabel, metrics.CauseNA))
 	require.Equal(t, beforeSearchCount+2, testutil.ToFloat64(searchSuccess))
 }
+
+// Observe the cost delivered to the limiter, including rejected attempts.
+// Search metrics are recorded later and cannot establish the cost of a refusal.
+func TestExecuteDQLGRPCChargesNormalizedNQOnRetry(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	for key, value := range map[string]string{
+		params.CommonCfg.AuthorizationEnabled.Key:    "false",
+		params.QuotaConfig.QuotaAndLimitsEnabled.Key: "true",
+	} {
+		previous := params.GetWithDefault(key, "")
+		require.NoError(t, params.Save(key, value))
+		t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+	}
+
+	runner := proxy.NewExecuteDQLTestProxy(t, 1, 1)
+	cache := proxy.InitEmptyMetaCacheForTest()
+	cache.SeedDBInfoForTest(util.DefaultDBName, &metacache.DatabaseInfo{DBID: 1})
+	cache.SeedCollectionForTest(util.DefaultDBName, "vectors", 11)
+	cache.SeedCollectionForTest(util.DefaultDBName, "keys", 12)
+	type charge struct {
+		collection int64
+		nq         int
+	}
+	// One worker makes the item and retry sequence deterministic.
+	charges := make(chan charge, 4)
+	var pkAttempts atomic.Int32
+	component := &executeDQLTestProxy{
+		cache: cache,
+		run:   runner.RunExecuteDQL,
+		limiter: executeDQLTestLimiter{check: func(db int64, targets map[int64][]int64, kind internalpb.RateType, nq int) error {
+			assert.Equal(t, int64(1), db)
+			assert.Equal(t, internalpb.RateType_DQLSearch, kind)
+			assert.Len(t, targets, 1)
+			for id := range targets {
+				select {
+				case charges <- charge{id, nq}:
+				default:
+					t.Error("unexpected additional quota check")
+				}
+				if id == 12 && pkAttempts.Add(1) <= 2 {
+					return merr.WrapErrServiceRateLimit(10)
+				}
+			}
+			return nil
+		}},
+	}
+	client := startExecuteDQLTestProxy(t, component)
+	vectors, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+		Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
+	}}})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	resp, err := client.ExecuteDQL(ctx, &milvuspb.ExecuteDQLRequest{
+		MaxConcurrency: 1,
+		Requests: executeDQLSearchRequests(
+			&milvuspb.SearchRequest{CollectionName: "vectors", SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: vectors}},
+			&milvuspb.SearchRequest{CollectionName: "keys", Nq: 9, SearchInput: &milvuspb.SearchRequest_Ids{
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 1}}}},
+			}},
+		),
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Len(t, resp.GetResults(), 2)
+	for _, item := range resp.GetResults() {
+		require.NoError(t, merr.Error(item.GetStatus()))
+		require.NotNil(t, item.GetSearch())
+	}
+	require.EqualValues(t, 2, component.searchCalls.Load())
+	require.Len(t, charges, 4)
+	for _, want := range []charge{{11, 3}, {12, 2}, {12, 2}, {12, 2}} {
+		require.Equal(t, want, <-charges)
+	}
+}

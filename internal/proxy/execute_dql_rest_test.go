@@ -1010,7 +1010,8 @@ func (l *executeDQLQuotaLimiter) snapshot() []executeDQLQuotaCall {
 func TestExecuteDQLRESTRetryStopsOnPermissionDenial(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hookutil.InitOnceHook()
-		t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
+		previousHook := hookutil.GetHook()
+		t.Cleanup(func() { hookutil.SetTestHook(previousHook) })
 		var attempts, searched []string
 		// Simulate a permission change between the quota rejection and retry.
 		// Mock returns the native Search status, just as a classified refusal does.
@@ -1038,8 +1039,8 @@ func TestExecuteDQLRESTRetryStopsOnPermissionDenial(t *testing.T) {
 		limiter := &executeDQLQuotaLimiter{denyFirst: true}
 		handler := newExecuteDQLRESTHandler(&executeDQLQuotaProxy{Proxy: p.Proxy, cache: p.cache, search: p.Search, limiter: limiter})
 		payload := `{"maxConcurrency":1,"requests":[
-            {"search":{"dbName":"catalog_a","collectionName":"ready","partitionNames":["east"],"data":[[1,0]]}},
-            {"search":{"dbName":"catalog_b","collectionName":"ready","partitionNames":["west"],"data":[[0,1]]}}]}`
+			{"search":{"dbName":"catalog_a","collectionName":"ready","partitionNames":["east"],"data":[[1,0]]}},
+			{"search":{"dbName":"catalog_b","collectionName":"ready","partitionNames":["west"],"data":[[0,1]]}}]}`
 		status, body := recordExecuteDQL(t, handler, strings.NewReader(payload), "")
 		require.Equal(t, http.StatusOK, status)
 		require.Zero(t, body.Code)
