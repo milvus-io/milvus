@@ -31,7 +31,7 @@ std::shared_mutex ThreadPools::mutex_;
 
 namespace {
 // Only read or written under ThreadPools::mutex_, before worker creation.
-std::array<int, 3> worker_nice{10, 10, 10};
+std::array<int, 3> worker_nice{10, 10, 19};
 }  // namespace
 
 void
