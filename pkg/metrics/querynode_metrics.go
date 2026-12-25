@@ -646,7 +646,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.QueryNodeRole,
 			Name:      "load_inflight_bytes",
-			Help:      "Sampled added bytes, dynamic target, and effective byte limit while dynamic inflight is enabled.",
+			Help:      "Sampled in-flight load bytes, dynamic target, and effective byte limit during loading.",
 		}, []string{nodeIDLabelName, "kind"})
 
 	QueryNodeLoadInflightEvents = prometheus.NewCounterVec(

@@ -309,12 +309,14 @@ measurements remain necessary to explain user-visible readiness.
 
 ### In-flight bytes
 
-The [dynamic inflight limit](#dynamic-inflight-limit) exposes two metrics
-per QueryNode, both labeled by `node_id`.
+The pacer reports in-flight usage and [dynamic limit](#dynamic-inflight-limit)
+events per QueryNode, labeled by `node_id`.
 
-* `milvus_querynode_load_inflight_bytes` reports charged bytes
-  (`kind="used"`), the proposed limit (`target`) and the applied limit
-  (`limit`). Gauges return to zero when sampling becomes idle or disabled.
+* `milvus_querynode_load_inflight_bytes` samples charged bytes (`kind="used"`)
+  even with no byte cap. The applied limit (`limit`) is zero without a cap,
+  the static ceiling in `disabled` and `observe`, and the dynamic target in
+  `enforce`. The proposed limit (`target`) is zero when dynamic control is
+  inactive. All three gauges return to zero when idle.
 * `milvus_querynode_load_inflight_events_total` counts adjustments
   (`event="increase"` or `decrease`), unavailable or slow samples (`missed`)
   and additional byte refusals predicted in `observe` (`would_block`).

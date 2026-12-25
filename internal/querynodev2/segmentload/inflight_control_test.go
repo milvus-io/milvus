@@ -111,23 +111,38 @@ func TestInflightSamplerFollowsLiveConfiguration(t *testing.T) {
 	defer pool.Release()
 	s := scheduler.New(pool, func() int { return 1 })
 	defer s.Close()
+	id := paramtable.GetStringNodeID()
+	expectBytes := func(used, target, limit float64) {
+		t.Helper()
+		gauge := func(kind string) float64 {
+			return testutil.ToFloat64(metrics.QueryNodeLoadInflightBytes.WithLabelValues(id, kind))
+		}
+		require.Eventually(t, func() bool {
+			return gauge("used") == used && gauge("target") == target && gauge("limit") == limit
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+	reportInflight(0, 0, 0)
 	l.StartInflightControl(s)
-	sampled := func() bool { return samples.Load() > 0 }
-	require.Never(t, sampled, 2*inflightSamplePeriod, 10*time.Millisecond)
+	expectBytes(64<<20, 0, 125<<20)
+	require.Zero(t, samples.Load())
 	cfg := paramtable.Get()
 	setInflightRatio(t, "0")
 	require.NoError(t, cfg.Save(cfg.QueryNodeCfg.LoadDynamicInflightMode.Key, "enforce"))
-	require.Never(t, sampled, 2*inflightSamplePeriod, 10*time.Millisecond)
+	expectBytes(64<<20, 0, 0)
+	require.Zero(t, samples.Load())
 	setInflightRatio(t, "131072")
-	require.Eventually(t, func() bool {
-		l.pacer.mu.Lock()
-		defer l.pacer.mu.Unlock()
-		return l.pacer.window.target == 48<<20
-	}, 5*time.Second, 10*time.Millisecond)
+	expectBytes(64<<20, 48<<20, 48<<20)
 	setInflightRatio(t, "0")
 	third, err := admitInflight(t.Context(), l, 32<<20)
 	require.NoError(t, err)
 	third.admission.Release()
+	require.NoError(t, cfg.Save(cfg.QueryNodeCfg.LoadDynamicInflightMode.Key, "disabled"))
+	setInflightRatio(t, "131072")
+	expectBytes(64<<20, 0, 125<<20)
+	second.admission.Release()
+	expectBytes(32<<20, 0, 125<<20)
+	first.admission.Release()
+	expectBytes(0, 0, 0)
 }
 
 func TestDynamicWindowRechecksGPUWaiter(t *testing.T) {

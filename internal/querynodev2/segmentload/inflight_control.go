@@ -80,15 +80,16 @@ func (l *Loader) StartInflightControl(s *scheduler.Scheduler) {
 	var reporting bool
 	s.StartInflightSampler(inflightSamplePeriod, func(queued bool) scheduler.InflightHint {
 		mode, ratio := dynamicInflightMode(), inflightRatio()
+		dynamic := mode != "disabled" && ratio > 0
 		p.mu.Lock()
-		ceiling := p.window.ceiling
-		enabled := mode != "disabled" && ratio > 0
-		active := queued || p.inflight.count > 0 || p.window.interval.peak != 0 || p.window.interval.refused
-		if !enabled {
+		if !dynamic {
 			p.window = inflightWindow{}
 		}
+		ceiling := p.window.ceiling
+		active := queued || p.inflight.count > 0 || p.window.interval.peak != 0 || p.window.interval.refused
+		used := p.inflight.usedBytes()
 		p.mu.Unlock()
-		if !enabled || !active {
+		if !active {
 			if reporting {
 				reportInflight(0, 0, 0)
 				reporting = false
@@ -96,7 +97,15 @@ func (l *Loader) StartInflightControl(s *scheduler.Scheduler) {
 			return scheduler.InflightHint{}
 		}
 		reporting = true
-		return p.sampleInflight(mode, ratio, ceiling)
+		if dynamic {
+			return p.sampleInflight(mode, ratio, ceiling)
+		}
+		var limit uint64
+		if ratio > 0 {
+			limit = inflightLimit(hardware.GetMemoryCount(), ratio)
+		}
+		reportInflight(used, 0, limit)
+		return scheduler.InflightHint{}
 	})
 }
 
