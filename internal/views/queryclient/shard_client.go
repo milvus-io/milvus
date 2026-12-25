@@ -387,7 +387,11 @@ func (s *shardViewQueryClient) SearchStreams(
 					subStage := &stage.stages[index]
 					workerRequest := proto.Clone(plannedRequest).(*internalpb.SearchRequest)
 					workerRequest.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
-					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
+					workerCtx := workerContexts[index]
+					if req.Req.GetIsAdvanced() {
+						workerCtx = viewquery.WithHybridCheckpointBranch(workerCtx, index)
+					}
+					stream, err := s.queryServiceClient.SearchOnViewStream(workerCtx, node, &viewpb.SearchOnViewRequest{
 						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: subStage.options,
 					})

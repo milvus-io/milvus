@@ -6,10 +6,13 @@ import (
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/rrcontrol"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -81,6 +84,12 @@ func (s *Framework) searchOnView(ctx context.Context, req *viewpb.SearchOnViewRe
 	if err := validateSearchRequest(req); err != nil {
 		return nil, err
 	}
+	if rrcontrol.Enabled() {
+		unary := req.GetLegacyReq().GetIsAdvanced()
+		if unary || isHybridCheckpointBranch(ctx) {
+			ctx = segments.WithHybridNativeCheckpoint(ctx, unary)
+		}
+	}
 	result, err := s.execution.search(ctx, req)
 	if err != nil {
 		return nil, err
@@ -114,6 +123,13 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 		return status.Error(codes.InvalidArgument, "SearchOnViewStream supports Plain ANN Search and Search Group By only")
 	}
 
+	failpoint.Inject("rrHybridStream", func(enabled failpoint.Value) {
+		if enabled == true {
+			if err := holdRunningRequestHybridStream(stream.Context(), legacyRequest.GetCollectionID(), legacyRequest.GetSerializedExprPlan(), request.GetShardId().GetVchannel()); err != nil {
+				failpoint.Return(err)
+			}
+		}
+	})
 	response, err := s.searchOnView(stream.Context(), request)
 	if err != nil {
 		return err

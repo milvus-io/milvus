@@ -15,6 +15,9 @@
 // limitations under the License.
 
 #include "VectorSearchNode.h"
+#ifdef MILVUS_RR_TEST_CHECKPOINTS
+#include "RRComputeCheckpoint.h"
+#endif
 #include "exec/expression/OffsetPredicate.h"
 
 #include <algorithm>
@@ -205,14 +208,90 @@ PhyVectorSearchNode::GetOutput() {
         search_view.attach_in_filter(&predicate->view());
     }
     try {
-        segment_->vector_search(search_info_,
-                                src_data,
-                                src_offsets,
-                                num_queries,
-                                query_timestamp_,
-                                search_view,
-                                op_context,
-                                search_result);
+#ifdef MILVUS_RR_TEST_CHECKPOINTS
+        std::optional<rrtest::ComputeCheckpoint> checkpoint;
+        // SegCoreSearch stores the request trace in SearchInfo before constructing
+        // the execution plan. Its OpContext carries cancellation but need not have
+        // trace_context populated on this path.
+        if (op_context != nullptr &&
+            search_info_.trace_ctx_.traceID != nullptr) {
+            checkpoint = rrtest::ComputeCheckpoint::Match(
+                tracer::GetTraceIDAsHexStr(&search_info_.trace_ctx_),
+                num_queries,
+                segment_->get_segment_id(),
+                search_info_.trace_ctx_.spanID == nullptr
+                    ? std::string{}
+                    : tracer::GetSpanIDAsHexStr(&search_info_.trace_ctx_));
+        }
+        if (checkpoint) {
+            // Deliberately narrow test contract. Never silently change unsupported
+            // query semantics when a checkpoint is armed.
+            auto field = segment_->get_field_meta(search_info_.field_id_);
+            AssertInfo(
+                field.get_data_type() == DataType::VECTOR_FLOAT &&
+                    !ph.element_level_ && src_offsets == nullptr &&
+                    !search_info_.has_group_by() &&
+                    !search_info_.iterative_filter_execution,
+                "T14 compute checkpoint requires plain FLOAT_VECTOR search");
+            // The first query is real work from the original batch, not a probe.
+            segment_->vector_search(search_info_,
+                                    src_data,
+                                    nullptr,
+                                    1,
+                                    query_timestamp_,
+                                    search_view,
+                                    op_context,
+                                    search_result);
+            AssertInfo(search_result.total_nq_ == 1 &&
+                           !search_result.vector_iterators_.has_value(),
+                       "Unexpected first-batch result at T14 checkpoint");
+            checkpoint->AfterFirstBatch([&] {
+                return op_context->cancellation_token.isCancellationRequested();
+            });
+            // Use the existing native cancellation check; no injected error.
+            milvus::exec::checkCancellation(query_context_);
+            SearchResult tail;
+            const auto* remaining =
+                reinterpret_cast<const float*>(src_data) + field.get_dim();
+            segment_->vector_search(search_info_,
+                                    remaining,
+                                    nullptr,
+                                    num_queries - 1,
+                                    query_timestamp_,
+                                    search_view,
+                                    op_context,
+                                    tail);
+            AssertInfo(tail.total_nq_ == num_queries - 1 &&
+                           search_result.unity_topK_ == tail.unity_topK_ &&
+                           !tail.vector_iterators_.has_value() &&
+                           search_result.topk_per_nq_prefix_sum_.empty() &&
+                           tail.topk_per_nq_prefix_sum_.empty(),
+                       "Unexpected tail-batch result at T14 checkpoint");
+            search_result.seg_offsets_.insert(search_result.seg_offsets_.end(),
+                                              tail.seg_offsets_.begin(),
+                                              tail.seg_offsets_.end());
+            search_result.distances_.insert(search_result.distances_.end(),
+                                            tail.distances_.begin(),
+                                            tail.distances_.end());
+            search_result.search_storage_cost_.scanned_remote_bytes +=
+                tail.search_storage_cost_.scanned_remote_bytes;
+            search_result.search_storage_cost_.scanned_total_bytes +=
+                tail.search_storage_cost_.scanned_total_bytes;
+            search_result.total_nq_ = num_queries;
+            search_result.used_interim_index_ |= tail.used_interim_index_;
+        } else {
+#endif
+            segment_->vector_search(search_info_,
+                                    src_data,
+                                    src_offsets,
+                                    num_queries,
+                                    query_timestamp_,
+                                    search_view,
+                                    op_context,
+                                    search_result);
+#ifdef MILVUS_RR_TEST_CHECKPOINTS
+        }
+#endif
     } catch (...) {
         if (predicate != nullptr) {
             predicate->RethrowIfFailed();

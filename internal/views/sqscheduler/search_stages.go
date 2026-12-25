@@ -3,6 +3,8 @@ package sqscheduler
 import (
 	"context"
 
+	"github.com/pingcap/failpoint"
+
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -77,8 +79,19 @@ func (b *searchState) scan(plan *querypb.SearchRequest) *stageRequest {
 	r.gpu = !plan.GetFilterOnly() && b.reads.Collection.IsGpuIndex()
 	r.search = &scheduledSearch{reads: b.reads, req: plan, state: b}
 	r.search.prepare()
+	// A merged scan inherits only its leader's context and shares errors.
+	// Keep an armed branch out of the merge index in either queue order.
+	if r.search.pendingReads > 0 && segments.HybridNativeCheckpointArmed(r.ctx) {
+		r.search.pendingReads = 0
+	}
 	r.release = b.release
+	failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
+		if enabled == true {
+			rrWatch(r)
+		}
+	})
 	r.visit = func(ctx context.Context, i int) error {
+		r.traceScanStart()
 		return b.parts[i].Scan(ctx, b.prepared, []segments.Segment{b.reads.Segments[i].Segment}, r.search.deferRefine)
 	}
 	r.next = func() (*stageRequest, error) {
@@ -97,11 +110,19 @@ func (b *searchState) scan(plan *querypb.SearchRequest) *stageRequest {
 func scanMergedSegment(ctx context.Context, members []*stageTask) ([]error, error) {
 	inputs := make([]execution.SegmentSearchMember, len(members))
 	for i, e := range members {
+		e.request.traceScanStart()
 		scan := e.request.search
 		b := scan.state
 		inputs[i] = execution.SegmentSearchMember{Context: e.request.ctx, Input: b.prepared, Part: b.parts[e.index], DeferExport: scan.deferRefine}
 	}
 	head := members[0]
+	failpoint.Inject("rrGroup", func(enabled failpoint.Value) {
+		if enabled == true {
+			if err := rrExecute(ctx, members); err != nil {
+				failpoint.Return(nil, err)
+			}
+		}
+	})
 	return execution.ScanMergedViewSegment(ctx, head.request.search.reads.Segments[head.index].Segment, inputs)
 }
 

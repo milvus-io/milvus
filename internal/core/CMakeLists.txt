@@ -38,6 +38,7 @@ if ( USE_DYNAMIC_SIMD )
 endif()
 
 project(core)
+option(MILVUS_RR_TEST_CHECKPOINTS "Build test-only native compute checkpoints" OFF)
 include(CheckCXXCompilerFlag)
 if ( APPLE )
     message(STATUS "==============Darwin Environment==============")

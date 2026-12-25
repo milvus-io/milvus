@@ -36,6 +36,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/cockroachdb/errors"
+	"github.com/pingcap/failpoint"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
@@ -656,12 +657,37 @@ func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore
 		mlog.Bool("filterOnly", filterOnly),
 		mlog.Bool("withIndex", hasIndex),
 	)
+	failpoint.Inject("rrWait", func(enabled failpoint.Value) {
+		if enabled == true {
+			if err := holdT14SegmentWait(ctx, log); err != nil {
+				failpoint.Return(nil, err)
+			}
+		}
+	})
 	log.Debug(ctx, "search segment...")
 
 	tr := timerecord.NewTimeRecorder("cgoSearch")
-	result, err := native.Search(ctx, searchReq)
+	nativeCtx := ctx
+	var finishNative func(error)
+	failpoint.Inject("rrNative", func(enabled failpoint.Value) {
+		if enabled == true {
+			var checkpointErr error
+			nativeCtx, finishNative, checkpointErr = instrumentNative(ctx, s.Collection(), s.ID(), searchReq.GetNumOfQuery(), s.segmentType.String(), filterOnly)
+			if checkpointErr != nil {
+				failpoint.Return(nil, checkpointErr)
+			}
+		}
+	})
+	result, err := native.Search(nativeCtx, searchReq)
+	if finishNative != nil {
+		finishNative(err)
+	}
 	if err != nil {
-		log.Warn(ctx, "Search failed")
+		if finishNative != nil {
+			log.Warn(ctx, "Search failed", mlog.Err(err))
+		} else {
+			log.Warn(ctx, "Search failed")
+		}
 		return nil, err
 	}
 	metrics.QueryNodeSQSegmentLatencyInCore.WithLabelValues(paramtable.GetStringNodeID(), metrics.SearchLabel).Observe(float64(tr.ElapseSpan().Microseconds()) / 1000.0)

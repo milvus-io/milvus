@@ -19,15 +19,19 @@ package proxy
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/peer"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/featureusage"
+	"github.com/milvus-io/milvus/internal/proxy/faultevidence"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -70,6 +74,11 @@ func (node *Proxy) registerRequest(ctx context.Context, info reqregistry.Info) (
 			info.TraceID = sc.TraceID().String()
 		}
 	}
+	failpoint.Inject("rrTrace", func(enabled failpoint.Value) {
+		if enabled == true {
+			ctx = faultevidence.WithCounter(ctx)
+		}
+	})
 	return node.requests.Register(ctx, info)
 }
 
@@ -100,7 +109,22 @@ func statusIfCanceled(ctx context.Context, status *commonpb.Status) *commonpb.St
 // about whether the request was canceled.
 func finishRequest(ctx context.Context, entry *reqregistry.Entry, status *commonpb.Status) *commonpb.Status {
 	entry.Finish()
-	return statusIfCanceled(ctx, status)
+	status = statusIfCanceled(ctx, status)
+	failpoint.Inject("rrTrace", func(enabled failpoint.Value) {
+		if enabled == true {
+			if entry != nil && trace.SpanFromContext(ctx).IsRecording() {
+				_, evidence := otel.Tracer("milvus.request-evidence").Start(ctx, "Proxy request terminal")
+				evidence.AddEvent("milvus.proxy.request.terminal", trace.WithAttributes(
+					attribute.Int64("application_code", int64(status.GetCode())),
+					attribute.Int64("attempt_count", faultevidence.Count(ctx)),
+					attribute.Bool("operator_canceled", reqregistry.CancelCause(ctx) != nil),
+					attribute.Int64("operator_cancel_effective_ns", faultevidence.CancelEffectiveUnixNano(ctx)),
+				))
+				evidence.End()
+			}
+		}
+	})
+	return status
 }
 
 // listRunningRequests returns the requests registered on this proxy.
@@ -385,6 +409,16 @@ func (node *Proxy) CancelLocalRequests(ctx context.Context, request *milvuspb.Ca
 	// rather than a name this node cannot vouch for. The audit line naming the
 	// operator is written there.
 	canceled, notFound := node.cancelRequests(ctx, request.GetRequestIds(), request.GetUser(), "", request.GetReason())
+	failpoint.Inject("dropCancelReplyAfterApply", func(enabled failpoint.Value) {
+		if enabled == true {
+			if len(canceled) > 0 && strings.HasPrefix(request.GetReason(), "lost-cancel-reply-") {
+				if _, bounded := ctx.Deadline(); bounded {
+					<-ctx.Done()
+					failpoint.Return(nil, ctx.Err())
+				}
+			}
+		}
+	})
 	return &milvuspb.CancelRequestsResponse{
 		Status:   merr.Success(),
 		Canceled: toRunningRequestInfos(canceled),
