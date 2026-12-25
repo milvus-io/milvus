@@ -29,8 +29,9 @@ func TestNewAggregateVarianceReturnsMeanCountAndM2(t *testing.T) {
 	require.ErrorContains(t, err, "invalid Aggregation operator")
 
 	for _, op := range []string{kVarPop, kVarSamp, kStddevPop, kStddevSamp} {
-		isAgg, name, field := MatchAggregationExpression(strings.ToUpper(op) + "( value )")
+		isAgg, name, field, distinct := ParseAggregationExpression(strings.ToUpper(op) + "( value )")
 		require.True(t, isAgg)
+		require.False(t, distinct)
 		require.Equal(t, op, name)
 		require.Equal(t, "value", field)
 

@@ -236,17 +236,14 @@ class ColumnVector final : public SimpleVector {
     template <typename T>
     void
     SetValueAt(size_t index, const T& value) {
-        AssertInfo(index < length_, "SetValueAt index out of range");
-        if constexpr (std::is_same_v<T, Array>) {
-            AssertInfo(type() == DataType::ARRAY,
-                       "Array value requires ARRAY ColumnVector");
-            AssertInfo(value.get_element_type() == element_type_,
-                       "ARRAY value element type {} does not match column "
-                       "element type {}",
-                       value.get_element_type(),
-                       element_type_);
-        }
-        *(reinterpret_cast<T*>(GetRawData()) + index) = value;
+        CheckedSlot<T>(index, value) = value;
+    }
+
+    template <typename T>
+        requires std::is_same_v<T, Array>
+    void
+    SetValueAt(size_t index, T&& value) {
+        CheckedSlot<T>(index, value) = std::move(value);
     }
 
     void
@@ -557,6 +554,22 @@ class ColumnVector final : public SimpleVector {
     }
 
  private:
+    template <typename T>
+    T&
+    CheckedSlot(size_t index, const T& value) {
+        AssertInfo(index < length_, "SetValueAt index out of range");
+        if constexpr (std::is_same_v<T, Array>) {
+            AssertInfo(type() == DataType::ARRAY,
+                       "Array value requires ARRAY ColumnVector");
+            AssertInfo(value.get_element_type() == element_type_,
+                       "ARRAY value element type {} does not match column "
+                       "element type {}",
+                       value.get_element_type(),
+                       element_type_);
+        }
+        return static_cast<T*>(GetRawData())[index];
+    }
+
     void
     MaterializeValidity() {
         if (validity_) {

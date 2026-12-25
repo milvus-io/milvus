@@ -788,6 +788,11 @@ func TestQueryTask_all(t *testing.T) {
 	})
 }
 
+func TestOrderByRejectsDistinctAggregates(t *testing.T) {
+	err := validateOrderByFieldsWithGroupBy([]string{"count(distinct price):desc"}, []string{"category"}, nil)
+	require.ErrorContains(t, err, "ORDER BY on aggregate expression")
+}
+
 func TestTranslateOrderByFieldsCompletesGroupOrder(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 201, Name: "region", DataType: schemapb.DataType_Int64},

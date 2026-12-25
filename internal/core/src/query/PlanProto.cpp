@@ -40,6 +40,7 @@
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/function/FunctionFactory.h"
+#include "exec/operator/query-agg/DistinctAggregate.h"
 #include "expr/ITypeExpr.h"
 #include "glog/logging.h"
 #include "knowhere/comp/index_param.h"
@@ -314,6 +315,8 @@ getAggregateOpName(planpb::AggregateOp op) {
             return "m2";
         case planpb::mean:
             return "mean";
+        case planpb::distinct_set:
+            return "distinct_set";
         case planpb::percentile:
             return "percentile";
         default:
@@ -494,6 +497,9 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
                       "Invalid percentile field ID {}",
                       input_agg_field_id);
         }
+        if (aggregate.op() == planpb::distinct_set && input_agg_field_id <= 0) {
+            ThrowInfo(DataFormatBroken, "DISTINCT requires an input field");
+        }
         if (input_agg_field_id == 0) {
             // count(*) do not need input project columns
             auto call = std::make_shared<const expr::CallExpr>(
@@ -527,7 +533,16 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
                 agg_name, std::move(inputs), nullptr);
             aggregates.emplace_back(plan::AggregationNode::Aggregate(call));
             aggregates.back().rawInputTypes_.emplace_back(field_type);
-            if (aggregate.op() == planpb::percentile) {
+            if (aggregate.op() == planpb::distinct_set) {
+                if (aggregate.input_type() !=
+                        static_cast<proto::schema::DataType>(field_type) ||
+                    aggregate.has_percentile()) {
+                    ThrowInfo(DataFormatBroken, "Invalid DISTINCT input");
+                }
+                aggregates.back().resultType_ = DataType::ARRAY;
+                aggregates.back().resultElementType_ =
+                    exec::DistinctElementType(field_type);
+            } else if (aggregate.op() == planpb::percentile) {
                 if (aggregate.input_type() !=
                     static_cast<proto::schema::DataType>(field_type)) {
                     ThrowInfo(DataFormatBroken,
@@ -1009,12 +1024,6 @@ ProtoParser::RetrievePlanNodeFromProto(
         // 4. Build ProjectNode and AggregationNode if needed
         auto group_by_field_count = query.group_by_field_ids_size();
         auto agg_functions_count = query.aggregates_size();
-        plan_node->has_percentile_ =
-            std::any_of(query.aggregates().begin(),
-                        query.aggregates().end(),
-                        [](const auto& aggregate) {
-                            return aggregate.op() == planpb::percentile;
-                        });
         if (group_by_field_count > 0 || agg_functions_count > 0) {
             std::vector<FieldId> project_id_list;
             std::vector<std::string> project_name_list;
@@ -1039,6 +1048,11 @@ ProtoParser::RetrievePlanNodeFromProto(
                               project_id_list,
                               project_name_list,
                               project_type_list);
+
+            plan_node->has_array_aggregate_ = std::any_of(
+                aggregates.begin(), aggregates.end(), [](const auto& agg) {
+                    return agg.resultType_ == DataType::ARRAY;
+                });
 
             // Build ProjectNode and AggregationNode
             plannode =

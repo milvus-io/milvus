@@ -1025,3 +1025,92 @@ func TestGroupedAggregationStreamCancellation(t *testing.T) {
 	require.NoError(t, stream.Close())
 	require.Equal(t, 1, child.closeCount())
 }
+
+func TestUnOrderedReduceStreamDistinctArrays(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "name", DataType: schemapb.DataType_VarChar, Nullable: true},
+	}}
+	count, err := agg.NewAggregate("count", 101, "count(distinct name)", schemapb.DataType_VarChar)
+	require.NoError(t, err)
+	distinct, err := agg.WithDistinct(count, schemapb.DataType_VarChar)
+	require.NoError(t, err)
+	plan, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{distinct})
+	require.NoError(t, err)
+	request := &internalpb.RetrieveRequest{Aggregates: plan.Physical, GroupByFieldIds: []int64{100}}
+	var shards []ReduceStream
+	for _, names := range [][]string{{"a", "b"}, {"b", "c"}} {
+		chunk := newGroupQueryTestChunk([]int64{7, 8}, []int64{0, 0})
+		col := &schemapb.ArrayArray{ElementType: schemapb.DataType_VarChar}
+		for _, row := range [][]string{names, nil} {
+			col.Data = append(col.Data, &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: row}}})
+		}
+		chunk.FieldsData[1] = &schemapb.FieldData{Type: schemapb.DataType_Array, FieldId: 101,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: col}}}}
+		parts, err := SplitRetrieveResult(chunk, 1)
+		require.NoError(t, err)
+		require.Len(t, parts, 2)
+		worker := &queryTestStream{}
+		for _, part := range parts {
+			worker.recv = append(worker.recv, queryTestRecv{chunk: part})
+		}
+		shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
+		require.NoError(t, err)
+		shards = append(shards, shard)
+	}
+	root, err := NewReduceStream(t.Context(), request, schema, shards, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	m, err := plan.FieldMap([]string{"group", "count(distinct name)"}, []string{"group"})
+	require.NoError(t, err)
+	got := map[int64]int64{}
+	for {
+		chunk, err := root.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		out, err := m.Finalize(chunk.GetFieldsData())
+		require.NoError(t, err)
+		got[out[0].GetScalars().GetLongData().Data[0]] = out[1].GetScalars().GetLongData().Data[0]
+	}
+	require.Equal(t, map[int64]int64{7: 3, 8: 0}, got)
+}
+
+func TestUnOrderedReduceStreamGlobalDistinctAcrossChunks(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	sum, err := agg.NewAggregate("sum", 101, "sum(value)", schemapb.DataType_Int64)
+	require.NoError(t, err)
+	distinct, err := agg.WithDistinct(sum, schemapb.DataType_Int64)
+	require.NoError(t, err)
+	plan, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{sum, distinct})
+	require.NoError(t, err)
+	child := &queryTestStream{}
+	for i := int64(0); i < 33; i++ {
+		chunk := newGroupQueryTestChunk(nil, []int64{i + i + 1})
+		set := &schemapb.ArrayArray{ElementType: schemapb.DataType_Int64, Data: []*schemapb.ScalarField{
+			{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{i, i + 1}}}},
+		}}
+		chunk.FieldsData = []*schemapb.FieldData{chunk.FieldsData[1], {
+			Type: schemapb.DataType_Array, FieldId: 101,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: set}}},
+		}}
+		child.recv = append(child.recv, queryTestRecv{chunk: chunk})
+	}
+	request := &internalpb.RetrieveRequest{Aggregates: plan.Physical}
+	stream, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{child}, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stream.Close()) })
+	result, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, []int64{33 * 33}, result.FieldsData[0].GetScalars().GetLongData().Data)
+	values := result.FieldsData[1].GetScalars().GetArrayData().Data[0].GetLongData().Data
+	require.Len(t, values, 34)
+	for i, x := range values {
+		require.Equal(t, int64(i), x)
+	}
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}
