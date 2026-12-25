@@ -607,8 +607,10 @@ StorageTakeRequest::Gather(std::optional<size_t> group,
             continue;
         }
         const auto selected_count = selected.size();
-        auto data = Read(
-            [&] { return accessor->take_async(std::move(selected), token); });
+        auto data = Read([&] {
+            return accessor->take_async(
+                std::move(selected), /*parallelism_hint=*/1, token);
+        });
         if (data.rows.size() != selected_count) {
             ThrowInfo(ErrorCode::DataFormatBroken,
                       "Incomplete storage take for field {}",
