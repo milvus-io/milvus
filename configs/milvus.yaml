@@ -886,10 +886,15 @@ queryNode:
   load:
     poolSizeFactor: auto # Go LoadPool and C++ load executor. Auto uses common.threadCoreCoefficient.middlePriority (default 5 workers per CPU). Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
     scheduler:
-      maxInflightRatio: 0 # Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. The default of 0 disables the byte limit while retaining accounting and resource checks. With a positive limit, an oversized request can run only when idle. Changes do not cancel executing tasks. Invalid values use 0.
-      initialInflightRatio: 0.4 # Initial target in observe and enforce modes as a ratio of QueryNode memory capacity. The 32 MiB minimum never exceeds the maxInflightRatio cap. Changes take effect when entering either mode or resuming after idle. Invalid or non-positive values use 0.4 (40%).
-      dynamicInflightMode: disabled # Adjust the inflight byte limit on sustained native load queue pressure. Requires a positive maxInflightRatio. Use disabled (default), observe (record only), or enforce (apply to new admissions). Invalid values disable adjustment.
       maxPendingPlans: -1 # Maximum pending physical load plans per QueryNode (-1 for unlimited, or 1 to 65536). Counts metadata fetch, preparation, queued plans and admission until execution starts or cancellation cleanup finishes. Changes apply to new requests without canceling existing plans. Invalid values use -1.
+    pacer:
+      dynamicInflightMode: disabled # Adjust the inflight byte limit on sustained native load queue pressure. Requires a positive maxInflightRatio. Use disabled (default), observe (record only), or enforce (apply to new admissions). Invalid values disable adjustment.
+      minInflightRatio: 0 # Minimum dynamic target as a fraction of QueryNode memory. The floor is at least 32 MiB and never exceeds the configured ceiling.
+      initialInflightRatio: 0.4 # Starting fraction of QueryNode memory in observe and enforce modes, clamped to the floor and ceiling. Applies on mode entry or restart after idle.
+      maxInflightRatio: 0.6 # Maximum estimated added bytes across pending cache reservations and executing loads as a fraction of QueryNode memory. Includes mmap disk volume and excludes temporary overhead. Values above 1 are allowed. Set to 0 to disable byte limiting while keeping resource checks. Oversized loads can run alone.
+      decreaseRatio: 0.25 # Fraction removed from the smaller of the current target and recent peak usage under sustained pressure. Valid range (0, 1].
+      increaseRatio: 0.02 # Fraction of the ceiling added per recovery step when demand exceeds the target. Each step is at least 16 MiB, capped at the ceiling. Valid range (0, 1].
+      pressureWaitMs: 150 # Minimum age in milliseconds of the oldest queued native load for a pressure sample. Requires a positive integer.
   exprCache:
     mode: disk # cache mode: 'disk' or 'memory' (sealed segments only)
     minEvalDurationUs: 1000 # global latency filter: skip expressions that eval faster than this (0=disabled)

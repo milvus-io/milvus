@@ -773,8 +773,25 @@ func TestSegmentLoadPacerInflightRatioAboveOne(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), inflightLimit(1000, math.MaxFloat64))
 }
 
-func TestSegmentLoadPacerDefaultInflightAndOverflowRecovery(t *testing.T) {
+func TestSegmentLoadPacerDefaultStaticLimit(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
+	require.Equal(t, "disabled", dynamicInflightMode())
+	// The test loader has 1,000 bytes of memory. Static admission allows 60%.
+	first, err := admitInflight(t.Context(), loader, 600)
+	require.NoError(t, err)
+	defer first.admission.Release()
+	blocked, err := admitInflight(t.Context(), loader, 1)
+	require.ErrorIs(t, err, errInflightLimit)
+	require.True(t, blocked.RetryAdmission)
+	setInflightRatio(t, "0")
+	second, err := admitInflight(t.Context(), loader, 1)
+	require.NoError(t, err)
+	second.admission.Release()
+}
+
+func TestSegmentLoadPacerUncappedInflightAndOverflowRecovery(t *testing.T) {
+	loader := newResourceTestLoader(t, false)
+	setInflightRatio(t, "0")
 	first, err := admitInflight(context.Background(), loader, math.MaxUint64)
 	require.NoError(t, err)
 	second, err := admitInflight(context.Background(), loader, 10)

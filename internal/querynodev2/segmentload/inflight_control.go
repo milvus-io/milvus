@@ -30,6 +30,16 @@ func dynamicInflightMode() string {
 	return paramtable.Get().QueryNodeCfg.LoadDynamicInflightMode.GetValue()
 }
 
+func loadInflightPolicy() inflightPolicy {
+	cfg := &paramtable.Get().QueryNodeCfg
+	return inflightPolicy{
+		minRatio:      cfg.LoadMinInflightRatio.GetAsFloat(),
+		decreaseRatio: cfg.LoadDecreaseRatio.GetAsFloat(),
+		increaseRatio: cfg.LoadIncreaseRatio.GetAsFloat(),
+		pressureWait:  time.Duration(cfg.LoadPressureWaitMs.GetAsInt64()) * time.Millisecond,
+	}
+}
+
 // currentLimit runs under the pacer lock for provisional, final and drain checks.
 func (p *segmentLoadPacer) currentLimit(totalMemory uint64, ratio float64) uint64 {
 	if ratio == 0 && p.window.mode == "" {
@@ -67,7 +77,7 @@ func (p *segmentLoadPacer) refreshWindow(now time.Time, mode string, capacity, c
 		return ceiling
 	case w.mode != mode || (stale && p.inflight.count == 0):
 		initial := inflightLimit(capacity, paramtable.Get().QueryNodeCfg.LoadInitialInflightRatio.GetAsFloat())
-		target := min(ceiling, max(inflightFloor, initial))
+		target := min(ceiling, max(loadInflightPolicy().floor(capacity, ceiling), initial))
 		*w = inflightWindow{mode: mode, ceiling: ceiling, target: target, startedAt: now}
 	case stale || ceiling > w.ceiling:
 		// Losing pressure samples during a load must not pin a reduced target.
@@ -143,6 +153,7 @@ func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCe
 	started := time.Now()
 	capacity, confirmed := hardware.GetMemoryCountWithStatus()
 	utilization, wait, ok := loadresource.LoadAdmissionPressure()
+	policy := loadInflightPolicy()
 
 	p.mu.Lock()
 	now := time.Now()
@@ -166,7 +177,7 @@ func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCe
 	w.interval.track(p.inflight)
 	valid := ok && confirmed && now.Sub(started) <= inflightSamplePeriod
 	if valid {
-		w.sample(now, utilization, wait, activity)
+		w.sample(now, utilization, wait, activity, policy)
 	} else {
 		w.history = inflightHistory{}
 	}

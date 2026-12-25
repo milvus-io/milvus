@@ -27,6 +27,8 @@ import (
 )
 
 func TestInflightWindowReplay(t *testing.T) {
+	paramtable.Init()
+	policy := loadInflightPolicy()
 	const mib = 1 << 20
 	ceiling := inflightLimit(8<<30, 0.2)
 	for _, tc := range []struct {
@@ -46,17 +48,17 @@ func TestInflightWindowReplay(t *testing.T) {
 			w := inflightWindow{mode: "enforce", target: ceiling, ceiling: ceiling}
 			for _, peak := range []uint64{64, 48, 50} {
 				now = now.Add(inflightSamplePeriod)
-				w.sample(now, 0.85, 150*time.Millisecond, inflightInterval{peak: peak * mib, overlapped: true})
+				w.sample(now, 0.85, 150*time.Millisecond, inflightInterval{peak: peak * mib, overlapped: true}, policy)
 			}
 			require.Equal(t, uint64(48*mib), w.target)
 			for i := 0; i < tc.ticks; i++ {
 				require.Equal(t, uint64(48*mib), w.target)
 				now = now.Add(inflightSamplePeriod)
-				w.sample(now, 0.3, 0, inflightInterval{peak: tc.peak, refused: tc.demand})
+				w.sample(now, 0.3, 0, inflightInterval{peak: tc.peak, refused: tc.demand}, policy)
 			}
 			want := uint64(48 * mib)
 			if tc.grow {
-				want += ceiling / 64
+				want += uint64(float64(ceiling) * 0.02)
 			}
 			require.Equal(t, want, w.target)
 		})
@@ -64,12 +66,14 @@ func TestInflightWindowReplay(t *testing.T) {
 }
 
 func TestInflightWindowPressureRequiresConsecutiveSamples(t *testing.T) {
+	paramtable.Init()
+	policy := loadInflightPolicy()
 	const ceiling = uint64(128 << 20)
 	now := time.Now()
 	w := inflightWindow{mode: "observe", target: ceiling, ceiling: ceiling}
 	tick := func(used float64, wait time.Duration, overlap bool) {
 		now = now.Add(inflightSamplePeriod)
-		w.sample(now, used, wait, inflightInterval{peak: 48 << 20, overlapped: overlap})
+		w.sample(now, used, wait, inflightInterval{peak: 48 << 20, overlapped: overlap}, policy)
 	}
 	busy := func() { tick(1, time.Second, true) }
 	for _, interrupt := range []func(){
@@ -99,23 +103,26 @@ func TestInflightWindowPressureRequiresConsecutiveSamples(t *testing.T) {
 }
 
 func TestInflightWindowDiscardsDemandAcrossSampleGap(t *testing.T) {
+	paramtable.Init()
+	policy := loadInflightPolicy()
 	now := time.Now()
 	w := inflightWindow{ceiling: 128 << 20, target: 64 << 20, sampledAt: now}
 	now = now.Add(time.Second)
-	w.sample(now, 0, 0, inflightInterval{peak: w.target, refused: true})
+	w.sample(now, 0, 0, inflightInterval{peak: w.target, refused: true}, policy)
 	for range recoverySamples {
 		now = now.Add(inflightSamplePeriod)
-		w.sample(now, 0, 0, inflightInterval{})
+		w.sample(now, 0, 0, inflightInterval{}, policy)
 	}
 	require.Equal(t, uint64(64<<20), w.target)
 }
 
 func TestInflightWindowResetAndBounds(t *testing.T) {
+	paramtable.Init()
+	policy := loadInflightPolicy()
 	now := time.Now()
 	const ceiling = uint64(256 << 20)
 	const target = uint64(64 << 20)
 	window := inflightWindow{mode: "enforce", ceiling: ceiling, target: target, sampledAt: now}
-	paramtable.Init()
 	cfg := paramtable.Get()
 	initial := cfg.QueryNodeCfg.LoadInitialInflightRatio.Key
 	require.NoError(t, cfg.Save(initial, "1"))
@@ -142,7 +149,7 @@ func TestInflightWindowResetAndBounds(t *testing.T) {
 		refresh(now, "enforce", limit)
 		for range 3 {
 			now = now.Add(inflightSamplePeriod)
-			p.window.sample(now, 1, time.Second, inflightInterval{peak: limit, overlapped: true})
+			p.window.sample(now, 1, time.Second, inflightInterval{peak: limit, overlapped: true}, policy)
 		}
 		if limit == math.MaxUint64 {
 			require.Equal(t, uint64(math.MaxUint64*3/4), p.window.target)
@@ -151,8 +158,54 @@ func TestInflightWindowResetAndBounds(t *testing.T) {
 		}
 		for range 20 * recoverySamples {
 			now = now.Add(inflightSamplePeriod)
-			p.window.sample(now, 0, 0, inflightInterval{peak: limit, refused: true})
+			p.window.sample(now, 0, 0, inflightInterval{peak: limit, refused: true}, policy)
 		}
 		require.Equal(t, limit, p.window.target)
 	}
+}
+
+func TestInflightPolicyRefresh(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	cfg := &params.QueryNodeCfg
+	set := func(item *paramtable.ParamItem, value string) {
+		t.Helper()
+		require.NoError(t, params.Save(item.Key, value))
+		t.Cleanup(func() { require.NoError(t, params.Reset(item.Key)) })
+	}
+	const capacity = 2 << 30
+	const ceiling = 1 << 30
+	now := time.Now()
+	var p segmentLoadPacer
+	set(&cfg.LoadMinInflightRatio, "0.45")
+	require.Equal(t, inflightLimit(capacity, 0.45), p.refreshWindow(now, "enforce", capacity, ceiling))
+	w := &p.window
+	tick := func(used float64, wait time.Duration, interval inflightInterval) {
+		now = now.Add(inflightSamplePeriod)
+		w.sample(now, used, wait, interval, loadInflightPolicy())
+	}
+	set(&cfg.LoadMinInflightRatio, "0.125")
+	set(&cfg.LoadPressureWaitMs, "300")
+	set(&cfg.LoadDecreaseRatio, "0.5")
+	busy := inflightInterval{peak: 768 << 20, overlapped: true}
+	for range 3 {
+		tick(1, 299*time.Millisecond, busy)
+	}
+	require.Equal(t, inflightLimit(capacity, 0.45), w.target)
+	for range 3 {
+		tick(1, 300*time.Millisecond, busy)
+	}
+	require.EqualValues(t, 384<<20, w.target)
+	set(&cfg.LoadIncreaseRatio, "0.125")
+	for range recoverySamples {
+		tick(0, 0, inflightInterval{peak: w.target, refused: true})
+	}
+	require.EqualValues(t, 512<<20, w.target)
+	for range recoverySamples {
+		tick(1, time.Second, inflightInterval{peak: 400 << 20, overlapped: true})
+	}
+	require.EqualValues(t, 256<<20, w.target, "floor uses memory capacity")
+	set(&cfg.LoadMinInflightRatio, "2")
+	tick(0, 0, inflightInterval{})
+	require.EqualValues(t, ceiling, w.target, "raising the floor cannot exceed the ceiling")
 }

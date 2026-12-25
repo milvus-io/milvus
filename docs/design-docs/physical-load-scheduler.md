@@ -15,9 +15,9 @@ owns each reservation independently of the native plan lifetime.
 | --- | --- |
 | `queryNode.load.scheduler.maxPendingPlans` | Plans being prepared or waiting to start execution. Unlimited by default. |
 | `queryNode.load.poolSizeFactor` | Concurrent admissions and executions sharing Go LoadPool slots. It also sizes the C++ LoadCPUExecutor. |
-| `queryNode.load.scheduler.maxInflightRatio` | Optional limit on estimated added bytes of provisional and admitted loads. Disabled by default (`0`). |
-| `queryNode.load.scheduler.initialInflightRatio` | Starting target for dynamic control as a fraction of QueryNode memory. Defaults to `0.4` (40%). |
-| `queryNode.load.scheduler.dynamicInflightMode` | [Dynamic inflight limit](#dynamic-inflight-limit) under sustained native queue pressure. Defaults to `disabled`. |
+| `queryNode.load.pacer.maxInflightRatio` | Static ceiling for estimated added bytes of provisional and admitted loads. Defaults to `0.6` (60% of QueryNode memory). Set to `0` to disable byte limiting. |
+| `queryNode.load.pacer.initialInflightRatio` | Starting target for dynamic control as a fraction of QueryNode memory. Defaults to `0.4` (40%). |
+| `queryNode.load.pacer.dynamicInflightMode` | [Dynamic inflight limit](#dynamic-inflight-limit) under sustained native queue pressure. Defaults to `disabled`. |
 | Pacer's `reserved` | Memory and disk demand of admitted loads, including capped shared overhead. The pacer combines this with measured usage for resource checks. |
 
 ## Execution and ownership
@@ -326,14 +326,19 @@ events per QueryNode, labeled by `node_id`.
 
 ## Shared added-byte admission
 
-`queryNode.load.scheduler.maxInflightRatio` defaults to `0`. The shared pacer
-still tracks added bytes and checks memory, disk, cache and GPU capacity.
-It applies a byte limit only when the ratio is positive.
+`queryNode.load.pacer.maxInflightRatio` defaults to `0.6`. The static limit
+applies even when dynamic control is disabled. Set it to `0` to disable
+byte limiting and dynamic control. The shared pacer still tracks added
+bytes and checks memory, disk, cache and GPU capacity.
+
+Deployments using the earlier development build must move
+`queryNode.load.scheduler.maxInflightRatio` to `queryNode.load.pacer.maxInflightRatio`.
+The old key is ignored. The pending plan limit stays under `scheduler`.
 
 The static ceiling is the ratio times the smaller of host memory and the container
 memory limit. On a 40 GiB node, `0.2` allows 8 GiB of added loading volume
 and `2.0` allows 80 GiB. Negative, non-finite or invalid values fall back
-to `0`. Changing the ratio does not cancel already admitted work.
+to `0.6`. Changing the ratio does not cancel already admitted work.
 
 Each immutable admission record holds its added-byte estimate separately from
 its resource peak. Added bytes include native memory and mmap disk volume,
@@ -358,10 +363,24 @@ layer has a queue. The pacer can reduce the byte limit for new admissions
 until the queue clears. Worker counts, task priorities and existing
 reservations stay unchanged.
 
-`queryNode.load.scheduler.dynamicInflightMode` is refreshable. Both active
-modes require a positive `maxInflightRatio`. The target **W** starts at
-`min(M, max(32 MiB, initialInflightRatio × QueryNode memory capacity))`.
-Both ratios use the same memory capacity. For example, on a 40 GiB QueryNode
+The following settings under `queryNode.load.pacer` are refreshable.
+Invalid values fall back to their defaults. Both active modes require a
+positive `maxInflightRatio`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `dynamicInflightMode` | `disabled` | Selects how the target affects admission. |
+| `minInflightRatio` | `0` | Minimum fraction of QueryNode memory. The floor is at least 32 MiB, capped at M. Raising it applies on the next valid sample. |
+| `initialInflightRatio` | `0.4` | Positive starting fraction of QueryNode memory. |
+| `maxInflightRatio` | `0.6` | Static ceiling M as a fraction of QueryNode memory. |
+| `decreaseRatio` | `0.25` | Fraction removed from the smaller of the target and the recent peak. |
+| `increaseRatio` | `0.02` | Fraction of M added per recovery step, with a 16 MiB minimum step. |
+| `pressureWaitMs` | `150` | Minimum age of the oldest pending native request in whole milliseconds. Must be positive. |
+
+Capacity ratios can exceed one to account for mmap bytes. Both adjustment
+ratios must be in `(0, 1]`. The target **W** starts at
+`initialInflightRatio × QueryNode memory capacity` clamped to the floor and M.
+For example, on a 40 GiB QueryNode
 with `maxInflightRatio=5`, the default starting target is 16 GiB and the
 ceiling is 200 GiB. With `maxInflightRatio=0.2`, both are 8 GiB.
 
@@ -410,13 +429,13 @@ for an oversized load, its size check keeps demand visible if the load fits
 M but exceeds W. This check does not increment the refusal counter.
 
 * **Decrease** after three consecutive samples with utilization at least 85%,
-  queue age at least 150 ms and at least two positive charges overlapping
+  queue age at least `pressureWaitMs` and at least two positive charges overlapping
   in each interval. Let P be the largest of the three interval peaks.
-  Set W to 75% of `min(W, P)`, rounded down in bytes, with a floor of
-  `min(M, 32 MiB)`. Using P lets a small workload respond even when M is large.
+  Set W to `min(W, P)` less `decreaseRatio` of that amount (the deduction
+  rounds down to whole bytes), respecting the configured floor. Using P lets a small workload respond even when M is large.
 * **Increase** after at least 20 consecutive samples with utilization below
   70% and queue age below 5 ms, if demand went unmet and usage peaked
-  at 80% of W or higher. Add `max(16 MiB, M / 64)`, capped at M.
+  at 80% of W or higher. Add `max(16 MiB, M × increaseRatio)`, capped at M.
 * **Probe** when two loads cannot fit together and usage stays below 80%.
   Six consecutive, non-overlapping healthy windows with unmet byte demand
   allow the same increase after about 30 seconds. A window without demand
