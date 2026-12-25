@@ -319,13 +319,7 @@ FileWriter::Write(const void* data, size_t nbyte) {
     auto promise = std::make_shared<folly::Promise<folly::Unit>>();
     auto future = promise->getFuture();
     auto task = [this, data, nbyte, promise]() {
-        try {
-            WriteInternal(data, nbyte);
-            promise->setValue(folly::Unit{});
-        } catch (...) {
-            promise->setException(
-                folly::exception_wrapper(std::current_exception()));
-        }
+        promise->setWith([&] { WriteInternal(data, nbyte); });
     };
 
     // try to add the task to the writer pool
@@ -406,15 +400,7 @@ FileWriter::Finish() {
         };
         auto promise = std::make_shared<folly::Promise<folly::Unit>>();
         auto future = promise->getFuture();
-        auto task = [finish_file, promise]() {
-            try {
-                finish_file();
-                promise->setValue(folly::Unit{});
-            } catch (...) {
-                promise->setException(
-                    folly::exception_wrapper(std::current_exception()));
-            }
-        };
+        auto task = [finish_file, promise]() { promise->setWith(finish_file); };
 
         if (FileWriteWorkerPool::GetInstance().AddTask(task)) {
             try {
