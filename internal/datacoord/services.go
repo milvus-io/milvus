@@ -442,18 +442,23 @@ func (s *Server) GetCollectionStatistics(ctx context.Context, req *datapb.GetCol
 				if dvErr != nil {
 					consistentCount = 0
 				} else if ref != nil {
+					// Pre-seed with segments already verified consistent so steady state
+					// avoids per-segment Meta lookups and serves as the dedup set.
+					checked := make(map[int64]struct{}, len(segments))
+					for _, seg := range segments {
+						checked[seg.GetID()] = struct{}{}
+					}
 					outdated := 0
-					seen := make(map[int64]struct{})
 					for _, shard := range ref.DataView().GetShards() {
 						for _, part := range shard.GetPartitions() {
 							if slices.Contains(collection.DroppingPartitions, part.GetPartitionId()) {
 								continue
 							}
 							for _, segID := range part.GetSegmentIds() {
-								if _, ok := seen[segID]; ok {
+								if _, ok := checked[segID]; ok {
 									continue
 								}
-								seen[segID] = struct{}{}
+								checked[segID] = struct{}{}
 								if seg := s.meta.GetSegment(ctx, segID); seg != nil && seg.GetSchemaVersion() != collectionSchemaVersion {
 									outdated++
 								}
