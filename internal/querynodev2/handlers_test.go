@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -171,6 +172,68 @@ func (suite *HandlersSuite) TestLoadGrowingSegments() {
 	err = loadGrowingSegments(ctx, delegator, req)
 	suite.NoError(err)
 	suite.Equal(1, len(loadSegmetns))
+}
+
+func TestLoadGrowingSegmentsRepeatedV2ColumnGroups(t *testing.T) {
+	fields := []*datapb.FieldBinlog{
+		{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet", Binlogs: []*datapb.Binlog{
+			{LogPath: "a", EntriesNum: 100}, {LogPath: "b", EntriesNum: 50},
+		}},
+		{FieldID: 101, Binlogs: []*datapb.Binlog{{LogPath: "c", EntriesNum: 150}}},
+		{FieldID: 101, ChildFields: []int64{101}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogPath: "d", EntriesNum: 80}}},
+		{FieldID: 0, ChildFields: []int64{100, 0, 1}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogPath: "e", EntriesNum: 80}}},
+	}
+	req := &querypb.WatchDmChannelsRequest{
+		Infos: []*datapb.VchannelInfo{{UnflushedSegmentIds: []int64{1, 2, 3}}},
+		SegmentInfos: map[int64]*datapb.SegmentInfo{
+			1: {ID: 1, StorageVersion: storage.StorageV2, Binlogs: fields, NumOfRows: 150},
+			2: {ID: 2, StorageVersion: storage.StorageV2, Binlogs: fields[:2], NumOfRows: 150},
+			3: {ID: 3, StorageVersion: storage.StorageV3, ManifestPath: "manifest", Binlogs: fields, NumOfRows: 500},
+		},
+	}
+	original := proto.Clone(req)
+	sd := delegator.NewMockShardDelegator(t)
+	sd.EXPECT().LoadGrowing(mock.Anything, mock.Anything, mock.Anything).Run(func(_ context.Context, infos []*querypb.SegmentLoadInfo, _ int64) {
+		require.Len(t, infos, 3)
+		groups := infos[0].GetBinlogPaths()
+		require.Len(t, groups, 2)
+		require.EqualValues(t, 0, groups[0].GetFieldID())
+		require.EqualValues(t, 101, groups[1].GetFieldID())
+		require.EqualValues(t, 230, infos[0].GetNumOfRows())
+		require.Equal(t, []int64{100, 0, 1}, groups[0].GetChildFields())
+		require.Equal(t, []int64{101}, groups[1].GetChildFields())
+		for i, paths := range [][]string{{"a", "b", "e"}, {"c", "d"}} {
+			require.Equal(t, "parquet", groups[i].GetFormat())
+			logs := groups[i].GetBinlogs()
+			require.Len(t, logs, len(paths))
+			for j, path := range paths {
+				require.Equal(t, path, logs[j].GetLogPath())
+			}
+		}
+		// DataCoord normally sends one entry per group. Keep that fast path.
+		require.Same(t, fields[0], infos[1].GetBinlogPaths()[0])
+		require.EqualValues(t, 150, infos[1].GetNumOfRows())
+		require.Len(t, infos[2].GetBinlogPaths(), 4)
+		require.EqualValues(t, 500, infos[2].GetNumOfRows())
+	}).Return(nil).Once()
+
+	require.NoError(t, loadGrowingSegments(t.Context(), sd, req))
+	require.True(t, proto.Equal(original, req))
+}
+
+func TestGrowingBinlogsPreservesRowCountForMissingEntries(t *testing.T) {
+	info := &datapb.SegmentInfo{
+		StorageVersion: storage.StorageV2,
+		NumOfRows:      230,
+		Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "a"}}},
+			{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "b", EntriesNum: 80}}},
+		},
+	}
+	groups, rows := growingBinlogs(info)
+	require.Len(t, groups, 1)
+	require.Len(t, groups[0].GetBinlogs(), 2)
+	require.EqualValues(t, 230, rows)
 }
 
 func TestHandlersSuite(t *testing.T) {

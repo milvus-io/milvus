@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/internal/util/streamrpc"
@@ -72,6 +73,59 @@ func loadL0Segments(ctx context.Context, delegator delegator.ShardDelegator, req
 	return delegator.LoadL0(ctx, l0Segments, req.GetVersion())
 }
 
+// DataCoord normally sends one entry per V2 column group. If a group is split
+// across entries, segcore's field-ID map would keep only the last set of files.
+func growingBinlogs(info *datapb.SegmentInfo) ([]*datapb.FieldBinlog, int64) {
+	fields, rows := info.GetBinlogs(), info.GetNumOfRows()
+	if info.GetStorageVersion() != storage.StorageV2 || info.GetManifestPath() != "" || len(fields) < 2 {
+		return fields, rows
+	}
+
+	seen := make(map[int64]struct{}, len(fields))
+	for _, field := range fields {
+		if field == nil {
+			continue
+		}
+		id := field.GetFieldID()
+		if _, ok := seen[id]; ok {
+			groups := mergeV2ColumnGroups(fields)
+			// The original row count may cover only the first entry of the first group.
+			if count := segmentutil.CalcRowCountFromBinLog(&datapb.SegmentInfo{Binlogs: groups}); count > 0 {
+				rows = count
+			}
+			return groups, rows
+		}
+		seen[id] = struct{}{}
+	}
+	return fields, rows
+}
+
+func mergeV2ColumnGroups(fields []*datapb.FieldBinlog) []*datapb.FieldBinlog {
+	byID := make(map[int64]*datapb.FieldBinlog)
+	groups := make([]*datapb.FieldBinlog, 0)
+	for _, field := range fields {
+		if field == nil {
+			continue
+		}
+		id := field.GetFieldID()
+		group := byID[id]
+		if group == nil {
+			// The watch request is shared. Append only to a new binlog slice.
+			group = &datapb.FieldBinlog{FieldID: id}
+			byID[id] = group
+			groups = append(groups, group)
+		}
+		if len(group.ChildFields) == 0 {
+			group.ChildFields = field.GetChildFields()
+		}
+		if group.Format == "" {
+			group.Format = field.GetFormat()
+		}
+		group.Binlogs = append(group.Binlogs, field.GetBinlogs()...)
+	}
+	return groups
+}
+
 func loadGrowingSegments(ctx context.Context, delegator delegator.ShardDelegator, req *querypb.WatchDmChannelsRequest) error {
 	// load growing segments
 	growingSegments := make([]*querypb.SegmentLoadInfo, 0, len(req.Infos))
@@ -84,13 +138,14 @@ func loadGrowingSegments(ctx context.Context, delegator delegator.ShardDelegator
 				continue
 			}
 			if len(segmentInfo.GetBinlogs()) > 0 || segmentInfo.GetManifestPath() != "" {
+				binlogs, rows := growingBinlogs(segmentInfo)
 				growingSegments = append(growingSegments, &querypb.SegmentLoadInfo{
 					SegmentID:        segmentInfo.ID,
 					Level:            segmentInfo.GetLevel(),
 					PartitionID:      segmentInfo.PartitionID,
 					CollectionID:     segmentInfo.CollectionID,
-					BinlogPaths:      segmentInfo.Binlogs,
-					NumOfRows:        segmentInfo.NumOfRows,
+					BinlogPaths:      binlogs,
+					NumOfRows:        rows,
 					Statslogs:        segmentInfo.Statslogs,
 					Deltalogs:        segmentInfo.Deltalogs,
 					Bm25Logs:         segmentInfo.Bm25Statslogs,
