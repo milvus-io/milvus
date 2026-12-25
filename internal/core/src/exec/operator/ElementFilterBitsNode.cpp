@@ -38,6 +38,7 @@
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
 #include "folly/FBVector.h"
+#include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "plan/PlanNode.h"
 #include "prometheus/histogram.h"
@@ -97,6 +98,33 @@ PhyElementFilterBitsNode::GetOutput() {
 
     std::chrono::high_resolution_clock::time_point start_time =
         std::chrono::high_resolution_clock::now();
+
+    if (query_context_->get_placeholder_group() != nullptr &&
+        !query_context_->has_scalar_filter) {
+        query_context_->has_scalar_filter = true;
+        const auto* segment = query_context_->get_segment();
+        const int64_t seg_id =
+            segment != nullptr ? segment->get_segment_id() : -1;
+        const auto& info = query_context_->get_search_info();
+        if (info.in_filter_execution) {
+            query_context_->in_filter_fallback = true;
+            LOG_DEBUG(
+                "[in_filter] segment={} mode={} decision=pre_fallback "
+                "reason=precondition_blocked sampled_filter_ratio=-1.0000 "
+                "rows={} topk={} is_disk=false",
+                seg_id,
+                info.auto_in_filter_sample_rows <= 0 ? "explicit" : "auto",
+                query_context_->get_active_count(),
+                info.topk_);
+        } else {
+            LOG_DEBUG(
+                "[in_filter] segment={} mode=none decision=pre_filter "
+                "reason=not_requested rows={} topk={}",
+                seg_id,
+                query_context_->get_active_count(),
+                info.topk_);
+        }
+    }
 
     // Step 1: Get struct element offsets
     auto schema = query_context_->get_schema_snapshot();
