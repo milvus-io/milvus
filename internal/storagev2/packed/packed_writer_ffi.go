@@ -117,6 +117,7 @@ func NewFFIPackedWriter(basePath string, schema *arrow.Schema, columnGroups []st
 	extra := map[string]string{
 		PropertyWriterPolicy:             "schema_based",
 		PropertyWriterSchemaBasedPattern: pattern,
+		PropertyWriterBufferSize:         "524288",
 	}
 	for _, properties := range extraProperties {
 		for key, value := range properties {

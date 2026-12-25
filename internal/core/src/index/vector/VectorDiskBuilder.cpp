@@ -41,6 +41,7 @@
 #include "index/Meta.h"
 #include "index/Utils.h"
 #include "index/vector/VectorDiskArtifact.h"
+#include "index/vector/VectorDiskAnnUtils.h"
 #include "index/vector/VectorDiskBuildFileManager.h"
 #include "index/vector/VectorBuilderUtils.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
@@ -265,12 +266,13 @@ EncodeEmptyEmbeddingOffsets(int64_t dim, const std::vector<size_t>& offsets) {
 
 void
 NormalizeDiskAnnBuildThreads(Config& config, const IndexType& index_type) {
-    if (index_type != knowhere::IndexEnum::INDEX_DISKANN) {
+    if (!vector_disk_ann::IsDiskAnnFamily(index_type)) {
         return;
     }
     if (!config.contains(DISK_ANN_BUILD_THREAD_NUM)) {
         ThrowInfo(ConfigInvalid,
-                  "DiskANN build requires {}",
+                  "{} build requires {}",
+                  index_type,
                   DISK_ANN_BUILD_THREAD_NUM);
     }
     config[DISK_ANN_THREADS_NUM] = vector_params::ParsePositiveInt32(

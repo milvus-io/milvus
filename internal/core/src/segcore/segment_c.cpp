@@ -1541,6 +1541,16 @@ GetMemoryUsageInBytes(CSegmentInterface c_segment) {
 
     auto segment = static_cast<milvus::segcore::SegmentInterface*>(c_segment);
     auto mem_size = segment->GetMemoryUsageInBytes();
+    if (auto* sealed =
+            dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(segment)) {
+        LOG_INFO(
+            "GetMemoryUsageInBytes segment {}: mem_size={} (stats={}, "
+            "deleted_record={})",
+            segment->get_segment_id(),
+            mem_size,
+            sealed->GetStatsMemSize(),
+            sealed->GetDeletedRecordMemSize());
+    }
     return mem_size;
 }
 

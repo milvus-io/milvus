@@ -53,7 +53,7 @@ func TestManifestDroppedParentSurvivesRestart(t *testing.T) {
 			require.True(t, ok)
 			job.IndexStorePathVersion = layout
 			require.NoError(t, mDomains.IndexMeta.AddSegmentIndex(ctx, job))
-			task := index.NewIndexBuildTask(job, 1, m, mDomains.IndexMeta, nil, nil, nil)
+			task := index.NewIndexBuildTask(job, 1, m, mDomains.IndexMeta, nil, nil, nil, nil)
 			require.NoError(t, task.SetJobInfo(&workerpb.IndexTaskInfo{
 				BuildID: meta.RestartBuildID, State: commonpb.IndexState_Finished,
 				IndexFileKeys: []string{"0", "1"}, IndexStorePathVersion: layout,

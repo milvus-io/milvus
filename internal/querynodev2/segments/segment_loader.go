@@ -2057,7 +2057,8 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 		indexParams := funcutil.KeyValuePair2Map(indexInfo.GetIndexParams())
 
 		// some build params also exist in indexParams, which are useless during loading process
-		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexParams["index_type"]) {
+		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexParams["index_type"]) ||
+			vecindexmgr.GetVecIndexMgrInstance().IsAISAQ(indexParams["index_type"]) {
 			if err := indexparams.SetDiskIndexLoadParams(paramtable.Get(), indexParams, indexInfo.GetNumRows()); err != nil {
 				return err
 			}
@@ -2103,6 +2104,13 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 		collection := loader.manager.Collection.Get(info.GetCollectionID())
 		if collection != nil {
 			configureUseTakeForOutput(info, collection.Schema())
+		}
+
+		// Inject QueryNode-local index load params (incl. DiskANN/AISAQ disk
+		// load params) on the reopen path, matching the initial-load path.
+		if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
+			mlog.Warn(context.TODO(), "failed to prepare index load params on reopen", mlog.Int64("segmentID", info.GetSegmentID()), mlog.Err(err))
+			return err
 		}
 
 		var err error

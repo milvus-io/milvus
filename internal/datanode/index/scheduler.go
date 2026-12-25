@@ -422,6 +422,9 @@ func (sched *TaskScheduler) finishTask(exec *taskExecution, err error) {
 		defer exec.onFinish()
 	}
 	t := exec.task
+	// Capture the queue key before Reset: Reset may clear the fields Name() is
+	// derived from, and PopActiveTask must release the slots under this key.
+	name := t.Name()
 	if exec.stopCancel != nil {
 		exec.stopCancel()
 	}
@@ -448,7 +451,7 @@ func (sched *TaskScheduler) finishTask(exec *taskExecution, err error) {
 	} else {
 		t.SetState(state, reason)
 	}
-	sched.TaskQueue.PopActiveTask(t.Name())
+	sched.TaskQueue.PopActiveTask(name)
 }
 
 func (sched *TaskScheduler) processTask(exec *taskExecution) {

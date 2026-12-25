@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 )
@@ -107,4 +108,44 @@ func TestBuildAnalyzeInfo_V1KeepsOriginalStorageVersion(t *testing.T) {
 
 	// ManifestPaths must be empty.
 	assert.Empty(t, info.GetManifestPaths())
+}
+
+// TestBuildAnalyzeInfo_V2NonManifestOnlyPopulatesSegmentInsertFiles verifies
+// that for a StorageV2 segment without a manifest path, buildAnalyzeInfo
+// populates segment_insert_files (field 19, the only map the C++ STORAGE_V2
+// branch reads) and does NOT populate the redundant insert_files (field 13).
+// Field 13 was previously built for every V2/V3 segment, duplicating the whole
+// per-segment file-path catalog and inflating the serialized AnalyzeInfo toward
+// protobuf's hard 2 GiB parse limit on large partitions.
+func TestBuildAnalyzeInfo_V2NonManifestOnlyPopulatesSegmentInsertFiles(t *testing.T) {
+	const segID int64 = 401
+	const fieldID int64 = 3
+	req := &workerpb.AnalyzeRequest{
+		ClusterID:      "c1",
+		CollectionID:   1,
+		PartitionID:    2,
+		FieldID:        fieldID,
+		FieldType:      schemapb.DataType_FloatVector,
+		Dim:            4,
+		StorageConfig:  &indexpb.StorageConfig{RootPath: "root"},
+		StorageVersion: storage.StorageV2,
+		SegmentStats: map[int64]*indexpb.SegmentStats{
+			// V2, no manifest path -> falls through to the edited branch.
+			segID: {ID: segID, NumRows: 10, LogIDs: []int64{5001}},
+		},
+		InsertFiles: map[int64]*workerpb.FieldBinLogs{
+			segID: {BinLogs: []*datapb.FieldBinlog{
+				{FieldID: fieldID, Binlogs: []*datapb.Binlog{{LogID: 5001}}},
+			}},
+		},
+	}
+
+	info := buildAnalyzeInfo(req)
+
+	// Field 13 (insert_files) must be empty for V2.
+	assert.Empty(t, info.GetInsertFiles(), "V2 must not populate the redundant insert_files (field 13)")
+	// Field 19 (segment_insert_files) must carry the segment.
+	assert.Contains(t, info.GetSegmentInsertFiles(), segID,
+		"V2 must populate segment_insert_files (field 19), which the C++ consumer reads")
+	assert.Equal(t, int64(10), info.GetNumRows()[segID])
 }

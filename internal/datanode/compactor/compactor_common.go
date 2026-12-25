@@ -401,6 +401,12 @@ func compactionFieldReadable(field *schemapb.FieldSchema, existingFields map[int
 	if _, ok := existingFields[field.GetFieldID()]; ok {
 		return true
 	}
+	// RowID is a non-nullable system field that StorageV3 manifests do not
+	// store, and the reader cannot synthesize it. Compactors rewrite RowIDs
+	// themselves, so do not ask the reader for it.
+	if field.GetFieldID() == common.RowIDField {
+		return false
+	}
 	return !field.GetIsFunctionOutput()
 }
 

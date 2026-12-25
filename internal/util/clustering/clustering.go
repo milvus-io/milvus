@@ -3,7 +3,9 @@ package clustering
 import (
 	"encoding/binary"
 	"math"
+	"sync"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/distance"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -52,6 +54,54 @@ func SerializeFloatVector(fv []float32) []byte {
 	return data
 }
 
+// float16ToFloat32 maps every float16 bit pattern to its float32 value (256 KiB). A table lookup
+// is several times faster than converting each element in software.
+var float16ToFloat32 = sync.OnceValue(func() *[1 << 16]float32 {
+	var table [1 << 16]float32
+	for i := range table {
+		table[i] = typeutil.Float16BytesToFloat32([]byte{byte(i), byte(i >> 8)})
+	}
+	return &table
+})
+
+func float16BytesToFloat32Vector(b []byte) []float32 {
+	table := float16ToFloat32()
+	fv := make([]float32, len(b)/2)
+	for i := range fv {
+		fv[i] = table[binary.LittleEndian.Uint16(b[i*2:])]
+	}
+	return fv
+}
+
+// DeserializeQueryVectors decodes serialized query vectors of type phType into float32, the
+// type clustering centroids are stored in. float16, bfloat16 and int8 vectors are converted.
+func DeserializeQueryVectors(vectors [][]byte, phType commonpb.PlaceholderType) ([][]float32, error) {
+	var decode func([]byte) []float32
+	switch phType {
+	case commonpb.PlaceholderType_FloatVector:
+		decode = DeserializeFloatVector
+	case commonpb.PlaceholderType_Float16Vector:
+		decode = float16BytesToFloat32Vector
+	case commonpb.PlaceholderType_BFloat16Vector:
+		decode = typeutil.BFloat16BytesToFloat32Vector
+	case commonpb.PlaceholderType_Int8Vector:
+		decode = func(b []byte) []float32 {
+			fv := make([]float32, len(b))
+			for i, v := range b {
+				fv[i] = float32(int8(v))
+			}
+			return fv
+		}
+	default:
+		return nil, merr.WrapErrParameterInvalidMsg("unsupported vector type for clustering pruning: %s", phType.String())
+	}
+	res := make([][]float32, len(vectors))
+	for i, v := range vectors {
+		res[i] = decode(v)
+	}
+	return res, nil
+}
+
 func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemapb.FieldSchema {
 	var clusteringKeyField *schemapb.FieldSchema
 	var partitionKeyField *schemapb.FieldSchema
@@ -63,9 +113,7 @@ func GetClusteringKeyField(collectionSchema *schemapb.CollectionSchema) *schemap
 		if field.IsPartitionKey {
 			partitionKeyField = field
 		}
-		// todo support other vector type
-		// if typeutil.IsVectorType(field.GetDataType()) {
-		if field.DataType == schemapb.DataType_FloatVector {
+		if typeutil.IsClusteringKeyVectorType(field.GetDataType()) {
 			vectorFields = append(vectorFields, field)
 		}
 	}

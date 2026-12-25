@@ -73,7 +73,8 @@ const (
 	DefaultSessionRetryTimes = 30
 
 	// DefaultMaxMembershipFilterPlanSize is the request-wide budget for the
-	// aggregate serialized size of membership-filter-bearing plans and estimated decoded
+	// aggregate serialized size of membership-filter-bearing plans and
+	// RLS-bearing HybridSearch plans, and for the aggregate estimated decoded
 	// size of Roaring filters. The serialized and decoded totals are checked
 	// independently. It is deliberately below the default 256 MiB proxy gRPC
 	// client send limit so the rest of the internal request retains headroom.
@@ -84,6 +85,8 @@ const (
 	DefaultPQCodeBudgetGBRatio           = 0.125
 	DefaultBuildNumThreadsRatio          = 1.0
 	DefaultSearchCacheBudgetGBRatio      = 0.10
+	DefaultAiSAQSearchCacheBudgetGBRatio = 0.0
+	DefaultDiskPQCodeBudgetGBRatio       = 0.25
 	DefaultLoadNumThreadRatio            = 8.0
 	DefaultBeamWidthRatio                = 4.0
 	MaxClusterIDBits                     = 3
@@ -218,6 +221,7 @@ func (p *ComponentParam) versionGateItems() []*ParamItem {
 		&p.FunctionCfg.EnableWriteBeforeMaterialization,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
 		&p.DataCoordCfg.EnableArraySortIndex,
+		&p.ProxyCfg.RLSImportEnforcementEnabled,
 	}
 }
 
@@ -503,6 +507,113 @@ type commonConfig struct {
 
 	// group by
 	GroupByMaxGroups ParamItem `refreshable:"false"`
+	AiSAQCfg         aisaqConfig
+}
+
+type aisaqConfig struct {
+	MaxDegree                ParamItem `refreshable:"true"`
+	SearchListSize           ParamItem `refreshable:"true"`
+	PQCodeBudgetGBRatio      ParamItem `refreshable:"true"`
+	SearchCacheBudgetGBRatio ParamItem `refreshable:"true"`
+	BeamWidthRatio           ParamItem `refreshable:"true"`
+	DiskPQCodeBudgetGBRatio  ParamItem `refreshable:"true"`
+	InlinePQ                 ParamItem `refreshable:"true"`
+	PQCacheSize              ParamItem `refreshable:"true"`
+	Rearrange                ParamItem `refreshable:"true"`
+	PQReadPageCacheSize      ParamItem `refreshable:"true"`
+	NumEntryPoints           ParamItem `refreshable:"true"`
+}
+
+func (p *aisaqConfig) init(base *BaseTable) {
+	p.MaxDegree = ParamItem{
+		Key:          "common.AiSAQIndex.maxDegree",
+		Version:      "3.0.0",
+		DefaultValue: strconv.Itoa(DefaultMaxDegree),
+		Export:       true,
+	}
+	p.MaxDegree.Init(base.mgr)
+
+	p.SearchListSize = ParamItem{
+		Key:          "common.AiSAQIndex.searchListSize",
+		Version:      "3.0.0",
+		DefaultValue: strconv.Itoa(DefaultSearchListSize),
+		Export:       true,
+	}
+	p.SearchListSize.Init(base.mgr)
+
+	p.PQCodeBudgetGBRatio = ParamItem{
+		Key:          "common.AiSAQIndex.pqCodeBudgetGBRatio",
+		Version:      "3.0.0",
+		DefaultValue: fmt.Sprintf("%f", DefaultPQCodeBudgetGBRatio),
+		Export:       true,
+	}
+	p.PQCodeBudgetGBRatio.Init(base.mgr)
+
+	p.DiskPQCodeBudgetGBRatio = ParamItem{
+		Key:          "common.AiSAQIndex.diskPQCodeBudgetGBRatio",
+		Version:      "3.0.0",
+		DefaultValue: fmt.Sprintf("%f", DefaultDiskPQCodeBudgetGBRatio),
+		Export:       true,
+	}
+	p.DiskPQCodeBudgetGBRatio.Init(base.mgr)
+
+	p.SearchCacheBudgetGBRatio = ParamItem{
+		Key:          "common.AiSAQIndex.searchCacheBudgetGBRatio",
+		Version:      "3.0.0",
+		DefaultValue: fmt.Sprintf("%f", DefaultAiSAQSearchCacheBudgetGBRatio),
+		Export:       true,
+	}
+	p.SearchCacheBudgetGBRatio.Init(base.mgr)
+
+	p.InlinePQ = ParamItem{
+		Key:          "common.AiSAQIndex.inlinePQ",
+		Version:      "3.0.0",
+		Doc:          "Enable compressed vectors to be stored in-line within the node, the number of in-line vectors is limited by the node size.",
+		DefaultValue: "-1",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.InlinePQ.Init(base.mgr)
+
+	p.PQCacheSize = ParamItem{
+		Key:          "common.AiSAQIndex.pqCacheSize",
+		Version:      "3.0.0",
+		Doc:          "compressed vectors cache DRAM size in bytes.",
+		DefaultValue: "0",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.PQCacheSize.Init(base.mgr)
+
+	p.Rearrange = ParamItem{
+		Key:          "common.AiSAQIndex.rearrange",
+		Version:      "3.0.0",
+		Doc:          "Enable vectors rearrangement during build.",
+		DefaultValue: "true",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.Rearrange.Init(base.mgr)
+
+	p.PQReadPageCacheSize = ParamItem{
+		Key:          "common.AiSAQIndex.pqReadPageCacheSize",
+		Version:      "3.0.0",
+		Doc:          "compressed vectors read cache DRAM size in bytes per thread.",
+		DefaultValue: "0",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.PQReadPageCacheSize.Init(base.mgr)
+
+	p.NumEntryPoints = ParamItem{
+		Key:          "common.AiSAQIndex.numEntryPoints",
+		Version:      "3.0.0",
+		Doc:          "Number of entry points that should be generated to be used as a search start points",
+		DefaultValue: "100",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.NumEntryPoints.Init(base.mgr)
 }
 
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
@@ -1835,7 +1946,6 @@ The default matches the milvus-storage default.`,
 		DefaultValue: "false",
 	}
 	p.InterfaceZeroCopyEnabled.Init(base.mgr)
-
 	p.PreferIPv6LocalIP = ParamItem{
 		Key:          "common.preferIPv6",
 		Version:      "2.5.10",
@@ -2102,6 +2212,7 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 		},
 	}
 	p.GroupByMaxGroups.Init(base.mgr)
+	p.AiSAQCfg.init(base)
 }
 
 type gpuConfig struct {
@@ -2807,6 +2918,20 @@ type proxyConfig struct {
 	EnableCachedServiceProvider       ParamItem `refreshable:"true"`
 	EnableLocalCollectionVisibility   ParamItem `refreshable:"true"`
 	MaxSearchAggregationResultEntries ParamItem `refreshable:"true"`
+	RLSMaxPoliciesPerCollection       ParamItem `refreshable:"true"`
+	RLSMaxTagsPerPrincipal            ParamItem `refreshable:"true"`
+	RLSMaxExpressionLength            ParamItem `refreshable:"true"`
+	RLSMaxCombinedExpressionLength    ParamItem `refreshable:"true"`
+	RLSMaxPolicyNameLength            ParamItem `refreshable:"true"`
+	RLSMaxPolicyDescriptionLength     ParamItem `refreshable:"true"`
+	RLSMaxPrincipalNameLength         ParamItem `refreshable:"true"`
+	RLSMaxTagKeyLength                ParamItem `refreshable:"true"`
+	RLSMaxTagValueLength              ParamItem `refreshable:"true"`
+	RLSMaxArrayLiteralElements        ParamItem `refreshable:"true"`
+	RLSMaxPrincipalCacheEntries       ParamItem `refreshable:"true"`
+	RLSMaxPrincipalCacheBytes         ParamItem `refreshable:"true"`
+	RLSMetaRefreshInterval            ParamItem `refreshable:"true"`
+	RLSImportEnforcementEnabled       ParamItem `refreshable:"true"`
 
 	// EnableElementNullAndNestedArray is a temporary preview switch that lets
 	// the proxy accept element-nullable and nested Array fields while the feature
@@ -3049,7 +3174,7 @@ For migration, enable streaming.splitChunkSN first, then disable proxy.splitChun
 		FallbackKeys: []string{"proxy.maxBloomFilterPlanSize"},
 		Version:      "3.0.0",
 		Doc: "The request-wide large-filter budget in bytes. It independently limits the aggregate " +
-			"serialized size of membership-filter-bearing plans, " +
+			"serialized size of membership-filter-bearing plans and RLS-bearing HybridSearch plans, " +
 			"and the aggregate estimated decoded size of Roaring filters. The proxy " +
 			"checks assembled plans with proto.Size before proto.Marshal, and hybrid sub-searches and scorer " +
 			"filters share the applicable totals. Must be positive; invalid values fall back to 128 MiB.",
@@ -3479,6 +3604,169 @@ Disabled if the value is less or equal to 0.`,
 		Export: true,
 	}
 	p.MaxSearchAggregationResultEntries.Init(base.mgr)
+
+	p.RLSMaxPoliciesPerCollection = ParamItem{
+		Key:          "proxy.rls.maxPoliciesPerCollection",
+		Version:      "3.0.0",
+		DefaultValue: "100",
+		PanicIfEmpty: true,
+		Doc:          "Maximum number of row policies allowed on one collection.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("100"),
+	}
+	p.RLSMaxPoliciesPerCollection.Init(base.mgr)
+
+	p.RLSMaxTagsPerPrincipal = ParamItem{
+		Key:          "proxy.rls.maxTagsPerPrincipal",
+		Version:      "3.0.0",
+		DefaultValue: "50",
+		PanicIfEmpty: true,
+		Doc:          "Maximum number of tags allowed on one collection-scoped RLS principal.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("50"),
+	}
+	p.RLSMaxTagsPerPrincipal.Init(base.mgr)
+
+	p.RLSMaxExpressionLength = ParamItem{
+		Key:          "proxy.rls.maxExpressionLength",
+		Version:      "3.0.0",
+		DefaultValue: "4096",
+		PanicIfEmpty: true,
+		Doc:          "Maximum length of one RLS using_expr or check_expr in bytes.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("4096"),
+	}
+	p.RLSMaxExpressionLength.Init(base.mgr)
+
+	p.RLSMaxCombinedExpressionLength = ParamItem{
+		Key:          "proxy.rls.maxCombinedExpressionLength",
+		Version:      "3.0.0",
+		DefaultValue: "16384",
+		PanicIfEmpty: true,
+		Doc:          "Maximum length of the final combined RLS expression in bytes.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("16384"),
+	}
+	p.RLSMaxCombinedExpressionLength.Init(base.mgr)
+
+	p.RLSMaxPolicyNameLength = ParamItem{
+		Key:          "proxy.rls.maxPolicyNameLength",
+		Version:      "3.0.0",
+		DefaultValue: "255",
+		PanicIfEmpty: true,
+		Doc:          "Maximum RLS policy name length in bytes.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("255"),
+	}
+	p.RLSMaxPolicyNameLength.Init(base.mgr)
+
+	p.RLSMaxPolicyDescriptionLength = ParamItem{
+		Key:          "proxy.rls.maxPolicyDescriptionLength",
+		Version:      "3.0.0",
+		DefaultValue: "1024",
+		PanicIfEmpty: true,
+		Doc:          "Maximum RLS policy description length in bytes.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("1024"),
+	}
+	p.RLSMaxPolicyDescriptionLength.Init(base.mgr)
+
+	p.RLSMaxPrincipalNameLength = ParamItem{
+		Key:          "proxy.rls.maxPrincipalNameLength",
+		Version:      "3.0.0",
+		DefaultValue: "255",
+		PanicIfEmpty: true,
+		Doc:          "Maximum RLS principal name length in bytes.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("255"),
+	}
+	p.RLSMaxPrincipalNameLength.Init(base.mgr)
+
+	p.RLSMaxTagKeyLength = ParamItem{
+		Key:          "proxy.rls.maxTagKeyLength",
+		Version:      "3.0.0",
+		DefaultValue: "128",
+		PanicIfEmpty: true,
+		Doc:          "Maximum RLS principal tag key length in bytes.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("128"),
+	}
+	p.RLSMaxTagKeyLength.Init(base.mgr)
+
+	p.RLSMaxTagValueLength = ParamItem{
+		Key:          "proxy.rls.maxTagValueLength",
+		Version:      "3.0.0",
+		DefaultValue: "1024",
+		PanicIfEmpty: true,
+		Doc:          "Maximum RLS principal string tag value or array string element length in bytes.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("1024"),
+	}
+	p.RLSMaxTagValueLength.Init(base.mgr)
+
+	p.RLSMaxArrayLiteralElements = ParamItem{
+		Key:          "proxy.rls.maxArrayLiteralElements",
+		Version:      "3.0.0",
+		DefaultValue: "1024",
+		PanicIfEmpty: true,
+		Doc:          "Maximum elements for RLS array tags and in or array_contains* predicates.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("1024"),
+	}
+	p.RLSMaxArrayLiteralElements.Init(base.mgr)
+
+	p.RLSMaxPrincipalCacheEntries = ParamItem{
+		Key:          "proxy.rls.maxPrincipalCacheEntries",
+		Version:      "3.0.0",
+		DefaultValue: "65536",
+		PanicIfEmpty: true,
+		Doc:          "Maximum number of principal-tag entries cached per RLS collection or materialized by one non-paginated principal list.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("65536"),
+	}
+	p.RLSMaxPrincipalCacheEntries.Init(base.mgr)
+
+	p.RLSMaxPrincipalCacheBytes = ParamItem{
+		Key:          "proxy.rls.maxPrincipalCacheBytes",
+		Version:      "3.0.0",
+		DefaultValue: "67108864",
+		PanicIfEmpty: true,
+		Doc:          "Maximum accounted bytes of principal names, tag keys, tag values, and array element storage cached per RLS collection or materialized by one non-paginated principal list.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("67108864"),
+	}
+	p.RLSMaxPrincipalCacheBytes.Init(base.mgr)
+
+	p.RLSMetaRefreshInterval = ParamItem{
+		Key:          "proxy.rls.metaRefreshInterval",
+		Version:      "3.0.0",
+		DefaultValue: "3600",
+		PanicIfEmpty: true,
+		Doc:          "Maximum policy-cache age before request-time refresh, and principal-cache age before periodic eviction and refresh on next use, in seconds.",
+		Export:       true,
+		Formatter:    positiveProxyLimitFormatter("3600"),
+	}
+	p.RLSMetaRefreshInterval.Init(base.mgr)
+
+	// Import RLS spans Proxy, DataCoord, and DataNode. Keep it fail-closed until
+	// every live component is new enough to preserve and enforce the predicate.
+	p.RLSImportEnforcementEnabled = ParamItem{
+		Key:          "proxy.rls.importEnforcementEnabled",
+		Version:      "3.0.3",
+		DefaultValue: "auto",
+		Export:       false,
+		Doc: "Whether RLS enforcement is available for bulk import. auto: enable after every live " +
+			"cluster component reaches the gate version; false: reject RLS-enforced imports; true: " +
+			"force enable and bypass the mixed-version safety gate.",
+		VersionGateSwitcher: &VersionGateSwitcher{
+			EnableAutoSwitchValue: "auto",
+			PreSwitchValue:        "false",
+			GateVersion:           "3.0.3",
+			TargetValue:           "true",
+			SwitchDelay:           time.Minute,
+		},
+	}
+	p.RLSImportEnforcementEnabled.Init(base.mgr)
 
 	p.EnableCachedServiceProvider = ParamItem{
 		Key:          "proxy.enableCachedServiceProvider",
@@ -4657,6 +4945,9 @@ type queryNodeConfig struct {
 	MemoryIndexLoadPredictMemoryUsageFactor ParamItem `refreshable:"true"`
 	EnableSegmentPrune                      ParamItem `refreshable:"true"`
 	DefaultSegmentFilterRatio               ParamItem `refreshable:"true"`
+	FlexiblePrune                           ParamItem `refreshable:"true"`
+	FlexiblePruneScale                      ParamItem `refreshable:"true"`
+	FlexiblePruneTieTau                     ParamItem `refreshable:"true"`
 	UseStreamComputing                      ParamItem `refreshable:"false"`
 	QueryStreamBatchSize                    ParamItem `refreshable:"false"`
 	QueryStreamMaxBatchSize                 ParamItem `refreshable:"false"`
@@ -4678,6 +4969,7 @@ type queryNodeConfig struct {
 	BM25StatsBytesPerEntry ParamItem `refreshable:"true"`
 	// partial search
 	PartialResultRequiredDataRatio ParamItem `refreshable:"true"`
+	EnablePKIndex                  ParamItem `refreshable:"false"`
 
 	// output fields take
 	InternalCollectionUseTakeForOutput ParamItem `refreshable:"true"`
@@ -6219,6 +6511,36 @@ user-task-polling:
 		Doc:          "filter ratio used for pruning segments when searching",
 	}
 	p.DefaultSegmentFilterRatio.Init(base.mgr)
+	p.FlexiblePrune = ParamItem{
+		Key:          "queryNode.flexiblePrune",
+		Version:      "2.6.0",
+		DefaultValue: "false",
+		Doc: `adaptive per-query segment count for vector-based segment pruning.
+When enabled (requires enableSegmentPrune=true), instead of always probing a fixed
+sqrt(numSegments)*defaultSegmentFilterRatio segments, each query probes
+round(flexiblePruneScale * tieCount) segments, where tieCount is the number of
+segments whose centroid distance is within flexiblePruneTieTau of the nearest.
+The result is clipped to [max(1, fixed/4), 3*fixed] so the average stays near the
+fixed budget while hard queries (many near-tied segments) probe more.`,
+		Export: true,
+	}
+	p.FlexiblePrune.Init(base.mgr)
+	p.FlexiblePruneScale = ParamItem{
+		Key:          "queryNode.flexiblePruneScale",
+		Version:      "2.6.0",
+		DefaultValue: "1.0",
+		Doc:          "scale factor mapping the near-tied segment count to the number of segments to probe when flexiblePrune is enabled",
+		Export:       true,
+	}
+	p.FlexiblePruneScale.Init(base.mgr)
+	p.FlexiblePruneTieTau = ParamItem{
+		Key:          "queryNode.flexiblePruneTieTau",
+		Version:      "2.6.0",
+		DefaultValue: "1.1",
+		Doc:          "tie threshold (>=1.0) for flexiblePrune: a segment counts as near-tied with the nearest when its distance is within this multiple of the nearest distance",
+		Export:       true,
+	}
+	p.FlexiblePruneTieTau.Init(base.mgr)
 	p.UseStreamComputing = ParamItem{
 		Key:          "queryNode.useStreamComputing",
 		Version:      "2.4.0",
@@ -6290,6 +6612,14 @@ user-task-polling:
 		Export:       true,
 	}
 	p.PartialResultRequiredDataRatio.Init(base.mgr)
+
+	p.EnablePKIndex = ParamItem{
+		Key:          "queryNode.enablePKIndex",
+		Version:      "2.6.7",
+		DefaultValue: "true",
+		Doc:          "enable in memory primary key index",
+	}
+	p.EnablePKIndex.Init(base.mgr)
 
 	p.InternalCollectionUseTakeForOutput = ParamItem{
 		Key:          "queryNode.internalCollection.useTakeForOutput",
@@ -6480,10 +6810,15 @@ type dataCoordConfig struct {
 	ClusteringCompactionMinCentroidsNum        ParamItem `refreshable:"true"`
 	ClusteringCompactionMinClusterSizeRatio    ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxClusterSizeRatio    ParamItem `refreshable:"true"`
+	ClusteringCompactionBalanceRatio           ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxClusterSize         ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxTrainBufferSize     ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxAssignBufferSize    ParamItem `refreshable:"true"`
 	ClusteringCompactionMaxCentroidsPerSegment ParamItem `refreshable:"true"`
+	ClusteringCompactionNewDataSizeRatio       ParamItem `refreshable:"true"`
+	ClusteringCompactionNewTailDataSizeRatio   ParamItem `refreshable:"true"`
+	ClusteringCompactionPreemptionTimeout      ParamItem `refreshable:"true"`
+	ClusteringCompactionDefaultMetricType      ParamItem `refreshable:"true"`
 
 	// LevelZero Segment
 	LevelZeroCompactionTriggerMinSize        ParamItem `refreshable:"true"`
@@ -7395,6 +7730,31 @@ Startup continuously schedules bounded concurrent reads and retries failed reads
 		Export:       true,
 	}
 	p.ClusteringCompactionNewDataSizeThreshold.Init(base.mgr)
+	p.ClusteringCompactionNewDataSizeRatio = ParamItem{
+		Key:          "dataCoord.compaction.clustering.newDataSizeRatio",
+		Version:      "3.0.1",
+		Doc:          "The ratio between the accumulated segments since previous compaction and segments of previous compaction which will trigger full clustering compaction",
+		DefaultValue: "0.5",
+		Export:       true,
+	}
+	p.ClusteringCompactionNewDataSizeRatio.Init(base.mgr)
+	p.ClusteringCompactionNewTailDataSizeRatio = ParamItem{
+		Key:          "dataCoord.compaction.clustering.newTailDataSizeRatio",
+		Version:      "3.0.1",
+		Doc:          "The ration between unassigned data and assigned data which will trigger a tail mode partial clustering compaction",
+		DefaultValue: "0.1",
+		Export:       true,
+	}
+	p.ClusteringCompactionNewTailDataSizeRatio.Init(base.mgr)
+
+	p.ClusteringCompactionDefaultMetricType = ParamItem{
+		Key:          "dataCoord.compaction.clustering.defaultMetricType",
+		Version:      "3.0.1",
+		DefaultValue: "L2",
+		Doc:          "default metric type for clustering compaction when no index exists on the clustering key field (L2, IP, COSINE)",
+		Export:       true,
+	}
+	p.ClusteringCompactionDefaultMetricType.Init(base.mgr)
 
 	p.ClusteringCompactionTimeoutInSeconds = ParamItem{
 		Key:          "dataCoord.compaction.clustering.timeout",
@@ -7402,6 +7762,15 @@ Startup continuously schedules bounded concurrent reads and retries failed reads
 		DefaultValue: "3600",
 	}
 	p.ClusteringCompactionTimeoutInSeconds.Init(base.mgr)
+
+	p.ClusteringCompactionPreemptionTimeout = ParamItem{
+		Key:          "dataCoord.compaction.clustering.preemptionTimeout",
+		Version:      "2.5.0",
+		Doc:          "Max duration (seconds) that clustering compaction preemption intent suppresses new mix compaction tasks for a label",
+		DefaultValue: "600",
+		Export:       true,
+	}
+	p.ClusteringCompactionPreemptionTimeout.Init(base.mgr)
 
 	p.ClusteringCompactionPreferSegmentSizeRatio = ParamItem{
 		Key:          "dataCoord.compaction.clustering.preferSegmentSizeRatio",
@@ -7433,7 +7802,7 @@ Startup continuously schedules bounded concurrent reads and retries failed reads
 	p.ClusteringCompactionMaxCentroidsNum = ParamItem{
 		Key:          "dataCoord.compaction.clustering.maxCentroidsNum",
 		Version:      "2.4.7",
-		DefaultValue: "10240",
+		DefaultValue: "102400",
 		Doc:          "maximum centroids number in Kmeans train",
 		Export:       true,
 	}
@@ -7465,6 +7834,15 @@ Startup continuously schedules bounded concurrent reads and retries failed reads
 		Export:       true,
 	}
 	p.ClusteringCompactionMaxClusterSizeRatio.Init(base.mgr)
+
+	p.ClusteringCompactionBalanceRatio = ParamItem{
+		Key:          "dataCoord.compaction.clustering.balanceRatio",
+		Version:      "3.0.0",
+		DefaultValue: "2.0",
+		Doc:          "balanced assignment cap: max cluster size as multiple of avg during streaming assignment (0 to disable)",
+		Export:       true,
+	}
+	p.ClusteringCompactionBalanceRatio.Init(base.mgr)
 
 	p.ClusteringCompactionMaxClusterSize = ParamItem{
 		Key:          "dataCoord.compaction.clustering.maxClusterSize",
@@ -8699,9 +9077,9 @@ type dataNodeConfig struct {
 	ReshardSpillMaxStreams          ParamItem `refreshable:"false"`
 	ImportMemoryLimitPercentage     ParamItem `refreshable:"true"`
 	ImportMaxWriteRetryAttempts     ParamItem `refreshable:"true"`
+	ImportCopyObjectTimeout         ParamItem `refreshable:"true"`
 	ImportWriteRetryInitialInterval ParamItem `refreshable:"true"`
 	ImportWriteRetryMaxInterval     ParamItem `refreshable:"true"`
-	ImportCopyObjectTimeout         ParamItem `refreshable:"true"`
 
 	// Compaction
 	L0BatchMemoryRatio       ParamItem `refreshable:"true"`
@@ -9094,6 +9472,22 @@ if this parameter <= 0, will set it as 10`,
 	}
 	p.ImportMaxWriteRetryAttempts.Init(base.mgr)
 
+	p.ImportCopyObjectTimeout = ParamItem{
+		Key:          "dataNode.import.copyObjectTimeout",
+		Version:      "2.7.0",
+		Doc:          "Timeout in seconds for copying one object during snapshot restore, including retries.",
+		DefaultValue: "3600",
+		PanicIfEmpty: false,
+		Export:       true,
+		Formatter: func(value string) string {
+			if getAsInt(value) <= 0 {
+				return "3600"
+			}
+			return value
+		},
+	}
+	p.ImportCopyObjectTimeout.Init(base.mgr)
+
 	p.ImportWriteRetryInitialInterval = ParamItem{
 		Key:     "dataNode.import.writeRetryInitialInterval",
 		Version: "2.6.9",
@@ -9130,22 +9524,6 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 		},
 	}
 	p.ImportWriteRetryMaxInterval.Init(base.mgr)
-
-	p.ImportCopyObjectTimeout = ParamItem{
-		Key:          "dataNode.import.copyObjectTimeout",
-		Version:      "2.7.0",
-		Doc:          "Timeout in seconds for copying one object during snapshot restore, including retries.",
-		DefaultValue: "3600",
-		PanicIfEmpty: false,
-		Export:       true,
-		Formatter: func(value string) string {
-			if getAsInt(value) <= 0 {
-				return "3600"
-			}
-			return value
-		},
-	}
-	p.ImportCopyObjectTimeout.Init(base.mgr)
 
 	p.L0BatchMemoryRatio = ParamItem{
 		Key:          "dataNode.compaction.levelZeroBatchMemoryRatio",

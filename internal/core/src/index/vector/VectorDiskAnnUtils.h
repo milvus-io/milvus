@@ -17,13 +17,38 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "common/EasyAssert.h"
+#include "knowhere/comp/index_param.h"
 
 namespace milvus::index::vector_disk_ann {
 
 inline constexpr uint32_t kMinBeamwidth = 1;
 inline constexpr uint32_t kMaxBeamwidth = 128;
+
+// Default search beamwidths. AISAQ reads node data plus inline PQ vectors, so
+// its default is lower than DiskANN's.
+inline constexpr uint32_t kDefaultDiskAnnBeamwidth = 8;
+inline constexpr uint32_t kDefaultAisaqBeamwidth = 2;
+inline constexpr uint32_t kDefaultAisaqVectorsBeamwidth = 1;
+// AISAQ searches reject a client-supplied beamwidth above this value.
+inline constexpr int32_t kMaxAisaqSearchBeamwidth = 16;
+
+// DiskANN and AISAQ share the same load/build/search knob names
+// (num_build_thread, num_load_thread, beamwidth, ...).
+inline bool
+IsDiskAnnFamily(const std::string& index_type) {
+    return index_type == knowhere::IndexEnum::INDEX_DISKANN ||
+           index_type == knowhere::IndexEnum::INDEX_AISAQ;
+}
+
+inline uint32_t
+DefaultBeamwidth(const std::string& index_type) {
+    return index_type == knowhere::IndexEnum::INDEX_AISAQ
+               ? kDefaultAisaqBeamwidth
+               : kDefaultDiskAnnBeamwidth;
+}
 
 inline void
 ValidateBeamwidth(uint32_t beamwidth) {

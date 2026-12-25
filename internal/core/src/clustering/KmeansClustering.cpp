@@ -38,6 +38,9 @@ KmeansClustering::KmeansClustering(
         "collection: {}, partition: {} ", collection_id, partition_id);
 }
 
+// Copies up to part.max_bytes of raw T vectors into buf, converted to float.
+// Returns the number of raw (T) bytes consumed; buf must hold
+// that many bytes * sizeof(float) / sizeof(T).
 template <typename T>
 size_t
 KmeansClustering::FetchDataFiles(uint8_t* buf, const DatasetPart& part) {
@@ -49,7 +52,15 @@ KmeansClustering::FetchDataFiles(uint8_t* buf, const DatasetPart& part) {
     for (auto& data : field_datas) {
         size_t current_size =
             std::min((size_t)part.max_bytes - fetched, (size_t)data->Size());
-        std::memcpy(buf + fetched, data->Data(), current_size);
+        if constexpr (std::is_same_v<T, float>) {
+            std::memcpy(buf + fetched, data->Data(), current_size);
+        } else {
+            auto src = static_cast<const T*>(data->Data());
+            auto dst = reinterpret_cast<float*>(buf) + fetched / sizeof(T);
+            for (size_t i = 0; i < current_size / sizeof(T); ++i) {
+                dst[i] = static_cast<float>(src[i]);
+            }
+        }
         data.reset();
         fetched += current_size;
         if (fetched >= (size_t)part.max_bytes) {
@@ -166,7 +177,8 @@ KmeansClustering::StreamingAssignandUpload(
     const int64_t trained_segments_num,
     const int64_t num_clusters,
     const std::map<std::string, int64_t>& file_sizes_map,
-    const std::map<int64_t, std::string>& manifest_paths) {
+    const std::map<int64_t, std::string>& manifest_paths,
+    bool assign_only) {
     // =========================
     // Upload centroids (serial)
     // =========================
@@ -266,10 +278,13 @@ KmeansClustering::StreamingAssignandUpload(
                     static_cast<size_t>(num_rows.at(segment_id));
                 size_t segment_size = segment_rows * dim * sizeof(T);
 
+                // per_thread_buffer budgets the float buffer; the iterator
+                // counts raw T bytes.
                 size_t assign_buffer_size =
-                    std::min(segment_size, per_thread_buffer);
+                    std::min(segment_size, per_thread_buffer / kFloatScale<T>);
 
-                auto buf = std::make_unique<uint8_t[]>(assign_buffer_size);
+                auto buf = std::make_unique<uint8_t[]>(assign_buffer_size *
+                                                       kFloatScale<T>);
 
                 DatasetIterator<T> assign_iter(DatasetPurpose::ASSIGNMENT,
                                                {segment_id},
@@ -353,6 +368,11 @@ KmeansClustering::StreamingAssignandUpload(
 
             for (int64_t j = 0; j < num_clusters; ++j) {
                 num_vectors_each_centroid[j] += result.centroid_counts[j];
+                LOG_INFO(
+                    msg_header_ + "After segment {} cluster {} has {} vectors",
+                    result.segment_id,
+                    j,
+                    num_vectors_each_centroid[j]);
             }
 
             serializeIdMappingAndUpload(result.segment_id, result.pb);
@@ -369,6 +389,82 @@ KmeansClustering::StreamingAssignandUpload(
     LOG_INFO(msg_header_ + "upload cluster id mapping file done");
     cluster_result_.id_mappings = std::move(remote_paths_to_size);
     is_runned_ = true;
+}
+
+// Restore previously trained centroids into the Knowhere/FAISS
+// This function is used in tail clustering mode where assignment
+// should run using existing centroids without performing KMeans
+// training again.
+// Input:
+// - cluster_node: Knowhere cluster wrapper that internally owns the
+//                 FAISS KMeans implementation.
+// - centroids_pb: Protobuf containing previously trained centroid vectors.
+//                 loaded from MinIO. Structure:
+//                 ClusteringCentroidsStats
+//                 ├─ centroid[0] (VectorField)
+//                 ├─ centroid[1] (VectorField)
+//                 ├─ ...
+//                 └─ centroid[K-1] (VectorField)
+// - num_clusters: output - the number of found clusters
+// - dim:          Vector dimension of each centroid.
+// Flow:
+// 1. Validate centroid shape.
+// 2. Flatten protobuf centroid vectors into contiguous memory.
+//    Suppose centroid 0 contains: [1.0, 2.0, 3.0]
+//    and centroid 1 contains: [4.0, 5.0, 6.0]
+//    After the loop: centroid_data = [ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 ]
+//    FAISS expects: centroids = [ centroid0, centroid1, centroid2, ...]
+//    as one contiguous memory block.
+// 3. Create Knowhere DataSet wrapper around the contiguous buffer.
+// 4. Call cluster_node.SetCentroids() to restore FAISS  state.
+// After this function finishes: clustering->k, clustering->d and
+// clustering->centroids are initialized inside FAISS and Assign()
+// can run immediately without calling Train().
+/* Example flow:
+   -------------
+    Suppose MinIO contains: Centroid 0 = [1,2] , Centroid 1 = [3,4] , Centroid 2 = [5,6]
+    Loaded protobuf: centroids_pb [1,2][3,4][5,6]
+    After flattening:  centroid_data = [1,2,3,4,5,6]
+    Dataset: rows = 3 , dim  = 2 [1,2][3,4][5,6]
+    Then: cluster_node.SetCentroids(*dataset); restores the FAISS state so later:
+    cluster_node.Assign(...) can immediately assign vectors to those 3 centroids
+    without running KMeans training again.
+*/
+template <typename T>
+void
+KmeansClustering::RestoreCentroids(
+    knowhere::Cluster<knowhere::ClusterNode>& cluster_node,
+    const milvus::proto::clustering::ClusteringCentroidsStats& centroids_pb,
+    const int64_t& dim,
+    int64_t& num_clusters) {
+    AssertInfo(dim > 0, "invalid centroid shape");
+    // Allocate a flat centroid buffer
+    std::vector<T> centroid_data;
+    num_clusters = centroids_pb.centroids_size();
+    centroid_data.reserve(num_clusters * dim);
+    // Iterate over all centroids - Each centroid is a: schema.VectorField
+    for (const auto& centroid : centroids_pb.centroids()) {
+        // Verify centroid type
+        AssertInfo(centroid.has_float_vector(),
+                   "centroid missing float vector");
+        AssertInfo(centroid.dim() == dim, "centroid dimension mismatch");
+        AssertInfo(centroid.float_vector().data_size() == dim,
+                   "centroid data size mismatch");
+        for (const auto value : centroid.float_vector().data()) {
+            centroid_data.push_back(static_cast<T>(value));
+        }
+    }
+    // Verify final size
+    AssertInfo(centroid_data.size() == static_cast<size_t>(num_clusters * dim),
+               "centroid count mismatch");
+    // Create Knowhere dataset
+    auto dataset =
+        knowhere::GenDataSet(num_clusters, dim, centroid_data.data());
+    // Restore centroids
+    auto status = cluster_node.SetCentroids(*dataset);
+    if (status != knowhere::Status::success) {
+        ThrowInfo(ErrorCode::UnexpectedError, "failed to restore centroids");
+    }
 }
 
 template <typename T>
@@ -414,7 +510,8 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
     std::map<int64_t, int64_t> num_rows(config.num_rows().begin(),
                                         config.num_rows().end());
     auto num_clusters = config.num_clusters();
-    AssertInfo(num_clusters > 0, "num clusters must larger than 0");
+    AssertInfo(num_clusters > 0 || config.assign_only(),
+               "num clusters must larger than 0");
     auto train_size = config.train_size();
     AssertInfo(train_size > 0, "train size must larger than 0");
     auto dim = config.dim();
@@ -425,9 +522,26 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
     AssertInfo(max_cluster_ratio > 1, "max cluster ratio must larger than 1");
     auto max_cluster_size = config.max_cluster_size();
     AssertInfo(max_cluster_size > 0, "max cluster size must larger than 0");
+    // balance_ratio: cap for balanced assignment (separate from skew detection)
+    // 0 means disabled, uses nearest-centroid assignment without balancing
+    auto balance_ratio = config.balance_ratio();
 
-    auto cluster_node_obj =
-        knowhere::ClusterFactory::Instance().Create<T>(KMEANS_CLUSTER);
+    auto metric_type =
+        config.metric_type().empty() ? std::string("L2") : config.metric_type();
+
+    // The node caps clusters at balance_ratio times the average cluster size of the whole assignment (every input
+    // segment) from its first Assign() call on, after training and after RestoreCentroids alike. A cap from the
+    // vectors assigned so far is far too low for the first calls and, with segments already sorted by cluster (the
+    // output of an earlier clustering), pushed their vectors into farther clusters.
+    size_t total_assign_rows = 0;
+    for (const auto& [segment_id, segment_rows] : config.num_rows()) {
+        total_assign_rows += segment_rows;
+    }
+    auto cluster_node_obj = knowhere::ClusterFactory::Instance().Create<float>(
+        KMEANS_CLUSTER,
+        knowhere::Json{{MAX_RATIO, balance_ratio},
+                       {TOTAL_ROWS, total_assign_rows},
+                       {knowhere::meta::METRIC_TYPE, metric_type}});
     knowhere::Cluster<knowhere::ClusterNode> cluster_node;
     if (cluster_node_obj.has_value()) {
         cluster_node = std::move(cluster_node_obj.value());
@@ -448,20 +562,34 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
     std::map<std::string, int64_t> file_sizes_map;
     size_t trained_segments_num = 0;
     size_t data_size = data_num * dim * sizeof(T);
-    size_t train_buffer_size =
-        config.train_buffer_size() > 0
-            ? std::min(data_size, (size_t)config.train_buffer_size())
-            : data_size;
-    AssertInfo(train_buffer_size > 0, "train buffer must be larger than 0");
-    size_t train_num = train_size / sizeof(T) / dim;
-    if (train_num < (size_t)num_clusters) {
-        LOG_WARN(msg_header_ +
-                     "kmeans train num: {} less than num_clusters: {}, skip "
-                     "clustering",
-                 train_num,
-                 num_clusters);
-        throw SegcoreError(ErrorCode::ClusterSkip,
-                           "sample data num less than num clusters");
+    // Kioxia tail/assign-only clustering: in assign-only mode we skip training
+    // entirely, load previously-computed centroids, and only assign segments.
+    bool assign_only = config.assign_only();
+    size_t train_buffer_size = 0;
+    size_t train_num = 0;
+    std::vector<uint32_t> train_assignments;
+    if (!assign_only) {
+        // train_buffer_size and train_size budget float32 memory, so a
+        // non-float collection trains on as many vectors, with the same peak
+        // memory, as a float collection. train_buffer_size below counts raw T
+        // bytes for the iterator; the buffer itself holds floats.
+        // An unset (0) train_buffer_size means "use all data".
+        train_buffer_size =
+            config.train_buffer_size() > 0
+                ? std::min(data_size,
+                           (size_t)config.train_buffer_size() / kFloatScale<T>)
+                : data_size;
+        AssertInfo(train_buffer_size > 0, "train buffer must be larger than 0");
+        train_num = train_size / sizeof(float) / dim;
+        if (train_num < (size_t)num_clusters) {
+            LOG_WARN(msg_header_ +
+                         "kmeans train num: {} less than num_clusters: {}, "
+                         "skip clustering",
+                     train_num,
+                     num_clusters);
+            throw SegcoreError(ErrorCode::ClusterSkip,
+                               "sample data num less than num clusters");
+        }
     }
 
     for (auto& [segment_id, segment_files] : insert_files) {
@@ -471,7 +599,8 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
                 ((float)segment_ids.size() * (float)segment_files.size());
             size_t segment_file_size =
                 config.storage_version() != STORAGE_V1
-                    ? (size_t)(segment_file_part * (float)train_size)
+                    ? (size_t)(segment_file_part *
+                               (float)(train_size / kFloatScale<T>))
                     : file_manager_->GetChunkManager()->Size(segment_file);
             if (config.storage_version() != STORAGE_V1) {
                 // set a minimum of 32M to allow parallel fetch per file
@@ -486,7 +615,7 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
             file_sizes_map[segment_file] = segment_file_size;
         }
     }
-    if (train_num < (size_t)num_clusters) {
+    if (!assign_only && train_num < (size_t)num_clusters) {
         LOG_WARN(msg_header_ +
                      "kmeans train num: {} less than num_clusters: {}, skip "
                      "clustering",
@@ -495,103 +624,122 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
         throw SegcoreError(ErrorCode::ClusterSkip,
                            "sample data num less than num clusters");
     }
-    bool random_sample = true;
-    if (train_num >= data_num) {
-        train_num = data_num;
-        random_sample = false;
-        if (train_buffer_size >= data_size) {
-            trained_segments_num = segment_ids.size();
-        }
-    }
-
-    DatasetIterator<T> train_iter(DatasetPurpose::TRAIN,
-                                  segment_ids,
-                                  insert_files,
-                                  num_rows,
-                                  file_sizes_map,
-                                  dim,
-                                  train_buffer_size,
-                                  train_num * dim * sizeof(T),
-                                  config.storage_version(),
-                                  random_sample,
-                                  manifest_paths);
     knowhere::TimeRecorder rc(msg_header_ + "kmeans clustering",
                               2 /* log level: info */);
-    auto buf = std::make_unique<uint8_t[]>(train_buffer_size);
-    std::vector<uint32_t> train_assignments;
-    size_t fetched_so_far = 0, fetched;
-    auto train_once = [&](size_t bytes) {
-        auto dataset = GenDataset(bytes / sizeof(T) / dim, dim, buf.get());
-        auto res = cluster_node.Train(
-            *dataset, knowhere::Json{{NUM_CLUSTERS, num_clusters}});
-        if (!res.has_value()) {
-            ThrowInfo(KnowhereStatusToErrorCode(res.error()),
-                      fmt::format("failed to kmeans train: {}: {}",
-                                  KnowhereStatusString(res.error()),
-                                  res.what()));
-        }
-
-        if (trained_segments_num > 0) {  // full dataset train
-            auto centroid_id_mapping =
-                reinterpret_cast<const uint32_t*>(res.value()->GetTensor());
-            for (int64_t i = 0; i < res.value()->GetRows(); i++) {
-                train_assignments.push_back(centroid_id_mapping[i]);
+    milvus::proto::clustering::ClusteringCentroidsStats centroid_stats;
+    std::vector<milvus::proto::clustering::ClusteringCentroidIdMappingStats>
+        id_mapping_stats = {};
+    if (assign_only) {
+        // Kioxia assign-only (tail compaction): load the previously-computed
+        // centroids and restore them into the cluster node, skipping training.
+        auto chunk_manager = file_manager_->GetChunkManager();
+        centroid_stats = milvus::clustering::LoadCentroids(
+            chunk_manager,
+            GetRemoteCentroidsObjectPrefix() + "/" +
+                std::string(CENTROIDS_NAME));
+        RestoreCentroids<float>(
+            cluster_node, centroid_stats, dim, num_clusters);
+        trained_segments_num = 0;
+    } else {
+        bool random_sample = true;
+        if (train_num >= data_num) {
+            train_num = data_num;
+            random_sample = false;
+            if (train_buffer_size >= data_size) {
+                trained_segments_num = segment_ids.size();
             }
         }
-    };
-    LOG_INFO(
-        msg_header_ + "Start training with {} train buffer size on {} vectors",
-        train_buffer_size,
-        train_num);
-    while (train_iter.HasNext()) {
-        auto part = train_iter.Next();
-        LOG_DEBUG(msg_header_ +
-                      "Next iteration with {} max_bytes and fetched_so_far {}",
-                  part.max_bytes,
-                  fetched_so_far);
 
-        if (part.max_bytes + fetched_so_far <= train_buffer_size) {
-            fetched = FetchDataFiles<T>(buf.get() + fetched_so_far, part);
-            if (fetched == 0) {
+        DatasetIterator<T> train_iter(DatasetPurpose::TRAIN,
+                                      segment_ids,
+                                      insert_files,
+                                      num_rows,
+                                      file_sizes_map,
+                                      dim,
+                                      train_buffer_size,
+                                      train_num * dim * sizeof(T),
+                                      config.storage_version(),
+                                      random_sample,
+                                      manifest_paths);
+        // fetched_so_far counts raw T bytes; buf holds the converted floats.
+        auto buf =
+            std::make_unique<uint8_t[]>(train_buffer_size * kFloatScale<T>);
+        size_t fetched_so_far = 0, fetched;
+        auto train_once = [&](size_t bytes) {
+            auto dataset = GenDataset(bytes / sizeof(T) / dim, dim, buf.get());
+            auto res = cluster_node.Train(
+                *dataset, knowhere::Json{{NUM_CLUSTERS, num_clusters}});
+            if (!res.has_value()) {
+                ThrowInfo(KnowhereStatusToErrorCode(res.error()),
+                          fmt::format("failed to kmeans train: {}: {}",
+                                      KnowhereStatusString(res.error()),
+                                      res.what()));
+            }
+
+            if (trained_segments_num > 0) {  // full dataset train
+                auto centroid_id_mapping =
+                    reinterpret_cast<const uint32_t*>(res.value()->GetTensor());
+                for (int64_t i = 0; i < res.value()->GetRows(); i++) {
+                    train_assignments.push_back(centroid_id_mapping[i]);
+                }
+            }
+        };
+        LOG_INFO(msg_header_ +
+                     "Start training with {} train buffer size on {} vectors",
+                 train_buffer_size,
+                 train_num);
+        while (train_iter.HasNext()) {
+            auto part = train_iter.Next();
+            LOG_DEBUG(
+                msg_header_ +
+                    "Next iteration with {} max_bytes and fetched_so_far {}",
+                part.max_bytes,
+                fetched_so_far);
+
+            if (part.max_bytes + fetched_so_far <= train_buffer_size) {
+                fetched = FetchDataFiles<T>(
+                    buf.get() + fetched_so_far * kFloatScale<T>, part);
+                if (fetched == 0) {
+                    train_iter.notifyEOF();
+                } else if (fetched != (size_t)part.max_bytes) {
+                    train_iter.updateRemaining((int64_t)part.max_bytes -
+                                               (int64_t)fetched);
+                }
+                fetched_so_far += fetched;
+                continue;
+            }
+            train_once(fetched_so_far);
+            fetched_so_far = FetchDataFiles<T>(buf.get(), part);
+            if (fetched_so_far == 0) {
                 train_iter.notifyEOF();
-            } else if (fetched != (size_t)part.max_bytes) {
+            } else if (fetched_so_far != (size_t)part.max_bytes) {
                 train_iter.updateRemaining((int64_t)part.max_bytes -
-                                           (int64_t)fetched);
+                                           (int64_t)fetched_so_far);
             }
-            fetched_so_far += fetched;
-            continue;
         }
-        train_once(fetched_so_far);
-        fetched_so_far = FetchDataFiles<T>(buf.get(), part);
-        if (fetched_so_far == 0) {
-            train_iter.notifyEOF();
-        } else if (fetched_so_far != (size_t)part.max_bytes) {
-            train_iter.updateRemaining((int64_t)part.max_bytes -
-                                       (int64_t)fetched_so_far);
+        // flush last batch
+        if (fetched_so_far > 0) {
+            train_once(fetched_so_far);
         }
-    }
-    // flush last batch
-    if (fetched_so_far > 0) {
-        train_once(fetched_so_far);
-    }
-    rc.RecordSection("training done");
-    buf.reset();
-    auto centroids_res = cluster_node.GetCentroids();
-    if (!centroids_res.has_value()) {
-        ThrowInfo(KnowhereStatusToErrorCode(centroids_res.error()),
-                  fmt::format("failed to get centroids: {}: {}",
-                              KnowhereStatusString(centroids_res.error()),
-                              centroids_res.what()));
-    }
-    auto centroids =
-        reinterpret_cast<const T*>(centroids_res.value()->GetTensor());
-    auto centroid_stats = CentroidsToPB<T>(centroids, num_clusters, dim);
+        rc.RecordSection("training done");
+        buf.reset();
+        auto centroids_res = cluster_node.GetCentroids();
+        if (!centroids_res.has_value()) {
+            ThrowInfo(KnowhereStatusToErrorCode(centroids_res.error()),
+                      fmt::format("failed to get centroids: {}: {}",
+                                  KnowhereStatusString(centroids_res.error()),
+                                  centroids_res.what()));
+        }
+        auto centroids =
+            reinterpret_cast<const float*>(centroids_res.value()->GetTensor());
+        centroid_stats = CentroidsToPB<float>(centroids, num_clusters, dim);
 
-    auto id_mapping_stats = CentroidIdMappingToPB(train_assignments.data(),
-                                                  segment_ids,
-                                                  trained_segments_num,
-                                                  num_rows,
-                                                  num_clusters);
+        id_mapping_stats = CentroidIdMappingToPB(train_assignments.data(),
+                                                 segment_ids,
+                                                 trained_segments_num,
+                                                 num_rows,
+                                                 num_clusters);
+    }
 
     StreamingAssignandUpload<T>(cluster_node,
                                 config,
@@ -604,7 +752,8 @@ KmeansClustering::Run(const milvus::proto::clustering::AnalyzeInfo& config) {
                                 trained_segments_num,
                                 num_clusters,
                                 file_sizes_map,
-                                manifest_paths);
+                                manifest_paths,
+                                assign_only);
     rc.RecordSection("clustering result upload done");
     rc.ElapseFromBegin("clustering done");
 }
@@ -638,6 +787,44 @@ KmeansClustering::StreamingAssignandUpload<float>(
     const int64_t trained_segments_num,
     const int64_t num_clusters,
     const std::map<std::string, int64_t>& file_sizes_map,
-    const std::map<int64_t, std::string>& manifest_paths);
+    const std::map<int64_t, std::string>& manifest_paths,
+    bool);
 
+// float16, bfloat16 and int8 clustering keys are converted to float on read.
+#define INSTANTIATE_CONVERTED_CLUSTERING(T)                                  \
+    template void KmeansClustering::Run<T>(                                  \
+        const milvus::proto::clustering::AnalyzeInfo& config);               \
+    template size_t KmeansClustering::FetchDataFiles<T>(uint8_t*,            \
+                                                        const DatasetPart&); \
+    template bool KmeansClustering::IsDataSkew<T>(                           \
+        const milvus::proto::clustering::AnalyzeInfo&,                       \
+        const int64_t,                                                       \
+        std::vector<int64_t>&);                                              \
+    template void KmeansClustering::StreamingAssignandUpload<T>(             \
+        knowhere::Cluster<knowhere::ClusterNode>&,                           \
+        const milvus::proto::clustering::AnalyzeInfo&,                       \
+        const milvus::proto::clustering::ClusteringCentroidsStats&,          \
+        const std::vector<                                                   \
+            milvus::proto::clustering::ClusteringCentroidIdMappingStats>&,   \
+        const std::vector<int64_t>&,                                         \
+        const std::map<int64_t, std::vector<std::string>>&,                  \
+        const std::map<int64_t, int64_t>&,                                   \
+        const int64_t,                                                       \
+        const int64_t,                                                       \
+        const int64_t,                                                       \
+        const std::map<std::string, int64_t>&,                               \
+        const std::map<int64_t, std::string>&,                               \
+        bool);
+
+INSTANTIATE_CONVERTED_CLUSTERING(float16)
+INSTANTIATE_CONVERTED_CLUSTERING(bfloat16)
+INSTANTIATE_CONVERTED_CLUSTERING(int8)
+#undef INSTANTIATE_CONVERTED_CLUSTERING
+
+template void
+KmeansClustering::RestoreCentroids<float>(
+    knowhere::Cluster<knowhere::ClusterNode>& cluster_node,
+    const milvus::proto::clustering::ClusteringCentroidsStats& centroids_pb,
+    const int64_t& dim,
+    int64_t& num_clusters);
 }  // namespace milvus::clustering

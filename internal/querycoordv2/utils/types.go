@@ -45,6 +45,7 @@ func MergeMetaSegmentIntoSegmentInfo(info *querypb.SegmentInfo, segments ...*met
 			IndexInfos:   make([]*querypb.FieldIndexInfo, 0),
 			Level:        first.Level,
 			IsSorted:     first.GetIsSorted(),
+			MemSize:      first.GetMemSize(),
 		}
 		for _, indexInfo := range first.IndexInfo {
 			info.IndexName = indexInfo.IndexName

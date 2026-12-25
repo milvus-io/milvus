@@ -26,7 +26,7 @@
 #
 # Compiler requirements:
 #   - macOS: LLVM/Clang 15-17
-#   - Linux: GCC 11-14
+#   - Linux: GCC 11-14 (GCC >= 13 for the GPU build, cuVS >= 26.10; installed on Ubuntu)
 #
 # Usage:
 #   ./scripts/install_deps.sh
@@ -55,7 +55,9 @@ print_error() {
 }
 
 # Minimum version requirements
-MIN_CMAKE_VERSION="3.26"
+# cuVS >= 26.10 (GPU build) pulls in RAPIDS.cmake, which needs CMake >= 4.0 (knowhere asks for 4.3).
+MIN_CMAKE_VERSION="4.3"
+CMAKE_INSTALL_VERSION="4.3.0"
 MIN_GO_VERSION="1.21"
 CONAN_VERSION="2.25.1"
 RUST_VERSION="1.94.1"
@@ -73,6 +75,49 @@ command_exists() {
 #######################################
 version_ge() {
     [ "$(printf '%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]
+}
+
+#######################################
+# Ubuntu: ensure GCC >= GCC_MIN_VERSION is the default compiler.
+# cuVS >= 26.10 (GPU build) needs a C++20 standard library with <format>,
+# i.e. GCC >= 13. Ubuntu 20.04/22.04 only ship older GCC, so GCC 13 comes
+# from ppa:ubuntu-toolchain-r/test.
+#######################################
+GCC_MIN_VERSION="${GCC_MIN_VERSION:-13}"
+install_recent_gcc_ubuntu() {
+    local ubuntu_version="$1"
+    local current
+    current=$(gcc -dumpversion 2>/dev/null | cut -d. -f1)
+    if [ -n "$current" ] && version_ge "$current" "$GCC_MIN_VERSION"; then
+        print_info "GCC ${current} satisfies >= ${GCC_MIN_VERSION}"
+        return
+    fi
+
+    case "$ubuntu_version" in
+        20.04|22.04)
+            print_info "Installing GCC ${GCC_MIN_VERSION} from ppa:ubuntu-toolchain-r/test..."
+            sudo apt-get install -y software-properties-common
+            sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+            sudo apt-get update
+            ;;
+    esac
+
+    sudo apt-get install -y "gcc-${GCC_MIN_VERSION}" "g++-${GCC_MIN_VERSION}"
+    # Make it the default so `conan profile detect` and CMake pick it up.
+    # Some hosts already register g++ as a slave of the gcc alternative; then g++ cannot
+    # be installed as its own master. Try the linked (slave) form first, which also works
+    # when no gcc alternative exists yet, and fall back to independent alternatives.
+    # --set pins the choice even if an existing alternative has a higher priority.
+    if sudo update-alternatives --install /usr/bin/gcc gcc "/usr/bin/gcc-${GCC_MIN_VERSION}" "${GCC_MIN_VERSION}0" \
+        --slave /usr/bin/g++ g++ "/usr/bin/g++-${GCC_MIN_VERSION}"; then
+        sudo update-alternatives --set gcc "/usr/bin/gcc-${GCC_MIN_VERSION}"
+    else
+        sudo update-alternatives --install /usr/bin/gcc gcc "/usr/bin/gcc-${GCC_MIN_VERSION}" "${GCC_MIN_VERSION}0"
+        sudo update-alternatives --install /usr/bin/g++ g++ "/usr/bin/g++-${GCC_MIN_VERSION}" "${GCC_MIN_VERSION}0"
+        sudo update-alternatives --set gcc "/usr/bin/gcc-${GCC_MIN_VERSION}"
+        sudo update-alternatives --set g++ "/usr/bin/g++-${GCC_MIN_VERSION}"
+    fi
+    print_info "Default compiler is now $(gcc --version | head -n1)"
 }
 
 #######################################
@@ -105,8 +150,16 @@ install_cmake_linux() {
     if [ -z "$current_version" ] || ! version_ge "$current_version" "$MIN_CMAKE_VERSION"; then
         print_info "Installing CMake >= ${MIN_CMAKE_VERSION}..."
         local arch=$(uname -m)
-        wget -qO- "https://cmake.org/files/v3.26/cmake-3.26.5-linux-${arch}.tar.gz" | \
+        wget -qO- "https://github.com/Kitware/CMake/releases/download/v${CMAKE_INSTALL_VERSION}/cmake-${CMAKE_INSTALL_VERSION}-linux-${arch}.tar.gz" | \
             sudo tar --strip-components=1 -xz -C /usr/local
+        # An older cmake earlier on PATH (e.g. /usr/bin) would shadow /usr/local/bin/cmake.
+        hash -r
+        local installed
+        installed=$(cmake --version | head -1 | grep -oE '[0-9]+\.[0-9]+')
+        if ! version_ge "$installed" "$MIN_CMAKE_VERSION"; then
+            print_error "CMake ${installed} on PATH ($(command -v cmake)) is older than ${MIN_CMAKE_VERSION}; /usr/local/bin must come first in PATH."
+            exit 1
+        fi
     else
         print_info "CMake ${current_version} already installed"
     fi
@@ -306,6 +359,9 @@ install_ubuntu_deps() {
 
     print_info "Installing packages..."
     sudo apt-get install -y "${base_packages[@]}" "${gcc_packages[@]}" $clang_format_package
+
+    # GCC >= 13 (required by cuVS >= 26.10 for the GPU build)
+    install_recent_gcc_ubuntu "$ubuntu_version"
 
     # Install CMake if needed
     install_cmake_linux

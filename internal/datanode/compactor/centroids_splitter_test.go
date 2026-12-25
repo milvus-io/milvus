@@ -1,5 +1,6 @@
 // Copyright (c) KIOXIA Corporation. All rights reserved.
 // Licensed under the MIT license.
+
 package compactor
 
 import (
@@ -11,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
@@ -1191,4 +1193,291 @@ func (s *CentroidsSplitterSuite) logGroups(counts []int64, groups [][]int) {
 		mlog.Int64("minSum", minSum),
 		mlog.Int64("diff", maxSum-minSum),
 	)
+}
+
+func (s *CentroidsSplitterSuite) TestCreateTailGroups_CentroidNotFound() {
+	ci := &CentroidsSplitter{
+		Centroids: [][]float32{
+			{1},
+			{999},
+		},
+		Counts: []int64{100, 200},
+	}
+
+	ps := &storage.PartitionStatsSnapshot{
+		SegmentStats: map[storage.UniqueID]storage.SegmentStats{
+			1: {
+				IsOrigin: true,
+				NumRows:  100,
+				FieldStats: []storage.FieldStats{
+					{
+						Centroids: []storage.VectorFieldValue{
+							storage.NewFloatVectorFieldValue([]float32{1}),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	groups, assign, _, err := ci.createTailGroups(ps)
+
+	s.Nil(groups)
+	s.Nil(assign)
+	s.Error(err)
+	s.Contains(err.Error(), "centroid not found in origin sets")
+}
+
+func (s *CentroidsSplitterSuite) TestCreateTailGroups_NoOriginSegments() {
+	ci := &CentroidsSplitter{
+		Centroids: [][]float32{{1}, {2}},
+		Counts:    []int64{100, 200},
+	}
+
+	ps := &storage.PartitionStatsSnapshot{
+		SegmentStats: map[storage.UniqueID]storage.SegmentStats{
+			1: {IsOrigin: false},
+			2: {IsOrigin: false},
+		},
+	}
+
+	groups, assign, _, err := ci.createTailGroups(ps)
+
+	s.Nil(groups)
+	s.Nil(assign)
+	s.Error(err)
+	s.Contains(err.Error(), "there are no original segments")
+}
+
+func (s *CentroidsSplitterSuite) TestCreateTailGroups_BasicMapping() {
+	ci := &CentroidsSplitter{
+		Centroids: [][]float32{
+			{1}, {2}, {3}, {4},
+		},
+		Counts: []int64{100, 200, 300, 400},
+	}
+
+	ps := &storage.PartitionStatsSnapshot{
+		SegmentStats: map[storage.UniqueID]storage.SegmentStats{
+			1: {
+				IsOrigin: true,
+				NumRows:  1000,
+				FieldStats: []storage.FieldStats{
+					{
+						Centroids: []storage.VectorFieldValue{
+							storage.NewFloatVectorFieldValue([]float32{1}),
+							storage.NewFloatVectorFieldValue([]float32{2}),
+						},
+					},
+				},
+			},
+			2: {
+				IsOrigin: true,
+				NumRows:  1000,
+				FieldStats: []storage.FieldStats{
+					{
+						Centroids: []storage.VectorFieldValue{
+							storage.NewFloatVectorFieldValue([]float32{3}),
+							storage.NewFloatVectorFieldValue([]float32{4}),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	groups, assign, _, err := ci.createTailGroups(ps)
+
+	s.NoError(err)
+
+	seen := make(map[int]bool)
+
+	for gIdx, g := range groups {
+		for _, c := range g {
+			s.False(seen[c])
+			seen[c] = true
+			s.Equal(gIdx, assign[c])
+		}
+	}
+
+	s.Equal(len(ci.Centroids), len(seen))
+}
+
+func (s *CentroidsSplitterSuite) TestCreateTailGroups_BasicValidFlow() {
+	centroidVectors := [][]float32{
+		{1}, {2}, {3}, {4},
+	}
+
+	cs := &CentroidsSplitter{
+		Counts:    []int64{100, 200, 300, 400},
+		Centroids: centroidVectors, // IMPORTANT: raw vectors
+	}
+
+	c0 := storage.NewFloatVectorFieldValue([]float32{1})
+	c1 := storage.NewFloatVectorFieldValue([]float32{2})
+	c2 := storage.NewFloatVectorFieldValue([]float32{3})
+	c3 := storage.NewFloatVectorFieldValue([]float32{4})
+
+	ps := &storage.PartitionStatsSnapshot{
+		SegmentStats: map[storage.UniqueID]storage.SegmentStats{
+			1: {
+				IsOrigin: true,
+				NumRows:  1000,
+				FieldStats: []storage.FieldStats{
+					{Centroids: []storage.VectorFieldValue{c0, c1}},
+				},
+			},
+			2: {
+				IsOrigin: true,
+				NumRows:  1000,
+				FieldStats: []storage.FieldStats{
+					{Centroids: []storage.VectorFieldValue{c2, c3}},
+				},
+			},
+			3: {
+				IsOrigin: false,
+				NumRows:  1000,
+				FieldStats: []storage.FieldStats{
+					{Centroids: []storage.VectorFieldValue{c0, c1}},
+				},
+			},
+		},
+	}
+
+	groups, centroidToGroup, _, err := cs.createTailGroups(ps)
+
+	s.Require().NoError(err)
+	s.Require().NotNil(groups)
+	s.Require().NotNil(centroidToGroup)
+
+	total := 0
+	for _, g := range groups {
+		total += len(g)
+	}
+	s.Equal(len(cs.Centroids), total)
+
+	// validate mapping correctness
+	for cid, gid := range centroidToGroup {
+		found := false
+		for _, c := range groups[gid] {
+			if c == cid {
+				found = true
+				break
+			}
+		}
+		s.True(found)
+	}
+}
+
+func computeGroupWeight(counts []int64, group []int) int64 {
+	var sum int64
+	for _, c := range group {
+		sum += counts[c]
+	}
+	return sum
+}
+
+func (s *CentroidsSplitterSuite) TestCreateTailGroups_SinkIsGroupZero_WithExistingTails() {
+	cs := &CentroidsSplitter{
+		Counts: []int64{1, 20, 30, 40},
+		Centroids: [][]float32{
+			{1}, {2}, {3}, {4},
+		},
+	}
+
+	ps := &storage.PartitionStatsSnapshot{
+		SegmentStats: map[storage.UniqueID]storage.SegmentStats{
+			1: {
+				IsOrigin: true,
+				NumRows:  1,
+				FieldStats: []storage.FieldStats{
+					{Centroids: []storage.VectorFieldValue{
+						storage.NewFloatVectorFieldValue([]float32{1}),
+					}},
+				},
+			},
+			2: {
+				IsOrigin: true,
+				NumRows:  10000,
+				FieldStats: []storage.FieldStats{
+					{Centroids: []storage.VectorFieldValue{
+						storage.NewFloatVectorFieldValue([]float32{2}),
+						storage.NewFloatVectorFieldValue([]float32{3}),
+					}},
+				},
+			},
+			3: {
+				IsOrigin: false,
+				NumRows:  100,
+				FieldStats: []storage.FieldStats{
+					{Centroids: []storage.VectorFieldValue{
+						storage.NewFloatVectorFieldValue([]float32{1}),
+					}},
+				},
+			},
+		},
+	}
+
+	_, _, _, err := cs.createTailGroups(ps)
+	s.Require().Error(err, "centroid not found in origin sets")
+	cs.Centroids = [][]float32{{1}, {2}, {3}}
+	groups, mapping, sinkExists, err := cs.createTailGroups(ps)
+	s.Require().NoError(err)
+	s.Require().True(sinkExists)
+
+	s.Require().GreaterOrEqual(len(groups), 1)
+	s.NotNil(groups[0]) // sink
+
+	originSegs := cs.getOriginSegments(ps)
+	th := cs.computeThreshold(originSegs)
+
+	for i := 1; i < len(groups); i++ {
+		w := computeGroupWeight(cs.Counts, groups[i])
+		s.True(float64(w) >= th)
+	}
+
+	sink := groups[0]
+
+	for _, cid := range sink {
+		s.True(float64(cs.Counts[cid]) < th)
+	}
+
+	sinkTails := cs.getTailsInSink(ps, sink)
+
+	s.Equal(1, len(sinkTails), "only the tail segment should be in sink mapping")
+
+	for segID, seg := range sinkTails {
+		s.False(seg.IsOrigin, "must be tail segment")
+		s.Equal(storage.UniqueID(3), segID)
+	}
+
+	seen := map[int]bool{}
+	for _, g := range groups {
+		for _, c := range g {
+			s.False(seen[c])
+			seen[c] = true
+		}
+	}
+
+	s.Equal(len(cs.Centroids), len(seen))
+
+	oldSegmentMap, err := cs.getSegmentMap(ps, mapping)
+	s.Require().NoError(err)
+	s.Require().Equal(len(oldSegmentMap), len(ps.SegmentStats))
+	ps.SegmentStats[100] = storage.SegmentStats{
+		IsOrigin: true,
+		NumRows:  1,
+		FieldStats: []storage.FieldStats{
+			{Centroids: []storage.VectorFieldValue{
+				storage.NewFloatVectorFieldValue([]float32{100}),
+			}},
+		},
+	}
+	_, err = cs.getSegmentMap(ps, mapping)
+	s.Require().NotNil(err)
+	delete(mapping, 0)
+	delete(ps.SegmentStats, 100)
+	_, err = cs.getSegmentMap(ps, mapping)
+	s.Require().NotNil(err)
+	_ = mapping
 }

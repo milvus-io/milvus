@@ -311,6 +311,13 @@ var (
 	// should recognize it and retry with low-frequency backoff instead of triggering alerts.
 	// Marked retryable so callers do not misinterpret it as a hard failure.
 	ErrCompactionBlocked = newMilvusError("compaction blocked by snapshot protection", 2317, true)
+	// ErrClusteringCompactionAnalyzeSkipped is returned when the analyze step
+	// finished without producing centroids: segcore rejected the k-means result
+	// as data-skewed (ClusterSkip), or datacoord found too little data to
+	// cluster. Nothing is wrong with the request or the system; this run is
+	// skipped and the trigger submits a new task on its next pass. Not
+	// retryable, because the task would only re-read the same analyze result.
+	ErrClusteringCompactionAnalyzeSkipped = newMilvusError("clustering compaction skipped by analyze", 2318, false)
 
 	ErrDataNodeSlotExhausted = newMilvusError("datanode slot exhausted", 2401, false)
 

@@ -1019,10 +1019,21 @@ ChunkedSegmentSealedImpl::BuildPkIndexSlot(
     const std::shared_ptr<ChunkedColumnInterface>& column,
     DataType data_type,
     bool eager,
-    milvus::OpContext* op_ctx) const {
+    milvus::OpContext* op_ctx) {
     std::unique_ptr<cachinglayer::Translator<storagev2translator::PkIndexCell>>
         translator = std::make_unique<storagev2translator::PkIndexTranslator>(
             id_, column, data_type, is_sorted_by_pk_);
+    // Account the pk->offset index toward the segment's reported RAM
+    // consumption, as master does. Uses the translator's resident estimate
+    // (num_rows * 8 bytes for a sorted INT64 pk, * 16 when unsorted).
+    const auto pk_index_size =
+        translator->estimated_loading_usage({0}).resident.memory_bytes;
+    stats_.mem_size.fetch_add(pk_index_size, std::memory_order_relaxed);
+    LOG_INFO(
+        "Adding pk to offset index with size {} for segment {} , mem_size= {}",
+        pk_index_size,
+        id_,
+        stats_.mem_size.load());
     auto slot = Manager::GetInstance()
                     .CreateCacheSlot<storagev2translator::PkIndexCell>(
                         std::move(translator));
@@ -1201,6 +1212,15 @@ ChunkedSegmentSealedImpl::LoadVecIndex(
             cancel_warmup(retired);
         }
     }
+
+    // Account the loaded vector index's resident memory toward the segment's
+    // reported RAM consumption and surface it in the load log. index_mem_size
+    // is the cache cell's measured resident bytes (distinct from index_size,
+    // which is a pre-compression file-size estimate).
+    stats_.mem_size += info.index_mem_size;
+    LOG_INFO("index_mem_size: {}, mem_size: {}",
+             info.index_mem_size,
+             stats_.mem_size.load());
 }
 
 void
@@ -3403,6 +3423,13 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                                 std::move(timestamp_index);
                             runtime.timestamp_index_slot.reset();
                             stats_.mem_size += sizeof(Timestamp) * num_rows;
+                            LOG_INFO(
+                                "Adding timestamps raw with size {} for "
+                                "segment {} , mem_size= {}",
+                                static_cast<size_t>(num_rows) *
+                                    sizeof(Timestamp),
+                                id_,
+                                stats_.mem_size.load());
                         });
                 } else {
                     std::unique_ptr<cachinglayer::Translator<
@@ -3441,6 +3468,8 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
         }
 
         if (column_group_id.get() == DEFAULT_SHORT_COLUMN_GROUP_ID) {
+            LOG_INFO("chunked_column_group->memory_size(): {}",
+                     chunked_column_group->memory_size());
             stats_.mem_size += chunked_column_group->memory_size();
         }
     }
@@ -3537,6 +3566,12 @@ ChunkedSegmentSealedImpl::load_field_data_internal(
                     std::unique_lock lck(mutex_);
                     update_row_count(runtime, num_rows);
                     stats_.mem_size += sizeof(Timestamp) * num_rows;
+                    LOG_INFO(
+                        "Adding timestamps raw with size {} for segment {} "
+                        "(field binlog), mem_size= {}",
+                        sizeof(Timestamp) * num_rows,
+                        id_,
+                        stats_.mem_size.load());
                 });
             } else {
                 AssertInfo(system_field_type == SystemFieldType::RowId,
@@ -7946,6 +7981,14 @@ ChunkedSegmentSealedImpl::load_field_data_common(
                      field_id.get() != DEFAULT_SHORT_COLUMN_GROUP_ID)) {
                     memory_size_delta +=
                         static_cast<int64_t>(column->DataByteSize());
+                    LOG_INFO(
+                        "Adding field {} data with size {} for segment {} "
+                        "(proxy_column={}, lazy={})",
+                        field_id.get(),
+                        column->DataByteSize(),
+                        id_,
+                        is_proxy_column,
+                        IsLazyColumn(column));
                 }
             }
             if (!is_replace) {
@@ -9787,6 +9830,30 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
                                op_ctx,
                                is_replace,
                                committer);
+        // load_field_data_common counts only non-system fields, each as its
+        // share (group size / field count) of the column group. Unlike the
+        // legacy v2 loader, this path does not add the group's total, so the
+        // RowID/Timestamp columns that are physically resident in the group
+        // were never counted. Count their share here so each group is counted
+        // exactly once. A synthesized timestamp column (commit_ts_ != 0) is
+        // accounted separately below.
+        if (!is_replace && !use_mmap &&
+            SystemProperty::Instance().IsSystem(field_id) &&
+            !(field_id == TimestampFieldID && commit_ts_ != 0)) {
+            const auto system_field_size = column->DataByteSize();
+            committer.Commit([this, system_field_size, field_id](
+                                 RuntimeResourceState&,
+                                 PublishedSegmentState&) {
+                stats_.mem_size += system_field_size;
+                LOG_INFO(
+                    "Adding system field {} data with size {} for segment {} "
+                    ", mem_size= {}",
+                    field_id.get(),
+                    system_field_size,
+                    id_,
+                    stats_.mem_size.load());
+            });
+        }
         if (field_id == TimestampFieldID) {
             int64_t num_rows = segment_load_info.GetNumOfRows();
             if (commit_ts_ != 0) {

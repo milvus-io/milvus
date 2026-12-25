@@ -21,6 +21,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -63,6 +65,7 @@ type indexBuildTask struct {
 	handler                   meta.Handler
 	chunkManager              storage.ChunkManager
 	indexEngineVersionManager IndexEngineVersionManager
+	partitionStatsMeta        *partitionstats.PartitionStatsMeta
 }
 
 var _ globalTask.Task = (*indexBuildTask)(nil)
@@ -97,6 +100,7 @@ func NewIndexBuildTask(segIndex *model.SegmentIndex,
 	handler meta.Handler,
 	chunkManager storage.ChunkManager,
 	indexEngineVersionManager IndexEngineVersionManager,
+	partitionStatsMeta *partitionstats.PartitionStatsMeta,
 ) *indexBuildTask {
 	return &indexBuildTask{
 		SegmentIndex:              segIndex,
@@ -107,6 +111,7 @@ func NewIndexBuildTask(segIndex *model.SegmentIndex,
 		handler:                   handler,
 		chunkManager:              chunkManager,
 		indexEngineVersionManager: indexEngineVersionManager,
+		partitionStatsMeta:        partitionStatsMeta,
 	}
 }
 
@@ -171,6 +176,16 @@ func (it *indexBuildTask) SetJobInfo(result *workerpb.IndexTaskInfo) error {
 		}
 	}
 	it.SetState(indexpb.JobState(result.GetState()), result.GetFailReason())
+	// If a clustering-compacted segment's index just finished, remap its
+	// partition stats to the new segment id so the clustering compaction policy
+	// keeps recognizing these rows as already clustered; otherwise it miscounts
+	// them as new/unassigned data and wrongly escalates a tail compaction into a
+	// full one.
+	if result.GetState() == commonpb.IndexState_Finished {
+		if err := it.updatePartitionStats(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -644,7 +659,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		}
 	}
 
-	if isDiskANNIndex(meta.GetIndexType(params)) {
+	if isDiskANNIndex(meta.GetIndexType(params)) || isAISAQIndex(meta.GetIndexType(params)) {
 		var err error
 		params, err = indexparams.UpdateDiskIndexBuildParams(Params, params)
 		if err != nil {
@@ -922,4 +937,168 @@ func (it *indexBuildTask) tryDropTaskOnWorker(cluster session.Cluster) error {
 
 func (it *indexBuildTask) DropTaskOnWorker(cluster session.Cluster) {
 	it.tryDropTaskOnWorker(cluster)
+}
+
+// globalLock serializes updatePartitionStats across concurrent index-build
+// completions so the read-modify-write of the current partition-stats version
+// cannot interleave and clobber each other.
+var globalLock sync.Mutex
+
+// updatePartitionStats updates partition stats if the current index was built
+// on a segment that is the single/stats-compaction result of a
+// clustering-compaction segment. In that case the clustering-compaction result
+// segment was replaced by a new segment id, but the partition stats still point
+// at the old id; rewrite the stats to the new id (and bump the version) so the
+// clustering compaction policy keeps recognizing these rows as already
+// clustered.
+func (it *indexBuildTask) updatePartitionStats() error {
+	globalLock.Lock()
+	defer globalLock.Unlock()
+	ctx := context.TODO()
+
+	if it.partitionStatsMeta == nil {
+		return nil
+	}
+
+	segment := it.meta.GetSegment(ctx, it.SegmentID)
+	if segment == nil {
+		mlog.Error(ctx, "could not find segment", mlog.Int64("segmentID", it.SegmentID))
+		return merr.WrapErrSegmentNotFound(it.SegmentID)
+	}
+	if len(segment.GetCompactionFrom()) != 1 {
+		return nil
+	}
+	compactedFromSegmentID := segment.GetCompactionFrom()[0]
+
+	currentCCVersion := it.partitionStatsMeta.GetCurrentPartitionStatsVersion(
+		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetInsertChannel())
+	if currentCCVersion == 0 {
+		return nil
+	}
+	partitionStats := it.partitionStatsMeta.GetPartitionStats(
+		segment.GetCollectionID(), segment.GetPartitionID(), segment.GetInsertChannel(), currentCCVersion)
+	if partitionStats == nil {
+		mlog.Error(ctx, "could not find current version partition stats", mlog.Int64("version", currentCCVersion))
+		return merr.WrapErrServiceInternalMsg("could not find current version partition stats")
+	}
+
+	isCCSegment := false
+	for _, segID := range partitionStats.GetSegmentIDs() {
+		if segID == compactedFromSegmentID {
+			isCCSegment = true
+			break
+		}
+	}
+	if !isCCSegment {
+		return nil
+	}
+
+	mlog.Info(ctx, "updating partition stats meta after indexing",
+		mlog.Int64("taskID", it.BuildID),
+		mlog.Int64("sourceSegment", compactedFromSegmentID),
+		mlog.Int64("targetSegment", it.SegmentID))
+
+	// Rewrite the on-disk partition-stats snapshot: remap the clustering
+	// compaction source segment to the new post-single-compaction segment and
+	// write it under the next version.
+	compactionTask := &datapb.CompactionTask{
+		CollectionID: segment.GetCollectionID(),
+		PartitionID:  segment.GetPartitionID(),
+		Channel:      segment.GetInsertChannel(),
+		PlanID:       partitionStats.GetAnalyzeTaskID(),
+	}
+	segmentMap := map[int64][]int64{compactedFromSegmentID: {it.SegmentID}}
+	if err := regeneratePartitionStats(compactionTask, currentCCVersion, segmentMap, true); err != nil {
+		return err
+	}
+
+	nextPartitionStatsSegments := make([]int64, len(partitionStats.GetSegmentIDs()))
+	copy(nextPartitionStatsSegments, partitionStats.GetSegmentIDs())
+	for i, segID := range nextPartitionStatsSegments {
+		if segID != compactedFromSegmentID {
+			continue
+		}
+		nextPartitionStatsSegments[i] = it.SegmentID
+		nextPartitionStats := &datapb.PartitionStatsInfo{
+			CollectionID:   partitionStats.GetCollectionID(),
+			PartitionID:    partitionStats.GetPartitionID(),
+			VChannel:       partitionStats.GetVChannel(),
+			Version:        partitionStats.GetVersion() + 1,
+			AnalyzeTaskID:  partitionStats.GetAnalyzeTaskID(),
+			AnalyzeVersion: partitionStats.GetAnalyzeVersion(),
+			SegmentIDs:     nextPartitionStatsSegments,
+			CommitTime:     time.Now().Unix(),
+		}
+		// Persist the new stats info and bump the current-version pointer as a
+		// single composite catalog write (info first, version pointer last as
+		// the commit marker), matching CleanPartitionStatsInfo/completeTask.
+		if err := it.partitionStatsMeta.SavePartitionStatsAndVersion(nextPartitionStats, nextPartitionStats.Version); err != nil {
+			return merr.WrapErrClusteringCompactionMetaError("SavePartitionStatsAndVersion", err)
+		}
+		break
+	}
+	return nil
+}
+
+// getPartitionStatsSnapshot reads and deserializes the partition stats snapshot
+// for the given version. Replicated here (instead of importing compaction/task)
+// because compaction/task already imports this package.
+func getPartitionStatsSnapshot(ctx context.Context, t *datapb.CompactionTask, version int64, cli storage.ChunkManager) (*storage.PartitionStatsSnapshot, string, error) {
+	partitionStatsFile := path.Join(cli.RootPath(), common.PartitionStatsPath,
+		metautil.JoinIDPath(t.GetCollectionID(), t.GetPartitionID()), t.GetChannel(),
+		strconv.FormatInt(version, 10))
+	value, err := cli.Read(ctx, partitionStatsFile)
+	if err != nil {
+		mlog.Warn(context.TODO(), "read partition stats file failed", mlog.Int64("planID", t.GetPlanID()), mlog.Err(err))
+		return nil, "", err
+	}
+	partitionStats, err := storage.DeserializePartitionsStatsSnapshot(value)
+	if err != nil {
+		mlog.Warn(context.TODO(), "deserialize partition stats failed", mlog.Int64("planID", t.GetPlanID()), mlog.Err(err))
+		return nil, "", err
+	}
+	return partitionStats, partitionStatsFile, nil
+}
+
+// regeneratePartitionStats rewrites a partition stats snapshot, remapping the
+// given from->to segment ids and (optionally) bumping the version, then writes
+// it back. Replicated here for the same import-cycle reason as above.
+func regeneratePartitionStats(t *datapb.CompactionTask, version int64, tmpToResultSegments map[int64][]int64, increaseVersion bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	chunkManagerFactory := storage.NewChunkManagerFactoryWithParam(Params)
+	cli, err := chunkManagerFactory.NewPersistentStorageChunkManager(ctx)
+	if err != nil {
+		mlog.Error(context.TODO(), "chunk manager init failed", mlog.Err(err))
+		return err
+	}
+	partitionStats, partitionStatsFile, err := getPartitionStatsSnapshot(ctx, t, version, cli)
+	if err != nil {
+		mlog.Warn(context.TODO(), "deserialize partition stats failed", mlog.Int64("version", version), mlog.Err(err))
+		return err
+	}
+	for from, to := range tmpToResultSegments {
+		stats := partitionStats.SegmentStats[from]
+		for _, toID := range to {
+			partitionStats.SegmentStats[toID] = stats
+		}
+		delete(partitionStats.SegmentStats, from)
+	}
+	if increaseVersion {
+		partitionStats.Version++
+		partitionStatsFile = path.Join(cli.RootPath(), common.PartitionStatsPath,
+			metautil.JoinIDPath(t.GetCollectionID(), t.GetPartitionID()), t.GetChannel(),
+			strconv.FormatInt(version+1, 10))
+	}
+	partitionStatsBytes, err := storage.SerializePartitionStatsSnapshot(partitionStats)
+	if err != nil {
+		mlog.Warn(context.TODO(), "serialize partition stats failed", mlog.Int64("planID", t.GetPlanID()), mlog.Err(err))
+		return err
+	}
+	if err = cli.Write(ctx, partitionStatsFile, partitionStatsBytes); err != nil {
+		mlog.Warn(context.TODO(), "save partition stats file failed", mlog.Int64("planID", t.GetPlanID()),
+			mlog.String("path", partitionStatsFile), mlog.Err(err))
+		return err
+	}
+	return nil
 }

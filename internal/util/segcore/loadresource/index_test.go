@@ -267,3 +267,35 @@ func TestEstimateIndexLoadResourceReturnsErrorWithoutIndexType(t *testing.T) {
 	require.Error(t, err)
 	require.Zero(t, usage)
 }
+
+func TestBuildCLoadIndexInfoInjectsDiskLoadParams(t *testing.T) {
+	paramtable.Init()
+	field := &schemapb.FieldSchema{
+		FieldID:  100,
+		Name:     "vec",
+		DataType: schemapb.DataType_FloatVector,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.DimKey, Value: "128"},
+		},
+	}
+	segment := &querypb.SegmentLoadInfo{CollectionID: 1, PartitionID: 2, SegmentID: 3, NumOfRows: 1000}
+	for _, indexType := range []string{"DISKANN", "AISAQ"} {
+		index := &querypb.FieldIndexInfo{
+			FieldID:   100,
+			IndexID:   10,
+			BuildID:   11,
+			IndexSize: 1024 * 1024,
+			NumRows:   1000,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexType},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.DimKey, Value: "128"},
+			},
+		}
+
+		info, err := buildCLoadIndexInfo(field, segment, index)
+
+		require.NoError(t, err, indexType)
+		require.Contains(t, info.GetIndexParams(), "num_load_thread", indexType)
+	}
+}

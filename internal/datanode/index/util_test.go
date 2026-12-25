@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
@@ -76,6 +77,20 @@ func (s *utilSuite) Test_getFieldDataSizeFromBinlogs() {
 
 	// Nil insert logs
 	s.Equal(uint64(0), getFieldDataSizeFromBinlogs(nil, vectorFieldID))
+}
+
+func (s *utilSuite) Test_estimateFieldDataSize() {
+	const dim, rows = int64(128), int64(1000)
+	for dataType, bytesPerValue := range map[schemapb.DataType]uint64{
+		schemapb.DataType_FloatVector:    4,
+		schemapb.DataType_Float16Vector:  2,
+		schemapb.DataType_BFloat16Vector: 2,
+		schemapb.DataType_Int8Vector:     1,
+	} {
+		size, err := estimateFieldDataSize("DISKANN", dim, rows, dataType, 101)
+		s.NoError(err, dataType.String())
+		s.Equal(uint64(dim*rows)*bytesPerValue, size, dataType.String())
+	}
 }
 
 func Test_utilSuite(t *testing.T) {

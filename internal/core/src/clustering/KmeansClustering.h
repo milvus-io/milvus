@@ -29,6 +29,12 @@
 
 namespace milvus::clustering {
 
+// K-means always runs on float. Clustering keys of other vector types
+// (float16, bfloat16, int8) are converted to float as they are read, so a
+// buffer of raw T bytes becomes kFloatScale<T> times larger.
+template <typename T>
+inline constexpr size_t kFloatScale = sizeof(float) / sizeof(T);
+
 // after clustering result uploaded, return result meta for golang usage
 struct ClusteringResultMeta {
     std::string centroid_path;   // centroid result path
@@ -102,6 +108,16 @@ class KmeansClustering {
     ~KmeansClustering() = default;
 
  private:
+    // Restore previously trained centroids into Knowhere/FAISS
+    // runtime state so assignment can run without Train().
+    template <typename T>
+    void
+    RestoreCentroids(
+        knowhere::Cluster<knowhere::ClusterNode>& cluster_node,
+        const milvus::proto::clustering::ClusteringCentroidsStats& centroids_pb,
+        const int64_t& dim,
+        int64_t& num_clusters);
+
     template <typename T>
     void
     StreamingAssignandUpload(
@@ -119,7 +135,8 @@ class KmeansClustering {
         const int64_t trained_segments_num,
         const int64_t num_clusters,
         const std::map<std::string, int64_t>& file_sizes_map,
-        const std::map<int64_t, std::string>& manifest_paths);
+        const std::map<int64_t, std::string>& manifest_paths,
+        bool assign_only);
 
     template <typename T>
     size_t

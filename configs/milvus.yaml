@@ -233,7 +233,7 @@ woodpecker:
       #     seeds: [n1,n2,n3] # List of seed node addresses for this pool
       #   - name: region2 # Name of the region pool
       #     seeds: [n4,n5,n6] # List of seed node addresses for this pool
-      quorumBufferPools: 
+      quorumBufferPools:
       quorumSelectStrategy:
         affinityMode: soft # Affinity mode for node selection rules. Valid values: [soft, hard]
         replicas: 3 # Number of replicas in the quorum ensemble. Valid values: [3, 5]
@@ -493,6 +493,20 @@ proxy:
   # If the number of derived result entries exceeds this limit, the search aggregation request will be rejected.
   # Disabled if the value is less or equal to 0.
   maxSearchAggregationResultEntries: 10000
+  rls:
+    maxPoliciesPerCollection: 100 # Maximum number of row policies allowed on one collection.
+    maxTagsPerPrincipal: 50 # Maximum number of tags allowed on one collection-scoped RLS principal.
+    maxExpressionLength: 4096 # Maximum length of one RLS using_expr or check_expr in bytes.
+    maxCombinedExpressionLength: 16384 # Maximum length of the final combined RLS expression in bytes.
+    maxPolicyNameLength: 255 # Maximum RLS policy name length in bytes.
+    maxPolicyDescriptionLength: 1024 # Maximum RLS policy description length in bytes.
+    maxPrincipalNameLength: 255 # Maximum RLS principal name length in bytes.
+    maxTagKeyLength: 128 # Maximum RLS principal tag key length in bytes.
+    maxTagValueLength: 1024 # Maximum RLS principal string tag value or array string element length in bytes.
+    maxArrayLiteralElements: 1024 # Maximum elements for RLS array tags and in or array_contains* predicates.
+    maxPrincipalCacheEntries: 65536 # Maximum number of principal-tag entries cached per RLS collection or materialized by one non-paginated principal list.
+    maxPrincipalCacheBytes: 67108864 # Maximum accounted bytes of principal names, tag keys, tag values, and array element storage cached per RLS collection or materialized by one non-paginated principal list.
+    metaRefreshInterval: 3600 # Maximum policy-cache age before request-time refresh, and principal-cache age before periodic eviction and refresh on next use, in seconds.
   accessLog:
     enable: false # Whether to enable the access log feature.
     minioEnable: false # Whether to upload local access log files to MinIO. This parameter can be specified when proxy.accessLog.filename is not empty.
@@ -824,6 +838,9 @@ queryNode:
     dmlMicroBatch:
       maxMsgNum: 8 # Maximum number of DML messages in one micro-batch drained by query node data sync pipeline. The batcher only drains already buffered messages and does not wait for more messages.
   enableSegmentPrune: false # use partition stats to prune data in search/query on shard delegator
+  flexiblePrune: false # adaptive per-query segment count for vector-based pruning (requires enableSegmentPrune=true); probes round(flexiblePruneScale * near-tied segment count) segments, clipped to [max(1, fixed/4), 3*fixed]. Can be overridden per query via the ANN search_param "flexible_prune".
+  flexiblePruneScale: 1 # scale mapping the near-tied segment count to the number of segments to probe when flexiblePrune is enabled. Dataset-dependent (calibrate for mean segments ~= fixed budget), e.g. ~0.78 for a scaled corpus, ~0.97 for the original. Override per query via search_param "flexible_prune_scale".
+  flexiblePruneTieTau: 1.1 # tie threshold (>=1.0) for flexiblePrune: a segment is near-tied with the nearest when its distance is within this multiple of the nearest distance. Override per query via search_param "flexible_prune_tie_tau".
   queryStreamBatchSize: 4194304 # return min batch size of stream query
   queryStreamMaxBatchSize: 134217728 # return max batch size of stream query
   enableSegmentFilter: true # Enable delegator-side segment filtering using PK predicates (min/max + bloom filter).
@@ -898,7 +915,7 @@ dataCoord:
   # if param forceRebuildSegmentIndex is enabled, the vector index will be rebuilt to aligned with targetVecIndexVersion.
   # if param forceRebuildSegmentIndex is not enabled, the newly created vector index will be aligned with the newer one of index engine's version and targetVecIndexVersion.
   # if param targetVecIndexVersion is not set, the default value is -1, which means no target vec index version, then the vector index will be aligned with index engine's version 
-  targetVecIndexVersion: 10
+  targetVecIndexVersion: 8
   forceRebuildScalarSegmentIndex: false # force rebuild scalar segment index to specified scalar index engine's version
   # if param forceRebuildScalarSegmentIndex is enabled, the scalar index will be rebuilt to aligned with targetScalarIndexVersion.
   # if param forceRebuildScalarSegmentIndex is not enabled, the newly created scalar index will be aligned with the newer one of scalar index engine's version and targetScalarIndexVersion.
@@ -967,14 +984,18 @@ dataCoord:
       preferSegmentSizeRatio: 0.8
       maxSegmentSizeRatio: 1
       maxTrainSizeRatio: 0.8 # max data size ratio in Kmeans train, if larger than it, will down sampling to meet this limit
-      maxCentroidsNum: 10240 # maximum centroids number in Kmeans train
+      maxCentroidsNum: 102400 # maximum centroids number in Kmeans train
       minCentroidsNum: 16 # minimum centroids number in Kmeans train
-      minClusterSizeRatio: 0.01 # minimum cluster size / avg size in Kmeans train
+      minClusterSizeRatio: 0.001 # minimum cluster size / avg size in Kmeans train
       maxClusterSizeRatio: 10 # maximum cluster size / avg size in Kmeans train
       maxClusterSize: 5g # maximum cluster size in Kmeans train
+      balanceRatio: 2.0 # balanced assignment cap: max cluster size as multiple of avg during streaming assignment (0 to disable)
       maxTrainBufferSize: 5g # maximum training buffer size in Kmeans train
       maxAssignBufferSize: 5g # maximum assign buffer size in Kmeans train
       maxCentroidsPerSegment: 2 # The maximum centroids per segment, minimum 1 means no grouping
+      newDataSizeRatio: 0.5 # The ratio between the accumulated segments since previous compaction and segments of previous compaction which will trigger full clustering compaction
+      newTailDataSizeRatio: 0.1 # The ration between unassigned data and assigned data which will trigger a tail mode partial clustering compaction
+      defaultMetricType: L2 # Default metric type for clustering when no index exists on the clustering key field (L2, IP, COSINE)
   syncSegmentsInterval: 300 # The time interval for regularly syncing segments
   index:
     memSizeEstimateMultiplier: 2 # When the memory size is not setup by index procedure, multiplier to estimate the memory size of index data
@@ -1438,8 +1459,9 @@ common:
   bloomFilterApplyBatchSize: 1000 # batch size when to apply pk to bloom filter
   usePartitionKeyAsClusteringKey: false # if true, do clustering compaction and segment prune on partition key field
   useVectorAsClusteringKey: false # if true, do clustering compaction and segment prune on vector field
-  enableVectorClusteringKey: false # if true, enable vector clustering key and vector clustering compaction
+  enableVectorClusteringKey: true # if true, enable vector clustering key and vector clustering compaction
   localRPCEnabled: false # enable local rpc for internal communication when mix or standalone mode.
+  enableFastPB: true # Enable fast protobuf decoding for RPC and internal search results. Set false to use the official protobuf decoder.
   # Prefer IPv6 addresses when automatically selecting the local IP.
   # If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.
   preferIPv6: false
@@ -1466,6 +1488,18 @@ common:
     cacheTtl: 15m # Idle lease for on-demand analyzer resource files after their last consumer releases them. Accepts duration strings such as 30s or 15m; 0s disables retention. Takes effect on restart.
   groupBy:
     maxGroups: 100000 # Maximum number of groups allowed in GROUP BY aggregation, enforced both per segment and during cross-segment merge. Exceeding this limit fails the query.
+  AiSAQIndex:
+    MaxDegree: 56
+    SearchListSize: 100
+    PQCodeBudgetGBRatio: 0.125
+    SearchCacheBudgetGBRatio: 0
+    BeamWidthRatio: 4
+    DiskPQCodeBudgetGBRatio: 0.25
+    inlinePQ: -1 # Enable compressed vectors to be stored in-line within the node, the number of in-line vectors is limited by the node size.
+    pqCacheSize: 0 # compressed vectors cache DRAM size in MiB.
+    rearrange: true # Enable vectors rearrangement during build.
+    pqReadPageCacheSize: 0 # compressed vectors read cache DRAM size in bytes per thread.
+    numEntryPoints: 100 # Number of entry points that should be generated to be used as a search start points
 
 # QuotaConfig, configurations of Milvus quota and limits.
 # By default, we enable:

@@ -18,15 +18,25 @@ package storage
 
 import (
 	"io"
-	"slices"
+	"os"
+	"sort"
+	"strconv"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/ipc"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+// runRowLimit is the number of rows accumulated in memory before a sorted run
+// is flushed to a temporary on-disk IPC file during external (disk-spill) sort.
+// It is a var (not const) so tests can lower it to exercise multi-run merges.
+var runRowLimit = 1000000
 
 // sort key kinds shared by Sort and MergeSort.
 const (
@@ -69,29 +79,181 @@ func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader
 	rw RecordWriter, predicate func(r Record, ri, i int) bool, sortByFieldIDs []int64,
 ) (int, *SortTimings, error) {
 	records := make([]Record, 0)
-	indices := make([]rowIndex, 0)
 
-	// release cgo records
-	defer func() {
+	type index struct {
+		ri int
+		i  int
+	}
+	phaseStart := time.Now()
+	rootPath := paramtable.Get().LocalStorageCfg.Path.GetValue()
+	tmpDir, err := os.MkdirTemp(rootPath, "milvus-sort-*")
+	if err != nil {
+		return 0, nil, merr.WrapErrIoFailedErr(err, "failed to create temp dir under %s", rootPath)
+	}
+	// remove entire tmpDir at the end
+	defer os.RemoveAll(tmpDir)
+
+	indices := make([]*index, 0)
+
+	runRows := 0
+	// keep a list of temp file paths (each holds a sorted run)
+	tmpFiles := make([]string, 0)
+
+	// current run builder + pk values
+	alloc := memory.NewGoAllocator()
+
+	flushRun := func() error {
+		if runRows == 0 {
+			return nil
+		}
+		type keyCmp func(x, y *index) int
+		comparators := make([]keyCmp, 0, len(sortByFieldIDs))
+		if len(sortByFieldIDs) > 0 {
+			for _, fid := range sortByFieldIDs {
+				switch records[0].Column(fid).(type) {
+				case *array.Int64:
+					f := func(x, y *index) int {
+						xVal := records[x.ri].Column(fid).(*array.Int64).Value(x.i)
+						yVal := records[y.ri].Column(fid).(*array.Int64).Value(y.i)
+						if xVal < yVal {
+							return -1
+						}
+						if xVal > yVal {
+							return 1
+						}
+						return 0
+					}
+					comparators = append(comparators, f)
+				case *array.String:
+					f := func(x, y *index) int {
+						xVal := records[x.ri].Column(fid).(*array.String).Value(x.i)
+						yVal := records[y.ri].Column(fid).(*array.String).Value(y.i)
+						if xVal < yVal {
+							return -1
+						}
+						if xVal > yVal {
+							return 1
+						}
+						return 0
+					}
+					comparators = append(comparators, f)
+				default:
+					return merr.WrapErrParameterInvalidMsg("unsupported type for sorting key")
+				}
+			}
+		}
+
+		if len(comparators) > 0 {
+			sort.Slice(indices, func(i, j int) bool {
+				x := indices[i]
+				y := indices[j]
+				for _, cmp := range comparators {
+					c := cmp(x, y)
+					if c < 0 {
+						return true
+					}
+					if c > 0 {
+						return false
+					}
+				}
+				return false
+			})
+		}
+		// open a temp file to write the sorted run
+		tmpFile, err := os.CreateTemp(tmpDir, "run-*.arrow")
+		if err != nil {
+			return err
+		}
+		defer tmpFile.Close()
+		var ipcWriter *ipc.FileWriter
+		// helper to write an Arrow record to the file
+		writeRecordToFile := func(rec Record) error {
+			sar, ok := rec.(*simpleArrowRecord)
+			if !ok {
+				return merr.WrapErrServiceInternalMsg("unexpected Record type %T", rec)
+			}
+			arrowRec := sar.r
+			if ipcWriter == nil {
+				ipcWriter, err = ipc.NewFileWriter(tmpFile, ipc.WithSchema(arrowRec.Schema()))
+				if err != nil {
+					return err
+				}
+			}
+			if err := ipcWriter.Write(arrowRec); err != nil {
+				ipcWriter.Close()
+				return err
+			}
+			return nil
+		}
+
+		outRB := NewRecordBuilder(schema)
+
+		// append rows in sorted order
+		for _, idx := range indices {
+			if err := outRB.Append(records[idx.ri], idx.i, idx.i+1); err != nil {
+				return err
+			}
+
+			// flush to file if batchSize reached
+			if outRB.GetSize() >= batchSize {
+				tmpRec := outRB.Build()
+				if err := writeRecordToFile(tmpRec); err != nil {
+					tmpRec.Release()
+					return err
+				}
+				tmpRec.Release()
+				outRB = NewRecordBuilder(schema)
+			}
+		}
+
+		// flush any remaining rows
+		if outRB.GetRowNum() > 0 {
+			tmpRec := outRB.Build()
+			if err := writeRecordToFile(tmpRec); err != nil {
+				tmpRec.Release()
+				return err
+			}
+			tmpRec.Release()
+		}
+		if ipcWriter != nil {
+			err = ipcWriter.Close()
+			if err != nil {
+				return err
+			}
+		}
+		// save temp file path
+		tmpFiles = append(tmpFiles, tmpFile.Name())
+		// release cgo records
 		for _, rec := range records {
 			rec.Release()
 		}
-	}()
 
-	phaseStart := time.Now()
-	var fetchCost time.Duration
+		// reset builder and pk arrays
+		indices = make([]*index, 0)
+		runRows = 0
+		records = make([]Record, 0)
+		return nil
+	}
+	totalRecords := 0
 	for _, r := range rr {
 		for {
-			fetchStart := time.Now()
 			rec, err := r.Next()
-			fetchCost += time.Since(fetchStart)
 			if err == nil {
 				rec.Retain()
 				ri := len(records)
 				records = append(records, rec)
 				for i := 0; i < rec.Len(); i++ {
-					if predicate(rec, ri, i) {
-						indices = append(indices, rowIndex{int32(ri), int32(i)})
+					if !predicate(rec, ri, i) {
+						continue
+					}
+					indices = append(indices, &index{ri, i})
+					runRows++
+				}
+				totalRecords++
+				// if run reached limit, flush it
+				if runRows >= runRowLimit {
+					if err := flushRun(); err != nil {
+						return 0, nil, err
 					}
 				}
 			} else if err == io.EOF {
@@ -101,139 +263,52 @@ func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader
 			}
 		}
 	}
+	if runRows > 0 {
+		if err := flushRun(); err != nil {
+			return 0, nil, err
+		}
+	}
 	readCost := time.Since(phaseStart)
 
-	if len(records) == 0 {
-		return 0, &SortTimings{ReadCost: readCost, FetchCost: fetchCost}, nil
+	if totalRecords == 0 {
+		return 0, &SortTimings{ReadCost: readCost}, nil
 	}
 
-	phaseStart = time.Now()
-	if len(sortByFieldIDs) > 0 {
-		// Pre-extract the sort key columns into flat per-record slices so the
-		// comparator avoids a Column() map lookup + type assert per comparison.
-		kinds := make([]int, len(sortByFieldIDs))
-		int64Keys := make([][][]int64, len(sortByFieldIDs))
-		stringKeys := make([][][]string, len(sortByFieldIDs))
-		for fp, fid := range sortByFieldIDs {
-			switch records[0].Column(fid).(type) {
-			case *array.Int64:
-				kinds[fp] = keyInt64
-				cols := make([][]int64, len(records))
-				for ri, rec := range records {
-					cols[ri] = rec.Column(fid).(*array.Int64).Int64Values()
-				}
-				int64Keys[fp] = cols
-			case *array.String:
-				kinds[fp] = keyString
-				cols := make([][]string, len(records))
-				for ri, rec := range records {
-					a := rec.Column(fid).(*array.String)
-					vals := make([]string, a.Len())
-					for i := range vals {
-						vals[i] = a.Value(i)
-					}
-					cols[ri] = vals
-				}
-				stringKeys[fp] = cols
-			default:
-				return 0, nil, merr.WrapErrStorageMsg("unsupported type for sorting key")
+	rdrs := make([]RecordReader, 0, len(tmpFiles))
+	for _, p := range tmpFiles {
+		rdr, err := newIPCFileRecordReader(p, alloc, schema)
+		if err != nil {
+			// close already opened readers
+			for _, rrdr := range rdrs {
+				rrdr.Close()
 			}
+			return 0, nil, err
 		}
+		rdrs = append(rdrs, rdr)
+	}
+	defer func() {
+		for _, rrdr := range rdrs {
+			rrdr.Close()
+		}
+	}()
 
-		// A single int64 sort key (the common PK case) is sorted with a stable
-		// LSD radix sort: O(N) instead of O(N log N) and no comparator calls.
-		// Multi-field or varchar keys fall back to comparison sort.
-		if len(sortByFieldIDs) == 1 && kinds[0] == keyInt64 {
-			radixSortByInt64(indices, int64Keys[0])
-		} else {
-			slices.SortFunc(indices, func(x, y rowIndex) int {
-				for fp := range sortByFieldIDs {
-					switch kinds[fp] {
-					case keyInt64:
-						xv, yv := int64Keys[fp][x.ri][x.i], int64Keys[fp][y.ri][y.i]
-						if xv != yv {
-							if xv < yv {
-								return -1
-							}
-							return 1
-						}
-					case keyString:
-						xv, yv := stringKeys[fp][x.ri][x.i], stringKeys[fp][y.ri][y.i]
-						if xv != yv {
-							if xv < yv {
-								return -1
-							}
-							return 1
-						}
-					}
-				}
-				return 0
-			})
-		}
+	phaseStart = time.Now()
+	// MergeSort handles both 1 or many readers
+	numRows, err := MergeSort(batchSize, schema, rdrs, rw, predicate, sortByFieldIDs)
+	if err != nil {
+		return 0, nil, err
 	}
 	sortCost := time.Since(phaseStart)
-
-	phaseStart = time.Now()
-	rb := NewRecordBuilder(schema)
-	if err := rb.prepareAppendDefaults(); err != nil {
-		return 0, nil, err
-	}
-
-	// Resolve each output column's source array once per input record (instead
-	// of once per row, as RecordBuilder.Append would).
-	srcByField := make([][]arrow.Array, len(rb.builders))
-	for fi := range rb.builders {
-		fid := rb.fields[fi].FieldID
-		cols := make([]arrow.Array, len(records))
-		for ri := range records {
-			cols[ri] = records[ri].Column(fid)
-		}
-		srcByField[fi] = cols
-	}
-
-	writeRecord := func() error {
-		rec := rb.Build()
-		defer rec.Release()
-		if rec.Len() > 0 {
-			return rw.Write(rec)
-		}
-		return nil
-	}
-
-	for _, idx := range indices {
-		for fi, builder := range rb.builders {
-			size, err := appendValueAt(builder, srcByField[fi][idx.ri], int(idx.i), rb.fields[fi], rb.defaults[fi])
-			if err != nil {
-				return 0, nil, merr.Wrapf(err, "failed to append value at row %d for field %s", idx.i, rb.fields[fi].GetName())
-			}
-			rb.size += size
-		}
-		rb.nRows++
-
-		// Flush once the accumulated batch reaches batchSize bytes (exact, like
-		// the original) so a single output record never exceeds the target.
-		if rb.GetSize() >= batchSize {
-			if err := writeRecord(); err != nil {
-				return 0, nil, err
-			}
-		}
-	}
-
-	// write the last partial batch
-	if err := writeRecord(); err != nil {
-		return 0, nil, err
-	}
 	writeCost := time.Since(phaseStart)
 
 	timings := &SortTimings{
 		ReadCost:   readCost,
-		FetchCost:  fetchCost,
 		SortCost:   sortCost,
 		WriteCost:  writeCost,
-		NumBatches: len(records),
-		NumRows:    len(indices),
+		NumBatches: totalRecords,
+		NumRows:    numRows,
 	}
-	return len(indices), timings, nil
+	return numRows, timings, nil
 }
 
 // rowIndex addresses a single row as (record index, row-in-record index). It is
@@ -612,4 +687,82 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 	}
 
 	return numRows, nil
+}
+
+// ipcFileRecordReader reads a temporary on-disk Arrow IPC file produced during
+// external (disk-spill) sort, one batch at a time, as a RecordReader.
+type ipcFileRecordReader struct {
+	f            *os.File
+	fr           *ipc.FileReader
+	schema       *schemapb.CollectionSchema
+	batchIdx     int
+	totalBatches int
+}
+
+// newIPCFileRecordReader opens the temp file and prepares for sequential batch reading.
+func newIPCFileRecordReader(path string, alloc memory.Allocator, schema *schemapb.CollectionSchema) (RecordReader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	fr, err := ipc.NewFileReader(f, ipc.WithAllocator(alloc))
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &ipcFileRecordReader{
+		f:            f,
+		fr:           fr,
+		schema:       schema,
+		batchIdx:     0,
+		totalBatches: fr.NumRecords(),
+	}, nil
+}
+
+// Next returns the next Arrow Record batch, or io.EOF if all batches are consumed.
+func (r *ipcFileRecordReader) Next() (Record, error) {
+	if r.batchIdx >= r.totalBatches {
+		return nil, io.EOF
+	}
+
+	arrowRec, err := r.fr.Record(r.batchIdx)
+	if err != nil {
+		return nil, err
+	}
+	r.batchIdx++
+
+	// build FieldID -> column index mapping
+	field2col := make(map[FieldID]int)
+	nameToFieldID := map[string]FieldID{}
+	if r.schema != nil {
+		for _, f := range r.schema.GetFields() {
+			nameToFieldID[f.GetName()] = f.GetFieldID()
+		}
+		for _, sf := range r.schema.GetStructArrayFields() {
+			for _, f := range sf.GetFields() {
+				nameToFieldID[f.GetName()] = f.GetFieldID()
+			}
+		}
+	}
+
+	for colIdx, f := range arrowRec.Schema().Fields() {
+		if id, err := strconv.Atoi(f.Name); err == nil {
+			field2col[FieldID(id)] = colIdx
+			continue
+		}
+		if fid, ok := nameToFieldID[f.Name]; ok {
+			field2col[fid] = colIdx
+		}
+	}
+
+	return NewSimpleArrowRecord(arrowRec, field2col), nil
+}
+
+// Close closes both the file reader and the underlying file.
+func (r *ipcFileRecordReader) Close() error {
+	if err := r.fr.Close(); err != nil {
+		r.f.Close()
+		return err
+	}
+	return r.f.Close()
 }

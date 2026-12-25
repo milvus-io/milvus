@@ -20,8 +20,10 @@ import (
 	"context"
 	"fmt"
 	sio "io"
+	"maps"
 	"math"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,11 +60,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-const (
-	expectedBinlogSize = 16 * 1024 * 1024
-)
-
 var _ Compactor = (*clusteringCompactionTask)(nil)
+
+// memoryCheckRowInterval is how often, in rows mapped by all workers together, the mapping
+// phase compares the total cluster buffer size with the high watermark.
+const memoryCheckRowInterval = 1000
 
 type clusteringCompactionTask struct {
 	binlogIO   io.BinlogIO
@@ -113,7 +115,11 @@ type clusteringCompactionTask struct {
 	mappingStatsCache                map[int64]*clusteringpb.ClusteringCentroidIdMappingStats
 
 	// lobContext holds LOB compaction strategy decisions for TEXT columns
-	lobContext *compaction.LOBCompactionContext
+	lobContext          *compaction.LOBCompactionContext
+	oldPartitionStats   *storage.PartitionStatsSnapshot
+	ignoredTailSegments map[storage.UniqueID]storage.SegmentStats
+	segmentToBufferMap  map[storage.UniqueID]int
+	lock                sync.RWMutex
 }
 
 type ClusterBuffer struct {
@@ -123,8 +129,9 @@ type ClusterBuffer struct {
 	appendErr               error
 	closed                  bool
 	clusteringKeyFieldStats *storage.FieldStats
-
-	lock sync.RWMutex
+	isTail                  bool
+	isSink                  bool
+	lock                    sync.RWMutex
 }
 
 // WriteRecord copies a row into the bucket's batch, independently of the input
@@ -214,7 +221,12 @@ func (b *ClusterBuffer) releaseBuilder() {
 func (b *ClusterBuffer) GetCompactionSegments() []*datapb.CompactionSegment {
 	b.lock.RLock()
 	defer b.lock.RUnlock()
-	return b.writer.GetCompactionSegments()
+	compactionSegments := b.writer.GetCompactionSegments()
+	for _, seg := range compactionSegments {
+		seg.IsTail = b.isTail
+		seg.IsSink = b.isSink
+	}
+	return compactionSegments
 }
 
 func (b *ClusterBuffer) GetBufferSize() uint64 {
@@ -227,11 +239,13 @@ func (b *ClusterBuffer) GetBufferSize() uint64 {
 	return size
 }
 
-func newClusterBuffer(id int, writer *MultiSegmentWriter, clusteringKeyFieldStats *storage.FieldStats) *ClusterBuffer {
+func newClusterBuffer(id int, writer *MultiSegmentWriter, clusteringKeyFieldStats *storage.FieldStats, isTail bool, isSink bool) *ClusterBuffer {
 	return &ClusterBuffer{
 		id:                      id,
 		writer:                  writer,
 		clusteringKeyFieldStats: clusteringKeyFieldStats,
+		isTail:                  isTail,
+		isSink:                  isSink,
 		lock:                    sync.RWMutex{},
 	}
 }
@@ -393,6 +407,13 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 		mlog.Error(context.TODO(), "failed in mapping", mlog.Err(err))
 		return nil, err
 	}
+	if t.plan.GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_tail {
+		// log tail/sink segments info
+		for _, seg := range uploadSegments {
+			mlog.Info(ctx, "New partial compaction segment", mlog.FieldSegmentID(seg.SegmentID),
+				mlog.Bool("isTail", seg.IsTail), mlog.Bool("isSink", seg.IsSink))
+		}
+	}
 
 	// 4, collect partition stats
 	err = t.uploadPartitionStats(ctx, t.collectionID, t.partitionID, partitionStats)
@@ -400,13 +421,18 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 		return nil, err
 	}
 
+	var ignoredInputSegments []int64 = nil
+	if t.ignoredTailSegments != nil {
+		ignoredInputSegments = slices.Collect(maps.Keys(t.ignoredTailSegments))
+	}
 	// 5, assemble CompactionPlanResult
 	planResult := &datapb.CompactionPlanResult{
-		State:    datapb.CompactionTaskState_completed,
-		PlanID:   t.GetPlanID(),
-		Segments: uploadSegments,
-		Type:     t.plan.GetType(),
-		Channel:  t.plan.GetChannel(),
+		State:                datapb.CompactionTaskState_completed,
+		PlanID:               t.GetPlanID(),
+		Segments:             uploadSegments,
+		Type:                 t.plan.GetType(),
+		Channel:              t.plan.GetChannel(),
+		IgnoredInputSegments: ignoredInputSegments,
 	}
 
 	metrics.DataNodeCompactionLatency.
@@ -415,6 +441,7 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 	mlog.Info(context.TODO(), "Clustering compaction finished", mlog.Duration("elapse", t.tr.ElapseSpan()), mlog.Int64("flushTimes", t.flushCount.Load()))
 	// clear the buffer cache
 	t.keyToBufferFunc = nil
+
 	return planResult, nil
 }
 
@@ -427,6 +454,11 @@ func (t *clusteringCompactionTask) getScalarAnalyzeResult(ctx context.Context) e
 	}
 	buckets, containsNull := t.splitClusterByScalarValue(analyzeDict)
 	scalarToClusterBufferMap := make(map[interface{}]*ClusterBuffer, 0)
+	writerSchema := t.plan.GetSchema()
+	if t.compactionParams.StorageVersion == storage.StorageV3 {
+		writerSchema = storage.FilterRowIDFromSchema(writerSchema)
+	}
+
 	for id, bucket := range buckets {
 		fieldStats, err := storage.NewFieldStats(t.clusteringKeyField.FieldID, t.clusteringKeyField.DataType, 0)
 		if err != nil {
@@ -438,7 +470,7 @@ func (t *clusteringCompactionTask) getScalarAnalyzeResult(ctx context.Context) e
 
 		alloc := NewCompactionAllocator(t.segIDAlloc, t.logIDAlloc)
 		writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
-			t.plan.GetMaxSize(), t.plan.GetSchema(), t.compactionParams, t.plan.MaxSegmentRows,
+			t.plan.GetMaxSize(), writerSchema, t.compactionParams, t.plan.MaxSegmentRows,
 			t.partitionID, t.collectionID, t.plan.Channel, 100,
 			t.getWriterOpts(packed.DefaultMultiPartUploadSize)...,
 		)
@@ -446,7 +478,7 @@ func (t *clusteringCompactionTask) getScalarAnalyzeResult(ctx context.Context) e
 			return err
 		}
 
-		buffer := newClusterBuffer(id, writer, fieldStats)
+		buffer := newClusterBuffer(id, writer, fieldStats, false, false)
 		t.clusterBuffers = append(t.clusterBuffers, buffer)
 		for _, key := range bucket {
 			scalarToClusterBufferMap[key] = buffer
@@ -461,7 +493,7 @@ func (t *clusteringCompactionTask) getScalarAnalyzeResult(ctx context.Context) e
 
 		alloc := NewCompactionAllocator(t.segIDAlloc, t.logIDAlloc)
 		writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
-			t.plan.GetMaxSize(), t.plan.GetSchema(), t.compactionParams, t.plan.MaxSegmentRows,
+			t.plan.GetMaxSize(), writerSchema, t.compactionParams, t.plan.MaxSegmentRows,
 			t.partitionID, t.collectionID, t.plan.Channel, 100,
 			t.getWriterOpts(packed.DefaultMultiPartUploadSize)...,
 		)
@@ -469,7 +501,7 @@ func (t *clusteringCompactionTask) getScalarAnalyzeResult(ctx context.Context) e
 			return err
 		}
 
-		nullBuffer = newClusterBuffer(len(buckets), writer, fieldStats)
+		nullBuffer = newClusterBuffer(len(buckets), writer, fieldStats, false, false)
 		t.clusterBuffers = append(t.clusterBuffers, nullBuffer)
 	}
 	t.keyToBufferFunc = func(key interface{}) *ClusterBuffer {
@@ -509,10 +541,34 @@ func (t *clusteringCompactionTask) generatedVectorPlan(ctx context.Context, buff
 	if err != nil {
 		return err
 	}
-	centroidGroups, groupIndex := centroidsInfo.splitCentroids(t.maxCentroidsPerSegment, t.minimumSegments, t.useAdditionalCentroidIfImbalance)
-	if len(centroidGroups) == 0 {
-		mlog.Info(context.TODO(), "Could not group segments, using 1 centroid per segment")
-		centroidGroups, groupIndex = splitCentroids(centroidsOffset, bufferNum)
+	var centroidGroups [][]int
+	var groupIndex map[int]int
+	sinkExists := false
+	if t.plan.GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_full {
+		centroidGroups, groupIndex = centroidsInfo.splitCentroids(t.maxCentroidsPerSegment, t.minimumSegments, t.useAdditionalCentroidIfImbalance)
+		if len(centroidGroups) == 0 {
+			mlog.Info(context.TODO(), "Could not group segments, using 1 centroid per segment")
+			centroidGroups, groupIndex = splitCentroids(centroidsOffset, bufferNum)
+		}
+	} else {
+		// Tail (partial) clustering compaction: reuse the previous full
+		// compaction's centroid groups, routing new data into existing buffers
+		// plus an optional sink/tail buffer.
+		centroidGroups, groupIndex, sinkExists, err = centroidsInfo.createTailGroups(t.oldPartitionStats)
+		if err != nil {
+			return err
+		}
+		if sinkExists {
+			t.ignoredTailSegments = centroidsInfo.getTailsInSink(t.oldPartitionStats, centroidGroups[0])
+		}
+		t.segmentToBufferMap, err = centroidsInfo.getSegmentMap(t.oldPartitionStats, groupIndex)
+		if err != nil {
+			return err
+		}
+	}
+	writerSchema := t.plan.GetSchema()
+	if t.compactionParams.StorageVersion == storage.StorageV3 {
+		writerSchema = storage.FilterRowIDFromSchema(writerSchema)
 	}
 	for id, group := range centroidGroups {
 		fieldStats, err := storage.NewFieldStats(t.clusteringKeyField.FieldID, t.clusteringKeyField.DataType, 0)
@@ -523,7 +579,8 @@ func (t *clusteringCompactionTask) generatedVectorPlan(ctx context.Context, buff
 		centroidValues := make([]storage.VectorFieldValue, len(group))
 		segmentNumRows := int64(0)
 		for i, offset := range group {
-			centroidValues[i] = storage.NewVectorFieldValue(t.clusteringKeyField.DataType, centroids[offset])
+			// centroids are float32 whatever the clustering key's vector type
+			centroidValues[i] = storage.NewVectorFieldValue(schemapb.DataType_FloatVector, centroids[offset])
 			segmentNumRows += centroidsInfo.Counts[offset]
 		}
 
@@ -549,15 +606,16 @@ func (t *clusteringCompactionTask) generatedVectorPlan(ctx context.Context, buff
 		mlog.Info(context.TODO(), "Created a writer", mlog.Int64("bufferSize", t.bufferSize), mlog.Int64("partSize", partSize), mlog.Int64("segmentNumRows", segmentNumRows),
 			mlog.Int64("maxSegmentSize", maxSegmentSize), mlog.Int64("segmentSizeLimit", segmentSizeLimit))
 		writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
-			segmentSizeLimit, t.plan.GetSchema(), t.compactionParams, t.plan.MaxSegmentRows,
+			segmentSizeLimit, writerSchema, t.compactionParams, t.plan.MaxSegmentRows,
 			t.partitionID, t.collectionID, t.plan.Channel, 100,
 			t.getWriterOpts(partSize)...,
 		)
 		if err != nil {
 			return err
 		}
-
-		buffer := newClusterBuffer(id, writer, fieldStats)
+		isTail := t.plan.GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_tail && (id > 0 || !sinkExists)
+		isSink := t.plan.GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_tail && (id == 0 && sinkExists)
+		buffer := newClusterBuffer(id, writer, fieldStats, isTail, isSink)
 		t.clusterBuffers = append(t.clusterBuffers, buffer)
 	}
 	t.offsetToBufferFunc = func(offset int64, idMapping []uint32) *ClusterBuffer {
@@ -569,7 +627,7 @@ func (t *clusteringCompactionTask) generatedVectorPlan(ctx context.Context, buff
 
 func (t *clusteringCompactionTask) switchPolicyForVectorPlan(ctx context.Context, centroids *clusteringpb.ClusteringCentroidsStats) error {
 	bufferNum := len(centroids.GetCentroids())
-	bufferNumByMemory := int(t.memoryLimit / expectedBinlogSize)
+	bufferNumByMemory := int(t.memoryLimit / t.bufferSize)
 	if bufferNumByMemory < bufferNum {
 		bufferNum = bufferNumByMemory
 	}
@@ -614,6 +672,22 @@ func (t *clusteringCompactionTask) getVectorAnalyzeResult(ctx context.Context) e
 		mlog.Int("centroidNum", len(centroids.GetCentroids())),
 		mlog.Any("offsetMappingFiles", t.segmentIDOffsetMapping))
 
+	if t.plan.GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_tail {
+		rootPath := strings.Split(t.plan.AnalyzeResultPath, common.AnalyzeStatsPath)[0]
+		oldStatsPath := path.Join(rootPath, common.PartitionStatsPath, metautil.JoinIDPath(t.collectionID, t.partitionID),
+			t.plan.GetChannel(), strconv.FormatInt(t.plan.GetPreviousCompactionVersion(), 10))
+		mlog.Debug(ctx, "Tail partial compaction - read old stats", mlog.String("path", oldStatsPath))
+		partitionStatsBytes, err := t.binlogIO.Download(ctx, []string{oldStatsPath})
+		if err != nil {
+			return err
+		}
+		partitionStats, err := storage.DeserializePartitionsStatsSnapshot(partitionStatsBytes[0])
+		if err != nil {
+			return err
+		}
+		t.oldPartitionStats = partitionStats
+		mlog.Debug(ctx, "Tail partial compaction old stats num segments", mlog.String("path", oldStatsPath), mlog.Int("numSegments", len(partitionStats.SegmentStats)))
+	}
 	return t.switchPolicyForVectorPlan(ctx, centroids)
 }
 
@@ -628,11 +702,33 @@ func (t *clusteringCompactionTask) mapping(ctx context.Context,
 	mapStart := time.Now()
 	futures := make([]*conc.Future[any], 0, len(inputSegments))
 	for _, segment := range inputSegments {
+		if t.plan.GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_tail &&
+			t.ignoredTailSegments != nil {
+			_, ok := t.ignoredTailSegments[segment.SegmentID]
+			if ok {
+				mlog.Debug(ctx, "Ignoring input tail segment as it hasnt received enough data", mlog.FieldSegmentID(segment.SegmentID))
+				continue
+			}
+		}
+		segmentClone := &datapb.CompactionSegmentBinlogs{
+			SegmentID: segment.SegmentID,
+			// only FieldBinlogs and deltalogs needed
+			Deltalogs:      segment.Deltalogs,
+			FieldBinlogs:   segment.FieldBinlogs,
+			StorageVersion: segment.StorageVersion,
+			Manifest:       segment.GetManifest(),
+			// Carry the import/CDC commit timestamp through this trimmed clone so
+			// mappingSegment's EntityFilter and timestamp-overwrite see it; without
+			// it GetCommitTimestamp() is 0 and both silently no-op (output rows
+			// keep raw ts and an import row can be wrongly expiry-filtered). See
+			// TestScalarCompactionPreservesImportCommitTimestamp.
+			CommitTimestamp: segment.GetCommitTimestamp(),
+		}
 		future := t.mappingPool.Submit(func() (any, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			err := t.mappingSegment(ctx, segment)
+			err := t.mappingSegment(ctx, segmentClone)
 			if err != nil {
 				cancel(err)
 			}
@@ -650,7 +746,10 @@ func (t *clusteringCompactionTask) mapping(ctx context.Context,
 		}
 		return nil, nil, err
 	}
-
+	t.mappingPool.Release()
+	t.mappingPool = nil
+	mlog.Debug(ctx, "Released mapping pool now wait")
+	time.Sleep(10 * time.Nanosecond)
 	// force flush all buffers
 	err := t.flushAll()
 	if err != nil {
@@ -666,10 +765,16 @@ func (t *clusteringCompactionTask) mapping(ctx context.Context,
 		mlog.Debug(context.TODO(), "compaction segments", mlog.Any("segments", segments))
 		resultSegments = append(resultSegments, segments...)
 
+		// Sink segments contain mixed data from all clusters and must not be
+		// included in partition stats (which drive cluster-based search pruning).
+		if buffer.isSink {
+			continue
+		}
 		for _, segment := range segments {
 			segmentStats := storage.SegmentStats{
 				FieldStats: []storage.FieldStats{buffer.clusteringKeyFieldStats.Clone()},
 				NumRows:    int(segment.NumOfRows),
+				IsOrigin:   t.plan.GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_full,
 			}
 			resultPartitionStats.SegmentStats[segment.SegmentID] = segmentStats
 			mlog.Debug(context.TODO(), "compaction segment partitioning stats", mlog.Int64("segmentID", segment.SegmentID), mlog.Any("stats", segmentStats))
@@ -718,23 +823,27 @@ func (t *clusteringCompactionTask) mappingSegment(
 	}
 	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
 
-	mappingStats := &clusteringpb.ClusteringCentroidIdMappingStats{}
+	var mappingStats *clusteringpb.ClusteringCentroidIdMappingStats = nil
+	var tailBufferIndex int
+	var tailBuffer *ClusterBuffer = nil
 	if t.isVectorClusteringKey {
-		// Use cached mapping stats loaded in preparation
-		cachedStats, ok := t.mappingStatsCache[segment.SegmentID]
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("mapping stats not found for segment %d", segment.SegmentID)
+		if slices.Contains(t.plan.AnalyzeSegmentIds, segment.SegmentID) {
+			// Use cached mapping stats loaded in preparation
+			cachedStats, ok := t.mappingStatsCache[segment.SegmentID]
+			if !ok {
+				return merr.WrapErrServiceInternalMsg("mapping stats not found for segment %d", segment.SegmentID)
+			}
+			mappingStats = cachedStats
+		} else {
+			t.lock.Lock()
+			defer t.lock.Unlock()
+			var ok bool
+			tailBufferIndex, ok = t.segmentToBufferMap[segment.SegmentID]
+			if !ok {
+				return merr.WrapErrServiceInternalMsg("could not find a buffer for a tail segment %d", segment.SegmentID)
+			}
+			tailBuffer = t.clusterBuffers[tailBufferIndex]
 		}
-		offSetPath := t.segmentIDOffsetMapping[segment.SegmentID]
-		offsetBytes, err := t.binlogIO.Download(ctx, []string{offSetPath})
-		if err != nil {
-			return err
-		}
-		err = proto.Unmarshal(offsetBytes[0], mappingStats)
-		if err != nil {
-			return err
-		}
-		mappingStats = cachedStats
 	}
 
 	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(segment.GetManifest())
@@ -761,6 +870,11 @@ func (t *clusteringCompactionTask) mappingSegment(
 		return err
 	}
 	rr = newMaterializedRecordReader(rr, materializer)
+	// Preserve an imported segment's commit timestamp on the output rows so a
+	// clustering compaction of an import does not rewrite TimestampFrom/To to the
+	// raw per-row data timestamps (v3.0.3 behavior; see
+	// TestScalarCompactionPreservesImportCommitTimestamp). For non-import
+	// segments GetCommitTimestamp() is 0 and the wrapper is a no-op.
 	rr = wrapReaderWithTimestampOverwrite(rr, segment.GetCommitTimestamp())
 	defer rr.Close()
 
@@ -830,7 +944,11 @@ func (t *clusteringCompactionTask) mappingSegment(
 
 			var clusterBuffer *ClusterBuffer
 			if t.isVectorClusteringKey {
-				clusterBuffer = t.offsetToBufferFunc(offset, mappingStats.GetCentroidIdMapping())
+				if mappingStats != nil {
+					clusterBuffer = t.offsetToBufferFunc(offset, mappingStats.GetCentroidIdMapping())
+				} else {
+					clusterBuffer = tailBuffer
+				}
 			} else {
 				key, err := clusteringScalarValue(clusteringKeyColumn, t.clusteringKeyField, row)
 				if err != nil {
@@ -841,15 +959,17 @@ func (t *clusteringCompactionTask) mappingSegment(
 			if err := clusterBuffer.WriteRecord(r, row); err != nil {
 				return err
 			}
-			t.writtenRowNum.Inc()
-			rowNum := t.writtenRowNum.Load()
+			// Inc returns the new value, so exactly one worker sees each multiple below.
+			rowNum := t.writtenRowNum.Inc()
 			if rowNum%1000000 == 0 {
 				mlog.Info(context.TODO(), "Mapping progress", mlog.Int64("numRows", rowNum))
 			}
 
 			remained++
 
-			if (remained+1)%100 == 0 {
+			// Check the total buffer size every memoryCheckRowInterval rows across all workers.
+			// The check locks every buffer, so doing it per worker every 100 rows was costly.
+			if rowNum%memoryCheckRowInterval == 0 {
 				currentBufferTotalMemorySize := t.getBufferTotalUsedMemorySize()
 				if currentBufferTotalMemorySize > t.getMemoryBufferHighWatermark() {
 					// reach flushBinlog trigger threshold
@@ -861,6 +981,10 @@ func (t *clusteringCompactionTask) mappingSegment(
 				}
 			}
 		}
+
+		// No flush per record: values are deserialized with shouldCopy=true, so they do not
+		// reference the record. Buffers serialize when batchSize values are buffered, on
+		// segment rotation and close, and on the memory watermark path.
 	}
 
 	missing := entityFilter.GetMissingDeleteCount()
@@ -1092,7 +1216,26 @@ func (t *clusteringCompactionTask) scalarAnalyzeSegment(
 	defer span.End()
 	processStart := time.Now()
 
+	// Get the number of field binlog files from non-empty segment
+	var binlogNum int
+	for _, b := range segment.GetFieldBinlogs() {
+		if b != nil {
+			binlogNum = len(b.GetBinlogs())
+			break
+		}
+	}
+	// Unable to deal with all empty segments cases, so return error.
+	// StorageV2/V3 (manifest) segments store their data in a manifest and carry
+	// empty FieldBinlogs by design, so an empty binlogNum is only illegal when the
+	// segment has no manifest to read from.
+	if binlogNum == 0 && segment.GetManifest() == "" {
+		mlog.Warn(ctx, "compact wrong, all segments' binlogs are empty")
+		return nil, merr.WrapErrIllegalCompactionPlan("all segments' binlogs are empty")
+	}
+	mlog.Debug(ctx, "binlogNum", mlog.Int("binlogNum", binlogNum))
+
 	expiredFilter := compaction.NewEntityFilter(nil, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
+
 	requiredFields := typeutil.NewSet[int64]()
 	requiredFields.Insert(0, 1, t.primaryKeyField.GetFieldID(), t.clusteringKeyField.GetFieldID())
 	if t.ttlFieldID >= common.StartOfUserFieldID {
@@ -1227,7 +1370,7 @@ func (t *clusteringCompactionTask) generatedScalarPlan(maxRows, preferRows int64
 
 func (t *clusteringCompactionTask) switchPolicyForScalarPlan(totalRows int64, keys []interface{}, dict map[interface{}]int64) [][]interface{} {
 	bufferNumBySegmentMaxRows := totalRows / t.plan.MaxSegmentRows
-	bufferNumByMemory := t.memoryLimit / expectedBinlogSize
+	bufferNumByMemory := t.memoryLimit / t.bufferSize
 	mlog.Info(context.TODO(), "switchPolicyForScalarPlan", mlog.Int64("totalRows", totalRows),
 		mlog.Int64("bufferNumBySegmentMaxRows", bufferNumBySegmentMaxRows),
 		mlog.Int64("bufferNumByMemory", bufferNumByMemory))
@@ -1297,7 +1440,6 @@ func (t *clusteringCompactionTask) getWriterOpts(partSize int64) []storage.RwOpt
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
 		storage.WithMultiPartUploadSize(partSize),
 		storage.WithUseLoonFFI(t.compactionParams.UseLoonFFI),
-		storage.WithWriterFormat(t.compactionParams.GetStorageFormat()),
 	}
 
 	if t.lobContext != nil && t.lobContext.ShouldRewriteAnyField() {

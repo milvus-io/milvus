@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/distance"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -34,6 +36,10 @@ type SegmentPrunerSuite struct {
 }
 
 func (sps *SegmentPrunerSuite) SetupForClustering(clusterKeyFieldName string) {
+	sps.SetupForClusteringWithVecType(clusterKeyFieldName, schemapb.DataType_FloatVector)
+}
+
+func (sps *SegmentPrunerSuite) SetupForClusteringWithVecType(clusterKeyFieldName string, vecType schemapb.DataType) {
 	sps.collectionName = "test_segment_prune"
 	sps.primaryFieldName = "pk"
 	sps.clusterKeyFieldName = clusterKeyFieldName
@@ -43,7 +49,7 @@ func (sps *SegmentPrunerSuite) SetupForClustering(clusterKeyFieldName string) {
 	fieldName2DataType[sps.primaryFieldName] = schemapb.DataType_Int64
 	fieldName2DataType["info"] = schemapb.DataType_VarChar
 	fieldName2DataType["age"] = schemapb.DataType_Int64
-	fieldName2DataType["vec"] = schemapb.DataType_FloatVector
+	fieldName2DataType["vec"] = vecType
 
 	sps.schema = testutil.ConstructCollectionSchemaWithKeys(sps.collectionName,
 		fieldName2DataType,
@@ -243,7 +249,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(0, len(testSegments[1].Segments))
 	}
@@ -261,7 +267,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -279,7 +285,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(0, len(testSegments[1].Segments))
 	}
@@ -298,7 +304,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -316,7 +322,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(0, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -333,7 +339,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(0, len(testSegments[0].Segments))
 		sps.Equal(1, len(testSegments[1].Segments))
 	}
@@ -350,7 +356,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(0, len(testSegments[0].Segments))
 		sps.Equal(1, len(testSegments[1].Segments))
 	}
@@ -368,7 +374,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(1, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -387,7 +393,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -406,7 +412,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -425,7 +431,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarIntField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(0, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -451,7 +457,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithUnrelatedField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(0, len(testSegments[0].Segments))
 		sps.Equal(1, len(testSegments[1].Segments))
 	}
@@ -470,7 +476,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithUnrelatedField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(0, len(testSegments[0].Segments))
 		sps.Equal(1, len(testSegments[1].Segments))
 	}
@@ -489,7 +495,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithUnrelatedField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -509,7 +515,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithUnrelatedField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -529,7 +535,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithUnrelatedField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(1, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -547,7 +553,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithUnrelatedField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -572,7 +578,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarStrField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(0, len(testSegments[0].Segments))
 		sps.Equal(0, len(testSegments[1].Segments))
 		// there should be no segments fulfilling the info=="rag"
@@ -591,7 +597,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarStrField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(0, len(testSegments[0].Segments))
 		sps.Equal(1, len(testSegments[1].Segments))
 		// there should be no segments fulfilling the info=="rag"
@@ -610,7 +616,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByScalarStrField() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       targetPartitions,
 		}
-		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), sps.partitionStats, nil, queryReq, sps.schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(1, len(testSegments[1].Segments))
 		// there should be no segments fulfilling the info=="rag"
@@ -655,11 +661,124 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsByVectorField() {
 		Topk:             100,
 	}
 
-	PruneSegments(context.TODO(), sps.partitionStats, req, nil, sps.schema, sps.sealedSegments, PruneInfo{1})
-	sps.Equal(1, len(sps.sealedSegments[0].Segments))
+	PruneSegments(context.TODO(), sps.partitionStats, req, nil, sps.schema, sps.sealedSegments, PruneInfo{filterRatio: 1})
+	// With 4 centroids and filterRatio=1, targetCentroids = sqrt(4)*1 = 2 per query vector.
+	// Vector 1 needs segments {1, 3} (nearest first), vector 2 needs segments {3, 1}.
+	// Union across both vectors: segments {1, 3} are needed, segments 2 and 4 are filtered.
+	sps.Equal(1, len(sps.sealedSegments[0].Segments)) // node1: seg1 (seg2 filtered)
 	sps.Equal(int64(1), sps.sealedSegments[0].Segments[0].SegmentID)
-	sps.Equal(1, len(sps.sealedSegments[1].Segments))
+	sps.Equal(1, len(sps.sealedSegments[1].Segments)) // node2: seg3 (seg4 filtered)
 	sps.Equal(int64(3), sps.sealedSegments[1].Segments[0].SegmentID)
+}
+
+// TestPruneSegmentsByHalfVectorField runs TestPruneSegmentsByVectorField's case on float16 and
+// bfloat16 clustering keys. Query vectors arrive in the field's type and are converted to float32
+// to match the centroids, so pruning must give the same result as for float vectors.
+func (sps *SegmentPrunerSuite) TestPruneSegmentsByHalfVectorField() {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().CommonCfg.EnableVectorClusteringKey.Key, "true")
+	vector1 := []float32{0.8877872002188053, 0.6131822285635065, 0.8476814632326242, 0.6645877829359371, 0.9962627712600025, 0.8976183052440327, 0.41941169325798844, 0.7554387854258499}
+	vector2 := []float32{0.8644394874390322, 0.023327886647378615, 0.08330118483461302, 0.7068040179963112, 0.6983994910799851, 0.5562075958994153, 0.3288536247938002, 0.07077341010237759}
+
+	for _, tc := range []struct {
+		vecType schemapb.DataType
+		phType  commonpb.PlaceholderType
+		encode  func(float32) []byte
+	}{
+		{schemapb.DataType_Float16Vector, commonpb.PlaceholderType_Float16Vector, typeutil.Float32ToFloat16Bytes},
+		{schemapb.DataType_BFloat16Vector, commonpb.PlaceholderType_BFloat16Vector, typeutil.Float32ToBFloat16Bytes},
+	} {
+		sps.Run(tc.vecType.String(), func() {
+			sps.SetupForClusteringWithVecType("vec", tc.vecType)
+			ph := &commonpb.PlaceholderValue{Tag: "$0", Type: tc.phType}
+			for _, vector := range [][]float32{vector1, vector2} {
+				var b []byte
+				for _, f := range vector {
+					b = append(b, tc.encode(f)...)
+				}
+				ph.Values = append(ph.Values, b)
+			}
+			bs, _ := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{ph}})
+			req := &internalpb.SearchRequest{
+				MetricType:       "L2",
+				PlaceholderGroup: bs,
+				PartitionIDs:     []UniqueID{sps.targetPartition},
+				Topk:             100,
+			}
+
+			PruneSegments(context.TODO(), sps.partitionStats, req, nil, sps.schema, sps.sealedSegments, PruneInfo{filterRatio: 1})
+			sps.Equal(1, len(sps.sealedSegments[0].Segments)) // node1: seg1 (seg2 filtered)
+			sps.Equal(int64(1), sps.sealedSegments[0].Segments[0].SegmentID)
+			sps.Equal(1, len(sps.sealedSegments[1].Segments)) // node2: seg3 (seg4 filtered)
+			sps.Equal(int64(3), sps.sealedSegments[1].Segments[0].SegmentID)
+		})
+	}
+}
+
+// TestPruneSegmentsByVectorFieldFlexible exercises the brute-force flexiblePrune
+// path in FilterSegmentsByVector. The 4 fixture centroids are far apart, so:
+//   - a tight tie tau (1.1) yields tieCount≈1 per query, adapting the per-query
+//     target below the fixed baseFixed=sqrt(4)*1=2 (clipped to lo=max(1,2/4)=1);
+//   - a very large tau makes every segment "near-tied", pushing the target to the
+//     upper clip (3*baseFixed) so no segment gets filtered.
+func (sps *SegmentPrunerSuite) TestPruneSegmentsByVectorFieldFlexible() {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().CommonCfg.EnableVectorClusteringKey.Key, "true")
+
+	vector1 := []float32{0.8877872002188053, 0.6131822285635065, 0.8476814632326242, 0.6645877829359371, 0.9962627712600025, 0.8976183052440327, 0.41941169325798844, 0.7554387854258499}
+	vector2 := []float32{0.8644394874390322, 0.023327886647378615, 0.08330118483461302, 0.7068040179963112, 0.6983994910799851, 0.5562075958994153, 0.3288536247938002, 0.07077341010237759}
+	vectors := [][]float32{vector1, vector2}
+
+	phg := &commonpb.PlaceholderGroup{
+		Placeholders: []*commonpb.PlaceholderValue{
+			vector2Placeholder(vectors),
+		},
+	}
+	bs, _ := proto.Marshal(phg)
+
+	countSelected := func(items []SnapshotItem) int {
+		total := 0
+		for _, it := range items {
+			total += len(it.Segments)
+		}
+		return total
+	}
+
+	// Case 1: tight tau, scale 1 → adaptive target shrinks selection vs the
+	// fixed path (which selected 3 of 4 above).
+	{
+		sps.SetupForClustering("vec")
+		req := &internalpb.SearchRequest{
+			MetricType:       "L2",
+			PlaceholderGroup: bs,
+			PartitionIDs:     []UniqueID{sps.targetPartition},
+			Topk:             100,
+		}
+		PruneSegments(context.TODO(), sps.partitionStats, req, nil, sps.schema, sps.sealedSegments,
+			PruneInfo{filterRatio: 1, flexible: true, flexScale: 1.0, flexTau: 1.1})
+		selected := countSelected(sps.sealedSegments)
+		// baseFixed=2 → lo=1, hi=6. Far-apart centroids → tie≈1 per vector,
+		// so the union stays small and strictly not larger than the fixed
+		// baseline union (3), and at least 1 must remain.
+		sps.GreaterOrEqual(selected, 1)
+		sps.LessOrEqual(selected, 3)
+	}
+
+	// Case 2: very large tau → every segment near-tied → target hits the upper
+	// clip (3*baseFixed=6 ≥ 4 segments) → nothing is filtered.
+	{
+		sps.SetupForClustering("vec")
+		req := &internalpb.SearchRequest{
+			MetricType:       "L2",
+			PlaceholderGroup: bs,
+			PartitionIDs:     []UniqueID{sps.targetPartition},
+			Topk:             100,
+		}
+		PruneSegments(context.TODO(), sps.partitionStats, req, nil, sps.schema, sps.sealedSegments,
+			PruneInfo{filterRatio: 1, flexible: true, flexScale: 1.0, flexTau: 1000.0})
+		selected := countSelected(sps.sealedSegments)
+		sps.Equal(4, selected, "with a huge tie tau all 4 segments should be kept")
+	}
 }
 
 func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
@@ -795,7 +914,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(2, len(testSegments[0].Segments))
 			sps.Equal(2, len(testSegments[1].Segments))
 		}
@@ -812,7 +931,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(2, len(testSegments[0].Segments))
 			sps.Equal(2, len(testSegments[1].Segments))
 		}
@@ -829,7 +948,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(0, len(testSegments[0].Segments))
 			sps.Equal(1, len(testSegments[1].Segments))
 		}
@@ -947,7 +1066,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(2, len(testSegments[0].Segments))
 			sps.Equal(2, len(testSegments[1].Segments))
 		}
@@ -964,7 +1083,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(2, len(testSegments[0].Segments))
 			sps.Equal(2, len(testSegments[1].Segments))
 		}
@@ -980,7 +1099,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(0, len(testSegments[0].Segments))
 			sps.Equal(2, len(testSegments[1].Segments))
 		}
@@ -1099,7 +1218,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(2, len(testSegments[0].Segments))
 			sps.Equal(2, len(testSegments[1].Segments))
 		}
@@ -1116,7 +1235,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(2, len(testSegments[0].Segments))
 			sps.Equal(2, len(testSegments[1].Segments))
 		}
@@ -1133,7 +1252,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsVariousIntTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(0, len(testSegments[0].Segments))
 			sps.Equal(1, len(testSegments[1].Segments))
 		}
@@ -1269,7 +1388,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsFloatTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(0, len(testSegments[0].Segments))
 			sps.Equal(2, len(testSegments[1].Segments))
 		}
@@ -1387,7 +1506,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsFloatTypes() {
 				QueryLabel:         "query",
 				SerializedExprPlan: serializedPlan,
 			}
-			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 			sps.Equal(1, len(testSegments[0].Segments))
 			sps.Equal(0, len(testSegments[1].Segments))
 		}
@@ -1463,7 +1582,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithoutPartitionStats() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       []int64{1},
 		}
-		PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		// without valid partition stats, we should get all segments targeted
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
@@ -1484,7 +1603,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithoutPartitionStats() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       []int64{1},
 		}
-		PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		// without valid partition stats, we should get all segments targeted
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
@@ -1503,7 +1622,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithoutPartitionStats() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       []int64{1},
 		}
-		PruneSegments(context.TODO(), nil, nil, queryReq, schema, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), nil, nil, queryReq, schema, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		// without valid partition stats, we should get all segments targeted
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
@@ -1582,7 +1701,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsWithoutPartitionStats() {
 			SerializedExprPlan: serializedPlan,
 			PartitionIDs:       []int64{targetPartition},
 		}
-		PruneSegments(context.TODO(), partitionStats, nil, queryReq, nil, testSegments, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+		PruneSegments(context.TODO(), partitionStats, nil, queryReq, nil, testSegments, PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		sps.Equal(2, len(testSegments[0].Segments))
 		sps.Equal(2, len(testSegments[1].Segments))
 	}
@@ -1647,7 +1766,7 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsTimestamptzField() {
 		}
 		sps.NotPanics(func() {
 			PruneSegments(context.TODO(), partitionStats, nil, queryReq, schema, testSegments,
-				PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
+				PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()})
 		})
 		return []int{len(testSegments[0].Segments), len(testSegments[1].Segments)}
 	}
@@ -1689,4 +1808,195 @@ func (sps *SegmentPrunerSuite) TestPruneSegmentsTimestamptzField() {
 
 func TestSegmentPrunerSuite(t *testing.T) {
 	suite.Run(t, new(SegmentPrunerSuite))
+}
+
+// prunePlanWithSearchParams builds a serialized VectorAnns plan carrying the given
+// JSON search_params string, matching what getPruningFactor / getFlexPruneParams parse.
+func prunePlanWithSearchParams(searchParams string) []byte {
+	plan := &planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				QueryInfo: &planpb.QueryInfo{
+					SearchParams: searchParams,
+				},
+			},
+		},
+	}
+	bs, _ := proto.Marshal(plan)
+	return bs
+}
+
+// TestGetPruningFactor covers resolving the pruning factor from the global config
+// (default / nil plan / empty params) and from a per-query search_param override.
+func (sps *SegmentPrunerSuite) TestGetPruningFactor() {
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg
+	sps.Require().NoError(paramtable.Get().Save(cfg.DefaultSegmentFilterRatio.Key, "2"))
+	defer paramtable.Get().Reset(cfg.DefaultSegmentFilterRatio.Key)
+
+	// nil / empty plan -> global default
+	sps.InDelta(2.0, getPruningFactor(nil), 1e-9)
+	sps.InDelta(2.0, getPruningFactor(prunePlanWithSearchParams("")), 1e-9)
+	// plan without the key -> global default
+	sps.InDelta(2.0, getPruningFactor(prunePlanWithSearchParams(`{"nprobe": 10}`)), 1e-9)
+	// per-query override
+	sps.InDelta(0.5, getPruningFactor(prunePlanWithSearchParams(`{"pruning_factor": 0.5}`)), 1e-9)
+
+	// changing the global config changes the fallback
+	sps.Require().NoError(paramtable.Get().Save(cfg.DefaultSegmentFilterRatio.Key, "3"))
+	sps.InDelta(3.0, getPruningFactor(nil), 1e-9)
+	// but a per-query override still wins over the new global
+	sps.InDelta(0.78, getPruningFactor(prunePlanWithSearchParams(`{"pruning_factor": 0.78}`)), 1e-9)
+}
+
+// TestGetFlexPruneParams covers resolving flexiblePrune enable/scale/tau from the
+// global config and from per-query search_param overrides, mirroring pruning_factor.
+func (sps *SegmentPrunerSuite) TestGetFlexPruneParams() {
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg
+	sps.Require().NoError(paramtable.Get().Save(cfg.FlexiblePrune.Key, "false"))
+	sps.Require().NoError(paramtable.Get().Save(cfg.FlexiblePruneScale.Key, "1.0"))
+	sps.Require().NoError(paramtable.Get().Save(cfg.FlexiblePruneTieTau.Key, "1.1"))
+	defer func() {
+		paramtable.Get().Reset(cfg.FlexiblePrune.Key)
+		paramtable.Get().Reset(cfg.FlexiblePruneScale.Key)
+		paramtable.Get().Reset(cfg.FlexiblePruneTieTau.Key)
+	}()
+
+	// nil plan -> global defaults
+	{
+		flexible, scale, tau := getFlexPruneParams(nil)
+		sps.False(flexible)
+		sps.InDelta(1.0, scale, 1e-9)
+		sps.InDelta(1.1, tau, 1e-9)
+	}
+	// empty / keyless params -> global defaults
+	{
+		flexible, scale, tau := getFlexPruneParams(prunePlanWithSearchParams(`{"nprobe": 10}`))
+		sps.False(flexible)
+		sps.InDelta(1.0, scale, 1e-9)
+		sps.InDelta(1.1, tau, 1e-9)
+	}
+	// per-query override of all three (scaled-corpus operating point)
+	{
+		flexible, scale, tau := getFlexPruneParams(prunePlanWithSearchParams(
+			`{"flexible_prune": true, "flexible_prune_scale": 0.78, "flexible_prune_tie_tau": 1.05}`))
+		sps.True(flexible)
+		sps.InDelta(0.78, scale, 1e-9)
+		sps.InDelta(1.05, tau, 1e-9)
+	}
+	// partial override keeps the other values at their global defaults
+	{
+		flexible, scale, tau := getFlexPruneParams(prunePlanWithSearchParams(`{"flexible_prune_scale": 0.97}`))
+		sps.False(flexible) // default
+		sps.InDelta(0.97, scale, 1e-9)
+		sps.InDelta(1.1, tau, 1e-9) // default
+	}
+
+	// global enable is honored, and a per-query value still overrides it
+	sps.Require().NoError(paramtable.Get().Save(cfg.FlexiblePrune.Key, "true"))
+	sps.Require().NoError(paramtable.Get().Save(cfg.FlexiblePruneScale.Key, "0.78"))
+	{
+		flexible, scale, _ := getFlexPruneParams(nil)
+		sps.True(flexible)
+		sps.InDelta(0.78, scale, 1e-9)
+	}
+	{
+		flexible, _, _ := getFlexPruneParams(prunePlanWithSearchParams(`{"flexible_prune": false}`))
+		sps.False(flexible)
+	}
+}
+
+// tailLayout builds partition stats with `origins` origin segments (IDs 1..origins), origin o holding the
+// centroids (10o, 0) and (10o+1, 0), and, when withTails, one tail per origin (ID 1000+o) carrying exactly
+// the same two centroids, as a tail compaction writes them. A sink is never in partition stats.
+func tailLayout(origins int, withTails bool) *storage.PartitionStatsSnapshot {
+	ps := &storage.PartitionStatsSnapshot{SegmentStats: make(map[UniqueID]storage.SegmentStats)}
+	add := func(id UniqueID, o int, origin bool) {
+		fs := storage.FieldStats{FieldID: 100, Type: schemapb.DataType_FloatVector, Centroids: []storage.VectorFieldValue{
+			&storage.FloatVectorFieldValue{Value: []float32{float32(10 * o), 0}},
+			&storage.FloatVectorFieldValue{Value: []float32{float32(10*o + 1), 0}},
+		}}
+		ps.SegmentStats[id] = storage.SegmentStats{FieldStats: []storage.FieldStats{fs}, NumRows: 100, IsOrigin: origin}
+	}
+	for o := 0; o < origins; o++ {
+		add(UniqueID(o+1), o, true)
+		if withTails {
+			add(UniqueID(1000+o), o, false)
+		}
+	}
+	return ps
+}
+
+func neededByVector(ps *storage.PartitionStatsSnapshot, ratio float64) map[UniqueID]struct{} {
+	filtered := make(map[UniqueID]struct{})
+	keyField := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_FloatVector}
+	FilterSegmentsByVector(ps, &internalpb.SearchRequest{MetricType: distance.L2}, [][]float32{{0, 0}}, 2, keyField,
+		filtered, PruneInfo{filterRatio: ratio})
+	needed := make(map[UniqueID]struct{})
+	for id := range ps.SegmentStats {
+		if _, ok := filtered[id]; !ok {
+			needed[id] = struct{}{}
+		}
+	}
+	return needed
+}
+
+func ids(list ...UniqueID) map[UniqueID]struct{} {
+	out := make(map[UniqueID]struct{}, len(list))
+	for _, id := range list {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+// 16 distinct centroids at ratio 1: floor(sqrt(16)) = 4 origins.
+func TestFilterSegmentsByVector_TargetFromDistinctCentroids(t *testing.T) {
+	assert.Equal(t, ids(1, 2, 3, 4), neededByVector(tailLayout(8, false), 1))
+}
+
+// The tails copy the origins' centroids: still 16 distinct centroids, so still 4 origins, each with its tail.
+func TestFilterSegmentsByVector_KeptOriginBringsItsTail(t *testing.T) {
+	assert.Equal(t, ids(1, 2, 3, 4, 1000, 1001, 1002, 1003), neededByVector(tailLayout(8, true), 1))
+}
+
+// A centroid nearer than every origin centroid, carried by no other segment, counts like any other:
+// 17 distinct centroids -> 4 selected centroids: that segment's, then origins 1..3.
+func TestFilterSegmentsByVector_UniqueCentroidCounts(t *testing.T) {
+	ps := tailLayout(8, false)
+	fs := storage.FieldStats{FieldID: 100, Type: schemapb.DataType_FloatVector, Centroids: []storage.VectorFieldValue{
+		&storage.FloatVectorFieldValue{Value: []float32{-0.5, 0}},
+	}}
+	ps.SegmentStats[500] = storage.SegmentStats{FieldStats: []storage.FieldStats{fs}, NumRows: 100}
+	assert.Equal(t, ids(500, 1, 2, 3), neededByVector(ps, 1))
+}
+
+// Two query vectors. Segments selected for the first vector count toward the second one's target but are
+// not added again, a segment's second centroid does not count, and the walk stops exactly at the target.
+func TestFilterSegmentsByVector_PriorVectorSegmentsCountTowardTarget(t *testing.T) {
+	ps := tailLayout(8, false) // 16 distinct centroids -> targetCentroids 4 per vector at ratio 1
+	keyField := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_FloatVector}
+	filtered := make(map[UniqueID]struct{})
+	// Vector 1 at (0, 0) selects segments 1..4. Vector 2 at (15.3, 0) sees, nearest first, centroids of
+	// segments 2, 3, (2), (3), 1, 4: segments 2, 3, 1 and 4 count (all selected already by vector 1), the
+	// repeats do not, and segment 4 reaches the target, so segment 5 (next) is not added.
+	FilterSegmentsByVector(ps, &internalpb.SearchRequest{MetricType: distance.L2}, [][]float32{{0, 0}, {15.3, 0}}, 2,
+		keyField, filtered, PruneInfo{filterRatio: 1})
+	needed := make(map[UniqueID]struct{})
+	for id := range ps.SegmentStats {
+		if _, ok := filtered[id]; !ok {
+			needed[id] = struct{}{}
+		}
+	}
+	assert.Equal(t, ids(1, 2, 3, 4), needed)
+}
+
+func TestGroupByDistance(t *testing.T) {
+	groups := groupByDistance([]segmentDisStruct{
+		{segmentID: 1, distance: 1}, {segmentID: 2, distance: 1}, {segmentID: 3, distance: 2}, {segmentID: 4, distance: 3},
+	})
+	assert.Len(t, groups, 3)
+	assert.Len(t, groups[0], 2)
+	assert.Len(t, groups[1], 1)
+	assert.Empty(t, groupByDistance(nil))
 }

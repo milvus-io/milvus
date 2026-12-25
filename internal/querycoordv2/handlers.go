@@ -23,6 +23,7 @@ import (
 
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
+	"golang.org/x/exp/maps"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -91,6 +92,7 @@ func (s *Server) anyReplicaAvailable(replicas []*meta.Replica) bool {
 func (s *Server) getCollectionSegmentInfo(ctx context.Context, collection int64) []*querypb.SegmentInfo {
 	segments := s.dist.SegmentDistManager.GetByFilter(meta.WithCollectionID(collection))
 	currentTargetSegmentsMap := s.targetMgr.GetSealedSegmentsByCollection(ctx, collection, meta.CurrentTarget)
+	mlog.Debug(context.TODO(), "getCollectionSegmentInfo", mlog.Any("segments", segments), mlog.Any("currentTargetSegmentsMap", maps.Values(currentTargetSegmentsMap)))
 	infos := make(map[int64]*querypb.SegmentInfo)
 	for _, segment := range segments {
 		if _, existCurrentTarget := currentTargetSegmentsMap[segment.GetID()]; !existCurrentTarget {

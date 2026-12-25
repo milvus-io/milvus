@@ -23,6 +23,17 @@ RUN apt-get update && \
     apt-get remove --purge -y && \
     rm -rf /var/lib/apt/lists/*
 
+# Milvus is built with GCC 13 (ubuntu-toolchain-r PPA), whose binaries need GLIBCXX_3.4.31+.
+# Ubuntu 22.04's stock libstdc++ stops at 3.4.30, so install the PPA's libstdc++.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends software-properties-common gpg-agent && \
+    add-apt-repository -y ppa:ubuntu-toolchain-r/test && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends libstdc++6 && \
+    apt-get remove --purge -y software-properties-common gpg-agent && \
+    apt-get autoremove -y && \
+    rm -rf /var/lib/apt/lists/*
+
 RUN uv --no-cache python install 3.12.13 && \
     ln -s /usr/local/bin/python3.12 /usr/local/bin/python3 && \
     rm -rf /opt/uv/python/*/lib/python3.12/site-packages/pip* && \

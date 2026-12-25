@@ -32,6 +32,7 @@ import (
 	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -154,6 +155,13 @@ func (at *analyzeTask) updateAnalyzeInfo(req *workerpb.AnalyzeRequest) error {
 			at.SetState(indexpb.JobState_JobStateFailed, fmt.Sprintf("segmentInfo with ID: %d is nil", segID))
 			return merr.WrapErrServiceInternalMsg("segmentInfo with ID: %d is nil", segID)
 		}
+		// Tail (partial) clustering compaction reuses the full compaction's
+		// centroids (AssignOnly); its tail segments must be skipped so the
+		// analyze request only covers the newly-appended, non-tail data.
+		if at.GetAssignOnly() && info.GetIsTail() {
+			mlog.Info(context.TODO(), "Skipping tail segment", mlog.Int64("taskID", at.GetTaskID()), mlog.Int64("segmentID", segID))
+			continue
+		}
 
 		totalSegmentsRows += info.GetNumOfRows()
 		// get binlogIDs
@@ -164,8 +172,13 @@ func (at *analyzeTask) updateAnalyzeInfo(req *workerpb.AnalyzeRequest) error {
 			LogIDs:       binlogIDs,
 			ManifestPath: info.GetManifestPath(),
 		}
+		// Only forward the clustering key field's binlogs. The analyze worker
+		// (internal/datanode/index/task_analyze.go) filters InsertFiles down to
+		// req.FieldID anyway, so sending every field's binlogs for every input
+		// segment is pure wire bloat that pushes the AnalyzeRequest past gRPC's
+		// hard 2 GiB single-message limit on large (e.g. 100B-vector) partitions.
 		req.InsertFiles[segID] = &workerpb.FieldBinLogs{
-			BinLogs: info.GetBinlogs(),
+			BinLogs: filterFieldBinlogsForField(info.GetBinlogs(), at.FieldID),
 		}
 	}
 
@@ -201,30 +214,53 @@ func (at *analyzeTask) updateAnalyzeInfo(req *workerpb.AnalyzeRequest) error {
 	requiredSegmentSize := Params.DataCoordCfg.SegmentMaxSize.GetAsFloat() * 1024 * 1024 * Params.DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.GetAsFloat()
 	maxSegmentSize := totalSegmentsRawDataSize / Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsFloat()
 	segmentSize := math.Min(requiredSegmentSize, maxSegmentSize)
-	numClusters := int64(math.Ceil(totalSegmentsRawDataSize / segmentSize))
-	maxCentroids := Params.DataCoordCfg.ClusteringCompactionMaxCentroidsPerSegment.GetAsInt64()
-	numClusters *= maxCentroids
-	if segmentSize < 1.0 || numClusters < Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64() {
-		err := fmt.Errorf("the number of clusters %d is lower than minimum %d", numClusters, Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64())
-		mlog.Info(context.TODO(), "data size is too small, skip analyze task", mlog.Float64("raw data size", totalSegmentsRawDataSize), mlog.Int64("num clusters", numClusters), mlog.Int64("minimum num clusters required", Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64()))
-		at.SetState(indexpb.JobState_JobStateFinished, "")
-		return err
+	// Tail (partial) clustering compaction reuses the full compaction's existing
+	// cluster count (AssignOnly), so it must not recompute NumClusters.
+	if at.GetAssignOnly() {
+		// Mark to use existing num clusters
+		req.NumClusters = 0
+	} else {
+		numClusters := int64(math.Ceil(totalSegmentsRawDataSize / segmentSize))
+		maxCentroids := Params.DataCoordCfg.ClusteringCompactionMaxCentroidsPerSegment.GetAsInt64()
+		numClusters *= maxCentroids
+		if segmentSize < 1.0 || numClusters < Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64() {
+			err := fmt.Errorf("the number of clusters %d is lower than minimum %d", numClusters, Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64())
+			mlog.Info(context.TODO(), "data size is too small, skip analyze task", mlog.Float64("raw data size", totalSegmentsRawDataSize), mlog.Int64("num clusters", numClusters), mlog.Int64("minimum num clusters required", Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.GetAsInt64()))
+			at.SetState(indexpb.JobState_JobStateFinished, "")
+			return err
+		}
+		if numClusters > Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.GetAsInt64() {
+			numClusters = Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.GetAsInt64()
+		}
+		req.NumClusters = numClusters
+		mlog.Info(context.TODO(), "Num clusters",
+			mlog.Int64("num clusters", numClusters),
+			mlog.Int64("totalSegmentsRows", totalSegmentsRows),
+			mlog.Float64("totalSegmentsRawDataSize", totalSegmentsRawDataSize))
 	}
-	if numClusters > Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.GetAsInt64() {
-		numClusters = Params.DataCoordCfg.ClusteringCompactionMaxCentroidsNum.GetAsInt64()
-	}
-	req.NumClusters = numClusters
 	req.MaxTrainSizeRatio = Params.DataCoordCfg.ClusteringCompactionMaxTrainSizeRatio.GetAsFloat() // control clustering train data size
 	// config to detect data skewness
 	req.MinClusterSizeRatio = Params.DataCoordCfg.ClusteringCompactionMinClusterSizeRatio.GetAsFloat()
 	req.MaxClusterSizeRatio = Params.DataCoordCfg.ClusteringCompactionMaxClusterSizeRatio.GetAsFloat()
 	req.MaxClusterSize = Params.DataCoordCfg.ClusteringCompactionMaxClusterSize.GetAsSize()
+	req.BalanceRatio = Params.DataCoordCfg.ClusteringCompactionBalanceRatio.GetAsFloat()
 	req.TrainBufferSize = Params.DataCoordCfg.ClusteringCompactionMaxTrainBufferSize.GetAsSize()
 	req.AssignBufferSize = Params.DataCoordCfg.ClusteringCompactionMaxAssignBufferSize.GetAsSize()
 
 	taskSlot := Params.DataCoordCfg.AnalyzeTaskSlotUsage.GetAsInt64()
 	req.TaskSlot = taskSlot
 	req.StorageVersion = segments[0].StorageVersion
+	req.AssignOnly = at.AssignOnly
+
+	// Use the configured clustering-compaction metric type for vector clustering
+	// keys. (A per-index metric-type override would require IndexMeta access,
+	// which the analyze task does not hold in this package.)
+	if typeutil.IsVectorType(at.FieldType) {
+		req.MetricType = Params.DataCoordCfg.ClusteringCompactionDefaultMetricType.GetValue()
+		mlog.Info(ctx, "Clustering compaction metric type",
+			mlog.String("metricType", req.MetricType),
+			mlog.FieldFieldID(at.FieldID))
+	}
 
 	return nil
 }
@@ -243,9 +279,15 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster)
 	at.FieldID = task.FieldID
 	at.FieldType = task.FieldType
 	// Update task version
-	if err := at.UpdateVersion(nodeID); err != nil {
-		log.Warn(context.TODO(), "failed to update task version", mlog.Err(err))
-		return
+	version := task.Version + 1
+	if !at.AssignOnly {
+		if err := at.UpdateVersion(nodeID); err != nil {
+			mlog.Warn(context.TODO(), "failed to update task version", mlog.Err(err))
+			return
+		}
+	} else {
+		version = task.Version
+		at.NodeID = nodeID
 	}
 	req := &workerpb.AnalyzeRequest{
 		ClusterID:     Params.CommonCfg.ClusterPrefix.GetValue(),
@@ -257,7 +299,7 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster)
 		FieldType:     task.FieldType,
 		Dim:           task.Dim,
 		SegmentStats:  make(map[int64]*indexpb.SegmentStats),
-		Version:       task.Version + 1,
+		Version:       version,
 		StorageConfig: meta.CreateStorageConfig(),
 		InsertFiles:   make(map[int64]*workerpb.FieldBinLogs),
 	}
@@ -354,4 +396,36 @@ func (at *analyzeTask) tryDropTaskOnWorker(cluster session.Cluster) error {
 
 func (at *analyzeTask) DropTaskOnWorker(cluster session.Cluster) {
 	at.tryDropTaskOnWorker(cluster)
+}
+
+// isFieldBinlogOfFieldID reports whether fieldBinlog carries data for fieldID,
+// either directly or as a child field of a column-group binlog.
+func isFieldBinlogOfFieldID(fieldBinlog *datapb.FieldBinlog, fieldID int64) bool {
+	for idx, childField := range fieldBinlog.ChildFields {
+		if childField == fieldID {
+			for idy := range fieldBinlog.Binlogs {
+				if idx == idy {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// filterFieldBinlogsForField keeps only the binlogs for fieldID, dropping every
+// other field's binlogs. The analyze AnalyzeRequest otherwise inlines the full,
+// all-field binlog catalog for every input segment, which for a wide collection
+// with many segments drives the serialized request past gRPC's hard 2 GiB
+// single-message limit (see internal/datanode/index/task_analyze.go, which only
+// keeps binlogs matching req.FieldID). Trimming at the source keeps the request
+// bounded without any proto or worker-side change.
+func filterFieldBinlogsForField(fieldBinlogs []*datapb.FieldBinlog, fieldID int64) []*datapb.FieldBinlog {
+	filtered := make([]*datapb.FieldBinlog, 0, 1)
+	for _, fieldBinlog := range fieldBinlogs {
+		if fieldBinlog.GetFieldID() == fieldID || isFieldBinlogOfFieldID(fieldBinlog, fieldID) {
+			filtered = append(filtered, fieldBinlog)
+		}
+	}
+	return filtered
 }

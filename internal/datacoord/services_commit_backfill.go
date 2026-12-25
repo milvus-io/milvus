@@ -124,6 +124,33 @@ func (s *Server) CommitBackfillResult(ctx context.Context, req *datapb.CommitBac
 		}
 	}
 
+	// Schema-version fence (fast-fail pre-check): a result computed against a
+	// schema that is no longer live (e.g. the function was dropped/changed
+	// while the Spark job was in flight) must not be committed against the
+	// current segments. This read happens outside the broadcast's serialization
+	// boundary, so broadcastBackfillBatch re-validates the version again while
+	// holding the resource keys — a drop/alter-function committing in the
+	// window between this check and the key acquisition is still caught.
+	if err := checkBackfillSchemaVersion(result.CollectionID, result.SchemaVersion, coll); err != nil {
+		log.Warn(ctx, "CommitBackfillResult rejected by schema version fence",
+			mlog.Err(err),
+			mlog.Int32("resultSchemaVersion", result.SchemaVersion),
+			mlog.Int32("collectionSchemaVersion", coll.GetSchema().GetVersion()))
+		return &datapb.CommitBackfillResultResponse{
+			Status:          merr.Status(err),
+			TotalSegments:   total,
+			FailedSegments:  int32(len(result.Segments)),
+			SegmentStatuses: allSegmentsFailed(result, err.Error()),
+		}, nil
+	}
+
+	// Split items across multiple broadcast messages so a single
+	// BatchUpdateManifestMessageBody never exceeds the broker's message size
+	// limit (Pulsar defaults to 5MiB). Each batch acquires its own broadcaster
+	// because broadcasterWithRK consumes its resource-key guards on the first
+	// Broadcast call and would panic on any subsequent call. Failure of one
+	// batch does not cancel subsequent batches; per-segment statuses reflect
+	// batch-level outcomes.
 	var lastErr error
 	// V2 dispatch: bounded UpdateSegmentsInfo batches, gated by the schema fence
 	// re-check. On mismatch the schema moved after the fast-fail, so the whole

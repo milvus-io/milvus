@@ -214,6 +214,7 @@ func TestGetDataDistributionDeltaReportInvalidatesBaseWhileBuilding(t *testing.T
 	segment.EXPECT().LastDeltaTimestamp().Return(uint64(30))
 	segment.EXPECT().Indexes().Return(nil)
 	segment.EXPECT().GetFieldJSONIndexStats().Return(nil)
+	segment.EXPECT().MemSize().Return(int64(1024))
 	segment.EXPECT().LoadInfo().RunAndReturn(func() *querypb.SegmentLoadInfo {
 		blockOnce.Do(func() {
 			close(blocked)
@@ -286,6 +287,7 @@ func TestGetDataDistributionSkipsStaleCommitAfterConcurrentReset(t *testing.T) {
 	segment.EXPECT().LastDeltaTimestamp().Return(uint64(30))
 	segment.EXPECT().Indexes().Return(nil)
 	segment.EXPECT().GetFieldJSONIndexStats().Return(nil)
+	segment.EXPECT().MemSize().Return(int64(1024))
 	segment.EXPECT().LoadInfo().RunAndReturn(func() *querypb.SegmentLoadInfo {
 		blockOnce.Do(func() {
 			close(blocked)
@@ -394,8 +396,12 @@ func TestDataDistributionReportBuilders(t *testing.T) {
 		ManifestPath: "manifest-path",
 		DataVersion:  3,
 	})
+	mockSegment.EXPECT().MemSize().Return(int64(1024))
 
 	info := buildSegmentVersionInfo(mockSegment)
+	if info.GetMemSize() != 1024 {
+		t.Fatalf("unexpected segment mem size: %d", info.GetMemSize())
+	}
 
 	if info.GetID() != 1 || info.GetCollection() != 10 || info.GetPartition() != 100 {
 		t.Fatalf("unexpected segment identity: %+v", info)

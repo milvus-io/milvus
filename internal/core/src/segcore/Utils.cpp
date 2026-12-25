@@ -38,6 +38,7 @@
 #include "common/TypeTraits.h"
 #include "common/Types.h"
 #include "common/Utils.h"
+#include "index/vector/VectorIndexReader.h"
 #include "folly/FBVector.h"
 #include "glog/logging.h"
 #include "google/protobuf/descriptor.h"
@@ -1689,6 +1690,45 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
         milvus::cachinglayer::Manager::GetInstance()
             .CreateCacheSlot<index::IIndexReaderBase>(std::move(translator),
                                                       op_ctx);
+
+    // Measure the resident in-memory size of the just-loaded index cell so that
+    // segment RAM-consumption reporting can account for it. CellByteSize()
+    // returns a ResourceUsage that separates resident memory (memory_bytes)
+    // from file/mmap-backed bytes (file_bytes); only memory_bytes counts as RAM.
+    {
+        milvus::cachinglayer::CellAccessor<index::IIndexReaderBase> accessor(
+            load_index_info->cache_index,
+            std::vector<milvus::cachinglayer::internal::ListNode::NodePin>());
+        auto the_cell = accessor.get_cell_of(0);
+        if (the_cell != nullptr) {
+            int64_t cell_mem_bytes = the_cell->CellByteSize().memory_bytes;
+            // VectorIndexReader reports no native accounting through
+            // CellByteSize() (zero), which made loaded vector indexes count
+            // as ~0 RAM. Use knowhere's own index size, as master did.
+            if (const auto* vec_reader =
+                    dynamic_cast<const milvus::index::VectorIndexReader*>(
+                        the_cell)) {
+                cell_mem_bytes = vec_reader->NativeIndexSize();
+            }
+            load_index_info->index_mem_size = cell_mem_bytes;
+            LOG_INFO(
+                "[collection={}][segment={}][field={}] load index {}, "
+                "index_mem_size={}",
+                load_index_info->collection_id,
+                load_index_info->segment_id,
+                load_index_info->field_id,
+                load_index_info->index_id,
+                cell_mem_bytes);
+        } else {
+            LOG_INFO(
+                "No cell for [collection={}][segment={}][field={}] load "
+                "index {}",
+                load_index_info->collection_id,
+                load_index_info->segment_id,
+                load_index_info->field_id,
+                load_index_info->index_id);
+        }
+    }
 }
 
 FieldDataPtr

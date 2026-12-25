@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -44,6 +45,7 @@
 #include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorDiskBuildFileManager.h"
 #include "index/vector/VectorDiskArtifact.h"
+#include "index/vector/VectorIndexReader.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "knowhere/comp/index_param.h"
@@ -257,6 +259,10 @@ struct DiskBuildCase {
     std::vector<uint8_t> legacy_validity;
     // A resident payload; the raw file then holds only its header.
     const void* tensor = nullptr;
+    // Extra index-specific parameters (e.g. AISAQ inline_pq / pq_cache_size)
+    // applied on top of the defaults at build and at load time.
+    std::map<std::string, std::string> build_params;
+    std::map<std::string, std::string> load_params;
 };
 
 template <typename T>
@@ -282,6 +288,9 @@ BuildDisk(const std::string& raw_path,
                    {DISK_ANN_BUILD_DRAM_BUDGET, "2"},
                    {DISK_ANN_BUILD_THREAD_NUM, "2"}},
     });
+    for (const auto& [key, value] : build.build_params) {
+        adapted.params[key] = value;
+    }
     adapted.params["local_dir"] = staging_dir;
     auto builder =
         BuilderRegistry<PreparedVectorBuildFiles<T>>::Instance().Create(
@@ -367,6 +376,9 @@ BuildDisk(const std::string& raw_path,
         options.params[ENABLE_MMAP_O2I_MAP] = build.mmap_id_map;
     }
     options.params[DISK_ANN_LOAD_THREAD_NUM] = 2;
+    for (const auto& [key, value] : build.load_params) {
+        options.params[key] = value;
+    }
     options.enable_mmap = build.mmap;
     options.mmap_dir_path = staging_dir;
     opened.base =
@@ -789,6 +801,153 @@ TEST(VectorDiskFamilyTest, AisaqMapsQueryListToSearchListSize) {
     reader->Search(query, ok, BitsetView{}, nullptr, result);
     ASSERT_EQ(result.seg_offsets_.size(), 4);
     EXPECT_GE(result.seg_offsets_[0], 0);
+}
+
+// AISAQ searches succeed without a client beamwidth (load-time default) and
+// reject a client beamwidth above the AISAQ cap of 16.
+TEST(VectorDiskFamilyTest, AisaqBeamwidthDefaultsAndCap) {
+    auto files = storage::LocalDirectory::CreateOwned(
+        "/tmp", "vector_aisaq_beam_XXXXXX", "vector aisaq test");
+    const auto raw_path = files->Path() + "/raw";
+    auto values = MakeRows<float>();
+    WriteRaw(raw_path, values, kRows, kDim);
+    OpenedDiskIndex<float> opened;
+    BuildDisk(raw_path,
+              files->Path(),
+              opened,
+              {.index_type = knowhere::IndexEnum::INDEX_AISAQ});
+    ASSERT_NE(opened.base, nullptr);
+    const auto* reader = dynamic_cast<const IVectorReader*>(opened.base.get());
+    ASSERT_NE(reader, nullptr);
+    auto query = GenDataset(1, kDim, values.data());
+
+    VectorSearchParams no_beamwidth{
+        .search_params_ = {{DISK_ANN_QUERY_LIST, 32}},
+        .metric_type_ = "L2",
+        .topk_ = 4,
+    };
+    SearchResult result;
+    reader->Search(query, no_beamwidth, BitsetView{}, nullptr, result);
+    ASSERT_EQ(result.seg_offsets_.size(), 4);
+    EXPECT_GE(result.seg_offsets_[0], 0);
+
+    VectorSearchParams too_wide{
+        .search_params_ = {{DISK_ANN_QUERY_LIST, 32},
+                           {DISK_ANN_QUERY_BEAMWIDTH, 17}},
+        .metric_type_ = "L2",
+        .topk_ = 4,
+    };
+    SearchResult rejected;
+    EXPECT_ANY_THROW(
+        reader->Search(query, too_wide, BitsetView{}, nullptr, rejected));
+}
+
+// Ported from the pre-refactor Kioxia test_indexing.cpp (deleted with #53585):
+// AISAQ float16 build/load/search through the disk-family reader, with the
+// AISAQ-specific build (inline_pq, num_entry_points, rearrange) and load
+// (pq_cache_size) / search (pq_read_page_cache_size) parameters.
+void
+RunAisaqFloat16Search(const std::map<std::string, std::string>& build_params,
+                      const std::map<std::string, std::string>& load_params,
+                      const Config& extra_search_params) {
+    auto files = storage::LocalDirectory::CreateOwned(
+        "/tmp", "vector_aisaq_f16_XXXXXX", "vector aisaq test");
+    const auto raw_path = files->Path() + "/raw";
+    auto values = MakeRows<float16>();
+    WriteRaw(raw_path, values, kRows, kDim);
+    OpenedDiskIndex<float16> opened;
+    BuildDisk(raw_path,
+              files->Path(),
+              opened,
+              {.index_type = knowhere::IndexEnum::INDEX_AISAQ,
+               .build_params = build_params,
+               .load_params = load_params});
+    ASSERT_NE(opened.base, nullptr);
+    const auto* reader = dynamic_cast<const IVectorReader*>(opened.base.get());
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(opened.base->Count(), kRows);
+    EXPECT_EQ(reader->Dim(), kDim);
+    EXPECT_EQ(reader->KnowhereIndexType(), knowhere::IndexEnum::INDEX_AISAQ);
+
+    VectorSearchParams params{
+        .search_params_ = {{DISK_ANN_QUERY_LIST, 8}},
+        .metric_type_ = "L2",
+        .topk_ = 4,
+    };
+    for (const auto& [key, value] : extra_search_params.items()) {
+        params.search_params_[key] = value;
+    }
+    auto query = GenDataset(2, kDim, values.data() + 100 * kDim);
+    SearchResult result;
+    reader->Search(query, params, BitsetView{}, nullptr, result);
+    EXPECT_EQ(result.total_nq_, 2);
+    ASSERT_EQ(result.seg_offsets_.size(), 8);
+    for (int64_t nq = 0; nq < 2; ++nq) {
+        EXPECT_GE(result.seg_offsets_[nq * 4], 0);
+        EXPECT_LT(result.seg_offsets_[nq * 4], kRows);
+    }
+}
+
+TEST(VectorDiskFamilyTest, AisaqFloat16BuildLoadSearch) {
+    RunAisaqFloat16Search({}, {}, Config::object());
+}
+
+TEST(VectorDiskFamilyTest, AisaqInlinePqBuildLoadSearch) {
+    RunAisaqFloat16Search({{DISK_ANN_PQ_DIMS, std::to_string(kDim)},
+                           {AISAQ_INLINE_PQ, "12"},
+                           {AISAQ_NUM_ENTRY_POINTS, "100"},
+                           {AISAQ_REARRANGE, "false"}},
+                          {{AISAQ_PQ_CACHE_SIZE, "1024"}},
+                          Config{{AISAQ_PQ_READ_PAGE_CACHE_SIZE, 10485760}});
+}
+
+TEST(VectorDiskFamilyTest, AisaqRearrangeBuildLoadSearch) {
+    RunAisaqFloat16Search({{DISK_ANN_PQ_DIMS, std::to_string(kDim)},
+                           {AISAQ_INLINE_PQ, "0"},
+                           {AISAQ_NUM_ENTRY_POINTS, "1"},
+                           {AISAQ_REARRANGE, "true"}},
+                          {{AISAQ_PQ_CACHE_SIZE, "1024"}},
+                          Config{{AISAQ_PQ_READ_PAGE_CACHE_SIZE, 10485760}});
+}
+
+// inline_pq beyond what a node can hold must fail the build.
+TEST(VectorDiskFamilyTest, AisaqInvalidInlinePqRejectedAtBuild) {
+    auto files = storage::LocalDirectory::CreateOwned(
+        "/tmp", "vector_aisaq_inline_XXXXXX", "vector aisaq test");
+    const auto raw_path = files->Path() + "/raw";
+    auto values = MakeRows<float16>();
+    WriteRaw(raw_path, values, kRows, kDim);
+    OpenedDiskIndex<float16> opened;
+    EXPECT_ANY_THROW(
+        BuildDisk(raw_path,
+                  files->Path(),
+                  opened,
+                  {.index_type = knowhere::IndexEnum::INDEX_AISAQ,
+                   .build_params = {{DISK_ANN_PQ_DIMS, std::to_string(kDim)},
+                                    {AISAQ_INLINE_PQ, "2050"}}}));
+}
+
+// Segment RAM reporting (GetQuerySegmentInfo.mem_size) takes a loaded vector
+// index's size from VectorIndexReader::NativeIndexSize() (segcore/Utils.cpp,
+// LoadIndexData -> LoadIndexInfo::index_mem_size -> stats_.mem_size). A reader
+// CellByteSize() reports zero for vector indexes, so a regression here makes
+// loaded disk indexes count as ~0 RAM (NOF-11827).
+TEST(VectorDiskFamilyTest, LoadedDiskIndexReportsNativeIndexSize) {
+    for (const auto& index_type : {knowhere::IndexEnum::INDEX_DISKANN,
+                                   knowhere::IndexEnum::INDEX_AISAQ}) {
+        auto files = storage::LocalDirectory::CreateOwned(
+            "/tmp", "vector_disk_size_XXXXXX", "vector disk size test");
+        const auto raw_path = files->Path() + "/raw";
+        auto values = MakeRows<float>();
+        WriteRaw(raw_path, values, kRows, kDim);
+        OpenedDiskIndex<float> opened;
+        BuildDisk(raw_path, files->Path(), opened, {.index_type = index_type});
+        ASSERT_NE(opened.base, nullptr) << index_type;
+        const auto* reader =
+            dynamic_cast<const VectorIndexReader*>(opened.base.get());
+        ASSERT_NE(reader, nullptr) << index_type;
+        EXPECT_GT(reader->NativeIndexSize(), 0) << index_type;
+    }
 }
 
 TEST(VectorDiskFamilyTest, EmbeddingListsPreserveTrailingEmptyParents) {

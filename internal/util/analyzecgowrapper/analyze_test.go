@@ -36,13 +36,17 @@ func TestAnalyzeAppliesPluginContext(t *testing.T) {
 		},
 	}
 
-	_, err := Analyze(context.Background(), info, nil)
+	analyze, err := Analyze(context.Background(), info, nil)
 	require.ErrorContains(t, err, "invalid data type")
+	// Must be an untyped nil interface (require.Nil would also accept a typed
+	// nil pointer), otherwise analyzeTask.Reset calls Delete on a nil receiver.
+	require.True(t, analyze == nil, "failed Analyze must return a nil CodecAnalyze interface")
 
-	_, err = Analyze(context.Background(), info, &indexcgopb.StoragePluginContext{
+	analyze, err = Analyze(context.Background(), info, &indexcgopb.StoragePluginContext{
 		EncryptionZoneId: 17,
 		CollectionId:     23,
 		EncryptionKey:    "unsafe-key",
 	})
 	require.ErrorContains(t, err, "failed to get cipher plugin")
+	require.True(t, analyze == nil, "failed Analyze must return a nil CodecAnalyze interface")
 }

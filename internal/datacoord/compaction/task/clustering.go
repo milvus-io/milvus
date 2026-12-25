@@ -20,7 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path"
-	"strconv"
+	"slices"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -138,7 +138,17 @@ func (t *ClusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster sess
 		err = t.doCompact(nodeID, cluster)
 		if err != nil {
 			mlog.Warn(context.TODO(), "fail to submit compaction task", mlog.Err(err))
-			err = merr.WrapErrClusteringCompactionSubmitTaskFail("compact", err)
+			// WrapErrClusteringCompactionSubmitTaskFail carries code 2307, which
+			// is retryable. Wrapping the non-retryable log-ID pre-allocation
+			// overflow (merr.ErrParameterInvalid, raised by BuildCompactionRequest
+			// when the estimated log-ID count exceeds the allocator's single-batch
+			// uint32 cap) would mask it as retryable and loop forever with
+			// backoff. Keep that specific cause unwrapped so retryOnError fails the
+			// task permanently; all other causes keep their existing 2307 wrapping
+			// and retry behavior.
+			if !errors.Is(err, merr.ErrParameterInvalid) {
+				err = merr.WrapErrClusteringCompactionSubmitTaskFail("compact", err)
+			}
 		}
 	}
 }
@@ -199,7 +209,20 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 		resultSegmentIDs := lo.Map(result.Segments, func(segment *datapb.CompactionSegment, _ int) int64 {
 			return segment.GetSegmentID()
 		})
-
+		newInputSegments := make([]int64, 0)
+		shouldSetInputSegments := false
+		if t.GetTaskProto().GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_tail {
+			// need to remove tail segment which were not modified from input segments
+			inputSegments := t.GetTaskProto().GetInputSegments()
+			for _, inputSegment := range inputSegments {
+				if !slices.Contains(result.IgnoredInputSegments, inputSegment) {
+					newInputSegments = append(newInputSegments, inputSegment)
+				} else {
+					mlog.Info(context.TODO(), "removing ignored input segment", mlog.Int64("segmentID", inputSegment))
+					shouldSetInputSegments = true
+				}
+			}
+		}
 		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
 		if err != nil {
 			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
@@ -216,7 +239,14 @@ func (t *ClusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			mlog.Warn(context.TODO(), "CompleteCompactionMutation for clustering compaction task failed", mlog.Err(err))
 			return
 		}
-		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved), setTmpSegments(resultSegmentIDs))
+		// For tail clustering compaction, drop ignored (unmodified tail) segments
+		// from the task's input segments so IgnoredInputSegments are not counted as
+		// compacted; otherwise re-register them unchanged.
+		metaOpts := []compactionTaskOpt{SetState(datapb.CompactionTaskState_meta_saved), setTmpSegments(resultSegmentIDs)}
+		if shouldSetInputSegments {
+			metaOpts = append(metaOpts, setInputSegments(newInputSegments))
+		}
+		err = t.UpdateAndSaveTaskMeta(metaOpts...)
 		if err != nil {
 			mlog.Warn(context.TODO(), "update clustering compaction task meta failed", mlog.Err(err))
 			return
@@ -401,7 +431,28 @@ func (t *ClusteringCompactionTask) Clean() bool {
 
 func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
-	logIDRange, err := PreAllocateBinlogIDs(t.allocator, t.meta.GetSegmentInfos(taskProto.GetInputSegments()), taskProto.GetSchema())
+	currentStatsVersion := t.partitionStatsMeta.GetCurrentPartitionStatsVersion(taskProto.GetCollectionID(),
+		taskProto.GetPartitionID(), taskProto.GetChannel())
+	partitionStatsInfo := t.partitionStatsMeta.GetPartitionStats(taskProto.GetCollectionID(), taskProto.GetPartitionID(),
+		taskProto.GetChannel(), currentStatsVersion)
+	previousCompactionVersion := int64(0)
+	// prevClusteringSegments is the segment count of the current full clustering
+	// generation; a tail compaction fans its output across that many cluster
+	// buffers (+1 sink), which drives log-ID pre-allocation sizing.
+	prevClusteringSegments := int64(0)
+	if partitionStatsInfo != nil {
+		previousCompactionVersion = partitionStatsInfo.GetVersion()
+		prevClusteringSegments = int64(len(partitionStatsInfo.GetSegmentIDs()))
+	}
+	logIDRange, err := PreAllocateClusteringBinlogIDs(
+		t.allocator,
+		t.meta.GetSegmentInfos(taskProto.GetInputSegments()),
+		taskProto.GetSchema(),
+		taskProto.GetTotalRows(),
+		taskProto.GetPreferSegmentRows(),
+		taskProto.GetClusteringCompactionMode(),
+		prevClusteringSegments,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -410,18 +461,22 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 		return nil, err
 	}
 	plan := &datapb.CompactionPlan{
-		PlanID:                    taskProto.GetPlanID(),
-		StartTime:                 taskProto.GetStartTime(),
-		Type:                      taskProto.GetType(),
-		Channel:                   taskProto.GetChannel(),
-		CollectionTtl:             taskProto.GetCollectionTtl(),
-		TotalRows:                 taskProto.GetTotalRows(),
-		Schema:                    taskProto.GetSchema(),
-		ClusteringKeyField:        taskProto.GetClusteringKeyField().GetFieldID(),
-		MaxSegmentRows:            taskProto.GetMaxSegmentRows(),
-		PreferSegmentRows:         taskProto.GetPreferSegmentRows(),
-		AnalyzeResultPath:         path.Join(t.meta.(*meta.Meta).ChunkManager.RootPath(), common.AnalyzeStatsPath, metautil.JoinIDPath(taskProto.AnalyzeTaskID, taskProto.AnalyzeVersion)),
-		AnalyzeSegmentIds:         taskProto.GetInputSegments(),
+		PlanID:             taskProto.GetPlanID(),
+		StartTime:          taskProto.GetStartTime(),
+		Type:               taskProto.GetType(),
+		Channel:            taskProto.GetChannel(),
+		CollectionTtl:      taskProto.GetCollectionTtl(),
+		TotalRows:          taskProto.GetTotalRows(),
+		Schema:             taskProto.GetSchema(),
+		ClusteringKeyField: taskProto.GetClusteringKeyField().GetFieldID(),
+		MaxSegmentRows:     taskProto.GetMaxSegmentRows(),
+		PreferSegmentRows:  taskProto.GetPreferSegmentRows(),
+		AnalyzeResultPath:  path.Join(t.meta.(*meta.Meta).ChunkManager.RootPath(), common.AnalyzeStatsPath, metautil.JoinIDPath(taskProto.AnalyzeTaskID, taskProto.AnalyzeVersion)),
+		// AnalyzeSegmentIds is populated by the input-segment loop below, which
+		// excludes already-clustered tail segments in tail mode. Do not pre-fill
+		// it with all inputs here, or tail segments would be analyzed and the
+		// non-tail ones duplicated.
+		AnalyzeSegmentIds:         nil,
 		BeginLogID:                logIDRange.Begin, // BeginLogID is deprecated, but still assign it for compatibility.
 		PreAllocatedSegmentIDs:    taskProto.GetPreAllocatedSegmentIDs(),
 		PreAllocatedLogIDs:        logIDRange,
@@ -429,6 +484,8 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 		MaxSize:                   taskProto.GetMaxSize(),
 		JsonParams:                compactionParams,
 		CurrentScalarIndexVersion: t.ievm.ResolveScalarIndexVersion(),
+		ClusteringCompactionMode:  taskProto.GetClusteringCompactionMode(),
+		PreviousCompactionVersion: previousCompactionVersion,
 	}
 
 	// Namespace-enabled clustering compaction is routed to the namespace compactor on the
@@ -465,6 +522,11 @@ func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionP
 			Manifest:            segInfo.GetManifestPath(),
 			CommitTimestamp:     segInfo.GetCommitTimestamp(),
 		})
+		// Tail segments are appended in tail mode without being reclustered, so
+		// they must not be analyzed. In full mode every input segment is analyzed.
+		if !segInfo.GetIsTail() || taskProto.GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_full {
+			plan.AnalyzeSegmentIds = append(plan.AnalyzeSegmentIds, segID)
+		}
 	}
 	meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan)
 	mlog.Info(context.TODO(), "Compaction handler build clustering compaction plan", mlog.Any("PreAllocatedLogIDs", logIDRange))
@@ -515,7 +577,7 @@ func (t *ClusteringCompactionTask) processStats() error {
 			return merr.WrapErrClusteringCompactionMetaError("setResultSegments", err)
 		}
 
-		if err := t.regeneratePartitionStats(tmpToResultSegments); err != nil {
+		if _, err := t.regeneratePartitionStats(tmpToResultSegments); err != nil {
 			mlog.Warn(context.TODO(), "regenerate partition stats failed, wait for retry", mlog.Err(err))
 			return merr.WrapErrClusteringCompactionMetaError("regeneratePartitionStats", err)
 		}
@@ -537,53 +599,57 @@ func (t *ClusteringCompactionTask) processStats() error {
 
 // this is just a temporary solution. A more long-term solution should be for the datanode
 // to regenerate the clustering information corresponding to each segment and merge them at the vshard level.
-func (t *ClusteringCompactionTask) regeneratePartitionStats(tmpToResultSegments map[int64][]int64) error {
+func (t *ClusteringCompactionTask) regeneratePartitionStats(tmpToResultSegments map[int64][]int64) ([]int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	chunkManagerFactory := storage.NewChunkManagerFactoryWithParam(Params)
 	cli, err := chunkManagerFactory.NewPersistentStorageChunkManager(ctx)
 	if err != nil {
 		mlog.Error(context.TODO(), "chunk manager init failed", mlog.Err(err))
-		return err
+		return nil, err
 	}
-	partitionStatsFile := path.Join(cli.RootPath(), common.PartitionStatsPath,
-		metautil.JoinIDPath(t.GetTaskProto().GetCollectionID(), t.GetTaskProto().GetPartitionID()), t.GetTaskProto().GetChannel(),
-		strconv.FormatInt(t.GetTaskProto().GetPlanID(), 10))
-
-	value, err := cli.Read(ctx, partitionStatsFile)
+	newPartitionStats, newPartitionStatsFile, err := getPartitionStatsSnapshot(ctx, t.GetTaskProto(), t.GetTaskProto().GetPlanID(), cli)
 	if err != nil {
-		mlog.Warn(context.TODO(), "read partition stats file failed", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(err))
-		return err
+		return nil, err
 	}
-
-	partitionStats, err := storage.DeserializePartitionsStatsSnapshot(value)
+	previousVersion := t.partitionStatsMeta.GetCurrentPartitionStatsVersion(t.GetTaskProto().GetCollectionID(),
+		t.GetTaskProto().GetPartitionID(), t.GetTaskProto().GetChannel())
+	previousPartitionStats, _, err := getPartitionStatsSnapshot(ctx, t.GetTaskProto(), previousVersion, cli)
 	if err != nil {
-		mlog.Warn(context.TODO(), "deserialize partition stats failed", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(err))
-		return err
+		return nil, err
 	}
-
-	for from, to := range tmpToResultSegments {
-		stats := partitionStats.SegmentStats[from]
-		// stats task only one to
-		for _, toID := range to {
-			partitionStats.SegmentStats[toID] = stats
+	// baseSegments are major and tail segments from previous clustering compaction which were
+	// not compacted in this iteration
+	baseSegments := make([]int64, 0)
+	for segID, segStat := range previousPartitionStats.SegmentStats {
+		if !slices.Contains(t.GetTaskProto().GetInputSegments(), segID) {
+			newPartitionStats.SegmentStats[segID] = segStat
+			baseSegments = append(baseSegments, segID)
 		}
-		delete(partitionStats.SegmentStats, from)
 	}
-
-	partitionStatsBytes, err := storage.SerializePartitionStatsSnapshot(partitionStats)
+	prevKeys := make([]int64, 0, len(previousPartitionStats.SegmentStats))
+	for segID := range previousPartitionStats.SegmentStats {
+		prevKeys = append(prevKeys, segID)
+	}
+	mlog.Info(ctx, "mergePartitionStats: carrying over base segments",
+		mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+		mlog.Int64("previousVersion", previousVersion),
+		mlog.Int64s("previousStatsKeys", prevKeys),
+		mlog.Int64s("inputSegments", t.GetTaskProto().GetInputSegments()),
+		mlog.Int64s("carriedBaseSegments", baseSegments))
+	partitionStatsBytes, err := storage.SerializePartitionStatsSnapshot(newPartitionStats)
 	if err != nil {
 		mlog.Warn(context.TODO(), "serialize partition stats failed", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(err))
-		return err
+		return nil, err
 	}
 
-	err = cli.Write(ctx, partitionStatsFile, partitionStatsBytes)
+	err = cli.Write(ctx, newPartitionStatsFile, partitionStatsBytes)
 	if err != nil {
 		mlog.Warn(context.TODO(), "save partition stats file failed", mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-			mlog.String("path", partitionStatsFile), mlog.Err(err))
-		return err
+			mlog.String("path", newPartitionStatsFile), mlog.Err(err))
+		return nil, err
 	}
-	return nil
+	return baseSegments, nil
 }
 
 func (t *ClusteringCompactionTask) processIndexing() error {
@@ -646,9 +712,21 @@ func (t *ClusteringCompactionTask) markInputSegmentsDropped() error {
 // one task should only run this once
 func (t *ClusteringCompactionTask) completeTask() error {
 	var err error
+	ctx := context.TODO()
 	// first mark result segments visible
 	if err = t.markResultSegmentsVisible(); err != nil {
 		return err
+	}
+
+	partitionSegments := t.GetTaskProto().GetResultSegments()
+	if t.GetTaskProto().GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_tail {
+		// Tail (partial) compaction only reclusters the newly-appended data, so
+		// merge its stats with the previous full compaction's stats and carry
+		// over the untouched base segments.
+		partitionSegments, err = t.mergePartitionStats()
+		if err != nil {
+			return err
+		}
 	}
 
 	// update current partition stats version
@@ -658,12 +736,14 @@ func (t *ClusteringCompactionTask) completeTask() error {
 	// marker), so a crash cannot leave the current version pointing at a stats
 	// set that was never persisted.
 	if err = t.partitionStatsMeta.SavePartitionStatsAndVersion(&datapb.PartitionStatsInfo{
-		CollectionID: t.GetTaskProto().GetCollectionID(),
-		PartitionID:  t.GetTaskProto().GetPartitionID(),
-		VChannel:     t.GetTaskProto().GetChannel(),
-		Version:      t.GetTaskProto().GetPlanID(),
-		SegmentIDs:   t.GetTaskProto().GetResultSegments(),
-		CommitTime:   time.Now().Unix(),
+		CollectionID:   t.GetTaskProto().GetCollectionID(),
+		PartitionID:    t.GetTaskProto().GetPartitionID(),
+		VChannel:       t.GetTaskProto().GetChannel(),
+		Version:        t.GetTaskProto().GetPlanID(),
+		AnalyzeTaskID:  t.GetTaskProto().GetAnalyzeTaskID(),
+		AnalyzeVersion: t.GetTaskProto().GetAnalyzeVersion(),
+		SegmentIDs:     partitionSegments,
+		CommitTime:     time.Now().Unix(),
 	}, t.GetTaskProto().GetPlanID()); err != nil {
 		return merr.WrapErrClusteringCompactionMetaError("SavePartitionStatsAndVersion", err)
 	}
@@ -675,7 +755,7 @@ func (t *ClusteringCompactionTask) completeTask() error {
 	// mark input segments as dropped
 	// now, the segment view only includes the result segments.
 	if err = t.markInputSegmentsDropped(); err != nil {
-		mlog.Warn(context.TODO(), "mark input segments as Dropped failed, skip it and wait retry")
+		mlog.Warn(ctx, "mark input segments as Dropped failed, skip it and wait retry")
 	}
 	// The SegmentMeta mutation is committed (outputs visible, inputs dropped);
 	// schedule an asynchronous DataView snapshot reconciliation. The recompute
@@ -699,8 +779,16 @@ func (t *ClusteringCompactionTask) processAnalyzing() error {
 	switch analyzeTask.State {
 	case indexpb.JobState_JobStateFinished:
 		if analyzeTask.GetCentroidsFile() == "" {
-			// not retryable, fake finished vector clustering is not supported in opensource
-			return merr.WrapErrClusteringCompactionNotSupportVector()
+			// Finished without centroids: k-means rejected the data as skewed
+			// (segcore ClusterSkip, reason in FailReason) or there was too little
+			// data to cluster. Not retryable; the trigger resubmits later.
+			reason := analyzeTask.GetFailReason()
+			if reason == "" {
+				reason = "analyze produced no centroids"
+			}
+			mlog.Info(context.TODO(), "analyze task finished without centroids, skip clustering compaction",
+				mlog.Int64("analyzeID", t.GetTaskProto().GetAnalyzeTaskID()), mlog.String("reason", reason))
+			return merr.WrapErrClusteringCompactionAnalyzeSkipped(reason)
 		} else {
 			t.GetTaskProto().AnalyzeVersion = analyzeTask.GetVersion()
 			return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining))
@@ -792,18 +880,22 @@ func (t *ClusteringCompactionTask) doClean() error {
 			}
 		}
 
-		// drop partition stats if uploaded
-		partitionStatsInfo := &datapb.PartitionStatsInfo{
-			CollectionID: t.GetTaskProto().GetCollectionID(),
-			PartitionID:  t.GetTaskProto().GetPartitionID(),
-			VChannel:     t.GetTaskProto().GetChannel(),
-			Version:      t.GetTaskProto().GetPlanID(),
-			SegmentIDs:   t.GetTaskProto().GetResultSegments(),
-		}
-		err := t.partitionStatsCleaner.CleanPartitionStatsInfo(context.TODO(), partitionStatsInfo)
-		if err != nil {
-			mlog.Warn(context.TODO(), "gcPartitionStatsInfo fail", mlog.Err(err))
-			return merr.WrapErrCleanPartitionStatsFail(fmt.Sprintf("%d-%d-%s-%d", t.GetTaskProto().GetCollectionID(), t.GetTaskProto().GetPartitionID(), t.GetTaskProto().GetChannel(), t.GetTaskProto().GetPlanID()))
+		// drop partition stats if uploaded. Tail (partial) clustering compaction
+		// shares the full compaction's stats version, so only full compaction
+		// may drop them on clean.
+		if t.GetTaskProto().GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_full {
+			partitionStatsInfo := &datapb.PartitionStatsInfo{
+				CollectionID: t.GetTaskProto().GetCollectionID(),
+				PartitionID:  t.GetTaskProto().GetPartitionID(),
+				VChannel:     t.GetTaskProto().GetChannel(),
+				Version:      t.GetTaskProto().GetPlanID(),
+				SegmentIDs:   t.GetTaskProto().GetResultSegments(),
+			}
+			err := t.partitionStatsCleaner.CleanPartitionStatsInfo(context.TODO(), partitionStatsInfo)
+			if err != nil {
+				mlog.Warn(context.TODO(), "gcPartitionStatsInfo fail", mlog.Err(err))
+				return merr.WrapErrCleanPartitionStatsFail(fmt.Sprintf("%d-%d-%s-%d", t.GetTaskProto().GetCollectionID(), t.GetTaskProto().GetPartitionID(), t.GetTaskProto().GetChannel(), t.GetTaskProto().GetPlanID()))
+			}
 		}
 	}
 
@@ -821,6 +913,27 @@ func (t *ClusteringCompactionTask) doClean() error {
 }
 
 func (t *ClusteringCompactionTask) doAnalyze() error {
+	var analyzeVersion int64 = 0
+	assignOnly := false
+	if t.GetTaskProto().GetClusteringCompactionMode() == datapb.ClusteringCompactionMode_tail {
+		currentStatsVersion := t.partitionStatsMeta.GetCurrentPartitionStatsVersion(t.GetTaskProto().GetCollectionID(),
+			t.GetTaskProto().GetPartitionID(), t.GetTaskProto().GetChannel())
+		partitionStatsInfo := t.partitionStatsMeta.GetPartitionStats(t.GetTaskProto().GetCollectionID(), t.GetTaskProto().GetPartitionID(),
+			t.GetTaskProto().GetChannel(), currentStatsVersion)
+		if partitionStatsInfo == nil {
+			mlog.Error(context.TODO(), "could not find full compaction stats")
+			return merr.WrapErrServiceInternalMsg("could not find full compaction stats")
+		}
+		// save tail analyze results (segment mapping) in the same folder of full compaction results
+		// this way centroids can be found on repeated tail attempts.
+		taskProtoCopy := t.GetTaskProto()
+		if taskProtoCopy != nil {
+			taskProtoCopy.AnalyzeTaskID = partitionStatsInfo.GetAnalyzeTaskID()
+			t.taskProto.Store(taskProtoCopy)
+		}
+		analyzeVersion = partitionStatsInfo.GetAnalyzeVersion()
+		assignOnly = true
+	}
 	analyzeTask := &indexpb.AnalyzeTask{
 		CollectionID: t.GetTaskProto().GetCollectionID(),
 		PartitionID:  t.GetTaskProto().GetPartitionID(),
@@ -829,7 +942,9 @@ func (t *ClusteringCompactionTask) doAnalyze() error {
 		FieldType:    t.GetTaskProto().GetClusteringKeyField().DataType,
 		SegmentIDs:   t.GetTaskProto().GetInputSegments(),
 		TaskID:       t.GetTaskProto().GetAnalyzeTaskID(),
+		Version:      analyzeVersion,
 		State:        indexpb.JobState_JobStateInit,
+		AssignOnly:   assignOnly,
 	}
 	err := t.analyzeMeta.AddAnalyzeTask(analyzeTask)
 	if err != nil {
@@ -841,7 +956,10 @@ func (t *ClusteringCompactionTask) doAnalyze() error {
 
 	mlog.Info(context.TODO(), "submit analyze task", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Int64s("SegmentIDs:", task.SegmentIDs),
 		mlog.Int64s("analyzeTask.SegmentIDs:", analyzeTask.SegmentIDs),
-		mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()), mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()), mlog.Int64("id", t.GetTaskProto().GetAnalyzeTaskID()))
+		mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
+		mlog.Int64("collectionID", t.GetTaskProto().GetCollectionID()),
+		mlog.Int64("id", t.GetTaskProto().GetAnalyzeTaskID()),
+		mlog.Bool("assignOnly", assignOnly))
 	return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_analyzing))
 }
 
@@ -943,6 +1061,33 @@ func (t *ClusteringCompactionTask) UpdateAndSaveTaskMeta(opts ...compactionTaskO
 
 func (t *ClusteringCompactionTask) saveTaskMeta(task *datapb.CompactionTask) error {
 	return t.compactionTaskMeta.SaveCompactionTask(context.TODO(), task)
+}
+
+// mergePartitionStats computes the partition-stats segment set for a tail
+// (partial) clustering compaction: it carries over the untouched base segments
+// from the previous full compaction's stats and appends this round's non-sink
+// result segments. Tail compaction only reclusters newly-appended data, so its
+// stats must be merged with the previous full compaction's rather than replace
+// them. Returns the merged segment-ID set to persist under the plan version.
+func (t *ClusteringCompactionTask) mergePartitionStats() ([]int64, error) {
+	ctx := context.TODO()
+	baseSegments, err := t.regeneratePartitionStats(nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, segID := range t.GetTaskProto().GetResultSegments() {
+		segment := t.meta.GetSegment(ctx, segID)
+		if segment != nil && !segment.IsSink {
+			baseSegments = append(baseSegments, segID)
+		} else {
+			mlog.Debug(ctx, "skip segment from partition stats", mlog.Int64("segmentID", segID))
+		}
+	}
+	mlog.Info(ctx, "tail completeTask: persisting merged partition stats segment set",
+		mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+		mlog.Int64s("resultSegments", t.GetTaskProto().GetResultSegments()),
+		mlog.Int64s("mergedPartitionSegments", baseSegments))
+	return baseSegments, nil
 }
 
 func (t *ClusteringCompactionTask) SaveTaskMeta() error {

@@ -1212,6 +1212,11 @@ func (gc *GarbageCollector) RecycleDroppedSegment(ctx context.Context, io *packe
 		return
 	}
 
+	if err := gc.markSegmentIndexesDeleted(ctx, segIndexes); err != nil {
+		log.Warn(ctx, "GC segment index tasks failed to mark deleted, wait to retry", mlog.Err(err))
+		return
+	}
+
 	cloned := segment.Clone()
 	if err := gc.RemoveDroppedSegmentFiles(ctx, cloned, indexFiles); err != nil {
 		log.Warn(ctx, "GC segment remove files failed", mlog.Err(err))
@@ -2487,7 +2492,6 @@ func (gc *GarbageCollector) RecycleUnusedAnalyzeFiles(ctx context.Context, signa
 				// process canceled.
 				return
 			}
-			// analyze stats files are laid out as analyze_stats/{taskID}/{version}/...
 			removePrefix := prefix + fmt.Sprintf("%d/%d/", taskID, i)
 			if err := gc.Option.Cli.RemoveWithPrefix(ctx, removePrefix); err != nil {
 				mlog.Warn(ctx, "garbageCollector recycleUnusedAnalyzeFiles remove files with prefix failed",

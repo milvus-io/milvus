@@ -58,6 +58,9 @@ const char ANALYZE_ROOT_PATH[] = "analyze_stats";
 const char CENTROIDS_NAME[] = "centroids";
 const char OFFSET_MAPPING_NAME[] = "offset_mapping";
 const char NUM_CLUSTERS[] = "num_clusters";
+const char MAX_RATIO[] = "max_ratio";
+const char TOTAL_ROWS[] = "total_rows";
+const char NUM_TRIES[] = "num_tries";
 const char KMEANS_CLUSTER[] = "KMEANS";
 const char VEC_OPT_FIELDS[] = "opt_fields";
 const char PAGE_RETAIN_ORDER[] = "page_retain_order";
@@ -89,6 +92,10 @@ const char DEFAULT_TASK_ID[] = "0";
 const int64_t DEFAULT_FIELD_MAX_MEMORY_LIMIT = 128 << 20;  // bytes
 
 const int64_t DEFAULT_INDEX_FILE_SLICE_SIZE = 16 << 20;  // bytes
+
+// Disk index builds stream data to local disk, so we can afford higher
+// download concurrency without holding it all in memory.
+const int64_t DISK_INDEX_DOWNLOAD_BUFFER_LIMIT = 1024 << 20;  // bytes
 
 const int64_t DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE = 8192;
 
@@ -128,6 +135,7 @@ const int64_t DEFAULT_SKIPINDEX_MIN_NGRAM_LENGTH = 3;
 // index config related
 const std::string SEGMENT_INSERT_FILES_KEY = "segment_insert_files";
 const std::string INSERT_FILES_KEY = "insert_files";
+const std::string DOWNLOAD_BUFFER_LIMIT_KEY = "download_buffer_limit";
 const std::string PARTITION_KEY_ISOLATION_KEY = "partition_key_isolation";
 const std::string STORAGE_VERSION_KEY = "storage_version";
 const std::string DIM_KEY = "dim";

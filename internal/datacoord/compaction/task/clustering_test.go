@@ -26,6 +26,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/atomic"
@@ -654,6 +655,43 @@ func (s *ClusteringCompactionTaskSuite) TestQueryTaskOnWorker() {
 		task.QueryTaskOnWorker(cluster)
 		s.Equal(datapb.CompactionTaskState_statistic, task.GetTaskProto().GetState())
 	})
+
+	s.Run("QueryTaskOnWorker, compaction result ready with ignored tails", func() {
+		task := s.generateBasicTask(true)
+		taskProto := task.GetTaskProto()
+		taskProto.ClusteringCompactionMode = datapb.ClusteringCompactionMode_tail
+		task.taskProto.Store(taskProto)
+		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_executing))
+		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:                    101,
+				State:                 commonpb.SegmentState_Flushed,
+				Level:                 datapb.SegmentLevel_L1,
+				IsTail:                true,
+				PartitionStatsVersion: 10000,
+			},
+		})
+		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:                    102,
+				State:                 commonpb.SegmentState_Flushed,
+				Level:                 datapb.SegmentLevel_L2,
+				PartitionStatsVersion: 10000,
+			},
+		})
+		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryCompaction(mock.Anything, mock.Anything).Return(&datapb.CompactionPlanResult{
+			State: datapb.CompactionTaskState_completed,
+			Segments: []*datapb.CompactionSegment{
+				{
+					SegmentID: 1000,
+				},
+			},
+			IgnoredInputSegments: []int64{101},
+		}, nil).Once()
+		task.QueryTaskOnWorker(cluster)
+		s.Equal(datapb.CompactionTaskState_statistic, task.GetTaskProto().GetState())
+	})
 }
 
 func (s *ClusteringCompactionTaskSuite) TestQueryTaskOnWorkerSkipAnalyzing() {
@@ -813,7 +851,7 @@ func (s *ClusteringCompactionTaskSuite) TestProcessAnalyzingState() {
 		s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
 	})
 
-	s.Run("analyze task fake finish, vector not support", func() {
+	s.Run("analyze task fake finish, skipped by analyze", func() {
 		task := s.generateBasicTask(false)
 		task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_analyzing), setAnalyzeTaskID(7))
 		t := &indexpb.AnalyzeTask{
@@ -824,10 +862,14 @@ func (s *ClusteringCompactionTaskSuite) TestProcessAnalyzingState() {
 			TaskID:        7,
 			State:         indexpb.JobState_JobStateFinished,
 			CentroidsFile: "",
+			FailReason:    "data skew! skip clustering: segcore pretend finished[segcoreCode=2033]",
 		}
 		s.dm.analyzeMeta.AddAnalyzeTask(t)
 		s.True(task.Process())
 		s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
+		s.Contains(task.GetTaskProto().GetFailReason(), "clustering compaction skipped by analyze")
+		s.Contains(task.GetTaskProto().GetFailReason(), "data skew")
+		s.NotContains(task.GetTaskProto().GetFailReason(), "vector field clustering compaction is not supported")
 	})
 
 	s.Run("analyze task finished", func() {
@@ -870,6 +912,67 @@ func (s *ClusteringCompactionTaskSuite) TestCompleteTask() {
 	task.completeTask()
 	partitionStats := s.dm.partitionStatsMeta.GetPartitionStats(task.GetTaskProto().GetCollectionID(), task.GetTaskProto().GetPartitionID(), task.GetTaskProto().GetChannel(), task.GetTaskProto().GetPlanID())
 	s.True(partitionStats.GetCommitTime() > time.Now().Add(-2*time.Second).Unix())
+
+	// check merge partition stats in tail mode
+	theTask := s.generateBasicTask(false)
+	taskProto := theTask.GetTaskProto()
+	taskProto.ClusteringCompactionMode = datapb.ClusteringCompactionMode_tail
+	theTask.taskProto.Store(taskProto)
+	chunkManagerFactory := storage.NewChunkManagerFactoryWithParam(Params)
+	cli, err := chunkManagerFactory.NewPersistentStorageChunkManager(context.Background())
+	s.NoError(err)
+	partitionStatsFile := path.Join(cli.RootPath(), common.PartitionStatsPath,
+		metautil.JoinIDPath(theTask.GetTaskProto().GetCollectionID(), theTask.GetTaskProto().GetPartitionID()), theTask.GetTaskProto().GetChannel(),
+		strconv.FormatInt(theTask.GetTaskProto().GetPlanID(), 10))
+
+	defer func() {
+		cli.Remove(context.Background(), partitionStatsFile)
+	}()
+
+	partitionStatsOld := &storage.PartitionStatsSnapshot{
+		SegmentStats: make(map[int64]storage.SegmentStats),
+		Version:      theTask.GetTaskProto().GetPlanID(),
+	}
+
+	// A pre-existing segment in the old partition stats, distinct from the two
+	// L2 segments added below (1000, 1100); the merged result must list all
+	// three (asserted as len == 3).
+	segID := int64(999)
+	partitionStatsOld.SegmentStats[segID] = storage.SegmentStats{
+		FieldStats: []storage.FieldStats{
+			{
+				FieldID: 101,
+			},
+		},
+		NumRows: 10000,
+	}
+
+	partitionStatsBytes, err := storage.SerializePartitionStatsSnapshot(partitionStatsOld)
+	s.NoError(err)
+
+	err = cli.Write(context.Background(), partitionStatsFile, partitionStatsBytes)
+	s.NoError(err)
+	s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:                    1000,
+			State:                 commonpb.SegmentState_Flushed,
+			Level:                 datapb.SegmentLevel_L2,
+			PartitionStatsVersion: 10000,
+		},
+	})
+	s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:                    1100,
+			State:                 commonpb.SegmentState_Flushed,
+			Level:                 datapb.SegmentLevel_L2,
+			PartitionStatsVersion: 10000,
+		},
+	})
+
+	err = theTask.completeTask()
+	s.NoError(err)
+	partitionStatsNew := s.dm.partitionStatsMeta.GetPartitionStats(theTask.GetTaskProto().GetCollectionID(), theTask.GetTaskProto().GetPartitionID(), theTask.GetTaskProto().GetChannel(), theTask.GetTaskProto().GetPlanID())
+	s.Equal(3, len(partitionStatsNew.SegmentIDs))
 }
 
 const (
@@ -1319,4 +1422,358 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		cluster.EXPECT().CreateCompaction(int64(9), mock.Anything, mock.Anything).Return(nil)
 		s.NoError(task.doCompact(9, cluster))
 	})
+}
+
+// ============================================================================
+// UPSTREAM-MERGE GUARDS for the custom clustering compaction + tail mode feature.
+//
+// WHY THESE EXIST
+// ---------------
+// Our fork carries a custom "tail mode" (partial) clustering compaction on top of
+// upstream Milvus. Every time we merge from upstream milvus-io/milvus, the merge
+// tends to silently revert or drop pieces of this feature (dropped proto fields,
+// deleted branches, reverted helpers). A green happy-path build is NOT enough to
+// catch that: upstream's own clustering tests still pass while our tail-mode
+// customization is quietly gone.
+//
+// Two layers:
+//   1. COMPILE-TIME GUARD (TestGuard_TailMode_CompileSurface): references every
+//      custom symbol/field/enum/method by name. If a merge deletes any of them,
+//      the datacoord test build fails immediately and loudly.
+//   2. BEHAVIORAL GUARDS (Test_Guard_* methods on ClusteringCompactionTaskSuite):
+//      exercise the real tail-mode AND full-mode decision points so a silent
+//      *logic* revert (branch deleted but symbol kept) fails an assertion.
+//
+// IF A GUARD FAILS TO COMPILE OR FAILS AFTER AN UPSTREAM MERGE: the merge dropped/
+// reverted part of the clustering (tail/full) feature. Re-apply the missing piece.
+// Do NOT "fix" a guard by deleting the assertion.
+// ============================================================================
+
+// TestGuard_TailMode_CompileSurface forces the compiler to resolve every custom
+// symbol of the clustering tail-mode feature. Deleting any referenced identifier
+// in an upstream merge breaks the datacoord test build.
+func TestGuard_TailMode_TaskInternalSurface(t *testing.T) {
+	// --- proto enum: the two clustering compaction modes must exist. ---
+	// A merge that drops the `ClusteringCompactionMode` enum or the `tail` value
+	// (i.e. regenerated data_coord.pb.go from upstream proto) breaks here.
+	var full datapb.ClusteringCompactionMode = datapb.ClusteringCompactionMode_full //nolint:staticcheck // explicit type is the merge-regression guard
+	var tail datapb.ClusteringCompactionMode = datapb.ClusteringCompactionMode_tail //nolint:staticcheck // explicit type is the merge-regression guard
+	assert.NotEqual(t, full, tail, "ClusteringCompactionMode_full and _tail must be distinct enum values")
+
+	// --- proto fields on CompactionTask that drive tail mode. ---
+	taskProto := &datapb.CompactionTask{
+		Type:                     datapb.CompactionType_ClusteringCompaction,
+		ClusteringCompactionMode: datapb.ClusteringCompactionMode_tail,
+	}
+	assert.Equal(t, datapb.ClusteringCompactionMode_tail, taskProto.GetClusteringCompactionMode(),
+		"CompactionTask.ClusteringCompactionMode (getter) must survive merges")
+
+	// --- proto fields on CompactionPlan that carry tail info to the DataNode. ---
+	plan := &datapb.CompactionPlan{
+		ClusteringCompactionMode:  datapb.ClusteringCompactionMode_tail,
+		PreviousCompactionVersion: 42,
+	}
+	assert.Equal(t, datapb.ClusteringCompactionMode_tail, plan.GetClusteringCompactionMode(),
+		"CompactionPlan.ClusteringCompactionMode must survive merges")
+	assert.Equal(t, int64(42), plan.GetPreviousCompactionVersion(),
+		"CompactionPlan.PreviousCompactionVersion must survive merges")
+
+	// --- proto field on CompactionPlanResult: ignored (unmodified) tail segments. ---
+	result := &datapb.CompactionPlanResult{
+		IgnoredInputSegments: []int64{101},
+	}
+	assert.Equal(t, []int64{101}, result.GetIgnoredInputSegments(),
+		"CompactionPlanResult.IgnoredInputSegments must survive merges")
+
+	// --- proto fields on SegmentInfo used by tail mode: IsTail, IsSink. ---
+	seg := &datapb.SegmentInfo{IsTail: true, IsSink: true}
+	assert.True(t, seg.GetIsTail(), "SegmentInfo.IsTail getter must survive merges")
+	assert.True(t, seg.GetIsSink(), "SegmentInfo.IsSink getter must survive merges")
+
+	// Note: the policy.ClusteringSegmentsView.Mode field and the
+	// policy.TriggerClusteringCompactionPolicy helper live in the
+	// compaction/policy package, which this (task) package cannot import without
+	// an import cycle (policy imports task). Their compile-surface guard lives in
+	// the datacoord-package guard (internal/datacoord/compaction_task_clustering_guard_test.go),
+	// which can reference policy.* and task.* without a cycle.
+
+	// --- custom methods on ClusteringCompactionTask that implement tail behavior. ---
+	// Method expressions force these to exist on the concrete type. These are
+	// unexported, so only this (task) package can guard them.
+	var _ func(*ClusteringCompactionTask) ([]int64, error) = (*ClusteringCompactionTask).mergePartitionStats                   //nolint:staticcheck // explicit type is the merge-regression guard
+	var _ func(*ClusteringCompactionTask) error = (*ClusteringCompactionTask).completeTask                                     //nolint:staticcheck // explicit type is the merge-regression guard
+	var _ func(*ClusteringCompactionTask) error = (*ClusteringCompactionTask).doAnalyze                                        //nolint:staticcheck // explicit type is the merge-regression guard
+	var _ func(*ClusteringCompactionTask) error = (*ClusteringCompactionTask).doClean                                          //nolint:staticcheck // explicit type is the merge-regression guard
+	var _ func(*ClusteringCompactionTask) (*datapb.CompactionPlan, error) = (*ClusteringCompactionTask).BuildCompactionRequest //nolint:staticcheck // explicit type is the merge-regression guard
+}
+
+// Test_Guard_BuildRequest_TailSkipsAnalyzeSegments guards that BuildCompactionRequest
+// EXCLUDES tail segments from AnalyzeSegmentIds in tail mode, but INCLUDES every
+// input segment in full mode. Core "don't re-analyze already-clustered tail data".
+func (s *ClusteringCompactionTaskSuite) Test_Guard_BuildRequest_TailSkipsAnalyzeSegments() {
+	s.Run("tail mode excludes tail segment from analyze list", func() {
+		// seg 101 is a tail segment (already clustered), seg 102 is new data.
+		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 101, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsTail: true,
+		}})
+		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 102, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+		}})
+
+		task := s.generateBasicTask(false)
+		taskProto := task.GetTaskProto()
+		taskProto.ClusteringCompactionMode = datapb.ClusteringCompactionMode_tail
+		task.taskProto.Store(taskProto)
+
+		plan, err := task.BuildCompactionRequest()
+		s.NoError(err)
+		s.Equal(datapb.ClusteringCompactionMode_tail, plan.GetClusteringCompactionMode())
+		// Tail segment 101 MUST NOT be analyzed; 102 (new) MUST be analyzed.
+		s.NotContains(plan.GetAnalyzeSegmentIds(), int64(101),
+			"tail mode must NOT re-analyze already-clustered tail segments")
+		s.Contains(plan.GetAnalyzeSegmentIds(), int64(102),
+			"tail mode must analyze newly-appended segments")
+	})
+
+	s.Run("full mode analyzes all input segments including tail-flagged ones", func() {
+		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 101, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2, IsTail: true,
+		}})
+		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 102, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+		}})
+
+		task := s.generateBasicTask(false)
+		taskProto := task.GetTaskProto()
+		taskProto.ClusteringCompactionMode = datapb.ClusteringCompactionMode_full
+		task.taskProto.Store(taskProto)
+
+		plan, err := task.BuildCompactionRequest()
+		s.NoError(err)
+		s.Equal(datapb.ClusteringCompactionMode_full, plan.GetClusteringCompactionMode())
+		// In full mode every input segment is analyzed, even IsTail ones.
+		s.Contains(plan.GetAnalyzeSegmentIds(), int64(101),
+			"full mode must analyze every input segment, including tail-flagged")
+		s.Contains(plan.GetAnalyzeSegmentIds(), int64(102))
+	})
+}
+
+// Test_Guard_QueryTaskOnWorker_TailRemovesIgnoredInputs guards that on a completed
+// tail compaction, QueryTaskOnWorker strips the IgnoredInputSegments (unmodified
+// tail segments) out of InputSegments and releases them from the compacting set.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_QueryTaskOnWorker_TailRemovesIgnoredInputs() {
+	s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 101, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+		IsTail: true, PartitionStatsVersion: 10000,
+	}})
+	s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID: 102, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2,
+		PartitionStatsVersion: 10000,
+	}})
+
+	task := s.generateBasicTask(true) // vector clustering key
+	taskProto := task.GetTaskProto()
+	taskProto.ClusteringCompactionMode = datapb.ClusteringCompactionMode_tail
+	task.taskProto.Store(taskProto)
+	task.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_executing))
+
+	cluster := session.NewMockCluster(s.T())
+	cluster.EXPECT().QueryCompaction(mock.Anything, mock.Anything).Return(&datapb.CompactionPlanResult{
+		State: datapb.CompactionTaskState_completed,
+		Segments: []*datapb.CompactionSegment{
+			{SegmentID: 1000},
+		},
+		// Segment 101 was a tail segment that was NOT re-clustered this round.
+		IgnoredInputSegments: []int64{101},
+	}, nil).Once()
+
+	task.QueryTaskOnWorker(cluster)
+
+	// The task advances to the stats step on a successful completion.
+	s.Equal(datapb.CompactionTaskState_statistic, task.GetTaskProto().GetState())
+	// The ignored tail segment 101 MUST have been removed from InputSegments.
+	s.NotContains(task.GetTaskProto().GetInputSegments(), int64(101),
+		"tail mode must drop ignored (unmodified) tail segments from InputSegments")
+}
+
+// Test_Guard_DoClean_TailDoesNotDropPartitionStats guards that doClean does NOT
+// reclaim partition stats in TAIL mode. A tail compaction shares the full
+// compaction's partition-stats version, so dropping stats on tail-task clean
+// would corrupt the full compaction's stats.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_DoClean_TailDoesNotDropPartitionStats() {
+	// Fail the test if CleanPartitionStatsInfo is ever called for a tail task.
+	cleanCalled := false
+	mockMeta := NewMockCompactionMeta(s.T())
+	// CleanPartitionStatsInfo moved from CompactionMeta to PartitionStatsCleaner,
+	// so the guard expectation lives on a mock cleaner assigned to the task below.
+	mockCleaner := partitionstats.NewMockPartitionStatsCleaner(s.T())
+	mockCleaner.EXPECT().CleanPartitionStatsInfo(mock.Anything, mock.Anything).
+		Run(func(_ context.Context, _ *datapb.PartitionStatsInfo) { cleanCalled = true }).
+		Return(nil).Maybe()
+	// Tail-mode doClean (non-completed branch) updates segment infos and saves the task.
+	mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Maybe()
+	mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).Return(
+		&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 101, State: commonpb.SegmentState_Flushed}}).Maybe()
+
+	task := s.generateBasicTask(false)
+	task.meta = mockMeta
+	task.partitionStatsCleaner = mockCleaner
+	taskProto := task.GetTaskProto()
+	taskProto.ClusteringCompactionMode = datapb.ClusteringCompactionMode_tail
+	// Non-completed state so doClean exercises the "reclaim" branch that contains
+	// the mode guard around partition-stats cleanup.
+	taskProto.State = datapb.CompactionTaskState_failed
+	taskProto.TmpSegments = []int64{}
+	taskProto.ResultSegments = []int64{}
+	task.taskProto.Store(taskProto)
+
+	err := task.doClean()
+	s.NoError(err)
+	s.False(cleanCalled,
+		"tail-mode clean MUST NOT drop partition stats (they belong to the full compaction)")
+}
+
+// Test_Guard_FullMode_CompleteTaskPersistsPartitionStats guards the regular full
+// clustering compaction flow: completeTask must persist partition stats under the
+// plan version (SavePartitionStatsAndVersion) and bump the current version pointer.
+// Deterministic: full mode persists through the in-memory catalog (local storage)
+// and never touches the remote object store that the tail-mode merge path uses.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_FullMode_CompleteTaskPersistsPartitionStats() {
+	paramtable.Get().Save(Params.CommonCfg.StorageType.Key, "local")
+	defer paramtable.Get().Reset(Params.CommonCfg.StorageType.Key)
+
+	task := s.generateBasicTask(false)
+	// Default mode is full (ClusteringCompactionMode_full == 0).
+	s.Equal(datapb.ClusteringCompactionMode_full, task.GetTaskProto().GetClusteringCompactionMode())
+
+	err := task.completeTask()
+	s.NoError(err)
+
+	// Partition stats must now be published under the plan version.
+	ps := s.dm.partitionStatsMeta.GetPartitionStats(
+		task.GetTaskProto().GetCollectionID(),
+		task.GetTaskProto().GetPartitionID(),
+		task.GetTaskProto().GetChannel(),
+		task.GetTaskProto().GetPlanID())
+	s.NotNil(ps, "full completeTask must persist partition stats under the plan version")
+	s.True(ps.GetCommitTime() > 0, "published partition stats must carry a commit time")
+	// Full mode publishes exactly its result segments.
+	s.ElementsMatch(task.GetTaskProto().GetResultSegments(), ps.GetSegmentIDs(),
+		"full compaction must publish its result segments in the partition stats")
+
+	// Task reaches terminal completed state.
+	s.Equal(datapb.CompactionTaskState_completed, task.GetTaskProto().GetState())
+}
+
+// Test_Guard_FullMode_DoCleanDropsPartitionStats guards that a FULL compaction's
+// doClean MUST reclaim its partition stats (CleanPartitionStatsInfo), because a
+// full compaction owns them. Exact counterpart of the tail doClean guard; together
+// they pin both halves of the mode-dependent cleanup branch.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_FullMode_DoCleanDropsPartitionStats() {
+	cleanCalled := false
+	mockMeta := NewMockCompactionMeta(s.T())
+	// CleanPartitionStatsInfo lives on PartitionStatsCleaner now (see tail-mode guard).
+	mockCleaner := partitionstats.NewMockPartitionStatsCleaner(s.T())
+	mockCleaner.EXPECT().CleanPartitionStatsInfo(mock.Anything, mock.Anything).
+		Run(func(_ context.Context, _ *datapb.PartitionStatsInfo) { cleanCalled = true }).
+		Return(nil).Maybe()
+	mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything).Return(nil).Maybe()
+	mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Maybe()
+	mockMeta.EXPECT().GetHealthySegment(mock.Anything, mock.Anything).Return(
+		&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: 101, State: commonpb.SegmentState_Flushed}}).Maybe()
+
+	task := s.generateBasicTask(false)
+	task.meta = mockMeta
+	task.partitionStatsCleaner = mockCleaner
+	taskProto := task.GetTaskProto()
+	taskProto.ClusteringCompactionMode = datapb.ClusteringCompactionMode_full
+	// Non-completed state so doClean exercises the "reclaim" branch that holds the
+	// mode guard around partition-stats cleanup.
+	taskProto.State = datapb.CompactionTaskState_failed
+	taskProto.TmpSegments = []int64{}
+	taskProto.ResultSegments = []int64{}
+	task.taskProto.Store(taskProto)
+
+	err := task.doClean()
+	s.NoError(err)
+	s.True(cleanCalled,
+		"full-mode clean MUST drop its own partition stats (CleanPartitionStatsInfo)")
+}
+
+// Test_Guard_FullMode_ProcessTerminalContract guards the regular flow's terminal
+// contract: Process() returns true only for terminal states.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_FullMode_ProcessTerminalContract() {
+	cases := []struct {
+		state    datapb.CompactionTaskState
+		terminal bool
+	}{
+		{datapb.CompactionTaskState_pipelining, false},
+		{datapb.CompactionTaskState_executing, false},
+		{datapb.CompactionTaskState_completed, true},
+		{datapb.CompactionTaskState_failed, true},
+		{datapb.CompactionTaskState_timeout, true},
+	}
+	for _, c := range cases {
+		task := s.generateBasicTask(false)
+		task.UpdateAndSaveTaskMeta(SetState(c.state))
+		s.Equal(c.terminal, task.Process(),
+			"Process() terminal contract broken for state %s", c.state.String())
+	}
+}
+
+// Test_Guard_LogIDOverflow_FailsPermanently guards the clustering log-ID
+// pre-allocation overflow path end-to-end: when the estimated log-ID count
+// exceeds the allocator's single-batch uint32 cap, BuildCompactionRequest must
+// return a NON-retryable merr.ErrParameterInvalid, and CreateTaskOnWorker must
+// NOT mask it as the retryable ErrClusteringCompactionSubmitTaskFail (code
+// 2307) — otherwise the task retries the unsatisfiable allocation forever
+// (the reported bug). The task must land in the terminal `failed` state.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_LogIDOverflow_FailsPermanently() {
+	// Two input segments, each reporting an enormous insert-binlog count so the
+	// ratio estimate (inputBinlogNum * estOut/inputSeg * cushion) blows past the
+	// uint32 cap. estOut is forced >= inputSegments (ratio >= 1) via totalRows /
+	// preferSegmentRows so the ratio cannot shrink the count below the cap.
+	for _, segID := range []int64{101, 102} {
+		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID:           segID,
+			CollectionID: 1,
+			PartitionID:  10,
+			State:        commonpb.SegmentState_Flushed,
+			Level:        datapb.SegmentLevel_L1,
+			Stats:        &datapb.Statistics{InsertBinlogCount: 2_000_000_000},
+		}})
+	}
+
+	task := s.generateBasicTask(false)
+	taskProto := task.GetTaskProto()
+	taskProto.TotalRows = 10
+	taskProto.PreferSegmentRows = 1 // estOutputSegments = 10 >= inputSegments(2)
+	task.taskProto.Store(taskProto)
+	// Allow retries so the assertion actually discriminates the masking fix:
+	// if the overflow error were (wrongly) wrapped as the retryable 2307 code,
+	// retryOnError would increment RetryTimes and keep the task alive instead of
+	// failing it. With the fix (non-retryable ErrParameterInvalid preserved) the
+	// task must fail immediately despite retries being available.
+	task.maxRetryTimes = 5
+
+	// 1) BuildCompactionRequest surfaces the overflow as a non-retryable error.
+	_, err := task.BuildCompactionRequest()
+	s.Error(err)
+	s.True(errors.Is(err, merr.ErrParameterInvalid),
+		"overflow must surface as ErrParameterInvalid, got %v", err)
+	s.False(merr.IsRetryableErr(err), "overflow error must be non-retryable")
+
+	// 2) End-to-end through CreateTaskOnWorker: the task must fail PERMANENTLY,
+	// not retry, even though maxRetryTimes > 0.
+	cluster := session.NewMockCluster(s.T())
+	task.CreateTaskOnWorker(1, cluster)
+
+	s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState(),
+		"overflow must drive the task to terminal failed state (not retried via masked 2307)")
+	s.EqualValues(0, task.GetTaskProto().GetRetryTimes(),
+		"non-retryable overflow must not consume retries")
+	// CreateCompaction must never be reached (BuildCompactionRequest failed first);
+	// the MockCluster has no CreateCompaction expectation, so a stray call would
+	// fail the test.
 }

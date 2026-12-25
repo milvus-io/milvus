@@ -61,6 +61,10 @@ message AnalyzeInfo {
   map<int64, indexcgo.SegmentInsertFiles> segment_insert_files = 19;
   int64 train_buffer_size = 20;
   int64 assign_buffer_size = 21;
+  map<int64, string> manifests = 22;
+  bool assign_only = 23;
+  double balance_ratio = 24;  // balanced assignment cap: max cluster size as multiple of avg (0 to disable)
+  string metric_type = 25;    // metric
 }
 
 message ClusteringCentroidsStats {

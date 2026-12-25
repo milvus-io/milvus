@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type ClusteringCompactionPolicy struct {
@@ -182,8 +183,10 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 			continue
 		}
 
+		mode := datapb.ClusteringCompactionMode_full
+		compactionSegments := group.Segments
 		if !manual {
-			execute, err := TriggerClusteringCompactionPolicy(ctx, policy.partitionStatsMeta, group.CollectionID, group.PartitionID, group.ChannelName, group.Segments)
+			execute, m, partialSegments, err := TriggerClusteringCompactionPolicy(ctx, policy.partitionStatsMeta, group.CollectionID, group.PartitionID, group.ChannelName, group.Segments, clusteringKeyField)
 			if err != nil {
 				log.Warn(ctx, "failed to trigger clustering compaction", mlog.Err(err))
 				continue
@@ -191,15 +194,23 @@ func (policy *ClusteringCompactionPolicy) TriggerOneCollection(ctx context.Conte
 			if !execute {
 				continue
 			}
+			mode = m
+			// In tail (partial) clustering compaction only the newly-appended
+			// (unassigned/tail) segments are reclustered against the previous
+			// full compaction's centroids.
+			if mode == datapb.ClusteringCompactionMode_tail {
+				compactionSegments = partialSegments
+			}
 		}
 
-		segmentViews := view.GetViewsByInfo(group.Segments...)
+		segmentViews := view.GetViewsByInfo(compactionSegments...)
 		cv := &ClusteringSegmentsView{
 			Label:              segmentViews[0].Label,
 			Segments:           segmentViews,
 			ClusteringKeyField: clusteringKeyField,
 			CollectionTTL:      collectionTTL,
 			TriggerID:          newTriggerID,
+			Mode:               mode,
 		}
 		views = append(views, cv)
 	}
@@ -280,9 +291,10 @@ func estimateRowsBySegmentSize(segments []*view.SegmentView, expectedSegmentSize
 	return int64(rows), nil
 }
 
-func TriggerClusteringCompactionPolicy(ctx context.Context, partitionStatsMeta *partitionstats.PartitionStatsMeta, collectionID int64, partitionID int64, channel string, segments []*meta.SegmentInfo) (bool, error) {
+func TriggerClusteringCompactionPolicy(ctx context.Context, partitionStatsMeta *partitionstats.PartitionStatsMeta, collectionID int64, partitionID int64, channel string, segments []*meta.SegmentInfo, clusteringKeyField *schemapb.FieldSchema) (bool, datapb.ClusteringCompactionMode, []*meta.SegmentInfo, error) {
 	log := mlog.With(mlog.FieldCollectionID(collectionID), mlog.FieldPartitionID(partitionID))
 	currentVersion := partitionStatsMeta.GetCurrentPartitionStatsVersion(collectionID, partitionID, channel)
+	partialCompactionSegments := make([]*meta.SegmentInfo, 0)
 	if currentVersion == 0 {
 		var newDataSize int64 = 0
 		for _, seg := range segments {
@@ -290,49 +302,88 @@ func TriggerClusteringCompactionPolicy(ctx context.Context, partitionStatsMeta *
 		}
 		if newDataSize > Params.DataCoordCfg.ClusteringCompactionNewDataSizeThreshold.GetAsSize() {
 			log.Info(ctx, "New data is larger than threshold, do compaction", mlog.Int64("newDataSize", newDataSize))
-			return true, nil
+			return true, datapb.ClusteringCompactionMode_full, partialCompactionSegments, nil
 		}
 		log.Info(ctx, "No partition stats and no enough new data, skip compaction", mlog.Int64("newDataSize", newDataSize))
-		return false, nil
+		return false, datapb.ClusteringCompactionMode_full, partialCompactionSegments, nil
 	}
 
 	partitionStats := partitionStatsMeta.GetPartitionStats(collectionID, partitionID, channel, currentVersion)
 	if partitionStats == nil {
 		log.Info(ctx, "partition stats not found")
-		return false, nil
+		return false, datapb.ClusteringCompactionMode_full, partialCompactionSegments, nil
 	}
 	timestampSeconds := partitionStats.GetCommitTime()
 	pTime := time.Unix(timestampSeconds, 0)
 	if time.Since(pTime) < Params.DataCoordCfg.ClusteringCompactionMinInterval.GetAsDuration(time.Second) {
 		log.Info(ctx, "Too short time before last clustering compaction, skip compaction")
-		return false, nil
+		return false, datapb.ClusteringCompactionMode_full, partialCompactionSegments, nil
 	}
 	if time.Since(pTime) > Params.DataCoordCfg.ClusteringCompactionMaxInterval.GetAsDuration(time.Second) {
-		log.Info(ctx, "It is a long time after last clustering compaction, do compaction")
-		return true, nil
+		log.Info(ctx, "It is a long time after last clustering compaction, full compaction is required")
+		return true, datapb.ClusteringCompactionMode_full, partialCompactionSegments, nil
 	}
 
-	var compactedSegmentSize int64 = 0
-	var uncompactedSegmentSize int64 = 0
+	// Row-count based full-vs-tail decision (Kioxia tail clustering compaction).
+	// fullCompactionSegmentRows = rows already covered by the current full
+	// compaction's non-tail output; unassignedSegmentRows = rows newly appended
+	// since; diffSinceFullCompaction includes both tail and unassigned rows.
+	var fullCompactionSegmentRows float64 = 0
+	var unassignedSegmentRows float64 = 0
+	var diffSinceFullCompaction float64 = 0
 
-	log.Debug(ctx, "partitionStats segment ids", mlog.Int64s("SegmentIDs", partitionStats.SegmentIDs))
+	log.Info(ctx, "clustering policy: partitionStats segment ids",
+		mlog.Int64("currentVersion", currentVersion),
+		mlog.Int64s("SegmentIDs", partitionStats.SegmentIDs))
 	for _, seg := range segments {
-		if lo.Contains(partitionStats.SegmentIDs, seg.ID) {
-			compactedSegmentSize += seg.GetSegmentSize()
-			log.Debug(ctx, "Segment already compacted", mlog.FieldSegmentID(seg.ID))
+		rows := float64(seg.GetNumOfRows())
+		compactedFrom := int64(0)
+		if len(seg.GetCompactionFrom()) == 1 {
+			compactedFrom = seg.GetCompactionFrom()[0]
+		}
+		if lo.Contains(partitionStats.SegmentIDs, seg.ID) || lo.Contains(partitionStats.SegmentIDs, compactedFrom) {
+			if !seg.GetIsTail() {
+				fullCompactionSegmentRows += rows
+			} else {
+				diffSinceFullCompaction += rows
+				partialCompactionSegments = append(partialCompactionSegments, seg)
+			}
+			log.Info(ctx, "clustering policy: segment already compacted", mlog.FieldSegmentID(seg.ID), mlog.Bool("isTail", seg.GetIsTail()),
+				mlog.Int64("compactedFrom", compactedFrom),
+				mlog.Int64("segmentSize", seg.GetSegmentSize()),
+				mlog.Int64("segmentRows", seg.GetNumOfRows()))
 		} else {
-			uncompactedSegmentSize += seg.GetSegmentSize()
-			log.Debug(ctx, "Segment is not compacted", mlog.FieldSegmentID(seg.ID), mlog.Int64("segmentSize", seg.GetSegmentSize()))
+			unassignedSegmentRows += rows
+			diffSinceFullCompaction += rows
+			log.Info(ctx, "clustering policy: segment is not compacted (counted as new data)", mlog.FieldSegmentID(seg.ID),
+				mlog.Int64("compactedFrom", compactedFrom),
+				mlog.Bool("isTail", seg.GetIsTail()),
+				mlog.Int64("segmentSize", seg.GetSegmentSize()),
+				mlog.Int64("segmentRows", seg.GetNumOfRows()))
+			partialCompactionSegments = append(partialCompactionSegments, seg)
 		}
 	}
 
-	// size based
-	if uncompactedSegmentSize > Params.DataCoordCfg.ClusteringCompactionNewDataSizeThreshold.GetAsSize() {
-		log.Info(ctx, "New data is larger than threshold, do compaction", mlog.Int64("newDataSize", uncompactedSegmentSize))
-		return true, nil
+	if fullCompactionSegmentRows > 0 && diffSinceFullCompaction/fullCompactionSegmentRows >= Params.DataCoordCfg.ClusteringCompactionNewDataSizeRatio.GetAsFloat() {
+		log.Info(ctx, "New data is larger than threshold, full clustering compaction is required",
+			mlog.Int64("fullCompactionSegmentRows", int64(fullCompactionSegmentRows)),
+			mlog.Int64("diffSinceFullCompaction", int64(diffSinceFullCompaction)))
+		return true, datapb.ClusteringCompactionMode_full, partialCompactionSegments, nil
 	}
-	log.Info(ctx, "New data is smaller than threshold, skip compaction", mlog.Int64("newDataSize", uncompactedSegmentSize))
-	return false, nil
+	// Tail (partial) clustering compaction is only supported for a vector
+	// clustering key field for now.
+	isVectorField := typeutil.IsVectorType(clusteringKeyField.GetDataType())
+	if isVectorField && fullCompactionSegmentRows > 0 && unassignedSegmentRows/fullCompactionSegmentRows >= Params.DataCoordCfg.ClusteringCompactionNewTailDataSizeRatio.GetAsFloat() {
+		log.Info(ctx, "New tail data is larger than threshold, partial clustering compaction in tail mode is required",
+			mlog.Int64("unassignedSegmentRows", int64(unassignedSegmentRows)),
+			mlog.Int64("fullCompactionSegmentRows", int64(fullCompactionSegmentRows)))
+		return true, datapb.ClusteringCompactionMode_tail, partialCompactionSegments, nil
+	}
+
+	log.Info(ctx, "New data is smaller than threshold, skip compaction",
+		mlog.Int64("unassignedSegmentRows", int64(unassignedSegmentRows)),
+		mlog.Int64("fullCompactionSegmentRows", int64(fullCompactionSegmentRows)))
+	return false, datapb.ClusteringCompactionMode_full, partialCompactionSegments, nil
 }
 
 var _ view.CompactionView = (*ClusteringSegmentsView)(nil)
@@ -341,8 +392,12 @@ type ClusteringSegmentsView struct {
 	Label              *view.CompactionGroupLabel
 	Segments           []*view.SegmentView
 	ClusteringKeyField *schemapb.FieldSchema
-	CollectionTTL      time.Duration
-	TriggerID          int64
+	// Mode distinguishes a full clustering compaction from a tail (partial)
+	// one that only reclusters newly-appended data against the previous
+	// full compaction's centroids.
+	Mode          datapb.ClusteringCompactionMode
+	CollectionTTL time.Duration
+	TriggerID     int64
 }
 
 func (v *ClusteringSegmentsView) GetGroupLabel() *view.CompactionGroupLabel {

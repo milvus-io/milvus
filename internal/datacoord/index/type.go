@@ -40,6 +40,10 @@ func isDiskANNIndex(indexType string) bool {
 	return vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType)
 }
 
+func isAISAQIndex(indexType string) bool {
+	return vecindexmgr.GetVecIndexMgrInstance().IsAISAQ(indexType)
+}
+
 func GetIndexParam(indexParams []*commonpb.KeyValuePair, key string) (string, error) {
 	for _, p := range indexParams {
 		if p.Key == key {

@@ -253,3 +253,33 @@ func (psm *PartitionStatsMeta) GetChannelPartitionsStatsVersion(collectionID int
 
 	return result
 }
+
+func (psm *PartitionStatsMeta) IsAnalyzeStatsExists(taskID int64) bool {
+	psm.Lock()
+	defer psm.Unlock()
+	for _, partitionStats := range psm.PartitionStatsInfos {
+		for _, infos := range partitionStats {
+			for _, info := range infos.Infos {
+				if info.AnalyzeTaskID == taskID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (psm *PartitionStatsMeta) IsAnalyzeStatsUsedByCurrentVersion(taskID int64) bool {
+	psm.Lock()
+	defer psm.Unlock()
+	for _, partitionStats := range psm.PartitionStatsInfos {
+		for _, infos := range partitionStats {
+			for _, info := range infos.Infos {
+				if info.AnalyzeTaskID == taskID && infos.CurrentVersion == info.Version {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

@@ -178,6 +178,9 @@ message AnalyzeRequest {
   map<int64, FieldBinLogs> insert_files = 21;
   int64 train_buffer_size = 22;
   int64 assign_buffer_size = 23;
+  bool assign_only = 24;
+  double balance_ratio = 25;
+  string metric_type = 26;    // metric type for clustering (L2, IP, COSINE). Empty defaults to L2.
 
 }
 

@@ -439,6 +439,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         return stats_.mem_size.load() + deleted_record_->mem_size();
     }
 
+    // Parts of GetMemoryUsageInBytes(), for diagnostics.
+    size_t
+    GetStatsMemSize() const {
+        return stats_.mem_size.load();
+    }
+
+    size_t
+    GetDeletedRecordMemSize() const {
+        return deleted_record_->mem_size();
+    }
+
     int64_t
     get_row_count() const override;
 
@@ -2317,7 +2328,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     BuildPkIndexSlot(const std::shared_ptr<ChunkedColumnInterface>& column,
                      DataType data_type,
                      bool eager,
-                     milvus::OpContext* op_ctx) const;
+                     milvus::OpContext* op_ctx);
 
  private:
     ChunkedSegmentSealedImpl(

@@ -19,6 +19,7 @@ package delegator
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"slices"
@@ -32,6 +33,7 @@ import (
 	"go.uber.org/atomic"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -43,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator/deletebuffer"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/clustering"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/reduce"
@@ -54,10 +57,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/distance"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -174,6 +179,7 @@ type shardDelegator struct {
 	// queryHook
 	queryHook      optimizers.QueryHook
 	partitionStats map[UniqueID]*storage.PartitionStatsSnapshot
+	centroidIndex  *CentroidIndex
 	chunkManager   storage.ChunkManager
 
 	excludedSegments *ExcludedSegments
@@ -487,8 +493,15 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 		func() {
 			sd.partitionStatsMut.RLock()
 			defer sd.partitionStatsMut.RUnlock()
+			flexible, flexScale, flexTau := getFlexPruneParams(req.GetReq().GetSerializedExprPlan())
 			if PruneSegments(ctx, sd.partitionStats, req.GetReq(), nil, sd.collection.Schema(), sealed,
-				PruneInfo{filterRatio: paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()}) {
+				PruneInfo{
+					filterRatio:   getPruningFactor(req.GetReq().GetSerializedExprPlan()),
+					centroidIndex: sd.centroidIndex,
+					flexible:      flexible,
+					flexScale:     flexScale,
+					flexTau:       flexTau,
+				}) {
 				delegatorBits |= execBit(featureusage.FeatureSegmentPrune)
 			}
 		}()
@@ -878,7 +891,14 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 		func() {
 			sd.partitionStatsMut.RLock()
 			defer sd.partitionStatsMut.RUnlock()
-			if PruneSegments(ctx, sd.partitionStats, nil, req.GetReq(), sd.collection.Schema(), sealed, PruneInfo{paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()}) {
+			flexible, flexScale, flexTau := getFlexPruneParams(req.GetReq().GetSerializedExprPlan())
+			if PruneSegments(ctx, sd.partitionStats, nil, req.GetReq(), sd.collection.Schema(), sealed, PruneInfo{
+				filterRatio:   getPruningFactor(req.GetReq().GetSerializedExprPlan()),
+				centroidIndex: sd.centroidIndex,
+				flexible:      flexible,
+				flexScale:     flexScale,
+				flexTau:       flexTau,
+			}) {
 				delegatorBits |= execBit(featureusage.FeatureSegmentPrune)
 			}
 		}()
@@ -1563,6 +1583,127 @@ func (sd *shardDelegator) loadPartitionStats(ctx context.Context, partStatsVersi
 		mlog.Info(ctx, "Updated partitionStats for partition", mlog.Int64("collectionID", sd.collectionID), mlog.Int64("partitionID", partID),
 			mlog.Int64("newVersion", newVersion), mlog.Int64("oldVersion", curStats.GetVersion()))
 	}
+
+	// Rebuild centroid HNSW index for fast vector pruning.
+	sd.rebuildCentroidIndex()
+}
+
+// getPruningFactor resolves the segment filter ratio for a request. It defaults
+// to the global QueryNode config and can be overridden per query via the ANN
+// search_params key "pruning_factor" (float).
+func getPruningFactor(planBytes []byte) float64 {
+	pf := paramtable.Get().QueryNodeCfg.DefaultSegmentFilterRatio.GetAsFloat()
+	if len(planBytes) == 0 {
+		return pf
+	}
+	newplan := &planpb.PlanNode{}
+	if err := proto.Unmarshal(planBytes, newplan); err != nil {
+		mlog.Error(context.TODO(), "unmarshal plan error", mlog.Err(err))
+		return pf
+	}
+	annplan, ok := newplan.GetNode().(*planpb.PlanNode_VectorAnns)
+	if !ok {
+		return pf
+	}
+	var searchParams map[string]any
+	if err := json.Unmarshal([]byte(annplan.VectorAnns.QueryInfo.GetSearchParams()), &searchParams); err != nil {
+		mlog.Error(context.TODO(), "unmarshal search param error", mlog.Err(err))
+		return pf
+	}
+	if v, ok := searchParams["pruning_factor"]; ok {
+		if f, ok := v.(float64); ok {
+			return f
+		}
+	}
+	return pf
+}
+
+// getFlexPruneParams resolves the flexible-prune parameters for a request.
+// Each value defaults to its global QueryNode config and can be overridden per
+// query via the ANN search_params keys:
+//
+//	"flexible_prune"          (bool)  -> enable adaptive per-query segment count
+//	"flexible_prune_scale"    (float) -> scale mapping tie-count to segment count
+//	"flexible_prune_tie_tau"  (float) -> near-tie distance threshold (>=1.0)
+func getFlexPruneParams(planBytes []byte) (flexible bool, scale float64, tau float64) {
+	cfg := &paramtable.Get().QueryNodeCfg
+	flexible = cfg.FlexiblePrune.GetAsBool()
+	scale = cfg.FlexiblePruneScale.GetAsFloat()
+	tau = cfg.FlexiblePruneTieTau.GetAsFloat()
+
+	if len(planBytes) == 0 {
+		return flexible, scale, tau
+	}
+	newplan := &planpb.PlanNode{}
+	if err := proto.Unmarshal(planBytes, newplan); err != nil {
+		mlog.Error(context.TODO(), "unmarshal plan error", mlog.Err(err))
+		return flexible, scale, tau
+	}
+	annplan, ok := newplan.GetNode().(*planpb.PlanNode_VectorAnns)
+	if !ok {
+		return flexible, scale, tau
+	}
+	var searchParams map[string]any
+	if err := json.Unmarshal([]byte(annplan.VectorAnns.QueryInfo.GetSearchParams()), &searchParams); err != nil {
+		mlog.Error(context.TODO(), "unmarshal search param error", mlog.Err(err))
+		return flexible, scale, tau
+	}
+	if v, ok := searchParams["flexible_prune"]; ok {
+		if b, ok := v.(bool); ok {
+			flexible = b
+		}
+	}
+	if v, ok := searchParams["flexible_prune_scale"]; ok {
+		if f, ok := v.(float64); ok {
+			scale = f
+		}
+	}
+	if v, ok := searchParams["flexible_prune_tie_tau"]; ok {
+		if f, ok := v.(float64); ok {
+			tau = f
+		}
+	}
+	return flexible, scale, tau
+}
+
+// rebuildCentroidIndex rebuilds the in-memory HNSW centroid index from the
+// current partition stats. Called after partition stats are updated. The index
+// is only built when the clustering key is a vector field.
+func (sd *shardDelegator) rebuildCentroidIndex() {
+	clusteringKeyField := clustering.GetClusteringKeyField(sd.collection.Schema())
+	if clusteringKeyField == nil || !typeutil.IsVectorType(clusteringKeyField.GetDataType()) {
+		return
+	}
+
+	// Look up the metric type from any loaded segment's index on the clustering field.
+	metricType := sd.getClusteringFieldMetricType(clusteringKeyField.GetFieldID())
+
+	sd.partitionStatsMut.Lock()
+	defer sd.partitionStatsMut.Unlock()
+	sd.centroidIndex = BuildCentroidIndex(sd.partitionStats, clusteringKeyField.GetFieldID(), metricType)
+}
+
+// getClusteringFieldMetricType retrieves the metric type from the index on the
+// clustering key field by inspecting loaded segments. Returns "L2" as default
+// if no index info is found.
+func (sd *shardDelegator) getClusteringFieldMetricType(fieldID int64) string {
+	sealedSegments := sd.segmentManager.GetBy(
+		segments.WithType(segments.SegmentTypeSealed),
+		segments.WithChannel(sd.vchannelName),
+	)
+	for _, seg := range sealedSegments {
+		indexInfos := seg.GetIndex(fieldID)
+		for _, info := range indexInfos {
+			if info.IndexInfo == nil {
+				continue
+			}
+			mt, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, info.IndexInfo.GetIndexParams())
+			if err == nil && mt != "" {
+				return mt
+			}
+		}
+	}
+	return distance.L2
 }
 
 // NewShardDelegator creates a new ShardDelegator instance with all fields initialized.

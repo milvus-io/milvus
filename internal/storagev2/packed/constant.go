@@ -22,7 +22,9 @@ const (
 	// DefaultBufferSize is the default buffer size for reading data from storage.
 	DefaultReadBufferSize = 32 * 1024 * 1024 // 32MB
 	// DefaultMultiPartUploadSize is the default size of each part of a multipart upload.
-	DefaultMultiPartUploadSize = 10 * 1024 * 1024 // 10MB
+	DefaultMultiPartUploadSize = 100 * 1024 * 1024 // 100MB
+	// SmallMultiPartUploadSize should be used where object sizes are not expected to pass 10000*SmallMultiPartUploadSize
+	SmallMultiPartUploadSize = 10 * 1024 * 1024 // 10MB
 	// Arrow will convert these field IDs to a metadata key named PARQUET:field_id on the appropriate field.
 	ArrowFieldIdMetadataKey = "PARQUET:field_id"
 

@@ -6,8 +6,26 @@
 #include <algorithm>
 #include <random>
 #include <stdexcept>
+#include <type_traits>
 
 namespace milvus::clustering {
+
+namespace {
+// Storage data type of a clustering key field holding T vectors.
+template <typename T>
+constexpr DataType
+VectorDataType() {
+    if constexpr (std::is_same_v<T, float16>) {
+        return DataType::VECTOR_FLOAT16;
+    } else if constexpr (std::is_same_v<T, bfloat16>) {
+        return DataType::VECTOR_BFLOAT16;
+    } else if constexpr (std::is_same_v<T, int8>) {
+        return DataType::VECTOR_INT8;
+    } else {
+        return DataType::VECTOR_FLOAT;
+    }
+}
+}  // namespace
 
 template <typename T>
 DatasetIterator<T>::DatasetIterator(
@@ -83,12 +101,14 @@ DatasetIterator<T>::Next() {
 
         part.storage_config[SEGMENT_INSERT_FILES_KEY] =
             std::vector<std::vector<std::string>>{{file}};
-        part.storage_config[DATA_TYPE_KEY] = DataType::VECTOR_FLOAT;
-        part.storage_config[ELEMENT_TYPE_KEY] = DataType::VECTOR_FLOAT;
+        part.storage_config[DATA_TYPE_KEY] = VectorDataType<T>();
+        part.storage_config[ELEMENT_TYPE_KEY] = VectorDataType<T>();
         part.storage_config[DIM_KEY] = dim_;
         part.storage_config[NUM_ROWS_KEY] = rows_to_fetch;
         part.storage_config[OFFSET_KEY] = cur_file_offset_rows_;
         part.storage_config[STORAGE_VERSION_KEY] = storage_version_;
+        part.storage_config[DOWNLOAD_BUFFER_LIMIT_KEY] =
+            DISK_INDEX_DOWNLOAD_BUFFER_LIMIT;
         if (storage_version_ == STORAGE_V3) {
             part.storage_config[SEGMENT_MANIFEST_KEY] = manifests_[segment_id];
         }
@@ -176,5 +196,8 @@ DatasetIterator<T>::notifyEOF() {
 
 template class DatasetIterator<float>;
 template class DatasetIterator<double>;
+template class DatasetIterator<float16>;
+template class DatasetIterator<bfloat16>;
+template class DatasetIterator<int8>;
 
 }  // namespace milvus::clustering

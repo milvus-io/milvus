@@ -52,6 +52,13 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     cachinglayer::ResourceUsage
     CellByteSize() const override;
 
+    // Knowhere's own size of the loaded native index (index_.Size()). This is
+    // what segment RAM-consumption reporting uses; it is deliberately separate
+    // from CellByteSize(), whose zero value makes the cache layer fall back to
+    // the translator's estimate. Returns 0 for an empty engine.
+    int64_t
+    NativeIndexSize() const;
+
     ReaderCaps
     Caps() const override;
 

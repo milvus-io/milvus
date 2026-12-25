@@ -210,6 +210,72 @@ func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarCompactionWithManifes
 	s.EqualValues(10239, totalRows)
 }
 
+// TestScalarCompactionWithManifestOnly reproduces the production failure where a
+// clustering compaction re-selects a StorageV3 (loon manifest) output segment as
+// its input. Such segments store their data in the manifest and carry empty
+// FieldBinlogs by design (see completeClusterCompactionMutation, which sets
+// Binlogs = seg.GetInsertLogs() — empty for v3 — and ManifestPath). Before the
+// fix, the binlogNum==0 guards in scalarAnalyzeSegment and mappingSegment rejected
+// these valid inputs with ErrIllegalCompactionPlan ("failed in mapping"). This
+// test feeds a manifest-only input (empty FieldBinlogs) and asserts the cycle
+// completes instead of being rejected.
+func (s *ClusteringCompactionTaskStorageV3Suite) TestScalarCompactionWithManifestOnly() {
+	var segmentID int64 = 1001
+
+	rootPath := s.T().TempDir()
+	paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, rootPath)
+	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+	defer paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key)
+	initcore.CleanArrowFileSystem()
+	initcore.InitLocalArrowFileSystem(rootPath)
+	s.task.compactionParams = compaction.GenParams()
+
+	_, _, _, _, manifest, _, _, err := s.initStorageV3Segments(10240, segmentID)
+	s.Require().NoError(err)
+	s.Require().NotEmpty(manifest)
+
+	// Manifest-only input: FieldBinlogs is empty, mirroring a v3 clustering output
+	// re-selected as an input by a subsequent clustering trigger.
+	s.task.plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{
+		{
+			CollectionID:   CollectionID,
+			PartitionID:    PartitionID,
+			SegmentID:      segmentID,
+			FieldBinlogs:   nil,
+			StorageVersion: storage.StorageV3,
+			Manifest:       manifest,
+			InsertChannel:  fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", CollectionID),
+		},
+	}
+
+	s.task.plan.Schema = genCollectionSchema()
+	s.task.plan.ClusteringKeyField = 100
+	s.task.plan.PreferSegmentRows = 2048
+	s.task.plan.MaxSegmentRows = 2048
+	s.task.plan.MaxSize = 1024 * 1024 * 1024
+	s.task.plan.PreAllocatedSegmentIDs = &datapb.IDRange{
+		Begin: 1,
+		End:   101,
+	}
+	s.task.plan.PreAllocatedLogIDs = &datapb.IDRange{
+		Begin: 200,
+		End:   2000,
+	}
+
+	compactionResult, err := s.task.Compact()
+	s.Require().NoError(err)
+	s.Require().NotNil(compactionResult)
+	s.Equal(5, len(compactionResult.GetSegments()))
+
+	var totalRows int64
+	for _, segment := range compactionResult.GetSegments() {
+		totalRows += segment.GetNumOfRows()
+		s.EqualValues(storage.StorageV3, segment.GetStorageVersion())
+		s.NotEmpty(segment.GetManifest())
+	}
+	s.EqualValues(10239, totalRows)
+}
+
 func (s *ClusteringCompactionTaskStorageV3Suite) initStorageV3Segments(rows int, segmentID int64) (
 	inserts map[int64]*datapb.FieldBinlog,
 	deltas *datapb.FieldBinlog,
@@ -602,7 +668,10 @@ func TestClusteringTextRewriteAcrossPartitionNamespaces(t *testing.T) {
 	require.True(t, task.lobContext.DecodeTextFromSource)
 	configs, err := task.lobContext.GetSourceTextColumnConfigs(segment.Manifest)
 	require.NoError(t, err)
-	reader, err := storage.NewTextDecodedManifestRecordReader(context.Background(), segment.Manifest, task.plan.Schema, configs,
+	// StorageV3 clustering compaction does not persist RowID in the output
+	// manifest; read it back with the same RowID-filtered schema production uses
+	// so the absent-field-fill reader does not fail on the non-nullable RowID.
+	reader, err := storage.NewTextDecodedManifestRecordReader(context.Background(), segment.Manifest, storage.FilterRowIDFromSchema(task.plan.Schema), configs,
 		storage.WithVersion(storage.StorageV3), storage.WithStorageConfig(fixture.cfg))
 	require.NoError(t, err)
 	defer reader.Close()
@@ -638,7 +707,9 @@ func TestClusteringTextAddedAfterAllSourceSegments(t *testing.T) {
 	require.EqualValues(t, rows, segment.NumOfRows)
 	configs, err := task.lobContext.GetSourceTextColumnConfigs(segment.Manifest)
 	require.NoError(t, err)
-	reader, err := storage.NewTextDecodedManifestRecordReader(context.Background(), segment.Manifest, task.plan.Schema, configs,
+	// V3 output has no persisted RowID; read with the RowID-filtered schema
+	// production uses (see note in the sibling text test above).
+	reader, err := storage.NewTextDecodedManifestRecordReader(context.Background(), segment.Manifest, storage.FilterRowIDFromSchema(task.plan.Schema), configs,
 		storage.WithVersion(storage.StorageV3), storage.WithStorageConfig(fixture.cfg))
 	require.NoError(t, err)
 	defer reader.Close()

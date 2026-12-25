@@ -126,6 +126,7 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 
 	n := len(req.GetSegmentStats())
 	numRowsMap := make(map[int64]int64, n)
+	manifests := make(map[int64]string)
 	segmentInsertFilesMap := make(map[int64]*clusteringpb.InsertFiles, n)
 	segmentInsertFilesMapV2 := make(map[int64]*indexcgopb.SegmentInsertFiles)
 	manifestPathsMap := make(map[int64]string, n)
@@ -142,15 +143,16 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		}
 
 		mlog.Info(context.TODO(), "append segment rows", mlog.FieldSegmentID(segID), mlog.Int64("rows", stats.GetNumRows()))
-		insertFiles := make([]string, 0, len(stats.GetLogIDs()))
-		for _, id := range stats.GetLogIDs() {
-			path := metautil.BuildInsertLogPath(req.GetStorageConfig().RootPath,
-				req.GetCollectionID(), req.GetPartitionID(), segID, req.GetFieldID(), id)
-			insertFiles = append(insertFiles, path)
-		}
-		segmentInsertFilesMap[segID] = &clusteringpb.InsertFiles{InsertFiles: insertFiles}
-
 		if req.StorageVersion == storage.StorageV2 || req.StorageVersion == storage.StorageV3 {
+			// V2/V3: the C++ analyze consumer (KmeansClustering::Run) reads only
+			// segment_insert_files (field 19) for STORAGE_V2 and manifest_paths
+			// (field 17) for STORAGE_V3. It never reads insert_files (field 13)
+			// in these branches, so building it here only duplicates the
+			// per-segment file-path catalog and inflates the serialized
+			// AnalyzeInfo, which is parsed across cgo by protobuf's
+			// ParseFromArray and is subject to protobuf's hard 2 GiB message
+			// limit. On large partitions that duplicate is what tips the blob
+			// over the limit, so only field 19 is populated here.
 			fieldBinLogs := make([]*datapb.FieldBinlog, 0)
 			for _, binlog := range req.InsertFiles[segID].BinLogs {
 				requestFieldID := req.GetFieldID()
@@ -182,6 +184,16 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 					req.GetPartitionID(),
 					segID)
 			}
+		} else {
+			// V1: the C++ consumer reads insert_files (field 13), reconstructed
+			// here from the clustering field's log IDs.
+			insertFiles := make([]string, 0, len(stats.GetLogIDs()))
+			for _, id := range stats.GetLogIDs() {
+				path := metautil.BuildInsertLogPath(req.GetStorageConfig().RootPath,
+					req.GetCollectionID(), req.GetPartitionID(), segID, req.GetFieldID(), id)
+				insertFiles = append(insertFiles, path)
+			}
+			segmentInsertFilesMap[segID] = &clusteringpb.InsertFiles{InsertFiles: insertFiles}
 		}
 	}
 
@@ -214,14 +226,18 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		MinClusterRatio:    req.GetMinClusterSizeRatio(),
 		MaxClusterRatio:    req.GetMaxClusterSizeRatio(),
 		MaxClusterSize:     req.GetMaxClusterSize(),
+		BalanceRatio:       req.GetBalanceRatio(),
 		NumRows:            numRowsMap,
 		InsertFiles:        segmentInsertFilesMap,
 		FieldSchema:        field,
 		ManifestPaths:      manifestPathsMap,
+		Manifests:          manifests,
 		StorageVersion:     storageVersion,
 		SegmentInsertFiles: segmentInsertFilesMapV2,
 		TrainBufferSize:    req.GetTrainBufferSize(),
 		AssignBufferSize:   req.GetAssignBufferSize(),
+		AssignOnly:         req.GetAssignOnly(),
+		MetricType:         req.GetMetricType(),
 	}
 }
 

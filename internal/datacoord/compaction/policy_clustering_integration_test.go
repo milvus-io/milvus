@@ -483,10 +483,11 @@ func (s *ClusteringCompactionPolicySuite) TestTimeIntervalLogic() {
 				},
 			},
 			100,
+			// Row-ratio based (Kioxia): 600 new rows vs 1000 rows covered by the
+			// current partition stats => 0.6 >= newDataSizeRatio (0.5) => full compaction.
 			[]*meta.SegmentInfo{
-				{
-					SegmentInfo: &datapb.SegmentInfo{ID: 9999, Stats: &datapb.Statistics{InsertBinlogSize: 1024 * 1024 * 1024 * 10}},
-				},
+				{SegmentInfo: &datapb.SegmentInfo{ID: 100000, NumOfRows: 1000}},
+				{SegmentInfo: &datapb.SegmentInfo{ID: 9999, NumOfRows: 600}},
 			},
 			true,
 		},
@@ -503,10 +504,11 @@ func (s *ClusteringCompactionPolicySuite) TestTimeIntervalLogic() {
 				},
 			},
 			100,
+			// 10 new rows vs 1000 covered rows => 0.01, below the full ratio; a
+			// scalar (non-vector) clustering key never takes the tail path.
 			[]*meta.SegmentInfo{
-				{
-					SegmentInfo: &datapb.SegmentInfo{ID: 9999, Stats: &datapb.Statistics{InsertBinlogSize: 1024}},
-				},
+				{SegmentInfo: &datapb.SegmentInfo{ID: 100000, NumOfRows: 1000}},
+				{SegmentInfo: &datapb.SegmentInfo{ID: 9999, NumOfRows: 10}},
 			},
 			false,
 		},
@@ -523,9 +525,49 @@ func (s *ClusteringCompactionPolicySuite) TestTimeIntervalLogic() {
 				partitionStatsMeta.PartitionStatsInfos[channel][partitionID].CurrentVersion = test.currentVersion
 			}
 
-			succeed, err := policy.TriggerClusteringCompactionPolicy(ctx, partitionStatsMeta, collectionID, partitionID, channel, test.segments)
+			// clusteringKeyField only selects full-vs-tail mode (via IsVectorType);
+			// these scenarios assert the data-size/version decision, so a non-vector
+			// (empty) field keeps them on the scalar path they were written for.
+			succeed, _, _, err := policy.TriggerClusteringCompactionPolicy(ctx, partitionStatsMeta, collectionID, partitionID, channel, test.segments, &schemapb.FieldSchema{})
 			s.NoError(err)
 			s.Equal(test.succeed, succeed)
 		})
 	}
+}
+
+// TestTailModeDecision pins the Kioxia tail-mode decision: with a vector
+// clustering key, new unassigned data that is below the full-compaction ratio
+// but at/above newTailDataSizeRatio must trigger a tail (partial) compaction.
+func (s *ClusteringCompactionPolicySuite) TestTailModeDecision() {
+	ctx := context.TODO()
+	collectionID := int64(100)
+	partitionID := int64(101)
+	channel := "ch1"
+
+	partitionStatsMeta, err := partitionstats.NewPartitionStatsMeta(ctx, s.catalog)
+	s.NoError(err)
+	partitionstats.SeedPartitionStatsInfo(partitionStatsMeta, &datapb.PartitionStatsInfo{
+		CollectionID: collectionID,
+		PartitionID:  partitionID,
+		VChannel:     channel,
+		CommitTime:   time.Now().Add(-3 * time.Hour).Unix(), // between min and max interval
+		SegmentIDs:   []int64{100000},
+		Version:      100,
+	})
+	partitionStatsMeta.PartitionStatsInfos[channel][partitionID].CurrentVersion = 100
+
+	// 200 unassigned rows vs 1000 rows covered by the previous full compaction:
+	// 0.2 < newDataSizeRatio (0.5) but >= newTailDataSizeRatio (0.1).
+	segments := []*meta.SegmentInfo{
+		{SegmentInfo: &datapb.SegmentInfo{ID: 100000, NumOfRows: 1000}},
+		{SegmentInfo: &datapb.SegmentInfo{ID: 9999, NumOfRows: 200}},
+	}
+	vectorKey := &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}
+
+	succeed, mode, partial, err := policy.TriggerClusteringCompactionPolicy(ctx, partitionStatsMeta, collectionID, partitionID, channel, segments, vectorKey)
+	s.NoError(err)
+	s.True(succeed)
+	s.Equal(datapb.ClusteringCompactionMode_tail, mode)
+	s.Len(partial, 1)
+	s.Equal(int64(9999), partial[0].GetID())
 }
