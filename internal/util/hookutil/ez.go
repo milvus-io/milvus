@@ -73,6 +73,43 @@ func ParseEzIDFromProperties(properties []*commonpb.KeyValuePair) (int64, bool) 
 
 // parseTargetEzID requires at most one positive encryption zone ID on the target schema.
 func parseTargetEzID(properties []*commonpb.KeyValuePair) (int64, bool, error) {
+	return parseUniqueEzID(properties, "target")
+}
+
+// IsSnapshotEncrypted checks both copies of a snapshot's collection properties.
+// An ID may be mirrored across the lists, but each list must be unambiguous.
+func IsSnapshotEncrypted(schema, collection []*commonpb.KeyValuePair) (bool, error) {
+	var sourceID int64
+	for _, properties := range [][]*commonpb.KeyValuePair{schema, collection} {
+		for _, property := range properties {
+			if !strings.HasPrefix(property.GetKey(), "cipher.") {
+				continue
+			}
+			if property.GetKey() != common.EncryptionEzIDKey {
+				return false, merr.WrapErrParameterInvalidMsg("unexpected cipher property on snapshot collection")
+			}
+			// Snapshot metadata requires unsigned decimal syntax. The target
+			// parser also accepts a leading plus sign.
+			if strings.HasPrefix(property.GetValue(), "+") {
+				return false, merr.WrapErrParameterInvalidMsg("invalid snapshot %s", common.EncryptionEzIDKey)
+			}
+		}
+		id, found, err := parseUniqueEzID(properties, "snapshot")
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			continue
+		}
+		if sourceID != 0 && sourceID != id {
+			return false, merr.WrapErrParameterInvalidMsg("conflicting %s in snapshot", common.EncryptionEzIDKey)
+		}
+		sourceID = id
+	}
+	return sourceID != 0, nil
+}
+
+func parseUniqueEzID(properties []*commonpb.KeyValuePair, owner string) (int64, bool, error) {
 	var id int64
 	var found bool
 	for _, property := range properties {
@@ -80,11 +117,11 @@ func parseTargetEzID(properties []*commonpb.KeyValuePair) (int64, bool, error) {
 			continue
 		}
 		if found {
-			return 0, false, merr.WrapErrParameterInvalidMsg("duplicate target %s", common.EncryptionEzIDKey)
+			return 0, false, merr.WrapErrParameterInvalidMsg("duplicate %s %s", owner, common.EncryptionEzIDKey)
 		}
 		parsed, err := strconv.ParseInt(property.GetValue(), 10, 64)
 		if err != nil || parsed <= 0 {
-			return 0, false, merr.WrapErrParameterInvalidMsg("invalid target %s", common.EncryptionEzIDKey)
+			return 0, false, merr.WrapErrParameterInvalidMsg("invalid %s %s", owner, common.EncryptionEzIDKey)
 		}
 		id = parsed
 		found = true
