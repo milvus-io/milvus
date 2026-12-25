@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -44,6 +45,8 @@ func (impl *shardInterceptor) initOpTable() {
 		message.MessageTypeCreateCollection:   impl.handleCreateCollection,
 		message.MessageTypeRestoreSnapshot:    impl.handleRestoreSnapshot,
 		message.MessageTypeDropCollection:     impl.handleDropCollection,
+		message.MessageTypeCreateIndex:        impl.handleCreateIndex,
+		message.MessageTypeDropIndex:          impl.handleDropIndex,
 		message.MessageTypeCreatePartition:    impl.handleCreatePartition,
 		message.MessageTypeDropPartition:      impl.handleDropPartition,
 		message.MessageTypeInsert:             impl.handleInsertMessage,
@@ -122,7 +125,36 @@ func (impl *shardInterceptor) handleCreateCollection(ctx context.Context, msg me
 	// schemas decoded from legacy CreateCollection messages.
 	schema := impl.shardManager.GetCollectionSchemaSnapshot(header.GetCollectionId())
 	impl.allocFunctionRunners(header.GetCollectionId(), createCollectionMsg.VChannel(), schema)
-	impl.pkIndex.onCreateCollection(ctx, createCollectionMsg.VChannel(), header.GetCollectionId(), schema)
+	return msgID, nil
+}
+
+// handleCreateIndex marks the primary key index of a data vchannel pending
+// observe when a KV primary key CreateIndex message (native or replicated) is
+// appended under the vchannel exclusive lock.
+func (impl *shardInterceptor) handleCreateIndex(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	header := message.MustAsMutableCreateIndexMessageV2(msg).Header()
+	if impl.pkIndex == nil || header.GetIndexType() != common.KVIndexType {
+		return appendOp(ctx, msg)
+	}
+	msgID, err := appendOp(ctx, msg)
+	if err != nil {
+		return msgID, err
+	}
+	impl.pkIndex.onCreateIndexPending(msg.VChannel(), header.GetIndexId(), msg.TimeTick())
+	return msgID, nil
+}
+
+// handleDropIndex marks the primary key index dropped on the append path after
+// a KV primary key DropIndex message is appended.
+func (impl *shardInterceptor) handleDropIndex(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	msgID, err := appendOp(ctx, msg)
+	if err != nil {
+		return msgID, err
+	}
+	header := message.MustAsMutableDropIndexMessageV2(msg).Header()
+	if impl.pkIndex != nil && header.GetIndexType() == common.KVIndexType {
+		impl.pkIndex.onDropIndexAppended(msg.VChannel(), header.GetIndexIds(), msg.TimeTick())
+	}
 	return msgID, nil
 }
 
@@ -141,6 +173,9 @@ func (impl *shardInterceptor) handleDropCollection(ctx context.Context, msg mess
 		return msgID, err
 	}
 	impl.shardManager.DropCollection(message.MustAsImmutableDropCollectionMessageV1(msg.IntoImmutableMessage(msgID)))
+	if impl.pkIndex != nil {
+		impl.pkIndex.onDropIndexAppended(dropCollectionMessage.VChannel(), nil, msg.TimeTick())
+	}
 	function.GetManager().Release(dropCollectionMessage.Header().GetCollectionId(), WALFunctionRunnerKey(dropCollectionMessage.VChannel()))
 	return msgID, nil
 }
@@ -314,6 +349,20 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 	if err := impl.shardManager.CheckIfCollectionExists(header.GetCollectionId()); err != nil {
 		// The collection can not be deleted at current shard, ignored
 		return nil, status.NewUnrecoverableError(err.Error())
+	}
+
+	outMsg, skip, err := impl.pkIndex.filterDeleteMessage(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	if skip {
+		return nil, status.NewIgnoreOperation("delete skipped: no primary keys match partition on vchannel %s", msg.VChannel())
+	}
+	if outMsg != nil {
+		filteredHeader := message.MustAsMutableDeleteMessageV1(outMsg).Header()
+		impl.shardManager.RecordDelete(outMsg.VChannel(), outMsg.TimeTick(), filteredHeader.GetRows(), uint64(outMsg.EstimateSize()))
+		utility.SetAppendResultMessage(ctx, outMsg)
+		return appendOp(ctx, outMsg)
 	}
 
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
@@ -524,14 +573,6 @@ func (u mutableInsertOrUpsert) OverwriteBody(insert *msgpb.InsertRequest) {
 }
 
 func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (msgID message.MessageID, err error) {
-	attempt := getPKIndexAttempt(ctx)
-	appendDispatched := false
-	defer func() {
-		if err != nil && !appendDispatched {
-			attempt.markRejectedBeforeAppend()
-		}
-	}()
-
 	// Hold one specialized wrapper through validation, materialization and assignment.
 	mutable := mutableInsertOrUpsert{ctx: ctx}
 	switch msg.MessageType() {
@@ -746,7 +787,6 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	if rewritten != nil {
 		utility.SetAppendResultMessage(ctx, outMsg)
 	}
-	appendDispatched = true
 	return appendOp(ctx, outMsg)
 }
 
