@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -243,7 +245,16 @@ func (s *Inspector) inspect() {
 	for _, job := range jobs {
 		isLegacy := isLegacyUpgradeCopyJob(job)
 		tasks := s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId())
+		var coveredTargets map[int64]struct{}
+		if isLegacy && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed && len(job.GetIdMappings()) > 0 {
+			coveredTargets = make(map[int64]struct{}, len(job.GetIdMappings()))
+		}
 		for _, task := range tasks {
+			if coveredTargets != nil {
+				for _, mapping := range task.GetIdMappings() {
+					coveredTargets[mapping.GetTargetSegmentId()] = struct{}{}
+				}
+			}
 			switch task.GetState() {
 			case datapb.CopySegmentTaskState_CopySegmentTaskPending:
 				if !isLegacy {
@@ -255,6 +266,15 @@ func (s *Inspector) inspect() {
 				if isLegacy && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
 					s.ProcessFailed(task)
 				}
+			}
+		}
+		if coveredTargets != nil {
+			for _, mapping := range job.GetIdMappings() {
+				targetSegID := mapping.GetTargetSegmentId()
+				if _, ok := coveredTargets[targetSegID]; ok {
+					continue
+				}
+				s.dropTargetSegment(job.GetJobId(), targetSegID)
 			}
 		}
 	}
@@ -312,23 +332,25 @@ func (s *Inspector) ProcessFailed(task CopySegmentTask) {
 	}
 	// Drop target segments if copy failed
 	for _, mapping := range task.GetIdMappings() {
-		targetSegID := mapping.GetTargetSegmentId()
-		segment := s.Meta.GetSegment(s.Ctx, targetSegID)
-		if segment == nil || (segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) {
-			continue
-		}
-
-		err := s.Meta.UpdateSegmentsInfo(s.Ctx,
-			meta.UpdateStatusOperator(targetSegID, commonpb.SegmentState_Dropped),
-			meta.UpdateIsImporting(targetSegID, false))
-		if err != nil {
-			mlog.Warn(s.Ctx, "failed to drop target segment after copy task failed",
-				WrapCopySegmentTaskLog(task, mlog.Int64("segmentID", targetSegID), mlog.Err(err))...)
-		} else {
-			mlog.Info(s.Ctx, "dropped target segment after copy task failed",
-				WrapCopySegmentTaskLog(task, mlog.Int64("segmentID", targetSegID))...)
-		}
+		s.dropTargetSegment(task.GetJobId(), mapping.GetTargetSegmentId())
 	}
+}
+
+func (s *Inspector) dropTargetSegment(jobID, targetSegID int64) {
+	segment := s.Meta.GetSegment(s.Ctx, targetSegID)
+	if segment == nil || (segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) {
+		return
+	}
+	err := s.Meta.UpdateSegmentsInfo(s.Ctx,
+		meta.UpdateStatusOperator(targetSegID, commonpb.SegmentState_Dropped),
+		meta.UpdateIsImporting(targetSegID, false))
+	if err != nil {
+		mlog.RatedWarn(s.Ctx, rate.Every(10*time.Second), "failed to drop target segment after copy task failed",
+			mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID), mlog.Err(err))
+		return
+	}
+	mlog.Info(s.Ctx, "dropped target segment after copy task failed",
+		mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID))
 }
 
 func (s *Inspector) releaseTerminalWorker(task CopySegmentTask) {

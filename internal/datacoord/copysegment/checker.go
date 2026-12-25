@@ -369,17 +369,8 @@ func (c *Checker) checkPendingJob(job CopySegmentJob) {
 
 	// Step 1: Validate job has segment mappings
 	idMappings := job.GetIdMappings()
-	if len(idMappings) == 0 && job.(*Job).GetCreatesCollection() {
-		c.finishJob(job, 0)
-		return
-	}
 	if len(idMappings) == 0 {
-		log.Warn(c.Ctx, "no id mappings to copy, mark job as completed")
-		if err := c.CopyMeta.UpdateJobStateAndReleaseRef(c.Ctx, job.GetJobId(),
-			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted),
-			UpdateCopyJobReason("no segments to copy")); err != nil {
-			log.Error(c.Ctx, "failed to update empty job state to Completed", mlog.Err(err))
-		}
+		c.finishJob(job, 0)
 		return
 	}
 
@@ -599,7 +590,31 @@ func (c *Checker) checkCopyingJob(job CopySegmentJob) {
 	c.finishJob(job, totalRows)
 }
 
+func (c *Checker) abortLegacyCopyGroups(job CopySegmentJob) error {
+	if c.Meta == nil {
+		return nil
+	}
+	for _, t := range c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId()) {
+		g := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "")
+		if g == nil || g.State == model.SegmentChangeStateCommitted {
+			continue
+		}
+		if err := c.Meta.AbortProducerChange(c.Ctx, g, "copy job failed"); err != nil {
+			if fresh := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), ""); fresh != nil && fresh.State == model.SegmentChangeStateCommitted {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *Checker) failLegacyUpgradeJob(job CopySegmentJob) {
+	if err := c.abortLegacyCopyGroups(job); err != nil {
+		mlog.RatedWarn(c.Ctx, rate.Every(10*time.Second), "failed to abort legacy copy publication group before failing job",
+			mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+		return
+	}
 	if err := c.CopyMeta.UpdateJobStateAndReleaseRef(c.Ctx, job.GetJobId(),
 		UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
 		UpdateCopyJobReason(legacyUpgradeCopyJobFailReason)); err != nil {
@@ -960,6 +975,15 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 				continue
 			}
 			log.Info(c.Ctx, "copy segment task removed", WrapCopySegmentTaskLog(task)...)
+		}
+
+		if c.Meta != nil && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed && isLegacyUpgradeCopyJob(job) {
+			for _, mapping := range job.GetIdMappings() {
+				if c.Meta.GetSegment(c.Ctx, mapping.GetTargetSegmentId()) != nil {
+					shouldRemoveJob = false
+					break
+				}
+			}
 		}
 
 		// Remove job only if all tasks removed

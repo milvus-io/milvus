@@ -1436,7 +1436,7 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 			return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrServiceInternalMsg("copy segment job %d not found", task.GetJobId()))
 		}
 		if isLegacyUpgradeCopyJob(job) {
-			return failCopySegmentSync(ctx, task, copyMeta, errors.New(legacyUpgradeCopyJobFailReason))
+			return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrServiceInternalMsg("%s", legacyUpgradeCopyJobFailReason))
 		}
 		if err := validateV0CopyDestinations(task, resp.GetSegmentResults(), mt); err != nil {
 			return failCopySegmentSync(ctx, task, copyMeta, err)
