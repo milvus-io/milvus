@@ -78,6 +78,7 @@ class MmapChunkTarget : public ChunkTarget {
     tell() override;
 
  private:
+    friend class storage::FileWriterTestAccessor;
     void
     flush();
 

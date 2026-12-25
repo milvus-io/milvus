@@ -102,6 +102,11 @@ InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config) {
     }
 }
 
+void
+SetMmapWriteback(bool enabled) {
+    milvus::storage::MmapManager::GetInstance().SetWritebackEnabled(enabled);
+}
+
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config) {
     try {

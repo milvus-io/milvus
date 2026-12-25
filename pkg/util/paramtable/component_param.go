@@ -3881,7 +3881,7 @@ type queryNodeConfig struct {
 	MmapScalarField                     ParamItem `refreshable:"false"`
 	MmapScalarIndex                     ParamItem `refreshable:"false"`
 	MmapPopulate                        ParamItem `refreshable:"false"`
-	MmapWriteback                       ParamItem `refreshable:"false"`
+	MmapWriteback                       ParamItem `refreshable:"true"`
 	MmapJSONStats                       ParamItem `refreshable:"false"`
 	GrowingMmapEnabled                  ParamItem `refreshable:"false"`
 	FixedFileSizeForMmapManager         ParamItem `refreshable:"false"`
@@ -4806,7 +4806,7 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Key:          "queryNode.mmap.writeback",
 		Version:      "2.6.29",
 		DefaultValue: "false",
-		Doc:          "Enable fdatasync after writing each mmap field data file with buffered I/O.",
+		Doc:          "Call fdatasync when finishing each buffered mmap field data file. Each mmap writer reads this setting once when created.",
 		Export:       false,
 	}
 	p.MmapWriteback.Init(base.mgr)
