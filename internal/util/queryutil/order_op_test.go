@@ -19,6 +19,7 @@ package queryutil
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -903,6 +904,61 @@ func TestOrderByTopKAllTied(t *testing.T) {
 		require.Len(t, indices, int(k))
 		for i, index := range indices {
 			require.Equal(t, i, index, "K=%d", k)
+		}
+	}
+}
+
+// NaN sorts after every number, so LIMIT k returns the first k rows of the
+// full order for every k.
+func TestOrderByLimitOperator_NaNOrdering(t *testing.T) {
+	nan := math.NaN()
+	ids := []int64{1, 2, 3, 4, 5}
+	values := []float64{2, nan, 1, nan, math.Inf(1)}
+
+	makeResult := func(dataType schemapb.DataType) *internalpb.RetrieveResults {
+		scalars := &schemapb.ScalarField{}
+		if dataType == schemapb.DataType_Float {
+			data := make([]float32, len(values))
+			for i, v := range values {
+				data[i] = float32(v)
+			}
+			scalars.Data = &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: data}}
+		} else {
+			scalars.Data = &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: append([]float64(nil), values...)}}
+		}
+		return &internalpb.RetrieveResults{
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: append([]int64(nil), ids...)}},
+			},
+			FieldsData: []*schemapb.FieldData{
+				makePKField(append([]int64(nil), ids...)),
+				{Type: dataType, FieldName: "value", FieldId: 2, Field: &schemapb.FieldData_Scalars{Scalars: scalars}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name      string
+		ascending bool
+		expected  []int64
+	}{
+		{"asc", true, []int64{3, 1, 5, 2, 4}},
+		{"desc", false, []int64{2, 4, 5, 1, 3}},
+	}
+	for _, dataType := range []schemapb.DataType{schemapb.DataType_Float, schemapb.DataType_Double} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s_%s", dataType, tt.name), func(t *testing.T) {
+				orderByFields := []*orderby.OrderByField{
+					{FieldID: 2, FieldName: "value", Ascending: tt.ascending, DataType: dataType},
+				}
+				for limit := 1; limit <= len(ids); limit++ {
+					op := NewOrderByLimitOperator(orderByFields, int64(limit))
+					outputs, err := op.Run(context.Background(), nil, makeResult(dataType))
+					require.NoError(t, err)
+					sorted := outputs[0].(*internalpb.RetrieveResults)
+					assert.Equal(t, tt.expected[:limit], sorted.GetIds().GetIntId().GetData(), "limit %d", limit)
+				}
+			})
 		}
 	}
 }
