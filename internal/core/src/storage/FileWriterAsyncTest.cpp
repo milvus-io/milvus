@@ -1497,6 +1497,30 @@ TEST_F(FileWriterAsyncTest, ErrorsAndZeroWritesPreserveFileWriteCode) {
     }
 }
 
+TEST_F(FileWriterAsyncTest, NestedWriteBatchStaysOnItsFileWorker) {
+    LocalFileIOPool::GetInstance().Configure(1);
+    const LoadOrder order{LoadSchedulingPriority::High, 41};
+    auto& pool = LocalFileIOPool::GetInstance();
+    const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    auto close_file = folly::makeGuard([&] { close(fd); });
+    std::promise<void> queued;
+    auto marker = queued.get_future();
+    auto outer = [&]() -> folly::coro::Task<void> {
+        ResolveLoadExecutor(pool.GetExecutor(), order.priority, order.sequence)
+            ->add([&] { queued.set_value(); });
+        auto& backend = AsyncFileIO::GetInstance(AsyncFileIO::Backend::Pool);
+        const auto result = co_await backend.Write(
+            fd, "x", 1, 0, io::Priority::HIGH, {}, order);
+        EXPECT_EQ(result, 1);
+        EXPECT_EQ(marker.wait_for(std::chrono::seconds(0)),
+                  std::future_status::timeout);
+    };
+    blockingWait(
+        RunLocalFileWriteAsync(outer(), order, AsyncFileIO::Backend::Pool));
+    marker.get();
+}
+
 TEST_F(FileWriterAsyncTest, PoolWritesHonorExplicitLoadOrder) {
     const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
     ASSERT_GE(fd, 0);
