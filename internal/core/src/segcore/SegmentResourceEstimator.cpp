@@ -1318,7 +1318,7 @@ GetRuntimeLimits(int64_t storage_version) {
         async_load ? storage::LocalFileIOPool::GetInstance().GetWorkerCount()
                    : 0;
     return {workers,
-            storage::FileWriter::GetBufferSize(),
+            storage::FileWriterConfig::Get().buffer_size,
             async_load,
             sync_workers,
             local_workers != 0 ? local_workers : async_workers,

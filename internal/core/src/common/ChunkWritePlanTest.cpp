@@ -98,7 +98,7 @@ class ChunkWritePlanFileTest : public testing::Test {
         char path[] = "/tmp/milvus-chunk-plan-XXXXXX";
         ASSERT_NE(mkdtemp(path), nullptr);
         dir_ = path;
-        old_mode_ = FileWriter::GetMode();
+        old_mode_ = FileWriterConfig::Get().mode;
         old_backend_ = AsyncFileIO::GetBackend();
         io::WriteRateLimiter::GetInstance().Configure(
             100000, 81920, 327680, -1, -1, -1);
@@ -106,7 +106,8 @@ class ChunkWritePlanFileTest : public testing::Test {
     void
     TearDown() override {
         AsyncFileIO::SetBackend(old_backend_);
-        FileWriter::Configure(old_mode_, FileWriter::GetBufferSize());
+        FileWriterConfig::Configure(old_mode_,
+                                    FileWriterConfig::Get().buffer_size);
         LocalFileIOPool::GetInstance().Configure(0);
         std::filesystem::remove_all(dir_);
     }
@@ -121,7 +122,8 @@ TEST_F(ChunkWritePlanFileTest,
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
         for (auto mode : {WriteMode::BUFFERED, WriteMode::DIRECT}) {
-            FileWriter::Configure(mode, FileWriter::GetBufferSize());
+            FileWriterConfig::Configure(mode,
+                                        FileWriterConfig::Get().buffer_size);
             const auto path = (dir_ / "data").string();
             auto source = std::make_shared<std::string>(
                 2 * FileWriter::kChunkBlockBytes + 37, 'a');
@@ -191,7 +193,8 @@ TEST_F(ChunkWritePlanFileTest, BackendSwitchBetweenDispatchAndOpen) {
 
 TEST_F(ChunkWritePlanFileTest, PoolTargetCanFinishInsideItsOnlyWorker) {
     AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
-    FileWriter::Configure(WriteMode::BUFFERED, FileWriter::GetBufferSize());
+    FileWriterConfig::Configure(WriteMode::BUFFERED,
+                                FileWriterConfig::Get().buffer_size);
     LocalFileIOPool::GetInstance().Configure(1);
     folly::coro::blockingWait(RunLocalFileIOAsync(
         [&] {

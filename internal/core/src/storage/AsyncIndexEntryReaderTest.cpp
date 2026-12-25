@@ -1287,16 +1287,18 @@ TEST_F(AsyncIndexEntryReaderTest,
         folly::makeGuard([&] { AsyncFileIO::SetBackend(old_backend); });
     const auto data = GeneratePattern(kStreamSliceAlignment);
     milvus::test::ScopedLoadTransientBudget budget_guard(
-        2 * data.size() + 2 * FileWriter::ALIGNMENT_MASK);
+        2 * data.size() + 2 * FileWriterConfig::ALIGNMENT_MASK);
     auto& budget = LoadAdmissionController::GetInstance();
     const auto old_slots = budget.CapacitySlots();
     budget.SetCapacitySlots(1);
     auto& pool = LocalFileIOPool::GetInstance();
     pool.Configure(1);
-    const auto old_mode = FileWriter::GetMode();
-    FileWriter::Configure(WriteMode::DIRECT, FileWriter::GetBufferSize());
+    const auto old_mode = FileWriterConfig::Get().mode;
+    FileWriterConfig::Configure(WriteMode::DIRECT,
+                                FileWriterConfig::Get().buffer_size);
     auto restore = folly::makeGuard([&] {
-        FileWriter::Configure(old_mode, FileWriter::GetBufferSize());
+        FileWriterConfig::Configure(old_mode,
+                                    FileWriterConfig::Get().buffer_size);
         pool.Configure(0);
         budget.SetCapacitySlots(old_slots);
     });
@@ -1368,10 +1370,13 @@ TEST_F(AsyncIndexEntryReaderTest,
 
 TEST_F(AsyncIndexEntryReaderTest, SharedFilePadsEntryBoundaries) {
     milvus::test::ScopedLoadTransientBudget budget_guard(0);
-    const auto old_mode = FileWriter::GetMode();
-    FileWriter::Configure(WriteMode::DIRECT, FileWriter::GetBufferSize());
-    auto restore = folly::makeGuard(
-        [&] { FileWriter::Configure(old_mode, FileWriter::GetBufferSize()); });
+    const auto old_mode = FileWriterConfig::Get().mode;
+    FileWriterConfig::Configure(WriteMode::DIRECT,
+                                FileWriterConfig::Get().buffer_size);
+    auto restore = folly::makeGuard([&] {
+        FileWriterConfig::Configure(old_mode,
+                                    FileWriterConfig::Get().buffer_size);
+    });
     const auto a = GeneratePattern(33);
     const auto b = GeneratePattern(45);
     const auto path = kV3FilePath + "_shared_unaligned_file";
@@ -1384,23 +1389,25 @@ TEST_F(AsyncIndexEntryReaderTest, SharedFilePadsEntryBoundaries) {
     auto reader = OpenAsyncReader(CreateInputStream(path));
     const auto local = GetRootPath() + "/shared_unaligned_file";
     auto staging = std::make_shared<IndexFileTarget>(
-        local, FileWriter::ALIGNMENT_BYTES + b.size(), false);
+        local, FileWriterConfig::ALIGNMENT_BYTES + b.size(), false);
     // The reserved padding must not overlap another entry's data.
     EXPECT_THROW(
         folly::coro::blockingWait(ReadEntriesForTest(
             *reader,
-            {{"a", FileEntryTarget{staging, 0, FileWriter::ALIGNMENT_BYTES}},
+            {{"a",
+              FileEntryTarget{staging, 0, FileWriterConfig::ALIGNMENT_BYTES}},
              {"b", FileEntryTarget{staging, a.size(), b.size()}}},
             milvus::proto::common::LoadPriority::LOW)),
         milvus::SegcoreError);
     auto plan = folly::coro::blockingWait(ReadEntriesForTest(
         *reader,
-        {{"a", FileEntryTarget{staging, 0, FileWriter::ALIGNMENT_BYTES}},
+        {{"a", FileEntryTarget{staging, 0, FileWriterConfig::ALIGNMENT_BYTES}},
          {"b",
-          FileEntryTarget{staging, FileWriter::ALIGNMENT_BYTES, b.size()}}},
+          FileEntryTarget{
+              staging, FileWriterConfig::ALIGNMENT_BYTES, b.size()}}},
         milvus::proto::common::LoadPriority::LOW));
     auto expected = a;
-    expected.resize(FileWriter::ALIGNMENT_BYTES, 0);
+    expected.resize(FileWriterConfig::ALIGNMENT_BYTES, 0);
     expected.insert(expected.end(), b.begin(), b.end());
     EXPECT_EQ(ReadLocalFileBytes(local), expected);
 }

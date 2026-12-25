@@ -972,7 +972,7 @@ IndexEntryReader::ReadEntrySlicesAsync(
                         ? EncryptedStreamBudgetBytes(slice->remote_bytes, len)
                         : SaturatingMultiply(len, kFileStreamBufferMultiplier);
                 auto lease = co_await AcquireEntrySlice(
-                    SaturatingAdd(bytes, 2 * FileWriter::ALIGNMENT_MASK),
+                    SaturatingAdd(bytes, 2 * FileWriterConfig::ALIGNMENT_MASK),
                     admission_priority_,
                     sequence_id_,
                     token);

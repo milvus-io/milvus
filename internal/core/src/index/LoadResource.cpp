@@ -686,8 +686,9 @@ LegacyScalarIndexLoadResourceAsync(
         bytes.transient,
         SaturatingAdd(
             bytes.directory,
-            SaturatingAdd(retained,
-                          uint64_t{storage::FileWriter::MAX_BUFFER_SIZE})));
+            SaturatingAdd(
+                retained,
+                uint64_t{storage::FileWriterConfig::MAX_BUFFER_SIZE})));
     request.max_memory_cost = SaturatingAdd(
         std::max(request.max_memory_cost, request.final_memory_cost), scratch);
     // Numeric sorted heap loads also stage their input before decoding.
@@ -733,8 +734,9 @@ LegacyVectorFileLoadResourceAsync(LoadResourceRequest request,
         bytes.transient,
         SaturatingAdd(
             bytes.directory,
-            SaturatingAdd(retained,
-                          uint64_t{storage::FileWriter::MAX_BUFFER_SIZE})));
+            SaturatingAdd(
+                retained,
+                uint64_t{storage::FileWriterConfig::MAX_BUFFER_SIZE})));
     request.max_memory_cost = SaturatingAdd(
         std::max(request.max_memory_cost, request.final_memory_cost), scratch);
     co_return request;
@@ -807,7 +809,8 @@ PackedReadEstimate::AddEntry(const storage::EntryMeta& entry,
                     bytes,
                     SaturatingAdd(
                         slice.plaintext_bytes,
-                        uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
+                        uint64_t{2 *
+                                 storage::FileWriterConfig::ALIGNMENT_MASK}));
             }
             scratch_bytes = SaturatingAdd(scratch_bytes, bytes);
             largest_task = std::max(largest_task, bytes);
@@ -823,10 +826,11 @@ PackedReadEstimate::AddEntry(const storage::EntryMeta& entry,
             bytes = SaturatingAdd(
                 SaturatingMultiply(bytes, uint64_t{2}),
                 SaturatingMultiply(
-                    slices, uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
+                    slices,
+                    uint64_t{2 * storage::FileWriterConfig::ALIGNMENT_MASK}));
             task_bytes = SaturatingAdd(
                 SaturatingMultiply(task_bytes, uint64_t{2}),
-                uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK});
+                uint64_t{2 * storage::FileWriterConfig::ALIGNMENT_MASK});
         }
         scratch_bytes = SaturatingAdd(scratch_bytes, bytes);
         largest_task = std::max(largest_task, task_bytes);
@@ -961,8 +965,8 @@ PackedScalarIndexLoadResource(
     request.final_memory_cost =
         SaturatingAdd(request.final_memory_cost, bitmap_resident_bytes);
     if (type == BITMAP_INDEX_TYPE && mmap_enable) {
-        private_memory =
-            SaturatingAdd(private_memory, storage::FileWriter::MAX_BUFFER_SIZE);
+        private_memory = SaturatingAdd(
+            private_memory, storage::FileWriterConfig::MAX_BUFFER_SIZE);
     }
     if (type == RTREE_INDEX_TYPE) {
         // This branch replaces the generic resident estimate; retain its

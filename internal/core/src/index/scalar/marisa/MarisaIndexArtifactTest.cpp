@@ -837,7 +837,7 @@ ExpectUnvisitedMarisaMappings() {
 TEST(MarisaIndexArtifactDeathTest,
      MmapFinalizationDoesNotTouchPersistedTables) {
     if (static_cast<size_t>(::sysconf(_SC_PAGESIZE)) >
-        storage::FileWriter::ALIGNMENT_BYTES) {
+        storage::FileWriterConfig::ALIGNMENT_BYTES) {
         GTEST_SKIP() << "CSR postings must start beyond the first mapped page";
     }
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";

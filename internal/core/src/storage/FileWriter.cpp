@@ -120,15 +120,16 @@ PWriteAll(int fd, const void* data, size_t nbyte, size_t file_offset) {
 
 size_t
 RoundUpToAlignment(size_t size) {
-    return (size + FileWriter::ALIGNMENT_MASK) & ~FileWriter::ALIGNMENT_MASK;
+    return (size + FileWriterConfig::ALIGNMENT_MASK) &
+           ~FileWriterConfig::ALIGNMENT_MASK;
 }
 
 using AlignedBuffer = std::unique_ptr<void, decltype(&std::free)>;
 
 AlignedBuffer
 AllocateAlignedBuffer(size_t size) {
-    AlignedBuffer buffer(std::aligned_alloc(FileWriter::ALIGNMENT_BYTES, size),
-                         std::free);
+    AlignedBuffer buffer(
+        std::aligned_alloc(FileWriterConfig::ALIGNMENT_BYTES, size), std::free);
     if (!buffer) {
         ThrowInfo(ErrorCode::MemAllocateFailed,
                   "Failed to allocate aligned write buffer of size {}",
@@ -173,8 +174,8 @@ io::WriteRateLimiter::TryAdvance(size_t bytes,
 std::optional<std::chrono::microseconds>
 io::WriteRateLimiter::NextWait(WaitState& state, int consecutive_misses) const {
     ++state.empty_loops;
-    if (state.empty_loops > FileWriter::MAX_EMPTY_LOOPS ||
-        state.total_wait_us > FileWriter::MAX_WAIT_US) {
+    if (state.empty_loops > MAX_EMPTY_LOOPS ||
+        state.total_wait_us > MAX_WAIT_US) {
         state = {};
         return std::nullopt;
     }
@@ -318,14 +319,12 @@ FileWriter::FileWriter(std::string filename,
         file_size_ <= static_cast<size_t>(std::numeric_limits<off_t>::max()),
         "Positioned file size exceeds off_t range: {}",
         file_size_);
-    {
-        std::lock_guard lock(config_mutex_);
-        use_direct_io_ = options.mode ? *options.mode == WriteMode::DIRECT
-                                      : priority_ != io::Priority::HIGH &&
-                                            mode_ == WriteMode::DIRECT;
-        if (!file_size)
-            capacity_ = buffer_size_;
-    }
+    const auto config = FileWriterConfig::Get();
+    use_direct_io_ = options.mode ? *options.mode == WriteMode::DIRECT
+                                  : priority_ != io::Priority::HIGH &&
+                                        config.mode == WriteMode::DIRECT;
+    if (!file_size)
+        capacity_ = config.buffer_size;
     if (capacity_ != 0)
         buffer_ = AllocateAlignedBuffer(capacity_);
 }
@@ -422,9 +421,11 @@ FileWriter::WriteAsync(const void* data, size_t size) {
     auto* src = static_cast<const char*>(data);
     while (size != 0) {
         // Borrow aligned blocks directly. Keep partial blocks across calls.
-        if (!buffered_ && size >= ALIGNMENT_BYTES &&
-            (reinterpret_cast<uintptr_t>(src) & ALIGNMENT_MASK) == 0) {
-            const auto bytes = std::min(capacity_, size & ~ALIGNMENT_MASK);
+        if (!buffered_ && size >= FileWriterConfig::ALIGNMENT_BYTES &&
+            (reinterpret_cast<uintptr_t>(src) &
+             FileWriterConfig::ALIGNMENT_MASK) == 0) {
+            const auto bytes =
+                std::min(capacity_, size & ~FileWriterConfig::ALIGNMENT_MASK);
             co_await AppendBlockAsync(src, bytes);
             src += bytes;
             size -= bytes;
@@ -502,17 +503,17 @@ FileWriter::PrepareWrite(size_t file_offset,
         return {data, size};
     }
 
-    AssertInfo((file_offset & FileWriter::ALIGNMENT_MASK) == 0,
+    AssertInfo((file_offset & FileWriterConfig::ALIGNMENT_MASK) == 0,
                "Direct positioned write offset must be {}-byte aligned, got {}",
-               FileWriter::ALIGNMENT_BYTES,
+               FileWriterConfig::ALIGNMENT_BYTES,
                file_offset);
 
     const bool is_tail = file_offset + size == file_size_;
-    const bool aligned_size = (size & FileWriter::ALIGNMENT_MASK) == 0;
+    const bool aligned_size = (size & FileWriterConfig::ALIGNMENT_MASK) == 0;
     AssertInfo(aligned_size || is_tail,
                "Direct positioned write size must be {}-byte aligned unless "
                "it is the file tail: offset {}, size {}, file size {}",
-               FileWriter::ALIGNMENT_BYTES,
+               FileWriterConfig::ALIGNMENT_BYTES,
                file_offset,
                size,
                file_size_);
@@ -538,12 +539,12 @@ FileWriter::WriteInline(size_t offset,
                         const folly::CancellationToken& token,
                         io::WriteRateLimiter::WaitState& waits) {
     while (size) {
-        const auto bytes =
-            rate_limiter_.AcquireWithWait(size,
-                                          waits,
-                                          use_direct_io_ ? ALIGNMENT_BYTES : 1,
-                                          priority_,
-                                          token);
+        const auto bytes = rate_limiter_.AcquireWithWait(
+            size,
+            waits,
+            use_direct_io_ ? FileWriterConfig::ALIGNMENT_BYTES : 1,
+            priority_,
+            token);
         if (!PWriteAll(fd_, data, bytes, offset)) {
             ThrowInfo(ErrorCode::FileWriteFailed,
                       "Failed to write to file: {}, error: {}",
@@ -584,7 +585,7 @@ FileWriter::WriteAllAsync(size_t file_offset,
     };
     try {
         const size_t alignment =
-            use_direct_io_ ? FileWriter::ALIGNMENT_BYTES : 1;
+            use_direct_io_ ? FileWriterConfig::ALIGNMENT_BYTES : 1;
         auto* current = static_cast<const char*>(data);
         auto remaining = size;
         size_t allowed = 0;
@@ -599,7 +600,8 @@ FileWriter::WriteAllAsync(size_t file_offset,
             }
             // CQE results are signed ints; bounded aligned chunks also
             // avoid the kernel's per-write length truncation.
-            const auto bytes = std::min(allowed, FileWriter::MAX_BUFFER_SIZE);
+            const auto bytes =
+                std::min(allowed, FileWriterConfig::MAX_BUFFER_SIZE);
             auto operation =
                 write_hook_for_test_
                     ? write_hook_for_test_(fd_, current, bytes, file_offset)
@@ -746,7 +748,7 @@ FileWriter::BeginFinish(bool fully_written) {
     // Index entries may leave holes. Complete chunk plans need truncation
     // only when a direct write padded the tail beyond the logical size.
     if ((!fully_written ||
-         (use_direct_io_ && (file_size_ & FileWriter::ALIGNMENT_MASK))) &&
+         (use_direct_io_ && (file_size_ & FileWriterConfig::ALIGNMENT_MASK))) &&
         ftruncate(fd_, file_size_) != 0) {
         const auto error = errno;
         Cleanup();
@@ -848,12 +850,13 @@ FileWriter::FinishAndMapAsync(bool populate) {
     co_return static_cast<char*>(data);
 }
 
-std::mutex FileWriter::config_mutex_;
-WriteMode FileWriter::mode_ = WriteMode::BUFFERED;
-size_t FileWriter::buffer_size_ = DEFAULT_BUFFER_SIZE;
+namespace {
+std::mutex config_mutex;
+FileWriterConfig writer_config;
+}  // namespace
 
 void
-FileWriter::Configure(WriteMode mode, size_t buffer_size) {
+FileWriterConfig::Configure(WriteMode mode, size_t buffer_size) {
     if (mode != WriteMode::BUFFERED && mode != WriteMode::DIRECT) {
         LOG_WARN(
             "Invalid write mode: {}, expected: BUFFERED or DIRECT, "
@@ -863,9 +866,8 @@ FileWriter::Configure(WriteMode mode, size_t buffer_size) {
     }
     buffer_size = NormalizeBufferSize(buffer_size);
     {
-        std::lock_guard lock(config_mutex_);
-        mode_ = mode;
-        buffer_size_ = buffer_size;
+        std::lock_guard lock(config_mutex);
+        writer_config = {mode, buffer_size};
     }
     LOG_INFO("Configured file writer: mode={}, effectiveBufferSizeKiB={}",
              mode == WriteMode::DIRECT ? "direct" : "buffered",
@@ -873,7 +875,7 @@ FileWriter::Configure(WriteMode mode, size_t buffer_size) {
 }
 
 size_t
-FileWriter::NormalizeBufferSize(size_t buffer_size) {
+FileWriterConfig::NormalizeBufferSize(size_t buffer_size) {
     if (buffer_size > MAX_BUFFER_SIZE) {
         LOG_WARN("Invalid buffer size: {}, expected: <= {}, set to {}",
                  buffer_size,
@@ -892,16 +894,10 @@ FileWriter::NormalizeBufferSize(size_t buffer_size) {
     return buffer_size;
 }
 
-WriteMode
-FileWriter::GetMode() {
-    std::lock_guard lock(config_mutex_);
-    return mode_;
-}
-
-size_t
-FileWriter::GetBufferSize() {
-    std::lock_guard lock(config_mutex_);
-    return buffer_size_;
+FileWriterConfig
+FileWriterConfig::Get() {
+    std::lock_guard lock(config_mutex);
+    return writer_config;
 }
 
 }  // namespace milvus::storage
