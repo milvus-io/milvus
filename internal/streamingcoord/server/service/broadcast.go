@@ -165,8 +165,38 @@ func (s *broadcastServceImpl) Ack(ctx context.Context, req *streamingpb.Broadcas
 		message.MustUnmarshalMessageID(req.Message.Id),
 		req.Message.Payload,
 		req.Message.Properties,
-	)); err != nil {
+	), req.GetExtra()); err != nil {
 		return nil, err
 	}
 	return &streamingpb.BroadcastAckResponse{}, nil
+}
+
+// Observe validates the entire batch before registering any WAL copies.
+func (s *broadcastServceImpl) Observe(ctx context.Context, req *streamingpb.BroadcastObserveRequest) (*streamingpb.BroadcastObserveResponse, error) {
+	if len(req.GetMessages()) == 0 {
+		return &streamingpb.BroadcastObserveResponse{}, nil
+	}
+	msgs := make([]message.ImmutableMessage, len(req.Messages))
+	for i, wire := range req.Messages {
+		if wire == nil {
+			return nil, status.NewInvalidArgument("missing observation message at index %d", i)
+		}
+		id, err := message.UnmarshalMessageID(wire.Id)
+		if err != nil {
+			return nil, status.NewInvalidArgument("invalid observation message ID at index %d", i)
+		}
+		msgs[i] = message.NewImmutableMesasge(id, wire.Payload, wire.Properties)
+		if msgs[i].BroadcastHeader() == nil {
+			return nil, status.NewInvalidArgument("missing broadcast header at index %d", i)
+		}
+	}
+	broadcaster, err := broadcast.GetWithContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ctx = context.WithoutCancel(ctx)
+	if err := broadcaster.Observe(ctx, msgs...); err != nil {
+		return nil, err
+	}
+	return &streamingpb.BroadcastObserveResponse{}, nil
 }

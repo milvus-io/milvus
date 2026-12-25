@@ -285,15 +285,15 @@ func TestExplicitFlushRequestsAHandoverOnceLastObservedReachesIt(t *testing.T) {
 // place: it would not move LastAcked.
 func TestTailTriggerWaitsForTheHolderInBackoff(t *testing.T) {
 	env := newTestEnv(t, syncScheduler{})
-	ch := env.channel(0)
-	a := env.add(ch, "va")
-	b := env.add(ch, "vb")
 	env.setParams(func(p *Params) {
 		p.ActiveBytes = math.MaxUint64
 		p.TailBytes = 100
 		p.BackoffBase = time.Hour
 		p.MaxBackoff = 2 * time.Hour
 	})
+	ch := env.channel(0)
+	a := env.add(ch, "va")
+	b := env.add(ch, "vb")
 	// a fails its handover and goes into backoff with the oldest commit
 	env.client.set(func(c *fakeCommitter) { c.commitErrs = []error{merr.WrapErrServiceUnavailable("down")} })
 	insert(t, ch, a, 1, 1)

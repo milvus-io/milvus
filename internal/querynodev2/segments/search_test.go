@@ -241,7 +241,7 @@ func (suite *SearchSuite) TestSearchWithFilter() {
 		suite.Require().NoError(err)
 
 		for _, binlog := range binlogs {
-			err = seg.(*LocalSegment).LoadFieldData(ctx, binlog.FieldID, int64(msgLen), binlog)
+			err = seg.LoadFieldData(ctx, binlog.FieldID, int64(msgLen), binlog)
 			suite.Require().NoError(err)
 		}
 

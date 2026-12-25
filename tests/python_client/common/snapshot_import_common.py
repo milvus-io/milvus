@@ -262,20 +262,69 @@ def read_snapshot_objects(store, bucket, metadata_uri, layout="referenced", *, a
     layouts = {"referenced": ("SnapshotLayoutReferenced", 1), "self_contained": ("SnapshotLayoutSelfContained", 2)}
     assert metadata.get("layout") in layouts[layout], metadata.get("layout")
     paths = metadata.get("manifest_list", [])
-    assert (paths or allow_empty) and len(paths) == len(set(paths)), "Snapshot must contain unique segment descriptors"
+    has_inline = layout == "referenced" and any(
+        item.get("segment_meta") is not None for item in metadata.get("storagev2_manifest_list", [])
+    )
+    assert paths or has_inline or allow_empty, "Snapshot must contain segment descriptors"
+    assert len(paths) == len(set(paths)), "Snapshot must contain unique segment descriptors"
     for path in paths:
         path = _snapshot_read_path(path, metadata, key, bucket, layout)
         objects[path] = _read_object(store, bucket, path)
     return objects
 
 
-def read_referenced_snapshot(store, bucket, metadata_uri):
-    """Return metadata, decoded segment headers and original object bytes."""
-    objects = read_snapshot_objects(store, bucket, metadata_uri)
+def _read_snapshot_segments(store, bucket, metadata_uri, layout, *, allow_empty=False, include_logs=True):
+    """Combine Avro headers with inline V3 metadata for referenced snapshots."""
+    objects = read_snapshot_objects(store, bucket, metadata_uri, layout, allow_empty=allow_empty)
     _, metadata_key = unquote(urlsplit(metadata_uri).path.lstrip("/")).split("/", 1)
     metadata = json.loads(objects[metadata_key])
-    segments = [_segment_header(objects[path], int(metadata["format_version"])) for path in metadata["manifest_list"]]
-    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata["segment_ids"]}
+    version = int(metadata.get("format_version", 0))
+    assert version >= 0, f"Invalid snapshot format: {version}"
+    segments = [
+        _segment_header(
+            objects[_snapshot_read_path(path, metadata, metadata_key, bucket, layout)],
+            version,
+            include_logs=include_logs,
+        )
+        for path in metadata.get("manifest_list", [])
+    ]
+    if layout == "referenced":
+        channels = metadata.get("collection", {}).get("virtual_channel_names", [])
+        for item in metadata.get("storagev2_manifest_list", []):
+            meta = item.get("segment_meta")
+            if meta is None:
+                continue
+            channel = meta.get("channel_name", "")
+            if "channel_index" in meta:
+                index = int(meta["channel_index"])
+                assert 0 <= index < len(channels), "Invalid inline channel index"
+                channel = channels[index]
+            level = meta.get("segment_level", 0)
+            if isinstance(level, str):
+                level = {"Legacy": 0, "L0": 1, "L1": 2, "L2": 3}[level]
+            assert level != 1, "L0 segments require Avro descriptors"
+            segments.append(
+                {
+                    **meta,
+                    "segment_id": int(item["segment_id"]),
+                    "partition_id": int(meta.get("partition_id", 0)),
+                    "segment_level": level,
+                    "channel_name": channel,
+                    "num_of_rows": int(meta.get("num_of_rows", 0)),
+                    "commit_timestamp": int(meta.get("commit_timestamp", 0)),
+                    "storage_version": 3,
+                }
+            )
+    assert len({s["segment_id"] for s in segments}) == len(segments)
+    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata.get("segment_ids", [])}
+    return metadata, segments, objects, metadata_key
+
+
+def read_referenced_snapshot(store, bucket, metadata_uri):
+    """Return metadata, decoded segment headers and original object bytes."""
+    metadata, segments, objects, _ = _read_snapshot_segments(
+        store, bucket, metadata_uri, "referenced", include_logs=False
+    )
     manifests = {int(m["segment_id"]): m["manifest"] for m in metadata.get("storagev2_manifest_list", [])}
     for segment in segments:
         if segment["num_of_rows"] > 0:
@@ -294,21 +343,9 @@ def read_snapshot_inventory(
     Returned object bytes include metadata, descriptors and inspected delete files.
     With allow_empty, a valid snapshot without data can be inspected as an incomplete fixture.
     """
-    objects = read_snapshot_objects(store, bucket, metadata_uri, layout, allow_empty=allow_empty)
-    _, metadata_key = unquote(urlsplit(metadata_uri).path.lstrip("/")).split("/", 1)
-    metadata = json.loads(objects[metadata_key])
-    version = int(metadata.get("format_version", 0))
-    assert version >= 0, f"Invalid snapshot format: {version}"
-    segments = [
-        _segment_header(
-            objects[_snapshot_read_path(path, metadata, metadata_key, bucket, layout)],
-            version,
-            include_logs=True,
-        )
-        for path in metadata.get("manifest_list", [])
-    ]
-    assert len({s["segment_id"] for s in segments}) == len(segments)
-    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata.get("segment_ids", [])}
+    metadata, segments, objects, metadata_key = _read_snapshot_segments(
+        store, bucket, metadata_uri, layout, allow_empty=allow_empty
+    )
     data_segments = [s for s in segments if s["segment_level"] != 1 and s["num_of_rows"] > 0]
     assert data_segments or allow_empty, "Fixture requires at least one data segment"
     assert all(s["storage_version"] == 3 for s in data_segments)
@@ -345,21 +382,9 @@ def read_snapshot_partition_inventory(
     store, bucket, metadata_uri, layout="referenced", case_id="SI-FN-05", *, allow_empty=False
 ):
     """Keep each captured legacy L0's source scope; optionally inspect an empty capture."""
-    objects = read_snapshot_objects(store, bucket, metadata_uri, layout, allow_empty=allow_empty)
-    _, metadata_key = unquote(urlsplit(metadata_uri).path.lstrip("/")).split("/", 1)
-    metadata = json.loads(objects[metadata_key])
-    version = int(metadata.get("format_version", 0))
-    assert version >= 0, f"Invalid snapshot format: {version}"
-    segments = [
-        _segment_header(
-            objects[_snapshot_read_path(path, metadata, metadata_key, bucket, layout)],
-            version,
-            include_logs=True,
-        )
-        for path in metadata.get("manifest_list", [])
-    ]
-    assert len({s["segment_id"] for s in segments}) == len(segments)
-    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata.get("segment_ids", [])}
+    metadata, segments, objects, metadata_key = _read_snapshot_segments(
+        store, bucket, metadata_uri, layout, allow_empty=allow_empty
+    )
     data = [s for s in segments if s["segment_level"] != 1 and s["num_of_rows"] > 0]
     assert data or allow_empty, "Fixture requires at least one data segment"
     assert all(s["storage_version"] == 3 and s["channel_name"] for s in data)

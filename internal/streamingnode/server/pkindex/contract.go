@@ -67,19 +67,25 @@ type ManifestView struct {
 // to CheckpointTimeTick. The first flush of a vchannel creates its manifest.
 type FlushArgs struct {
 	CollectionID       int64
+	IndexID            int64
 	VChannel           string
 	PChannelTerm       int64
 	AddSSTs            []sst.Info
 	CheckpointTimeTick uint64
+	// ResetTimeTick, when non-zero, is the time tick of the latest truncate
+	// reset covered by this flush: the manifest replaces its previous table
+	// set with AddSSTs (which may be empty).
+	ResetTimeTick uint64
 }
 
 // MaxRecoveryManifests is the largest number of refs in one
 // GetRecoveryManifests call.
 const MaxRecoveryManifests = 1000
 
-// VChannelRef names a vchannel for GetRecoveryManifests.
+// VChannelRef names an indexed vchannel for GetRecoveryManifests.
 type VChannelRef struct {
 	CollectionID int64
+	IndexID      int64
 	VChannel     string
 }
 

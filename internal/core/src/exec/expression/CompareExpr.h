@@ -38,6 +38,7 @@
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "common/type_c.h"
+#include "exec/expression/ActiveRows.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/ValueLookupSource.h"
@@ -109,12 +110,9 @@ struct CompareElementFunc {
         }
 
         if (!bitmap_input.empty()) {
-            for (int i = 0; i < size; ++i) {
-                if (!bitmap_input[start_cursor + i]) {
-                    continue;
-                }
+            ForEachActiveRow(bitmap_input, start_cursor, size, [&](int i) {
                 res[i] = CompareColumnValues<T, U, op>(left[i], right[i]);
-            }
+            });
             return;
         }
 
@@ -174,24 +172,28 @@ class PhyCompareFilterExpr : public Expr {
         milvus::OpContext* op_ctx,
         const segcore::SegmentInternalInterface* segment,
         int64_t active_count,
-        int64_t batch_size)
+        int64_t batch_size,
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           left_field_(expr->left_field_id_),
           right_field_(expr->right_field_id_),
           segment_(segment),
           active_count_(active_count),
+          snapshot_(snapshot),
           batch_size_(batch_size),
           expr_(expr),
           left_value_lookup_(segment,
                              op_ctx,
                              left_field_,
                              expr->left_data_type_,
-                             active_count),
+                             active_count,
+                             snapshot),
           right_value_lookup_(segment,
                               op_ctx,
                               right_field_,
                               expr->right_data_type_,
-                              active_count) {
+                              active_count,
+                              snapshot) {
         is_left_indexed_ = left_value_lookup_.HasReader();
         is_right_indexed_ = right_value_lookup_.HasReader();
         AssertInfo(

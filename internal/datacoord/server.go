@@ -75,6 +75,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -169,10 +170,11 @@ type Server struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	flushCh         chan UniqueID
-	notifyIndexChan chan UniqueID
-	notifyStatsChan chan UniqueID
-	factory         dependency.Factory
+	flushCh             chan UniqueID
+	notifyIndexChan     chan UniqueID
+	notifyStatsChan     chan UniqueID
+	pkIndexCompensateCh chan UniqueID
+	factory             dependency.Factory
 
 	session          sessionutil.SessionInterface
 	icSession        sessionutil.SessionInterface
@@ -209,6 +211,8 @@ type Server struct {
 
 	// file resource
 	fileResourceObserver FileResourceObserver
+
+	metaPrefetch atomic.Pointer[metaPrefetch]
 }
 
 type FileResourceObserver interface {
@@ -287,6 +291,7 @@ func CreateServer(ctx context.Context, factory dependency.Factory, opts ...Optio
 		flushCh:             make(chan UniqueID, 1024),
 		notifyIndexChan:     make(chan UniqueID, 1024),
 		notifyStatsChan:     make(chan UniqueID, 1024),
+		pkIndexCompensateCh: make(chan UniqueID, 1024),
 		dataNodeCreator:     defaultDataNodeCreatorFunc,
 		importJobLock:       lock.NewKeyLock[int64](),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
@@ -791,13 +796,17 @@ type domainMetas struct {
 }
 
 // loadDomainMetas returns a DomainMetaLoader that builds every domain meta in parallel into out and returns the index catalog and the compaction protection.
-func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, out *domainMetas) meta.DomainMetaLoader {
+func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, out *domainMetas, prefetched ...*conc.Future[*index.IndexMeta]) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		g, _ := errgroup.WithContext(ctx)
 
 		g.Go(func() error {
 			var err error
-			out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs)
+			if len(prefetched) == 1 && prefetched[0] != nil {
+				out.indexMeta, err = prefetched[0].Await()
+			} else {
+				out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs)
+			}
 			return err
 		})
 
@@ -898,12 +907,27 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
 	)
+	prefetched := s.metaPrefetch.Swap(nil)
+	defer func() { prefetched.close() }()
+	if prefetched != nil && !prefetched.matches(s.metaStore.GetCollectionIDs()) {
+		prefetched.close()
+		prefetched = nil
+	}
 	reloadEtcdFn := func() error {
 		var (
 			err error
 			dm  domainMetas
 		)
-		recoveredMeta, err = meta.NewMeta(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker, loadDomainMetas(s.catalog, chunkManager, &dm))
+		var reads *metacache.RecoveryRead
+		var indexRead *conc.Future[*index.IndexMeta]
+		if prefetched != nil {
+			defer prefetched.close()
+			reads = prefetched.segments
+			indexRead = prefetched.index
+			prefetched = nil
+		}
+		recoveredMeta, err = meta.NewMetaWithPrefetch(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker,
+			loadDomainMetas(s.catalog, chunkManager, &dm, indexRead), reads)
 		recoveredDomainMetas = dm
 		if err == nil {
 			recoveredMeta.PreparationSchema = coordinatorPreparationSchema
@@ -1001,6 +1025,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// make a subsequent initMeta call return early with partial state.
 	recoveredMeta.DataViewManager = manager
 	recoveredDomainMetas.snapshotMeta.SetManifestIndexReader(recoveredMeta.ReadManifestIndexesWithIO)
+	recoveredDomainMetas.snapshotMeta.SetManifestSnapshotMetaReader(recoveredMeta.ReadManifestSnapshotMetaWithIO)
 	s.meta = recoveredMeta
 	s.domainMetas = recoveredDomainMetas
 	s.importMeta = recoveredImports
@@ -1075,6 +1100,7 @@ func (s *Server) initAnalyzeInspector() {
 func (s *Server) initIndexInspector(storageCli storage.ChunkManager) {
 	if s.indexInspector == nil {
 		s.indexInspector = index.NewIndexInspector(s.ctx, s.notifyIndexChan, s.meta, s.indexMeta, s.globalScheduler, s.allocator, s.handler, storageCli, s.indexEngineVersionManager)
+		s.indexInspector.SetPKIndexCompensation(s.pkIndexCompensateCh, s.dropFailedPKIndex)
 	}
 }
 

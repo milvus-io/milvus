@@ -19,6 +19,7 @@ package config
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -29,10 +30,33 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/v3client"
 	"go.uber.org/atomic"
-
-	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 )
+
+func newEmbeddedEtcdClient(t *testing.T) *clientv3.Client {
+	t.Helper()
+	cfg := embed.NewConfig()
+	cfg.Dir = t.TempDir()
+	cfg.LogLevel = "error"
+	cfg.ListenClientUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+	cfg.ListenPeerUrls = cfg.ListenClientUrls
+	cfg.AdvertiseClientUrls = cfg.ListenClientUrls
+	cfg.AdvertisePeerUrls = cfg.ListenPeerUrls
+	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
+	server, err := embed.StartEtcd(cfg)
+	require.NoError(t, err)
+	t.Cleanup(server.Close)
+	select {
+	case <-server.Server.ReadyNotify():
+	case <-time.After(10 * time.Second):
+		t.Fatal("embedded etcd did not become ready")
+	}
+	client := v3client.New(server.Server)
+	t.Cleanup(func() { client.Close() })
+	return client
+}
 
 type EtcdSourceSuite struct {
 	suite.Suite
@@ -67,13 +91,10 @@ func (s *EtcdSourceSuite) TestNewSource() {
 }
 
 func (s *EtcdSourceSuite) TestUpdateOptions() {
-	etcdCli, err := newEtcdClient(&EtcdInfo{Endpoints: s.endpoints, DialTimeout: 5 * time.Second})
-	s.Require().NoError(err)
-	defer etcdCli.Close()
-	source, err := NewEtcdSource(etcdCli, &EtcdInfo{
-		Endpoints:       s.endpoints,
+	client := newEmbeddedEtcdClient(s.T())
+	source, err := NewEtcdSource(client, &EtcdInfo{
 		KeyPrefix:       "test_update_options_1",
-		RefreshInterval: time.Second,
+		RefreshInterval: time.Hour,
 	})
 	s.Require().NoError(err)
 	s.Require().NotNil(source)
@@ -82,26 +103,26 @@ func (s *EtcdSourceSuite) TestUpdateOptions() {
 	called := atomic.NewBool(false)
 
 	handler := NewHandler("test_update_options", func(evt *Event) {
-		called.Store(true)
+		if evt.EventType == CreateType && evt.Key == "abc" && evt.Value == "def" {
+			called.Store(true)
+		}
 	})
 
 	source.SetEventHandler(handler)
 
 	source.UpdateOptions(Options{
 		EtcdInfo: &EtcdInfo{
-			Endpoints:       s.endpoints,
 			KeyPrefix:       "test_update_options_2",
 			RefreshInterval: time.Millisecond * 100,
 		},
 	})
 
-	client, err := etcd.GetRemoteEtcdClient(s.endpoints)
+	ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Second)
+	defer cancel()
+	_, err = client.Put(ctx, "test_update_options_2/config/abc", "def")
 	s.Require().NoError(err)
-	client.Put(context.Background(), "test_update_options_2/config/abc", "def")
 
-	s.Eventually(func() bool {
-		return called.Load()
-	}, time.Second*2, time.Millisecond*100)
+	s.Eventually(called.Load, 5*time.Second, 10*time.Millisecond)
 }
 
 // TestRefreshLinearizableSeesWriteBeforeNextPoll pins the read-your-own-write property

@@ -146,6 +146,124 @@ func TestValidateIndexParams(t *testing.T) {
 		err := ValidateIndexParams(index, true)
 		assert.Error(t, err)
 	})
+
+	t.Run("kv_unique_validation", func(t *testing.T) {
+		// Valid KV with unique=true (flat UserIndexParams or JSON params or empty UserIndexParams).
+		for _, userParams := range [][]*commonpb.KeyValuePair{
+			nil,
+			{{Key: common.IndexTypeKey, Value: IndexKV}, {Key: common.IndexUniqueKey, Value: "true"}},
+			{{Key: common.IndexTypeKey, Value: IndexKV}, {Key: common.ParamsKey, Value: `{"unique": true}`}},
+		} {
+			idx := &model.Index{
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: IndexKV},
+					{Key: common.IndexUniqueKey, Value: "true"},
+				},
+				UserIndexParams: userParams,
+			}
+			assert.NoError(t, ValidateIndexParams(idx, false))
+		}
+
+		// KV missing unique in IndexParams.
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: IndexKV}},
+		}, false), merr.ErrParameterInvalid)
+
+		// KV with unique=false in IndexParams.
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "false"},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		// KV with invalid unique in UserIndexParams (flat and JSON).
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "false"},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.ParamsKey, Value: `{"unique": false}`},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		// Contradictory UserIndexParams with both flat unique=true and nested params unique=false.
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexKV},
+				{Key: common.ParamsKey, Value: `{"unique": false}`},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		// Non-KV with unique=true in IndexParams or UserIndexParams.
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexINVERTED},
+				{Key: common.IndexUniqueKey, Value: "true"},
+			},
+		}, false), merr.ErrParameterInvalid)
+
+		assert.ErrorIs(t, ValidateIndexParams(&model.Index{
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexINVERTED},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: IndexINVERTED},
+				{Key: common.ParamsKey, Value: `{"unique": true}`},
+			},
+		}, false), merr.ErrParameterInvalid)
+	})
+}
+
+func TestExpandSortBlockParams(t *testing.T) {
+	for _, tc := range []struct {
+		input, key, expected string
+		valid                bool
+	}{
+		{`{"sort_block_bytes":2097152}`, SortBlockBytesKey, "2097152", true},
+		{`{"sort_block_bytes":"2097152"}`, SortBlockBytesKey, "2097152", true},
+		{`{"sort_block_bytes":8388608}`, SortBlockBytesKey, "8388608", true},
+		{`{"sort_block_rows":1000000}`, SortBlockRowsKey, "1000000", true},
+		{`{"sort_block_rows":2147483647}`, SortBlockRowsKey, "2147483647", true},
+		{`{"sort_block_rows":2147483648}`, SortBlockRowsKey, "2147483648", false},
+		{`{"sort_block_bytes":65536.000000000001}`, SortBlockBytesKey, "65536.000000000001", false},
+		{`{"sort_block_rows":1e4}`, SortBlockRowsKey, "1e4", false},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			params, err := ExpandIndexParams([]*commonpb.KeyValuePair{
+				{Key: common.ParamsKey, Value: tc.input},
+				{Key: common.BitmapCardinalityLimitKey, Value: "100"},
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expected, params[tc.key])
+			for _, checker := range []IndexChecker{newSTLSORTChecker(), newHYBRIDChecker()} {
+				err := checker.CheckTrain(schemapb.DataType_Int64, schemapb.DataType_None, params)
+				if tc.valid {
+					assert.NoError(t, err)
+				} else {
+					assert.Error(t, err)
+				}
+			}
+		})
+	}
 }
 
 func TestExpandIndexParams(t *testing.T) {

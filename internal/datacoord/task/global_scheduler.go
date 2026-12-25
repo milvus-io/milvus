@@ -41,6 +41,10 @@ const (
 	// that remain InProgress, while newly dispatched tasks are still checked on
 	// the first scheduler tick.
 	taskQueryPollInterval = time.Second
+	// schedulerConcurrency bounds execPool workers, checkPool workers, and
+	// concurrent async publications (publishSlots). Each bound is enforced
+	// independently; manifest I/O still has its own shared executor limit.
+	schedulerConcurrency = 128
 )
 
 type GlobalScheduler interface {
@@ -89,9 +93,12 @@ var (
 )
 
 type globalTaskScheduler struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	stopMu  sync.RWMutex
+	stopped bool
+	checkWG sync.WaitGroup
 
 	mu *lock.KeyLock[int64]
 	// stateMu is a short leaf mutex serializing transitions across tasks,
@@ -109,6 +116,12 @@ type globalTaskScheduler struct {
 	execPool     *conc.Pool[struct{}]
 	checkPool    *conc.Pool[struct{}]
 	cluster      session.Cluster
+
+	publishSlots chan struct{}
+	publishWG    sync.WaitGroup
+	// Only the check loop reads and advances this cursor.
+	resumeCheckID int64
+
 	// backoffs delays re-dispatch of tasks that failed on a worker. Without
 	// it a task that keeps failing (e.g. its object-storage reads are being
 	// throttled) is re-sent every TaskScheduleInterval (~100ms), which turns
@@ -588,10 +601,58 @@ func (s *globalTaskScheduler) Start() {
 	}()
 }
 
+// Stop marks the scheduler stopped and cancels its context under stopMu so
+// explicit shutdown is strictly ordered against check and publication
+// admission. Callbacks admitted before Stop acquires stopMu may still run
+// during shutdown (including terminal worker cleanup) and are drained before
+// Stop returns.
 func (s *globalTaskScheduler) Stop() {
+	s.stopMu.Lock()
+	s.stopped = true
 	s.cancel()
+	s.stopMu.Unlock()
 	s.wg.Wait()
+	s.checkWG.Wait()
+	// All check callbacks have exited and stopped prevents new publications
+	// from starting.
+	s.publishWG.Wait()
 	s.localWG.Wait()
+}
+
+func (s *globalTaskScheduler) isStopped() bool {
+	s.stopMu.RLock()
+	stopped := s.stopped || s.ctx.Err() != nil
+	s.stopMu.RUnlock()
+	return stopped
+}
+
+// enterCheck admits a check round under stopMu so Stop joins every admitted
+// round via checkWG before waiting on publishWG.
+func (s *globalTaskScheduler) enterCheck() bool {
+	s.stopMu.RLock()
+	defer s.stopMu.RUnlock()
+	if s.stopped || s.ctx.Err() != nil {
+		return false
+	}
+	s.checkWG.Add(1)
+	return true
+}
+
+// startPublication admits an async publication under stopMu so explicit Stop
+// cancellation cannot race ahead of admission. An already admitted callback may
+// still execute during shutdown and is drained by publishWG.Wait() in Stop.
+func (s *globalTaskScheduler) startPublication(task Task, publish func(), release func()) bool {
+	s.stopMu.RLock()
+	defer s.stopMu.RUnlock()
+	if s.stopped || s.ctx.Err() != nil {
+		return false
+	}
+	s.publishWG.Go(func() {
+		defer release()
+		publish()
+		s.finishCheck(task)
+	})
+	return true
 }
 
 type nodeSlotEntry struct {
@@ -1350,16 +1411,32 @@ func (s *globalTaskScheduler) completeOnCoordinator(task Task, local Coordinator
 }
 
 func (s *globalTaskScheduler) check() {
-	now := time.Now()
 	s.stateMu.Lock()
 	if s.runningTasks.Len() <= 0 {
 		s.stateMu.Unlock()
 		return
 	}
 	tasks := s.runningTasks.Values()
-	due := make([]Task, 0, len(tasks))
+	s.stateMu.Unlock()
+	s.checkTasks(tasks)
+}
+
+func (s *globalTaskScheduler) checkTasks(tasks []Task) {
+	if !s.enterCheck() {
+		return
+	}
+	defer s.checkWG.Done()
+
+	now := time.Now()
+	start := 0
+	due := tasks[:0]
+	s.stateMu.Lock()
 	for _, task := range tasks {
-		if nextCheck, ok := s.nextChecks.Get(heapTaskID(task)); ok && now.Before(nextCheck) {
+		id := heapTaskID(task)
+		if id == s.resumeCheckID {
+			start = len(due)
+		}
+		if next, ok := s.nextChecks.Get(id); ok && now.Before(next) {
 			continue
 		}
 		due = append(due, task)
@@ -1370,80 +1447,142 @@ func (s *globalTaskScheduler) check() {
 	}
 	mlog.Info(s.ctx, "check running tasks", mlog.Int("num", len(due)), mlog.Int("total", len(tasks)))
 
-	futures := make([]*conc.Future[struct{}], 0, len(due))
-	for _, task := range due {
-		taskID := heapTaskID(task)
+	s.resumeCheckID = 0
+	futures := make([]*conc.Future[struct{}], 0, min(len(due), cap(s.publishSlots)))
+	for i := range due {
+		task := due[(start+i)%len(due)]
+		publisher, async := unwrapScheduledTask(task).(PublishingTask)
+		if async {
+			// Reserve before polling so a full publisher never blocks a check
+			// worker or leaves a fetched result waiting in an unbounded queue.
+			if s.resumeCheckID != 0 {
+				continue
+			}
+			select {
+			case s.publishSlots <- struct{}{}:
+			default:
+				// A stable snapshot can otherwise let the same failing tasks
+				// monopolize every round. Still visit all other task families.
+				s.resumeCheckID = heapTaskID(task)
+				continue
+			}
+		}
 		future := s.checkPool.Submit(func() (struct{}, error) {
+			if async {
+				s.checkPublishingTask(task, publisher)
+				return struct{}{}, nil
+			}
+			taskID := heapTaskID(task)
 			s.mu.RLock(taskID)
 			defer s.mu.RUnlock(taskID)
-			if !s.registeredByID(taskID, task) {
-				return struct{}{}, nil
-			}
-			state := task.GetTaskState()
-			dropConfirmable, isDropConfirmable := unwrapScheduledTask(task).(DropConfirmable)
-			// For DropConfirmable tasks that are already terminal (e.g. retrying
-			// a failed DropTaskOnWorkerWithError from a previous tick), skip
-			// QueryTaskOnWorker so business commits are never re-executed.
-			if !isDropConfirmable || (state != taskcommon.Finished && state != taskcommon.Failed && state != taskcommon.None) {
-				task.QueryTaskOnWorker(s.cluster)
-				state = task.GetTaskState()
-			}
-			dropFailed := false
-			if state == taskcommon.Finished || state == taskcommon.Failed {
-				task.SetTaskTime(taskcommon.TimeEnd, time.Now())
-				if isDropConfirmable {
-					if err := dropConfirmable.DropTaskOnWorkerWithError(s.cluster); err != nil {
-						dropFailed = true
-						mlog.Warn(s.ctx, "failed to drop task on worker, keeping tracked for retry",
-							WrapTaskLog(task, mlog.Err(err))...)
-					}
-				} else {
-					task.DropTaskOnWorker(s.cluster)
+			if s.registeredByID(taskID, task) && !s.isStopped() {
+				state := task.GetTaskState()
+				_, canConfirmDrop := unwrapScheduledTask(task).(DropConfirmable)
+				// Terminal tasks retry worker cleanup without replaying result publication.
+				if !canConfirmDrop || (state != taskcommon.None && state != taskcommon.Finished && state != taskcommon.Failed) {
+					task.QueryTaskOnWorker(s.cluster)
 				}
-			}
-			retryInRunning := state == taskcommon.Retry && (isTaskCanceled(task) || hasPendingWorkerDrop(task))
-			var (
-				failCount int
-				backoff   time.Duration
-				recorded  bool
-			)
-			s.stateMu.Lock()
-			if !s.isActiveLocked(taskID, task) {
-				s.stateMu.Unlock()
-				return struct{}{}, nil
-			}
-			switch {
-			case dropFailed || retryInRunning:
-				failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
-				delay := s.queryPollInterval
-				if recorded && backoff > delay {
-					delay = backoff
-				}
-				if delay > 0 {
-					s.nextChecks.Insert(taskID, time.Now().Add(delay))
-				}
-			case state == taskcommon.None || state == taskcommon.Finished || state == taskcommon.Failed:
-				s.removeTaskLocked(taskID)
-			case state == taskcommon.Init || state == taskcommon.Retry:
-				s.indexSlots.release(task)
-				failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
-				s.runningTasks.Remove(taskID)
-				s.nextChecks.Remove(taskID)
-				s.pendingTasks.Push(task)
-			default:
-				if s.queryPollInterval > 0 {
-					s.nextChecks.Insert(taskID, time.Now().Add(s.queryPollInterval))
-				}
-			}
-			s.stateMu.Unlock()
-			if recorded {
-				s.logTaskFailure(task, failCount, backoff)
+				// Stop waits for admitted queries to finish terminal cleanup.
+				s.finishCheck(task)
 			}
 			return struct{}{}, nil
 		})
 		futures = append(futures, future)
 	}
-	_ = conc.AwaitAll(futures...)
+	_ = conc.BlockOnAll(futures...)
+}
+
+func (s *globalTaskScheduler) checkPublishingTask(task Task, publisher PublishingTask) {
+	id := heapTaskID(task)
+	// A previous round may still be publishing, even with a remover waiting
+	// for the same key. Neither may hold up a shared check worker.
+	if !s.mu.TryLock(id) {
+		<-s.publishSlots
+		return
+	}
+	release := func() {
+		s.mu.Unlock(id)
+		<-s.publishSlots
+	}
+	current, running := s.runningTasks.Get(id)
+	next, _ := s.nextChecks.Get(id)
+	if s.isStopped() || !running || current != task || !s.registeredByID(id, task) || time.Now().Before(next) {
+		release()
+		return
+	}
+	publish := publisher.QueryTaskForPublication(s.cluster)
+	if publish == nil {
+		defer release()
+		// A nil callback means the poll handled any state transition
+		// synchronously; finish terminal worker cleanup even if Stop canceled
+		// the scheduler while the query was in flight.
+		s.finishCheck(task)
+		return
+	}
+
+	// Transfer the lock with the result. Removal and replacement must drain
+	// publication and worker cleanup just as they drain an in-flight query.
+	if !s.startPublication(task, publish, release) {
+		release()
+	}
+}
+
+func (s *globalTaskScheduler) finishCheck(task Task) {
+	taskID := heapTaskID(task)
+	state := task.GetTaskState()
+	dropFailed := false
+	if state == taskcommon.Finished || state == taskcommon.Failed {
+		task.SetTaskTime(taskcommon.TimeEnd, time.Now())
+		if dropConfirmable, ok := unwrapScheduledTask(task).(DropConfirmable); ok {
+			if err := dropConfirmable.DropTaskOnWorkerWithError(s.cluster); err != nil {
+				dropFailed = true
+				mlog.Warn(s.ctx, "failed to drop task on worker, keeping tracked for retry",
+					WrapTaskLog(task, mlog.Err(err))...)
+			}
+		} else {
+			task.DropTaskOnWorker(s.cluster)
+		}
+	}
+
+	retryInRunning := state == taskcommon.Retry && (isTaskCanceled(task) || hasPendingWorkerDrop(task))
+	var (
+		failCount int
+		backoff   time.Duration
+		recorded  bool
+	)
+	s.stateMu.Lock()
+	if !s.isActiveLocked(taskID, task) {
+		s.stateMu.Unlock()
+		return
+	}
+	switch {
+	case dropFailed || retryInRunning:
+		failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
+		delay := max(s.queryPollInterval, backoff)
+		if delay > 0 {
+			s.nextChecks.Insert(taskID, time.Now().Add(delay))
+		}
+	case state == taskcommon.None || state == taskcommon.Finished || state == taskcommon.Failed:
+		s.removeTaskLocked(taskID)
+	case (state == taskcommon.Init || state == taskcommon.Retry) && !s.isStopped():
+		s.indexSlots.release(task)
+		failCount, backoff, recorded = s.recordTaskFailureLocked(taskID)
+		s.runningTasks.Remove(taskID)
+		s.nextChecks.Remove(taskID)
+		s.pendingTasks.Push(task)
+	default:
+		if state == taskcommon.InProgress && task.GetTaskType() == taskcommon.Index {
+			// A recovered index can resume InProgress while publication retries.
+			s.indexSlots.reserve(taskID, true)
+		}
+		if s.queryPollInterval > 0 {
+			s.nextChecks.Insert(taskID, time.Now().Add(s.queryPollInterval))
+		}
+	}
+	s.stateMu.Unlock()
+	if recorded {
+		s.logTaskFailure(task, failCount, backoff)
+	}
 }
 
 func (s *globalTaskScheduler) updateTaskTimeMetrics() {
@@ -1562,8 +1701,8 @@ func (s *globalTaskScheduler) updateTaskTimeMetrics() {
 }
 
 func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) GlobalScheduler {
-	execPool := conc.NewPool[struct{}](128)
-	checkPool := conc.NewPool[struct{}](128)
+	execPool := conc.NewPool[struct{}](schedulerConcurrency)
+	checkPool := conc.NewPool[struct{}](schedulerConcurrency)
 	ctx1, cancel := context.WithCancel(ctx)
 	return &globalTaskScheduler{
 		ctx:               ctx1,
@@ -1577,6 +1716,7 @@ func NewGlobalTaskScheduler(ctx context.Context, cluster session.Cluster) Global
 		localTasks:        typeutil.NewConcurrentMap[int64, Task](),
 		execPool:          execPool,
 		checkPool:         checkPool,
+		publishSlots:      make(chan struct{}, schedulerConcurrency),
 		cluster:           cluster,
 		backoffs:          typeutil.NewConcurrentMap[int64, *taskBackoff](),
 		nextChecks:        typeutil.NewConcurrentMap[int64, time.Time](),
