@@ -258,5 +258,11 @@ class LocalPlanner {
          uint32_t max_drivers);
 };
 
+void
+RegisterPlanOps(const std::shared_ptr<const ::milvus::plan::PlanNode>& root,
+                bool element_level_search,
+                ExplainRecorder* explain,
+                const Schema* schema = nullptr);
+
 }  // namespace exec
 }  // namespace milvus

@@ -1,0 +1,135 @@
+syntax = "proto3";
+package milvus.proto.explain;
+option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/explainpb";
+
+// Physical execution operator kinds reported on a segment. Merged operators
+// are ordered for display by explain.OpRank (which places Stage 1 pre-filter
+// operators ahead of their Stage 2 counterparts) and disambiguated across
+// repeated instances of the same kind by ExplainOpStats.ordinal.
+enum ExplainOp {
+  EXPLAIN_OP_UNKNOWN = 0;
+  EXPLAIN_OP_FILTER = 1;
+  EXPLAIN_OP_RANDOM_SAMPLE = 2;
+  EXPLAIN_OP_MVCC = 3;
+  EXPLAIN_OP_ELEMENT_FILTER = 4;
+  EXPLAIN_OP_VECTOR_SEARCH = 5;
+  EXPLAIN_OP_ITERATIVE_ELEMENT_FILTER = 6;
+  EXPLAIN_OP_ITERATIVE_FILTER = 7;
+  EXPLAIN_OP_GROUP_BY = 8;
+  EXPLAIN_OP_RESCORE = 9;
+  EXPLAIN_OP_PROJECT = 10;
+  EXPLAIN_OP_AGGREGATION = 11;
+  EXPLAIN_OP_ORDER_BY = 12;
+  // Stage 1 filter-only pre-execution operators emitted on Two-Stage Search.
+  EXPLAIN_OP_STAGE1_FILTER = 13;
+  EXPLAIN_OP_STAGE1_ELEMENT_FILTER = 14;
+}
+
+message ExplainTimeAccum {
+  int64 count = 1;
+  int64 sum_ns = 2;
+  int64 min_ns = 3;
+  int64 max_ns = 4;
+}
+
+message ExplainIndexUseStats {
+  int64 index_id = 1;
+  string family = 2;
+  string path = 3;
+  int64 segments = 4;
+  int64 idx_scan = 5;
+  int64 raw_scan = 6;
+  int64 element_hits = 7;
+  int64 rows_segments = 8;
+  int64 rows_in = 9;
+  int64 rows_out = 10;
+  ExplainTimeAccum eval_time = 11;
+  ExplainTimeAccum prefetch_time = 12;
+}
+
+message ExplainDeclineStats {
+  string reason = 1;
+  int64 segments = 2;
+  int64 raw_scan = 3;
+  int64 rows_segments = 4;
+  int64 rows_in = 5;
+  int64 rows_out = 6;
+  ExplainTimeAccum eval_time = 7;
+  ExplainTimeAccum prefetch_time = 8;
+}
+
+message ExplainConditionStats {
+  int64 expr_id = 1;
+  int64 field_id = 2;
+  int64 segments = 3;
+  int64 skipped_segments = 4;
+  int64 raw_scan_segments = 5;
+  int64 rows_in = 6;
+  int64 rows_out = 7;
+  int64 idx_scan = 8;
+  int64 raw_scan = 9;
+  int64 element_hits = 10;
+  repeated ExplainIndexUseStats used = 11;
+  repeated ExplainDeclineStats reasons = 12;
+  ExplainTimeAccum eval_time = 13;
+  ExplainTimeAccum prefetch_time = 14;
+}
+
+message ExplainOpStats {
+  ExplainOp kind = 1;
+  int32 ordinal = 2;
+  string domain = 3;
+  int64 segments = 4;
+  int64 cached_segments = 5;
+  int64 rows_in = 6;
+  int64 rows_out = 7;
+  repeated ExplainConditionStats conditions = 8;
+  ExplainTimeAccum time = 9;
+  ExplainTimeAccum prefetch_wait_time = 10;
+}
+
+// Per-segment statistics carried on search explain groups so HybridSearch can
+// compute the exact segment set-union before Proxy strips summary-only entries.
+// When explain="detail" is requested, operators and hints hold the segment's
+// pipeline and per-hint outcomes.
+message ExplainSegmentStats {
+  int64 segment_id = 1;
+  int64 rows_total = 2;
+  bool is_growing = 3;
+  repeated ExplainOpStats operators = 4;
+  repeated ExplainHintStats hints = 5;
+}
+
+message ExplainHintReasonStats {
+  string reason = 1;
+  int64 segments = 2;
+}
+
+message ExplainHintStats {
+  int64 index_id = 1;
+  int64 used_segments = 2;
+  repeated ExplainHintReasonStats unused = 3;
+}
+
+message ExplainSegmentGroup {
+  int64 segments = 1;
+  int64 sealed_segments = 2;
+  int64 growing_segments = 3;
+  int64 rows_total = 4;
+  repeated ExplainOpStats operators = 5;
+  repeated ExplainSegmentStats segment_stats = 6;
+  repeated ExplainHintStats hints = 7;
+}
+
+message ExplainSubSearchGroup {
+  int32 sub_req_index = 1;
+  ExplainSegmentGroup group = 2;
+}
+
+// Strongly-typed execution explain summary emitted per segment by Segcore
+// (segments=1) and associatively merged across QueryNodes, ReduceStreams,
+// Two-Stage coordinators, and Proxy.
+message ExecutionExplain {
+  ExplainSegmentGroup group = 1;
+  repeated ExplainSubSearchGroup sub_searches = 2;
+}

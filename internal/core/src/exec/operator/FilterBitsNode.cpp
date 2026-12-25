@@ -25,10 +25,11 @@
 #include "common/EasyAssert.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "exec/ExplainRecorder.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/EvalCtx.h"
-#include "exec/expression/OffsetPredicate.h"
 #include "exec/expression/ExprCache.h"
+#include "exec/expression/OffsetPredicate.h"
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
 #include "monitor/Monitor.h"
@@ -42,6 +43,31 @@ namespace exec {
 namespace {
 
 ExprCacheSignature
+DeriveIndexHintsForCacheKey(ExprCacheSignature key,
+                            const query::PlanOptions& opts) {
+    if (opts.index_hints.empty()) {
+        return key;
+    }
+    std::vector<IndexHintOption> sorted = opts.index_hints;
+    // Sort across distinct fields while keeping intra-field hint priority order.
+    std::stable_sort(sorted.begin(),
+                     sorted.end(),
+                     [](const IndexHintOption& a, const IndexHintOption& b) {
+                         return a.field_id < b.field_id;
+                     });
+    // Dedicated domain separator + strict flag so strict hits only reuse
+    // entries that passed strict validation on this immutable generation.
+    constexpr uint64_t kIndexHintsCacheDomain = 0x49445848494E5453ULL;
+    key = key.Derive(kIndexHintsCacheDomain)
+              .Derive(opts.index_hint_strict ? uint64_t{1} : uint64_t{0});
+    for (const auto& hint : sorted) {
+        key = key.Derive(static_cast<uint64_t>(hint.field_id))
+                  .Derive(static_cast<uint64_t>(hint.index_id));
+    }
+    return key;
+}
+
+ExprCacheSignature
 BuildExprCacheKey(const plan::FilterBitsNode& filter,
                   QueryContext* query_context) {
     // Keep the excluded-row whole-filter bitmap distinct from predicate
@@ -53,6 +79,8 @@ BuildExprCacheKey(const plan::FilterBitsNode& filter,
             key = key.Derive(schema->get_ttl_field_id()->get())
                       .Derive(query_context->get_entity_ttl_physical_time_us());
         }
+        key = DeriveIndexHintsForCacheKey(std::move(key),
+                                          query_context->get_plan_options());
     }
     return key;
 }
@@ -108,7 +136,8 @@ PhyFilterBitsNode::PhyFilterBitsNode(
     need_process_rows_ = query_context_->get_active_count();
     num_processed_rows_ = 0;
 
-    if (!query_context_->get_search_info().in_filter_execution) {
+    if (!query_context_->get_search_info().in_filter_execution ||
+        !query_context_->get_plan_options().index_hints.empty()) {
         EnsureSequentialExprSetInitialized();
     }
 }
@@ -164,7 +193,8 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
 
     const auto* placeholders = query_context_->get_placeholder_group();
     const auto& info = query_context_->get_search_info();
-    if (placeholders == nullptr || !info.in_filter_execution) {
+    if (placeholders == nullptr || !info.in_filter_execution ||
+        !query_context_->get_plan_options().index_hints.empty()) {
         EnsureSequentialExprSetInitialized();
         return;
     }
@@ -245,7 +275,8 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
 void
 PhyFilterBitsNode::PrefetchAsync(
     const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
-    if (query_context_->get_search_info().in_filter_execution) {
+    if (query_context_->get_search_info().in_filter_execution &&
+        query_context_->get_plan_options().index_hints.empty()) {
         try {
             EnsureDeferredFilterAdmitted();
         } catch (...) {
@@ -253,9 +284,12 @@ PhyFilterBitsNode::PrefetchAsync(
             return;
         }
     }
-    if (query_context_->offset_predicate == nullptr && exprs_ != nullptr) {
-        exprs_->PrefetchAsync(prefetch_pool);
+    if (query_context_->offset_predicate != nullptr ||
+        EnsureOperatorCacheLookup() || exprs_ == nullptr) {
+        return;
     }
+    prefetch_started_ = true;
+    exprs_->PrefetchAsync(prefetch_pool);
 }
 
 void
@@ -275,6 +309,51 @@ PhyFilterBitsNode::AllInputProcessed() {
 bool
 PhyFilterBitsNode::IsFinished() {
     return AllInputProcessed();
+}
+
+bool
+PhyFilterBitsNode::CanUseExprCache() const {
+    auto* cache_segment = query_context_->get_segment();
+    return enable_expr_cache_ && expr_cache_key_.has_value() &&
+           ExprCacheHelper::HasCacheIdentity(
+               cache_segment, query_context_->get_read_snapshot().get()) &&
+           cache_segment->type() == SegmentType::Sealed &&
+           ExprResCacheManager::IsEnabled();
+}
+
+bool
+PhyFilterBitsNode::EnsureOperatorCacheLookup() {
+    if (cache_lookup_done_) {
+        return whole_filter_cache_hit_;
+    }
+    cache_lookup_done_ = true;
+    if (!CanUseExprCache()) {
+        return false;
+    }
+    auto* cache_segment = query_context_->get_segment();
+    RunExprCacheBestEffort([&]() {
+        auto key =
+            ExprCacheHelper::MakeKey(cache_segment,
+                                     query_context_->get_read_snapshot().get(),
+                                     *expr_cache_key_);
+        ExprResCacheManager::Value cached;
+        cached.active_count = need_process_rows_;
+        if (!ExprResCacheManager::Instance().Get(key, cached) ||
+            cached.result == nullptr || cached.valid_result == nullptr ||
+            cached.result->size() != need_process_rows_) {
+            return;
+        }
+
+        std::vector<VectorPtr> col_res;
+        // Get returns a private pair. Keep its lease with the returned
+        // column while moving the bitmaps instead of cloning them again.
+        col_res.push_back(
+            ExprCacheHelper::MoveToColumn(cached.result, cached.valid_result));
+        prefetched_cached_output_ =
+            std::make_shared<RowVector>(std::move(col_res));
+        whole_filter_cache_hit_ = true;
+    });
+    return whole_filter_cache_hit_;
 }
 
 RowVectorPtr
@@ -326,59 +405,60 @@ PhyFilterBitsNode::GetOutput() {
     // (segment_id, snapshot generation, signature + dynamic filter context), so
     // cross-query reuse is automatic only when the effective predicate matches.
     auto* cache_segment = query_context_->get_segment();
-    const bool can_use_cache =
-        enable_expr_cache_ && expr_cache_key_.has_value() &&
-        ExprCacheHelper::HasCacheIdentity(
-            cache_segment, query_context_->get_read_snapshot().get()) &&
-        cache_segment->type() == SegmentType::Sealed &&
-        ExprResCacheManager::IsEnabled();
-    if (can_use_cache) {
-        RowVectorPtr cached_output;
-        RunExprCacheBestEffort([&]() {
-            auto key = ExprCacheHelper::MakeKey(
-                cache_segment,
-                query_context_->get_read_snapshot().get(),
-                *expr_cache_key_);
-            ExprResCacheManager::Value cached;
-            cached.active_count = need_process_rows_;
-            if (!ExprResCacheManager::Instance().Get(key, cached) ||
-                cached.result == nullptr || cached.valid_result == nullptr ||
-                cached.result->size() != need_process_rows_) {
-                return;
+    const bool can_use_cache = CanUseExprCache();
+    if (EnsureOperatorCacheLookup() && prefetched_cached_output_ != nullptr) {
+        auto cached_output = std::move(prefetched_cached_output_);
+        num_processed_rows_ = need_process_rows_;
+        if (const auto& explain = query_context_->get_explain();
+            explain != nullptr) {
+            auto cached_col = std::dynamic_pointer_cast<ColumnVector>(
+                cached_output->child(0));
+            const int64_t rows_out =
+                cached_col != nullptr
+                    ? static_cast<int64_t>(
+                          cached_col->size() -
+                          TargetBitmapView(cached_col->GetRawData(),
+                                           cached_col->size())
+                              .count())
+                    : 0;
+            explain->SetOpRows(get_operator_id(), need_process_rows_, rows_out);
+            explain->MarkOpCached(get_operator_id());
+            if (exprs_ != nullptr) {
+                RecordWholeFilterCacheHitExplain(exprs_->exprs(),
+                                                 explain.get(),
+                                                 need_process_rows_,
+                                                 rows_out);
             }
-
-            std::vector<VectorPtr> col_res;
-            // Get returns a private pair. Keep its lease with the returned
-            // column while moving the bitmaps instead of cloning them again.
-            col_res.push_back(ExprCacheHelper::MoveToColumn(
-                cached.result, cached.valid_result));
-            cached_output = std::make_shared<RowVector>(std::move(col_res));
-            num_processed_rows_ = need_process_rows_;
-        });
-        if (cached_output != nullptr) {
-            MarkFeature(
-                query_context_->get_plan_options().feature_recorder.get(),
-                FeatureBit::ExprCacheHit);
-            if (recording) {
-                span.SetAttribute("cache_hit", true);
-                const auto cached = std::static_pointer_cast<ColumnVector>(
-                    cached_output->child(0));
-                record_result(
-                    TargetBitmapView(cached->GetRawData(), cached->size()),
-                    0.0,
-                    0.0);
-            }
-            return cached_output;
         }
+        MarkFeature(query_context_->get_plan_options().feature_recorder.get(),
+                    FeatureBit::ExprCacheHit);
+        if (recording) {
+            span.SetAttribute("cache_hit", true);
+            const auto cached =
+                std::static_pointer_cast<ColumnVector>(cached_output->child(0));
+            record_result(
+                TargetBitmapView(cached->GetRawData(), cached->size()),
+                0.0,
+                0.0);
+        }
+        return cached_output;
     }
 
     const auto scalar_start = std::chrono::steady_clock::now();
     const auto record_evaluation = [&](TargetBitmapView filtered) {
+        if (const auto& explain = query_context_->get_explain();
+            explain != nullptr) {
+            explain->SetOpRows(
+                get_operator_id(),
+                need_process_rows_,
+                static_cast<int64_t>(filtered.size() - filtered.count()));
+        }
         const auto elapsed_us =
             std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - scalar_start)
                 .count();
-        const double wait_us = exprs_->expr(0)->PrefetchWaitMicros();
+        const double wait_us =
+            exprs_ != nullptr ? exprs_->expr(0)->PrefetchWaitMicros() : 0.0;
         const double scalar_us = std::max(0.0, elapsed_us - wait_us);
         milvus::monitor::internal_core_search_latency_scalar.Observe(scalar_us /
                                                                      1000);

@@ -97,6 +97,7 @@ class ExprCacheHelper {
         std::shared_ptr<TargetBitmap> valid;
         // Only a complete index miss can return a borrowed column.
         ColumnVectorPtr column{};
+        bool from_cache{false};
     };
 
     // Return type of the compute lambda: (result_bitmap, valid_bitmap).
@@ -180,7 +181,7 @@ class ExprCacheHelper {
             });
             if (cache_hit) {
                 MarkFeature(recorder, FeatureBit::ExprCacheHit);
-                return {got.result, got.valid_result};
+                return {got.result, got.valid_result, nullptr, true};
             }
         }
 
@@ -333,7 +334,9 @@ class ExprCacheHelper {
             CheckFlightCancellation(options);
             if (copy && current()) {
                 return {std::shared_ptr<TargetBitmap>(copy, &copy->result),
-                        std::shared_ptr<TargetBitmap>(copy, &copy->valid)};
+                        std::shared_ptr<TargetBitmap>(copy, &copy->valid),
+                        nullptr,
+                        /*from_cache=*/true};
             }
             copy.reset();
             // No recursive joining or duplicate Put on a follower fallback.
@@ -366,7 +369,8 @@ class ExprCacheHelper {
                     }
                 });
                 MarkFeature(recorder, FeatureBit::ExprCacheHit);
-                return {got.result, got.valid_result};
+                return {
+                    got.result, got.valid_result, nullptr, /*from_cache=*/true};
             }
             if (status != ExprResCacheManager::LookupResult::Miss) {
                 coordinator.Abort(handle);

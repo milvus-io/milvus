@@ -724,3 +724,24 @@ func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
 		assert.False(t, typeutil.CompareSearchResultTieKey(a, 1, b, 1)) // (10,0) > (5,3)
 	})
 }
+
+func TestIsIterativeFilterSearch(t *testing.T) {
+	assert.Equal(t, iterativeFilterKey, effectiveFilterHint(iterativeFilterKey, ""))
+	assert.Equal(t, iterativeFilterKey, effectiveFilterHint(iterativeFilterKey, `{"hints": "disable"}`))
+	assert.Equal(t, "disable", effectiveFilterHint("disable", `{"hints": "iterative_filter"}`))
+	assert.Equal(t, "disable", effectiveFilterHint("disable", `{"hints": "in_filter"}`))
+	assert.Equal(t, inFilterKey, effectiveFilterHint(inFilterKey, `{"hints": "disable"}`))
+	assert.Equal(t, inFilterKey, effectiveFilterHint("", `{"hints": "in_filter"}`))
+	assert.Equal(t, "", effectiveFilterHint("", `{"hints": ["in_filter"]}`))
+	assert.Equal(t, "", effectiveFilterHint("", `{"tag": "in_filter"}`))
+	assert.Equal(t, "", effectiveFilterHint("", ""))
+
+	assert.True(t, isIterativeFilterSearch(iterativeFilterKey, ""))
+	assert.True(t, isIterativeFilterSearch(iterativeFilterKey, `{"hints": "disable"}`))
+	assert.False(t, isIterativeFilterSearch("disable", `{"hints": "iterative_filter"}`))
+	assert.True(t, isIterativeFilterSearch("", `{"hints": "iterative_filter"}`))
+	assert.False(t, isIterativeFilterSearch("", `{"hints": "iterative_filter_v2"}`))
+	assert.False(t, isIterativeFilterSearch("", `{"hints": ["iterative_filter"]}`))
+	assert.False(t, isIterativeFilterSearch("", `{"tag": "iterative_filter"}`))
+	assert.False(t, isIterativeFilterSearch("", ""))
+}
