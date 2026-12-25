@@ -439,6 +439,17 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 				PChannel: r.channel,
 				Seed:     r.checkpoint.TimeTick,
 				OnFatal:  r.fatalHandler("primary key index stopped"),
+				VChannelState: func(vch string) (snpkindex.VChannelState, bool) {
+					st, ok := r.vchannelManager.PKIndexState(vch)
+					if !ok {
+						return snpkindex.VChannelState{}, false
+					}
+					return snpkindex.VChannelState{
+						EverWritten: st.EverWritten,
+						PKIndex:     st.PKIndex,
+						Schema:      st.Schema,
+					}, true
+				},
 			},
 			Metas: vchannels,
 			Sched: r.nodeScheduler,
@@ -448,6 +459,27 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 			return merr.Wrap(err, "recover the primary key index")
 		}
 		r.pkindex = rec
+	} else if err := checkNoActivePKIndexWhenManagerNil(vchannels); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checkNoActivePKIndexWhenManagerNil fails WAL open when PKIndexManager is nil
+// while any non-dropped vchannel still carries an active KV primary key index,
+// preventing silent deduplication bypass and WAL checkpoint advancement past
+// uncommitted index writes.
+func checkNoActivePKIndexWhenManagerNil(vchannels map[string]*streamingpb.VChannelMeta) error {
+	for _, vch := range vchannels {
+		if vch.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+			continue
+		}
+		if pkIdx := vch.GetCollectionInfo().GetPkIndex(); pkIdx != nil {
+			return merr.WrapErrServiceInternalMsg(
+				"primary key index manager is nil while vchannel %s has active primary key index %d",
+				vch.GetVchannel(), pkIdx.GetIndexId(),
+			)
+		}
 	}
 	return nil
 }
@@ -779,7 +811,7 @@ func (r *recoveryStorageImpl) observeMessage(ctx context.Context, msg message.Im
 		return err
 	}
 	r.updatePChannelControl(msg)
-	r.broadcastAck.Accept(owner)
+	r.broadcastAck.Accept(owner, r.broadcastAckExtraLocked(msg))
 	completed := r.ackTracker.CompletedPoint()
 	r.metrics.ObServeInMemMetrics(completed.TimeTick)
 

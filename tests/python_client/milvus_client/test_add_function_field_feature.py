@@ -1858,7 +1858,7 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
 
         historical_rows = [
             {"id": 1, "text": "deletedonly alpha should be deleted", "vec": [1.0, 0.0, 0.0, 0.0]},
-            {"id": 2, "text": "oldonly beta old text", "vec": [0.0, 1.0, 0.0, 0.0]},
+            {"id": 2, "text": "oldonly obsolete history", "vec": [0.0, 1.0, 0.0, 0.0]},
             {"id": 3, "text": "keepgamma gamma keep text", "vec": [0.0, 0.0, 1.0, 0.0]},
         ]
         client.insert(collection_name=collection_name, data=historical_rows)
@@ -1952,6 +1952,18 @@ class TestMilvusClientAddFunctionFieldFeature(TestMilvusClientV2Base):
         )
         assert len(stale_search[0]) == 0
 
+        updated = client.search(
+            collection_name,
+            data=["updatedonly"],
+            anns_field="sparse",
+            limit=5,
+            filter="id == 2",
+            output_fields=["id", "text", "vec"],
+            search_params={"metric_type": "BM25"},
+        )[0]
+        assert [hit["id"] for hit in updated] == [2]
+        assert updated[0]["entity"]["text"] == "updatedonly beta updated text"
+        assert list(updated[0]["entity"]["vec"]) == [0.0, 1.0, 1.0, 0.0]
         self.drop_collection(client, collection_name)
 
     @pytest.mark.tags(CaseLabel.L1)

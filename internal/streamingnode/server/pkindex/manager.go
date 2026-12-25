@@ -29,8 +29,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -156,6 +158,14 @@ func NewManager(cfg ManagerConfig) *Manager {
 	}
 }
 
+// VChannelState is the primary key index state of a vchannel as the vchannel
+// module of the WAL recovery sees it now.
+type VChannelState struct {
+	EverWritten streamingpb.VChannelWriteHistory
+	PKIndex     *streamingpb.PKIndexOfVChannel
+	Schema      *schemapb.CollectionSchema
+}
+
 // PChannelConfig is what the WAL gives the primary key index of a pchannel.
 type PChannelConfig struct {
 	PChannel types.PChannelInfo
@@ -164,6 +174,9 @@ type PChannelConfig struct {
 	Seed uint64
 	// OnFatal marks the WAL unavailable. It must not block.
 	OnFatal func(error)
+	// VChannelState returns the primary key index state of a vchannel as the
+	// vchannel module of the WAL recovery sees it now.
+	VChannelState func(vchannel string) (VChannelState, bool)
 }
 
 // New creates the primary key index of a pchannel and registers it, so that

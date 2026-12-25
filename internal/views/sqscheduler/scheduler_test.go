@@ -70,9 +70,11 @@ func blockingRead(ctx context.Context, op string, n int, entered chan<- int, rel
 
 func TestSQSchedulerExecutionCapacity(t *testing.T) {
 	pool := executionSlots{limit: 3, active: 2}
+	require.Equal(t, 3, pool.capacity())
 	require.True(t, pool.available(false))
 	pool.acquire(false)
 	require.False(t, pool.available(false))
+	require.Equal(t, 1, (&executionSlots{}).capacity())
 }
 
 func TestSQSchedulerResizeWhileRunning(t *testing.T) {
@@ -110,7 +112,7 @@ func TestSQSchedulerResizeWhileRunning(t *testing.T) {
 	require.NoError(t, receive(t, work))
 }
 
-func TestSQSchedulerSharedPoolAndFIFO(t *testing.T) {
+func TestSQSchedulerSharedPoolAndFairDispatch(t *testing.T) {
 	cfg := &paramtable.Get().QueryNodeCfg
 	setExecutionSlots(t, "2")
 	temporaryConfig(t, &cfg.MaxUnsolvedQueueSize, "10")
@@ -121,12 +123,10 @@ func TestSQSchedulerSharedPoolAndFIFO(t *testing.T) {
 	wide := launchRead(s, blockingRead(t.Context(), "search", 5, wideStarted, release))
 	initial := []int{receive(t, wideStarted), receive(t, wideStarted)}
 	require.ElementsMatch(t, []int{0, 1}, initial)
-	small := launchRead(s, blockingRead(t.Context(), "query", 1, smallStarted, release))
+	smallGate := make(chan struct{})
+	defer close(smallGate)
+	small := launchRead(s, blockingRead(t.Context(), "query", 1, smallStarted, smallGate))
 	awaitDepth(t, s, 4)
-	for _, want := range []int{2, 3, 4} {
-		release <- struct{}{}
-		require.Equal(t, want, receive(t, wideStarted))
-	}
 	select {
 	case <-smallStarted:
 		t.Fatal("Query started while both slots were occupied")
@@ -134,8 +134,13 @@ func TestSQSchedulerSharedPoolAndFIFO(t *testing.T) {
 	}
 	release <- struct{}{}
 	require.Zero(t, receive(t, smallStarted))
+	for _, want := range []int{2, 3, 4} {
+		release <- struct{}{}
+		require.Equal(t, want, receive(t, wideStarted))
+	}
 	close(release)
 	require.NoError(t, receive(t, wide))
+	smallGate <- struct{}{}
 	require.NoError(t, receive(t, small))
 }
 
@@ -324,11 +329,17 @@ func closedGate() <-chan struct{} {
 }
 
 // Substitute stage selection while retaining segment order inside each stage.
-type newestFirstQueue struct{ *handlePendingQueue }
+type narrowFirstQueue struct{ *handlePendingQueue }
 
-func (q *newestFirstQueue) push(r *stageRequest) {
-	r.owner.rank = ^r.owner.rank
-	q.handlePendingQueue.push(r)
+func (q *narrowFirstQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask {
+	var gpu *handleLane
+	if gpuAvailable {
+		gpu = firstLane(q.narrowGPU)
+	}
+	if lane := olderLane(firstLane(q.narrowCPU), gpu); lane != nil {
+		return lane.head()
+	}
+	return q.handlePendingQueue.peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield)
 }
 
 func TestSQSchedulerReplaceQueuePolicy(t *testing.T) {
@@ -338,8 +349,8 @@ func TestSQSchedulerReplaceQueuePolicy(t *testing.T) {
 		policy pendingQueue
 		want   []string
 	}{
-		{"handle FIFO", newHandlePendingQueue(), []string{"A0", "A1", "A2", "B0"}},
-		{"newest first", &newestFirstQueue{newHandlePendingQueue()}, []string{"B0", "A0", "A1", "A2"}},
+		{"bounded yield", newHandlePendingQueue(), []string{"A0", "B0", "A1", "A2"}},
+		{"narrow first", &narrowFirstQueue{newHandlePendingQueue()}, []string{"B0", "A0", "A1", "A2"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s := newSQScheduler(0, test.policy, metrics.QueryNodeSQScheduler)

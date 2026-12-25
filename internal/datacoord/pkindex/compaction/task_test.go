@@ -71,7 +71,7 @@ func (c *fakeCommitter) Current(_ context.Context, t manifest.Target, _ int64) (
 	return c.current, nil
 }
 
-func (c *fakeCommitter) CommitCompaction(_ context.Context, _ int64, _ string, comp manifest.Compaction) (*pkindexpb.Manifest, error) {
+func (c *fakeCommitter) CommitCompaction(_ context.Context, _, _ int64, _ string, comp manifest.Compaction) (*pkindexpb.Manifest, error) {
 	c.commits = append(c.commits, comp)
 	return nil, c.err
 }
@@ -80,7 +80,7 @@ func newTestTask(t *testing.T, committer Committer, onTerminal func(*Task)) *Tas
 	t.Helper()
 	paramtable.Init()
 	p := plan{
-		target: manifest.Target{CollectionID: 1, VChannel: "v"}, sstBasePath: "base", rule: ruleL0,
+		target: manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "v"}, sstBasePath: "base", rule: ruleL0,
 		inputs: []*pkindexpb.SSTRef{ref(9, 0, 100), ref(8, 0, 100)}, inputBytes: 200,
 	}
 	return newTask(context.Background(), p, 100, 7, testConfig(), (&fakeAlloc{next: 1000}).AllocN, committer, onTerminal)
@@ -185,12 +185,12 @@ func TestTaskMissingManifestBodyFails(t *testing.T) {
 	mgr := manifest.New(meta, store, "files")
 	meta.AssignPChannel("p", 1)
 	_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-		CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 1,
+		CollectionId: 1, IndexId: 2, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 1,
 		AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 100), ref(8, 0, 100)},
 	})
 	require.NoError(t, err)
 	var bodies []string
-	require.NoError(t, store.Walk(ctx, pkindex.ManifestDir("files", 1, "p_1v0")+"/", func(key string, _ time.Time) bool {
+	require.NoError(t, store.Walk(ctx, pkindex.ManifestDir("files", 1, 2, "p_1v0")+"/", func(key string, _ time.Time) bool {
 		bodies = append(bodies, key)
 		return true
 	}))
@@ -199,7 +199,7 @@ func TestTaskMissingManifestBodyFails(t *testing.T) {
 	// A cold manager forces the commit to reload the now-missing body, as
 	// happens after cache invalidation. Its error carries both category marks.
 	mgr = manifest.New(meta, store, "files")
-	target := manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
+	target := manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "p_1v0"}
 	_, err = mgr.Current(ctx, target, 0)
 	require.True(t, errors.Is(err, pkindex.ErrCorrupted))
 	require.True(t, errors.Is(err, pkindex.ErrUnavailable))
@@ -241,13 +241,13 @@ func TestTaskBusyManifestBacksOffThenCommits(t *testing.T) {
 		mgr := manifest.New(meta, store, "files")
 		meta.AssignPChannel("p", 1)
 		_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-			CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 1,
+			CollectionId: 1, IndexId: 2, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 1,
 			AddSsts: []*pkindexpb.SSTRef{ref(9, 0, 100), ref(8, 0, 100)},
 		})
 		require.NoError(t, err)
 		ended := false
 		task := newTestTask(t, mgr, func(*Task) { ended = true })
-		task.target = manifest.Target{CollectionID: 1, VChannel: "p_1v0"}
+		task.target = manifest.Target{CollectionID: 1, IndexID: 2, VChannel: "p_1v0"}
 		cluster := session.NewMockCluster(t)
 		cluster.EXPECT().CreatePKIndexCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 		task.CreateTaskOnWorker(5, cluster, taskcommon.Resource{})
@@ -260,7 +260,7 @@ func TestTaskBusyManifestBacksOffThenCommits(t *testing.T) {
 		flushDone := make(chan error, 1)
 		go func() {
 			_, err := mgr.CommitFlush(ctx, &pkindexpb.CommitFlushRequest{
-				CollectionId: 1, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
+				CollectionId: 1, IndexId: 2, Vchannel: "p_1v0", PchannelTerm: 1, CheckpointTimeTick: 2,
 				AddSsts: []*pkindexpb.SSTRef{ref(10, 0, 100)},
 			})
 			flushDone <- err

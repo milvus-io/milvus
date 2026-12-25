@@ -704,65 +704,29 @@ func (sm *Manager) ListSnapshots(ctx context.Context, collectionID, partitionID,
 // Restore Main Flow
 // ============================================================================
 
-// validateCMEKCompatibility validates that snapshots can only be restored
-// to databases with matching encryption configuration.
-//
-// Validation rules:
-//   - Non-encrypted snapshots can only be restored to non-encrypted databases
-//   - Encrypted snapshots can only be restored to databases with matching ezID
-//
-// Returns nil if validation passes, error with descriptive message otherwise.
-func (sm *Manager) validateCMEKCompatibility(
-	ctx context.Context,
-	snapshotData *snapshotstorage.SnapshotData,
-	targetDbName string,
-) error {
-	// Defensive nil check - return error for corrupted/invalid snapshot data
-	if snapshotData == nil || snapshotData.Collection == nil || snapshotData.Collection.Schema == nil {
+// Physical restore copies files without rewriting them for the new collection,
+// even when the source and target share an encryption zone.
+func (sm *Manager) validateCMEKCompatibility(data *snapshotstorage.SnapshotData, targetDB string) error {
+	if data == nil || data.Collection == nil || data.Collection.Schema == nil {
 		return merr.WrapErrParameterInvalidMsg("invalid snapshot data: missing collection or schema information")
 	}
 
-	// Extract source EZ ID from snapshot collection's SCHEMA properties
-	// Note: cipher.ezID is the canonical indicator of CMEK encryption for collections.
-	// cipher.enabled is a database-level flag and is not stored in collection properties.
-	// If ezID exists, the collection was encrypted and we must validate target DB compatibility.
-	sourceEzID, hasSourceEz := hookutil.ParseEzIDFromProperties(snapshotData.Collection.Schema.Properties)
-
-	// Get target database properties first (needed for both encrypted and non-encrypted snapshots)
-	db, err := metacache.GetDatabaseOrNotFound(sm.meta.MetaStore, targetDbName)
+	encrypted, err := hookutil.IsSnapshotEncrypted(data.Collection.Schema.Properties, data.Collection.Properties)
 	if err != nil {
-		return merr.Wrapf(err, "failed to describe target database %s", targetDbName)
+		return err
 	}
-	targetIsEncrypted := hookutil.IsDBEncrypted(db.Properties)
-
-	// Case 1: Non-encrypted snapshot
-	if !hasSourceEz {
-		if targetIsEncrypted {
-			return merr.WrapErrParameterInvalidMsg(
-				"cannot restore non-encrypted collection to CMEK-encrypted database %s", targetDbName)
-		}
-		return nil // Non-encrypted → Non-encrypted: OK
+	if encrypted {
+		return merr.WrapErrOperationNotSupportedMsg(
+			"physical restore of CMEK-encrypted snapshots is not supported, use bulk import with source_type=snapshot")
 	}
 
-	// Case 2: Encrypted snapshot → target must be encrypted with same ezID
-	if !targetIsEncrypted {
-		return merr.WrapErrParameterInvalidMsg(
-			"cannot restore CMEK-encrypted collection to non-encrypted database %s", targetDbName)
+	db, err := metacache.GetDatabaseOrNotFound(sm.meta.MetaStore, targetDB)
+	if err != nil {
+		return merr.Wrapf(err, "failed to describe target database %s", targetDB)
 	}
-
-	// Extract target EZ ID and validate match
-	targetEzID, hasTargetEz := hookutil.ParseEzIDFromProperties(db.Properties)
-	if !hasTargetEz {
-		return merr.WrapErrParameterInvalidMsg(
-			"target database %s is marked as encrypted but has no encryption zone ID", targetDbName)
+	if hookutil.IsDBEncrypted(db.Properties) {
+		return merr.WrapErrParameterInvalidMsg("cannot restore non-encrypted collection to CMEK-encrypted database %s", targetDB)
 	}
-
-	if sourceEzID != targetEzID {
-		return merr.WrapErrParameterInvalidMsg(
-			"cannot restore CMEK-encrypted collection to database %s with different encryption zone (source ezID=%d, target ezID=%d)",
-			targetDbName, sourceEzID, targetEzID)
-	}
-
 	return nil
 }
 
@@ -869,9 +833,8 @@ func (sm *Manager) RestoreSnapshot(
 		mlog.Int("indexCount", len(snapshotData.Indexes)))
 
 	// Phase 1.5: Validate CMEK compatibility
-	// CMEK-encrypted collections can only be restored to databases with matching encryption zone
-	if err := sm.validateCMEKCompatibility(ctx, snapshotData, targetDbName); err != nil {
-		mlog.Warn(context.TODO(), "CMEK compatibility validation failed", mlog.Err(err))
+	if err := sm.validateCMEKCompatibility(snapshotData, targetDbName); err != nil {
+		mlog.Warn(ctx, "CMEK compatibility validation failed", mlog.Err(err))
 		return 0, err
 	}
 
@@ -968,7 +931,7 @@ func (sm *Manager) RestoreExternalSnapshot(
 		true,
 	)
 	if err != nil {
-		return 0, merr.Wrap(err, "failed to read external snapshot data")
+		return 0, snapshotstorage.RedactExternalError(merr.Wrap(err, "failed to read external snapshot data"), externalSpec)
 	}
 	snapshotName := snapshotData.SnapshotInfo.GetName()
 	if snapshotName == "" {
@@ -982,7 +945,7 @@ func (sm *Manager) RestoreExternalSnapshot(
 		mlog.Int("segmentCount", len(snapshotData.Segments)),
 		mlog.Int("indexCount", len(snapshotData.Indexes)))
 
-	if err := sm.validateCMEKCompatibility(ctx, snapshotData, targetDbName); err != nil {
+	if err := sm.validateCMEKCompatibility(snapshotData, targetDbName); err != nil {
 		logger.Warn(ctx, "CMEK compatibility validation failed", mlog.Err(err))
 		return 0, err
 	}
@@ -1029,6 +992,13 @@ func (sm *Manager) finishRestoreSnapshot(
 	rollback RollbackFunc,
 	validateResources ValidateResourcesFunc,
 ) (jobID int64, err error) {
+	// The restore copies the rows without the writes of the WAL, so the
+	// primary key index of the snapshot would miss their keys.
+	for _, idx := range snapshotData.Indexes {
+		if common.GetIndexType(idx.GetIndexParams()) == common.KVIndexType {
+			return 0, index.ErrPKIndexRejects("snapshot restore", sourceCollectionID)
+		}
+	}
 	if sm.CollectionRestorer != nil {
 		return sm.broadcastRestoreCollection(ctx, snapshotData, snapshotName, sourceCollectionID, targetCollectionName, targetDbName, pinID, external, snapshotS3Location, externalSpec)
 	}
@@ -1077,6 +1047,20 @@ func (sm *Manager) finishRestoreSnapshot(
 			restoreBroadcaster.Close()
 		}
 	}()
+
+	// A CreateIndex can take the collection lock between the restore of the
+	// collection and this point, while the collection is still empty. The
+	// restore message holds the lock from here until its callback created the
+	// copy job, which the precheck of a CreateIndex sees.
+	if index.HasLivePKIndex(sm.IndexMeta, collectionID) {
+		logger.Warn(ctx, "a primary key index was created on the restored collection, rolling back", mlog.Int64("collectionID", collectionID))
+		restoreBroadcaster.Close()
+		restoreBroadcaster = nil
+		if rollbackErr := rollback(ctx, targetDbName, targetCollectionName); rollbackErr != nil {
+			logger.Error(ctx, "rollback failed", mlog.Err(rollbackErr))
+		}
+		return 0, index.ErrPKIndexRejects("snapshot restore", collectionID)
+	}
 
 	if valErr := validateResources(ctx, collectionID, snapshotData); valErr != nil {
 		logger.Error(ctx, "resource validation failed, rolling back", mlog.Err(valErr))
@@ -1380,6 +1364,7 @@ func (sm *Manager) RestoreIndexes(
 				FieldId:      idx.FieldID,
 				IndexId:      idx.IndexID,
 				IndexName:    idx.IndexName,
+				IndexType:    common.GetIndexType(idx.IndexParams),
 			}).
 			WithBody(&message.CreateIndexMessageBody{
 				FieldIndex: model.MarshalIndexModel(idx),
@@ -1460,10 +1445,12 @@ func (sm *Manager) restoreData(
 			sourceCollectionID,
 			snapshotName,
 			snapshotS3Location,
+			externalSpec,
 			collectionID,
 			jobID,
 			operation,
 			err,
+			publication...,
 		)
 	}
 
@@ -1499,10 +1486,10 @@ func (sm *Manager) restoreData(
 		snapshotData, err = sm.ReadSnapshotData(ctx, sourceCollectionID, snapshotName)
 	}
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to read snapshot data", mlog.Err(err))
 		if external {
 			return handleExternalError("failed to read external snapshot data", err)
 		}
+		mlog.Error(ctx, "failed to read snapshot data", mlog.Err(err))
 		return 0, merr.Wrap(err, "failed to read snapshot data")
 	}
 	actualSnapshotFingerprint := ""
@@ -1538,10 +1525,10 @@ func (sm *Manager) restoreData(
 	// ========== Phase 2: Build partition mapping ==========
 	partitionMapping, err := sm.buildPartitionMapping(ctx, snapshotData, collectionID)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to build partition mapping", mlog.Err(err))
 		if external {
 			return handleExternalError("partition mapping failed", err)
 		}
+		mlog.Error(ctx, "failed to build partition mapping", mlog.Err(err))
 		return 0, merr.Wrap(err, "partition mapping failed")
 	}
 	mlog.Info(context.TODO(), "partition mapping built", mlog.Any("partitionMapping", partitionMapping))
@@ -1549,10 +1536,10 @@ func (sm *Manager) restoreData(
 	// ========== Phase 3: Build channel mapping ==========
 	channelMapping, err := sm.buildChannelMapping(ctx, snapshotData, collectionID)
 	if err != nil {
-		mlog.Error(context.TODO(), "failed to build channel mapping", mlog.Err(err))
 		if external {
 			return handleExternalError("channel mapping failed", err)
 		}
+		mlog.Error(ctx, "failed to build channel mapping", mlog.Err(err))
 		return 0, merr.Wrap(err, "channel mapping failed")
 	}
 
@@ -1572,10 +1559,10 @@ func (sm *Manager) restoreData(
 		actualSnapshotFingerprint,
 		publication...,
 	); err != nil {
-		mlog.Error(context.TODO(), "failed to create restore job", mlog.Err(err))
 		if external {
 			return handleExternalError("restore job creation failed", err)
 		}
+		mlog.Error(ctx, "failed to create restore job", mlog.Err(err))
 		return 0, merr.Wrap(err, "restore job creation failed")
 	}
 
@@ -1591,16 +1578,20 @@ func (sm *Manager) handleExternalRestoreSourceError(
 	sourceCollectionID int64,
 	snapshotName string,
 	snapshotS3Location string,
+	externalSpec string,
 	collectionID int64,
 	jobID int64,
 	operation string,
 	err error,
+	publication ...*restorePublication,
 ) (int64, error) {
 	wrappedErr := merr.Wrap(err, operation)
 	if !copysegment.IsPermanentSnapshotError(err) {
-		return 0, wrappedErr
+		return 0, snapshotstorage.RedactExternalError(wrappedErr, externalSpec)
 	}
+	sanitizedReason := snapshotstorage.RedactExternalErrorText(wrappedErr.Error(), externalSpec)
 
+	createsCollection := len(publication) > 0 && publication[0] != nil && publication[0].createsCollection
 	now := uint64(time.Now().UnixNano())
 	failedJob := &copysegment.Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
@@ -1613,11 +1604,12 @@ func (sm *Manager) handleExternalRestoreSourceError(
 			SourceCollectionId: sourceCollectionID,
 			External:           true,
 			SnapshotS3Location: snapshotS3Location,
+			CreatesCollection:  createsCollection,
 		},
 		Tr: timerecord.NewTimeRecorder("copy segment job"),
 	}
 	copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed)(failedJob)
-	copysegment.UpdateCopyJobReason(wrappedErr.Error())(failedJob)
+	copysegment.UpdateCopyJobReason(sanitizedReason)(failedJob)
 	if addErr := sm.copySegmentMeta.AddJob(ctx, failedJob); addErr != nil {
 		return 0, merr.Wrap(addErr, "failed to persist failed external restore job")
 	}
@@ -1626,7 +1618,7 @@ func (sm *Manager) handleExternalRestoreSourceError(
 		mlog.FieldJobID(jobID),
 		mlog.Int64("collectionID", collectionID),
 		mlog.String("snapshotS3Location", snapshotstorage.RedactSnapshotObjectPath(snapshotS3Location)),
-		mlog.Err(wrappedErr))
+		mlog.String("error", sanitizedReason))
 	return jobID, nil
 }
 

@@ -34,6 +34,10 @@ type ShardStats struct {
 	// Resources contains confirmed ready resources. Matching the full key is
 	// conservative: a different DataVersion may still be physically reusable.
 	Resources map[int64]map[ResourceKey]struct{}
+	// FailedResources records explicit capacity failures reported by QNs in
+	// Unrecoverable. Keep it separate from merged segment states: an older Up
+	// placement must not hide failure to prepare a new loading requirement.
+	FailedResources map[int64]map[FailedResourceKey]ResourceFailure
 	// UpVersion is the version of the current Up view, if any.
 	// Nil when no view is currently Up.
 	UpVersion *qviews.QueryViewVersion
@@ -49,6 +53,10 @@ type ShardStats struct {
 	// PreparingVersion is the version of the current Preparing or Ready view,
 	// if any. Nil when there is no in-flight view.
 	PreparingVersion *qviews.QueryViewVersion
+
+	// HasUnrecoverable distinguishes retained failed views from failure history.
+	// They need a replacement even when the serving layout remains unchanged.
+	HasUnrecoverable bool
 
 	// Segments lists every segment currently placed for this shard, keyed by
 	// segmentID. The value is node-level state: the same segment may appear on

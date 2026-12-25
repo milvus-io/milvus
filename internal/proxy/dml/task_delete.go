@@ -48,7 +48,8 @@ type DeleteTask struct {
 	// channel
 	vChannels []vChan
 
-	idAllocator allocator.Interface
+	idAllocator  allocator.Interface
+	tsoAllocator tsoAllocator
 
 	// delete info
 	primaryKeys  *schemapb.IDs
@@ -401,6 +402,7 @@ func (dr *DeleteRunner) produce(ctx context.Context, primaryKeys *schemapb.IDs, 
 		Condition:    NewTaskCondition(ctx),
 		req:          dr.req,
 		idAllocator:  dr.idAllocator,
+		tsoAllocator: dr.tsoAllocatorIns,
 		schema:       dr.schema,
 		collectionID: dr.collectionID,
 		partitionID:  partitionID,

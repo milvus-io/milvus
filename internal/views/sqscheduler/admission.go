@@ -23,6 +23,21 @@ type waitSample struct {
 	wait time.Duration
 }
 
+// Narrow requests can pass wide ones, so their first-claim waits must be
+// tracked independently even when they use the same resource.
+func (s *SQScheduler) admissionFor(narrow, gpuOnly bool) *admissionQueue {
+	switch {
+	case narrow && gpuOnly:
+		return &s.narrowGPUAdmission
+	case narrow:
+		return &s.narrowCPUAdmission
+	case gpuOnly:
+		return &s.wideGPUAdmission
+	default:
+		return &s.wideCPUAdmission
+	}
+}
+
 func sustainWindow() time.Duration {
 	return max(0, paramtable.Get().QueryNodeCfg.QueueWaitSustainWindow.GetAsDurationByParse())
 }
@@ -99,7 +114,10 @@ func (s *SQScheduler) CleanupQueued() {
 	}
 	s.lastCleanup.Store(&now)
 	cutoff := now.Add(max(0, cfg.SchedulePolicyTaskDeadlineAdvance.GetAsDurationByParse()))
-	for _, q := range []*admissionQueue{&s.cpuAdmission, &s.gpuAdmission} {
+	for _, q := range []*admissionQueue{
+		&s.narrowCPUAdmission, &s.narrowGPUAdmission,
+		&s.wideCPUAdmission, &s.wideGPUAdmission,
+	} {
 		for e := q.waiting.Front(); e != nil; {
 			h := e.Value.(*SQHandle)
 			e = e.Next()
