@@ -1575,6 +1575,83 @@ TEST_F(FileWriterAsyncTest, NestedWriteBatchStaysOnItsFileWorker) {
     marker.get();
 }
 
+TEST_F(FileWriterAsyncTest, BufferedAppendOnlyQueuesRealIO) {
+    const LoadOrder order{LoadSchedulingPriority::High, 41};
+    auto writer =
+        SequentialFileWriter::Open(Path(),
+                                   {.priority = io::Priority::HIGH,
+                                    .backend = AsyncFileIO::Backend::Pool,
+                                    .order = order});
+    auto release = BlockFileWorker();
+    folly::ManualExecutor executor;
+    auto small =
+        folly::coro::co_withExecutor(&executor, writer->WriteAsync("a", 1))
+            .start();
+    executor.drain();
+    if (!small.isReady()) {
+        release.set_value();
+        executor.waitFor(small);
+        FAIL() << "buffering one byte queued a file operation";
+    }
+    std::move(small).get();
+    const auto capacity = FileWriterConfig::Get().buffer_size;
+    const std::string bytes(2 * capacity, 'b');
+    auto flush = folly::coro::co_withExecutor(
+                     &executor, writer->WriteAsync(bytes.data(), bytes.size()))
+                     .start();
+    executor.drain();
+    EXPECT_FALSE(flush.isReady());
+    EXPECT_EQ(std::filesystem::file_size(Path()), 0);
+    // A task queued behind the append must observe both complete blocks.
+    std::promise<size_t> written;
+    ResolveLoadExecutor(LocalFileIOPool::GetInstance().GetExecutor(),
+                        order.priority,
+                        order.sequence)
+        ->add([&] { written.set_value(std::filesystem::file_size(Path())); });
+    release.set_value();
+    executor.waitFor(flush);
+    std::move(flush).get();
+    EXPECT_EQ(written.get_future().get(), 2 * capacity);
+    EXPECT_EQ(blockingWait(writer->FinishAsync()), 1 + bytes.size());
+    EXPECT_EQ(Read(), "a" + bytes);
+}
+
+TEST_F(FileWriterAsyncTest, CancelledSyncAppendLeavesBufferUntouched) {
+    auto writer = SequentialFileWriter::Open(
+        Path(), {io::Priority::HIGH, AsyncFileIO::Backend::Pool});
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    ExpectCode([&] { writer->Write("x", 1, cancel.getToken()); },
+               ErrorCode::FollyCancel);
+    writer->Write("tail", 4);
+    ExpectCode([&] { writer->Finish(cancel.getToken()); },
+               ErrorCode::FollyCancel);
+    EXPECT_EQ(std::filesystem::file_size(Path()), 0);
+    EXPECT_EQ(writer->Finish(), 4);
+    EXPECT_EQ(Read(), "tail");
+}
+
+TEST_F(FileWriterAsyncTest, CancelledQueuedFinishDoesNotFlushTail) {
+    auto writer = SequentialFileWriter::Open(
+        Path(), {io::Priority::HIGH, AsyncFileIO::Backend::Pool});
+    writer->Write("tail", 4);
+    auto release = BlockFileWorker();
+    folly::CancellationSource cancel;
+    folly::ManualExecutor executor;
+    auto finish = folly::coro::co_withExecutor(
+                      &executor,
+                      folly::coro::co_withCancellation(cancel.getToken(),
+                                                       writer->FinishAsync()))
+                      .start();
+    executor.drain();
+    EXPECT_FALSE(finish.isReady());
+    cancel.requestCancellation();
+    release.set_value();
+    executor.waitFor(finish);
+    ExpectCode([&] { (void)std::move(finish).get(); }, ErrorCode::FollyCancel);
+    EXPECT_EQ(std::filesystem::file_size(Path()), 0);
+}
+
 TEST_F(FileWriterAsyncTest, PoolWritesHonorExplicitLoadOrder) {
     const int fd = open(Path().c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
     ASSERT_GE(fd, 0);

@@ -341,9 +341,8 @@ AppendMemory(const uint8_t* data,
                "null data for non-empty artifact entry");
     size_t offset = 0;
     while (offset < size) {
-        ThrowIfCancelled(cancellation_token, "artifact file materialization");
         const auto chunk = std::min(kCopyBufferSize, size - offset);
-        output.Write(data + offset, chunk);
+        output.Write(data + offset, chunk, cancellation_token);
         offset += chunk;
     }
     ThrowIfCancelled(cancellation_token, "artifact file materialization");
@@ -833,11 +832,9 @@ class V1RemoteSource::Impl {
     // bounded batch instead of accumulating codecs for the whole entry.
     template <typename Consume>
     folly::coro::Task<size_t>
-    ReadPayload(std::string_view name, Consume consume) {
-        const auto caller_token =
-            co_await folly::coro::co_current_cancellation_token;
-        const auto token =
-            folly::cancellation_token_merge(cancellation_token, caller_token);
+    ReadPayload(std::string_view name,
+                const folly::CancellationToken& token,
+                Consume consume) {
         ThrowIfCancelled(token, "V1/V2 artifact load");
         const auto& paths = Paths(name);
         const auto batch_limit =
@@ -937,7 +934,7 @@ class V1RemoteSource::Impl {
         }
         std::vector<uint8_t> result(size);
         co_await ReadPayload(
-            name, [&](const uint8_t* data, size_t bytes, size_t offset) {
+            name, token, [&](const uint8_t* data, size_t bytes, size_t offset) {
                 if (size_on_decode)
                     result.resize(bytes);
                 if (offset > result.size() || bytes > result.size() - offset) {
@@ -967,10 +964,12 @@ class V1RemoteSource::Impl {
 
     // Stream decoded physical slices into an already-open staged output.
     folly::coro::Task<void>
-    Append(std::string_view name, SequentialFileWriter& output) {
+    Append(std::string_view name,
+           SequentialFileWriter& output,
+           const folly::CancellationToken& token) {
         co_await ReadPayload(
-            name, [&](const uint8_t* data, size_t bytes, size_t) {
-                AppendMemory(data, bytes, output, cancellation_token);
+            name, token, [&](const uint8_t* data, size_t bytes, size_t) {
+                AppendMemory(data, bytes, output, token);
             });
     }
 
@@ -1098,8 +1097,8 @@ V1RemoteSource::ReadEntryToLocalFileAsync(std::string_view name,
         StagedLocalFile staged(path);
         auto output =
             SequentialFileWriter::Open(staged.Staging(), impl_->WriteOptions());
-        co_await impl_->Append(name, *output);
-        output->Finish();
+        co_await impl_->Append(name, *output, token);
+        output->Finish(token);
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
         staged.Commit();
 
@@ -1124,9 +1123,9 @@ V1RemoteSource::ReadEntriesToLocalFileAsync(
         auto output =
             SequentialFileWriter::Open(staged.Staging(), impl_->WriteOptions());
         for (const auto& name : names) {
-            co_await impl_->Append(name, *output);
+            co_await impl_->Append(name, *output, token);
         }
-        output->Finish();
+        output->Finish(token);
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
         staged.Commit();
 
@@ -1167,8 +1166,8 @@ V1RemoteSource::ReadEntriesToLocalDirAsync(
             staged.emplace_back(path);
             auto output =
                 SequentialFileWriter::Open(staged.back().Staging(), options);
-            co_await impl_->Append(name, *output);
-            output->Finish();
+            co_await impl_->Append(name, *output, token);
+            output->Finish(token);
         }
         ThrowIfCancelled(token, "V1/V2 artifact directory publication");
         CommitAll(staged);
