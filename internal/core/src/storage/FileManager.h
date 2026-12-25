@@ -309,24 +309,25 @@ class FileManagerImpl : public milvus::FileManager {
     std::unique_ptr<IndexEntryWriter>
     CreateIndexEntryWriterUnified(const std::string& filename,
                                   bool is_index_file = true) {
-        if (plugin_context_) {
-            auto cipher_plugin = PluginLoader::GetInstance().getCipherPlugin();
-            if (cipher_plugin) {
-                auto local_file_name = GetFileName(filename);
-                auto remote_path = is_index_file ? GetRemoteIndexObjectPrefix()
-                                                 : GetRemoteTextLogPrefix();
-                remote_path += "/" + local_file_name;
-                return std::make_unique<IndexEntryEncryptedLocalWriter>(
-                    remote_path,
-                    fs_,
-                    cipher_plugin,
-                    plugin_context_->ez_id,
-                    plugin_context_->collection_id,
-                    GetLocalTempDir());
-            }
+        if (!plugin_context_) {
+            return std::make_unique<IndexEntryDirectStreamWriter>(
+                CreateOutputStream(filename, is_index_file));
         }
-        return std::make_unique<IndexEntryDirectStreamWriter>(
-            CreateOutputStream(filename, is_index_file));
+        auto cipher_plugin = PluginLoader::GetInstance().getCipherPlugin();
+        if (!cipher_plugin) {
+            ThrowInfo(ErrorCode::ConfigInvalid,
+                      "Cipher plugin required to write an encrypted V3 index");
+        }
+        auto remote_path = is_index_file ? GetRemoteIndexObjectPrefix()
+                                         : GetRemoteTextLogPrefix();
+        remote_path += "/" + GetFileName(filename);
+        return std::make_unique<IndexEntryEncryptedLocalWriter>(
+            remote_path,
+            fs_,
+            cipher_plugin,
+            plugin_context_->ez_id,
+            plugin_context_->collection_id,
+            GetLocalTempDir());
     }
 
     virtual std::string
