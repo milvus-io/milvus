@@ -23,6 +23,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 )
 
@@ -71,7 +72,10 @@ func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath strin
 		return nil, false, errors.Wrapf(ErrRejected, "vchannel %s: term %d is not the assigned term", args.VChannel, args.PChannelTerm)
 	}
 	if cur == nil {
-		cur = &FakeManifest{View: ManifestView{SSTBasePath: basePath}}
+		cur = &FakeManifest{View: ManifestView{
+			SSTBasePath:  basePath,
+			CodecVersion: codec.CurrentVersion,
+		}}
 	}
 	if args.CheckpointTimeTick <= cur.View.CheckpointTimeTick {
 		if args.PChannelTerm != cur.LastFlushTerm {
@@ -96,6 +100,9 @@ func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath strin
 	}
 	next := cur.clone()
 	next.View.Version++
+	if next.View.CodecVersion == 0 {
+		next.View.CodecVersion = codec.CurrentVersion
+	}
 	next.LastFlushTerm = args.PChannelTerm
 	next.View.CheckpointTimeTick = args.CheckpointTimeTick
 	if args.ResetTimeTick > 0 {

@@ -33,6 +33,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/dedup"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -220,6 +221,25 @@ func TestRecoverRejectsAManifestBodyWithAnotherVersion(t *testing.T) {
 			return view, nil
 		},
 	}}
+	_, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 3}},
+		Metas:          map[string]*streamingpb.VChannelMeta{"v1": testMeta("v1", 1, schemapb.DataType_Int64, false)},
+		Sched:          env.Manager.cfg.Sched,
+	})
+	require.ErrorIs(t, err, ErrRejected)
+	assert.Nil(t, env.Manager.GetForTest("p"))
+}
+
+func TestRecoverRejectsAManifestWithUnsupportedCodecVersion(t *testing.T) {
+	ctx := context.Background()
+	env := NewFakeEnv(t, t.TempDir())
+	m := &FakeManifest{View: ManifestView{
+		Version:            2,
+		CheckpointTimeTick: 100,
+		SSTBasePath:        "root/1/v1",
+		CodecVersion:       codec.CurrentVersion + 1,
+	}}
+	env.Committer.SetManifest("v1", m)
 	_, err := Recover(ctx, env.Manager, RecoveryParam{
 		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 3}},
 		Metas:          map[string]*streamingpb.VChannelMeta{"v1": testMeta("v1", 1, schemapb.DataType_Int64, false)},

@@ -59,6 +59,10 @@ type ManifestView struct {
 	SSTBasePath string
 	// CheckpointTimeTick is the time tick that the SSTs cover.
 	CheckpointTimeTick uint64
+	// CodecVersion is the key/value encoding format version of the SSTs
+	// (Manifest.codec_version). 0 means unspecified/legacy (treated as v1);
+	// newly created and flushed manifests record codec.CurrentVersion (1).
+	CodecVersion uint32
 	// SSTs is the complete committed SST set.
 	SSTs []sst.Info
 }

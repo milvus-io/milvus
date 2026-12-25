@@ -96,7 +96,7 @@ func TestCommitRacesWithObserve(t *testing.T) {
 
 	intent.Appended(10)
 	require.Equal(t, 0, InflightLenForTest(d), "the commit removes a write that observe passed")
-	requireSegment(t, a, 1, 500)
+	requirePartition(t, a, 1, 10)
 
 	_, companion := decideInsert(t, d, 1)
 	require.Equal(t, int64PKs(1), companion)
@@ -334,7 +334,7 @@ func TestMixedPutDeleteAndAllPartitionsStress(t *testing.T) {
 					muts = append(muts, engine.Mutation{Key: pk.Encode(), Delete: true})
 				}
 				for i, pk := range rec.puts {
-					val := codec.EncodePKEntry(codec.PKEntry{SegmentID: int64(rec.tt), PartitionID: rec.partIDs[i]})
+					val := codec.EncodePKEntry(codec.PKEntry{PartitionID: rec.partIDs[i]})
 					muts = append(muts, engine.Mutation{Key: pk.Encode(), Value: val})
 				}
 				if len(muts) > 0 {

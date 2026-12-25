@@ -43,7 +43,7 @@ func TestReaderGet(t *testing.T) {
 	require.True(t, ok)
 	e, err := codec.DecodePKEntry(v)
 	require.NoError(t, err)
-	assert.Equal(t, int64(2330), e.SegmentID)
+	assert.Equal(t, int64(2330), e.PartitionID)
 
 	// miss inside range is impossible with dense fixture; miss beyond both ends
 	_, ok, err = r.Get(codec.EncodeInt64PK(-1))
@@ -85,7 +85,7 @@ func TestGetMissSkipsDataBlocks(t *testing.T) {
 	require.NoError(t, err)
 	const n = 100000
 	for i := int64(0); i < n; i++ { // even keys only: every odd key is an in-range miss
-		require.NoError(t, w.Add(codec.EncodeInt64PK(i*2), codec.EncodePKEntry(codec.PKEntry{SegmentID: i})))
+		require.NoError(t, w.Add(codec.EncodeInt64PK(i*2), codec.EncodePKEntry(codec.PKEntry{PartitionID: i})))
 	}
 	info, err := w.Close()
 	require.NoError(t, err)
@@ -111,7 +111,7 @@ func TestGetMissSkipsDataBlocks(t *testing.T) {
 	require.True(t, ok)
 	e, err := codec.DecodePKEntry(v)
 	require.NoError(t, err)
-	assert.Equal(t, int64(2121), e.SegmentID)
+	assert.Equal(t, int64(2121), e.PartitionID)
 }
 
 // A flipped byte inside a data block is only discovered when that block is
@@ -226,7 +226,7 @@ func TestPointProbeSortedAndUnsorted(t *testing.T) {
 	w, err := NewWriter(dir, fixtureID)
 	require.NoError(t, err)
 	for i := int64(0); i < n; i++ {
-		require.NoError(t, w.Add(codec.EncodeInt64PK(i*2), codec.EncodePKEntry(codec.PKEntry{SegmentID: i + 1})))
+		require.NoError(t, w.Add(codec.EncodeInt64PK(i*2), codec.EncodePKEntry(codec.PKEntry{PartitionID: i + 1})))
 	}
 	info, err := w.Close()
 	require.NoError(t, err)
@@ -252,7 +252,7 @@ func TestPointProbeSortedAndUnsorted(t *testing.T) {
 			require.True(t, ok, "key %d should hit", k)
 			e, derr := codec.DecodePKEntry(v)
 			require.NoError(t, derr)
-			assert.Equal(t, k/2+1, e.SegmentID)
+			assert.Equal(t, k/2+1, e.PartitionID)
 		} else {
 			assert.False(t, ok, "key %d should miss", k)
 		}
@@ -266,7 +266,7 @@ func TestPointProbeSortedAndUnsorted(t *testing.T) {
 			require.True(t, ok)
 			e, derr := codec.DecodePKEntry(v)
 			require.NoError(t, derr)
-			assert.Equal(t, k/2+1, e.SegmentID)
+			assert.Equal(t, k/2+1, e.PartitionID)
 		} else {
 			assert.False(t, ok)
 		}
