@@ -18,12 +18,49 @@ package engine
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
+
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 )
+
+const (
+	// multiGetConcurrentMinTables is the minimum number of matched SSTs within
+	// one non-overlapping sorted run before MultiGet fans out probeTable
+	// concurrently.
+	multiGetConcurrentMinTables = 2
+	// multiGetConcurrentMinKeys is the minimum number of pending keys matched
+	// across those SSTs before paying goroutine dispatch overhead.
+	multiGetConcurrentMinKeys = 16
+	// multiGetMaxConcurrency caps concurrent SST probes per MultiGet call so
+	// large batches cannot cause unbounded goroutine fan-out.
+	multiGetMaxConcurrency = 8
+)
+
+type tableProbeTask struct {
+	cr    installedTable
+	slice []int
+}
+
+func multiGetConcurrency(taskCount int) int {
+	limit := runtime.GOMAXPROCS(0)
+	if limit > multiGetMaxConcurrency {
+		limit = multiGetMaxConcurrency
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if taskCount < limit {
+		return taskCount
+	}
+	return limit
+}
 
 func (e *Engine) Write(ctx context.Context, muts []Mutation) error {
 	e.mu.RLock()
@@ -41,6 +78,9 @@ func (e *Engine) MultiGet(ctx context.Context, keys [][]byte) ([][]byte, error) 
 	defer e.mu.RUnlock()
 	if e.closed {
 		return nil, errClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	e.commitMu.RLock()
 	defer e.commitMu.RUnlock()
@@ -85,16 +125,19 @@ func (e *Engine) MultiGet(ctx context.Context, keys [][]byte) ([][]byte, error) 
 
 	// Phase 3: walk committed runs newest-first. Each table is probed at most
 	// once per MultiGet call with a single reused sstable iterator over the
-	// contiguous sorted sub-slice of pending keys falling in its range.
+	// contiguous sorted sub-slice of pending keys falling in its range. Within
+	// one non-overlapping sorted run, matched tables may be probed concurrently
+	// with bounded parallelism while preserving strict newest-first order
+	// across runs.
 	for _, run := range e.committedRuns {
 		var (
 			resolved bool
 			err      error
 		)
 		if len(run) == 1 {
-			resolved, err = probeSingleTable(run[0], keys, pending, out)
+			resolved, err = probeSingleTable(ctx, run[0], keys, pending, out)
 		} else {
-			resolved, err = probeSortedRun(run, keys, pending, out)
+			resolved, err = probeSortedRun(ctx, run, keys, pending, out)
 		}
 		if err != nil {
 			return nil, err
@@ -127,7 +170,7 @@ func (e *Engine) lookupGenerations(key []byte) ([]byte, bool, error) {
 // keys falling within [cr.info.MinKey, cr.info.MaxKey]. Bounds are compared as
 // bytes even when nil: the largest key of a non-empty table with a nil or empty
 // MaxKey is the empty key, and proto3 bytes carry an empty key as nil.
-func probeSingleTable(cr installedTable, keys [][]byte, pending []int, out [][]byte) (bool, error) {
+func probeSingleTable(ctx context.Context, cr installedTable, keys [][]byte, pending []int, out [][]byte) (bool, error) {
 	if sst.Comparer.Compare(cr.info.MinKey, cr.info.MaxKey) > 0 {
 		return false, nil
 	}
@@ -143,13 +186,72 @@ func probeSingleTable(cr installedTable, keys [][]byte, pending []int, out [][]b
 	if lo == hi {
 		return false, nil
 	}
-	return probeTable(cr, keys, pending[lo:hi], out)
+	return probeTable(ctx, cr, keys, pending[lo:hi], out)
 }
 
 // probeSortedRun probes a non-overlapping ascending run of committed tables for
 // sorted pending keys. Binary search locates the unique candidate table for
 // each key and groups all keys hitting the same table onto one reused iterator.
-func probeSortedRun(run []installedTable, keys [][]byte, pending []int, out [][]byte) (bool, error) {
+// When enough tables and keys match, tables within the run are probed
+// concurrently with bounded parallelism.
+func probeSortedRun(ctx context.Context, run []installedTable, keys [][]byte, pending []int, out [][]byte) (bool, error) {
+	if len(pending) < multiGetConcurrentMinKeys || len(run) < multiGetConcurrentMinTables {
+		return probeSortedRunSeq(ctx, run, keys, pending, out)
+	}
+
+	var (
+		taskBuf     [16]tableProbeTask
+		tasks       = taskBuf[:0]
+		matchedKeys int
+		ti          = 0
+		pi          = 0
+	)
+	for pi < len(pending) && ti < len(run) {
+		ti += sort.Search(len(run)-ti, func(j int) bool {
+			return sst.Comparer.Compare(run[ti+j].info.MaxKey, keys[pending[pi]]) >= 0
+		})
+		if ti == len(run) {
+			break
+		}
+		cr := run[ti]
+		if sst.Comparer.Compare(keys[pending[pi]], cr.info.MinKey) < 0 {
+			pi += sort.Search(len(pending)-pi, func(j int) bool {
+				return sst.Comparer.Compare(keys[pending[pi+j]], cr.info.MinKey) >= 0
+			})
+			continue
+		}
+		end := pi + 1 + sort.Search(len(pending)-(pi+1), func(j int) bool {
+			return sst.Comparer.Compare(keys[pending[pi+1+j]], cr.info.MaxKey) > 0
+		})
+		tasks = append(tasks, tableProbeTask{cr: cr, slice: pending[pi:end]})
+		matchedKeys += end - pi
+		pi = end
+		ti++
+	}
+	if len(tasks) == 0 {
+		return false, nil
+	}
+	workers := 1
+	if len(tasks) >= multiGetConcurrentMinTables && matchedKeys >= multiGetConcurrentMinKeys {
+		workers = multiGetConcurrency(len(tasks))
+	}
+	if workers <= 1 {
+		resolved := false
+		for _, t := range tasks {
+			hit, err := probeTable(ctx, t.cr, keys, t.slice, out)
+			if err != nil {
+				return false, err
+			}
+			if hit {
+				resolved = true
+			}
+		}
+		return resolved, nil
+	}
+	return probeTablesConcurrent(ctx, tasks, keys, out, workers)
+}
+
+func probeSortedRunSeq(ctx context.Context, run []installedTable, keys [][]byte, pending []int, out [][]byte) (bool, error) {
 	resolved := false
 	ti := 0
 	pi := 0
@@ -170,7 +272,7 @@ func probeSortedRun(run []installedTable, keys [][]byte, pending []int, out [][]
 		end := pi + 1 + sort.Search(len(pending)-(pi+1), func(j int) bool {
 			return sst.Comparer.Compare(keys[pending[pi+1+j]], cr.info.MaxKey) > 0
 		})
-		hit, err := probeTable(cr, keys, pending[pi:end], out)
+		hit, err := probeTable(ctx, cr, keys, pending[pi:end], out)
 		if err != nil {
 			return false, err
 		}
@@ -183,10 +285,80 @@ func probeSortedRun(run []installedTable, keys [][]byte, pending []int, out [][]
 	return resolved, nil
 }
 
+// probeTablesConcurrent dispatches disjoint tableProbeTasks across a bounded
+// worker pool. Each task owns a distinct table and a disjoint sub-slice of
+// pending (whose elements are unique indices into out), so workers write
+// disjoint slots without locking.
+func probeTablesConcurrent(ctx context.Context, tasks []tableProbeTask, keys [][]byte, out [][]byte, workers int) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		nextIdx  atomic.Int64
+		resolved atomic.Bool
+		errOnce  sync.Once
+		firstErr error
+	)
+	recordErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+		})
+		cancel()
+	}
+
+	worker := func() {
+		for {
+			if runCtx.Err() != nil {
+				return
+			}
+			i := int(nextIdx.Add(1) - 1)
+			if i >= len(tasks) {
+				return
+			}
+			t := tasks[i]
+			hit, err := probeTable(runCtx, t.cr, keys, t.slice, out)
+			if err != nil {
+				if !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+					recordErr(err)
+				}
+				return
+			}
+			if hit {
+				resolved.Store(true)
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for w := 0; w < workers-1; w++ {
+		go func() {
+			defer wg.Done()
+			worker()
+		}()
+	}
+	worker()
+	wg.Wait()
+
+	if firstErr != nil {
+		return false, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return resolved.Load(), nil
+}
+
 // probeTable probes cr for all keys referenced by sorted slice, reusing a
 // single sstable iterator. Resolved entries are recorded in out and marked -1
 // in slice so older layers skip them.
-func probeTable(cr installedTable, keys [][]byte, slice []int, out [][]byte) (resolved bool, err error) {
+func probeTable(ctx context.Context, cr installedTable, keys [][]byte, slice []int, out [][]byte) (resolved bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	probe, err := cr.reader.NewPointProbe()
 	if err != nil {
 		return false, err
@@ -204,6 +376,11 @@ func probeTable(cr installedTable, keys [][]byte, slice []int, out [][]byte) (re
 		prevVal    []byte
 	)
 	for j, idx := range slice {
+		if j > 0 && j&63 == 0 {
+			if cerr := ctx.Err(); cerr != nil {
+				return false, cerr
+			}
+		}
 		key := keys[idx]
 		if prevHasKey && sst.Comparer.Compare(key, prevKey) == 0 {
 			if prevFound {
