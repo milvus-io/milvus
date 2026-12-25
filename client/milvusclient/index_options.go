@@ -20,6 +20,7 @@ import (
 	"fmt"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/client/v3/common"
 	"github.com/milvus-io/milvus/client/v3/entity"
 	"github.com/milvus-io/milvus/client/v3/index"
 )
@@ -58,6 +59,14 @@ func (opt *createIndexOption) Request() *milvuspb.CreateIndexRequest {
 
 func (opt *createIndexOption) WithIndexName(indexName string) *createIndexOption {
 	opt.indexName = indexName
+	return opt
+}
+
+// WithVisible sets the initial visibility of the index being created.
+// An invisible index (visible=false) is built and maintained but excluded from
+// query execution until made visible via AlterIndexProperties.
+func (opt *createIndexOption) WithVisible(visible bool) *createIndexOption {
+	opt.extraParams[common.IndexVisibleKey] = visible
 	return opt
 }
 
@@ -172,6 +181,11 @@ func (opt *alterIndexPropertiesOption) Request() *milvuspb.AlterIndexRequest {
 func (opt *alterIndexPropertiesOption) WithProperty(key string, value any) *alterIndexPropertiesOption {
 	opt.properties[key] = fmt.Sprintf("%v", value)
 	return opt
+}
+
+// WithVisible toggles whether the index is visible to query execution.
+func (opt *alterIndexPropertiesOption) WithVisible(visible bool) *alterIndexPropertiesOption {
+	return opt.WithProperty(common.IndexVisibleKey, visible)
 }
 
 func NewAlterIndexPropertiesOption(collectionName string, indexName string) *alterIndexPropertiesOption {
