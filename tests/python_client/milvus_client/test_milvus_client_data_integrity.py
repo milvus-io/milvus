@@ -2229,16 +2229,30 @@ def _assert_sorted_import(before, ingress):
     # Check before manual Mix can hide an unsorted import behind its own output.
     roots = _compaction_integrity_new_roots(before, ingress)
     assert roots, "import produced no new input segment"
-    # Older Mix outputs can legitimately be unsorted under the PK readiness policy.
-    active = ingress["active"]
-    imported = roots.intersection(active)
-    retired = roots - imported
-    if retired:
+    # An automatic Mix may have already replaced sorted inputs. Check each
+    # branch at its first successful Mix, or at the active segment if none.
+    # The shared checkpoint independently enforces PK readiness on Mix outputs.
+    if roots.difference(ingress["active"]):
         _assert_compaction_integrity_graph_transition(before, ingress)
-        children = _compaction_integrity_children(ingress)
-        for sid in retired:
-            imported.update(_compaction_integrity_descendants(sid, children).intersection(active))
-    unsorted = sorted(sid for sid in imported if not active[sid]["is_sorted"])
+    mixes = _compaction_integrity_successful_new_tasks(before, ingress, "MixCompaction")
+    mix_edges = {(src, dst) for task in mixes.values() for src in task["sources"] for dst in task["targets"]}
+    children = _compaction_integrity_children(ingress)
+    pending = list(roots)
+    visited = set()
+    required = set()
+    while pending:
+        sid = pending.pop()
+        if sid in visited:
+            continue
+        visited.add(sid)
+        if sid in ingress["active"]:
+            required.add(sid)
+        for child in children.get(sid, ()):
+            if (sid, child) in mix_edges:
+                required.add(sid)
+            else:
+                pending.append(child)
+    unsorted = sorted(sid for sid in required if not ingress["all"][sid]["is_sorted"])
     assert not unsorted, f"unsorted import segments: {unsorted}"
 
 
@@ -3390,7 +3404,7 @@ def test_import_requires_sorted_output_from_this_round():
     with pytest.raises(AssertionError, match="no new input"):
         _assert_sorted_import(before, before)
     new = dict(old)
-    after = {"all": {1: old, 2: new}, "active": {1: old, 2: new}}
+    after = {"all": {1: old, 2: new}, "active": {1: old, 2: new}, "tasks": {}}
     with pytest.raises(AssertionError, match="unsorted"):
         _assert_sorted_import(before, after)
     # Some servers expose only the already sorted import output.

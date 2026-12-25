@@ -1715,6 +1715,7 @@ def test_pk_search_top_k(bad):
         ("auto", True, True, False, False),
         ("auto", True, True, None, True),
         ("either", False, False, None, True),
+        ("pk_indexed", True, True, None, True),
     ],
 )
 def test_unsorted_either_requires_actual_lookup_policy(monkeypatch, mode, compact, sort, legacy, ready):
@@ -1892,3 +1893,42 @@ def test_active_pk_rejects_stale_positive_sample(monkeypatch, policy, change):
     else:
         assert not integrity._active_pk_ready(active, 1, policy, 5)
     assert active[20].get("pk_lookup_ready") is not True
+
+
+def test_either_rechecks_policy_even_when_both_modes_require_an_index(monkeypatch):
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", Mock(side_effect=["either", "pk_indexed"]))
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", Mock(return_value={10: True}))
+    assert not integrity._active_pk_ready({10: {"is_sorted": False}}, 1, "either", 3)
+
+
+def test_import_checks_sorting_before_the_first_automatic_mix():
+    def segment(*sources, sorted_pk=False):
+        return {"state": "Dropped", "num_rows": 3, "compaction_from": sources, "is_sorted": sorted_pk}
+
+    def mix(source, target):
+        return {
+            "type": "MixCompaction",
+            "state": "cleaned",
+            "failure_reason": "",
+            "sources": [source],
+            "targets": [target],
+        }
+
+    before = {"all": {}, "active": {}}
+    history = {1: segment(), 2: segment(1, sorted_pk=True), 3: segment(2), 4: segment(3)}
+    history[4].update(state="Flushed", pk_lookup_ready=True)
+    tasks = {11: mix(2, 3), 12: mix(3, 4)}
+    ingress = {"all": history, "active": {4: history[4]}, "tasks": tasks}
+    integrity._assert_sorted_import(before, ingress)
+    # Even a sorted final output cannot hide an unsorted input to the first Mix.
+    history[4]["is_sorted"] = True
+    history[2]["is_sorted"] = False
+    with pytest.raises(AssertionError, match="unsorted import"):
+        integrity._assert_sorted_import(before, ingress)
+    history[2]["is_sorted"] = True
+    history[4]["is_sorted"] = False
+    # Neither an unrelated task nor a failed task proves that this was a Mix.
+    for task in [mix(2, 99), mix(9, 3), dict(mix(2, 3), state="failed")]:
+        ingress["tasks"] = {11: task}
+        with pytest.raises(AssertionError, match="unsorted import"):
+            integrity._assert_sorted_import(before, ingress)

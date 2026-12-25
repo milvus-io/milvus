@@ -1849,6 +1849,24 @@ def _owned_pk_files(store, bucket, base, manifest, segment, pk, index_root, coll
     return keys
 
 
+def _snapshot_vector_definition(metadata, segments, vector_field_id, index_name):
+    # FN-17 creates exactly one public vector index. System PK artifacts
+    # belong in the packed manifest, never in restore DDL or explicit files.
+    definitions = metadata.get("indexes", [])
+    assert len(definitions) == 1, f"FN-17 unexpected snapshot index definitions: {definitions}"
+    definition = definitions[0]
+    index_id = int(definition["indexID"])
+    assert index_id > 0 and definition["index_name"] == index_name and int(definition["fieldID"]) == vector_field_id, (
+        f"FN-17 unexpected snapshot index definition: {definition}"
+    )
+    for segment in segments:
+        for item in segment.get("index_files", []):
+            assert (int(item["field_id"]), int(item["index_id"])) == (vector_field_id, index_id), (
+                f"FN-17 unexpected snapshot index file on segment {segment['segment_id']}: {item['index_id']}"
+            )
+    return definition
+
+
 def inspect_snapshot_ownership(
     store,
     bucket,
@@ -1869,11 +1887,7 @@ def inspect_snapshot_ownership(
         store, bucket, uri, layout=layout, case_id="SI-FN-17"
     )
     assert not deletes and sum(segment["num_of_rows"] for segment in segments) == 4096
-    definitions = [entry for entry in metadata.get("indexes", []) if entry.get("index_name") == index_name]
-    assert len(definitions) == 1 and int(definitions[0]["fieldID"]) == vector_field_id, (
-        "Snapshot lost the index definition"
-    )
-    definition = definitions[0]
+    definition = _snapshot_vector_definition(metadata, segments, vector_field_id, index_name)
     params = {item["key"]: item["value"] for item in definition["index_params"]}
     assert params["index_type"].upper() == index_type and params["metric_type"].upper() == "L2"
     assert {key: int(params[key]) for key in index_params} == index_params
@@ -2038,13 +2052,24 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
     assert sum(expected.values()) == num_rows, expected
     # Import can finish with a sorted L1 before its system index is scheduled.
     # Strict mode allows one DataCoord reconciliation (10 x 60s by default).
-    strict = expected_pk_policy() == "pk_indexed"
-    if strict:
-        collection_id = client.describe_collection(name)["collection_id"]
+    policy = expected_pk_policy()
+    strict = policy == "pk_indexed"
+    unsorted = {sid for sid, (_, _, ordered, _) in layout.items() if not ordered}
     started = time.monotonic()
     deadline = started + (660 if strict and not reloaded else 90)
-    persisted, serving, readiness = {}, {}, {}
     legacy_queryview = None
+    if unsorted and policy == "either":
+        legacy_queryview = is_milvus_30(
+            client._get_connection(), deadline=deadline, context=client._generate_call_context()
+        )
+    if policy == "sorted" or legacy_queryview:
+        assert not unsorted, f"FN-17 unsorted snapshot segments: {sorted(unsorted)}"
+    required = set(expected) if strict else unsorted
+    if policy == "none":
+        required = set()
+    if required:
+        collection_id = client.describe_collection(name)["collection_id"]
+    persisted, serving, readiness = {}, {}, {}
     while (remaining := deadline - time.monotonic()) > 0:
         segments = client.list_segments(name, states=[SegmentState.Flushed], timeout=min(30, remaining))
         persisted = _snapshot_segment_rows(segments, expected, layout, "DataCoord")
@@ -2063,17 +2088,17 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
                 client._get_connection(), deadline=deadline, context=client._generate_call_context()
             )
         serving = _snapshot_segment_rows(observed, expected, layout, "QueryView", legacy_queryview=legacy_queryview)
-        if strict:
-            readiness = strict_pk_snapshot(collection_id, expected, deadline)
+        if required:
+            readiness = strict_pk_snapshot(collection_id, required, deadline, expected_policy=policy)
             if reloaded:
                 # QueryView may still be converging. The already published DC
                 # index must remain ready throughout that handoff.
-                assert all(readiness.get(sid) is True for sid in expected), (
-                    f"FN-17 system PK index lost on reload: expected={expected}, observed={readiness}"
+                assert all(readiness.get(sid) is True for sid in required), (
+                    f"FN-17 system PK index lost on reload: required={required}, observed={readiness}"
                 )
         if time.monotonic() >= deadline:
             continue
-        if persisted == serving == expected and (not strict or all(readiness.get(sid) is True for sid in expected)):
+        if persisted == serving == expected and all(readiness.get(sid) is True for sid in required):
             log.info(f"FN-17 {name} serving {expected} after {time.monotonic() - started:.1f}s")
             break
         time.sleep(min(2, max(0, deadline - time.monotonic())))

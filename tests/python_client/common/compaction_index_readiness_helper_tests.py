@@ -1456,3 +1456,58 @@ def test_version_retry_stops_at_deadline(compaction_index_wait):
     with pytest.raises(TimeoutError, match="get_server_version"):
         compaction_utils.is_milvus_30(handler, deadline=0.1, context=None)
     stub.GetVersion.assert_called_once()
+
+
+@pytest.mark.parametrize("policy, legacy", [("sorted", False), ("either", True), ("either", False)])
+def test_snapshot_unsorted_layout_requires_pk_readiness(monkeypatch, policy, legacy):
+    from common import snapshot_import_common as snapshot
+
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", policy)
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda _: "pk_indexed")
+    gate = Mock(side_effect=[{21: False}, {21: True}, {21: False}])
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", gate)
+    monkeypatch.setattr(snapshot.time, "sleep", lambda _: None)
+    monkeypatch.setattr(snapshot, "is_milvus_30", lambda *a, **kw: legacy)
+    client = Mock()
+    client.describe_collection.return_value = {"collection_id": 11}
+    client.describe_index.return_value = dict(
+        field_name="vec",
+        index_type="IVF_FLAT",
+        state="Finished",
+        total_rows=4096,
+        indexed_rows=4096,
+        pending_index_rows=0,
+    )
+    large = _loaded_segment(21, 3900, index_id=7, index_name="vec_index")
+    large.is_sorted = False
+    small = _loaded_segment(22, 196, index_id=0)
+    client.list_segments.return_value = _persistent(large, small)
+    client.list_loaded_segments.return_value = [large, small]
+    evidence = _evidence({21: 3900, 22: 196}, [21])
+    evidence["segment_layout"][21] = (4, 3, False, "L1")
+    args = (client, "c", evidence, "vec_index", "IVF_FLAT", 4096)
+    if policy == "sorted" or legacy:
+        with pytest.raises(AssertionError, match="unsorted"):
+            snapshot.wait_for_owned_indexes(*args)
+        gate.assert_not_called()
+    else:
+        snapshot.wait_for_owned_indexes(*args)
+        assert gate.call_count == 2
+        with pytest.raises(AssertionError, match="lost on reload"):
+            snapshot.wait_for_owned_indexes(*args, reloaded=True)
+
+
+@pytest.mark.parametrize("location", ["metadata", "index_files"])
+def test_snapshot_rejects_system_index_outside_packed_manifest(location):
+    from common.snapshot_import_common import _snapshot_vector_definition
+
+    vector = {"index_name": "vec", "fieldID": 101, "indexID": 7}
+    metadata = {"indexes": [vector]}
+    segment = {"segment_id": 21, "index_files": [{"field_id": 101, "index_id": 7}]}
+    assert _snapshot_vector_definition(metadata, [segment], 101, "vec") == vector
+    if location == "metadata":
+        metadata["indexes"].append({"index_name": "__milvus_pk_lookup", "fieldID": 100, "indexID": -100})
+    else:
+        segment["index_files"].append({"field_id": 100, "index_id": -100})
+    with pytest.raises(AssertionError, match="unexpected snapshot index"):
+        _snapshot_vector_definition(metadata, [segment], 101, "vec")

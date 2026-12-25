@@ -363,9 +363,10 @@ Internally, DataCoord exposes a more detailed import state machine, while the le
 
 The Bulk Import workload requires sorting. Before requesting manual Mix,
 each round must expose new inputs. An imported segment may first appear
-already sorted. When a source is visible but retired, follow `compaction_from`
-to its active descendants. All active outputs of this round's imports must
-be sorted. Unrelated outputs of earlier Mix jobs use the common PK policy.
+already sorted. Follow each new input through `compaction_from`. If automatic
+Mix has already run, require a sorted source at the first successful Mix on
+each path. Match both ends of that edge to the task. Otherwise require the
+active output to be sorted. Mix outputs follow the common PK readiness policy.
 The later round check still requires an attributable compaction transition.
 A ready PK index alone cannot satisfy the import sorting check.
 
@@ -726,8 +727,10 @@ need them. A gRPC NodePort alone does not expose either management endpoint.
 
 The default
 `MILVUS_EXPECTED_PK_POLICY=either` accepts sorted segments or verifies PK
-readiness for unsorted segments. Set `pk_indexed` to require system indexes
-even for sorted segments. On 3.0 the default waits for sorted segments.
+readiness for unsorted segments. For a positive readiness check, MixCoord
+must report the same policy (`either` or `pk_indexed`) before and after the
+DataCoord observation. Set `pk_indexed` to require that exact policy and system
+indexes even for sorted segments. On 3.0 the default waits for sorted segments.
 
 Each invocation must use its own `CI_LOG_PATH` so reports are not overwritten by another run; `--collect-only` and `-k` remain available for selection checks and targeted diagnosis without a second hidden pytest invocation.
 

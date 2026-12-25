@@ -546,7 +546,10 @@ def _pk_sample_once(collection_id, segment_ids, deadline, expected_policy, expec
             return None
         mode = pk_ready_policy(min(10, remaining))
         if expected_policy is not None:
-            assert mode == expected_policy, f"expected {expected_policy}, MixCoord reports {mode}"
+            # Either mode probes only unsorted inputs. Both policies require
+            # an actual index there. Still reject policy changes across a sample.
+            allowed = ("either", "pk_indexed") if expected_policy == "either" else (expected_policy,)
+            assert mode in allowed, f"expected {expected_policy}, MixCoord reports {mode}"
         return mode
 
     policy = read_policy()
