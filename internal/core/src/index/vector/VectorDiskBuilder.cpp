@@ -325,8 +325,8 @@ VectorDiskBuilder<T>::EnsureOpen(const char* operation) const {
 template <typename T>
 BuilderInputSpec
 VectorDiskBuilder<T>::InputSpec() const {
-    auto spec = vector_builder::DeriveInputSpec(build_params_,
-                                                engine_->native_index);
+    auto spec =
+        vector_builder::DeriveInputSpec(build_params_, engine_->native_index);
     if (engine_->IsMRLEnabled()) {
         // MRL disk builds read raw_path directly via BuildFromFile without
         // invoking FileManager::LoadFile, and resident-tensor backends must

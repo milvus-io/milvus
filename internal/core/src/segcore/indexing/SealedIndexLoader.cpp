@@ -103,11 +103,11 @@ SealedIndexLoader::SealedIndexLoader(
     : index_type_(ReadIndexType(config)),
       ctx_(ctx),
       file_manager_context_(std::move(file_manager_context)),
-      load_options_{.enable_mmap = load_index_info->enable_mmap,
-                    .estimated_bytes = load_index_info->index_size,
-                    .params = std::move(config),
-                    .vector_data_view_scope =
-                        std::move(vector_data_view_scope)},
+      load_options_{
+          .enable_mmap = load_index_info->enable_mmap,
+          .estimated_bytes = load_index_info->index_size,
+          .params = std::move(config),
+          .vector_data_view_scope = std::move(vector_data_view_scope)},
       index_key_(fmt::format("seg_{}_si_{}_{}",
                              load_index_info->segment_id,
                              load_index_info->field_id,
