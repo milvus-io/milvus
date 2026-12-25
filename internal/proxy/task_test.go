@@ -3319,6 +3319,7 @@ func Test_truncateCollectionTask_PostExecute(t *testing.T) {
 }
 
 func TestLoadCollectionDefaultPriority(t *testing.T) {
+	ctx := context.Background()
 	params := paramtable.Get()
 	key := params.QueryCoordCfg.DefaultLoadPriority.Key
 	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
@@ -3328,13 +3329,9 @@ func TestLoadCollectionDefaultPriority(t *testing.T) {
 	check := func(value string, want commonpb.LoadPriority) {
 		t.Helper()
 		req.LoadParams = map[string]string{LoadPriorityName: value}
-		got, err := task.resolveLoadPriority()
-		require.NoError(t, err)
-		assert.Equal(t, want, got)
+		assert.Equal(t, want, task.resolveLoadPriority(ctx))
 	}
-	got, err := task.resolveLoadPriority()
-	require.NoError(t, err)
-	assert.Equal(t, commonpb.LoadPriority_HIGH, got)
+	assert.Equal(t, commonpb.LoadPriority_HIGH, task.resolveLoadPriority(ctx))
 	check("low", commonpb.LoadPriority_LOW)
 	check("LOW", commonpb.LoadPriority_LOW)
 	check(" Low ", commonpb.LoadPriority_LOW)
@@ -3345,14 +3342,12 @@ func TestLoadCollectionDefaultPriority(t *testing.T) {
 	check("high", commonpb.LoadPriority_HIGH)
 	check(" HiGh ", commonpb.LoadPriority_HIGH)
 
-	req.LoadParams = map[string]string{LoadPriorityName: "loow"}
-	require.ErrorIs(t, task.Execute(context.Background()), merr.ErrParameterInvalid)
+	check("loow", commonpb.LoadPriority_HIGH)
 
 	req.LoadParams = nil
 	req.Refresh = true
-	got, err = task.resolveLoadPriority()
-	require.NoError(t, err)
-	assert.Equal(t, commonpb.LoadPriority_LOW, got)
+	assert.Equal(t, commonpb.LoadPriority_LOW, task.resolveLoadPriority(ctx))
+	check("other", commonpb.LoadPriority_HIGH)
 }
 
 func Test_loadCollectionTask_Execute(t *testing.T) {
@@ -3477,6 +3472,38 @@ func Test_loadCollectionTask_Execute(t *testing.T) {
 
 		err := lct.Execute(ctx)
 		assert.Error(t, err)
+	})
+
+	t.Run("invalid priority keeps legacy HIGH even with a LOW default", func(t *testing.T) {
+		params := paramtable.Get()
+		key := params.QueryCoordCfg.DefaultLoadPriority.Key
+		require.NoError(t, params.Save(key, "LOW"))
+		t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+
+		cache := NewMockCache(t)
+		cache.EXPECT().GetCollectionID(ctx, dbName, collectionName).Return(collectionID, nil).Once()
+		cache.EXPECT().GetCollectionSchema(ctx, dbName, collectionName).Return(newSchemaInfo(&schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "vector", DataType: schemapb.DataType_FloatVector},
+			},
+		}), nil).Once()
+		previous := globalMetaCache
+		globalMetaCache = cache
+		t.Cleanup(func() { globalMetaCache = previous })
+
+		coord := mocks.NewMockMixCoordClient(t)
+		indexes := &indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: []*indexpb.IndexInfo{{FieldID: 101, IndexID: indexID}},
+		}
+		coord.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(indexes, nil).Once()
+		coord.EXPECT().LoadCollection(mock.Anything, mock.MatchedBy(func(req *querypb.LoadCollectionRequest) bool {
+			return req.GetPriority() == commonpb.LoadPriority_HIGH
+		})).Return(merr.Success(), nil).Once()
+		lct.mixCoord = coord
+		lct.LoadParams = map[string]string{LoadPriorityName: "loow"}
+		require.NoError(t, lct.Execute(ctx))
 	})
 }
 
