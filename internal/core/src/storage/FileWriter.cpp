@@ -778,11 +778,10 @@ SequentialFileWriter::FinishAsync() {
 
 folly::coro::Task<void>
 SequentialFileWriter::FinishInlineAsync() {
-    if (file_.finished_ && file_.fd_ == -1)
-        co_return;
     file_.CheckCancelled(co_await folly::coro::co_current_cancellation_token);
-    AssertInfo(
-        file_.fd_ != -1, "Cannot finish a failed write: {}", file_.filename_);
+    AssertInfo(file_.fd_ != -1 && !file_.finished_,
+               "Cannot finish a closed or failed file: {}",
+               file_.filename_);
     if (buffered_)
         co_await AppendBlockAsync(buffer_.get(), buffered_);
     buffer_.reset();
