@@ -210,7 +210,7 @@ AsyncFileIO::Write(int fd,
             pwrite(fd, data, bytes, static_cast<off_t>(offset));
         result = written < 0 ? -errno : static_cast<int>(written);
     };
-    co_await RunLocalFileIOAsync(write(), *order);
+    co_await RunLocalFileWriteAsync(write(), *order, Backend::Pool);
     co_return result;
 }
 

@@ -34,9 +34,6 @@ namespace milvus::storage {
 // Acquires an executor only for this phase; callers check cancellation before
 // submitting new work. The disabled pool uses the selected async executor.
 folly::coro::Task<void>
-RunLocalFileIOAsync(folly::coro::Task<void> operation, LoadOrder order);
-
-folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority);
 
@@ -44,12 +41,14 @@ RunLocalFileIOAsync(std::function<void()> operation,
 [[nodiscard]] folly::Executor::KeepAlive<>
 GetLocalFileWriteExecutor(AsyncFileIO::Backend backend);
 
-// Reuse the backend selected before staging, including on failure cleanup.
+// A nested write batch on the same worker and load order runs inline.
+// Its token stays available for cancellation checks after queueing.
 folly::coro::Task<void>
 RunLocalFileWriteAsync(folly::coro::Task<void> operation,
                        LoadOrder order,
                        AsyncFileIO::Backend backend);
 
+// Blocking callbacks include cleanup and always drain.
 folly::coro::Task<void>
 RunLocalFileWriteAsync(std::function<void()> operation,
                        proto::common::LoadPriority priority,

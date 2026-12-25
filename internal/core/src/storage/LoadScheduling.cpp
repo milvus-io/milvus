@@ -111,6 +111,12 @@ class LoadExecutor final : public folly::Executor {
         return sequence_;
     }
 
+    bool
+    Matches(const folly::Executor* base, LoadOrder order) const noexcept {
+        return executor_.get() == base && load_priority_ == order.priority &&
+               sequence_ == order.sequence;
+    }
+
     folly::Executor::KeepAlive<>
     BaseExecutor() const {
         return executor_.copy();
@@ -708,6 +714,14 @@ ResolveLoadSchedulingPriority(const folly::Executor* executor,
         return LoadSchedulingPriority::Urgent;
     }
     return fallback;
+}
+
+bool
+IsCurrentLoadExecutor(const folly::Executor* current,
+                      const folly::Executor::KeepAlive<>& target,
+                      LoadOrder order) noexcept {
+    const auto* bound = dynamic_cast<const LoadExecutor*>(current);
+    return bound && bound->Matches(target.get(), order);
 }
 
 uint64_t
