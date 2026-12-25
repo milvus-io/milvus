@@ -31,6 +31,9 @@ extern "C" {
 typedef void* CFFISegmentReader;
 typedef void* CFFISegmentWriter;
 
+// Opens a SegmentReader with an optional per-instance CPluginContext.
+// c_plugin_context (and its key string) is copied during this call and does
+// not need to outlive OpenFFISegmentReader.
 LoonFFIResult
 OpenFFISegmentReader(const char* segment_path,
                      int64_t version,
@@ -55,6 +58,9 @@ ReadNextFFISegmentReader(CFFISegmentReader handle,
 void
 CloseFFISegmentReader(CFFISegmentReader handle);
 
+// Creates a SegmentWriter with an optional per-instance CPluginContext for
+// decrypting historical LOBs in rewrite_mode. c_plugin_context is copied
+// during this call and does not need to outlive it.
 LoonFFIResult
 NewFFISegmentWriterWithPluginContext(struct ArrowSchema* schema_raw,
                                      const LoonSegmentWriterConfig* config,
@@ -68,6 +74,9 @@ WriteFFISegmentWriter(CFFISegmentWriter handle, struct ArrowArray* array);
 LoonFFIResult
 FlushFFISegmentWriter(CFFISegmentWriter handle);
 
+// Closes the SegmentWriter and populates out_output.
+// out_output->text_summaries borrows writer-owned storage and remains valid
+// only until DestroyFFISegmentWriter(handle) is called.
 LoonFFIResult
 CloseFFISegmentWriter(CFFISegmentWriter handle,
                       LoonSegmentWriteOutput* out_output);

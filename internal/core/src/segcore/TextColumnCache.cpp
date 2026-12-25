@@ -120,6 +120,9 @@ TextColumnCache::GetOrCreateReader(
     milvus_storage::KeyRetriever key_retriever) {
     // Isolate cached readers by key_retriever presence so plaintext and
     // CMEK-backed lookups on the same base path never reuse the wrong reader.
+    // Callers are assumed to pass either nullptr or the process-global
+    // stateless retriever (storage::MakeManifestKeyRetriever); callers needing
+    // distinct per-context keysets on the same path must not share this cache.
     std::string cache_key;
     cache_key.reserve(lob_base_path.size() + 2);
     cache_key.push_back(key_retriever ? '\x01' : '\x00');

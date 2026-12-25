@@ -40,6 +40,7 @@
 #include "common/EasyAssert.h"
 #include "common/Schema.h"
 #include "milvus-storage/common/constants.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/ffi_internal/ffi_error_code.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -856,7 +857,14 @@ TEST(CipherPluginContextTest, SegmentWriterAndReaderFFIWithPluginContext) {
     std::shared_ptr<arrow::RecordBatch> unused;
     int err_code = 0;
     EXPECT_FALSE(read_all_rows(seg1, ver1, nullptr, &unused, &err_code));
+    EXPECT_EQ(loon_ffi_is_retryable_errcode(err_code), 0);
+
+    err_code = 0;
     EXPECT_FALSE(read_all_rows(seg1, ver1, &wrong_ez, &unused, &err_code));
+    EXPECT_EQ(
+        err_code,
+        static_cast<int>(milvus_storage::ExtendStatusCode::PackedInvalidArgs));
+    EXPECT_EQ(loon_ffi_is_retryable_errcode(err_code), 0);
 
     cipher->fail_transient = true;
     err_code = 0;
@@ -930,15 +938,41 @@ TEST(CipherPluginContextTest, SegmentWriterAndReaderFFIWithPluginContext) {
     res = CloseFFISegmentWriter(writer2, &out2);
     ASSERT_NE(loon_ffi_is_success(&res), 0) << loon_ffi_get_errmsg(&res);
     loon_ffi_free_result(&res);
+    ASSERT_EQ(out2.num_lob_files, 1u);
+
+    // Verify rewritten segment 2 LOB on disk is encrypted (no plaintext secret).
+    {
+        std::filesystem::path lob_path2(out2.lob_files[0].path);
+        if (!lob_path2.is_absolute()) {
+            lob_path2 = root / lob_path2;
+        }
+        std::ifstream in(lob_path2, std::ios::binary);
+        ASSERT_TRUE(in.is_open()) << "failed to open rewritten LOB file: "
+                                  << lob_path2;
+        std::string bytes((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+        ASSERT_GT(bytes.size(), 0u);
+        EXPECT_EQ(bytes.find(secret), std::string::npos);
+    }
+
     const int64_t ver2 = commit_output(seg2, &wprops2, out2);
     loon_segment_write_output_free(&out2);
     loon_column_groups_destroy(out2.column_groups);
     DestroyFFISegmentWriter(writer2);
 
-    // 4. Read rewritten segment 2 with ks2_only (edek1 retired!).
+    // 4. Read rewritten segment 2 with ks2_only (edek1 retired!), and verify
+    //    old key (ctx1) and missing key (nullptr) fail permanently.
     std::shared_ptr<arrow::RecordBatch> got2;
     ASSERT_TRUE(read_all_rows(seg2, ver2, &ctx2_only, &got2));
     EXPECT_TRUE(got2->Equals(*batch));
+
+    err_code = 0;
+    EXPECT_FALSE(read_all_rows(seg2, ver2, &ctx1, &unused, &err_code));
+    EXPECT_EQ(loon_ffi_is_retryable_errcode(err_code), 0);
+
+    err_code = 0;
+    EXPECT_FALSE(read_all_rows(seg2, ver2, nullptr, &unused, &err_code));
+    EXPECT_EQ(loon_ffi_is_retryable_errcode(err_code), 0);
 }
 
 }  // namespace

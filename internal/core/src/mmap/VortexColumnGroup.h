@@ -62,6 +62,8 @@ class VortexColumnGroup {
         std::string mmap_dir_path;
         int64_t segment_id = 0;
         int64_t column_group_index = 0;
+        // Process-global stateless retriever (storage::MakeManifestKeyRetriever)
+        // or empty for plaintext; CanReproject compares presence only.
         std::function<std::string(const std::string&)> key_retriever;
     };
 

@@ -21,6 +21,7 @@
 
 #include <exception>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -60,8 +61,12 @@ RunSegmentFFI(Fn&& fn) {
         return fn();
     } catch (const milvus::SegcoreError& e) {
         RETURN_ERROR(SegcoreErrorCodeToLoonCode(e.get_error_code()), e.what());
+    } catch (const std::bad_alloc& e) {
+        RETURN_ERROR(LOON_MEMORY_ERROR, e.what());
     } catch (const std::exception& e) {
         RETURN_ERROR(LOON_GOT_EXCEPTION, e.what());
+    } catch (...) {
+        RETURN_ERROR(LOON_GOT_EXCEPTION, "unknown exception");
     }
     RETURN_UNREACHABLE();
 }
@@ -147,6 +152,21 @@ OpenFFISegmentReader(const char* segment_path,
         RETURN_ERROR(LOON_INVALID_ARGS,
                      "Invalid arguments: segment_path, schema_raw, config, "
                      "properties, and out_handle must not be null");
+    }
+    if (num_columns < 0 || (num_columns > 0 && !needed_columns)) {
+        RETURN_ERROR(LOON_INVALID_ARGS,
+                     "Invalid arguments: invalid needed_columns/num_columns");
+    }
+    if (config->num_lob_columns > 0 && !config->lob_columns) {
+        RETURN_ERROR(LOON_INVALID_ARGS,
+                     "Invalid arguments: lob_columns must not be null when "
+                     "num_lob_columns > 0");
+    }
+    for (int64_t i = 0; i < num_columns; i++) {
+        if (!needed_columns[i]) {
+            RETURN_ERROR(LOON_INVALID_ARGS,
+                         "Invalid arguments: needed_columns contains null");
+        }
     }
 
     return RunSegmentFFI([&]() -> LoonFFIResult {
@@ -282,6 +302,11 @@ NewFFISegmentWriterWithPluginContext(struct ArrowSchema* schema_raw,
                      "Invalid arguments: schema_raw, config, segment_path, "
                      "properties, and out_handle must not be null");
     }
+    if (config->num_lob_columns > 0 && !config->lob_columns) {
+        RETURN_ERROR(LOON_INVALID_ARGS,
+                     "Invalid arguments: lob_columns must not be null when "
+                     "num_lob_columns > 0");
+    }
 
     return RunSegmentFFI([&]() -> LoonFFIResult {
         std::shared_ptr<const milvus_storage::api::Properties> props_map;
@@ -371,6 +396,10 @@ CloseFFISegmentWriter(CFFISegmentWriter handle,
             result.status(), LOON_ARROW_ERROR, result.status().ToString());
 
         auto output = std::move(result).ValueOrDie();
+        if (!output.column_groups) {
+            RETURN_ERROR(LOON_LOGICAL_ERROR,
+                         "SegmentWriter::Close returned null column_groups");
+        }
         LoonSegmentWriteOutput c_output{};
         auto export_st = milvus_storage::column_groups_export(
             *output.column_groups, &c_output.column_groups);

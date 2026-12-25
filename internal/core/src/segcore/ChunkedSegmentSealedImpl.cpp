@@ -12456,8 +12456,7 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
     const std::vector<int64_t>& result_mapping,
     int64_t size,
     const std::vector<std::string>* dynamic_field_names,
-    const std::string* text_lob_path,
-    bool needs_text_key_retriever) {
+    std::optional<TextLobReadContext> text_lob) {
     auto data_array = std::make_unique<DataArray>();
     data_array->set_type(
         static_cast<proto::schema::DataType>(field_meta.get_data_type()));
@@ -12523,7 +12522,7 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
         }
         case DataType::TEXT: {
             auto obj = data_array->mutable_scalars()->mutable_string_data();
-            if (text_lob_path != nullptr) {
+            if (text_lob.has_value() && text_lob->lob_base_path != nullptr) {
                 std::vector<milvus_storage::lob_column::EncodedRef>
                     encoded_refs;
                 encoded_refs.reserve(size);
@@ -12563,8 +12562,9 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
                     return nullptr;
                 }
 
-                auto texts = ReadTextLobBatch(
-                    *text_lob_path, encoded_refs, needs_text_key_retriever);
+                auto texts = ReadTextLobBatch(*text_lob->lob_base_path,
+                                              encoded_refs,
+                                              text_lob->needs_key_retriever);
                 for (auto& text : texts) {
                     obj->add_data(std::move(text));
                 }
@@ -13195,7 +13195,7 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                 *schema_snapshot, field_id, plan->target_dynamic_fields_)
                 ? &plan->target_dynamic_fields_
                 : nullptr;
-        const std::string* text_lob_path = nullptr;
+        std::optional<TextLobReadContext> text_lob;
         if (!is_external_collection &&
             field_meta.get_data_type() == DataType::TEXT) {
             auto path_it = snapshot->runtime->text_lob_paths.find(field_id);
@@ -13212,16 +13212,15 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                 results->clear_ids();
                 return false;
             }
-            text_lob_path = &path_it->second;
+            text_lob = TextLobReadContext{
+                &path_it->second, snapshot->fields->NeedsManifestKeyRetriever()};
         }
-        auto data_array =
-            ArrowToDataArray(arr,
-                             field_meta,
-                             ctx.result_mapping,
-                             size,
-                             dynamic_field_names,
-                             text_lob_path,
-                             snapshot->fields->NeedsManifestKeyRetriever());
+        auto data_array = ArrowToDataArray(arr,
+                                           field_meta,
+                                           ctx.result_mapping,
+                                           size,
+                                           dynamic_field_names,
+                                           text_lob);
         if (!data_array) {
             LOG_WARN(
                 "[TakeAPI] unsupported data type {} for field '{}', "
@@ -13450,7 +13449,7 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                 *schema_snapshot, field_id, plan->target_dynamic_fields_)
                 ? &plan->target_dynamic_fields_
                 : nullptr;
-        const std::string* text_lob_path = nullptr;
+        std::optional<TextLobReadContext> text_lob;
         if (!is_external_collection &&
             field_meta.get_data_type() == DataType::TEXT) {
             auto path_it = snapshot->runtime->text_lob_paths.find(field_id);
@@ -13466,16 +13465,15 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                 results.output_fields_data_.clear();
                 return false;
             }
-            text_lob_path = &path_it->second;
+            text_lob = TextLobReadContext{
+                &path_it->second, snapshot->fields->NeedsManifestKeyRetriever()};
         }
-        auto data_array =
-            ArrowToDataArray(arr,
-                             field_meta,
-                             ctx.result_mapping,
-                             size,
-                             dynamic_field_names,
-                             text_lob_path,
-                             snapshot->fields->NeedsManifestKeyRetriever());
+        auto data_array = ArrowToDataArray(arr,
+                                           field_meta,
+                                           ctx.result_mapping,
+                                           size,
+                                           dynamic_field_names,
+                                           text_lob);
         if (!data_array) {
             LOG_WARN(
                 "[TakeAPI] search: unsupported type {} for '{}', "

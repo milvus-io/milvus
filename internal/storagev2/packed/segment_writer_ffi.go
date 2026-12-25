@@ -22,11 +22,6 @@ package packed
 #include "storage/loon_ffi/ffi_segment_c.h"
 #include "arrow/c/abi.h"
 #include "arrow/c/helpers.h"
-
-// The pre-merge header aliased close to a symbol the merged library omits.
-#ifdef loon_segment_writer_close
-#error "milvus-storage must provide the merged loon_segment_writer_close ABI"
-#endif
 */
 import "C"
 
@@ -266,7 +261,7 @@ func (f *SegmentOutput) invalidatedIndexColumns() []string {
 // and calling Destroy on the returned WriterOutput when done.
 //
 // Close releases the writer's C resources (segment-writer handle and
-// cProperties) in a defer, so even when loon_segment_writer_close fails
+// cProperties) in a defer, so even when CloseFFISegmentWriter fails
 // those resources are reclaimed. After Close the writer is exhausted;
 // further Close or Write calls fail.
 func (w *FFISegmentWriter) Close() (WriterOutput, error) {

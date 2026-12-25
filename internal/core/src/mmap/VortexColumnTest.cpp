@@ -53,6 +53,7 @@
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
+#include "storage/KeyRetriever.h"
 #include "storage/Util.h"
 
 namespace milvus {
@@ -4765,7 +4766,8 @@ TEST(VortexColumnTest, EncryptedReadErrorsAndTransientPropagation) {
     auto enc_props = MakeProperties();
     enc_props[PROPERTY_WRITER_ENC_ENABLE] = true;
     enc_props[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(key_16);
-    enc_props[PROPERTY_WRITER_ENC_META] = std::string("ez2_col2_edek");
+    enc_props[PROPERTY_WRITER_ENC_META] =
+        storage::EncodeKeyMetadata(2, 2, "edek");
     enc_props[PROPERTY_WRITER_ENC_ALGORITHM] = std::string("AES_GCM_V1");
 
     const auto read_props =
@@ -4796,6 +4798,27 @@ TEST(VortexColumnTest, EncryptedReadErrorsAndTransientPropagation) {
                               nullptr,
                               options),
             SegcoreError);
+    }
+
+    // Non-transient KMS/plugin failure via KeyRetriever::GetKey must preserve
+    // StorageError (2044) rather than collapsing to DataFormatBroken (2024).
+    {
+        VortexColumnGroup::Options options;
+        options.key_retriever = [](const std::string& meta) -> std::string {
+            return storage::KeyRetriever().GetKey(meta);
+        };
+        try {
+            VortexColumnGroup({enc_file},
+                              read_props,
+                              field_names,
+                              1,
+                              CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                              nullptr,
+                              options);
+            FAIL() << "expected StorageError";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::StorageError);
+        }
     }
 
     // Transient KMS failure on footer open must preserve StorageTransientError.
