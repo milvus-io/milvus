@@ -10367,14 +10367,15 @@ type streamingConfig struct {
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
 	// primary key index
-	PKIndexEnabled                 ParamItem `refreshable:"false"`
-	PKIndexBlockCacheSize          ParamItem `refreshable:"false"`
-	PKIndexMaxOpenFiles            ParamItem `refreshable:"false"`
-	PKIndexMemTableSize            ParamItem `refreshable:"false"`
-	PKIndexHandoverActiveBytes     ParamItem `refreshable:"true"`
-	PKIndexHandoverTailBytes       ParamItem `refreshable:"true"`
-	PKIndexHandoverMaxBackoff      ParamItem `refreshable:"true"`
-	PKIndexManifestRefreshInterval ParamItem `refreshable:"false"`
+	PKIndexEnabled                  ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize           ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles             ParamItem `refreshable:"false"`
+	PKIndexMemTableSize             ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes      ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxActiveL0Files ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes        ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff       ParamItem `refreshable:"true"`
+	PKIndexManifestRefreshInterval  ParamItem `refreshable:"false"`
 
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
@@ -10847,7 +10848,7 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Key:          "streaming.pkindex.memTableSize",
 		Version:      "3.0.0",
 		Doc:          "The memtable size of the primary key index of one vchannel.",
-		DefaultValue: "16m",
+		DefaultValue: "32m",
 		Export:       true,
 	}
 	p.PKIndexMemTableSize.Init(base.mgr)
@@ -10860,6 +10861,15 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Export:       true,
 	}
 	p.PKIndexHandoverActiveBytes.Init(base.mgr)
+
+	p.PKIndexHandoverMaxActiveL0Files = ParamItem{
+		Key:          "streaming.pkindex.handover.maxActiveL0Files",
+		Version:      "3.0.0",
+		Doc:          "A vchannel hands over its primary key index writes when the active generation accumulates this many L0 SST files. Set to 0 to disable.",
+		DefaultValue: "12",
+		Export:       true,
+	}
+	p.PKIndexHandoverMaxActiveL0Files.Init(base.mgr)
 
 	p.PKIndexHandoverTailBytes = ParamItem{
 		Key:          "streaming.pkindex.handover.tailBytes",

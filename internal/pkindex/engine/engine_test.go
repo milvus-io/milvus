@@ -223,6 +223,63 @@ func TestStats(t *testing.T) {
 	assert.Equal(t, len(tables), e.Stats().CommittedTables)
 }
 
+func TestStatsActiveL0Files(t *testing.T) {
+	shared := NewSharedResources(SharedConfig{CacheBytes: 32 << 20})
+	t.Cleanup(shared.Release)
+	dir := t.TempDir()
+	var nextID atomic.Int64
+	cfg := Config{
+		Dir:          dir,
+		VChannel:     "vc",
+		Shared:       shared,
+		AllocID:      func(context.Context) (int64, error) { return nextID.Add(1), nil },
+		MemTableSize: 4 << 10, // tiny memtable so Pebble auto-flushes L0 SSTs
+	}
+	ctx := context.Background()
+
+	e, err := Open(ctx, cfg)
+	require.NoError(t, err)
+	assert.Zero(t, e.Stats().ActiveL0Files)
+
+	// Explicit flushes increment ActiveL0Files one-for-one.
+	for i := 1; i <= 3; i++ {
+		require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(int64(i)), Value: entry(int64(i))}}))
+		require.NoError(t, e.active.db.Flush())
+		assert.Equal(t, i, e.Stats().ActiveL0Files)
+	}
+
+	// Reopening restores the pre-existing L0 file count on the active generation.
+	require.NoError(t, e.Close())
+	e2, err := Open(ctx, cfg)
+	require.NoError(t, err)
+	defer e2.Close()
+	assert.Equal(t, 3, e2.Stats().ActiveL0Files)
+
+	// Automatic memtable flushes under sustained writes also advance ActiveL0Files.
+	batch := make([]Mutation, 500)
+	for round := 0; round < 4; round++ {
+		for i := range batch {
+			k := int64(1000 + round*len(batch) + i)
+			batch[i] = Mutation{Key: pk(k), Value: entry(k)}
+		}
+		require.NoError(t, e2.Write(ctx, batch))
+	}
+	require.NoError(t, e2.active.db.Flush())
+	assert.Greater(t, e2.Stats().ActiveL0Files, 3)
+
+	// RotateGeneration starts a fresh active generation with 0 L0 files.
+	_, err = e2.RotateGeneration(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, e2.Stats().ActiveL0Files)
+
+	// Reset also starts a fresh active generation with 0 L0 files.
+	require.NoError(t, e2.Write(ctx, []Mutation{{Key: pk(9999), Value: entry(1)}}))
+	require.NoError(t, e2.active.db.Flush())
+	require.Equal(t, 1, e2.Stats().ActiveL0Files)
+	require.NoError(t, e2.Reset(ctx))
+	assert.Zero(t, e2.Stats().ActiveL0Files)
+}
+
 // ActiveBytes counts len(key)+len(value) per applied mutation and len(key)
 // for a delete.
 func TestActiveBytesCountsAppliedMutations(t *testing.T) {
