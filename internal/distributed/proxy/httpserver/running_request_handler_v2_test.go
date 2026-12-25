@@ -118,6 +118,63 @@ func TestCancelRequestsReturnsEveryIDList(t *testing.T) {
 	assert.Len(t, body.Data.NodeResults, 1)
 }
 
+// A null element is a malformed request, not an id that was not found. The
+// whole request is refused while it is decoded, so the proxy is never called
+// and no id of the batch is acted on, whichever position the null is in. An
+// explicit empty string is a string: it is passed on and reported not found.
+func TestCancelRequestsRefusesNullRequestID(t *testing.T) {
+	const id = "25-to03zu-rs"
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantCode int32
+		wantIDs  []string // nil: the proxy must not be called
+	}{
+		{"null first", `{"requestIds": [null, "` + id + `"]}`, merr.Code(merr.ErrIncorrectParameterFormat), nil},
+		{"null last", `{"requestIds": ["` + id + `", null]}`, merr.Code(merr.ErrIncorrectParameterFormat), nil},
+		{"only null", `{"requestIds": [null]}`, merr.Code(merr.ErrIncorrectParameterFormat), nil},
+		{"number", `{"requestIds": [123, "` + id + `"]}`, merr.Code(merr.ErrIncorrectParameterFormat), nil},
+		{"null list", `{"requestIds": null}`, merr.Code(merr.ErrMissingRequiredParameters), nil},
+		{"missing list", `{}`, merr.Code(merr.ErrMissingRequiredParameters), nil},
+		{"empty string", `{"requestIds": ["", "` + id + `"]}`, 0, []string{"", id}},
+		{"empty list", `{"requestIds": []}`, 0, []string{}},
+		{"strings", `{"requestIds": ["` + id + `"]}`, 0, []string{id}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got *milvuspb.CancelRequestsRequest
+			mp := mocks.NewMockProxy(t)
+			if tc.wantIDs != nil {
+				mp.EXPECT().CancelRequests(mock.Anything, mock.Anything).
+					RunAndReturn(func(_ context.Context, req *milvuspb.CancelRequestsRequest) (*milvuspb.CancelRequestsResponse, error) {
+						got = req
+						return &milvuspb.CancelRequestsResponse{Status: merr.Success()}, nil
+					}).Once()
+			}
+			testEngine := initHTTPServerV2(mp, false)
+
+			w := httptest.NewRecorder()
+			testEngine.ServeHTTP(w, httptest.NewRequest(
+				http.MethodPost,
+				versionalV2(RunningRequestCategory, CancelAction),
+				bytes.NewReader([]byte(tc.body)),
+			))
+			require.Equal(t, http.StatusOK, w.Code)
+			var body struct {
+				Code    int32  `json:"code"`
+				Message string `json:"message"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body), w.Body.String())
+			assert.Equal(t, tc.wantCode, body.Code, body.Message)
+			if tc.wantIDs == nil {
+				assert.Nil(t, got, "a refused request must not reach the proxy")
+				return
+			}
+			require.NotNil(t, got, "the call never reached the proxy")
+			assert.Equal(t, tc.wantIDs, got.GetRequestIds())
+		})
+	}
+}
+
 // The id a REST client reads from the list must reach the cancel unchanged
 // even when the client decodes JSON numbers as doubles, as JavaScript does.
 // With int64 ids around 4.7e17 that decoding moved an id by up to 32, and ids
