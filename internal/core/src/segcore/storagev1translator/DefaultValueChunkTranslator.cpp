@@ -9,7 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
-#include "storage/LoadScheduling.h"
+#include "storage/AsyncFileIO.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "storage/LocalFileIOPool.h"
 
@@ -418,9 +418,9 @@ DefaultValueChunkTranslator::get_cells_async(
         ctx ? ctx->cancellation_token : folly::CancellationToken{},
         caller_token);
     const auto priority = ResolveLoadPriority(ctx);
-    const auto order = storage::GetLoadOrder(
+    const auto writes = storage::AsyncFileIO::CaptureWriteContext(
         co_await folly::coro::co_current_executor, ctx, priority);
-    const ChunkWriteContext context{token, order};
+    const ChunkWriteContext context{token, writes};
     auto load = [&]() -> CellResults {
         std::vector<std::pair<milvus::cachinglayer::cid_t,
                               std::unique_ptr<milvus::Chunk>>>
@@ -470,7 +470,7 @@ DefaultValueChunkTranslator::get_cells_async(
     if (struct_offsets_ && use_mmap_ && !mmap_dir_path_.empty()) {
         CellResults result;
         co_await storage::RunLocalFileWriteAsync(
-            [&] { result = load(); }, order, context.backend);
+            [&] { result = load(); }, writes.order, writes.backend);
         co_return result;
     }
     co_return load();

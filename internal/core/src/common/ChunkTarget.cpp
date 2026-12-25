@@ -45,8 +45,10 @@ ChunkFileOptions(storage::io::Priority priority,
                  MmapChunkWritebackMode writeback_mode,
                  const ChunkWriteContext& context) {
     return {.priority = priority,
-            .backend = context.backend,
-            .order = context.order,
+            .backend = context.writes ? context.writes->backend
+                                      : storage::AsyncFileIO::GetBackend(),
+            .order = context.writes ? std::optional{context.writes->order}
+                                    : std::nullopt,
             .fdatasync_on_finish =
                 writeback_mode == MmapChunkWritebackMode::FdatasyncOnFinish};
 }

@@ -1593,7 +1593,8 @@ TEST_F(FileWriterAsyncTest, ChunkBatchCanRunOnOnlyFileWorker) {
                     4096,
                     io::Priority::HIGH,
                     MmapChunkWritebackMode::Disabled,
-                    {.backend = AsyncFileIO::Backend::Pool}));
+                    {.writes = LocalFileWriteContext{
+                         {}, AsyncFileIO::Backend::Pool}}));
                 target->WriteView("abc", 3);
                 EXPECT_EQ(std::string(target->Release(), 3), "abc");
             },

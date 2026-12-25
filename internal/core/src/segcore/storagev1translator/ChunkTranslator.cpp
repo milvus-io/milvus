@@ -9,7 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
-#include "storage/LoadScheduling.h"
+#include "storage/AsyncFileIO.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 
 #include <filesystem>
@@ -184,9 +184,9 @@ ChunkTranslator::get_cells_async(
         co_await folly::coro::co_current_cancellation_token);
     ctx = &operation.ctx;
     const auto priority = ResolveLoadPriority(ctx);
-    const auto order = storage::GetLoadOrder(
+    const auto writes = storage::AsyncFileIO::CaptureWriteContext(
         co_await folly::coro::co_current_executor, ctx, priority);
-    const ChunkWriteContext write_context{ctx->cancellation_token, order};
+    const ChunkWriteContext write_context{ctx->cancellation_token, writes};
     CheckCancellation(
         ctx, segment_id_, field_id_, "ChunkTranslator::get_cells()");
     std::vector<

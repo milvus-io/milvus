@@ -169,12 +169,13 @@ TEST_F(ChunkWritePlanFileTest,
 TEST_F(ChunkWritePlanFileTest, FailedWritebackRemovesUnpublishedFile) {
     const auto path = (dir_ / "failed_writeback").string();
     {
-        MmapChunkTarget target(path,
-                               false,
-                               4096,
-                               io::Priority::HIGH,
-                               MmapChunkWritebackMode::FdatasyncOnFinish,
-                               {.backend = AsyncFileIO::Backend::Pool});
+        MmapChunkTarget target(
+            path,
+            false,
+            4096,
+            io::Priority::HIGH,
+            MmapChunkWritebackMode::FdatasyncOnFinish,
+            {.writes = LocalFileWriteContext{{}, AsyncFileIO::Backend::Pool}});
         ChunkWritePlanTestAccessor::FailSync(target);
         ASSERT_TRUE(std::filesystem::exists(path));
         try {
@@ -192,11 +193,14 @@ TEST_F(ChunkWritePlanFileTest, BackendSwitchBetweenDispatchAndOpen) {
     LocalFileIOPool::GetInstance().Configure(1);
     for (auto backend : {Backend::Pool, Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
-        const ChunkWriteContext context{};
+        const ChunkWriteContext context{
+            .writes = AsyncFileIO::CaptureWriteContext(
+                nullptr, nullptr, proto::common::LOW)};
         const bool native = AsyncFileIO::GetInstance(backend).UsingIoUring();
         AsyncFileIO::SetBackend(backend == Backend::Pool ? Backend::IoUring
                                                          : Backend::Pool);
-        EXPECT_EQ(bool(GetLocalFileWriteExecutor(context.backend)), !native);
+        EXPECT_EQ(bool(GetLocalFileWriteExecutor(context.writes->backend)),
+                  !native);
         auto check = [&](MmapChunkTarget& target) {
             EXPECT_EQ(ChunkWritePlanTestAccessor::Backend(target), backend);
             target.WriteView("ok", 2);

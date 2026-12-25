@@ -73,9 +73,8 @@ enum class MmapChunkWritebackMode {
 
 struct ChunkWriteContext {
     folly::CancellationToken token;
-    std::optional<storage::LoadOrder> order;
-    // Scheduling and open must agree even if configuration changes mid-load.
-    storage::AsyncFileIO::Backend backend = storage::AsyncFileIO::GetBackend();
+    // Standalone chunks select a backend when opening the file.
+    std::optional<storage::LocalFileWriteContext> writes{};
 };
 
 class MmapChunkTarget : public ChunkTarget {
