@@ -39,7 +39,6 @@
 #include "folly/coro/Sleep.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/AsyncFileIO.h"
-#include "storage/EntryStreamUtils.h"
 #include "storage/FileWriter.h"
 #include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
@@ -195,9 +194,8 @@ io::WriteRateLimiter::AcquireWithWait(size_t bytes,
     int misses = 0;
     while (bytes != 0) {
         if (token.isCancellationRequested())
-            ThrowInfo(
-                ErrorCode::FollyCancel,
-                "Positioned write cancelled while waiting for rate limit");
+            ThrowInfo(ErrorCode::FollyCancel,
+                      "File write cancelled while waiting for rate limit");
         const auto allowed = Acquire(bytes, alignment_bytes, priority);
         if (allowed != 0) {
             return allowed;
@@ -338,6 +336,14 @@ detail::FileHandle::RunAsync(folly::coro::Task<void> operation) const {
     return RunLocalFileWriteAsync(std::move(operation), order_, async_backend_);
 }
 
+void
+detail::FileHandle::CheckCancelled(
+    const folly::CancellationToken& token) const {
+    if (token.isCancellationRequested())
+        ThrowInfo(
+            ErrorCode::FollyCancel, "File write cancelled: {}", filename_);
+}
+
 folly::coro::Task<void>
 detail::FileHandle::OpenInlineAsync() {
     auto open_flags = O_CREAT | O_RDWR | O_TRUNC;
@@ -406,20 +412,25 @@ SequentialFileWriter::TryBuffer(const void* data, size_t size) {
 }
 
 void
-SequentialFileWriter::Write(const void* data, size_t size) {
+SequentialFileWriter::Write(const void* data,
+                            size_t size,
+                            const folly::CancellationToken& token) {
+    file_.CheckCancelled(token);
     if (!TryBuffer(data, size))
-        folly::coro::blockingWait(WriteAsync(data, size));
+        folly::coro::blockingWait(folly::coro::co_withCancellation(
+            token, WriteBlocksAsync(data, size)));
 }
 
 folly::coro::Task<void>
 SequentialFileWriter::WriteAsync(const void* data, size_t size) {
-    if ((co_await folly::coro::co_current_cancellation_token)
-            .isCancellationRequested())
-        ThrowInfo(
-            ErrorCode::FollyCancel, "Append cancelled: {}", file_.filename_);
-    if (TryBuffer(data, size))
-        co_return;
+    file_.CheckCancelled(co_await folly::coro::co_current_cancellation_token);
+    if (!TryBuffer(data, size))
+        co_await file_.RunAsync(WriteBlocksAsync(data, size));
+}
 
+folly::coro::Task<void>
+SequentialFileWriter::WriteBlocksAsync(const void* data, size_t size) {
+    file_.CheckCancelled(co_await folly::coro::co_current_cancellation_token);
     auto* src = static_cast<const char*>(data);
     while (size != 0) {
         // Borrow aligned blocks directly. Keep partial blocks across calls.
@@ -753,14 +764,23 @@ PositionedFileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
 }
 
 size_t
-SequentialFileWriter::Finish() {
-    return folly::coro::blockingWait(FinishAsync());
+SequentialFileWriter::Finish(const folly::CancellationToken& token) {
+    folly::coro::blockingWait(
+        folly::coro::co_withCancellation(token, FinishInlineAsync()));
+    return file_size_;
 }
 
 folly::coro::Task<size_t>
 SequentialFileWriter::FinishAsync() {
+    co_await file_.RunAsync(FinishInlineAsync());
+    co_return file_size_;
+}
+
+folly::coro::Task<void>
+SequentialFileWriter::FinishInlineAsync() {
     if (file_.finished_ && file_.fd_ == -1)
-        co_return file_size_;
+        co_return;
+    file_.CheckCancelled(co_await folly::coro::co_current_cancellation_token);
     AssertInfo(
         file_.fd_ != -1, "Cannot finish a failed write: {}", file_.filename_);
     if (buffered_)
@@ -768,7 +788,6 @@ SequentialFileWriter::FinishAsync() {
     buffer_.reset();
     co_await file_.BeginFinish(file_size_, true);
     co_await file_.CloseAsync();
-    co_return file_size_;
 }
 
 folly::coro::Task<void>
@@ -842,8 +861,7 @@ PositionedFileWriter::FinishAsync() {
 
 folly::coro::Task<void>
 PositionedFileWriter::FinishInlineAsync() {
-    ThrowIfCancelled(co_await folly::coro::co_current_cancellation_token,
-                     "PositionedFileWriter::Finish");
+    file_.CheckCancelled(co_await folly::coro::co_current_cancellation_token);
     co_await file_.BeginFinish(file_size_, false);
     co_await file_.CloseAsync();
 }

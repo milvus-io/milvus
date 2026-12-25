@@ -319,6 +319,8 @@ class FileHandle {
 
     folly::coro::Task<void>
     RunAsync(folly::coro::Task<void> operation) const;
+    void
+    CheckCancelled(const folly::CancellationToken& token) const;
     folly::coro::Task<void>
     OpenInlineAsync();
     folly::coro::Task<void>
@@ -377,14 +379,16 @@ class SequentialFileWriter {
     operator=(const SequentialFileWriter&) = delete;
 
     void
-    Write(const void* data, size_t size);
+    Write(const void* data,
+          size_t size,
+          const folly::CancellationToken& token = {});
 
     [[nodiscard]] folly::coro::Task<void>
     WriteAsync(const void* data, size_t size);
 
     // Flush the tail and return the logical byte count without alignment padding.
     size_t
-    Finish();
+    Finish(const folly::CancellationToken& token = {});
     [[nodiscard]] folly::coro::Task<size_t>
     FinishAsync();
 
@@ -399,7 +403,11 @@ class SequentialFileWriter {
     bool
     TryBuffer(const void* data, size_t size);
     folly::coro::Task<void>
+    WriteBlocksAsync(const void* data, size_t size);
+    folly::coro::Task<void>
     AppendBlockAsync(const void* data, size_t size);
+    folly::coro::Task<void>
+    FinishInlineAsync();
 
     detail::FileHandle file_;
     size_t file_size_{0};

@@ -667,11 +667,15 @@ DecodeFrozenPostings(const uint8_t* data,
                     reinterpret_cast<char*>(frozen_buffer.data() + begin));
                 if (frozen_buffer.size() >= kBitmapFrozenBatchBytes ||
                     i + 1 == index_length) {
-                    storage::ThrowIfCancelled(token, "Bitmap::WriteFrozen");
-                    co_await run_write(folly::coro::co_withCancellation(
-                        token,
-                        writer->WriteAsync(frozen_buffer.data(),
-                                           frozen_buffer.size())));
+                    if (use_async) {
+                        co_await folly::coro::co_withCancellation(
+                            token,
+                            writer->WriteAsync(frozen_buffer.data(),
+                                               frozen_buffer.size()));
+                    } else {
+                        writer->Write(
+                            frozen_buffer.data(), frozen_buffer.size(), token);
+                    }
                     frozen_buffer.clear();
                 }
                 locations.emplace(std::move(key),
@@ -690,7 +694,12 @@ DecodeFrozenPostings(const uint8_t* data,
                       end - cursor);
         }
         auto finish_file = [&]() -> folly::coro::Task<void> {
-            co_await writer->FinishAsync();
+            if (use_async) {
+                co_await folly::coro::co_withCancellation(
+                    token, writer->FinishAsync());
+            } else {
+                writer->Finish(token);
+            }
             writer.reset();
             storage::ThrowIfCancelled(token, "Bitmap::MapFrozen");
             result.owner = FinishFrozenFile(std::move(*file), file_offset);
