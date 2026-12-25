@@ -120,7 +120,6 @@ FileWriter::FileWriter(std::string filename, io::Priority priority)
         priority_ == io::Priority::HIGH ? WriteMode::BUFFERED : GetMode();
 
     use_direct_io_ = mode == WriteMode::DIRECT;
-    use_writer_pool_ = FileWriteWorkerPool::GetInstance().HasPool();
 
     // allocate an internal aligned buffer for both modes to batch writes
     size_t buf_size = GetBufferSize();
@@ -312,7 +311,7 @@ FileWriter::Write(const void* data, size_t nbyte) {
         return;
     }
 
-    if (!use_writer_pool_) {
+    if (!FileWriteWorkerPool::GetInstance().HasPool()) {
         WriteInternal(data, nbyte);
         return;
     }

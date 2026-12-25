@@ -230,6 +230,36 @@ TEST_F(FileWriterTest, ResizePreservesPendingSequenceWrites) {
     EXPECT_FALSE(writer.HasPool());
 }
 
+TEST_F(FileWriterTest, WriteUsesPoolEnabledAfterOpen) {
+    using namespace std::chrono_literals;
+    auto& pool = FileWriteWorkerPool::GetInstance();
+    pool.SetWorker(0);
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    const auto file = (test_dir_ / "enable_after_open").string();
+    FileWriter writer(file);
+    std::string data(FileWriter::GetBufferSize() + 1, 'x');
+
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    pool.SetWorker(1);
+    auto reset = folly::makeGuard([&] { pool.SetWorker(0); });
+    // Occupy the only worker. A write larger than the buffer must queue.
+    ASSERT_TRUE(pool.AddTask([gate] { gate.wait(); }));
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    std::promise<void> started;
+    auto write = std::async(std::launch::async, [&] {
+        started.set_value();
+        writer.Write(data.data(), data.size());
+    });
+    started.get_future().wait();
+    EXPECT_EQ(write.wait_for(200ms), std::future_status::timeout);
+    unblock.dismiss();
+    release.set_value();
+    write.get();
+    EXPECT_EQ(writer.Finish(), data.size());
+    EXPECT_EQ(ReadFile(file), data);
+}
+
 TEST_F(FileWriterTest, SequenceWriterFallsBackAfterPoolDisabled) {
     auto& pool = FileWriteWorkerPool::GetInstance();
     pool.SetWorker(1);
