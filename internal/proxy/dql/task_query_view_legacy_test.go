@@ -143,16 +143,54 @@ func TestStreamResultPreallocation(t *testing.T) {
 	require.Equal(t, int64(1<<63-1), initialStreamResultRows(1<<63-1, 1))
 
 	field := testFloatVectorFieldData("v", []float32{1, 2}, 2)
-	fields := []*schemapb.FieldData{field}
-	growStreamFloatVectors(fields, fields, 1, 5)
+	fp16 := &schemapb.FieldData{
+		Type: schemapb.DataType_Float16Vector, FieldName: "fp16", FieldId: 102,
+		Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+			Dim: 2, Data: &schemapb.VectorField_Float16Vector{Float16Vector: []byte{1, 2, 3, 4}},
+		}},
+	}
+	bf16 := &schemapb.FieldData{
+		Type: schemapb.DataType_BFloat16Vector, FieldName: "bf16", FieldId: 103,
+		Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+			Dim: 2, Data: &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: []byte{5, 6, 7, 8}},
+		}},
+	}
+	int8Vec := &schemapb.FieldData{
+		Type: schemapb.DataType_Int8Vector, FieldName: "i8", FieldId: 104,
+		Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+			Dim: 2, Data: &schemapb.VectorField_Int8Vector{Int8Vector: []byte{9, 10}},
+		}},
+	}
+	binVec := &schemapb.FieldData{
+		Type: schemapb.DataType_BinaryVector, FieldName: "bin", FieldId: 105,
+		Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+			Dim: 16, Data: &schemapb.VectorField_BinaryVector{BinaryVector: []byte{0xaa, 0xbb}},
+		}},
+	}
+	fields := []*schemapb.FieldData{field, fp16, bf16, int8Vec, binVec}
+	growStreamDenseVectors(fields, fields, 1, 5)
 	require.Equal(t, 4, cap(field.GetVectors().GetFloatVector().Data))
-	growStreamFloatVectors(fields, fields, 4, 5)
+	require.Equal(t, 8, cap(fp16.GetVectors().GetFloat16Vector()))
+	require.Equal(t, 8, cap(bf16.GetVectors().GetBfloat16Vector()))
+	require.Equal(t, 4, cap(int8Vec.GetVectors().GetInt8Vector()))
+	require.Equal(t, 4, cap(binVec.GetVectors().GetBinaryVector()))
+	growStreamDenseVectors(fields, fields, 4, 5)
 	require.Equal(t, 10, cap(field.GetVectors().GetFloatVector().Data))
 	require.Equal(t, []float32{1, 2}, field.GetVectors().GetFloatVector().Data)
+	require.Equal(t, 20, cap(fp16.GetVectors().GetFloat16Vector()))
+	require.Equal(t, []byte{1, 2, 3, 4}, fp16.GetVectors().GetFloat16Vector())
+	require.Equal(t, 20, cap(bf16.GetVectors().GetBfloat16Vector()))
+	require.Equal(t, []byte{5, 6, 7, 8}, bf16.GetVectors().GetBfloat16Vector())
+	require.Equal(t, 10, cap(int8Vec.GetVectors().GetInt8Vector()))
+	require.Equal(t, []byte{9, 10}, int8Vec.GetVectors().GetInt8Vector())
+	require.Equal(t, 10, cap(binVec.GetVectors().GetBinaryVector()))
+	require.Equal(t, []byte{0xaa, 0xbb}, binVec.GetVectors().GetBinaryVector())
 
 	field.ValidData = []bool{true, false}
-	growStreamFloatVectors(fields, fields, 16, 32)
+	fp16.ValidData = []bool{true, false}
+	growStreamDenseVectors(fields, fields, 16, 32)
 	require.Equal(t, 10, cap(field.GetVectors().GetFloatVector().Data))
+	require.Equal(t, 20, cap(fp16.GetVectors().GetFloat16Vector()))
 }
 
 func TestQueryStreamVectorPageGrowth(t *testing.T) {
@@ -217,6 +255,47 @@ func TestQueryStreamReusesSingleChunkWithoutPreallocation(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, field, drained.GetFieldsData()[0])
 	require.Equal(t, []int64{10, 20}, drained.GetIds().GetIntId().GetData())
+}
+
+func TestQueryStreamSparseFloatVectorSingleAndMultiChunkDimParity(t *testing.T) {
+	row0 := typeutil.CreateSparseFloatRow([]uint32{2}, []float32{1.0})  // dim = 3
+	row1 := typeutil.CreateSparseFloatRow([]uint32{10}, []float32{2.0}) // dim = 11
+	makeSparseChunk := func(ids []int64, dim int64, rows ...[]byte) *internalpb.RetrieveResults {
+		return &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+			FieldsData: []*schemapb.FieldData{{
+				Type:      schemapb.DataType_SparseFloatVector,
+				FieldName: "sparse",
+				FieldId:   101,
+				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+					Dim: dim,
+					Data: &schemapb.VectorField_SparseFloatVector{
+						SparseFloatVector: &schemapb.SparseFloatArray{Dim: dim, Contents: rows},
+					},
+				}},
+			}},
+		}
+	}
+
+	singleTask := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 4}, preAllocFactor: 1}
+	single, err := singleTask.consumeQueryResultStream(&fakeLegacyQueryStream{
+		recv: []fakeLegacyQueryRecv{{chunk: makeSparseChunk([]int64{1, 2}, 11, row0, row1)}},
+	})
+	require.NoError(t, err)
+
+	multiTask := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 4}, preAllocFactor: 1}
+	multi, err := multiTask.consumeQueryResultStream(&fakeLegacyQueryStream{
+		recv: []fakeLegacyQueryRecv{
+			{chunk: makeSparseChunk([]int64{1}, 3, row0)},
+			{chunk: makeSparseChunk([]int64{2}, 11, row1)},
+		},
+	})
+	require.NoError(t, err)
+
+	require.Equal(t, int64(11), single.GetFieldsData()[0].GetVectors().GetDim())
+	require.Equal(t, int64(11), multi.GetFieldsData()[0].GetVectors().GetDim())
+	require.True(t, proto.Equal(single, multi))
 }
 
 func BenchmarkConsumeQueryResultStreamFloatVector(b *testing.B) {

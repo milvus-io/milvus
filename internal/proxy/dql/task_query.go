@@ -1569,7 +1569,7 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 		output.ElementIndices = nil
 		output.FieldsData = typeutil.PrepareResultFieldData(src.GetFieldsData(), initialStreamResultRows(capacity, t.preAllocFactor))
 		if limit > 0 && !src.GetElementLevel() {
-			growStreamFloatVectors(output.FieldsData, src.GetFieldsData(), min(int64(srcRowCount), limit), limit)
+			growStreamDenseVectors(output.FieldsData, src.GetFieldsData(), min(int64(srcRowCount), limit), limit)
 		}
 		return appendChunkRows(src, srcRowCount, srcIDCount, srcComputed, false)
 	}
@@ -1665,7 +1665,7 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 						}
 					}
 					if limit > 0 && !chunk.GetElementLevel() {
-						growStreamFloatVectors(output.FieldsData, chunk.GetFieldsData(), min(int64(rowCount), limit-collected), limit)
+						growStreamDenseVectors(output.FieldsData, chunk.GetFieldsData(), min(int64(rowCount), limit-collected), limit)
 					}
 					var chunkComputed map[string]*schemapb.FieldData
 					if len(computedSources) > 1 {
@@ -1747,7 +1747,7 @@ func queryChunkAppendBytes(chunk *internalpb.RetrieveResults, rowCount int) (uni
 			case *schemapb.ScalarField_ArrayData:
 				/* #nosec G103 */
 				size += rows * int64(unsafe.Sizeof((*schemapb.ScalarField)(nil)))
-			case *schemapb.ScalarField_JsonData, *schemapb.ScalarField_GeometryData:
+			case *schemapb.ScalarField_JsonData, *schemapb.ScalarField_GeometryData, *schemapb.ScalarField_BytesData, *schemapb.ScalarField_MolData:
 				/* #nosec G103 */
 				size += rows * int64(unsafe.Sizeof([]byte(nil)))
 			}

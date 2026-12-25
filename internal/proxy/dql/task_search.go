@@ -1854,7 +1854,7 @@ func appendFinalSearchChunk(
 			// Grouped Hybrid needs every candidate for fusion; TopK is not a bound here.
 			acceptedHits, maxRows = totalTopK, math.MaxInt64
 		}
-		growStreamFloatVectors(output.FieldsData, chunk.GetFieldsData(), acceptedHits, maxRows)
+		growStreamDenseVectors(output.FieldsData, chunk.GetFieldsData(), acceptedHits, maxRows)
 		fieldIndexComputer = typeutil.NewFieldDataIdxComputer(chunk.GetFieldsData())
 	} else if len(output.GetFieldsData()) > 0 && hitCount > 0 {
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK is missing fields present in earlier CHUNKs")
