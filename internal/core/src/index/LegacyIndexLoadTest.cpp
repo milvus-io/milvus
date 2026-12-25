@@ -1004,11 +1004,21 @@ TEST_F(LegacyIndexLoadTest, ReturnsTypedStorageAfterCancellationChecks) {
         for (const bool cancel : {true, false}) {
             folly::CancellationSource cancellation;
             OpContext context(cancellation.getToken());
+            context.runtime_load_priority = LoadSchedulingPriority::Urgent;
+            const auto expected_backend = storage::AsyncFileIO::GetBackend();
             LegacyLoad<std::unique_ptr<int64_t>> load =
                 [&](storage::FileSource&,
                     const storage::LoadOptions& opts,
                     bool) -> folly::coro::Task<std::unique_ptr<int64_t>> {
                 EXPECT_EQ(opts.op_ctx, &context);
+                EXPECT_TRUE(opts.local_writes.has_value());
+                if (opts.local_writes) {
+                    EXPECT_EQ(opts.local_writes->order.priority,
+                              LoadSchedulingPriority::Urgent);
+                    EXPECT_EQ(opts.local_writes->order.sequence,
+                              context.sequence_id);
+                    EXPECT_EQ(opts.local_writes->backend, expected_backend);
+                }
                 auto result = std::make_unique<int64_t>(3);
                 if (cancel) {
                     cancellation.requestCancellation();

@@ -37,6 +37,7 @@
 #include "segcore/Utils.h"
 #include "index/IndexLoadContext.h"
 #include "storage/DiskFileManagerImpl.h"
+#include "storage/AsyncFileIO.h"
 #include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/EntryStreamUtils.h"
@@ -184,6 +185,12 @@ BsonInvertedIndexTranslator::get_cells_async(
     storage::LoadOptions options;
     options.enable_mmap = load_info_.enable_mmap;
     options.op_ctx = &load_ctx.ctx;
+    const storage::LocalFileWriteContext writes{
+        storage::GetLoadOrder(co_await folly::coro::co_current_executor,
+                              options.op_ctx,
+                              priority),
+        storage::AsyncFileIO::GetBackend()};
+    options.local_writes = writes;
     auto load =
         [&]() -> folly::coro::Task<std::unique_ptr<index::BsonInvertedIndex>> {
         if (!source) {
@@ -203,7 +210,8 @@ BsonInvertedIndexTranslator::get_cells_async(
                     storage::V1SourceLayout::DiskFiles);
             }
         }
-        source->SetLoadContext(priority, load_ctx.ctx.cancellation_token);
+        source->SetLoadContext(
+            priority, load_ctx.ctx.cancellation_token, options.local_writes);
         std::unique_ptr<index::BsonInvertedIndex> index;
         auto create = [&] {
             index = std::make_unique<index::BsonInvertedIndex>(
@@ -238,7 +246,9 @@ BsonInvertedIndexTranslator::get_cells_async(
         // Files are absolute remote paths (basePath already prepended by caller)
         if (use_async) {
             index = co_await folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, &load_ctx.ctx), load());
+                storage::ResolveLoadExecutor(
+                    {}, writes.order.priority, writes.order.sequence),
+                load());
         } else {
             index = co_await load();
         }
