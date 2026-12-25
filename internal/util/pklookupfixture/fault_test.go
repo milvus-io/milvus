@@ -19,6 +19,7 @@ package pklookupfixture
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -47,8 +48,10 @@ func TestFaultRequiresTheClaimedResult(t *testing.T) {
 				require.True(t, g.Hold(req.ClusterID, req.BuildID))
 			}
 			info := &workerpb.IndexTaskInfo{BuildID: req.BuildID, State: commonpb.IndexState_Finished, IndexFileKeys: []string{"file"}}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			inspect := func(version, node, seg, id int64) *workerpb.IndexTaskInfo {
-				return InspectResult(path, info, version, node, seg, id)
+				return InspectResult(ctx, path, info, version, node, seg, id)
 			}
 			require.Same(t, info, inspect(3, 8, 5, -100))
 			require.NoError(t, target.Unmask())
@@ -71,8 +74,13 @@ func TestFaultRequiresTheClaimedResult(t *testing.T) {
 				go func() { result <- inspect(3, 8, 5, -100) }()
 				require.Eventually(t, target.Injected, time.Second, time.Millisecond)
 				require.Empty(t, result)
-				require.NoError(t, target.Release())
-				require.Same(t, info, <-result)
+				cancel()
+				select {
+				case got := <-result:
+					require.Same(t, info, got)
+				case <-time.After(time.Second):
+					t.Fatal("cancellation did not release the retrieved result")
+				}
 			default:
 				result := inspect(3, 8, 5, -100)
 				states := map[string]commonpb.IndexState{Retry: commonpb.IndexState_Retry, Empty: commonpb.IndexState_Finished, Failed: commonpb.IndexState_Failed}
@@ -223,7 +231,8 @@ func TestRecordRedispatchAfterRelease(t *testing.T) {
 	require.Equal(t, dispatch(req, 9), d)
 }
 
-func TestBeforeNotify(t *testing.T) {
+func armNotification(t *testing.T) (Target, string, *workerpb.CreateJobRequest) {
+	t.Helper()
 	target, path, req := setup(t)
 	target.Fault = Committed
 	require.NoError(t, target.Arm(path))
@@ -234,14 +243,36 @@ func TestBeforeNotify(t *testing.T) {
 		require.True(t, g.Hold(req.ClusterID, req.BuildID))
 	}
 	require.NoError(t, target.Unmask())
-	BeforeNotify(path, 5, 100, 42, 3, "user")
-	BeforeNotify(path, 5, -100, 42, 4, "retry")
+	return target, path, req
+}
+
+func TestNotifyReceiptFailure(t *testing.T) {
+	target, path, _ := armNotification(t)
+	// A directory at the temporary file path forces a write error even as root.
+	require.NoError(t, os.Mkdir(filepath.Join(target.Dir, "committed.json.tmp"), 0o700))
+	require.Error(t, BeforeNotify(t.Context(), path, 5, -100, 42, 3, "published"))
 	_, ok := target.CommittedHit()
 	require.False(t, ok)
-	done := make(chan struct{})
+}
+
+func TestBeforeNotify(t *testing.T) {
+	for _, stop := range []string{"release", "cancel"} {
+		t.Run(stop, func(t *testing.T) { checkBeforeNotify(t, stop) })
+	}
+}
+
+func checkBeforeNotify(t *testing.T, stop string) {
+	t.Helper()
+	target, path, req := armNotification(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.NoError(t, BeforeNotify(ctx, path, 5, 100, 42, 3, "user"))
+	require.NoError(t, BeforeNotify(ctx, path, 5, -100, 42, 4, "retry"))
+	_, ok := target.CommittedHit()
+	require.False(t, ok)
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
-		BeforeNotify(path, 5, -100, 42, 3, "published")
+		done <- BeforeNotify(ctx, path, 5, -100, 42, 3, "published")
 	}()
 	require.Eventually(t, func() bool {
 		hit, ok := target.CommittedHit()
@@ -252,8 +283,18 @@ func TestBeforeNotify(t *testing.T) {
 		t.Fatal("gate released early")
 	default:
 	}
+	if stop == "cancel" {
+		cancel()
+	} else {
+		require.NoError(t, target.Release())
+	}
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatalf("%s did not unblock notification", stop)
+	}
 	require.NoError(t, target.Release())
-	<-done
 	req.BuildID++
 	Bind(path, req, target.IndexID, 8, nil)
 	retry, ok := target.Redispatch()

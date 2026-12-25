@@ -104,7 +104,7 @@ func match(value any, build, version int64) (Target, Receipt, bool) {
 
 // InspectResult changes only DC's copy of an actual successful response.
 // A redispatch of the same build with a new version cannot consume the fault.
-func InspectResult(value any, info *workerpb.IndexTaskInfo, version, node, segment, index int64) *workerpb.IndexTaskInfo {
+func InspectResult(ctx context.Context, value any, info *workerpb.IndexTaskInfo, version, node, segment, index int64) *workerpb.IndexTaskInfo {
 	if info.GetState() != commonpb.IndexState_Finished || len(info.GetIndexFileKeys()) == 0 {
 		return info
 	}
@@ -130,7 +130,7 @@ func InspectResult(value any, info *workerpb.IndexTaskInfo, version, node, segme
 		return info
 	}
 	if t.Fault == Retrieved {
-		t.wait(context.Background(), r.HoldDeadline)
+		t.wait(ctx, r.HoldDeadline)
 	}
 	return result
 }
@@ -163,17 +163,22 @@ func (t Target) CommittedHit() (CommitReceipt, bool) {
 	return hit, ok
 }
 
-func BeforeNotify(value any, segment, index, build, version int64, manifest string) {
+// BeforeNotify runs after publication. A receipt failure must not prevent notification.
+func BeforeNotify(ctx context.Context, value any, segment, index, build, version int64, manifest string) error {
 	t, r, ok := match(value, build, version)
 	if !ok || t.Fault != Committed || segment != r.SegmentID || index != r.IndexID || manifest == "" {
-		return
+		return nil
 	}
 	// A replacement process cannot inherit this pause.
-	if os.Mkdir(filepath.Join(t.Dir, "notifying"), 0o700) != nil {
-		return
+	if err := os.Mkdir(filepath.Join(t.Dir, "notifying"), 0o700); err != nil {
+		if os.IsExist(err) {
+			return nil
+		}
+		return err
 	}
 	if err := write(filepath.Join(t.Dir, "committed.json"), CommitReceipt{segment, manifest, os.Getpid()}); err != nil {
-		panic(err)
+		return err
 	}
-	t.wait(context.Background(), r.HoldDeadline)
+	t.wait(ctx, r.HoldDeadline)
+	return nil
 }

@@ -1088,7 +1088,8 @@ func (it *indexBuildTask) QueryTaskForPublication(cluster session.Cluster) func(
 	for _, info := range results.GetResults() {
 		if info.GetBuildID() == it.BuildID {
 			failpoint.Inject("inspectPKLookupResult", func(value failpoint.Value) {
-				info = pklookupfixture.InspectResult(value, info, segIndex.IndexVersion, it.NodeID, it.SegmentID, it.IndexID)
+				// The poll has no request context. Stop the pause on DataCoord shutdown.
+				info = pklookupfixture.InspectResult(it.indexMeta.ctx, value, info, segIndex.IndexVersion, it.NodeID, it.SegmentID, it.IndexID)
 			})
 			switch info.GetState() {
 			case commonpb.IndexState_Finished, commonpb.IndexState_Failed:

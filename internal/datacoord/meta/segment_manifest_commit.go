@@ -231,7 +231,9 @@ func (m *Meta) CommitSegmentManifest(ctx context.Context, commit SegmentManifest
 			for _, segment := range manifestUpdates {
 				for _, idx := range segment.GetIndexSummaries() {
 					if idx.GetIndexId() < 0 && idx.GetHasArtifact() {
-						pklookupfixture.BeforeNotify(value, segment.GetID(), idx.GetIndexId(), idx.GetBuildId(), idx.GetIndexVersion(), segment.GetManifestPath())
+						if err := pklookupfixture.BeforeNotify(ctx, value, segment.GetID(), idx.GetIndexId(), idx.GetBuildId(), idx.GetIndexVersion(), segment.GetManifestPath()); err != nil {
+							mlog.Warn(ctx, "failed to record PK lookup notification gate", mlog.Int64("segmentID", segment.GetID()), mlog.Err(err))
+						}
 					}
 				}
 			}
@@ -584,6 +586,8 @@ func (m *Meta) commitSegmentManifestLocked(ctx context.Context, commit SegmentMa
 		failpoint.Inject("rejectPKLookupCommit", func(value failpoint.Value) {
 			for _, staged := range stagedIndexes {
 				if staged.PublishSummary && staged.Summary != nil && pklookupfixture.RejectPublication(value, commit.SegmentID, staged.Summary.BuildID, staged.Summary.IndexVersion) {
+					// The rewritten return exits the writer-lock func() error.
+					// Its caller releases the index lock and returns nil, err.
 					failpoint.Return(merr.WrapErrServiceInternalMsg("injected PK lookup catalog commit failure"))
 				}
 			}

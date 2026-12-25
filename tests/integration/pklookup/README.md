@@ -21,6 +21,13 @@ individual suites or cases. The fixture rewrites Go failpoints in a private
 source copy and reuses the native SDK. A prebuilt fixture can be supplied
 through `MILVUS_FAILPOINT_WORK_DIR`.
 
+The normal Go build compiles the `pklookupfixture` imports so the hook calls
+are type-checked. All server calls into the fixture are inside
+`failpoint.Inject` callbacks. The unmodified marker is a no-op, so ordinary
+servers never arm the gate or access its files. Only the private fixture
+build rewrites those markers. The direct OTLP dependency is for the test
+trace collector in `observation`.
+
 | Suite | Coverage |
 | --- | --- |
 | TestPKLookupBasic | Tiny segments, independent system and user builds, reads and mutations during publication |

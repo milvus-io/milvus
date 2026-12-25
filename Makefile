@@ -431,6 +431,7 @@ FAILPOINT_FIXTURE_PATH ?= $(PWD)/cmake_build/failpoint-fixture
 build-failpoint-fixture:
 	@bash $(PWD)/scripts/build_failpoint_fixture.sh "$(FAILPOINT_FIXTURE_PATH)"
 
+# Both packages share one coverage file. Only the first invocation may reset it.
 integration-test-failpoint: getdeps build-failpoint-fixture
 	@env MILVUS_FAILPOINT_WORK_DIR="$(FAILPOINT_FIXTURE_PATH)" MILVUS_INTEGRATION_COVERAGE_APPEND="$(MILVUS_INTEGRATION_COVERAGE_APPEND)" bash $(PWD)/scripts/run_intergration_test.sh --package ./idempotency "$(INSTALL_PATH)/gotestsum --"
 	@env MILVUS_FAILPOINT_WORK_DIR="$(FAILPOINT_FIXTURE_PATH)" MILVUS_INTEGRATION_COVERAGE_APPEND="true" bash $(PWD)/scripts/run_intergration_test.sh --package ./pklookup "$(INSTALL_PATH)/gotestsum --"
