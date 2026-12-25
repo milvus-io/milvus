@@ -115,19 +115,32 @@ DefaultValueChunkTranslator::DefaultValueChunkTranslator(
     can_share_buffer_ = !IsVariableDataType(field_meta_.get_data_type()) &&
                         !field_meta_.is_nullable() && !struct_offsets_;
 
-    // Pre-build primary buffer for all primary cells
-    if (primary_cell_rows_ > 0 && !struct_offsets_) {
-        primary_buffer_ = BuildBufferForRows(0, primary_cell_rows_, "");
+    if (struct_offsets_)
+        return;
+    // Prebuilt primary and tail buffers belong to the same load.
+    constexpr auto priority = proto::common::HIGH;
+    ChunkWriteContext context;
+    if (use_mmap_ && !mmap_dir_path_.empty()) {
+        context.writes = storage::AsyncFileIO::CaptureWriteContext(
+            nullptr, nullptr, priority);
+    }
+    if (primary_cell_rows_ > 0) {
+        primary_buffer_ =
+            BuildBufferForRows(0, primary_cell_rows_, "", priority, context);
     }
 
     // For variable-length types, check if tail cell has different row count
-    if (!struct_offsets_ && !can_share_buffer_ && num_cells() > 1) {
+    if (!can_share_buffer_ && num_cells() > 1) {
         auto last_cid = num_cells() - 1;
         auto tail_rows = meta_.num_rows_until_chunk_[last_cid + 1] -
                          meta_.num_rows_until_chunk_[last_cid];
         if (tail_rows != primary_cell_rows_) {
-            tail_buffer_ = BuildBufferForRows(
-                meta_.num_rows_until_chunk_[last_cid], tail_rows, "_tail");
+            tail_buffer_ =
+                BuildBufferForRows(meta_.num_rows_until_chunk_[last_cid],
+                                   tail_rows,
+                                   "_tail",
+                                   priority,
+                                   context);
             tail_cell_rows_ = tail_rows;
         }
     }
