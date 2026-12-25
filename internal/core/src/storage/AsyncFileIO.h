@@ -65,7 +65,7 @@ class AsyncFileIO {
     Open(const char* path, int flags, LoadOrder order);
 
     // Native writeback ignores cancellation. Keep fd open through completion.
-    // The pool uses its thread-local priority guard in FileWriter.
+    // FileHandle guards the calling thread's priority for pool syncs.
     folly::coro::Task<int>
     SyncData(int fd, LoadOrder order);
 

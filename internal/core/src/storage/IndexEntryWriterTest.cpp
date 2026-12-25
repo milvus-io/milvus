@@ -2322,7 +2322,8 @@ TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
         auto reader = IndexEntryReader::Open(
             CreateInputStream(path), GetFileSize(path), 100);
         const auto local = GetRootPath() + "/positioned_consumer.bin";
-        FileWriter writer(local, size, io::Priority::LOW);
+        auto writer = PositionedFileWriter::Open(
+            local, size, {io::Priority::LOW, AsyncFileIO::GetBackend()});
         std::atomic<size_t> writes{0};
         std::atomic<bool> caller_wrote{false};
         budget.SetCapacityBytes(1);
@@ -2335,7 +2336,7 @@ TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
                     -> folly::coro::Task<void> {
                     if (std::this_thread::get_id() == caller)
                         caller_wrote = true;
-                    co_await writer.WriteAtAsync(offset, bytes, len);
+                    co_await writer->WriteAtAsync(offset, bytes, len);
                     ++writes;
                 }));
         });
@@ -2347,7 +2348,7 @@ TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
         EXPECT_EQ(status, std::future_status::ready);
         EXPECT_FALSE(caller_wrote.load());
         EXPECT_GT(writes.load(), 1);
-        writer.Finish();
+        writer->Finish();
         std::ifstream file(local, std::ios::binary);
         std::vector<uint8_t> actual(size);
         file.read(reinterpret_cast<char*>(actual.data()), actual.size());
@@ -2487,19 +2488,20 @@ TEST_F(IndexEntryWriterV3Test,
     auto reader =
         IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
     const auto local = GetRootPath() + "/positioned_concat.bin";
-    FileWriter writer(local,
-                      first.size() + second.size(),
-                      io::Priority::LOW,
-                      WriteMode::BUFFERED);
+    auto writer = PositionedFileWriter::Open(
+        local,
+        first.size() + second.size(),
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), WriteMode::BUFFERED});
     folly::coro::blockingWait(reader->ReadEntryStreamAtAsync(
         "first", [&](size_t offset, const uint8_t* data, size_t len) {
-            return writer.WriteAtAsync(offset, data, len);
+            return writer->WriteAtAsync(offset, data, len);
         }));
     folly::coro::blockingWait(reader->ReadEntryStreamAtAsync(
         "second", [&](size_t offset, const uint8_t* data, size_t len) {
-            return writer.WriteAtAsync(first.size() + offset, data, len);
+            return writer->WriteAtAsync(first.size() + offset, data, len);
         }));
-    EXPECT_EQ(writer.Finish(), first.size() + second.size());
+    writer->Finish();
+    EXPECT_EQ(std::filesystem::file_size(local), first.size() + second.size());
     std::vector<uint8_t> expected(first);
     expected.insert(expected.end(), second.begin(), second.end());
     std::vector<uint8_t> actual(expected.size());

@@ -230,7 +230,7 @@ class IndexEntryReader {
 
     struct EntryStreamDownloadState {
         const EntryMeta& meta;
-        std::unique_ptr<FileWriter> writer;
+        std::unique_ptr<PositionedFileWriter> writer;
         std::vector<RangeCrc> range_crcs;
     };
 

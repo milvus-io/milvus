@@ -62,12 +62,12 @@ class AsyncFileWriterTestAccessor {
     }
 
     static int&
-    Descriptor(FileWriter& writer) {
+    Descriptor(PositionedFileWriter& writer) {
         return writer.file_.fd_;
     }
 
     static void
-    WriteByte(FileWriter& writer,
+    WriteByte(PositionedFileWriter& writer,
               size_t offset,
               io::WriteRateLimiter::WaitState& waits) {
         if (AsyncFileIO::GetInstance(Backend(writer)).UsingIoUring()) {
@@ -180,15 +180,17 @@ concept CanWriteAt = requires(T& writer) {
 
 static_assert(CanAppend<SequentialFileWriter> &&
               !CanWriteAt<SequentialFileWriter>);
-static_assert(CanWriteAt<FileWriter> && !CanAppend<FileWriter>);
+static_assert(CanWriteAt<PositionedFileWriter> &&
+              !CanAppend<PositionedFileWriter>);
 
 TEST_F(FileWriterAsyncTest, EmptyPositionedFileIsNotSequential) {
     const FileWriterOptions options{io::Priority::HIGH,
                                     AsyncFileIO::GetBackend()};
     auto positioned =
-        blockingWait(FileWriter::OpenPositionedAsync(Path(), 0, options));
+        blockingWait(PositionedFileWriter::OpenAsync(Path(), 0, options));
     blockingWait(positioned->WriteAtAsync(0, nullptr, 0));
-    EXPECT_EQ(positioned->Finish(), 0);
+    positioned->Finish();
+    EXPECT_EQ(std::filesystem::file_size(Path()), 0);
 
     auto sequential = SequentialFileWriter::Open(Path("sequential"), options);
     EXPECT_EQ(blockingWait(sequential->FinishAsync()), 0);
@@ -305,7 +307,7 @@ TEST_F(FileWriterAsyncTest, DirectChunkStripsAlignedPadding) {
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
         std::string data(4097, 'z');
-        auto writer = blockingWait(FileWriter::OpenPositionedAsync(
+        auto writer = blockingWait(PositionedFileWriter::OpenAsync(
             Path(), data.size(), {io::Priority::LOW, backend, Mode::DIRECT}));
         blockingWait(writer->WriteAtAsync(0, data.data(), data.size()));
         auto* mapped = blockingWait(writer->FinishAndMapAsync(false));
@@ -402,17 +404,20 @@ TEST_F(FileWriterAsyncTest, BlockWritesRetainWaitBudget) {
     for (const auto backend :
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
-        FileWriter writer(Path(), 2, io::Priority::LOW, Mode::BUFFERED);
+        auto writer = PositionedFileWriter::Open(
+            Path(),
+            2,
+            {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
         io::WriteRateLimiter::WaitState waits{
             io::WriteRateLimiter::MAX_EMPTY_LOOPS, 0};
         limiter.Configure(100000, 81920, 327680, -1, -1, -1);
-        AsyncFileWriterTestAccessor::WriteByte(writer, 0, waits);
+        AsyncFileWriterTestAccessor::WriteByte(*writer, 0, waits);
         EXPECT_EQ(waits.empty_loops, io::WriteRateLimiter::MAX_EMPTY_LOOPS);
         // The next miss on an empty bucket must advance and reset the budget.
         limiter.Configure(1000000, 4096, 4096, 1, 1, 1);
-        AsyncFileWriterTestAccessor::WriteByte(writer, 1, waits);
+        AsyncFileWriterTestAccessor::WriteByte(*writer, 1, waits);
         EXPECT_EQ(waits.empty_loops, 0);
-        writer.Finish();
+        writer->Finish();
         EXPECT_EQ(Read(), "xx");
     }
 }
@@ -420,8 +425,11 @@ TEST_F(FileWriterAsyncTest, BlockWritesRetainWaitBudget) {
 TEST_F(FileWriterAsyncTest, RejectsIncompleteChunkBeforeWriting) {
     ChunkWritePlan plan;
     plan.AppendView("a", 1);
-    FileWriter writer(Path(), 4096, io::Priority::LOW, Mode::BUFFERED);
-    EXPECT_ANY_THROW(blockingWait(writer.WriteChunkAsync(plan)));
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        4096,
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
+    EXPECT_ANY_THROW(blockingWait(writer->WriteChunkAsync(plan)));
     EXPECT_EQ(std::filesystem::file_size(Path()), 0);
 }
 
@@ -444,10 +452,13 @@ TEST_F(FileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
     plan.AppendView("h", 1);
     plan.AppendView(source.get(), block - 1);
     for (auto mode : {Mode::BUFFERED, Mode::DIRECT}) {
-        FileWriter writer(Path(), plan.Size(), io::Priority::LOW, mode);
+        auto writer = PositionedFileWriter::Open(
+            Path(),
+            plan.Size(),
+            {io::Priority::LOW, AsyncFileIO::GetBackend(), mode});
         size_t calls = 0;
         AsyncFileWriterTestAccessor::SetWriteHook(
-            writer,
+            *writer,
             [&](int, const void* data, size_t size, size_t offset)
                 -> folly::coro::Task<int> {
                 ++calls;
@@ -474,7 +485,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
                 }
                 co_return size;
             });
-        blockingWait(writer.WriteChunkAsync(plan));
+        blockingWait(writer->WriteChunkAsync(plan));
         EXPECT_EQ(calls, 5);
     }
 }
@@ -490,14 +501,16 @@ TEST_F(FileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
     plan.AppendView("x", 1);
     plan.AppendZeros(7);
     for (size_t slow : {size_t{0}, block}) {
-        FileWriter writer(
-            Path(), plan.Size(), io::Priority::LOW, Mode::BUFFERED);
+        auto writer = PositionedFileWriter::Open(
+            Path(),
+            plan.Size(),
+            {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
         folly::coro::Baton first_done;
         folly::coro::Baton last_done;
         const void* reusable = nullptr;
         int calls = 0;
         AsyncFileWriterTestAccessor::SetWriteHook(
-            writer,
+            *writer,
             [&](int, const void* data, size_t size, size_t offset)
                 -> folly::coro::Task<int> {
                 ++calls;
@@ -519,7 +532,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
             });
         folly::ManualExecutor executor;
         auto task = folly::coro::co_withExecutor(&executor,
-                                                 writer.WriteChunkAsync(plan))
+                                                 writer->WriteChunkAsync(plan))
                         .start();
         executor.drain();
         EXPECT_EQ(calls, 2);
@@ -544,13 +557,16 @@ TEST_F(FileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
     milvus::ChunkWritePlan plan;
     const std::string bytes(3 * ChunkWritePlan::kBlockBytes, 'p');
     plan.AppendView(bytes.data(), bytes.size());
-    FileWriter writer(Path(), bytes.size(), io::Priority::LOW, Mode::BUFFERED);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        bytes.size(),
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
     folly::coro::Baton fail;
     folly::coro::Baton release;
     int calls = 0;
     bool second_completed = false;
     AsyncFileWriterTestAccessor::SetWriteHook(
-        writer,
+        *writer,
         [&](int, const void* data, size_t size, size_t offset)
             -> folly::coro::Task<int> {
             ++calls;
@@ -568,7 +584,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
         });
     folly::ManualExecutor executor;
     auto task =
-        folly::coro::co_withExecutor(&executor, writer.WriteChunkAsync(plan))
+        folly::coro::co_withExecutor(&executor, writer->WriteChunkAsync(plan))
             .start();
     executor.drain();
     EXPECT_EQ(calls, 2);
@@ -594,12 +610,14 @@ TEST_F(FileWriterAsyncTest,
     for (const bool cancel : {false, true}) {
         milvus::ChunkWritePlan plan;
         plan.AppendZeros(3 * ChunkWritePlan::kBlockBytes);
-        FileWriter writer(
-            Path(), plan.Size(), io::Priority::LOW, Mode::BUFFERED);
+        auto writer = PositionedFileWriter::Open(
+            Path(),
+            plan.Size(),
+            {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
         folly::coro::Baton release;
         int calls = 0, active = 0, peak = 0;
         AsyncFileWriterTestAccessor::SetWriteHook(
-            writer,
+            *writer,
             [&](int, const void* data, size_t size, size_t)
                 -> folly::coro::Task<int> {
                 ++calls;
@@ -615,7 +633,7 @@ TEST_F(FileWriterAsyncTest,
             folly::coro::co_withExecutor(
                 &executor,
                 folly::coro::co_withCancellation(cancellation.getToken(),
-                                                 writer.WriteChunkAsync(plan)))
+                                                 writer->WriteChunkAsync(plan)))
                 .start();
         executor.drain();
         EXPECT_EQ(calls, 2);
@@ -649,11 +667,14 @@ TEST_F(FileWriterAsyncTest, ChunkPlanIoErrorWinsCancellationInOtherBlock) {
     LocalFileIOPool::GetInstance().Configure(0);
     milvus::ChunkWritePlan plan;
     plan.AppendZeros(2 * ChunkWritePlan::kBlockBytes);
-    FileWriter writer(Path(), plan.Size(), io::Priority::LOW, Mode::BUFFERED);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        plan.Size(),
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
     folly::coro::Baton release;
     int submitted = 0;
     AsyncFileWriterTestAccessor::SetWriteHook(
-        writer,
+        *writer,
         [&](int, const void*, size_t size, size_t offset)
             -> folly::coro::Task<int> {
             ++submitted;
@@ -665,7 +686,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanIoErrorWinsCancellationInOtherBlock) {
     auto task = folly::coro::co_withExecutor(
                     &executor,
                     folly::coro::co_withCancellation(
-                        cancellation.getToken(), writer.WriteChunkAsync(plan)))
+                        cancellation.getToken(), writer->WriteChunkAsync(plan)))
                     .start();
     executor.drain();
     ASSERT_EQ(submitted, 2);
@@ -688,18 +709,22 @@ TEST_F(FileWriterAsyncTest, RealIoUringWritesManyDisjointRanges) {
     for (size_t i = 0; i < count; ++i) {
         std::fill_n(data.data() + i * block, block, static_cast<char>(i));
     }
-    FileWriter writer(Path(), data.size(), io::Priority::LOW, Mode::BUFFERED);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        data.size(),
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
     folly::CPUThreadPoolExecutor executor(1);
     std::vector<folly::coro::Task<void>> writes;
     writes.reserve(count);
     for (size_t i = count; i != 0; --i) {
         const auto offset = (i - 1) * block;
         writes.push_back(
-            writer.WriteAtAsync(offset, data.data() + offset, block));
+            writer->WriteAtAsync(offset, data.data() + offset, block));
     }
     blockingWait(folly::coro::co_withExecutor(
         &executor, folly::coro::collectAllRange(std::move(writes))));
-    EXPECT_EQ(writer.Finish(), data.size());
+    writer->Finish();
+    EXPECT_EQ(std::filesystem::file_size(Path()), data.size());
     EXPECT_EQ(Read(), data);
 }
 
@@ -773,7 +798,7 @@ TEST_F(FileWriterAsyncTest, PoolSyncRestoresThreadIoPriority) {
         ASSERT_EQ(syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, previous), 0);
         for (auto priority :
              {io::Priority::HIGH, io::Priority::MIDDLE, io::Priority::LOW}) {
-            auto writer = blockingWait(FileWriter::OpenPositionedAsync(
+            auto writer = blockingWait(PositionedFileWriter::OpenAsync(
                 Path(),
                 1,
                 {.priority = priority,
@@ -781,7 +806,8 @@ TEST_F(FileWriterAsyncTest, PoolSyncRestoresThreadIoPriority) {
                  .mode = Mode::BUFFERED,
                  .fdatasync_on_finish = true}));
             blockingWait(writer->WriteAtAsync(0, "x", 1));
-            EXPECT_EQ(writer->Finish(), 1);
+            writer->Finish();
+            EXPECT_EQ(std::filesystem::file_size(Path()), 1);
             EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0), previous);
         }
     }
@@ -794,7 +820,7 @@ TEST_F(FileWriterAsyncTest, OnlyBufferedWritesSyncBeforeMapping) {
         AsyncFileIO::SetBackend(backend);
         for (auto mode : {Mode::BUFFERED, Mode::DIRECT}) {
             auto writer = blockingWait(
-                FileWriter::OpenPositionedAsync(Path(),
+                PositionedFileWriter::OpenAsync(Path(),
                                                 4096,
                                                 {.priority = io::Priority::LOW,
                                                  .backend = backend,
@@ -1313,32 +1339,43 @@ TEST_F(FileWriterAsyncTest, BufferedAndDirectUnalignedTail) {
         AsyncFileIO::SetBackend(backend);
         for (const auto mode : {Mode::BUFFERED, Mode::DIRECT}) {
             const std::string bytes(4096 + 19, 'x');
-            FileWriter writer(
-                Path(), bytes.size() - 1, io::Priority::LOW, mode);
+            auto writer = PositionedFileWriter::Open(
+                Path(),
+                bytes.size() - 1,
+                {io::Priority::LOW, AsyncFileIO::GetBackend(), mode});
             blockingWait(
-                writer.WriteAtAsync(0, bytes.data() + 1, bytes.size() - 1));
-            EXPECT_EQ(writer.Finish(), bytes.size() - 1);
+                writer->WriteAtAsync(0, bytes.data() + 1, bytes.size() - 1));
+            writer->Finish();
+            EXPECT_EQ(std::filesystem::file_size(Path()), bytes.size() - 1);
             EXPECT_EQ(Read(), bytes.substr(1));
         }
     }
 }
 
 TEST_F(FileWriterAsyncTest, EmptyAndInvalidRanges) {
-    FileWriter empty(Path("empty"), 0);
-    blockingWait(empty.WriteAtAsync(0, nullptr, 0));
-    EXPECT_EQ(empty.Finish(), 0);
+    auto empty = PositionedFileWriter::Open(
+        Path("empty"), 0, {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
+    blockingWait(empty->WriteAtAsync(0, nullptr, 0));
+    empty->Finish();
+    EXPECT_EQ(std::filesystem::file_size(Path("empty")), 0);
     EXPECT_TRUE(Read("empty").empty());
-    FileWriter writer(Path(), 8192, io::Priority::LOW, Mode::DIRECT);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        8192,
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::DIRECT});
     std::string data(8192, 'x');
-    EXPECT_THROW(blockingWait(writer.WriteAtAsync(1, data.data(), 4096)),
+    EXPECT_THROW(blockingWait(writer->WriteAtAsync(1, data.data(), 4096)),
                  SegcoreError);
-    EXPECT_THROW(blockingWait(writer.WriteAtAsync(0, data.data(), 1)),
+    EXPECT_THROW(blockingWait(writer->WriteAtAsync(0, data.data(), 1)),
                  SegcoreError);
-    EXPECT_THROW(blockingWait(writer.WriteAtAsync(8192, data.data(), 1)),
+    EXPECT_THROW(blockingWait(writer->WriteAtAsync(8192, data.data(), 1)),
                  SegcoreError);
-    EXPECT_THROW(blockingWait(writer.WriteAtAsync(0, nullptr, 1)),
+    EXPECT_THROW(blockingWait(writer->WriteAtAsync(0, nullptr, 1)),
                  SegcoreError);
-    EXPECT_THROW(FileWriter(Path("huge"), std::numeric_limits<size_t>::max()),
+    EXPECT_THROW((void)PositionedFileWriter::Open(
+                     Path("huge"),
+                     std::numeric_limits<size_t>::max(),
+                     {io::Priority::MIDDLE, AsyncFileIO::GetBackend()}),
                  SegcoreError);
     EXPECT_FALSE(std::filesystem::exists(Path("huge")));
 }
@@ -1367,11 +1404,14 @@ TEST_F(FileWriterAsyncTest, SyncCallsKeepNativeBackendAfterSwitch) {
 
 TEST_F(FileWriterAsyncTest, RetriesEintrAndShortWritesWithoutReplay) {
     const std::string data = "abcdefghijk";
-    FileWriter writer(Path(), data.size(), io::Priority::LOW, Mode::BUFFERED);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        data.size(),
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
     size_t written = 0;
     int attempts = 0;
     AsyncFileWriterTestAccessor::SetWriteHook(
-        writer,
+        *writer,
         [&](int fd, const void* bytes, size_t size, size_t offset)
             -> folly::coro::Task<int> {
             EXPECT_EQ(offset, written);
@@ -1386,8 +1426,8 @@ TEST_F(FileWriterAsyncTest, RetriesEintrAndShortWritesWithoutReplay) {
             written += n;
             co_return static_cast<int>(n);
         });
-    blockingWait(writer.WriteAtAsync(0, data.data(), data.size()));
-    writer.Finish();
+    blockingWait(writer->WriteAtAsync(0, data.data(), data.size()));
+    writer->Finish();
     EXPECT_EQ(written, data.size());
     EXPECT_EQ(attempts, 5);
     EXPECT_EQ(Read(), data);
@@ -1395,16 +1435,19 @@ TEST_F(FileWriterAsyncTest, RetriesEintrAndShortWritesWithoutReplay) {
 
 TEST_F(FileWriterAsyncTest, ErrorsAndZeroWritesPreserveFileWriteCode) {
     for (const int result : {0, -ENOSPC, -EBADF, -EIO}) {
-        FileWriter writer(Path(), 1, io::Priority::LOW, Mode::BUFFERED);
+        auto writer = PositionedFileWriter::Open(
+            Path(),
+            1,
+            {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
         int calls = 0;
         AsyncFileWriterTestAccessor::SetWriteHook(
-            writer,
+            *writer,
             [&](int, const void*, size_t, size_t) -> folly::coro::Task<int> {
                 ++calls;
                 co_return result;
             });
         const char byte = 'x';
-        ExpectCode([&] { blockingWait(writer.WriteAtAsync(0, &byte, 1)); },
+        ExpectCode([&] { blockingWait(writer->WriteAtAsync(0, &byte, 1)); },
                    ErrorCode::FileWriteFailed);
         EXPECT_EQ(calls, 1);
     }
@@ -1459,14 +1502,17 @@ TEST_F(FileWriterAsyncTest, PWriteFallbackWritesWithOneWorker) {
     auto backend = AsyncFileIOTestAccessor::PWriteBackend();
     EXPECT_FALSE(backend->UsingIoUring());
     const std::string data(8192, 'b');
-    FileWriter writer(Path(), data.size(), io::Priority::LOW, Mode::BUFFERED);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        data.size(),
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
     AsyncFileWriterTestAccessor::SetWriteHook(
-        writer, [&](int fd, const void* bytes, size_t size, size_t offset) {
+        *writer, [&](int fd, const void* bytes, size_t size, size_t offset) {
             return backend->Write(
                 fd, bytes, size, offset, io::Priority::LOW, {});
         });
-    blockingWait(writer.WriteAtAsync(0, data.data(), data.size()));
-    writer.Finish();
+    blockingWait(writer->WriteAtAsync(0, data.data(), data.size()));
+    writer->Finish();
     EXPECT_EQ(Read(), data);
     EXPECT_EQ(blockingWait(
                   backend->Write(-1, data.data(), 1, 0, io::Priority::LOW, {})),
@@ -1475,10 +1521,13 @@ TEST_F(FileWriterAsyncTest, PWriteFallbackWritesWithOneWorker) {
 
 TEST_F(FileWriterAsyncTest, CancellationWhileWaitingForRateDoesNotWrite) {
     io::WriteRateLimiter::GetInstance().Configure(60000000, 1, 1, 1, 1, 1);
-    FileWriter writer(Path(), 1, io::Priority::LOW, Mode::BUFFERED);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        1,
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
     int calls = 0;
     AsyncFileWriterTestAccessor::SetWriteHook(
-        writer,
+        *writer,
         [&](int, const void*, size_t, size_t) -> folly::coro::Task<int> {
             ++calls;
             co_return 1;
@@ -1488,7 +1537,7 @@ TEST_F(FileWriterAsyncTest, CancellationWhileWaitingForRateDoesNotWrite) {
     folly::ManualExecutor executor;
     auto task =
         folly::coro::co_withExecutor(
-            &executor, writer.WriteAtAsync(0, &byte, 1, cancel.getToken()))
+            &executor, writer->WriteAtAsync(0, &byte, 1, cancel.getToken()))
             .start();
     executor.drain();
     EXPECT_FALSE(task.isReady());
@@ -1502,12 +1551,15 @@ TEST_F(FileWriterAsyncTest, CancellationWhileWaitingForRateDoesNotWrite) {
 
 TEST_F(FileWriterAsyncTest, InflightCancellationDrainsDirectBuffer) {
     const std::string data(19, 't');
-    FileWriter writer(Path(), data.size() - 1, io::Priority::LOW, Mode::DIRECT);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        data.size() - 1,
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::DIRECT});
     folly::coro::Baton finish;
     bool submitted = false;
     bool completed = false;
     AsyncFileWriterTestAccessor::SetWriteHook(
-        writer,
+        *writer,
         [&](int fd, const void* bytes, size_t size, size_t offset)
             -> folly::coro::Task<int> {
             submitted = true;
@@ -1530,7 +1582,7 @@ TEST_F(FileWriterAsyncTest, InflightCancellationDrainsDirectBuffer) {
             &executor,
             folly::coro::co_withCancellation(
                 cancel.getToken(),
-                writer.WriteAtAsync(0, data.data() + 1, data.size() - 1)))
+                writer->WriteAtAsync(0, data.data() + 1, data.size() - 1)))
             .start();
     executor.drain();
     EXPECT_TRUE(submitted);
@@ -1545,10 +1597,13 @@ TEST_F(FileWriterAsyncTest, InflightCancellationDrainsDirectBuffer) {
 }
 
 TEST_F(FileWriterAsyncTest, InflightFailureWinsConcurrentCancellation) {
-    FileWriter writer(Path(), 1, io::Priority::LOW, Mode::BUFFERED);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        1,
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
     folly::CancellationSource cancel;
     AsyncFileWriterTestAccessor::SetWriteHook(
-        writer,
+        *writer,
         [&](int, const void*, size_t, size_t) -> folly::coro::Task<int> {
             cancel.requestCancellation();
             co_return -ENOSPC;
@@ -1556,18 +1611,21 @@ TEST_F(FileWriterAsyncTest, InflightFailureWinsConcurrentCancellation) {
     const char byte = 'x';
     ExpectCode(
         [&] {
-            blockingWait(writer.WriteAtAsync(0, &byte, 1, cancel.getToken()));
+            blockingWait(writer->WriteAtAsync(0, &byte, 1, cancel.getToken()));
         },
         ErrorCode::FileWriteFailed);
 }
 
 TEST_F(FileWriterAsyncTest, ECanceledRequiresCancelledToken) {
-    FileWriter writer(Path(), 1, io::Priority::LOW, Mode::BUFFERED);
+    auto writer = PositionedFileWriter::Open(
+        Path(),
+        1,
+        {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
     const char byte = 'x';
     for (bool request_cancel : {false, true}) {
         folly::CancellationSource cancel;
         AsyncFileWriterTestAccessor::SetWriteHook(
-            writer,
+            *writer,
             [&](int, const void*, size_t, size_t) -> folly::coro::Task<int> {
                 if (request_cancel) {
                     cancel.requestCancellation();
@@ -1577,7 +1635,7 @@ TEST_F(FileWriterAsyncTest, ECanceledRequiresCancelledToken) {
         ExpectCode(
             [&] {
                 blockingWait(
-                    writer.WriteAtAsync(0, &byte, 1, cancel.getToken()));
+                    writer->WriteAtAsync(0, &byte, 1, cancel.getToken()));
             },
             request_cancel ? ErrorCode::FollyCancel
                            : ErrorCode::FileWriteFailed);
@@ -1586,20 +1644,22 @@ TEST_F(FileWriterAsyncTest, ECanceledRequiresCancelledToken) {
 
 TEST_F(FileWriterAsyncTest, BackendSelectionIsPinnedPerWriter) {
     AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
-    FileWriter pool(Path("pool"), 1);
+    auto pool = PositionedFileWriter::Open(
+        Path("pool"), 1, {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
     AsyncFileIO::SetBackend(AsyncFileIO::Backend::IoUring);
-    FileWriter uring(Path("uring"), 1);
-    EXPECT_EQ(AsyncFileWriterTestAccessor::Backend(pool),
+    auto uring = PositionedFileWriter::Open(
+        Path("uring"), 1, {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
+    EXPECT_EQ(AsyncFileWriterTestAccessor::Backend(*pool),
               AsyncFileIO::Backend::Pool);
-    EXPECT_EQ(AsyncFileWriterTestAccessor::Backend(uring),
+    EXPECT_EQ(AsyncFileWriterTestAccessor::Backend(*uring),
               AsyncFileIO::Backend::IoUring);
     EXPECT_FALSE(
         AsyncFileIO::GetInstance(AsyncFileIO::Backend::Pool).UsingIoUring());
     const char byte = 'a';
-    blockingWait(pool.WriteAtAsync(0, &byte, 1));
-    blockingWait(uring.WriteAtAsync(0, &byte, 1));
-    pool.Finish();
-    uring.Finish();
+    blockingWait(pool->WriteAtAsync(0, &byte, 1));
+    blockingWait(uring->WriteAtAsync(0, &byte, 1));
+    pool->Finish();
+    uring->Finish();
     EXPECT_EQ(Read("pool"), "a");
     EXPECT_EQ(Read("uring"), "a");
 }
@@ -1635,13 +1695,14 @@ TEST_F(FileWriterAsyncTest, BackendConfigValidationDoesNotPublishInvalidState) {
 }
 
 TEST_F(FileWriterAsyncTest, PreCancelledWriteDoesNotSubmit) {
-    FileWriter writer(Path(), 1);
+    auto writer = PositionedFileWriter::Open(
+        Path(), 1, {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
     folly::CancellationSource cancel;
     cancel.requestCancellation();
     const char byte = 'x';
     ExpectCode(
         [&] {
-            blockingWait(writer.WriteAtAsync(0, &byte, 1, cancel.getToken()));
+            blockingWait(writer->WriteAtAsync(0, &byte, 1, cancel.getToken()));
         },
         ErrorCode::FollyCancel);
     EXPECT_EQ(std::filesystem::file_size(Path()), 0);

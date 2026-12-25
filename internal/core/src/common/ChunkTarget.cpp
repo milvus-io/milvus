@@ -59,11 +59,8 @@ MmapChunkTarget::MmapChunkTarget(std::string file_path,
                                  MmapChunkWritebackMode writeback_mode,
                                  const ChunkWriteContext& context)
     : MmapChunkTarget(std::move(file_path), populate, cap, context.token) {
-    file_writer_ =
-        folly::coro::blockingWait(storage::FileWriter::OpenPositionedAsync(
-            file_path_,
-            cap_,
-            ChunkFileOptions(io_prio, writeback_mode, context)));
+    file_writer_ = storage::PositionedFileWriter::Open(
+        file_path_, cap_, ChunkFileOptions(io_prio, writeback_mode, context));
 }
 
 folly::coro::Task<std::shared_ptr<MmapChunkTarget>>
@@ -79,7 +76,7 @@ MmapChunkTarget::CreateAsync(std::string file_path,
         target->token_, co_await folly::coro::co_current_cancellation_token);
     target->file_writer_ = co_await folly::coro::co_withCancellation(
         token,
-        storage::FileWriter::OpenPositionedAsync(
+        storage::PositionedFileWriter::OpenAsync(
             target->file_path_,
             cap,
             ChunkFileOptions(io_prio, writeback_mode, context)));

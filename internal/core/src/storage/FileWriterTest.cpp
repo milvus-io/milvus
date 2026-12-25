@@ -613,18 +613,21 @@ TEST_F(FileWriterTest, PositionedWriterBufferedWritesOutOfOrder) {
     std::generate(data.begin(), data.end(), std::rand);
 
     {
-        FileWriter writer(filename, data.size());
-        folly::coro::blockingWait(writer.WriteAtAsync(
+        auto writer = PositionedFileWriter::Open(
+            filename,
+            data.size(),
+            {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
+        folly::coro::blockingWait(writer->WriteAtAsync(
             kBufferSize * 2, data.data() + kBufferSize * 2, 17));
         folly::coro::blockingWait(
-            writer.WriteAtAsync(0, data.data(), kBufferSize));
-        folly::coro::blockingWait(writer.WriteAtAsync(
+            writer->WriteAtAsync(0, data.data(), kBufferSize));
+        folly::coro::blockingWait(writer->WriteAtAsync(
             kBufferSize, data.data() + kBufferSize, kBufferSize));
         folly::coro::blockingWait(
-            writer.WriteAtAsync(kBufferSize * 2 + 17,
-                                data.data() + kBufferSize * 2 + 17,
-                                kBufferSize));
-        writer.Finish();
+            writer->WriteAtAsync(kBufferSize * 2 + 17,
+                                 data.data() + kBufferSize * 2 + 17,
+                                 kBufferSize));
+        writer->Finish();
     }
 
     std::ifstream file(filename, std::ios::binary);
@@ -644,13 +647,16 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOHandlesUnalignedInputAndTail) {
     const size_t data_size = kBufferSize * 2 + 17;
 
     {
-        FileWriter writer(filename, data_size);
+        auto writer = PositionedFileWriter::Open(
+            filename,
+            data_size,
+            {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
         folly::coro::blockingWait(
-            writer.WriteAtAsync(kBufferSize, data + kBufferSize, kBufferSize));
-        folly::coro::blockingWait(writer.WriteAtAsync(0, data, kBufferSize));
+            writer->WriteAtAsync(kBufferSize, data + kBufferSize, kBufferSize));
+        folly::coro::blockingWait(writer->WriteAtAsync(0, data, kBufferSize));
         folly::coro::blockingWait(
-            writer.WriteAtAsync(kBufferSize * 2, data + kBufferSize * 2, 17));
-        writer.Finish();
+            writer->WriteAtAsync(kBufferSize * 2, data + kBufferSize * 2, 17));
+        writer->Finish();
     }
 
     std::ifstream file(filename, std::ios::binary);
@@ -667,9 +673,12 @@ TEST_F(FileWriterTest, PositionedWriterDirectIORejectsUnalignedOffset) {
         (test_dir_ / "positioned_direct_unaligned_offset.txt").string();
     std::vector<char> data(kBufferSize);
 
-    FileWriter writer(filename, data.size());
+    auto writer = PositionedFileWriter::Open(
+        filename,
+        data.size(),
+        {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
     EXPECT_THROW(folly::coro::blockingWait(
-                     writer.WriteAtAsync(1, data.data(), data.size())),
+                     writer->WriteAtAsync(1, data.data(), data.size())),
                  std::runtime_error);
 }
 
@@ -680,9 +689,12 @@ TEST_F(FileWriterTest, PositionedWriterDirectIORejectsMiddleUnalignedWrite) {
         (test_dir_ / "positioned_direct_middle_tail.txt").string();
     std::vector<char> data(kBufferSize * 2 + 17);
 
-    FileWriter writer(filename, data.size());
+    auto writer = PositionedFileWriter::Open(
+        filename,
+        data.size(),
+        {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
     EXPECT_THROW(folly::coro::blockingWait(
-                     writer.WriteAtAsync(kBufferSize, data.data(), 17)),
+                     writer->WriteAtAsync(kBufferSize, data.data(), 17)),
                  std::runtime_error);
 }
 
@@ -695,15 +707,18 @@ TEST_F(FileWriterTest, PositionedWriterKeepsFileOpenAfterWriteAtError) {
     std::generate(data.begin(), data.end(), std::rand);
 
     {
-        FileWriter writer(filename, data.size());
+        auto writer = PositionedFileWriter::Open(
+            filename,
+            data.size(),
+            {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
         EXPECT_THROW(folly::coro::blockingWait(
-                         writer.WriteAtAsync(kBufferSize, data.data(), 17)),
+                         writer->WriteAtAsync(kBufferSize, data.data(), 17)),
                      std::runtime_error);
         folly::coro::blockingWait(
-            writer.WriteAtAsync(0, data.data(), kBufferSize));
-        folly::coro::blockingWait(writer.WriteAtAsync(
+            writer->WriteAtAsync(0, data.data(), kBufferSize));
+        folly::coro::blockingWait(writer->WriteAtAsync(
             kBufferSize, data.data() + kBufferSize, kBufferSize));
-        writer.Finish();
+        writer->Finish();
     }
 
     std::ifstream file(filename, std::ios::binary);
@@ -722,20 +737,23 @@ TEST_F(FileWriterTest, PositionedWriterDirectIOSupportsConcurrentWrites) {
     std::generate(data.begin(), data.end(), std::rand);
 
     {
-        FileWriter writer(filename, data.size());
+        auto writer = PositionedFileWriter::Open(
+            filename,
+            data.size(),
+            {io::Priority::MIDDLE, AsyncFileIO::GetBackend()});
         std::vector<std::thread> threads;
         for (size_t i = 0; i < 8; ++i) {
             threads.emplace_back([&, i]() {
                 folly::coro::blockingWait(
-                    writer.WriteAtAsync(i * kBufferSize,
-                                        data.data() + i * kBufferSize,
-                                        kBufferSize));
+                    writer->WriteAtAsync(i * kBufferSize,
+                                         data.data() + i * kBufferSize,
+                                         kBufferSize));
             });
         }
         for (auto& thread : threads) {
             thread.join();
         }
-        writer.Finish();
+        writer->Finish();
     }
 
     std::ifstream file(filename, std::ios::binary);
@@ -1529,7 +1547,7 @@ TEST_F(FileWriterTest, ConcurrentAccessToFileWriterConfig) {
     writer->Write(test_data.data(), test_data.size());
     writer->Finish();
 }
-// Test that changing FileWriterConfig during FileWriter operations doesn't affect existing instances
+// Test that changing FileWriterConfig during PositionedFileWriter operations doesn't affect existing instances
 TEST_F(FileWriterTest, ConfigChangeDuringFileWriterOperations) {
     // Start with buffered mode
     FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
