@@ -127,7 +127,11 @@ class TestUserE2E(TestBase):
                     "fields": [
                         {"fieldName": "book_id", "dataType": "Int64", "isPrimary": True, "elementTypeParams": {}},
                         {"fieldName": "word_count", "dataType": "Int64", "elementTypeParams": {}},
-                        {"fieldName": "book_describe", "dataType": "VarChar", "elementTypeParams": {"max_length": "256"}},
+                        {
+                            "fieldName": "book_describe",
+                            "dataType": "VarChar",
+                            "elementTypeParams": {"max_length": "256"},
+                        },
                         {"fieldName": "book_intro", "dataType": "FloatVector", "elementTypeParams": {"dim": "128"}},
                     ]
                 },

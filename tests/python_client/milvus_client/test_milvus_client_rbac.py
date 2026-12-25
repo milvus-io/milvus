@@ -164,7 +164,9 @@ class _TestMilvusClientRbacTrackedBase(TestMilvusClientV2Base):
                 self._rbac_roles.append(role_name)
         return res, check
 
-    def create_privilege_group(self, client, privilege_group, timeout=None, check_task=None, check_items=None, **kwargs):
+    def create_privilege_group(
+        self, client, privilege_group, timeout=None, check_task=None, check_items=None, **kwargs
+    ):
         res, check = super().create_privilege_group(
             client,
             privilege_group,
@@ -187,7 +189,12 @@ class _TestMilvusClientRbacTrackedBase(TestMilvusClientV2Base):
         res, check = super().create_database(
             client, db_name, properties=properties, check_task=check_task, check_items=check_items, **kwargs
         )
-        if not isinstance(res, (Error, Exception)) and isinstance(db_name, str) and db_name and db_name != ct.default_db:
+        if (
+            not isinstance(res, (Error, Exception))
+            and isinstance(db_name, str)
+            and db_name
+            and db_name != ct.default_db
+        ):
             if db_name not in self._rbac_databases:
                 self._rbac_databases.append(db_name)
         return res, check
@@ -715,9 +722,7 @@ class TestMilvusClientRbacInvalid(_TestMilvusClientRbacTrackedBase):
         user_name = cf.gen_unique_str(user_pre)
         password = cf.gen_str_by_length(contain_numbers=True)
         self.create_user(client, user_name=user_name, password=password)
-        expected_msg = (
-            "must update either password or description" if invalid_password == "" else "invalid password"
-        )
+        expected_msg = "must update either password or description" if invalid_password == "" else "invalid password"
         self.update_password(
             client,
             user_name=user_name,
