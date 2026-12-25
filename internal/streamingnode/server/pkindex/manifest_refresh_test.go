@@ -52,7 +52,7 @@ func listSSTFiles(t *testing.T, dir string) []string {
 	return names
 }
 
-// buildAndUploadCompactedSST writes a real SST containing the given (pk -> segID)
+// buildAndUploadCompactedSST writes a real SST containing the given (pk -> partitionID)
 // entries directly to the fake object store under basePath and returns its sst.Info.
 func buildAndUploadCompactedSST(t *testing.T, store pkroot.Store, basePath string, id sst.ID, entries []struct {
 	pk  int64
@@ -64,7 +64,7 @@ func buildAndUploadCompactedSST(t *testing.T, store pkroot.Store, basePath strin
 	w, err := sst.NewWriter(dir, id)
 	require.NoError(t, err)
 	for _, e := range entries {
-		require.NoError(t, w.Add(codec.EncodeInt64PK(e.pk), codec.EncodePKEntry(codec.PKEntry{SegmentID: e.seg})))
+		require.NoError(t, w.Add(codec.EncodeInt64PK(e.pk), codec.EncodePKEntry(codec.PKEntry{PartitionID: e.seg})))
 	}
 	info, err := w.Close()
 	require.NoError(t, err)
@@ -122,10 +122,10 @@ func TestSSTStoreRemovesObsoleteLocalFilesOnCompaction(t *testing.T) {
 	assert.GreaterOrEqual(t, testutil.ToFloat64(removedCounter), beforeRemoved+2)
 
 	// All PKs remain readable from the newly installed compacted SST.
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
-	assert.EqualValues(t, 10, segmentOf(t, idx, 2))
-	assert.EqualValues(t, 20, segmentOf(t, idx, 3))
-	assert.EqualValues(t, 20, segmentOf(t, idx, 4))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 2))
+	assert.EqualValues(t, 20, partitionOf(t, idx, 3))
+	assert.EqualValues(t, 20, partitionOf(t, idx, 4))
 }
 
 func TestSSTStorePreservesInFlightPendingHandoverLinks(t *testing.T) {
@@ -255,7 +255,7 @@ func TestSSTStoreCleansOrphanDownloadsOnFailure(t *testing.T) {
 	// 910.sst downloaded before 911 failed must be cleaned up, while v1 remains intact.
 	assert.Equal(t, []string{v1File}, listSSTFiles(t, idx.sstStore.dir))
 	assert.EqualValues(t, 1, idx.sstStore.version())
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 }
 
 func TestSSTStoreConcurrentMultiGetAndCompactionInstall(t *testing.T) {
@@ -362,8 +362,8 @@ func TestManifestRefreshQuietVChannelInstallsCompactedAndDeletesOldSSTs(t *testi
 	assert.EqualValues(t, 3, idx.sstStore.version())
 	assert.Equal(t, []string{"950.sst"}, listSSTFiles(t, idx.sstStore.dir))
 	assert.Equal(t, 1, idx.eng.Stats().CommittedTables)
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
-	assert.EqualValues(t, 20, segmentOf(t, idx, 4))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
+	assert.EqualValues(t, 20, partitionOf(t, idx, 4))
 
 	env.client.mu.Lock()
 	cachedCalls := len(env.client.cachedLookups)
@@ -384,7 +384,7 @@ func TestManifestRefreshSkipsUncommittedReset(t *testing.T) {
 
 	// Apply TruncateCollection Reset at tt=10 without handing over yet.
 	require.NoError(t, ch.ResetIndex(ctx, "v0", 10))
-	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Zero(t, partitionOf(t, idx, 1))
 
 	// Remote compaction advances manifest to version 2, still with CheckpointTimeTick=1 < resetTT(10).
 	compactedInfo := buildAndUploadCompactedSST(t, env.store, v1.SSTBasePath, 960, []struct {
@@ -404,7 +404,7 @@ func TestManifestRefreshSkipsUncommittedReset(t *testing.T) {
 	ch.refreshManifests(ctx)
 
 	// Truncated key must NOT be resurrected and SST dir must stay empty.
-	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Zero(t, partitionOf(t, idx, 1))
 	assert.Empty(t, listSSTFiles(t, idx.sstStore.dir))
 	assert.EqualValues(t, 1, idx.sstStore.version())
 
@@ -416,7 +416,7 @@ func TestManifestRefreshSkipsUncommittedReset(t *testing.T) {
 		CheckpointTimeTick: 1,
 		SSTs:               []sst.Info{compactedInfo},
 	}, nil, installGuard{resetTT: &idx.resetTT}))
-	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Zero(t, partitionOf(t, idx, 1))
 	assert.Empty(t, listSSTFiles(t, idx.sstStore.dir))
 }
 
@@ -582,6 +582,34 @@ func TestManifestRefreshDriverTimerAndDisabledInterval(t *testing.T) {
 			return idx.sstStore.version() == 2
 		}, 5*time.Second, 10*time.Millisecond)
 		assert.Equal(t, []string{"990.sst"}, listSSTFiles(t, idx.sstStore.dir))
-		assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+		assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 	})
+}
+
+func TestManifestRefreshSkipsUnsupportedCodecVersion(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 1, idx.sstStore.version())
+
+	v1 := env.client.manifest("v0")
+	env.client.SetManifest("v0", &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        v1.SSTBasePath,
+			CheckpointTimeTick: v1.CheckpointTimeTick,
+			CodecVersion:       codec.CurrentVersion + 1,
+			SSTs:               v1.SSTs,
+		},
+		LastFlushTerm: 1,
+	})
+
+	ch.refreshManifests(ctx)
+	assert.EqualValues(t, 1, idx.sstStore.version(), "unsupported codec version must not be installed")
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 }

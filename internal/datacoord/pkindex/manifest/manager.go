@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -582,10 +583,11 @@ type Compaction struct {
 
 // applyFlush applies a flush to cur, which is nil when the vchannel has no
 // manifest; then the flush applies to an empty manifest of version 0 that
-// takes the collection and vchannel from the flush and sstBasePath. It returns
-// a new version when the checkpoint moves forward: the new SSTs go in front of
-// the SST list, the checkpoint is raised, and the flush term becomes the last
-// flush term. A flush with no SSTs only moves the
+// takes the collection and vchannel from the flush, sstBasePath, and
+// codec.CurrentVersion. It returns a new version when the checkpoint moves
+// forward: the new SSTs go in front of the SST list, the checkpoint is raised,
+// the flush term becomes the last flush term, and CodecVersion is populated
+// with codec.CurrentVersion when unset (0). A flush with no SSTs only moves the
 // checkpoint. When the checkpoint does not move forward and the flush term
 // equals the last flush term, the flush is an applied retry and applyFlush
 // returns nil; it does not look at the SSTs of the flush. It returns
@@ -603,6 +605,7 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 			IndexId:      req.GetIndexId(),
 			Vchannel:     req.GetVchannel(),
 			SstBasePath:  sstBasePath,
+			CodecVersion: codec.CurrentVersion,
 		}
 	}
 	if req.GetCheckpointTimeTick() <= base.GetCheckpointTimeTick() {
@@ -627,6 +630,9 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 	next := nextVersion(base)
 	next.LastFlushTerm = req.GetPchannelTerm()
 	next.CheckpointTimeTick = req.GetCheckpointTimeTick()
+	if next.CodecVersion == 0 {
+		next.CodecVersion = codec.CurrentVersion
+	}
 	added := cloneSSTs(req.GetAddSsts())
 	for _, s := range added {
 		s.SortedRunId = 0 // a flush always creates L0 tables

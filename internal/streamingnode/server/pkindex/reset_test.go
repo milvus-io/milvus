@@ -46,7 +46,7 @@ func TestResetEmptiesIndexAndHandoverCommitsResetTimeTick(t *testing.T) {
 	// Truncate before EnableTimeTick is ignored.
 	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 6}))
 	require.NoError(t, ch.ResetIndex(ctx, "v0", 4))
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 
 	// Commit key 1 at checkpoint 10.
 	ch.ObserveTimeTick(10, WALTailSnapshot{})
@@ -59,12 +59,12 @@ func TestResetEmptiesIndexAndHandoverCommitsResetTimeTick(t *testing.T) {
 
 	// Truncate at <= LastCommittedTimeTick is ignored.
 	require.NoError(t, ch.ResetIndex(ctx, "v0", 10))
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 
 	// Truncate at 15 empties the engine in place, removes old local SST links,
 	// and schedules a reset flush.
 	require.NoError(t, ch.ResetIndex(ctx, "v0", 15))
-	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Zero(t, partitionOf(t, idx, 1))
 	assert.True(t, idx.dirty())
 	assert.True(t, inHeap(ch, idx))
 	entries, err = os.ReadDir(idx.sstStore.dir)
@@ -110,12 +110,12 @@ func TestResetDuringInFlightHandoverDiscardsStaleCommit(t *testing.T) {
 
 	// Truncate runs while CommitFlush for tt=10 is in flight.
 	require.NoError(t, ch.ResetIndex(ctx, "v0", 20))
-	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.Zero(t, partitionOf(t, idx, 1))
 
 	// Release the in-flight CommitFlush; it must NOT install key 1 back or advance LastCommittedTimeTick.
 	close(block)
 	require.Eventually(t, func() bool { return !idx.schedule.isRunning() }, waitTimeout, time.Millisecond)
-	assert.Zero(t, segmentOf(t, idx, 1), "stale handover must not resurrect truncated keys")
+	assert.Zero(t, partitionOf(t, idx, 1), "stale handover must not resurrect truncated keys")
 	assert.EqualValues(t, 0, idx.LastCommittedTimeTick())
 	assert.True(t, idx.dirty())
 	entries, err := os.ReadDir(idx.sstStore.dir)

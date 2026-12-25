@@ -36,12 +36,12 @@ func TestApplySkipsWritesAtOrBelowTheCommittedCheckpoint(t *testing.T) {
 	dirtied, err := idx.Apply(ctx, Write{Puts: puts(5, 1), TimeTick: 10})
 	require.NoError(t, err)
 	assert.False(t, dirtied)
-	assert.Zero(t, idx.segmentOf(t, 1), "a write at the checkpoint is in the committed tables already")
+	assert.Zero(t, idx.partitionOf(t, 1), "a write at the checkpoint is in the committed tables already")
 
 	dirtied, err = idx.Apply(ctx, Write{Puts: puts(5, 1), TimeTick: 11})
 	require.NoError(t, err)
 	assert.True(t, dirtied, "the first write since the last rotate")
-	assert.EqualValues(t, 5, idx.segmentOf(t, 1))
+	assert.EqualValues(t, 5, idx.partitionOf(t, 1))
 
 	dirtied, err = idx.Apply(ctx, Write{Puts: puts(5, 2), TimeTick: 12})
 	require.NoError(t, err)
@@ -59,13 +59,13 @@ func TestApplyWritesDeletesBeforePuts(t *testing.T) {
 	// An insert of pk 1 with its companion delete: the same key in Deletes and Puts.
 	_, err := idx.Apply(ctx, Write{Deletes: int64PKs(1), Puts: puts(7, 1), TimeTick: 5})
 	require.NoError(t, err)
-	assert.EqualValues(t, 7, idx.segmentOf(t, 1), "the put survives the delete of the same batch")
+	assert.EqualValues(t, 7, idx.partitionOf(t, 1), "the put survives the delete of the same batch")
 
 	// A plain delete writes a tombstone, also for a key the index never saw.
 	_, err = idx.Apply(ctx, Write{Deletes: int64PKs(1, 9), TimeTick: 6})
 	require.NoError(t, err)
-	assert.Zero(t, idx.segmentOf(t, 1))
-	assert.Zero(t, idx.segmentOf(t, 9))
+	assert.Zero(t, idx.partitionOf(t, 1))
+	assert.Zero(t, idx.partitionOf(t, 9))
 	values, err := idx.eng.MultiGet(ctx, [][]byte{int64PKs(9)[0].Encode()})
 	require.NoError(t, err)
 	assert.Nil(t, values[0], "a tombstone reads as absent")
@@ -79,43 +79,39 @@ func TestApplyOnAClosedIndexReturnsClosed(t *testing.T) {
 	assert.True(t, errors.Is(err, engine.ErrClosed))
 }
 
-func TestApplyPutsIntoSeveralSegments(t *testing.T) {
+func TestApplyPutsIntoSeveralPartitions(t *testing.T) {
 	idx := newTestIndex(t)
 
-	// Multiple puts into different segments in one Write.
+	// Multiple puts into different partitions in one Write.
 	w := Write{Puts: append(append(puts(1, 1), puts(2, 2)...), puts(1, 3)...), TimeTick: 5}
 	_, err := idx.Apply(context.Background(), w)
 	require.NoError(t, err)
-	assert.EqualValues(t, 1, idx.segmentOf(t, 1))
-	assert.EqualValues(t, 2, idx.segmentOf(t, 2))
-	assert.EqualValues(t, 1, idx.segmentOf(t, 3))
+	assert.EqualValues(t, 1, idx.partitionOf(t, 1))
+	assert.EqualValues(t, 2, idx.partitionOf(t, 2))
+	assert.EqualValues(t, 1, idx.partitionOf(t, 3))
 }
 
-func TestApplyEncodesSegmentAndPartitionID(t *testing.T) {
+func TestApplyEncodesPartitionID(t *testing.T) {
 	ctx := context.Background()
 	idx := newTestIndex(t)
 
-	// Verify encode cache keys on BOTH SegmentID and PartitionID.
+	// Verify encode cache keys on PartitionID, including PartitionID=0.
 	w := Write{
 		Puts: []Put{
-			{PK: dedup.Int64PK(1), SegmentID: 10, PartitionID: 100},
-			{PK: dedup.Int64PK(2), SegmentID: 10, PartitionID: 200},
-			{PK: dedup.Int64PK(3), SegmentID: 20, PartitionID: 200},
-			{PK: dedup.Int64PK(4), SegmentID: 0, PartitionID: 0},
+			{PK: dedup.Int64PK(1), PartitionID: 100},
+			{PK: dedup.Int64PK(2), PartitionID: 200},
+			{PK: dedup.Int64PK(3), PartitionID: 200},
+			{PK: dedup.Int64PK(4), PartitionID: 0},
 		},
 		TimeTick: 5,
 	}
 	_, err := idx.Apply(ctx, w)
 	require.NoError(t, err)
-	assert.EqualValues(t, 10, idx.segmentOf(t, 1))
 	assert.EqualValues(t, 100, idx.partitionOf(t, 1))
-	assert.EqualValues(t, 10, idx.segmentOf(t, 2))
 	assert.EqualValues(t, 200, idx.partitionOf(t, 2))
-	assert.EqualValues(t, 20, idx.segmentOf(t, 3))
 	assert.EqualValues(t, 200, idx.partitionOf(t, 3))
-	assert.EqualValues(t, 0, idx.segmentOf(t, 4))
 	assert.EqualValues(t, 0, idx.partitionOf(t, 4))
-	// Confirm PK 4 is actually stored (not nil) even with SegmentID=0, PartitionID=0.
+	// Confirm PK 4 is actually stored (not nil) even with PartitionID=0.
 	vals, err := idx.eng.MultiGet(ctx, [][]byte{dedup.Int64PK(4).Encode()})
 	require.NoError(t, err)
 	assert.NotNil(t, vals[0])
@@ -127,7 +123,7 @@ func TestApplySinglePartitionDeleteWritesTombstoneAndRetiresInflight(t *testing.
 	idx.MarkReady(ctx)
 
 	_, err := idx.Apply(ctx, Write{
-		Puts:     []Put{{PK: dedup.Int64PK(1), SegmentID: 10, PartitionID: 100}},
+		Puts:     []Put{{PK: dedup.Int64PK(1), PartitionID: 100}},
 		TimeTick: 5,
 	})
 	require.NoError(t, err)
@@ -146,5 +142,5 @@ func TestApplySinglePartitionDeleteWritesTombstoneAndRetiresInflight(t *testing.
 	require.NoError(t, err)
 	assert.False(t, dirtied) // already dirty from tt=5
 	assert.Equal(t, 0, dedup.InflightLenForTest(idx.Decider()))
-	assert.Zero(t, idx.segmentOf(t, 1))
+	assert.Zero(t, idx.partitionOf(t, 1))
 }

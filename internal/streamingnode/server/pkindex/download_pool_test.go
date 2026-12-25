@@ -167,7 +167,7 @@ func TestSSTStoreConcurrentDownloadsSingleVChannel(t *testing.T) {
 	assert.Equal(t, int32(targetParallel), peak.Load(), "single vchannel must download concurrently up to pool limit")
 	assert.Equal(t, int32(0), active.Load())
 	for i := 0; i < numTables; i++ {
-		assert.EqualValues(t, 100+i, segmentOf(t, idx, int64(i+1)))
+		assert.EqualValues(t, 100+i, partitionOf(t, idx, int64(i+1)))
 	}
 }
 
@@ -246,7 +246,7 @@ func TestSSTStoreNodeWideConcurrencyBound(t *testing.T) {
 	for vc := 0; vc < numVCs; vc++ {
 		require.NoError(t, errs[vc])
 		for j := 0; j < sstsPerVC; j++ {
-			assert.EqualValues(t, int64(1000*vc+j+1), segmentOf(t, indexes[vc], int64(j+1)))
+			assert.EqualValues(t, int64(1000*vc+j+1), partitionOf(t, indexes[vc], int64(j+1)))
 		}
 	}
 	assert.Greater(t, peak.Load(), int32(1), "downloads across vchannels must run concurrently")

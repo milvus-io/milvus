@@ -280,15 +280,15 @@ func waitReady(t *testing.T, idx *Index) {
 // insert applies an autocommit insert the way the observe of the WAL
 // recovery does, at the time tick after the last observed one: a write that
 // the next TimeTick covers.
-func insert(t *testing.T, ch *PChannelIndexManager, idx *Index, segmentID int64, pks ...int64) {
-	require.NoError(t, ch.Apply(context.Background(), idx.VChannel(), Write{Puts: puts(segmentID, pks...), TimeTick: ch.LastObserved() + 1}))
+func insert(t *testing.T, ch *PChannelIndexManager, idx *Index, partitionID int64, pks ...int64) {
+	require.NoError(t, ch.Apply(context.Background(), idx.VChannel(), Write{Puts: puts(partitionID, pks...), TimeTick: ch.LastObserved() + 1}))
 }
 
-// puts returns the puts of pks into segmentID.
-func puts(segmentID int64, pks ...int64) []Put {
+// puts returns the puts of pks into partitionID.
+func puts(partitionID int64, pks ...int64) []Put {
 	out := make([]Put, 0, len(pks))
 	for _, pk := range pks {
-		out = append(out, Put{PK: dedup.Int64PK(pk), SegmentID: segmentID})
+		out = append(out, Put{PK: dedup.Int64PK(pk), PartitionID: partitionID})
 	}
 	return out
 }
@@ -299,18 +299,6 @@ func handover(t *testing.T, idx *Index) bool {
 	committed, err := idx.Handover(context.Background())
 	require.NoError(t, err)
 	return committed
-}
-
-// segmentOf returns the segment of pk in the engine, 0 when pk is absent.
-func segmentOf(t *testing.T, idx *Index, pk int64) int64 {
-	vs, err := idx.eng.MultiGet(context.Background(), [][]byte{codec.EncodeInt64PK(pk)})
-	require.NoError(t, err)
-	if vs[0] == nil {
-		return 0
-	}
-	e, err := codec.DecodePKEntry(vs[0])
-	require.NoError(t, err)
-	return e.SegmentID
 }
 
 // partitionOf returns the partition of pk in the engine, 0 when pk is absent.
@@ -464,13 +452,9 @@ func (ti *testIndex) reopen(t *testing.T) {
 	ti.open(t)
 }
 
-func (ti *testIndex) insert(t *testing.T, segmentID int64, pks ...int64) {
-	_, err := ti.Apply(context.Background(), Write{Puts: puts(segmentID, pks...), TimeTick: ti.observed.Load() + 1})
+func (ti *testIndex) insert(t *testing.T, partitionID int64, pks ...int64) {
+	_, err := ti.Apply(context.Background(), Write{Puts: puts(partitionID, pks...), TimeTick: ti.observed.Load() + 1})
 	require.NoError(t, err)
-}
-
-func (ti *testIndex) segmentOf(t *testing.T, pk int64) int64 {
-	return segmentOf(t, ti.Index, pk)
 }
 
 func (ti *testIndex) partitionOf(t *testing.T, pk int64) int64 {

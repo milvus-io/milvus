@@ -33,6 +33,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -158,6 +159,7 @@ func TestFirstFlushCreatesVersion1(t *testing.T) {
 	got, err := m.CommitFlush(ctx, flush(3, 50, 9))
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, got.GetVersion())
+	assert.Equal(t, codec.CurrentVersion, got.GetCodecVersion())
 	assert.Equal(t, "files/pk_index/1/2/p_1v0/sst", got.GetSstBasePath())
 	assert.Equal(t, pkindex.SSTBasePath("files", 1, testIndexID, vch), got.GetSstBasePath())
 	assert.EqualValues(t, 3, got.GetLastFlushTerm())
@@ -168,6 +170,33 @@ func TestFirstFlushCreatesVersion1(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.True(t, proto.Equal(got, read))
+}
+
+func TestManifestCodecVersionSetOnFlushAndPreservedAcrossCompaction(t *testing.T) {
+	// Legacy manifest with CodecVersion=0 upgrades to CurrentVersion on flush.
+	legacy := &pkindexpb.Manifest{
+		CollectionId:       1,
+		IndexId:            testIndexID,
+		Vchannel:           vch,
+		Version:            1,
+		LastFlushTerm:      1,
+		CheckpointTimeTick: 10,
+		SstBasePath:        "files/pk_index/1/2/p_1v0/sst",
+		Ssts:               []*pkindexpb.SSTRef{{Id: 1}},
+	}
+	flushed, err := applyFlush(legacy, flush(1, 20, 2), legacy.GetSstBasePath(), 0)
+	require.NoError(t, err)
+	require.NotNil(t, flushed)
+	assert.Equal(t, codec.CurrentVersion, flushed.GetCodecVersion())
+
+	// Compaction preserves CodecVersion.
+	compacted, err := applyCompaction(flushed, Compaction{
+		Inputs:  []int64{2, 1},
+		Outputs: []*pkindexpb.SSTRef{{Id: 3, SortedRunId: 1, MinKey: []byte("a"), MaxKey: []byte("z")}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, compacted)
+	assert.Equal(t, codec.CurrentVersion, compacted.GetCodecVersion())
 }
 
 func TestFlushTermRules(t *testing.T) {

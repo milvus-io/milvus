@@ -102,7 +102,7 @@ func TestInstallReusesMatchingLocalAndRedownloadsWrongSize(t *testing.T) {
 	beforeDownloads := idx.store.downloads.Load()
 	require.NoError(t, idx.install(ctx))
 	assert.Equal(t, beforeDownloads, idx.store.downloads.Load(), "matching local table is reused")
-	assert.EqualValues(t, 1, idx.segmentOf(t, 1))
+	assert.EqualValues(t, 1, idx.partitionOf(t, 1))
 
 	// Restart with truncated local copy: wrong size triggers redownload.
 	idx.reopen(t)
@@ -110,7 +110,7 @@ func TestInstallReusesMatchingLocalAndRedownloadsWrongSize(t *testing.T) {
 	require.NoError(t, os.WriteFile(sstPath(idx.sstStore.dir, ref.ID), []byte("short"), 0o600))
 	require.NoError(t, idx.install(ctx))
 	assert.Equal(t, beforeDownloads+1, idx.store.downloads.Load(), "wrong-size local table is redownloaded")
-	assert.EqualValues(t, 1, idx.segmentOf(t, 1))
+	assert.EqualValues(t, 1, idx.partitionOf(t, 1))
 }
 
 func TestInstallWithoutAManifestOnlyMarksReady(t *testing.T) {
@@ -140,7 +140,7 @@ func TestMarkReadySignalsHandoverDriver(t *testing.T) {
 
 	// Make the unready index dirty and flush-requested past lastObserved so a
 	// handover becomes due the moment MarkReady makes it eligible.
-	_, err = idx.Apply(ctx, Write{Puts: []Put{{PK: dedup.Int64PK(1), SegmentID: 7}}, TimeTick: 11})
+	_, err = idx.Apply(ctx, Write{Puts: []Put{{PK: dedup.Int64PK(1), PartitionID: 7}}, TimeTick: 11})
 	require.NoError(t, err)
 	m.RequestFlush("v1", 12)
 	m.ObserveTimeTick(12, WALTailSnapshot{})
@@ -456,7 +456,7 @@ func TestMarkReadyRefreshesDirtyBeforeUnblockingHandover(t *testing.T) {
 	idx.setCommitted(ManifestView{Version: 1, CheckpointTimeTick: 50})
 
 	// Apply a replayed write above the committed checkpoint (50 -> 60).
-	require.NoError(t, ch.Apply(ctx, "v1", Write{Puts: []Put{{PK: dedup.Int64PK(1), SegmentID: 7}}, TimeTick: 60}))
+	require.NoError(t, ch.Apply(ctx, "v1", Write{Puts: []Put{{PK: dedup.Int64PK(1), PartitionID: 7}}, TimeTick: 60}))
 	ch.ObserveTimeTick(60, WALTailSnapshot{})
 	require.Equal(t, uint64(50), ch.LastAcked())
 

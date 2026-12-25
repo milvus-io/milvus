@@ -67,7 +67,7 @@ func decideInsertInPartition(t *testing.T, d Decider, partID int64, ids ...int64
 	return intent, intent.CompanionDeletePKs()
 }
 
-func requireSegment(t *testing.T, eng *MemoryEngine, id int64, want int64) {
+func requirePartition(t *testing.T, eng *MemoryEngine, id int64, want int64) {
 	t.Helper()
 	values, err := eng.MultiGet(context.Background(), [][]byte{Int64PK(id).Encode()})
 	require.NoError(t, err)
@@ -75,7 +75,7 @@ func requireSegment(t *testing.T, eng *MemoryEngine, id int64, want int64) {
 	require.NotNil(t, values[0])
 	entry, err := codec.DecodePKEntry(values[0])
 	require.NoError(t, err)
-	require.Equal(t, want, entry.SegmentID)
+	require.Equal(t, want, entry.PartitionID)
 }
 
 func int64PKs(ids ...int64) []PK {
@@ -328,8 +328,8 @@ func TestDecideDeleteCorruptedValue(t *testing.T) {
 	ctx := context.Background()
 	d, eng := newTestDecider(t)
 
-	// Write a legacy 9B value (corrupted under 17B format).
-	badVal := make([]byte, 9)
+	// Write a legacy 17B SegmentID+PartitionID value (corrupted under 9B format).
+	badVal := make([]byte, 17)
 	badVal[0] = 0x01
 	require.NoError(t, eng.Write(ctx, []engine.Mutation{{Key: Int64PK(1).Encode(), Value: badVal}}))
 

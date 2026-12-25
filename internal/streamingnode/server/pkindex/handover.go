@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -481,6 +482,10 @@ func (idx *Index) commit(ctx context.Context, p *pendingHandover) error {
 	if m.SSTBasePath != idx.sstStore.sstBasePath {
 		return wrapStageErr(stageCommit, errors.Wrapf(ErrRejected, "vchannel %s: the manifest has the SST base path %s, the tables are uploaded under %s",
 			idx.vchannel, m.SSTBasePath, idx.sstStore.sstBasePath))
+	}
+	if !codec.IsSupportedVersion(m.CodecVersion) {
+		return wrapStageErr(stageCommit, errors.Wrapf(ErrRejected, "vchannel %s: the manifest has unsupported codec version %d (max supported %d)",
+			idx.vchannel, m.CodecVersion, codec.CurrentVersion))
 	}
 	installStart := time.Now()
 	err = idx.sstStore.installIfNewer(ctx, idx.eng, m, p.local, installGuard{checkEpoch: true, epoch: p.epoch}, p.gens...)

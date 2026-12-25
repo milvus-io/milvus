@@ -71,9 +71,9 @@ func TestProbePartitionMatchDecodesPartitionID(t *testing.T) {
 	defer d.Close()
 
 	require.NoError(t, d.eng.Write(ctx, []engine.Mutation{
-		{Key: Int64PK(1).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{SegmentID: 100, PartitionID: 10})},
-		{Key: Int64PK(2).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{SegmentID: 101, PartitionID: 20})},
-		{Key: Int64PK(3).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{SegmentID: 102, PartitionID: 10})},
+		{Key: Int64PK(1).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{PartitionID: 10})},
+		{Key: Int64PK(2).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{PartitionID: 20})},
+		{Key: Int64PK(3).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{PartitionID: 10})},
 	}))
 
 	matched, err := d.probePartitionMatch(ctx, int64PKs(1, 2, 3, 4), 10)

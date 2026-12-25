@@ -146,7 +146,7 @@ func TestConcurrentInstallAndRead(t *testing.T) {
 				}
 				got, err := codec.DecodePKEntry(vs[0])
 				assert.NoError(t, err)
-				assert.Contains(t, []int64{10, 20}, got.SegmentID,
+				assert.Contains(t, []int64{10, 20}, got.PartitionID,
 					"a read must always observe one complete committed set")
 			}
 		}()
@@ -194,7 +194,7 @@ func TestCommittedPruneTreatsNilBoundsAsEmptyKey(t *testing.T) {
 	require.NotNil(t, v, "the empty key itself is still found")
 	got, err := codec.DecodePKEntry(v)
 	require.NoError(t, err)
-	assert.Equal(t, int64(10), got.SegmentID)
+	assert.Equal(t, int64(10), got.PartitionID)
 }
 
 func TestCommittedReadersShareNodeCache(t *testing.T) {
@@ -261,14 +261,14 @@ func TestMultiGetUnsortedDuplicatesAndNoCallerMutation(t *testing.T) {
 		require.NotNil(t, out[i], "key %d at slot %d must be present", k, i)
 		got, derr := codec.DecodePKEntry(out[i])
 		require.NoError(t, derr)
-		assert.Equal(t, seg, got.SegmentID)
+		assert.Equal(t, seg, got.PartitionID)
 	}
 
 	// Mutating one duplicate result must not alias another duplicate slot.
 	out[0][0] ^= 0xff
 	gotDup, err := codec.DecodePKEntry(out[4])
 	require.NoError(t, err)
-	assert.Equal(t, int64(60), gotDup.SegmentID)
+	assert.Equal(t, int64(60), gotDup.PartitionID)
 
 	// Duplicate keys with a non-nil empty value []byte{} (distinct from tombstone []byte{0})
 	// must return non-nil []byte{} on every duplicate slot.
@@ -352,7 +352,7 @@ func TestMultiGetLayerPrecedenceOverlappingL0AndCompactedRuns(t *testing.T) {
 		require.NotNil(t, out[i], "key %d at slot %d must be present", k, i)
 		got, derr := codec.DecodePKEntry(out[i])
 		require.NoError(t, derr)
-		assert.Equal(t, want, got.SegmentID, "key %d at slot %d", k, i)
+		assert.Equal(t, want, got.PartitionID, "key %d at slot %d", k, i)
 	}
 }
 
@@ -383,7 +383,7 @@ func TestMultiGetBoundaryMinMaxAndGaps(t *testing.T) {
 			require.NotNil(t, out[i], "boundary key %d must hit", k)
 			got, derr := codec.DecodePKEntry(out[i])
 			require.NoError(t, derr)
-			assert.Equal(t, want, got.SegmentID)
+			assert.Equal(t, want, got.PartitionID)
 		} else {
 			assert.Nil(t, out[i], "gap/out-of-range key %d must miss", k)
 		}

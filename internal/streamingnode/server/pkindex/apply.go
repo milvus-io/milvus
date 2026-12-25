@@ -24,10 +24,9 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 )
 
-// Put is one key that a message inserts, with the segment and partition of the row.
+// Put is one key that a message inserts, with the partition of the row.
 type Put struct {
 	PK          dedup.PK
-	SegmentID   int64
 	PartitionID int64
 }
 
@@ -35,7 +34,7 @@ type Put struct {
 // keys it puts, at the time tick the message takes effect. The recovery of
 // the pchannel builds it from a message, so this package reads no message.
 type Write struct {
-	// Puts are the keys the message inserts, each with its segment.
+	// Puts are the keys the message inserts, each with its partition.
 	Puts []Put
 	// Deletes are the keys the message deletes. They are written before Puts,
 	// so a key in both ends up present: a companion delete must not hide the
@@ -65,14 +64,12 @@ func (idx *Index) Apply(ctx context.Context, w Write) (dirtied bool, err error) 
 	for _, pk := range w.Deletes {
 		muts = append(muts, engine.Mutation{Key: pk.Encode(), Delete: true})
 	}
-	var segmentID, partitionID int64
+	var partitionID int64
 	var value []byte
 	for _, p := range w.Puts {
-		if value == nil || p.SegmentID != segmentID || p.PartitionID != partitionID {
-			segmentID = p.SegmentID
+		if value == nil || p.PartitionID != partitionID {
 			partitionID = p.PartitionID
 			value = codec.EncodePKEntry(codec.PKEntry{
-				SegmentID:   segmentID,
 				PartitionID: partitionID,
 			})
 		}

@@ -537,7 +537,7 @@ func TestCoveredIsAtMostLastObservedAtTheRotate(t *testing.T) {
 	assert.LessOrEqual(t, p.covered, ch.LastObserved())
 	assert.Equal(t, 1, idx.eng.Stats().FrozenGenerations)
 	assert.Zero(t, idx.eng.Stats().ActiveBytes, "the write above covered sits in the frozen generation")
-	assert.EqualValues(t, 2, segmentOf(t, idx, 2))
+	assert.EqualValues(t, 2, partitionOf(t, idx, 2))
 	uploaded, err := idx.upload(ctx, p)
 	require.NoError(t, err)
 	require.NoError(t, idx.commit(ctx, uploaded))
@@ -546,7 +546,7 @@ func TestCoveredIsAtMostLastObservedAtTheRotate(t *testing.T) {
 	// covered is applied again: same key, same value
 	idx.lastCommitted.Store(10)
 	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(2, 2), TimeTick: 15}))
-	assert.EqualValues(t, 2, segmentOf(t, idx, 2))
+	assert.EqualValues(t, 2, partitionOf(t, idx, 2))
 }
 
 // TestASlowStageDoesNotBlockTheObserve: StageFrozen writes the whole
@@ -637,6 +637,6 @@ func TestSizeTriggerRetriesAfterStageFrozenFailureWithoutExtraRotate(t *testing.
 	assert.False(t, idx.hasPending())
 	assert.Empty(t, idx.eng.FrozenGenerations(), "only the single rotated generation existed and retired")
 	assert.EqualValues(t, 10, idx.LastCommittedTimeTick())
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 	assert.Len(t, env.client.requestList(), 1)
 }

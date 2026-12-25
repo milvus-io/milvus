@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -271,6 +272,9 @@ func (r *Recovery) readManifests(ctx context.Context, committer Committer, found
 				if v.Version != version {
 					// The body at a key never changes, so a retry reads the same version.
 					return retry.Unrecoverable(errors.Wrapf(ErrRejected, "manifest body %s has version %d, the pointer says %d", bodyKey, v.Version, version))
+				}
+				if !codec.IsSupportedVersion(v.CodecVersion) {
+					return retry.Unrecoverable(errors.Wrapf(ErrRejected, "manifest body %s has unsupported codec version %d (max supported %d)", bodyKey, v.CodecVersion, codec.CurrentVersion))
 				}
 				view = v
 				return nil

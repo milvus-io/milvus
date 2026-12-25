@@ -32,7 +32,7 @@ import (
 
 const fixtureID = ID(4242)
 
-// writeFixture writes n int64 PKs (0..n-1) with segmentID=pk*10 and returns
+// writeFixture writes n int64 PKs (0..n-1) with partitionID=pk*10 and returns
 // the finalized Info together with the file it landed in.
 func writeFixture(t *testing.T, dir string, n int) (Info, string) {
 	return writeFixtureID(t, dir, fixtureID, n)
@@ -43,7 +43,7 @@ func writeFixtureID(t *testing.T, dir string, id ID, n int) (Info, string) {
 	w, err := NewWriter(dir, id)
 	require.NoError(t, err)
 	for i := 0; i < n; i++ {
-		err := w.Add(codec.EncodeInt64PK(int64(i)), codec.EncodePKEntry(codec.PKEntry{SegmentID: int64(i * 10)}))
+		err := w.Add(codec.EncodeInt64PK(int64(i)), codec.EncodePKEntry(codec.PKEntry{PartitionID: int64(i * 10)}))
 		require.NoError(t, err)
 	}
 	info, err := w.Close()
@@ -76,7 +76,7 @@ func TestWriterReaderRoundtrip(t *testing.T) {
 		require.Equal(t, i, pk)
 		e, err := codec.DecodePKEntry(value)
 		require.NoError(t, err)
-		require.Equal(t, pk*10, e.SegmentID)
+		require.Equal(t, pk*10, e.PartitionID)
 		i++
 		return nil
 	})
@@ -102,7 +102,7 @@ func TestReadInfoMatchesWriterOnEmptyKey(t *testing.T) {
 	dir := t.TempDir()
 	w, err := NewWriter(dir, fixtureID)
 	require.NoError(t, err)
-	require.NoError(t, w.Add(codec.EncodeVarcharPK(""), codec.EncodePKEntry(codec.PKEntry{SegmentID: 1})))
+	require.NoError(t, w.Add(codec.EncodeVarcharPK(""), codec.EncodePKEntry(codec.PKEntry{PartitionID: 1})))
 	written, err := w.Close()
 	require.NoError(t, err)
 	assert.NotNil(t, written.MinKey)

@@ -70,7 +70,7 @@ func TestAddOfAnExistingIndexReportsNotCreated(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, created, "a caller that rolls back must not remove the Index in use")
 	assert.Same(t, idx, ch.get("v0"))
-	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.EqualValues(t, 10, partitionOf(t, idx, 1))
 
 	// Opening a different index ID while one is still attached fails.
 	_, _, err = ch.OpenIndex(context.Background(), IndexSpec{VChannel: "v0", CollectionID: testCollectionID, IndexID: testIndexID + 1, PKDataType: schemapb.DataType_Int64})
@@ -92,7 +92,7 @@ func TestDropRemovesTheLocalFiles(t *testing.T) {
 	require.NoError(t, ch.DropIndex(context.Background(), "v0", 0), "a drop of a vchannel with no Index is a no-op")
 
 	idx = env.add(ch, "v0")
-	assert.Zero(t, segmentOf(t, idx, 1), "the old key is gone")
+	assert.Zero(t, partitionOf(t, idx, 1), "the old key is gone")
 	assert.Empty(t, env.fatalList())
 }
 
@@ -199,7 +199,7 @@ func TestFencedCommitStopsTheHandovers(t *testing.T) {
 	assert.True(t, idx.dirty())
 	assert.Equal(t, uint64(0), ch.LastAcked())
 	assert.Empty(t, picks(ch, farFuture))
-	assert.EqualValues(t, 2, segmentOf(t, idx, 2))
+	assert.EqualValues(t, 2, partitionOf(t, idx, 2))
 }
 
 func TestRejectedCommitIsFatal(t *testing.T) {

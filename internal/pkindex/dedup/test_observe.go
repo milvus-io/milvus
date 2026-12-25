@@ -35,13 +35,13 @@ func ObserveForTest(ctx context.Context, d Decider, tt uint64, segmentID int64, 
 }
 
 // ObservePartitionForTest is like ObserveForTest with an explicit partitionID for all puts.
-func ObservePartitionForTest(ctx context.Context, d Decider, tt uint64, segmentID, partitionID int64, puts []PK, deletes []PK) error {
+func ObservePartitionForTest(ctx context.Context, d Decider, tt uint64, _ int64, partitionID int64, puts []PK, deletes []PK) error {
 	a := d.(*decider)
 	muts := make([]engine.Mutation, 0, len(puts)+len(deletes))
 	for _, pk := range deletes {
 		muts = append(muts, engine.Mutation{Key: pk.Encode(), Delete: true})
 	}
-	value := codec.EncodePKEntry(codec.PKEntry{SegmentID: segmentID, PartitionID: partitionID})
+	value := codec.EncodePKEntry(codec.PKEntry{PartitionID: partitionID})
 	for _, pk := range puts {
 		muts = append(muts, engine.Mutation{Key: pk.Encode(), Value: value})
 	}

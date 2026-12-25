@@ -320,14 +320,13 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 		if err != nil {
 			panic(fmt.Sprintf("the primary keys of a persisted insert of vchannel %s can not be read in the primary key index observe: %v", msg.VChannel(), err))
 		}
-		var segmentID, partitionID int64
+		var partitionID int64
 		if partitions := insert.Header().GetPartitions(); len(partitions) > 0 {
-			segmentID = partitions[0].GetSegmentAssignment().GetSegmentId()
 			partitionID = partitions[0].GetPartitionId()
 		}
 		puts := make([]Put, 0, keys.Len())
 		for _, pk := range pksOf(keys) {
-			puts = append(puts, Put{PK: pk, SegmentID: segmentID, PartitionID: partitionID})
+			puts = append(puts, Put{PK: pk, PartitionID: partitionID})
 		}
 		return Write{Puts: puts}, nil
 	case message.MessageTypeDelete:
@@ -351,8 +350,8 @@ func (r *Recovery) writeOf(ctx context.Context, t *target, msg message.Immutable
 
 // writeOfInsertOrUpsertV2 decodes only the row projection (shared through the
 // immutable body cache, without decoding ordinary scalar/vector columns), maps
-// each inserted PK to its partition's assigned segment, and for Upsert V2 also
-// extracts AllPartitions delete effects as tombstones.
+// each inserted PK to its partition, and for Upsert V2 also extracts
+// AllPartitions delete effects as tombstones.
 func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg message.ImmutableMessage) (Write, error) {
 	header, err := message.ReadInsertOrUpsertHeader(msg)
 	if err != nil {
@@ -378,7 +377,7 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 	}
 	puts := make([]Put, len(pks))
 	for i, pk := range pks {
-		var segID, partID int64
+		var partID int64
 		if len(partitions) > 0 {
 			partIdx := 0
 			if len(partIdxs) > 0 {
@@ -387,10 +386,9 @@ func (r *Recovery) writeOfInsertOrUpsertV2(ctx context.Context, t *target, msg m
 			if partIdx < 0 || partIdx >= len(partitions) {
 				panic(fmt.Sprintf("persisted %s of vchannel %s has out-of-range partition index %d for %d partitions", msg.MessageType(), msg.VChannel(), partIdx, len(partitions)))
 			}
-			segID = partitions[partIdx].GetSegmentAssignment().GetSegmentId()
 			partID = partitions[partIdx].GetPartitionId()
 		}
-		puts[i] = Put{PK: pk, SegmentID: segID, PartitionID: partID}
+		puts[i] = Put{PK: pk, PartitionID: partID}
 	}
 
 	var deletes []dedup.PK

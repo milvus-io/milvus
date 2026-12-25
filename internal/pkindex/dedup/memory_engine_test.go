@@ -83,14 +83,14 @@ func (e *MemoryEngine) Close() error {
 	return nil
 }
 
-// writeRecords writes the records of pks to eng: a put of segmentID for each
+// writeRecords writes the records of pks to eng: a put of partitionID for each
 // key of puts and a tombstone for each key of deletes, deletes first.
-func writeRecords(ctx context.Context, eng engine.RW, segmentID int64, puts, deletes []PK) error {
+func writeRecords(ctx context.Context, eng engine.RW, partitionID int64, puts, deletes []PK) error {
 	muts := make([]engine.Mutation, 0, len(puts)+len(deletes))
 	for _, pk := range deletes {
 		muts = append(muts, engine.Mutation{Key: pk.Encode(), Delete: true})
 	}
-	value := codec.EncodePKEntry(codec.PKEntry{SegmentID: segmentID})
+	value := codec.EncodePKEntry(codec.PKEntry{PartitionID: partitionID})
 	for _, pk := range puts {
 		muts = append(muts, engine.Mutation{Key: pk.Encode(), Value: value})
 	}
