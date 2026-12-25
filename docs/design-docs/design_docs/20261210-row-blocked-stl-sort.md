@@ -136,12 +136,17 @@ avoids the corresponding read.
 | JSON path existence | The first cell owns the segment-wide existence bitmap and reads the missing-path sidecar when present. |
 
 For single-valued fields, membership sorts and deduplicates query keys
-once. Boolean membership checks for the two possible values directly.
-For a sparse boolean exclusion the reader can clear postings directly
-when validity requires no cold reads. This includes a mixture of all-null
-and all-valid blocks as well as resident mixed blocks. For long strings without
-directory bounds, the first and last keys in each pinned dictionary
-bound the query subrange.
+once. For a single distinct numeric IN value, the reader counts rows
+in blocks whose bounds both equal that value. If those rows alone
+justify a scan, it prices the whole run as an equality range. Partial
+boundary blocks cannot trigger this shortcut.
+
+Boolean membership checks the two possible values directly. Sparse
+boolean exclusions can clear postings directly when validity is free.
+With cold mixed blocks, the combined reads for validity and excluded
+postings must fit both the forward scan and the opposite posting run
+in bytes and batches. For long strings without directory bounds, the
+first and last keys in each pinned dictionary bound the query subrange.
 
 The reader merges adjacent matches within each pinned block and marks
 sparse hits immediately. It can fill a bitmap range for a long string
@@ -171,7 +176,9 @@ The reader compares missing bytes and read batches, accounting for gaps,
 pin windows, mapped block limits and encrypted cells. A dense scan may
 add one batch of up to 8 MiB. Otherwise it must fit both costs of the
 posting path. Reads already spent on string estimation or membership
-cannot offset a later scan. For negative membership the posting path also
+cannot offset a later scan. String estimation credits only windows
+beyond the current pin, including when the decision falls partway
+through a window. For negative membership the posting path also
 needs each missing mixed validity cell. A scan may fetch those same
 cells in contiguous batches. When there are no outstanding key reads,
 the estimator can stop once the missing data exceeds both budgets.
@@ -187,6 +194,15 @@ are resident. Uniform validity comes from the directory. For positive
 matches, a validity shortcut that needs mixed blocks must fit the
 postings budget in both bytes and reads. Each missing mixed block
 requires a separate pin that also loads its row-to-ordinal map.
+If individual pins cost too many reads for a full interval, the reader
+can batch forward cells within the posting budget. This fallback has
+no speculative allowance.
+
+The expression layer can reuse a directory-only validity result for
+eligible full-segment queries on all-valid or all-null fields. A field
+with mixed validity still needs a segment-sized bitmap on a cache miss.
+Uniform blocks contribute runs of bits. Each cold mixed block also
+loads its row-to-ordinal map, even for a narrow equality query.
 
 The reader pins candidate cells in windows targeting 8 MiB for sync reads
 and 32 MiB for async reads. It releases each window after processing it.
