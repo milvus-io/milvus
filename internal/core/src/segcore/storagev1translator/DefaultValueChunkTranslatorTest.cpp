@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "folly/coro/BlockingWait.h"
+#include "folly/coro/WithCancellation.h"
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
 #include "common/StructElementOffsets.h"
@@ -257,6 +258,15 @@ TEST_P(DefaultValueChunkTranslatorTest, StructOffsetsBackfillNullElements) {
                                  : 0,
                       0}));
         EXPECT_EQ(usage.shared_overhead, cachinglayer::ResourceUsage{});
+        folly::CancellationSource cancel;
+        cancel.requestCancellation();
+        try {
+            folly::coro::blockingWait(folly::coro::co_withCancellation(
+                cancel.getToken(), translator->get_cells_async(nullptr, {0})));
+            FAIL() << "expected cancellation before building the cell";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+        }
         auto cells = folly::coro::blockingWait(
             translator->get_cells_async(nullptr, {0}));
         ASSERT_EQ(cells.size(), 1);

@@ -428,6 +428,9 @@ DefaultValueChunkTranslator::get_cells_async(
         res.reserve(cids.size());
 
         for (auto cid : cids) {
+            if (token.isCancellationRequested())
+                ThrowInfo(ErrorCode::FollyCancel,
+                          "Default cell load cancelled");
             assert(cid + 1 < meta_.num_rows_until_chunk_.size());
 
             auto rows_begin = meta_.num_rows_until_chunk_[cid];
