@@ -579,15 +579,23 @@ Replace `#<number>` with the issue reference or omit that line. A single comment
 is fine when the purpose and removal condition are clear. CI does not enforce
 the comment format.
 
-Run this check from the repository root.
+Run the profile checks from the repository root.
 
 ```bash
-(cd pkg && go test -tags dynamic,test -gcflags="all=-N -l" -count=1 -run '^TestRepositoryTestConfig$' ./util/paramtable)
+(cd pkg && go test -tags dynamic,test -gcflags="all=-N -l" -count=1 -run '^TestRepositoryTestConfig(Files)?$' ./util/paramtable)
 ```
 
 The check rejects unknown settings, invalid values and overrides that already
 match the release defaults in `milvus.yaml` or the built-in parameter definitions.
 It does not require an owner, a tracking issue or a target release.
+
+For `dataCoord.targetVecIndexVersion`, the profile check rejects values below
+`-1`. The QueryNode test checks explicit targets against the linked index
+engine's supported range. After building the native dependencies, run it with
+
+```bash
+go test -tags dynamic,test -gcflags="all=-N -l" -count=1 -run '^TestRepositoryTestConfigVectorIndexVersion$' ./internal/querynodev2
+```
 
 Set `MILVUS_ENABLE_TEST_CONFIG=true` on the Milvus processes at startup to load the
 file shipped in the image. Leave it unset to test release defaults with the same image.

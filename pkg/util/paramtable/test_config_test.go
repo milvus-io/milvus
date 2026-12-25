@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -67,6 +68,43 @@ func TestRepositoryTestConfig(t *testing.T) {
 	}
 }
 
+// Run the actual repository check in a temporary tree so we can assert both
+// success and failure without modifying the checked-in configuration.
+func TestRepositoryTestConfigFiles(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "configs")
+	workDir := filepath.Join(root, "pkg", "util", "paramtable")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.MkdirAll(workDir, 0o700))
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	const vortex = "dataNode: {storage: {format: vortex}}"
+	for _, tc := range []struct {
+		name, release, profile, wantErr string
+	}{
+		{"before promotion", "dataNode.storage.format: parquet", vortex, ""},
+		{"stale after promotion", vortex, vortex, "already matches the release default"},
+		{"removed after promotion", vortex, "# no overrides", ""},
+		{"no vector target", "dataCoord.targetVecIndexVersion: 10", "dataCoord.targetVecIndexVersion: -1", ""},
+		{"negative vector target", "dataCoord.targetVecIndexVersion: 10", "dataCoord.targetVecIndexVersion: -2", "must be -1 or non-negative"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "milvus.yaml"), []byte(tc.release), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, TestConfigFile), []byte(tc.profile), 0o600))
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestRepositoryTestConfig$") // #nosec G204 -- Re-exec this test binary with a fixed filter.
+			cmd.Dir = workDir
+			output, err := cmd.CombinedOutput()
+			if tc.wantErr == "" {
+				require.NoError(t, err, "%s", output)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, string(output), tc.wantErr)
+		})
+	}
+}
+
 func loadReleaseDefaults(t *testing.T) *ComponentParam {
 	t.Helper()
 	base, err := LoadRequiredYAML("milvus.yaml")
@@ -106,6 +144,8 @@ func matchesReleaseDefault(t *testing.T, defaults *ComponentParam, key, raw stri
 		if name == config.FormatKey(item.Key) {
 			version, err := strconv.ParseInt(raw, 10, 32)
 			require.NoError(t, err, key)
+			// QueryNode checks the vector range against the linked index engine.
+			require.GreaterOrEqual(t, version, int64(-1), "%s must be -1 or non-negative", key)
 			if item == &coord.TargetScalarIndexVersion && version != -1 {
 				require.GreaterOrEqual(t, version, int64(common.MinimalScalarIndexEngineVersion), key)
 				require.LessOrEqual(t, version, int64(common.MaximumScalarIndexEngineVersion), key)
