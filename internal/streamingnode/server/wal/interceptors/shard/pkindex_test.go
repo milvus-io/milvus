@@ -230,6 +230,9 @@ func counterValue(t *testing.T, c interface{ Write(*dto.Metric) error }) float64
 func newPKTestShardInterceptor(t *testing.T, vchannel string, dt schemapb.DataType) (*shardInterceptor, *testPKIndexLookup, *mock_shards.MockShardManager) {
 	t.Helper()
 	paramtable.Init()
+	gate := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization
+	oldGate := gate.SwapTempValue("false")
+	t.Cleanup(func() { gate.SwapTempValue(oldGate) })
 	sm := mock_shards.NewMockShardManager(t)
 	sm.EXPECT().Logger().Return(mlog.With()).Maybe()
 	lookup := newTestPKIndexLookup()
@@ -339,13 +342,21 @@ func TestPKIndexAdmissionRejections(t *testing.T) {
 		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	})
 
-	t.Run("all-partitions delete, replicated, and unregistered vchannel pass through", func(t *testing.T) {
-		delMsg := message.NewDeleteMessageBuilderV1().
+	t.Run("transactional all-partitions delete, replicated insert/delete, and unregistered vchannel pass through", func(t *testing.T) {
+		txnAllDel := message.NewDeleteMessageBuilderV1().
 			WithVChannel(vch).
 			WithHeader(&messagespb.DeleteMessageHeader{CollectionId: 1}).
 			WithBody(&msgpb.DeleteRequest{PartitionID: common.AllPartitionsID}).
-			MustBuildMutable()
-		_, rel, err := impl.pkIndex.Acquire(ctx, delMsg)
+			MustBuildMutable().
+			WithTxnContext(message.TxnContext{TxnID: 1})
+		_, rel, err := impl.pkIndex.Acquire(ctx, txnAllDel)
+		require.NoError(t, err)
+		rel(nil)
+
+		repDel := newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{999}).WithReplicateHeader(&message.ReplicateHeader{
+			ClusterID: "src", MessageID: walimplstest.NewTestMessageID(1), LastConfirmedMessageID: walimplstest.NewTestMessageID(1), VChannel: vch,
+		})
+		_, rel, err = impl.pkIndex.Acquire(ctx, repDel)
 		require.NoError(t, err)
 		rel(nil)
 
@@ -1100,4 +1111,248 @@ func TestPKIndexDeleteFilteringAndRejections(t *testing.T) {
 		assert.Same(t, orig, appendedMsg, "full-match without dups must pass original msg zero-copy")
 		assert.Equal(t, before, counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID)))
 	})
+}
+
+func newPKTestVarCharDeleteV1(vchannel string, colID, partID int64, pks []string) message.MutableMessage {
+	ts := make([]uint64, len(pks))
+	for i := range pks {
+		ts[i] = uint64(i + 1)
+	}
+	return message.NewDeleteMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&message.DeleteMessageHeader{CollectionId: colID, Rows: uint64(len(pks))}).
+		WithBody(&msgpb.DeleteRequest{
+			CollectionID: colID,
+			PartitionID:  partID,
+			PrimaryKeys:  &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: pks}}},
+			Timestamps:   ts,
+			NumRows:      int64(len(pks)),
+		}).
+		MustBuildMutable()
+}
+
+func TestPKIndexAllPartitionsDeleteFiltering(t *testing.T) {
+	const vch = "ch_allpart_del_1v0"
+	impl, lookup, sm := newPKTestShardInterceptor(t, vch, schemapb.DataType_Int64)
+	schema := pkTestSchema(schemapb.DataType_Int64)
+	target, _, err := lookup.Lookup(vch)
+	require.NoError(t, err)
+	ctx := context.Background()
+	nodeID := paramtable.GetStringNodeID()
+
+	// Seed pk=1 in P10 (engine), pk=2 in P20 (engine), pk=3 in P30 (in-flight).
+	mockSuccessfulShardAssign(sm, 1, schema, 800)
+	_, err = runPKWrite(ctx, impl, newPKTestInsertV2(vch, 1, 10, []int64{1}, nil), 10, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(1), nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, dedup.ObservePartitionForTest(ctx, target.Decider, 10, 800, 10, []dedup.PK{dedup.Int64PK(1)}, nil))
+
+	_, err = runPKWrite(ctx, impl, newPKTestInsertV2(vch, 1, 20, []int64{2}, nil), 11, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(2), nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, dedup.ObservePartitionForTest(ctx, target.Decider, 11, 801, 20, []dedup.PK{dedup.Int64PK(2)}, nil))
+
+	_, err = runPKWrite(ctx, impl, newPKTestInsertV2(vch, 1, 30, []int64{3}, nil), 12, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(3), nil
+	})
+	require.NoError(t, err)
+
+	t.Run("dropped collection checked before 0-match AllPartitions IgnoreOperation", func(t *testing.T) {
+		smDrop := mock_shards.NewMockShardManager(t)
+		smDrop.EXPECT().CheckIfCollectionExists(int64(1)).Return(shards.ErrCollectionNotFound)
+		impl.shardManager = smDrop
+		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
+		_, err := runPKWrite(ctx, impl, newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{999}), 15, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("appendOp must not run")
+			return nil, nil
+		})
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		assert.False(t, status.AsStreamingError(err).IsIgnoredOperation())
+		assert.Equal(t, before, counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID)))
+	})
+
+	t.Run("all-absent AllPartitions delete skips append with IgnoreOperation and releases lock immediately", func(t *testing.T) {
+		smOK := mock_shards.NewMockShardManager(t)
+		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		impl.shardManager = smOK
+		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
+		_, err := runPKWrite(ctx, impl, newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{888, 999}), 16, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("appendOp must not run on 0-match AllPartitions delete")
+			return nil, nil
+		})
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+		assert.Equal(t, before+2, counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID)))
+		assert.Equal(t, 1, dedup.InflightLenForTest(target.Decider), "only in-flight pk=3 remains")
+	})
+
+	t.Run("partial-present AllPartitions delete across partitions prunes absent keys and dups", func(t *testing.T) {
+		smOK := mock_shards.NewMockShardManager(t)
+		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().RecordDelete(vch, uint64(20), uint64(2), mock.Anything).Once()
+		impl.shardManager = smOK
+		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
+
+		// pk=1 (P10 engine), pk=999 (absent), pk=3 (P30 in-flight), pk=1 (dup), pk=888 (absent).
+		orig := newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{1, 999, 3, 1, 888})
+		var appendedMsg message.MutableMessage
+		_, err := runPKWrite(ctx, impl, orig, 20, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+			appendedMsg = m
+			return walimplstest.NewTestMessageID(20), nil
+		})
+		require.NoError(t, err)
+		require.NotNil(t, appendedMsg)
+		require.NotSame(t, orig, appendedMsg)
+		assert.Equal(t, uint64(5), message.MustAsMutableDeleteMessageV1(orig).Header().GetRows(), "original msg untouched")
+		fBody, err := message.MustAsMutableDeleteMessageV1(appendedMsg).Body(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, common.AllPartitionsID, fBody.GetPartitionID())
+		assert.Equal(t, []int64{1, 3}, fBody.GetPrimaryKeys().GetIntId().GetData())
+		assert.Equal(t, int64(2), fBody.GetNumRows())
+		assert.Equal(t, uint64(2), message.MustAsMutableDeleteMessageV1(appendedMsg).Header().GetRows())
+		assert.Equal(t, before+3, counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID)))
+		// Inflight holds pk=3@12 (Put) + pk=1@20 (Delete) + pk=3@20 (Delete) = 3; absent 999, 888 dropped.
+		assert.Equal(t, 3, dedup.InflightLenForTest(target.Decider))
+	})
+
+	t.Run("all-present AllPartitions delete without dups passes zero-copy", func(t *testing.T) {
+		smOK := mock_shards.NewMockShardManager(t)
+		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().RecordDelete(vch, uint64(25), uint64(1), mock.Anything).Once()
+		impl.shardManager = smOK
+		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
+
+		orig := newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{2})
+		var appendedMsg message.MutableMessage
+		_, err := runPKWrite(ctx, impl, orig, 25, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+			appendedMsg = m
+			return walimplstest.NewTestMessageID(25), nil
+		})
+		require.NoError(t, err)
+		assert.Same(t, orig, appendedMsg, "full-match without dups must pass original msg zero-copy")
+		assert.Equal(t, before, counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID)))
+	})
+
+	t.Run("replicated AllPartitions delete bypasses PKIndexGuard even if index is unready", func(t *testing.T) {
+		const vchRep = "ch_allpart_rep_v0"
+		ready := make(chan struct{})
+		lookup.add(vchRep, schemapb.DataType_Int64, dedup.Config{Ready: ready})
+		repDel := newPKTestDeleteV1(vchRep, 1, common.AllPartitionsID, []int64{999}).WithReplicateHeader(&message.ReplicateHeader{
+			ClusterID: "src", MessageID: walimplstest.NewTestMessageID(1), LastConfirmedMessageID: walimplstest.NewTestMessageID(1), VChannel: vchRep,
+		})
+		_, rel, err := impl.pkIndex.Acquire(ctx, repDel)
+		require.NoError(t, err)
+		rel(nil)
+	})
+
+	t.Run("unready index returns WaitRequiredError for AllPartitions delete", func(t *testing.T) {
+		const vchWait = "ch_allpart_wait_v0"
+		ready := make(chan struct{})
+		lookup.add(vchWait, schemapb.DataType_Int64, dedup.Config{Ready: ready})
+		delMsg := newPKTestDeleteV1(vchWait, 1, common.AllPartitionsID, []int64{1})
+		_, _, err := impl.pkIndex.Acquire(ctx, delMsg)
+		var waitReq *redo.WaitRequiredError
+		require.ErrorAs(t, err, &waitReq)
+		close(ready)
+		require.NoError(t, waitReq.Wait(ctx))
+	})
+
+	t.Run("varchar AllPartitions delete skip and partial filter", func(t *testing.T) {
+		const vchStr = "ch_allpart_str_v0"
+		strDec := lookup.add(vchStr, schemapb.DataType_VarChar, dedup.Config{})
+		strSchema := pkTestSchema(schemapb.DataType_VarChar)
+
+		smStr := mock_shards.NewMockShardManager(t)
+		smStr.EXPECT().Logger().Return(mlog.With()).Maybe()
+		mockSuccessfulShardAssign(smStr, 2, strSchema, 900)
+		smStr.EXPECT().CheckIfCollectionExists(int64(2)).Return(nil).Times(2)
+		smStr.EXPECT().RecordDelete(vchStr, uint64(31), uint64(1), mock.Anything).Once()
+		impl.shardManager = smStr
+
+		_, err := runPKWrite(ctx, impl, newPKTestVarCharInsertV2(vchStr, 2, 10, []string{"k1"}), 30, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return walimplstest.NewTestMessageID(30), nil
+		})
+		require.NoError(t, err)
+		require.NoError(t, dedup.ObservePartitionForTest(ctx, strDec, 30, 900, 10, []dedup.PK{dedup.VarCharPK("k1")}, nil))
+
+		// 0-match VarChar AllPartitions delete -> IgnoreOperation.
+		_, err = runPKWrite(ctx, impl, newPKTestVarCharDeleteV1(vchStr, 2, common.AllPartitionsID, []string{"missing"}), 31, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("appendOp must not run on 0-match varchar delete")
+			return nil, nil
+		})
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+
+		// Partial-match VarChar AllPartitions delete -> keeps ["k1"].
+		var filteredMsg message.MutableMessage
+		_, err = runPKWrite(ctx, impl, newPKTestVarCharDeleteV1(vchStr, 2, common.AllPartitionsID, []string{"missing", "k1"}), 31, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+			filteredMsg = m
+			return walimplstest.NewTestMessageID(31), nil
+		})
+		require.NoError(t, err)
+		fBody, err := message.MustAsMutableDeleteMessageV1(filteredMsg).Body(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"k1"}, fBody.GetPrimaryKeys().GetStrId().GetData())
+	})
+}
+
+func TestPKIndexConcurrentInsertAndAllPartitionsDeleteRace(t *testing.T) {
+	const vch = "ch_race_allpart_v0"
+	schema := pkTestSchema(schemapb.DataType_Int64)
+	impl, lookup, sm := newPKTestShardInterceptor(t, vch, schemapb.DataType_Int64)
+	target, _, err := lookup.Lookup(vch)
+	require.NoError(t, err)
+
+	mockSuccessfulShardAssign(sm, 1, schema, 1000)
+	sm.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil).Maybe()
+	sm.EXPECT().RecordDelete(vch, mock.Anything, mock.Anything, mock.Anything).Maybe()
+
+	ctx := context.Background()
+	var tt atomic.Uint64
+	var wg sync.WaitGroup
+	const workers = 8
+	const rounds = 40
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				pk := int64((id + r) % 4)
+				if (id+r)%2 == 0 {
+					msg := newPKTestInsertV2(vch, 1, 10, []int64{pk}, []int64{int64(r)})
+					curTT := tt.Inc()
+					_, err := runPKWrite(ctx, impl, msg, curTT, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+						return walimplstest.NewTestMessageID(int64(curTT)), nil
+					})
+					assert.NoError(t, err)
+				} else {
+					msg := newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{pk, pk + 100})
+					curTT := tt.Inc()
+					_, err := runPKWrite(ctx, impl, msg, curTT, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+						body, bErr := message.MustAsMutableDeleteMessageV1(m).Body(ctx)
+						if assert.NoError(t, bErr) {
+							// pk+100 is never inserted so it must always be pruned when delete is persisted.
+							assert.Equal(t, []int64{pk}, body.GetPrimaryKeys().GetIntId().GetData())
+						}
+						return walimplstest.NewTestMessageID(int64(curTT)), nil
+					})
+					if err != nil {
+						assert.True(t, status.AsStreamingError(err).IsIgnoredOperation(), "unexpected error: %v", err)
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// Observe past max TT to drain all committed in-flight entries and verify zero leaks.
+	finalTT := tt.Load() + 1
+	require.NoError(t, dedup.ObservePartitionForTest(ctx, target.Decider, finalTT, 0, 0, nil, []dedup.PK{
+		dedup.Int64PK(0), dedup.Int64PK(1), dedup.Int64PK(2), dedup.Int64PK(3),
+	}))
+	assert.Equal(t, 0, dedup.InflightLenForTest(target.Decider))
 }

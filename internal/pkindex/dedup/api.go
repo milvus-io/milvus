@@ -16,10 +16,10 @@
 
 // Package dedup is the write path decision of the primary key index of one
 // vchannel: for autocommit row writes (KindPut), which keys already exist and
-// need an all-partitions delete effect; for autocommit single-partition deletes
-// (KindDelete), which keys currently reside in the target partition. It reads
-// the engine of the vchannel and never writes it: the observe of the WAL
-// recovery writes it.
+// need an all-partitions delete effect; for autocommit deletes (KindDelete),
+// which keys currently exist (in any partition for common.AllPartitionsID, or
+// in the concrete target partition). It reads the engine of the vchannel and
+// never writes it: the observe of the WAL recovery writes it.
 package dedup
 
 import (
@@ -118,8 +118,9 @@ const (
 	// Zero value defaults to KindPut.
 	KindPut WriteKind = iota
 
-	// KindDelete is an autocommit single-partition Delete.
-	// AllPartitions Delete does not enter Decider or inflightSet.
+	// KindDelete is an autocommit Delete (either single-partition or
+	// AllPartitions). Legacy transactional AllPartitions Deletes do not enter
+	// Decider or inflightSet.
 	KindDelete
 )
 
@@ -138,8 +139,9 @@ type DecideRequest struct {
 	// Ignored for KindDelete.
 	PartitionIDs []int64
 
-	// PartitionID is used when Kind == KindDelete: the concrete target
-	// partition ID to verify against. Ignored for KindPut.
+	// PartitionID is used when Kind == KindDelete: either a concrete target
+	// partition ID to verify against, or common.AllPartitionsID (-1) to match
+	// any live key regardless of partition. Ignored for KindPut.
 	PartitionID int64
 }
 
@@ -151,7 +153,8 @@ type DecideRequest struct {
 // visibility time tick.
 //
 // MatchedIndices returns the strictly ascending indices into req.PKs of a
-// KindDelete write whose live row currently resides in req.PartitionID.
+// KindDelete write whose live row matches req.PartitionID (or exists in any
+// partition when req.PartitionID == common.AllPartitionsID).
 //
 // LockWait returns how long Decide waited for earlier pending writes of the
 // same keys.

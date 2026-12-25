@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -579,6 +580,41 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		assert.True(t, merr.IsRetryableErr(err))
 		assert.Zero(t, task.count)
 		assert.Zero(t, task.sessionTS)
+	})
+
+	t.Run("all-partitions delete all-ignored allocates fresh post-append TSO", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+			func(ctx context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+				require.Len(t, msgs, 2)
+				for _, m := range msgs {
+					body, err := message.MustAsMutableDeleteMessageV1(m).Body(ctx)
+					require.NoError(t, err)
+					assert.Equal(t, common.AllPartitionsID, body.GetPartitionID())
+				}
+				return streaming.AppendResponses{
+					Responses: []streaming.AppendResponse{
+						{Error: status.NewIgnoreOperation("no matching pks")},
+						{Error: status.NewIgnoreOperation("no matching pks")},
+					},
+				}
+			},
+		).Once()
+
+		tso := &stubTsoAllocator{alloc: func(context.Context) (Timestamp, error) {
+			return 2500, nil
+		}}
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		task.partitionID = common.AllPartitionsID
+		task.req.PartitionName = ""
+		task.tsoAllocator = tso
+		require.NoError(t, task.Execute(t.Context()))
+		assert.Equal(t, int64(4), task.count)
+		assert.Equal(t, 1, tso.calls)
+		assert.Equal(t, uint64(2500), task.sessionTS)
 	})
 }
 

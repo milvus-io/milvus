@@ -356,7 +356,7 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, err
 	}
 	if skip {
-		return nil, status.NewIgnoreOperation("delete skipped: no primary keys match partition on vchannel %s", msg.VChannel())
+		return nil, status.NewIgnoreOperation("delete skipped: no matching primary keys on vchannel %s", msg.VChannel())
 	}
 	if outMsg != nil {
 		filteredHeader := message.MustAsMutableDeleteMessageV1(outMsg).Header()

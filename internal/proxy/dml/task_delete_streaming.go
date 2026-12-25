@@ -131,8 +131,8 @@ func splitMessagesIntoWaves(msgs []message.MutableMessage) [][]message.MutableMe
 }
 
 // unwrapStreamingDeleteError ignores IgnoreOperation responses (returned when
-// primary key index verification finds zero matching PKs in the target
-// partition) while preserving index-aligned error mapping for real failures.
+// primary key index verification finds zero matching PKs) while preserving
+// index-aligned error mapping for real failures.
 // It also reports whether any response in resp was IgnoreOperation.
 func unwrapStreamingDeleteError(resp streaming.AppendResponses, msgs []message.MutableMessage) (bool, error) {
 	filtered := streaming.AppendResponses{

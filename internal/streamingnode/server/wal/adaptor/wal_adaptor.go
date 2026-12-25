@@ -312,7 +312,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 		})
 	metricsGuard.FinishAppend()
 	if err != nil {
-		// A 0-match single-partition Delete returns IgnoreOperation from
+		// A 0-match Delete returns IgnoreOperation from
 		// shard.handleDeleteMessage WITHOUT entering the physical-append closure
 		// above. If a prior writer on the same PK failed at physical append,
 		// called markFenced/markUnavailable, and woke this Delete via

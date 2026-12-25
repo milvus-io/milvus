@@ -1164,10 +1164,13 @@ func pkChainDeleteV1(vchannel string, colID, partID int64, pks []int64) message.
 // multi-wave autocommit Deletes on a pkindex-enabled vchannel backed by real
 // RecoveryStorage + Pebble snpkindex.Manager:
 //   - Insert PKs [1, 2, 3] in P1 and [4] in P2.
-//   - Wave 0: AllPartitions autocommit Delete [1, 2] -> succeeds.
-//   - Wave 1: AllPartitions autocommit Delete [2, 3] (cross-wave dup PK 2) -> succeeds.
+//   - Wave 0: AllPartitions autocommit Delete [1, 2] -> full-match [1, 2] persisted.
+//   - Wave 1: AllPartitions autocommit Delete [2, 3] (cross-wave dup PK 2) -> PK 2
+//     already deleted by Wave 0, pruned to [3] before WAL append.
 //   - Wave 2: Single-partition autocommit Delete(P1, [4]) -> verified by D14 as a
 //     0-match no-op (PK 4 lives in P2), returning IgnoreOperation without writing to WAL.
+//   - Wave 3: AllPartitions autocommit Delete [1, 2, 999] -> all absent, returning
+//     IgnoreOperation without writing to WAL.
 //   - After observe finishes: pkindex engine holds only PK 4; re-inserting PK 1
 //     stays Insert V2 while re-inserting PK 4 promotes to Upsert V2.
 //   - Verify zero BeginTxn/CommitTxn/RollbackTxn/Txn records in both consumer WAL
@@ -1280,6 +1283,11 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
 
+	// Wave 3: AllPartitions Delete([1, 2, 999]) where all PKs are deleted or never existed -> 0-match IgnoreOperation.
+	_, err = w.Append(ctx, pkChainDeleteV1(vchannel, colID, common.AllPartitionsID, []int64{1, 2, 999}))
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+
 	inspector := resource.Resource().TimeTickInspector()
 
 	// Wait for RecoveryStorage observe to apply inserts and persisted Delete waves into Pebble.
@@ -1386,16 +1394,16 @@ func TestPKIndexChainMultiWaveAutocommitDeleteEndToEnd(t *testing.T) {
 	assert.Equal(t, common.AllPartitionsID, bodyWave0.GetPartitionID())
 	assert.Equal(t, []int64{1, 2}, bodyWave0.GetPrimaryKeys().GetIntId().GetData())
 
-	// Wave 1 persisted Delete: autocommit, AllPartitions [2, 3].
+	// Wave 1 persisted Delete: autocommit, AllPartitions [2, 3] pruned to [3] (PK 2 already deleted in Wave 0).
 	require.Equal(t, message.MessageTypeDelete, dmlMsgs[3].MessageType())
 	assert.Equal(t, wave1Res.MessageID, dmlMsgs[3].MessageID())
 	assert.Nil(t, dmlMsgs[3].TxnContext())
 	delWave1 := message.MustAsImmutableDeleteMessageV1(dmlMsgs[3])
-	assert.Equal(t, uint64(2), delWave1.Header().GetRows())
+	assert.Equal(t, uint64(1), delWave1.Header().GetRows())
 	bodyWave1, err := delWave1.Body(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, common.AllPartitionsID, bodyWave1.GetPartitionID())
-	assert.Equal(t, []int64{2, 3}, bodyWave1.GetPrimaryKeys().GetIntId().GetData())
+	assert.Equal(t, []int64{3}, bodyWave1.GetPrimaryKeys().GetIntId().GetData())
 
 	// Post-delete re-inserts: PK 1 stays Insert V2; PK 4 promoted to Upsert V2.
 	assert.Equal(t, reins1Res.MessageID, dmlMsgs[4].MessageID())
