@@ -62,6 +62,14 @@ AsyncFileIO::GetBackend() noexcept {
     return configured_backend.load(std::memory_order_relaxed);
 }
 
+LocalFileWriteContext
+AsyncFileIO::CaptureWriteContext(
+    const folly::Executor* executor,
+    const OpContext* context,
+    proto::common::LoadPriority priority) noexcept {
+    return {GetLoadOrder(executor, context, priority), GetBackend()};
+}
+
 AsyncFileIO&
 AsyncFileIO::GetInstance(Backend backend) {
     if (backend == Backend::IoUring) {

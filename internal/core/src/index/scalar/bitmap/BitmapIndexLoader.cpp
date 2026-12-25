@@ -15,7 +15,6 @@
 // limitations under the License.
 
 #include "storage/LocalFileIOPool.h"
-#include "storage/LoadScheduling.h"
 #include "index/scalar/bitmap/BitmapIndexLoader.h"
 #include "index/PackedIndexLoad.h"
 #include "index/LegacyIndexLoad.h"
@@ -594,11 +593,8 @@ DecodeFrozenPostings(const uint8_t* data,
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto writes = opts.local_writes;
     if (!writes) {
-        writes = storage::LocalFileWriteContext{
-            storage::GetLoadOrder(co_await folly::coro::co_current_executor,
-                                  opts.op_ctx,
-                                  priority),
-            storage::AsyncFileIO::GetBackend()};
+        writes = storage::AsyncFileIO::CaptureWriteContext(
+            co_await folly::coro::co_current_executor, opts.op_ctx, priority);
     }
     const auto& [order, backend] = *writes;
     auto run_write = [&](folly::coro::Task<void> work) {

@@ -26,7 +26,6 @@
 #include "folly/coro/WithCancellation.h"
 #include "common/OpContext.h"
 #include "storage/EntryStreamUtils.h"
-#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/ThreadPools.h"
 
@@ -64,10 +63,8 @@ RunPackedIndexLoad(PackedIndexSource& source,
         co_await folly::coro::co_current_cancellation_token;
     const auto token =
         folly::cancellation_token_merge(operation_token, caller_token);
-    const storage::LocalFileWriteContext writes{
-        storage::GetLoadOrder(
-            co_await folly::coro::co_current_executor, context, priority),
-        storage::AsyncFileIO::GetBackend()};
+    const auto writes = storage::AsyncFileIO::CaptureWriteContext(
+        co_await folly::coro::co_current_executor, context, priority);
     options.local_writes = writes;
     if (const auto* sync =
             std::get_if<std::shared_ptr<storage::IndexEntryReader>>(

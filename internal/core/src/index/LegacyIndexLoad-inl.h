@@ -35,10 +35,8 @@ RunLegacyLoad(LegacyIndexSource& source,
     auto options = fixed_options;
     options.op_ctx = context;
     const auto priority = milvus::ResolveLoadPriority(options.op_ctx);
-    const storage::LocalFileWriteContext writes{
-        storage::GetLoadOrder(
-            co_await folly::coro::co_current_executor, context, priority),
-        storage::AsyncFileIO::GetBackend()};
+    const auto writes = storage::AsyncFileIO::CaptureWriteContext(
+        co_await folly::coro::co_current_executor, context, priority);
     options.local_writes = writes;
     const auto operation_token =
         context ? context->cancellation_token : folly::CancellationToken{};
