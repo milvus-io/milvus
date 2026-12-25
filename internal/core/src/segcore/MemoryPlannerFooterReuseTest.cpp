@@ -401,14 +401,19 @@ TEST_F(GrowingFooterTest, OneSlotMakesProgressAndIsReturnedOnFailure) {
         keys.size());
     EXPECT_EQ(fs->counts->handles, 0);
 
+    const std::vector<std::string> files(128, "missing");
+    const auto& submitted =
+        monitor::internal_storage_pool_task_submitted_total_high;
+    const auto before = submitted.Value();
     try {
-        PrepareGrowingParquetFiles(
-            {"missing", "b"}, fs, priority, nullptr, 1, 100);
+        PrepareGrowingParquetFiles(files, fs, priority, nullptr, 1, 100);
         FAIL() << "expected missing file";
     } catch (const SegcoreError& e) {
         EXPECT_EQ(e.get_error_code(), ErrorCode::StorageError);
         EXPECT_NE(std::string(e.what()).find("missing"), std::string::npos);
     }
+    // After the first failure, cancelled siblings should skip rescheduling.
+    EXPECT_LT(submitted.Value() - before, files.size());
     admission.UpdateMetrics();
     EXPECT_EQ(monitor::internal_load_admission_reserved_slots.Value(), 0);
     EXPECT_EQ(fs->counts->handles, 0);

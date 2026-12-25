@@ -241,11 +241,13 @@ PrepareGrowingParquetFiles(const std::vector<std::string>& files,
         folly::getKeepAliveToken(&pool), ctx, priority);
     auto open = [&](const std::string& file)
         -> folly::coro::Task<PreparedParquetFiles::value_type> {
+        // collectAllWindowed keeps iterating after a sibling fails.
+        const auto& token = co_await folly::coro::co_current_cancellation_token;
+        storage::ThrowIfCancelled(token, operation);
         // Without a yield, the first worker can open every file inline.
         co_await folly::coro::co_reschedule_on_current_executor;
         auto lease = co_await storage::AcquireMetadataLoadSlotAsync(priority);
-        storage::ThrowIfCancelled(
-            co_await folly::coro::co_current_cancellation_token, operation);
+        storage::ThrowIfCancelled(token, operation);
         co_return OpenParquetFile(fs, file);
     };
     constexpr size_t kMaxConcurrentFooterReads = 4;
