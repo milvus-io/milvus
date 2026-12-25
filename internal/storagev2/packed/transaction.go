@@ -52,7 +52,9 @@ func getRetryLimit() C.uint32_t {
 	return C.uint32_t(val)
 }
 
-// DeltaLogEntry represents a delta log to be added to the manifest
+// DeltaLogEntry represents a delta log to be added to the manifest.
+// These entries have no size hints or properties, so both commit paths
+// pass zero sizes and nil properties to Storage.
 type DeltaLogEntry struct {
 	Path       string // Full path to the deltalog file
 	NumEntries int64  // Number of entries in the deltalog
@@ -118,7 +120,7 @@ func addDeltaLogsToManifest(
 	// The C++ loon library converts absolute paths to relative at commit time
 	for _, deltaLog := range deltaLogs {
 		cPath := C.CString(deltaLog.Path)
-		result := C.loon_transaction_add_delta_log(transactionHandle, cPath, C.int64_t(deltaLog.NumEntries))
+		result := C.loon_transaction_add_delta_log(transactionHandle, cPath, C.int64_t(deltaLog.NumEntries), 0, 0, nil)
 		C.free(unsafe.Pointer(cPath))
 
 		if err := HandleLoonFFIResult(result); err != nil {

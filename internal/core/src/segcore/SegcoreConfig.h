@@ -13,13 +13,17 @@
 
 #include <stdint.h>
 #include <atomic>
+#include <cstdlib>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
 #include "common/EasyAssert.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/version.h"
+#include "milvus-storage/properties.h"
 
 namespace milvus::segcore {
 
@@ -316,6 +320,19 @@ class SegcoreConfig {
         return lazy_column_group_enabled_.load(std::memory_order_relaxed);
     }
 
+    [[nodiscard]] std::shared_ptr<const milvus_storage::api::Properties>
+    GetColumnLoaderProperties() const;
+
+    bool
+    get_use_column_loader() const {
+        return use_column_loader_.load(std::memory_order_relaxed);
+    }
+
+    void
+    set_use_column_loader(bool enabled) {
+        use_column_loader_.store(enabled, std::memory_order_relaxed);
+    }
+
     void
     set_reject_remote_vector_output(bool value) {
         reject_remote_vector_output_ = value;
@@ -427,6 +444,11 @@ class SegcoreConfig {
     inline static bool prefer_field_data_when_index_has_raw_data_ = false;
     inline static std::atomic<bool> lazy_index_slot_enabled_ = false;
     inline static std::atomic<bool> lazy_column_group_enabled_ = false;
+    // Local prototype. Capture the setting once at process startup.
+    inline static std::atomic<bool> use_column_loader_{[] {
+        const auto* value = std::getenv("MILVUS_USE_COLUMN_LOADER");
+        return value && std::string_view(value) == "1";
+    }()};
     inline static bool reject_remote_vector_output_ = false;
     inline static float interim_index_mem_expansion_rate_ = 1.15f;
     inline static int64_t max_group_by_groups_ = kDefaultMaxGroupByGroups;

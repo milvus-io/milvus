@@ -181,7 +181,7 @@ class MockManifestReader : public milvus_storage::api::Reader {
                 (const, override));
     MOCK_METHOD(arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>,
                 get_record_batch_reader,
-                (const std::string&),
+                (const std::string&, folly::Executor::KeepAlive<>, size_t),
                 (const, override));
     MOCK_METHOD(
         arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>,
@@ -218,7 +218,10 @@ TEST(CipherPluginContextTest, ManifestKeyRetrieverFollowsCollectionSchema) {
                             return static_cast<bool>(callback);
                         })))
             .Times(expected ? 1 : 0);
-        SetManifestKeyRetriever(reader, fields.NeedsManifestKeyRetriever());
+        const bool needed = fields.NeedsManifestKeyRetriever();
+        EXPECT_EQ(static_cast<bool>(MakeManifestKeyRetriever(needed)),
+                  expected);
+        SetManifestKeyRetriever(reader, needed);
     };
 
     check(false);

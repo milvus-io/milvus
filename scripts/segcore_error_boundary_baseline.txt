@@ -114,6 +114,7 @@ arrow	internal/core/src/indexbuilder/BuildSession.h
 arrow	internal/core/src/indexbuilder/index_c.cpp
 arrow	internal/core/src/mmap/SparseVortexFileSystem.cpp
 arrow	internal/core/src/mmap/SparseVortexFileSystem.h
+arrow	internal/core/src/mmap/StorageColumn.cpp
 arrow	internal/core/src/mmap/VortexColumn.cpp
 arrow	internal/core/src/mmap/VortexColumnGroup.cpp
 arrow	internal/core/src/mmap/VortexColumnGroup.h
@@ -182,6 +183,8 @@ milvus_storage	internal/core/src/indexbuilder/BuildSession.cpp
 milvus_storage	internal/core/src/indexbuilder/index_c.cpp
 milvus_storage	internal/core/src/indexbuilder/IndexBuildCapiAdapter.cpp
 milvus_storage	internal/core/src/mmap/SparseVortexFileSystem.cpp
+milvus_storage	internal/core/src/mmap/StorageColumn.cpp
+milvus_storage	internal/core/src/mmap/StorageColumn.h
 milvus_storage	internal/core/src/mmap/VortexColumn.cpp
 milvus_storage	internal/core/src/mmap/VortexColumnGroup.cpp
 milvus_storage	internal/core/src/mmap/VortexColumnGroup.h
@@ -200,6 +203,8 @@ milvus_storage	internal/core/src/segcore/memory_planner.cpp
 milvus_storage	internal/core/src/segcore/memory_planner.h
 milvus_storage	internal/core/src/segcore/packed_reader_c.cpp
 milvus_storage	internal/core/src/segcore/packed_writer_c.cpp
+milvus_storage	internal/core/src/segcore/SegcoreConfig.cpp
+milvus_storage	internal/core/src/segcore/SegcoreConfig.h
 milvus_storage	internal/core/src/segcore/segment_c.cpp
 milvus_storage	internal/core/src/segcore/SegmentGrowingImpl.cpp
 milvus_storage	internal/core/src/segcore/SegmentGrowingImpl.h

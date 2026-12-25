@@ -925,6 +925,22 @@ class SegmentGrowingImpl : public SegmentGrowing {
     void
     LoadColumnsGroups(std::string manifest_path, milvus::OpContext* op_ctx);
 
+    void
+    LoadCheckpointWithColumnLoader(
+        const SchemaPtr& schema,
+        const milvus_storage::api::ColumnGroups& column_groups,
+        int64_t num_rows,
+        milvus::OpContext* op_ctx);
+
+    void
+    ApplyCheckpointFields(
+        const SchemaPtr& schema,
+        int64_t num_rows,
+        const std::vector<
+            std::unordered_map<FieldId, std::vector<FieldDataPtr>>>&
+            column_group_results,
+        milvus::OpContext* op_ctx);
+
     /**
      * @brief Load a single column group and return field data
      *
@@ -1061,7 +1077,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     bool manifest_sizes_complete_{false};
 
     // milvus storage internal api reader instance
-    std::unique_ptr<milvus_storage::api::Reader> reader_;
+    std::shared_ptr<milvus_storage::api::Reader> reader_;
 
     // field_id -> StructElementOffsetsGrowing (for fast lookup via GetStructElementOffsets)
     // Multiple field_ids from the same struct point to the same StructElementOffsetsGrowing

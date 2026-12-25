@@ -97,6 +97,8 @@
 #include "milvus-storage/transaction/transaction.h"
 #include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumnGroup.h"
+#include "mmap/StorageColumn.h"
+#include "query/Plan.h"
 #include "mmap/VortexColumn.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
@@ -326,8 +328,11 @@ class BlockingMetadataReader : public milvus_storage::api::Reader {
     }
 
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string& predicate) const override {
-        return reader_->get_record_batch_reader(predicate);
+    get_record_batch_reader(const std::string& predicate,
+                            folly::Executor::KeepAlive<> executor,
+                            size_t parallelism) const override {
+        return reader_->get_record_batch_reader(
+            predicate, std::move(executor), parallelism);
     }
 
     OpenResult
@@ -855,6 +860,273 @@ class TestLazyManifest : public TestChunkSegmentStorageV2 {
 };
 
 INSTANTIATE_TEST_SUITE_P(TestLazyManifest, TestLazyManifest, testing::Bool());
+
+TEST(ColumnLoaderConfig, SharesOptionsAndRetainsPriorGeneration) {
+    const auto& config = SegcoreConfig::default_config();
+    const auto before = config.GetColumnLoaderProperties();
+    EXPECT_EQ(before, config.GetColumnLoaderProperties());
+    const auto old_lazy = config.get_lazy_column_group_enabled();
+    const uint64_t old_window = storage::LoadFieldDataReadWindowSizeBytes();
+    const uint64_t window = old_window == 4096 ? 8192 : 4096;
+    auto restore = folly::makeGuard(
+        [&] { storage::SetLoadFieldDataReadWindowSizeBytes(old_window); });
+    LazyColumnGroupGuard enable_lazy(!old_lazy);
+    StorageV2CellTargetGuard target(8192);
+    storage::SetLoadFieldDataReadWindowSizeBytes(window);
+    const auto after = config.GetColumnLoaderProperties();
+    ASSERT_NE(before, after);
+    EXPECT_EQ(after, config.GetColumnLoaderProperties());
+    EXPECT_EQ(
+        std::get<bool>(before->at(PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED)),
+        old_lazy);
+    EXPECT_EQ(
+        std::get<bool>(after->at(PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED)),
+        !old_lazy);
+    EXPECT_EQ(std::get<uint64_t>(before->at(PROPERTY_LOADER_READ_WINDOW_SIZE)),
+              old_window);
+    EXPECT_EQ(std::get<uint64_t>(after->at(PROPERTY_LOADER_READ_WINDOW_SIZE)),
+              window);
+    EXPECT_EQ(std::get<uint64_t>(after->at(PROPERTY_LOADER_CELL_TARGET_SIZE)),
+              8192);
+    EXPECT_EQ(std::get<bool>(after->at(PROPERTY_LOADER_ASYNC_READ_ENABLED)),
+              storage::LoadAsyncReadEnabled());
+}
+
+TEST_P(TestLazyManifest, ColumnLoaderLoadSearchAndReopen) {
+    auto& config = SegcoreConfig::default_config();
+    const bool previous = config.get_use_column_loader();
+    const bool async = storage::LoadAsyncReadEnabled();
+    auto restore = folly::makeGuard([&] {
+        config.set_use_column_loader(previous);
+        storage::SetLoadAsyncReadEnabled(async);
+    });
+    config.set_use_column_loader(true);
+    storage::SetLoadAsyncReadEnabled(GetParam());
+    constexpr int64_t dim = 4;
+    const auto vec = schema_->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2);
+    const auto path = UniqueManifestTestPath("uncached_columns");
+    StorageV2TempDirGuard files(GetDefaultArrowFileSystem(), path);
+    auto pattern = LazyManifestTestGroupPattern(schema_);
+    std::replace(pattern.begin(), pattern.end(), '|', ',');
+    milvus::test::V3SegmentTestData first(
+        schema_, 1, 64, dim, TestLocalPath, path, pattern);
+    auto info = MakeV3ManifestLoadInfo(first, 3330 + GetParam());
+    info.set_use_take_for_output(true);
+    auto segment = CreateSegmentByLoadInfo(info, false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    const auto value = fields.at("int64");
+    const auto text = fields.at("string1");
+    const auto initial = sealed->TestGetPublishedStateSnapshot();
+    EXPECT_EQ(initial->runtime->reader, nullptr);
+    auto old = std::dynamic_pointer_cast<StorageColumn>(
+        initial->runtime->fields.at(value));
+    ASSERT_NE(old, nullptr);
+    EXPECT_THROW(initial->runtime->GetChunkColumn(value), SegcoreError);
+    ASSERT_NE(initial->runtime->GetChunkColumn(vec), nullptr);
+    ASSERT_NE(initial->runtime->GetChunkColumn(fields.at("pk")), nullptr);
+    auto text_column = std::dynamic_pointer_cast<StorageColumn>(
+        initial->runtime->fields.at(text));
+    ASSERT_NE(text_column, nullptr);
+    EXPECT_EQ(text_column->Loaded().reader, old->Loaded().reader);
+    const int64_t offsets[] = {40, 2, 40};
+    query::Plan output(schema_);
+    output.target_entries_ = {value};
+    SearchResult result;
+    EXPECT_FALSE(sealed->TestTryTakeForSearch(&output, offsets, 3, result));
+    output.target_entries_.push_back(text);
+    ASSERT_TRUE(sealed->TestTryTakeForSearch(&output, offsets, 3, result));
+    const auto& values =
+        result.output_fields_data_.at(value)->scalars().long_data();
+    ASSERT_EQ(values.data_size(), 3);
+    EXPECT_EQ(values.data(0), 40);
+    EXPECT_EQ(values.data(1), 2);
+    EXPECT_EQ(values.data(2), 40);
+    output.target_entries_ = {value, TimestampFieldID};
+    SearchResult mixed;
+    EXPECT_FALSE(sealed->TestTryTakeForSearch(&output, offsets, 3, mixed));
+
+    proto::plan::GenericValue threshold;
+    threshold.set_int64_val(31);
+    query::RetrievePlan retrieve(schema_);
+    retrieve.plan_node_ = std::make_unique<query::RetrievePlanNode>();
+    retrieve.plan_node_->plannodes_ = milvus::test::CreateRetrievePlanByExpr(
+        std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(value, DataType::INT64),
+            proto::plan::OpType::GreaterThan,
+            threshold));
+    retrieve.field_ids_ = {text};
+    const auto selected = segment->Retrieve(
+        nullptr, &retrieve, MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    // DataGen marks only the even offsets as valid.
+    ASSERT_EQ(selected->offset_size(), 16);
+    ASSERT_EQ(selected->fields_data_size(), 1);
+    EXPECT_EQ(selected->fields_data(0).scalars().string_data().data_size(), 16);
+
+    proto::plan::PlanNode node;
+    auto* anns = node.mutable_vector_anns();
+    anns->set_vector_type(proto::plan::VectorType::FloatVector);
+    anns->set_field_id(vec.get());
+    anns->set_placeholder_tag("$0");
+    auto* query_info = anns->mutable_query_info();
+    query_info->set_topk(1);
+    query_info->set_metric_type(knowhere::metric::L2);
+    query_info->set_search_params("{}");
+    auto search = query::CreateSearchPlanFromPlanNode(schema_, node);
+    auto vectors = DataGen(schema_, 64, 42).get_col<float>(vec);
+    const auto probes = CreatePlaceholderGroup(
+        1, dim, std::vector<float>(vectors.begin(), vectors.begin() + dim));
+    auto ph =
+        query::ParsePlaceholderGroup(search.get(), probes.SerializeAsString());
+    auto hits = segment->Search(search.get(), ph.get(), MAX_TIMESTAMP);
+    EXPECT_EQ(hits->seg_offsets_, std::vector<int64_t>{0});
+    hits.reset();
+
+    OpContext ctx;
+    auto same = sealed->PrepareLoadPlan(&ctx, &info);
+    EXPECT_TRUE(same->diff.needed_columns.empty());
+    milvus::test::V3SegmentTestData second(
+        schema_, 2, 32, dim, TestLocalPath, path + "/next", pattern);
+    auto replacement = MakeV3ManifestLoadInfo(second, info.segmentid());
+    // Keep the old files for every column except value. Only value should
+    // enter the load and admission lists, even though the revision changed.
+    const auto value_name = std::to_string(value.get());
+    auto partial = std::make_shared<milvus_storage::api::ColumnGroups>(
+        *first.GetColumnGroups());
+    const auto& replacement_groups = *second.GetColumnGroups();
+    for (size_t i = 0; i < partial->size(); ++i) {
+        if (partial->at(i)->columns == std::vector<std::string>{value_name}) {
+            ASSERT_EQ(replacement_groups.at(i)->columns,
+                      partial->at(i)->columns);
+            partial->at(i) = replacement_groups.at(i);
+        }
+    }
+    auto partial_info = info;
+    partial_info.set_manifest_path(
+        nlohmann::json(
+            {{"base_path", first.BasePath()}, {"ver", first.Version() + 1}})
+            .dump());
+    auto single = sealed->PrepareLoadPlan(
+        &ctx, &partial_info, nullptr, {partial, nullptr});
+    ASSERT_EQ(single->diff.needed_columns,
+              std::vector<std::string>{value_name});
+    ASSERT_NE(single->diff.column_loader, nullptr);
+    const auto selected_usage =
+        single->diff.column_loader->estimate(single->diff.needed_columns);
+    ASSERT_TRUE(selected_usage.ok()) << selected_usage.status();
+    const auto partial_usage = EstimateLoadDiffResources(
+        single->load_info, single->diff, single->fields);
+    EXPECT_EQ(partial_usage.profile.added_usage.memory_bytes,
+              selected_usage->resident.memory_bytes);
+
+    auto truncated = std::make_shared<milvus_storage::api::ColumnGroups>(
+        milvus_storage::api::copy_column_groups(*second.GetColumnGroups()));
+    for (const auto& group : *truncated) {
+        if (std::find(group->columns.begin(),
+                      group->columns.end(),
+                      std::to_string(value.get())) != group->columns.end()) {
+            --group->files.front().end_index;
+        }
+    }
+    auto broken = sealed->PrepareLoadPlan(
+        &ctx, &replacement, nullptr, {truncated, nullptr});
+    try {
+        sealed->ExecuteLoadPlan(&ctx, *broken);
+        FAIL() << "Expected the loader to reject a short column";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+    }
+    EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), initial);
+
+    auto plan = sealed->PrepareLoadPlan(&ctx, &replacement);
+    ASSERT_NE(plan->diff.column_loader, nullptr);
+    auto usage =
+        EstimateLoadDiffResources(plan->load_info, plan->diff, plan->fields);
+    EXPECT_GT(usage.profile.added_usage.memory_bytes, 0);
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    OpContext canceled(cancel.getToken());
+    EXPECT_THROW(sealed->ExecuteLoadPlan(&canceled, *plan), SegcoreError);
+    EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), initial);
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *single));
+    EXPECT_FALSE(sealed->ExecuteLoadPlan(&ctx, *same));
+    auto partial_state = sealed->TestGetPublishedStateSnapshot();
+    EXPECT_EQ(partial_state->runtime->fields.at(text),
+              initial->runtime->fields.at(text));
+    EXPECT_NE(partial_state->runtime->fields.at(value),
+              initial->runtime->fields.at(value));
+    EXPECT_EQ(partial_state->runtime->pk_index_slot,
+              initial->runtime->pk_index_slot);
+    output.target_entries_ = {value, text};
+    SearchResult across_readers;
+    EXPECT_FALSE(
+        sealed->TestTryTakeForSearch(&output, offsets, 3, across_readers));
+
+    // The same fields can still share a reader in a pinned earlier snapshot.
+    query::RetrievePlan take_plan(schema_);
+    take_plan.field_ids_ = {value, text};
+    auto taken = std::make_unique<proto::segcore::RetrieveResults>();
+    EXPECT_FALSE(sealed->TryTakeForRetrieve(
+        &take_plan, taken, offsets, 3, false, false, partial_state));
+    ASSERT_TRUE(sealed->TryTakeForRetrieve(
+        &take_plan, taken, offsets, 3, false, false, initial));
+    ASSERT_EQ(taken->fields_data_size(), 2);
+    EXPECT_EQ(taken->fields_data(0).scalars().long_data().data(0), 40);
+
+    // Only the vector changes. The logical columns stay bound even though
+    // this plan has no incremental ColumnLoader work.
+    auto physical =
+        std::make_shared<milvus_storage::api::ColumnGroups>(*partial);
+    const auto vector_name = std::to_string(vec.get());
+    for (size_t i = 0; i < physical->size(); ++i) {
+        if (physical->at(i)->columns == std::vector<std::string>{vector_name}) {
+            ASSERT_EQ(replacement_groups.at(i)->columns,
+                      physical->at(i)->columns);
+            physical->at(i) = replacement_groups.at(i);
+        }
+    }
+    auto physical_info = info;
+    physical_info.set_manifest_path(
+        nlohmann::json(
+            {{"base_path", first.BasePath()}, {"ver", first.Version() + 2}})
+            .dump());
+    auto physical_only = sealed->PrepareLoadPlan(
+        &ctx, &physical_info, nullptr, {physical, nullptr});
+    ASSERT_TRUE(physical_only->diff.use_column_loader);
+    ASSERT_EQ(physical_only->diff.column_loader, nullptr);
+    ASSERT_TRUE(physical_only->diff.HasColumnGroupActions());
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *physical_only));
+    const auto updated = sealed->TestGetPublishedStateSnapshot();
+    EXPECT_EQ(updated->runtime->reader, nullptr);
+    EXPECT_NE(updated->runtime->fields.at(vec),
+              partial_state->runtime->fields.at(vec));
+    EXPECT_EQ(updated->runtime->fields.at(value),
+              partial_state->runtime->fields.at(value));
+    EXPECT_FALSE(sealed->TryTakeForRetrieve(
+        &take_plan, taken, offsets, 3, false, false, updated));
+
+    plan = sealed->PrepareLoadPlan(&ctx, &replacement);
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+    plan.reset();
+    auto current =
+        std::dynamic_pointer_cast<StorageColumn>(sealed->GetColumn(value));
+    ASSERT_NE(current, nullptr);
+    EXPECT_NE(current->Loaded().reader, old->Loaded().reader);
+    TakeOptions options{OffsetView::From(offsets, 3), TargetType::Int64};
+    EXPECT_EQ(old->Take(&ctx, options)->Get<int64_t>(0).value, 40);
+    EXPECT_EQ(current->Take(&ctx, options)->Get<int64_t>(0).value, 8);
+    EXPECT_FALSE(current->CellsLoaded(offsets, 3));
+
+    // Both sorted and unsorted primary keys use the original column-group path.
+    auto sorted = CreateSegmentByLoadInfo(info, true);
+    const auto sorted_state = dynamic_cast<ChunkedSegmentSealedImpl&>(*sorted)
+                                  .TestGetPublishedStateSnapshot();
+    EXPECT_NE(sorted_state->runtime->GetChunkColumn(fields.at("pk")), nullptr);
+    EXPECT_NE(std::dynamic_pointer_cast<StorageColumn>(
+                  sorted_state->runtime->fields.at(value)),
+              nullptr);
+}
 
 index::IndexPtr
 LazyTestIndexOwner(const IndexInventory& inventory, FieldId field) {

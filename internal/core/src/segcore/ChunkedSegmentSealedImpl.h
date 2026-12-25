@@ -1030,11 +1030,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::vector<std::string>* dynamic_field_names = nullptr,
         const std::string* text_lob_path = nullptr);
 
-    // Calls reader_->take() with timing. Returns the table on success,
-    // or nullptr on failure (logs a warning). Checks op_ctx for cancellation
-    // before invoking reader_->take(), which can do remote reads.
+    // Resolve against the pinned snapshot before sorting offsets for a merged Take.
+    static std::shared_ptr<milvus_storage::api::Reader>
+    ResolveTakeReader(
+        const std::shared_ptr<const RuntimeResourceState>& runtime,
+        std::span<const FieldId> field_ids);
+
+    // The caller falls back to per-field reads if the shared Take fails.
     std::shared_ptr<arrow::Table>
-    ExecuteTake(const std::shared_ptr<const PublishedSegmentState>& snapshot,
+    ExecuteTake(milvus_storage::api::Reader& reader,
                 const std::vector<int64_t>& unique_offsets,
                 const std::shared_ptr<std::vector<std::string>>& needed_columns,
                 const char* caller_tag,
@@ -2314,7 +2318,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // Loads eager and lazy column group projections in one parallel batch.
     void
     LoadColumnGroups(
-        const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
+        const std::shared_ptr<milvus_storage::api::Reader>& reader,
         const std::shared_ptr<const milvus_storage::api::Properties>&
             properties,
         const std::vector<ColumnGroupLoadAction>& eager_cg_field_ids,
@@ -2337,7 +2341,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     void
     LoadColumnGroup(
-        const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
+        const std::shared_ptr<milvus_storage::api::Reader>& reader,
         const std::shared_ptr<const milvus_storage::api::Properties>&
             properties,
         const SegmentLoadInfo& segment_load_info,
@@ -2413,6 +2417,20 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     RecordTextIndexCreated(SegmentLoadInfo& segment_load_info,
                            FieldId field_id);
+
+    std::shared_ptr<milvus_storage::api::Reader>
+    StageNativeColumnGroups(milvus::OpContext* op_ctx,
+                            const SegmentLoadInfo& segment_load_info,
+                            const LoadDiff& diff,
+                            const SealedFieldLayoutPtr& schema_snapshot,
+                            StagedStateCommitter& committer);
+
+    void
+    StageColumnsWithLoader(milvus::OpContext* op_ctx,
+                           const SegmentLoadInfo& segment_load_info,
+                           const LoadDiff& diff,
+                           const SealedFieldLayoutPtr& schema_snapshot,
+                           StagedStateCommitter& committer);
 
     void
     StageLoadDiff(milvus::OpContext* op_ctx,
@@ -2880,7 +2898,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const auto interim_indexes =
             PlanDirectInterimIndexes(*current, schema_snapshot, loaded_fields);
         auto runtime = CloneMutableRuntimeResourceState();
-        runtime->reader = std::move(reader);
 
         auto staged = ClonePublishedState(current);
         staged->fields = schema_snapshot;
@@ -2905,7 +2922,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             {},
             nullptr,
             nullptr);
-        LoadColumnGroups(column_groups,
+        LoadColumnGroups(reader,
                          properties,
                          diff.column_groups_to_load,
                          diff.column_groups_to_lazyload,

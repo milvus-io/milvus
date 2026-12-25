@@ -4611,6 +4611,132 @@ AddScalarIndex(proto::segcore::SegmentLoadInfo& proto,
 
 }  // namespace
 
+TEST_F(SegmentLoadInfoTest,
+       ColumnLoaderSelectsOnlyChangedAndNewlyRequiredFields) {
+    auto& config = SegcoreConfig::default_config();
+    const bool old_loader = config.get_use_column_loader();
+    const bool old_prefer =
+        config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard([&] {
+        config.set_use_column_loader(old_loader);
+        config.set_prefer_field_data_when_index_has_raw_data(old_prefer);
+    });
+    config.set_use_column_loader(true);
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    const auto fields =
+        LoadFieldsFor(MakeSchemaWithFieldIds({100, 101, 102, 103}));
+    auto before = MakeManifestProto(R"({"base_path":"data","ver":1})");
+    before.set_storageversion(STORAGE_V3);
+    auto after = before;
+    after.set_manifest_path(R"({"base_path":"data","ver":2})");
+    const auto groups = MakeColumnGroups(
+        {{{100}, {"pk"}}, {{101}, {"stable"}}, {{102}, {"value"}}});
+    for (const auto& group : *groups) {
+        group->files.front().end_index = 1000;
+    }
+    SegmentLoadInfo current(before, fields);
+    current.SetColumnGroupsForTesting(groups);
+    const auto initial = current.GetLoadDiff(fields);
+    EXPECT_EQ(initial.needed_columns, (std::vector<std::string>{"101", "102"}));
+    EXPECT_TRUE(ColumnGroupFieldPresent(initial.column_groups_to_load, 100));
+
+    // A new revision and reordered groups alone do not require any data.
+    auto next = MakeColumnGroups(
+        {{{102}, {"value"}}, {{101}, {"stable"}}, {{100}, {"pk"}}});
+    for (const auto& group : *next) {
+        group->files.front().end_index = 1000;
+    }
+    SegmentLoadInfo moved(after, fields);
+    moved.SetColumnGroupsForTesting(next);
+    auto diff = current.ComputeDiff(moved, fields);
+    EXPECT_TRUE(diff.manifest_updated);
+    EXPECT_TRUE(diff.needed_columns.empty());
+    EXPECT_EQ(diff.column_loader, nullptr);
+    EXPECT_TRUE(diff.field_data_to_drop.empty());
+
+    // Change one slice, add one selected column, remove another and ignore
+    // a new storage column outside the logical schema.
+    auto changed = MakeColumnGroups({{{100}, {"pk"}},
+                                     {{102}, {"value"}},
+                                     {{103}, {"new"}},
+                                     {{104}, {"outside"}}});
+    for (const auto& group : *changed) {
+        group->files.front().end_index = 1000;
+    }
+    auto& slice = changed->at(1)->files.front();
+    ++slice.start_index;
+    ++slice.end_index;
+    SegmentLoadInfo replacement(after, fields);
+    replacement.SetColumnGroupsForTesting(changed);
+    diff = current.ComputeDiff(replacement, fields);
+    EXPECT_EQ(diff.needed_columns, (std::vector<std::string>{"102", "103"}));
+    EXPECT_TRUE(diff.loaded_column_fields.contains(FieldId(102)));
+    EXPECT_TRUE(diff.loaded_column_fields.contains(FieldId(103)));
+    EXPECT_FALSE(diff.loaded_column_fields.contains(FieldId(100)));
+    EXPECT_EQ(diff.field_data_to_drop.size(), 1);
+    EXPECT_TRUE(diff.field_data_to_drop.contains(FieldId(101)));
+    EXPECT_FALSE(diff.HasColumnGroupActions());
+
+    SegmentLoadInfo dropped(after, fields);
+    auto kept = std::make_shared<milvus_storage::api::ColumnGroups>(
+        groups->begin(), groups->begin() + 2);
+    dropped.SetColumnGroupsForTesting(kept);
+    diff = current.ComputeDiff(dropped, fields);
+    EXPECT_TRUE(diff.needed_columns.empty());
+    EXPECT_EQ(diff.column_loader, nullptr);
+    EXPECT_TRUE(diff.field_data_to_drop.contains(FieldId(102)));
+
+    // A change in a mixed group must be planned exactly once per field.
+    SegmentLoadInfo mixed(after, fields);
+    auto mixed_groups =
+        MakeColumnGroups({{{100, 101}, {"merged"}}, {{102}, {"value"}}});
+    for (const auto& group : *mixed_groups) {
+        group->files.front().end_index = 1000;
+    }
+    mixed.SetColumnGroupsForTesting(mixed_groups);
+    diff = current.ComputeDiff(mixed, fields);
+    EXPECT_EQ(diff.needed_columns, std::vector<std::string>{"101"});
+    ASSERT_EQ(diff.column_groups_to_replace.size(), 1);
+    EXPECT_EQ(diff.column_groups_to_replace.front().field_ids,
+              std::vector<FieldId>{FieldId(100)});
+
+    config.set_use_column_loader(false);
+    const auto legacy = current.ComputeDiff(replacement, fields);
+    EXPECT_FALSE(legacy.use_column_loader);
+    EXPECT_EQ(legacy.column_loader, nullptr);
+    EXPECT_TRUE(legacy.needed_columns.empty());
+    EXPECT_TRUE(ColumnGroupFieldPresent(legacy.column_groups_to_load, 103));
+    EXPECT_TRUE(ColumnGroupFieldPresent(legacy.column_groups_to_replace, 102));
+    EXPECT_TRUE(legacy.field_data_to_drop.contains(FieldId(101)));
+    config.set_use_column_loader(true);
+
+    // The files can stay identical while losing an index restores raw reads.
+    AddScalarIndex(before, 101, 6001, milvus::index::ASCENDING_SORT);
+    SegmentLoadInfo indexed(before, fields);
+    indexed.SetColumnGroupsForTesting(groups);
+    ASSERT_TRUE(indexed.FieldIndexHasRawData(FieldId(101)));
+    diff = indexed.ComputeDiff(current, fields);
+    EXPECT_EQ(diff.needed_columns, std::vector<std::string>{"101"});
+
+    auto vortex_schema = MakeSchemaWithFieldIds({100});
+    vortex_schema->AddField(FieldMeta(FieldName("value"),
+                                      FieldId(101),
+                                      DataType::INT64,
+                                      false,
+                                      std::nullopt,
+                                      "",
+                                      LOCAL_FORMAT_VORTEX));
+    auto vortex_groups = MakeColumnGroups({{{101}, {"value.vortex"}}});
+    vortex_groups->front()->format = "vortex";
+    vortex_groups->front()->files.front().end_index = 1000;
+    const auto vortex_fields = LoadFieldsFor(vortex_schema);
+    SegmentLoadInfo vortex(after, vortex_fields);
+    vortex.SetColumnGroupsForTesting(vortex_groups);
+    const auto vortex_diff = vortex.GetLoadDiff(vortex_fields);
+    EXPECT_EQ(vortex_diff.needed_columns, std::vector<std::string>{"101"});
+    EXPECT_FALSE(vortex_diff.HasColumnGroupActions());
+}
+
 TEST(SealedFieldLayoutTest, VortexIndexCoverageChangesGroupWarmup) {
     auto& config = SegcoreConfig::default_config();
     const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();

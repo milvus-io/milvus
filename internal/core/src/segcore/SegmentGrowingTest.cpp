@@ -428,21 +428,35 @@ TEST(Growing, RealCount) {
     ASSERT_EQ(0, segment->get_real_count());
 }
 
-class GrowingManifestLoadTest : public ::testing::TestWithParam<bool> {
+struct GrowingLoadMode {
+    bool async;
+    bool column_loader = false;
+};
+
+class GrowingManifestLoadTest
+    : public ::testing::TestWithParam<GrowingLoadMode> {
  protected:
+    // Each load mode needs a distinct manifest path. Removing a directory
+    // does not invalidate its immutable manifest in the process-wide cache.
+    milvus::test::TmpPath data_dir_;
+
     void
     SetUp() override {
+        auto& config = SegcoreConfig::default_config();
+        previous_loader_ = config.get_use_column_loader();
+        config.set_use_column_loader(GetParam().column_loader);
         async_enabled_ = storage::LoadAsyncReadEnabled();
         auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         bytes_ = admission.CapacityBytes();
         slots_ = admission.CapacitySlots();
-        storage::SetLoadAsyncReadEnabled(GetParam());
+        storage::SetLoadAsyncReadEnabled(GetParam().async);
         admission.SetCapacityBytes(0);
         admission.SetCapacitySlots(0);
     }
 
     void
     TearDown() override {
+        SegcoreConfig::default_config().set_use_column_loader(previous_loader_);
         storage::SetLoadAsyncReadEnabled(async_enabled_);
         auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         admission.SetCapacityBytes(bytes_);
@@ -450,12 +464,20 @@ class GrowingManifestLoadTest : public ::testing::TestWithParam<bool> {
     }
 
  private:
+    bool previous_loader_;
     bool async_enabled_;
     size_t bytes_;
     size_t slots_;
 };
 
-INSTANTIATE_TEST_SUITE_P(LoadModes, GrowingManifestLoadTest, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(LoadModes,
+                         GrowingManifestLoadTest,
+                         ::testing::Values(GrowingLoadMode{false},
+                                           GrowingLoadMode{true}));
+INSTANTIATE_TEST_SUITE_P(ColumnLoader,
+                         GrowingManifestLoadTest,
+                         ::testing::Values(GrowingLoadMode{false, true},
+                                           GrowingLoadMode{true, true}));
 
 TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     auto schema = std::make_shared<Schema>();
@@ -476,17 +498,12 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
                                              std::nullopt);
     schema->set_primary_field_id(pk);
 
-    auto base_path = (std::filesystem::path(TestLocalPath) /
-                      (GetParam() ? "growing_recovery_checkpoint_row_cap_async"
-                                  : "growing_recovery_checkpoint_row_cap_sync"))
-                         .string();
-    std::filesystem::remove_all(base_path);
     milvus::test::V3SegmentTestData test_data(schema,
                                               2,
                                               3,
                                               dim,
                                               TestLocalPath,
-                                              base_path,
+                                              data_dir_.get().string(),
                                               "",
                                               /*file_per_batch=*/true);
     ASSERT_EQ(test_data.NumColumnGroups(), 2);
@@ -514,6 +531,19 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
         CreateGrowingSegment(schema, empty_index_meta, load_info.segmentid());
     segment->SetLoadInfo(load_info);
     milvus::tracer::TraceContext trace_ctx;
+    if (GetParam().column_loader) {
+        // A canceled first attempt must leave the checkpoint retryable.
+        folly::CancellationSource source;
+        source.requestCancellation();
+        milvus::OpContext canceled(source.getToken());
+        try {
+            segment->Load(trace_ctx, &canceled);
+            FAIL() << "Expected checkpoint cancellation";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+        }
+        ASSERT_EQ(segment->get_row_count(), 0);
+    }
     // Force multiple async windows; synchronous recovery uses the sealed batch
     // target and should merge the small groups, including the checkpoint tail.
     const auto window_bytes = storage::LoadFieldDataReadWindowSizeBytes();
@@ -525,7 +555,7 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
             .Value();
     const auto low_tasks =
         milvus::monitor::internal_storage_pool_task_submitted_total_low.Value();
-    if (GetParam()) {
+    if (GetParam().async) {
         auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         admission.SetCapacitySlots(1);
         auto lease = folly::coro::blockingWait(
@@ -557,16 +587,23 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
         lease.Release();
         load.get();
     } else {
-        // Each column group submits one synchronous batch to the LOW pool.
         segment->Load(trace_ctx, nullptr);
     }
     EXPECT_EQ(milvus::monitor::internal_storage_pool_task_submitted_total_high
                   .Value(),
               high_tasks);
-    EXPECT_EQ(milvus::monitor::internal_storage_pool_task_submitted_total_low
-                      .Value() -
-                  low_tasks,
-              GetParam() ? 0 : test_data.NumColumnGroups());
+    const auto submitted =
+        milvus::monitor::internal_storage_pool_task_submitted_total_low
+            .Value() -
+        low_tasks;
+    if (GetParam().async) {
+        EXPECT_EQ(submitted, 0);
+    } else if (GetParam().column_loader) {
+        // The synchronous loader submits individual column reads to the LOW pool.
+        EXPECT_GT(submitted, test_data.NumColumnGroups());
+    } else {
+        EXPECT_EQ(submitted, test_data.NumColumnGroups());
+    }
     ASSERT_EQ(segment->get_row_count(), checkpoint_rows);
     EXPECT_EQ(segment->get_real_count(), checkpoint_rows);
 
@@ -592,8 +629,6 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestCapsRowsAtCheckpoint) {
     ASSERT_NO_THROW(segment->Insert(
         offset, 1, row_ids.data(), timestamps.data(), insert_data));
     EXPECT_EQ(segment->get_row_count(), checkpoint_rows + 1);
-
-    std::filesystem::remove_all(base_path);
 }
 
 TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestRejectsShortRequiredRows) {
@@ -602,14 +637,8 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestRejectsShortRequiredRows) {
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     schema->set_primary_field_id(pk);
 
-    auto base_path =
-        (std::filesystem::path(TestLocalPath) /
-         (GetParam() ? "growing_recovery_short_required_rows_async"
-                     : "growing_recovery_short_required_rows_sync"))
-            .string();
-    std::filesystem::remove_all(base_path);
     milvus::test::V3SegmentTestData test_data(
-        schema, 1, 2, 1, TestLocalPath, base_path);
+        schema, 1, 2, 1, TestLocalPath, data_dir_.get().string());
     ASSERT_TRUE(ManifestHasField(test_data, RowFieldID));
     ASSERT_TRUE(ManifestHasField(test_data, TimestampFieldID));
 
@@ -634,8 +663,6 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestRejectsShortRequiredRows) {
                   std::string::npos);
     }
     EXPECT_EQ(segment->get_row_count(), 0);
-
-    std::filesystem::remove_all(base_path);
 }
 
 class GrowingFunctionOutputRecoveryTest
@@ -781,13 +808,8 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestRejectsMissingDataFile) {
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     schema->set_primary_field_id(pk);
 
-    auto base_path = (std::filesystem::path(TestLocalPath) /
-                      (GetParam() ? "growing_recovery_missing_data_file_async"
-                                  : "growing_recovery_missing_data_file_sync"))
-                         .string();
-    std::filesystem::remove_all(base_path);
     milvus::test::V3SegmentTestData test_data(
-        schema, 1, 2, 1, TestLocalPath, base_path);
+        schema, 1, 2, 1, TestLocalPath, data_dir_.get().string());
     ASSERT_TRUE(ManifestHasField(test_data, RowFieldID));
     ASSERT_TRUE(ManifestHasField(test_data, TimestampFieldID));
 
@@ -809,8 +831,6 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestRejectsMissingDataFile) {
     milvus::tracer::TraceContext trace_ctx;
     ASSERT_THROW(segment->Load(trace_ctx, nullptr), SegcoreError);
     EXPECT_EQ(segment->get_row_count(), 0);
-
-    std::filesystem::remove_all(base_path);
 }
 
 TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestPreCancelled) {
@@ -819,15 +839,8 @@ TEST_P(GrowingManifestLoadTest, LoadStorageV3ManifestPreCancelled) {
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     schema->set_primary_field_id(pk);
 
-    auto base_path = (std::filesystem::path(TestLocalPath) /
-                      (GetParam() ? "growing_recovery_precancelled_async"
-                                  : "growing_recovery_precancelled_sync"))
-                         .string();
-    std::filesystem::remove_all(base_path);
-    auto cleanup =
-        folly::makeGuard([&] { std::filesystem::remove_all(base_path); });
     milvus::test::V3SegmentTestData test_data(
-        schema, 1, 2, 1, TestLocalPath, base_path);
+        schema, 1, 2, 1, TestLocalPath, data_dir_.get().string());
 
     milvus::proto::segcore::SegmentLoadInfo load_info;
     load_info.set_collectionid(1);
@@ -865,19 +878,12 @@ TEST_P(GrowingManifestLoadTest,
         "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2);
     schema->set_primary_field_id(pk);
 
-    auto base_path = (std::filesystem::path(TestLocalPath) /
-                      (GetParam() ? "growing_recovery_admission_cancel_async"
-                                  : "growing_recovery_admission_cancel_sync"))
-                         .string();
-    std::filesystem::remove_all(base_path);
-    auto cleanup =
-        folly::makeGuard([&] { std::filesystem::remove_all(base_path); });
     milvus::test::V3SegmentTestData test_data(schema,
                                               2,
                                               3,
                                               1,
                                               TestLocalPath,
-                                              base_path,
+                                              data_dir_.get().string(),
                                               "",
                                               /*file_per_batch=*/true);
 
