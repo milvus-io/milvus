@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import time
 
 import pytest
 from base.client_v2_base import TestMilvusClientV2Base
@@ -77,8 +78,24 @@ class TestMilvusClientPKLookup(TestMilvusClientV2Base):
         client.insert(name, rows[:1])
         assert_visible(client, name, rows[:1], missing)
         client.flush(name)
+
+        def sealed_ids(timeout):
+            sealed = client.query(name, filter="", limit=6, output_fields=["id"], ignore_growing=True, timeout=timeout)
+            return [row["id"] for row in sealed]
+
+        # Flush persists the first batch before QueryView necessarily serves it.
+        first = [rows[0]["id"]]
+        deadline = time.monotonic() + 60
+        while (remaining := deadline - time.monotonic()) > 0:
+            if ids := sealed_ids(remaining):
+                assert ids == first, f"unexpected sealed IDs: {ids}"
+                break
+            time.sleep(0.2)
+        else:
+            pytest.fail(f"first PK {first} not served from a sealed segment within 60s")
         client.insert(name, rows[1:])
         assert_visible(client, name, rows, missing)
+        assert sealed_ids(10) == first, "expected only the first PK in sealed segments during the mixed read"
         client.flush(name)
         assert_visible(client, name, rows, missing)
         reload_collection(client, name)

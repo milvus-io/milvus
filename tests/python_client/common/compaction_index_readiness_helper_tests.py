@@ -496,7 +496,7 @@ def test_snapshot_handoff_requires_matching_indexes(monkeypatch, bad):
             check()
     else:
         check()
-    assert gate.call_count == 2
+    assert gate.call_count == (1 if bad in ("wrong_type", "wrong_vector") else 2)
 
 
 @pytest.mark.parametrize("delay", ["small_pk", "stale", "missing_small", "stale_dc", "foreign_small", "valid_small"])
@@ -515,9 +515,15 @@ def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
     large = _loaded_segment(10, 3900, index_id=7, index_name="vec_index")
     small = _loaded_segment(11, 196, index_id=0)
     if delay in ("foreign_small", "valid_small"):
-        small.index_id, small.index_name = (999, "source_hnsw") if delay == "foreign_small" else (7, "vec_index")
+        small.index_id, small.index_name = 7, "vec_index"
     old = SimpleNamespace(segment_id=9, num_rows=196, index_id=0)
-    first = {"small_pk": [large, small], "stale": [large, small, old], "missing_small": [large, old]}
+    first = {
+        "small_pk": [large, small],
+        "stale": [large, small, old],
+        "missing_small": [large, old],
+        "foreign_small": [large, _loaded_segment(11, 196, index_id=999, index_name="vec_index")],
+        "valid_small": [_loaded_segment(10, 3900, index_id=0), small],
+    }
     client.list_loaded_segments.side_effect = [first.get(delay, [large, small]), [large, small]]
     client.list_segments.side_effect = [
         _persistent(large, old if delay == "stale_dc" else small),
@@ -535,9 +541,10 @@ def test_snapshot_requires_all_nonempty_segments(monkeypatch, delay):
     if delay == "foreign_small":
         with pytest.raises(AssertionError, match="999"):
             snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
+        client.list_loaded_segments.assert_called_once()
     else:
         snapshot.wait_for_owned_indexes(client, "test", evidence, "vec_index", "IVF_FLAT", 4096)
-    assert gate.call_count == 2
+        assert gate.call_count == 2
 
 
 @pytest.mark.parametrize("view", ["DataCoord", "QueryView"])
@@ -1511,3 +1518,55 @@ def test_snapshot_rejects_system_index_outside_packed_manifest(location):
         segment["index_files"].append({"field_id": 100, "index_id": -100})
     with pytest.raises(AssertionError, match="unexpected snapshot index"):
         _snapshot_vector_definition(metadata, [segment], 101, "vec")
+
+
+@pytest.mark.parametrize("status, override", [(404, False), (403, False), (404, True)])
+def test_direct_helm_runner_mixcoord(monkeypatch, status, override):
+    from common.common_func import param_info
+
+    host = "release-milvus.ns.svc.cluster.local"
+    monkeypatch.setattr(param_info, "param_host", host)
+    monkeypatch.setattr(param_info, "param_uri", "")
+    monkeypatch.setattr(param_info, "param_secure", False)
+    for key in ("MILVUS_CLUSTER_ENABLED", "MILVUS_MANAGEMENT_URI", "MILVUS_MIXCOORD_MANAGEMENT_URI"):
+        monkeypatch.delenv(key, raising=False)
+    if override:
+        monkeypatch.setenv("MILVUS_MIXCOORD_MANAGEMENT_URI", f"http://{host}:9091")
+    failed = requests.Response()
+    failed.status_code = status
+    failed.url = f"http://{host}:9091/management/config/get"
+    ok = Mock()
+    ok.json.return_value = {"configs": [{"key": "dataCoord.segmentPKReadyPolicy", "value": "pk_indexed"}]}
+    get = Mock(side_effect=[failed, ok])
+    monkeypatch.setattr(compaction_utils.requests, "get", get)
+    if status != 404 or override:
+        with pytest.raises(requests.HTTPError):
+            compaction_utils.pk_ready_policy(3)
+        get.assert_called_once()
+    else:
+        assert compaction_utils.pk_ready_policy(3) == "pk_indexed"
+        assert get.call_args.args == ("http://release-milvus-mixcoord.ns.svc.cluster.local:9091/management/config/get",)
+        assert 0 < get.call_args.kwargs["timeout"] <= 3
+
+
+def test_pk_mixed_read_waits_for_sealed_handoff(monkeypatch):
+    from milvus_client import test_milvus_client_pk_lookup as lookup
+
+    client = Mock()
+    monkeypatch.setattr(lookup, "create_pk_collection", lambda *args: "c")
+    monkeypatch.setattr(lookup, "assert_visible", Mock())
+    events = []
+    client.insert.side_effect = lambda name, rows: events.append(len(rows))
+    samples = iter([[], [{"id": 30}], [{"id": 30}, {"id": 10}]])
+
+    def query(name, **kwargs):
+        assert kwargs["ignore_growing"] and kwargs["timeout"] > 0
+        events.append("sealed")
+        return next(samples)
+
+    client.query.side_effect = query
+    suite = Mock()
+    suite._client.return_value = client
+    with pytest.raises(AssertionError, match="sealed"):
+        lookup.TestMilvusClientPKLookup.test_pk_lookup_unique_lifecycle(suite, DataType.INT64)
+    assert events == [1, "sealed", "sealed", 4, "sealed"]

@@ -2044,6 +2044,7 @@ def _snapshot_segment_rows(segments, expected, layout, view, *, legacy_queryview
 
 def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_rows, *, reloaded=False):
     """Correlate a captured target manifest with the serving segments."""
+    assert evidence["index_id"] > 0
     eligible = set(evidence["eligible_segments"])
     expected = evidence["segment_rows"]
     layout = evidence["segment_layout"]
@@ -2080,6 +2081,9 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
         # A later healthy handoff must not hide a leaked system index.
         for segment in observed:
             assert segment.index_id >= 0, f"FN-17 exposed internal index: {segment}"
+            if segment.segment_id in expected and segment.index_id:
+                assert segment.index_id == evidence["index_id"], segment
+                assert segment.index_name in (index_name, index_type), segment
         if legacy_queryview is None and any(s.segment_id in expected and s.storage_version == 0 for s in observed):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2108,13 +2112,9 @@ def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_r
         )
     # GetQuerySegmentInfo exposes only public indexes (#57284). Check the
     # system lookup independently via the DC gate and captured manifest.
-    assert evidence["index_id"] > 0
     for segment in observed:
-        if segment.segment_id not in expected:
-            continue
-        if segment.index_id != 0 or segment.segment_id in eligible:
+        if segment.segment_id in eligible:
             assert segment.index_id == evidence["index_id"], segment
-            assert segment.index_name in (index_name, index_type), segment
     vector = client.describe_index(name, index_name)
     assert_index_coverage(vector, "vec", index_type, num_rows)
 

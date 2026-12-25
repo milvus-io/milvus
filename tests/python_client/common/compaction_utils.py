@@ -455,7 +455,24 @@ def _mixcoord_settings(keys, timeout):
             "BLOCKED set MILVUS_MIXCOORD_MANAGEMENT_URI to the MixCoord management endpoint "
             "(port 9091) reachable from the test runner"
         )
-    payload = management_get("/management/config/get", {"keys": ",".join(keys)}, timeout, endpoint)
+    path = "/management/config/get"
+    params = {"keys": ",".join(keys)}
+    deadline = time.monotonic() + timeout
+    try:
+        payload = management_get(path, params, timeout, endpoint)
+    except requests.HTTPError as exc:
+        # Some Helm runners invoke pytest directly with only the service FQDN.
+        # Standalone serves this route itself. A distributed Proxy returns 404.
+        if endpoint or os.getenv("MILVUS_MANAGEMENT_URI") or exc.response is None or exc.response.status_code != 404:
+            raise
+        address = urlsplit(exc.response.url)
+        host = address.hostname or ""
+        remaining = deadline - time.monotonic()
+        if not re.fullmatch(r"[a-z0-9-]+-milvus\.[a-z0-9-]+\.svc\.cluster\.local", host) or remaining <= 0:
+            raise
+        service, namespace = host.split(".", 1)
+        endpoint = f"{address.scheme}://{service}-mixcoord.{namespace}:9091"
+        payload = management_get(path, params, remaining, endpoint)
     return payload["configs"]
 
 
