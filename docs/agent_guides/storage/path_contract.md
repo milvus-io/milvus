@@ -174,6 +174,13 @@ blocks index reclamation from revision selection through pin publication.
 Queued deletes check pins again before removing files. Dropped-segment GC
 clears index readiness before removing files and keeps the manifest and task
 rows for retry.
+Snapshot metadata keeps `segment_ids` equal to its manifest inventory. In-memory
+GC references also protect compacted children whose deltalogs occur in another
+segment's snapshot manifest, across both object-storage and MetaKV snapshots,
+ambiguous-save pending protection, and retry adoption. On restart or adoption,
+these owners are recovered from saved manifests while collection GC remains
+blocked; unreadable manifests or unrecognized deltalog owners keep that
+protection.
 
 V0 orphan GC freezes its listed directories before reading Copy ownership once.
 It then checks installed rows and scans published summaries once. A live

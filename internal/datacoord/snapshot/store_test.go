@@ -2505,3 +2505,259 @@ func TestHybridSnapshotSaveOversizeFallbackReusesInlineVerifyCache(t *testing.T)
 	require.EqualValues(t, totalSegments, reads.Load(),
 		"hybridSnapshotStore.Save must verify each eligible normalized V3 segment once across MetaKV fallback and S3 Save")
 }
+
+func TestHybridSnapshotStore_MetaKVReloadAndAdoptionProtectCompactedDeltalogs(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+
+	t.Run("metakv batch walk and per-key fallback recover deltalog owners", func(t *testing.T) {
+		oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("true")
+		defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		sm1, err := NewSnapshotMeta(ctx, cat, cm)
+		require.NoError(t, err)
+
+		// Snapshot 101: has compacted deltalog owned by segment 1011 plus an L0 all-partitions (-1) deltalog owned by 1013.
+		withDelta := newTestSmallSnapshotData(100, 101, "metakv_delta")
+		withDelta.Segments = []*datapb.SegmentDescription{{
+			SegmentId:      1010,
+			PartitionId:    1,
+			NumOfRows:      10,
+			StorageVersion: storage.StorageV2,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{
+					{LogID: 1, LogPath: cm.RootPath() + "/delta_log/100/1/1011/1"},
+					{LogID: 2, LogPath: cm.RootPath() + "/delta_log/100/-1/1013/2"},
+				},
+			}},
+		}}
+		withDelta.GCSegmentIDs = []int64{1010, 1011, 1013}
+		require.NoError(t, sm1.SaveSnapshot(ctx, withDelta))
+
+		// Snapshot 102: zero manifests (empty segments) exercises fast path len(payload.Manifests) == 0.
+		emptySnap := newTestSmallSnapshotData(100, 102, "metakv_empty")
+		emptySnap.Segments = nil
+		require.NoError(t, sm1.SaveSnapshot(ctx, emptySnap))
+		sm1.Close()
+
+		// Batch walk reload.
+		sm2, err := NewSnapshotMeta(ctx, cat, cm)
+		require.NoError(t, err)
+		defer sm2.Close()
+		require.Eventually(t, func() bool {
+			r1, ok1 := sm2.SnapshotID2RefIndex.Get(101)
+			r2, ok2 := sm2.SnapshotID2RefIndex.Get(102)
+			return ok1 && r1.IsLoaded() && ok2 && r2.IsLoaded() && !sm2.IsSegmentGCBlocked(100, 1099)
+		}, 5*time.Second, 10*time.Millisecond)
+		require.True(t, sm2.IsSegmentGCBlocked(100, 1010))
+		require.True(t, sm2.IsSegmentGCBlocked(100, 1011))
+		require.True(t, sm2.IsSegmentGCBlocked(100, 1013))
+		require.False(t, sm2.IsSegmentGCBlocked(100, 1012))
+
+		// Per-key fallback via loadRefMetadata.
+		info101, err := sm2.GetSnapshot(ctx, 100, "metakv_delta")
+		require.NoError(t, err)
+		refData, err := sm2.getStore().loadRefMetadata(ctx, info101)
+		require.NoError(t, err)
+		require.Equal(t, []int64{1010}, refData.SegmentIDs)
+		require.ElementsMatch(t, []int64{1010, 1011, 1013}, refData.GCSegmentIDs)
+
+		// Unrecognized deltalog path in MetaKV payload fails closed and keeps collection GC-blocked.
+		bad := newTestSmallSnapshotData(200, 103, "metakv_bad_delta")
+		bad.Segments = []*datapb.SegmentDescription{{
+			SegmentId:      2010,
+			PartitionId:    1,
+			NumOfRows:      10,
+			StorageVersion: storage.StorageV2,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: cm.RootPath() + "/custom/200/1/2011/1"}},
+			}},
+		}}
+		bad.GCSegmentIDs = []int64{2010}
+		require.NoError(t, sm2.SaveSnapshot(ctx, bad))
+
+		sm3, err := NewSnapshotMeta(ctx, cat, cm)
+		require.NoError(t, err)
+		defer sm3.Close()
+		require.Eventually(t, func() bool {
+			r, ok := sm3.SnapshotID2RefIndex.Get(103)
+			return ok && r.IsFailed()
+		}, 5*time.Second, 10*time.Millisecond)
+		require.True(t, sm3.IsSegmentGCBlocked(200, 2999), "unrecognized deltalog owner must keep collection GC-blocked")
+		info103, err := sm3.GetSnapshot(ctx, 200, "metakv_bad_delta")
+		require.NoError(t, err)
+		_, err = sm3.getStore().loadRefMetadata(ctx, info103)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+		// Missing manifests in MetaKV payload (metadata declares ManifestList while payload.Manifests is empty)
+		// must fail closed instead of taking a zero-manifest fast path.
+		cat.mu.Lock()
+		raw101 := cat.payloads[memKey(100, 101)]
+		var truncated datapb.SnapshotMetaKVPayload
+		require.NoError(t, proto.Unmarshal(raw101, &truncated))
+		truncated.Manifests = nil
+		encodedTruncated, err := proto.Marshal(&truncated)
+		require.NoError(t, err)
+		cat.payloads[memKey(100, 101)] = encodedTruncated
+		infoTruncated := cloneSnapshotInfo(info101)
+		infoTruncated.MetakvPayloadBytes = int64(len(encodedTruncated))
+		cat.infos[memKey(100, 101)] = infoTruncated
+		cat.mu.Unlock()
+		_, err = sm2.getStore().loadRefMetadata(ctx, infoTruncated)
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	})
+
+	t.Run("object storage adoption defers unloaded refindex on manifest read failure", func(t *testing.T) {
+		oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue("false")
+		defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+		cat := newMemSnapshotCatalog()
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		cat.loadErrRemaining = 1
+		ambCat := &ambiguousObjectStoreCatalog{
+			memSnapshotCatalog: cat,
+			onSaveSnapshot: func(ctx context.Context, info *datapb.SnapshotInfo) error {
+				if err := cat.SaveSnapshot(ctx, info); err != nil {
+					return err
+				}
+				if info.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+					return merr.ErrIoFailed
+				}
+				return nil
+			},
+		}
+		// Construct SnapshotMeta without starting the background loader goroutine so
+		// the test deterministically drives loadUnloadedRefIndexes after unpatching.
+		sm := CreateTestSnapshotMeta(t)
+		sm.catalog = ambCat
+		sm.chunkManager = cm
+		sm.reader = snapshotstorage.NewSnapshotReader(cm)
+		sm.writer = snapshotstorage.NewSnapshotWriter(cm)
+		defer sm.Close()
+
+		attempt1 := newTestSmallSnapshotData(300, 71, "adopt_defer")
+		attempt1.Segments = []*datapb.SegmentDescription{{
+			SegmentId:      7001,
+			PartitionId:    1,
+			NumOfRows:      10,
+			StorageVersion: storage.StorageV2,
+			Deltalogs: []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: cm.RootPath() + "/delta_log/300/1/7011/1"}},
+			}},
+		}}
+		attempt1.GCSegmentIDs = []int64{7001, 7011}
+		require.Error(t, sm.SaveSnapshot(ctx, attempt1))
+
+		// Simulate reconcile timeout when reading manifests during retry adoption.
+		failRead := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshot).Return(nil, context.DeadlineExceeded).Build()
+		attempt2 := newTestSmallSnapshotData(300, 71, "adopt_defer")
+		attempt2.Segments = []*datapb.SegmentDescription{{
+			SegmentId:      7099,
+			PartitionId:    1,
+			NumOfRows:      10,
+			StorageVersion: storage.StorageV2,
+		}}
+		attempt2.GCSegmentIDs = []int64{7099}
+		require.NoError(t, sm.SaveSnapshot(ctx, attempt2))
+		failRead.UnPatch()
+
+		ref, ok := sm.SnapshotID2RefIndex.Get(71)
+		require.True(t, ok)
+		require.False(t, ref.IsLoaded(), "deferred adoption must keep RefIndex unloaded")
+		require.True(t, sm.IsSegmentGCBlocked(300, 7099), "unloaded RefIndex must fail-closed block collection GC")
+
+		// Once S3 recovers, background loader converges to exact committed segment + deltalog owner protection.
+		require.True(t, sm.loadUnloadedRefIndexes())
+		sm.RebuildAllSegmentProtection()
+		require.True(t, ref.IsLoaded())
+		require.True(t, sm.IsSegmentGCBlocked(300, 7001))
+		require.True(t, sm.IsSegmentGCBlocked(300, 7011))
+		require.False(t, sm.IsSegmentGCBlocked(300, 7099))
+	})
+
+	t.Run("ambiguous save and retry adoption preserve committed deltalog owners", func(t *testing.T) {
+		for _, mode := range []struct {
+			name         string
+			enableMetaKV string
+		}{
+			{name: "metakv", enableMetaKV: "true"},
+			{name: "object_storage", enableMetaKV: "false"},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				oldEnable := paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(mode.enableMetaKV)
+				defer paramtable.Get().DataCoordCfg.SnapshotEnableSmallSnapshotOptimize.SwapTempValue(oldEnable)
+
+				cat := newMemSnapshotCatalog()
+				cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+				var catalog metastore.GenericCatalog = cat
+				if mode.enableMetaKV == "true" {
+					cat.saveErrOnce = errors.New("tikv undetermined commit")
+					cat.saveCommit = true
+					cat.loadErrRemaining = 1
+				} else {
+					cat.loadErrRemaining = 1
+					catalog = &ambiguousObjectStoreCatalog{
+						memSnapshotCatalog: cat,
+						onSaveSnapshot: func(ctx context.Context, info *datapb.SnapshotInfo) error {
+							if err := cat.SaveSnapshot(ctx, info); err != nil {
+								return err
+							}
+							if info.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+								return merr.ErrIoFailed
+							}
+							return nil
+						},
+					}
+				}
+				sm, err := NewSnapshotMeta(ctx, catalog, cm)
+				require.NoError(t, err)
+				defer sm.Close()
+
+				// Attempt 1 commits segment 6001 with compacted deltalog owner 6011 and L0 all-partitions (-1) owner 6012, then fails ambiguously.
+				attempt1 := newTestSmallSnapshotData(100, 61, "adopt_delta")
+				attempt1.Segments = []*datapb.SegmentDescription{{
+					SegmentId:      6001,
+					PartitionId:    1,
+					NumOfRows:      10,
+					StorageVersion: storage.StorageV2,
+					Deltalogs: []*datapb.FieldBinlog{{
+						Binlogs: []*datapb.Binlog{
+							{LogID: 1, LogPath: cm.RootPath() + "/delta_log/100/1/6011/1"},
+							{LogID: 2, LogPath: cm.RootPath() + "/delta_log/100/-1/6012/2"},
+						},
+					}},
+				}}
+				attempt1.GCSegmentIDs = []int64{6001, 6011, 6012}
+				require.Error(t, sm.SaveSnapshot(ctx, attempt1))
+				require.True(t, sm.IsSegmentGCBlocked(100, 6001))
+				require.True(t, sm.IsSegmentGCBlocked(100, 6011), "pending protection must protect compacted deltalog owner before retry")
+				require.True(t, sm.IsSegmentGCBlocked(100, 6012), "pending protection must protect L0 all-partitions deltalog owner before retry")
+
+				// Attempt 2 retries on the same snapshotID with different candidate segment/owner and adopts Attempt 1.
+				attempt2 := newTestSmallSnapshotData(100, 61, "adopt_delta")
+				attempt2.Segments = []*datapb.SegmentDescription{{
+					SegmentId:      6099,
+					PartitionId:    1,
+					NumOfRows:      10,
+					StorageVersion: storage.StorageV2,
+					Deltalogs: []*datapb.FieldBinlog{{
+						Binlogs: []*datapb.Binlog{{LogID: 2, LogPath: cm.RootPath() + "/delta_log/100/1/6097/2"}},
+					}},
+				}}
+				attempt2.GCSegmentIDs = []int64{6099, 6097}
+				require.NoError(t, sm.SaveSnapshot(ctx, attempt2))
+				require.Equal(t, []int64{6001}, attempt2.SegmentIDs)
+				require.ElementsMatch(t, []int64{6001, 6011, 6012}, attempt2.GCSegmentIDs)
+
+				sm.RebuildAllSegmentProtection()
+				require.True(t, sm.IsSegmentGCBlocked(100, 6001))
+				require.True(t, sm.IsSegmentGCBlocked(100, 6011), "adopted snapshot must retain committed deltalog owner protection")
+				require.True(t, sm.IsSegmentGCBlocked(100, 6012), "adopted snapshot must retain L0 all-partitions deltalog owner protection")
+				require.False(t, sm.IsSegmentGCBlocked(100, 6099), "discarded retry segment must not remain protected")
+				require.False(t, sm.IsSegmentGCBlocked(100, 6097), "discarded retry deltalog owner must not remain protected")
+			})
+		}
+	})
+}

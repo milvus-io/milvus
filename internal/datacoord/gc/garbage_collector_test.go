@@ -6200,3 +6200,61 @@ func TestGarbageCollector_V0OrphansEarlyYield(t *testing.T) {
 		assert.FileExists(t, liveByBuild[9002])
 	})
 }
+
+func TestRecycleDroppedSegment_RechecksSnapshotProtectionWithoutSummaryMode(t *testing.T) {
+	ctx := t.Context()
+	m, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	defer dm.SnapshotMeta.Close()
+	im, err := index.NewIndexMeta(ctx, m.Catalog, []int64{100})
+	require.NoError(t, err)
+	require.False(t, im.UsesSegmentSummaries())
+
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	m.ChunkManager = cm
+	mockRoot := mockey.Mock(binlog.GetRootPath).Return(cm.RootPath()).Build()
+	defer mockRoot.UnPatch()
+
+	deltaPath := metautil.BuildDeltaLogPath(cm.RootPath(), 100, 10, 1001, 2)
+	require.NoError(t, cm.Write(ctx, deltaPath, []byte("delta-data")))
+
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             1001,
+		CollectionID:   100,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		State:          commonpb.SegmentState_Dropped,
+		StorageVersion: storage.StorageV2,
+		Deltalogs:      []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 2}}}},
+	})))
+
+	snapInfo := &datapb.SnapshotInfo{
+		Id:           5000,
+		CollectionId: 100,
+		Name:         "protect-child-delta",
+		State:        datapb.SnapshotState_SnapshotStateCommitted,
+	}
+	sm := dm.SnapshotMeta
+	sm.SnapshotID2Info.Insert(snapInfo.Id, snapInfo)
+	sm.SnapshotID2RefIndex.Insert(snapInfo.Id, snapshot.NewLoadedSnapshotRefIndex([]int64{1000, 1001}, nil))
+	sm.RebuildAllSegmentProtection()
+	require.True(t, sm.IsSegmentGCBlocked(100, 1001))
+
+	gc := NewGarbageCollector(m, meta.NewMockHandler(), GcOption{Cli: cm, IndexMeta: im, SnapshotMeta: sm})
+	defer gc.Close()
+
+	// Protected dropped child segment must survive RecycleDroppedSegment even when summary mode is disabled.
+	gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 1001)
+	require.NotNil(t, m.GetSegment(ctx, 1001))
+	require.FileExists(t, deltaPath)
+
+	// Once snapshot protection is removed, RecycleDroppedSegment reclaims both file and metadata.
+	sm.SnapshotID2Info.Remove(snapInfo.Id)
+	sm.SnapshotID2RefIndex.Remove(snapInfo.Id)
+	sm.RebuildAllSegmentProtection()
+	require.False(t, sm.IsSegmentGCBlocked(100, 1001))
+
+	gc.RecycleDroppedSegment(ctx, NewGCManifestReadIO(t), 1001)
+	require.Nil(t, m.GetSegment(ctx, 1001))
+	require.NoFileExists(t, deltaPath)
+}

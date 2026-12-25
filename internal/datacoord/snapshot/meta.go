@@ -659,13 +659,21 @@ func (sm *SnapshotMeta) loadUnloadedRefIndexes() bool {
 				mlog.Err(err))
 			refIndex.SetFailed()
 		} else {
-			refIndex.SetLoaded(snapshotData.SegmentIDs, snapshotData.BuildIDs, snapshotData.StorageManifests...)
+			refIndex.SetLoaded(snapshotData.GCSegmentIDs, snapshotData.BuildIDs, snapshotData.StorageManifests...)
 			mlog.Info(sm.loaderCtx, "loaded RefIndex",
 				mlog.Int64("id", id))
 		}
 		changed = true
 	})
 	return changed
+}
+
+func mergeGCSegmentIDs(existing, manifestIDs []int64) []int64 {
+	gcSegmentIDs := typeutil.NewUniqueSet(existing...)
+	gcSegmentIDs.Insert(manifestIDs...)
+	ids := gcSegmentIDs.Collect()
+	slices.Sort(ids)
+	return ids
 }
 
 // Close stops the background RefIndex loader goroutine.
@@ -721,6 +729,7 @@ func (sm *SnapshotMeta) saveSnapshot(ctx context.Context, snapshot *snapshotstor
 			snapshot.StorageManifests = append(snapshot.StorageManifests, &datapb.StorageV2SegmentManifest{SegmentId: segment.GetSegmentId(), Manifest: segment.GetManifestPath()})
 		}
 	}
+	snapshot.GCSegmentIDs = mergeGCSegmentIDs(snapshot.GCSegmentIDs, segmentIDs)
 
 	// Step 2: Persist via hybridSnapshotStore (MetaKV atomic MultiSave for eligible small
 	// snapshots, or existing 2PC object-storage flow).
@@ -745,18 +754,22 @@ func (sm *SnapshotMeta) saveSnapshot(ctx context.Context, snapshot *snapshotstor
 		}
 		replacement = &snapshotReplacement{legacy: legacy, retiring: deletingSnapshot(legacy)}
 	}
-	committed, ambiguous, err := store.Save(ctx, snapshot, replacement)
+	committed, refsLoaded, ambiguous, err := store.Save(ctx, snapshot, replacement)
 	if err != nil {
 		if ambiguous {
-			sm.recordPendingProtection(snapshotID, snapshot.SnapshotInfo.GetCompactionExpireTime(), snapshot.SegmentIDs, snapshot.BuildIDs)
+			sm.recordPendingProtection(snapshotID, snapshot.SnapshotInfo.GetCompactionExpireTime(), snapshot.GCSegmentIDs, snapshot.BuildIDs)
 		}
 		return err
 	}
 	snapshot.SnapshotInfo = committed
-
 	// Catalog committed — safe to insert into in-memory cache and register protection.
 	sm.pinMu.Lock()
-	sm.adoptCommittedSnapshot(snapshot)
+	if refsLoaded {
+		snapshot.GCSegmentIDs = mergeGCSegmentIDs(snapshot.GCSegmentIDs, snapshot.SegmentIDs)
+		sm.adoptCommittedSnapshot(snapshot)
+	} else {
+		sm.adoptUnloadedCommittedSnapshot(committed)
+	}
 	if replacement != nil {
 		deleteSnapshotActivePinsGauge(committed.GetCollectionId(), committed.GetName())
 		sm.swapSnapshotInfoLocked(replacement.legacy, replacement.retiring)
@@ -1832,9 +1845,10 @@ func (sm *SnapshotMeta) ManifestGenerationMatches(generation uint64) bool {
 }
 
 func (sm *SnapshotMeta) adoptCommittedSnapshot(data *snapshotstorage.SnapshotData) {
-	committed, segmentIDs, buildIDs := data.SnapshotInfo, data.SegmentIDs, data.BuildIDs
+	committed, buildIDs := data.SnapshotInfo, data.BuildIDs
+	gcSegmentIDs := mergeGCSegmentIDs(data.GCSegmentIDs, data.SegmentIDs)
 	refs := NewSnapshotRefIndex()
-	refs.SetLoaded(segmentIDs, buildIDs, data.StorageManifests...)
+	refs.SetLoaded(gcSegmentIDs, buildIDs, data.StorageManifests...)
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
 	sm.SnapshotID2Info.Insert(committed.GetId(), committed)
@@ -1843,7 +1857,14 @@ func (sm *SnapshotMeta) adoptCommittedSnapshot(data *snapshotstorage.SnapshotDat
 	// Register both compaction protection (TTL-bound) and GC protection (unconditional)
 	// for the referenced segments/buildIDs. Must run for ANY snapshot, including those
 	// with CompactionExpireTime==0, because GC protection has no TTL.
-	sm.registerSnapshotProtectionLocked(committed, segmentIDs, buildIDs)
+	sm.registerSnapshotProtectionLocked(committed, gcSegmentIDs, buildIDs)
+}
+
+func (sm *SnapshotMeta) adoptUnloadedCommittedSnapshot(committed *datapb.SnapshotInfo) {
+	sm.SnapshotID2Info.Insert(committed.GetId(), committed)
+	sm.SnapshotID2RefIndex.Insert(committed.GetId(), NewSnapshotRefIndex())
+	sm.addToSecondaryIndexes(committed)
+	sm.RebuildAllSegmentProtection()
 }
 
 // pendingSnapshotProtection keeps GC and compaction protection alive across
