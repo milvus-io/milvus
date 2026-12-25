@@ -461,10 +461,7 @@ func (s *Server) GetCollectionStatistics(ctx context.Context, req *datapb.GetCol
 						}
 					}
 					ref.Deref()
-					if outdated > 0 {
-						consistentCount = max(0, consistentCount-outdated)
-						s.meta.RecomputeDataView(ctx, req.CollectionID)
-					}
+					consistentCount = max(0, consistentCount-outdated)
 				}
 			}
 			mlog.Info(ctx, "calculated schema version consistency",
