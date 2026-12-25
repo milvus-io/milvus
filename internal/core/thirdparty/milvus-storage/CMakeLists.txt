@@ -15,7 +15,7 @@
 milvus_add_pkg_config("milvus-storage")
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY INCLUDE_DIRECTORIES "")
 # Temporary pin to milvus-io/milvus-storage#920 for ColumnLoader.
-set( milvus-storage_VERSION 179a9b9174af2a8c387d7dbdc1a2281e65b48502)
+set( milvus-storage_VERSION c7f0a6591fa9f987dbb313c8675f06b826be3770)
 set( GIT_REPOSITORY  "https://github.com/jiaqizho/milvus-storage.git")
 message(STATUS "milvus-storage repo: ${GIT_REPOSITORY}")
 message(STATUS "milvus-storage version: ${milvus-storage_VERSION}")

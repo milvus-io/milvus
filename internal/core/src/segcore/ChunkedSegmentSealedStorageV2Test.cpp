@@ -328,8 +328,11 @@ class BlockingMetadataReader : public milvus_storage::api::Reader {
     }
 
     arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    get_record_batch_reader(const std::string& predicate) const override {
-        return reader_->get_record_batch_reader(predicate);
+    get_record_batch_reader(const std::string& predicate,
+                            folly::Executor::KeepAlive<> executor,
+                            size_t parallelism) const override {
+        return reader_->get_record_batch_reader(
+            predicate, std::move(executor), parallelism);
     }
 
     OpenResult

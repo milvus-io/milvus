@@ -18,6 +18,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <numeric>
+#include <optional>
+#include <unordered_map>
 #include <utility>
 
 #include "cachinglayer/Utils.h"
@@ -123,21 +126,48 @@ struct StorageTakeOwner {
     std::vector<Json> json;
 };
 
+// CurrentCell reads only the selected rows of one logical chunk. Positions
+// preserve request order even when offsets alternate between chunks.
+struct StorageTakeRequest {
+    struct Location {
+        size_t group;
+        int64_t local;
+    };
+
+    FieldMeta field;
+    std::shared_ptr<const milvus_storage::api::ColumnAccessor> accessor;
+    std::string column_name;
+    folly::CancellationToken token;
+    TakeOptions options;
+    std::vector<Location> locations{};
+    std::vector<std::vector<int64_t>> groups{};
+    FixedVector<bool> skipped{};
+
+    OwnedTakeData
+    Gather(std::optional<size_t> group = std::nullopt,
+           bool validity_only = false) const;
+};
+
 class StorageTakeResult final : public TakeResult {
  public:
-    StorageTakeResult(DataType type,
-                      const TargetBitmapView* mask,
-                      OwnedTakeData data)
-        : type_(type), mask_(mask), data_(std::move(data)) {
+    explicit StorageTakeResult(StorageTakeRequest request)
+        : type_(request.field.get_data_type()),
+          target_(request.options.target_type),
+          count_(request.options.offsets.size),
+          mask_(request.options.candidate_mask),
+          request_(std::move(request)) {
+        if (request_->options.pin_policy == TakePinPolicy::Batch) {
+            GetOwn();
+        }
     }
 
     int64_t
     Size() const override {
-        return data_.size;
+        return count_;
     }
     TargetType
     GetTargetType() const override {
-        return data_.values.target_type;
+        return target_;
     }
     DataType
     GetDataType() const override {
@@ -145,10 +175,15 @@ class StorageTakeResult final : public TakeResult {
     }
     bool
     IsOwned() const override {
-        return true;
+        return !request_;
     }
     OwnedTakeData
     GetOwn() const override {
+        if (request_) {
+            ResetBorrowedPin();
+            data_ = request_->Gather();
+            request_.reset();
+        }
         return data_;
     }
 
@@ -156,22 +191,72 @@ class StorageTakeResult final : public TakeResult {
     NextBatch(TakeBatch* batch) override {
         AssertInfo(batch != nullptr, "Null take output");
         *batch = {};
-        if (done_ || Size() == 0) {
+        if (next_ == Size()) {
+            ResetBorrowedPin();
             return false;
         }
-        *batch = {data_.values, data_.validity, data_.data_skipped, Size()};
-        done_ = true;
+        const auto local = Select(next_);
+        auto end = Size();
+        if (request_) {
+            end = next_ + 1;
+            while (end < Size() && request_->locations[end].group == current_) {
+                ++end;
+            }
+        }
+        *batch = {data_.values,
+                  data_.validity.Subview(local),
+                  data_.data_skipped.Subview(local),
+                  end - next_};
+        batch->values.offset += local;
+        next_ = end;
         return true;
     }
 
  private:
+    void
+    ResetBorrowedPin() const noexcept override {
+        if (request_) {
+            data_ = {};
+            current_.reset();
+        }
+    }
+
+    int64_t
+    Select(int64_t index, bool read_data = true) const {
+        if (!request_) {
+            return index;
+        }
+        // Dense getter ranges and other single-chunk requests already have
+        // the final layout. The first data read can release the plan.
+        if (request_->groups.empty()) {
+            if (read_data || target_ == TargetType::None) {
+                GetOwn();
+            } else if (!data_.owner) {
+                data_ = request_->Gather(std::nullopt, true);
+            }
+            return index;
+        }
+        const auto [group, local] = request_->locations[index];
+        if (current_ != group ||
+            (read_data && data_.values.target_type != target_)) {
+            ResetBorrowedPin();
+            data_ = request_->Gather(group, !read_data);
+            current_ = group;
+        }
+        return local;
+    }
+
     TakeItemState
     PrepareItem(int64_t index, bool read_data) const override {
         AssertInfo(!mask_ || (*mask_)[index],
                    "Take position {} was excluded by the candidate mask",
                    index);
-        return {!data_.validity || data_.validity[index],
-                read_data && data_.data_skipped && data_.data_skipped[index]};
+        if (!read_data && request_ && !request_->field.is_nullable()) {
+            return {};
+        }
+        const auto local = Select(index, read_data);
+        return {!data_.validity || data_.validity[local],
+                read_data && data_.data_skipped && data_.data_skipped[local]};
     }
 
     const void*
@@ -180,20 +265,25 @@ class StorageTakeResult final : public TakeResult {
             return nullptr;
         }
         return static_cast<const uint8_t*>(data_.values.data) +
-               index * data_.values.byte_width;
+               LocalIndex(index) * data_.values.byte_width;
+    }
+
+    int64_t
+    LocalIndex(int64_t index) const {
+        return request_ ? request_->locations[index].local : index;
     }
 
     std::string_view
     StringViewAt(int64_t index, TakeItemState& state) const override {
         return PrepareValue(index, state)
-                   ? data_.values.data_as<std::string_view>()[index]
+                   ? data_.values.data_as<std::string_view>()[LocalIndex(index)]
                    : std::string_view{};
     }
 
     std::string_view
     JsonViewAt(int64_t index, TakeItemState& state) const override {
         return PrepareValue(index, state)
-                   ? data_.values.data_as<Json>()[index].data()
+                   ? data_.values.data_as<Json>()[LocalIndex(index)].data()
                    : std::string_view{};
     }
 
@@ -203,9 +293,13 @@ class StorageTakeResult final : public TakeResult {
     }
 
     const DataType type_;
+    const TargetType target_;
+    const int64_t count_;
     const TargetBitmapView* const mask_;
-    const OwnedTakeData data_;
-    bool done_ = false;
+    mutable std::optional<StorageTakeRequest> request_;
+    mutable OwnedTakeData data_;
+    mutable std::optional<size_t> current_;
+    int64_t next_ = 0;
 };
 
 StorageColumn::StorageColumn(FieldMeta field_meta,
@@ -430,27 +524,17 @@ StorageColumn::Scan(OpContext* ctx, const ScanOptions& options) const {
     return std::make_unique<Cursor>(*this, ctx, options);
 }
 
-TakeResultPtr
-StorageColumn::Take(OpContext* ctx, TakeOptions options) const {
-    const auto type = field_.get_data_type();
-    const auto target = options.target_type;
-    const auto count = options.offsets.size;
-    const auto* mask = options.candidate_mask;
-    AssertInfo(target == TargetType::None || CanReadAsTargetType(type, target),
-               "Invalid take target for field {}",
-               field_.get_id().get());
-    AssertInfo(count >= 0 && (count == 0 || options.offsets.HasData()) &&
-                   (!mask || mask->size() == count),
-               "Invalid storage take offsets or candidate mask");
-    if (Token(ctx).isCancellationRequested()) {
-        ThrowInfo(ErrorCode::FollyCancel, "Storage take canceled");
-    }
-
+OwnedTakeData
+StorageTakeRequest::Gather(std::optional<size_t> group,
+                           bool validity_only) const {
+    const auto target = validity_only ? TargetType::None : options.target_type;
+    const auto count = group ? static_cast<int64_t>(groups[*group].size())
+                             : options.offsets.size;
     auto owner = std::make_shared<StorageTakeOwner>();
     OwnedTakeData result;
     result.owner = owner;
     result.size = count;
-    if (IsNullable()) {
+    if (field.is_nullable()) {
         owner->validity.resize(count, true);
         result.validity = ValidityView::FromExpanded(owner->validity.data());
     }
@@ -466,73 +550,81 @@ StorageColumn::Take(OpContext* ctx, TakeOptions options) const {
         owner->booleans.resize(count);
         result.values = {target, owner->booleans.data(), 0, sizeof(bool)};
     } else if (target != TargetType::None) {
-        const auto width = field_.get_sizeof();
+        const auto width = field.get_sizeof();
         owner->fixed = std::make_unique<uint8_t[]>(count * width);
         result.values = {
             target, owner->fixed.get(), 0, static_cast<int32_t>(width)};
     }
 
-    // Selection is by request position. A masked position must not even
-    // dereference its offset, which can be an invalid sentinel.
-    const bool filter = options.filter && target != TargetType::None;
-    if (mask || filter) {
+    if (!skipped.empty()) {
         owner->skipped.resize(count, false);
         result.data_skipped = ValidityView::FromExpanded(owner->skipped.data());
     }
-    std::vector<int64_t> selected;
-    selected.reserve(mask ? mask->count() : count);
-    for (int64_t i = 0; i < count; ++i) {
-        if (mask && !(*mask)[i]) {
-            owner->skipped[i] = true;
+    // Batch and single-chunk requests use input order directly. GetOwn
+    // scatters one chunk at a time and releases its Arrow batches before the next read.
+    const auto first = group.value_or(0);
+    const auto end = group ? first + 1 : std::max<size_t>(1, groups.size());
+    const bool scatter = !skipped.empty() || (!group && !groups.empty());
+    for (auto id = first; id < end; ++id) {
+        if (token.isCancellationRequested()) {
+            ThrowInfo(ErrorCode::FollyCancel, "Storage take canceled");
+        }
+        const auto size =
+            groups.empty() ? count : static_cast<int64_t>(groups[id].size());
+        std::vector<int64_t> selected;
+        std::vector<int64_t> destinations;
+        selected.reserve(size);
+        if (scatter) {
+            destinations.reserve(size);
+        }
+        for (int64_t j = 0; j < size; ++j) {
+            const auto pos = groups.empty() ? j : groups[id][j];
+            const auto dest = group ? j : pos;
+            const bool skip = !skipped.empty() && skipped[pos];
+            if (skip) {
+                owner->skipped[dest] = true;
+            }
+            if ((options.candidate_mask && !(*options.candidate_mask)[pos]) ||
+                (!field.is_nullable() &&
+                 (target == TargetType::None || skip))) {
+                continue;
+            }
+            selected.push_back(options.offsets[pos]);
+            if (scatter) {
+                destinations.push_back(dest);
+            }
+        }
+        if (selected.empty()) {
             continue;
         }
-        const auto offset = options.offsets[i];
-        AssertInfo(offset >= 0 && offset < loaded_.num_rows,
-                   "Take offset {} out of range",
-                   offset);
-        if (filter) {
-            const auto id =
-                milvus::GetChunkIDByOffset(offset, Boundaries(ctx)).first;
-            owner->skipped[i] = options.filter->CanSkipPhysicalCell(id);
-        }
-        if (IsNullable() ||
-            (target != TargetType::None && (!filter || !owner->skipped[i]))) {
-            selected.push_back(offset);
-        }
-    }
-    if (!selected.empty()) {
         const auto selected_count = selected.size();
-        auto data =
-            Read(loaded_.accessor->take_async(std::move(selected), Token(ctx)));
+        auto data = Read(accessor->take_async(std::move(selected), token));
         if (data.rows.size() != selected_count) {
             ThrowInfo(ErrorCode::DataFormatBroken,
                       "Incomplete storage take for field {}",
-                      field_.get_id().get());
+                      field.get_id().get());
         }
         arrow::ArrayVector arrays;
         arrays.reserve(data.batches.size());
         for (const auto& batch : data.batches) {
-            arrays.push_back(ColumnArray(batch, field_, loaded_.column_name));
+            arrays.push_back(ColumnArray(batch, field, column_name));
         }
-        size_t source = 0;
-        for (int64_t i = 0; i < count; ++i) {
-            const bool skipped = result.data_skipped && result.data_skipped[i];
-            if ((mask && !(*mask)[i]) || (!IsNullable() && skipped)) {
-                continue;
-            }
-            const auto [index, row] = data.rows[source++];
+        for (size_t j = 0; j < selected_count; ++j) {
+            const auto i = scatter ? destinations[j] : static_cast<int64_t>(j);
+            const bool skip = result.data_skipped && result.data_skipped[i];
+            const auto [index, row] = data.rows[j];
             if (index < 0 || static_cast<size_t>(index) >= arrays.size() ||
                 row < 0 || row >= arrays[index]->length()) {
                 ThrowInfo(ErrorCode::DataFormatBroken,
                           "Invalid storage take reference for field {}",
-                          field_.get_id().get());
+                          field.get_id().get());
             }
             const auto& array = *arrays[index];
             if (array.IsNull(row)) {
                 owner->validity[i] = false;
                 continue;
             }
-            if (skipped || target == TargetType::None) {
+            if (skip || target == TargetType::None) {
                 continue;
             }
             if (target == TargetType::StringView ||
@@ -557,7 +649,87 @@ StorageColumn::Take(OpContext* ctx, TakeOptions options) const {
             }
         }
     }
-    return std::make_unique<StorageTakeResult>(type, mask, std::move(result));
+    return result;
+}
+
+TakeResultPtr
+StorageColumn::Take(OpContext* ctx, TakeOptions options) const {
+    const auto type = field_.get_data_type();
+    const auto target = options.target_type;
+    const auto count = options.offsets.size;
+    const auto* mask = options.candidate_mask;
+    AssertInfo(target == TargetType::None || CanReadAsTargetType(type, target),
+               "Invalid take target for field {}",
+               field_.get_id().get());
+    AssertInfo(count >= 0 && (count == 0 || options.offsets.HasData()) &&
+                   (!mask || mask->size() == count),
+               "Invalid storage take offsets or candidate mask");
+    if (Token(ctx).isCancellationRequested()) {
+        ThrowInfo(ErrorCode::FollyCancel, "Storage take canceled");
+    }
+
+    StorageTakeRequest request{
+        field_, loaded_.accessor, loaded_.column_name, Token(ctx), options};
+    const bool filter = options.filter && target != TargetType::None;
+    const bool split = options.pin_policy == TakePinPolicy::CurrentCell &&
+                       count > 1 &&
+                       (IsNullable() || target != TargetType::None);
+    const auto* bounds =
+        (filter || split) && count > 0 && (!mask || !mask->none())
+            ? &Boundaries(ctx)
+            : nullptr;
+    if (mask || filter) {
+        request.skipped.resize(count, false);
+    }
+
+    std::unordered_map<size_t, size_t> group_ids;
+    size_t group = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        if (mask && !(*mask)[i]) {
+            // Masked offsets may be sentinels. Keep their slots in the current run.
+            request.skipped[i] = true;
+        } else {
+            const auto offset = options.offsets[i];
+            AssertInfo(offset >= 0 && offset < loaded_.num_rows,
+                       "Take offset {} out of range",
+                       offset);
+            if (!bounds) {
+                continue;
+            }
+            const auto id = milvus::GetChunkIDByOffset(offset, *bounds).first;
+            if (filter) {
+                request.skipped[i] = options.filter->CanSkipPhysicalCell(id);
+            }
+            if (split) {
+                group =
+                    group_ids.try_emplace(id, group_ids.size()).first->second;
+            }
+        }
+
+        // A single chunk, including ColumnGetter's dense range, needs no
+        // position map. Start one only when the second chunk is encountered.
+        if (group_ids.size() < 2) {
+            continue;
+        }
+        if (request.groups.empty()) {
+            auto& first = request.groups.emplace_back(i);
+            std::iota(first.begin(), first.end(), int64_t{0});
+        }
+        if (group == request.groups.size()) {
+            request.groups.emplace_back();
+        }
+        request.groups[group].push_back(i);
+    }
+    if (!request.groups.empty()) {
+        request.locations.resize(count);
+        for (size_t id = 0; id < request.groups.size(); ++id) {
+            const auto& positions = request.groups[id];
+            for (size_t j = 0; j < positions.size(); ++j) {
+                request.locations[positions[j]] = {id, static_cast<int64_t>(j)};
+            }
+        }
+    }
+    return std::make_unique<StorageTakeResult>(std::move(request));
 }
 
 }  // namespace milvus
