@@ -51,10 +51,8 @@ func NewWALImplsTestFramework(t *testing.T, messageCount int, b OpenerBuilderImp
 	}
 }
 
-// Run runs the test framework.
-// if test failed, a error will be returned.
+// Run exercises the WAL on multiple channels after the opener is ready.
 func (f walImplsTestFramework) Run() {
-	// create opener.
 	o, err := f.b.Build()
 	require.NoError(f.t, err)
 	require.NotNil(f.t, o)
