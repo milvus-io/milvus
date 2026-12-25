@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "storage/LoadScheduling.h"
+#include "storage/AsyncFileIO.h"
 #include "segcore/storagev2translator/ManifestGroupTranslator.h"
 
 #include <algorithm>
@@ -744,7 +744,7 @@ ManifestGroupTranslator::GetCellsLegacy(
         ctx ? ctx->cancellation_token : folly::CancellationToken{},
         caller_token);
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
-    const auto order = storage::GetLoadOrder(
+    const auto writes = storage::AsyncFileIO::CaptureWriteContext(
         co_await folly::coro::co_current_executor, ctx, priority);
     std::vector<CellResult> cells;
     cells.reserve(cids.size());
@@ -754,7 +754,7 @@ ManifestGroupTranslator::GetCellsLegacy(
 
     // Submit cell-batch loading tasks
     auto finalize_cell =
-        [this, priority, write_context = ChunkWriteContext{token, order}](
+        [this, priority, write_context = ChunkWriteContext{token, writes}](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             const int64_t cid) {
             return folly::coro::blockingWait(
@@ -813,7 +813,7 @@ ManifestGroupTranslator::GetCellsViaAsyncPipeline(
     milvus::OpContext* ctx,
     std::vector<milvus::segcore::CellSpec> cell_specs) const {
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
-    const auto order = storage::GetLoadOrder(
+    const auto writes = storage::AsyncFileIO::CaptureWriteContext(
         co_await folly::coro::co_current_executor, ctx, priority);
     LOG_INFO(
         "[StorageV3] translator {} uses async load pipeline for {} cells in "
@@ -825,21 +825,20 @@ ManifestGroupTranslator::GetCellsViaAsyncPipeline(
     AsyncLoadPipelineOptions options{
         .read_window_bytes = static_cast<size_t>(async_read_window_bytes_),
         .load_priority = load_priority_};
-    const auto backend = storage::AsyncFileIO::GetBackend();
     if (use_mmap_) {
-        options.finalization_executor_provider = [backend] {
+        options.finalization_executor_provider = [backend = writes.backend] {
             return storage::GetLocalFileWriteExecutor(backend);
         };
     }
     auto finalize_cell =
-        [this, priority, order, backend](
+        [this, priority, writes](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             const int64_t cid,
             const folly::CancellationToken& token) {
             return LoadGroupChunk(tables,
                                   static_cast<milvus::cachinglayer::cid_t>(cid),
                                   priority,
-                                  {token, order, backend});
+                                  {token, writes});
         };
     co_return co_await LoadCellsAsync(ctx,
                                       segment_id_,
