@@ -22,11 +22,14 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/milvuspb"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
+	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/pkg/v2/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
@@ -420,4 +423,29 @@ func (suite *LoadCollectionJobSuite) TestGetLocalReplicaConfig_AllocIDError() {
 
 func TestLoadCollectionJob(t *testing.T) {
 	suite.Run(t, new(LoadCollectionJobSuite))
+}
+
+func TestGenerateReplicasPreservesPriorityOnTransfer(t *testing.T) {
+	for _, priority := range []commonpb.LoadPriority{commonpb.LoadPriority_HIGH, commonpb.LoadPriority_LOW} {
+		incoming := commonpb.LoadPriority_LOW
+		if priority == commonpb.LoadPriority_LOW {
+			incoming = commonpb.LoadPriority_HIGH
+		}
+		req := &AlterLoadConfigRequest{
+			Meta: meta.NewMeta(func() (int64, error) { return 2, nil }, nil, session.NewNodeManager()),
+			Current: CurrentLoadConfig{Replicas: map[int64]*meta.Replica{
+				1: meta.NewReplica(&querypb.Replica{ID: 1, CollectionID: 100, ResourceGroup: "RG1", LoadPriority: priority}),
+			}},
+			Expected: ExpectedLoadConfig{ExpectedReplicaNumber: map[string]int{"RG2": 2}, ExpectedPriority: incoming},
+		}
+		// The existing replica moves and the extra replica uses the requested priority.
+		configs, err := req.generateReplicas(context.Background())
+		require.NoError(t, err)
+		require.Len(t, configs, 2)
+		require.Equal(t, int64(1), configs[0].GetReplicaId())
+		require.Equal(t, "RG2", configs[0].GetResourceGroupName())
+		require.Equal(t, priority, configs[0].GetPriority())
+		require.Equal(t, int64(2), configs[1].GetReplicaId())
+		require.Equal(t, incoming, configs[1].GetPriority())
+	}
 }
