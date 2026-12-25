@@ -725,6 +725,11 @@ type ReturnErrMsg struct {
 	Message string `json:"message"`
 }
 
+type LoadPartitionsReq struct {
+	PartitionsReq
+	Priority string `json:"priority"`
+}
+
 type PartitionsReq struct {
 	// CollectionNameReq
 	DbName         string   `json:"dbName"`

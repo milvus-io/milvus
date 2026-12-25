@@ -3396,21 +3396,21 @@ func Test_truncateCollectionTask_PostExecute(t *testing.T) {
 
 func TestLoadCollectionDefaultPriority(t *testing.T) {
 	params := paramtable.Get()
-	key := params.QueryCoordCfg.DefaultLoadPriority.Key
+	key := params.ProxyCfg.DefaultLoadPriority.Key
 	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+	require.Equal(t, "proxy.defaultLoadPriority", key)
+	require.NoError(t, params.Save(key, " low "))
+	require.Equal(t, "LOW", params.ProxyCfg.DefaultLoadPriority.GetValue())
+	require.NoError(t, params.Save(key, "LWO"))
+	require.Equal(t, "HIGH", params.ProxyCfg.DefaultLoadPriority.GetValue())
 
-	req := &milvuspb.LoadCollectionRequest{}
-	task := &LoadCollectionTask{LoadCollectionRequest: req}
 	check := func(value string, want commonpb.LoadPriority) {
 		t.Helper()
-		req.LoadParams = map[string]string{LoadPriorityName: value}
-		got, err := task.resolveLoadPriority()
+		got, err := resolveLoadPriority(value)
 		require.NoError(t, err)
 		assert.Equal(t, want, got)
 	}
-	got, err := task.resolveLoadPriority()
-	require.NoError(t, err)
-	assert.Equal(t, commonpb.LoadPriority_HIGH, got)
+	check("", commonpb.LoadPriority_HIGH)
 	check("low", commonpb.LoadPriority_LOW)
 	check("LOW", commonpb.LoadPriority_LOW)
 	check(" Low ", commonpb.LoadPriority_LOW)
@@ -3421,14 +3421,14 @@ func TestLoadCollectionDefaultPriority(t *testing.T) {
 	check("high", commonpb.LoadPriority_HIGH)
 	check(" HiGh ", commonpb.LoadPriority_HIGH)
 
-	req.LoadParams = map[string]string{LoadPriorityName: "loow"}
-	require.ErrorIs(t, task.Execute(context.Background()), merr.ErrParameterInvalid)
-
-	req.LoadParams = nil
-	req.Refresh = true
-	got, err = task.resolveLoadPriority()
-	require.NoError(t, err)
-	assert.Equal(t, commonpb.LoadPriority_LOW, got)
+	invalid := strings.Repeat("x", 4096)
+	loadParams := map[string]string{LoadPriorityName: invalid}
+	collection := &LoadCollectionTask{LoadCollectionRequest: &milvuspb.LoadCollectionRequest{LoadParams: loadParams}}
+	err := collection.Execute(context.Background())
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.NotContains(t, err.Error(), invalid)
+	partition := &LoadPartitionsTask{LoadPartitionsRequest: &milvuspb.LoadPartitionsRequest{LoadParams: loadParams}}
+	require.ErrorIs(t, partition.Execute(context.Background()), merr.ErrParameterInvalid)
 }
 
 func Test_loadCollectionTask_Execute(t *testing.T) {
@@ -3654,6 +3654,75 @@ func TestLoadCollectionTaskPostExecuteSkipsFailedStatus(t *testing.T) {
 	}
 
 	assert.NoError(t, task.PostExecute(context.Background()))
+}
+
+func TestLoadPartitionsDefaultPriority(t *testing.T) {
+
+	ctx := context.Background()
+	params := paramtable.Get()
+	key := params.ProxyCfg.DefaultLoadPriority.Key
+	require.NoError(t, params.Save(key, "LOW"))
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(ctx, "db", "items").Return(1, nil)
+	cache.EXPECT().GetPartitionID(ctx, "db", "items", "p").Return(2, nil)
+	cache.EXPECT().GetCollectionSchema(ctx, "db", "items").Return(mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vector", DataType: schemapb.DataType_FloatVector},
+		},
+	}), nil)
+	coord := mocks.NewMockMixCoordClient(t)
+	coord.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+		Status:     merr.Success(),
+		IndexInfos: []*indexpb.IndexInfo{{FieldID: 101, IndexID: 1}},
+	}, nil)
+	coord.EXPECT().LoadCollection(mock.Anything, mock.MatchedBy(func(req *querypb.LoadCollectionRequest) bool {
+		return req.GetRefresh() && req.GetPriority() == commonpb.LoadPriority_LOW
+	})).Return(merr.Success(), nil).Once()
+	refresh := &LoadCollectionTask{
+		LoadCollectionRequest: &milvuspb.LoadCollectionRequest{
+			Base:           &commonpb.MsgBase{},
+			DbName:         "db",
+			CollectionName: "items",
+			Refresh:        true,
+			ReplicaNumber:  1,
+		},
+		ctx:      ctx,
+		mixCoord: coord,
+		baseTask: baseTask{MetaCache: cache},
+	}
+	require.NoError(t, refresh.Execute(ctx))
+
+	check := func(raw string, want commonpb.LoadPriority) {
+		t.Helper()
+		task := &LoadPartitionsTask{
+			LoadPartitionsRequest: &milvuspb.LoadPartitionsRequest{
+				Base:           &commonpb.MsgBase{},
+				DbName:         "db",
+				CollectionName: "items",
+				PartitionNames: []string{"p"},
+				ReplicaNumber:  1,
+			},
+			ctx:      ctx,
+			mixCoord: coord,
+			baseTask: baseTask{MetaCache: cache},
+		}
+		if raw != "" {
+			task.LoadParams = map[string]string{LoadPriorityName: raw}
+		}
+		coord.EXPECT().LoadPartitions(mock.Anything, mock.MatchedBy(func(req *querypb.LoadPartitionsRequest) bool {
+			return req.GetPriority() == want
+		})).Return(merr.Success(), nil).Once()
+		require.NoError(t, task.Execute(ctx))
+	}
+	check("", commonpb.LoadPriority_LOW)
+	check(" HIGH ", commonpb.LoadPriority_HIGH)
+
+	require.NoError(t, params.Save(key, "HIGH"))
+	check("", commonpb.LoadPriority_HIGH)
+	check(" LoW ", commonpb.LoadPriority_LOW)
 }
 
 func Test_loadPartitionTask_Execute(t *testing.T) {
