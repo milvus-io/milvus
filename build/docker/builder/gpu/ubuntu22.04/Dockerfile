@@ -1,3 +1,5 @@
+FROM ghcr.io/astral-sh/uv:0.11.23 AS uv
+
 FROM nvidia/cuda:13.2.0-devel-ubuntu22.04 as builder
 
 ARG TARGETARCH
@@ -14,9 +16,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget curl ca-ce
     apt-get remove --purge -y && \
     rm -rf /var/lib/apt/lists/*
 
+COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
+ENV UV_PYTHON_BIN_DIR=/usr/local/bin
+ENV UV_TOOL_DIR=/opt/uv/tools
+ENV UV_TOOL_BIN_DIR=/usr/local/bin
+ENV PYTHON=python3.12
 # cuda-tile is the cuTile kernel generator that the cuVS GPU backend (the
 # default knowhere index engine with WITH_GPU=ON) requires at configure time.
-RUN pip3 install conan==2.33.0 'cuda-tile[tileiras]==1.9.0'
+# cuda-tile 1.9.0 requires Python >=3.11, but the base image's pip3 is
+# Python 3.10, so install it into a standalone Python 3.12 provided by uv.
+RUN uv python install 3.12.13 && \
+    ln -s /usr/local/bin/python3.12 /usr/local/bin/python3 && \
+    uv pip install --python python3.12 --system --break-system-packages \
+        setuptools==80.9.0 wheel==0.45.1 \
+        'cuda-tile[tileiras]==1.9.0' && \
+    pip3 install conan==2.33.0
 
 # upgrade gcc to 12
 RUN apt-get update && apt-get install -y gcc-12 g++-12 && cd /usr/bin \
