@@ -81,7 +81,7 @@ JsonProjectedIndexArtifact::SerializeImpl(Output& sink) const {
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {
         // Certify the null-offset semantics even when no rows were invalid.
         if (validity_version_ == ValidityVersion::V1) {
-            sink.PutMeta("json_projection_validity_version", nlohmann::json(1));
+            sink.PutMeta(JSON_PROJECTION_VALIDITY_VERSION, nlohmann::json(1));
         }
         const auto has_non_exist = !non_exist_offsets_.empty();
         sink.PutMeta(std::string(kHasNonExistMeta),

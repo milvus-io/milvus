@@ -1675,6 +1675,7 @@ PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info) {
     load_index_info.index_family.clear();
     load_index_info.index_value_type = DataType::NONE;
     load_index_info.index_caps = {};
+    load_index_info.incompatible_json_projection_validity = false;
     auto metadata = std::make_shared<LoadIndexInfo>(load_index_info);
     // The decision and policy belong to this generation, even after a config refresh.
     metadata->warmup_policy = "disable";
@@ -1693,10 +1694,12 @@ PrepareLazySealedIndexSlot(LoadIndexInfo& load_index_info) {
                               metadata->segment_id,
                               metadata->field_id,
                               "CreateSealedIndexCacheSlot");
-            return IndexInventory::ResolvedData{std::move(attempt.index_family),
-                                                attempt.index_value_type,
-                                                attempt.index_caps,
-                                                std::move(attempt.index)};
+            return IndexInventory::ResolvedData{
+                std::move(attempt.index_family),
+                attempt.index_value_type,
+                attempt.index_caps,
+                std::move(attempt.index),
+                attempt.incompatible_json_projection_validity};
         };
 }
 
@@ -1800,6 +1803,8 @@ MakeSealedIndexCapability(const LoadIndexInfo& info) {
     meta.value_type = info.index_value_type;
     meta.caps = info.index_caps;
     meta.params = registration.params;
+    meta.incompatible_json_projection_validity =
+        info.incompatible_json_projection_validity;
     return meta;
 }
 
@@ -1849,6 +1854,8 @@ LoadIndexData(milvus::tracer::TraceContext& ctx,
     load_index_info->index_family = loader->Family();
     load_index_info->index_value_type = loader->ValueType();
     load_index_info->index_caps = loader->Caps();
+    load_index_info->incompatible_json_projection_validity =
+        loader->HasIncompatibleJsonProjectionValidity();
 
     load_index_info->index = loader->CreateIndex(op_ctx);
 }

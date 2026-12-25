@@ -160,6 +160,9 @@ struct IndexCapabilityEntry {
 
     // Pre-pin runtime parameters (e.g. NGRAM min_gram) consulted by selection.
     ScalarIndexRuntimeParams params;
+
+    // Missing or unsupported validity evidence for predicates, not EXISTS.
+    bool incompatible_json_projection_validity{false};
 };
 
 struct StaticIndexCapability {

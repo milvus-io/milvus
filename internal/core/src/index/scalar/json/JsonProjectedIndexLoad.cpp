@@ -513,6 +513,40 @@ AnnotateJsonProjectionCompleteness(Config params, storage::FileSource& source) {
 }
 
 bool
+HasIncompatibleJsonProjectionValidity(std::string_view requested_family,
+                                      std::string_view resolved_family,
+                                      const Config& params,
+                                      const nlohmann::json* packed_metadata,
+                                      bool has_valid_bitset) {
+    if (!IsJsonFieldType(params)) {
+        return false;
+    }
+    const bool array = IsJsonArrayProjection(params);
+    if (array && resolved_family == families::kBitmap) {
+        // Postings cannot distinguish empty arrays from invalid projections.
+        return !has_valid_bitset;
+    }
+    // HYBRID already required arrays when delegating to INVERTED.
+    if (!(array && requested_family == families::kInverted) &&
+        requested_family != families::kNgram) {
+        return false;
+    }
+    if (!packed_metadata ||
+        !packed_metadata->contains(JSON_PROJECTION_VALIDITY_VERSION)) {
+        return true;
+    }
+    const auto& version = packed_metadata->at(JSON_PROJECTION_VALIDITY_VERSION);
+    if (!version.is_number_integer() ||
+        (!version.is_number_unsigned() && version.get<int64_t>() < 0) ||
+        version.get<uint64_t>() == 0) {
+        ThrowInfo(DataFormatBroken,
+                  "invalid JSON projection validity version: {}",
+                  version.dump());
+    }
+    return version.get<uint64_t>() != 1;
+}
+
+bool
 IsJsonArrayProjection(const Config& params) {
     return IsJsonFieldType(params) &&
            ParseCastType(params).data_type() == JsonCastType::DataType::ARRAY;

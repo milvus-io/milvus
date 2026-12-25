@@ -23,6 +23,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/Consts.h"
 #include "index/Families.h"
 #include "index/IndexTypeAdapter.h"
 #include "index/LoadResource.h"
@@ -31,6 +32,7 @@
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "nlohmann/json.hpp"
 #include "segcore/Types.h"
@@ -350,6 +352,68 @@ TEST_F(SealedIndexLoaderTest, MarisaCreatesIndexBeforeLoadingRequestStorage) {
         EXPECT_TRUE(hits[1]);
         EXPECT_TRUE(hits[2]);
     }
+}
+
+// Only a persisted integer version of 1 proves compatibility, regardless of request parameters.
+TEST(JsonProjectionValidityTest, OnlyVersionOneIsCompatible) {
+    using namespace index::families;
+    for (const auto* family : {kInverted, kNgram}) {
+        SCOPED_TRACE(family);
+        const Config params{
+            {"field_type", DataType::JSON},
+            {JSON_CAST_TYPE,
+             std::string_view(family) == kInverted ? "ARRAY_DOUBLE"
+                                                   : "VARCHAR"},
+            {index::JSON_PROJECTION_VALIDITY_VERSION, 1}};
+        auto is_incompatible = [&](const nlohmann::json* metadata) {
+            return index::HasIncompatibleJsonProjectionValidity(
+                family, family, params, metadata, false);
+        };
+        EXPECT_TRUE(is_incompatible(nullptr));
+        auto metadata = nlohmann::json::object();
+        EXPECT_TRUE(is_incompatible(&metadata));
+        auto& version = metadata[index::JSON_PROJECTION_VALIDITY_VERSION];
+        version = 1;
+        EXPECT_FALSE(is_incompatible(&metadata));
+        version = 1u;
+        EXPECT_FALSE(is_incompatible(&metadata));
+        version = 2;
+        EXPECT_TRUE(is_incompatible(&metadata));
+        version = std::numeric_limits<uint64_t>::max();
+        EXPECT_TRUE(is_incompatible(&metadata));
+        for (const auto& invalid :
+             nlohmann::json::array({nullptr, true, "1", 1.0, 0, 0u, -1})) {
+            version = invalid;
+            EXPECT_THROW(is_incompatible(&metadata), SegcoreError);
+        }
+    }
+}
+
+// HYBRID array projections need a validity bitset for BITMAP but no version marker for INVERTED.
+TEST(JsonProjectionValidityTest, DistinguishRequestedAndResolvedFamilies) {
+    using namespace index::families;
+    Config params{{"field_type", DataType::JSON},
+                  {JSON_CAST_TYPE, "ARRAY_DOUBLE"}};
+    const nlohmann::json metadata{{index::JSON_PROJECTION_VALIDITY_VERSION, 1}};
+    for (const auto* source :
+         {static_cast<const nlohmann::json*>(nullptr), &metadata}) {
+        for (bool present : {false, true}) {
+            EXPECT_EQ(index::HasIncompatibleJsonProjectionValidity(
+                          kHybrid, kBitmap, params, source, present),
+                      !present);
+        }
+    }
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kInverted, params, nullptr, false));
+    params[JSON_CAST_TYPE] = "DOUBLE";
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kInverted, kInverted, params, nullptr, false));
+    params["field_type"] = DataType::ARRAY;
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kBitmap, params, nullptr, false));
+    params["field_type"] = DataType::VARCHAR;
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kNgram, kNgram, params, nullptr, false));
 }
 
 TEST_F(SealedIndexLoaderTest, PackedScalarLoadRequiresActualFileMetadata) {
