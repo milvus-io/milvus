@@ -191,23 +191,23 @@ TEST_F(FileWriterTest, FinishReportsCloseFailure) {
 }
 
 TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
-    const auto backend = AsyncFileIO::GetBackend();
-    auto restore = folly::makeGuard([&] { AsyncFileIO::SetBackend(backend); });
-    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
-    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
+    const FileWriterOptions options{.priority = io::Priority::MIDDLE,
+                                    .backend = AsyncFileIO::Backend::Pool,
+                                    .mode = WriteMode::BUFFERED,
+                                    .fdatasync_on_finish = true};
     for (int final_error : {0, EIO}) {
-        FileWriter writer((test_dir_ / "sync_retry").string());
-        writer.SetFdatasyncOnFinish();
-        writer.Write("x", 1);
+        auto writer = folly::coro::blockingWait(FileWriter::OpenSequentialAsync(
+            (test_dir_ / "sync_retry").string(), options));
+        writer->Write("x", 1);
         int attempts = 0;
-        FileWriterTestAccessor::SetSyncResultHook(writer, [&] {
+        FileWriterTestAccessor::SetSyncResultHook(*writer, [&] {
             errno = ++attempts <= 2 ? EINTR : final_error;
             return errno == 0 ? 0 : -1;
         });
         if (final_error == 0) {
-            EXPECT_EQ(writer.Finish(), 1);
+            EXPECT_EQ(writer->Finish(), 1);
         } else {
-            EXPECT_THROW(writer.Finish(), std::exception);
+            EXPECT_THROW(writer->Finish(), std::exception);
         }
         EXPECT_EQ(attempts, 3);
     }
