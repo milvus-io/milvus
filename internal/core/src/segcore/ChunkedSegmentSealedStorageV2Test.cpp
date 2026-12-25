@@ -927,7 +927,8 @@ TEST_P(TestLazyManifest, LazyManifestPreparesInterimIndex) {
             ASSERT_TRUE(snapshot->runtime->vector_indexings.count(vec));
             EXPECT_TRUE(
                 snapshot->binlog_index_bitset[vec.get() - START_USER_FIELDID]);
-            auto slot = snapshot->runtime->vector_indexings.at(vec)->indexing_;
+            auto slot =
+                snapshot->runtime->vector_indexings.at(vec)->indexing_.Peek();
             ASSERT_NE(slot, nullptr);
             if (warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
                 EXPECT_FALSE(column->IsMaterialized());

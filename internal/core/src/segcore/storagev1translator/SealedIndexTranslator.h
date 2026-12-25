@@ -27,7 +27,8 @@ class SealedIndexTranslator
         const milvus::segcore::LoadIndexInfo* load_index_info,
         milvus::tracer::TraceContext ctx,
         milvus::storage::FileManagerContext file_manager_context,
-        Config config);
+        Config config,
+        const milvus::OpContext* op_ctx = nullptr);
     ~SealedIndexTranslator() override = default;
     size_t
     num_cells() const override;
@@ -63,7 +64,8 @@ class SealedIndexTranslator
     LoadResourceRequest
     EstimateLoadResource(
         std::optional<milvus::storage::EntryStreamLoadInfo>* stream_load_info,
-        bool* use_shared_memory_overhead_group) const;
+        bool* use_shared_memory_overhead_group,
+        const milvus::OpContext* op_ctx) const;
 
     struct IndexLoadInfo {
         bool enable_mmap;

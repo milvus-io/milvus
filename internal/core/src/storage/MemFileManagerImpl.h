@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <folly/CancellationToken.h>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -60,7 +61,8 @@ class MemFileManagerImpl : public FileManagerImpl {
 
     std::map<std::string, std::unique_ptr<DataCodec>>
     LoadIndexToMemory(const std::vector<std::string>& remote_files,
-                      milvus::proto::common::LoadPriority priority);
+                      milvus::proto::common::LoadPriority priority,
+                      const folly::CancellationToken& token = {});
 
     std::vector<FieldDataPtr>
     CacheRawDataToMemory(const Config& config);

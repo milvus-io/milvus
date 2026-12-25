@@ -418,20 +418,28 @@ clear_bit_if_present(BitsetType& bitset, FieldId field_id) {
     }
 }
 
-static inline void
-cancel_warmup(const index::CacheIndexBasePtr& index) {
-    if (index) {
-        index->CancelWarmup();
+static IndexSlot
+MakeIndexSlot(const LoadIndexInfo& info) {
+    if (!info.use_lazy_slot) {
+        return info.cache_index;
     }
+    // Keep only the load metadata, not the prepared config or file managers.
+    // Freeze the effective policy even if the global default changes later.
+    auto metadata = info;
+    metadata.warmup_policy = "disable";
+    return IndexSlot(info.segment_id,
+                     [metadata = std::move(metadata)](OpContext* ctx) {
+                         return CreateLazySealedIndexSlot(metadata, ctx);
+                     });
 }
 
 static inline void
 cancel_and_erase_scalar_index(
-    std::unordered_map<FieldId, index::CacheIndexBasePtr>& scalar_indexings,
+    std::unordered_map<FieldId, IndexSlot>& scalar_indexings,
     FieldId field_id) {
     if (auto it = scalar_indexings.find(field_id);
         it != scalar_indexings.end()) {
-        cancel_warmup(it->second);
+        it->second.CancelWarmup();
         scalar_indexings.erase(it);
     }
 }
@@ -535,20 +543,20 @@ ChunkedSegmentSealedImpl::PinJsonIndexFromState(
     bool any_type,
     bool is_array) {
     const auto& runtime = state.runtime;
-    index::CacheIndexBasePtr best_match = nullptr;
+    const IndexSlot* best_match = nullptr;
     for (const auto& index : runtime->json_indices) {
         if (index.field_id != field_id || index.nested_path != path) {
             continue;
         }
         if (any_type || milvus::index::json::IsDataTypeSupported(
                             index.cast_type, data_type, is_array)) {
-            best_match = index.index;
+            best_match = &index.index;
         }
     }
     if (best_match == nullptr) {
         return {};
     }
-    auto ca = cachinglayer::SemiInlineGet(best_match->PinCells(op_ctx, {0}));
+    auto ca = best_match->Pin(op_ctx);
     auto pinned_index = ca->get_cell_of(0);
     return {cachinglayer::PinWrapper<const index::IndexBase*>(std::move(ca),
                                                               pinned_index)};
@@ -806,7 +814,7 @@ ChunkedSegmentSealedImpl::LoadVecIndex(LoadIndexInfo& info,
         AssertInfo(committer != nullptr,
                    "staged vector index load requires committer");
         committer->StageVectorIndexMutationLocked(
-            field_id, metric_type, std::move(info.cache_index), drop_existing);
+            field_id, metric_type, MakeIndexSlot(info), drop_existing);
         LOG_INFO("Has staged vec index load, fieldID:{}. segmentID:{}, ",
                  info.field_id,
                  id_);
@@ -824,7 +832,7 @@ ChunkedSegmentSealedImpl::LoadVecIndex(LoadIndexInfo& info,
             next_runtime->vec_binlog_config.erase(field_id);
         }
         next_runtime->vector_indexings[field_id] =
-            BuildVectorIndexEntry(metric_type, std::move(info.cache_index));
+            BuildVectorIndexEntry(metric_type, MakeIndexSlot(info));
         LOG_INFO("Has load vec index done, fieldID:{}. segmentID:{}, ",
                  info.field_id,
                  id_);
@@ -933,8 +941,9 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
                  field_id.get(),
                  id_);
     } else {
+        // A JSON NGRAM on a sibling path also sets the field readiness bit.
         AssertInfo(
-            !has_index,
+            !has_index || field_meta.get_data_type() == DataType::JSON,
             "scalar index has been exist at " + std::to_string(field_id.get()));
     }
 
@@ -948,11 +957,15 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
              EraseJsonIndexesAtPath(*target_runtime, field_id, path)) {
             retire_indexing(std::move(retired));
         }
-        if (auto it = info.index_params.find(index::INDEX_TYPE);
-            it != info.index_params.end() &&
-            it->second == index::NGRAM_INDEX_TYPE) {
+        // CreateJsonIndex dispatches by element type, including arrays.
+        auto cast_type =
+            JsonCastType::FromString(info.index_params.at(JSON_CAST_TYPE));
+        if (auto type = info.index_params.find(index::INDEX_TYPE);
+            type != info.index_params.end() &&
+            type->second == index::NGRAM_INDEX_TYPE &&
+            cast_type.element_type() == JsonCastType::DataType::VARCHAR) {
             target_runtime->ngram_indexings[field_id][path] =
-                std::move(info.cache_index);
+                MakeIndexSlot(info);
             if (staged_state != nullptr) {
                 clear_bit_if_present(
                     staged_state->published_binlog_index_ready_bitset,
@@ -974,9 +987,8 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
             JsonIndex index;
             index.nested_path = path;
             index.field_id = field_id;
-            index.index = std::move(info.cache_index);
-            index.cast_type =
-                JsonCastType::FromString(info.index_params.at(JSON_CAST_TYPE));
+            index.index = MakeIndexSlot(info);
+            index.cast_type = cast_type;
             target_runtime->json_indices.push_back(std::move(index));
             if (staged_state != nullptr) {
                 SyncJsonNgramIndexState(
@@ -1000,16 +1012,12 @@ ChunkedSegmentSealedImpl::LoadScalarIndex(LoadIndexInfo& info,
         owned_runtime = CloneRuntimeResourceState(snapshot->runtime);
         target_runtime = owned_runtime.get();
     }
-    auto cache_index = info.cache_index;
     if (auto it = info.index_params.find(index::INDEX_TYPE);
         it != info.index_params.end() &&
         it->second == index::NGRAM_INDEX_TYPE) {
         target_runtime->ngram_fields.insert(field_id);
-        target_runtime->scalar_indexings[field_id] = cache_index;
-    } else {
-        target_runtime->scalar_indexings[field_id] = cache_index;
     }
-    info.cache_index = std::move(cache_index);
+    target_runtime->scalar_indexings[field_id] = MakeIndexSlot(info);
 
     LoadResourceRequest request{};
     if (info.load_resource_request.has_value()) {
@@ -1690,8 +1698,8 @@ ChunkedSegmentSealedImpl::CaptureReaderSnapshot() const {
 }
 
 SealedIndexingEntryPtr
-ChunkedSegmentSealedImpl::BuildVectorIndexEntry(
-    const MetricType& metric_type, index::CacheIndexBasePtr indexing) {
+ChunkedSegmentSealedImpl::BuildVectorIndexEntry(const MetricType& metric_type,
+                                                IndexSlot indexing) {
     auto entry = std::make_shared<SealedIndexingEntry>();
     entry->metric_type_ = metric_type;
     entry->indexing_ = std::move(indexing);
@@ -1732,8 +1740,8 @@ void
 ChunkedSegmentSealedImpl::DropVectorIndexing(RuntimeResourceState& runtime,
                                              FieldId field_id) {
     auto entry = EraseVectorIndexing(runtime, field_id);
-    if (entry != nullptr && entry->indexing_ != nullptr) {
-        entry->indexing_->CancelWarmup();
+    if (entry != nullptr) {
+        entry->indexing_.CancelWarmup();
     }
 }
 
@@ -1749,7 +1757,7 @@ ChunkedSegmentSealedImpl::EraseJsonIndexings(RuntimeResourceState& runtime,
                                           index.nested_path != nested_path) {
                                           return false;
                                       }
-                                      retired.push_back(std::move(index.index));
+                                      retired.push_back(index.index.Peek());
                                       return true;
                                   });
     runtime.json_indices.erase(new_end, runtime.json_indices.end());
@@ -1771,7 +1779,7 @@ ChunkedSegmentSealedImpl::EraseJsonNgramIndexing(RuntimeResourceState& runtime,
         return nullptr;
     }
 
-    auto retired = std::move(path_it->second);
+    auto retired = path_it->second.Peek();
     path_indexings.erase(path_it);
     if (path_indexings.empty()) {
         runtime.ngram_indexings.erase(field_it);
@@ -2278,10 +2286,10 @@ ChunkedSegmentSealedImpl::PinScalarValueIndexFromState(
                "field {} index has raw data but runtime is missing",
                field_id.get());
     auto iter = state.runtime->scalar_indexings.find(field_id);
-    AssertInfo(iter != state.runtime->scalar_indexings.end() && iter->second,
+    AssertInfo(iter != state.runtime->scalar_indexings.end(),
                "field {} index has raw data but scalar index is missing",
                field_id.get());
-    auto cells = SemiInlineGet(iter->second->PinCells(op_ctx, {0}));
+    auto cells = iter->second.Pin(op_ctx);
     auto* index = cells->get_cell_of(0);
     AssertInfo(index != nullptr && index->HasRawData(),
                "field {} index has raw data but value lookup is unavailable",
@@ -2455,32 +2463,16 @@ ChunkedSegmentSealedImpl::GetTextIndexFromState(
                   field_id.get());
     }
 
-    auto make_pin =
-        [&](auto&& alt) -> cachinglayer::PinWrapper<index::TextMatchIndex*> {
-        using Alt = std::decay_t<decltype(alt)>;
-        if constexpr (std::is_same_v<
-                          Alt,
-                          std::shared_ptr<
-                              milvus::index::TextMatchIndexHolder>>) {
-            return cachinglayer::PinWrapper<index::TextMatchIndex*>(alt,
-                                                                    alt->get());
-        } else if constexpr (std::is_same_v<
-                                 Alt,
-                                 std::shared_ptr<
-                                     milvus::cachinglayer::CacheSlot<
-                                         milvus::index::TextMatchIndex>>>) {
-            auto ca = cachinglayer::SemiInlineGet(alt->PinCells(op_ctx, {0}));
-            auto index = ca->get_cell_of(0);
-            return cachinglayer::PinWrapper<index::TextMatchIndex*>(
-                std::move(ca), index);
-        } else {
-            ThrowInfo(milvus::ErrorCode::UnexpectedError,
-                      "text index of segment is not supported for field {}",
-                      field_id.get());
-        }
-    };
-
-    return std::visit(make_pin, iter->second);
+    if (auto* holder =
+            std::get_if<std::shared_ptr<index::TextMatchIndexHolder>>(
+                &iter->second)) {
+        return cachinglayer::PinWrapper<index::TextMatchIndex*>(
+            *holder, (*holder)->get());
+    }
+    auto ca = std::get<TextIndexSlot>(iter->second).Pin(op_ctx);
+    auto* index = ca->get_cell_of(0);
+    return cachinglayer::PinWrapper<index::TextMatchIndex*>(std::move(ca),
+                                                            index);
 }
 
 std::shared_ptr<index::JsonKeyStats>
@@ -3720,8 +3712,7 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByRange(
     if (IsOrdinaryVectorDataType(field_meta.get_data_type())) {
         auto vector_entry = GetVectorIndexing(snapshot->runtime, field_id);
         if (vector_entry != nullptr) {
-            auto ca =
-                SemiInlineGet(vector_entry->indexing_->PinCells(op_ctx, {0}));
+            auto ca = vector_entry->indexing_.Pin(op_ctx);
             auto vec_index =
                 dynamic_cast<index::VectorIndex*>(ca->get_cell_of(0));
             AssertInfo(vec_index != nullptr, "invalid vector indexing");
@@ -3779,8 +3770,7 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsets(
     if (IsOrdinaryVectorDataType(field_meta.get_data_type())) {
         auto vector_entry = GetVectorIndexing(snapshot->runtime, field_id);
         if (vector_entry != nullptr) {
-            auto ca =
-                SemiInlineGet(vector_entry->indexing_->PinCells(op_ctx, {0}));
+            auto ca = vector_entry->indexing_.Pin(op_ctx);
             auto vec_index =
                 dynamic_cast<index::VectorIndex*>(ca->get_cell_of(0));
             AssertInfo(vec_index != nullptr, "invalid vector indexing");
@@ -3963,7 +3953,7 @@ ChunkedSegmentSealedImpl::GetNgramIndexFromState(
         return cachinglayer::PinWrapper<index::NgramInvertedIndex*>(nullptr);
     }
 
-    auto ca = cachinglayer::SemiInlineGet(iter->second->PinCells(op_ctx, {0}));
+    auto ca = iter->second.Pin(op_ctx);
     auto index = dynamic_cast<index::NgramInvertedIndex*>(ca->get_cell_of(0));
     AssertInfo(index != nullptr,
                "ngram index cache is corrupted, field_id: {}",
@@ -3997,8 +3987,7 @@ ChunkedSegmentSealedImpl::GetNgramIndexForJsonFromState(
         return cachinglayer::PinWrapper<index::NgramInvertedIndex*>(nullptr);
     }
 
-    auto ca =
-        cachinglayer::SemiInlineGet(nested_iter->second->PinCells(op_ctx, {0}));
+    auto ca = nested_iter->second.Pin(op_ctx);
     auto index = dynamic_cast<index::NgramInvertedIndex*>(ca->get_cell_of(0));
     AssertInfo(index != nullptr,
                "ngram index cache for json is corrupted, field_id: {}, "
@@ -4227,8 +4216,7 @@ ChunkedSegmentSealedImpl::FilterVectorValidOffsetsFromIndex(
     ValidResult result;
     result.valid_count = count;
 
-    auto ca =
-        cachinglayer::SemiInlineGet(entry.indexing_->PinCells(op_ctx, {0}));
+    auto ca = entry.indexing_.Pin(op_ctx);
     auto vec_index = dynamic_cast<index::VectorIndex*>(ca->get_cell_of(0));
     AssertInfo(vec_index != nullptr, "invalid vector indexing");
     AssertInfo(vec_index->HasValidData(),
@@ -4288,8 +4276,7 @@ ChunkedSegmentSealedImpl::get_vector_from_state(
 
     auto vector_entry = GetVectorIndexing(snapshot.runtime, field_id);
     AssertInfo(vector_entry != nullptr, "vector index is not ready");
-    auto ca = cachinglayer::SemiInlineGet(
-        vector_entry->indexing_->PinCells(op_ctx, {0}));
+    auto ca = vector_entry->indexing_.Pin(op_ctx);
     auto vec_index = dynamic_cast<index::VectorIndex*>(ca->get_cell_of(0));
     AssertInfo(vec_index, "invalid vector indexing");
 
@@ -4367,8 +4354,7 @@ ChunkedSegmentSealedImpl::get_emb_list_from_state(
 
     auto vector_entry = GetVectorIndexing(snapshot.runtime, field_id);
     AssertInfo(vector_entry != nullptr, "vector index is not ready");
-    auto ca = cachinglayer::SemiInlineGet(
-        vector_entry->indexing_->PinCells(op_ctx, {0}));
+    auto ca = vector_entry->indexing_.Pin(op_ctx);
     auto vec_index = dynamic_cast<index::VectorIndex*>(ca->get_cell_of(0));
     AssertInfo(vec_index, "invalid vector indexing");
     auto has_raw_data = vec_index->HasRawData();
@@ -5927,20 +5913,20 @@ ChunkedSegmentSealedImpl::ClearData() {
     auto runtime_snapshot = CaptureRuntimeResourceState();
     if (runtime_snapshot != nullptr) {
         for (const auto& [_, indexing] : runtime_snapshot->scalar_indexings) {
-            cancel_warmup(indexing);
+            indexing.CancelWarmup();
         }
         for (const auto& [_, entry] : runtime_snapshot->vector_indexings) {
-            if (entry != nullptr && entry->indexing_ != nullptr) {
-                entry->indexing_->CancelWarmup();
+            if (entry != nullptr) {
+                entry->indexing_.CancelWarmup();
             }
         }
         for (const auto& json_index : runtime_snapshot->json_indices) {
-            cancel_warmup(json_index.index);
+            json_index.index.CancelWarmup();
         }
         for (const auto& [_, path_indexings] :
              runtime_snapshot->ngram_indexings) {
             for (const auto& [__, indexing] : path_indexings) {
-                cancel_warmup(indexing);
+                indexing.CancelWarmup();
             }
         }
     }
@@ -6191,8 +6177,7 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                 field_index_iter != target_runtime->scalar_indexings.end(),
                 "failed to create text index, neither raw data nor "
                 "index are found");
-            auto accessor = cachinglayer::SemiInlineGet(
-                field_index_iter->second->PinCells(op_ctx, {0}));
+            auto accessor = field_index_iter->second.Pin(op_ctx);
             auto ptr = accessor->get_cell_of(0);
             AssertInfo(ptr->HasRawData(),
                        "text raw data not found, trying to create text index "
@@ -6301,25 +6286,21 @@ ChunkedSegmentSealedImpl::RecordTextIndexCreated(
     SegmentLoadInfo& segment_load_info, FieldId field_id) {
     segment_load_info.SetTextIndexCreated(field_id);
 }
-ChunkedSegmentSealedImpl::TextIndexVariant
-ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
-    milvus::OpContext* op_ctx,
-    const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info_proto,
-    const SegmentLoadInfo& segment_load_info) {
-    // Check for cancellation before starting
-    CheckCancellation(
-        op_ctx, id_, "ChunkedSegmentSealedImpl::BuildTextIndexFromFiles()");
 
+static index::CacheIndexPtr<index::TextMatchIndex>
+CreateTextIndexSlot(
+    OpContext* op_ctx,
+    const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info_proto,
+    const storagev1translator::TextMatchIndexLoadInfo& load_info) {
     milvus::storage::FieldDataMeta field_data_meta{info_proto->collectionid(),
                                                    info_proto->partitionid(),
-                                                   this->get_segment_id(),
+                                                   load_info.segment_id,
                                                    info_proto->fieldid(),
                                                    info_proto->schema()};
-    milvus::storage::IndexMeta index_meta{this->get_segment_id(),
+    milvus::storage::IndexMeta index_meta{load_info.segment_id,
                                           info_proto->fieldid(),
                                           info_proto->buildid(),
                                           info_proto->version()};
-    auto field_meta = milvus::FieldMeta::ParseFrom(info_proto->schema());
     auto remote_chunk_manager =
         milvus::storage::RemoteChunkManagerSingleton::GetInstance()
             .GetRemoteChunkManager();
@@ -6335,8 +6316,8 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
     config[milvus::LOAD_PRIORITY] = info_proto->load_priority();
     config[milvus::index::ENABLE_MMAP] = info_proto->enable_mmap();
     config[milvus::index::COLLECTION_ID] = info_proto->collectionid();
-    if (info_proto->warmup_policy() != "") {
-        config[milvus::index::WARMUP] = info_proto->warmup_policy();
+    if (!load_info.warmup_policy.empty()) {
+        config[milvus::index::WARMUP] = load_info.warmup_policy;
     }
     if (!info_proto->base_path().empty()) {
         config[STATS_BASE_PATH_KEY] = info_proto->base_path();
@@ -6347,29 +6328,47 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
         file_ctx.set_stats_base_path(info_proto->base_path());
     }
 
-    // const auto& field_meta = schema_->operator[](field_id);
-    milvus::segcore::storagev1translator::TextMatchIndexLoadInfo load_info{
+    std::unique_ptr<
+        milvus::cachinglayer::Translator<milvus::index::TextMatchIndex>>
+        translator = std::make_unique<
+            milvus::segcore::storagev1translator::TextMatchIndexTranslator>(
+            load_info, std::move(file_ctx), std::move(config));
+    return milvus::cachinglayer::Manager::GetInstance().CreateCacheSlot(
+        std::move(translator), op_ctx);
+}
+
+ChunkedSegmentSealedImpl::TextIndexVariant
+ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
+    milvus::OpContext* op_ctx,
+    const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info_proto,
+    const SegmentLoadInfo& segment_load_info) {
+    // Check for cancellation before starting
+    CheckCancellation(
+        op_ctx, id_, "ChunkedSegmentSealedImpl::BuildTextIndexFromFiles()");
+
+    auto field_meta = milvus::FieldMeta::ParseFrom(info_proto->schema());
+    storagev1translator::TextMatchIndexLoadInfo load_info{
         info_proto->enable_mmap(),
-        this->get_segment_id(),
+        id_,
         info_proto->fieldid(),
         field_meta.get_analyzer_params(),
         info_proto->index_size(),
         segment_load_info.GetNumOfRows(),
         info_proto->warmup_policy(),
         segment_load_info.GetInsertChannel()};
-
-    std::unique_ptr<
-        milvus::cachinglayer::Translator<milvus::index::TextMatchIndex>>
-        translator = std::make_unique<
-            milvus::segcore::storagev1translator::TextMatchIndexTranslator>(
-            load_info, file_ctx, config);
-    auto cache_slot =
-        milvus::cachinglayer::Manager::GetInstance().CreateCacheSlot(
-            std::move(translator), op_ctx);
-
+    if (CanLazyCreateSealedIndexSlot(
+            load_info.field_id, load_info.warmup_policy, /*is_vector=*/false)) {
+        load_info.warmup_policy = "disable";
+        return TextIndexSlot(
+            id_,
+            [info_proto, load_info = std::move(load_info)](OpContext* ctx) {
+                return CreateTextIndexSlot(ctx, info_proto, load_info);
+            });
+    }
+    auto cache_slot = CreateTextIndexSlot(op_ctx, info_proto, load_info);
     CheckCancellation(
         op_ctx, id_, "ChunkedSegmentSealedImpl::BuildTextIndexFromFiles()");
-    return cache_slot;
+    return TextIndexSlot(std::move(cache_slot));
 }
 
 std::shared_ptr<cachinglayer::CacheSlot<index::JsonKeyStats>>
@@ -7160,8 +7159,7 @@ ChunkedSegmentSealedImpl::CalcDistByIDs(
     if (vector_entry == nullptr) {
         return false;
     }
-    auto accessor = cachinglayer::SemiInlineGet(
-        vector_entry->indexing_->PinCells(op_ctx, {0}));
+    auto accessor = vector_entry->indexing_.Pin(op_ctx);
     auto vec_index =
         dynamic_cast<index::VectorIndex*>(accessor->get_cell_of(0));
     if (vec_index == nullptr) {
@@ -7190,8 +7188,7 @@ ChunkedSegmentSealedImpl::IsIndexRefineEnabledLocked(
     if (vector_entry == nullptr) {
         return false;
     }
-    auto accessor = cachinglayer::SemiInlineGet(
-        vector_entry->indexing_->PinCells(op_ctx, {0}));
+    auto accessor = vector_entry->indexing_.Pin(op_ctx);
     auto vec_index =
         dynamic_cast<index::VectorIndex*>(accessor->get_cell_of(0));
     return vec_index != nullptr && vec_index->IsIndexRefineEnabled();
@@ -11079,8 +11076,7 @@ ChunkedSegmentSealedImpl::prefetch_vector(milvus::OpContext* op_ctx,
     auto runtime = CaptureRuntimeResourceState();
     auto vector_entry = GetVectorIndexing(runtime, field_id);
     if (vector_entry != nullptr) {
-        cachinglayer::SemiInlineGet(
-            vector_entry->indexing_->PinCells(op_ctx, {0}));
+        vector_entry->indexing_.Pin(op_ctx);
     } else {
         this->prefetch_chunks_locked(op_ctx, field_id);
     }
