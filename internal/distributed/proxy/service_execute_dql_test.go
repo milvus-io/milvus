@@ -952,14 +952,14 @@ func TestServerExecuteDQLDoesNotRecordChildSearchGRPCLatency(t *testing.T) {
 func TestExecuteDQLGRPCChargesNormalizedNQOnRetry(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
-	for key, value := range map[string]string{
-		params.CommonCfg.AuthorizationEnabled.Key:    "false",
-		params.QuotaConfig.QuotaAndLimitsEnabled.Key: "true",
-	} {
-		previous := params.GetWithDefault(key, "")
-		require.NoError(t, params.Save(key, value))
-		t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
-	}
+	auth := &params.CommonCfg.AuthorizationEnabled
+	quota := &params.QuotaConfig.QuotaAndLimitsEnabled
+	previousAuth := auth.SwapTempValue("false")
+	previousQuota := quota.SwapTempValue("true")
+	t.Cleanup(func() {
+		quota.SwapTempValue(previousQuota)
+		auth.SwapTempValue(previousAuth)
+	})
 
 	runner := proxy.NewExecuteDQLTestProxy(t, 1, 1)
 	cache := proxy.InitEmptyMetaCacheForTest()

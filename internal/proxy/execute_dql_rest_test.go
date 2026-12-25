@@ -1050,6 +1050,9 @@ func TestExecuteDQLRESTRetryStopsOnPermissionDenial(t *testing.T) {
 		require.Zero(t, body.Data[1].Code)
 		require.NotNil(t, body.Data[1].Search)
 		require.Zero(t, body.Data[1].Search.Code)
+		require.Equal(t, []int64{1}, body.Data[1].Search.Topks)
+		require.Len(t, body.Data[1].Search.Data, 1)
+		require.Equal(t, "9007199254740993", body.Data[1].Search.Data[0]["id"])
 		require.Equal(t, []string{"catalog_a", "catalog_a", "catalog_b"}, attempts)
 		require.Equal(t, []executeDQLQuotaCall{
 			{10, map[int64][]int64{11: {12}}, internalpb.RateType_DQLSearch, 1},
