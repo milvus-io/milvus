@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -161,6 +162,10 @@ type Manager struct {
 
 	mu       sync.Mutex
 	channels map[string]*PChannelIndexManager // by pchannel name
+
+	cacheMetricsMu  sync.Mutex
+	lastCacheHits   int64
+	lastCacheMisses int64
 }
 
 // NewManager creates a Manager. It panics when cfg.Committer is nil: an
@@ -170,11 +175,19 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if cfg.Committer == nil {
 		panic("the primary key index manager needs a Committer")
 	}
+	var initialHits, initialMisses int64
+	if cfg.Shared != nil {
+		cs := cfg.Shared.CacheStats()
+		initialHits = cs.Hits
+		initialMisses = cs.Misses
+	}
 	return &Manager{
-		cfg:          cfg,
-		downloadPool: newDownloadPool(cfg.DownloadConcurrency),
-		lifetime:     typeutil.NewLifetime(),
-		channels:     make(map[string]*PChannelIndexManager),
+		cfg:             cfg,
+		downloadPool:    newDownloadPool(cfg.DownloadConcurrency),
+		lifetime:        typeutil.NewLifetime(),
+		channels:        make(map[string]*PChannelIndexManager),
+		lastCacheHits:   initialHits,
+		lastCacheMisses: initialMisses,
 	}
 }
 
@@ -230,6 +243,27 @@ func (m *Manager) forget(c *PChannelIndexManager) {
 	}
 }
 
+// updateCacheMetrics publishes the node-level shared block cache hit/miss
+// counter deltas and current byte usage.
+func (m *Manager) updateCacheMetrics() {
+	if m.cfg.Shared == nil {
+		return
+	}
+	m.cacheMetricsMu.Lock()
+	defer m.cacheMetricsMu.Unlock()
+	cs := m.cfg.Shared.CacheStats()
+	nodeID := paramtable.GetStringNodeID()
+	if delta := cs.Hits - m.lastCacheHits; delta > 0 {
+		metrics.StreamingNodePKIndexBlockCacheHitsTotal.WithLabelValues(nodeID).Add(float64(delta))
+		m.lastCacheHits = cs.Hits
+	}
+	if delta := cs.Misses - m.lastCacheMisses; delta > 0 {
+		metrics.StreamingNodePKIndexBlockCacheMissesTotal.WithLabelValues(nodeID).Add(float64(delta))
+		m.lastCacheMisses = cs.Misses
+	}
+	metrics.StreamingNodePKIndexBlockCacheBytes.WithLabelValues(nodeID).Set(float64(cs.Bytes))
+}
+
 // Close closes every open PChannelIndexManager and releases the shared engine
 // resources if the Manager owns them (created via Open).
 func (m *Manager) Close() {
@@ -246,6 +280,7 @@ func (m *Manager) Close() {
 		c.Close()
 	}
 	m.downloadPool.close()
+	m.updateCacheMetrics()
 	if m.ownShared && m.cfg.Shared != nil {
 		m.cfg.Shared.Release()
 	}

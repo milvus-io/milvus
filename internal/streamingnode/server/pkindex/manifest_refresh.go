@@ -444,6 +444,7 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 
 	if after := idx.sstStore.version(); after > before {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultUpdated).Inc()
+		c.updateMetrics()
 		idx.logger.Info(idxCtx, "installed newer primary key index manifest via periodic refresh",
 			mlog.Int64("fromVersion", before), mlog.Int64("toVersion", after),
 			mlog.Int("ssts", len(m.SSTs)))

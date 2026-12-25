@@ -141,6 +141,21 @@ func (s *SharedResources) Release() {
 	s.cache.Unref()
 }
 
+// CacheStats returns a point-in-time snapshot of the node-level shared block
+// cache's size and hit/miss counters.
+func (s *SharedResources) CacheStats() CacheStats {
+	if s == nil || s.cache == nil {
+		return CacheStats{}
+	}
+	m := s.cache.Metrics()
+	return CacheStats{
+		Bytes:  m.Size,
+		Count:  m.Count,
+		Hits:   m.Hits,
+		Misses: m.Misses,
+	}
+}
+
 // Config configures one engine instance.
 type Config struct {
 	// Dir is the engine's private data directory.
@@ -198,9 +213,10 @@ type Engine struct {
 	// tables alone does not block writes. InstallCommitted takes both, which is
 	// what makes swapping the set and retiring generations one step to a reader
 	// holding them both.
-	commitMu      sync.RWMutex
-	committed     []installedTable
-	committedRuns [][]installedTable
+	commitMu       sync.RWMutex
+	committed      []installedTable
+	committedRuns  [][]installedTable
+	committedBytes uint64
 }
 
 // Open opens (or creates) the engine under cfg.Dir. Every generation left on
@@ -335,10 +351,16 @@ func (e *Engine) Stats() Stats {
 	if !e.closed {
 		s.ActiveBytes = e.active.written()
 		s.ActiveL0Files = e.active.l0FileCount()
+		s.ActiveL0Bytes = e.active.l0ByteCount()
 		s.FrozenGenerations = len(e.frozen)
+		for _, g := range e.frozen {
+			s.FrozenL0Bytes += g.l0ByteCount()
+		}
 	}
 	e.commitMu.RLock()
 	s.CommittedTables = len(e.committed)
+	s.CommittedRuns = len(e.committedRuns)
+	s.CommittedBytes = e.committedBytes
 	e.commitMu.RUnlock()
 	return s
 }
@@ -364,6 +386,7 @@ func (e *Engine) Close() error {
 	old := e.committed
 	e.committed = nil
 	e.committedRuns = nil
+	e.committedBytes = 0
 	e.commitMu.Unlock()
 	for _, cr := range old {
 		cr.reader.Close()

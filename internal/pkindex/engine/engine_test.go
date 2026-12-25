@@ -220,7 +220,24 @@ func TestStats(t *testing.T) {
 	infos, err := e.StageFrozen(ctx, gen)
 	require.NoError(t, err)
 	tables := commitTables(t, e, t.TempDir(), infos, nil)
-	assert.Equal(t, len(tables), e.Stats().CommittedTables)
+	s := e.Stats()
+	assert.Equal(t, len(tables), s.CommittedTables)
+	assert.Equal(t, 1, s.CommittedRuns)
+	var wantCommittedBytes uint64
+	for _, tbl := range tables {
+		wantCommittedBytes += uint64(tbl.Info.Size)
+	}
+	assert.Equal(t, wantCommittedBytes, s.CommittedBytes)
+	assert.Positive(t, s.CommittedBytes)
+
+	// SharedResources.CacheStats reflects block cache activity on lookups.
+	csBefore := e.cfg.Shared.CacheStats()
+	requireSegment(t, e, pk(1), 1)
+	requireSegment(t, e, pk(1), 1)
+	csAfter := e.cfg.Shared.CacheStats()
+	assert.Greater(t, csAfter.Hits, csBefore.Hits)
+	assert.Positive(t, csAfter.Bytes)
+	assert.Zero(t, (*SharedResources)(nil).CacheStats())
 }
 
 func TestStatsActiveL0Files(t *testing.T) {
@@ -240,20 +257,24 @@ func TestStatsActiveL0Files(t *testing.T) {
 	e, err := Open(ctx, cfg)
 	require.NoError(t, err)
 	assert.Zero(t, e.Stats().ActiveL0Files)
+	assert.Zero(t, e.Stats().ActiveL0Bytes)
 
-	// Explicit flushes increment ActiveL0Files one-for-one.
+	// Explicit flushes increment ActiveL0Files and ActiveL0Bytes.
 	for i := 1; i <= 3; i++ {
 		require.NoError(t, e.Write(ctx, []Mutation{{Key: pk(int64(i)), Value: entry(int64(i))}}))
 		require.NoError(t, e.active.db.Flush())
 		assert.Equal(t, i, e.Stats().ActiveL0Files)
+		assert.Positive(t, e.Stats().ActiveL0Bytes)
 	}
+	l0BytesBeforeClose := e.Stats().ActiveL0Bytes
 
-	// Reopening restores the pre-existing L0 file count on the active generation.
+	// Reopening restores the pre-existing L0 file count and byte size on the active generation.
 	require.NoError(t, e.Close())
 	e2, err := Open(ctx, cfg)
 	require.NoError(t, err)
 	defer e2.Close()
 	assert.Equal(t, 3, e2.Stats().ActiveL0Files)
+	assert.Equal(t, l0BytesBeforeClose, e2.Stats().ActiveL0Bytes)
 
 	// Automatic memtable flushes under sustained writes also advance ActiveL0Files.
 	batch := make([]Mutation, 500)
@@ -266,18 +287,26 @@ func TestStatsActiveL0Files(t *testing.T) {
 	}
 	require.NoError(t, e2.active.db.Flush())
 	assert.Greater(t, e2.Stats().ActiveL0Files, 3)
+	assert.Greater(t, e2.Stats().ActiveL0Bytes, l0BytesBeforeClose)
 
-	// RotateGeneration starts a fresh active generation with 0 L0 files.
+	// RotateGeneration moves L0 bytes into FrozenL0Bytes and starts a fresh active generation.
+	activeBytesBeforeRotate := e2.Stats().ActiveL0Bytes
 	_, err = e2.RotateGeneration(ctx)
 	require.NoError(t, err)
 	assert.Zero(t, e2.Stats().ActiveL0Files)
+	assert.Zero(t, e2.Stats().ActiveL0Bytes)
+	assert.Equal(t, activeBytesBeforeRotate, e2.Stats().FrozenL0Bytes)
 
-	// Reset also starts a fresh active generation with 0 L0 files.
+	// Reset clears active, frozen, and committed stats.
 	require.NoError(t, e2.Write(ctx, []Mutation{{Key: pk(9999), Value: entry(1)}}))
 	require.NoError(t, e2.active.db.Flush())
 	require.Equal(t, 1, e2.Stats().ActiveL0Files)
 	require.NoError(t, e2.Reset(ctx))
 	assert.Zero(t, e2.Stats().ActiveL0Files)
+	assert.Zero(t, e2.Stats().ActiveL0Bytes)
+	assert.Zero(t, e2.Stats().FrozenL0Bytes)
+	assert.Zero(t, e2.Stats().CommittedRuns)
+	assert.Zero(t, e2.Stats().CommittedBytes)
 }
 
 // ActiveBytes counts len(key)+len(value) per applied mutation and len(key)

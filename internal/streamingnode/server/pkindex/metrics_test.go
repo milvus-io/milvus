@@ -17,6 +17,7 @@
 package pkindex
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -101,6 +103,97 @@ func TestHandoverMetricsOnSuccessAndFailure(t *testing.T) {
 	assert.False(t, metrics.StreamingNodePKIndexPendingHandovers.DeleteLabelValues(nodeID, ch.info.Name))
 	assert.False(t, metrics.StreamingNodePKIndexFrozenGenerations.DeleteLabelValues(nodeID, ch.info.Name))
 	assert.False(t, metrics.StreamingNodePKIndexActiveBytes.DeleteLabelValues(nodeID, ch.info.Name))
+	assert.False(t, metrics.StreamingNodePKIndexActiveL0Files.DeleteLabelValues(nodeID, ch.info.Name))
+	assert.False(t, metrics.StreamingNodePKIndexCommittedRuns.DeleteLabelValues(nodeID, ch.info.Name))
+	assert.False(t, metrics.StreamingNodePKIndexLocalDiskBytes.DeleteLabelValues(nodeID, ch.info.Name))
 	assert.False(t, metrics.StreamingNodePKIndexCheckpointStallSeconds.DeleteLabelValues(nodeID, ch.info.Name))
 	assert.False(t, metrics.StreamingNodePKIndexCheckpointLagSeconds.DeleteLabelValues(nodeID, ch.info.Name))
+}
+
+func TestPKIndexStorageAndCacheMetrics(t *testing.T) {
+	nodeID := paramtable.GetStringNodeID()
+
+	env := newTestEnv(t, syncScheduler{})
+	env.setParams(func(p *Params) {
+		p.MemTableSize = 4 << 10
+		p.ActiveBytes = math.MaxUint64
+	})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	hitsBefore := testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheHitsTotal.WithLabelValues(nodeID))
+	missesBefore := testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheMissesTotal.WithLabelValues(nodeID))
+
+	// 1. Flush active-layer L0 SSTs and verify active_l0_files & local_disk_bytes.
+	var nextPK int64 = 1
+	require.Eventually(t, func() bool {
+		batch := make([]int64, 400)
+		for i := range batch {
+			batch[i] = nextPK
+			nextPK++
+		}
+		insert(t, ch, idx, 10, batch...)
+		return idx.activeL0Files() >= 2
+	}, waitTimeout, time.Millisecond)
+
+	ch.ObserveTimeTick(tsAt(time.Minute), WALTailSnapshot{})
+	assert.GreaterOrEqual(t, testutil.ToFloat64(metrics.StreamingNodePKIndexActiveL0Files.WithLabelValues(nodeID, ch.info.Name)), float64(2))
+	assert.Zero(t, testutil.ToFloat64(metrics.StreamingNodePKIndexCommittedRuns.WithLabelValues(nodeID, ch.info.Name)))
+	assert.Greater(t, testutil.ToFloat64(metrics.StreamingNodePKIndexLocalDiskBytes.WithLabelValues(nodeID, ch.info.Name)), float64(0))
+
+	// 2. First handover rotates active L0s to 0 and installs 1 committed run.
+	// Even though the index is now clean (dirty_indexes == 0), committed_runs
+	// and local_disk_bytes remain reported.
+	env.setParams(func(p *Params) { p.ActiveBytes = 1 })
+	ch.step(farFuture)
+	assert.Zero(t, testutil.ToFloat64(metrics.StreamingNodePKIndexDirtyIndexes.WithLabelValues(nodeID, ch.info.Name)))
+	assert.Zero(t, testutil.ToFloat64(metrics.StreamingNodePKIndexActiveL0Files.WithLabelValues(nodeID, ch.info.Name)))
+	assert.Equal(t, float64(1), testutil.ToFloat64(metrics.StreamingNodePKIndexCommittedRuns.WithLabelValues(nodeID, ch.info.Name)))
+	diskAfterFirst := testutil.ToFloat64(metrics.StreamingNodePKIndexLocalDiskBytes.WithLabelValues(nodeID, ch.info.Name))
+	assert.Greater(t, diskAfterFirst, float64(0))
+
+	// 3. Second overlapping handover creates a second committed run.
+	insert(t, ch, idx, 20, 1, 2, 3)
+	ch.ObserveTimeTick(tsAt(2*time.Minute), WALTailSnapshot{})
+	ch.step(farFuture)
+	assert.Equal(t, float64(2), testutil.ToFloat64(metrics.StreamingNodePKIndexCommittedRuns.WithLabelValues(nodeID, ch.info.Name)))
+	assert.Greater(t, testutil.ToFloat64(metrics.StreamingNodePKIndexLocalDiskBytes.WithLabelValues(nodeID, ch.info.Name)), diskAfterFirst)
+
+	// 4. Periodic manifest refresh replacing the 2 overlapping runs with 1
+	// compacted SST immediately drops committed_runs back to 1.
+	curManifest := env.client.manifest("v0")
+	require.Len(t, curManifest.SSTs, 2)
+	compacted := &FakeManifest{
+		View: ManifestView{
+			Version:            curManifest.Version + 1,
+			CheckpointTimeTick: curManifest.CheckpointTimeTick,
+			SSTBasePath:        curManifest.SSTBasePath,
+			SSTs:               []sst.Info{curManifest.SSTs[0]},
+		},
+	}
+	env.client.SetManifest("v0", compacted)
+	ch.refreshManifests(context.Background())
+	assert.Equal(t, float64(1), testutil.ToFloat64(metrics.StreamingNodePKIndexCommittedRuns.WithLabelValues(nodeID, ch.info.Name)))
+
+	// 5. Committed lookups exercise the shared block cache and advance hit/miss
+	// counters without double-counting on subsequent ticks with no new activity.
+	assert.EqualValues(t, 20, partitionOf(t, idx, 1))
+	assert.EqualValues(t, 20, partitionOf(t, idx, 1))
+	ch.ObserveTimeTick(tsAt(3*time.Minute), WALTailSnapshot{})
+	hitsAfter := testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheHitsTotal.WithLabelValues(nodeID))
+	missesAfter := testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheMissesTotal.WithLabelValues(nodeID))
+	assert.Greater(t, hitsAfter, hitsBefore)
+	assert.Greater(t, missesAfter, missesBefore)
+	assert.Greater(t, testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheBytes.WithLabelValues(nodeID)), float64(0))
+
+	// A second tick with no lookups must not double-count hits/misses.
+	ch.ObserveTimeTick(tsAt(4*time.Minute), WALTailSnapshot{})
+	assert.Equal(t, hitsAfter, testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheHitsTotal.WithLabelValues(nodeID)))
+	assert.Equal(t, missesAfter, testutil.ToFloat64(metrics.StreamingNodePKIndexBlockCacheMissesTotal.WithLabelValues(nodeID)))
+
+	// 6. Close removes all per-pchannel gauge label series.
+	ch.Close()
+	assert.False(t, metrics.StreamingNodePKIndexActiveL0Files.DeleteLabelValues(nodeID, ch.info.Name))
+	assert.False(t, metrics.StreamingNodePKIndexCommittedRuns.DeleteLabelValues(nodeID, ch.info.Name))
+	assert.False(t, metrics.StreamingNodePKIndexLocalDiskBytes.DeleteLabelValues(nodeID, ch.info.Name))
 }
