@@ -392,31 +392,35 @@ FileWriter::Finish() {
                 SyncFileData();
             }
         };
-        auto promise = std::make_shared<folly::Promise<folly::Unit>>();
-        auto future = promise->getFuture();
-        auto task = [finish_file, promise]() {
-            try {
-                finish_file();
-                promise->setValue(folly::Unit{});
-            } catch (...) {
-                promise->setException(
-                    folly::exception_wrapper(std::current_exception()));
-            }
-        };
-
-        if (FileWriteWorkerPool::GetInstance().AddTask(task)) {
-            try {
-                std::move(future).get();
-            } catch (const std::exception& e) {
-                write_failed_ = true;
-                Cleanup();
-                ThrowInfo(ErrorCode::FileWriteFailed,
-                          "Failed to finish file: {}, error: {}",
-                          filename_,
-                          e.what());
-            }
-        } else {
+        if (!use_writer_pool_) {
             finish_file();
+        } else {
+            auto promise = std::make_shared<folly::Promise<folly::Unit>>();
+            auto future = promise->getFuture();
+            auto task = [finish_file, promise]() {
+                try {
+                    finish_file();
+                    promise->setValue(folly::Unit{});
+                } catch (...) {
+                    promise->setException(
+                        folly::exception_wrapper(std::current_exception()));
+                }
+            };
+
+            if (FileWriteWorkerPool::GetInstance().AddTask(task)) {
+                try {
+                    std::move(future).get();
+                } catch (const std::exception& e) {
+                    write_failed_ = true;
+                    Cleanup();
+                    ThrowInfo(ErrorCode::FileWriteFailed,
+                              "Failed to finish file: {}, error: {}",
+                              filename_,
+                              e.what());
+                }
+            } else {
+                finish_file();
+            }
         }
     }
 

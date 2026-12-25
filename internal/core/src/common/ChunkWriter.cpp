@@ -24,7 +24,6 @@
 #include "common/Types.h"
 #include "simdjson/padded_string.h"
 #include "storage/FileWriter.h"
-#include "storage/MmapManager.h"
 
 namespace milvus {
 
@@ -762,15 +761,6 @@ make_chunk(const FieldMeta& field_meta,
     }
 }
 
-// Both single-field and grouped mmap writes use the process-wide startup
-// configuration. In-memory chunks and index downloads bypass this path.
-static MmapChunkWritebackMode
-GetMmapChunkWritebackMode() {
-    return storage::MmapManager::GetInstance().IsWritebackEnabled()
-               ? MmapChunkWritebackMode::FdatasyncOnFinish
-               : MmapChunkWritebackMode::Disabled;
-}
-
 ChunkBuffer
 create_chunk_buffer(const FieldMeta& field_meta,
                     const arrow::ArrayVector& array_vec,
@@ -787,12 +777,8 @@ create_chunk_buffer(const FieldMeta& field_meta,
         target = std::make_shared<MemChunkTarget>(aligned_size, mmap_populate);
     } else {
         auto io_prio = storage::io::GetPriorityFromLoadPriority(load_priority);
-        mmap_target =
-            std::make_shared<MmapChunkTarget>(file_path,
-                                              mmap_populate,
-                                              aligned_size,
-                                              io_prio,
-                                              GetMmapChunkWritebackMode());
+        mmap_target = std::make_shared<MmapChunkTarget>(
+            file_path, mmap_populate, aligned_size, io_prio);
         target = mmap_target;
     }
     cw->write_to_target(array_vec, target);
@@ -882,8 +868,7 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
             file_path,
             mmap_populate,
             total_aligned_size,
-            storage::io::GetPriorityFromLoadPriority(load_priority),
-            GetMmapChunkWritebackMode());
+            storage::io::GetPriorityFromLoadPriority(load_priority));
         target = mmap_target;
     }
     for (size_t i = 0; i < field_ids.size(); i++) {

@@ -18,9 +18,21 @@
 #include <cstring>
 #include "common/EasyAssert.h"
 #include "File.h"
+#include "storage/MmapManager.h"
 
 const uint32_t SYS_PAGE_SIZE = sysconf(_SC_PAGE_SIZE);
 namespace milvus {
+MmapChunkTarget::MmapChunkTarget(std::string file_path,
+                                 bool populate,
+                                 size_t cap,
+                                 storage::io::Priority io_prio)
+    : file_path_(std::move(file_path)), cap_(cap), populate_(populate) {
+    file_writer_ = std::make_unique<storage::FileWriter>(file_path_, io_prio);
+    if (storage::MmapManager::GetInstance().IsWritebackEnabled()) {
+        file_writer_->SetFdatasyncOnFinish();
+    }
+}
+
 MmapChunkTarget::~MmapChunkTarget() {
     if (mapped_data_ != nullptr) {
         munmap(mapped_data_, cap_);
