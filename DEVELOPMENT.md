@@ -546,14 +546,32 @@ pytest --tags=L0 -n auto
 
 #### Run with shared test configuration
 
-To exercise a feature before it becomes the default, add its configuration override to
-[`configs/_test.yaml`](configs/_test.yaml) in the same PR as the test that exercises it.
-Add a value check for each new override in `checkRepositoryOverrides` in
-[`test_config_test.go`](pkg/util/paramtable/test_config_test.go). CI fails if a setting has no check.
-Remove the override once the feature is enabled by default on that branch.
-When no overrides are needed, leave only comments. This keeps release defaults
-intact even if an older binary loads the file automatically. Use job-specific
-values for tests that force a downgrade of the scalar index engine.
+Use [`configs/_test.yaml`](configs/_test.yaml) to exercise a future default once
+it is ready for broad regression testing. A feature may ship as an option for
+several releases before it becomes the default. Keep workload-specific tuning,
+fault injection, test acceleration and forced index downgrades in the jobs that
+need them.
+
+- **Adding an override.** Explain its purpose in a short comment and link the
+  tracking issue if available. Include a test that exercises the behavior.
+  For a new setting, extend [`matchesReleaseDefault`](pkg/util/paramtable/test_config_test.go)
+  to validate its value and compare it with the release default.
+- **Reviewing a change.** Check both startup modes and consider whether a renamed
+  parameter or a change to a default affects existing overrides.
+- **Removing an override.** Remove it in the same PR that makes the value the
+  default on this branch. Also remove it if the feature is dropped, will remain
+  opt-in or is no longer suitable for broad testing. Leave only comments when
+  there are no overrides.
+
+Run this check from the repository root.
+
+```bash
+(cd pkg && go test -tags dynamic,test -gcflags="all=-N -l" -count=1 -run '^TestRepositoryTestConfig$' ./util/paramtable)
+```
+
+The check rejects unknown settings, invalid values and overrides that already
+match the release defaults in `milvus.yaml` or the built-in parameter definitions.
+It does not require an owner, a tracking issue or a target release.
 
 Set `MILVUS_ENABLE_TEST_CONFIG=true` on the Milvus processes at startup to load the
 file shipped in the image. Leave it unset to test release defaults with the same image.
