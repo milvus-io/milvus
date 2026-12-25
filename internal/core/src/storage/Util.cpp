@@ -2804,6 +2804,7 @@ BuildTextSegmentReaderConfig(
     const std::string& lob_base_path) {
     milvus_storage::segment::SegmentReaderConfig config;
     config.properties = properties;
+    config.key_retriever = MakeManifestKeyRetriever(true);
 
     milvus_storage::lob_column::LobColumnConfig lob_config;
     lob_config.data_type = milvus_storage::lob_column::LobDataType::kText;

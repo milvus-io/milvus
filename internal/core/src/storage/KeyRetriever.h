@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 
@@ -24,6 +25,9 @@ class Reader;
 }
 
 namespace milvus::storage {
+
+std::function<std::string(const std::string&)>
+MakeManifestKeyRetriever(bool needed);
 
 void
 SetManifestKeyRetriever(milvus_storage::api::Reader& reader, bool needed);

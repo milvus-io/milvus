@@ -19,6 +19,7 @@ package packed
 
 #include <stdlib.h>
 #include "milvus-storage/ffi_c.h"
+#include "storage/loon_ffi/ffi_segment_c.h"
 #include "arrow/c/abi.h"
 #include "arrow/c/helpers.h"
 
@@ -71,7 +72,7 @@ type SegmentWriterConfig struct {
 
 // FFISegmentWriter wraps the C SegmentWriter handle for incremental writes.
 type FFISegmentWriter struct {
-	handle      C.LoonSegmentWriterHandle
+	handle      C.CFFISegmentWriter
 	cProperties *C.LoonProperties
 	schema      *arrow.Schema
 	closed      bool
@@ -111,9 +112,12 @@ func NewFFISegmentWriter(
 	cConfig := buildCSegmentWriterConfig(config)
 	defer freeCSegmentWriterConfig(cConfig)
 
+	pluginContextPtr, cleanupPluginContext := newCPluginContext(storagePluginContext)
+	defer cleanupPluginContext()
+
 	// create writer
-	var writerHandle C.LoonSegmentWriterHandle
-	result := C.loon_segment_writer_new(cSchema, cConfig, cProperties, &writerHandle)
+	var writerHandle C.CFFISegmentWriter
+	result := C.NewFFISegmentWriterWithPluginContext(cSchema, cConfig, cProperties, pluginContextPtr, &writerHandle)
 	if err := HandleLoonFFIResult(result); err != nil {
 		C.loon_properties_free(cProperties)
 		return nil, err
@@ -182,14 +186,14 @@ func (w *FFISegmentWriter) Write(record arrow.Record) error {
 
 	cArray := (*C.struct_ArrowArray)(unsafe.Pointer(&caa))
 
-	result := C.loon_segment_writer_write(w.handle, cArray)
+	result := C.WriteFFISegmentWriter(w.handle, cArray)
 	return HandleLoonFFIResult(result)
 }
 
 // SyncBuffered syncs buffered data to storage without closing the writer.
 // Used for mid-stream flushes; Close detaches output and finalizes the writer.
 func (w *FFISegmentWriter) SyncBuffered() error {
-	result := C.loon_segment_writer_flush(w.handle)
+	result := C.FlushFFISegmentWriter(w.handle)
 	return HandleLoonFFIResult(result)
 }
 
@@ -271,9 +275,9 @@ func (w *FFISegmentWriter) Close() (WriterOutput, error) {
 	}
 	w.closed = true
 	defer func() {
-		if w.handle != 0 {
-			C.loon_segment_writer_destroy(w.handle)
-			w.handle = 0
+		if w.handle != nil {
+			C.DestroyFFISegmentWriter(w.handle)
+			w.handle = nil
 		}
 		if w.cProperties != nil {
 			C.loon_properties_free(w.cProperties)
@@ -281,7 +285,7 @@ func (w *FFISegmentWriter) Close() (WriterOutput, error) {
 		}
 	}()
 	var cOutput C.LoonSegmentWriteOutput
-	result := C.loon_segment_writer_close(w.handle, &cOutput)
+	result := C.CloseFFISegmentWriter(w.handle, &cOutput)
 	if err := HandleLoonFFIResult(result); err != nil {
 		return nil, err
 	}

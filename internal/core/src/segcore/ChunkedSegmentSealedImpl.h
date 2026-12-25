@@ -1028,7 +1028,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::vector<int64_t>& result_mapping,
         int64_t size,
         const std::vector<std::string>* dynamic_field_names = nullptr,
-        const std::string* text_lob_path = nullptr);
+        const std::string* text_lob_path = nullptr,
+        bool needs_text_key_retriever = false);
 
     // Calls reader_->take() with timing. Returns the table on success,
     // or nullptr on failure (logs a warning). Checks op_ctx for cancellation
@@ -1577,7 +1578,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<const RuntimeResourceState>& runtime,
         const ColumnInterface::TakeResult& take,
         google::protobuf::RepeatedPtrField<std::string>* dst,
-        bool* validity) const;
+        bool* validity,
+        bool needs_key_retriever = false) const;
 
     static std::unique_ptr<DataArray>
     fill_with_empty(const FieldMeta& field_meta,

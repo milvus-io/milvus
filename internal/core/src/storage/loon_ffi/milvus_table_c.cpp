@@ -832,6 +832,8 @@ AppendImportedStats(LoonTransactionHandle transaction,
                 key.c_str(),
                 files.empty() ? nullptr : files.data(),
                 files.size(),
+                0,
+                0,
                 metadata_keys.empty() ? nullptr : metadata_keys.data(),
                 metadata_values.empty() ? nullptr : metadata_values.data(),
                 metadata_keys.size()),
@@ -869,7 +871,12 @@ AppendSourceDeltalogs(LoonTransactionHandle transaction,
             loon_transaction_add_delta_log(
                 transaction,
                 normalized_path.c_str(),
-                static_cast<int64_t>(delta_logs.delta_log_num_entries[i])),
+                static_cast<int64_t>(delta_logs.delta_log_num_entries[i]),
+                delta_logs.file_sizes != nullptr ? delta_logs.file_sizes[i] : 0,
+                delta_logs.memory_sizes != nullptr ? delta_logs.memory_sizes[i]
+                                                   : 0,
+                delta_logs.properties != nullptr ? &delta_logs.properties[i]
+                                                 : nullptr),
             "add milvus-table source deltalog " + normalized_path);
     }
 }

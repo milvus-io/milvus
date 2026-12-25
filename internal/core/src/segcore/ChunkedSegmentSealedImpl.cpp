@@ -6610,7 +6610,8 @@ ChunkedSegmentSealedImpl::bulk_subscript_vector_array_impl(
 static std::vector<std::string>
 ReadTextLobBatch(
     const std::string& lob_base_path,
-    const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs) {
+    const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
+    bool needs_key_retriever) {
     if (encoded_refs.empty()) {
         return {};
     }
@@ -6620,7 +6621,12 @@ ReadTextLobBatch(
     auto fs = milvus::segcore::GetDefaultArrowFileSystem();
 
     auto& cache = GetGlobalTextColumnCache();
-    return cache.ReadBatch(lob_base_path, fs, properties, encoded_refs);
+    return cache.ReadBatch(
+        lob_base_path,
+        fs,
+        properties,
+        encoded_refs,
+        storage::MakeManifestKeyRetriever(needs_key_retriever));
 }
 
 void
@@ -6629,7 +6635,8 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_impl(
     const std::shared_ptr<const RuntimeResourceState>& runtime,
     const ColumnInterface::TakeResult& take,
     google::protobuf::RepeatedPtrField<std::string>* dst,
-    bool* validity) const {
+    bool* validity,
+    bool needs_key_retriever) const {
     auto runtime_snapshot =
         runtime != nullptr ? runtime : BuildRuntimeResourceState();
     auto it = runtime_snapshot->text_lob_paths.find(field_id);
@@ -6661,7 +6668,8 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_impl(
         return;
     }
 
-    auto texts = ReadTextLobBatch(lob_base_path, encoded_refs);
+    auto texts =
+        ReadTextLobBatch(lob_base_path, encoded_refs, needs_key_retriever);
     AssertInfo(texts.size() == valid_indices.size(),
                "TEXT batch returned an unexpected row count");
     for (size_t i = 0; i < valid_indices.size(); ++i) {
@@ -6798,7 +6806,9 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
         GetDefaultArrowFileSystem(),
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
             .GetProperties(),
-        refs);
+        refs,
+        storage::MakeManifestKeyRetriever(
+            snapshot->fields->NeedsManifestKeyRetriever()));
     return std::move(pending).deferValue(
         [result = std::move(result),
          positions = std::move(positions),
@@ -7017,7 +7027,10 @@ ChunkedSegmentSealedImpl::CreateTextIndexWithSchema(
                     if (entries.empty()) {
                         return;
                     }
-                    auto texts = ReadTextLobBatch(lob_base_path, encoded_refs);
+                    auto texts = ReadTextLobBatch(
+                        lob_base_path,
+                        encoded_refs,
+                        schema_snapshot->NeedsManifestKeyRetriever());
                     AssertInfo(texts.size() == encoded_refs.size(),
                                "TEXT field {} LOB batch read returned {} "
                                "texts for {} refs. segment_id={}",
@@ -7726,7 +7739,8 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
                 snapshot.runtime,
                 *take,
                 ret->mutable_scalars()->mutable_string_data()->mutable_data(),
-                validity);
+                validity,
+                snapshot.fields->NeedsManifestKeyRetriever());
             break;
         }
 
@@ -10095,10 +10109,13 @@ ChunkedSegmentSealedImpl::PrepareNativeColumnGroups(
 static VortexColumnGroup::Options
 VortexOptions(int64_t segment_id,
               int64_t index,
-              const FieldLoadPolicy& policy) {
+              const FieldLoadPolicy& policy,
+              bool needs_key_retriever) {
     VortexColumnGroup::Options vortex_options;
     vortex_options.segment_id = segment_id;
     vortex_options.column_group_index = index;
+    vortex_options.key_retriever =
+        storage::MakeManifestKeyRetriever(needs_key_retriever);
     if (policy.enable_mmap) {
         vortex_options.sparse_file_backing = SparseVortexFileBacking::Mmap;
         vortex_options.mmap_populate = policy.mmap_populate;
@@ -10176,7 +10193,11 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
             if (!old.CanReproject(
                     getCacheWarmupPolicy(
                         policy.warmup_policy, false, false, eager),
-                    VortexOptions(id_, group, policy))) {
+                    VortexOptions(
+                        id_,
+                        group,
+                        policy,
+                        schema_snapshot->NeedsManifestKeyRetriever()))) {
                 return std::nullopt;
             }
             // Only native files are immutable across manifest revisions.
@@ -11664,7 +11685,10 @@ ChunkedSegmentSealedImpl::LoadVortexColumnGroup(
             getCacheWarmupPolicy(
                 policy.warmup_policy, false, false, task.eager_load),
             op_ctx,
-            VortexOptions(get_segment_id(), index, policy));
+            VortexOptions(get_segment_id(),
+                          index,
+                          policy,
+                          schema_snapshot->NeedsManifestKeyRetriever()));
     }
 
     const auto expected_num_rows = segment_load_info.GetNumOfRows();
@@ -12417,7 +12441,8 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
     const std::vector<int64_t>& result_mapping,
     int64_t size,
     const std::vector<std::string>* dynamic_field_names,
-    const std::string* text_lob_path) {
+    const std::string* text_lob_path,
+    bool needs_text_key_retriever) {
     auto data_array = std::make_unique<DataArray>();
     data_array->set_type(
         static_cast<proto::schema::DataType>(field_meta.get_data_type()));
@@ -12523,7 +12548,8 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
                     return nullptr;
                 }
 
-                auto texts = ReadTextLobBatch(*text_lob_path, encoded_refs);
+                auto texts = ReadTextLobBatch(
+                    *text_lob_path, encoded_refs, needs_text_key_retriever);
                 for (auto& text : texts) {
                     obj->add_data(std::move(text));
                 }
@@ -13173,12 +13199,14 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
             }
             text_lob_path = &path_it->second;
         }
-        auto data_array = ArrowToDataArray(arr,
-                                           field_meta,
-                                           ctx.result_mapping,
-                                           size,
-                                           dynamic_field_names,
-                                           text_lob_path);
+        auto data_array =
+            ArrowToDataArray(arr,
+                             field_meta,
+                             ctx.result_mapping,
+                             size,
+                             dynamic_field_names,
+                             text_lob_path,
+                             snapshot->fields->NeedsManifestKeyRetriever());
         if (!data_array) {
             LOG_WARN(
                 "[TakeAPI] unsupported data type {} for field '{}', "
@@ -13425,12 +13453,14 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
             }
             text_lob_path = &path_it->second;
         }
-        auto data_array = ArrowToDataArray(arr,
-                                           field_meta,
-                                           ctx.result_mapping,
-                                           size,
-                                           dynamic_field_names,
-                                           text_lob_path);
+        auto data_array =
+            ArrowToDataArray(arr,
+                             field_meta,
+                             ctx.result_mapping,
+                             size,
+                             dynamic_field_names,
+                             text_lob_path,
+                             snapshot->fields->NeedsManifestKeyRetriever());
         if (!data_array) {
             LOG_WARN(
                 "[TakeAPI] search: unsupported type {} for '{}', "

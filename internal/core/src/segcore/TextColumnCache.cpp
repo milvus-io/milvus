@@ -116,10 +116,19 @@ std::shared_ptr<CachedTextLobReader>
 TextColumnCache::GetOrCreateReader(
     const std::string& lob_base_path,
     std::shared_ptr<arrow::fs::FileSystem> fs,
-    const std::shared_ptr<const milvus_storage::api::Properties>& properties) {
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+    milvus_storage::KeyRetriever key_retriever) {
+    // Isolate cached readers by key_retriever presence so plaintext and
+    // CMEK-backed lookups on the same base path never reuse the wrong reader.
+    std::string cache_key;
+    cache_key.reserve(lob_base_path.size() + 2);
+    cache_key.push_back(key_retriever ? '\x01' : '\x00');
+    cache_key.push_back('\x00');
+    cache_key.append(lob_base_path);
+
     {
         std::lock_guard<std::mutex> lock(reader_cache_mutex_);
-        auto cached = reader_cache_.get(lob_base_path);
+        auto cached = reader_cache_.get(cache_key);
         if (cached.has_value()) {
             file_cache_hits_.fetch_add(1, std::memory_order_relaxed);
             return cached.value();
@@ -131,6 +140,7 @@ TextColumnCache::GetOrCreateReader(
     milvus_storage::lob_column::LobColumnConfig config;
     config.lob_base_path = lob_base_path;
     config.properties = properties;
+    config.key_retriever = std::move(key_retriever);
 
     auto reader_result = reader_factory_(std::move(fs), config);
     if (!reader_result.ok()) {
@@ -148,11 +158,11 @@ TextColumnCache::GetOrCreateReader(
 
     {
         std::lock_guard<std::mutex> lock(reader_cache_mutex_);
-        auto cached = reader_cache_.get(lob_base_path);
+        auto cached = reader_cache_.get(cache_key);
         if (cached.has_value()) {
             return cached.value();
         }
-        reader_cache_.put(lob_base_path, cached_reader);
+        reader_cache_.put(cache_key, cached_reader);
     }
 
     return cached_reader;
@@ -163,7 +173,8 @@ TextColumnCache::ReadBatchViewsAsync(
     const std::string& lob_base_path,
     std::shared_ptr<arrow::fs::FileSystem> fs,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
-    const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs) {
+    const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
+    milvus_storage::KeyRetriever key_retriever) {
     if (encoded_refs.empty()) {
         return folly::makeSemiFuture(
             milvus_storage::lob_column::LobBatchViews{});
@@ -198,7 +209,8 @@ TextColumnCache::ReadBatchViewsAsync(
     }
 
     if (!pending_refs.empty()) {
-        auto cached_reader = GetOrCreateReader(lob_base_path, fs, properties);
+        auto cached_reader = GetOrCreateReader(
+            lob_base_path, fs, properties, std::move(key_retriever));
         auto future =
             ReadLobBatchAsync<true>(cached_reader, pending_refs, lob_base_path);
         if (pending_refs.size() == encoded_refs.size()) {
@@ -230,7 +242,8 @@ TextColumnCache::ReadBatch(
     const std::string& lob_base_path,
     std::shared_ptr<arrow::fs::FileSystem> fs,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
-    const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs) {
+    const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
+    milvus_storage::KeyRetriever key_retriever) {
     if (encoded_refs.empty()) {
         return {};
     }
@@ -259,7 +272,8 @@ TextColumnCache::ReadBatch(
     }
 
     if (!pending_refs.empty()) {
-        auto cached_reader = GetOrCreateReader(lob_base_path, fs, properties);
+        auto cached_reader = GetOrCreateReader(
+            lob_base_path, fs, properties, std::move(key_retriever));
 
         auto texts = cachinglayer::SemiInlineGet(
             ReadLobBatchAsync(cached_reader, pending_refs, lob_base_path));
@@ -277,7 +291,8 @@ TextColumnCache::ReadBatchInto(
     std::shared_ptr<arrow::fs::FileSystem> fs,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
     const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
-    google::protobuf::RepeatedPtrField<std::string>* dst) {
+    google::protobuf::RepeatedPtrField<std::string>* dst,
+    milvus_storage::KeyRetriever key_retriever) {
     if (encoded_refs.empty()) {
         return;
     }
@@ -304,7 +319,8 @@ TextColumnCache::ReadBatchInto(
     }
 
     if (!pending_refs.empty()) {
-        auto cached_reader = GetOrCreateReader(lob_base_path, fs, properties);
+        auto cached_reader = GetOrCreateReader(
+            lob_base_path, fs, properties, std::move(key_retriever));
 
         auto texts = cachinglayer::SemiInlineGet(
             ReadLobBatchAsync(cached_reader, pending_refs, lob_base_path));

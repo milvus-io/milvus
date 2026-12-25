@@ -661,16 +661,24 @@ func TestManifestReaderSnapshotErrorPaths(t *testing.T) {
 		{FieldID: 100, Name: "text", DataType: schemapb.DataType_Text},
 	}}
 	cfg := &indexpb.StorageConfig{RootPath: "root"}
-	_, err := NewManifestReader("invalid", schema, 1024, cfg, &indexcgopb.StoragePluginContext{}, WithResolveTextLob())
-	require.ErrorIs(t, err, merr.ErrOperationNotSupported)
-	_, err = NewManifestReader("invalid", schema, 1024, cfg, nil, WithResolveTextLob())
+	_, err := NewManifestReader("invalid", schema, 1024, cfg, nil, WithResolveTextLob())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "parse manifest path")
 
-	open := mockey.Mock(packed.NewFFISegmentReader).Return(nil, merr.ErrIoKeyNotFound).Build()
+	var capturedPlugin *indexcgopb.StoragePluginContext
+	open := mockey.Mock(packed.NewFFISegmentReader).To(
+		func(_ string, _ *arrow.Schema, _ []string, _ int64, _ *indexpb.StorageConfig,
+			_ []packed.TextColumnConfig, gotPlugin *indexcgopb.StoragePluginContext,
+		) (*packed.FFISegmentReader, error) {
+			capturedPlugin = gotPlugin
+			return nil, merr.ErrIoKeyNotFound
+		},
+	).Build()
 	defer open.UnPatch()
-	_, err = NewManifestReader(packed.MarshalManifestPath("root/segment", 1), schema, 1024, cfg, nil, WithResolveTextLob())
+	plugin := &indexcgopb.StoragePluginContext{EncryptionZoneId: 7, CollectionId: 1, EncryptionKey: "key"}
+	_, err = NewManifestReader(packed.MarshalManifestPath("root/segment", 1), schema, 1024, cfg, plugin, WithResolveTextLob())
 	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	require.Same(t, plugin, capturedPlugin)
 
 	// An unprojected TEXT field must not select the logical LOB reader.
 	packedOpen := mockey.Mock(packed.NewFFIPackedReader).Return(nil, merr.ErrIoKeyNotFound).Build()

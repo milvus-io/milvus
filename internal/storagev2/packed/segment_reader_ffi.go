@@ -17,10 +17,11 @@
 package packed
 
 /*
-#cgo pkg-config: milvus-storage
+#cgo pkg-config: milvus_core milvus-storage
 
 #include <stdlib.h>
 #include "milvus-storage/ffi_c.h"
+#include "storage/loon_ffi/ffi_segment_c.h"
 #include "arrow/c/abi.h"
 */
 import "C"
@@ -32,6 +33,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/cdata"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -40,9 +42,10 @@ import (
 // textColumns and returns logical UTF8 columns. Compaction uses it when source
 // and output manifests belong to different partition namespaces.
 type FFISegmentReader struct {
-	handle       C.LoonSegmentReaderHandle
-	recordReader *arrowStreamReader
-	schema       *arrow.Schema
+	handle      C.CFFISegmentReader
+	batchSchema *arrow.Schema
+	schema      *arrow.Schema
+	current     arrow.Record
 }
 
 func NewFFISegmentReader(
@@ -52,6 +55,7 @@ func NewFFISegmentReader(
 	bufferSize int64,
 	storageConfig *indexpb.StorageConfig,
 	textColumns []TextColumnConfig,
+	storagePluginContext *indexcgopb.StoragePluginContext,
 ) (*FFISegmentReader, error) {
 	if storageConfig == nil {
 		return nil, merr.WrapErrStorageMsg("storageConfig must not be nil")
@@ -72,6 +76,9 @@ func NewFFISegmentReader(
 	}
 	defer C.loon_properties_free(cProperties)
 
+	pluginContextPtr, cleanupPluginContext := newCPluginContext(storagePluginContext)
+	defer cleanupPluginContext()
+
 	cConfig, cleanupConfig := buildCSegmentReaderConfig(textColumns, bufferSize)
 	defer cleanupConfig()
 	cNeededColumns, numColumns, cleanupColumns := buildCSegmentReaderColumns(neededColumns)
@@ -79,8 +86,8 @@ func NewFFISegmentReader(
 	cBasePath := C.CString(manifest.BasePath)
 	defer C.free(unsafe.Pointer(cBasePath))
 
-	var handle C.LoonSegmentReaderHandle
-	result := C.loon_segment_reader_open(
+	var handle C.CFFISegmentReader
+	result := C.OpenFFISegmentReader(
 		cBasePath,
 		C.int64_t(manifest.ManifestVersion),
 		C.int64_t(manifest.Size),
@@ -89,25 +96,26 @@ func NewFFISegmentReader(
 		numColumns,
 		cConfig,
 		cProperties,
+		pluginContextPtr,
 		&handle,
 	)
 	if err := HandleLoonFFIResult(result); err != nil {
 		return nil, err
 	}
 
-	var stream cdata.CArrowArrayStream
-	result = C.loon_segment_reader_get_stream(handle, (*C.struct_ArrowArrayStream)(unsafe.Pointer(&stream)))
+	var outSchema cdata.CArrowSchema
+	result = C.GetFFISegmentReaderSchema(handle, (*C.struct_ArrowSchema)(unsafe.Pointer(&outSchema)))
 	if err := HandleLoonFFIResult(result); err != nil {
-		C.loon_segment_reader_destroy(handle)
+		C.CloseFFISegmentReader(handle)
 		return nil, err
 	}
-	recordReader, err := newArrowStreamReader(&stream)
+	batchSchema, err := cdata.ImportCArrowSchema(&outSchema)
 	if err != nil {
-		C.loon_segment_reader_destroy(handle)
-		return nil, merr.WrapErrStorage(err, "failed to import TEXT-decoding segment reader")
+		C.CloseFFISegmentReader(handle)
+		return nil, merr.WrapErrStorage(err, "failed to import TEXT-decoding segment reader schema")
 	}
 
-	return &FFISegmentReader{handle: handle, recordReader: recordReader, schema: schema}, nil
+	return &FFISegmentReader{handle: handle, batchSchema: batchSchema, schema: schema}, nil
 }
 
 func buildCSegmentReaderConfig(textColumns []TextColumnConfig, bufferSize int64) (*C.LoonSegmentReaderConfig, func()) {
@@ -151,29 +159,45 @@ func buildCSegmentReaderColumns(columns []string) (**C.char, C.int64_t, func()) 
 	return (**C.char)(unsafe.Pointer(&cColumns[0])), C.int64_t(len(cColumns)), cleanup
 }
 
+func (r *FFISegmentReader) releaseCurrent() {
+	if r.current != nil {
+		r.current.Release()
+		r.current = nil
+	}
+}
+
 // ReadNext lends a batch until the next ReadNext or Close. Retain it to keep it longer.
 func (r *FFISegmentReader) ReadNext() (arrow.Record, error) {
-	if r.recordReader == nil {
+	if r.handle == nil {
 		return nil, io.EOF
 	}
-	record, err := r.recordReader.Read()
-	if err != nil {
-		if err == io.EOF {
-			return nil, io.EOF
-		}
-		return nil, merr.WrapErrStorage(err, "failed to read TEXT-decoded segment batch")
+	r.releaseCurrent()
+	var batch C.struct_ArrowArray
+	var eof C.bool
+	result := C.ReadNextFFISegmentReader(r.handle, &batch, &eof)
+	if err := HandleLoonFFIResult(result); err != nil {
+		return nil, merr.Wrap(err, "failed to read TEXT-decoded segment batch")
 	}
-	return record, nil
+	if bool(eof) {
+		return nil, io.EOF
+	}
+	arr := (*cdata.CArrowArray)(unsafe.Pointer(&batch))
+	defer cdata.ReleaseCArrowArray(arr)
+	var err error
+	r.current, err = cdata.ImportCRecordBatchWithSchema(arr, r.batchSchema)
+	if err != nil {
+		return nil, merr.WrapErrStorage(err, "failed to import TEXT-decoded segment batch")
+	}
+	return r.current, nil
 }
 
 func (r *FFISegmentReader) Close() error {
-	if r.handle == 0 {
+	if r.handle == nil {
 		return nil
 	}
-	r.recordReader.close()
-	r.recordReader = nil
-	C.loon_segment_reader_destroy(r.handle)
-	r.handle = 0
+	r.releaseCurrent()
+	C.CloseFFISegmentReader(r.handle)
+	r.handle = nil
 	return nil
 }
 
