@@ -76,11 +76,7 @@ IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
                  .backend = backend,
                  .mode = write_mode}));
     };
-    if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
-        co_await open();
-    } else {
-        co_await RunLocalFileIOAsync(open(), priority);
-    }
+    co_await RunLocalFileWriteAsync(open(), priority, backend);
 }
 
 folly::coro::Task<void>
@@ -98,15 +94,7 @@ IndexFileTarget::FinishAsync(proto::common::LoadPriority priority,
     if (finished_)
         co_return;
     AssertInfo(writer_ != nullptr, "Staging file '{}' is not open", path);
-    auto finish = [&]() -> folly::coro::Task<void> {
-        ThrowIfCancelled(token, "IndexFileTarget::Finish");
-        co_await writer_->FinishAsync();
-    };
-    if (writer_->UsingIoUring()) {
-        co_await finish();
-    } else {
-        co_await RunLocalFileIOAsync(finish(), priority);
-    }
+    co_await writer_->FinishAsync(priority, std::move(token));
     writer_.reset();
     finished_ = true;
 }

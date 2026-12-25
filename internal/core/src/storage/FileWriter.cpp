@@ -38,8 +38,10 @@
 #include "folly/coro/Sleep.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/AsyncFileIO.h"
+#include "storage/EntryStreamUtils.h"
 #include "storage/FileWriter.h"
 #include "storage/LoadScheduling.h"
+#include "storage/LocalFileIOPool.h"
 
 namespace milvus::storage {
 namespace {
@@ -453,7 +455,8 @@ FileWriter::AppendBlockAsync(const void* data, size_t size) {
             filename_);
         const auto token = co_await folly::coro::co_current_cancellation_token;
         io::WriteRateLimiter::WaitState waits;
-        if (UsingIoUring() || write_hook_for_test_) {
+        if (AsyncFileIO::GetInstance(async_backend_).UsingIoUring() ||
+            write_hook_for_test_) {
             co_await WriteAllAsync(file_size_, data, bytes, token, waits);
         } else {
             WriteInline(file_size_, data, bytes, token, waits);
@@ -648,7 +651,7 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
         co_return;
 
     const auto token = co_await folly::coro::co_current_cancellation_token;
-    const bool uring = UsingIoUring();
+    const bool uring = AsyncFileIO::GetInstance(async_backend_).UsingIoUring();
     const auto capacity =
         RoundUpToAlignment(std::min(kChunkBlockBytes, file_size_));
     auto prepare_block = [&](size_t offset,
@@ -725,11 +728,6 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
     if (token.isCancellationRequested()) {
         ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
     }
-}
-
-bool
-FileWriter::UsingIoUring() const {
-    return AsyncFileIO::GetInstance(async_backend_).UsingIoUring();
 }
 
 void
@@ -815,6 +813,16 @@ FileWriter::FinishAsync() {
         co_return;
     co_await BeginFinish(capacity_ != 0);
     co_await CloseAsync();
+}
+
+folly::coro::Task<void>
+FileWriter::FinishAsync(proto::common::LoadPriority priority,
+                        folly::CancellationToken token) {
+    auto finish = [&]() -> folly::coro::Task<void> {
+        ThrowIfCancelled(token, "FileWriter::Finish");
+        co_await FinishAsync();
+    };
+    co_await RunLocalFileWriteAsync(finish(), priority, async_backend_);
 }
 
 folly::coro::Task<char*>

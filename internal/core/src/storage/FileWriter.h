@@ -41,7 +41,8 @@
 
 namespace milvus {
 class ChunkWritePlan;
-}
+class ChunkWritePlanTestAccessor;
+}  // namespace milvus
 
 namespace milvus::storage {
 
@@ -336,10 +337,6 @@ class FileWriter {
     [[nodiscard]] folly::coro::Task<void>
     WriteChunkAsync(const ChunkWritePlan& plan);
 
-    // Reports the backend pinned at open, including any fallback.
-    bool
-    UsingIoUring() const;
-
     // Sync buffered data before mapping or closing. Direct I/O skips this step.
     void
     SetFdatasyncOnFinish();
@@ -347,8 +344,15 @@ class FileWriter {
     size_t
     Finish();
 
-    folly::coro::Task<void>
+    // Finish inline when the caller already owns the local I/O worker.
+    [[nodiscard]] folly::coro::Task<void>
     FinishAsync();
+
+    // Schedule on the backend pinned at open and check cancellation after
+    // queueing, before starting finalization.
+    [[nodiscard]] folly::coro::Task<void>
+    FinishAsync(proto::common::LoadPriority priority,
+                folly::CancellationToken token);
 
     // Only for a complete chunk plan that wrote every byte through file_size.
     // Returns a read-only shared mapping owned by the caller.
@@ -358,6 +362,7 @@ class FileWriter {
  private:
     friend class FileWriterTestAccessor;
     friend class AsyncFileWriterTestAccessor;
+    friend class milvus::ChunkWritePlanTestAccessor;
 
     static size_t
     NormalizeBufferSize(size_t buffer_size);

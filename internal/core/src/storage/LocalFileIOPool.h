@@ -47,6 +47,11 @@ GetLocalFileWriteExecutor(AsyncFileIO::Backend backend);
 
 // Reuse the backend selected before staging, including on failure cleanup.
 folly::coro::Task<void>
+RunLocalFileWriteAsync(folly::coro::Task<void> operation,
+                       proto::common::LoadPriority priority,
+                       AsyncFileIO::Backend backend);
+
+folly::coro::Task<void>
 RunLocalFileWriteAsync(std::function<void()> operation,
                        proto::common::LoadPriority priority,
                        AsyncFileIO::Backend backend);
