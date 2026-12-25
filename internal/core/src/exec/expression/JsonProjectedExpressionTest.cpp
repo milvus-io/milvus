@@ -224,7 +224,8 @@ TEST(JsonProjectedExpressionTest, TypedArraysMatchRawContainsAnyAndAll) {
         auto raw = segcore::CreateSealedSegment(schema);
         raw->LoadFieldData(raw_files.Prepare(field, {data}));
         for (const auto& [index_type, threshold] :
-             {std::pair{index::HYBRID_INDEX_TYPE, 1},
+             {std::pair{index::INVERTED_INDEX_TYPE, 1},
+              std::pair{index::HYBRID_INDEX_TYPE, 1},
               std::pair{index::HYBRID_INDEX_TYPE, 16},
               std::pair{index::ASCENDING_SORT, 1}}) {
             const bool hybrid =
@@ -256,13 +257,15 @@ TEST(JsonProjectedExpressionTest, TypedArraysMatchRawContainsAnyAndAll) {
                                                                DataType::NONE,
                                                                false,
                                                                mmap);
+                    const bool inverted =
+                        std::string_view(index_type) ==
+                            index::INVERTED_INDEX_TYPE ||
+                        (hybrid &&
+                         engine_version < kArrayHybridStlSortMinVersion);
                     ASSERT_EQ(opened.family,
-                              threshold != 1
-                                  ? index::families::kBitmap
-                                  : (hybrid && engine_version <
-                                                   kArrayHybridStlSortMinVersion
-                                         ? index::families::kInverted
-                                         : index::families::kSort));
+                              threshold != 1 ? index::families::kBitmap
+                              : inverted     ? index::families::kInverted
+                                             : index::families::kSort);
                     test::expr_index::InstallIndex(
                         *indexed, field, DataType::JSON, std::move(opened));
                     const auto expect_equal = [&](const auto& expected,

@@ -771,7 +771,8 @@ MakeJsonBuildMaterializer(DataType value_type,
             std::move(projection),
             expected_rows,
             value_type,
-            family == index::families::kHybrid ||
+            family == index::families::kInverted ||
+                family == index::families::kHybrid ||
                 family == index::families::kSort);
     }
     if (family == index::families::kNgram) {
