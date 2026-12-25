@@ -95,6 +95,17 @@ DECLARE_PROMETHEUS_HISTOGRAM(internal_core_strict_group_phase2_search_latency);
 // expression result cache metrics
 DECLARE_PROMETHEUS_COUNTER(internal_expr_cache_hit_total);
 
+// segment filtered vector search strategy metrics
+DECLARE_PROMETHEUS_COUNTER_FAMILY(internal_core_search_filter_strategy_total);
+DECLARE_PROMETHEUS_COUNTER(
+    internal_core_search_filter_strategy_pre_filter_total);
+DECLARE_PROMETHEUS_COUNTER(
+    internal_core_search_filter_strategy_pre_fallback_total);
+DECLARE_PROMETHEUS_COUNTER(
+    internal_core_search_filter_strategy_in_filter_total);
+DECLARE_PROMETHEUS_COUNTER(
+    internal_core_search_filter_strategy_iterative_filter_total);
+
 // growing interim index async first-build metrics
 DECLARE_PROMETHEUS_HISTOGRAM_FAMILY(internal_core_growing_index_latency);
 DECLARE_PROMETHEUS_HISTOGRAM(internal_core_growing_index_build_latency);

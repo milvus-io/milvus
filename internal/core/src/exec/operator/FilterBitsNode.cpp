@@ -31,6 +31,7 @@
 #include "exec/expression/ExprCache.h"
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
+#include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "plan/PlanNode.h"
 #include "prometheus/histogram.h"
@@ -163,8 +164,21 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
     milvus::exec::checkCancellation(query_context_);
 
     const auto* placeholders = query_context_->get_placeholder_group();
+    if (placeholders == nullptr) {
+        EnsureSequentialExprSetInitialized();
+        return;
+    }
+    query_context_->has_scalar_filter = true;
+    const auto* segment = query_context_->get_segment();
+    const int64_t seg_id = segment != nullptr ? segment->get_segment_id() : -1;
     const auto& info = query_context_->get_search_info();
-    if (placeholders == nullptr || !info.in_filter_execution) {
+    if (!info.in_filter_execution) {
+        LOG_DEBUG(
+            "[in_filter] segment={} mode=none decision=pre_filter "
+            "reason=not_requested rows={} topk={}",
+            seg_id,
+            need_process_rows_,
+            info.topk_);
         EnsureSequentialExprSetInitialized();
         return;
     }
@@ -179,13 +193,17 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
                                     vec_type == DataType::VECTOR_INT8;
     const bool preconditions_ok =
         query_context_->offset_predicate == nullptr && need_process_rows_ > 0 &&
-        query_context_->get_segment()->type() == SegmentType::Sealed &&
+        segment != nullptr && segment->type() == SegmentType::Sealed &&
         placeholders->size() == 1 && !placeholders->front().element_level_ &&
         !schema->get_ttl_field_id().has_value() && supported_vec_type &&
         !info.iterative_filter_execution &&
         !info.iterator_v2_info_.has_value() &&
         info.group_by_field_ids_.empty() && !info.materialized_view_involved &&
         filter_expr_ != nullptr;
+
+    bool is_disk_index = false;
+    std::optional<double> logged_ratio;
+    const char* reject_reason = "precondition_blocked";
 
     auto commit_deferred = [&](std::shared_ptr<OffsetPredicate> pred,
                                std::optional<double> sampled_ratio) {
@@ -199,38 +217,59 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
         if (exprs_ != nullptr) {
             exprs_->Clear();
         }
+        LOG_DEBUG(
+            "[in_filter] segment={} mode={} decision=in_filter "
+            "reason=admitted sampled_filter_ratio={:.4f} rows={} topk={} "
+            "is_disk={}",
+            seg_id,
+            is_explicit_hint ? "explicit" : "auto",
+            sampled_ratio.value_or(-1.0),
+            need_process_rows_,
+            info.topk_,
+            is_disk_index);
     };
 
     if (preconditions_ok) {
         auto pred =
             std::make_shared<OffsetPredicate>(filter_expr_, query_context_);
-        bool is_disk_index = false;
         if (is_explicit_hint) {
-            if (pred->IsAdmissibleForExplicitInFilter() &&
-                query_context_->get_segment()->SupportsFilterStrategy(
-                    query_context_->get_op_context(),
-                    info.field_id_,
-                    FilterStrategy::In)) {
+            if (!pred->IsAdmissibleForExplicitInFilter()) {
+                reject_reason = "expr_or_column_ineligible";
+            } else if (!segment->SupportsFilterStrategy(
+                           query_context_->get_op_context(),
+                           info.field_id_,
+                           FilterStrategy::In,
+                           &is_disk_index)) {
+                reject_reason = "index_unsupported";
+            } else {
                 const auto sampled_ratio =
                     pred->SampleFilterRatio(kDefaultExplicitSampleRows);
                 commit_deferred(std::move(pred), sampled_ratio);
                 return;
             }
-        } else if (pred->PrepareForAutoSampling() &&
-                   query_context_->get_segment()->SupportsFilterStrategy(
-                       query_context_->get_op_context(),
-                       info.field_id_,
-                       FilterStrategy::In,
-                       &is_disk_index)) {
-            const auto sampled_ratio =
-                pred->SampleFilterRatio(info.auto_in_filter_sample_rows);
-            if (sampled_ratio.has_value() &&
-                SegcoreEvaluateInFilterDecision(*sampled_ratio,
-                                                need_process_rows_,
-                                                info.topk_,
-                                                is_disk_index)) {
-                commit_deferred(std::move(pred), sampled_ratio);
-                return;
+        } else {
+            if (!pred->PrepareForAutoSampling()) {
+                reject_reason = "expr_or_column_ineligible";
+            } else if (!segment->SupportsFilterStrategy(
+                           query_context_->get_op_context(),
+                           info.field_id_,
+                           FilterStrategy::In,
+                           &is_disk_index)) {
+                reject_reason = "index_unsupported";
+            } else {
+                logged_ratio =
+                    pred->SampleFilterRatio(info.auto_in_filter_sample_rows);
+                if (!logged_ratio.has_value()) {
+                    reject_reason = "sample_unavailable";
+                } else if (!SegcoreEvaluateInFilterDecision(*logged_ratio,
+                                                            need_process_rows_,
+                                                            info.topk_,
+                                                            is_disk_index)) {
+                    reject_reason = "policy_rejected";
+                } else {
+                    commit_deferred(std::move(pred), logged_ratio);
+                    return;
+                }
             }
         }
     }
@@ -239,6 +278,17 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
     // form does not support deferred row-level evaluation (e.g. Growing
     // segments, unindexed small Sealed segments, pure INVERTED without raw
     // column chunks, or high sampled filter ratio).
+    query_context_->in_filter_fallback = true;
+    LOG_DEBUG(
+        "[in_filter] segment={} mode={} decision=pre_fallback reason={} "
+        "sampled_filter_ratio={:.4f} rows={} topk={} is_disk={}",
+        seg_id,
+        is_explicit_hint ? "explicit" : "auto",
+        reject_reason,
+        logged_ratio.value_or(-1.0),
+        need_process_rows_,
+        info.topk_,
+        is_disk_index);
     EnsureSequentialExprSetInitialized();
 }
 

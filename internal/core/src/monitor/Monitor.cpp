@@ -314,6 +314,33 @@ DEFINE_PROMETHEUS_COUNTER(internal_expr_cache_hit_total,
                           internal_expr_cache_hit_total,
                           {});
 
+std::map<std::string, std::string> filterStrategyPreLabels{
+    {"strategy", "pre_filter"}};
+std::map<std::string, std::string> filterStrategyPreFallbackLabels{
+    {"strategy", "pre_fallback"}};
+std::map<std::string, std::string> filterStrategyInLabels{
+    {"strategy", "in_filter"}};
+std::map<std::string, std::string> filterStrategyIterativeLabels{
+    {"strategy", "iterative_filter"}};
+
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_core_search_filter_strategy_total,
+    "[cpp]count of segment filtered vector searches by filter strategy");
+DEFINE_PROMETHEUS_COUNTER(internal_core_search_filter_strategy_pre_filter_total,
+                          internal_core_search_filter_strategy_total,
+                          filterStrategyPreLabels);
+DEFINE_PROMETHEUS_COUNTER(
+    internal_core_search_filter_strategy_pre_fallback_total,
+    internal_core_search_filter_strategy_total,
+    filterStrategyPreFallbackLabels);
+DEFINE_PROMETHEUS_COUNTER(internal_core_search_filter_strategy_in_filter_total,
+                          internal_core_search_filter_strategy_total,
+                          filterStrategyInLabels);
+DEFINE_PROMETHEUS_COUNTER(
+    internal_core_search_filter_strategy_iterative_filter_total,
+    internal_core_search_filter_strategy_total,
+    filterStrategyIterativeLabels);
+
 // growing interim index async first-build metrics
 std::map<std::string, std::string> growingIndexBuildLabels{
     {"type", "first_build"}};
