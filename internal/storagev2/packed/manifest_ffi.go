@@ -351,7 +351,7 @@ func createManifestForSegment(ctx context.Context, basePath string, columns []st
 	}
 
 	if len(structBindings) > 0 {
-		if err := UpdateTransactionStat(transactionHandle, ExternalStructBindingsStatKey, nil, structBindings); err != nil {
+		if err := UpdateTransactionStat(transactionHandle, StatEntry{Key: ExternalStructBindingsStatKey, Metadata: structBindings}); err != nil {
 			return "", merr.WrapErrStorage(err, "write external Struct bindings")
 		}
 	}
@@ -1010,7 +1010,10 @@ func RefreshMilvusTableManifest(
 	sort.Strings(keys)
 	for _, key := range keys {
 		stat := stats[key]
-		updates.Stats = append(updates.Stats, StatEntry{Key: key, Files: stat.Paths, Metadata: stat.Metadata})
+		updates.Stats = append(updates.Stats, StatEntry{
+			Key: key, Files: stat.Paths, Metadata: stat.Metadata,
+			FileSize: stat.FileSize, MemorySize: stat.MemorySize,
+		})
 	}
 	updates.Indexes, err = GetManifestIndexInfos(oldManifestPath, storageConfig)
 	if err != nil {
@@ -1296,15 +1299,18 @@ func deltaLogsFromManifest(manifestPath string, manifest *C.LoonManifest) ([]*da
 	if numDeltaLogs == 0 {
 		return nil, nil
 	}
-	if manifest.delta_logs.delta_log_paths == nil || manifest.delta_logs.delta_log_num_entries == nil {
+	if manifest.delta_logs.delta_log_paths == nil || manifest.delta_logs.delta_log_num_entries == nil ||
+		manifest.delta_logs.file_sizes == nil || manifest.delta_logs.memory_sizes == nil {
 		return nil, merr.WrapErrDataIntegrityMsg(
-			"manifest %s has %d delta logs but is missing delta log paths or entry counts",
+			"manifest %s has %d delta logs but is missing delta log paths, entry counts or sizes",
 			manifestPath,
 			numDeltaLogs,
 		)
 	}
 	cPaths := unsafe.Slice(manifest.delta_logs.delta_log_paths, numDeltaLogs)
 	cNumEntries := unsafe.Slice(manifest.delta_logs.delta_log_num_entries, numDeltaLogs)
+	fileSizes := unsafe.Slice(manifest.delta_logs.file_sizes, numDeltaLogs)
+	memorySizes := unsafe.Slice(manifest.delta_logs.memory_sizes, numDeltaLogs)
 	binlogs := make([]*datapb.Binlog, 0, numDeltaLogs)
 	for i, cPath := range cPaths {
 		entriesNum := int64(cNumEntries[i])
@@ -1321,6 +1327,8 @@ func deltaLogsFromManifest(manifestPath string, manifest *C.LoonManifest) ([]*da
 		binlogs = append(binlogs, &datapb.Binlog{
 			LogPath:    path,
 			EntriesNum: entriesNum,
+			LogSize:    int64(fileSizes[i]),
+			MemorySize: int64(memorySizes[i]),
 		})
 	}
 	if len(binlogs) == 0 {

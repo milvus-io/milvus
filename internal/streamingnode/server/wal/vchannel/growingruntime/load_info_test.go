@@ -9,6 +9,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -126,8 +127,8 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 	zero, err := packed.CommitManifestUpdates(legacy, config, updates)
 	require.NoError(t, err)
 	props["column_uncompressed_sizes"] = `{"101":18446744073709551615}`
-	limit, err := packed.CommitManifestUpdates(zero, config, updates)
-	require.NoError(t, err)
+	_, err = packed.CommitManifestUpdates(zero, config, updates)
+	require.ErrorContains(t, err, "Invalid uncompressed size")
 
 	schema := &schemapb.CollectionSchema{Name: "growing_read_bytes", Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
@@ -166,10 +167,16 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 		{"partial checkpoint", manifest, 1, false, 0, ""},
 		{"empty checkpoint", manifest, 0, true, 0, ""},
 		{"explicit zero", zero, 2, true, 0, ""},
-		{"WAL counter overflow", limit, 2, true, math.MaxUint64, ""},
+		{"WAL counter overflow", manifest, 2, true, math.MaxUint64, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
+			// Manifest v10 sizes are signed. Inject the uint64 limit at
+			// the load boundary to still exercise overflow during WAL replay.
+			if tc.bytes == math.MaxUint64 {
+				defer mockey.Mock((*packed.LoadManifest).FieldUncompressedSizes).
+					Return(map[int64]uint64{101: tc.bytes}, false).Build().UnPatch()
+			}
 			if tc.pinnedPath != "" {
 				pinned, err := packed.OpenLoadManifest(ctx, tc.pinnedPath, config)
 				require.NoError(t, err)

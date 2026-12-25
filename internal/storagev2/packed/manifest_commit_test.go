@@ -414,7 +414,7 @@ func TestRefreshMilvusTableManifestSingleCommit(t *testing.T) {
 					}
 					updates.Stats = []StatEntry{
 						{Key: "bloom_filter.100", Files: []string{path.Join(base, "_stats/bloom")}, Metadata: map[string]string{"generation": "target"}},
-						{Key: "text_index.101", Files: []string{path.Join(base, "_stats/text")}, Metadata: map[string]string{"version": "7", "build_id": "8"}},
+						{Key: "text_index.101", Files: []string{path.Join(base, "_stats/text")}, FileSize: 123, MemorySize: 456, Metadata: map[string]string{"version": "7", "build_id": "8"}},
 						{Key: "json_stats.102", Files: []string{path.Join(base, "_stats/json_stats.102/keys")}, Metadata: map[string]string{"version": "9", "build_id": "10", "json_key_stats_data_format": "1"}},
 					}
 				}
@@ -668,6 +668,30 @@ func TestStatsBinlogSizeFromManifest_ReadError(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestCommitManifestUpdates_RejectsInvalidSizes(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	base := path.Join(cfg.RootPath, "negative_sizes")
+	pointer := MarshalManifestPath(base, ManifestEarliest)
+	for _, updates := range []*ManifestUpdates{
+		{DeltaLogs: []DeltaLogEntry{{Path: path.Join(base, "_delta/1"), NumEntries: 1, FileSize: -1}}},
+		{Stats: []StatEntry{{Key: "bm25.100", Files: []string{path.Join(base, "_stats/bm25.100/1")}, MemorySize: -1}}},
+	} {
+		got, err := CommitManifestUpdates(pointer, cfg, updates)
+		require.ErrorContains(t, err, "nonnegative")
+		require.Empty(t, got)
+	}
+	got, err := CommitManifestUpdates(pointer, cfg, &ManifestUpdates{
+		ColumnGroups: []ColumnGroupEntry{{
+			Columns: []string{"100"}, Format: "parquet",
+			Files: []ColumnGroupFileEntry{{
+				Path: "data", EndIndex: 1, Properties: map[string]string{columnUncompressedSizesProperty: ""},
+			}},
+		}},
+	})
+	require.ErrorContains(t, err, "Invalid column_uncompressed_sizes")
+	require.Empty(t, got)
+}
+
 // TestCommitManifestUpdates_DeltaOnly exercises the delta-only path.
 func TestCommitManifestUpdates_DeltaOnly(t *testing.T) {
 	cfg := manifestTestStorageConfig(t)
@@ -677,7 +701,7 @@ func TestCommitManifestUpdates_DeltaOnly(t *testing.T) {
 	require.NoError(t, WriteFile(cfg, deltaPath, []byte("delta-payload")))
 
 	got, err := CommitManifestUpdates(MarshalManifestPath(basePath, ManifestEarliest), cfg, &ManifestUpdates{
-		DeltaLogs: []DeltaLogEntry{{Path: deltaPath, NumEntries: 7}},
+		DeltaLogs: []DeltaLogEntry{{Path: deltaPath, NumEntries: 7, FileSize: 13, MemorySize: 112}},
 	})
 	require.NoError(t, err)
 	_, version, err := UnmarshalManifestPath(got)
@@ -687,6 +711,25 @@ func TestCommitManifestUpdates_DeltaOnly(t *testing.T) {
 	paths, err := GetDeltaLogPathsFromManifest(got, cfg)
 	require.NoError(t, err)
 	require.Len(t, paths, 1)
+	logs, err := GetDeltaLogsFromManifestWithExtfs(got, cfg, ExternalSpecContext{})
+	require.NoError(t, err)
+	require.EqualValues(t, 13, logs[0].Binlogs[0].GetLogSize())
+	require.EqualValues(t, 112, logs[0].Binlogs[0].GetMemorySize())
+
+	// Older entries can lack one measurement. A marker has no file at all.
+	next, err := AddDeltaLogsToManifest(got, cfg, []DeltaLogEntry{
+		{Path: path.Join(basePath, "_delta/delta-2"), NumEntries: 2, MemorySize: 32},
+		{Path: path.Join(basePath, "_delta/marker")},
+	})
+	require.NoError(t, err)
+	loaded, err := OpenLoadManifest(t.Context(), next, cfg)
+	require.NoError(t, err)
+	defer loaded.Close()
+	summary := loaded.native.summary
+	require.EqualValues(t, 13, summary.file_size)
+	require.EqualValues(t, 144, summary.memory_size)
+	require.NotZero(t, summary.file_size_missing_mask)
+	require.Zero(t, summary.memory_size_missing_mask)
 }
 
 // TestCommitManifestUpdates_AllSections is the integration variant: one
@@ -732,11 +775,13 @@ func TestCommitManifestUpdates_AllSections(t *testing.T) {
 
 	got, err := CommitManifestUpdates(MarshalManifestPath(basePath, ManifestEarliest), cfg, &ManifestUpdates{
 		NewFiles:  out,
-		DeltaLogs: []DeltaLogEntry{{Path: deltaPath, NumEntries: 4}},
+		DeltaLogs: []DeltaLogEntry{{Path: deltaPath, NumEntries: 4, FileSize: 13, MemorySize: 64}},
 		Stats: []StatEntry{{
-			Key:      "bloom_filter.100",
-			Files:    []string{statPath},
-			Metadata: map[string]string{"memory_size": "10"},
+			Key:        "bloom_filter.100",
+			FileSize:   10,
+			MemorySize: 10,
+			Files:      []string{statPath},
+			Metadata:   map[string]string{"memory_size": "10"},
 		}},
 	})
 	require.NoError(t, err)
@@ -753,6 +798,16 @@ func TestCommitManifestUpdates_AllSections(t *testing.T) {
 	manifestFile, err := ManifestFilePath(got)
 	require.NoError(t, err)
 	require.Equal(t, manifestFile, inventory.ManifestFile)
+	loaded, err := OpenLoadManifest(t.Context(), got, cfg)
+	require.NoError(t, err)
+	defer loaded.Close()
+	summary := loaded.native.summary
+	data, err := ReadFile(cfg, inventory.ColumnFiles[0])
+	require.NoError(t, err)
+	require.EqualValues(t, len(data)+13+10, summary.file_size)
+	require.Greater(t, int64(summary.memory_size), int64(64+10))
+	require.Zero(t, summary.file_size_missing_mask)
+	require.Zero(t, summary.memory_size_missing_mask)
 }
 
 // TestCommitManifestUpdates_AddNewColumnGroups exercises the

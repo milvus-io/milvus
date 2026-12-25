@@ -643,9 +643,11 @@ func (pw *packedBinlogRecordWriterBase) appendV3Stats(updates *packed.ManifestUp
 		blobSize := int64(len(statsBlob.Value))
 		pw.statsBlobSize += blobSize
 		updates.Stats = append(updates.Stats, packed.StatEntry{
-			Key:      fmt.Sprintf("bloom_filter.%d", pkFieldID),
-			Files:    []string{fullPath},
-			Metadata: map[string]string{"memory_size": fmt.Sprintf("%d", blobSize)},
+			Key:        fmt.Sprintf("bloom_filter.%d", pkFieldID),
+			FileSize:   blobSize,
+			MemorySize: blobSize,
+			Files:      []string{fullPath},
+			Metadata:   map[string]string{"memory_size": fmt.Sprintf("%d", blobSize)},
 		})
 	}
 
@@ -664,9 +666,11 @@ func (pw *packedBinlogRecordWriterBase) appendV3Stats(updates *packed.ManifestUp
 		}
 		pw.statsBlobSize += blob.MemorySize
 		updates.Stats = append(updates.Stats, packed.StatEntry{
-			Key:      fmt.Sprintf("bm25.%d", fieldID),
-			Files:    []string{fullPath},
-			Metadata: map[string]string{"memory_size": fmt.Sprintf("%d", blob.MemorySize)},
+			Key:        fmt.Sprintf("bm25.%d", fieldID),
+			FileSize:   int64(len(blob.Value)),
+			MemorySize: blob.MemorySize,
+			Files:      []string{fullPath},
+			Metadata:   map[string]string{"memory_size": fmt.Sprintf("%d", blob.MemorySize)},
 		})
 	}
 	return nil

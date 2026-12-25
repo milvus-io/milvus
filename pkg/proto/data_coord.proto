@@ -1016,6 +1016,8 @@ message ManifestStatEntry {
   string key = 1;
   repeated string files = 2;
   map<string, string> metadata = 3;
+  int64 file_size = 4;
+  int64 memory_size = 5;
 }
 
 // SegmentManifestDelta is the serializable input to a StorageV3 manifest

@@ -1164,6 +1164,12 @@ func TestBumpUTAdditiveBM25Materialization(t *testing.T) {
 	expectedStats := storage.NewBM25Stats()
 	expectedStats.AppendBytes(expected...)
 	require.Equal(t, expectedStats, requireBM25StatsBlob(t, fix, 102, len(fix.rows)))
+	stats, err := packed.GetManifestStats(manifest, fix.cfg)
+	require.NoError(t, err)
+	blob, err := expectedStats.Serialize()
+	require.NoError(t, err)
+	require.EqualValues(t, len(blob), stats["bm25.102"].FileSize)
+	require.EqualValues(t, len(blob), stats["bm25.102"].MemorySize)
 }
 
 // expectedMinHashRows derives the expected binary-vector bytes per row by

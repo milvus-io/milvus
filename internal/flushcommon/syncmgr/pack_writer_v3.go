@@ -111,42 +111,47 @@ func perBatchStatPaths(paths []string) []string {
 // this segment and deserializes them into PrimaryKeyStats. paths come from the
 // StatsResolver over the pre-commit manifest, so they cover every prior sync's
 // batch blob and are chunkManager-readable as-is. Returns nil when empty.
-func (bw *BulkPackWriterV3) loadPriorPkStats(ctx context.Context, paths []string) ([]*storage.PrimaryKeyStats, error) {
+func (bw *BulkPackWriterV3) loadPriorPkStats(ctx context.Context, paths []string) ([]*storage.PrimaryKeyStats, int64, error) {
 	if len(paths) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	values, err := bw.chunkManager.MultiRead(ctx, paths)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	var size int64
 	blobs := make([]*storage.Blob, len(values))
 	for i := range values {
+		size += int64(len(values[i]))
 		blobs[i] = &storage.Blob{Value: values[i]}
 	}
-	return storage.DeserializeBloomFilterStats(paths, blobs)
+	stats, err := storage.DeserializeBloomFilterStats(paths, blobs)
+	return stats, size, err
 }
 
 // loadPriorBM25Stats reads the per-batch BM25 blobs already persisted for this
 // segment (grouped by field) and merges them into one combined SegmentBM25Stats.
-func (bw *BulkPackWriterV3) loadPriorBM25Stats(ctx context.Context, fieldPaths map[int64][]string) (*metacache.SegmentBM25Stats, error) {
+func (bw *BulkPackWriterV3) loadPriorBM25Stats(ctx context.Context, fieldPaths map[int64][]string) (*metacache.SegmentBM25Stats, map[int64]int64, error) {
 	combined := metacache.NewEmptySegmentBM25Stats()
+	sizes := make(map[int64]int64, len(fieldPaths))
 	for fieldID, paths := range fieldPaths {
 		if len(paths) == 0 {
 			continue
 		}
 		values, err := bw.chunkManager.MultiRead(ctx, paths)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, v := range values {
+			sizes[fieldID] += int64(len(v))
 			stats, err := storage.NewBM25StatsWithBytes(v)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			combined.Merge(map[int64]*storage.BM25Stats{fieldID: stats})
 		}
 	}
-	return combined, nil
+	return combined, sizes, nil
 }
 
 // Write executes one Storage V3 write attempt as do-then-commit:
@@ -462,7 +467,7 @@ func (bw *BulkPackWriterV3) resolveInsertWriterFormats() (string, []string, erro
 
 // writeDelta writes the deltalog file and returns the DeltaLogEntry list
 // the caller will fold into ManifestUpdates plus a pathless delta summary
-// FieldBinlog (EntriesNum + MemorySize) used by compaction-trigger
+// FieldBinlog (EntriesNum, LogSize, MemorySize) used by compaction-trigger
 // decisions.
 func (bw *BulkPackWriterV3) writeDelta(ctx context.Context, pack *SyncPack, basePath string) (*datapb.FieldBinlog, []packed.DeltaLogEntry, error) {
 	if pack.deltaData == nil || pack.deltaData.RowCount == 0 {
@@ -504,17 +509,22 @@ func (bw *BulkPackWriterV3) writeDelta(ctx context.Context, pack *SyncPack, base
 
 	bw.sizeWritten += pack.deltaData.Size()
 	deltaMemSize := int64(writer.GetWrittenUncompressed())
+	deltaFileSize := storage.PackedDeltalogFileSize(writer)
 
 	summary := &datapb.FieldBinlog{
 		Binlogs: []*datapb.Binlog{{
 			LogID:         logID,
 			EntriesNum:    pack.deltaData.RowCount,
+			LogSize:       deltaFileSize,
 			MemorySize:    deltaMemSize,
 			TimestampFrom: tsFrom,
 			TimestampTo:   tsTo,
 		}},
 	}
-	return summary, []packed.DeltaLogEntry{{Path: deltaPath, NumEntries: pack.deltaData.RowCount}}, nil
+	return summary, []packed.DeltaLogEntry{{
+		Path: deltaPath, NumEntries: pack.deltaData.RowCount,
+		FileSize: deltaFileSize, MemorySize: deltaMemSize,
+	}}, nil
 }
 
 // hasExistingManifest reports whether initialManifestPath points at a committed
@@ -530,6 +540,18 @@ func (bw *BulkPackWriterV3) hasExistingManifest() bool {
 		return false
 	}
 	return version != packed.ManifestEarliest
+}
+
+// Bloom and BM25 blobs are written uncompressed. Preserve each unknown
+// total independently when appending to a key with older files.
+func appendRawStatBlob(entry *packed.StatEntry, file string, size int64) {
+	if len(entry.Files) == 0 || entry.FileSize != 0 {
+		entry.FileSize += size
+	}
+	if len(entry.Files) == 0 || entry.MemorySize != 0 {
+		entry.MemorySize += size
+	}
+	entry.Files = append(entry.Files, file)
 }
 
 // writeStats writes bloom filter stat blobs under basePath/_stats and
@@ -551,7 +573,6 @@ func (bw *BulkPackWriterV3) writeStats(ctx context.Context, pack *SyncPack, base
 
 	pkFieldID := serializer.pkField.GetFieldID()
 
-	var files []string
 	var existingMemorySize int64
 	// newBlobBytes is only the bloom blob bytes WRITTEN this sync (the per-batch
 	// blob, plus the merged compound blob at flush) — fed to the collector as
@@ -562,7 +583,7 @@ func (bw *BulkPackWriterV3) writeStats(ctx context.Context, pack *SyncPack, base
 	// Preserve existing bloom filter files from previous batches.
 	// loon_transaction_update_stat uses replace semantics, so we must
 	// merge previously written files into the new entry.
-	statKey := fmt.Sprintf("bloom_filter.%d", pkFieldID)
+	entry := packed.StatEntry{Key: fmt.Sprintf("bloom_filter.%d", pkFieldID)}
 	var priorBloomPaths []string
 	if bw.hasExistingManifest() {
 		// A transient manifest read failure must NOT be swallowed: under loon
@@ -574,16 +595,19 @@ func (bw *BulkPackWriterV3) writeStats(ctx context.Context, pack *SyncPack, base
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to read prior bloom stats from manifest")
 		}
-		if existing, ok := existingStats[statKey]; ok && len(existing.Paths) > 0 {
+		if existing, ok := existingStats[entry.Key]; ok && len(existing.Paths) > 0 {
 			// These are the prior syncs' per-batch bloom paths (already absolute,
 			// chunkManager-readable). Reused by the flush merge below so we don't
 			// re-read the manifest via a StatsResolver. Exclude any compound blob
 			// from an earlier flush so the merge rebuilds it from per-batch blobs.
 			priorBloomPaths = perBatchStatPaths(existing.Paths)
-			files = append(files, existing.Paths...)
-			if memStr, ok := existing.Metadata["memory_size"]; ok {
-				existingMem, _ := strconv.ParseInt(memStr, 10, 64)
-				existingMemorySize += existingMem
+			entry.Files = existing.Paths
+			existingMemorySize, _ = strconv.ParseInt(existing.Metadata["memory_size"], 10, 64)
+			entry.FileSize, entry.MemorySize = existing.FileSize, existing.MemorySize
+			// Older manifests recorded the raw batch bytes in metadata, except
+			// when the resolver selected a compound file.
+			if entry.FileSize == 0 && entry.MemorySize == 0 && len(priorBloomPaths) == len(existing.Paths) {
+				entry.FileSize, entry.MemorySize = existingMemorySize, existingMemorySize
 			}
 		}
 	}
@@ -601,14 +625,14 @@ func (bw *BulkPackWriterV3) writeStats(ctx context.Context, pack *SyncPack, base
 	bw.sizeWritten += int64(len(batchStatsBlob.Value))
 	memorySize := existingMemorySize + int64(len(batchStatsBlob.Value))
 	newBlobBytes += int64(len(batchStatsBlob.Value))
-	files = append(files, fullPath)
+	appendRawStatBlob(&entry, fullPath, newBlobBytes)
 
 	// Write merged stats on flush. Build the merged blob from the per-batch
 	// bloom blobs already persisted in the pre-commit manifest (priorBloomPaths,
 	// read once above) plus this flush batch's singlePKStats — no metaCache
 	// history is consulted, so nothing needs to have been rolled in.
 	if pack.isFlush && pack.level != datapb.SegmentLevel_L0 {
-		priorStats, err := bw.loadPriorPkStats(ctx, priorBloomPaths)
+		priorStats, priorBytes, err := bw.loadPriorPkStats(ctx, priorBloomPaths)
 		if err != nil {
 			return nil, err
 		}
@@ -630,18 +654,18 @@ func (bw *BulkPackWriterV3) writeStats(ctx context.Context, pack *SyncPack, base
 		// present, so memory_size must match that selected file.
 		memorySize = int64(len(mergedStatsBlob.Value))
 		newBlobBytes += int64(len(mergedStatsBlob.Value))
-		files = append(files, mergedFullPath)
+		// Flush replaces the previous compound at the same path. Count each
+		// retained batch and the new compound once, using bytes already read.
+		entry.Files = append(priorBloomPaths, fullPath, mergedFullPath)
+		entry.FileSize = priorBytes + newBlobBytes
+		entry.MemorySize = entry.FileSize
 	}
 
-	// Feed the collector only THIS SYNC's newly-written blob bytes; memorySize
-	// stays cumulative for the manifest StatEntry below.
+	// The typed totals cover all raw blobs. Legacy metadata describes
+	// only the blobs selected by the bloom filter resolver.
 	bw.statsBlobSize += newBlobBytes
-
-	return []packed.StatEntry{{
-		Key:      statKey,
-		Files:    files,
-		Metadata: map[string]string{"memory_size": fmt.Sprintf("%d", memorySize)},
-	}}, nil
+	entry.Metadata = map[string]string{"memory_size": strconv.FormatInt(memorySize, 10)}
+	return []packed.StatEntry{entry}, nil
 }
 
 // writeBM25Stasts writes BM25 stat blobs under basePath/_stats and returns
@@ -661,12 +685,7 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 		return nil, err
 	}
 
-	// Track per-field files and memory sizes, then build stat entries at the end
-	type fieldStats struct {
-		files      []string
-		memorySize int64
-	}
-	fieldMap := make(map[int64]*fieldStats)
+	fieldMap := make(map[int64]*packed.StatEntry)
 
 	// newBlobBytes is only the BM25 blob bytes WRITTEN this sync across all
 	// fields (NOT the preserved existing footprint). The collector accumulates
@@ -691,11 +710,27 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 				continue
 			}
 			priorBM25Paths[fieldID] = perBatchStatPaths(existing.Paths)
-			fs := &fieldStats{files: existing.Paths}
-			if memStr, ok := existing.Metadata["memory_size"]; ok {
-				fs.memorySize, _ = strconv.ParseInt(memStr, 10, 64)
+			fs := &packed.StatEntry{Files: existing.Paths, FileSize: existing.FileSize, MemorySize: existing.MemorySize}
+			if fs.FileSize == 0 && fs.MemorySize == 0 {
+				fs.MemorySize, _ = strconv.ParseInt(existing.Metadata["memory_size"], 10, 64)
+				fs.FileSize = fs.MemorySize
 			}
 			fieldMap[fieldID] = fs
+		}
+	}
+
+	// A flush overwrites the compound file. Start from the per-batch
+	// blobs already read for merging, including on a repeated flush.
+	var combined *metacache.SegmentBM25Stats
+	if pack.isFlush && pack.level != datapb.SegmentLevel_L0 && hasBM25Function(bw.schema) {
+		var priorBytes map[int64]int64
+		combined, priorBytes, err = bw.loadPriorBM25Stats(ctx, priorBM25Paths)
+		if err != nil {
+			return nil, err
+		}
+		for fieldID, fs := range fieldMap {
+			fs.Files = priorBM25Paths[fieldID]
+			fs.FileSize, fs.MemorySize = priorBytes[fieldID], priorBytes[fieldID]
 		}
 	}
 
@@ -714,23 +749,14 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 
 		fs := fieldMap[fieldID]
 		if fs == nil {
-			fs = &fieldStats{}
+			fs = &packed.StatEntry{}
 			fieldMap[fieldID] = fs
 		}
-		fs.files = append(fs.files, fullPath)
-		fs.memorySize += int64(len(blob.Value))
+		appendRawStatBlob(fs, fullPath, int64(len(blob.Value)))
 		newBlobBytes += int64(len(blob.Value))
 	}
 
-	// Write merged BM25 stats on flush. Build the merged blob from the
-	// per-batch BM25 blobs already persisted in the pre-commit manifest
-	// (priorBM25Paths, read once above) plus this flush batch — no metaCache
-	// history is consulted.
-	if pack.isFlush && pack.level != datapb.SegmentLevel_L0 && hasBM25Function(bw.schema) {
-		combined, err := bw.loadPriorBM25Stats(ctx, priorBM25Paths)
-		if err != nil {
-			return nil, err
-		}
+	if combined != nil {
 		combined.Merge(pack.bm25Stats)
 		mergedBM25Blob, err := serializer.serializeMergedBM25StatsFrom(combined)
 		if err != nil {
@@ -746,26 +772,22 @@ func (bw *BulkPackWriterV3) writeBM25Stasts(ctx context.Context, pack *SyncPack,
 
 			fs := fieldMap[fieldID]
 			if fs == nil {
-				fs = &fieldStats{}
+				fs = &packed.StatEntry{}
 				fieldMap[fieldID] = fs
 			}
-			fs.files = append(fs.files, mergedFullPath)
-			fs.memorySize += int64(len(blob.Value))
+			appendRawStatBlob(fs, mergedFullPath, int64(len(blob.Value)))
 			newBlobBytes += int64(len(blob.Value))
 		}
 	}
 
-	var entries []packed.StatEntry
+	entries := make([]packed.StatEntry, 0, len(fieldMap))
 	for fieldID, fs := range fieldMap {
-		entries = append(entries, packed.StatEntry{
-			Key:      fmt.Sprintf("bm25.%d", fieldID),
-			Files:    fs.files,
-			Metadata: map[string]string{"memory_size": fmt.Sprintf("%d", fs.memorySize)},
-		})
+		fs.Key = fmt.Sprintf("bm25.%d", fieldID)
+		fs.Metadata = map[string]string{"memory_size": strconv.FormatInt(fs.MemorySize, 10)}
+		entries = append(entries, *fs)
 	}
 
-	// Feed the collector only THIS SYNC's newly-written BM25 blob bytes (summed
-	// across all fields); fs.memorySize stays cumulative for the StatEntry above.
+	// Only newly written blobs contribute to this sync's delta.
 	bw.statsBlobSize += newBlobBytes
 
 	return entries, nil

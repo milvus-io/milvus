@@ -111,6 +111,15 @@ func TestSyntheticLoonManifestLobProjectionAndFieldSizes(t *testing.T) {
 			{Path: "lobs/102/_data/legacy.vortex", FieldID: 102, TotalRows: 3, ValidRows: 3, FileSizeBytes: 4096, TotalBytes: 0},
 			{FieldID: 103, TotalRows: 1, ValidRows: 1, FileSizeBytes: 512, TotalBytes: 4096},
 		}
+		// v10 refuses to commit conflicting totals. Exercise the reader's
+		// per-field fallback with a synthetic conflicting pair.
+		conflict := lobs[1]
+		conflict.TotalBytes++
+		withSyntheticLoonManifest(groups, []LobFileInfo{lobs[0], conflict}, syntheticLobOptions{}, func(m *LoadManifest) {
+			sizes, complete := m.FieldUncompressedSizes(schema, 3)
+			require.True(t, complete)
+			require.Equal(t, map[int64]uint64{100: 24, 102: 48, 103: 36, 104: 0}, sizes)
+		})
 		withSyntheticLoonManifest(groups, lobs, syntheticLobOptions{nilPathAt: map[int]bool{4: true}}, func(m *LoadManifest) {
 			sizes, complete := m.FieldUncompressedSizes(schema, 3)
 			require.True(t, complete)

@@ -238,11 +238,14 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 	}})
 	s.Require().NoError(err)
 	s.Equal("manifest-with-delta", manifestPath)
-	s.Equal([]packed.DeltaLogEntry{{
-		Path:       filepath.Join(dir, "insert_log/1000/2000/3000/_delta/9001"),
-		NumEntries: 2,
-	}}, capturedEntries)
 	s.Require().Len(capturedEntries, 1)
+	targetPath := filepath.Join(dir, "insert_log/1000/2000/3000/_delta/9001")
+	data, err := packed.ReadFile(storageConfig, targetPath)
+	s.Require().NoError(err)
+	s.Equal(targetPath, capturedEntries[0].Path)
+	s.EqualValues(2, capturedEntries[0].NumEntries)
+	s.EqualValues(len(data), capturedEntries[0].FileSize)
+	s.Positive(capturedEntries[0].MemorySize)
 
 	pks, tss := readInt64Deltalog(s.T(), storageConfig, capturedEntries[0].Path)
 	s.Equal([]int64{testVirtualPK(3000, 1), testVirtualPK(3000, 2)}, pks)
@@ -750,8 +753,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestAddMilvusTableL0DeltalogsToMani
 		[]packed.Fragment{{
 			Deltalogs: []*datapb.FieldBinlog{{
 				Binlogs: []*datapb.Binlog{
-					{LogPath: "source/_delta/101", LogID: 101, EntriesNum: 11},
-					{LogPath: "source/_delta/101", LogID: 101, EntriesNum: 11},
+					{LogPath: "source/_delta/101", LogID: 101, EntriesNum: 11, LogSize: 73, MemorySize: 176},
+					{LogPath: "source/_delta/101", LogID: 101, EntriesNum: 11, LogSize: 73, MemorySize: 176},
 					{LogPath: ""},
 					{LogPath: "source/_delta/102", LogID: 102, EntriesNum: 12},
 				},
@@ -762,7 +765,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestAddMilvusTableL0DeltalogsToMani
 	s.NoError(err)
 	s.Equal("manifest-with-delta.json", manifest)
 	s.Equal([]packed.DeltaLogEntry{
-		{Path: "source/_delta/101", NumEntries: 11},
+		{Path: "source/_delta/101", NumEntries: 11, FileSize: 73, MemorySize: 176},
 		{Path: "source/_delta/102", NumEntries: 12},
 	}, capturedEntries)
 }
