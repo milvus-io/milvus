@@ -1004,7 +1004,7 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	server.ddl = newDDLCallbacks(server)
 	mockAllocator := allocator.NewMockAllocator(s.T())
-	mockAllocator.EXPECT().AllocN(mock.Anything).Return(int64(1000), int64(1001), nil).Times(5)
+	mockAllocator.EXPECT().AllocN(mock.Anything).Return(int64(1000), int64(1001), nil).Times(7)
 	server.allocator = mockAllocator
 
 	newReq := func(version internalpb.ImportVersion) *internalpb.ImportRequestInternal {
@@ -1022,6 +1022,7 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 
 	params := paramtable.Get()
 	defer params.Reset(params.DataCoordCfg.EnableImportV3.Key)
+	defer params.Reset(params.DataCoordCfg.EnableSnapshotImportV3.Key)
 
 	// Gate off: an unversioned request is normalized to V2, but an explicitly
 	// forwarded V3 message is honored anyway -- the message version is
@@ -1046,18 +1047,36 @@ func (s *ImportServicesSuite) TestImportV2_MessageVersionIsAuthoritative() {
 	s.Equal(int32(0), resp.GetStatus().GetCode())
 	s.Equal(internalpb.ImportVersion_ImportVersionV3, capturedVersion)
 
-	// A snapshot-sourced request stays on V2 even with the gate on: the V3
-	// pipeline has no snapshot source support, so routing one there would import
-	// the snapshot's rows without folding its L0 deletes.
+	// A snapshot-sourced request stays on V2 until EnableSnapshotImportV3 is
+	// also enabled so rolling upgrades from clusters with EnableImportV3=true
+	// do not dispatch snapshot V3 tasks to older DataNodes.
 	snapshotReq := newReq(internalpb.ImportVersion_ImportVersionUnspecified)
 	snapshotReq.Options = append(snapshotReq.Options,
 		&commonpb.KeyValuePair{Key: importutilv2.BackupFlag, Value: "true"},
 		&commonpb.KeyValuePair{Key: importutilv2.SourceType, Value: importutilv2.SourceTypeSnapshot})
+	params.Save(params.DataCoordCfg.EnableSnapshotImportV3.Key, "false")
 	resp, err = server.ImportV2(ctx, snapshotReq)
 	s.NoError(err)
 	s.Equal(int32(0), resp.GetStatus().GetCode())
 	s.Equal(internalpb.ImportVersion_ImportVersionV2, capturedVersion,
-		"snapshot import must never be routed to Import V3")
+		"snapshot import must stay on V2 when EnableSnapshotImportV3 is off")
+
+	// With both EnableImportV3 and EnableSnapshotImportV3 on, unversioned
+	// snapshot imports route to V3.
+	params.Save(params.DataCoordCfg.EnableSnapshotImportV3.Key, "true")
+	resp, err = server.ImportV2(ctx, snapshotReq)
+	s.NoError(err)
+	s.Equal(int32(0), resp.GetStatus().GetCode())
+	s.Equal(internalpb.ImportVersion_ImportVersionV3, capturedVersion,
+		"snapshot import must route to V3 when both gates are on")
+
+	// With EnableImportV3 off, EnableSnapshotImportV3 alone does not enable V3.
+	params.Save(params.DataCoordCfg.EnableImportV3.Key, "false")
+	resp, err = server.ImportV2(ctx, snapshotReq)
+	s.NoError(err)
+	s.Equal(int32(0), resp.GetStatus().GetCode())
+	s.Equal(internalpb.ImportVersion_ImportVersionV2, capturedVersion)
+	params.Save(params.DataCoordCfg.EnableImportV3.Key, "true")
 
 	resp, err = server.ImportV2(ctx, newReq(internalpb.ImportVersion_ImportVersionV2))
 	s.NoError(err)

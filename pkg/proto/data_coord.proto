@@ -1252,6 +1252,9 @@ message PreImportRequest {
   repeated common.KeyValuePair plugin_context = 12;
   internal.SnapshotImportL0Source snapshot_l0_source = 13;
   int64 read_basis_bytes = 14; // Before applying the scheduler memory floor.
+  // Monotonic attempt identifier for snapshot expansion PreImportV3 tasks,
+  // isolating object-storage plan paths across retries.
+  int64 run_id = 15;
 }
 
 message IDRange {
@@ -1746,6 +1749,11 @@ message PreImportTaskV3 {
   string created_time = 8;
   string complete_time = 9;
   int64 segment_target_bytes = 10; // Frozen by DataCoord for scheduling and retries.
+  // Relative object-storage path (under ChunkManager RootPath) of the
+  // SnapshotImportPlan produced by a snapshot-source PreImportV3 task.
+  string snapshot_plan_path = 11;
+  // Monotonic attempt identifier for snapshot expansion retries.
+  int64 run_id = 12;
 }
 
 message QueryPreImportV3Request {
@@ -1759,6 +1767,7 @@ message QueryPreImportV3Response {
   ImportTaskStateV2 state = 2;
   string reason = 3;
   repeated ImportV3FileStats file_stats = 4;
+  string snapshot_plan_path = 5;
 }
 
 message ImportTaskV2 {
@@ -1803,6 +1812,8 @@ message ReshardTask {
   // Output target chosen by the originating collection.
   int64 segment_target_bytes = 12;
   int64 decoded_bytes = 13; // Zero if any source has only a packing size.
+  // Coordinator-reserved snapshot delete/bitmap budget in bytes.
+  int64 snapshot_delete_bytes = 14;
 }
 
 // ImportTaskV3 persists only the per-segment ownership that Planning recovery

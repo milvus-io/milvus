@@ -130,6 +130,9 @@ func prepareImportV3JobGC(jc *importV3JobContext) bool {
 // object would be left to the orphan scan. It reports true once the prefix is
 // gone (or was already removed by this process).
 func deleteImportV3JobObjects(jc *importV3JobContext) bool {
+	if j, ok := jc.job.(*Job); ok {
+		j.clearSnapshotPlan()
+	}
 	if jc.job.GetObjCleaned() {
 		return true
 	}

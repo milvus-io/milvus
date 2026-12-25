@@ -532,12 +532,15 @@ func (node *DataNode) QueryPreImportV3(ctx context.Context, req *datapb.QueryPre
 		Reason: snapshot.Reason,
 	}
 	if snapshot.Result != nil {
-		fileStats, ok := snapshot.Result.([]*datapb.ImportV3FileStats)
-		if !ok {
+		switch res := snapshot.Result.(type) {
+		case []*datapb.ImportV3FileStats:
+			response.FileStats = res
+		case *importv3.SnapshotPreImportResult:
+			response.SnapshotPlanPath = res.PlanPath
+		default:
 			return &datapb.QueryPreImportV3Response{Status: merr.Status(merr.WrapErrServiceInternalMsg(
 				"preimport v3 task %d carries an unexpected result payload %T", req.GetTaskId(), snapshot.Result))}, nil
 		}
-		response.FileStats = fileStats
 	}
 	return response, nil
 }

@@ -18,6 +18,7 @@ package bulkimport
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -27,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -262,6 +264,12 @@ type Job struct {
 	// GC-owned field. Losing the flag in a clone only costs one repeated,
 	// idempotent delete. The GC goroutine is its only reader and writer.
 	objCleaned bool
+
+	// snapshotPlan caches the immutable SnapshotImportPlan loaded from object
+	// storage so ReshardTask dispatches avoid repeated object-store reads. The
+	// atomic holder is shared across Clone() so updates survive metadata clones,
+	// and cleared when terminal GC cleans the job's temporary objects.
+	snapshotPlan *atomic.Pointer[importv3pb.SnapshotImportPlan]
 }
 
 // NewJob wraps a persisted or newly created ImportJob proto with initialized
@@ -269,9 +277,10 @@ type Job struct {
 func NewJob(pb *datapb.ImportJob) *Job {
 	now := time.Now()
 	return &Job{
-		ImportJob: pb,
-		createdAt: now,
-		updatedAt: now,
+		ImportJob:    pb,
+		createdAt:    now,
+		updatedAt:    now,
+		snapshotPlan: &atomic.Pointer[importv3pb.SnapshotImportPlan]{},
 	}
 }
 
@@ -306,10 +315,32 @@ func (j *Job) markObjCleaned() {
 	j.objCleaned = true
 }
 
+func (j *Job) getSnapshotPlan() *importv3pb.SnapshotImportPlan {
+	if j == nil || j.snapshotPlan == nil {
+		return nil
+	}
+	return j.snapshotPlan.Load()
+}
+
+func (j *Job) setSnapshotPlan(plan *importv3pb.SnapshotImportPlan) {
+	if j == nil || j.snapshotPlan == nil {
+		return
+	}
+	j.snapshotPlan.Store(plan)
+}
+
+func (j *Job) clearSnapshotPlan() {
+	if j == nil || j.snapshotPlan == nil {
+		return
+	}
+	j.snapshotPlan.Store(nil)
+}
+
 func (j *Job) Clone() ImportJob {
 	return &Job{
-		ImportJob: proto.Clone(j.ImportJob).(*datapb.ImportJob),
-		createdAt: j.createdAt,
-		updatedAt: j.updatedAt,
+		ImportJob:    proto.Clone(j.ImportJob).(*datapb.ImportJob),
+		createdAt:    j.createdAt,
+		updatedAt:    j.updatedAt,
+		snapshotPlan: j.snapshotPlan,
 	}
 }

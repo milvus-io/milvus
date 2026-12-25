@@ -65,6 +65,9 @@ func newReshardSourceStream(
 }
 
 func (s *sourceStream) consume(visit func(*storage.InsertData, *internalpb.ImportFile) error) error {
+	if importutilv2.IsSnapshotSource(s.spec.options) {
+		return s.consumeSnapshot(visit)
+	}
 	for _, file := range s.files {
 		if err := s.consumeFile(file, visit); err != nil {
 			return err
@@ -74,7 +77,84 @@ func (s *sourceStream) consume(visit func(*storage.InsertData, *internalpb.Impor
 	return s.ctx.Err()
 }
 
+// consumeSnapshot streams snapshot files sequentially. When shared L0 deletes
+// are present, files are grouped by (SourceChannel, SourcePartitionId) and
+// processed one scope at a time so PrepareSnapshotDeletes handles per-PChannel
+// end bounds natively and bitmaps are freed immediately after each scope.
+func (s *sourceStream) consumeSnapshot(visit func(*storage.InsertData, *internalpb.ImportFile) error) error {
+	readers := importutilv2.NewReaderFactory(s.ctx, s.spec.cm, s.spec.storageConfig, s.spec.options, s.spec.pluginContext)
+	deleteBudget := paramtable.Get().DataNodeCfg.ImportDeleteBufferSize.GetAsInt64()
+	if deleteBudget <= 0 {
+		return merr.WrapErrImportSysFailedMsg("snapshot delete-map budget must be positive")
+	}
+
+	if len(s.spec.snapshotL0Sources) == 0 {
+		for _, file := range s.files {
+			if err := s.consumeFileWithOpener(file, visit, func(ctx context.Context, f *internalpb.ImportFile) (importutilv2.Reader, error) {
+				return readers.NewReader(ctx, s.spec.collectionSchema, f, int(s.spec.bufferSize), deleteBudget, nil)
+			}); err != nil {
+				return err
+			}
+			debug.FreeOSMemory()
+		}
+		return s.ctx.Err()
+	}
+
+	type scopeKey struct {
+		channel     string
+		partitionID int64
+	}
+	var order []scopeKey
+	grouped := make(map[scopeKey][]*internalpb.ImportFile)
+	for _, file := range s.files {
+		if file == nil {
+			return merr.WrapErrDataIntegrityMsg("nil ReshardTask source")
+		}
+		src := file.GetSnapshotSource()
+		key := scopeKey{channel: src.GetSourceChannel(), partitionID: src.GetSourcePartitionId()}
+		if _, ok := grouped[key]; !ok {
+			order = append(order, key)
+		}
+		grouped[key] = append(grouped[key], file)
+	}
+
+	bitmapBudget := max(deleteBudget, s.spec.snapshotDeleteBytes-deleteBudget)
+	for _, key := range order {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		scopeFiles := grouped[key]
+		mergedL0, err := importutilv2.SnapshotTaskL0Source(scopeFiles, s.spec.snapshotL0Sources)
+		if err != nil {
+			return err
+		}
+		shared, err := readers.PrepareSnapshotDeletes(s.ctx, s.spec.collectionSchema, scopeFiles, mergedL0, deleteBudget, bitmapBudget)
+		if err != nil {
+			return err
+		}
+		for _, file := range scopeFiles {
+			if err := s.consumeFileWithOpener(file, visit, func(ctx context.Context, f *internalpb.ImportFile) (importutilv2.Reader, error) {
+				return readers.NewReader(ctx, s.spec.collectionSchema, f, int(s.spec.bufferSize), deleteBudget, shared)
+			}); err != nil {
+				return err
+			}
+		}
+		// Release this scope's prepared bitmaps and V2 inputs before moving on.
+		shared = nil
+		debug.FreeOSMemory()
+	}
+	return s.ctx.Err()
+}
+
 func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*storage.InsertData, *internalpb.ImportFile) error) error {
+	return s.consumeFileWithOpener(file, visit, s.newReader)
+}
+
+func (s *sourceStream) consumeFileWithOpener(
+	file *internalpb.ImportFile,
+	visit func(*storage.InsertData, *internalpb.ImportFile) error,
+	open func(context.Context, *internalpb.ImportFile) (importutilv2.Reader, error),
+) error {
 	if file == nil {
 		return merr.WrapErrDataIntegrityMsg("nil ReshardTask source")
 	}
@@ -83,7 +163,7 @@ func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*stor
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	reader, err := s.newReader(ctx, file)
+	reader, err := open(ctx, file)
 	if err != nil {
 		return err
 	}
@@ -312,7 +392,7 @@ func newReshardSourceReader(
 		}
 		return binlog.NewReader(ctx, cm, schema, storageConfig, storageVersion, file.GetPaths(), tsStart, tsEnd, int(bufferSize), binlog.SourceEncryption{Encrypted: pluginContext != nil, PluginContext: pluginContext})
 	}
-	// V3 never carries a typed snapshot source, so no delete budget is reserved.
+	// Non-snapshot V3 sources never carry a typed snapshot source, so no delete budget is reserved.
 	return importutilv2.NewReader(ctx, cm, schema, file, options, int(bufferSize), storageConfig, 0)
 }
 

@@ -95,6 +95,9 @@ func ResolveSnapshotImportStorage(ctx context.Context, cm storage.ChunkManager,
 	resolved, err := snapshotstorage.ResolveSnapshotReadStorage(ctx,
 		snapshotstorage.InstanceConfigFromParamtable(paramtable.Get()), metadataURI, spec)
 	if err != nil {
+		if !merr.IsMilvusError(err) && !merr.IsCanceledOrTimeout(err) {
+			err = storage.ToMilvusIoError(metadataURI, err)
+		}
 		return nil, nil, merr.Wrap(err, "failed to resolve snapshot import storage")
 	}
 	return resolved.ForeignCM, resolved.ForeignStorageConfig, nil
@@ -130,6 +133,13 @@ func snapshotReadEnd(options Options, jobEnd uint64, sourceChannel string) (uint
 // public metadata URI. Losing the descriptor must fail even on an old ACK path
 // that preserves only the deliberately empty legacy paths.
 func ValidateSnapshotImportFiles(files []*internalpb.ImportFile, options Options) error {
+	return ValidateSnapshotImportFilesWithLimit(files, options, SnapshotSourcePlanMaxBytes)
+}
+
+// ValidateSnapshotImportFilesWithLimit validates snapshot file descriptors with
+// an optional byte ceiling (maxPlanBytes <= 0 disables the catalog 256 KiB cap
+// for object-storage-backed Import V3 plans).
+func ValidateSnapshotImportFilesWithLimit(files []*internalpb.ImportFile, options Options, maxPlanBytes int) error {
 	typed := false
 	for _, file := range files {
 		typed = typed || file.GetSnapshotSource() != nil
@@ -225,7 +235,7 @@ func ValidateSnapshotImportFiles(files []*internalpb.ImportFile, options Options
 			}
 		}
 		size += proto.Size(file)
-		if size > SnapshotSourcePlanMaxBytes {
+		if maxPlanBytes > 0 && size > maxPlanBytes {
 			return merr.WrapErrImportFailedMsg("snapshot source plan exceeds 256 KiB")
 		}
 	}
@@ -344,7 +354,14 @@ type snapshotSourceScope struct {
 // publication and after ACK/recovery. Empty exact-scope entries are intentional:
 // a missing inventory is corruption, not evidence that a segment has no L0.
 func ValidateImportPlan(files []*internalpb.ImportFile, options Options, sources []*internalpb.SnapshotImportL0Source) error {
-	if err := ValidateSnapshotImportFiles(files, options); err != nil {
+	return ValidateImportPlanWithLimit(files, options, sources, SnapshotSourcePlanMaxBytes)
+}
+
+// ValidateImportPlanWithLimit checks expanded files and L0 inventories with an
+// optional byte ceiling (maxPlanBytes <= 0 disables the catalog 256 KiB cap for
+// object-storage-backed Import V3 plans).
+func ValidateImportPlanWithLimit(files []*internalpb.ImportFile, options Options, sources []*internalpb.SnapshotImportL0Source, maxPlanBytes int) error {
+	if err := ValidateSnapshotImportFilesWithLimit(files, options, maxPlanBytes); err != nil {
 		return err
 	}
 	scopes := make(map[snapshotSourceScope]bool)
@@ -363,7 +380,7 @@ func ValidateImportPlan(files []*internalpb.ImportFile, options Options, sources
 	if len(scopes) == 0 && len(sources) == 0 {
 		// Historical snapshots without commit timestamps or L0 can use plain
 		// file paths. They still need the job-wide limit; ordinary imports do not.
-		if IsSnapshotSource(options) && size > SnapshotSourcePlanMaxBytes {
+		if IsSnapshotSource(options) && maxPlanBytes > 0 && size > maxPlanBytes {
 			return merr.WrapErrImportFailedMsg("snapshot source plan exceeds 256 KiB")
 		}
 		return nil // Ordinary imports and snapshot jobs without shared L0.
@@ -407,7 +424,7 @@ func ValidateImportPlan(files []*internalpb.ImportFile, options Options, sources
 			return merr.WrapErrServiceInternalMsg("snapshot import lost its shared L0 inventory")
 		}
 	}
-	if size > SnapshotSourcePlanMaxBytes {
+	if maxPlanBytes > 0 && size > maxPlanBytes {
 		return merr.WrapErrImportFailedMsg("snapshot source plan exceeds 256 KiB")
 	}
 	return nil
@@ -467,6 +484,13 @@ func SnapshotTaskL0Source(files []*internalpb.ImportFile, sources []*internalpb.
 }
 
 func ValidateSnapshotImportTask(files []*internalpb.ImportFile, options Options, source *internalpb.SnapshotImportL0Source) error {
+	return ValidateSnapshotImportTaskWithLimit(files, options, source, SnapshotSourcePlanMaxBytes)
+}
+
+// ValidateSnapshotImportTaskWithLimit validates one single-scope snapshot task
+// with an optional byte ceiling (maxPlanBytes <= 0 disables the catalog 256 KiB
+// cap for worker-side V3 Reshard scopes).
+func ValidateSnapshotImportTaskWithLimit(files []*internalpb.ImportFile, options Options, source *internalpb.SnapshotImportL0Source, maxPlanBytes int) error {
 	if IsSnapshotPreparation(files) {
 		return merr.Wrapf(merr.ErrServiceUnimplemented, "snapshot preparation must finish before worker dispatch")
 	}
@@ -476,7 +500,7 @@ func ValidateSnapshotImportTask(files []*internalpb.ImportFile, options Options,
 	}
 	// A task has exactly one exact-scope inventory. Plan validation therefore
 	// also rejects any file from a different scope, without copying the lists.
-	return ValidateImportPlan(files, options, sources)
+	return ValidateImportPlanWithLimit(files, options, sources, maxPlanBytes)
 }
 
 // ValidateSnapshotTaskPartitions guards the coordinator-to-worker routing
@@ -487,6 +511,95 @@ func ValidateSnapshotTaskPartitions(files []*internalpb.ImportFile, partitions [
 		if id := file.GetSnapshotSource().GetTargetPartitionId(); id != 0 {
 			if len(partitions) != 1 || partitions[0] != id {
 				return merr.WrapErrServiceInternalMsg("snapshot file target partition does not match its task")
+			}
+		}
+	}
+	return nil
+}
+
+// FilterSnapshotTaskL0Sources selects the exact-scope and channel-wide L0
+// inventories needed by a ReshardTask whose files may span multiple source
+// scopes. The returned slice is deterministically sorted.
+func FilterSnapshotTaskL0Sources(files []*internalpb.ImportFile, sources []*internalpb.SnapshotImportL0Source) ([]*internalpb.SnapshotImportL0Source, error) {
+	if len(files) == 0 || !SnapshotSourceUsesSharedL0(files[0].GetSnapshotSource()) {
+		for _, file := range files {
+			if SnapshotSourceUsesSharedL0(file.GetSnapshotSource()) {
+				return nil, merr.WrapErrServiceInternalMsg("mixed snapshot task source representations")
+			}
+		}
+		return nil, nil
+	}
+	scopes := make(map[snapshotSourceScope]bool)
+	channels := make(map[string]bool)
+	for _, file := range files {
+		source := file.GetSnapshotSource()
+		if !SnapshotSourceUsesSharedL0(source) {
+			return nil, merr.WrapErrServiceInternalMsg("mixed snapshot task source representations")
+		}
+		scopes[snapshotSourceScope{source.GetSourceChannel(), source.GetSourcePartitionId()}] = false
+		channels[source.GetSourceChannel()] = true
+	}
+	selected := make([]*internalpb.SnapshotImportL0Source, 0, len(scopes))
+	seen := make(map[snapshotSourceScope]bool)
+	for _, source := range sources {
+		key := snapshotSourceScope{source.GetSourceChannel(), source.GetSourcePartitionId()}
+		_, exact := scopes[key]
+		if !exact && !(key.partitionID == common.AllPartitionsID && channels[key.channel]) {
+			continue
+		}
+		if seen[key] {
+			return nil, merr.WrapErrServiceInternalMsg("duplicate snapshot L0 scope")
+		}
+		seen[key] = true
+		if exact {
+			scopes[key] = true
+		}
+		selected = append(selected, source)
+	}
+	for _, present := range scopes {
+		if !present {
+			return nil, merr.WrapErrServiceInternalMsg("snapshot task lost its shared L0 inventory")
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool {
+		if selected[i].GetSourceChannel() != selected[j].GetSourceChannel() {
+			return selected[i].GetSourceChannel() < selected[j].GetSourceChannel()
+		}
+		return selected[i].GetSourcePartitionId() < selected[j].GetSourcePartitionId()
+	})
+	return selected, nil
+}
+
+// ValidateSnapshotReshardTask validates a multi-scope Import V3 ReshardTask's
+// snapshot files, options, and L0 inventories without enforcing the catalog
+// 256 KiB cap.
+func ValidateSnapshotReshardTask(files []*internalpb.ImportFile, options Options, sources []*internalpb.SnapshotImportL0Source) error {
+	if IsSnapshotPreparation(files) {
+		return merr.Wrapf(merr.ErrServiceUnimplemented, "snapshot preparation must finish before worker dispatch")
+	}
+	return ValidateImportPlanWithLimit(files, options, sources, 0)
+}
+
+// ValidateSnapshotReshardTaskPartitions validates that every mapped snapshot
+// file in a ReshardTask targets one of the task's planned destination
+// partitions, and that mapped/unmapped files are never mixed.
+func ValidateSnapshotReshardTaskPartitions(files []*internalpb.ImportFile, partitions []int64) error {
+	if len(files) == 0 {
+		return nil
+	}
+	partSet := make(map[int64]struct{}, len(partitions))
+	for _, id := range partitions {
+		partSet[id] = struct{}{}
+	}
+	mapped := files[0].GetSnapshotSource().GetTargetPartitionId() != 0
+	for _, file := range files {
+		id := file.GetSnapshotSource().GetTargetPartitionId()
+		if (id != 0) != mapped {
+			return merr.WrapErrServiceInternalMsg("reshard task mixes mapped and unmapped snapshot files")
+		}
+		if mapped {
+			if _, ok := partSet[id]; !ok {
+				return merr.WrapErrServiceInternalMsg("snapshot file target partition %d is not in reshard task partitions", id)
 			}
 		}
 	}

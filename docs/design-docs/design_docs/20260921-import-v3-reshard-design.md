@@ -26,7 +26,7 @@ Three DataNode worker kinds implement this:
 
 | Kind | Role |
 | --- | --- |
-| `preimport` | Count-only: exact per-file rows/size — ordinary imports decode, backup sizes its object list (no hashing) |
+| `preimport` | Count-only: exact per-file rows/size for ordinary imports, object-list sizing for backup imports, and single-pass expansion + metadata sizing + object-storage `SnapshotImportPlan` persistence for snapshot-sourced imports (no hashing) |
 | `reshard` | Read sources once, route to buckets, write sorted fragments + manifest |
 | `import` | Merge one segment plan's fragments into one formal segment |
 
@@ -53,8 +53,10 @@ Goals:
 - Share one task budget across readers and output buckets.
 - Produce the final sorted segment in one pass, reusing Storage V2/V3,
   TEXT/LOB, BM25 and stats paths.
-- Cover JSON/CSV/Parquet/NumPy, backup/binlog, AutoID, explicit PK, partition
-  key, functions, and existing 2PC Import visibility.
+- Cover JSON/CSV/Parquet/NumPy, backup/binlog, snapshot-sourced imports
+  (StorageV2/StorageV3/mixed, Inline V3 metadata, shared L0 deletes, per-PChannel
+  end bounds, partition mapping, external storage, and CMEK), AutoID, explicit PK,
+  partition key, functions, and existing 2PC Import visibility.
 - Define retry, recovery, cancellation and rolling upgrade.
 
 Non-goals:
@@ -85,9 +87,17 @@ any state before Committing ─▶ Failed
 - **Ordinary imports** must know the exact per-file row count before Reshard can
   generate deterministic PK/RowID, so they first run a count-only preimport,
   then allocate and broadcast exact per-file ID ranges (`AssigningIDRange`).
-- **Backup imports** carry their own PK/RowID/timestamps and need no ranges, but
-  they run the same count-only preimport in a size-only mode (the DataNode sizes
-  each source's expanded object list without reading content) before Resharding.
+- **Backup and snapshot-sourced imports** carry their own PK/RowID/timestamps
+  and need no ranges, so they skip `AssigningIDRange`. Regular backup runs
+  `preimport` in size-only mode (summing object bytes without reading content).
+  Snapshot-sourced imports run a single `PreImportTaskV3` on a DataNode that
+  expands snapshot metadata (with bounded parallel Avro reads or zero Avro reads
+  for Inline V3 snapshots), extracts per-segment packing/decoded sizes from
+  `SegmentDescription` metadata, and persists an immutable `SnapshotImportPlan`
+  under `{root}/import_v3/{job}/preimport/{task}/{run}.pb`. Keeping the expanded
+  plan in object storage keeps etcd `ImportJob` constant-size (~2 KiB), removes
+  the 256 KiB catalog ceiling for multi-thousand-segment snapshots, and keeps
+  heavy source I/O off DataCoord.
 - A zero-row ordinary job short-circuits to `Completed` (auto-commit) or
   `Uncommitted`.
 - Job state machine (the handlers plus the single `ImportV3JobTransitTo` writer)
@@ -123,7 +133,9 @@ compatibility marker: `0`/absent and `2` mean ImportTaskV2, `3` means
 ReshardTask + ImportTaskV3. A direct request arrives unspecified (`0`; the proxy
 sets no version), and DataCoord resolves it **before broadcast** — V3 when
 `dataCoord.import.enableImportV3` evaluates to `true` (forced or auto-switched
-at `3.0.7`) and the job is not L0, otherwise V2 — so the broadcast ImportMsg carries
+at `3.0.7`) and the job is not L0 (and for snapshot-sourced imports, when
+`dataCoord.import.enableSnapshotImportV3` also evaluates to `true`, auto-switched
+at `3.1.0`), otherwise V2 — so the broadcast ImportMsg carries
 the resolved `2` or `3`. On
 the ACK callback (`createImportJobFromAck`), `3` maps to `ImportVersionV3`
 and `0`/absent/`2` map to `ImportVersionV2`. Request, WAL and job share the
@@ -152,7 +164,16 @@ neither is sorted, deduped or regenerated. `DataTs` comes from the broadcast
 max timetick, is stored on the job, and is reused by every run.
 
 Backup keeps source PK/RowID/timestamp and applies no ranges; the binlog reader
-retains its schema validation, time-range and deltalog filtering.
+retains its schema validation, time-range and deltalog filtering. Snapshot-sourced
+`ReshardTask`s additionally carry filtered task-scoped `snapshot_l0_sources` and
+coordinator-reserved `snapshot_delete_bytes` (added as `fixedBytes` in
+`taskresource.Reshard` without distorting `ReadBasisBytes`). On the DataNode,
+`sourceStream` processes snapshot files sequentially one `(SourceChannel,
+SourcePartitionId)` scope at a time: it prepares L0/local delete bitmaps via
+`ReaderFactory.PrepareSnapshotDeletes` (preserving per-PChannel `snapshot_pch_end_ts`
+bounds), routes each file's batches directly to its `TargetPartitionId` when
+`partition_mapping` is active, and releases the scope's bitmaps immediately before
+advancing to the next scope.
 
 ## Stage 0 — Count-only PreImport (`preimport`)
 
@@ -170,7 +191,19 @@ insert+delta object list and sums the object bytes, reading no content and
 reporting zero rows (a backup job keeps its own PK/RowID and needs no counts, and
 its physical size is filled as `file_size`).
 
-Both check `dataNode.import.maxImportFileSizeInGB` and never hash. On completion
+A snapshot-sourced worker runs a single `PreImportTaskV3` (with monotonic `run_id`
+fencing across retries): it reads snapshot metadata from source storage (reusing
+`SnapshotReader` with bounded parallel Avro reads), validates schema/encryption/
+partition mapping/per-PChannel bounds, assigns deterministic 1-based file IDs in
+ascending `segment_id` order, derives per-segment packing/decoded sizes directly
+from `SegmentDescription` metadata (`FieldLogicalSizes`, `Stats.InsertBinlogSize`,
+`Binlogs`, or row/manifest fallback without scanning rows or reading deltalogs),
+and writes `SnapshotImportPlan` to `{root}/import_v3/{job}/preimport/{task}/{run}.pb`.
+DataCoord validates that object before accepting `Completed`, caches the immutable
+plan on the in-memory job (reloading lazily on restart), and cleans the entire
+`import_v3/{job}/` prefix during terminal and orphan GC.
+
+Both check `dataNode.import.maxImportFileSizeInGB` (ordinary/backup) and never hash. On completion
 the job either parks in `AssigningIDRange` (primary allocates + broadcasts;
 secondary waits for replication) or, once ranges are present (or not needed),
 runs the shared tail: divergence gate → zero-row exit (ordinary only) →

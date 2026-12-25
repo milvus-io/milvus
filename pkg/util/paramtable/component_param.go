@@ -237,6 +237,7 @@ func (p *ComponentParam) versionGateItems() []*ParamItem {
 	return []*ParamItem{
 		&p.FunctionCfg.EnableWriteBeforeMaterialization,
 		&p.DataCoordCfg.EnableImportV3,
+		&p.DataCoordCfg.EnableSnapshotImportV3,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
 		&p.DataCoordCfg.EnableArraySortIndex,
 		&p.DataCoordCfg.MultiScalarIndexEnable,
@@ -7097,6 +7098,7 @@ type dataCoordConfig struct {
 	WaitForIndex                    ParamItem `refreshable:"true"`
 	ImportInReplicatingCluster      ParamItem `refreshable:"true"`
 	EnableImportV3                  ParamItem `refreshable:"true"`
+	EnableSnapshotImportV3          ParamItem `refreshable:"true"`
 	EnableL0Import                  ParamItem `refreshable:"true"`
 	ImportPreAllocIDExpansionFactor ParamItem `refreshable:"true"`
 	ImportEnableIDRangeMsg          ParamItem `refreshable:"true"`
@@ -8937,6 +8939,28 @@ and can lower this freely; 10800 was the default before idempotency keys existed
 		},
 	}
 	p.EnableImportV3.Init(base.mgr)
+
+	p.EnableSnapshotImportV3 = ParamItem{
+		Key:     "dataCoord.import.enableSnapshotImportV3",
+		Version: "3.1.0",
+		Doc: "One-way rollout gate for routing new snapshot-sourced import requests onto the Import V3 pipeline " +
+			"(when dataCoord.import.enableImportV3 is also enabled). auto: switch on automatically once all online " +
+			"DataNodes, StreamingNodes, and DataCoords reach the gate version and the stability window elapses; " +
+			"false: keep snapshot imports on V2 (safe while older DataNodes or DataCoords are still online); " +
+			"true: force enable and bypass the version gate. Persisted WAL messages and jobs always resume with " +
+			"their stored version.",
+		DefaultValue: "auto",
+		PanicIfEmpty: false,
+		Export:       true,
+		VersionGateSwitcher: &VersionGateSwitcher{
+			EnableAutoSwitchValue: "auto",
+			PreSwitchValue:        "false",
+			GateVersion:           "3.1.0",
+			TargetValue:           "true",
+			SwitchDelay:           1 * time.Minute,
+		},
+	}
+	p.EnableSnapshotImportV3.Init(base.mgr)
 
 	p.EnableL0Import = ParamItem{
 		Key:     "dataCoord.import.enableL0Import",

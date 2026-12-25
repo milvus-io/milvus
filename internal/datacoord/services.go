@@ -1846,16 +1846,17 @@ func (s *Server) ImportV2(ctx context.Context, in *internalpb.ImportRequestInter
 	// CDC-replicated requests carry the version chosen by the originating
 	// coordinator, and it must be honored even if the local gate differs. The
 	// gate only selects the execution version for NEW unversioned requests: L0
-	// and snapshot-sourced imports are always V2, ordinary/backup follow the
-	// one-way rollout gate. Unknown explicit versions are rejected here so no
-	// garbage version is broadcast.
+	// imports stay on V2, ordinary/backup follow enableImportV3, and snapshot-
+	// sourced imports additionally require enableSnapshotImportV3 so rolling
+	// upgrades do not dispatch snapshot V3 tasks to older DataNodes. Unknown
+	// explicit versions are rejected here so no garbage version is broadcast.
 	version := in.GetVersion()
 	if version == internalpb.ImportVersion_ImportVersionUnspecified {
 		version = internalpb.ImportVersion_ImportVersionV2
-		if Params.DataCoordCfg.EnableImportV3.GetAsBool() &&
-			!importutilv2.IsL0Import(in.GetOptions()) &&
-			!importutilv2.IsSnapshotSource(in.GetOptions()) {
-			version = internalpb.ImportVersion_ImportVersionV3
+		if Params.DataCoordCfg.EnableImportV3.GetAsBool() && !importutilv2.IsL0Import(in.GetOptions()) {
+			if !importutilv2.IsSnapshotSource(in.GetOptions()) || Params.DataCoordCfg.EnableSnapshotImportV3.GetAsBool() {
+				version = internalpb.ImportVersion_ImportVersionV3
+			}
 		}
 	} else if version != internalpb.ImportVersion_ImportVersionV2 && version != internalpb.ImportVersion_ImportVersionV3 {
 		resp.Status = merr.Status(merr.WrapErrServiceInternalMsg(
@@ -2013,15 +2014,6 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 			mlog.Int64("jobID", job.GetJobID()), mlog.Int64("collectionID", body.GetCollectionID()),
 			mlog.Int32("taskVersion", int32(body.GetVersion())))
 		return resp, nil
-	}
-
-	// Snapshot-sourced imports exist only on the V2 pipeline. A replicated or
-	// forwarded message claiming V3 is downgraded instead of being handed to a V3
-	// job, which would drop the snapshot's L0 deletes and import deleted rows.
-	if jobVersion == internalpb.ImportVersion_ImportVersionV3 && importutilv2.IsSnapshotSource(options) {
-		mlog.Warn(ctx, "snapshot import forced onto the V2 pipeline",
-			mlog.Int64("jobID", body.GetJobID()), mlog.Int64("collectionID", body.GetCollectionID()))
-		jobVersion = internalpb.ImportVersion_ImportVersionV2
 	}
 
 	// Persist malformed durable input as a Failed job rather than retrying the

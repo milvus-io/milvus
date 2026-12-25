@@ -135,7 +135,7 @@ func (f *ReaderFactory) NewReader(ctx context.Context, schema *schemapb.Collecti
 func (f *ReaderFactory) PrepareSnapshotDeletes(ctx context.Context, schema *schemapb.CollectionSchema,
 	files []*internalpb.ImportFile, source *internalpb.SnapshotImportL0Source, deleteBudget, bitmapBudget int64,
 ) (*binlog.SnapshotL0Deletes, error) {
-	if err := ValidateSnapshotImportTask(files, f.options, source); err != nil {
+	if err := ValidateSnapshotImportTaskWithLimit(files, f.options, source, 0); err != nil {
 		return nil, err
 	}
 	start, end, err := ParseTimeRange(f.options)
