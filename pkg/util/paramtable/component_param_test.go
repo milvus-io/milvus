@@ -2766,15 +2766,16 @@ func TestStoragePoolNice(t *testing.T) {
 		key         string
 		item        *ParamItem
 		defaultNice int
+		exported    bool
 	}{
-		{"highPriorityNice", &cfg.HighPriorityNice, 10},
-		{"middlePriorityNice", &cfg.MiddlePriorityNice, 10},
-		{"lowPriorityNice", &cfg.LowPriorityNice, 19},
-		{"asyncLoadNice", &cfg.AsyncLoadNice, 10},
+		{"common.threadCoreCoefficient.highPriorityNice", &cfg.HighPriorityNice, 10, false},
+		{"common.threadCoreCoefficient.middlePriorityNice", &cfg.MiddlePriorityNice, 10, false},
+		{"common.threadCoreCoefficient.lowPriorityNice", &cfg.LowPriorityNice, 19, false},
+		{"queryNode.segcore.load.executorNice", &params.QueryNodeCfg.AsyncLoadExecutorNice, 10, true},
 	} {
 		key, item := tc.key, tc.item
-		require.Equal(t, "common.threadCoreCoefficient."+key, item.Key)
-		require.False(t, item.Export)
+		require.Equal(t, key, item.Key)
+		require.Equal(t, tc.exported, item.Export)
 		require.Equal(t, tc.defaultNice, item.GetAsInt(), key)
 		for value, want := range map[string]int{"0": 0, "19": 19, "7": 7, "10": 10, "-1": tc.defaultNice, "20": tc.defaultNice, "bad": tc.defaultNice} {
 			require.NoError(t, params.Save(item.Key, value))
@@ -2790,7 +2791,7 @@ func TestStorageRuntimeThreadPoolsRequireRestart(t *testing.T) {
 		&params.CommonCfg.HighPriorityNice,
 		&params.CommonCfg.MiddlePriorityNice,
 		&params.CommonCfg.LowPriorityNice,
-		&params.CommonCfg.AsyncLoadNice,
+		&params.QueryNodeCfg.AsyncLoadExecutorNice,
 		&params.CommonCfg.ArrowCPUThreadPoolCoefficient,
 		&params.CommonCfg.ArrowCPUThreadPoolMaxCapacity,
 		&params.CommonCfg.ArrowIOThreadPoolCoefficient,

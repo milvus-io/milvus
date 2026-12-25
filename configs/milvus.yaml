@@ -820,6 +820,7 @@ queryNode:
       prefetchPoolSizeFactor: auto # C++ workers for query driver prefetch. Auto uses the legacy read and CGO ratios (default 2 workers per CPU). Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
     load:
       executorPoolSizeFactor: 2 # C++ workers for async storage loading. Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
+      executorNice: 10 # Linux nice value for async load workers shared by HIGH and LOW tasks (0-19). Higher values lower CPU priority. Requires restart.
     chainPoolSizeFactor: 1 # size factor (CPUNum * factor) of the native function-chain pool; isolated from ordinary query field retrieval; values below 1 use 1
     mutatePoolSizeFactor: 2 # size factor (CPUNum * factor) of the online-write cgo pool for segment insert/delete; isolated from the load/management pool so segment loading cannot starve online writes
     dynamicPoolSizeFactor: 1 # size factor (CPUNum * factor) of the dynamic cgo pool for segment create/release/statistics/index-info
