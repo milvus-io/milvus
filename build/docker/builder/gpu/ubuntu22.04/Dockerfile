@@ -14,6 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget curl ca-ce
     apt-get remove --purge -y && \
     rm -rf /var/lib/apt/lists/*
 
+# cuda-tile is the cuTile kernel generator that the cuVS GPU backend (the
+# default knowhere index engine with WITH_GPU=ON) requires at configure time.
+RUN pip3 install conan==2.33.0 'cuda-tile[tileiras]==1.9.0'
 
 # upgrade gcc to 12
 RUN apt-get update && apt-get install -y gcc-12 g++-12 && cd /usr/bin \
@@ -24,8 +27,6 @@ RUN apt-get update && apt-get install -y gcc-12 g++-12 && cd /usr/bin \
 
 # Install go
 RUN mkdir -p /usr/local/go && wget -qO- "https://go.dev/dl/go1.26.9.linux-$TARGETARCH.tar.gz" | tar --strip-components=1 -xz -C /usr/local/go
-# Install conan
-RUN pip3 install conan==2.25.1
 # Install rust
 RUN curl https://sh.rustup.rs -sSf | \
     sh -s -- --default-toolchain=1.94.1 -y
