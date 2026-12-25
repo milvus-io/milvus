@@ -3873,7 +3873,13 @@ func CheckLimiter(ctx context.Context, req interface{}, pxy types.ProxyComponent
 
 	dbID, collectionIDToPartIDs, rt, n, err := proxy.GetRequestInfo(ctx, request)
 	if err != nil {
-		return nil, err
+		// Failing to resolve the names in the request is not a rate limit
+		// decision. Let the request through, as the gRPC rate limit
+		// interceptor does, so that the Proxy method reports the real error
+		// (for example partition not found) instead of the caller reporting
+		// a rate limit rejection.
+		log.Ctx(ctx).Warn("failed to get request info when check limiter", zap.Error(err))
+		return nil, nil
 	}
 	err = limiter.Check(dbID, collectionIDToPartIDs, rt, n)
 	nodeID := strconv.FormatInt(paramtable.GetNodeID(), 10)
