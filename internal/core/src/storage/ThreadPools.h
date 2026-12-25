@@ -49,6 +49,10 @@ PriorityForLoad(const std::string& priority_str) {
 
 class ThreadPools {
  public:
+    // Called at startup before the first storage pool is created.
+    static void
+    SetWorkerNice(int high, int middle, int low);
+
     static ThreadPool&
     GetThreadPool(ThreadPoolPriority priority);
 
