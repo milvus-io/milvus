@@ -74,7 +74,6 @@
 #include "milvus-storage/reader.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
-#include "pb/segcore.pb.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentInterface.h"
