@@ -1,3 +1,4 @@
+import os
 import time
 from copy import deepcopy
 from uuid import uuid4
@@ -6,10 +7,14 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
+from common.compaction_utils import is_schema_bump_enabled, wait_for_compaction_eligible_segments
+from common.external_table_common import get_minio_config, new_minio_client
 from minio import Minio
+from minio.commonconfig import CopySource
 from pymilvus import DataType
 from pymilvus.bulk_writer import BulkFileType, LocalBulkWriter, bulk_import, get_import_progress
 
@@ -303,3 +308,226 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         assert imported["importedRows"] == imported["totalRows"] == 0, imported
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, existing)
+
+    @pytest.fixture
+    def copy_import_binlogs(self, minio_host, minio_bucket):
+        root_path = os.getenv("MILVUS_MINIO_ROOT_PATH", "files").strip("/")
+        backup_prefix = f"bulkinsert_data/{uuid4()}/binlog_backup"
+        copied_objects = []
+
+        cfg = get_minio_config(minio_host, minio_bucket)
+        cfg["access_key"] = os.getenv("MILVUS_MINIO_ACCESS_KEY", cfg["access_key"])
+        cfg["secret_key"] = os.getenv("MILVUS_MINIO_SECRET_KEY", cfg["secret_key"])
+        storage_client = new_minio_client(cfg)
+
+        def copy_segments(collection_id, segments):
+            # Use the same metadata API and column-group layout as milvus-backup.
+            response = requests.post(
+                f"{self._import_url()}/v2/vectordb/segments/describe",
+                headers={"Authorization": f"Bearer {cf.param_info.param_token}"},
+                json={
+                    "dbName": "default",
+                    "collectionID": collection_id,
+                    "segmentIDs": [segment.segment_id for segment in segments],
+                },
+                timeout=30,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            assert payload["code"] == 0, payload
+            infos = payload["data"]["segmentInfos"]
+            assert {info["segmentID"] for info in infos} == {segment.segment_id for segment in segments}, payload
+            files = []
+            for info in infos:
+                assert info["insertLogs"] and not info["deltaLogs"], info
+                source_prefix = f"{root_path}/insert_log/{collection_id}/{info['partitionID']}/{info['segmentID']}"
+                # The public import API lists segments below a partition/group prefix.
+                group_prefix = f"{backup_prefix}/{info['segmentID']}"
+                destination_prefix = f"{group_prefix}/{info['segmentID']}"
+                for field in info["insertLogs"]:
+                    for log_id in field["logIDs"]:
+                        suffix = f"{field['fieldID']}/{log_id}"
+                        destination = f"{destination_prefix}/{suffix}"
+                        copied_objects.append(destination)
+                        storage_client.copy_object(
+                            minio_bucket,
+                            destination,
+                            CopySource(minio_bucket, f"{source_prefix}/{suffix}"),
+                        )
+                files.append([f"{group_prefix}/"])
+            return files
+
+        yield copy_segments
+        for object_name in copied_objects:
+            storage_client.remove_object(minio_bucket, object_name)
+
+    def _wait_for_flushed_segments(self, client, collection_name, row_count, timeout=120, *, require_sorted=False):
+        return wait_for_compaction_eligible_segments(
+            client._get_connection(),
+            collection_name,
+            minimum_segment_count=1,
+            require_sorted=require_sorted,
+            context=client._generate_call_context(),
+            expected_rows=row_count,
+            timeout=timeout,
+        )
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "source_type, storage_version",
+        [
+            pytest.param("binlog", 2, id="storage-v2-binlog"),
+            pytest.param("snapshot", 3, id="storage-v3-snapshot"),
+        ],
+    )
+    def test_import_preserves_evolved_struct_array(self, request, source_type, storage_version, copy_import_binlogs):
+        """
+        target: restore a StructArray after adding nullable scalar and vector children and dropping a sibling
+        method: import segments flushed on both sides of the add-field DDL from binlog or snapshot
+        expected: each old element gains NULL, explicit values stay aligned, and the dropped child is omitted
+        """
+        client = self._client()
+        source = cf.gen_collection_name_by_testcase_name()
+        target = f"{source}_restored"
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=4)
+        children = self.create_struct_field_schema(client)[0]
+        children.add_field("value", DataType.INT64)
+        children.add_field("label", DataType.VARCHAR, max_length=16)
+        schema.add_field("clips", DataType.ARRAY, element_type=DataType.STRUCT, struct_schema=children, max_capacity=4)
+        indexes = self.prepare_index_params(client)[0]
+        indexes.add_index("vector", index_type="FLAT", metric_type="L2")
+        for collection in (source, target):
+            self.create_collection(
+                client,
+                collection,
+                schema=schema,
+                shards_num=1,
+                properties={"collection.autocompaction.enabled": "false"},
+            )
+            self.create_index(client, collection, indexes)
+
+        # Flush different element counts together, before either nullable column exists.
+        self.insert(
+            client,
+            source,
+            [
+                {
+                    "id": 1,
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "clips": [{"value": 10, "label": "A"}],
+                },
+                {
+                    "id": 2,
+                    "vector": [2.0, 0.0, 0.0, 0.0],
+                    "clips": [{"value": 20, "label": "B"}, {"value": 30, "label": "C"}, {"value": 40, "label": "D"}],
+                },
+            ],
+        )
+        self.flush(client, source)
+        # Sort compaction may replace the flushed segment even with collection auto-compaction off.
+        old_segments = self._wait_for_flushed_segments(client, source, 2)
+        assert len(old_segments) == 1, old_segments
+        actual_version = old_segments[0].storage_version
+        assert actual_version in (2, 3), old_segments
+        if actual_version != storage_version:
+            pytest.skip(f"{source_type} requires Storage V{storage_version}, got Storage V{actual_version}")
+        # V3 schema bump can replace segments even with collection auto-compaction disabled.
+        check_segment_ids = storage_version == 2 or not is_schema_bump_enabled()
+        # Record strict ID baselines only after a pending sort can no longer replace the inputs.
+        if check_segment_ids and not old_segments[0].is_sorted:
+            old_segments = self._wait_for_flushed_segments(client, source, 2, require_sorted=True)
+            assert len(old_segments) == 1 and old_segments[0].storage_version == storage_version, old_segments
+        old_segment_id = old_segments[0].segment_id
+
+        # Replay the DDL on the target so both collections retain the same physical field IDs.
+        for collection in (source, target):
+            self.add_collection_field(client, collection, "clips[score]", DataType.INT64, nullable=True)
+            self.add_collection_field(
+                client, collection, "clips[embedding]", DataType.FLOAT_VECTOR, dim=4, nullable=True
+            )
+        child_index = self.prepare_index_params(client)[0]
+        child_index.add_index("clips[embedding]", index_type="FLAT", metric_type="L2")
+        self.create_index(client, target, child_index)
+        self.insert(
+            client,
+            source,
+            [
+                {
+                    "id": 3,
+                    "vector": [3.0, 0.0, 0.0, 0.0],
+                    "clips": [
+                        {"value": 50, "label": "E", "score": 7, "embedding": [1.0, 0.0, 0.0, 0.0]},
+                        {"value": 60, "label": "F", "score": 8, "embedding": None},
+                        {"value": 70, "label": "G", "score": None, "embedding": [0.0, 1.0, 0.0, 0.0]},
+                    ],
+                }
+            ],
+        )
+        self.flush(client, source)
+        before_drop = self._wait_for_flushed_segments(client, source, 3, require_sorted=check_segment_ids)
+        input_segment_ids = {segment.segment_id for segment in before_drop}
+        assert len(input_segment_ids) >= 2, before_drop
+        # Adding nullable fields preserves the original ID. A delayed sort can replace an unsorted segment.
+        if check_segment_ids or old_segments[0].is_sorted:
+            assert old_segment_id in input_segment_ids, before_drop
+
+        for collection in (source, target):
+            self.drop_collection_field(client, collection, "clips[label]")
+        segments = self._wait_for_flushed_segments(client, source, 3)
+        # Dropping a field can rewrite each segment, but must preserve its row count in this fixture.
+        assert sorted(s.num_rows for s in segments) == sorted(s.num_rows for s in before_drop)
+        if check_segment_ids:
+            assert {segment.segment_id for segment in segments} == input_segment_ids, segments
+        assert {segment.storage_version for segment in segments} == {storage_version}, segments
+
+        options = {"backup": "true"}
+        if source_type == "binlog":
+            collection_id = self.describe_collection(client, source)[0]["collection_id"]
+            files = copy_import_binlogs(collection_id, segments)
+            options["storage_version"] = str(storage_version)
+        else:
+            snapshot = f"{source}_snapshot"
+            self.create_snapshot(client, snapshot, source)
+            request.addfinalizer(lambda: self.drop_snapshot(client, snapshot, source))
+            info = self.describe_snapshot(client, snapshot, source)[0]
+            assert info.s3_location, info
+            # Local-storage standalone returns an absolute filesystem path.
+            if info.s3_location.startswith("/"):
+                pytest.skip("Snapshot-source import requires object storage")
+            files = [[info.s3_location]]
+            options["source_type"] = "snapshot"
+
+        progress = self._import_and_wait(target, files, options, partition_name="_default")
+        assert progress["importedRows"] == progress["totalRows"] == 3, progress
+        expected = [
+            {
+                "id": 1,
+                "vector": [1.0, 0.0, 0.0, 0.0],
+                "clips": [{"value": 10, "score": None, "embedding": None}],
+            },
+            {
+                "id": 2,
+                "vector": [2.0, 0.0, 0.0, 0.0],
+                "clips": [
+                    {"value": 20, "score": None, "embedding": None},
+                    {"value": 30, "score": None, "embedding": None},
+                    {"value": 40, "score": None, "embedding": None},
+                ],
+            },
+            {
+                "id": 3,
+                "vector": [3.0, 0.0, 0.0, 0.0],
+                "clips": [
+                    {"value": 50, "score": 7, "embedding": [1.0, 0.0, 0.0, 0.0]},
+                    {"value": 60, "score": 8, "embedding": None},
+                    {"value": 70, "score": None, "embedding": [0.0, 1.0, 0.0, 0.0]},
+                ],
+            },
+        ]
+        self.load_collection(client, target)
+        self._assert_import_rows(client, target, expected)
+        self.release_collection(client, target)
+        self.load_collection(client, target)
+        self._assert_import_rows(client, target, expected)
