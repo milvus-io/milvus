@@ -221,7 +221,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 	userDynamicFields := make([]string, 0)
 	useAllDyncamicFields := false
 	aggregates := make([]agg.LogicalAggregate, 0)
-	seenAggregates := make(map[[2]string]bool)
+	seenAggregates := make(map[agg.AggregateExpression]bool)
 	for _, field := range schema.Fields {
 		if field.IsPrimaryKey {
 			primaryFieldName = field.Name
@@ -283,27 +283,34 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				userOutputFieldsMap[outputFieldName] = true
 				continue
 			}
-			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
-				// Keep each output spelling, but plan one set of states per
-				// normalized function and case-sensitive field name.
+			if expr, ok := agg.ParseAggregationExpression(outputFieldName); ok {
+				// Use the same expression identity for projection and ORDER BY.
 				userOutputFieldsMap[outputFieldName] = true
-				key := [2]string{aggregateName, aggFieldName}
-				if seenAggregates[key] {
+				if seenAggregates[expr] {
 					continue
 				}
-				seenAggregates[key] = true
-				field := allFieldNameMap[aggFieldName]
-				if aggFieldName == "*" {
-					if aggregateName != "count" {
-						return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("%s(*) is not supported, only count(*) is allowed", aggregateName)
+				seenAggregates[expr] = true
+				field := allFieldNameMap[expr.Field]
+				if expr.Field == "*" {
+					if expr.Distinct {
+						return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("DISTINCT requires a field")
+					}
+					if expr.Operator != "count" {
+						return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("%s(*) is not supported, only count(*) is allowed", expr.Operator)
 					}
 					field = &schemapb.FieldSchema{}
 				} else if field == nil {
-					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("target field %s for aggregation:%s does not exist", aggFieldName, aggregateName)
+					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("target field %s for aggregation:%s does not exist", expr.Field, expr.Operator)
 				}
-				function, err := agg.NewAggregate(aggregateName, field.GetFieldID(), outputFieldName, field.GetDataType())
+				function, err := agg.NewAggregate(expr.Operator, field.GetFieldID(), outputFieldName, field.GetDataType())
 				if err != nil {
 					return nil, nil, nil, nil, false, err
+				}
+				if expr.Distinct {
+					function, err = agg.WithDistinct(function, field.GetDataType())
+					if err != nil {
+						return nil, nil, nil, nil, false, err
+					}
 				}
 				aggregates = append(aggregates, function)
 				continue

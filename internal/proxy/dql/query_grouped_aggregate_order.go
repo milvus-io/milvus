@@ -74,7 +74,7 @@ func planGroupedAggregateOrder(specs, output, groups []string, groupIDs []int64,
 			if err != nil {
 				return nil, err
 			}
-			if isAgg, _, _ := agg.MatchAggregationExpression(name); !isAgg && percentile == nil {
+			if _, isAgg := agg.ParseAggregationExpression(name); !isAgg && percentile == nil {
 				return nil, merr.WrapErrParameterInvalidMsg("invalid ORDER BY item '%s': use a supported aggregate, with a colon before the direction, such as 'count(*):desc'", name)
 			}
 			metrics = append(metrics, name)

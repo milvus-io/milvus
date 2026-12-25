@@ -57,3 +57,18 @@ func (c *Core) BindInputs(resolve func(int64) (*schemapb.FieldData, error)) (Bat
 	}
 	return v, nil
 }
+
+// Finalizers borrow one complete, unselected cell per group. Leave empty
+// cells invalid for nullable aggregates and stop on the first failed group.
+func visitArray[T any](v BatchView, values func(*schemapb.ScalarField) []T, apply func(int, []T) error) error {
+	for g, cell := range v.column(0).GetScalars().GetArrayData().GetData() {
+		xs := values(cell)
+		if len(xs) == 0 {
+			continue
+		}
+		if err := apply(g, xs); err != nil {
+			return err
+		}
+	}
+	return nil
+}

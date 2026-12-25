@@ -186,11 +186,7 @@ func (v *VarianceAggregate) Finalize(input BatchView) (*schemapb.FieldData, erro
 	if err != nil {
 		return nil, err
 	}
-	var correction int64
-	if v.op == kVarSamp || v.op == kStddevSamp {
-		correction = 1
-	}
-	std := v.op == kStddevPop || v.op == kStddevSamp
+	correction, std := v.parameters()
 	counts, m2 := c.count, c.m2
 	cv, mv, qv := c.cv, c.mv, c.qv
 	data, valid := make([]float64, len(counts)), make([]bool, len(counts))
@@ -205,14 +201,59 @@ func (v *VarianceAggregate) Finalize(input BatchView) (*schemapb.FieldData, erro
 		if !(x >= 0) || !validAt(mv, i) || !validAt(qv, i) {
 			return nil, merr.WrapErrServiceInternalMsg("invalid variance state")
 		}
-		if n == correction {
-			continue
-		}
-		x /= float64(n - correction)
-		if std {
-			x = math.Sqrt(x)
-		}
-		data[i], valid[i] = x, true
+		data[i], valid[i] = finalizeVariance(x, n, correction, std)
 	}
 	return doubleResult(data, valid), nil
+}
+
+func finalizeVariance(m2 float64, count, correction int64, std bool) (float64, bool) {
+	if count <= correction {
+		return 0, false
+	}
+	x := m2 / float64(count-correction)
+	if std {
+		x = math.Sqrt(x)
+	}
+	return x, true
+}
+
+func (v *VarianceAggregate) parameters() (correction int64, std bool) {
+	if v.op == kVarSamp || v.op == kStddevSamp {
+		correction = 1
+	}
+	return correction, v.op == kStddevPop || v.op == kStddevSamp
+}
+
+func (v *VarianceAggregate) bindDistinct(element schemapb.DataType) distinctFinalizer {
+	correction, std := v.parameters()
+	switch element {
+	case schemapb.DataType_Int64:
+		return arrayVariance(longValues, correction, std)
+	case schemapb.DataType_Double:
+		return arrayVariance(doubleValues, correction, std)
+	default:
+		return nil
+	}
+}
+
+func arrayVariance[T int64 | float64](values func(*schemapb.ScalarField) []T, correction int64, std bool) distinctFinalizer {
+	return func(v BatchView, n int) (*schemapb.FieldData, error) {
+		data, valid := make([]float64, n), make([]bool, n)
+		err := visitArray(v, values, func(g int, xs []T) error {
+			var stats varianceStats
+			for _, x := range xs {
+				next, err := combineVariance(stats, varianceStats{count: 1, mean: float64(x)})
+				if err != nil {
+					return err
+				}
+				stats = next
+			}
+			data[g], valid[g] = finalizeVariance(stats.m2, stats.count, correction, std)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return doubleResult(data, valid), nil
+	}
 }

@@ -1441,3 +1441,212 @@ func TestSplitRetrieveResultValidatesBoundsAndCompactNullableCursor(t *testing.T
 		require.Equal(t, []string{"gamma"}, chunks[2].GetFieldsData()[0].GetScalars().GetStringData().GetData())
 	})
 }
+
+func TestUnOrderedReduceStreamDistinctArrays(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "name", DataType: schemapb.DataType_VarChar, Nullable: true},
+	}}
+	count, err := agg.NewAggregate("count", 101, "count(distinct name)", schemapb.DataType_VarChar)
+	require.NoError(t, err)
+	distinct, err := agg.WithDistinct(count, schemapb.DataType_VarChar)
+	require.NoError(t, err)
+	plan, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{distinct})
+	require.NoError(t, err)
+	request := &internalpb.RetrieveRequest{Aggregates: plan.Physical, GroupByFieldIds: []int64{100}}
+	var shards []ReduceStream
+	for _, names := range [][]string{{"b", "a"}, {"c", "b"}} {
+		chunk := newGroupQueryTestChunk([]int64{7, 8}, []int64{0, 0})
+		col := &schemapb.ArrayArray{ElementType: schemapb.DataType_VarChar}
+		for _, row := range [][]string{names, nil} {
+			col.Data = append(col.Data, &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: row}}})
+		}
+		chunk.FieldsData[1] = &schemapb.FieldData{
+			Type: schemapb.DataType_Array, FieldId: 101,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: col}}},
+		}
+		worker := &queryTestStream{}
+		err := SplitRetrieveResult(chunk, 1, func(part *internalpb.RetrieveResults) error {
+			worker.recv = append(worker.recv, queryTestRecv{chunk: part})
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, worker.recv, 2)
+		shard, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{worker}, 1)
+		require.NoError(t, err)
+		shards = append(shards, shard)
+	}
+	root, err := NewReduceStream(t.Context(), request, schema, shards, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	m, err := plan.FieldMap([]string{"group", "count(distinct name)"}, []string{"group"})
+	require.NoError(t, err)
+	got := map[int64]int64{}
+	for {
+		chunk, err := root.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		out, err := m.Finalize(chunk.GetFieldsData())
+		require.NoError(t, err)
+		got[out[0].GetScalars().GetLongData().Data[0]] = out[1].GetScalars().GetLongData().Data[0]
+	}
+	require.Equal(t, map[int64]int64{7: 3, 8: 0}, got)
+}
+
+func TestUnOrderedReduceStreamSinglePartialRequiresMerge(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	reduce := func(req *internalpb.RetrieveRequest, input *internalpb.RetrieveResults) []*schemapb.FieldData {
+		child := &queryTestStream{recv: []queryTestRecv{{chunk: input}}}
+		stream, err := NewReduceStream(t.Context(), req, schema, []ReduceStream{child}, 1024)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, stream.Close()) })
+		result, err := stream.Recv()
+		require.NoError(t, err)
+		return result.FieldsData
+	}
+
+	// Even a single grouped chunk can contain multiple rows for one key.
+	grouped := &internalpb.RetrieveRequest{
+		GroupByFieldIds: []int64{100},
+		Aggregates:      []*planpb.Aggregate{{Op: planpb.AggregateOp_sum, FieldId: 101}},
+	}
+	fields := reduce(grouped, newGroupQueryTestChunk([]int64{7, 7}, []int64{2, 3}))
+	require.Equal(t, []int64{7}, fields[0].GetScalars().GetLongData().Data)
+	require.Equal(t, []int64{5}, fields[1].GetScalars().GetLongData().Data)
+
+	// Retained operators must still run their merge and export logic at EOF.
+	op, err := agg.NewPercentileAggregate("percentile_disc", 101, "p50", schemapb.DataType_Int64, 0.5)
+	require.NoError(t, err)
+	plan, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{op})
+	require.NoError(t, err)
+	words := []int64{1, 7, 1, 7, 1}
+	summary := newGroupQueryTestChunk(nil, words).FieldsData[1].GetScalars()
+	array := &schemapb.ArrayArray{ElementType: schemapb.DataType_Int64, Data: []*schemapb.ScalarField{summary}}
+	chunk := &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{{
+		Type: schemapb.DataType_Array, FieldId: 101,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: array}}},
+	}}}
+	fields = reduce(&internalpb.RetrieveRequest{Aggregates: plan.Physical}, chunk)
+	require.Equal(t, []bool{true}, typeutil.GetFieldDataValidData(fields[0]))
+	require.Equal(t, words, fields[0].GetScalars().GetArrayData().Data[0].GetLongData().Data)
+}
+
+func TestGlobalDistinctStreamSkipsIdentityRows(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	count, err := agg.NewAggregate("count", 101, "count(value)", schemapb.DataType_Int64)
+	require.NoError(t, err)
+	distinct, err := agg.WithDistinct(count, schemapb.DataType_Int64)
+	require.NoError(t, err)
+	plan, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{distinct})
+	require.NoError(t, err)
+	reducer := agg.NewGroupAggReducer(nil, plan.Physical, -1, schema)
+	chunk := func(n int64, values ...int64) *internalpb.RetrieveResults {
+		wire, err := reducer.EncodePartial(&agg.PartialAggregationResult{})
+		require.NoError(t, err)
+		wire.Status = merr.Success()
+		wire.AllRetrieveCount = n
+		wire.FieldsData[0].GetScalars().GetArrayData().Data[0].GetLongData().Data = values
+		return wire
+	}
+	reduce := func(chunks ...*internalpb.RetrieveResults) *internalpb.RetrieveResults {
+		child := &queryTestStream{}
+		for _, c := range chunks {
+			child.recv = append(child.recv, queryTestRecv{chunk: c})
+		}
+		req := &internalpb.RetrieveRequest{Aggregates: plan.Physical}
+		stream, err := NewReduceStream(t.Context(), req, schema, []ReduceStream{child}, 256<<10)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, stream.Close()) })
+		out, err := stream.Recv()
+		require.NoError(t, err)
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		return out
+	}
+	values := chunk(3, 8, 5)
+	out := reduce(chunk(0), values, chunk(4))
+	require.EqualValues(t, 7, out.AllRetrieveCount)
+	require.Same(t, values.FieldsData[0].GetScalars().GetArrayData(), out.FieldsData[0].GetScalars().GetArrayData())
+
+	out = reduce(chunk(0), chunk(4))
+	require.EqualValues(t, 4, out.AllRetrieveCount)
+	a := out.FieldsData[0].GetScalars().GetArrayData()
+	require.Len(t, a.Data, 1)
+	require.NotNil(t, a.Data[0].GetLongData())
+	require.Empty(t, a.Data[0].GetLongData().Data)
+}
+
+func TestUnOrderedReduceStreamGlobalDistinctAcrossChunks(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	sum, err := agg.NewAggregate("sum", 101, "sum(value)", schemapb.DataType_Int64)
+	require.NoError(t, err)
+	distinct, err := agg.WithDistinct(sum, schemapb.DataType_Int64)
+	require.NoError(t, err)
+	plan, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{sum, distinct})
+	require.NoError(t, err)
+	child := &queryTestStream{}
+	for i := int64(0); i < 33; i++ {
+		chunk := newGroupQueryTestChunk(nil, []int64{i + i + 1})
+		set := &schemapb.ArrayArray{ElementType: schemapb.DataType_Int64, Data: []*schemapb.ScalarField{
+			{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{i + 1, i}}}},
+		}}
+		chunk.FieldsData = []*schemapb.FieldData{chunk.FieldsData[1], {
+			Type: schemapb.DataType_Array, FieldId: 101,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: set}}},
+		}}
+		child.recv = append(child.recv, queryTestRecv{chunk: chunk})
+	}
+	request := &internalpb.RetrieveRequest{Aggregates: plan.Physical}
+	stream, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{child}, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stream.Close()) })
+	result, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, []int64{33 * 33}, result.FieldsData[0].GetScalars().GetLongData().Data)
+	values := result.FieldsData[1].GetScalars().GetArrayData().Data[0].GetLongData().Data
+	expected := make([]int64, 34)
+	for i := range expected {
+		expected[i] = int64(i)
+	}
+	require.ElementsMatch(t, expected, values)
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+
+	// Only one nonempty contribution reaches the next level. Metadata-only
+	// chunks on either side must not force another set build and sort.
+	first := &internalpb.RetrieveResults{Status: merr.Success(), AllRetrieveCount: 2}
+	last := &internalpb.RetrieveResults{Status: merr.Success(), AllRetrieveCount: 3}
+	shard := &queryTestStream{recv: []queryTestRecv{{chunk: first}, {chunk: result}, {chunk: last}}}
+	root, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{shard}, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	single, err := root.Recv()
+	require.NoError(t, err)
+	require.Equal(t, result.GetAllRetrieveCount()+5, single.GetAllRetrieveCount())
+	require.NotSame(t, result.FieldsData[1], single.FieldsData[1])
+	require.Same(t, result.FieldsData[1].GetScalars().GetArrayData(), single.FieldsData[1].GetScalars().GetArrayData())
+	require.Equal(t, []int64{33 * 33}, single.FieldsData[0].GetScalars().GetLongData().Data)
+	_, err = root.Recv()
+	require.ErrorIs(t, err, io.EOF)
+
+	// A malformed later chunk must discard the accumulated global state.
+	bad := proto.Clone(result).(*internalpb.RetrieveResults)
+	bad.FieldsData[1].GetScalars().GetArrayData().Data[0] = nil
+	late := &queryTestStream{recv: []queryTestRecv{{chunk: result}, {chunk: bad}}}
+	failed, err := NewReduceStream(t.Context(), request, schema, []ReduceStream{late}, 1)
+	require.NoError(t, err)
+	got, err := failed.Recv()
+	require.Nil(t, got)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Equal(t, 1, late.closeCount())
+	require.Nil(t, failed.(*UnOrderedReduceStream).outputBuffer)
+}

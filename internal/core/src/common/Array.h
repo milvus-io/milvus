@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include <memory>
+#include <limits>
 
 #include <arrow/array.h>
 #include <arrow/array/builder_primitive.h>
@@ -45,6 +46,33 @@ class Array {
     Array() = default;
 
     ~Array() = default;
+
+    // Take ownership of a packed VARCHAR, INT64 or DOUBLE row.
+    Array(std::unique_ptr<char[]> data,
+          int len,
+          size_t size,
+          DataType element_type,
+          std::unique_ptr<uint32_t[]> offsets_ptr)
+        : data_(std::move(data)),
+          length_(len),
+          element_type_(element_type),
+          offsets_ptr_(std::move(offsets_ptr)) {
+        AssertInfo(
+            data_ && length_ >= 0 && size <= std::numeric_limits<int>::max(),
+            "Invalid owned array storage");
+        if (element_type_ == DataType::VARCHAR) {
+            AssertInfo(offsets_ptr_ != nullptr, "Missing array offsets");
+        } else {
+            AssertInfo(element_type_ == DataType::INT64 ||
+                           element_type_ == DataType::DOUBLE,
+                       "Unsupported owned array element type {}",
+                       element_type_);
+            AssertInfo(!offsets_ptr_ &&
+                           size == length_ * GetDataTypeSize(element_type_),
+                       "Invalid owned fixed-width array");
+        }
+        size_ = static_cast<int>(size);
+    }
 
     Array(char* data,
           int len,

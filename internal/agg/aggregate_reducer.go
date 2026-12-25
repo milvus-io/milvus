@@ -90,14 +90,16 @@ func (reducer *GroupAggReducer) emptyFields() ([]*schemapb.FieldData, error) {
 		}
 		fields = append(fields, column)
 	}
-	for _, resultType := range layout.columnTypes[len(layout.groupFields):] {
-		column, err := genEmptyFieldDataByType(resultType)
-		if err != nil {
-			return nil, err
-		}
-		fields = append(fields, column)
+	// Operators own the element type of variable-width partials, even at zero rows.
+	e, err := layout.core.executor(layout.columnTypes[len(layout.groupFields):], false)
+	if err != nil {
+		return nil, err
 	}
-	return fields, nil
+	columns, err := e.writePartial(nil)
+	if err != nil {
+		return nil, err
+	}
+	return append(fields, columns...), nil
 }
 
 func genEmptyLongFieldData(dataType schemapb.DataType, data []int64) *schemapb.FieldData {
@@ -235,14 +237,11 @@ func (reducer *GroupAggReducer) prepareLayout() (*aggregationLayout, error) {
 
 // validatePartialAggregationResults checks layout on every merge. DecodePartial
 // validates operator payloads once before publishing the borrowed columns.
-func (reducer *GroupAggReducer) validatePartialAggregationResults(results []*PartialAggregationResult, validatePayload bool) error {
-	layout, err := reducer.layout()
-	if err != nil {
-		return err
-	}
+func (layout *aggregationLayout) validatePartialAggregationResults(results []*PartialAggregationResult, validatePayload bool) error {
 	expectedTypes := layout.columnTypes
 	expectedColumnCount := len(expectedTypes)
-	numGroupingKeys, numAggs := len(reducer.groupByFieldIds), len(reducer.aggregates)
+	numGroupingKeys := len(layout.groupFields)
+	numAggs := expectedColumnCount - numGroupingKeys
 
 	// Validate each result
 	for resultIdx, result := range results {
@@ -349,7 +348,7 @@ func (buffer *GroupAggBuffer) Merge(ctx context.Context, results []*PartialAggre
 		if result.IsEmpty() {
 			continue
 		}
-		if err := buffer.reducer.validatePartialAggregationResults([]*PartialAggregationResult{result}, false); err != nil {
+		if err := layout.validatePartialAggregationResults([]*PartialAggregationResult{result}, false); err != nil {
 			return err
 		}
 		if buffer.metadata == nil {
@@ -543,14 +542,33 @@ type FinalAggregationResult struct {
 func (r *FinalAggregationResult) GetAllRetrieveCount() int64 { return r.allRetrieveCount }
 func (r *PartialAggregationResult) IsEmpty() bool            { return len(r.fieldDatas) == 0 }
 
-// DecodePartial validates the wire columns and canonicalizes a zero-row payload
-// to Empty. NULL rows and real zero values remain Values.
+// A global row is neutral only if every operator says so. Group keys and
+// retained states must survive even when their payloads are empty.
+func (layout *aggregationLayout) isGlobalIdentity(fields []*schemapb.FieldData) bool {
+	if len(layout.groupFields) != 0 || layout.retainAll {
+		return false
+	}
+	for _, plan := range layout.core.plans {
+		contributes := plan.operator.contributes
+		if contributes == nil || contributes(fields[plan.start], 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// DecodePartial validates the wire columns before canonicalizing zero rows
+// and global merge identities to Empty. Both retain the retrieve count.
 func (reducer *GroupAggReducer) DecodePartial(fields []*schemapb.FieldData, count int64) (*PartialAggregationResult, error) {
 	result := newPartialAggregationResult(fields, count)
 	if result.IsEmpty() {
 		return result, nil
 	}
-	if err := reducer.validatePartialAggregationResults([]*PartialAggregationResult{result}, true); err != nil {
+	layout, err := reducer.layout()
+	if err != nil {
+		return nil, err
+	}
+	if err := layout.validatePartialAggregationResults([]*PartialAggregationResult{result}, true); err != nil {
 		return nil, err
 	}
 	rows := -1
@@ -577,7 +595,7 @@ func (reducer *GroupAggReducer) DecodePartial(fields []*schemapb.FieldData, coun
 	if len(reducer.groupByFieldIds) == 0 && rows > 1 {
 		return nil, merr.WrapErrServiceInternalMsg("global aggregate partial has %d rows, expected at most one", rows)
 	}
-	if rows == 0 {
+	if rows == 0 || layout.isGlobalIdentity(fields) {
 		return newPartialAggregationResult(nil, count), nil
 	}
 	return result, nil

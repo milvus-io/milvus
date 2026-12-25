@@ -22,6 +22,7 @@
 #include "common/protobuf_utils.h"
 #include "exec/expression/function/impl/StringFunctions.h"
 #include "exec/operator/query-agg/CountAggregateBase.h"
+#include "exec/operator/query-agg/DistinctAggregate.h"
 #include "exec/operator/query-agg/M2Aggregate.h"
 #include "exec/operator/query-agg/Percentile.h"
 #include "exec/operator/query-agg/MaxAggregateBase.h"
@@ -86,6 +87,7 @@ FunctionFactory::RegisterAggregateFunction() {
     milvus::exec::registerMinAggregate();
     milvus::exec::registerMaxAggregate();
     milvus::exec::registerSumAggregate();
+    milvus::exec::registerDistinctAggregate();
     milvus::exec::registerM2Aggregate();
     milvus::exec::registerPercentileAggregate();
 }

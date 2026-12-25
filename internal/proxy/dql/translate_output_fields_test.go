@@ -1067,3 +1067,31 @@ func TestResolveTimezone(t *testing.T) {
 		assert.Equal(t, common.DefaultTimezone, tz)
 	})
 }
+
+func TestTranslateOutputFieldsDistinct(t *testing.T) {
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{Name: "id", FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{Name: "val", FieldID: 101, DataType: schemapb.DataType_Double},
+		{Name: "name", FieldID: 102, DataType: schemapb.DataType_VarChar},
+		{Name: "flag", FieldID: 103, DataType: schemapb.DataType_Bool},
+	}})
+	fields := []string{"SUM(val)", "COUNT(DISTINCT val)", "avg(distinct val)", "sum(distinct val)", "count(distinct name)", "COUNT( DISTINCT val )"}
+	_, _, _, aggregates, _, err := translateOutputFields(fields, schema, false)
+	if !assert.NoError(t, err) || !assert.Len(t, aggregates, len(fields)-1) {
+		return
+	}
+	p, err := agg.CompileAggregationPlan(aggregates)
+	if assert.NoError(t, err) && assert.Len(t, p.Physical, 3) {
+		assert.EqualValues(t, 101, p.Physical[1].FieldId)
+		assert.Equal(t, schemapb.DataType_Double, p.Physical[1].InputType)
+		assert.EqualValues(t, 102, p.Physical[2].FieldId)
+		assert.Equal(t, schemapb.DataType_VarChar, p.Physical[2].InputType)
+	}
+	// COUNT can use the validity of a bool field, but DISTINCT needs a supported set type.
+	_, _, _, _, _, err = translateOutputFields([]string{"count(flag)"}, schema, false)
+	assert.NoError(t, err)
+	for _, invalid := range []string{"count(distinct *)", "sum(distinct name)", "count(distinct missing)", "count(distinct flag)"} {
+		_, _, _, _, _, err := translateOutputFields([]string{invalid}, schema, false)
+		assert.Error(t, err, invalid)
+	}
+}

@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	stream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -198,6 +199,157 @@ func TestQueryTaskGroupKeyProjection(t *testing.T) {
 		require.Equal(t, task.Result().GetOutputFields()[i], out[i].GetFieldName())
 		require.Equal(t, want, out[i].GetScalars().GetLongData().GetData())
 	}
+}
+
+func distinctQueryStream(t *testing.T, task *QueryTask, schema *schemapb.CollectionSchema, chunkBytes int) stream.ReduceStream {
+	t.Helper()
+	// Adjacent workers overlap on one value, including across the shard boundary.
+	var shards []stream.ReduceStream
+	for shard := range 2 {
+		var children []stream.ReduceStream
+		for worker := range 2 {
+			i := int64(2*shard + worker)
+			counts := []int64{3}
+			cells := []*schemapb.ScalarField{makeTestInt64Field(101, "val", []int64{i, i + 1}).GetScalars()}
+			part := &internalpb.RetrieveResults{Status: merr.Success()}
+			if len(task.queryParams.groupByFields) != 0 {
+				part.FieldsData = append(part.FieldsData, makeTestInt64Field(100, "pk", []int64{10, 20}))
+				counts = []int64{4, 3}
+				cells = []*schemapb.ScalarField{makeTestInt64Field(101, "val", []int64{5}).GetScalars(), cells[0]}
+			}
+			sets := testutils.NewArrayFieldDataWithValue("distinct_set", cells)
+			sets.GetScalars().GetArrayData().ElementType = schemapb.DataType_Int64
+			part.FieldsData = append(part.FieldsData, makeTestInt64Field(101, "count", counts), sets)
+			child := &fakeLegacyQueryStream{}
+			require.NoError(t, stream.SplitRetrieveResult(part, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+				child.recv = append(child.recv, fakeLegacyQueryRecv{chunk: chunk})
+				return nil
+			}))
+			children = append(children, child)
+		}
+		s, err := stream.NewShardReduceStream(t.Context(), task.RetrieveRequest, schema, children, chunkBytes)
+		require.NoError(t, err)
+		shards = append(shards, s)
+	}
+	root, err := stream.NewReduceStream(t.Context(), task.RetrieveRequest, schema, shards, chunkBytes)
+	require.NoError(t, err)
+	return root
+}
+
+func TestQueryStreamDistinctAcrossShards(t *testing.T) {
+	for _, mode := range []string{"global", "grouped", "hiddenOrderKey"} {
+		for _, chunkBytes := range []int{1, 256 << 10} {
+			t.Run(fmt.Sprintf("%s/chunkBytes=%d", mode, chunkBytes), func(t *testing.T) {
+				result := &queryclient.LegacyQueryResult{}
+				task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{queryResult: result}, typeutil.Unlimited)
+				schema := testSchema()
+				task.ctx, task.schema = t.Context(), mustNewSchemaInfo(schema)
+				task.queryParams = &queryParams{limit: typeutil.Unlimited}
+				task.request.OutputFields = []string{"count(val)", "sum(distinct val)", "avg(distinct val)"}
+				if mode == "hiddenOrderKey" {
+					task.queryParams.orderByFields = []string{"COUNT( DISTINCT val ):desc"}
+					task.queryParams.limit = 1
+				} else {
+					task.request.OutputFields = append(task.request.OutputFields, "count(distinct val)")
+				}
+				if mode != "global" {
+					task.queryParams.groupByFields = []string{"pk"}
+					task.request.OutputFields = append(task.request.OutputFields, "pk")
+				}
+				require.NoError(t, task.createPlan(t.Context()))
+				require.Len(t, task.Aggregates, 2)
+				require.Equal(t, planpb.AggregateOp_distinct_set, task.Aggregates[1].Op)
+
+				result.Stream = distinctQueryStream(t, task, schema, chunkBytes)
+				require.NoError(t, task.Execute(t.Context()))
+				require.NoError(t, task.PostExecute(t.Context()))
+				out := task.Result().GetFieldsData()
+				require.Len(t, out, len(task.request.OutputFields))
+				type row struct {
+					key, count, sum, distinct int64
+					avg                       float64
+				}
+				var got []row
+				for i, count := range out[0].GetScalars().GetLongData().GetData() {
+					r := row{
+						count: count,
+						sum:   out[1].GetScalars().GetLongData().GetData()[i],
+						avg:   out[2].GetScalars().GetDoubleData().GetData()[i],
+					}
+					if mode != "global" {
+						r.key = out[len(out)-1].GetScalars().GetLongData().GetData()[i]
+					}
+					if mode != "hiddenOrderKey" {
+						r.distinct = out[3].GetScalars().GetLongData().GetData()[i]
+					}
+					got = append(got, r)
+				}
+				switch mode {
+				case "global":
+					require.Equal(t, []row{{0, 12, 10, 5, 2}}, got)
+				case "grouped":
+					require.ElementsMatch(t, []row{{10, 16, 5, 1, 5}, {20, 12, 10, 5, 2}}, got)
+				case "hiddenOrderKey":
+					require.Equal(t, []row{{20, 12, 10, 0, 2}}, got)
+				}
+			})
+		}
+	}
+}
+
+func TestQueryStreamDistinctRepeatedProjections(t *testing.T) {
+	result := &queryclient.LegacyQueryResult{}
+	task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{queryResult: result}, typeutil.Unlimited)
+	schema := testSchema()
+	task.ctx, task.schema = t.Context(), mustNewSchemaInfo(schema)
+	task.queryParams = &queryParams{limit: typeutil.Unlimited}
+	names := []string{"count(val)", "count(distinct val)", "COUNT( DISTINCT val )", "var_pop(distinct val)"}
+	task.request.OutputFields = append([]string(nil), names...)
+	require.NoError(t, task.createPlan(t.Context()))
+	require.Len(t, task.Aggregates, 2)
+	result.Stream = distinctQueryStream(t, task, schema, 1)
+	require.NoError(t, task.Execute(t.Context()))
+	require.NoError(t, task.PostExecute(t.Context()))
+	out := task.Result().GetFieldsData()
+	require.Len(t, out, len(names))
+	for i, name := range names {
+		require.Equal(t, name, out[i].GetFieldName())
+	}
+	// Four workers contribute 12 rows but only five distinct values (0..4).
+	require.Equal(t, []int64{12}, out[0].GetScalars().GetLongData().Data)
+	require.Equal(t, []int64{5}, out[1].GetScalars().GetLongData().Data)
+	require.Same(t, out[1].GetScalars().GetLongData(), out[2].GetScalars().GetLongData())
+	require.Equal(t, []float64{2}, out[3].GetScalars().GetDoubleData().Data)
+}
+
+func TestGroupedAggregateOrderDistinctCount(t *testing.T) {
+	result := &queryclient.LegacyQueryResult{}
+	task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{queryResult: result}, 1)
+	task.ctx, task.schema = t.Context(), mustNewSchemaInfo(testSchema())
+	task.request.OutputFields = []string{"pk", "count(val)", "count(distinct val)"}
+	task.queryParams = &queryParams{groupByFields: []string{"pk"}, orderByFields: []string{"COUNT( DISTINCT val ):desc"}, limit: 1}
+	require.NoError(t, task.createPlan(t.Context()))
+	require.Len(t, task.Aggregates, 2)
+	require.Equal(t, planpb.AggregateOp_count, task.Aggregates[0].Op)
+	require.Equal(t, planpb.AggregateOp_distinct_set, task.Aggregates[1].Op)
+
+	// The larger group has fewer distinct values, so ordering by plain COUNT would select the wrong row.
+	sets := testutils.NewArrayFieldDataWithValue("distinct_set", []*schemapb.ScalarField{
+		makeTestInt64Field(101, "val", []int64{5}).GetScalars(),
+		makeTestInt64Field(101, "val", []int64{1, 2}).GetScalars(),
+	})
+	sets.GetScalars().GetArrayData().ElementType = schemapb.DataType_Int64
+	result.Results = []*internalpb.RetrieveResults{{Status: merr.Success(), FieldsData: []*schemapb.FieldData{
+		makeTestInt64Field(100, "pk", []int64{10, 20}),
+		makeTestInt64Field(101, "count", []int64{4, 3}), sets,
+	}}}
+	require.NoError(t, task.Execute(t.Context()))
+	require.NoError(t, task.PostExecute(t.Context()))
+	out := task.Result().GetFieldsData()
+	require.Len(t, out, 3)
+	require.Equal(t, []int64{20}, out[0].GetScalars().GetLongData().GetData())
+	require.Equal(t, []int64{3}, out[1].GetScalars().GetLongData().GetData())
+	require.Equal(t, []int64{2}, out[2].GetScalars().GetLongData().GetData())
 }
 
 func TestGroupedAggregateOrderDeduplicatesKeys(t *testing.T) {

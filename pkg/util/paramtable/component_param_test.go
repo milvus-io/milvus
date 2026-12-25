@@ -346,6 +346,57 @@ func TestCommonConfigCollectionLevelMetricsMode(t *testing.T) {
 	assert.Equal(t, metrics.CollectionLevelMetricsModeAggregate, aggregateConfig.CollectionLevelMetricsMode.GetValue())
 }
 
+func TestCommonConfigGroupByMaxDistinctValues(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	var cfg commonConfig
+	cfg.init(base)
+	limit := &cfg.GroupByMaxDistinctValues
+	field, ok := reflect.TypeOf(&cfg).Elem().FieldByName("GroupByMaxDistinctValues")
+	require.True(t, ok)
+	require.Equal(t, "false", field.Tag.Get("refreshable"))
+	require.Equal(t, "common.groupBy.maxDistinctValues", limit.Key)
+	require.EqualValues(t, 1_000_000, limit.GetAsInt64())
+	for _, invalid := range []string{"0", "-1", "invalid", "9223372036854775808"} {
+		require.NoError(t, base.Save(limit.Key, "42"))
+		require.EqualValues(t, 42, limit.GetAsInt64())
+		require.NoError(t, base.Save(limit.Key, invalid))
+		require.EqualValues(t, 1_000_000, limit.GetAsInt64(), invalid)
+	}
+	require.EqualValues(t, 100_000, cfg.GroupByMaxGroups.GetAsInt64())
+}
+
+func TestGroupByMaxDistinctValuesStartupSetting(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	filename := filepath.Join(dir, "distinct.yaml")
+	write := func(limit int) {
+		data := fmt.Sprintf("common:\n  groupBy:\n    maxDistinctValues: %d\n", limit)
+		require.NoError(t, os.WriteFile(filename+".tmp", []byte(data), 0o600))
+		require.NoError(t, os.Rename(filename+".tmp", filename))
+	}
+	start := func() (*BaseTable, *commonConfig) {
+		base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{filepath.Base(filename)}), Interval(20*time.Millisecond))
+		t.Cleanup(base.mgr.Close)
+		cfg := &commonConfig{}
+		cfg.init(base)
+		return base, cfg
+	}
+
+	write(4)
+	base, cfg := start()
+	limit := &cfg.GroupByMaxDistinctValues
+	require.EqualValues(t, 4, limit.GetAsInt64())
+	write(8)
+	require.Eventually(t, func() bool {
+		return base.Get(limit.Key) == "8"
+	}, 5*time.Second, 10*time.Millisecond)
+	base.mgr.EvictCachedValue(limit.Key)
+	require.EqualValues(t, 4, limit.GetAsInt64())
+	_, restarted := start()
+	require.EqualValues(t, 8, restarted.GroupByMaxDistinctValues.GetAsInt64())
+}
+
 func TestCommonConfigPercentileMaxCells(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
 	t.Cleanup(base.mgr.Close)

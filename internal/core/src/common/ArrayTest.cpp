@@ -11,9 +11,12 @@
 
 #include <stdint.h>
 #include <algorithm>
+#include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common/Array.h"
@@ -79,6 +82,86 @@ MakeElementNullableArrayViewForTest(const milvus::Array& array,
 }
 
 }  // namespace
+
+TEST(Array, TakesOwnershipOfPackedStrings) {
+    using namespace milvus;
+
+    auto bytes = std::make_unique<char[]>(3);
+    bytes[0] = 'a';
+    bytes[2] = 'b';
+    auto offsets = std::make_unique<uint32_t[]>(3);
+    offsets[2] = 2;
+    const auto* payload = bytes.get();
+    const auto* positions = offsets.get();
+    Array row(std::move(bytes), 3, 3, DataType::VARCHAR, std::move(offsets));
+    EXPECT_EQ(row.data(), payload);
+    EXPECT_EQ(row.get_offsets_data(), positions);
+    const auto output = OutputArrayForTest(row);
+    ASSERT_EQ(output.string_data().data_size(), 3);
+    EXPECT_EQ(output.string_data().data(0), "");
+    EXPECT_EQ(output.string_data().data(1), std::string("a\0", 2));
+    EXPECT_EQ(output.string_data().data(2), "b");
+}
+
+TEST(Array, TakesOwnershipOfFixedWidthStorage) {
+    using namespace milvus;
+
+    auto bytes = std::make_unique<char[]>(2 * sizeof(int64_t));
+    const auto* payload = bytes.get();
+    Array row(
+        std::move(bytes), 2, 2 * sizeof(int64_t), DataType::INT64, nullptr);
+    EXPECT_EQ(row.data(), payload);
+    EXPECT_EQ(row.get_offsets_data(), nullptr);
+    EXPECT_EQ(OutputArrayForTest(row).long_data().data_size(), 2);
+
+    EXPECT_ANY_THROW(
+        Array(std::make_unique<char[]>(8), 2, 8, DataType::DOUBLE, nullptr));
+    EXPECT_ANY_THROW(Array(std::make_unique<char[]>(8),
+                           1,
+                           8,
+                           DataType::INT64,
+                           std::make_unique<uint32_t[]>(1)));
+    EXPECT_ANY_THROW(
+        Array(std::make_unique<char[]>(4), 1, 4, DataType::INT32, nullptr));
+}
+
+TEST(Array, RejectsInvalidOwnedStringStorage) {
+    using namespace milvus;
+
+    EXPECT_ANY_THROW(
+        Array(std::make_unique<char[]>(1), 1, 1, DataType::VARCHAR, nullptr));
+    EXPECT_ANY_THROW(Array(
+        nullptr, 1, 1, DataType::VARCHAR, std::make_unique<uint32_t[]>(1)));
+    EXPECT_ANY_THROW(
+        Array(std::make_unique<char[]>(1),
+              1,
+              static_cast<size_t>(std::numeric_limits<int>::max()) + 1,
+              DataType::VARCHAR,
+              std::make_unique<uint32_t[]>(1)));
+    EXPECT_ANY_THROW(Array(std::make_unique<char[]>(1),
+                           1,
+                           1,
+                           DataType::INT8,
+                           std::make_unique<uint32_t[]>(1)));
+}
+
+TEST(Array, RejectsUnsupportedOwnedElementTypes) {
+    using namespace milvus;
+
+    for (auto type : {DataType::JSON,
+                      DataType::ARRAY,
+                      DataType::VECTOR_ARRAY,
+                      DataType::VECTOR_SPARSE_U32_F32,
+                      DataType::STRING,
+                      DataType::TEXT,
+                      DataType::GEOMETRY}) {
+        EXPECT_ANY_THROW(Array(std::make_unique<char[]>(1),
+                               1,
+                               1,
+                               type,
+                               std::make_unique<uint32_t[]>(1)));
+    }
+}
 
 TEST(Array, TestConstructArray) {
     using namespace milvus;
