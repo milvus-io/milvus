@@ -314,7 +314,7 @@ func (t *RefreshExternalCollectionTask) refreshMilvusTableSegmentManifest(
 		}
 		for _, field := range logs {
 			for _, binlog := range field.GetBinlogs() {
-				deltas = append(deltas, packed.DeltaLogEntry{Path: binlog.GetLogPath(), NumEntries: binlog.GetEntriesNum()})
+				deltas = append(deltas, packed.DeltaLogEntryFromBinlog(binlog))
 			}
 		}
 		// Count metadata references, including zero-entry markers, not files.

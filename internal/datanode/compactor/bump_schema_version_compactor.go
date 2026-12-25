@@ -1162,6 +1162,7 @@ func (t *bumpSchemaVersionCompactionTask) addV3Stats(prefix string, fieldID int6
 		FieldID: fieldID,
 		Binlogs: []*datapb.Binlog{{
 			LogPath:    absStatsPath,
+			LogSize:    int64(len(bytes)),
 			MemorySize: memorySize,
 		}},
 	}))
