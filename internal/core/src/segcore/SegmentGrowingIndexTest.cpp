@@ -3765,3 +3765,257 @@ TEST(GrowingIndexAsyncBuildTest, LargeGapDoesNotForceLockedFinalize) {
     EXPECT_EQ(probe_sr->seg_offsets_[0], trigger_batch + probe_row);
     EXPECT_NEAR(probe_sr->distances_[0], 0.0f, 1e-5);
 }
+
+TEST(GrowingIndexFeedBatchTest,
+     StagedVectorFeedBatchDecoupledFromSmallChunkRows) {
+    // 768-dim float32 (3072 bytes/row): 8 MiB / 3072 = 2730 rows, allowing a
+    // typical 1000-row Insert to feed in one call even when chunkRows is 128.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, 768, knowhere::metric::COSINE);
+        schema->set_primary_field_id(pk);
+        EXPECT_EQ(ResolveStagedVectorFeedBatchRows(*schema, 128), 2730);
+        EXPECT_EQ(ResolveStagedVectorFeedBatchRows(*schema, 1024), 2730);
+        EXPECT_EQ(ResolveStagedVectorFeedBatchRows(*schema, 8192), 8192);
+    }
+
+    // 1536-dim float32 (6144 bytes/row): 8 MiB / 6144 = 1365 rows.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, 1536, knowhere::metric::L2);
+        schema->set_primary_field_id(pk);
+        EXPECT_EQ(ResolveStagedVectorFeedBatchRows(*schema, 128), 1365);
+    }
+
+    // float16 / bfloat16 / sparse cap at 4096 logical rows.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        schema->AddDebugField(
+            "fp16", DataType::VECTOR_FLOAT16, 768, knowhere::metric::COSINE);
+        schema->AddDebugField(
+            "bf16", DataType::VECTOR_BFLOAT16, 768, knowhere::metric::COSINE);
+        schema->AddDebugField(
+            "sparse", DataType::VECTOR_SPARSE_U32_F32, 0, knowhere::metric::IP);
+        schema->set_primary_field_id(pk);
+        EXPECT_EQ(ResolveStagedVectorFeedBatchRows(*schema, 128), 4096);
+    }
+
+    // Multiple vector fields take the tightest byte-bounded limit.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        schema->AddDebugField(
+            "small_vec", DataType::VECTOR_FLOAT, 128, knowhere::metric::L2);
+        schema->AddDebugField(
+            "wide_vec", DataType::VECTOR_FLOAT, 1536, knowhere::metric::L2);
+        schema->set_primary_field_id(pk);
+        EXPECT_EQ(ResolveStagedVectorFeedBatchRows(*schema, 128), 1365);
+    }
+
+    // Extremely high dimension never falls below min_batch_rows.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        schema->AddDebugField(
+            "huge_vec", DataType::VECTOR_FLOAT, 32768, knowhere::metric::L2);
+        schema->set_primary_field_id(pk);
+        EXPECT_EQ(ResolveStagedVectorFeedBatchRows(*schema, 128), 128);
+    }
+
+    // Scalar-only schemas keep min_batch_rows unchanged.
+    {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        schema->AddDebugField("payload", DataType::VARCHAR);
+        schema->set_primary_field_id(pk);
+        EXPECT_EQ(ResolveStagedVectorFeedBatchRows(*schema, 128), 128);
+    }
+}
+
+TEST(GrowingIndexFeedBatchTest,
+     SyncInsertWithSmallChunkRowsSupportsSingleAndMultiSliceFeed) {
+    auto& config = SegcoreConfig::default_config();
+    ScopedSegcoreConfigRestore config_restore(config);
+    ScopedAsyncGrowingBuild sync_build(config, false);
+
+    // Subcase 1: single staged slice (dim=128 -> cap=4096, batch=1000 >
+    // chunk_rows=128) with dense COSINE + nullable dense L2 vectors.
+    {
+        InterimIndexConfigForTest interim_config;
+        interim_config.chunk_rows = 128;
+        interim_config.nlist = 16;
+        interim_config.nprobe = 16;
+        interim_config.dense_vector_interim_index_type =
+            knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+        ApplyInterimIndexConfigForTest(interim_config, config);
+
+        constexpr int64_t dim = 128;
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto vec = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::COSINE);
+        auto nullable_vec = schema->AddDebugField("nullable_vec",
+                                                  DataType::VECTOR_FLOAT,
+                                                  dim,
+                                                  knowhere::metric::L2,
+                                                  true);
+        schema->set_primary_field_id(pk);
+
+        FieldIndexMeta vec_meta(
+            vec,
+            {{"index_type", knowhere::IndexEnum::INDEX_HNSW},
+             {"metric_type", knowhere::metric::COSINE},
+             {"M", "4"},
+             {"efConstruction", "8"}},
+            {{"dim", std::to_string(dim)}});
+        FieldIndexMeta nullable_meta(
+            nullable_vec,
+            {{"index_type", knowhere::IndexEnum::INDEX_FAISS_IVFFLAT},
+             {"metric_type", knowhere::metric::L2},
+             {"nlist", "16"}},
+            {{"dim", std::to_string(dim)}});
+        auto index_meta = std::make_shared<CollectionIndexMeta>(
+            2000,
+            std::map<FieldId, FieldIndexMeta>{
+                {vec, vec_meta}, {nullable_vec, nullable_meta}});
+
+        auto segment = CreateGrowingSegment(schema, index_meta, 1, config);
+        auto* segment_impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+        ASSERT_NE(segment_impl, nullptr);
+
+        constexpr int64_t batch_rows = 1000;
+        int64_t expected_nullable_valid = 0;
+        GeneratedData last_batch;
+        for (int b = 0; b < 3; ++b) {
+            auto dataset = DataGen(schema, batch_rows, 100 + b);
+            for (const auto& field : dataset.raw_->fields_data()) {
+                if (field.field_id() == nullable_vec.get()) {
+                    const auto& valid_data = GetFieldDataRowValidData(field);
+                    expected_nullable_valid += std::count(
+                        valid_data.begin(), valid_data.end(), true);
+                }
+            }
+            auto offset = segment->PreInsert(batch_rows);
+            segment->Insert(offset,
+                            batch_rows,
+                            dataset.row_ids_.data(),
+                            dataset.timestamps_.data(),
+                            std::make_shared<InsertRecordProto>(*dataset.raw_));
+            last_batch = std::move(dataset);
+        }
+
+        const int64_t total_rows = 3 * batch_rows;
+        EXPECT_EQ(segment->get_row_count(), total_rows);
+        EXPECT_EQ(IndexedRowCount(segment_impl, vec), total_rows);
+        auto nullable_pin =
+            segment_impl->PinGrowingIndex(nullptr, nullable_vec);
+        ASSERT_TRUE(nullable_pin);
+        EXPECT_EQ(nullable_pin.CoveredRowEnd(), total_rows);
+        EXPECT_EQ(nullable_pin.Reader().Count(), expected_nullable_valid);
+
+        proto::plan::PlanNode plan_node;
+        auto* anns = plan_node.mutable_vector_anns();
+        anns->set_vector_type(proto::plan::VectorType::FloatVector);
+        anns->set_placeholder_tag("$0");
+        anns->set_field_id(vec.get());
+        auto* query_info = anns->mutable_query_info();
+        query_info->set_topk(5);
+        query_info->set_metric_type(knowhere::metric::COSINE);
+        query_info->set_search_params(R"({"ef": 32})");
+        std::string plan_bytes;
+        ASSERT_TRUE(plan_node.SerializeToString(&plan_bytes));
+        auto plan = milvus::query::CreateSearchPlanByExpr(
+            schema, plan_bytes.data(), plan_bytes.size());
+
+        constexpr int64_t probe_in_batch = 777;
+        auto vec_col = last_batch.get_col<float>(vec);
+        auto raw_group = CreatePlaceholderGroupFromBlob(
+            1, dim, vec_col.data() + probe_in_batch * dim);
+        auto ph = ParsePlaceholderGroup(
+            plan.get(), raw_group.SerializeAsString());
+        auto sr = segment->Search(plan.get(), ph.get(), 1000000);
+        ASSERT_EQ(sr->seg_offsets_.size(), 5);
+        EXPECT_EQ(sr->seg_offsets_[0], 2 * batch_rows + probe_in_batch);
+    }
+
+    // Subcase 2: multi-slice staged feed (dim=4096 -> cap=512, batch=1000 >
+    // 512) exercises slicing a single Insert across bounded 8 MiB ranges.
+    {
+        InterimIndexConfigForTest interim_config;
+        interim_config.chunk_rows = 128;
+        interim_config.nlist = 8;
+        interim_config.nprobe = 8;
+        interim_config.dense_vector_interim_index_type =
+            knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+        ApplyInterimIndexConfigForTest(interim_config, config);
+
+        constexpr int64_t dim = 4096;
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto vec = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, dim, knowhere::metric::COSINE);
+        schema->set_primary_field_id(pk);
+        ASSERT_EQ(ResolveStagedVectorFeedBatchRows(*schema, 128), 512);
+
+        FieldIndexMeta vec_meta(
+            vec,
+            {{"index_type", knowhere::IndexEnum::INDEX_HNSW},
+             {"metric_type", knowhere::metric::COSINE},
+             {"M", "4"},
+             {"efConstruction", "8"}},
+            {{"dim", std::to_string(dim)}});
+        auto index_meta = std::make_shared<CollectionIndexMeta>(
+            2000, std::map<FieldId, FieldIndexMeta>{{vec, vec_meta}});
+
+        auto segment = CreateGrowingSegment(schema, index_meta, 2, config);
+        auto* segment_impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+        ASSERT_NE(segment_impl, nullptr);
+
+        constexpr int64_t batch_rows = 1000;
+        GeneratedData last_batch;
+        for (int b = 0; b < 2; ++b) {
+            auto dataset = DataGen(schema, batch_rows, 200 + b);
+            auto offset = segment->PreInsert(batch_rows);
+            segment->Insert(offset,
+                            batch_rows,
+                            dataset.row_ids_.data(),
+                            dataset.timestamps_.data(),
+                            std::make_shared<InsertRecordProto>(*dataset.raw_));
+            last_batch = std::move(dataset);
+        }
+
+        const int64_t total_rows = 2 * batch_rows;
+        EXPECT_EQ(segment->get_row_count(), total_rows);
+        EXPECT_EQ(IndexedRowCount(segment_impl, vec), total_rows);
+
+        proto::plan::PlanNode plan_node;
+        auto* anns = plan_node.mutable_vector_anns();
+        anns->set_vector_type(proto::plan::VectorType::FloatVector);
+        anns->set_placeholder_tag("$0");
+        anns->set_field_id(vec.get());
+        auto* query_info = anns->mutable_query_info();
+        query_info->set_topk(5);
+        query_info->set_metric_type(knowhere::metric::COSINE);
+        query_info->set_search_params(R"({"ef": 32})");
+        std::string plan_bytes;
+        ASSERT_TRUE(plan_node.SerializeToString(&plan_bytes));
+        auto plan = milvus::query::CreateSearchPlanByExpr(
+            schema, plan_bytes.data(), plan_bytes.size());
+
+        // Row 750 lands in the second 512-row slice of the post-build batch.
+        constexpr int64_t probe_in_batch = 750;
+        auto vec_col = last_batch.get_col<float>(vec);
+        auto raw_group = CreatePlaceholderGroupFromBlob(
+            1, dim, vec_col.data() + probe_in_batch * dim);
+        auto ph = ParsePlaceholderGroup(
+            plan.get(), raw_group.SerializeAsString());
+        auto sr = segment->Search(plan.get(), ph.get(), 1000000);
+        ASSERT_EQ(sr->seg_offsets_.size(), 5);
+        EXPECT_EQ(sr->seg_offsets_[0], batch_rows + probe_in_batch);
+    }
+}

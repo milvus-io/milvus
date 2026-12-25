@@ -1123,6 +1123,48 @@ SegmentGrowingImpl::CompleteGrowingRawRange(int64_t row_begin,
     PublishGrowingIndexesThroughRawReady();
 }
 
+int64_t
+ResolveStagedVectorFeedBatchRows(const Schema& schema, int64_t min_batch_rows) {
+    AssertInfo(min_batch_rows > 0,
+               "growing index feed batch size must be positive");
+    constexpr int64_t kStagedVectorFeedTargetBytes = 8LL << 20;
+    constexpr int64_t kStagedVectorFeedMaxRows = 4096;
+
+    bool has_vector = false;
+    int64_t staged_rows = kStagedVectorFeedMaxRows;
+    for (const auto& [_, field_meta] : schema.get_fields()) {
+        int64_t element_bytes = 0;
+        switch (field_meta.get_data_type()) {
+            case DataType::VECTOR_FLOAT:
+                element_bytes = sizeof(float);
+                break;
+            case DataType::VECTOR_FLOAT16:
+                element_bytes = sizeof(float16);
+                break;
+            case DataType::VECTOR_BFLOAT16:
+                element_bytes = sizeof(bfloat16);
+                break;
+            case DataType::VECTOR_SPARSE_U32_F32:
+                has_vector = true;
+                staged_rows =
+                    std::min<int64_t>(staged_rows, kStagedVectorFeedMaxRows);
+                continue;
+            default:
+                continue;
+        }
+        has_vector = true;
+        const auto dim = std::max<int64_t>(field_meta.get_dim(), 1);
+        const auto row_bytes = dim * element_bytes;
+        const auto field_rows =
+            std::max<int64_t>(1, kStagedVectorFeedTargetBytes / row_bytes);
+        staged_rows = std::min<int64_t>(staged_rows, field_rows);
+    }
+    if (!has_vector) {
+        return min_batch_rows;
+    }
+    return std::max<int64_t>(min_batch_rows, staged_rows);
+}
+
 void
 SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady() {
     const auto raw_ready_end = growing_raw_ready_.GetAck();
@@ -1137,6 +1179,10 @@ SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady() {
                "growing index feed batch size must be positive");
     const auto batch_rows =
         std::min<int64_t>(configured_batch_rows, kTextLobIndexBuildBatchSize);
+    const auto staged_vector_batch_rows =
+        pending_vector_inputs_.empty()
+            ? batch_rows
+            : ResolveStagedVectorFeedBatchRows(*schema, batch_rows);
 
     auto flush_required_generation = [&]() {
         if (growing_index_required_flush_end_.has_value() &&
@@ -1153,23 +1199,42 @@ SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady() {
 
     while (growing_index_feed_cursor_ < raw_ready_end) {
         if (!growing_index_pending_feed_end_.has_value()) {
-            auto next_end = std::min<int64_t>(
-                raw_ready_end, growing_index_feed_cursor_ + batch_rows);
             auto pending_it =
                 pending_vector_inputs_.lower_bound(growing_index_feed_cursor_);
+            const PendingVectorInput* covering_pending = nullptr;
             if (pending_it != pending_vector_inputs_.end() &&
-                pending_it->first == growing_index_feed_cursor_) {
-                next_end = std::min(next_end, pending_it->second.row_end);
-            } else {
-                if (pending_it != pending_vector_inputs_.begin()) {
-                    const auto previous = std::prev(pending_it);
-                    if (previous->second.row_end > growing_index_feed_cursor_) {
-                        next_end = std::min(next_end, previous->second.row_end);
-                    }
+                pending_it->first == growing_index_feed_cursor_ &&
+                pending_it->second.row_end > growing_index_feed_cursor_) {
+                covering_pending = &pending_it->second;
+            } else if (pending_it != pending_vector_inputs_.begin()) {
+                const auto previous = std::prev(pending_it);
+                if (previous->second.row_end > growing_index_feed_cursor_) {
+                    covering_pending = &previous->second;
                 }
+            }
+
+            int64_t next_end = raw_ready_end;
+            if (covering_pending != nullptr) {
+                // Feed contiguous staged vector inputs in bounded slices
+                // instead of splitting by storage chunkRows (default 128).
+                // Non-vector owners (TEXT/VARCHAR/GEOMETRY) still slice
+                // internally by batch_rows inside FeedGrowingIndexRange.
+                next_end = std::min<int64_t>(
+                    next_end,
+                    growing_index_feed_cursor_ + staged_vector_batch_rows);
+                next_end = std::min(next_end, covering_pending->row_end);
+            } else {
+                next_end = std::min<int64_t>(
+                    next_end, growing_index_feed_cursor_ + batch_rows);
                 if (pending_it != pending_vector_inputs_.end()) {
                     next_end = std::min(next_end, pending_it->first);
                 }
+            }
+            if (growing_index_required_flush_end_.has_value() &&
+                *growing_index_required_flush_end_ >
+                    growing_index_feed_cursor_) {
+                next_end =
+                    std::min(next_end, *growing_index_required_flush_end_);
             }
             growing_index_pending_feed_end_ = next_end;
         }
