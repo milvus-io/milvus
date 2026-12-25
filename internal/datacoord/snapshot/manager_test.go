@@ -4739,6 +4739,96 @@ func TestSnapshotExportManager_TerminalVisibilityUntilUnpin(t *testing.T) {
 	}
 }
 
+func TestSnapshotExportManager_HiddenFailedPreservesShardProgress(t *testing.T) {
+	newCompletedTasks := func() []*datapb.SnapshotExportCopyTask {
+		return []*datapb.SnapshotExportCopyTask{
+			{TaskId: 2, SegmentStart: 0, SegmentEnd: 1, Result: &datapb.SnapshotExportCopyResponse{TaskId: 2, State: datapb.ImportTaskStateV2_Completed, CopiedFiles: 40, TotalFiles: 40}},
+			{TaskId: 3, SegmentStart: 1, SegmentEnd: 2, Result: &datapb.SnapshotExportCopyResponse{TaskId: 3, State: datapb.ImportTaskStateV2_Completed, CopiedFiles: 60, TotalFiles: 60}},
+		}
+	}
+	for _, tc := range []struct {
+		name           string
+		recordState    datapb.ExportSnapshotJobState
+		recordProgress int32
+		recordCopied   int64
+		recordTotal    int64
+		copyTasks      func() []*datapb.SnapshotExportCopyTask
+		hiddenProgress int32
+		hiddenCopied   int64
+		hiddenTotal    int64
+		reason         string
+	}{
+		{
+			name:           "finalization failed after shards completed",
+			recordState:    datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+			recordProgress: 5,
+			copyTasks:      newCompletedTasks,
+			hiddenProgress: 95,
+			hiddenCopied:   100,
+			hiddenTotal:    100,
+			reason:         "snapshot export job timed out",
+		},
+		{
+			name:           "executing failed before shard results",
+			recordState:    datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+			recordProgress: 5,
+			copyTasks: func() []*datapb.SnapshotExportCopyTask {
+				return []*datapb.SnapshotExportCopyTask{{TaskId: 2, SegmentEnd: 1}}
+			},
+			hiddenProgress: 5,
+			reason:         "copy failed",
+		},
+		{
+			name:           "publishing failed keeps finalized progress",
+			recordState:    datapb.ExportSnapshotJobState_ExportSnapshotJobPublishing,
+			recordProgress: 99,
+			recordCopied:   100,
+			recordTotal:    100,
+			copyTasks:      newCompletedTasks,
+			hiddenProgress: 99,
+			hiddenCopied:   100,
+			hiddenTotal:    100,
+			reason:         "publication timed out",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &snapshotExportJobView{
+				record: &datapb.ExportSnapshotJob{
+					JobId:       1,
+					State:       tc.recordState,
+					Progress:    tc.recordProgress,
+					CopiedFiles: tc.recordCopied,
+					TotalFiles:  tc.recordTotal,
+					CopyCursor:  tc.recordCopied,
+					StartTime:   uint64(time.Now().Add(-time.Second).UnixMilli()),
+				},
+				copyTasks: tc.copyTasks(),
+			}
+			m, _, _ := newPinnedSnapshotExport(t, job)
+			require.True(t, m.failJob(1, tc.reason))
+
+			hidden, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, hidden.GetState())
+			require.Equal(t, tc.hiddenProgress, hidden.GetProgress())
+			require.Equal(t, tc.hiddenCopied, hidden.GetCopiedFiles())
+			require.Equal(t, tc.hiddenTotal, hidden.GetTotalFiles())
+			require.Empty(t, hidden.GetReason())
+
+			m.inspector.inspectCleanup()
+			m.checker.check()
+
+			visible, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, visible.GetState())
+			require.Equal(t, tc.recordProgress, visible.GetProgress())
+			require.Equal(t, tc.recordCopied, visible.GetCopiedFiles())
+			require.Equal(t, tc.recordTotal, visible.GetTotalFiles())
+			require.Equal(t, tc.reason, visible.GetReason())
+		})
+	}
+}
+
 func TestSnapshotExportManager_TimeoutWaitsForSourceRead(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -4812,6 +4902,11 @@ func TestSnapshotExportManager_TimeoutWaitsForSourceRead(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, hidden.GetState())
 			require.Empty(t, hidden.GetReason())
+			if tc.finalize {
+				require.EqualValues(t, 95, hidden.GetProgress())
+				require.EqualValues(t, 1, hidden.GetCopiedFiles())
+				require.EqualValues(t, 1, hidden.GetTotalFiles())
+			}
 
 			unblock()
 			select {

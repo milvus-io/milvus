@@ -327,6 +327,12 @@ func (m *SnapshotExportManager) GetJobInfo(jobID int64) (*datapb.ExportSnapshotJ
 			progress = 99
 		} else {
 			state = datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting
+			if len(job.copyTasks) > 0 && total == 0 {
+				if shardCopied, shardTotal := m.exportShardProgress(job); shardTotal > 0 {
+					copied, total = shardCopied, shardTotal
+					progress = snapshotExportCopyProgress(copied, total)
+				}
+			}
 			if progress >= 100 {
 				progress = 99
 			}
