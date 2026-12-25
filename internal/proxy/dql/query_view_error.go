@@ -38,6 +38,11 @@ func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collection
 		if !slices.Contains(info.GetPartitionIDs(), partitionID) {
 			// A partition whose load is in progress is already in the load
 			// configuration, so this one was never loaded or was released.
+			// Keep the streaming node's own PartitionNotLoaded: it names the
+			// node and the partition that the node missed.
+			if errors.Is(queryErr, merr.ErrPartitionNotLoaded) {
+				return merr.WrapErrAsInputError(queryErr)
+			}
 			return merr.WrapErrAsInputError(merr.WrapErrPartitionNotLoaded(partitionID))
 		}
 	}

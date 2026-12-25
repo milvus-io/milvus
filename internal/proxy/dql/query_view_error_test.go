@@ -78,6 +78,10 @@ func TestQueryViewLoadErrorConfirmsPartitionNotLoaded(t *testing.T) {
 				err := QueryViewLoadError(t.Context(), &namespaceRequeryMockNode{}, 1, []int64{20}, remote)
 				require.ErrorIs(t, err, tc.want)
 				require.Equal(t, tc.errType, merr.GetErrorType(err))
+				if errors.Is(tc.want, merr.ErrPartitionNotLoaded) {
+					// the streaming node's own error is kept, with or without the mark
+					require.ErrorContains(t, err, "fail to get query plan on StreamingNode 1")
+				}
 			})
 		})
 	}
