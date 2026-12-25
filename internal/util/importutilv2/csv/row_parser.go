@@ -236,14 +236,14 @@ func (r *rowParser) Parse(strArr []string) (Row, error) {
 				return nil, err
 			}
 			row[field.GetFieldID()] = data
-		} else if r.dynamicField != nil {
-			dynamicValues[r.header[index]] = value
 		} else if r.pkField.GetName() == r.header[index] && r.pkField.GetAutoID() && r.allowInsertAutoID {
 			data, err := r.parseEntity(r.pkField, value, false)
 			if err != nil {
 				return nil, err
 			}
 			row[r.pkField.GetFieldID()] = data
+		} else if r.dynamicField != nil {
+			dynamicValues[r.header[index]] = value
 		} else {
 			// from v2.6, we don't intend to return error for redundant fields, just skip it
 			continue
