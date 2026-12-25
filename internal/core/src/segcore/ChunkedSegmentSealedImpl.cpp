@@ -5828,30 +5828,29 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     // implementation (limit <= 0).
     // Record only completed calls. A registered index can still fall
     // back to pk2offset when a compatible reader is unavailable.
-    const auto record_path = [&](const char* path,
-                                 int64_t returned,
-                                 int64_t index_id = 0) {
-        if (!tracer::IsTraceEnabled()) {
-            return;
-        }
-        auto span = tracer::GetRootSpan();
-        if (!span || !span->IsRecording()) {
-            return;
-        }
-        span->SetAttribute("segment_id", get_segment_id());
-        span->SetAttribute("pk_lookup.path", path);
-        span->SetAttribute("pk_lookup.index_id", index_id);
-        span->SetAttribute("pk_lookup.returned", returned);
-        // Avoid reporting a newer publication's version for this read.
-        auto state = CapturePublishedState();
-        if (state && state->runtime == runtime && state->load_info) {
-            const auto& info = *state->load_info;
-            if (auto revision =
-                    ::ParseLoonManifestPath(info.GetManifestPath())) {
-                span->SetAttribute("manifest_version", revision->version);
+    const auto record_path =
+        [&](const char* path, int64_t returned, int64_t index_id = 0) {
+            if (!tracer::IsTraceEnabled()) {
+                return;
             }
-        }
-    };
+            auto span = tracer::GetRootSpan();
+            if (!span || !span->IsRecording()) {
+                return;
+            }
+            span->SetAttribute("segment_id", get_segment_id());
+            span->SetAttribute("pk_lookup.path", path);
+            span->SetAttribute("pk_lookup.index_id", index_id);
+            span->SetAttribute("pk_lookup.returned", returned);
+            // Avoid reporting a newer publication's version for this read.
+            auto state = CapturePublishedState();
+            if (state && state->runtime == runtime && state->load_info) {
+                const auto& info = *state->load_info;
+                if (auto revision =
+                        ::ParseLoonManifestPath(info.GetManifestPath())) {
+                    span->SetAttribute("manifest_version", revision->version);
+                }
+            }
+        };
     if (!is_sorted_by_pk_) {
         if (HasPkIndex(runtime)) {
             int64_t selected_id = 0;
