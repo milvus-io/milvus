@@ -321,8 +321,9 @@ events per QueryNode, labeled by `node_id`.
 * `milvus_querynode_load_inflight_events_total` counts adjustments
   (`event="increase"` or `decrease`), unavailable or slow samples (`missed`)
   and additional byte refusals predicted in `observe` (`would_block`).
-  Each admission attempt reports at most one prediction when it returns,
-  even if tiered eviction requires two checks. Retries are separate attempts.
+  Only successful admissions that would have exceeded the dynamic target
+  count, once per admission even if tiered eviction requires two checks.
+  Attempts already refused by other resource checks do not count.
 
 ## Shared added-byte admission
 
@@ -427,8 +428,9 @@ with queue length.
 #### Adjusting the limit
 
 The controller waits at least five seconds between adjustments. Both ways
-of increasing W require unmet byte demand. An actual byte refusal or a
-predicted extra refusal in `observe` signals demand. While dispatch pauses
+of increasing W require unmet byte demand. An actual byte refusal or an
+`observe` byte check exceeding W signals demand, even when a later resource
+check rejects the attempt. While dispatch pauses
 for an oversized load, its size check keeps demand visible if the load fits
 M but exceeds W. This check does not increment the refusal counter.
 

@@ -434,9 +434,9 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	}
 	committed := false
 	shadowRefused := false
-	// Report once after unlocking, even if the sampler resets the window.
+	// Only an admitted load would become an additional refusal in enforce mode.
 	defer func() {
-		if shadowRefused {
+		if committed && shadowRefused {
 			metrics.QueryNodeLoadInflightEvents.WithLabelValues(paramtable.GetStringNodeID(), "would_block").Inc()
 		}
 	}()

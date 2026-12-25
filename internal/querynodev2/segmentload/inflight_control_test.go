@@ -256,6 +256,34 @@ func TestDynamicWindowRechecksGPUWaiter(t *testing.T) {
 	grant.Release()
 }
 
+func TestInflightObservationExcludesCacheRefusals(t *testing.T) {
+	l := newControlledLoader(t, true, "observe")
+	available := true
+	defer mockey.Mock(loadresource.TryReserve).To(func(context.Context, LoadResource) (bool, error) {
+		return available, nil
+	}).Build().UnPatch()
+	defer mockey.Mock(loadresource.Release).To(func(LoadResource) {}).Build().UnPatch()
+	first, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	defer first.admission.Release()
+	l.pacer.window.target = 48 << 20
+	counter := metrics.QueryNodeLoadInflightEvents.WithLabelValues(paramtable.GetStringNodeID(), "would_block")
+	before := testutil.ToFloat64(counter)
+
+	available = false
+	blocked, err := admitInflight(t.Context(), l, 32<<20)
+	require.Error(t, err)
+	require.True(t, blocked.RetryAdmission)
+	require.True(t, l.pacer.window.interval.refused, "the dynamic byte check saw demand")
+	require.Equal(t, before, testutil.ToFloat64(counter))
+
+	available = true
+	second, err := admitInflight(t.Context(), l, 32<<20)
+	require.NoError(t, err)
+	defer second.admission.Release()
+	require.Equal(t, before+1, testutil.ToFloat64(counter), "two byte checks count once")
+}
+
 func TestInflightShrinkDuringCacheReservation(t *testing.T) {
 	for _, mode := range []string{"observe", "enforce"} {
 		t.Run(mode, func(t *testing.T) {
