@@ -14,6 +14,7 @@
 #include <folly/coro/BlockingWait.h>
 #include <folly/coro/WithCancellation.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/ManualExecutor.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -52,6 +53,7 @@
 #include "storage/IndexEntryEncryptedLocalWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LocalFileIOPool.h"
 #include "storage/PluginLoader.h"
 #include "storage/RemoteInputStream.h"
 #include "storage/RemoteOutputStream.h"
@@ -2811,6 +2813,58 @@ TEST_F(IndexEntryWriterV3Test, AsyncStreamReadDrainsOnInheritedCancellation) {
             EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
         }
     }
+}
+
+TEST_F(IndexEntryWriterV3Test,
+       ReaderCancellationWhileFinishIsQueuedRemovesTarget) {
+    const std::string path = kV3FilePath + "_cancel_finish";
+    const std::string name = "empty";
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        const std::vector<uint8_t> empty;
+        writer.WriteEntry(name, empty.data(), empty.size());
+        writer.Finish();
+    }
+    auto reader =
+        IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
+    folly::CancellationSource cancel;
+    reader->SetLoadContext(nullptr, cancel.getToken());
+    auto& pool = LocalFileIOPool::GetInstance();
+    const auto workers = pool.GetWorkerCount();
+    const auto backend = AsyncFileIO::GetBackend();
+    auto restore = folly::makeGuard([&] {
+        pool.Configure(workers);
+        AsyncFileIO::SetBackend(backend);
+    });
+    pool.Configure(1);
+    AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
+    const std::string target = GetRootPath() + "/cancel-finish";
+    folly::ManualExecutor caller;
+    auto task = folly::coro::co_withExecutor(
+                    &caller, reader->ReadEntryStreamToFileAsync(name, target))
+                    .start();
+    caller.step();
+    // An empty entry has no slice writes between open and finish.
+    caller.wait();
+    std::promise<void> started, release;
+    pool.GetExecutor()->add([&started, wait = release.get_future()] {
+        started.set_value();
+        wait.wait();
+    });
+    started.get_future().wait();
+    EXPECT_TRUE(std::filesystem::exists(target));
+    caller.drain();
+    EXPECT_FALSE(task.isReady());
+    cancel.requestCancellation();
+    release.set_value();
+    caller.waitFor(task);
+    try {
+        std::move(task).get();
+        FAIL() << "expected reader cancellation";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+    }
+    EXPECT_FALSE(std::filesystem::exists(target));
 }
 
 TEST_F(IndexEntryWriterV3Test, PrecancelledStreamFilePreservesExistingTarget) {
