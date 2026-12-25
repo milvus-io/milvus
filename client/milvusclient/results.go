@@ -57,6 +57,46 @@ type ResultSet struct {
 	HighlightResults []*entity.HighlightResult
 }
 
+// ExplainLevel controls the verbosity of execution explain output.
+type ExplainLevel string
+
+const (
+	// ExplainLevelSummary requests the aggregated query-level execution summary.
+	ExplainLevelSummary ExplainLevel = "summary"
+	// ExplainLevelDetail requests per-segment execution breakdowns alongside the summary.
+	// Requires server support for detailed execution explain.
+	ExplainLevelDetail ExplainLevel = "detail"
+)
+
+// ExplainFormat controls the encoding of ExplainResult.Text.
+type ExplainFormat string
+
+const (
+	// ExplainFormatText renders human-readable tree text (server default).
+	ExplainFormatText ExplainFormat = "text"
+	// ExplainFormatJSON renders a structured JSON document in ExplainResult.Text.
+	ExplainFormatJSON ExplainFormat = "json"
+)
+
+// ExplainOption configures execution explain for SearchWithExplain,
+// HybridSearchWithExplain, QueryWithExplain, and GetWithExplain.
+// When Level is empty, it defaults to ExplainLevelSummary. Non-empty Level
+// values other than ExplainLevelSummary or ExplainLevelDetail are rejected
+// before sending the RPC.
+// When Format is empty, the server default (ExplainFormatText) is used.
+type ExplainOption struct {
+	Level  ExplainLevel
+	Format ExplainFormat
+}
+
+// ExplainResult holds the execution explain payload returned by
+// SearchWithExplain, HybridSearchWithExplain, QueryWithExplain, or
+// GetWithExplain.
+type ExplainResult struct {
+	Format ExplainFormat
+	Text   string
+}
+
 // GetColumn returns column with provided field name.
 func (rs *ResultSet) GetColumn(fieldName string) column.Column {
 	for _, column := range rs.Fields {
