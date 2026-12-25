@@ -156,6 +156,11 @@ var secretExtfsKeys = map[string]bool{
 	"source_sas_token":     true, // Snapshot request-level Azure source-read SAS.
 }
 
+// IsSecretExtfsKey reports whether a storage option contains credentials.
+func IsSecretExtfsKey(key string) bool {
+	return secretExtfsKeys[strings.ToLower(key)]
+}
+
 // ParseExternalSpec parses the JSON external spec string
 func ParseExternalSpec(specStr string) (*ExternalSpec, error) {
 	spec, err := specutil.ParseExternalSpec(specStr)
