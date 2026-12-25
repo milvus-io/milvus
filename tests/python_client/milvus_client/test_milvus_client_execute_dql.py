@@ -1592,7 +1592,7 @@ class TestExecuteDQLSharedIndexes(TestMilvusClientV2Base):
         assert ids(ranged) == [["k4094", "k4093", "k4092"]]
         assert [hit["distance"] for hit in ranged.result[0]] == pytest.approx([4094, 4093, 4092])
         assert_failed(results[-3], 1100, "vector dimension mismatch")
-        assert_failed(results[-2], 1100, "metric", "COSINE", "HAMMING")
+        assert_failed(results[-2], 1100, "metric", "[expected=COSINE]", "[actual=HAMMING]")
         assert ids(results[-1]) == [[1000, 1001]]
 
 

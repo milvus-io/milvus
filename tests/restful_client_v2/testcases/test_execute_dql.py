@@ -1,5 +1,6 @@
 import gzip
 import json
+import re
 import time
 from contextlib import closing
 from http.client import HTTPConnection, HTTPSConnection
@@ -17,6 +18,8 @@ BASE_ID = 2**53 + 1
 FIRST_MARKER = {BASE_ID: BASE_ID + 100, 21: BASE_ID + 200, 41: BASE_ID + 300}
 TIMEOUT_CODE = 10001
 PRIVILEGE_NOT_PERMITTED = 1401
+# Ordinary REST Search maps the gRPC PermissionDenied error to merr's fallback code.
+UNEXPECTED_ERROR = 65535
 
 
 def resource_name(prefix):
@@ -765,7 +768,7 @@ class TestExecuteDQLRBAC:
     def test_cached_targets_still_require_search_privilege(self, endpoint, token, search_targets, request):
         """Enforce collection privileges in each batch position, including after cache warmup.
         1. Grant Search on one collection and interleave denied requests within and across databases.
-        2. Check code 1401 without a payload for the denied item and exact hits for both allowed neighbors.
+        2. Check the denied privilege, database and code 1401, and exact hits for both allowed neighbors.
         3. Verify that only authorized callers see the dimension error in Search and ExecuteDQL.
         """
         db, shared, other, _ = search_targets
@@ -804,12 +807,18 @@ class TestExecuteDQLRBAC:
         limited = search_request(shared, dbName="default", limit=1)
         credentials = f"{user}:{password}"
 
+        def check_denial(result, query, code):
+            assert result["code"] == code, result
+            # A bare "search" also matches the generated username and collection names.
+            assert re.search(r"\bPrivilegeSearch\b", result["message"]), result
+            assert f"`{query.get('dbName', 'default')}`" in result["message"], result
+
         def check_denied_item(query, position):
             searches = [allowed, limited]
             searches.insert(position, query)
             results = run_batch(endpoint, credentials, searches, {"maxConcurrency": 2})
             rejected = results.pop(position)
-            assert_error(rejected, PRIVILEGE_NOT_PERMITTED, "Search")
+            check_denial(rejected, query, PRIVILEGE_NOT_PERMITTED)
             assert_two_vector_hits(results[0], BASE_ID)
             assert_hits(results[1]["search"], BASE_ID, [0, 1], [1, 1], [1, 1])
 
@@ -834,4 +843,5 @@ class TestExecuteDQLRBAC:
             check_denied_item(invalid, 1)
             forbidden = post_search(endpoint, credentials, "search", invalid, expected_status=403)
             body = forbidden.json()
-            assert "Search" in body["message"] and "data" not in body, body
+            check_denial(body, invalid, UNEXPECTED_ERROR)
+            assert "data" not in body, body

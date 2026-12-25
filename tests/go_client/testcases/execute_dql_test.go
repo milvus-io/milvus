@@ -389,13 +389,26 @@ func TestExecuteDQLOrderedResults(t *testing.T) {
 			data := requireExecuteDQLSearchData(t, item)
 			require.True(t, proto.Equal(want.GetSearch().GetResults(), data), "item %d", i)
 		}
+		// Only the prefix requested marker. Check both the declared projection
+		// and the actual columns, including the empty cross-database search.
+		checkNoMarker := func(i int) {
+			t.Helper()
+			data := resp.Results[i].GetSearch().GetResults()
+			require.NotContains(t, data.GetOutputFields(), "marker", "item %d", i)
+			for _, field := range data.GetFieldsData() {
+				require.NotEqual(t, "marker", field.GetFieldName(), "item %d", i)
+			}
+		}
 		for i, item := range resp.Results[len(batch.Requests):tailStart] {
 			requireExecuteDQLTopOneScore(t, item, []int64{101}, []float32{float32(i+1) / 32})
+			checkNoMarker(len(batch.Requests) + i)
 		}
 		tail := resp.Results[tailStart:]
 		requireExecuteDQLMissingCollection(t, tail[0], tailMissing.CollectionName)
 		requireExecuteDQLTopOne(t, tail[1], 2)
+		checkNoMarker(tailStart + 1)
 		noHits := requireExecuteDQLSearchData(t, tail[2])
+		checkNoMarker(tailStart + 2)
 		require.EqualValues(t, 1, noHits.GetNumQueries())
 		require.Equal(t, []int64{0}, noHits.GetTopks())
 		require.Empty(t, noHits.GetIds().GetIntId().GetData())
