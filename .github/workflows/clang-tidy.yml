@@ -48,7 +48,7 @@ jobs:
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           INPUT_SCOPE: ${{ github.event.inputs.scope }}
           INPUT_FILES: ${{ github.event.inputs.files }}
         run: |
@@ -77,8 +77,9 @@ jobs:
               fi
             fi
           else
-            git fetch origin "${BASE_REF}" --depth=1 || true
-            git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" > "${OUT}"
+            # Compare with the base from the event that produced this checkout.
+            # A shallow fetch of the moving branch can hide the common ancestor.
+            git diff --name-only --diff-filter=ACMR "${BASE_SHA:?missing pull request base SHA}...HEAD" > "${OUT}"
             echo "Changed files:"
             cat "${OUT}"
             if grep -Eq '^(\.clang-tidy|scripts/run_clang_tidy_ci\.py|\.github/workflows/clang-tidy\.yml)$' "${OUT}"; then
