@@ -110,6 +110,10 @@ PriorityForLoad(const std::string& priority_str) {
 
 class ThreadPools {
  public:
+    // Called at startup before the first storage pool is created.
+    static void
+    SetWorkerNice(int high, int middle, int low);
+
     // Process-wide executor; submit work with folly::via(...).semi().
     static folly::CPUThreadPoolExecutor&
     GetExecutor(ThreadPoolPriority priority);
