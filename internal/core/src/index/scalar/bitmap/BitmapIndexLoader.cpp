@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/LocalFileIOPool.h"
+#include "storage/LoadScheduling.h"
 #include "index/scalar/bitmap/BitmapIndexLoader.h"
 #include "index/PackedIndexLoad.h"
 #include "index/LegacyIndexLoad.h"
@@ -592,10 +593,12 @@ DecodeFrozenPostings(const uint8_t* data,
     const auto* end = data + size;
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     const auto backend = storage::AsyncFileIO::GetBackend();
+    const auto order = storage::GetLoadOrder(
+        co_await folly::coro::co_current_executor, opts.op_ctx, priority);
     auto run_write = [&](folly::coro::Task<void> work) {
         if (use_async)
             return storage::RunLocalFileWriteAsync(
-                std::move(work), priority, backend);
+                std::move(work), order, backend);
         return work;
     };
     std::optional<TemporaryFileGuard> file;
@@ -610,7 +613,8 @@ DecodeFrozenPostings(const uint8_t* data,
             writer = co_await storage::FileWriter::OpenSequentialAsync(
                 file->Path(),
                 {.priority = storage::io::GetPriorityFromLoadPriority(priority),
-                 .backend = backend});
+                 .backend = backend,
+                 .order = order});
         };
         co_await run_write(open_file());
         std::map<T, std::pair<size_t, size_t>> locations;

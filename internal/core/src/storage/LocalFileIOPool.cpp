@@ -34,14 +34,14 @@ RunLocalFileIOAsync(std::function<void()> operation,
         operation();
         co_return;
     };
-    co_await RunLocalFileIOAsync(run(), priority);
+    co_await RunLocalFileIOAsync(
+        run(),
+        GetLoadOrder(
+            co_await folly::coro::co_current_executor, nullptr, priority));
 }
 
 folly::coro::Task<void>
-RunLocalFileIOAsync(folly::coro::Task<void> operation,
-                    proto::common::LoadPriority priority) {
-    const auto order = GetLoadOrder(
-        co_await folly::coro::co_current_executor, nullptr, priority);
+RunLocalFileIOAsync(folly::coro::Task<void> operation, LoadOrder order) {
     co_await folly::coro::co_withCancellation(
         folly::CancellationToken{},
         folly::coro::co_withExecutor(
@@ -61,12 +61,12 @@ GetLocalFileWriteExecutor(AsyncFileIO::Backend backend) {
 
 folly::coro::Task<void>
 RunLocalFileWriteAsync(folly::coro::Task<void> operation,
-                       proto::common::LoadPriority priority,
+                       LoadOrder order,
                        AsyncFileIO::Backend backend) {
     if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
         return operation;
     }
-    return RunLocalFileIOAsync(std::move(operation), priority);
+    return RunLocalFileIOAsync(std::move(operation), order);
 }
 
 folly::coro::Task<void>

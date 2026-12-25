@@ -825,7 +825,12 @@ FileWriter::FinishAsync(proto::common::LoadPriority priority,
         ThrowIfCancelled(token, "FileWriter::Finish");
         co_await FinishAsync();
     };
-    co_await RunLocalFileWriteAsync(finish(), priority, async_backend_);
+    const auto order =
+        order_
+            ? *order_
+            : GetLoadOrder(
+                  co_await folly::coro::co_current_executor, nullptr, priority);
+    co_await RunLocalFileWriteAsync(finish(), order, async_backend_);
 }
 
 folly::coro::Task<char*>

@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include "storage/EntryStreamUtils.h"
 #include "storage/LocalFileIOPool.h"
+#include "storage/LoadScheduling.h"
 #include "folly/coro/WithCancellation.h"
 
 namespace milvus::storage {
@@ -52,6 +53,8 @@ IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
                               folly::CancellationToken token) {
     if (Prepared())
         co_return;
+    const auto order = GetLoadOrder(
+        co_await folly::coro::co_current_executor, nullptr, priority);
     auto open = [&]() -> folly::coro::Task<void> {
         ThrowIfCancelled(token, "IndexFileTarget::Prepare");
         auto parent = std::filesystem::path(path).parent_path();
@@ -73,9 +76,10 @@ IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
                 file_size,
                 {.priority = io::GetPriorityFromLoadPriority(priority),
                  .backend = backend,
-                 .mode = write_mode}));
+                 .mode = write_mode,
+                 .order = order}));
     };
-    co_await RunLocalFileWriteAsync(open(), priority, backend);
+    co_await RunLocalFileWriteAsync(open(), order, backend);
 }
 
 folly::coro::Task<void>
