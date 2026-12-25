@@ -486,10 +486,10 @@ func (suite *IndexBuildTaskSuite) TestDiskANNMRLBuildBudgetsUseMRLDim() {
 	}
 	task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
 	task.newIndexParams = map[string]string{
-		common.IndexTypeKey:                 "DISKANN",
-		common.MRLDimKey:                    "64",
-		indexparams.NumBuildThreadRatioKey:  "1.0",
-		indexparams.PQCodeBudgetRatioKey:    "0.125",
+		common.IndexTypeKey:                   "DISKANN",
+		common.MRLDimKey:                      "64",
+		indexparams.NumBuildThreadRatioKey:    "1.0",
+		indexparams.PQCodeBudgetRatioKey:      "0.125",
 		indexparams.SearchCacheBudgetRatioKey: "0.1",
 	}
 	task.newTypeParams = map[string]string{common.DimKey: "2048"}

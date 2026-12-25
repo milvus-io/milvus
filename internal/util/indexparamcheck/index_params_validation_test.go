@@ -305,8 +305,7 @@ func TestResolveAutoIndexParams(t *testing.T) {
 	}
 
 	t.Run("use defaults", func(t *testing.T) {
-		resolvedAutoIndexParams, resolvedUserParams, metricSpecified, err :=
-			ResolveAutoIndexParams(map[string]string{}, autoIndexConfig)
+		resolvedAutoIndexParams, resolvedUserParams, metricSpecified, err := ResolveAutoIndexParams(map[string]string{}, autoIndexConfig)
 		assert.NoError(t, err)
 		assert.False(t, metricSpecified)
 		assert.Equal(t, autoIndexConfig, resolvedAutoIndexParams)
@@ -323,8 +322,7 @@ func TestResolveAutoIndexParams(t *testing.T) {
 			common.MRLDimKey:        "1024",
 			common.WithMRLRefineKey: "true",
 		}
-		resolvedAutoIndexParams, resolvedUserParams, metricSpecified, err :=
-			ResolveAutoIndexParams(userParams, autoIndexConfig)
+		resolvedAutoIndexParams, resolvedUserParams, metricSpecified, err := ResolveAutoIndexParams(userParams, autoIndexConfig)
 		assert.NoError(t, err)
 		assert.True(t, metricSpecified)
 		assert.Equal(t, "HNSW", resolvedAutoIndexParams[common.IndexTypeKey])
@@ -372,8 +370,7 @@ func TestResolveAutoIndexParams(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				resolvedAutoIndexParams, resolvedUserParams, metricSpecified, err :=
-					ResolveAutoIndexParams(tc.params, autoIndexConfig)
+				resolvedAutoIndexParams, resolvedUserParams, metricSpecified, err := ResolveAutoIndexParams(tc.params, autoIndexConfig)
 				assert.NoError(t, err)
 				assert.True(t, metricSpecified)
 				assert.NotContains(t, resolvedAutoIndexParams, common.MRLDimKey)

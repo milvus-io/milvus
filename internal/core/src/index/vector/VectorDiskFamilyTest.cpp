@@ -1214,14 +1214,13 @@ TEST(VectorDiskFamilyTest, MRLBuildLoadAndRefine) {
         auto run_dir = storage::LocalDirectory::CreateOwned(
             files->Path(), "run_XXXXXX", "vector disk MRL run");
         OpenedDiskIndex<float> opened;
-        BuildDisk(raw_path,
-                  run_dir->Path(),
-                  opened,
-                  {.mmap = request_mmap,
-                   .view_data = [&values](size_t id) {
-                       return static_cast<const void*>(values.data() +
-                                                       id * kDim);
-                   }});
+        BuildDisk(
+            raw_path,
+            run_dir->Path(),
+            opened,
+            {.mmap = request_mmap, .view_data = [&values](size_t id) {
+                 return static_cast<const void*>(values.data() + id * kDim);
+             }});
         ASSERT_NE(opened.base, nullptr);
         const auto* reader =
             dynamic_cast<const IVectorReader*>(opened.base.get());

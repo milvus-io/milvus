@@ -376,8 +376,7 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 				config = paramtable.Get().AutoIndexConfig.IntVectorIndexParams.GetAsJSONMap()
 			}
 			if !exist || specifyIndexType == AutoIndexName {
-				resolvedAutoIndexParams, resolvedUserParams, userMetricTypeSpecified, err :=
-					indexparamcheck.ResolveAutoIndexParams(indexParamsMap, config)
+				resolvedAutoIndexParams, resolvedUserParams, userMetricTypeSpecified, err := indexparamcheck.ResolveAutoIndexParams(indexParamsMap, config)
 				if err != nil {
 					return err
 				}

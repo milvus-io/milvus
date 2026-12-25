@@ -959,7 +959,8 @@ TEST(VectorFamilyEdgeTest, MRLIvfPqUsesMrlDimForReserveBuildAndLoad) {
             BuilderRegistry<VectorBuildInput<float>>::Instance().Create(
                 adapted.family, adapted.params);
         ASSERT_NE(builder, nullptr);
-        EXPECT_TRUE(builder->TryReserveBuild({.rows = rows, .dim = source_dim}));
+        EXPECT_TRUE(
+            builder->TryReserveBuild({.rows = rows, .dim = source_dim}));
         auto artifact = std::move(*builder).Build(VectorBuildInput<float>{
             .physical_values = values,
             .logical_rows = rows,
@@ -1003,8 +1004,10 @@ TEST(VectorFamilyEdgeTest, MRLIvfPqUsesMrlDimForReserveBuildAndLoad) {
             .topk_ = 3,
         };
         SearchResult result;
-        reader->Search(
-            GenDataset(1, source_dim, values.data()), search, BitsetView{}, result);
+        reader->Search(GenDataset(1, source_dim, values.data()),
+                       search,
+                       BitsetView{},
+                       result);
         ASSERT_EQ(result.seg_offsets_.size(), 3);
         if (with_refine) {
             EXPECT_EQ(result.seg_offsets_[0], 0);
@@ -1072,9 +1075,7 @@ TEST(VectorFamilyEdgeTest, KnowhereEngineMoveAssignPreservesMRLState) {
                               "L2",
                               version);
     ASSERT_TRUE(ConfigureMRL(
-        mrl_source,
-        8,
-        Config{{MRL_DIM_KEY, 4}, {WITH_MRL_REFINE_KEY, true}}));
+        mrl_source, 8, Config{{MRL_DIM_KEY, 4}, {WITH_MRL_REFINE_KEY, true}}));
     ASSERT_TRUE(mrl_source.IsMRLEnabled());
     ASSERT_TRUE(mrl_source.IsMRLRefineEnabled());
 
