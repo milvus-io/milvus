@@ -25,6 +25,7 @@
 #include "storage/LocalFileIOPool.h"
 #include "storage/storage_c.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -533,14 +534,18 @@ TEST_F(FileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
     }
     constexpr size_t block = ChunkWritePlan::kBlockBytes;
     ChunkWritePlan plan;
-    plan.AppendZeros(2 * block);
+    const std::string pattern(block, 'y');
+    plan.AppendView(pattern.data(), block - 1);
+    plan.AppendZeros(1);
+    plan.AppendView(pattern.data(), block - 1);
+    plan.AppendZeros(1);
     plan.AppendView("x", 1);
     plan.AppendZeros(7);
-    for (size_t slow : {size_t{0}, block}) {
+    auto check = [&](Mode mode, size_t slow) {
         auto writer = PositionedFileWriter::Open(
             Path(),
             plan.Size(),
-            {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
+            {io::Priority::LOW, AsyncFileIO::GetBackend(), mode});
         folly::coro::Baton first_done;
         folly::coro::Baton last_done;
         const void* reusable = nullptr;
@@ -553,13 +558,22 @@ TEST_F(FileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
                 const auto* bytes = static_cast<const char*>(data);
                 if (offset == slow) {
                     co_await last_done;
-                    EXPECT_EQ(bytes[0], 0);
+                    EXPECT_EQ(bytes[0], 'y');
                 } else if (offset < 2 * block) {
                     reusable = data;
                     co_await first_done;
                 } else {
                     EXPECT_EQ(offset, 2 * block);
-                    EXPECT_EQ(size, 8);
+                    EXPECT_EQ(size,
+                              mode == Mode::DIRECT
+                                  ? FileWriterConfig::ALIGNMENT_BYTES
+                                  : 8);
+                    if (size > 8) {
+                        EXPECT_TRUE(
+                            std::all_of(bytes + 8, bytes + size, [](char byte) {
+                                return byte == 0;
+                            }));
+                    }
                     EXPECT_EQ(data, reusable);
                     EXPECT_EQ(bytes[0], 'x');
                     EXPECT_EQ(bytes[7], 0);
@@ -582,6 +596,10 @@ TEST_F(FileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
         ASSERT_TRUE(task.isReady());
         EXPECT_NO_THROW(std::move(task).get());
         EXPECT_EQ(calls, 3);
+    };
+    for (auto mode : {Mode::BUFFERED, Mode::DIRECT}) {
+        check(mode, 0);
+        check(mode, block);
     }
 }
 
