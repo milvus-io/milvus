@@ -32,6 +32,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
 // hookEngine runs beforeMultiGet before each engine probe, to place observe
@@ -282,9 +283,10 @@ func TestInflightStressWithObserve(t *testing.T) {
 }
 
 // Concurrent stress test combining multi-partition KindPut, single-partition
-// KindDelete (0/partial/full match), NotAppended aborts, ctx cancel in
-// waitAhead, and AllPartitions Deletes bypassing Decider, verifying that final
-// engine state matches the sequential WAL log exactly with 0 leftover entries.
+// and AllPartitions KindDelete (0/partial/full match), NotAppended aborts, ctx
+// cancel in waitAhead, and unregistered transactional AllPartitions Deletes
+// bypassing Decider, verifying that final engine state matches the sequential
+// WAL log exactly with 0 leftover entries.
 func TestMixedPutDeleteAndAllPartitionsStress(t *testing.T) {
 	ctx := context.Background()
 	d, eng := newTestDecider(t)
@@ -369,7 +371,7 @@ func TestMixedPutDeleteAndAllPartitionsStress(t *testing.T) {
 				pks := int64PKs(vals...)
 				op := r.Intn(10)
 				if op == 0 {
-					// AllPartitions Delete bypassing Decider.
+					// Legacy transactional AllPartitions Delete bypassing Decider.
 					appendLog(nil, nil, pks)
 					continue
 				}
@@ -394,7 +396,12 @@ func TestMixedPutDeleteAndAllPartitionsStress(t *testing.T) {
 					tval := appendLog(pks, partIDs, intent.CompanionDeletePKs())
 					intent.Appended(tval)
 				} else {
-					partID := partitions[r.Intn(len(partitions))]
+					var partID int64
+					if op <= 7 {
+						partID = common.AllPartitionsID
+					} else {
+						partID = partitions[r.Intn(len(partitions))]
+					}
 					intent, err := d.Decide(wCtx, DecideRequest{Kind: KindDelete, PKs: pks, PartitionID: partID})
 					cancel()
 					if err != nil {

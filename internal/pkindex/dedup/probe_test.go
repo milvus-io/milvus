@@ -26,6 +26,7 @@ import (
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
 func TestProbeKeepsTheOrderOfTheKeys(t *testing.T) {
@@ -76,17 +77,27 @@ func TestProbePartitionMatchDecodesPartitionID(t *testing.T) {
 		{Key: Int64PK(3).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{PartitionID: 10})},
 	}))
 
-	matched, err := d.probePartitionMatch(ctx, int64PKs(1, 2, 3, 4), 10)
+	matched, err := d.probeDeleteMatch(ctx, int64PKs(1, 2, 3, 4), 10)
 	require.NoError(t, err)
 	require.Equal(t, []int{0, 2}, matched)
 
-	// Corrupted value triggers ErrCorrupted.
+	// AllPartitionsID matches every present key across partitions without decoding values.
+	matchedAll, err := d.probeDeleteMatch(ctx, int64PKs(1, 2, 3, 4), common.AllPartitionsID)
+	require.NoError(t, err)
+	require.Equal(t, []int{0, 1, 2}, matchedAll)
+
+	// Corrupted value triggers ErrCorrupted for single-partition delete,
+	// but AllPartitionsID only checks presence without decoding values.
 	require.NoError(t, d.eng.Write(ctx, []engine.Mutation{
 		{Key: Int64PK(5).Encode(), Value: []byte{1, 2, 3}},
 	}))
-	_, err = d.probePartitionMatch(ctx, int64PKs(1, 5), 10)
+	_, err = d.probeDeleteMatch(ctx, int64PKs(1, 5), 10)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, pkroot.ErrCorrupted))
+
+	matchedAllWithRaw, err := d.probeDeleteMatch(ctx, int64PKs(1, 5), common.AllPartitionsID)
+	require.NoError(t, err)
+	require.Equal(t, []int{0, 1}, matchedAllWithRaw)
 }
 
 func TestProbeAfterEngineClose(t *testing.T) {
@@ -124,7 +135,10 @@ func TestProbeRejectsAWrongLength(t *testing.T) {
 			_, err := d.probePresent(ctx, []PK{Int64PK(1), Int64PK(2)})
 			require.Error(t, err)
 			require.True(t, errors.Is(err, errValueCountMismatch))
-			_, err = d.probePartitionMatch(ctx, []PK{Int64PK(1), Int64PK(2)}, 10)
+			_, err = d.probeDeleteMatch(ctx, []PK{Int64PK(1), Int64PK(2)}, 10)
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errValueCountMismatch))
+			_, err = d.probeDeleteMatch(ctx, []PK{Int64PK(1), Int64PK(2)}, common.AllPartitionsID)
 			require.Error(t, err)
 			require.True(t, errors.Is(err, errValueCountMismatch))
 		})

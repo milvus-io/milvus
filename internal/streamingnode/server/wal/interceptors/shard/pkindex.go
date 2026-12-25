@@ -188,7 +188,7 @@ func (a *pkIndexAdapter) acquireDelete(ctx context.Context, msg message.MutableM
 	if err != nil {
 		return ctx, nil, err
 	}
-	// Reject SerializedExprPlan BEFORE AllPartitionsID bypass: observe panics on
+	// Reject SerializedExprPlan BEFORE any bypass: observe panics on
 	// any persisted Delete with SerializedExprPlan regardless of partition scope.
 	if len(body.GetSerializedExprPlan()) > 0 {
 		return ctx, nil, status.NewUnrecoverableError(
@@ -196,13 +196,12 @@ func (a *pkIndexAdapter) acquireDelete(ctx context.Context, msg message.MutableM
 			msg.VChannel(),
 		)
 	}
-	// Bypass AllPartitionsID BEFORE TxnContext check so oversized AllPartitions
-	// transactional deletes continue to work unchanged. AllPartitions deletes
-	// do not enter inflightSet.
-	if body.GetPartitionID() == common.AllPartitionsID {
-		return ctx, noopPKIndexRelease, nil
-	}
 	if msg.TxnContext() != nil {
+		// Legacy/rolling-upgrade transactional AllPartitions deletes do not
+		// enter inflightSet and continue to pass through unchanged.
+		if body.GetPartitionID() == common.AllPartitionsID {
+			return ctx, noopPKIndexRelease, nil
+		}
 		return ctx, nil, status.NewUnrecoverableError(
 			"transactional single-partition delete is not supported when primary key index is enabled on vchannel %s",
 			msg.VChannel(),
