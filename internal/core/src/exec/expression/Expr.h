@@ -1270,10 +1270,13 @@ class SegmentExpr : public Expr {
         }
 
         // Calculate elem_count based on global row positions
-        auto [elem_start, _] =
+        auto [elem_start, unused_start] =
             struct_element_offsets->ElementIDRangeOfRow(current_rows);
-        auto [elem_end, __] = struct_element_offsets->ElementIDRangeOfRow(
-            current_rows + batch_rows);
+        auto [elem_end, unused_end] =
+            struct_element_offsets->ElementIDRangeOfRow(current_rows +
+                                                        batch_rows);
+        (void)unused_start;
+        (void)unused_end;
         auto elem_count = elem_end - elem_start;
 
         return {batch_rows, elem_count};
@@ -1336,11 +1339,13 @@ class SegmentExpr : public Expr {
             const auto data_pos = current_index_chunk_pos_;
             const auto batch_rows =
                 std::min(batch_size_, active_count_ - data_pos);
-            const auto [elem_start, _] =
+            const auto [elem_start, unused_start] =
                 struct_element_offsets->ElementIDRangeOfRow(data_pos);
-            const auto [elem_end, __] =
+            const auto [elem_end, unused_end] =
                 struct_element_offsets->ElementIDRangeOfRow(data_pos +
                                                             batch_rows);
+            (void)unused_start;
+            (void)unused_end;
             const auto elem_count = elem_end - elem_start;
             AssertInfo(cached_index_chunk_res_->size() >=
                            static_cast<size_t>(elem_end),

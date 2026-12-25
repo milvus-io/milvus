@@ -86,9 +86,9 @@ class KnowhereEngine {
     KnowhereEngine(const KnowhereEngine&) = default;
     KnowhereEngine&
     operator=(const KnowhereEngine&) = delete;
-    KnowhereEngine(KnowhereEngine&& other) = default;
+    KnowhereEngine(KnowhereEngine&& other) noexcept = default;
     KnowhereEngine&
-    operator=(KnowhereEngine&& other);
+    operator=(KnowhereEngine&& other) noexcept;
 
     // The owner precedes the native handle so destruction releases the node
     // before any file-manager or mmap dependency it may still reference.

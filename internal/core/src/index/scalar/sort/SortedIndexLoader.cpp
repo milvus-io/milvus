@@ -771,8 +771,9 @@ folly::coro::Task<SortedIndexReader<std::string_view>::OpenArgs>
 LoadStringState(bool use_async,
                 storage::FileSource& source,
                 const storage::LoadOptions& opts,
-                CommonMeta meta,
+                const CommonMeta& input_meta,
                 const RuntimeParams& params) {
+    CommonMeta meta = input_meta;
     ResolveNested(meta, params.nested);
     CheckCount(meta.count);
     if (!source.HasEntry(sort_format::kIndexData) ||

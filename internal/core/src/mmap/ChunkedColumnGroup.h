@@ -70,9 +70,10 @@ class ChunkedColumnGroup {
             slot_->meta());
         num_rows_ = meta->num_rows_until_chunk_.back();
         num_fields_ = meta->num_fields_;
-        memory_size_ = std::accumulate(meta->chunk_memory_size_.begin(),
-                                       meta->chunk_memory_size_.end(),
-                                       size_t{0});
+        memory_size_ = static_cast<size_t>(
+            std::accumulate(meta->chunk_memory_size_.begin(),
+                            meta->chunk_memory_size_.end(),
+                            int64_t{0}));
     }
 
     // The factory owns the load-generation inputs. Row and field counts are
@@ -325,9 +326,10 @@ class ChunkedColumnGroup {
                    num_rows_,
                    materialized_num_rows);
         num_chunks_ = slot->num_cells();
-        memory_size_ = std::accumulate(meta->chunk_memory_size_.begin(),
-                                       meta->chunk_memory_size_.end(),
-                                       size_t{0});
+        memory_size_ = static_cast<size_t>(
+            std::accumulate(meta->chunk_memory_size_.begin(),
+                            meta->chunk_memory_size_.end(),
+                            int64_t{0}));
 
         // Publish the complete slot and its cached chunk count and size together.
         // Failures leave slot_ empty so the next caller can retry.

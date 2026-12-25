@@ -160,9 +160,8 @@ class GeometryChunkStore {
         auto* chunk = entry.load(std::memory_order_relaxed);
         if (chunk == nullptr) {
             auto owned = std::make_unique<Chunk>();
-            chunk = owned.get();
+            chunk = owned.release();  // ownership transfers to the directory
             entry.store(chunk, std::memory_order_release);
-            owned.release();  // ownership transfers to the directory
         }
         return SlotRef{chunk, offset % kChunkSize};
     }

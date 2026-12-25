@@ -56,7 +56,8 @@ ReadLobBatchAsync(
         .defer([cached_reader, lob_base_path, expected_count](
                    auto&& completed) {
             try {
-                auto result = std::move(completed).value();
+                auto result =
+                    std::forward<decltype(completed)>(completed).value();
                 if (!result.ok()) {
                     auto error =
                         milvus_storage::ToSegcoreError(result.status());
@@ -209,7 +210,7 @@ TextColumnCache::ReadBatchViewsAsync(
             [results = milvus_storage::lob_column::LobBatchViews::FromStrings(
                  std::move(results)),
              pending_indices = std::move(pending_indices)](
-                milvus_storage::lob_column::LobBatchViews&& texts) mutable {
+                milvus_storage::lob_column::LobBatchViews texts) mutable {
                 for (size_t i = 0; i < pending_indices.size(); ++i) {
                     results.values[pending_indices[i]] = texts.values[i];
                 }

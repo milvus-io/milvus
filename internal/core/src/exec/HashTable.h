@@ -176,6 +176,7 @@ class HashTable : public BaseHashTable {
         int64_t maxNumGroups = segcore::SegcoreConfig::kDefaultMaxGroupByGroups)
         : BaseHashTable(std::move(hashers)), maxNumGroups_(maxNumGroups) {
         std::vector<DataType> keyTypes;
+        keyTypes.reserve(hashers_.size());
         for (auto& hasher : hashers_) {
             keyTypes.push_back(hasher->ChannelDataType());
         }

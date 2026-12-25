@@ -319,7 +319,7 @@ KnowhereEngine::KnowhereEngine(
 }
 
 KnowhereEngine&
-KnowhereEngine::operator=(KnowhereEngine&& other) {
+KnowhereEngine::operator=(KnowhereEngine&& other) noexcept {
     if (this != &other) {
         native_index = knowhere::Index<knowhere::IndexNode>{};
         backing_owner.reset();

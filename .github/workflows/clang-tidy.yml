@@ -1,0 +1,268 @@
+name: Clang-Tidy
+
+# Parallel static-analysis gate for Milvus first-party C++ sources (internal/core/src/).
+# Runs incrementally on changed files for PRs (escalating to a full scan when
+# .clang-tidy or this workflow changes), and runs independently in parallel
+# with build/UT/E2E workflows.
+
+on:
+  pull_request:
+    paths:
+      - 'internal/core/src/**'
+      - '.clang-tidy'
+      - '.github/workflows/clang-tidy.yml'
+      - 'scripts/run_clang_tidy_ci.py'
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Files to check (all = full internal/core/src/, changed = diff against base)'
+        type: choice
+        options:
+          - all
+          - changed
+        default: all
+      files:
+        description: 'Optional space-separated repo-relative C++ files to check (overrides scope)'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  prepare:
+    name: Prepare Clang-Tidy File List
+    runs-on: ubuntu-22.04
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine files to check
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          INPUT_SCOPE: ${{ github.event.inputs.scope }}
+          INPUT_FILES: ${{ github.event.inputs.files }}
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/changed-tidy-files.txt"
+          : > "${OUT}"
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ -n "${INPUT_FILES}" ]]; then
+              for f in ${INPUT_FILES}; do
+                echo "${f}" >> "${OUT}"
+              done
+              echo "mode=changed" >> "${GITHUB_OUTPUT}"
+              echo "should_run=true" >> "${GITHUB_OUTPUT}"
+            elif [[ "${INPUT_SCOPE}" == "all" ]]; then
+              echo "mode=all" >> "${GITHUB_OUTPUT}"
+              echo "should_run=true" >> "${GITHUB_OUTPUT}"
+            else
+              git diff --name-only --diff-filter=ACMR origin/master...HEAD > "${OUT}" || true
+              if [[ -s "${OUT}" ]]; then
+                echo "mode=changed" >> "${GITHUB_OUTPUT}"
+                echo "should_run=true" >> "${GITHUB_OUTPUT}"
+              else
+                echo "mode=changed" >> "${GITHUB_OUTPUT}"
+                echo "should_run=false" >> "${GITHUB_OUTPUT}"
+              fi
+            fi
+          else
+            git fetch origin "${BASE_REF}" --depth=1 || true
+            git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" > "${OUT}"
+            echo "Changed files:"
+            cat "${OUT}"
+            if grep -Eq '^(\.clang-tidy|scripts/run_clang_tidy_ci\.py|\.github/workflows/clang-tidy\.yml)$' "${OUT}"; then
+              echo "mode=all" >> "${GITHUB_OUTPUT}"
+              echo "should_run=true" >> "${GITHUB_OUTPUT}"
+            elif grep -Eq '^internal/core/src/([^p]|p[^b]|pb[^/]).*\.(cpp|cc|cxx|h|hpp|hh|hxx)$' "${OUT}"; then
+              echo "mode=changed" >> "${GITHUB_OUTPUT}"
+              echo "should_run=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "mode=changed" >> "${GITHUB_OUTPUT}"
+              echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            fi
+          fi
+
+      - name: Upload changed file list
+        uses: actions/upload-artifact@v4
+        with:
+          name: clang-tidy-changed-files
+          path: ${{ runner.temp }}/changed-tidy-files.txt
+          retention-days: 3
+
+  tidy-check:
+    name: Clang-Tidy (ubuntu-22.04 / clang-tidy-21)
+    needs: prepare
+    if: ${{ needs.prepare.outputs.should_run == 'true' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download changed file list
+        uses: actions/download-artifact@v4
+        with:
+          name: clang-tidy-changed-files
+          path: ${{ runner.temp }}/clang-tidy-changed-files
+
+      - name: Install toolchain and clang-tidy-21
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-12 g++-12 gfortran ninja-build pkg-config libaio-dev libssl-dev \
+            ccache lsb-release wget gnupg software-properties-common
+
+          # Align default gcc/g++ with gcc-12 so scripts/3rdparty_build.sh hits
+          # prebuilt Conan binaries from milvus01.jfrog.io.
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 100 \
+            --slave /usr/bin/g++ g++ /usr/bin/g++-12 \
+            --slave /usr/bin/gcov gcov /usr/bin/gcov-12
+
+          # Install LLVM 21 clang-tidy from apt.llvm.org
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | \
+            sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-21 main" | \
+            sudo tee /etc/apt/sources.list.d/llvm-21.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-tidy-21 libomp-21-dev
+
+          python3 -m venv "${RUNNER_TEMP}/tidy-venv"
+          "${RUNNER_TEMP}/tidy-venv/bin/python" -m pip install --no-cache-dir \
+            "conan==2.25.1" "cmake<4"
+          echo "${RUNNER_TEMP}/tidy-venv/bin" >> "${GITHUB_PATH}"
+
+          gcc --version | head -n 1
+          clang-tidy-21 --version
+          cmake --version | head -n 1
+
+      - name: Restore Conan cache
+        id: conan-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.conan2
+          key: clang-tidy-ubuntu22.04-gcc12-conan2-${{ hashFiles('internal/core/conanfile.*') }}
+          restore-keys: |
+            clang-tidy-ubuntu22.04-gcc12-conan2-
+
+      - name: Install C++ third-party dependencies (Conan)
+        run: |
+          set -euo pipefail
+          export CONAN_CPU_COUNT="$(nproc)"
+          export CONAN_EXTRA="-c tools.build:jobs=$(nproc)"
+          bash scripts/3rdparty_build.sh -t Release
+          # Drop intermediate source/build/temp folders before saving cache so
+          # ~/.conan2 stays compact (~1.5 GB) while keeping all installed packages.
+          conan cache clean "*" -s -b -t || true
+
+      - name: Save Conan cache
+        if: steps.conan-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.conan2
+          key: clang-tidy-ubuntu22.04-gcc12-conan2-${{ hashFiles('internal/core/conanfile.*') }}
+
+      - name: Generate C++ protobuf headers
+        run: |
+          set -euo pipefail
+          API_VERSION=$(awk '$1 == "github.com/milvus-io/milvus-proto/go-api/v3" {print $2; exit}' go.mod)
+          PROTO_REPO="https://github.com/milvus-io/milvus-proto.git"
+          PROTO_DIR="${PWD}/cmake_build/thirdparty/milvus-proto"
+          COMMIT_ID=$(git ls-remote "${PROTO_REPO}" "refs/tags/${API_VERSION}" | cut -f 1)
+          if [[ -z "${COMMIT_ID}" ]]; then
+            COMMIT_ID=$(echo "${API_VERSION}" | awk -F'-' '{print $3}')
+          fi
+          mkdir -p "${PWD}/cmake_build/thirdparty"
+          git clone --filter=blob:none "${PROTO_REPO}" "${PROTO_DIR}"
+          git -C "${PROTO_DIR}" checkout "${COMMIT_ID}"
+
+          mkdir -p "${PWD}/internal/core/src/pb"
+          mkdir -p "${PWD}/internal/core/output/include"
+          cp "${PWD}/internal/core/thirdparty/grep/include/milvus_grep.h" \
+            "${PWD}/internal/core/output/include/"
+
+          export LD_LIBRARY_PATH="${PWD}/cmake_build/lib:${LD_LIBRARY_PATH:-}"
+          PROTOC="${PWD}/cmake_build/bin/protoc"
+          pushd "${PWD}/pkg/proto"
+          for proto in \
+            schema.proto common.proto segcore.proto clustering.proto \
+            index_cgo_msg.proto cgo_msg.proto plan.proto index_coord.proto \
+            internal.proto milvus.proto rg.proto feder.proto msg.proto; do
+            "${PROTOC}" \
+              --proto_path="${PROTO_DIR}/proto" \
+              --proto_path=. \
+              --cpp_out="${PWD}/../../internal/core/src/pb" \
+              "${proto}"
+          done
+          popd
+
+      - name: Configure CMake (compile_commands.json only, no compilation)
+        run: |
+          set -euo pipefail
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          # Export PROTOC for CMake configure of Rust/C++ subprojects
+          export PROTOC="${PWD}/cmake_build/bin/protoc"
+          cmake -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${PWD}/cmake_build/conan/conan_toolchain.cmake" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${PWD}/internal/core/output" \
+            -DCMAKE_LIBRARY_ARCHITECTURE="$(uname -m)" \
+            -DBUILD_UNIT_TEST=OFF \
+            -DBUILD_DISK_ANN=ON \
+            -DUSE_DYNAMIC_SIMD=ON \
+            -DCPU_ARCH=avx \
+            -DINDEX_ENGINE=KNOWHERE \
+            -DENABLE_AZURE_FS=ON \
+            -DMILVUS_USE_PCH=OFF \
+            -DMILVUS_UNITY_BUILD=OFF \
+            -S "${PWD}/internal/core" \
+            -B "${PWD}/cmake_build"
+
+      - name: Run clang-tidy
+        env:
+          TIDY_MODE: ${{ needs.prepare.outputs.mode }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --compile-commands cmake_build/compile_commands.json
+            --clang-tidy-binary clang-tidy-21
+            --run-clang-tidy-binary run-clang-tidy-21
+            --jobs "$(nproc)"
+            --log-file clang-tidy.log
+          )
+          OMP_HEADER=$(find /usr/lib/llvm-21 -name omp.h 2>/dev/null | head -n 1 || true)
+          if [[ -n "${OMP_HEADER}" ]]; then
+            ARGS+=("--extra-arg=-isystem$(dirname "${OMP_HEADER}")")
+          fi
+          if [[ "${TIDY_MODE}" == "all" ]]; then
+            ARGS+=(--all)
+          else
+            ARGS+=(--changed-files "${RUNNER_TEMP}/clang-tidy-changed-files/changed-tidy-files.txt")
+          fi
+          python3 scripts/run_clang_tidy_ci.py "${ARGS[@]}"
+
+      - name: Upload clang-tidy log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clang-tidy-log
+          path: clang-tidy.log
+          retention-days: 7

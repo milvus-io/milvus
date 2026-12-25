@@ -703,7 +703,7 @@ InvertedIndexLoader::LoadTyped(milvus::OpContext* context,
         const auto rows =
             GetValueFromConfig<int64_t>(options_.params, INDEX_NUM_ROWS_KEY);
         if (rows && *rows > 0)
-            count = *rows;
+            count = rows;
     }
     auto caps = DeriveCaps(options_.params);
     caps.json_paths = false;

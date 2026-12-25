@@ -530,7 +530,7 @@ class SegmentInternalInterface : public SegmentInterface {
                FieldId field_id,
                int64_t chunk_id) const {
         return chunk_data_impl(op_ctx, field_id, chunk_id)
-            .transform<Span<T>>([](SpanBase&& span_base) {
+            .transform<Span<T>>([](const SpanBase& span_base) {
                 return static_cast<Span<T>>(span_base);
             });
     }
