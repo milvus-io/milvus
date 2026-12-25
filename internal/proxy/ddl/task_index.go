@@ -185,6 +185,22 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 	}
 
 	specifyIndexType, exist := indexParamsMap[common.IndexTypeKey]
+	if specifyIndexType == indexparamcheck.IndexKV {
+		if !paramtable.Get().StreamingCfg.PKIndexEnabled.GetAsBool() {
+			return merr.WrapErrParameterInvalidMsg("%s index is not enabled, set %s to true to use it",
+				indexparamcheck.IndexKV, paramtable.Get().StreamingCfg.PKIndexEnabled.Key)
+		}
+		// Validate the field type BEFORE any AutoIndex branch runs so cloud
+		// vector AutoIndex cannot overwrite KV on a vector field into
+		// a vector index while leaving UserIndexParams as KV.
+		checker, err := indexparamcheck.GetIndexCheckerMgrInstance().GetChecker(indexparamcheck.IndexKV)
+		if err != nil {
+			return err
+		}
+		if err := checker.CheckValidDataType(indexparamcheck.IndexKV, cit.fieldSchema); err != nil {
+			return err
+		}
+	}
 	if exist && specifyIndexType != "" {
 		// todo(SpadeA): mmap check for struct array index
 		if err := indexparamcheck.ValidateMmapIndexParams(specifyIndexType, indexParamsMap); err != nil {
@@ -209,14 +225,22 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		mlog.Warn(ctx, "Invalid visible params", mlog.Err(err))
 		return err
 	}
+	if err := indexparamcheck.ValidateUniqueIndexParams(specifyIndexType, indexParamsMap); err != nil {
+		mlog.Warn(ctx, "Invalid unique params", mlog.String(common.IndexTypeKey, specifyIndexType), mlog.Err(err))
+		return err
+	}
+	if specifyIndexType == indexparamcheck.IndexKV {
+		// Canonicalize valid boolean spellings (e.g. "TRUE", "1") to "true".
+		indexParamsMap[common.IndexUniqueKey] = "true"
+	}
 
 	if !isVecIndex {
 		specifyIndexType, exist := indexParamsMap[common.IndexTypeKey]
 		autoIndexEnable := paramtable.Get().AutoIndexConfig.ScalarAutoIndexEnable.GetAsBool()
 
-		// TEXT supports explicit NGRAM only. Preserve that choice even when
-		// scalar autoindex overrides explicit types for other scalar fields.
-		if !isTextField && (autoIndexEnable || !exist || specifyIndexType == AutoIndexName) {
+		// TEXT supports explicit NGRAM only, and the scalar AUTOINDEX rewrite
+		// keeps the KV index type.
+		if !isTextField && specifyIndexType != indexparamcheck.IndexKV && (autoIndexEnable || !exist || specifyIndexType == AutoIndexName) {
 			getPrimitiveIndexType := func(dataType schemapb.DataType) string {
 				if typeutil.IsBoolType(dataType) {
 					return paramtable.Get().AutoIndexConfig.ScalarBoolIndexType.GetValue()
@@ -433,16 +457,15 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		if !exist {
 			return merr.WrapErrParameterMissingMsg("IndexType not specified")
 		}
+		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
+			if err := indexparams.FillDiskIndexParams(paramtable.Get(), indexParamsMap); err != nil {
+				return err
+			}
+		}
 		//  index parameters defined in the YAML file are merged with the user-provided parameters during create stage
 		if paramtable.Get().KnowhereConfig.Enable.GetAsBool() {
 			var err error
 			indexParamsMap, err = paramtable.Get().KnowhereConfig.MergeIndexParams(indexType, paramtable.BuildStage, indexParamsMap)
-			if err != nil {
-				return err
-			}
-		}
-		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
-			err := indexparams.FillDiskIndexParams(paramtable.Get(), indexParamsMap)
 			if err != nil {
 				return err
 			}

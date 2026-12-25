@@ -90,11 +90,14 @@ type segmentBinding struct {
 	// Zero-manifest requirements validate fresh metadata before reusing a read.
 	snapshot *SegmentLoadInfoSnapshot
 	// An ordinary minimum-version binding refreshes metadata after a failed preparation.
-	refreshSnapshot bool
-	prepared        *preparedSegmentRead
-	reported        bool
-	retryAfter      time.Time
-	retryBackoff    *backoff.ExponentialBackOff
+	refreshSnapshot       bool
+	prepared              *preparedSegmentRead
+	reported              bool
+	retryAfter            time.Time
+	retryBackoff          *backoff.ExponentialBackOff
+	capacityRejectedSince time.Time
+	capacityFirstRejected time.Time
+	lastCapacityReason    viewpb.SegmentPerparingFailure_Reason
 }
 
 type preparedSegmentRead struct {
@@ -284,12 +287,12 @@ func waitResourceRetry(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func (m *SegmentResourceManager) failView(v *viewResources, err error) {
+func (m *SegmentResourceManager) failView(v *viewResources, err error, failures ...*viewpb.SegmentPerparingFailure) {
 	m.mu.Lock()
 	notify := v.markFailedLocked()
 	m.mu.Unlock()
 	if notify {
-		v.notifyFailure(err)
+		v.notifyFailure(err, failures...)
 	}
 }
 
@@ -304,10 +307,10 @@ func (v *viewResources) markFailedLocked() bool {
 	return true
 }
 
-func (v *viewResources) notifyFailure(err error) {
+func (v *viewResources) notifyFailure(err error, failures ...*viewpb.SegmentPerparingFailure) {
 	mlog.Warn(v.ctx, "query view resource preparation failed", mlog.FieldCollectionID(v.req.Meta.GetCollectionId()), mlog.Err(err))
 	if v.req.OnUnrecoverable != nil {
-		v.req.OnUnrecoverable()
+		v.req.OnUnrecoverable(failures...)
 	}
 }
 

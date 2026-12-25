@@ -215,6 +215,11 @@ shard is explicitly released. Even a delayed older Up report must not clean it
 up. Replacement registration and old-view cleanup share the manager lock and
 dirty event; persistence completes before cleanup is sent to workers. This
 retained metadata carries the version boundary without a separate watermark.
+When an optional migration fails and the serving layout remains preferred,
+Balancer registers a successor with that layout (also when optimization is
+disabled). This completes the ordinary cleanup handover without discarding
+the latest QueryVersion boundary. `ShardStats.HasUnrecoverable` records this
+pending lifecycle work independently of retained capacity-failure history.
 
 ## 4. Internal Flow
 
@@ -372,6 +377,23 @@ teardown can unload them. ShardStats now publishes per-view assignments/rows and
 evidence separately from merged segment statistics. Concrete node-side sharing
 remains an injected resource-manager contract.
 
+`ShardStats.FailedResources` is derived only from explicitly reported
+`QueryViewOfQueryNode.failed_segments` with a known capacity or
+unsupported-capability reason, on QNs reporting Unrecoverable. The manager checks the Segment against that QN's View
+assignment and retains the exact loading identity and latest failed View version.
+It must not infer failure from missing readiness: other QNs and unreported
+siblings may still succeed. Generic/legacy Unrecoverable reports and unknown
+future reasons retain the lifecycle transition without creating a capacity
+penalty. Failure snapshots are copied before publication and retained across
+replacement cleanup; new loading identities or a newer successful Up clear them.
+An absent failure snapshot stays nil; publication does not allocate an empty
+failure map. The map is created only when an explicit capacity or capability
+failure fact is accepted.
+Allocation reads the failure snapshot and loading identity once per mandatory
+shard from its pinned collection. Segment/candidate loops use value lookups,
+without channel parsing or version-pointer allocations. Optional optimization
+uses the same failure evidence when evaluating new loading destinations.
+
 1. Under the manager lock, reject a released/closed manager or a DataVersion
    older than any resident view.
 2. Unlock, build the view, and acquire its exact DataView reference. Acquisition
@@ -409,8 +431,9 @@ While a preparation exists, dirty events carry the manager's publication
 `notBefore`. Pending-event merging uses the latest event's deadline, not the
 maximum deadline. Explicit Release clears it. A QueryNode-loss callback affecting
 preparation, replacement of a Preparing target with a different QN set, and
-published-schema placement recovery also clear the deadline to
-avoid delaying availability recovery, without erasing failure history.
+published-schema evacuation of a Preparing, Ready or Up view also clear the
+deadline without erasing failure history. Published-schema retries after a
+reported Unrecoverable preparation keep the deadline even when switching QNs.
 
 DirtyViewFlushScheduler keeps a future-dated shard lane pending and schedules
 one cancellable wake task for it. The wake task returns

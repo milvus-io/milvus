@@ -15,7 +15,21 @@ import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
-from common.compaction_utils import wait_for_stable_flushed_segments
+from common.compaction_utils import (
+    imported_mix_outputs,
+    is_schema_bump_enabled,
+    reload_compaction_outputs,
+    wait_for_stable_flushed_segments,
+    wait_for_strict_pk_indexes,
+)
+from common.pk_lookup_oracle import (
+    assert_version,
+    assert_visible,
+    create_pk_collection,
+    make_row,
+    pk_value,
+    reload_collection,
+)
 from common.text_lob_utils import new_minio_client
 from minio import Minio
 from minio.commonconfig import CopySource
@@ -78,7 +92,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
 
     @pytest.fixture
     def upload_import_file(self, minio_host, minio_bucket, tmp_path):
-        storage_client = Minio(f"{minio_host}:9000", access_key="minioadmin", secret_key="minioadmin", secure=False)
+        storage_client = new_minio_client(minio_host)
         prefix = f"bulkinsert_data/{uuid4()}"
         objects = []
 
@@ -565,6 +579,78 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self._import_and_wait(collection_name, [[upload_import_file(path)]])
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, rows)
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize("dtype", [DataType.INT64, DataType.VARCHAR])
+    def test_import_pk_lookup_interleaved_parquet(self, dtype, upload_import_file, tmp_path):
+        """Import two disjoint interleaved PK sets and check row identity through mutations and Mix."""
+        client = self._client()
+        name = create_pk_collection(self, client, dtype)
+        schema = pa.schema(
+            [
+                ("id", pa.int64() if dtype == DataType.INT64 else pa.string()),
+                ("row_token", pa.string()),
+                ("version", pa.int64()),
+                ("color", pa.string()),
+                ("vector", pa.list_(pa.float32())),
+            ]
+        )
+        rows = [make_row(dtype, i) for i in range(4096)]
+        # Independent jobs keep both inputs available for the manual merge.
+        sources = []
+        previous = set()
+        for part in range(2):
+            path = tmp_path / f"part_{part}.parquet"
+            table = pa.Table.from_pylist(rows[part::2][::-1], schema=schema)
+            pq.write_table(table, path, row_group_size=512)
+            assert pq.ParquetFile(path).num_row_groups == 4
+            self._import_and_wait(name, [[upload_import_file(path)]])
+            segments = self.wait_for_compaction_eligible_segments(
+                client, name, part + 1, index_name="vector", expected_rows=2048 * (part + 1), timeout=180
+            )
+            current = {segment.segment_id for segment in segments}
+            assert previous < current
+            wait_for_strict_pk_indexes(segments[0].collection_id, current)
+            sources.append(current - previous)
+            previous = current
+        self.refresh_load(client, name)
+        assert_visible(client, name, rows, [pk_value(dtype, 4096)])
+        old = [rows[i] for i in (0, 4095, 1, 4094)]
+        affected = [row["id"] for row in old]
+        changed = [make_row(dtype, i, 2) for i in (0, 4095)]
+        assert client.upsert(name, changed)["upsert_count"] == 2
+        rows[0], rows[-1] = changed
+        assert_visible(client, name, rows, affected=affected)
+        for row in changed:
+            assert_version(client, name, row, visible=True)
+        for row in old[:2]:
+            assert_version(client, name, row, visible=False)
+        deleted = affected[2:]
+        assert client.delete(name, ids=deleted)["delete_count"] == 2
+        assert_visible(client, name, [r for r in rows if r["id"] not in deleted], deleted, affected=affected)
+        rows[1] = make_row(dtype, 1, 3)
+        assert client.insert(name, [rows[1]])["insert_count"] == 1
+        rows.pop(4094)
+
+        def check_mutations():
+            assert_visible(client, name, rows, deleted[1:], affected=affected)
+            for row in [*changed, rows[1]]:
+                assert_version(client, name, row, visible=True)
+            for row in old:
+                assert_version(client, name, row, visible=False)
+
+        check_mutations()
+        client.flush(name)
+        reload_collection(client, name)
+        check_mutations()
+        segments = self.wait_for_compaction_eligible_segments(client, name, 2, index_name="vector", timeout=180)
+        compact_id = self.compact(client, name)[0]
+        self.wait_for_compaction_ready(client, compact_id, timeout=180)
+        plans = client.get_compaction_plans(compact_id).plans
+        outputs, retired = imported_mix_outputs({s.segment_id for s in segments}, sources, plans)
+        reload_compaction_outputs(client, name, outputs, retired)
+        wait_for_strict_pk_indexes(segments[0].collection_id, outputs)
+        check_mutations()
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_import_multi_file_auto_id_preserves_rows_and_file_progress(self, minio_host, minio_bucket, tmp_path):
@@ -1629,6 +1715,8 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         assert actual_version in (2, 3), old_segments
         if actual_version != storage_version:
             pytest.skip(f"{source_type} requires Storage V{storage_version}, got Storage V{actual_version}")
+        # V3 schema bump can replace segments even with collection auto-compaction disabled.
+        check_segment_ids = storage_version == 2 or not is_schema_bump_enabled()
         old_segment_id = old_segments[0].segment_id
 
         # Replay the DDL on the target so both collections retain the same physical field IDs.
@@ -1658,12 +1746,18 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self.flush(client, source)
         before_drop = self._wait_for_flushed_segments(client, source, 3)
         input_segment_ids = {segment.segment_id for segment in before_drop}
-        assert {old_segment_id} < input_segment_ids, before_drop
+        assert len(input_segment_ids) >= 2, before_drop
+        # Adding nullable fields preserves the original ID. A delayed sort can replace an unsorted segment.
+        if check_segment_ids or old_segments[0].is_sorted:
+            assert old_segment_id in input_segment_ids, before_drop
 
         for collection in (source, target):
             self.drop_collection_field(client, collection, "clips[label]")
         segments = self._wait_for_flushed_segments(client, source, 3)
-        assert {segment.segment_id for segment in segments} == input_segment_ids, segments
+        # Dropping a field can rewrite each segment, but must preserve its row count in this fixture.
+        assert sorted(s.num_rows for s in segments) == sorted(s.num_rows for s in before_drop)
+        if check_segment_ids:
+            assert {segment.segment_id for segment in segments} == input_segment_ids, segments
         assert {segment.storage_version for segment in segments} == {storage_version}, segments
 
         options = {"backup": "true"}

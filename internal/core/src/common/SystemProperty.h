@@ -31,7 +31,7 @@ enum class SystemFieldType {
 class SystemProperty {
  public:
     SystemProperty() = default;
-    ~SystemProperty() = default;
+    virtual ~SystemProperty() = default;
 
     static const SystemProperty&
     Instance();

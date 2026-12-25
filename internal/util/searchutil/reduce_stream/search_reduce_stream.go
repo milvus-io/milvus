@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/util/searchutil/hitlocation"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
@@ -83,6 +84,9 @@ func (b *orderedChildBuffer) reducibleByteSize(u searchReduceUnit) (int, error) 
 	size := idsSize + 4 + int(b.sizeRow(row)) // Include one float32 score.
 	if u.result.GetHitLocations() != nil {
 		size += 16 // Segment ID and row offset.
+		if len(u.result.HitLocations.SourceIndices) > 0 {
+			size += 4
+		}
 	}
 	if indices := data.GetElementIndices(); indices != nil {
 		if row >= int64(len(indices.GetData())) {
@@ -120,8 +124,8 @@ func (b *orderedChildBuffer) accept(chunk *internalpb.SearchResults, nq, topK in
 	}
 
 	hitCount := typeutil.GetSizeOfIDs(data.GetIds())
-	if loc := chunk.GetHitLocations(); loc != nil && (len(loc.SegmentIds) != hitCount || len(loc.SegmentOffsets) != hitCount) {
-		return nil, merr.WrapErrServiceInternalMsg("Search hit location count differs from chunk size")
+	if err := hitlocation.Validate(chunk.GetHitLocations(), hitCount); err != nil {
+		return nil, err
 	}
 	if len(data.GetScores()) != hitCount {
 		return nil, merr.WrapErrServiceInternalMsg("Search Chunk score count %d does not match hit count %d", len(data.GetScores()), hitCount)
@@ -298,16 +302,6 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int) ([]*int
 	}
 
 	first := chunks[0]
-	if loc := result.GetHitLocations(); loc != nil {
-		start := 0
-		for _, chunk := range chunks {
-			end := start + len(chunk.GetResultData().GetScores())
-			chunk.HitLocations = &internalpb.SearchHitLocations{
-				SegmentIds: loc.SegmentIds[start:end], SegmentOffsets: loc.SegmentOffsets[start:end],
-			}
-			start = end
-		}
-	}
 	first.SealedSegmentIDsSearched = append([]int64(nil), result.GetSealedSegmentIDsSearched()...)
 	first.ChannelIDsSearched = append([]string(nil), result.GetChannelIDsSearched()...)
 	first.GlobalSealedSegmentIDs = append([]int64(nil), result.GetGlobalSealedSegmentIDs()...)
@@ -843,6 +837,7 @@ func buildSearchChunk(
 	isRecallEvaluation bool,
 	fieldIndexComputers map[*schemapb.SearchResultData]*typeutil.FieldDataIdxComputer,
 ) (*internalpb.SearchResults, error) {
+	var selected hitlocation.Builder
 	first := units[0]
 	templateFields := first.data.GetFieldsData()
 	for _, unit := range units {
@@ -901,6 +896,7 @@ func buildSearchChunk(
 			typeutil.AppendFieldData(data.FieldsData, unit.data.GetFieldsData(), unit.rowIndex, fieldIndexes...)
 		}
 
+		selected.Append(unit.result.HitLocations, unit.rowIndex)
 		typeutil.AppendPKs(data.Ids, unit.pk())
 		data.Scores = append(data.Scores, unit.score())
 		data.Topks[unit.queryIndex]++
@@ -920,6 +916,7 @@ func buildSearchChunk(
 	}
 
 	return &internalpb.SearchResults{
+		HitLocations:       selected.Locations(),
 		Base:               first.result.GetBase(),
 		Status:             merr.Success(),
 		ReqID:              first.result.GetReqID(),
