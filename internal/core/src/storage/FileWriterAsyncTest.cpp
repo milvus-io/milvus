@@ -147,7 +147,7 @@ class FileWriterAsyncTest : public testing::Test {
 };
 
 TEST_F(FileWriterAsyncTest, SequentialWritesKeepOffsetsAndTrimTail) {
-    const std::string large(FileWriter::GetBufferSize() * 2 + 9, 'x');
+    const std::string large(FileWriterConfig::Get().buffer_size * 2 + 9, 'x');
     for (auto backend :
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
@@ -201,7 +201,7 @@ TEST_F(FileWriterAsyncTest, NativeAppendBypassesBusyLocalWorker) {
                   AsyncFileIO::Backend::IoUring);
         AsyncFileIO::SetBackend(AsyncFileIO::Backend::Pool);
         writer->SetFdatasyncOnFinish();
-        const std::string data(FileWriter::GetBufferSize() + 1, 'x');
+        const std::string data(FileWriterConfig::Get().buffer_size + 1, 'x');
         blockingWait(writer->WriteAsync(data.data(), data.size()));
         blockingWait(writer->FinishAsync());
         EXPECT_EQ(Read(), data);
@@ -224,12 +224,12 @@ TEST_F(FileWriterAsyncTest, CancelledAppendDrainsBeforeDiscardingTail) {
             EXPECT_FALSE((co_await folly::coro::co_current_cancellation_token)
                              .canBeCancelled());
             EXPECT_EQ(offset, 0);
-            EXPECT_EQ(size, FileWriter::GetBufferSize());
+            EXPECT_EQ(size, FileWriterConfig::Get().buffer_size);
             EXPECT_EQ(static_cast<const char*>(data)[0], 'a');
             co_return size;
         });
     writer->Write("a", 1);
-    const std::string data(FileWriter::GetBufferSize(), 'b');
+    const std::string data(FileWriterConfig::Get().buffer_size, 'b');
     ExpectCode(
         [&] {
             blockingWait(folly::coro::co_withCancellation(
@@ -390,10 +390,11 @@ TEST_F(FileWriterAsyncTest, BlockWritesRetainWaitBudget) {
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
         AsyncFileIO::SetBackend(backend);
         FileWriter writer(Path(), 2, io::Priority::LOW, Mode::BUFFERED);
-        io::WriteRateLimiter::WaitState waits{FileWriter::MAX_EMPTY_LOOPS, 0};
+        io::WriteRateLimiter::WaitState waits{
+            io::WriteRateLimiter::MAX_EMPTY_LOOPS, 0};
         limiter.Configure(100000, 81920, 327680, -1, -1, -1);
         AsyncFileWriterTestAccessor::WriteByte(writer, 0, waits);
-        EXPECT_EQ(waits.empty_loops, FileWriter::MAX_EMPTY_LOOPS);
+        EXPECT_EQ(waits.empty_loops, io::WriteRateLimiter::MAX_EMPTY_LOOPS);
         // The next miss on an empty bucket must advance and reset the budget.
         limiter.Configure(1000000, 4096, 4096, 1, 1, 1);
         AsyncFileWriterTestAccessor::WriteByte(writer, 1, waits);
@@ -419,7 +420,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
     constexpr size_t block = FileWriter::kChunkBlockBytes;
     std::unique_ptr<char, decltype(&std::free)> source(
         static_cast<char*>(
-            std::aligned_alloc(FileWriter::ALIGNMENT_BYTES, 3 * block)),
+            std::aligned_alloc(FileWriterConfig::ALIGNMENT_BYTES, 3 * block)),
         std::free);
     ASSERT_NE(source, nullptr);
     std::memset(source.get(), 'x', 3 * block);
@@ -455,7 +456,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
                 }
                 if (mode == Mode::DIRECT) {
                     EXPECT_EQ(reinterpret_cast<uintptr_t>(data) &
-                                  FileWriter::ALIGNMENT_MASK,
+                                  FileWriterConfig::ALIGNMENT_MASK,
                               0);
                 }
                 co_return size;
@@ -1536,10 +1537,9 @@ TEST_F(FileWriterAsyncTest, BackendSelectionIsPinnedPerWriter) {
 }
 
 TEST_F(FileWriterAsyncTest, BackendConfigValidationDoesNotPublishInvalidState) {
-    const auto previous_mode = FileWriter::GetMode();
-    const auto previous_size = FileWriter::GetBufferSize();
+    const auto [previous_mode, previous_size] = FileWriterConfig::Get();
     const auto restore = folly::makeGuard(
-        [&] { FileWriter::Configure(previous_mode, previous_size); });
+        [&] { FileWriterConfig::Configure(previous_mode, previous_size); });
     CDiskWriteConfig config{
         "buffered", 64, 0, {100000, 81920, 327680, -1, -1, -1}, "pool"};
     auto status = InitDiskFileWriterConfig(config);
@@ -1562,7 +1562,7 @@ TEST_F(FileWriterAsyncTest, BackendConfigValidationDoesNotPublishInvalidState) {
     EXPECT_EQ(status.error_code, ErrorCode::ConfigInvalid);
     free(const_cast<char*>(status.error_msg));
     EXPECT_EQ(AsyncFileIO::GetBackend(), AsyncFileIO::Backend::IoUring);
-    EXPECT_EQ(FileWriter::GetMode(), Mode::BUFFERED);
+    EXPECT_EQ(FileWriterConfig::Get().mode, Mode::BUFFERED);
     EXPECT_FALSE(LocalFileIOPool::GetInstance().GetExecutor());
 }
 

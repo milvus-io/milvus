@@ -744,7 +744,7 @@ class V1RemoteSource::Impl {
         std::optional<WriteMode> mode;
         size_t offset = 0;
         for (const auto& file : files) {
-            if ((offset & FileWriter::ALIGNMENT_MASK) != 0) {
+            if ((offset & FileWriterConfig::ALIGNMENT_MASK) != 0) {
                 mode = WriteMode::BUFFERED;
                 break;
             }

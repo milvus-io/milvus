@@ -639,8 +639,8 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     auto manager = std::make_shared<CountingLegacyChunkManager>(
         context_.chunkManagerPtr->GetRootPath());
     context_.chunkManagerPtr = manager;
-    const std::vector<uint8_t> a(storage::FileWriter::DEFAULT_BUFFER_SIZE + 17,
-                                 17),
+    const std::vector<uint8_t> a(
+        storage::FileWriterConfig::DEFAULT_BUFFER_SIZE + 17, 17),
         b(389, 23);
     storage::V1DiskSink sink(context_);
     sink.WriteEntry("a", a.data(), a.size());
@@ -651,13 +651,14 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     sink.ReleaseLocalStaging();
     storage::V1RemoteSource source(context_, paths, {});
     source.SetLoadContext(proto::common::LoadPriority::LOW, {});
-    const auto old_mode = storage::FileWriter::GetMode();
+    const auto old_mode = storage::FileWriterConfig::Get().mode;
     auto restore = folly::makeGuard([&] {
-        storage::FileWriter::Configure(old_mode,
-                                       storage::FileWriter::GetBufferSize());
+        storage::FileWriterConfig::Configure(
+            old_mode, storage::FileWriterConfig::Get().buffer_size);
     });
-    storage::FileWriter::Configure(storage::WriteMode::DIRECT,
-                                   storage::FileWriter::GetBufferSize());
+    storage::FileWriterConfig::Configure(
+        storage::WriteMode::DIRECT,
+        storage::FileWriterConfig::Get().buffer_size);
     auto read = [](const std::string& path) {
         std::ifstream input(path, std::ios::binary);
         return std::vector<uint8_t>(std::istreambuf_iterator<char>(input), {});

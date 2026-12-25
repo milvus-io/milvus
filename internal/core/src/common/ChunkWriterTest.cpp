@@ -52,6 +52,7 @@ using milvus::MMAP_ARRAY_PADDING;
 using milvus::VectorArrayChunk;
 using milvus::VectorArrayChunkWriter;
 using milvus::storage::FileWriter;
+using milvus::storage::FileWriterConfig;
 using milvus::storage::WriteMode;
 
 namespace {
@@ -731,12 +732,13 @@ TEST(ChunkWriterPlanTest, SlicedValiditySpansTwoWriteBlocks) {
 TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
     using namespace milvus;
     using namespace milvus::storage;
-    const auto old_mode = FileWriter::GetMode();
+    const auto old_mode = FileWriterConfig::Get().mode;
     const auto old_backend = AsyncFileIO::GetBackend();
     char directory[] = "/tmp/milvus-writer-plan-XXXXXX";
     ASSERT_NE(mkdtemp(directory), nullptr);
     const auto cleanup = folly::makeGuard([&] {
-        FileWriter::Configure(old_mode, FileWriter::GetBufferSize());
+        FileWriterConfig::Configure(old_mode,
+                                    FileWriterConfig::Get().buffer_size);
         AsyncFileIO::SetBackend(old_backend);
         std::filesystem::remove_all(directory);
     });
@@ -776,7 +778,8 @@ TEST(ChunkWriterPlanTest, MatchesImmediateSerializationAcrossWriterTypes) {
              {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
             AsyncFileIO::SetBackend(backend);
             for (auto mode : {WriteMode::BUFFERED, WriteMode::DIRECT}) {
-                FileWriter::Configure(mode, FileWriter::GetBufferSize());
+                FileWriterConfig::Configure(
+                    mode, FileWriterConfig::Get().buffer_size);
                 auto target = std::make_shared<CountingMmapTarget>(
                     std::string(directory) + "/data",
                     false,

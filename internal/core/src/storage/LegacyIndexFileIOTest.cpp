@@ -630,12 +630,14 @@ TEST_F(LegacyIndexFileIOTest, RejectMalformedDescriptorAndRawEvent) {
 TEST_F(LegacyIndexFileIOTest,
        UnalignedConcatenationUsesExplicitBufferedTarget) {
     test::TmpPath directory;
-    const auto previous_mode = FileWriter::GetMode();
-    FileWriter::Configure(WriteMode::DIRECT, FileWriter::GetBufferSize());
+    const auto previous_mode = FileWriterConfig::Get().mode;
+    FileWriterConfig::Configure(WriteMode::DIRECT,
+                                FileWriterConfig::Get().buffer_size);
     LocalFileIOPool::GetInstance().Configure(1);
     auto restore = folly::makeGuard([&] {
         LocalFileIOPool::GetInstance().Configure(0);
-        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+        FileWriterConfig::Configure(previous_mode,
+                                    FileWriterConfig::Get().buffer_size);
     });
     auto manager =
         std::make_shared<LocalChunkManager>(directory.get().string());

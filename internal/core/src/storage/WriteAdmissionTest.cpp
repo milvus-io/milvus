@@ -76,11 +76,10 @@ TEST_F(WriteAdmissionTest, AsyncSettingsPreserveAvailableTokens) {
         AsyncFileIO::SetBackend(previous);
         AsyncFileIO::SetLowPriorityIdle(true);
     };
-    const auto mode = FileWriter::GetMode();
-    const auto size = FileWriter::GetBufferSize();
+    const auto [mode, size] = FileWriterConfig::Get();
     const auto workers = LocalFileIOPool::GetInstance().GetWorkerCount();
     SCOPE_EXIT {
-        FileWriter::Configure(mode, size);
+        FileWriterConfig::Configure(mode, size);
         LocalFileIOPool::GetInstance().Configure(workers);
     };
     CDiskWriteConfig config{

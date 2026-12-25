@@ -241,7 +241,8 @@ BuildSlices(const EntryMeta& entry, bool file_target) {
             // Include possible direct-I/O tail padding in the temporary bound.
             slice.admission_bytes = SaturatingAdd(
                 slice.admission_bytes,
-                SaturatingAdd(slice.bytes, 2 * FileWriter::ALIGNMENT_MASK));
+                SaturatingAdd(slice.bytes,
+                              2 * FileWriterConfig::ALIGNMENT_MASK));
         }
     }
     return slices;
@@ -618,7 +619,7 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
                 // extend a write into the next entry, even on buffered I/O.
                 auto write_bytes = slice.bytes;
                 const auto padding =
-                    std::min((-slice.bytes) & FileWriter::ALIGNMENT_MASK,
+                    std::min((-slice.bytes) & FileWriterConfig::ALIGNMENT_MASK,
                              file->staging->file_size - file->offset -
                                  slice.offset - slice.bytes);
                 if (file->offset + slice.offset + slice.bytes !=

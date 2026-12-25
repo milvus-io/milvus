@@ -823,7 +823,7 @@ TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedSchemaAndMmap) {
         ->Clear();  // A later collection snapshot dropped the field.
     const auto profile = EstimateFixtureDiff(request, target, diff, layout);
     EXPECT_EQ(PrivatePeak(profile.profile).memory_bytes,
-              storage::FileWriter::GetBufferSize());
+              storage::FileWriterConfig::Get().buffer_size);
     EXPECT_EQ(PrivatePeak(profile.profile).disk_bytes, 1000);
 }
 
@@ -846,7 +846,7 @@ TEST_F(SegmentResourceEstimatorTest, DiffUsesCapturedNodeMmapDefault) {
         diff.field_mmap_defaults = {mmap, false};
         const auto estimate = EstimateLoadDiffResources(target, diff, layout);
         EXPECT_EQ(PrivatePeak(estimate.profile).memory_bytes,
-                  mmap ? storage::FileWriter::GetBufferSize() : 1000);
+                  mmap ? storage::FileWriterConfig::Get().buffer_size : 1000);
         EXPECT_EQ(PrivatePeak(estimate.profile).disk_bytes, mmap ? 1000 : 0);
     }
 }
@@ -1207,7 +1207,7 @@ TEST_F(SegmentResourceEstimatorTest, SinglePlanCapsScratchButNotNewResources) {
             EXPECT_EQ(profile.profile.added_usage.disk_bytes,
                       mmap ? resident : 0);
             EXPECT_EQ(profile.profile.private_overhead.memory_bytes,
-                      mmap ? storage::FileWriter::GetBufferSize() : 0);
+                      mmap ? storage::FileWriterConfig::Get().buffer_size : 0);
             EXPECT_EQ(profile.profile.private_overhead.disk_bytes, 0);
             EXPECT_EQ(profile.profile.shared_overhead.memory_bytes, resident);
             EXPECT_EQ(profile.profile.shared_overhead.disk_bytes, 0);
@@ -1380,7 +1380,7 @@ TEST_F(SegmentResourceEstimatorTest, NegativeIndexSizeRejectedAtCBoundary) {
 
 TEST_F(SegmentResourceEstimatorTest, GroupLookupKeepsFirstDescriptor) {
     cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
-    const auto writer = storage::FileWriter::GetBufferSize();
+    const auto writer = storage::FileWriterConfig::Get().buffer_size;
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);
     auto* pk = input->mutable_schema()->mutable_fields(0);
@@ -1478,7 +1478,7 @@ TEST_F(SegmentResourceEstimatorTest,
 TEST_F(SegmentResourceEstimatorTest,
        DisjointProjectionsShareResidencyNotScratch) {
     cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
-    const auto writer = storage::FileWriter::GetBufferSize();
+    const auto writer = storage::FileWriterConfig::Get().buffer_size;
     for (const bool fallback : {false, true}) {
         for (const int mmap_mode : {0, 1, 2}) {
             const bool all_mmap = mmap_mode == 1;
@@ -1760,7 +1760,7 @@ TEST_F(SegmentResourceEstimatorTest, MissingGroupsShareWholeInputFallback) {
 TEST_F(SegmentResourceEstimatorTest,
        MembershipFallbackDeduplicatesDescriptors) {
     cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
-    const auto writer = storage::FileWriter::GetBufferSize();
+    const auto writer = storage::FileWriterConfig::Get().buffer_size;
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000000);
     input->mutable_schema()->mutable_fields(0)->set_name("pk");
@@ -1842,7 +1842,8 @@ TEST_F(SegmentResourceEstimatorTest, BulkDefaultsIgnoreSuppliedFieldSizes) {
             constexpr uint64_t cell =
                 10 * sizeof(int64_t) + 2;  // validity bitmap
             const auto scratch =
-                cell + (mmap ? storage::FileWriter::GetBufferSize() : 0);
+                cell +
+                (mmap ? storage::FileWriterConfig::Get().buffer_size : 0);
             EXPECT_EQ(estimate.profile.added_usage.memory_bytes,
                       mmap ? 0 : count * cell);
             EXPECT_EQ(estimate.profile.added_usage.disk_bytes,
@@ -1904,8 +1905,9 @@ TEST_F(SegmentResourceEstimatorTest, AllNullDenseDefaultHasNoVectorPayload) {
         const auto estimate =
             EstimateFixtureDiff(request, target, diff, layout);
         constexpr auto bitmap = (rows + 7) / 8;
-        const auto scratch = bitmap + (rows + 1) * sizeof(int32_t) +
-                             (mmap ? storage::FileWriter::GetBufferSize() : 0);
+        const auto scratch =
+            bitmap + (rows + 1) * sizeof(int32_t) +
+            (mmap ? storage::FileWriterConfig::Get().buffer_size : 0);
         EXPECT_EQ(estimate.profile.added_usage.memory_bytes, mmap ? 0 : bitmap);
         EXPECT_EQ(estimate.profile.added_usage.disk_bytes, mmap ? bitmap : 0);
         EXPECT_EQ(estimate.non_evictable.memory_bytes,
@@ -2376,7 +2378,7 @@ TEST_F(SegmentResourceEstimatorTest, AsyncMmapUsesWriterExecutor) {
     for (int64_t i = 1; i < 5; ++i) {
         *segment->add_fields() = group;
     }
-    const auto writer = storage::FileWriter::GetBufferSize();
+    const auto writer = storage::FileWriterConfig::Get().buffer_size;
     // Reads retain their admission leases while queued for one finalizer.
     // The writer buffer is not charged to the byte budget.
     for (const auto budget : {0, 2000, 500}) {

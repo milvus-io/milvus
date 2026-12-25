@@ -117,7 +117,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
                         entry.name);
                     const auto absolute = file.offset + offset;
                     const auto full_padding =
-                        (-size) & storage::FileWriter::ALIGNMENT_MASK;
+                        (-size) & storage::FileWriterConfig::ALIGNMENT_MASK;
                     const auto padding =
                         std::min(full_padding,
                                  file.staging->file_size - absolute - size);
@@ -140,7 +140,8 @@ RunPackedIndexLoad(PackedIndexSource& source,
                             // the aligned prefix first, then a small EOF tail;
                             // do not retain two whole-slice bounce buffers.
                             const auto prefix =
-                                size & ~storage::FileWriter::ALIGNMENT_MASK;
+                                size &
+                                ~storage::FileWriterConfig::ALIGNMENT_MASK;
                             if (prefix != 0) {
                                 co_await file.staging->WriteAtAsync(
                                     absolute, bytes, prefix);
@@ -154,7 +155,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
                             co_return;
                         }
                         auto* padded = static_cast<uint8_t*>(std::aligned_alloc(
-                            storage::FileWriter::ALIGNMENT_BYTES,
+                            storage::FileWriterConfig::ALIGNMENT_BYTES,
                             size + padding));
                         if (padded == nullptr) {
                             ThrowInfo(ErrorCode::MemAllocateFailed,

@@ -60,6 +60,9 @@ GetPriorityFromLoadPriority(milvus::proto::common::LoadPriority priority) {
 
 class WriteRateLimiter {
  public:
+    static constexpr int MAX_EMPTY_LOOPS = 20;
+    static constexpr int64_t MAX_WAIT_US = 5000000;  // 5s
+
     // Retained across partial grants for one logical write; not shared between
     // concurrent writes. Only forced progress resets the accumulated waits.
     struct WaitState {
@@ -267,29 +270,32 @@ struct FileWriterOptions {
     std::optional<LoadOrder> order{};
 };
 
-// Omit the size for sequential writes, or declare a size (including zero)
-// for concurrent writes to disjoint ranges. Drain all writes before finishing.
-class FileWriter {
- public:
+struct FileWriterConfig {
     static constexpr size_t ALIGNMENT_BYTES = 4096;
     static constexpr size_t ALIGNMENT_MASK = ALIGNMENT_BYTES - 1;
     static constexpr size_t MAX_BUFFER_SIZE = 64 * 1024 * 1024;  // 64MB
     static constexpr size_t MIN_BUFFER_SIZE = 4 * 1024;          // 4KB
     static constexpr size_t DEFAULT_BUFFER_SIZE = 64 * 1024;     // 64KB
-    // for rate limiter
-    static constexpr int MAX_EMPTY_LOOPS = 20;
-    static constexpr int64_t MAX_WAIT_US = 5000000;  // 5s
 
-    // Publish the mode and per-writer buffer size in bytes for new writers.
+    WriteMode mode = WriteMode::BUFFERED;
+    size_t buffer_size = DEFAULT_BUFFER_SIZE;
+
     static void
     Configure(WriteMode mode, size_t buffer_size);
 
-    static WriteMode
-    GetMode();
+    // A writer must see the mode and buffer size from the same update.
+    static FileWriterConfig
+    Get();
 
+ private:
     static size_t
-    GetBufferSize();
+    NormalizeBufferSize(size_t buffer_size);
+};
 
+// Omit the size for sequential writes, or declare a size (including zero)
+// for concurrent writes to disjoint ranges. Drain all writes before finishing.
+class FileWriter {
+ public:
     static constexpr size_t kChunkBlockBytes = 1024 * 1024;
     static constexpr size_t kMaxChunkBufferBytes = 2 * kChunkBlockBytes;
 
@@ -364,13 +370,6 @@ class FileWriter {
     friend class AsyncFileWriterTestAccessor;
     friend class milvus::ChunkWritePlanTestAccessor;
 
-    static size_t
-    NormalizeBufferSize(size_t buffer_size);
-
-    static std::mutex config_mutex_;
-    static WriteMode mode_;
-    static size_t buffer_size_;
-
     bool
     TryBuffer(const void* data, size_t size);
 
@@ -418,7 +417,7 @@ class FileWriter {
                         size_t size) const noexcept {
         return !use_direct_io_ ||
                ((offset | reinterpret_cast<uintptr_t>(data) | size) &
-                FileWriter::ALIGNMENT_MASK) == 0;
+                FileWriterConfig::ALIGNMENT_MASK) == 0;
     }
 
     // Validate the range and keep any aligned tail buffer alive through I/O.

@@ -222,13 +222,14 @@ TEST(ScalarIndexV3LoadTest, TypedStorageCleanupPrecedesFailedPlanCleanup) {
 }
 
 TEST(ScalarIndexV3AsyncTest, HeapAndMmapPreserveValuesAndNulls) {
-    const auto previous_mode = storage::FileWriter::GetMode();
+    const auto previous_mode = storage::FileWriterConfig::Get().mode;
     auto restore_mode = folly::makeGuard([&] {
-        storage::FileWriter::Configure(previous_mode,
-                                       storage::FileWriter::GetBufferSize());
+        storage::FileWriterConfig::Configure(
+            previous_mode, storage::FileWriterConfig::Get().buffer_size);
     });
-    storage::FileWriter::Configure(storage::WriteMode::DIRECT,
-                                   storage::FileWriter::GetBufferSize());
+    storage::FileWriterConfig::Configure(
+        storage::WriteMode::DIRECT,
+        storage::FileWriterConfig::Get().buffer_size);
     milvus::OpContext context;
     context.runtime_load_priority = LoadSchedulingPriority::Low;
     for (bool use_async : {false, true}) {
@@ -856,13 +857,14 @@ TEST(ScalarIndexV3LoadTest, SyncSlicesPreserveUrgentPriorityAndSequence) {
 
 TEST(ScalarIndexV3LoadTest,
      BitmapCreateDefersTargetsAndCreatesIndependentReaders) {
-    const auto old_mode = storage::FileWriter::GetMode();
+    const auto old_mode = storage::FileWriterConfig::Get().mode;
     auto restore_mode = folly::makeGuard([old_mode] {
-        storage::FileWriter::Configure(old_mode,
-                                       storage::FileWriter::GetBufferSize());
+        storage::FileWriterConfig::Configure(
+            old_mode, storage::FileWriterConfig::Get().buffer_size);
     });
-    storage::FileWriter::Configure(storage::WriteMode::DIRECT,
-                                   storage::FileWriter::GetBufferSize());
+    storage::FileWriterConfig::Configure(
+        storage::WriteMode::DIRECT,
+        storage::FileWriterConfig::Get().buffer_size);
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("BitmapVarchar");
     std::vector<std::string> values;
