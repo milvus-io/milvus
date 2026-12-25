@@ -185,11 +185,8 @@ BsonInvertedIndexTranslator::get_cells_async(
     storage::LoadOptions options;
     options.enable_mmap = load_info_.enable_mmap;
     options.op_ctx = &load_ctx.ctx;
-    const storage::LocalFileWriteContext writes{
-        storage::GetLoadOrder(co_await folly::coro::co_current_executor,
-                              options.op_ctx,
-                              priority),
-        storage::AsyncFileIO::GetBackend()};
+    const auto writes = storage::AsyncFileIO::CaptureWriteContext(
+        co_await folly::coro::co_current_executor, options.op_ctx, priority);
     options.local_writes = writes;
     auto load =
         [&]() -> folly::coro::Task<std::unique_ptr<index::BsonInvertedIndex>> {

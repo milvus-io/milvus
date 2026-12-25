@@ -47,6 +47,10 @@ class AsyncFileIO {
     SetBackend(Backend backend) noexcept;
     static Backend
     GetBackend() noexcept;
+    static LocalFileWriteContext
+    CaptureWriteContext(const folly::Executor* executor,
+                        const OpContext* context,
+                        proto::common::LoadPriority priority) noexcept;
 
     // Applies to LOW SQEs prepared after the setting changes.
     static void

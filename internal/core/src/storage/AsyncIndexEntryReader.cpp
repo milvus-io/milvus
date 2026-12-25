@@ -117,10 +117,9 @@ AsyncIndexEntryReader::Open(std::shared_ptr<milvus::InputStream> input,
     entries_to_read.push_back(
         {MILVUS_V3_META_ENTRY_NAME,
          MemoryEntryTarget{data, data->data(), data->size()}});
-    const auto order = GetLoadOrder(
+    const auto writes = AsyncFileIO::CaptureWriteContext(
         co_await folly::coro::co_current_executor, nullptr, priority);
-    co_await reader->ReadEntriesAsync(
-        entries_to_read, priority, {order, AsyncFileIO::GetBackend()}, token);
+    co_await reader->ReadEntriesAsync(entries_to_read, priority, writes, token);
     if (!data->empty()) {
         try {
             reader->metadata_ =

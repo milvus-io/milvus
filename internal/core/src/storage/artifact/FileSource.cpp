@@ -41,7 +41,6 @@
 #include "storage/LegacyIndexFileIO.h"
 #include "folly/coro/WithCancellation.h"
 #include "folly/coro/BlockingWait.h"
-#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/ThreadPools.h"
@@ -963,8 +962,8 @@ class V1RemoteSource::Impl {
     LocalWrites(const folly::Executor* executor) const {
         if (local_writes)
             return *local_writes;
-        return {GetLoadOrder(executor, nullptr, load_priority),
-                AsyncFileIO::GetBackend()};
+        return AsyncFileIO::CaptureWriteContext(
+            executor, nullptr, load_priority);
     }
 
     FileWriterOptions
