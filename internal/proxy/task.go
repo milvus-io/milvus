@@ -2355,22 +2355,21 @@ func (t *loadCollectionTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (t *loadCollectionTask) resolveLoadPriority(ctx context.Context) commonpb.LoadPriority {
-	switch strings.ToLower(strings.TrimSpace(t.LoadParams[LoadPriorityName])) {
-	case "":
-		if strings.EqualFold(strings.TrimSpace(paramtable.Get().QueryCoordCfg.DefaultLoadPriority.GetValue()), "low") {
-			return commonpb.LoadPriority_LOW
-		}
-	case "low":
+func resolveLoadPriority(ctx context.Context, raw string) commonpb.LoadPriority {
+	priority := strings.TrimSpace(raw)
+	if priority == "" {
+		priority = paramtable.Get().ProxyCfg.DefaultLoadPriority.GetValue()
+	}
+	switch {
+	case strings.EqualFold(priority, "low"):
 		return commonpb.LoadPriority_LOW
-	case "high":
+	case strings.EqualFold(priority, "high"):
 		return commonpb.LoadPriority_HIGH
 	default:
-		// Older clients could send arbitrary values. Preserve the 2.6 fallback
-		// even if the configured default for omitted priorities is LOW.
-		log.Ctx(ctx).RatedWarn(10, "Unsupported LoadCollection priority, falling back to HIGH")
+		// Preserve the 2.6 fallback for older clients even when the default is LOW.
+		log.Ctx(ctx).RatedWarn(10, "Unsupported load priority, falling back to HIGH")
+		return commonpb.LoadPriority_HIGH
 	}
-	return commonpb.LoadPriority_HIGH
 }
 
 func (t *loadCollectionTask) Execute(ctx context.Context) (err error) {
@@ -2446,7 +2445,7 @@ func (t *loadCollectionTask) Execute(ctx context.Context) (err error) {
 		Refresh:        t.Refresh,
 		ResourceGroups: t.ResourceGroups,
 		LoadFields:     loadFields,
-		Priority:       t.resolveLoadPriority(ctx),
+		Priority:       resolveLoadPriority(ctx, t.LoadParams[LoadPriorityName]),
 	}
 	log.Info("send LoadCollectionRequest to query coordinator",
 		zap.Any("schema", request.Schema),
@@ -2635,15 +2634,6 @@ func (t *loadPartitionsTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (t *loadPartitionsTask) GetLoadPriority() commonpb.LoadPriority {
-	loadPriority := commonpb.LoadPriority_HIGH
-	loadPriorityStr, ok := t.LoadParams[LoadPriorityName]
-	if ok && loadPriorityStr == "low" {
-		loadPriority = commonpb.LoadPriority_LOW
-	}
-	return loadPriority
-}
-
 func (t *loadPartitionsTask) Execute(ctx context.Context) error {
 	var partitionIDs []int64
 	collID, err := globalMetaCache.GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
@@ -2722,7 +2712,7 @@ func (t *loadPartitionsTask) Execute(ctx context.Context) error {
 		Refresh:        t.Refresh,
 		ResourceGroups: t.ResourceGroups,
 		LoadFields:     loadFields,
-		Priority:       t.GetLoadPriority(),
+		Priority:       resolveLoadPriority(ctx, t.LoadParams[LoadPriorityName]),
 	}
 	log.Info("send LoadPartitionRequest to query coordinator",
 		zap.Any("schema", request.Schema),
