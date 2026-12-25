@@ -40,10 +40,12 @@ type generation struct {
 	// writtenBytes counts the logical bytes write applied to this generation;
 	// only write adds to it. See Stats.ActiveBytes.
 	writtenBytes atomic.Uint64
-	// l0Files counts the L0 SST files flushed in this generation's Pebble DB.
-	// Maintained via Pebble's FlushEnd event listener (automatic compactions
-	// are disabled) and seeded on Open, so Stats() never calls db.Metrics().
+	// l0Files and l0Bytes count the L0 SST files and their on-disk bytes
+	// flushed in this generation's Pebble DB. Maintained via Pebble's FlushEnd
+	// event listener (automatic compactions are disabled) and seeded on Open,
+	// so Stats() never calls db.Metrics().
 	l0Files atomic.Int64
+	l0Bytes atomic.Uint64
 }
 
 // retire closes the generation and deletes both its own directory and the
@@ -123,6 +125,11 @@ func openGeneration(cfg Config, gen Generation) (*generation, error) {
 				return
 			}
 			g.l0Files.Add(int64(len(info.Output)))
+			var bytes uint64
+			for _, out := range info.Output {
+				bytes += out.Size
+			}
+			g.l0Bytes.Add(bytes)
 		},
 	}
 	if opts.EventListener != nil {
@@ -136,8 +143,12 @@ func openGeneration(cfg Config, gen Generation) (*generation, error) {
 		return nil, sst.MarkPebbleErr(errors.Wrapf(err, "open generation %s", dir))
 	}
 	g.db = db
-	// Seed pre-existing L0 SST count on warm restart (0 for a fresh generation).
-	g.l0Files.Store(db.Metrics().Levels[0].NumFiles)
+	// Seed pre-existing L0 SST count and bytes on warm restart (0 for a fresh generation).
+	m := db.Metrics()
+	g.l0Files.Store(m.Levels[0].NumFiles)
+	if m.Levels[0].Size > 0 {
+		g.l0Bytes.Store(uint64(m.Levels[0].Size))
+	}
 	return g, nil
 }
 
@@ -170,6 +181,9 @@ func (g *generation) written() uint64 { return g.writtenBytes.Load() }
 
 // l0FileCount returns the number of L0 SST files flushed in this generation.
 func (g *generation) l0FileCount() int { return int(g.l0Files.Load()) }
+
+// l0ByteCount returns the total on-disk bytes of L0 SST files flushed in this generation.
+func (g *generation) l0ByteCount() uint64 { return g.l0Bytes.Load() }
 
 // get reads key from this generation. found is true once the generation
 // holds the key, as a value or as a tombstone; a tombstone resolves to a nil

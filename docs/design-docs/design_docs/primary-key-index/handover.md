@@ -701,10 +701,14 @@ Metrics:
 - `pkindex_handover_failures_total{node_id, stage, reason}`: handover failures by stage (`prepare`, `upload`, `commit`, `install`, `reallocate`) and reason (`retryable`, `reclaimed`, `fatal`).
 - `pkindex_handover_duration_seconds{node_id, stage}`: stage latency histogram (`prepare`, `upload`, `commit`, `install`, `total`).
 - `pkindex_handover_uploaded_bytes_total{node_id}` and `pkindex_handover_uploaded_ssts_total{node_id}`: uploaded SST volume and file count.
+- Node-level shared block cache metrics (`{node_id}`):
+  - `pkindex_block_cache_hits_total`, `pkindex_block_cache_misses_total`: cumulative shared block cache hits and misses.
+  - `pkindex_block_cache_bytes`: current bytes held in the shared block cache.
 - Per-pchannel gauges (`{node_id, channel_name}`, cleaned up on channel `Close`):
   - `pkindex_checkpoint_stall_seconds`: how long in observed time the index has held back the WAL checkpoint.
   - `pkindex_checkpoint_lag_seconds`: physical time gap between `lastObserved` and `LastAcked` once a checkpoint is committed.
   - `pkindex_dirty_indexes`, `pkindex_pending_handovers`, `pkindex_frozen_generations`, `pkindex_active_bytes`: backlog and retry-queue gauges.
+  - `pkindex_active_l0_files`, `pkindex_committed_runs`, `pkindex_local_disk_bytes`: active-generation L0 SST count, committed sorted runs, and total local SST bytes (active + frozen + committed).
 
 ## Configuration
 

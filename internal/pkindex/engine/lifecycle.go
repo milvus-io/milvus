@@ -146,6 +146,12 @@ func (e *Engine) InstallCommitted(ctx context.Context, tables []CommittedTable, 
 	}
 
 	runs := buildCommittedRuns(readers)
+	var committedBytes uint64
+	for _, cr := range readers {
+		if cr.info.Size > 0 {
+			committedBytes += uint64(cr.info.Size)
+		}
+	}
 
 	// one critical section: a reader holds both locks for its whole call, so
 	// it never sees the generations already gone and the tables not yet in
@@ -154,6 +160,7 @@ func (e *Engine) InstallCommitted(ctx context.Context, tables []CommittedTable, 
 	old := e.committed
 	e.committed = readers
 	e.committedRuns = runs
+	e.committedBytes = committedBytes
 	if len(retiring) > 0 {
 		e.frozen = withoutGenerations(e.frozen, retiring)
 	}
@@ -235,6 +242,7 @@ func (e *Engine) Reset(ctx context.Context) error {
 	e.frozen = nil
 	e.committed = nil
 	e.committedRuns = nil
+	e.committedBytes = 0
 	e.commitMu.Unlock()
 	e.mu.Unlock()
 

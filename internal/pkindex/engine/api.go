@@ -241,10 +241,28 @@ type Stats struct {
 	// ActiveL0Files is the number of L0 SST files flushed in the active
 	// generation's Pebble DB.
 	ActiveL0Files int
+	// ActiveL0Bytes is the on-disk byte size of L0 SST files flushed in the
+	// active generation's Pebble DB.
+	ActiveL0Bytes uint64
 	// FrozenGenerations is the number of frozen generations.
 	FrozenGenerations int
+	// FrozenL0Bytes is the on-disk byte size of L0 SST files across all frozen
+	// generations.
+	FrozenL0Bytes uint64
 	// CommittedTables is the number of installed committed SSTs.
 	CommittedTables int
+	// CommittedRuns is the number of non-overlapping committed sorted runs.
+	CommittedRuns int
+	// CommittedBytes is the total on-disk byte size of installed committed SSTs.
+	CommittedBytes uint64
+}
+
+// CacheStats is a point-in-time snapshot of the node-level shared block cache.
+type CacheStats struct {
+	Bytes  int64
+	Count  int64
+	Hits   int64
+	Misses int64
 }
 
 // The conditions a caller branches on. They are sentinels rather than error
