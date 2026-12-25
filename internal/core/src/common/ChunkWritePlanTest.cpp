@@ -21,6 +21,7 @@
 #include "storage/LocalFileIOPool.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <filesystem>
 #include <limits>
 #include <string>
@@ -32,6 +33,14 @@
 namespace milvus {
 class ChunkWritePlanTestAccessor {
  public:
+    static void
+    FailSync(MmapChunkTarget& target) {
+        target.file_writer_->file_.sync_file_data_hook_for_test_ = [] {
+            errno = EIO;
+            return -1;
+        };
+    }
+
     static storage::AsyncFileIO::Backend
     Backend(const MmapChunkTarget& target) {
         return target.file_writer_->file_.async_backend_;
@@ -155,6 +164,27 @@ TEST_F(ChunkWritePlanFileTest,
             EXPECT_FALSE(std::filesystem::exists(path));
         }
     }
+}
+
+TEST_F(ChunkWritePlanFileTest, FailedWritebackRemovesUnpublishedFile) {
+    const auto path = (dir_ / "failed_writeback").string();
+    {
+        MmapChunkTarget target(path,
+                               false,
+                               4096,
+                               io::Priority::HIGH,
+                               MmapChunkWritebackMode::FdatasyncOnFinish,
+                               {.backend = AsyncFileIO::Backend::Pool});
+        ChunkWritePlanTestAccessor::FailSync(target);
+        ASSERT_TRUE(std::filesystem::exists(path));
+        try {
+            target.Release();
+            FAIL() << "expected fdatasync failure";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
+        }
+    }
+    EXPECT_FALSE(std::filesystem::exists(path));
 }
 
 TEST_F(ChunkWritePlanFileTest, BackendSwitchBetweenDispatchAndOpen) {

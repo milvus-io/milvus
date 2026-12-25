@@ -312,6 +312,17 @@ TEST_F(FileWriterAsyncTest, CancelledOpenPreservesExistingFile) {
         cancel.requestCancellation();
         ExpectCode(
             [&] {
+                MmapChunkTarget target(Path(),
+                                       false,
+                                       4096,
+                                       io::Priority::HIGH,
+                                       MmapChunkWritebackMode::Disabled,
+                                       {cancel.getToken(), {}});
+            },
+            ErrorCode::FollyCancel);
+        EXPECT_EQ(Read(), "original");
+        ExpectCode(
+            [&] {
                 blockingWait(MmapChunkTarget::CreateAsync(
                     Path(),
                     false,

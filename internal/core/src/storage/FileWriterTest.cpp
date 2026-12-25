@@ -291,23 +291,6 @@ TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
     EXPECT_EQ(unlink(filename.c_str()), 0);
 }
 
-TEST_F(FileWriterTest, MmapChunkTargetCleansUpFileWhenReleaseFails) {
-    FileWriterConfig::Configure(WriteMode::BUFFERED, old_config_.buffer_size);
-
-    std::string filename = (test_dir_ / "mmap_release_failure").string();
-    {
-        MmapChunkTarget target(filename,
-                               /*populate=*/false,
-                               /*cap=*/0,
-                               io::Priority::LOW,
-                               MmapChunkWritebackMode::FdatasyncOnFinish);
-        ASSERT_TRUE(std::filesystem::exists(filename));
-        EXPECT_ANY_THROW(target.Release());
-    }
-
-    EXPECT_FALSE(std::filesystem::exists(filename));
-}
-
 // Test basic file writing functionality with direct IO
 TEST_F(FileWriterTest, BasicWriteWithDirectIO) {
     FileWriterConfig::Configure(WriteMode::DIRECT, kBufferSize);
