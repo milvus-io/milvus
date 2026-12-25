@@ -448,9 +448,10 @@ M but exceeds W. This check does not increment the refusal counter.
 A failed snapshot, unavailable capacity or sample taking over 250 ms resets
 the consecutive sample counts. A gap over 375 ms also discards the interval.
 The first admission uses the static capacity estimate. If a later container
-lookup fails, a larger host-memory fallback cannot raise M. The controller
-keeps the previous capacity and M across switches between `observe` and
-`enforce` without retrying the failed lookup under the pacer lock. While
+lookup fails, admission and sampling apply the current ratio to the last
+known capacity and cap the result at the previous M. A lower ceiling applies
+immediately. Growth waits for a confirmed capacity. This rule also applies
+when switching between `observe` and `enforce`. While
 loads are in flight, more than two seconds without a valid sample restores
 M at the next limit check, even if the first sample never arrived.
 Confirming a larger M also resets W to M.

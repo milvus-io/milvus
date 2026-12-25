@@ -52,6 +52,12 @@ func sampleCapacity() capacitySample {
 	return capacitySample{bytes: n, confirmed: ok}
 }
 
+// A lower ratio can take effect during a lookup failure. An increase must
+// wait for a confirmed capacity, even when the host has more memory.
+func (w *inflightWindow) fallbackCeiling(ratio float64) uint64 {
+	return min(w.ceiling, inflightLimit(w.capacity, ratio))
+}
+
 // currentLimit runs under the pacer lock for provisional, final and drain checks.
 func (p *segmentLoadPacer) currentLimit(capacity capacitySample, ratio float64) uint64 {
 	if ratio == 0 && p.window.mode == "" {
@@ -63,14 +69,17 @@ func (p *segmentLoadPacer) currentLimit(capacity capacitySample, ratio float64) 
 	ceiling := static
 	// Prechecks and drains read capacity before locking. Confirm an expansion
 	// before letting an older reading erase a more recent reduction.
-	if mode != "disabled" && w.ceiling != 0 && ceiling > w.ceiling {
-		if capacity.confirmed {
+	if mode != "disabled" && w.ceiling != 0 {
+		if capacity.confirmed && ceiling > w.ceiling {
 			capacity = sampleCapacity()
+			if ratio != inflightRatio() {
+				capacity.bytes, ceiling = w.capacity, w.ceiling
+			} else {
+				ceiling = inflightLimit(capacity.bytes, ratio)
+			}
 		}
-		if capacity.confirmed && ratio == inflightRatio() {
-			ceiling = inflightLimit(capacity.bytes, ratio)
-		} else {
-			capacity.bytes, ceiling = w.capacity, w.ceiling
+		if !capacity.confirmed {
+			capacity.bytes, ceiling = w.capacity, w.fallbackCeiling(ratio)
 		}
 	}
 	limit := p.refreshWindow(time.Now(), mode, capacity.bytes, ceiling)
@@ -155,7 +164,7 @@ func (l *Loader) StartInflightControl(s *scheduler.Scheduler) {
 		}
 		var limit uint64
 		if ratio > 0 {
-			limit = inflightLimit(hardware.GetMemoryCount(), ratio)
+			limit = inflightLimit(sampleCapacity().bytes, ratio)
 		}
 		reportInflight(used, 0, limit)
 		return scheduler.InflightHint{}
@@ -165,7 +174,7 @@ func (l *Loader) StartInflightControl(s *scheduler.Scheduler) {
 func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCeiling uint64) scheduler.InflightHint {
 	// Neither native queue inspection nor capacity sampling holds either Go lock.
 	started := time.Now()
-	capacity, confirmed := hardware.GetMemoryCountWithStatus()
+	capacity := sampleCapacity()
 	utilization, wait, ok := loadresource.LoadAdmissionPressure()
 	policy := loadInflightPolicy()
 
@@ -178,18 +187,17 @@ func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCe
 		return scheduler.InflightHint{}
 	}
 	previous := w.retryLimit()
-	// Keep the capacity and ceiling together when the container lookup fails.
-	limit := inflightLimit(capacity, ratio)
-	if confirmed {
-		p.refreshWindow(now, mode, capacity, limit)
+	limit := inflightLimit(capacity.bytes, ratio)
+	if capacity.confirmed {
+		p.refreshWindow(now, mode, capacity.bytes, limit)
 	} else {
-		p.refreshWindow(now, mode, w.capacity, w.ceiling)
+		p.refreshWindow(now, mode, w.capacity, w.fallbackCeiling(ratio))
 	}
 	before := w.target
 	activity := w.interval
 	w.interval = inflightInterval{}
 	w.interval.track(p.inflight)
-	valid := ok && confirmed && now.Sub(started) <= inflightSamplePeriod
+	valid := ok && capacity.confirmed && now.Sub(started) <= inflightSamplePeriod
 	if valid {
 		w.sample(now, utilization, wait, activity, policy)
 	} else {
@@ -197,7 +205,7 @@ func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCe
 	}
 	used, target := p.inflight.usedBytes(), w.target
 	gpuFree := p.inflight.gpuLoads == 0
-	if capacity == 0 {
+	if capacity.bytes == 0 {
 		target, limit = 0, 0
 	} else if mode == "enforce" {
 		limit = target

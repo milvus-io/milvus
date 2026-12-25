@@ -398,6 +398,38 @@ func TestInflightSampleRejectsOldAndMissingCapacity(t *testing.T) {
 	require.EqualValues(t, 100, p.currentLimit(capacitySample{bytes: 100, confirmed: true}, 1), "a failed resample cannot alter static admission")
 }
 
+func TestInflightFallbackHonorsLowerRatio(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	key := cfg.QueryNodeCfg.LoadDynamicInflightMode.Key
+	require.NoError(t, cfg.Save(key, "enforce"))
+	t.Cleanup(func() { require.NoError(t, cfg.Reset(key)) })
+	defer mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(128<<30), false).Build().UnPatch()
+	defer mockey.Mock(loadresource.LoadAdmissionPressure).Return(0.0, time.Duration(0), true).Build().UnPatch()
+
+	for _, path := range []string{"admission", "sampler"} {
+		t.Run(path, func(t *testing.T) {
+			var p segmentLoadPacer
+			p.currentLimit(capacitySample{bytes: 32 << 30, confirmed: true}, 0.5)
+			apply := func(ratio string) {
+				setInflightRatio(t, ratio)
+				if path == "sampler" {
+					p.sampleInflight("enforce", inflightRatio(), p.window.ceiling)
+				} else {
+					p.currentLimit(sampleCapacity(), inflightRatio())
+				}
+			}
+			apply("0.25")
+			require.EqualValues(t, 8<<30, p.window.target)
+			apply("0.5")
+			require.EqualValues(t, 8<<30, p.window.ceiling, "unconfirmed growth")
+			apply("0.0625") // Host-based limit now equals the previous ceiling.
+			require.EqualValues(t, 2<<30, p.window.ceiling)
+			require.EqualValues(t, 32<<30, p.window.capacity)
+		})
+	}
+}
+
 func TestInflightFallbackMemoryCannotConfirmGrowth(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("MEM_LIMIT is read on Linux")
