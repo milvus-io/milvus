@@ -121,13 +121,15 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
 std::optional<ExprIndexRequirement>
 PhyNullExpr::GetIndexRequirement() const {
-    // A field without null elements produces a constant result without
+    // A field without null values/elements produces a constant result without
     // touching raw data or pinning an index. Non-element-level ARRAY stays on
     // raw data so legacy pre-3.0 BITMAP / HYBRID array artifacts without a
     // validity sidecar (where RebuildValidity cannot distinguish empty [] from
     // NULL) keep existing raw-data semantics.
-    if ((expr_->column_.element_level_ && !is_element_nullable_) ||
-        IsVectorDataType(expr_->column_.data_type_) ||
+    const bool schema_not_nullable = expr_->column_.element_level_
+                                         ? !is_element_nullable_
+                                         : !expr_->column_.nullable_;
+    if (schema_not_nullable || IsVectorDataType(expr_->column_.data_type_) ||
         expr_->column_.data_type_ == DataType::JSON ||
         (!expr_->column_.element_level_ &&
          expr_->column_.data_type_ == DataType::ARRAY)) {
@@ -143,6 +145,14 @@ PhyNullExpr::GetIndexRequirement() const {
 
 void
 PhyNullExpr::DetermineExecPath() {
+    const bool schema_not_nullable = expr_->column_.element_level_
+                                         ? !is_element_nullable_
+                                         : !expr_->column_.nullable_;
+    if (schema_not_nullable) {
+        is_constant_folded_ = true;
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
     auto req = GetIndexRequirement();
     if (!req.has_value()) {
         exec_path_ = ExprExecPath::RawData;
@@ -180,6 +190,10 @@ PhyNullExpr::CanExecuteAllAtOnce() const {
     if (expr_->column_.element_level_ ||
         IsOrdinaryVectorDataType(expr_->column_.data_type_)) {
         return false;
+    }
+    if (!expr_->column_.nullable_) {
+        EnsureExecPathDetermined();
+        return true;
     }
     return SegmentExpr::CanExecuteAllAtOnce();
 }

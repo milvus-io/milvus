@@ -68,6 +68,7 @@ const (
 	radiusKey          = "radius"
 	rangeFilterKey     = "range_filter"
 	iterativeFilterKey = "iterative_filter"
+	inFilterKey        = "in_filter"
 )
 
 // type requery func(span trace.Span, ids *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, error)
@@ -776,6 +777,17 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		log.Error(ctx, "parseOrderByFields failed", mlog.Err(err))
 		return err
 	}
+	outerIndexHint, err := parseIndexHintParams(t.request.GetSearchParams())
+	if err != nil {
+		return err
+	}
+	subIndexHints := make([]parsedIndexHint, len(t.request.GetSubReqs()))
+	for i, subReq := range t.request.GetSubReqs() {
+		subIndexHints[i], err = parseIndexHintParams(subReq.GetSearchParams())
+		if err != nil {
+			return err
+		}
+	}
 
 	// order_by is not supported for hybrid search
 	if len(t.orderByFields) > 0 {
@@ -804,6 +816,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	// families collects the retrieval families of the subrequests; the
 	// combination is marked once the loop has seen them all.
 	families := 0
+	hintRes := newHintResolver(t.schema.CollectionSchema)
 	for index, subReq := range t.request.GetSubReqs() {
 		// A subrequest's own chains (L0/L1 stages) are the one place a chain
 		// is not on the top-level request, which collectSearchRequestFeatures
@@ -843,6 +856,18 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if err := hintRes.applyHybridSubSearch(
+			ctx,
+			t.node,
+			t.GetCollectionID(),
+			plan,
+			outerIndexHint,
+			subIndexHints[index],
+			effectiveFilterHint(queryInfo.GetHints(), queryInfo.GetSearchParams()),
+		); err != nil {
+			return err
+		}
+		collectIndexHintFeatures(plan, t.featureSink())
 		if queryInfo.GetSearchIteratorV2Info() != nil {
 			return merr.WrapErrParameterInvalid("", "",
 				"search iterator v2 is not supported for hybrid search")
@@ -991,6 +1016,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		log.Debug(ctx, "proxy init search request",
 			mlog.Int64s("plan.OutputFieldIds", plan.GetOutputFieldIds()),
 			mlog.Stringer("plan", planparserv2.RedactPlanForLog(plan))) // may be very large if a large term is passed; membership blobs are redacted.
+	}
+	if err := hintRes.validateHybridOuterInherited(ctx, t.node, t.GetCollectionID(), outerIndexHint); err != nil {
+		return err
 	}
 	collectHybridShape(len(t.request.GetSubReqs()), families, t.featureSink())
 
@@ -1587,6 +1615,20 @@ func (t *SearchTask) tryGeneratePlan(
 	collectExprTemplateFeatures(exprTemplateValues, t.featureSink())
 	collectExecFeatureBits(plan, t.collectFeatures)
 	metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), "search", metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+	if !t.IsAdvanced {
+		if err := applySearchIndexHint(
+			t.ctx,
+			t.node,
+			t.GetCollectionID(),
+			t.schema.CollectionSchema,
+			plan,
+			params,
+			effectiveFilterHint(searchInfo.planInfo.GetHints(), searchInfo.planInfo.GetSearchParams()),
+		); err != nil {
+			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
+		}
+		collectIndexHintFeatures(plan, t.featureSink())
+	}
 	mlog.Debug(t.ctx, "create query plan",
 		mlog.Int("dsl_bytes", len(dsl)),
 		mlog.String("anns field", annsFieldName), mlog.Any("query info", searchInfo.planInfo))
