@@ -537,6 +537,13 @@ func AssembleImportRequest(task ImportTask, job ImportJob, mt *meta.Meta, alloc 
 	req.IDRange = idRange
 	req.RequestSegments = requestSegments
 	req.TaskSlot = task.GetTaskSlot()
+	// Sorting can be disabled on restart, leaving the original segment to publish.
+	if !isL0Import {
+		req.GlobalStatsTargets, err = mt.GlobalStatsWriteTargets(job.GetCollectionID(), req.GetVchannels(), job.GetSchema())
+		if err != nil {
+			return nil, err
+		}
+	}
 	return req, nil
 }
 

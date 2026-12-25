@@ -1166,6 +1166,134 @@ func TestBumpUTAdditiveBM25Materialization(t *testing.T) {
 	require.Equal(t, expectedStats, requireBM25StatsBlob(t, fix, 102, len(fix.rows)))
 }
 
+func TestBumpUTGlobalDiffForNewBM25Field(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		existing, uncovered bool
+		globalOnly          bool
+	}{
+		{name: "first BM25 field"},
+		{name: "skip redundant stats", globalOnly: true},
+		{name: "existing Global field", existing: true},
+		{name: "existing legacy field", existing: true, uncovered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupBumpUTEnv(t)
+			if tc.globalOnly {
+				keep := &paramtable.Get().DataCoordCfg.KeepSegmentStats
+				previous := keep.SwapTempValue("false")
+				t.Cleanup(func() { keep.SwapTempValue(previous) })
+			}
+			const oldField = int64(103)
+			oldRow := typeutil.CreateSparseFloatRow([]uint32{7}, []float32{2})
+			opts := []fixtureOpt{withBM25Target(), withDeletedPKs(map[any]uint64{int64(0): bumpFxTS(0) + 1})}
+			if tc.existing {
+				opts = append(opts, withSourceFields(&schemapb.FieldSchema{
+					FieldID: oldField, Name: "old_sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true,
+				}), withFillValue(func(_ int, _ uint64, values map[int64]any) { values[oldField] = oldRow }),
+					withTargetFunctions(&schemapb.FunctionSchema{
+						Name: "old_bm25", Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{bumpFxTextField}, InputFieldNames: []string{"text"},
+						OutputFieldIds: []int64{oldField}, OutputFieldNames: []string{"old_sparse"},
+					}))
+			}
+			fix := buildBumpFixture(t, opts...)
+			setTestGlobalTargets(fix.task.plan)
+			for _, target := range fix.task.plan.GlobalStatsTargets {
+				if target.FieldId == oldField && tc.uncovered {
+					target.LackSegmentIds = []int64{fix.segment.SegmentID}
+				}
+			}
+			if tc.existing {
+				fragment := path.Join(mustBasePath(t, fix.segment.GetManifest()), "_stats/bm25.103", "42")
+				old := storage.NewBM25Stats()
+				for range fix.rows {
+					old.AppendBytes(oldRow)
+				}
+				raw, err := old.Serialize()
+				require.NoError(t, err)
+				require.NoError(t, packed.WriteFile(fix.cfg, fragment, raw))
+				manifest, err := packed.CommitManifestUpdates(fix.segment.GetManifest(), fix.cfg, &packed.ManifestUpdates{
+					Stats: []packed.StatEntry{{Key: "bm25.103", Files: []string{fragment}}},
+				})
+				require.NoError(t, err)
+				fix.segment.Manifest = manifest
+			}
+
+			result, err := fix.task.Compact()
+			require.NoError(t, err)
+			require.Len(t, result.GetSegments(), 1)
+			seg := result.GetSegments()[0]
+			require.Equal(t, fix.segment.GetSegmentID(), seg.GetSegmentID())
+			require.EqualValues(t, len(fix.rows), seg.GetNumOfRows())
+			require.Len(t, result.GetGlobalStats(), 1)
+			delta := result.GetGlobalStats()[0]
+			require.EqualValues(t, 102, delta.GetFieldId())
+			manifest := materializeShippedDelta(t, fix, seg)
+			paths, err := packed.NewStatsResolver(manifest, fix.cfg).BM25StatsFragmentPaths(CollectionID, PartitionID, seg.GetSegmentID())
+			require.NoError(t, err)
+			if tc.globalOnly {
+				require.Empty(t, paths[102])
+			} else {
+				require.Len(t, paths[102], 1)
+				require.Regexp(t, "^[0-9]+$", path.Base(paths[102][0]))
+			}
+			if tc.existing {
+				require.Len(t, paths[oldField], 1)
+				require.Equal(t, "42", path.Base(paths[oldField][0]))
+			}
+
+			texts := make([]string, len(fix.rows))
+			for i, row := range fix.rows {
+				texts[i] = row.values[bumpFxTextField].(string)
+			}
+			want := storage.NewBM25Stats()
+			want.AppendBytes(expectedBM25SparseRows(t, fix.targetSchema, fix.targetSchema.GetFunctions()[0], texts)...)
+			require.Len(t, delta.GetFileIds(), 1)
+			diffPath := storage.GlobalBM25DiffPath(fix.cfg.GetRootPath(), CollectionID, fix.task.plan.GetChannel(), delta.GetFieldId(), delta.GetFileIds()[0])
+			blob, err := fix.task.chunkManager.Read(t.Context(), diffPath)
+			require.NoError(t, err)
+			got, err := storage.DecodeBM25StatsMap(blob)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+
+			if tc.uncovered {
+				// A later compaction adds surviving legacy rows and subtracts deletes from the backfilled field.
+				plan := proto.CloneOf(fix.task.plan)
+				plan.SegmentBinlogs[0].Manifest = manifest
+				stats, err := newCompactionGlobalStats(plan, fix.cfg, nil)
+				require.NoError(t, err)
+				reader, stored, err := fix.task.openRecordReader(plan.SegmentBinlogs[0], fix.targetSchema)
+				require.NoError(t, err)
+				defer reader.Close()
+				input := stats.bindInput(seg.GetSegmentID(), stored)
+				for {
+					record, err := reader.Next()
+					if err == sio.EOF {
+						break
+					}
+					require.NoError(t, err)
+					pks := record.Column(bumpFxPKField).(*array.Int64)
+					for row := 0; row < record.Len(); row++ {
+						if pks.Value(row) == 0 {
+							input.Delete(record, row)
+						} else {
+							input.Add(record, row)
+						}
+					}
+				}
+				require.NoError(t, input.err)
+				rows := make(map[int64]int64)
+				for _, field := range stats.fields {
+					diff, err := field.writer.(*bm25MapStatsWriter).diff.SignedStats()
+					require.NoError(t, err)
+					rows[field.id] = diff.NumRow()
+				}
+				require.Equal(t, map[int64]int64{oldField: int64(len(fix.rows) - 1), 102: -1}, rows)
+			}
+		})
+	}
+}
+
 // expectedMinHashRows derives the expected binary-vector bytes per row by
 // running the REAL MinHash runner over the deterministic golden inputs — same
 // oracle rationale as expectedBM25SparseRows: row<->content alignment, not
@@ -1961,12 +2089,13 @@ func (w *faultBinlogWriter) Close() error {
 func (w *faultBinlogWriter) GetLogs() (map[storage.FieldID]*datapb.FieldBinlog, *datapb.FieldBinlog, map[storage.FieldID]*datapb.FieldBinlog, string, []int64) {
 	return map[storage.FieldID]*datapb.FieldBinlog{}, w.statsLog, nil, w.manifest, nil
 }
-func (w *faultBinlogWriter) GetRowNum() int64                   { return w.rows }
-func (w *faultBinlogWriter) GetStatsBlobSize() int64            { return 0 }
-func (w *faultBinlogWriter) FlushChunk() error                  { return nil }
-func (w *faultBinlogWriter) GetBufferUncompressed() uint64      { return 0 }
-func (w *faultBinlogWriter) GetWrittenUncompressed() uint64     { return 0 }
-func (w *faultBinlogWriter) Schema() *schemapb.CollectionSchema { return w.schema }
+func (w *faultBinlogWriter) GetRowNum() int64                      { return w.rows }
+func (w *faultBinlogWriter) GetStatsBlobSize() int64               { return 0 }
+func (w *faultBinlogWriter) GetBM25Stats(int64) *storage.BM25Stats { return nil }
+func (w *faultBinlogWriter) FlushChunk() error                     { return nil }
+func (w *faultBinlogWriter) GetBufferUncompressed() uint64         { return 0 }
+func (w *faultBinlogWriter) GetWrittenUncompressed() uint64        { return 0 }
+func (w *faultBinlogWriter) Schema() *schemapb.CollectionSchema    { return w.schema }
 
 // [F15][S2] full-rewrite writer.Write fails: clean error, no panic, no leak of
 // the wrapped record path.
@@ -2620,25 +2749,25 @@ func TestBumpUTUnitSelectFullRewriteRecord(t *testing.T) {
 
 	// pk column type mismatches per PK type, plus unsupported PK type.
 	rec := &materializerTestRecord{columns: map[storage.FieldID]arrow.Array{100: strs, common.TimeStampField: ints}, len: 2}
-	_, err := selectFullRewriteRecord(rec, intPK, filter, -1, false)
+	_, err := selectFullRewriteRecord(rec, intPK, filter, -1, false, nil)
 	require.ErrorContains(t, err, "int64 primary key field not found")
 
 	rec = &materializerTestRecord{columns: map[storage.FieldID]arrow.Array{100: ints, common.TimeStampField: ints}, len: 2}
-	_, err = selectFullRewriteRecord(rec, strPK, filter, -1, false)
+	_, err = selectFullRewriteRecord(rec, strPK, filter, -1, false, nil)
 	require.ErrorContains(t, err, "varchar primary key field not found")
 
 	doublePK := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Double, IsPrimaryKey: true}
-	_, err = selectFullRewriteRecord(rec, doublePK, filter, -1, false)
+	_, err = selectFullRewriteRecord(rec, doublePK, filter, -1, false, nil)
 	require.ErrorContains(t, err, "invalid primary key data type")
 
 	// timestamp column type mismatch.
 	rec = &materializerTestRecord{columns: map[storage.FieldID]arrow.Array{100: ints, common.TimeStampField: strs}, len: 2}
-	_, err = selectFullRewriteRecord(rec, intPK, filter, -1, false)
+	_, err = selectFullRewriteRecord(rec, intPK, filter, -1, false, nil)
 	require.ErrorContains(t, err, "timestamp field not found")
 
 	// ttl column type mismatch.
 	rec = &materializerTestRecord{columns: map[storage.FieldID]arrow.Array{100: ints, common.TimeStampField: ints, 104: strs}, len: 2}
-	_, err = selectFullRewriteRecord(rec, intPK, filter, 104, true)
+	_, err = selectFullRewriteRecord(rec, intPK, filter, 104, true, nil)
 	require.ErrorContains(t, err, "TTL field not found")
 
 	// VarChar PK happy path with a delete; NULL-TTL rows are never
@@ -2648,7 +2777,7 @@ func TestBumpUTUnitSelectFullRewriteRecord(t *testing.T) {
 	ttl := bumpUTInt64ArrayWithNull([]int64{0, 0}, map[int]bool{0: true, 1: true})
 	defer ttl.Release()
 	rec = &materializerTestRecord{columns: map[storage.FieldID]arrow.Array{100: strs, common.TimeStampField: ints, 104: ttl}, len: 2}
-	selection, err := selectFullRewriteRecord(rec, strPK, strFilter, 104, true)
+	selection, err := selectFullRewriteRecord(rec, strPK, strFilter, 104, true, nil)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.Equal(t, 1, selection.Len(), "row a deleted, row b kept; NULL ttl never filters")

@@ -125,11 +125,12 @@ func (w *fakeBinlogRecordWriter) Close() error                   { return nil }
 func (w *fakeBinlogRecordWriter) GetLogs() (map[storage.FieldID]*datapb.FieldBinlog, *datapb.FieldBinlog, map[storage.FieldID]*datapb.FieldBinlog, string, []int64) {
 	return w.fieldBinlogs, w.statsLog, w.bm25StatsLog, w.manifest, w.expirQuantiles
 }
-func (w *fakeBinlogRecordWriter) GetRowNum() int64                   { return w.rowNum }
-func (w *fakeBinlogRecordWriter) GetStatsBlobSize() int64            { return w.statsBlobSize }
-func (w *fakeBinlogRecordWriter) FlushChunk() error                  { return nil }
-func (w *fakeBinlogRecordWriter) GetBufferUncompressed() uint64      { return 0 }
-func (w *fakeBinlogRecordWriter) Schema() *schemapb.CollectionSchema { return w.schema }
+func (w *fakeBinlogRecordWriter) GetRowNum() int64                      { return w.rowNum }
+func (w *fakeBinlogRecordWriter) GetStatsBlobSize() int64               { return w.statsBlobSize }
+func (w *fakeBinlogRecordWriter) GetBM25Stats(int64) *storage.BM25Stats { return nil }
+func (w *fakeBinlogRecordWriter) FlushChunk() error                     { return nil }
+func (w *fakeBinlogRecordWriter) GetBufferUncompressed() uint64         { return 0 }
+func (w *fakeBinlogRecordWriter) Schema() *schemapb.CollectionSchema    { return w.schema }
 
 type BumpSchemaVersionCompactionTaskSuite struct {
 	suite.Suite
@@ -279,6 +280,32 @@ func (s *BumpSchemaVersionCompactionTaskSuite) prepareMinHashBumpSchemaVersionCo
 	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Maybe()
 	s.initSegBufferForSchemaBump(segID)
 	s.finishBumpSchemaVersionSegment()
+}
+
+func (s *BumpSchemaVersionCompactionTaskSuite) TestMinHashBumpKeepsSegmentWithMaterializedBM25() {
+	s.setupMinHashTest()
+	plan := s.task.plan
+	logEnd := plan.GetPreAllocatedLogIDs().GetEnd()
+	sparse := &schemapb.FieldSchema{FieldID: 103, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true}
+	plan.Schema.Fields = append(plan.Schema.Fields, sparse)
+	plan.Schema.Functions = append(plan.Schema.Functions, &schemapb.FunctionSchema{
+		Name: "bm25", Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{101}, OutputFieldIds: []int64{103},
+		InputFieldNames: []string{"text"}, OutputFieldNames: []string{"sparse"},
+	})
+	setTestGlobalTargets(plan)
+	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil).Maybe()
+	s.initSegBufferForSchemaBumpWithFields(100, append(schemaBumpBaseFields(), sparse), func(_ int, row map[int64]interface{}) {
+		row[103] = typeutil.CreateSparseFloatRow([]uint32{7}, []float32{1})
+	})
+	s.finishBumpSchemaVersionSegment()
+
+	result, err := s.task.Compact()
+	s.Require().NoError(err)
+	s.Require().Len(result.GetSegments(), 1)
+	s.Equal(plan.GetSegmentBinlogs()[0].GetSegmentID(), result.GetSegments()[0].GetSegmentID())
+	s.NotNil(result.GetSegments()[0].GetManifestDelta())
+	s.Empty(result.GetGlobalStats())
+	s.Equal(logEnd, plan.GetPreAllocatedLogIDs().GetEnd(), "an in-place bump reserves no Global file IDs")
 }
 
 func (s *BumpSchemaVersionCompactionTaskSuite) TestBumpSchemaVersionCompactionMaterializesMinHashOutput() {
@@ -1511,7 +1538,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestSelectFullRewriteRecordDropsD
 	deleteTs := tsoutil.ComposeTSByTime(currentTime.Add(time.Second))
 	entityFilter := compaction.NewEntityFilter(map[any]typeutil.Timestamp{int64(2): deleteTs}, int64(time.Minute), currentTime, 0)
 
-	selection, err := selectFullRewriteRecord(record, pkField, entityFilter, 102, true)
+	selection, err := selectFullRewriteRecord(record, pkField, entityFilter, 102, true, nil)
 	s.Require().NoError(err)
 	s.Require().NotNil(selection)
 	s.Equal(2, selection.Len())

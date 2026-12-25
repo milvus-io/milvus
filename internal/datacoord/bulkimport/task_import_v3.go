@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/json"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -165,6 +166,7 @@ func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 	// creating the new segment record so dispatch retries never mutate segment
 	// metadata.
 	req := &datapb.ImportTaskV3Request{
+		Vchannel:       p.GetVchannel(),
 		ReadBasisBytes: taskresource.BoundedSegmentBasis(t.sourceBytes, p.GetSegmentTargetBytes()),
 		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(), SegmentId: p.GetSegmentId(),
 		LogRange: p.GetLogRange(), Slot: t.GetTaskSlot(),
@@ -203,6 +205,12 @@ func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 				WrapTaskLog(t, mlog.Err(err))...)
 			return
 		}
+	}
+	// The importing segment must block Complete before we snapshot the writer targets.
+	req.GlobalStatsTargets, err = t.meta.GlobalStatsWriteTargets(job.GetCollectionID(), []string{p.GetVchannel()}, job.GetSchema())
+	if err != nil {
+		t.Fail(err.Error())
+		return
 	}
 	// PrepareRun: persist Running/node before the uncertain Create RPC, so a crash
 	// after acceptance never causes the same run to be re-dispatched elsewhere.
@@ -332,7 +340,7 @@ func (t *importTaskV3) prepareRetry(cluster session.Cluster) {
 		t.Fail(err.Error())
 		return
 	}
-	width, err := importV3LogRangeWidth(spec, bm25OutputFieldCount(job.GetSchema()))
+	width, err := importV3LogRangeWidth(spec, importid.BM25OutputFieldCount(job.GetSchema()))
 	if err != nil {
 		t.Fail(err.Error())
 		return

@@ -29,6 +29,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -58,20 +59,21 @@ func newCompactionTaskStats(task *datapb.CompactionTask) *metricsinfo.Compaction
 
 type CompactionTaskMeta struct {
 	sync.RWMutex
-	ctx     context.Context
-	catalog metastore.GenericCatalog
-	// currently only clustering compaction task is stored in persist meta
-	CompactionTasks map[int64]map[int64]*datapb.CompactionTask // triggerID -> planID
-	taskStats       *expirable.LRU[UniqueID, *metricsinfo.CompactionTask]
+	ctx                context.Context
+	catalog            metastore.GenericCatalog
+	tasksByPlanID      map[int64]*datapb.CompactionTask
+	planIDsByTriggerID map[int64]map[int64]struct{}
+	taskStats          *expirable.LRU[UniqueID, *metricsinfo.CompactionTask]
 }
 
 func NewCompactionTaskMeta(ctx context.Context, catalog metastore.GenericCatalog) (*CompactionTaskMeta, error) {
 	csm := &CompactionTaskMeta{
-		RWMutex:         sync.RWMutex{},
-		ctx:             ctx,
-		catalog:         catalog,
-		CompactionTasks: make(map[int64]map[int64]*datapb.CompactionTask, 0),
-		taskStats:       expirable.NewLRU[UniqueID, *metricsinfo.CompactionTask](512, nil, time.Minute*15),
+		RWMutex:            sync.RWMutex{},
+		ctx:                ctx,
+		catalog:            catalog,
+		tasksByPlanID:      make(map[int64]*datapb.CompactionTask),
+		planIDsByTriggerID: make(map[int64]map[int64]struct{}),
+		taskStats:          expirable.NewLRU[UniqueID, *metricsinfo.CompactionTask](512, nil, time.Minute*15),
 	}
 	if err := csm.reloadFromKV(); err != nil {
 		return nil, err
@@ -97,7 +99,7 @@ func (csm *CompactionTaskMeta) reloadFromKV() error {
 		//   incorrectly marked as failed on reload.
 		if !isCompactionTaskFinished(task) &&
 			task.PreAllocatedSegmentIDs == nil &&
-			!IsL0Compaction(task.GetType()) {
+			!IsL0Compaction(task.GetType()) && task.GetType() != datapb.CompactionType_GlobalStatsCompaction {
 			mlog.Warn(csm.ctx, "PreAllocatedSegmentIDs is nil, mark the task as failed",
 				mlog.FieldTaskID(task.GetPlanID()),
 				mlog.String("type", task.GetType().String()),
@@ -112,17 +114,47 @@ func (csm *CompactionTaskMeta) reloadFromKV() error {
 	return nil
 }
 
-// GetCompactionTasks returns clustering compaction tasks from local cache
+// GetCompactionTask returns the plan identity, scope and state needed by owner checks.
+// Keep the schema and segment lists out of the periodic per-diff lookup.
+func (csm *CompactionTaskMeta) GetCompactionTask(planID int64) *datapb.CompactionTask {
+	csm.RLock()
+	defer csm.RUnlock()
+	task := csm.tasksByPlanID[planID]
+	if task == nil {
+		return nil
+	}
+	return &datapb.CompactionTask{
+		PlanID: task.GetPlanID(), TriggerID: task.GetTriggerID(), Type: task.GetType(), State: task.GetState(),
+		CollectionID: task.GetCollectionID(), Channel: task.GetChannel(), PartitionID: task.GetPartitionID(),
+	}
+}
+
+// ActiveGlobalStatsTasks returns immutable records, including plans awaiting dispatch.
+func (csm *CompactionTaskMeta) ActiveGlobalStatsTasks() map[model.GlobalStatsKey]*datapb.CompactionTask {
+	csm.RLock()
+	defer csm.RUnlock()
+	active := make(map[model.GlobalStatsKey]*datapb.CompactionTask)
+	for _, task := range csm.tasksByPlanID {
+		if task.GetType() != datapb.CompactionType_GlobalStatsCompaction {
+			continue
+		}
+		switch task.GetState() {
+		case datapb.CompactionTaskState_completed, datapb.CompactionTaskState_failed, datapb.CompactionTaskState_timeout, datapb.CompactionTaskState_cleaned:
+			continue
+		}
+		input := task.GetGlobalStatsCompaction()
+		active[model.GlobalStatsKey{CollectionID: task.GetCollectionID(), VChannel: task.GetChannel(), FieldID: input.GetFieldId(), GlobalID: input.GetGlobalId()}] = task
+	}
+	return active
+}
+
+// GetCompactionTasks returns task snapshots grouped by trigger.
 func (csm *CompactionTaskMeta) GetCompactionTasks() map[int64][]*datapb.CompactionTask {
 	csm.RLock()
 	defer csm.RUnlock()
-	res := make(map[int64][]*datapb.CompactionTask, 0)
-	for triggerID, tasks := range csm.CompactionTasks {
-		triggerTasks := make([]*datapb.CompactionTask, 0)
-		for _, task := range tasks {
-			triggerTasks = append(triggerTasks, proto.Clone(task).(*datapb.CompactionTask))
-		}
-		res[triggerID] = triggerTasks
+	res := make(map[int64][]*datapb.CompactionTask, len(csm.planIDsByTriggerID))
+	for _, task := range csm.tasksByPlanID {
+		res[task.TriggerID] = append(res[task.TriggerID], proto.Clone(task).(*datapb.CompactionTask))
 	}
 	return res
 }
@@ -130,16 +162,10 @@ func (csm *CompactionTaskMeta) GetCompactionTasks() map[int64][]*datapb.Compacti
 func (csm *CompactionTaskMeta) GetCompactionTasksByCollection(collectionID int64) map[int64][]*datapb.CompactionTask {
 	csm.RLock()
 	defer csm.RUnlock()
-	res := make(map[int64][]*datapb.CompactionTask, 0)
-	for _, tasks := range csm.CompactionTasks {
-		for _, task := range tasks {
-			if task.CollectionID == collectionID {
-				_, exist := res[task.TriggerID]
-				if !exist {
-					res[task.TriggerID] = make([]*datapb.CompactionTask, 0)
-				}
-				res[task.TriggerID] = append(res[task.TriggerID], proto.Clone(task).(*datapb.CompactionTask))
-			}
+	res := make(map[int64][]*datapb.CompactionTask)
+	for _, task := range csm.tasksByPlanID {
+		if task.CollectionID == collectionID {
+			res[task.TriggerID] = append(res[task.TriggerID], proto.Clone(task).(*datapb.CompactionTask))
 		}
 	}
 	return res
@@ -148,12 +174,10 @@ func (csm *CompactionTaskMeta) GetCompactionTasksByCollection(collectionID int64
 func (csm *CompactionTaskMeta) GetCompactionTasksByTriggerID(triggerID int64) []*datapb.CompactionTask {
 	csm.RLock()
 	defer csm.RUnlock()
-	res := make([]*datapb.CompactionTask, 0)
-	tasks, triggerIDExist := csm.CompactionTasks[triggerID]
-	if triggerIDExist {
-		for _, task := range tasks {
-			res = append(res, proto.Clone(task).(*datapb.CompactionTask))
-		}
+	ids := csm.planIDsByTriggerID[triggerID]
+	res := make([]*datapb.CompactionTask, 0, len(ids))
+	for id := range ids {
+		res = append(res, proto.Clone(csm.tasksByPlanID[id]).(*datapb.CompactionTask))
 	}
 	return res
 }
@@ -169,12 +193,13 @@ func (csm *CompactionTaskMeta) SaveCompactionTask(ctx context.Context, task *dat
 	return nil
 }
 
+// SaveCompactionTaskMemory is called during initialization or with the write lock held.
 func (csm *CompactionTaskMeta) SaveCompactionTaskMemory(task *datapb.CompactionTask) {
-	_, triggerIDExist := csm.CompactionTasks[task.TriggerID]
-	if !triggerIDExist {
-		csm.CompactionTasks[task.TriggerID] = make(map[int64]*datapb.CompactionTask, 0)
+	if csm.planIDsByTriggerID[task.TriggerID] == nil {
+		csm.planIDsByTriggerID[task.TriggerID] = make(map[int64]struct{})
 	}
-	csm.CompactionTasks[task.TriggerID][task.PlanID] = task
+	csm.tasksByPlanID[task.PlanID] = task
+	csm.planIDsByTriggerID[task.TriggerID][task.PlanID] = struct{}{}
 	csm.taskStats.Add(task.PlanID, newCompactionTaskStats(task))
 }
 
@@ -185,12 +210,10 @@ func (csm *CompactionTaskMeta) DropCompactionTask(ctx context.Context, task *dat
 		mlog.Error(ctx, "meta update: drop compaction task fail", mlog.Int64("triggerID", task.TriggerID), mlog.Int64("planID", task.PlanID), mlog.FieldCollectionID(task.CollectionID), mlog.Err(err))
 		return err
 	}
-	_, triggerIDExist := csm.CompactionTasks[task.TriggerID]
-	if triggerIDExist {
-		delete(csm.CompactionTasks[task.TriggerID], task.PlanID)
-	}
-	if len(csm.CompactionTasks[task.TriggerID]) == 0 {
-		delete(csm.CompactionTasks, task.TriggerID)
+	delete(csm.tasksByPlanID, task.PlanID)
+	delete(csm.planIDsByTriggerID[task.TriggerID], task.PlanID)
+	if len(csm.planIDsByTriggerID[task.TriggerID]) == 0 {
+		delete(csm.planIDsByTriggerID, task.TriggerID)
 	}
 	return nil
 }

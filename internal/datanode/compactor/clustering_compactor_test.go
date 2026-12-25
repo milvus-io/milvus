@@ -403,11 +403,6 @@ func TestClusteringBucketLayoutIndependentOfBufferBudget(t *testing.T) {
 	require.Equal(t, want, task.scalarBucketBounds(counts))
 }
 
-func (s *ClusteringCompactionTaskSuite) prepareCompactionWithBM25FunctionTask() {
-	s.SetupTest()
-	s.prepareCompactionWithBM25OutputTask(10240)
-}
-
 func (s *ClusteringCompactionTaskSuite) prepareCompactionWithMissingBM25OutputTask(rowNum int) {
 	s.prepareCompactionWithBM25OutputTask(rowNum, 102)
 }
@@ -458,92 +453,6 @@ func (s *ClusteringCompactionTaskSuite) prepareCompactionWithBM25OutputTask(rowN
 		Begin: 1001,
 		End:   2000,
 	}
-}
-
-func (s *ClusteringCompactionTaskSuite) TestCompactionWithBM25Function() {
-	s.T().Skip("no chunking for storage v2, skip legacy test")
-	// 8 + 8 + 8 + 7 + 8 = 39
-	// 39*1024 = 39936
-	// plus buffer on null bitsets etc., let's make it 50000
-	// writer will automatically flush after 1024 rows.
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key, "50000")
-	defer paramtable.Get().Reset(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key)
-	s.task.compactionParams = compaction.GenParams()
-	s.prepareCompactionWithBM25FunctionTask()
-
-	err := s.task.init()
-	s.Require().NoError(err)
-
-	compactionResult, err := s.task.Compact()
-	s.Require().NoError(err)
-	s.Equal(5, len(s.task.clusterBuffers))
-	s.Equal(5, len(compactionResult.GetSegments()))
-	totalBinlogNum := 0
-	totalRowNum := int64(0)
-	for _, fb := range compactionResult.GetSegments()[0].GetInsertLogs() {
-		for _, b := range fb.GetBinlogs() {
-			totalBinlogNum++
-			if fb.GetFieldID() == 100 {
-				totalRowNum += b.GetEntriesNum()
-			}
-		}
-	}
-	statsBinlogNum := 0
-	statsRowNum := int64(0)
-	for _, sb := range compactionResult.GetSegments()[0].GetField2StatslogPaths() {
-		for _, b := range sb.GetBinlogs() {
-			statsBinlogNum++
-			statsRowNum += b.GetEntriesNum()
-		}
-	}
-	s.Equal(2, totalBinlogNum/len(s.task.plan.Schema.GetFields()))
-	s.Equal(1, statsBinlogNum)
-	s.Equal(totalRowNum, statsRowNum)
-
-	bm25BinlogNum := 0
-	bm25RowNum := int64(0)
-	for _, bmb := range compactionResult.GetSegments()[0].GetBm25Logs() {
-		for _, b := range bmb.GetBinlogs() {
-			bm25BinlogNum++
-			bm25RowNum += b.GetEntriesNum()
-		}
-	}
-
-	s.Equal(1, bm25BinlogNum)
-	s.Equal(totalRowNum, bm25RowNum)
-}
-
-func (s *ClusteringCompactionTaskSuite) TestScalarClusteringMaterializesMissingBM25OutputFromOldSegment() {
-	s.prepareCompactionWithMissingBM25OutputTask(3)
-
-	result, err := s.task.Compact()
-	s.Require().NoError(err)
-	s.Require().NotNil(result)
-
-	s.EqualValues(3, lo.SumBy(result.GetSegments(), func(segment *datapb.CompactionSegment) int64 {
-		return segment.GetNumOfRows()
-	}))
-	bm25Rows := int64(0)
-	for _, segment := range result.GetSegments() {
-		bm25Rows += fieldBinlogEntriesForTest(segment.GetBm25Logs(), 102)
-	}
-	s.EqualValues(3, bm25Rows)
-}
-
-func (s *ClusteringCompactionTaskSuite) TestScalarClusteringPrefillsMissingBM25InputBeforeOutput() {
-	s.prepareCompactionWithBM25OutputTask(3, 101, 102)
-	typeutil.GetField(s.task.plan.GetSchema(), 101).Nullable = true
-
-	result, err := s.task.Compact()
-	s.Require().NoError(err)
-	s.Require().NotNil(result)
-	var inputRows, bm25Rows int64
-	for _, segment := range result.GetSegments() {
-		inputRows += fieldBinlogEntriesForTest(segment.GetInsertLogs(), 101)
-		bm25Rows += fieldBinlogEntriesForTest(segment.GetBm25Logs(), 102)
-	}
-	s.EqualValues(3, inputRows)
-	s.EqualValues(3, bm25Rows)
 }
 
 func (s *ClusteringCompactionTaskSuite) TestScalarAnalyzeSegmentFiltersDroppedOrMissingFields() {
@@ -1836,6 +1745,22 @@ func TestClusteringCleanupClosesWriterWithoutFlushingPendingRows(t *testing.T) {
 	require.Nil(t, buffer.writer.writer)
 	task.cleanUp(context.Background())
 	require.Equal(t, 1, writer.closes)
+}
+
+func (s *ClusteringCompactionTaskSuite) TestCompactionWithBM25Function() {
+	s.task.plan.Schema = genCollectionSchemaWithBM25()
+	for _, fields := range [][]int64{{100, 101, 102}, {100, 101}, {100}} {
+		var logs []*datapb.FieldBinlog
+		for _, id := range fields {
+			logs = append(logs, &datapb.FieldBinlog{FieldID: id, Binlogs: []*datapb.Binlog{{LogPath: "must-not-read"}}})
+		}
+		s.task.plan.SegmentBinlogs[0].FieldBinlogs = logs
+		result, err := s.task.Compact()
+		s.ErrorIs(err, merr.ErrServiceUnimplemented)
+		s.Nil(result)
+	}
+	s.mockBinlogIO.AssertNotCalled(s.T(), "Download", mock.Anything, mock.Anything)
+	s.mockBinlogIO.AssertNotCalled(s.T(), "Upload", mock.Anything, mock.Anything)
 }
 
 func TestClusterReplayAbortsFailedWriter(t *testing.T) {
