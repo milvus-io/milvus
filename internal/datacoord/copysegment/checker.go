@@ -103,6 +103,7 @@ type Checker struct {
 		IsCollectionDropped(context.Context, int64) (bool, error)
 	}
 	Ctx      context.Context     // Context for lifecycle management
+	cancel   context.CancelFunc  // Cancels Ctx on Close to unblock bounded meta writes
 	Meta     *meta.Meta          // Segment metadata for state updates
 	broker   broker.Broker       // Broker for coordinator communication
 	alloc    allocator.Allocator // ID allocator for creating tasks
@@ -133,8 +134,13 @@ func NewCopySegmentChecker(
 	alloc allocator.Allocator,
 	copyMeta CopySegmentMeta,
 ) CopySegmentChecker {
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	childCtx, cancel := context.WithCancel(ctx) //nolint:gosec // G118: cancel is stored in struct and called in Close()
 	return &Checker{
-		Ctx:       ctx,
+		Ctx:       childCtx,
+		cancel:    cancel,
 		Meta:      mt,
 		broker:    broker,
 		alloc:     alloc,
@@ -202,6 +208,9 @@ func (c *Checker) Start() {
 // This can be called multiple times safely (only closes once).
 func (c *Checker) Close() {
 	c.closeOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
 		close(c.closeChan)
 	})
 }
@@ -590,17 +599,28 @@ func (c *Checker) checkCopyingJob(job CopySegmentJob) {
 	c.finishJob(job, totalRows)
 }
 
-func (c *Checker) abortLegacyCopyGroups(job CopySegmentJob) error {
-	if c.Meta == nil {
+// legacyAbortGroupTimeout bounds each AbortProducerChange call (including
+// ReclaimSegmentChangeGroup's writeUntilDone loop) so a persistent catalog
+// error cannot hold Meta.groupMu indefinitely or block graceful shutdown.
+var legacyAbortGroupTimeout = 10 * time.Second
+
+func abortLegacyCopyGroups(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta, jobID int64) error {
+	if mt == nil {
 		return nil
 	}
-	for _, t := range c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId()) {
-		g := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "")
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	for _, t := range copyMeta.GetTasksByJobID(ctx, jobID) {
+		g := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), "")
 		if g == nil || g.State == model.SegmentChangeStateCommitted {
 			continue
 		}
-		if err := c.Meta.AbortProducerChange(c.Ctx, g, "copy job failed"); err != nil {
-			if fresh := c.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), ""); fresh != nil && fresh.State == model.SegmentChangeStateCommitted {
+		abortCtx, cancel := context.WithTimeout(ctx, legacyAbortGroupTimeout)
+		err := mt.AbortProducerChange(abortCtx, g, "copy job failed")
+		cancel()
+		if err != nil {
+			if fresh := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, t.GetTaskId(), ""); fresh != nil && fresh.State == model.SegmentChangeStateCommitted {
 				continue
 			}
 			return err
@@ -609,35 +629,32 @@ func (c *Checker) abortLegacyCopyGroups(job CopySegmentJob) error {
 	return nil
 }
 
-func (c *Checker) failLegacyUpgradeJob(job CopySegmentJob) {
-	if err := c.abortLegacyCopyGroups(job); err != nil {
-		mlog.RatedWarn(c.Ctx, rate.Every(10*time.Second), "failed to abort legacy copy publication group before failing job",
-			mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
-		return
+func failLegacyCopyJob(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta, jobID int64) error {
+	if ctx == nil {
+		ctx = context.TODO()
 	}
-	if err := c.CopyMeta.UpdateJobStateAndReleaseRef(c.Ctx, job.GetJobId(),
+	if err := abortLegacyCopyGroups(ctx, mt, copyMeta, jobID); err != nil {
+		mlog.RatedWarn(ctx, rate.Every(10*time.Second), "failed to abort legacy copy publication group before failing job",
+			mlog.FieldJobID(jobID), mlog.Err(err))
+		return err
+	}
+	if err := copyMeta.UpdateJobStateAndReleaseRef(ctx, jobID,
 		UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
 		UpdateCopyJobReason(legacyUpgradeCopyJobFailReason)); err != nil {
-		mlog.RatedWarn(c.Ctx, rate.Every(10*time.Second), "failed to fail legacy upgrade copy job",
-			mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+		mlog.RatedWarn(ctx, rate.Every(10*time.Second), "failed to fail legacy upgrade copy job",
+			mlog.FieldJobID(jobID), mlog.Err(err))
+		return err
 	}
+	return nil
 }
 
-// finishJob completes the job by updating segments to Flushed and marking job as Completed.
-//
-// This is called when all tasks have completed successfully. It performs the final
-// steps to make the copied segments visible for querying.
-//
-// Process flow:
-//  1. Collect all target segment IDs from task ID mappings
-//  2. Update each target segment state to Flushed (makes them queryable)
-//  3. Update job state to Completed with completion timestamp and total rows
-//  4. Record job latency metrics
-//
-// Why update segments to Flushed:
-//   - Copied segments start in Growing state (not queryable)
-//   - Flushed state makes them available for query operations
-//   - This is the final step to complete the restore operation
+func (c *Checker) failLegacyUpgradeJob(job CopySegmentJob) {
+	_ = failLegacyCopyJob(c.Ctx, c.Meta, c.CopyMeta, job.GetJobId())
+}
+
+// finishJob completes a restore job after all tasks succeed by materializing
+// restored deletes, clearing IsImporting on non-L0 targets, completing the
+// restored collection publication, and marking the job Completed.
 //
 // Parameters:
 //   - job: The job to finish

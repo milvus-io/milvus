@@ -76,6 +76,7 @@ type CopySegmentInspector interface {
 // copySegmentInspector implements the CopySegmentInspector interface.
 type Inspector struct {
 	Ctx       context.Context      // Context for cancellation and logging
+	cancel    context.CancelFunc   // Cancels Ctx on Close to unblock bounded meta writes
 	Meta      *meta.Meta           // Segment metadata (for dropping failed target segments)
 	CopyMeta  CopySegmentMeta      // Copy job and task metadata
 	Scheduler task.GlobalScheduler // Task scheduler for dispatching to DataNodes
@@ -107,8 +108,13 @@ func NewCopySegmentInspector(
 	scheduler task.GlobalScheduler,
 	cluster session.Cluster,
 ) CopySegmentInspector {
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	childCtx, cancel := context.WithCancel(ctx) //nolint:gosec // G118: cancel is stored in struct and called in Close()
 	return &Inspector{
-		Ctx:       ctx,
+		Ctx:       childCtx,
+		cancel:    cancel,
 		Meta:      mt,
 		CopyMeta:  copyMeta,
 		Scheduler: scheduler,
@@ -176,6 +182,9 @@ func (s *Inspector) Start() {
 // Safe to call multiple times (uses sync.Once internally).
 func (s *Inspector) Close() {
 	s.closeOnce.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
 		close(s.closeChan)
 	})
 }
@@ -321,12 +330,19 @@ func (s *Inspector) processPending(task CopySegmentTask) {
 // - Logs warnings if drop fails but continues processing other segments
 // - Failed drops will be retried on next inspection cycle
 func (s *Inspector) ProcessFailed(task CopySegmentTask) {
+	ctx := s.Ctx
+	if ctx == nil {
+		ctx = context.TODO()
+	}
 	if group := s.Meta.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); group != nil {
 		if group.State == model.SegmentChangeStateCommitted {
 			return
 		}
-		if err := s.Meta.AbortProducerChange(s.Ctx, group, "copy task failed"); err != nil {
-			mlog.Warn(s.Ctx, "cannot reclaim failed copy publication", mlog.FieldTaskID(task.GetTaskId()), mlog.Err(err))
+		abortCtx, cancel := context.WithTimeout(ctx, legacyAbortGroupTimeout)
+		err := s.Meta.AbortProducerChange(abortCtx, group, "copy task failed")
+		cancel()
+		if err != nil {
+			mlog.Warn(ctx, "cannot reclaim failed copy publication", mlog.FieldTaskID(task.GetTaskId()), mlog.Err(err))
 			return
 		}
 	}
@@ -337,19 +353,25 @@ func (s *Inspector) ProcessFailed(task CopySegmentTask) {
 }
 
 func (s *Inspector) dropTargetSegment(jobID, targetSegID int64) {
-	segment := s.Meta.GetSegment(s.Ctx, targetSegID)
-	if segment == nil || (segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) {
+	ctx := s.Ctx
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	segment := s.Meta.GetSegment(ctx, targetSegID)
+	if segment == nil ||
+		(segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) ||
+		(segment.GetState() == commonpb.SegmentState_Flushed && !segment.GetIsImporting() && !segment.GetIsInvisible()) {
 		return
 	}
-	err := s.Meta.UpdateSegmentsInfo(s.Ctx,
+	err := s.Meta.UpdateSegmentsInfo(ctx,
 		meta.UpdateStatusOperator(targetSegID, commonpb.SegmentState_Dropped),
 		meta.UpdateIsImporting(targetSegID, false))
 	if err != nil {
-		mlog.RatedWarn(s.Ctx, rate.Every(10*time.Second), "failed to drop target segment after copy task failed",
+		mlog.RatedWarn(ctx, rate.Every(10*time.Second), "failed to drop target segment after copy task failed",
 			mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID), mlog.Err(err))
 		return
 	}
-	mlog.Info(s.Ctx, "dropped target segment after copy task failed",
+	mlog.Info(ctx, "dropped target segment after copy task failed",
 		mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID))
 }
 
@@ -362,7 +384,7 @@ func (s *Inspector) releaseTerminalWorker(task CopySegmentTask) {
 		return
 	}
 	if s.Scheduler != nil {
-		s.Scheduler.AbortAndRemoveTask(task.GetTaskId())
+		s.Scheduler.RemoveTask(task.GetTaskId())
 	}
 	task.DropTaskOnWorker(s.Cluster)
 }

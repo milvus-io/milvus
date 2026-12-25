@@ -579,6 +579,241 @@ func TestSegmentChangeLegacyCopyCheckerAbortsReadyGroupBeforePublish(t *testing.
 		"already-committed group must not be withdrawn by ProcessFailed")
 }
 
+type stubLostCopyCluster struct {
+	session.Cluster
+}
+
+func (s *stubLostCopyCluster) QueryCopySegment(nodeID int64, _ *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+	return nil, merr.WrapErrNodeNotFound(nodeID)
+}
+
+func TestSegmentChangeLegacyCopyCommittedSurvivesCleanerAndRestart(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+	m, _, result := seedMixProducer(t)
+	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1003, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7002,
+	})))
+	require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+		meta.UpdateBinlogsOperator(1003, result.Segments[0].InsertLogs, nil, nil, nil),
+	))
+
+	task := copysegment.CreateTestCopyTask(10, 1003).(*copysegment.Task)
+	task.Task.Load().TaskId = 3002
+	task.Task.Load().JobId = 300
+	task.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskCompleted
+	copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
+	require.NoError(t, err)
+
+	_, staged, err := m.StageAdmittedChange(t.Context(), &model.SegmentChangeGroup{
+		GroupID: 3002, SourceJobID: 3002,
+		Source: model.SegmentChangeSourceCopySegment, CollectionID: 10, NewSegmentIDs: []int64{1003}, PreserveMemberTimestamps: true,
+	}, true)
+	require.NoError(t, err)
+	require.True(t, staged)
+
+	scInspector := newSegmentChangeInspector(t.Context(), m, &stubSegmentChangeAllocator{})
+	scInspector.checkAllGroups(t.Context())
+	require.Equal(t, model.SegmentChangeStateCommitted, m.GetSegmentChangeGroup(t.Context(), 10, 3002).State)
+	require.False(t, m.GetSegment(t.Context(), 1003).GetIsInvisible())
+	require.False(t, m.GetSegment(t.Context(), 1003).GetIsImporting())
+
+	job := &copysegment.Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId: 300, CollectionId: 10,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: false,
+			IdMappings:        task.GetIdMappings(),
+		},
+	}
+	require.NoError(t, copyMeta.AddTask(t.Context(), task))
+	require.NoError(t, copyMeta.AddJob(t.Context(), job))
+
+	// Run real segmentChangeCleaner: COMMITTED copy group must be retained while
+	// task 3002 still exists under Failed job 300.
+	cleaner := &segmentChangeCleaner{mt: m, copyMeta: copyMeta}
+	cleaner.clean(t.Context(), m.GetSegmentChangeGroupsByCollection(t.Context(), 10))
+	require.NotNil(t, m.GetSegmentChangeGroup(t.Context(), 10, 3002),
+		"cleaner must retain COMMITTED copy group while task still exists under a Failed job")
+
+	// Repeated inspector sweeps after cleaner runs must keep committed segment 1003 Flushed.
+	oldInterval := Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue("0.01")
+	defer Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue(oldInterval)
+	csInspector := copysegment.NewCopySegmentInspector(t.Context(), m, copyMeta, nil, nil)
+	inspDone := make(chan struct{})
+	go func() {
+		defer close(inspDone)
+		csInspector.Start()
+	}()
+	time.Sleep(50 * time.Millisecond)
+	csInspector.Close()
+	<-inspDone
+	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 1003).GetState())
+
+	// Simulate coordinator restart from persisted catalog, run cleaner + inspector again.
+	reloadedMeta := reloadSegmentChangeMeta(t, m)
+	reloadedCopyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), reloadedMeta.Catalog, reloadedMeta, nil, nil, nil)
+	require.NoError(t, err)
+	reloadedCleaner := &segmentChangeCleaner{mt: reloadedMeta, copyMeta: reloadedCopyMeta}
+	reloadedCleaner.clean(t.Context(), reloadedMeta.GetSegmentChangeGroupsByCollection(t.Context(), 10))
+	require.NotNil(t, reloadedMeta.GetSegmentChangeGroup(t.Context(), 10, 3002))
+
+	reloadedTask := reloadedCopyMeta.GetTask(t.Context(), 3002)
+	require.NotNil(t, reloadedTask)
+	(&copysegment.Inspector{Ctx: t.Context(), Meta: reloadedMeta, CopyMeta: reloadedCopyMeta}).ProcessFailed(reloadedTask)
+	require.Equal(t, commonpb.SegmentState_Flushed, reloadedMeta.GetSegment(t.Context(), 1003).GetState())
+
+	// Defense in depth: even if the COMMITTED group was already collected before
+	// upgrade, ProcessFailed must never drop an already-visible Flushed segment.
+	require.NoError(t, reloadedMeta.DeleteSegmentChangeGroup(t.Context(), 10, 3002))
+	(&copysegment.Inspector{Ctx: t.Context(), Meta: reloadedMeta, CopyMeta: reloadedCopyMeta}).ProcessFailed(reloadedTask)
+	require.Equal(t, commonpb.SegmentState_Flushed, reloadedMeta.GetSegment(t.Context(), 1003).GetState())
+}
+
+func TestSegmentChangeLegacyCopyWorkerLossAndLateSyncAbortSiblingGroup(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+
+	t.Run("lost_worker_aborts_sibling_ready_group", func(t *testing.T) {
+		m, _, result := seedMixProducer(t)
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1004, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7003,
+		})))
+		require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+			meta.UpdateBinlogsOperator(1004, result.Segments[0].InsertLogs, nil, nil, nil),
+		))
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1005, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Importing, IsImporting: true,
+		})))
+
+		copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
+		require.NoError(t, err)
+
+		taskA := copysegment.CreateTestCopyTask(10, 1004).(*copysegment.Task)
+		taskA.Task.Load().TaskId = 4001
+		taskA.Task.Load().JobId = 400
+		taskA.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskCompleted
+		taskB := copysegment.CreateTestCopyTask(10, 1005).(*copysegment.Task)
+		taskB.Ctx = t.Context()
+		taskB.Meta = m
+		taskB.CopyMeta = copyMeta
+		taskB.Task.Load().TaskId = 4002
+		taskB.Task.Load().JobId = 400
+		taskB.Task.Load().NodeId = 99
+		taskB.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+
+		job := &copysegment.Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 400, CollectionId: 10,
+				State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+				CreatesCollection: false,
+				IdMappings:        append(taskA.GetIdMappings(), taskB.GetIdMappings()...),
+			},
+		}
+		require.NoError(t, copyMeta.AddJob(t.Context(), job))
+		require.NoError(t, copyMeta.AddTask(t.Context(), taskA))
+		require.NoError(t, copyMeta.AddTask(t.Context(), taskB))
+
+		// Sibling task A has a READY group waiting for segmentChangeInspector.
+		groupA, staged, err := m.StageAdmittedChange(t.Context(), &model.SegmentChangeGroup{
+			GroupID: 4001, SourceJobID: 4001,
+			Source: model.SegmentChangeSourceCopySegment, CollectionID: 10, NewSegmentIDs: []int64{1004}, PreserveMemberTimestamps: true,
+		}, true)
+		require.NoError(t, err)
+		require.True(t, staged)
+		readyA := groupA.Clone()
+		readyA.State = model.SegmentChangeStateReady
+		require.NoError(t, m.UpdateSegmentChangeGroup(t.Context(), readyA))
+
+		// Task B reports lost worker BEFORE any Checker tick runs.
+		taskB.QueryTaskOnWorker(&stubLostCopyCluster{})
+		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, copyMeta.GetTask(t.Context(), 4002).GetState())
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(t.Context(), 400).GetState())
+
+		// Even if segmentChangeInspector runs immediately before Checker ticks,
+		// sibling group 4001 was already aborted so 1004 must never become visible.
+		scInspector := newSegmentChangeInspector(t.Context(), m, &stubSegmentChangeAllocator{})
+		scInspector.checkAllGroups(t.Context())
+		if seg := m.GetSegment(t.Context(), 1004); seg != nil {
+			require.True(t, seg.GetIsInvisible() || seg.GetState() == commonpb.SegmentState_Dropped,
+				"sibling READY group must be aborted before worker loss exposes Failed job")
+		}
+	})
+
+	t.Run("late_sync_aborts_sibling_ready_group", func(t *testing.T) {
+		m, _, result := seedMixProducer(t)
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1006, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7004,
+		})))
+		require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+			meta.UpdateBinlogsOperator(1006, result.Segments[0].InsertLogs, nil, nil, nil),
+		))
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1007, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Importing, IsImporting: true,
+		})))
+
+		copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
+		require.NoError(t, err)
+
+		taskA := copysegment.CreateTestCopyTask(10, 1006).(*copysegment.Task)
+		taskA.Task.Load().TaskId = 4003
+		taskA.Task.Load().JobId = 401
+		taskA.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskCompleted
+		taskB := copysegment.CreateTestCopyTask(10, 1007).(*copysegment.Task)
+		taskB.Ctx = t.Context()
+		taskB.Meta = m
+		taskB.CopyMeta = copyMeta
+		taskB.Task.Load().TaskId = 4004
+		taskB.Task.Load().JobId = 401
+		taskB.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+
+		job := &copysegment.Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 401, CollectionId: 10,
+				State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+				CreatesCollection: false,
+				IdMappings:        append(taskA.GetIdMappings(), taskB.GetIdMappings()...),
+			},
+		}
+		require.NoError(t, copyMeta.AddJob(t.Context(), job))
+		require.NoError(t, copyMeta.AddTask(t.Context(), taskA))
+		require.NoError(t, copyMeta.AddTask(t.Context(), taskB))
+
+		groupA, staged, err := m.StageAdmittedChange(t.Context(), &model.SegmentChangeGroup{
+			GroupID: 4003, SourceJobID: 4003,
+			Source: model.SegmentChangeSourceCopySegment, CollectionID: 10, NewSegmentIDs: []int64{1006}, PreserveMemberTimestamps: true,
+		}, true)
+		require.NoError(t, err)
+		require.True(t, staged)
+		readyA := groupA.Clone()
+		readyA.State = model.SegmentChangeStateReady
+		require.NoError(t, m.UpdateSegmentChangeGroup(t.Context(), readyA))
+
+		// Late completion sync on task B rejects legacy job BEFORE any Checker tick runs.
+		syncErr := copysegment.SyncCopySegmentTask(t.Context(), taskB, &datapb.QueryCopySegmentResponse{
+			TaskID: 4004,
+			State:  datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+			SegmentResults: []*datapb.CopySegmentResult{
+				{SegmentId: 1007, ImportedRows: 10},
+			},
+		}, copyMeta, m, nil)
+		require.ErrorIs(t, syncErr, merr.ErrServiceInternal)
+		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, copyMeta.GetTask(t.Context(), 4004).GetState())
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(t.Context(), 401).GetState())
+
+		// Sibling group 4003 must already be aborted so segmentChangeInspector cannot publish 1006.
+		scInspector := newSegmentChangeInspector(t.Context(), m, &stubSegmentChangeAllocator{})
+		scInspector.checkAllGroups(t.Context())
+		if seg := m.GetSegment(t.Context(), 1006); seg != nil {
+			require.True(t, seg.GetIsInvisible() || seg.GetState() == commonpb.SegmentState_Dropped,
+				"sibling READY group must be aborted before late sync exposes Failed job")
+		}
+	})
+}
+
 func TestSegmentChangeExternalRefreshMembership(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 	const origin uint64 = 123

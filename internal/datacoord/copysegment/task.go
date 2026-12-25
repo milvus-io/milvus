@@ -504,27 +504,37 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 // markTaskAndJobFailed marks both task and job as failed with the given reason.
 // This implements fail-fast design: user should know immediately if restore is failing.
 func (t *Task) markTaskAndJobFailed(reason string) {
-	updateErr := t.CopyMeta.UpdateTask(context.TODO(), t.GetTaskId(),
+	ctx := t.Ctx
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	job := t.CopyMeta.GetJob(ctx, t.GetJobId())
+	isLegacy := isLegacyUpgradeCopyJob(job)
+	if isLegacy {
+		reason = legacyUpgradeCopyJobFailReason
+	}
+	updateErr := t.CopyMeta.UpdateTask(ctx, t.GetTaskId(),
 		UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
 		UpdateCopyTaskReason(reason))
 	if updateErr != nil {
-		mlog.Warn(context.TODO(), "failed to update copy segment task state to failed",
+		mlog.Warn(ctx, "failed to update copy segment task state to failed",
 			WrapCopySegmentTaskLog(t, mlog.Err(updateErr))...)
 		return
 	}
 
-	// Sync job state immediately (fail-fast)
-	job := t.CopyMeta.GetJob(context.TODO(), t.GetJobId())
+	// Sync job state immediately (fail-fast). Legacy upgrade jobs must abort
+	// any uncommitted sibling publication groups before exposing Failed.
 	if job != nil && job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
-		updateErr = t.CopyMeta.UpdateJobStateAndReleaseRef(context.TODO(), t.GetJobId(),
+		if isLegacy {
+			_ = failLegacyCopyJob(ctx, t.Meta, t.CopyMeta, t.GetJobId())
+		} else if updateErr = t.CopyMeta.UpdateJobStateAndReleaseRef(ctx, t.GetJobId(),
 			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-			UpdateCopyJobReason(reason))
-		if updateErr != nil {
-			mlog.Warn(t.Ctx, "failed to update job state to Failed",
+			UpdateCopyJobReason(reason)); updateErr != nil {
+			mlog.Warn(ctx, "failed to update job state to Failed",
 				mlog.FieldJobID(t.GetJobId()), mlog.Err(updateErr))
 		}
 	}
-	mlog.Warn(context.TODO(), "copy segment task failed",
+	mlog.Warn(ctx, "copy segment task failed",
 		WrapCopySegmentTaskLog(t, mlog.String("reason", reason))...)
 }
 
@@ -1416,7 +1426,7 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		}
 		if group := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); group != nil {
 			if group.State == model.SegmentChangeStateFailed || group.State == model.SegmentChangeStateAborted {
-				return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrDataIntegrityMsg("copy publication group %d failed: %s", group.GroupID, group.FailReason))
+				return failCopySegmentSync(ctx, task, copyMeta, mt, merr.WrapErrDataIntegrityMsg("copy publication group %d failed: %s", group.GroupID, group.FailReason))
 			}
 			wakeBackfill = true
 			return copyMeta.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted), UpdateCopyTaskCleanup(false))
@@ -1433,13 +1443,13 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		}
 		job := copyMeta.GetJob(ctx, task.GetJobId())
 		if job == nil {
-			return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrServiceInternalMsg("copy segment job %d not found", task.GetJobId()))
+			return failCopySegmentSync(ctx, task, copyMeta, mt, merr.WrapErrServiceInternalMsg("copy segment job %d not found", task.GetJobId()))
 		}
 		if isLegacyUpgradeCopyJob(job) {
-			return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrServiceInternalMsg("%s", legacyUpgradeCopyJobFailReason))
+			return failCopySegmentSync(ctx, task, copyMeta, mt, merr.WrapErrServiceInternalMsg("%s", legacyUpgradeCopyJobFailReason))
 		}
 		if err := validateV0CopyDestinations(task, resp.GetSegmentResults(), mt); err != nil {
-			return failCopySegmentSync(ctx, task, copyMeta, err)
+			return failCopySegmentSync(ctx, task, copyMeta, mt, err)
 		}
 		verified := make([]map[int64]int64, len(results))
 		io := packed.NewManifestIOContext(min(max(1, len(results)), meta.SegmentIndexManifestReadConcurrency()))
@@ -1451,17 +1461,17 @@ func SyncCopySegmentTask(ctx context.Context, task CopySegmentTask, resp *datapb
 		})
 		io.Close()
 		if err != nil {
-			return failCopySegmentSync(ctx, task, copyMeta, err)
+			return failCopySegmentSync(ctx, task, copyMeta, mt, err)
 		}
 		for i, result := range results {
 			if err := validateCopiedManifestIndexPlacement(result, task, mt, indexMeta, verified[i]); err != nil {
-				return failCopySegmentSync(ctx, task, copyMeta, err)
+				return failCopySegmentSync(ctx, task, copyMeta, mt, err)
 			}
 		}
 		for i, result := range results {
 			segment := mt.GetSegment(ctx, result.GetSegmentId())
 			if segment == nil {
-				return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrSegmentNotFound(result.GetSegmentId()))
+				return failCopySegmentSync(ctx, task, copyMeta, mt, merr.WrapErrSegmentNotFound(result.GetSegmentId()))
 			}
 			if err := installCopySegmentResult(ctx, result, task, copyMeta, mt, indexMeta, verified[i]); err != nil {
 				return err
@@ -1826,7 +1836,7 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 		return checkInstalledCopyReplay(task, segment, result)
 	}
 	if !meta.IsSegmentHealthy(segment) {
-		return failCopySegmentSync(ctx, task, copyMeta, merr.WrapErrSegmentNotFound(result.GetSegmentId()))
+		return failCopySegmentSync(ctx, task, copyMeta, mt, merr.WrapErrSegmentNotFound(result.GetSegmentId()))
 	}
 	// Update binlog info and segment state to Flushed.
 	// Keep IsImporting=true until Checker.finishJob completes delete materialization.
@@ -1890,7 +1900,7 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 		}
 	}
 	if err := validateCopiedManifestIndexPlacement(result, task, mt, indexMeta, publishedBuilds); err != nil {
-		return failCopySegmentSync(ctx, task, copyMeta, err)
+		return failCopySegmentSync(ctx, task, copyMeta, mt, err)
 	}
 
 	// Sync vector/scalar indexes
@@ -1924,7 +1934,7 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 	var err error
 	manifestUpdates, err = mt.UpdateSegmentsInfoWithoutNotify(ctx, operators...)
 	if err != nil {
-		return failCopySegmentSync(ctx, task, copyMeta, err)
+		return failCopySegmentSync(ctx, task, copyMeta, mt, err)
 	}
 	if summaryMode {
 		if published := mt.GetSegment(ctx, result.GetSegmentId()); published != nil {
@@ -1995,22 +2005,32 @@ func copiedFieldSizesOperator(task CopySegmentTask, result *datapb.CopySegmentRe
 	}
 }
 
-func failCopySegmentSync(ctx context.Context, task CopySegmentTask, copyMeta CopySegmentMeta, err error) error {
+func failCopySegmentSync(ctx context.Context, task CopySegmentTask, copyMeta CopySegmentMeta, mt *meta.Meta, err error) error {
+	job := copyMeta.GetJob(ctx, task.GetJobId())
+	isLegacy := isLegacyUpgradeCopyJob(job)
+	reason := err.Error()
+	if isLegacy {
+		reason = legacyUpgradeCopyJobFailReason
+	}
 	// On error, mark task and job as failed
 	updateErr := copyMeta.UpdateTask(ctx, task.GetTaskId(),
 		UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
-		UpdateCopyTaskReason(err.Error()))
+		UpdateCopyTaskReason(reason))
 	if updateErr != nil {
 		mlog.Warn(ctx, "failed to update task state to Failed",
 			mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
 	}
 
-	updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
-		UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-		UpdateCopyJobReason(err.Error()))
-	if updateErr != nil {
-		mlog.Warn(ctx, "failed to update job state to Failed",
-			mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
+	if isLegacy {
+		_ = failLegacyCopyJob(ctx, mt, copyMeta, task.GetJobId())
+	} else {
+		updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
+			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
+			UpdateCopyJobReason(reason))
+		if updateErr != nil {
+			mlog.Warn(ctx, "failed to update job state to Failed",
+				mlog.FieldJobID(task.GetJobId()), mlog.Err(updateErr))
+		}
 	}
 
 	mlog.Warn(ctx, "update copy segment binlogs failed",

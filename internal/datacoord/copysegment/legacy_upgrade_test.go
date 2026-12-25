@@ -18,6 +18,7 @@ package copysegment
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -588,6 +589,159 @@ func TestLegacyUpgradeFailAbortsUncommittedGroupBeforeExposingFailed(t *testing.
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(ctx, 601).GetState())
 
 	// Nil Meta guard in abortLegacyCopyGroups returns cleanly.
-	nilChecker := NewCopySegmentChecker(ctx, nil, nil, nil, copyMeta).(*Checker)
-	require.NoError(t, nilChecker.abortLegacyCopyGroups(job2))
+	require.NoError(t, abortLegacyCopyGroups(ctx, nil, copyMeta, job2.GetJobId()))
+}
+
+func TestLegacyUpgradeAbortBoundsReclaimFailureAndReleasesLock(t *testing.T) {
+	t.Run("reclaim_timeout_releases_group_lock", func(t *testing.T) {
+		oldTimeout := legacyAbortGroupTimeout
+		legacyAbortGroupTimeout = 80 * time.Millisecond
+		t.Cleanup(func() { legacyAbortGroupTimeout = oldTimeout })
+
+		ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 701, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, IsImporting: true, NumOfRows: 10,
+		})))
+		_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+			GroupID: 7001, SourceJobID: 7001,
+			Source: model.SegmentChangeSourceCopySegment, CollectionID: 200, NewSegmentIDs: []int64{701},
+		}, true)
+		require.NoError(t, err)
+		require.True(t, staged)
+
+		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 701, PartitionId: 10}}
+		job := &Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 700, CollectionId: 200,
+				State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+				CreatesCollection: false,
+				IdMappings:        mappings,
+			},
+			Tr: timerecord.NewTimeRecorder("reclaim-timeout"),
+		}
+		require.NoError(t, copyMeta.AddJob(ctx, job))
+		task := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t7001"), Times: taskcommon.NewTimes()}
+		task.Task.Store(&datapb.CopySegmentTask{
+			TaskId: 7001, JobId: 700, CollectionId: 200, NodeId: meta.NullNodeID,
+			State: datapb.CopySegmentTaskState_CopySegmentTaskInProgress, IdMappings: mappings,
+		})
+		require.NoError(t, copyMeta.AddTask(ctx, task))
+
+		checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+		defer checker.Close()
+
+		// Allow the first catalog update (UpdateSegmentChangeGroup -> ABORTED),
+		// then fail all subsequent updates (ReclaimSegmentChangeGroup writeUntilDone).
+		var calls atomic.Int32
+		var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+		catPatch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+			func(c *kvdatacoord.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+				if calls.Add(1) == 1 {
+					return origUpdate(c, callCtx, actions...)
+				}
+				return merr.ErrServiceUnavailable
+			},
+		).Build()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			checker.checkCopyingJob(job)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			catPatch.UnPatch()
+			t.Fatal("checkCopyingJob did not exit within bounded reclaim timeout")
+		}
+		catPatch.UnPatch()
+
+		// Verify groupMu was released and group is durably ABORTED.
+		g := m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 7001, "")
+		require.NotNil(t, g)
+		require.Equal(t, model.SegmentChangeStateAborted, g.State)
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copyMeta.GetJob(ctx, 700).GetState())
+
+		// Next tick after catalog recovers finishes reclaim and marks job Failed.
+		checker.checkCopyingJob(job)
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(ctx, 700).GetState())
+		seg := m.GetSegment(ctx, 701)
+		require.True(t, seg == nil || seg.GetState() == commonpb.SegmentState_Dropped)
+	})
+
+	t.Run("checker_close_cancels_in_flight_reclaim", func(t *testing.T) {
+		oldTimeout := legacyAbortGroupTimeout
+		legacyAbortGroupTimeout = 30 * time.Second
+		t.Cleanup(func() { legacyAbortGroupTimeout = oldTimeout })
+
+		ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 702, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, IsImporting: true, NumOfRows: 10,
+		})))
+		_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+			GroupID: 7002, SourceJobID: 7002,
+			Source: model.SegmentChangeSourceCopySegment, CollectionID: 200, NewSegmentIDs: []int64{702},
+		}, true)
+		require.NoError(t, err)
+		require.True(t, staged)
+
+		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 2, TargetSegmentId: 702, PartitionId: 10}}
+		job := &Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 701, CollectionId: 200,
+				State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+				CreatesCollection: false,
+				IdMappings:        mappings,
+			},
+			Tr: timerecord.NewTimeRecorder("close-reclaim"),
+		}
+		require.NoError(t, copyMeta.AddJob(ctx, job))
+		task := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t7002"), Times: taskcommon.NewTimes()}
+		task.Task.Store(&datapb.CopySegmentTask{
+			TaskId: 7002, JobId: 701, CollectionId: 200, NodeId: meta.NullNodeID,
+			State: datapb.CopySegmentTaskState_CopySegmentTaskInProgress, IdMappings: mappings,
+		})
+		require.NoError(t, copyMeta.AddTask(ctx, task))
+
+		checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+		reclaimEntered := make(chan struct{})
+		var calls atomic.Int32
+		var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+		catPatch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+			func(c *kvdatacoord.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+				n := calls.Add(1)
+				if n == 1 {
+					return origUpdate(c, callCtx, actions...)
+				}
+				if n == 2 {
+					close(reclaimEntered)
+				}
+				return merr.ErrServiceUnavailable
+			},
+		).Build()
+		defer catPatch.UnPatch()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			checker.checkCopyingJob(job)
+		}()
+		select {
+		case <-reclaimEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reclaim write was not entered")
+		}
+		checker.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Checker.Close did not unblock in-flight reclaim")
+		}
+		// groupMu must be unlocked immediately after Close unblocks reclaim.
+		g := m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 7002, "")
+		require.NotNil(t, g)
+		require.Equal(t, model.SegmentChangeStateAborted, g.State)
+	})
 }
