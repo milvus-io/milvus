@@ -31,31 +31,34 @@ import (
 // so neither that position nor the maximum selected Delete is a certificate.
 func (t *L0CompactionTask) transformCursorUpdates(ctx context.Context, outputs []*datapb.CompactionSegment) ([]meta.UpdateOperator, error) {
 	m, ok := t.meta.(*meta.Meta)
-	if !ok || m.StreamingNodeCatalog == nil || t.GetTaskProto().GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction || len(outputs) == 0 {
+	if !ok || t.GetTaskProto().GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction || len(outputs) == 0 {
 		// Legacy owners have no materialization certificate. Restore applies
 		// source-table Deletes and must retain the target WAL's restore cursor.
 		return nil, nil
 	}
 	task := t.GetTaskProto()
 	channel := task.GetChannel()
-	// Capture M before SegmentMeta: observing it proves every physical group
-	// through M was already durably registered, including other partitions.
-	base, err := m.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(channel), channel)
-	if err != nil {
-		return nil, err
-	}
-	if base == nil || base.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED || base.GetTransformMaterializedTimeTick() == 0 {
-		return nil, nil
-	}
-	inputs := make(map[int64]struct{}, len(task.GetInputSegments()))
-	var through uint64
-	for _, id := range task.GetInputSegments() {
-		inputs[id] = struct{}{}
-		if input := m.GetSegment(ctx, id); input != nil {
-			through = max(through, meta.SegmentEffectiveDmlTs(input.SegmentInfo))
+	through := task.GetL0DispatchThrough()
+	if through == 0 {
+		// Legacy tasks have no captured prefix. Retain their conservative
+		// certificate derived from actual inputs and the current durable M.
+		if m.StreamingNodeCatalog == nil {
+			return nil, nil
 		}
+		base, err := m.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(channel), channel)
+		if err != nil {
+			return nil, err
+		}
+		if base.GetTransformMaterializedTimeTick() == 0 || base.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+			return nil, nil
+		}
+		for _, id := range task.GetInputSegments() {
+			if input := m.GetSegment(ctx, id); input != nil {
+				through = max(through, meta.SegmentEffectiveDmlTs(input.SegmentInfo))
+			}
+		}
+		through = min(through, base.GetTransformMaterializedTimeTick())
 	}
-	through = min(through, base.GetTransformMaterializedTimeTick())
 	if through == 0 {
 		return nil, nil
 	}
@@ -63,6 +66,10 @@ func (t *L0CompactionTask) transformCursorUpdates(ctx context.Context, outputs [
 	// result is a hole, even when another task has reserved it. Its first
 	// Delete is excluded from the certified prefix. Unknown positions block
 	// advancement; they are never interpreted as an unbounded interval.
+	inputs := make(map[int64]struct{}, len(task.GetInputSegments()))
+	for _, id := range task.GetInputSegments() {
+		inputs[id] = struct{}{}
+	}
 	holes := make(map[int64]uint64)
 	for _, input := range m.SelectSegments(ctx, meta.WithCollection(task.GetCollectionID()), meta.WithChannel(channel), meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool {
 		return s.GetLevel() == datapb.SegmentLevel_L0 && meta.IsSegmentHealthy(s)

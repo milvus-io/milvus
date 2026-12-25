@@ -21,6 +21,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"golang.org/x/exp/rand"
 
@@ -307,4 +308,12 @@ func (suite *PackedTestSuite) TestFilesystemMetrics() {
 	suite.NoError(err)
 	suite.Contains(afterRead, "origin")
 	suite.Greater(afterRead["origin"].ReadBytes, afterWrite["origin"].ReadBytes, "read bytes should increase")
+}
+
+func TestPackedReaderSchemaDiscoveryPathCount(t *testing.T) {
+	for _, paths := range [][]string{nil, {"first", "second"}} {
+		reader, err := NewPackedReader(paths, nil, 1024, nil, nil)
+		require.ErrorContains(t, err, "schema discovery requires one file")
+		require.Nil(t, reader)
+	}
 }

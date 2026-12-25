@@ -21,8 +21,11 @@ import (
 	"path"
 	"time"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // LoadBM25StatsFromPaths loads BM25 stats from resolved file paths grouped by field ID.
@@ -79,7 +82,7 @@ func LoadBM25StatsFromPaths(ctx context.Context, chunkManager storage.ChunkManag
 // LoadStatsFromPaths loads bloom filter stats from resolved file paths.
 // It handles CompoundStatsType detection based on the last path component,
 // similar to LoadStats but accepts pre-resolved paths instead of FieldBinlog.
-func LoadStatsFromPaths(ctx context.Context, chunkManager storage.ChunkManager, segmentID int64, paths []string) ([]*storage.PkStatistics, error) {
+func LoadStatsFromPaths(ctx context.Context, chunkManager storage.ChunkManager, segmentID int64, paths []string, pkField *schemapb.FieldSchema) ([]*storage.PkStatistics, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
@@ -104,9 +107,15 @@ func LoadStatsFromPaths(ctx context.Context, chunkManager storage.ChunkManager, 
 		log.Warn(ctx, "failed to load bloom filter files", mlog.Err(err))
 		return nil, err
 	}
+	if len(values) != len(paths) {
+		return nil, merr.WrapErrDataIntegrityMsg("segment %d received %d of %d bloom filter files", segmentID, len(values), len(paths))
+	}
 
 	blobs := make([]*storage.Blob, 0, len(values))
-	for _, v := range values {
+	for i, v := range values {
+		if len(v) == 0 {
+			return nil, merr.WrapErrDataIntegrityMsg("segment %d has an empty bloom filter file %s", segmentID, paths[i])
+		}
 		blobs = append(blobs, &storage.Blob{Value: v})
 	}
 
@@ -120,10 +129,25 @@ func LoadStatsFromPaths(ctx context.Context, chunkManager storage.ChunkManager, 
 		log.Warn(ctx, "failed to deserialize bloom filter stats", mlog.Err(err))
 		return nil, err
 	}
+	if len(stats) == 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("segment %d has no decoded bloom filter stats", segmentID)
+	}
 
 	var size uint
 	result := make([]*storage.PkStatistics, 0, len(stats))
-	for _, stat := range stats {
+	for i, stat := range stats {
+		// The decode fallback has no bitset or hashes.
+		if stat == nil || stat.BF == nil ||
+			(stat.BF.Type() != bloomfilter.AlwaysTrueBF && (stat.BF.Cap() == 0 || stat.BF.K() == 0)) {
+			return nil, merr.WrapErrDataIntegrityMsg("segment %d has invalid bloom filter stats at index %d", segmentID, i)
+		}
+		if stat.FieldID != pkField.GetFieldID() || stat.PkType != int64(pkField.GetDataType()) {
+			return nil, merr.WrapErrDataIntegrityMsg("segment %d bloom filter %d has field %d type %d, expected field %d type %d",
+				segmentID, i, stat.FieldID, stat.PkType, pkField.GetFieldID(), pkField.GetDataType())
+		}
+		if stat.MinPk != nil && stat.MaxPk != nil && stat.MinPk.GT(stat.MaxPk) {
+			return nil, merr.WrapErrDataIntegrityMsg("segment %d bloom filter %d has inverted PK bounds", segmentID, i)
+		}
 		pkStat := &storage.PkStatistics{
 			PkFilter: stat.BF,
 			MinPK:    stat.MinPk,

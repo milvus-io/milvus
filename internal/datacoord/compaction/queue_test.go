@@ -26,6 +26,15 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
+func dequeueForTest(q *CompactionQueue) (ctask.CompactionTask, error) {
+	item, err := q.dequeueAndReserve()
+	if err != nil {
+		return nil, err
+	}
+	q.releaseSlot(nil)
+	return item.value, nil
+}
+
 func TestCompactionQueue(t *testing.T) {
 	t1 := &ctask.MixCompactionTask{}
 	t1.SetTask(&datapb.CompactionTask{
@@ -56,13 +65,13 @@ func TestCompactionQueue(t *testing.T) {
 		err = cq.Enqueue(&ctask.MixCompactionTask{})
 		assert.Error(t, err)
 
-		task, err := cq.Dequeue()
+		task, err := dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(1), task.GetTaskProto().GetPlanID())
-		task, err = cq.Dequeue()
+		task, err = dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(2), task.GetTaskProto().GetPlanID())
-		task, err = cq.Dequeue()
+		task, err = dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(3), task.GetTaskProto().GetPlanID())
 	})
@@ -78,13 +87,13 @@ func TestCompactionQueue(t *testing.T) {
 		err = cq.Enqueue(&ctask.MixCompactionTask{})
 		assert.Error(t, err)
 
-		task, err := cq.Dequeue()
+		task, err := dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTaskProto().GetType())
-		task, err = cq.Dequeue()
+		task, err = dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, datapb.CompactionType_MixCompaction, task.GetTaskProto().GetType())
-		task, err = cq.Dequeue()
+		task, err = dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, datapb.CompactionType_ClusteringCompaction, task.GetTaskProto().GetType())
 	})
@@ -100,13 +109,13 @@ func TestCompactionQueue(t *testing.T) {
 		err = cq.Enqueue(&ctask.MixCompactionTask{})
 		assert.Error(t, err)
 
-		task, err := cq.Dequeue()
+		task, err := dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, datapb.CompactionType_MixCompaction, task.GetTaskProto().GetType())
-		task, err = cq.Dequeue()
+		task, err = dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTaskProto().GetType())
-		task, err = cq.Dequeue()
+		task, err = dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, datapb.CompactionType_ClusteringCompaction, task.GetTaskProto().GetType())
 	})
@@ -122,15 +131,15 @@ func TestCompactionQueue(t *testing.T) {
 		err = cq.Enqueue(&ctask.MixCompactionTask{})
 		assert.Error(t, err)
 
-		task, err := cq.Dequeue()
+		task, err := dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTaskProto().GetType())
 
 		cq.UpdatePrioritizer(DefaultPrioritizer)
-		task, err = cq.Dequeue()
+		task, err = dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(2), task.GetTaskProto().GetPlanID())
-		task, err = cq.Dequeue()
+		task, err = dequeueForTest(cq)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(3), task.GetTaskProto().GetPlanID())
 	})
@@ -169,7 +178,7 @@ func TestConcurrency(t *testing.T) {
 	wg.Add(c)
 	for i := 0; i < c; i++ {
 		go func() {
-			_, err := cq.Dequeue()
+			_, err := dequeueForTest(cq)
 			assert.NoError(t, err)
 			wg.Done()
 		}()
@@ -322,7 +331,7 @@ func TestCompactionQueue_SyncPrioritizer(t *testing.T) {
 				task := &ctask.MixCompactionTask{}
 				task.SetTask(&datapb.CompactionTask{PlanID: int64(i), Type: datapb.CompactionType_MixCompaction})
 				_ = cq.Enqueue(task)
-				_, _ = cq.Dequeue()
+				_, _ = dequeueForTest(cq)
 			}
 		}()
 		wg.Wait()

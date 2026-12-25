@@ -2029,6 +2029,8 @@ message CompactionTask{
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
   HashSplitRouting split_routing = 32; // Retain HashSplitCompaction routing across rescheduling.
+  // Inclusive end of the complete L0 prefix selected for this task. Zero for legacy plans.
+  uint64 l0_dispatch_through = 33;
 }
 
 message PartitionStatsInfo {

@@ -61,7 +61,7 @@ func (_c *MockTriggerManager_InitForceMergeMemoryQuerier_Call) RunAndReturn(run 
 }
 
 // ManualTrigger provides a mock function with given fields: ctx, req
-func (_m *MockTriggerManager) ManualTrigger(ctx context.Context, req *milvuspb.ManualCompactionRequest) (int64, error) {
+func (_m *MockTriggerManager) ManualTrigger(ctx context.Context, req *milvuspb.ManualCompactionRequest) (int64, int, error) {
 	ret := _m.Called(ctx, req)
 
 	if len(ret) == 0 {
@@ -69,8 +69,9 @@ func (_m *MockTriggerManager) ManualTrigger(ctx context.Context, req *milvuspb.M
 	}
 
 	var r0 int64
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.ManualCompactionRequest) (int64, error)); ok {
+	var r1 int
+	var r2 error
+	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.ManualCompactionRequest) (int64, int, error)); ok {
 		return rf(ctx, req)
 	}
 	if rf, ok := ret.Get(0).(func(context.Context, *milvuspb.ManualCompactionRequest) int64); ok {
@@ -79,13 +80,19 @@ func (_m *MockTriggerManager) ManualTrigger(ctx context.Context, req *milvuspb.M
 		r0 = ret.Get(0).(int64)
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, *milvuspb.ManualCompactionRequest) error); ok {
+	if rf, ok := ret.Get(1).(func(context.Context, *milvuspb.ManualCompactionRequest) int); ok {
 		r1 = rf(ctx, req)
 	} else {
-		r1 = ret.Error(1)
+		r1 = ret.Get(1).(int)
 	}
 
-	return r0, r1
+	if rf, ok := ret.Get(2).(func(context.Context, *milvuspb.ManualCompactionRequest) error); ok {
+		r2 = rf(ctx, req)
+	} else {
+		r2 = ret.Error(2)
+	}
+
+	return r0, r1, r2
 }
 
 // MockTriggerManager_ManualTrigger_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ManualTrigger'
@@ -107,12 +114,12 @@ func (_c *MockTriggerManager_ManualTrigger_Call) Run(run func(ctx context.Contex
 	return _c
 }
 
-func (_c *MockTriggerManager_ManualTrigger_Call) Return(_a0 int64, _a1 error) *MockTriggerManager_ManualTrigger_Call {
-	_c.Call.Return(_a0, _a1)
+func (_c *MockTriggerManager_ManualTrigger_Call) Return(_a0 int64, _a1 int, _a2 error) *MockTriggerManager_ManualTrigger_Call {
+	_c.Call.Return(_a0, _a1, _a2)
 	return _c
 }
 
-func (_c *MockTriggerManager_ManualTrigger_Call) RunAndReturn(run func(context.Context, *milvuspb.ManualCompactionRequest) (int64, error)) *MockTriggerManager_ManualTrigger_Call {
+func (_c *MockTriggerManager_ManualTrigger_Call) RunAndReturn(run func(context.Context, *milvuspb.ManualCompactionRequest) (int64, int, error)) *MockTriggerManager_ManualTrigger_Call {
 	_c.Call.Return(run)
 	return _c
 }

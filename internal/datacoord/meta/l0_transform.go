@@ -16,6 +16,39 @@
 
 package meta
 
+import (
+	"context"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+)
+
+// HasPendingL0Updates includes reserved inputs. Turning off admission cannot
+// make an already committed update safe for a DELETE-only worker.
+func HasPendingL0Updates(ctx context.Context, m CompactionMeta, collection int64, channel string) bool {
+	match := SegmentFilterFunc(func(s *SegmentInfo) bool {
+		if s.GetCollectionID() != collection || s.GetLevel() != datapb.SegmentLevel_L0 || !IsSegmentHealthy(s) {
+			return false
+		}
+		for _, field := range s.GetDeltalogs() {
+			for _, file := range field.GetBinlogs() {
+				if file.GetUpdateKeys() != 0 {
+					return true
+				}
+			}
+		}
+		return false
+	})
+	if live, ok := m.(*Meta); ok {
+		found := false
+		live.Segments.RangeReused(func(*SegmentInfo) bool {
+			found = true
+			return false
+		}, WithChannel(channel), match)
+		return found
+	}
+	return len(m.SelectSegments(ctx, WithChannel(channel), match)) != 0
+}
+
 // AdvanceL0TransformCursor runs on the same private mutation pack as deltalogs
 // and Manifest publication. Concurrent completions and callback replays cannot
 // regress coverage. Unknown old coverage requires migration, not inference here.

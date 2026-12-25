@@ -761,3 +761,8 @@ func (c *Cache) Get(compute func() (taskcommon.Resource, bool)) taskcommon.Resou
 	}
 	return res
 }
+
+// Invalidate forces the next placement attempt to price the remaining work.
+func (c *Cache) Invalidate() {
+	c.value.Store(nil)
+}

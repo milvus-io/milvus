@@ -19,10 +19,12 @@ package compactor
 import (
 	"context"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/bits-and-blooms/bitset"
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 
@@ -185,15 +187,13 @@ type l0Output struct {
 	publish bool
 }
 
-func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datapb.CompactionSegmentBinlogs, pkType schemapb.DataType, budget int64) (*l0Output, error) {
+func (t *LevelZeroCompactionTask) newDeltaLog(segment *datapb.CompactionSegmentBinlogs) (*datapb.Binlog, error) {
 	logID, err := t.allocator.AllocOne()
 	if err != nil {
 		return nil, err
 	}
-	version := storage.StorageV1
 	var path string
 	if segment.GetManifest() != "" {
-		version = storage.StorageV2
 		basePath, _, err := packed.UnmarshalManifestPath(segment.GetManifest())
 		if err != nil {
 			return nil, err
@@ -203,7 +203,20 @@ func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datap
 		path = metautil.BuildDeltaLogPath(t.compactionParams.StorageConfig.GetRootPath(),
 			segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(), logID)
 	}
-	out := &l0Output{log: &datapb.Binlog{LogID: logID, LogPath: path, TimestampFrom: math.MaxUint64}}
+	return &datapb.Binlog{LogID: logID, LogPath: path, TimestampFrom: math.MaxUint64}, nil
+}
+
+func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datapb.CompactionSegmentBinlogs, pkType schemapb.DataType, budget int64) (*l0Output, error) {
+	log, err := t.newDeltaLog(segment)
+	if err != nil {
+		return nil, err
+	}
+	version := storage.StorageV1
+	if segment.GetManifest() != "" {
+		version = storage.StorageV2
+	}
+	out := &l0Output{log: log}
+	path, logID := log.LogPath, log.LogID
 	// Legacy Close calls the uploader even during error cleanup.
 	upload := func(_ context.Context, kvs map[string][]byte) error {
 		if !out.publish {
@@ -222,11 +235,12 @@ func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datap
 	return out, nil
 }
 
-// Each nonempty target owns one deltalog across all input batches.
+// A target owns at most one deltalog per operation across all input batches.
 type l0Target struct {
 	input   *datapb.CompactionSegmentBinlogs
 	result  *datapb.CompactionSegment
 	out     *l0Output
+	update  *l0UpdateOutput
 	buffer  storage.OutputBuffer
 	commits storage.OutputCommits[struct{}]
 }
@@ -240,6 +254,11 @@ func (out *l0Output) add(rows int64, from, to uint64) {
 func (target *l0Target) finish() error {
 	out := target.out
 	target.out = nil
+	if target.input.GetManifest() == "" {
+		// Legacy Close starts the upload. Track it even if the response is lost.
+		field := target.result.Deltalogs[0]
+		field.Binlogs = append(field.Binlogs, out.log)
+	}
 	out.publish = true
 	if err := out.writer.Close(); err != nil {
 		return err
@@ -256,7 +275,7 @@ func (target *l0Target) finish() error {
 }
 
 // Packed Close can publish a file even after a failed scan. Drain all writers
-// before removing this plan's unpublished delta files from live V3 segments.
+// before removing this plan's unpublished delta files from the target segments.
 func (t *LevelZeroCompactionTask) discardOutputs(ctx context.Context, outputs []l0Target) {
 	var paths []string
 	for i := range outputs {
@@ -264,8 +283,8 @@ func (t *LevelZeroCompactionTask) discardOutputs(ctx context.Context, outputs []
 		_, _ = target.commits.Wait()
 		target.buffer.Release()
 		target.discardWriter()
-		if target.input.GetManifest() == "" {
-			continue
+		if target.update != nil {
+			target.update.close()
 		}
 		for _, field := range target.result.GetDeltalogs() {
 			for _, binlog := range field.GetBinlogs() {
@@ -288,7 +307,7 @@ type deleteScan func(pkType schemapb.DataType, visit func(*storage.DeleteBatch) 
 
 func (t *LevelZeroCompactionTask) splitAndWrite(
 	ctx context.Context,
-	scan deleteScan,
+	scan l0Scan,
 	segmentBfs map[int64]*pkoracle.BloomFilterSet,
 	budget taskcost.Budget,
 	targets []*datapb.CompactionSegmentBinlogs,
@@ -300,10 +319,11 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 	if err != nil {
 		return nil, err
 	}
-	plan := budget.Writers(len(segmentBfs), false)
+	plan := budget.Writers(scan.writerCount(targets), false)
 	encrypted := t.pluginContext != nil || encryptedCompaction(t.plan)
 	spill := storage.OutputSpill{Share: plan.Share, Encrypted: encrypted}
-	defer spill.Close()
+	closeSpill := sync.OnceFunc(spill.Close)
+	defer closeSpill()
 	outputs := make([]l0Target, len(targets))
 	for i, target := range targets {
 		outputs[i].input = target
@@ -315,47 +335,55 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 		}
 	}()
 
+	scopes := scan.scopeFilters(targets, segmentBfs)
 	var rows []int
-	var hits []l0BatchHits
-	err = scan(pkField.GetDataType(), func(batch *storage.DeleteBatch) error {
-		hits, err = t.applyBFInParallel(ctx, batch.Pks, segmentBfs, hits)
-		if err != nil {
-			return err
+	for part, read := range scan.deletes {
+		var hits []l0BatchHits
+		scope := scopes[part]
+		if len(scope.indexes) == 0 {
+			continue
 		}
-		for i := range outputs {
-			target := &outputs[i]
-			id := target.input.GetSegmentID()
-			rows = rows[:0]
-			for _, group := range hits {
-				for j, hit := range group.Segment2Hits[id] {
-					if hit {
-						rows = append(rows, group.StartIdx+j)
-					}
-				}
-			}
-			if len(rows) == 0 {
-				continue
-			}
-			if target.result == nil {
-				target.result = &datapb.CompactionSegment{
-					SegmentID: id, Channel: t.plan.GetChannel(), Deltalogs: []*datapb.FieldBinlog{{}},
-				}
-			}
-			if plan.Stage {
-				err = target.bufferDeletes(ctx, batch, rows, &spill)
-			} else {
-				err = t.writeDirectDeletes(ctx, target, pkField.GetDataType(), batch, rows, plan.Share)
-			}
+		err = read(pkField.GetDataType(), func(batch *storage.DeleteBatch) error {
+			hits, err = t.applyBFInParallel(ctx, batch.Pks, scope.filters, hits)
 			if err != nil {
 				return err
 			}
+			for _, i := range scope.indexes {
+				target := &outputs[i]
+				id := target.input.GetSegmentID()
+				rows = rows[:0]
+				for _, group := range hits {
+					mask := group.Segment2Hits[id]
+					for j, word := range mask.Bytes() {
+						for word != 0 {
+							rows = append(rows, group.StartIdx+j*64+bits.TrailingZeros64(word))
+							word &= word - 1
+						}
+					}
+				}
+				if len(rows) == 0 {
+					continue
+				}
+				if target.result == nil {
+					target.result = &datapb.CompactionSegment{
+						SegmentID: id, Channel: t.plan.GetChannel(), Deltalogs: []*datapb.FieldBinlog{{}},
+					}
+				}
+				if plan.Stage {
+					err = target.bufferDeletes(ctx, batch, rows, &spill)
+				} else {
+					err = t.writeDirectDeletes(ctx, target, pkField.GetDataType(), batch, rows, plan.Share)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	results := make([]*datapb.CompactionSegment, 0, len(targets))
 	for i := range outputs {
 		target := &outputs[i]
 		if target.result == nil {
@@ -374,7 +402,6 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 		if err != nil {
 			return nil, err
 		}
-		results = append(results, target.result)
 	}
 	for i := range outputs {
 		if _, err := outputs[i].commits.Wait(); err != nil {
@@ -413,8 +440,26 @@ func (t *LevelZeroCompactionTask) splitAndWrite(
 	if err != nil {
 		return nil, err
 	}
-	for _, segment := range results {
-		segment.Stats = buildCompactionOutputStats(nil, segment.Deltalogs, nil, 0)
+	if len(scan.updates) > 0 {
+		// DELETE replay has joined all writers. Reclaim its scratch space before staging UPDATEs.
+		closeSpill()
+		for i := range outputs {
+			outputs[i].buffer = storage.OutputBuffer{}
+		}
+		if err := t.writeUpdates(ctx, scan, scopes, outputs, plan, budget.ReadBatchBytes(1)); err != nil {
+			return nil, err
+		}
+	}
+	results := make([]*datapb.CompactionSegment, len(outputs))
+	for i := range outputs {
+		target := &outputs[i]
+		if target.result == nil {
+			// A checked target advances its replay cursor even with no hits.
+			results[i] = &datapb.CompactionSegment{SegmentID: target.input.GetSegmentID()}
+			continue
+		}
+		target.result.Stats = buildCompactionOutputStats(nil, target.result.Deltalogs, nil, 0)
+		results[i] = target.result
 	}
 	completed = true
 	return results, nil
@@ -454,9 +499,11 @@ func (t *LevelZeroCompactionTask) ensureOutput(ctx context.Context, target *l0Ta
 		return err
 	}
 	target.out = out
-	// Track the path before the first write so rollback also covers partial files.
-	field := target.result.Deltalogs[0]
-	field.Binlogs = append(field.Binlogs, out.log)
+	if target.input.GetManifest() != "" {
+		// Packed writers can create a partial file before finish.
+		field := target.result.Deltalogs[0]
+		field.Binlogs = append(field.Binlogs, out.log)
+	}
 	return nil
 }
 
@@ -489,7 +536,26 @@ func (t *LevelZeroCompactionTask) writeDirectDeletes(ctx context.Context, target
 type l0BatchHits struct {
 	cache        storage.BatchLocationsCache
 	StartIdx     int
-	Segment2Hits map[int64][]bool
+	scratch      []bool
+	Segment2Hits map[int64]bitset.BitSet
+}
+
+// Each probe group reuses one bool slice across targets. Only the packed
+// results need to survive until all groups have finished probing.
+func packL0Hits(prev bitset.BitSet, matches []bool) bitset.BitSet {
+	if prev.Len() != uint(len(matches)) {
+		n := (len(matches) + 63) / 64
+		words := slices.Grow(prev.Bytes()[:0], n)[:n]
+		prev = *bitset.FromWithLength(uint(len(matches)), words)
+	}
+	words := prev.Bytes()
+	clear(words)
+	for i, hit := range matches {
+		if hit {
+			words[i/64] |= 1 << (i % 64)
+		}
+	}
+	return prev
 }
 
 func (t *LevelZeroCompactionTask) applyBFInParallel(
@@ -513,12 +579,13 @@ func (t *LevelZeroCompactionTask) applyBFInParallel(
 			batch.StartIdx = start
 			batch.cache.Reset(pks[start:min(start+size, len(pks))])
 			if batch.Segment2Hits == nil {
-				batch.Segment2Hits = make(map[int64][]bool, len(filters))
+				batch.Segment2Hits = make(map[int64]bitset.BitSet, len(filters))
 			}
+			batch.scratch = slices.Grow(batch.scratch[:0], batch.cache.Size())[:batch.cache.Size()]
 			for id, bf := range filters {
-				matches := slices.Grow(batch.Segment2Hits[id][:0], batch.cache.Size())[:batch.cache.Size()]
-				clear(matches)
-				batch.Segment2Hits[id] = bf.BatchPkExistWithHits(&batch.cache, matches)
+				clear(batch.scratch)
+				matches := bf.BatchPkExistWithHits(&batch.cache, batch.scratch)
+				batch.Segment2Hits[id] = packL0Hits(batch.Segment2Hits[id], matches)
 			}
 			batch.cache.Reset(nil)
 			return nil, nil
@@ -538,30 +605,34 @@ func (t *LevelZeroCompactionTask) process(ctx context.Context, l0MemSize int64, 
 
 	budget := taskcost.NewBudget(l0MemSize)
 	mlog.Info(ctx, "L0 compaction process start")
-	scan := func(pkType schemapb.DataType, visit func(*storage.DeleteBatch) error) error {
-		return compaction.VisitDeleteBatches(ctx, pkType, l0Segments, visit,
-			storage.WithBufferSize(budget.ReadBatchBytes(1)),
-			storage.WithDownloader(t.Download),
-			storage.WithPluginContext(t.pluginContext),
-			storage.WithStorageConfig(t.compactionParams.StorageConfig))
-	}
-	segmentBFs, err := t.loadBF(ctx, targetSegments)
+	scan, err := t.planScan(ctx, l0Segments, targetSegments, budget)
 	if err != nil {
 		return nil, err
 	}
-	results, err := t.splitAndWrite(ctx, scan, segmentBFs, budget, targetSegments)
-	if err != nil {
-		return nil, err
+	active := targetSegments
+	var skipped []*datapb.CompactionSegment
+	if len(scan.updates) > 0 {
+		active = lo.Filter(targetSegments, func(target *datapb.CompactionSegmentBinlogs, _ int) bool {
+			if scan.hasDeletes(target.GetPartitionID()) || scan.schemas[target.GetPartitionID()] != nil {
+				return true
+			}
+			// All applicable fields were dropped. Still validate every input below.
+			skipped = append(skipped, &datapb.CompactionSegment{SegmentID: target.GetSegmentID()})
+			return false
+		})
 	}
-	// Targets without a match must advance their replay cursor as well.
-	for _, result := range results {
-		delete(segmentBFs, result.GetSegmentID())
-	}
-	for _, target := range targetSegments {
-		if _, noMatch := segmentBFs[target.GetSegmentID()]; noMatch {
-			results = append(results, &datapb.CompactionSegment{SegmentID: target.GetSegmentID()})
+	var segmentBFs map[int64]*pkoracle.BloomFilterSet
+	if len(active) > 0 {
+		segmentBFs, err = t.loadBF(ctx, active)
+		if err != nil {
+			return nil, err
 		}
 	}
+	results, err := t.splitAndWrite(ctx, scan, segmentBFs, budget, active)
+	if err != nil {
+		return nil, err
+	}
+	results = append(results, skipped...)
 	mlog.Info(ctx, "L0 compaction process done")
 	return results, nil
 }
@@ -620,14 +691,14 @@ func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*
 			if err != nil {
 				return nil, err
 			}
-			if segment.GetManifest() != "" && len(paths) == 0 {
+			if len(paths) == 0 {
 				err := merr.WrapErrDataIntegrityMsg(
 					"L0 compaction target segment %d manifest %s missing bloom filter stats for primary field %d",
 					segment.GetSegmentID(), segment.GetManifest(), pkField.GetFieldID())
 				return nil, err
 			}
 
-			pks, err := compaction.LoadStatsFromPaths(ctx, t.cm, segment.GetSegmentID(), paths)
+			pkStats, err := compaction.LoadStatsFromPaths(ctx, t.cm, segment.GetSegmentID(), paths, pkField)
 			if err != nil {
 				mlog.Warn(ctx, "failed to load segment stats log",
 					mlog.Int64("planID", t.plan.GetPlanID()),
@@ -636,7 +707,7 @@ func (t *LevelZeroCompactionTask) loadBF(ctx context.Context, targetSegments []*
 					mlog.Err(err))
 				return nil, err
 			}
-			bf := pkoracle.NewBloomFilterSet(pks...)
+			bf := pkoracle.NewBloomFilterSet(pkStats...)
 			mu.Lock()
 			defer mu.Unlock()
 			bfs[segment.GetSegmentID()] = bf

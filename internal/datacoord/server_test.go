@@ -1708,17 +1708,15 @@ func TestManualCompaction(t *testing.T) {
 		svr.compactionTriggerManager = mockTriggerManager
 		mockTriggerManager.EXPECT().ManualTrigger(mock.Anything, mock.MatchedBy(func(req *milvuspb.ManualCompactionRequest) bool {
 			return req.GetCollectionID() == 1 && req.GetL0Compaction()
-		})).Return(1, nil)
-
-		mockHandler := compaction.NewMockCompactionInspector(t)
-		mockHandler.EXPECT().GetCompactionTasksNumBySignalID(mock.Anything).Return(1)
-		svr.compactionInspector = mockHandler
+		})).Return(1, 1, nil)
 		resp, err := svr.ManualCompaction(context.TODO(), &milvuspb.ManualCompactionRequest{
 			CollectionID: 1,
 			Timetravel:   1,
 			L0Compaction: true,
 		})
 		assert.NoError(t, err)
+		assert.EqualValues(t, 1, resp.GetCompactionID())
+		assert.EqualValues(t, 1, resp.GetCompactionPlanCount())
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 	})
 

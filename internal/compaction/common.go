@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -57,7 +58,7 @@ func readDeltalogsV1(
 	option ...storage.RwOption,
 ) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {
 	data := &storage.DeleteData{}
-	if err := visitLegacyDeletes(ctx, pkType, deltalogs, collectDeletes(data), option...); err != nil {
+	if err := visitLegacyDeletes(ctx, pkType, deltalogs, false, 0, collectDeletes(data), option...); err != nil {
 		return nil, nil, err
 	}
 	return data.Pks, data.Tss, nil
@@ -70,7 +71,15 @@ func collectDeletes(data *storage.DeleteData) func(*storage.DeleteBatch) error {
 	}
 }
 
-func visitLegacyDeletes(ctx context.Context, pkType schemapb.DataType, deltalogs []*datapb.FieldBinlog, visit func(*storage.DeleteBatch) error, option ...storage.RwOption) error {
+func visitLegacyDeletes(
+	ctx context.Context,
+	pkType schemapb.DataType,
+	deltalogs []*datapb.FieldBinlog,
+	verifyMetadata bool,
+	commitTS uint64,
+	visit func(*storage.DeleteBatch) error,
+	option ...storage.RwOption,
+) error {
 	for _, field := range deltalogs {
 		for _, binlog := range field.GetBinlogs() {
 			if err := ctx.Err(); err != nil {
@@ -80,10 +89,34 @@ func visitLegacyDeletes(ctx context.Context, pkType schemapb.DataType, deltalogs
 			if err != nil {
 				return err
 			}
-			err = storage.VisitDeltalog(ctx, reader, pkType, visit)
+			// Legacy files may omit the count or either bound. Imported
+			// DELETEs use commit time instead of the physical timestamps.
+			expected := binlog.GetEntriesNum()
+			checkCount := verifyMetadata && expected > 0
+			from, to := binlog.GetTimestampFrom(), binlog.GetTimestampTo()
+			checkTime := verifyMetadata && commitTS == 0 && (from != 0 || to != 0)
+			var rows int64
+			consume := visit
+			if checkCount || checkTime {
+				consume = func(batch *storage.DeleteBatch) error {
+					if checkTime {
+						for _, ts := range batch.Tss {
+							if ts < from || (to != 0 && ts > to) {
+								return merr.WrapErrDataIntegrityMsg("DELETE log %d timestamp %d outside [%d, %d]", binlog.GetLogID(), ts, from, to)
+							}
+						}
+					}
+					rows += int64(len(batch.Pks))
+					return visit(batch)
+				}
+			}
+			err = storage.VisitDeltalog(ctx, reader, pkType, consume)
 			reader.Close()
 			if err != nil {
 				return err
+			}
+			if checkCount && rows != expected {
+				return merr.WrapErrDataIntegrityMsg("DELETE log %d has %d rows, expected %d", binlog.GetLogID(), rows, expected)
 			}
 		}
 	}
@@ -154,13 +187,11 @@ func VisitDeleteBatches(
 	option ...storage.RwOption,
 ) error {
 	var files []*datapb.Binlog
-	var legacy []*datapb.FieldBinlog
 	for _, segment := range segments {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if segment.GetManifest() == "" {
-			legacy = append(legacy, segment.GetDeltalogs()...)
 			continue
 		}
 		fields, err := packed.GetDeltaLogsFromManifestWithExtfs(segment.GetManifest(), storage.GetStorageConfig(option...), packed.ExternalSpecContext{})
@@ -186,7 +217,14 @@ func VisitDeleteBatches(
 			return err
 		}
 	}
-	return visitLegacyDeletes(ctx, pkType, legacy, visit, option...)
+	for _, segment := range segments {
+		if segment.GetManifest() == "" {
+			if err := visitLegacyDeletes(ctx, pkType, segment.GetDeltalogs(), true, segment.GetCommitTimestamp(), visit, option...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ComposeDeleteFromDeltalogsV1 reads V1 deltalogs and returns a map of pk to timestamp.

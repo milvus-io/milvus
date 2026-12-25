@@ -139,6 +139,8 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			mlog.Warn(context.TODO(), "Failed to unmarshal bloom filter, use AlwaysTrueBloomFilter instead of return err", mlog.Err(err))
 			bf = bloomfilter.AlwaysTrueBloomFilter
+			// A corrupt stats entry cannot safely exclude keys by range either.
+			decoded.MinPk, decoded.MaxPk = nil, nil
 		}
 		decoded.BF = bf
 	}
