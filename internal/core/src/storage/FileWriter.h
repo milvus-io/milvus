@@ -452,6 +452,12 @@ class PositionedFileWriter {
     friend class milvus::ChunkWritePlanTestAccessor;
     friend class milvus::MmapChunkTarget;
 
+    // Chunk finalization already owns its worker, including inside blockingWait.
+    static folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
+    OpenInlineAsync(std::string filename,
+                    size_t file_size,
+                    FileWriterOptions options);
+
     folly::coro::Task<void>
     FinishInlineAsync();
 

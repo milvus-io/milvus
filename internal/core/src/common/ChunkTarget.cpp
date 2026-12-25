@@ -80,7 +80,7 @@ MmapChunkTarget::CreateAsync(std::string file_path,
         target->token_, co_await folly::coro::co_current_cancellation_token);
     target->file_writer_ = co_await folly::coro::co_withCancellation(
         token,
-        storage::PositionedFileWriter::OpenAsync(
+        storage::PositionedFileWriter::OpenInlineAsync(
             target->file_path_,
             cap,
             ChunkFileOptions(io_prio, writeback_mode, context)));

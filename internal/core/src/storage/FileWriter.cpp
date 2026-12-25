@@ -279,11 +279,20 @@ std::unique_ptr<PositionedFileWriter>
 PositionedFileWriter::Open(std::string filename,
                            size_t file_size,
                            FileWriterOptions options) {
+    return folly::coro::blockingWait(
+        OpenInlineAsync(std::move(filename), file_size, options));
+}
+
+folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
+PositionedFileWriter::OpenInlineAsync(std::string filename,
+                                      size_t file_size,
+                                      FileWriterOptions options) {
+    const auto* executor = co_await folly::coro::co_current_executor;
     auto writer =
         std::unique_ptr<PositionedFileWriter>(new PositionedFileWriter(
-            std::move(filename), file_size, options, nullptr));
-    folly::coro::blockingWait(writer->file_.OpenInlineAsync());
-    return writer;
+            std::move(filename), file_size, options, executor));
+    co_await writer->file_.OpenInlineAsync();
+    co_return writer;
 }
 
 folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
