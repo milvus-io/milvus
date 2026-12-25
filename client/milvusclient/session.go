@@ -249,32 +249,17 @@ func (w *queryIteratorOptionWithClusterID) ValidateParams() error {
 	return w.base.ValidateParams()
 }
 
-// cloneSearchIteratorOption returns a deep copy of a *searchIteratorOption with
-// the session's cluster id pinned into the search params.
-//
-// A search iterator mutates its option across pages (collection id, iterator
-// token, batch size), so the copy keeps those mutations off the caller's
-// option while behaving exactly like the original: SearchOption() re-applies
-// the batch size on every page and the iterator token persists between pages.
+// cloneSearchIteratorOption pins the session's cluster ID without changing the
+// caller's search parameters.
 func cloneSearchIteratorOption(option SearchIteratorOption, clusterID string) (SearchIteratorOption, error) {
 	base, ok := option.(*searchIteratorOption)
 	if !ok {
 		return nil, errors.New("session search iterator: unsupported SearchIteratorOption implementation")
 	}
 	clone := *base
-	if base.searchOption == nil {
-		return &clone, nil
-	}
-	so := *base.searchOption
-	clone.searchOption = &so
-	if base.searchOption.annRequest != nil {
-		ann := *base.searchOption.annRequest
-		ann.searchParam = make(map[string]string, len(base.searchOption.annRequest.searchParam)+1)
-		for k, v := range base.searchOption.annRequest.searchParam {
-			ann.searchParam[k] = v
-		}
-		ann.searchParam[ClusterIDKey] = clusterID
-		so.annRequest = &ann
+	if base.searchOption != nil && base.annRequest != nil {
+		clone.searchOption = base.searchOption.cloneForIterator(base.annRequest.topK)
+		clone.WithSearchParam(ClusterIDKey, clusterID)
 	}
 	return &clone, nil
 }
