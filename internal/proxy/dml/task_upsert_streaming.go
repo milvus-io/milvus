@@ -42,7 +42,16 @@ const (
 	partialUpdateCASRetryBackoff     = 10 * time.Millisecond
 )
 
-func (ut *UpsertTask) Execute(ctx context.Context) error {
+func (ut *UpsertTask) Execute(ctx context.Context) (err error) {
+	defer func() {
+		if ut.result != nil {
+			if err != nil {
+				ut.result.Status = merr.Status(err)
+			} else {
+				ut.result.Status = merr.Success()
+			}
+		}
+	}()
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Upsert-Execute")
 	defer sp.End()
 
@@ -57,16 +66,7 @@ func (ut *UpsertTask) Execute(ctx context.Context) error {
 	return ut.appendUpsertAttempt(ctx, ez, false)
 }
 
-func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *message.CipherConfig) (err error) {
-	defer func() {
-		if ut.result != nil {
-			if err != nil {
-				ut.result.Status = merr.Status(err)
-			} else {
-				ut.result.Status = merr.Success()
-			}
-		}
-	}()
+func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *message.CipherConfig) error {
 	if ut.partialUpdateOriginalFields == nil {
 		return merr.WrapErrServiceInternalMsg("partial update original fields are unavailable")
 	}
@@ -188,16 +188,7 @@ func cloneFieldDataList(fields []*schemapb.FieldData) []*schemapb.FieldData {
 	return cloned
 }
 
-func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig, allowCASRetry bool) (err error) {
-	defer func() {
-		if ut.result != nil {
-			if err != nil {
-				ut.result.Status = merr.Status(err)
-			} else {
-				ut.result.Status = merr.Success()
-			}
-		}
-	}()
+func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig, allowCASRetry bool) error {
 	logger := mlog.With(mlog.FieldCollectionName(ut.req.CollectionName))
 
 	if ut.partialState == nil {
@@ -205,8 +196,8 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 	}
 	committedAny := false
 	var maxTimeTick uint64
-	projectFullUpsertPartialCommitErr := func(err error, msg string) error {
-		if ut.partialState == nil && committedAny && triggersAutomaticClientReplay(err) {
+	projectFullUpsertPartialCommitErr := func(err error, sameRoundCommitted bool, msg string) error {
+		if ut.partialState == nil && (committedAny || sameRoundCommitted) && triggersAutomaticClientReplay(err) {
 			logger.Warn(ctx, msg, mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
 			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, msg)
 		}
@@ -221,7 +212,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 		messages, err := ut.packUpsertMessages(ctx, ez)
 		if err != nil {
 			logger.Warn(ctx, "failed to prepare Upsert WAL messages", mlog.Err(err))
-			return projectFullUpsertPartialCommitErr(err, "upsert repack failed after partial shard commit")
+			return projectFullUpsertPartialCommitErr(err, false, "upsert repack failed after partial shard commit")
 		}
 
 		if ut.req.GetPartialUpdate() {
@@ -250,7 +241,8 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 				return err
 			}
 		}
-		refused, appendErr := splitRejections(messages, resp)
+		outcome := evaluateSplitAppend(messages, resp, false)
+		refused, appendErr := outcome.refused, outcome.err
 		if len(refused) > 0 {
 			for i, msg := range messages {
 				if !refused[msg.VChannel()] && resp.Responses[i].Error == nil {
@@ -285,7 +277,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 			}
 			info, err := routeRetry.refresh(ctx, ut.GetMetaCache(), ut.collectionID)
 			if err != nil {
-				return projectFullUpsertPartialCommitErr(err, "upsert split route refresh failed after partial shard commit")
+				return projectFullUpsertPartialCommitErr(err, false, "upsert split route refresh failed after partial shard commit")
 			}
 			ut.useCollectionRoute(info)
 			if ut.partialState != nil {
@@ -306,7 +298,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 			if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
 				appendErr = merr.ErrCollectionSchemaMismatch
 			}
-			return projectFullUpsertPartialCommitErr(appendErr, "upsert failed after partial shard commit during split retry")
+			return projectFullUpsertPartialCommitErr(appendErr, outcome.hasCommitted, "upsert failed after partial shard commit")
 		}
 		// Update result.Timestamp for session consistency across all committed rounds.
 		ut.result.Timestamp = max(maxTimeTick, resp.MaxTimeTick())

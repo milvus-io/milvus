@@ -129,48 +129,83 @@ func resolveWriteSchemaWithSplitRefresh(ctx context.Context, cache Cache, dbName
 	return colInfo, schema, err
 }
 
-// An ambiguous or unrelated failure takes precedence over a routing refusal.
-// A split retry may only submit groups that the WAL definitively rejected.
-func splitRejections(msgs []message.MutableMessage, resp types.AppendResponses) (map[string]bool, error) {
+type splitAppendOutcome struct {
+	refused      map[string]bool
+	err          error
+	hasCommitted bool
+	hasIgnored   bool
+}
+
+// evaluateSplitAppend reduces an aligned AppendResponses batch in a single pass.
+// ErrServiceWriteOutcomeUnknown takes precedence over other non-refusal errors,
+// which in turn take precedence over routing refusals and retryable CAS conflicts.
+// hasCommitted and hasIgnored are recorded across all responses regardless of
+// ordering so callers can project automatic-replay errors after same-round commits.
+func evaluateSplitAppend(msgs []message.MutableMessage, resp types.AppendResponses, allowIgnore bool) splitAppendOutcome {
 	if len(msgs) != len(resp.Responses) {
-		return nil, merr.WrapErrServiceInternalMsg("append response count does not match the submitted messages")
+		return splitAppendOutcome{err: merr.WrapErrServiceInternalMsg("append response count does not match the submitted messages")}
 	}
-	var refused map[string]bool
-	var otherError, casError error
+	var out splitAppendOutcome
+	var unknownErr, otherError, casError error
 	for i, reply := range resp.Responses {
 		if reply.Error == nil {
+			out.hasCommitted = true
+			continue
+		}
+		if allowIgnore && status.AsStreamingError(reply.Error).IsIgnoredOperation() {
+			out.hasIgnored = true
 			continue
 		}
 		if !isSplitRefusal(reply.Error) {
 			if status.IsAppendOutcomeUnknown(reply.Error) || status.AsStreamingError(reply.Error).IsTxnNotFound() {
-				return nil, merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "vchannel=%s", msgs[i].VChannel())
-			}
-			if isPartialUpdateCASRetry(reply.Error) {
-				casError = reply.Error
+				if unknownErr == nil {
+					unknownErr = merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "vchannel=%s", msgs[i].VChannel())
+				}
+			} else if isPartialUpdateCASRetry(reply.Error) {
+				if casError == nil {
+					casError = reply.Error
+				}
 			} else if otherError == nil {
 				otherError = reply.Error
 			}
 			continue
 		}
-		if refused == nil {
-			refused = map[string]bool{}
+		if out.refused == nil {
+			out.refused = map[string]bool{}
 		}
-		refused[msgs[i].VChannel()] = true
+		out.refused[msgs[i].VChannel()] = true
+	}
+	if unknownErr != nil {
+		out.refused = nil
+		out.err = unknownErr
+		return out
 	}
 	if otherError != nil {
-		return nil, otherError
+		out.refused = nil
+		out.err = otherError
+		return out
 	}
-	if len(refused) > 0 {
+	if len(out.refused) > 0 {
 		for i, reply := range resp.Responses {
-			if reply.Error == nil && refused[msgs[i].VChannel()] {
-				return nil, merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "contradictory append results for vchannel %s", msgs[i].VChannel())
+			completed := reply.Error == nil || (allowIgnore && status.AsStreamingError(reply.Error).IsIgnoredOperation())
+			if completed && out.refused[msgs[i].VChannel()] {
+				out.refused = nil
+				out.err = merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "contradictory append results for vchannel %s", msgs[i].VChannel())
+				return out
 			}
 		}
 	}
 	if casError != nil {
-		return refused, casError
+		out.err = casError
 	}
-	return refused, nil
+	return out
+}
+
+// An ambiguous or unrelated failure takes precedence over a routing refusal.
+// A split retry may only submit groups that the WAL definitively rejected.
+func splitRejections(msgs []message.MutableMessage, resp types.AppendResponses) (map[string]bool, error) {
+	out := evaluateSplitAppend(msgs, resp, false)
+	return out.refused, out.err
 }
 
 type splitRouteRetry struct {

@@ -39,7 +39,8 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 	var maxTS uint64
 	var committedRows int64
 	committedAny := false
-	for {
+	anyIgnored := false
+	for splitRound := 0; ; splitRound++ {
 		result, _, err := packDeleteMessages(
 			ctx, dt.primaryKeys,
 			dt.vChannels, dt.idAllocator,
@@ -114,21 +115,26 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				waveMsgs[j] = item.msg
 			}
 			resp := streaming.WAL().AppendMessages(ctx, waveMsgs...)
-			refused, appendErr := splitRejections(waveMsgs, resp)
+			outcome := evaluateSplitAppend(waveMsgs, resp, true)
+			refused, appendErr := outcome.refused, outcome.err
 			if appendErr != nil {
 				mlog.Warn(ctx, "append messages to wal failed", mlog.Int("wave", waveIdx), mlog.Err(appendErr))
 				if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
 					appendErr = merr.ErrCollectionSchemaMismatch
 				}
-				if (waveIdx > 0 || committedAny) && triggersAutomaticClientReplay(appendErr) {
-					// Earlier waves are already persisted; project retryable errors to
-					// non-retriable ErrServiceWriteOutcomeUnknown so SDK interceptors do
-					// not silently replay the entire Delete request.
+				sameWaveCompleted := outcome.hasCommitted || outcome.hasIgnored
+				if (waveIdx > 0 || committedAny || (splitRound > 0 && sameWaveCompleted)) && triggersAutomaticClientReplay(appendErr) {
+					// Earlier waves (including ignored waves that may come from a producer
+					// retry of an earlier persisted attempt) or post-split-retry siblings
+					// already completed; project replay-triggering errors to non-retriable
+					// ErrServiceWriteOutcomeUnknown so SDK interceptors do not silently
+					// replay the entire Delete request.
 					return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "delete wave=%d failed after earlier waves committed", waveIdx)
 				}
 				return appendErr
 			}
 			if len(refused) == 0 {
+				anyIgnored = anyIgnored || outcome.hasIgnored
 				maxTS = max(maxTS, resp.MaxTimeTick())
 				for _, item := range wave {
 					committedRows += item.rows
@@ -143,7 +149,9 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				} else {
 					committedRows += item.rows
 					committedAny = true
-					if resp.Responses[j].AppendResult != nil {
+					if resp.Responses[j].Error != nil && status.AsStreamingError(resp.Responses[j].Error).IsIgnoredOperation() {
+						anyIgnored = true
+					} else if resp.Responses[j].AppendResult != nil {
 						maxTS = max(maxTS, resp.Responses[j].AppendResult.TimeTick)
 					}
 				}
@@ -158,6 +166,27 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			break
 		}
 		if !needSplitRetry {
+			if anyIgnored {
+				// At least one wave/vchannel skipped appending via IgnoreOperation
+				// because the keys were already absent or deleted. Allocate a fresh
+				// global TSO after AppendMessages returns so sessionTS strictly covers
+				// any earlier WAL delete that caused the ignore (both all-ignored and
+				// partially-ignored deletes) without falling back to pre-append dt.ts.
+				ts, err := dt.tsoAllocator.AllocOne(ctx)
+				if err != nil {
+					mlog.Warn(ctx, "allocate fresh TSO for ignored delete failed", mlog.Err(err))
+					if triggersAutomaticClientReplay(err) {
+						// Even when every vchannel returned IgnoreOperation (maxTS == 0),
+						// an ignored response can come from a ResumableProducer retry after
+						// an earlier attempt persisted and lost its response. Project
+						// retryable TSO errors to ErrServiceWriteOutcomeUnknown so SDK
+						// interceptors do not silently replay the Delete over reinserted keys.
+						return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "allocate post-delete TSO failed after delete waves completed")
+					}
+					return err
+				}
+				maxTS = max(maxTS, ts)
+			}
 			dt.sessionTS = max(dt.sessionTS, maxTS)
 			dt.count += committedRows
 			return nil
@@ -215,4 +244,23 @@ func splitMessagesIntoWaves(msgs []message.MutableMessage) [][]message.MutableMe
 		waves[waveIdx] = append(waves[waveIdx], msg)
 	}
 	return waves
+}
+
+// unwrapStreamingDeleteError ignores IgnoreOperation responses (returned when
+// primary key index verification finds zero matching PKs in the target
+// partition) while preserving index-aligned error mapping for real failures.
+// It also reports whether any response in resp was IgnoreOperation.
+func unwrapStreamingDeleteError(resp streaming.AppendResponses, msgs []message.MutableMessage) (bool, error) {
+	filtered := streaming.AppendResponses{
+		Responses: make([]streaming.AppendResponse, len(resp.Responses)),
+	}
+	hasIgnored := false
+	for i, r := range resp.Responses {
+		if r.Error != nil && status.AsStreamingError(r.Error).IsIgnoredOperation() {
+			hasIgnored = true
+			continue
+		}
+		filtered.Responses[i] = r
+	}
+	return hasIgnored, unwrapStreamingMutationError(filtered, msgs)
 }
