@@ -294,14 +294,14 @@ struct FileWriterConfig {
     NormalizeBufferSize(size_t buffer_size);
 };
 
-class FileWriter;
+class PositionedFileWriter;
 class SequentialFileWriter;
 class AsyncFileWriterTestAccessor;
 
 namespace detail {
 
 class FileHandle {
-    friend class storage::FileWriter;
+    friend class storage::PositionedFileWriter;
     friend class storage::SequentialFileWriter;
     friend class storage::FileWriterTestAccessor;
     friend class storage::AsyncFileWriterTestAccessor;
@@ -405,22 +405,21 @@ class SequentialFileWriter {
     std::unique_ptr<void, decltype(&std::free)> buffer_;
 };
 
-class FileWriter {
+class PositionedFileWriter {
  public:
-    explicit FileWriter(std::string filename,
-                        size_t file_size,
-                        io::Priority priority = io::Priority::MIDDLE,
-                        std::optional<WriteMode> mode = std::nullopt);
+    // The declared length bounds writes but may include holes.
+    [[nodiscard]] static std::unique_ptr<PositionedFileWriter>
+    Open(std::string filename, size_t file_size, FileWriterOptions options);
 
-    // The declared size bounds every positioned write, including for empty files.
-    static folly::coro::Task<std::unique_ptr<FileWriter>>
-    OpenPositionedAsync(std::string filename,
-                        size_t file_size,
-                        FileWriterOptions options);
+    [[nodiscard]] static folly::coro::Task<
+        std::unique_ptr<PositionedFileWriter>>
+    OpenAsync(std::string filename,
+              size_t file_size,
+              FileWriterOptions options);
 
-    FileWriter(const FileWriter&) = delete;
-    FileWriter&
-    operator=(const FileWriter&) = delete;
+    PositionedFileWriter(const PositionedFileWriter&) = delete;
+    PositionedFileWriter&
+    operator=(const PositionedFileWriter&) = delete;
 
     // Borrows this writer and data until completion, including cancellation
     // drain. Concurrent non-overlapping writes are allowed; Finish/destruction
@@ -435,7 +434,7 @@ class FileWriter {
     [[nodiscard]] folly::coro::Task<void>
     WriteChunkAsync(const ChunkWritePlan& plan);
 
-    size_t
+    void
     Finish();
 
     // Finish inline when the caller already owns the local I/O worker.
@@ -457,9 +456,9 @@ class FileWriter {
     friend class AsyncFileWriterTestAccessor;
     friend class milvus::ChunkWritePlanTestAccessor;
 
-    FileWriter(std::string filename,
-               size_t file_size,
-               const FileWriterOptions& options);
+    PositionedFileWriter(std::string filename,
+                         size_t file_size,
+                         const FileWriterOptions& options);
 
     bool
     CanWriteWithoutCopy(size_t offset,

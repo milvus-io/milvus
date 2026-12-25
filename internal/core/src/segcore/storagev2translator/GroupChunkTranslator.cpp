@@ -65,8 +65,8 @@ namespace milvus::segcore::storagev2translator {
 
 // Monotonic counter to generate unique mmap file paths across translator
 // instances. When a column group is replaced (e.g., via ApplyLoadDiff), the new
-// translator must write to a different file path than the old one. Otherwise the
-// FileWriter's O_TRUNC truncates the file while the old translator's MAP_SHARED
+// translator must use a different path. Otherwise the new writer opens
+// the same file with O_TRUNC while the old translator's MAP_SHARED
 // mmap is still active, causing SIGBUS on concurrent reads.
 static std::atomic<uint64_t> g_mmap_path_generation{0};
 
@@ -567,7 +567,7 @@ GroupChunkTranslator::LoadGroupChunk(
             field_ids, field_metas, array_vecs, mmap_populate_);
     } else {
         // Use a unique generation suffix to avoid file path collision when a
-        // column group is replaced.  Without this, the new FileWriter would
+        // column group is replaced.  Without this, the new writer would
         // O_TRUNC the same file that the old translator's MAP_SHARED mmap
         // still references, causing SIGBUS on concurrent reads.
         auto gen =

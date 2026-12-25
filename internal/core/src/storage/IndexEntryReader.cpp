@@ -1090,7 +1090,7 @@ IndexEntryReader::ReadEntryStreamToFileAsync(const std::string& name,
     const auto& meta = directory_.At(name);
     auto writer = co_await folly::coro::co_withCancellation(
         token,
-        FileWriter::OpenPositionedAsync(
+        PositionedFileWriter::OpenAsync(
             local_path,
             meta.plaintext_size,
             {write_priority, AsyncFileIO::GetBackend()}));
@@ -1127,7 +1127,7 @@ IndexEntryReader::ReadEntriesStreamToFilesAsync(
         const auto& meta = directory_.At(name);
         auto writer = co_await folly::coro::co_withCancellation(
             token,
-            FileWriter::OpenPositionedAsync(
+            PositionedFileWriter::OpenAsync(
                 path, meta.plaintext_size, options));
         states.push_back({meta, std::move(writer), {}});
     }

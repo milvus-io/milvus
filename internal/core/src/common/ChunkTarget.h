@@ -142,7 +142,7 @@ class MmapChunkTarget : public ChunkTarget {
     void
     CheckWrite(size_t size) const;
 
-    std::unique_ptr<storage::FileWriter> file_writer_{nullptr};
+    std::unique_ptr<storage::PositionedFileWriter> file_writer_{nullptr};
     folly::CancellationToken token_;
     std::optional<ChunkWritePlan> plan_{std::in_place};
     std::string file_path_{};

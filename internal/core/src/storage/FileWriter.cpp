@@ -270,29 +270,27 @@ SequentialFileWriter::OpenAsync(std::string filename,
     co_return writer;
 }
 
-FileWriter::FileWriter(std::string filename,
-                       size_t file_size,
-                       io::Priority priority,
-                       std::optional<WriteMode> mode)
-    : FileWriter(std::move(filename),
-                 file_size,
-                 FileWriterOptions{priority, AsyncFileIO::GetBackend(), mode}) {
-    folly::coro::blockingWait(file_.OpenAsync());
+std::unique_ptr<PositionedFileWriter>
+PositionedFileWriter::Open(std::string filename,
+                           size_t file_size,
+                           FileWriterOptions options) {
+    return folly::coro::blockingWait(
+        OpenAsync(std::move(filename), file_size, options));
 }
 
-folly::coro::Task<std::unique_ptr<FileWriter>>
-FileWriter::OpenPositionedAsync(std::string filename,
+folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
+PositionedFileWriter::OpenAsync(std::string filename,
                                 size_t file_size,
                                 FileWriterOptions options) {
-    auto writer = std::unique_ptr<FileWriter>(
-        new FileWriter(std::move(filename), file_size, options));
+    auto writer = std::unique_ptr<PositionedFileWriter>(
+        new PositionedFileWriter(std::move(filename), file_size, options));
     co_await writer->file_.OpenAsync();
     co_return writer;
 }
 
-FileWriter::FileWriter(std::string filename,
-                       size_t file_size,
-                       const FileWriterOptions& options)
+PositionedFileWriter::PositionedFileWriter(std::string filename,
+                                           size_t file_size,
+                                           const FileWriterOptions& options)
     : file_(std::move(filename), options, FileWriterConfig::Get().mode),
       file_size_(file_size) {
     AssertInfo(
@@ -465,16 +463,16 @@ SequentialFileWriter::AppendBlockAsync(const void* data, size_t size) {
 
 // Owns a direct-I/O bounce buffer only when the caller's bytes need padding
 // or alignment. The owning value lives through the synchronous/async write.
-struct FileWriter::PreparedWrite {
+struct PositionedFileWriter::PreparedWrite {
     const void* data;
     size_t size;
     AlignedBuffer buffer{nullptr, std::free};
 };
 
-FileWriter::PreparedWrite
-FileWriter::PrepareWrite(size_t file_offset,
-                         const void* data,
-                         size_t size) const {
+PositionedFileWriter::PreparedWrite
+PositionedFileWriter::PrepareWrite(size_t file_offset,
+                                   const void* data,
+                                   size_t size) const {
     AssertInfo(!file_.finished_, "Cannot write after Finish() has been called");
     AssertInfo(file_.fd_ != -1, "File is not open: {}", file_.filename_);
     if (size == 0) {
@@ -547,10 +545,10 @@ detail::FileHandle::WriteInline(size_t offset,
 }
 
 folly::coro::Task<void>
-FileWriter::WriteAtAsync(size_t file_offset,
-                         const void* data,
-                         size_t size,
-                         folly::CancellationToken token) {
+PositionedFileWriter::WriteAtAsync(size_t file_offset,
+                                   const void* data,
+                                   size_t size,
+                                   folly::CancellationToken token) {
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     if (token.isCancellationRequested())
@@ -634,7 +632,7 @@ detail::FileHandle::WriteAllAsync(size_t file_offset,
 }
 
 folly::coro::Task<void>
-FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
+PositionedFileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
     AssertInfo(plan.Size() == file_size_,
                "Chunk plan size {} does not match file size {}",
                plan.Size(),
@@ -791,10 +789,9 @@ detail::FileHandle::BeginFinish(size_t file_size, bool fully_written) {
     finished_ = true;
 }
 
-size_t
-FileWriter::Finish() {
+void
+PositionedFileWriter::Finish() {
     folly::coro::blockingWait(FinishAsync());
-    return file_size_;
 }
 
 folly::coro::Task<void>
@@ -812,16 +809,16 @@ detail::FileHandle::CloseAsync() {
 }
 
 folly::coro::Task<void>
-FileWriter::FinishAsync() {
+PositionedFileWriter::FinishAsync() {
     co_await file_.BeginFinish(file_size_, false);
     co_await file_.CloseAsync();
 }
 
 folly::coro::Task<void>
-FileWriter::FinishAsync(proto::common::LoadPriority priority,
-                        folly::CancellationToken token) {
+PositionedFileWriter::FinishAsync(proto::common::LoadPriority priority,
+                                  folly::CancellationToken token) {
     auto finish = [&]() -> folly::coro::Task<void> {
-        ThrowIfCancelled(token, "FileWriter::Finish");
+        ThrowIfCancelled(token, "PositionedFileWriter::Finish");
         co_await FinishAsync();
     };
     const auto order =
@@ -833,7 +830,7 @@ FileWriter::FinishAsync(proto::common::LoadPriority priority,
 }
 
 folly::coro::Task<char*>
-FileWriter::FinishAndMapAsync(bool populate) {
+PositionedFileWriter::FinishAndMapAsync(bool populate) {
     co_await file_.BeginFinish(file_size_, true);
     int flags = MAP_SHARED;
 #ifdef MAP_POPULATE

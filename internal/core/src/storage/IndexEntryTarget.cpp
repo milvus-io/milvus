@@ -42,8 +42,8 @@ IndexFileTarget::~IndexFileTarget() {
 void
 IndexFileTarget::Prepare(io::Priority priority) {
     if (!Prepared()) {
-        writer_ =
-            std::make_unique<FileWriter>(path, file_size, priority, write_mode);
+        writer_ = PositionedFileWriter::Open(
+            path, file_size, {priority, AsyncFileIO::GetBackend(), write_mode});
     }
 }
 
@@ -71,7 +71,7 @@ IndexFileTarget::PrepareAsync(proto::common::LoadPriority priority,
 
         writer_ = co_await folly::coro::co_withCancellation(
             token,
-            FileWriter::OpenPositionedAsync(
+            PositionedFileWriter::OpenAsync(
                 path,
                 file_size,
                 {.priority = io::GetPriorityFromLoadPriority(priority),
