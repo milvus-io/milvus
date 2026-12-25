@@ -57,7 +57,7 @@ func (s *CopySegmentInspectorSuite) SetupTest() {
 	s.jobID = 100
 
 	s.catalog = mocks.NewGenericCatalog(s.T())
-	s.catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	s.catalog.EXPECT().List(mock.Anything, mocks.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType, metastore.GlobalStatsType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentJobType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	s.catalog.EXPECT().List(mock.Anything, metastore.CopySegmentTaskType, mock.Anything, mock.Anything).Return(mocks.ListResultOf(nil), nil)
 	s.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks.ChannelCheckpointsResult(nil), nil)

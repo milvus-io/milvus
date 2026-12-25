@@ -2506,6 +2506,15 @@ func newTestServer(t *testing.T, opts ...Option) *Server {
 		opt(svr)
 	}
 
+	// Production injects MixCoord's registered session before metadata recovery.
+	coordSession := sessionutil.NewSession(svr.ctx)
+	coordSession.Init(typeutil.MixCoordRole, "", true)
+	coordSession.SetEnableActiveStandBy(true)
+	t.Cleanup(coordSession.Stop)
+	coordSession.Register()
+	require.NoError(t, coordSession.ProcessActiveStandBy(nil))
+	require.NoError(t, svr.SetSession(coordSession))
+
 	err = svr.Init()
 	assert.NoError(t, err)
 	// This fixture runs DataCoord without a Broadcaster lifecycle. Its jobs

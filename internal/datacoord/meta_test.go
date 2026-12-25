@@ -164,7 +164,7 @@ type MetaReloadSuite struct {
 
 func (suite *MetaReloadSuite) SetupTest() {
 	catalog := mocks2.NewGenericCatalog(suite.T())
-	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType, metastore.GlobalStatsType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	suite.catalog = catalog
 }
 
@@ -174,7 +174,7 @@ func (suite *MetaReloadSuite) resetMock() {
 	// construction; SetupTest runs once per test method, not per subtest, so
 	// resetMock must re-register this default or the subtests that reach
 	// loadSegmentChangeGroups fail on an unexpected call (C12).
-	suite.catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	suite.catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType, metastore.GlobalStatsType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 }
 
 func (suite *MetaReloadSuite) TestReloadFromKV() {
@@ -291,7 +291,7 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 		suite.catalog.ExpectedCalls = nil
 		suite.catalog.EXPECT().List(mock.Anything, metastore.AnalyzeTaskType, mock.Anything, mock.Anything).
 			Return(metastore.ListResult{}, errors.New("mock"))
-		suite.catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType, metastore.GlobalStatsType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
 		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
 		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
@@ -1177,7 +1177,7 @@ func (suite *MetaBasicSuite) TestCompleteMixCompactionMutation_UsesCompositeUpda
 	// still called AlterSegments directly (the old two-call path), mockery
 	// would fail the test with an unexpected-call panic.
 	catalog := mocks2.NewGenericCatalog(suite.T())
-	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType, metastore.GlobalStatsType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	// The inputs' binlogs are stored, so their retirement writes the records
 	// alone.
 	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.InsertBinlogType, metastore.DeltaBinlogType, metastore.StatsBinlogType),
@@ -1239,7 +1239,7 @@ func (suite *MetaBasicSuite) TestBatchSaveDropSegments_UsesCompositeUpdate() {
 	// batchSaveDropSegments still called it directly (the old two-call path),
 	// mockery would fail the test with an unexpected-call panic.
 	catalog := mocks2.NewGenericCatalog(suite.T())
-	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType, metastore.GlobalStatsType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	var gotActions []metastore.UpdateAction
 	catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, actions ...metastore.UpdateAction) error {
@@ -1961,7 +1961,7 @@ func (suite *MetaBasicSuite) TestCompleteCompactionMutation_RecalculatePositions
 func (suite *MetaBasicSuite) TestSetSegment() {
 	mt := suite.meta
 	catalog := mocks2.NewGenericCatalog(suite.T())
-	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType, metastore.GlobalStatsType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	mt.Catalog = catalog
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

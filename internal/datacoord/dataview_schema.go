@@ -18,6 +18,11 @@ func (s *Server) PrepareDataViewSchema(ctx context.Context, id int64, published,
 	}
 	var project dataview.Projector
 	if resource.SchemaRequiresMaterialization(published, target) {
+		if coll := s.meta.GetCollection(id); coll.IsCreated() {
+			if _, err := s.meta.EnsureGlobalStats(id, coll.VChannelNames, target); err != nil {
+				return err
+			}
+		}
 		project = s.meta.LoadableProjection
 	}
 	_, err := s.dataViewManager.AdvanceSchema(ctx, id, target.GetVersion(), project)

@@ -156,12 +156,22 @@ func (m *Meta) canStageCompactionOutputs(task *datapb.CompactionTask, outputs []
 	return Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && task.GetType() == datapb.CompactionType_MixCompaction
 }
 
-func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.CompactionTask, outputs []*SegmentInfo) error {
+func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.CompactionTask, result *datapb.CompactionPlanResult, outputs []*SegmentInfo) error {
+	// Validate the original worker result while its allocated range still applies.
+	if typeutil.HasBM25Function(task.GetSchema()) || len(result.GetGlobalStats()) > 0 {
+		unlock := m.globalStats.lockSnapshot(task.GetCollectionID())
+		_, err := m.compactionStatsUpdate(task, result.GetGlobalStats(), result.GetSegments(), nil)
+		unlock()
+		if err != nil {
+			return err
+		}
+	}
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
 	g := &model.SegmentChangeGroup{
 		GroupID: task.GetPlanID(), SourceJobID: task.GetPlanID(), Source: model.SegmentChangeSourceMixCompaction,
 		CollectionID: task.GetCollectionID(), PartitionID: task.GetPartitionID(),
+		VChannel: task.GetChannel(), GlobalStats: result.GetGlobalStats(),
 		State: model.SegmentChangeStateStaged, SupersededSegmentIDs: append([]int64(nil), task.GetInputSegments()...),
 		CreateTS: time.Now().Unix(),
 	}
@@ -228,7 +238,8 @@ func (m *Meta) ReserveGroupSort(task *datapb.CompactionTask) bool {
 	return true
 }
 
-func (m *Meta) completeGroupSortLocked(task *datapb.CompactionTask, output *SegmentInfo) (bool, error) {
+func (m *Meta) completeGroupSortLocked(task *datapb.CompactionTask, output *SegmentInfo, deltas []*datapb.GlobalStatsDelta) (bool, error) {
+	// Private sorts only replace staged receipts under the segment and group locks.
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
 	id := task.GetInputSegments()[0]
@@ -241,6 +252,11 @@ func (m *Meta) completeGroupSortLocked(task *datapb.CompactionTask, output *Segm
 		return true, merr.WrapErrDataIntegrityMsg("sort plan %d cannot replace group member %d", task.GetPlanID(), id)
 	}
 	next := current.Clone()
+	if len(next.GlobalStats) > 0 {
+		if err := appendGroupSortDiffs(next, deltas); err != nil {
+			return true, err
+		}
+	}
 	if next.InitialSegmentIDs == nil {
 		next.InitialSegmentIDs = append([]int64(nil), current.NewSegmentIDs...)
 	}
@@ -258,6 +274,18 @@ func (m *Meta) completeGroupSortLocked(task *datapb.CompactionTask, output *Segm
 		func(pack *UpdateSegmentPack) bool {
 			pack.Segments[output.GetID()] = output.Clone()
 			pack.Increments[output.GetID()] = metastore.BinlogsIncrement{Segment: output.SegmentInfo}
+			if current.Source == model.SegmentChangeSourceImportJob || current.Source == model.SegmentChangeSourceCDCReplicated {
+				if output.GetNumOfRows() > 0 && len(deltas) > 0 {
+					receipt, err := importReceipt(output.GetID(), deltas)
+					if err != nil {
+						return pack.Fail(err)
+					}
+					pack.importReceipts = append(pack.importReceipts, receipt)
+				}
+				if typeutil.HasBM25Function(task.GetSchema()) && m.globalStats != nil && m.globalStats.receipt(id) != nil {
+					pack.importReceipts = append(pack.importReceipts, metastore.UpdateImportGlobalStats(id, nil))
+				}
+			}
 			return true
 		}, UpdateStatusOperator(id, commonpb.SegmentState_Dropped), UpdateCompactedOperator(id))
 	return true, err

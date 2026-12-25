@@ -36,6 +36,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -62,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	componenttypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -81,7 +83,7 @@ import (
 
 // CommitSegmentChangeGroupForTest exercises the final metadata boundary.
 func (m *Meta) CommitSegmentChangeGroupForTest(ctx context.Context, g *model.SegmentChangeGroup, ts uint64) error {
-	return m.commitSegmentChangeGroup(ctx, g, ts, nil)
+	return m.commitSegmentChangeGroup(ctx, g, ts, groupPublication{})
 }
 
 func (m *Meta) ApplySegmentCatalogMutationForTest(segmentID int64, mutation SegmentCatalogMutation) error {
@@ -329,10 +331,38 @@ const RestartBuildID = UniqueID(8100)
 
 type metaMemoryKV struct {
 	memkv.MemoryKV
+	txnMu sync.Mutex
 }
 
 func NewMetaMemoryKV() *metaMemoryKV {
 	return &metaMemoryKV{MemoryKV: *memkv.NewMemoryKV()}
+}
+
+func (mm *metaMemoryKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
+	mm.txnMu.Lock()
+	defer mm.txnMu.Unlock()
+	for _, guard := range guards {
+		value, err := mm.Load(ctx, guard.Key())
+		if guard.Target() == predicates.PredTargetKeyNotExist && errors.Is(err, merr.ErrIoKeyNotFound) {
+			continue
+		}
+		if err != nil || !guard.IsTrue(value) {
+			return merr.WrapErrServiceUnavailableMsg("memory transaction predicate failed")
+		}
+	}
+	return mm.MemoryKV.MultiSaveAndRemove(ctx, saves, removes)
+}
+
+func (mm *metaMemoryKV) MultiSaveAndRemoveWithPrefix(ctx context.Context, saves map[string]string, removes []string, guards ...predicates.Predicate) error {
+	mm.txnMu.Lock()
+	defer mm.txnMu.Unlock()
+	for _, guard := range guards {
+		value, err := mm.Load(ctx, guard.Key())
+		if err != nil || !guard.IsTrue(value) {
+			return merr.WrapErrServiceUnavailableMsg("memory transaction predicate failed")
+		}
+	}
+	return mm.MemoryKV.MultiSaveAndRemoveWithPrefix(ctx, saves, removes)
 }
 
 func (mm *metaMemoryKV) WalkWithPrefix(ctx context.Context, prefix string, paginationSize int, fn func([]byte, []byte) error) error {
@@ -1928,4 +1958,43 @@ func NewMetaWithDatabases(dbs ...*metacache.DatabaseInfo) *Meta {
 
 func (*MockMixCoord) GetDataViewRetention(context.Context, *datapb.GetDataViewRetentionRequest) (*datapb.GetDataViewRetentionResponse, error) {
 	return nil, merr.Wrap(merr.ErrServiceUnimplemented, "GetDataViewRetention is not configured by this test")
+}
+
+func GlobalStatsTestSchema(fields ...int64) *schemapb.CollectionSchema {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 99, Name: "text", DataType: schemapb.DataType_VarChar}}}
+	for _, id := range fields {
+		name := "sparse" + strconv.FormatInt(id, 10)
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: id, Name: name, DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true})
+		schema.Functions = append(schema.Functions, &schemapb.FunctionSchema{Name: name, Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{99}, OutputFieldIds: []int64{id}})
+	}
+	return schema
+}
+
+// GlobalStatsSnapshotActions initializes a complete persisted snapshot for tests.
+func GlobalStatsSnapshotActions(info *model.GlobalStatsInfo) []metastore.UpdateAction {
+	actions := []metastore.UpdateAction{metastore.SaveGlobalStatsInfo(info), metastore.SaveGlobalStatsDroppedPartitions(info.Key, info.DroppedPartitions)}
+	for id := range info.MergedSegments {
+		actions = append(actions, metastore.SaveGlobalStatsMerged(info.Key, id))
+	}
+	owners := make(map[metastore.GlobalStatsOwner]map[int64][]int64)
+	ownerDmlTs := make(map[metastore.GlobalStatsOwner]uint64)
+	if info.TruncateTT != 0 {
+		actions = append(actions, metastore.SaveGlobalStatsTruncate(info.Key, info.TruncateTT))
+	}
+	for _, partition := range info.Partitions {
+		for kind, bucket := range partition.Diffs {
+			for id, diff := range bucket {
+				owner := metastore.GlobalStatsOwner{Key: info.Key, Type: kind, OwnerID: id}
+				if owners[owner] == nil {
+					owners[owner] = make(map[int64][]int64)
+				}
+				owners[owner][partition.PartitionID] = diff.FileIDs
+				ownerDmlTs[owner] = diff.DmlTs
+			}
+		}
+	}
+	for owner, partitions := range owners {
+		actions = append(actions, metastore.SaveGlobalStatsDiff(owner, partitions, ownerDmlTs[owner]))
+	}
+	return append(actions, metastore.SaveGlobalStatsVersion(model.GlobalStatsRef{Key: info.Key, Version: info.Version}))
 }

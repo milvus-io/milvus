@@ -263,6 +263,10 @@ func (s *mixCoordImpl) initInternal() error {
 		return err
 	}
 
+	if err := s.rootcoordServer.SetPartitionDropCommitter(s.datacoordServer.CommitPartitionDrop); err != nil {
+		return err
+	}
+
 	s.fileResourceObserver.Start()
 	return nil
 }

@@ -37,13 +37,35 @@ import (
 // back to its ancestors. Neither this function nor its predicates reenter the
 // DataView manager. SegmentMeta is snapshotted before index reads.
 func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previous *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+	segments, _, err := m.LoadableProjectionWithGlobalStats(ctx, collectionID, previous)
+	return segments, err
+}
+
+// LoadableProjectionWithGlobalStats freezes heads at the same publication boundary as
+// the logical membership; index-ready ancestors only change physical placement.
+func (m *Meta) LoadableProjectionWithGlobalStats(ctx context.Context, collectionID int64, previous *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, []*viewpb.GlobalStatsInfo, error) {
 	admitted := typeutil.NewUniqueSet()
 	for _, shard := range previous.GetShards() {
 		for _, partition := range shard.GetPartitions() {
 			admitted.Insert(partition.GetSegmentIds()...)
 		}
 	}
-	segments := m.unstagedProjectionSegments(collectionID)
+	// Group publication takes groupMu before installing the segment and Global heads.
+	m.groupMu.RLock()
+	unlock := m.globalStats.lockSnapshot(collectionID)
+	protos := m.Segments.store.GetSegments(collectionID)
+	staged := m.stagedInSnapshotLocked(collectionID, protos)
+	m.groupMu.RUnlock()
+	// Assemble the wrappers and compute coverage outside the shared group lock.
+	segments := make([]*SegmentInfo, 0, len(protos))
+	for id, p := range protos {
+		if staged.Contain(id) {
+			continue
+		}
+		segments = append(segments, m.Segments.assemble(p, m.Segments.dcStateOf(id)))
+	}
+	globals := m.globalStatsSnapshotLocked(collectionID, func() []*SegmentInfo { return segments }, nil, nil)
+	unlock()
 	valid := make(map[int64]*SegmentInfo, len(segments))
 	flushed, dropped := typeutil.NewUniqueSet(), typeutil.NewUniqueSet()
 	for _, segment := range segments {
@@ -151,15 +173,29 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 		if !isReady(id) {
 			// Never publish a partial result or expose an unready leaf when ancestry
 			// is unavailable. The manager retains its last complete snapshot.
-			return nil, merr.WrapErrServiceNotReadyMsg("compaction segment %d is not ready and has no complete ready ancestor frontier", id)
+			return nil, nil, merr.WrapErrServiceNotReadyMsg("compaction segment %d is not ready and has no complete ready ancestor frontier", id)
 		}
 		segment, err := loadableSegmentOf(valid[id])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		result = append(result, segment)
 	}
-	return result, nil
+	return result, globals, nil
+}
+
+// Snapshot only the staged IDs in the selected collection or channel.
+func (m *Meta) stagedInSnapshotLocked(collectionID int64, segments map[int64]*datapb.SegmentInfo) typeutil.UniqueSet {
+	if len(m.stagedSegmentToGroup) == 0 {
+		return nil
+	}
+	staged := typeutil.NewUniqueSet()
+	for id := range segments {
+		if m.hasStagedSegmentLocked(collectionID, id) {
+			staged.Insert(id)
+		}
+	}
+	return staged
 }
 
 func (m *Meta) unstagedProjectionSegments(collectionID int64) []*SegmentInfo {
@@ -169,6 +205,10 @@ func (m *Meta) unstagedProjectionSegments(collectionID int64) []*SegmentInfo {
 	segments := m.Segments.GetSegmentsBySelector(WithCollection(collectionID))
 	m.groupMu.RLock()
 	defer m.groupMu.RUnlock()
+	return m.filterStagedSegmentsLocked(collectionID, segments)
+}
+
+func (m *Meta) filterStagedSegmentsLocked(collectionID int64, segments []*SegmentInfo) []*SegmentInfo {
 	return slices.DeleteFunc(segments, func(segment *SegmentInfo) bool {
 		return m.hasStagedSegmentLocked(collectionID, segment.GetID())
 	})

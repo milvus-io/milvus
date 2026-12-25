@@ -270,6 +270,16 @@ func (c *Core) GetMetaTable() IMetaTable {
 	return c.meta
 }
 
+// SetPartitionDropCommitter is wired by MixCoord before DDL callbacks start.
+func (c *Core) SetPartitionDropCommitter(commit func(context.Context, *model.Partition, func()) error) error {
+	mt, ok := c.meta.(*MetaTable)
+	if !ok {
+		return merr.WrapErrServiceInternalMsg("rootcoord meta %T is not a MetaTable", c.meta)
+	}
+	mt.partitionDropCommitter = commit
+	return nil
+}
+
 func (c *Core) GetQuotaCenter() *QuotaCenter {
 	return c.quotaCenter
 }

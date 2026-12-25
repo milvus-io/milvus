@@ -190,6 +190,13 @@ func assertBoolVersionGate(t *testing.T, params *ComponentParam, item *ParamItem
 	assert.False(t, item.GetAsBool())
 }
 
+func TestGlobalStatsVersionGate(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	assertBoolVersionGate(t, params, &params.DataCoordCfg.EnableGlobalStats, "3.1.0", time.Minute)
+	assert.True(t, params.DataCoordCfg.KeepSegmentStats.GetAsBool())
+}
+
 func TestArraySortVersionGate(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))

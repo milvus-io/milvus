@@ -233,7 +233,7 @@ func (m *Meta) reconcileAliveSegmentChangeGroup(ctx context.Context, g *model.Se
 		// No readiness re-evaluation here: this is completion of a persisted
 		// READY intent, not a new publication. Incomplete/corrupt batches fail
 		// startup above; they must never be reclaimed as though unpublished.
-		return m.commitSegmentChangeGroupInternal(ctx, g, commitTS, nil, true)
+		return m.commitSegmentChangeGroup(ctx, g, commitTS, groupPublication{recovery: true})
 	}
 	if incomplete {
 		if groupHasCommittedImportFence(g) {
@@ -288,6 +288,9 @@ func (m *Meta) ReclaimSegmentChangeGroup(ctx context.Context, g *model.SegmentCh
 			}
 		}
 		for _, id := range current.UnpublishedSegmentIDs() {
+			if m.globalStats != nil && m.globalStats.receipt(id) != nil {
+				pack.importReceipts = append(pack.importReceipts, metastore.UpdateImportGlobalStats(id, nil))
+			}
 			if seg := m.Segments.GetSegment(id); seg != nil && seg.GetState() != commonpb.SegmentState_Dropped {
 				UpdateStatusOperator(id, commonpb.SegmentState_Dropped)(pack)
 			}

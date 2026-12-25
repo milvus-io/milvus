@@ -875,6 +875,57 @@ func (_c *MockCompactionMeta_GetSegmentInfos_Call) RunAndReturn(run func([]int64
 	return _c
 }
 
+// GlobalStatsDiffTargets provides a mock function with given fields: collection, channel, fields, inputs
+func (_m *MockCompactionMeta) GlobalStatsDiffTargets(collection int64, channel string, fields []int64, inputs []int64) []*datapb.GlobalStatsDiffTarget {
+	ret := _m.Called(collection, channel, fields, inputs)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GlobalStatsDiffTargets")
+	}
+
+	var r0 []*datapb.GlobalStatsDiffTarget
+	if rf, ok := ret.Get(0).(func(int64, string, []int64, []int64) []*datapb.GlobalStatsDiffTarget); ok {
+		r0 = rf(collection, channel, fields, inputs)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]*datapb.GlobalStatsDiffTarget)
+		}
+	}
+
+	return r0
+}
+
+// MockCompactionMeta_GlobalStatsDiffTargets_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GlobalStatsDiffTargets'
+type MockCompactionMeta_GlobalStatsDiffTargets_Call struct {
+	*mock.Call
+}
+
+// GlobalStatsDiffTargets is a helper method to define mock.On call
+//   - collection int64
+//   - channel string
+//   - fields []int64
+//   - inputs []int64
+func (_e *MockCompactionMeta_Expecter) GlobalStatsDiffTargets(collection interface{}, channel interface{}, fields interface{}, inputs interface{}) *MockCompactionMeta_GlobalStatsDiffTargets_Call {
+	return &MockCompactionMeta_GlobalStatsDiffTargets_Call{Call: _e.mock.On("GlobalStatsDiffTargets", collection, channel, fields, inputs)}
+}
+
+func (_c *MockCompactionMeta_GlobalStatsDiffTargets_Call) Run(run func(collection int64, channel string, fields []int64, inputs []int64)) *MockCompactionMeta_GlobalStatsDiffTargets_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(string), args[2].([]int64), args[3].([]int64))
+	})
+	return _c
+}
+
+func (_c *MockCompactionMeta_GlobalStatsDiffTargets_Call) Return(_a0 []*datapb.GlobalStatsDiffTarget) *MockCompactionMeta_GlobalStatsDiffTargets_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCompactionMeta_GlobalStatsDiffTargets_Call) RunAndReturn(run func(int64, string, []int64, []int64) []*datapb.GlobalStatsDiffTarget) *MockCompactionMeta_GlobalStatsDiffTargets_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RecomputeCompactionDataView provides a mock function with given fields: ctx, collectionID
 func (_m *MockCompactionMeta) RecomputeCompactionDataView(ctx context.Context, collectionID int64) {
 	_m.Called(ctx, collectionID)

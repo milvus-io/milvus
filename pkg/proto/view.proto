@@ -79,6 +79,9 @@ message DataViewOfCollection {
     // Earliest DataVersion eligible to share handoff traffic with this snapshot.
     // Flush and layout-only publications inherit the bound. Absent means data_version.
     DataVersion minimum_handoff_data_version = 5;
+    // Immutable load snapshots owned by this DataView, including across recovery.
+    // QueryViews carry only the per-field identities below.
+    repeated GlobalStatsInfo global_stats_load_info = 6;
 }
 
 // SplitSource anchors a target shard's Standby QueryView to its parent source shard
@@ -103,6 +106,9 @@ message DataViewOfShard {
     // Collection StreamingVersion of this shard's latest Growing-to-Sealed publication.
     int64 required_streaming_version = 5;
     SplitSource split_source = 6; // Present while this target depends on its parent shard.
+    // Frozen together with the logical segment projection; full load descriptors
+    // are retained in DataViewOfCollection.global_stats_load_info.
+    repeated FieldGlobalStatsRef global_stats = 7;
 }
 
 message DataViewOfPartition {
@@ -158,6 +164,54 @@ message QueryViewMeta {
     // Copied from the selected DataView. Absent or zero means this View's own DataVersion.
     DataVersion minimum_handoff_data_version = 11;
     SplitSource split_source = 12; // Parent anchor for dual-source TransformLog & shadow growing.
+    repeated FieldGlobalStatsRef global_stats = 13;
+}
+
+message FieldGlobalStatsRef {
+    int64 field_id = 1;
+    int64 global_id = 2;
+    int64 version = 3;
+}
+
+message GlobalStatsRef {
+    int64 collection_id = 1;
+    string vchannel = 2;
+    FieldGlobalStatsRef field = 3;
+}
+
+// Diff file IDs belong to the vchannel and field. Baseline file IDs also include the Global ID.
+message GlobalStatsDiff {
+    repeated int64 file_ids = 1;
+    uint64 dml_ts = 2;
+}
+
+message GlobalStatsPartition {
+    int64 partition_id = 1;
+    int64 main = 2;
+    repeated GlobalStatsDiff diffs = 3;
+}
+
+message GlobalStatsLegacyPartition {
+    int64 partition_id = 1;
+    repeated int64 segment_ids = 2;
+}
+
+message GlobalStatsInfo {
+    GlobalStatsRef ref = 1;
+    string format = 2;
+    reserved 3;
+    reserved "function_signature";
+    repeated GlobalStatsPartition partitions = 4;
+    int64 main = 5; // Channel baseline file ID.
+    repeated int64 dropped_partitions = 6; // Subtract their partition mains from the channel main.
+    uint64 truncate_tt = 7; // Current Global cutoff.
+    uint64 main_dml_ts = 8; // Maximum DML timestamp of the channel and partition mains.
+    reserved 9;
+    reserved "legacy_segment_ids";
+    // Coverage is pending final flush or the format cannot use segment-level fallback.
+    bool has_unresolved_segments = 10;
+    // Unmerged segments pinned by DataViews. SN resolves fallback files for its loaded partitions.
+    repeated GlobalStatsLegacyPartition legacy_partitions = 11;
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.

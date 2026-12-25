@@ -2432,7 +2432,7 @@ func TestChannelCP(t *testing.T) {
 		channelName := mockVChannel
 
 		// Test case 1: No segments to drop
-		err = meta.TruncateChannelByTime(context.TODO(), channelName, flushTs)
+		err = meta.TruncateChannelByTime(context.TODO(), 0, channelName, flushTs)
 		assert.NoError(t, err)
 
 		// Test case 2: Add segments that should be dropped (timestamp <= flushTs)
@@ -2487,7 +2487,7 @@ func TestChannelCP(t *testing.T) {
 		assert.NoError(t, err)
 
 		// Test case 5: TruncateChannelByTime should drop seg1 but not seg2 or seg3
-		err = meta.TruncateChannelByTime(context.TODO(), channelName, flushTs)
+		err = meta.TruncateChannelByTime(context.TODO(), 0, channelName, flushTs)
 		assert.NoError(t, err)
 
 		// Verify seg1 is dropped
@@ -2506,7 +2506,7 @@ func TestChannelCP(t *testing.T) {
 		assert.Equal(t, commonpb.SegmentState_Dropped, seg3After.GetState())
 
 		// Test case 6: Call again with same flushTs, should return nil (no segments to drop)
-		err = meta.TruncateChannelByTime(context.TODO(), channelName, flushTs)
+		err = meta.TruncateChannelByTime(context.TODO(), 0, channelName, flushTs)
 		assert.NoError(t, err)
 	})
 }
@@ -2608,7 +2608,7 @@ func TestTruncatePreservesPreStagedImport(t *testing.T) {
 	require.Zero(t, group.CommitTS)
 	require.False(t, m.GetSegment(ctx, 1).GetIsImporting())
 
-	require.NoError(t, m.TruncateChannelByTime(ctx, "ch-0", 100))
+	require.NoError(t, m.TruncateChannelByTime(ctx, 100, "ch-0", 100))
 	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 1).GetState())
 	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 2).GetState())
 }
@@ -2625,7 +2625,7 @@ func TestTruncateChannelByTime(t *testing.T) {
 		} {
 			require.NoError(t, m.AddSegment(t.Context(), NewSegmentInfo(segment)))
 		}
-		require.NoError(t, m.TruncateChannelByTime(t.Context(), "ch1", 3000))
+		require.NoError(t, m.TruncateChannelByTime(t.Context(), 0, "ch1", 3000))
 		seg := m.GetSegment(t.Context(), 102)
 		require.Equal(t, commonpb.SegmentState_Growing, seg.GetState())
 		require.Nil(t, seg.GetDmlPosition())
@@ -2646,7 +2646,7 @@ func TestTruncateChannelByTime(t *testing.T) {
 			CommitTimestamp: 5000,
 		}})
 		assert.NoError(t, err)
-		err = meta.TruncateChannelByTime(context.Background(), "ch1", 3000)
+		err = meta.TruncateChannelByTime(context.Background(), 0, "ch1", 3000)
 		assert.NoError(t, err)
 		seg := meta.GetSegment(context.TODO(), 100)
 		assert.NotEqual(t, commonpb.SegmentState_Dropped, seg.GetState(),
@@ -2664,7 +2664,7 @@ func TestTruncateChannelByTime(t *testing.T) {
 			CommitTimestamp: 5000,
 		}})
 		assert.NoError(t, err)
-		err = meta.TruncateChannelByTime(context.Background(), "ch2", 6000)
+		err = meta.TruncateChannelByTime(context.Background(), 0, "ch2", 6000)
 		assert.NoError(t, err)
 		seg := meta.GetSegment(context.TODO(), 101)
 		assert.Equal(t, commonpb.SegmentState_Dropped, seg.GetState(),

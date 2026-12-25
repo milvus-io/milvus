@@ -89,6 +89,7 @@ func (mt *MetaTable) buildCollectionViewLocked(coll *model.Collection) *metacach
 		DroppingPartitions: dropping,
 		PartitionIDsByName: idsByName,
 		VChannelNames:      coll.VirtualChannelNames,
+		ShardInfos:         coll.ShardInfos,
 		Properties:         schema.Properties,
 		DatabaseName:       dbName,
 		DatabaseID:         coll.DBID,

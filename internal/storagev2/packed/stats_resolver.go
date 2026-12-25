@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
@@ -210,37 +211,65 @@ func (stat ManifestStat) bloomFilterMemorySize() int64 {
 	return memSize
 }
 
-// BM25StatsPaths returns BM25 stat file paths grouped by field ID.
+// BM25StatsPaths prefers the sealed field's compound file when available.
 func (r *StatsResolver) BM25StatsPaths() (map[int64][]string, error) {
-	if !r.isManifest() {
-		return filterBM25Stats(r.bm25Logs), nil
-	}
+	return r.bm25StatsPaths(true, nil)
+}
 
-	if err := r.loadManifest(context.Background()); err != nil {
-		return nil, err
-	}
+// BM25StatsFragmentPaths returns every committed fragment for growing recovery
+// from V1/V2 snapshots that may store only the LogID, or from a V3 manifest.
+// A field's compound is only used when it has no per-batch fragments.
+func (r *StatsResolver) BM25StatsFragmentPaths(collectionID, partitionID, segmentID int64) (map[int64][]string, error) {
+	return r.bm25StatsPaths(false, func(fieldID, logID int64) string {
+		return metautil.BuildBm25LogPath(r.storageConfig.GetRootPath(), collectionID, partitionID, segmentID, fieldID, logID)
+	})
+}
 
+func (r *StatsResolver) bm25StatsPaths(preferCompound bool, pathFromID func(fieldID, logID int64) string) (map[int64][]string, error) {
 	result := make(map[int64][]string)
-	for key, stat := range r.manifestStats {
-		prefix, fieldID, ok := ParseStatKey(key)
-		if !ok || prefix != "bm25" || len(stat.Paths) == 0 {
-			continue
+	if r.isManifest() {
+		if err := r.loadManifest(context.Background()); err != nil {
+			return nil, err
 		}
-
-		resolved := r.resolveStatPaths(stat.Paths)
-
-		found := false
-		for i, p := range stat.Paths {
-			_, logidx := path.Split(p)
-			if logidx == compoundStatsLogIdx {
-				result[fieldID] = []string{resolved[i]}
-				found = true
-				break
+		for key, stat := range r.manifestStats {
+			prefix, fieldID, ok := ParseStatKey(key)
+			if ok && prefix == "bm25" && len(stat.Paths) > 0 {
+				result[fieldID] = append(result[fieldID], r.resolveStatPaths(stat.Paths)...)
 			}
 		}
-		if !found {
-			result[fieldID] = resolved
+	} else {
+		for _, field := range r.bm25Logs {
+			fieldID := field.GetFieldID()
+			for _, log := range field.GetBinlogs() {
+				p := log.GetLogPath()
+				if p == "" && log.GetLogID() > 0 && pathFromID != nil {
+					p = pathFromID(fieldID, log.GetLogID())
+				}
+				result[fieldID] = append(result[fieldID], p)
+			}
 		}
+	}
+	for fieldID, paths := range result {
+		var fragments []string
+		var compound string
+		seen := make(map[string]bool, len(paths))
+		for _, p := range paths {
+			if path.Base(p) == compoundStatsLogIdx {
+				compound = p
+			} else if !seen[p] {
+				fragments = append(fragments, p)
+				seen[p] = true
+			}
+		}
+		// Growing recovery must include fragments written after an earlier compound.
+		if compound != "" && (preferCompound || len(fragments) == 0) {
+			result[fieldID] = []string{compound}
+			continue
+		}
+		if seen[""] {
+			return nil, merr.WrapErrDataIntegrityMsg("BM25 fragment has no resolved path")
+		}
+		result[fieldID] = fragments
 	}
 	return result, nil
 }
@@ -473,24 +502,6 @@ func filterPKStatsBinlogs(fieldBinlogs []*datapb.FieldBinlog, pkFieldID int64) [
 				result = append(result, binlog.GetLogPath())
 			}
 		}
-	}
-	return result
-}
-
-// filterBM25Stats filters legacy FieldBinlog arrays into BM25 paths grouped by field ID.
-func filterBM25Stats(fieldBinlogs []*datapb.FieldBinlog) map[int64][]string {
-	result := make(map[int64][]string, 0)
-	for _, fieldBinlog := range fieldBinlogs {
-		logpaths := []string{}
-		for _, binlog := range fieldBinlog.GetBinlogs() {
-			_, logidx := path.Split(binlog.GetLogPath())
-			if logidx == compoundStatsLogIdx {
-				logpaths = []string{binlog.GetLogPath()}
-				break
-			}
-			logpaths = append(logpaths, binlog.GetLogPath())
-		}
-		result[fieldBinlog.FieldID] = logpaths
 	}
 	return result
 }

@@ -4889,6 +4889,39 @@ func GetNeedProcessFunctions(fieldIDs []int64, functions []*schemapb.FunctionSch
 	return needProcessFunctions, nil
 }
 
+// HasBM25Function reports whether the schema produces BM25 sparse vectors.
+func HasBM25Function(schema *schemapb.CollectionSchema) bool {
+	for _, function := range schema.GetFunctions() {
+		if function.GetType() == schemapb.FunctionType_BM25 {
+			return true
+		}
+	}
+	return false
+}
+
+// BM25OutputFieldIDs returns the sparse fields whose stored values contribute BM25 statistics.
+func BM25OutputFieldIDs(schema *schemapb.CollectionSchema) ([]int64, error) {
+	var ids []int64
+	for _, fn := range schema.GetFunctions() {
+		if fn.GetType() != schemapb.FunctionType_BM25 {
+			continue
+		}
+		if len(fn.GetOutputFieldIds()) != 1 {
+			return nil, merr.WrapErrDataIntegrityMsg("BM25 function must have one output field")
+		}
+		id := fn.GetOutputFieldIds()[0]
+		if GetField(schema, id).GetDataType() != schemapb.DataType_SparseFloatVector {
+			return nil, merr.WrapErrDataIntegrityMsg("BM25 output field %d must be sparse", id)
+		}
+		if slices.Contains(ids, id) {
+			return nil, merr.WrapErrDataIntegrityMsg("multiple BM25 functions for field %d", id)
+		}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
 func IsBM25FunctionOutputField(field *schemapb.FieldSchema, collSchema *schemapb.CollectionSchema) bool {
 	if !IsFunctionOutputField(collSchema, field) || field.GetDataType() != schemapb.DataType_SparseFloatVector {
 		return false
