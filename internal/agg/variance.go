@@ -216,3 +216,39 @@ func (v *VarianceAggregate) Finalize(input BatchView) (*schemapb.FieldData, erro
 	}
 	return doubleResult(data, valid), nil
 }
+
+func bindArrayVariance(element schemapb.DataType) func(columnState, BatchView) error {
+	switch element {
+	case schemapb.DataType_Int64:
+		return arrayVariance(longValues)
+	case schemapb.DataType_Double:
+		return arrayVariance(doubleValues)
+	default:
+		return nil
+	}
+}
+
+func arrayVariance[T int64 | float64](values func(*schemapb.ScalarField) []T) func(columnState, BatchView) error {
+	return func(s columnState, v BatchView) error {
+		state := s.(*varianceState)
+		return visitArray(v, values, func(g int, xs []T) error {
+			// M2 is translation invariant. Center the sorted cell at its
+			// median so a large common offset cannot round away small deltas.
+			origin := float64(xs[len(xs)/2])
+			var stats varianceStats
+			for _, x := range xs {
+				next, err := combineVariance(stats, varianceStats{count: 1, mean: float64(x) - origin})
+				if err != nil {
+					return err
+				}
+				if math.IsInf(next.m2, 0) || math.IsNaN(next.m2) {
+					return merr.WrapErrServiceInternalMsg("M2 overflow while computing DISTINCT variance")
+				}
+				stats = next
+			}
+			stats.mean += origin
+			state.store(g, stats)
+			return nil
+		})
+	}
+}

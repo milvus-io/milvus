@@ -379,6 +379,7 @@ enum AggregateOp {
   m2 = 5;
   mean = 6;
   percentile = 7;
+  distinct_set = 8;
 }
 
 // Value words preserve the ordering of the original integer or floating column.
@@ -511,6 +512,7 @@ message AggregateMergeRule {
     MAXIMUM = 3;
     VARIANCE = 4;
     PERCENTILE = 5;
+    SET_UNION = 6;
   }
   Function function = 1;
   repeated uint32 read_refs = 2;

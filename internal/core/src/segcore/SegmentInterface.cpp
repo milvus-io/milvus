@@ -488,13 +488,13 @@ SegmentInternalInterface::RetrieveWithSnapshot(
             });
     }
     // Physical widths and group averages do not bound the serialized output.
-    if (check_decoded_size && !plan->plan_node_->has_percentile_ &&
+    if (check_decoded_size && !plan->plan_node_->has_array_aggregate_ &&
         results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
         ThrowInfo(RetrieveError,
                   "query results exceed the limit size {}",
                   limit_size);
     }
-    if (plan->plan_node_->has_percentile_ && limit_size > 0 &&
+    if (plan->plan_node_->has_array_aggregate_ && limit_size > 0 &&
         results->ByteSizeLong() > limit_size) {
         ThrowInfo(RetrieveError,
                   "query aggregate results exceed the limit size {}",

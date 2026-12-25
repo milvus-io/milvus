@@ -2,6 +2,7 @@ package agg
 
 import (
 	"cmp"
+	"math"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -11,21 +12,24 @@ import (
 
 // Query routing can inspect the retention contract without binding an operator.
 type physicalFactory struct {
-	bind   func(*planpb.Aggregate) physicalOperator
-	retain func(columnState) retainedColumn
+	// Optional raw-value visitor for a column of non-null element sets.
+	bindArray func(schemapb.DataType) func(columnState, BatchView) error
+	bind      func(*planpb.Aggregate) physicalOperator
+	retain    func(columnState) retainedColumn
 }
 
 var physicalFactories = map[planpb.AggregateOp]physicalFactory{
-	planpb.AggregateOp_sum: {bind: func(*planpb.Aggregate) physicalOperator {
+	planpb.AggregateOp_distinct_set: {bind: distinctOperator},
+	planpb.AggregateOp_sum: {bindArray: bindArraySum, bind: func(*planpb.Aggregate) physicalOperator {
 		return physicalOperator{resultType: sumType, newState: newSum}
 	}},
-	planpb.AggregateOp_count: {bind: func(*planpb.Aggregate) physicalOperator {
+	planpb.AggregateOp_count: {bindArray: bindArrayCount, bind: func(*planpb.Aggregate) physicalOperator {
 		return physicalOperator{validityOnly: true, resultType: fixedType(schemapb.DataType_Int64), newState: newCount}
 	}},
 	planpb.AggregateOp_min:  {bind: orderedOperator},
 	planpb.AggregateOp_max:  {bind: orderedOperator},
-	planpb.AggregateOp_mean: {bind: varianceOperator},
-	planpb.AggregateOp_m2:   {bind: varianceOperator},
+	planpb.AggregateOp_mean: {bindArray: bindArrayVariance, bind: varianceOperator},
+	planpb.AggregateOp_m2:   {bindArray: bindArrayVariance, bind: varianceOperator},
 	planpb.AggregateOp_percentile: {
 		bind:   percentileOperator,
 		retain: func(s columnState) retainedColumn { return s.(*percentileState).rows },
@@ -33,6 +37,7 @@ var physicalFactories = map[planpb.AggregateOp]physicalFactory{
 }
 
 var mergeFunctions = map[planpb.AggregateMergeRule_Function][]mergeSignature{
+	planpb.AggregateMergeRule_SET_UNION:  {unarySignature(planpb.AggregateOp_distinct_set, mergeDistinct)},
 	planpb.AggregateMergeRule_ADD:        {unarySignature(planpb.AggregateOp_sum, mergeSum), unarySignature(planpb.AggregateOp_count, mergeSum)},
 	planpb.AggregateMergeRule_MINIMUM:    {unarySignature(planpb.AggregateOp_min, mergeOrdered)},
 	planpb.AggregateMergeRule_MAXIMUM:    {unarySignature(planpb.AggregateOp_max, mergeOrdered)},
@@ -139,11 +144,15 @@ func addColumn[T int64 | float64](s *scalarState[T], v BatchView) error {
 	if err != nil || typ != s.field.Type {
 		return merr.WrapErrServiceInternalMsg("invalid add input %v", f.Type)
 	}
+	return numericBatch(v, addValues(s))
+}
+
+func addValues[T int64 | float64](s *scalarState[T]) func(int, T) {
 	valid := typeutil.GetFieldDataValidData(s.field)
-	return numericBatch(v, func(g int, x T) {
+	return func(g int, x T) {
 		(*s.values)[g] += x
 		valid[g] = true
-	})
+	}
 }
 
 func numericBatch[T int64 | float64](v BatchView, add func(int, T)) error {
@@ -229,3 +238,76 @@ func orderedState[T cmp.Ordered](f *schemapb.FieldData, min bool, values func(*s
 }
 
 func mergeOrdered(dst stateWriter, v BatchView) error { return dst.at(0).update(v) }
+
+func longValues(c *schemapb.ScalarField) []int64     { return c.GetLongData().GetData() }
+func doubleValues(c *schemapb.ScalarField) []float64 { return c.GetDoubleData().GetData() }
+
+func bindArraySum(element schemapb.DataType) func(columnState, BatchView) error {
+	switch element {
+	case schemapb.DataType_Int64:
+		return func(s columnState, v BatchView) error {
+			add := addValues(s.(*scalarState[int64]))
+			return visitArray(v, longValues, func(g int, xs []int64) error {
+				sum := xs[0]
+				for _, x := range xs[1:] {
+					if (x > 0 && sum > math.MaxInt64-x) || (x < 0 && sum < math.MinInt64-x) {
+						return merr.WrapErrServiceInternalMsg("integer overflow while summing DISTINCT values")
+					}
+					sum += x
+				}
+				add(g, sum)
+				return nil
+			})
+		}
+	case schemapb.DataType_Double:
+		return func(s columnState, v BatchView) error {
+			add := addValues(s.(*scalarState[float64]))
+			return visitArray(v, doubleValues, func(g int, xs []float64) error {
+				// Neumaier compensation retains small terms across cancellation
+				// even when the next value is larger than the running sum.
+				sum, correction := xs[0], 0.0
+				for _, x := range xs[1:] {
+					next := sum + x
+					if next > math.MaxFloat64 || next < -math.MaxFloat64 {
+						return merr.WrapErrServiceInternalMsg("floating-point overflow while summing DISTINCT values")
+					}
+					if math.Abs(sum) >= math.Abs(x) {
+						correction += (sum - next) + x
+					} else {
+						correction += (x - next) + sum
+					}
+					sum = next
+				}
+				sum += correction
+				if math.IsInf(sum, 0) || math.IsNaN(sum) {
+					return merr.WrapErrServiceInternalMsg("floating-point overflow while summing DISTINCT values")
+				}
+				add(g, sum)
+				return nil
+			})
+		}
+	default:
+		return nil
+	}
+}
+
+func bindArrayCount(element schemapb.DataType) func(columnState, BatchView) error {
+	var size func(*schemapb.ScalarField) int
+	switch element {
+	case schemapb.DataType_Int64:
+		size = func(c *schemapb.ScalarField) int { return len(longValues(c)) }
+	case schemapb.DataType_Double:
+		size = func(c *schemapb.ScalarField) int { return len(doubleValues(c)) }
+	case schemapb.DataType_VarChar:
+		size = func(c *schemapb.ScalarField) int { return len(c.GetStringData().GetData()) }
+	default:
+		return nil
+	}
+	return func(s columnState, v BatchView) error {
+		counts := *s.(*scalarState[int64]).values
+		for g, cell := range v.column(0).GetScalars().GetArrayData().GetData() {
+			counts[g] = int64(size(cell))
+		}
+		return nil
+	}
+}

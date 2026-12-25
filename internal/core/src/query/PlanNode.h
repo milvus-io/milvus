@@ -67,10 +67,10 @@ struct RetrievePlanNode : PlanNode {
 
     int64_t limit_;
     bool has_order_by_ = false;
-    // Percentile aggregation carries ARRAY summaries and candidate payloads.
+    // Percentile and DISTINCT carry variable-size ARRAY payloads.
     // SegmentInterface applies the retrieve byte limit to those payloads after
     // materialization.
-    bool has_percentile_ = false;
+    bool has_array_aggregate_ = false;
     // Non-sort output fields deferred for late materialization (two-project mode).
     // Empty means single-project mode (all columns materialized in the first project).
     std::vector<FieldId> deferred_field_ids_;

@@ -28,18 +28,16 @@ var (
 	// Define the regular expression pattern once to avoid repeated concatenation.
 	aggregationTypes = kSum + `|` + kCount + `|` + kAvg + `|` + kMin + `|` + kMax + `|` +
 		kVarPop + `|` + kVarSamp + `|` + kStddevPop + `|` + kStddevSamp
-	aggregationPattern = regexp.MustCompile(`(?i)^(` + aggregationTypes + `)\s*\(\s*([\w\*]*)\s*\)$`)
+	aggregationPattern = regexp.MustCompile(`(?i)^(` + aggregationTypes + `)\s*\(\s*(?:(?:(distinct)\s+)?([\w\*]+))?\s*\)$`)
 )
 
-// MatchAggregationExpression return isAgg, operator name, operator parameter
-func MatchAggregationExpression(expression string) (bool, string, string) {
-	// FindStringSubmatch returns the full match and submatches.
-	matches := aggregationPattern.FindStringSubmatch(expression)
-	if len(matches) > 0 {
-		// Return true, the operator, and the captured parameter.
-		return true, strings.ToLower(matches[1]), strings.TrimSpace(matches[2])
+// ParseAggregationExpression keeps the input modifier separate from the function name.
+func ParseAggregationExpression(expression string) (ok bool, name, field string, distinct bool) {
+	m := aggregationPattern.FindStringSubmatch(expression)
+	if m == nil {
+		return false, "", "", false
 	}
-	return false, "", ""
+	return true, strings.ToLower(m[1]), m[3], m[2] != ""
 }
 
 // LogicalAggregate declares a logical result and its physical aggregates.

@@ -531,7 +531,7 @@ type UnOrderedReduceStream struct {
 	childStreams *reduce.ChildStreams[*internalpb.RetrieveResults] // Receives and closes child streams.
 	childBuffers []*internalpb.RetrieveResults                     // Holds available partial results, one Chunk per child.
 	reducer      *agg.GroupAggReducer                              // Decodes, merges and encodes aggregate partials.
-	outputBuffer *agg.GroupAggBuffer                               // Query Group By: accumulates partials by group; nil for global aggregation.
+	outputBuffer *agg.GroupAggBuffer                               // Accumulates all chunks, including the single implicit global group.
 	chunkBytes   int                                               // Reducible-payload byte threshold for output Chunks.
 
 	outputChunks []*internalpb.RetrieveResults // Partial aggregate Chunks prepared after all children drain.
@@ -558,17 +558,13 @@ func newUnOrderedReduceStream(
 		}
 	}
 	reducer := agg.NewGroupAggReducer(request.GetGroupByFieldIds(), request.GetAggregates(), typeutil.Unlimited, schema)
-	var outputBuffer *agg.GroupAggBuffer
-	if len(request.GetGroupByFieldIds()) > 0 {
-		outputBuffer = reducer.NewBuffer()
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &UnOrderedReduceStream{
 		ctx: ctx, cancel: cancel,
 		childStreams: reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
 		childBuffers: make([]*internalpb.RetrieveResults, len(childStreams)),
 		reducer:      reducer,
-		outputBuffer: outputBuffer,
+		outputBuffer: reducer.NewBuffer(),
 		chunkBytes:   chunkBytes,
 	}, nil
 }
@@ -585,8 +581,6 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 	}
 
 	if s.outputChunks == nil {
-		// Global aggregation retains one mergeable partial, not a map of groups.
-		reduced := &agg.PartialAggregationResult{}
 		for {
 			readyBuffers, err := s.getReadyBuffers()
 			if err != nil {
@@ -604,16 +598,7 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 				}
 				partialResults[i] = partial
 			}
-			if s.outputBuffer != nil {
-				// Group By retains earlier contributions in outputBuffer's group map.
-				err = s.outputBuffer.Merge(s.ctx, partialResults)
-			} else {
-				// Global aggregation has no group map. Merge is stateless, so include
-				// the partial accumulated from earlier Chunks.
-				partialResults = append(partialResults, reduced)
-				reduced, err = s.reducer.Merge(s.ctx, partialResults)
-			}
-			if err != nil {
+			if err := s.outputBuffer.Merge(s.ctx, partialResults); err != nil {
 				return nil, s.fail(err)
 			}
 			for i := range s.childBuffers {
@@ -621,12 +606,9 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 			}
 		}
 
-		if s.outputBuffer != nil {
-			var err error
-			reduced, err = s.outputBuffer.Drain()
-			if err != nil {
-				return nil, s.fail(err)
-			}
+		reduced, err := s.outputBuffer.Drain()
+		if err != nil {
+			return nil, s.fail(err)
 		}
 		result, err := s.reducer.EncodePartial(reduced)
 		if err != nil {

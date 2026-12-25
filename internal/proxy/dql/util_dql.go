@@ -233,7 +233,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				userOutputFieldsMap[outputFieldName] = true
 				continue
 			}
-			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
+			if isAgg, aggregateName, aggFieldName, distinct := agg.ParseAggregationExpression(outputFieldName); isAgg {
 				if userOutputFieldsMap[outputFieldName] {
 					// A repeated expression reuses the aggregates planned for its first occurrence.
 					continue
@@ -243,8 +243,17 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 					if aggErr != nil {
 						return nil, nil, nil, nil, false, aggErr
 					}
+					if distinct {
+						aggFunc, aggErr = agg.WithDistinct(aggFunc, aggField.GetDataType())
+						if aggErr != nil {
+							return nil, nil, nil, nil, false, aggErr
+						}
+					}
 					aggregates = append(aggregates, aggFunc)
 				} else if aggFieldName == "*" {
+					if distinct {
+						return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("DISTINCT requires a field")
+					}
 					// only count(*) is allowed
 					if aggregateName != "count" {
 						return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("%s(*) is not supported, only count(*) is allowed", aggregateName)

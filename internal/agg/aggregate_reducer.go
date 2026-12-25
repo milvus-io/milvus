@@ -90,14 +90,16 @@ func (reducer *GroupAggReducer) emptyFields() ([]*schemapb.FieldData, error) {
 		}
 		fields = append(fields, column)
 	}
-	for _, resultType := range layout.columnTypes[len(layout.groupFields):] {
-		column, err := genEmptyFieldDataByType(resultType)
-		if err != nil {
-			return nil, err
-		}
-		fields = append(fields, column)
+	// Operators own the element type of variable-width partials, even at zero rows.
+	e, err := layout.core.executor(layout.columnTypes[len(layout.groupFields):], false)
+	if err != nil {
+		return nil, err
 	}
-	return fields, nil
+	columns, err := e.writePartial(nil)
+	if err != nil {
+		return nil, err
+	}
+	return append(fields, columns...), nil
 }
 
 func genEmptyLongFieldData(dataType schemapb.DataType, data []int64) *schemapb.FieldData {

@@ -535,7 +535,7 @@ func aggregatesOf(t *testing.T, exprs ...string) []agg.LogicalAggregate {
 	t.Helper()
 	var out []agg.LogicalAggregate
 	for _, e := range exprs {
-		_, op, _ := agg.MatchAggregationExpression(e)
+		_, op, _, _ := agg.ParseAggregationExpression(e)
 		fieldType := schemapb.DataType_Int64
 		operator, err := agg.NewAggregate(op, 100, e, fieldType)
 		require.NoError(t, err, e)

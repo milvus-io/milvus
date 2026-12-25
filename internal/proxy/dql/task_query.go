@@ -337,7 +337,7 @@ func validateOrderByFieldsWithGroupBy(
 		fieldName := strings.ToLower(strings.TrimSpace(parts[0]))
 
 		// Reject aggregate expressions — not yet supported
-		if isAgg, _, _ := agg.MatchAggregationExpression(fieldName); isAgg {
+		if isAgg, _, _, _ := agg.ParseAggregationExpression(fieldName); isAgg {
 			return merr.WrapErrParameterInvalidMsg(
 				"ORDER BY on aggregate expression '%s' is not yet supported",
 				fieldName,

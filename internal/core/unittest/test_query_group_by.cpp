@@ -915,6 +915,47 @@ TEST_P(QueryAggTest, CountStarOnlyGlobalWithProjectNode) {
     EXPECT_EQ(num_rows_, actual_count);
 }
 
+TEST_P(QueryAggTest, DistinctSetReturnsSortedNonNullValues) {
+    auto field_id = field_map_[int64_field];
+    auto raw_data =
+        DataGen(schema_, num_rows_, 42, 0, 2, 10, false, false, false);
+    SetInt64FieldData(raw_data, field_id, {3, 1, 2, 3, 1, 3, 2, 2, 1, 4});
+    for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+        if (field.field_id() == field_id.get()) {
+            field.clear_valid_data();
+            auto* validity = field.mutable_scalars()->mutable_valid_data();
+            validity->Clear();
+            for (int row = 0; row < num_rows_; ++row) {
+                validity->Add(!GetParam() || row != num_rows_ - 1);
+            }
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema_, raw_data);
+    proto::plan::PlanNode node;
+    auto* query = node.mutable_query();
+    query->set_limit(num_rows_);
+    auto* agg = query->add_aggregates();
+    agg->set_field_id(field_id.get());
+    agg->set_op(proto::plan::distinct_set);
+    agg->set_input_type(proto::schema::Int64);
+    auto plan = milvus::query::ProtoParser(schema_).CreateRetrievePlan(node);
+    ASSERT_TRUE(plan->plan_node_->has_array_aggregate_);
+    auto result = segment->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    ASSERT_EQ(result->fields_data_size(), 1);
+    const auto& sets = result->fields_data(0).scalars().array_data();
+    ASSERT_EQ(sets.element_type(), proto::schema::Int64);
+    ASSERT_EQ(sets.data_size(), 1);
+    const auto& values = sets.data(0).long_data();
+    ASSERT_EQ(values.data_size(), GetParam() ? 3 : 4);
+    for (int i = 0; i < values.data_size(); ++i) {
+        EXPECT_EQ(values.data(i), i + 1);
+    }
+    agg->set_input_type(proto::schema::Double);
+    EXPECT_THROW(milvus::query::ProtoParser(schema_).CreateRetrievePlan(node),
+                 SegcoreError);
+}
+
 TEST_P(QueryAggTest, PercentileGlobalReturnsArrayColumn) {
     auto field_id = field_map_[int64_field];
     auto raw_data =
@@ -987,7 +1028,7 @@ TEST_P(QueryAggTest, PercentilePlanMarksPayloadQuotaScope) {
     auto percentile_plan =
         milvus::query::ProtoParser(schema_).CreateRetrievePlan(
             percentile_plan_node);
-    EXPECT_TRUE(percentile_plan->plan_node_->has_percentile_);
+    EXPECT_TRUE(percentile_plan->plan_node_->has_array_aggregate_);
 
     proto::plan::PlanNode sum_plan_node;
     auto* sum_query = sum_plan_node.mutable_query();
@@ -997,7 +1038,7 @@ TEST_P(QueryAggTest, PercentilePlanMarksPayloadQuotaScope) {
     sum->set_field_id(field_id.get());
     auto sum_plan =
         milvus::query::ProtoParser(schema_).CreateRetrievePlan(sum_plan_node);
-    EXPECT_FALSE(sum_plan->plan_node_->has_percentile_);
+    EXPECT_FALSE(sum_plan->plan_node_->has_array_aggregate_);
 }
 
 TEST_P(QueryAggTest, PercentileCandidateScanDropsEmptyGroups) {
