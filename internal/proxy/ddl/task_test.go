@@ -3876,6 +3876,29 @@ func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.ErrorIs(t, merr.Error(task.result.GetStatus()), merr.ErrParameterInvalid)
 	})
+
+	t.Run("CreateIndexTask propagates Status.ExtraInfo index_name from MixCoord", func(t *testing.T) {
+		ctx := context.Background()
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		statusWithName := merr.Success()
+		statusWithName.ExtraInfo = map[string]string{common.IndexNameKey: "scalar_resolved_idx"}
+		mixCoord.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(statusWithName, nil).Once()
+
+		cit := &CreateIndexTask{
+			ctx:          ctx,
+			collectionID: collectionID,
+			fieldSchema:  &schemapb.FieldSchema{FieldID: pkFieldID, Name: "pk", DataType: schemapb.DataType_Int64},
+			mixCoord:     mixCoord,
+			req: &milvuspb.CreateIndexRequest{
+				Base:           commonpbutil.NewMsgBase(),
+				CollectionName: "coll",
+				FieldName:      "pk",
+			},
+		}
+		require.NoError(t, cit.Execute(ctx))
+		require.NoError(t, merr.Error(cit.result))
+		assert.Equal(t, "scalar_resolved_idx", cit.result.GetExtraInfo()[common.IndexNameKey])
+	})
 }
 
 func Test_AlterIndexTask_VisibleOnLoadedCollectionAndUnambiguousEmptyIndexName(t *testing.T) {
