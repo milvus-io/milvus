@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -313,7 +314,9 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 		}
 	}
 	partColumn := rows.Data[id2]
-	if pkField.GetAutoID() {
+	pkColumn := rows.Data[id1]
+	allowInsertAutoID, _ := common.IsAllowInsertAutoID(schema.GetProperties()...)
+	if pkField.GetAutoID() && (pkColumn == nil || pkColumn.RowNum() == 0 || !allowInsertAutoID) {
 		fn := hashByPartition(int64(partitionNum), partKeyField)
 		rows.Data = lo.PickBy(rows.Data, func(fieldID int64, _ storage.FieldData) bool {
 			return fieldID != pkField.GetFieldID()
@@ -336,7 +339,6 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 	} else {
 		f1 := hashByVChannel(int64(channelNum), pkField)
 		f2 := hashByPartition(int64(partitionNum), partKeyField)
-		pkColumn := rows.Data[id1]
 		for i := 0; i < rowNum; i++ {
 			p1, p2 := f1(routingValue(pkColumn, i)), f2(routingValue(partColumn, i))
 			hashRowsCount[p1][p2]++
