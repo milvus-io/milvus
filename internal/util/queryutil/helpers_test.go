@@ -1941,7 +1941,8 @@ func TestBuildMergedVectorField_VectorArray_TruncatedData(t *testing.T) {
 
 func TestRangeSliceIDs_StringID(t *testing.T) {
 	ids := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", "b", "c", "d"}}}}
-	sliced := rangeSliceIDs(ids, 1, 3)
+	sliced, err := rangeSliceIDs(ids, 1, 3)
+	require.NoError(t, err)
 	assert.Equal(t, []string{"b", "c"}, sliced.GetStrId().GetData())
 }
 
@@ -3430,4 +3431,100 @@ func TestBuildMergedVectorField_NullableVector_RejectsEmptyValidData(t *testing.
 	_, err := buildMergedRetrieveResults(results, selectedRows, sparseSchema)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "empty ValidData")
+}
+
+func TestRangeSliceRetrieveResults_BoundsValidation(t *testing.T) {
+	t.Run("truncated_float_vector_with_extra_capacity", func(t *testing.T) {
+		// len=2 (< 2 rows * dim=2), cap=8: 3-index slicing without len check would silently read past len.
+		buf := make([]float32, 2, 8)
+		buf[0], buf[1] = 1, 2
+		res := &internalpb.RetrieveResults{
+			Ids: makeTestIntIDs(1, 2),
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 101,
+				Type:    schemapb.DataType_FloatVector,
+				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+					Dim:  2,
+					Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: buf}},
+				}},
+			}},
+		}
+		_, err := rangeSliceRetrieveResults(res, 0, 2)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "truncated data")
+		_, err = validateRetrieveResultBounds(res, 2)
+		require.Error(t, err)
+	})
+
+	t.Run("truncated_sparse_vector", func(t *testing.T) {
+		res := &internalpb.RetrieveResults{
+			Ids: makeTestIntIDs(1, 2),
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 102,
+				Type:    schemapb.DataType_SparseFloatVector,
+				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+					Data: &schemapb.VectorField_SparseFloatVector{
+						SparseFloatVector: &schemapb.SparseFloatArray{Contents: [][]byte{{1, 2}}},
+					},
+				}},
+			}},
+		}
+		_, err := rangeSliceRetrieveResults(res, 0, 2)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "truncated data")
+	})
+
+	t.Run("truncated_vector_array", func(t *testing.T) {
+		res := &internalpb.RetrieveResults{
+			Ids: makeTestIntIDs(1, 2),
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 103,
+				Type:    schemapb.DataType_ArrayOfVector,
+				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+					Dim: 2,
+					Data: &schemapb.VectorField_VectorArray{VectorArray: &schemapb.VectorArray{
+						Dim:         2,
+						ElementType: schemapb.DataType_FloatVector,
+						Data:        []*schemapb.VectorField{{Dim: 2}},
+					}},
+				}},
+			}},
+		}
+		_, err := rangeSliceRetrieveResults(res, 0, 2)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "truncated data")
+	})
+
+	t.Run("short_valid_data_with_extra_capacity", func(t *testing.T) {
+		valid := make([]bool, 1, 4)
+		valid[0] = true
+		res := &internalpb.RetrieveResults{
+			Ids: makeTestIntIDs(1, 2),
+			FieldsData: []*schemapb.FieldData{{
+				FieldId:   104,
+				Type:      schemapb.DataType_Int64,
+				ValidData: valid,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20}}},
+				}},
+			}},
+		}
+		_, err := rangeSliceRetrieveResults(res, 0, 2)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ValidData length")
+	})
+
+	t.Run("short_ids_with_extra_capacity", func(t *testing.T) {
+		ids := make([]int64, 1, 4)
+		ids[0] = 1
+		res := &internalpb.RetrieveResults{
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+			FieldsData: []*schemapb.FieldData{
+				makeInt64Field(105, "v", []int64{10, 20}),
+			},
+		}
+		_, err := rangeSliceRetrieveResults(res, 0, 2)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "IDs IntId length")
+	})
 }

@@ -1327,3 +1327,117 @@ func TestOrderedReduceStreamPlainQueryLimitAndDuplicatePKInvariance(t *testing.T
 	require.ErrorIs(t, unlimitedErr, merr.ErrDataIntegrity)
 	require.NoError(t, unlimited.Close())
 }
+
+func TestSplitRetrieveResultValidatesBoundsAndCompactNullableCursor(t *testing.T) {
+	t.Run("rejects_truncated_vector_before_emitting_chunk0", func(t *testing.T) {
+		buf := make([]float32, 2, 8) // len=2 (< 2 rows * dim=2), cap=8
+		buf[0], buf[1] = 1, 2
+		res := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId: 101,
+				Type:    schemapb.DataType_FloatVector,
+				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+					Dim:  2,
+					Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: buf}},
+				}},
+			}},
+		}
+		for _, chunkBytes := range []int{1, 1 << 20} {
+			emitted := 0
+			err := SplitRetrieveResult(res, chunkBytes, func(*internalpb.RetrieveResults) error {
+				emitted++
+				return nil
+			})
+			require.Error(t, err, "chunkBytes=%d", chunkBytes)
+			require.Zero(t, emitted, "chunkBytes=%d must fail before emitting chunk 0", chunkBytes)
+		}
+	})
+
+	t.Run("rejects_short_valid_data_before_emitting_chunk0", func(t *testing.T) {
+		valid := make([]bool, 1, 4)
+		valid[0] = true
+		res := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId:   101,
+				Type:      schemapb.DataType_Int64,
+				ValidData: valid,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20}}},
+				}},
+			}},
+		}
+		emitted := 0
+		err := SplitRetrieveResult(res, 1, func(*internalpb.RetrieveResults) error {
+			emitted++
+			return nil
+		})
+		require.Error(t, err)
+		require.Zero(t, emitted)
+	})
+
+	t.Run("compact_nullable_vector_sequential_chunks_match_rows", func(t *testing.T) {
+		res := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5}}}},
+			FieldsData: []*schemapb.FieldData{{
+				FieldId:   101,
+				Type:      schemapb.DataType_FloatVector,
+				ValidData: []bool{true, false, true, false, true},
+				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+					Dim: 2,
+					Data: &schemapb.VectorField_FloatVector{
+						FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4, 5, 6}},
+					},
+				}},
+			}},
+		}
+		var chunks []*internalpb.RetrieveResults
+		err := SplitRetrieveResult(res, 1, func(chunk *internalpb.RetrieveResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 5)
+		wantValid := [][]bool{{true}, {false}, {true}, {false}, {true}}
+		wantData := [][]float32{{1, 2}, {}, {3, 4}, {}, {5, 6}}
+		for i, chunk := range chunks {
+			fd := chunk.GetFieldsData()[0]
+			require.Equal(t, wantValid[i], fd.GetValidData())
+			require.Equal(t, wantData[i], fd.GetVectors().GetFloatVector().GetData())
+		}
+	})
+
+	t.Run("copy_chunks_decouples_in_process_backing_arrays", func(t *testing.T) {
+		ids := []string{"pk-0", "pk-1", "pk-2"}
+		vals := []string{"alpha", "beta", "gamma"}
+		res := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids:    &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: ids}}},
+			FieldsData: []*schemapb.FieldData{{
+				Type: schemapb.DataType_VarChar, FieldId: 101,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: vals}},
+				}},
+			}},
+		}
+		var chunks []*internalpb.RetrieveResults
+		err := splitRetrieveResult(res, 1, true, func(chunk *internalpb.RetrieveResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 3)
+		// Mutating the source backing arrays must not affect copied chunks,
+		// proving Chunk 0..2 own independent backing slices and do not pin res.
+		ids[0], ids[1], ids[2] = "x", "y", "z"
+		vals[0], vals[1], vals[2] = "x", "y", "z"
+		require.Equal(t, []string{"pk-0"}, chunks[0].GetIds().GetStrId().GetData())
+		require.Equal(t, []string{"alpha"}, chunks[0].GetFieldsData()[0].GetScalars().GetStringData().GetData())
+		require.Equal(t, []string{"pk-2"}, chunks[2].GetIds().GetStrId().GetData())
+		require.Equal(t, []string{"gamma"}, chunks[2].GetFieldsData()[0].GetScalars().GetStringData().GetData())
+	})
+}

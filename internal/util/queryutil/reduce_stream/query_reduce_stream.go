@@ -342,14 +342,24 @@ func (s *OrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 // It returns the updated buffer, its byte size, and whether the Chunk is ready.
 func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer, outputBuffer []queryReduceUnit, outputBytes int) ([]queryReduceUnit, int, bool, error) {
 	winner := readyBuffers[0]
+	duplicateWinnerPK := false
 	for _, candidate := range readyBuffers[1:] {
 		comparison, err := compareRetrieveUnits(candidate.front(), winner.front(), s.orderByFields)
 		if err != nil {
 			return outputBuffer, outputBytes, false, err
 		}
 		// Match Batch: select the newest available version before a child drains.
-		if comparison < 0 || (comparison == 0 && s.deduplicatePKs && candidate.front().timestamp() > winner.front().timestamp()) {
+		if comparison < 0 {
 			winner = candidate
+			duplicateWinnerPK = false
+		} else if comparison == 0 {
+			if s.deduplicatePKs {
+				if candidate.front().timestamp() > winner.front().timestamp() {
+					winner = candidate
+				}
+			} else if s.seenPKs == nil {
+				duplicateWinnerPK = true
+			}
 		}
 	}
 
@@ -398,14 +408,10 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 			return outputBuffer, outputBytes, false, merr.WrapErrServiceInternalMsg("Query child streams are not ordered by primary key")
 		}
 	}
-	if !s.deduplicatePKs && s.seenPKs == nil {
-		// Plain cross-vchannel Query: verify no sibling vchannel head carries
-		// the same PK before emitting, even if this row fills the LIMIT window.
-		for _, candidate := range readyBuffers {
-			if candidate.hasUnit() && queryutil.ComparePK(candidate.front().pk(), unit.pk()) == 0 {
-				return outputBuffer, outputBytes, false, merr.WrapErrDataIntegrityMsg("duplicate PK %v found across Query child streams", unit.pk())
-			}
-		}
+	if duplicateWinnerPK {
+		// Plain cross-vchannel Query: a sibling vchannel head carried the same PK
+		// during winner selection, so reject even if this row fills the LIMIT window.
+		return outputBuffer, outputBytes, false, merr.WrapErrDataIntegrityMsg("duplicate PK %v found across Query child streams", unit.pk())
 	}
 	s.lastPK = unit.pk()
 	s.hasLastPK = true
@@ -660,7 +666,7 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 		result.Status = merr.Success()
 		s.attachMetadata(result)
 		s.outputChunks = nil
-		err = SplitRetrieveResult(result, s.chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+		err = splitRetrieveResult(result, s.chunkBytes, true, func(chunk *internalpb.RetrieveResults) error {
 			s.outputChunks = append(s.outputChunks, chunk)
 			return nil
 		})
@@ -795,7 +801,15 @@ func (s *UnOrderedReduceStream) Interrupt() (*internalpb.RetrieveResults, error)
 
 // SplitRetrieveResult emits one materialized Query result as byte-threshold Chunks.
 // A result that fits in one Chunk is forwarded unchanged, not copied.
+// Multi-Chunk output uses zero-copy bounded sub-slicing suitable for immediate
+// gRPC serialization; in-process streams that retain outputChunks call
+// splitRetrieveResult(..., copyChunks=true) so consumed Chunks do not pin the
+// full backing array.
 func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, send func(*internalpb.RetrieveResults) error) error {
+	return splitRetrieveResult(result, chunkBytes, false, send)
+}
+
+func splitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, copyChunks bool, send func(*internalpb.RetrieveResults) error) error {
 	if result == nil {
 		return merr.WrapErrServiceInternalMsg("cannot split a nil Query result")
 	}
@@ -818,10 +832,24 @@ func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, sen
 	if rowCount == 0 {
 		return send(result)
 	}
+	compactOffsets, err := queryutil.ValidateRetrieveResultBounds(result, rowCount)
+	if err != nil {
+		return err
+	}
 
 	first := true
 	emit := func(start, end int) error {
-		chunk, err := queryutil.RangeSliceRetrieveResults(result, start, end)
+		var chunk *internalpb.RetrieveResults
+		var err error
+		if copyChunks {
+			rows := make([]queryutil.RowRef, end-start)
+			for i := start; i < end; i++ {
+				rows[i-start] = queryutil.NewRowRef(0, int64(i))
+			}
+			chunk, err = queryutil.BuildMergedRetrieveResults([]*internalpb.RetrieveResults{result}, rows, nil)
+		} else {
+			chunk, err = queryutil.RangeSliceRetrieveResults(result, start, end, compactOffsets)
+		}
 		if err != nil {
 			return err
 		}

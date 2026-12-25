@@ -41,9 +41,17 @@ func BuildMergedRetrieveResults(results []*internalpb.RetrieveResults, rows []Ro
 	return buildMergedRetrieveResults(results, rows, schema)
 }
 
+// ValidateRetrieveResultBounds validates IDs, ValidData, ElementIndices, and
+// vector column lengths for [0, rowCount) and returns a per-vector-field physical
+// cursor slice for sequential RangeSliceRetrieveResults calls.
+func ValidateRetrieveResultBounds(result *internalpb.RetrieveResults, rowCount int) ([]int, error) {
+	return validateRetrieveResultBounds(result, rowCount)
+}
+
 // RangeSliceRetrieveResults extracts a contiguous row range [start, end) using zero-copy sub-slicing.
-func RangeSliceRetrieveResults(result *internalpb.RetrieveResults, start, end int) (*internalpb.RetrieveResults, error) {
-	return rangeSliceRetrieveResults(result, start, end)
+// Passing compactOffsets from ValidateRetrieveResultBounds avoids rescanning compact nullable ValidData.
+func RangeSliceRetrieveResults(result *internalpb.RetrieveResults, start, end int, compactOffsets []int) (*internalpb.RetrieveResults, error) {
+	return rangeSliceRetrieveResultsWithOffsets(result, start, end, compactOffsets)
 }
 
 // PrepareComputedResults validates incoming computed columns and returns empty typed columns.
