@@ -246,6 +246,10 @@ func (l *RotateWriter) Close() error {
 func (l *RotateWriter) Rotate() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if l.closed {
+		return merr.WrapErrParameterInvalidMsg("rotate closed writer")
+	}
 	return l.rotate()
 }
 
