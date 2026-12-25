@@ -309,6 +309,60 @@ func TestStatsActiveL0Files(t *testing.T) {
 	assert.Zero(t, e2.Stats().CommittedBytes)
 }
 
+// TestFullMemTableFlushesAsSingleL0File verifies that raising MemTableSize to
+// 32 MiB flushes a full memtable into a single unsplit L0 SST rather than
+// shattering it at Pebble's default 2 MiB TargetFileSize / 4 MiB FlushSplitBytes.
+func TestFullMemTableFlushesAsSingleL0File(t *testing.T) {
+	shared := NewSharedResources(SharedConfig{CacheBytes: 32 << 20})
+	t.Cleanup(shared.Release)
+	var nextID atomic.Int64
+	e, err := Open(context.Background(), Config{
+		Dir:          t.TempDir(),
+		VChannel:     "vc",
+		Shared:       shared,
+		AllocID:      func(context.Context) (int64, error) { return nextID.Add(1), nil },
+		MemTableSize: 32 << 20,
+	})
+	require.NoError(t, err)
+	defer e.Close()
+
+	// Fill two 32 MiB memtables with 400k hashed keys each (~18 MiB in-memory,
+	// well under 32 MiB so no async background flush races our explicit Flush,
+	// yet > 5 MiB compressed SST, well above Pebble's old 2 MiB TargetFileSize
+	// and 4 MiB FlushSplitBytes). Both flushes must produce exactly 1 unsplit
+	// L0 SST (no TargetFileSize split and no FlushSplitBytes split on round 2).
+	const (
+		batchSize       = 4000
+		batchesPerRound = 100
+	)
+	batch := make([]Mutation, batchSize)
+	var seq uint64
+	mixKey := func(x uint64) int64 {
+		x ^= x >> 30
+		x *= 0xbf58476d1ce4e5b9
+		x ^= x >> 27
+		x *= 0x94d049bb133111eb
+		x ^= x >> 31
+		return int64(x)
+	}
+	for round := 1; round <= 2; round++ {
+		for b := 0; b < batchesPerRound; b++ {
+			for i := range batch {
+				seq++
+				k := mixKey(seq)
+				batch[i] = Mutation{Key: pk(k), Value: entry(k)}
+			}
+			require.NoError(t, e.Write(context.Background(), batch))
+		}
+		require.NoError(t, e.active.db.Flush())
+		m := e.active.db.Metrics()
+		s := e.Stats()
+		assert.Equal(t, int(m.Levels[0].NumFiles), s.ActiveL0Files)
+		assert.Equal(t, round, s.ActiveL0Files, "each 32 MiB memtable must flush as 1 unsplit L0 SST")
+		assert.Greater(t, s.ActiveL0Bytes, uint64(round)*(4<<20), "flushed L0 SSTs must exceed old 4 MiB FlushSplitBytes")
+	}
+}
+
 // ActiveBytes counts len(key)+len(value) per applied mutation and len(key)
 // for a delete.
 func TestActiveBytesCountsAppliedMutations(t *testing.T) {

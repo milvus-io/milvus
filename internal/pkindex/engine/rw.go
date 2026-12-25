@@ -36,8 +36,11 @@ const (
 	// concurrently.
 	multiGetConcurrentMinTables = 2
 	// multiGetConcurrentMinKeys is the minimum number of pending keys matched
-	// across those SSTs before paying goroutine dispatch overhead.
-	multiGetConcurrentMinKeys = 16
+	// across those SSTs before paying goroutine dispatch overhead. Keeping
+	// small batches (<= 100 keys) on the sequential path avoids fan-out
+	// overhead on fast warm-cache bloom misses while preserving full speedup
+	// for medium/large batches.
+	multiGetConcurrentMinKeys = 128
 	// multiGetMaxConcurrency caps concurrent SST probes per MultiGet call so
 	// large batches cannot cause unbounded goroutine fan-out.
 	multiGetMaxConcurrency = 8

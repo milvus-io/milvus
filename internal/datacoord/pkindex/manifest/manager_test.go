@@ -197,6 +197,53 @@ func TestManifestCodecVersionSetOnFlushAndPreservedAcrossCompaction(t *testing.T
 	require.NoError(t, err)
 	require.NotNil(t, compacted)
 	assert.Equal(t, codec.CurrentVersion, compacted.GetCodecVersion())
+
+	// Manifest with an unsupported future CodecVersion is rejected before mutating etcd.
+	future := proto.Clone(flushed).(*pkindexpb.Manifest)
+	future.CodecVersion = codec.CurrentVersion + 1
+	_, err = applyFlush(future, flush(1, 30, 4), future.GetSstBasePath(), 0)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrUnsupportedCodecVersion), "got %v", err)
+}
+
+func TestCommitFlushRejectsUnsupportedCodecVersionWithoutMutatingStore(t *testing.T) {
+	ctx := context.Background()
+	m, p, s := assigned(t, 1)
+
+	// Seed a manifest whose codec_version is newer than this binary supports.
+	future := &pkindexpb.Manifest{
+		CollectionId:       1,
+		IndexId:            testIndexID,
+		Vchannel:           vch,
+		Version:            1,
+		LastFlushTerm:      1,
+		CheckpointTimeTick: 10,
+		SstBasePath:        pkindex.SSTBasePath(testRoot, 1, testIndexID, vch),
+		Ssts:               []*pkindexpb.SSTRef{{Id: 1}},
+		CodecVersion:       codec.CurrentVersion + 1,
+	}
+	bodyKey := pkindex.ManifestBodyKey(pkindex.ManifestDir(testRoot, 1, testIndexID, vch), 1, "x")
+	rawBody, err := marshal.Marshal(future)
+	require.NoError(t, err)
+	require.NoError(t, s.Write(ctx, bodyKey, rawBody))
+	ptrRaw, err := marshal.Marshal(&pkindexpb.ManifestPointer{
+		Version: 1,
+		BodyKey: bodyKey,
+	})
+	require.NoError(t, err)
+	require.NoError(t, p.Save(ctx, map[string]string{PointerKey(1, testIndexID, vch): string(ptrRaw)}))
+
+	_, err = m.CommitFlush(ctx, flush(1, 20, 2))
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrUnsupportedCodecVersion), "got %v", err)
+
+	// Verify etcd pointer and manifest were not mutated.
+	got, found, err := get(ctx, m, 1, vch)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, int64(1), got.GetVersion())
+	assert.Equal(t, codec.CurrentVersion+1, got.GetCodecVersion())
+	assert.Equal(t, []int64{1}, sstIDs(got))
 }
 
 func TestFlushTermRules(t *testing.T) {

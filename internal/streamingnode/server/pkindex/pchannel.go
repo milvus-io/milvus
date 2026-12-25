@@ -545,7 +545,8 @@ func (c *PChannelIndexManager) updateMetrics() {
 	lagSec := c.checkpointLag().Seconds()
 
 	c.mu.Lock()
-	if !c.closed {
+	closed := c.closed
+	if !closed {
 		nodeID := paramtable.GetStringNodeID()
 		ch := c.info.Name
 		metrics.StreamingNodePKIndexDirtyIndexes.WithLabelValues(nodeID, ch).Set(float64(len(dirty)))
@@ -559,7 +560,9 @@ func (c *PChannelIndexManager) updateMetrics() {
 		metrics.StreamingNodePKIndexCheckpointLagSeconds.WithLabelValues(nodeID, ch).Set(lagSec)
 	}
 	c.mu.Unlock()
-	c.m.updateCacheMetrics()
+	if !closed {
+		c.m.updateCacheMetrics()
+	}
 }
 
 // deleteMetrics removes the per-pchannel gauge label series on Close.

@@ -163,9 +163,10 @@ type Manager struct {
 	mu       sync.Mutex
 	channels map[string]*PChannelIndexManager // by pchannel name
 
-	cacheMetricsMu  sync.Mutex
-	lastCacheHits   int64
-	lastCacheMisses int64
+	cacheMetricsMu     sync.Mutex
+	cacheMetricsClosed bool
+	lastCacheHits      int64
+	lastCacheMisses    int64
 }
 
 // NewManager creates a Manager. It panics when cfg.Committer is nil: an
@@ -251,6 +252,9 @@ func (m *Manager) updateCacheMetrics() {
 	}
 	m.cacheMetricsMu.Lock()
 	defer m.cacheMetricsMu.Unlock()
+	if m.cacheMetricsClosed {
+		return
+	}
 	cs := m.cfg.Shared.CacheStats()
 	nodeID := paramtable.GetStringNodeID()
 	if delta := cs.Hits - m.lastCacheHits; delta > 0 {
@@ -262,6 +266,33 @@ func (m *Manager) updateCacheMetrics() {
 		m.lastCacheMisses = cs.Misses
 	}
 	metrics.StreamingNodePKIndexBlockCacheBytes.WithLabelValues(nodeID).Set(float64(cs.Bytes))
+}
+
+// closeCacheMetrics flushes final block cache hit/miss deltas, resets the
+// cache bytes gauge when the Manager owns its SharedResources, and blocks any
+// subsequent CacheStats reads before Shared.Release runs.
+func (m *Manager) closeCacheMetrics() {
+	m.cacheMetricsMu.Lock()
+	defer m.cacheMetricsMu.Unlock()
+	if m.cacheMetricsClosed {
+		return
+	}
+	nodeID := paramtable.GetStringNodeID()
+	if m.cfg.Shared != nil {
+		cs := m.cfg.Shared.CacheStats()
+		if delta := cs.Hits - m.lastCacheHits; delta > 0 {
+			metrics.StreamingNodePKIndexBlockCacheHitsTotal.WithLabelValues(nodeID).Add(float64(delta))
+			m.lastCacheHits = cs.Hits
+		}
+		if delta := cs.Misses - m.lastCacheMisses; delta > 0 {
+			metrics.StreamingNodePKIndexBlockCacheMissesTotal.WithLabelValues(nodeID).Add(float64(delta))
+			m.lastCacheMisses = cs.Misses
+		}
+	}
+	if m.ownShared {
+		metrics.StreamingNodePKIndexBlockCacheBytes.WithLabelValues(nodeID).Set(0)
+	}
+	m.cacheMetricsClosed = true
 }
 
 // Close closes every open PChannelIndexManager and releases the shared engine
@@ -280,7 +311,7 @@ func (m *Manager) Close() {
 		c.Close()
 	}
 	m.downloadPool.close()
-	m.updateCacheMetrics()
+	m.closeCacheMetrics()
 	if m.ownShared && m.cfg.Shared != nil {
 		m.cfg.Shared.Release()
 	}

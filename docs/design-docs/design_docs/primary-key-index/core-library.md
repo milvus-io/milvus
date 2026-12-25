@@ -75,14 +75,14 @@ without decoding.
 
 A value starts with a kind byte that selects its layout: `0x00` is a tombstone
 and carries nothing else, `0x01` is a PK entry and carries the 8-byte
-big-endian segment ID.
+big-endian partition ID.
 
 Later optional fields, redundant field data and a custom timestamp, go into a
 protobuf message `PKEntryExt` appended after the fixed part, as a new kind
-`0x02` = `[SegmentID 8B BE][PKEntryExt]`. The message runs to the end of the
+`0x02` = `[PartitionID 8B BE][PKEntryExt]`. The message runs to the end of the
 value, so it needs no length prefix, and a node that does not know a field
-skips it instead of failing. SegmentID keeps the same offset as in `0x01`, so
-the hot path that only reads SegmentID never unmarshals protobuf; only a
+skips it instead of failing. PartitionID keeps the same offset as in `0x01`, so
+the hot path that only reads PartitionID never unmarshals protobuf; only a
 caller that wants the optional fields pays for decoding. This follows
 CockroachDB's `MVCCValue`, which likewise pairs a hand-encoded simple form
 with an extended one.

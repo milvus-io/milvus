@@ -97,6 +97,9 @@ var (
 	// SST ID that is not above the reclaimed SST ID of the pointer: garbage
 	// collection may have deleted that SST. The edit did not take effect.
 	ErrSSTReclaimed = errors.New("sst ID is not above the reclaimed sst ID")
+	// ErrUnsupportedCodecVersion reports a manifest whose codec_version is
+	// newer than this binary supports.
+	ErrUnsupportedCodecVersion = errors.New("unsupported primary key index codec version")
 )
 
 var marshal = proto.MarshalOptions{Deterministic: true}
@@ -607,6 +610,10 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 			SstBasePath:  sstBasePath,
 			CodecVersion: codec.CurrentVersion,
 		}
+	}
+	if !codec.IsSupportedVersion(base.GetCodecVersion()) {
+		return nil, errors.Wrapf(ErrUnsupportedCodecVersion, "vchannel %s: manifest codec version %d (max supported %d)",
+			base.GetVchannel(), base.GetCodecVersion(), codec.CurrentVersion)
 	}
 	if req.GetCheckpointTimeTick() <= base.GetCheckpointTimeTick() {
 		if req.GetPchannelTerm() != base.GetLastFlushTerm() {

@@ -119,6 +119,18 @@ func openGeneration(cfg Config, gen Generation) (*generation, error) {
 	if cfg.MemTableSize > 0 {
 		opts.MemTableSize = cfg.MemTableSize
 	}
+	// Pebble's EnsureDefaults sets L0 TargetFileSize=2 MiB and
+	// FlushSplitBytes=4 MiB, which shatters a single larger memtable flush
+	// into many tiny L0 SSTs. Automatic compactions are disabled on generation
+	// DBs, so raise L0 TargetFileSize to at least MemTableSize and
+	// FlushSplitBytes to 2*TargetFileSize so each memtable flush produces a
+	// single unsplit L0 SST.
+	if len(opts.Levels) > 0 {
+		if target := int64(opts.MemTableSize); target > opts.Levels[0].TargetFileSize {
+			opts.Levels[0].TargetFileSize = target
+		}
+		opts.FlushSplitBytes = 2 * opts.Levels[0].TargetFileSize
+	}
 	listener := pebble.EventListener{
 		FlushEnd: func(info pebble.FlushInfo) {
 			if info.Err != nil {
