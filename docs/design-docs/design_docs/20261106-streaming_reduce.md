@@ -103,12 +103,16 @@ not resume from a partial position. See [Search](../../../internal/proxy/dql/tas
 | `proxy.reduceStream.preAllocFactor` | `1` | |
 
 The previous keys `proxy.queryView.enableReduceStream` and
-`proxy.queryView.reduceStreamChunkBytes` remain supported. The allocation factor
-controls only Proxy output capacity, not the result limit or output quota:
-reserve `ceil(requestedRows * factor)` rows initially. The default reserves the full requested page. For Search,
-the estimate covers all NQ combined; for unbounded Query, use the first nonempty
-Chunk's row count instead of a limit. Bounded row-level Query and Search grow
-dense Float32 vector buffers per Chunk, using only the rows they will append.
+`proxy.queryView.reduceStreamChunkBytes` remain supported via `FallbackKeys`
+(remove legacy keys when migrating, because a configured legacy key takes
+precedence if the migrated key is explicitly set to its default value). The
+allocation factor controls only Proxy output capacity, not the result limit or
+output quota: reserve `ceil(requestedRows * factor)` rows initially. The default
+reserves the full requested page. For Search, the estimate covers all NQ
+combined; for unbounded Query, use the first nonempty Chunk's row count instead
+of a limit. Bounded row-level Query and Search grow fixed-width dense vector
+buffers (`FloatVector`, `Float16Vector`, `BFloat16Vector`, `Int8Vector`, and
+`BinaryVector`) per Chunk, using only the rows they will append.
 For grouped Hybrid Search the sub-search page size is not a cap: all candidates
 remain available for fusion.
 
@@ -186,11 +190,14 @@ QN/SN processes                         Proxy process
                                                assemble unary SDK response
 ```
 
-Workers still compute a complete result and currently build the list of outgoing
-Chunks before sending it. This change does not reduce segment-search work or
-promise lower worker memory. Proxy can consume and reduce child input as it
-arrives and cancel unnecessary tails. Both reduction levels are inside Proxy;
-the boundary between them is an in-memory `Recv()`, not another RPC.
+Workers still compute a complete result and stream outgoing Chunks one by one
+via callback without materializing a prepared Chunk list first (a single-Chunk
+result is forwarded unchanged, and multi-Chunk Query output uses bounded
+zero-copy sub-slicing on the gRPC worker path). This change does not reduce
+segment-search work or promise lower worker memory. Proxy can consume and reduce
+child input as it arrives and cancel unnecessary tails. Both reduction levels
+are inside Proxy; the boundary between them is an in-memory `Recv()`, not
+another RPC.
 See [worker handlers](../../../internal/views/viewquery/server.go#L130) and
 [stream composition](../../../internal/views/queryclient/legacy_client.go#L178).
 
@@ -439,14 +446,22 @@ are omitted from this sketch only; they remain in the implementation.
 outputBuffer = retained outputBuffer from the previous call, or empty
 outputBytes = sum(unit.byteSize for unit in outputBuffer)
 
-while deduplicatePKs or outputBytes < chunkBytes:
+while deduplicatePKs or (outputBytes < chunkBytes and (not hasLimit or remaining > 0)):
     readyBuffers = getReadyBuffers()
     if readyBuffers is empty:
         break
     winner = readyBuffers[0]
+    duplicateWinnerPK = false
     for candidate in readyBuffers[1:]:
-        if compareRetrieveUnits(candidate.front(), winner.front(), orderByFields) < 0:
+        cmp = compareRetrieveUnits(candidate.front(), winner.front(), orderByFields)
+        if cmp < 0:
             winner = candidate
+            duplicateWinnerPK = false
+        else if cmp == 0:
+            if deduplicatePKs and candidate.front().timestamp() > winner.front().timestamp():
+                winner = candidate
+            else if not deduplicatePKs and seenPKs is nil:
+                duplicateWinnerPK = true
 
     selected = winner.front()
     if deduplicatePKs and outputBuffer not empty and selected.pk() == lastPK:
@@ -461,8 +476,12 @@ while deduplicatePKs or outputBytes < chunkBytes:
         break
     unit = winner.pop()
     unit.byteSize = unitBytes
-    check PK consistency; update lastPK
+    check PK consistency (including duplicateWinnerPK); update lastPK
     append unit to outputBuffer; add unit.byteSize to outputBytes
+    if hasLimit:
+        remaining -= elementCount(unit) if elementLevel else 1
+        if remaining <= 0:
+            break
 
 if trailing replacement became oversized and earlier Units exist:
     retain trailing Unit for the next Recv()
@@ -496,12 +515,23 @@ after schema-based processing. QueryScan's existing validation exclusions remain
 unchanged. Sources: [computed helpers](../../../internal/util/queryutil/computed_results.go),
 [QueryScan validation](../../../internal/proxy/dql/query_function_chain.go#L29).
 
-The PK-ordered reducer has no request row-limit stopping counter. Proxy stops pulling at its
-row/element window, or reads to EOF for valid unlimited Query. Iterator semantics
-add a separate correctness boundary: when `ShouldStopWhenDrained(reduceType)` is
-true and a drained child reported `HasMoreResult`, the reducer ends this page
-rather than skipping that child's unseen later rows. `HasMoreResult` describes
-rows outside the child's current result, not whether another Chunk is in flight.
+For Proxy plain non-ORDER BY Query (`NewReduceStream` with a positive `Limit`),
+the PK-ordered reducer enforces a `hasLimit`/`remaining` stopping counter
+(counting matched elements for `element_filter` or document rows otherwise). On
+every selected row—including the row that fills the `LIMIT` window—winner
+selection checks sibling vchannel heads (`duplicateWinnerPK`) so cross-vchannel
+duplicate PKs at or inside `LIMIT` are always rejected regardless of
+`chunkBytes`. Once `remaining <= 0`, the reducer stops pulling further rows so
+outcome does not depend on `chunkBytes`; this intentionally differs from Batch
+`ReduceByPKOperator.selectRowsByPK`, which scans all vchannel rows before
+slicing and therefore also rejects duplicate PKs beyond the requested `LIMIT`
+window. Valid unlimited Query (`Limit == Unlimited`) and per-vchannel shard
+reducers (`NewShardReduceStream`) leave `hasLimit` disabled and read to EOF.
+Iterator semantics add a separate correctness boundary: when
+`ShouldStopWhenDrained(reduceType)` is true and a drained child reported
+`HasMoreResult`, the reducer ends this page rather than skipping that child's
+unseen later rows. `HasMoreResult` describes rows outside the child's current
+result, not whether another Chunk is in flight.
 See [getReadyBuffers](../../../internal/util/queryutil/reduce_stream/query_reduce_stream.go#L407).
 
 Plain Query ORDER BY cannot emit worker heads immediately. Sorting by another
@@ -926,12 +956,16 @@ proxy:
     preAllocFactor: 1
 ```
 
-Both ParamItems are refreshable. Proxy snapshots enablement and bytes before its
-retry loop, then supplies the same values to all vchannels and Hybrid sub-searches.
-Workers receive a positive `stream_chunk_bytes` in each internal request; no QN/SN
-restart is needed to apply a newly refreshed value to a new request. Changes do
-not resize an existing stream. Existing config-source precedence and refresh
-delivery still apply. No SDK Search/Query parameter changes these controls.
+All three ParamItems (`enabled`, `chunkBytes`, and `preAllocFactor`) are
+refreshable. Proxy snapshots them once before its retry loop, then supplies the
+same values to all vchannels and Hybrid sub-searches. Workers receive a positive
+`stream_chunk_bytes` in each internal request; no QN/SN restart is needed to
+apply a newly refreshed value to a new request. Changes do not resize an
+existing stream. Existing config-source precedence and refresh delivery still
+apply; because `enabled` and `chunkBytes` retain `FallbackKeys` for the legacy
+`proxy.queryView.*` names, remove legacy keys during migration so they do not
+take precedence when a migrated key is explicitly set to its default value. No
+SDK Search/Query parameter changes these controls.
 Sources: [ParamItems](../../../pkg/util/paramtable/component_param.go#L2824),
 [defaults](../../../configs/milvus.yaml#L528),
 [refresh tests](../../../pkg/util/paramtable/component_param_test.go#L161).
@@ -1001,7 +1035,8 @@ Proxy retained memory includes:
   + gRPC transport buffers
 
 Worker retained memory includes:
-  Batch segment/results state + complete reduced result + prepared Chunk list
+  Batch segment/results state + complete reduced result + one in-flight Chunk
+  (emitted via callback without building a full prepared Chunk list)
 ```
 
 Plain Query ORDER BY retains selected row references for every distinct PK in a
