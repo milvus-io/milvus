@@ -17,10 +17,10 @@ $ ./etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls http:/
 
 ## Start MinIO service
 
-#### Refer: https://min.io/download#/linux
+#### Refer: https://www.min.io/download
 
 ```shell
-# Download the MinIO binary for your platform from https://min.io/download#/linux
+# Download the MinIO server binary for your platform from https://www.min.io/download
 $ chmod +x minio
 $ ./minio server /minio
 ```
