@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -46,11 +47,17 @@ func TestRepositoryTestConfig(t *testing.T) {
 	overrides, err := decodeRepositoryOverrides(data)
 	require.NoError(t, err)
 
+	// Use the same isolated baseline as the release configuration generator.
+	defaults := loadReleaseDefaults(t)
+	for key, value := range overrides {
+		require.False(t, matchesReleaseDefault(t, defaults, key, fmt.Sprint(value)),
+			"remove %q from %s: it already matches the release default", key, TestConfigFile)
+	}
+
 	// Local deployment files must not mask a stale target in the shared profile.
 	base := NewBaseTable(Files([]string{"milvus.yaml", TestConfigFile}), SkipRemote(true), SkipEnv(true), Interval(0))
 	t.Cleanup(base.Manager().Close)
 	params := NewComponentParamForConfigGeneration(base)
-	checkRepositoryOverrides(t, params, overrides)
 
 	// With forced rebuilds DataCoord uses the target even when it is older
 	// than the current engine. Keep downgrade tests in job-specific values.
@@ -61,33 +68,116 @@ func TestRepositoryTestConfig(t *testing.T) {
 	}
 }
 
-func checkRepositoryOverrides(t *testing.T, params *ComponentParam, overrides map[string]any) {
+// Run the actual repository check in a temporary tree so we can assert both
+// success and failure without modifying the checked-in configuration.
+func TestRepositoryTestConfigFiles(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "configs")
+	workDir := filepath.Join(root, "pkg", "util", "paramtable")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.MkdirAll(workDir, 0o700))
+	executable, err := os.Executable()
+	require.NoError(t, err)
+
+	const vortex = "dataNode: {storage: {format: vortex}}"
+	for _, tc := range []struct {
+		name, release, profile, wantErr string
+	}{
+		{"before promotion", "dataNode.storage.format: parquet", vortex, ""},
+		{"stale after promotion", vortex, vortex, "already matches the release default"},
+		{"removed after promotion", vortex, "# no overrides", ""},
+		{"no vector target", "dataCoord.targetVecIndexVersion: 10", "dataCoord.targetVecIndexVersion: -1", ""},
+		{"negative vector target", "dataCoord.targetVecIndexVersion: 10", "dataCoord.targetVecIndexVersion: -2", "must be -1 or non-negative"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "milvus.yaml"), []byte(tc.release), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, TestConfigFile), []byte(tc.profile), 0o600))
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestRepositoryTestConfig$") // #nosec G204 -- Re-exec this test binary with a fixed filter.
+			cmd.Dir = workDir
+			output, err := cmd.CombinedOutput()
+			if tc.wantErr == "" {
+				require.NoError(t, err, "%s", output)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, string(output), tc.wantErr)
+		})
+	}
+}
+
+func loadReleaseDefaults(t *testing.T) *ComponentParam {
 	t.Helper()
-	for key, value := range overrides {
-		require.True(t, isConfigRegistered(params.baseTable.Manager(), key), "unknown setting %q", key)
-		raw := fmt.Sprint(value)
-		coord := &params.DataCoordCfg
-		switch config.FormatKey(key) {
-		case config.FormatKey(params.LogCfg.Level.Key):
-			require.Contains(t, []string{"trace", "debug", "info", "warn", "error", "panic", "fatal"}, strings.ToLower(raw), key)
-		case config.FormatKey(params.DataNodeCfg.StorageFormat.Key):
-			require.Contains(t, []string{specutil.FormatParquet, specutil.FormatVortex}, raw, key)
-		case config.FormatKey(coord.ForceRebuildScalarSegmentIndex.Key),
-			config.FormatKey(coord.BumpSchemaVersionCompactionEnabled.Key),
-			config.FormatKey(coord.EnableAutoCompaction.Key):
-			_, err := strconv.ParseBool(raw)
+	base, err := LoadRequiredYAML("milvus.yaml")
+	require.NoError(t, err)
+	t.Cleanup(base.Manager().Close)
+	return NewComponentParamForConfigGeneration(base)
+}
+
+// Validate each override before comparing it using the parameter's value type.
+func matchesReleaseDefault(t *testing.T, defaults *ComponentParam, key, raw string) bool {
+	t.Helper()
+	require.True(t, isConfigRegistered(defaults.baseTable.Manager(), key), "unknown setting %q", key)
+	name := config.FormatKey(key)
+	switch name {
+	case config.FormatKey(defaults.LogCfg.Level.Key):
+		require.Contains(t, []string{"trace", "debug", "info", "warn", "error", "panic", "fatal"}, strings.ToLower(raw), key)
+		return strings.EqualFold(raw, defaults.LogCfg.Level.GetValue())
+	case config.FormatKey(defaults.DataNodeCfg.StorageFormat.Key):
+		require.Contains(t, []string{specutil.FormatParquet, specutil.FormatVortex}, raw, key)
+		return raw == defaults.DataNodeCfg.StorageFormat.GetValue()
+	}
+
+	coord := &defaults.DataCoordCfg
+	for _, item := range []*ParamItem{
+		&defaults.CommonCfg.UseLoonFFI,
+		&coord.ForceRebuildScalarSegmentIndex,
+		&coord.BumpSchemaVersionCompactionEnabled,
+		&coord.EnableAutoCompaction,
+	} {
+		if name == config.FormatKey(item.Key) {
+			value, err := strconv.ParseBool(raw)
 			require.NoError(t, err, key)
-		case config.FormatKey(coord.TargetVecIndexVersion.Key), config.FormatKey(coord.TargetScalarIndexVersion.Key):
+			return value == item.GetAsBool()
+		}
+	}
+	for _, item := range []*ParamItem{&coord.TargetVecIndexVersion, &coord.TargetScalarIndexVersion} {
+		if name == config.FormatKey(item.Key) {
 			version, err := strconv.ParseInt(raw, 10, 32)
 			require.NoError(t, err, key)
-			if config.FormatKey(key) == config.FormatKey(coord.TargetScalarIndexVersion.Key) && version != -1 {
+			// QueryNode checks the vector range against the linked index engine.
+			require.GreaterOrEqual(t, version, int64(-1), "%s must be -1 or non-negative", key)
+			if item == &coord.TargetScalarIndexVersion && version != -1 {
 				require.GreaterOrEqual(t, version, int64(common.MinimalScalarIndexEngineVersion), key)
 				require.LessOrEqual(t, version, int64(common.MaximumScalarIndexEngineVersion), key)
 			}
-		default:
-			t.Fatalf("add a value check for shared test setting %q in checkRepositoryOverrides", key)
+			return version == item.GetAsInt64()
 		}
 	}
+	t.Fatalf("add a value check for shared test setting %q in matchesReleaseDefault", key)
+	return false
+}
+
+func TestSharedOverrideReleaseDefaults(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	t.Setenv("MILVUS_ENABLE_TEST_CONFIG", "true")
+	for name, data := range map[string]string{
+		"milvus.yaml":  "dataCoord: {targetVecIndexVersion: 10}\nlog: {level: warn}",
+		TestConfigFile: "dataCoord: {targetVecIndexVersion: 11}",
+		"user.yaml":    "log: {level: debug}",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600))
+	}
+	defaults := loadReleaseDefaults(t)
+	require.True(t, matchesReleaseDefault(t, defaults, "dataCoord.targetVecIndexVersion", "010"))
+	require.False(t, matchesReleaseDefault(t, defaults, "dataCoord.targetVecIndexVersion", "11"))
+	require.True(t, matchesReleaseDefault(t, defaults, "log.level", "WARN"))
+	require.False(t, matchesReleaseDefault(t, defaults, "log.level", "debug"))
+
+	// Keys omitted from milvus.yaml use their built-in defaults.
+	item := &defaults.CommonCfg.UseLoonFFI
+	require.True(t, matchesReleaseDefault(t, defaults, item.Key, strings.ToUpper(item.DefaultValue)))
+	require.False(t, matchesReleaseDefault(t, defaults, item.Key, strconv.FormatBool(!item.GetAsBool())))
 }
 
 // Check the authored document before the deployment decoder can discard duplicate
