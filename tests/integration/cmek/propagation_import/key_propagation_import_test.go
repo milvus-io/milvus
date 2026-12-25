@@ -391,21 +391,7 @@ func (s *propagationImportSuite) inspectPropagationV2(ctx context.Context, segme
 	s.Require().NoError(err)
 	s.Require().NotEmpty(objects)
 	for _, object := range objects {
-		s.inspectPropagationParquet(ctx, object.Path, collectionID, ezID)
-	}
-}
-
-func (s *propagationImportSuite) inspectPropagationParquet(ctx context.Context, object string, collectionID, ezID int64) {
-	raw, err := s.Cluster.ChunkManager.Read(ctx, object)
-	s.Require().NoError(err)
-	if ezID != 0 {
-		_, err = inspector.InspectEncryptedParquet(raw, ezID, collectionID)
-		s.Require().NoError(err, object)
-	} else {
-		table, err := inspector.ReadEncryptedParquet(raw, nil)
-		s.Require().NoError(err, "plaintext target must be readable without any key: %s", object)
-		s.Require().Positive(table.NumRows())
-		table.Release()
+		s.InspectPropagationParquet(ctx, object.Path, collectionID, ezID)
 	}
 }
 
@@ -434,7 +420,7 @@ func (s *propagationImportSuite) inspectReshardFragments(ctx context.Context, jo
 			s.Require().Positive(fragment.GetRows())
 			fragments[fragment.GetPath()] = struct{}{}
 			rows += fragment.GetRows()
-			s.inspectPropagationParquet(ctx, fragment.GetPath(), collectionID, s.EZID)
+			s.InspectPropagationParquet(ctx, fragment.GetPath(), collectionID, s.EZID)
 		}
 	}
 	s.Require().NotEmpty(fragments)

@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/tests/integration/cmek/inspector"
 )
 
 type KeyFaultControl struct {
@@ -406,4 +407,18 @@ func (s *RawDataSuite) RunPropagationStats(ctx context.Context, fixture Propagat
 	}
 	fixture.AssertRegistration(s.T(), nodeID, s.EZID, collectionID)
 	return finished
+}
+
+func (s *RawDataSuite) InspectPropagationParquet(ctx context.Context, object string, collectionID, ezID int64) {
+	raw, err := s.Cluster.ChunkManager.Read(ctx, object)
+	s.Require().NoError(err)
+	if ezID != 0 {
+		_, err = inspector.InspectEncryptedParquet(raw, ezID, collectionID)
+		s.Require().NoError(err, object)
+	} else {
+		table, err := inspector.ReadEncryptedParquet(raw, nil)
+		s.Require().NoError(err, "plaintext target must be readable without any key: %s", object)
+		s.Require().Positive(table.NumRows())
+		table.Release()
+	}
 }
