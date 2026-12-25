@@ -1548,6 +1548,12 @@ func (s *Server) Stop() error {
 	s.stopServerLoop()
 	mlog.Info(s.ctx, "datacoord stopServerLoop stopped")
 
+	// Cancel the segment-change publisher/reclaimer loop before joining
+	// GlobalScheduler callbacks so an in-flight publish/reclaim retry loop
+	// releases Meta.groupMu instead of deadlocking scheduler shutdown.
+	if s.segmentChangeInspector != nil {
+		s.segmentChangeInspector.Cancel()
+	}
 	s.globalScheduler.Stop()
 	s.importInspector.Close()
 	s.importChecker.Close()

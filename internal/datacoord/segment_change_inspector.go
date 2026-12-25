@@ -83,6 +83,14 @@ func (i *segmentChangeInspector) Start() {
 	go i.loop()
 }
 
+// Cancel cancels the inspector's context without waiting for its goroutine.
+// DataCoord shutdown calls Cancel before GlobalScheduler.Stop so any in-flight
+// PublishSegmentChangeGroup or ReclaimSegmentChangeGroup retry loop releases
+// Meta.groupMu before scheduler callbacks are joined.
+func (i *segmentChangeInspector) Cancel() {
+	i.cancel()
+}
+
 func (i *segmentChangeInspector) Stop() {
 	i.cancel()
 	i.wg.Wait()

@@ -358,9 +358,7 @@ func (s *Inspector) dropTargetSegment(jobID, targetSegID int64) {
 		ctx = context.TODO()
 	}
 	segment := s.Meta.GetSegment(ctx, targetSegID)
-	if segment == nil ||
-		(segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) ||
-		(segment.GetState() == commonpb.SegmentState_Flushed && !segment.GetIsImporting() && !segment.GetIsInvisible()) {
+	if segment == nil || (segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) {
 		return
 	}
 	err := s.Meta.UpdateSegmentsInfo(ctx,

@@ -18,6 +18,7 @@ package copysegment
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -121,13 +122,6 @@ func TestLegacyUpgradeCheckerFailsPendingExecutingTimeoutAndFinish(t *testing.T)
 			run:   checker.checkCopyingJob,
 		},
 		{
-			name:  "timeout",
-			jobID: 103,
-			pinID: 13,
-			state: datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			run:   checker.tryTimeoutJob,
-		},
-		{
 			name:  "finish_direct",
 			jobID: 104,
 			pinID: 14,
@@ -154,7 +148,7 @@ func TestLegacyUpgradeCheckerFailsPendingExecutingTimeoutAndFinish(t *testing.T)
 			require.Equal(t, legacyUpgradeCopyJobFailReason, got.GetReason())
 		})
 	}
-	require.Equal(t, []int64{11, 12, 13, 14}, unpinner.unpinned)
+	require.Equal(t, []int64{11, 12, 14}, unpinner.unpinned)
 
 	// Catalog write failure in failLegacyUpgradeJob logs rated warn and leaves job retryable.
 	retryJob := &Job{
@@ -828,6 +822,24 @@ func TestLegacyUpgradeAbortBoundsReclaimFailureAndReleasesLock(t *testing.T) {
 	})
 }
 
+type hookedCopyScheduler struct {
+	task2.GlobalScheduler
+	onRemove     func(taskID int64)
+	enqueueCalls atomic.Int32
+}
+
+func (h *hookedCopyScheduler) RemoveTask(taskID int64) {
+	if h.onRemove != nil {
+		h.onRemove(taskID)
+	}
+	h.GlobalScheduler.RemoveTask(taskID)
+}
+
+func (h *hookedCopyScheduler) Enqueue(t task2.Task) {
+	h.enqueueCalls.Add(1)
+	h.GlobalScheduler.Enqueue(t)
+}
+
 func TestInspectorReleaseTerminalWorkerPreservesInFlightCleanupRetry(t *testing.T) {
 	oldScheduleInterval := Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue("20")
 	defer Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue(oldScheduleInterval)
@@ -863,6 +875,10 @@ func TestInspectorReleaseTerminalWorkerPreservesInFlightCleanupRetry(t *testing.
 
 	queryEntered := make(chan struct{})
 	releaseQuery := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseQuery) })
+	}
 	var queryCalls atomic.Int32
 	cluster := &stubCopyCluster{
 		queryFn: func(_ int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
@@ -877,15 +893,21 @@ func TestInspectorReleaseTerminalWorkerPreservesInFlightCleanupRetry(t *testing.
 		},
 	}
 
-	sched := task2.NewGlobalTaskScheduler(ctx, cluster)
+	removeEntered := make(chan struct{})
+	var removeEnteredOnce sync.Once
+	sched := &hookedCopyScheduler{
+		GlobalScheduler: task2.NewGlobalTaskScheduler(ctx, cluster),
+		onRemove: func(int64) {
+			removeEnteredOnce.Do(func() { close(removeEntered) })
+		},
+	}
 	sched.Enqueue(task)
 	sched.Start()
-	schedStopped := false
+	var stopOnce sync.Once
 	stopSched := func() {
-		if !schedStopped {
-			schedStopped = true
-			sched.Stop()
-		}
+		// Always unblock any paused QueryCopySegment before joining Stop.
+		release()
+		stopOnce.Do(func() { sched.Stop() })
 	}
 	defer stopSched()
 
@@ -901,7 +923,8 @@ func TestInspectorReleaseTerminalWorkerPreservesInFlightCleanupRetry(t *testing.
 	checker.CheckFailedJob(job)
 	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, copyMeta.GetTask(ctx, 8001).GetState())
 
-	// Inspector enters releaseTerminalWorker, observes Failed, and blocks on sched.RemoveTask.
+	// Inspector enters releaseTerminalWorker, observes Failed, and enters sched.RemoveTask
+	// where it blocks waiting for the in-flight QueryTaskOnWorker read lock.
 	inspector := NewCopySegmentInspector(ctx, m, copyMeta, sched, cluster).(*Inspector)
 	defer inspector.Close()
 	releaseDone := make(chan struct{})
@@ -909,7 +932,11 @@ func TestInspectorReleaseTerminalWorkerPreservesInFlightCleanupRetry(t *testing.
 		defer close(releaseDone)
 		inspector.releaseTerminalWorker(task)
 	}()
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-removeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("releaseTerminalWorker did not enter RemoveTask")
+	}
 
 	// Fail the first CleanupRequired persistence so QueryTaskOnWorker leaves
 	// cleanupAdmissionPending=true (GetTaskState()==InProgress) for retry.
@@ -929,14 +956,17 @@ func TestInspectorReleaseTerminalWorkerPreservesInFlightCleanupRetry(t *testing.
 		catPatch.UnPatch()
 	}()
 
-	close(releaseQuery)
+	enqueuesBefore := sched.enqueueCalls.Load()
+	release()
 	select {
 	case <-releaseDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("releaseTerminalWorker did not return after QueryTaskOnWorker finished")
 	}
 
-	// releaseTerminalWorker must have re-enqueued the task and skipped DropTaskOnWorker.
+	// releaseTerminalWorker must have observed InProgress after RemoveTask,
+	// explicitly re-enqueued the task, and skipped DropTaskOnWorker.
+	require.Equal(t, enqueuesBefore+1, sched.enqueueCalls.Load(), "releaseTerminalWorker must re-enqueue the task after RemoveTask")
 	require.Equal(t, int32(0), cluster.dropCalls.Load(), "must not drop worker while CleanupRequired retry is pending")
 	require.Equal(t, int64(10), copyMeta.GetTask(ctx, 8001).GetNodeId())
 	require.Equal(t, taskcommon.InProgress, task.GetTaskState())

@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -690,12 +691,88 @@ func TestSegmentChangeLegacyCopyCommittedSurvivesCleanerAndRestart(t *testing.T)
 	require.NotNil(t, reloadedTask)
 	(&copysegment.Inspector{Ctx: t.Context(), Meta: reloadedMeta, CopyMeta: reloadedCopyMeta}).ProcessFailed(reloadedTask)
 	require.Equal(t, commonpb.SegmentState_Flushed, reloadedMeta.GetSegment(t.Context(), 1003).GetState())
+}
 
-	// Defense in depth: even if the COMMITTED group was already collected before
-	// upgrade, ProcessFailed must never drop an already-visible Flushed segment.
-	require.NoError(t, reloadedMeta.DeleteSegmentChangeGroup(t.Context(), 10, 3002))
+func TestSegmentChangeLegacyPartialRestoreFailedJobDropsL1BeforeQueryRecovery(t *testing.T) {
+	// Models a 3.0.8 partial restore failure: finishJob already cleared IsImporting
+	// on L1 (making it Flushed & visible without a SegmentChangeGroup), then L0
+	// delete publication failed and the timed-out job marked the task Failed before
+	// upgrade. On master, restart + Inspector must drop BOTH L1 and L0 so query
+	// recovery never loads L1 without its L0 deletes.
+	m, insertLogs := newLegacyCopySegmentChangeMeta(t)
+	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1010, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+		IsImporting: false, IsInvisible: false, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7010,
+	})))
+	require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+		meta.UpdateBinlogsOperator(1010, insertLogs, nil, nil, nil),
+	))
+	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1011, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+		IsImporting: true, IsInvisible: false, NumOfRows: 10,
+	})))
+
+	copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
+	require.NoError(t, err)
+
+	mappings := []*datapb.CopySegmentIDMapping{
+		{SourceSegmentId: 1, TargetSegmentId: 1010, PartitionId: 100},
+		{SourceSegmentId: 2, TargetSegmentId: 1011, PartitionId: 100},
+	}
+	failedTask := copysegment.CreateTestCopyTask(10, 1010).(*copysegment.Task)
+	failedTask.Task.Load().TaskId = 3010
+	failedTask.Task.Load().JobId = 310
+	failedTask.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskFailed
+	failedTask.Task.Load().IdMappings = mappings
+	failedJob := &copysegment.Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId: 310, CollectionId: 10,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: false,
+			IdMappings:        mappings,
+		},
+	}
+	require.NoError(t, copyMeta.AddTask(t.Context(), failedTask))
+	require.NoError(t, copyMeta.AddJob(t.Context(), failedJob))
+
+	// Simulate upgrade/restart from persisted catalog.
+	reloadedMeta := reloadLegacyCopySegmentChangeMeta(t, m)
+	reloadedCopyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), reloadedMeta.Catalog, reloadedMeta, nil, nil, nil)
+	require.NoError(t, err)
+
+	unindexedPatch := mockey.Mock((*index.IndexMeta).GetUnindexedSegments).Return([]int64{}).Build()
+	defer unindexedPatch.UnPatch()
+
+	handler := &ServerHandler{s: &Server{
+		ctx:  t.Context(),
+		meta: reloadedMeta,
+		domainMetas: domainMetas{
+			indexMeta:          &index.IndexMeta{},
+			partitionStatsMeta: &partitionstats.PartitionStatsMeta{PartitionStatsInfos: map[string]map[int64]*partitionstats.PartitionStatsInfo{}},
+		},
+	}}
+
+	// Before Inspector cleanup, L1 alone would be returned by query recovery without L0.
+	before := handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: "ch-1", CollectionID: 10})
+	require.Equal(t, []int64{1010}, before.GetFlushedSegmentIds())
+	require.Empty(t, before.GetLevelZeroSegmentIds())
+
+	// Inspector cleans up the failed 3.0.8 task (no COMMITTED group credential):
+	// both L1 and L0 must be Dropped and excluded from query recovery.
+	reloadedTask := reloadedCopyMeta.GetTask(t.Context(), 3010)
+	require.NotNil(t, reloadedTask)
 	(&copysegment.Inspector{Ctx: t.Context(), Meta: reloadedMeta, CopyMeta: reloadedCopyMeta}).ProcessFailed(reloadedTask)
-	require.Equal(t, commonpb.SegmentState_Flushed, reloadedMeta.GetSegment(t.Context(), 1003).GetState())
+
+	require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1010).GetState())
+	require.False(t, reloadedMeta.GetSegment(t.Context(), 1010).GetIsImporting())
+	require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1011).GetState())
+	require.False(t, reloadedMeta.GetSegment(t.Context(), 1011).GetIsImporting())
+
+	after := handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: "ch-1", CollectionID: 10})
+	require.Empty(t, after.GetFlushedSegmentIds(), "partial 3.0.8 L1 must not be exposed to query recovery after failed restore")
+	require.Empty(t, after.GetLevelZeroSegmentIds())
 }
 
 func TestSegmentChangeLegacyCopyWorkerLossAndLateSyncAbortSiblingGroup(t *testing.T) {
@@ -952,6 +1029,157 @@ func TestSegmentChangeLegacyCopyReclaimTimeoutAllowsShutdownWithInFlightQuery(t 
 	case <-stopDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("globalTaskScheduler.Stop deadlocked waiting behind segmentChangeInspector reclaim")
+	}
+}
+
+type stubPausedFailCopyCluster struct {
+	session.Cluster
+	onQuery func(nodeID int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error)
+}
+
+func (s *stubPausedFailCopyCluster) QueryCopySegment(nodeID int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+	return s.onQuery(nodeID, in)
+}
+
+func (s *stubPausedFailCopyCluster) DropCopySegment(int64, int64) error {
+	return nil
+}
+
+func TestSegmentChangeShutdownCancelsReadyPublisherBeforeJoiningScheduler(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
+	oldScheduleInterval := Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue("10")
+	defer Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue(oldScheduleInterval)
+
+	m, insertLogs := newLegacyCopySegmentChangeMeta(t)
+	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1012, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, IsImporting: true, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7012,
+	})))
+	require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+		meta.UpdateBinlogsOperator(1012, insertLogs, nil, nil, nil),
+	))
+	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1013, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Importing, IsImporting: true,
+	})))
+
+	copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
+	require.NoError(t, err)
+
+	// Stage a READY group whose PublishSegmentChangeGroup will hold Meta.groupMu
+	// while retrying UpdateAtomic until the inspector context is canceled.
+	group, staged, err := m.StageAdmittedChange(t.Context(), &model.SegmentChangeGroup{
+		GroupID: 5010, SourceJobID: 5010,
+		Source: model.SegmentChangeSourceCopySegment, CollectionID: 10, NewSegmentIDs: []int64{1012}, PreserveMemberTimestamps: true,
+	}, true)
+	require.NoError(t, err)
+	require.True(t, staged)
+	ready := group.Clone()
+	ready.State = model.SegmentChangeStateReady
+	require.NoError(t, m.UpdateSegmentChangeGroup(t.Context(), ready))
+
+	// A legacy copy task has an in-flight QueryCopySegment RPC that will return
+	// Failed and synchronously enter failLegacyCopyJob -> ProducerChangeGroup
+	// (blocking on Meta.groupMu.RLock before any abort timeout is created).
+	legacyTask := copysegment.CreateTestCopyTask(10, 1013).(*copysegment.Task)
+	legacyTask.Ctx = t.Context()
+	legacyTask.Meta = m
+	legacyTask.CopyMeta = copyMeta
+	legacyTask.Task.Load().TaskId = 5011
+	legacyTask.Task.Load().JobId = 510
+	legacyTask.Task.Load().NodeId = 10
+	legacyTask.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+	legacyJob := &copysegment.Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId: 510, CollectionId: 10,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: false,
+			IdMappings:        legacyTask.GetIdMappings(),
+		},
+	}
+	require.NoError(t, copyMeta.AddJob(t.Context(), legacyJob))
+	require.NoError(t, copyMeta.AddTask(t.Context(), legacyTask))
+
+	queryEntered := make(chan struct{})
+	releaseQuery := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseQuery) }) }
+	var queryOnce sync.Once
+	cluster := &stubPausedFailCopyCluster{
+		onQuery: func(_ int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+			queryOnce.Do(func() {
+				close(queryEntered)
+				<-releaseQuery
+			})
+			return &datapb.QueryCopySegmentResponse{
+				TaskID: in.GetTaskID(),
+				State:  datapb.CopySegmentTaskState_CopySegmentTaskFailed,
+				Reason: "worker failed",
+			}, nil
+		},
+	}
+
+	sched := task.NewGlobalTaskScheduler(t.Context(), cluster)
+	sched.Enqueue(legacyTask)
+	sched.Start()
+
+	scInspector := newSegmentChangeInspector(t.Context(), m, &stubSegmentChangeAllocator{})
+	var stopOnce sync.Once
+	cleanupAll := func() {
+		release()
+		stopOnce.Do(func() {
+			scInspector.Cancel()
+			sched.Stop()
+			scInspector.Stop()
+		})
+	}
+
+	// Pause the worker QueryCopySegment RPC in flight first.
+	select {
+	case <-queryEntered:
+	case <-time.After(2 * time.Second):
+		cleanupAll()
+		t.Fatal("scheduler did not enter in-flight QueryCopySegment RPC")
+	}
+
+	// Fail UpdateAtomic so PublishSegmentChangeGroup retries while holding Meta.groupMu.
+	publishHoldingLock := make(chan struct{})
+	var publishOnce sync.Once
+	var origUpdateAtomic func(*kvcatalog.Catalog, context.Context, ...metastore.UpdateAction) error
+	atomicPatch := mockey.Mock((*kvcatalog.Catalog).UpdateAtomic).Origin(&origUpdateAtomic).To(
+		func(c *kvcatalog.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+			publishOnce.Do(func() { close(publishHoldingLock) })
+			return merr.ErrServiceUnavailable
+		},
+	).Build()
+	defer func() {
+		cleanupAll()
+		atomicPatch.UnPatch()
+	}()
+
+	scInspector.Start()
+	select {
+	case <-publishHoldingLock:
+	case <-time.After(2 * time.Second):
+		t.Fatal("segmentChangeInspector did not enter UpdateAtomic retry loop")
+	}
+
+	// Now let the in-flight worker RPC return Failed so the scheduler callback
+	// blocks on Meta.groupMu.RLock inside failLegacyCopyJob.
+	release()
+	time.Sleep(25 * time.Millisecond)
+
+	// Execute DataCoord Server.Stop() ordering: Cancel publisher first, then
+	// join GlobalScheduler.Stop(), then join segmentChangeInspector.Stop().
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		cleanupAll()
+	}()
+	select {
+	case <-shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Stop ordering deadlocked joining scheduler with in-flight worker failure and READY publisher")
 	}
 }
 

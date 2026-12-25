@@ -859,10 +859,6 @@ func (c *Checker) tryTimeoutJob(job CopySegmentJob) {
 		return
 	}
 
-	if isLegacyUpgradeCopyJob(job) {
-		c.failLegacyUpgradeJob(job)
-		return
-	}
 	if job.(*Job).GetCreatesCollection() && allRestoreSegmentsCopied(job, c.CopyMeta.GetTasksByJobID(c.Ctx, job.GetJobId())) {
 		return // Only idempotent metadata publication remains.
 	}
