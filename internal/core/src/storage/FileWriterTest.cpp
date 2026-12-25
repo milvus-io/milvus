@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <stdint.h>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +52,14 @@ class FileWriterTestAccessor {
 
     static void
     SetSyncFileDataHook(FileWriter& writer, std::function<void()> hook) {
+        writer.sync_file_data_hook_for_test_ = [hook = std::move(hook)] {
+            hook();
+            return 0;
+        };
+    }
+
+    static void
+    SetSyncResultHook(FileWriter& writer, std::function<int()> hook) {
         writer.sync_file_data_hook_for_test_ = std::move(hook);
     }
 
@@ -207,6 +216,26 @@ TEST_F(FileWriterTest, BasicWriteWithBufferedIO) {
     std::string content((std::istreambuf_iterator<char>(file)),
                         std::istreambuf_iterator<char>());
     EXPECT_EQ(content, test_data);
+}
+
+TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    for (int final_error : {0, EIO}) {
+        FileWriter writer((test_dir_ / "sync_retry").string());
+        writer.SetFdatasyncOnFinish();
+        writer.Write("x", 1);
+        int attempts = 0;
+        FileWriterTestAccessor::SetSyncResultHook(writer, [&] {
+            errno = ++attempts <= 2 ? EINTR : final_error;
+            return errno == 0 ? 0 : -1;
+        });
+        if (final_error == 0) {
+            EXPECT_EQ(writer.Finish(), 1);
+        } else {
+            EXPECT_THROW(writer.Finish(), std::exception);
+        }
+        EXPECT_EQ(attempts, 3);
+    }
 }
 
 TEST_F(FileWriterTest, FinishWithFdatasyncWriteback) {
