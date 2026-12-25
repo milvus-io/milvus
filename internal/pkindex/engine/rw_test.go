@@ -425,3 +425,186 @@ func TestMultiGetReleasesPointProbeOnCorruptedTableError(t *testing.T) {
 	// Engine.Close closes every installed sst.Reader, which fails if any openIters > 0.
 	require.NoError(t, e.Close())
 }
+
+func TestMultiGetConcurrentSortedRunsAndShadowing(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Build two non-overlapping sorted runs of 16 SSTs each (keys in [t*100, t*100+90]).
+	// Older run has live entries for every multiple of 5; newer run overrides
+	// multiples of 10 with seg+10000 and tombstones multiples of 15 (masking older run).
+	const numTables = 16
+	olderRun := make([]CommittedTable, 0, numTables)
+	newerRun := make([]CommittedTable, 0, numTables)
+	nextID := sst.ID(1)
+	for tb := int64(0); tb < numTables; tb++ {
+		base := tb * 100
+		olderKV := make(map[int64][]byte)
+		newerKV := make(map[int64][]byte)
+		for off := int64(0); off <= 90; off += 5 {
+			k := base + off
+			olderKV[k] = entry(k + 1)
+			if off%15 == 0 {
+				newerKV[k] = codec.EncodeTombstone()
+			} else if off%10 == 0 {
+				newerKV[k] = entry(k + 10000)
+			}
+		}
+		olderRun = append(olderRun, buildCommitted(t, dir, nextID, olderKV))
+		nextID++
+		newerRun = append(newerRun, buildCommitted(t, dir, nextID, newerKV))
+		nextID++
+	}
+
+	installed := append(append([]CommittedTable{}, newerRun...), olderRun...)
+	require.NoError(t, e.InstallCommitted(ctx, installed))
+	require.Len(t, e.committedRuns, 2)
+	assert.Len(t, e.committedRuns[0], numTables)
+	assert.Len(t, e.committedRuns[1], numTables)
+
+	// Add an active override and active delete to verify layer precedence alongside
+	// concurrent run probing.
+	require.NoError(t, e.Write(ctx, []Mutation{
+		{Key: pk(5), Value: entry(99999)},
+		{Key: pk(10), Delete: true},
+	}))
+
+	// Build a shuffled batch of >200 keys hitting all 16 tables, including
+	// duplicates, misses, tombstones, gaps, and out-of-range keys.
+	var rawKeys []int64
+	for off := int64(90); off >= 0; off -= 5 {
+		for tb := int64(numTables - 1); tb >= 0; tb-- {
+			rawKeys = append(rawKeys, tb*100+off)
+		}
+	}
+	// Add misses, gaps, out-of-range keys, and duplicate keys across tables.
+	rawKeys = append(rawKeys, -5, 3, 95, 197, 505, 505, 1500, 1510, 1510, 2000)
+
+	keys := make([][]byte, len(rawKeys))
+	snapshot := make([][]byte, len(rawKeys))
+	for i, k := range rawKeys {
+		keys[i] = pk(k)
+		snapshot[i] = append([]byte(nil), keys[i]...)
+	}
+
+	wantSeg := func(k int64) (int64, bool) {
+		if k == 5 {
+			return 99999, true
+		}
+		if k == 10 {
+			return 0, false
+		}
+		if k < 0 || k >= numTables*100 {
+			return 0, false
+		}
+		off := k % 100
+		if off > 90 || off%5 != 0 {
+			return 0, false
+		}
+		if off%15 == 0 {
+			return 0, false // tombstoned in newerRun, masks olderRun
+		}
+		if off%10 == 0 {
+			return k + 10000, true // overridden in newerRun
+		}
+		return k + 1, true // falls through to olderRun
+	}
+
+	// Run concurrent callers to stress thread safety under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, err := e.MultiGet(ctx, keys)
+			require.NoError(t, err)
+			require.Len(t, out, len(rawKeys))
+			for i, k := range rawKeys {
+				seg, ok := wantSeg(k)
+				if !ok {
+					assert.Nil(t, out[i], "key %d at slot %d must be nil", k, i)
+					continue
+				}
+				require.NotNil(t, out[i], "key %d at slot %d must hit", k, i)
+				got, derr := codec.DecodePKEntry(out[i])
+				require.NoError(t, derr)
+				assert.Equal(t, seg, got.PartitionID, "key %d at slot %d", k, i)
+			}
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, snapshot, keys, "caller keys slice must not be mutated")
+}
+
+func TestMultiGetConcurrentCorruptedTableError(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Build a 12-table non-overlapping run and corrupt a data block in table 6
+	// so OpenReader/Preload succeed while concurrent MultiGet hits ErrCorrupted.
+	const numTables = 12
+	const keysPerTable = 2000
+	tables := make([]CommittedTable, 0, numTables)
+	for tb := 0; tb < numTables; tb++ {
+		id := sst.ID(tb + 1)
+		w, err := sst.NewWriter(dir, id)
+		require.NoError(t, err)
+		base := int64(tb * keysPerTable * 2)
+		for i := int64(0); i < keysPerTable; i++ {
+			require.NoError(t, w.Add(pk(base+i), entry(base+i+1)))
+		}
+		info, err := w.Close()
+		require.NoError(t, err)
+		path := filepath.Join(dir, sst.FileName(info.ID))
+		if tb == numTables/2 {
+			b, rerr := os.ReadFile(path)
+			require.NoError(t, rerr)
+			b[len(b)/10] ^= 0xff
+			require.NoError(t, os.WriteFile(path, b, 0o600)) //nolint:gosec // test temp dir
+		}
+		tables = append(tables, CommittedTable{Info: info, Path: path})
+	}
+
+	require.NoError(t, e.InstallCommitted(ctx, tables))
+	require.Len(t, e.committedRuns, 1)
+	require.Len(t, e.committedRuns[0], numTables)
+
+	// Probe keys across every table in the run (triggers concurrent fan-out).
+	keys := make([][]byte, 0, numTables*keysPerTable)
+	for tb := 0; tb < numTables; tb++ {
+		base := int64(tb * keysPerTable * 2)
+		for i := int64(0); i < keysPerTable; i++ {
+			keys = append(keys, pk(base+i))
+		}
+	}
+	_, err := e.MultiGet(ctx, keys)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, pkindex.ErrCorrupted), "got %v", err)
+
+	// Close fails if any worker leaked an open PointProbe iterator.
+	require.NoError(t, e.Close())
+}
+
+func TestMultiGetContextCanceled(t *testing.T) {
+	e := newTestEngine(t)
+	dir := t.TempDir()
+
+	tables := make([]CommittedTable, 0, 4)
+	for tb := int64(0); tb < 4; tb++ {
+		base := tb * 100
+		tables = append(tables, buildCommitted(t, dir, sst.ID(tb+1), map[int64][]byte{
+			base:      entry(1),
+			base + 50: entry(2),
+		}))
+	}
+	require.NoError(t, e.InstallCommitted(context.Background(), tables))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := e.MultiGet(ctx, [][]byte{pk(0), pk(100), pk(200), pk(300)})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, context.Canceled), "got %v", err)
+	require.NoError(t, e.Close())
+}
