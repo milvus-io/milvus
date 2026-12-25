@@ -36,15 +36,20 @@ func TestStoragePoolNice(t *testing.T) {
 	t.Cleanup(base.mgr.Close)
 	params.Init(base)
 	cfg := &params.CommonCfg
-	for key, item := range map[string]*ParamItem{
-		"highPriorityNice":   &cfg.HighPriorityNice,
-		"middlePriorityNice": &cfg.MiddlePriorityNice,
-		"lowPriorityNice":    &cfg.LowPriorityNice,
+	for _, tc := range []struct {
+		key         string
+		item        *ParamItem
+		defaultNice int
+	}{
+		{"highPriorityNice", &cfg.HighPriorityNice, 10},
+		{"middlePriorityNice", &cfg.MiddlePriorityNice, 10},
+		{"lowPriorityNice", &cfg.LowPriorityNice, 19},
 	} {
+		key, item := tc.key, tc.item
 		require.Equal(t, "common.threadCoreCoefficient."+key, item.Key)
 		require.False(t, item.Export)
-		require.Equal(t, 10, item.GetAsInt())
-		for value, want := range map[string]int{"0": 0, "19": 19, "7": 7, "-1": 10, "20": 10, "bad": 10} {
+		require.Equal(t, tc.defaultNice, item.GetAsInt(), key)
+		for value, want := range map[string]int{"0": 0, "19": 19, "7": 7, "10": 10, "-1": tc.defaultNice, "20": tc.defaultNice, "bad": tc.defaultNice} {
 			require.NoError(t, params.Save(item.Key, value))
 			require.Equal(t, want, item.GetAsInt(), "%s=%s", key, value)
 		}

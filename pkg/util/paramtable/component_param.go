@@ -828,8 +828,7 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 	}
 	p.LowPriorityThreadCoreCoefficient.Init(base.mgr)
 
-	initPoolNice := func(item *ParamItem, key string) {
-		const defaultNice = "10"
+	initPoolNice := func(item *ParamItem, key, defaultNice string) {
 		*item = ParamItem{
 			Key:          "common.threadCoreCoefficient." + key,
 			Version:      "2.6.28",
@@ -846,9 +845,9 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		}
 		item.Init(base.mgr)
 	}
-	initPoolNice(&p.HighPriorityNice, "highPriorityNice")
-	initPoolNice(&p.MiddlePriorityNice, "middlePriorityNice")
-	initPoolNice(&p.LowPriorityNice, "lowPriorityNice")
+	initPoolNice(&p.HighPriorityNice, "highPriorityNice", "10")
+	initPoolNice(&p.MiddlePriorityNice, "middlePriorityNice", "10")
+	initPoolNice(&p.LowPriorityNice, "lowPriorityNice", "19")
 
 	p.BM25LoadThreadCoreCoefficient = ParamItem{
 		Key:          "common.threadCoreCoefficient.bm25Load",
