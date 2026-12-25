@@ -56,17 +56,19 @@ RunOnFileWorker(folly::coro::Task<void> operation,
                 std::move(worker), order.priority, order.sequence),
             std::move(operation)));
 }
+
+folly::coro::Task<void>
+InvokeFileCallback(std::function<void()> operation) {
+    operation();
+    co_return;
+}
 }  // namespace
 
 folly::coro::Task<void>
 RunLocalFileIOAsync(std::function<void()> operation,
                     proto::common::LoadPriority priority) {
-    auto run = [&]() -> folly::coro::Task<void> {
-        operation();
-        co_return;
-    };
     co_await RunOnFileWorker(
-        run(),
+        InvokeFileCallback(std::move(operation)),
         GetLoadOrder(
             co_await folly::coro::co_current_executor, nullptr, priority),
         FileTask::BlockingIO);
@@ -92,13 +94,13 @@ RunLocalFileWriteAsync(folly::coro::Task<void> operation,
 
 folly::coro::Task<void>
 RunLocalFileWriteAsync(std::function<void()> operation,
-                       proto::common::LoadPriority priority,
+                       LoadOrder order,
                        AsyncFileIO::Backend backend) {
+    auto task = InvokeFileCallback(std::move(operation));
     if (AsyncFileIO::GetInstance(backend).UsingIoUring()) {
-        operation();
-        co_return;
+        return task;
     }
-    co_await RunLocalFileIOAsync(std::move(operation), priority);
+    return RunOnFileWorker(std::move(task), order, FileTask::BlockingIO);
 }
 
 LocalFileIOPool&

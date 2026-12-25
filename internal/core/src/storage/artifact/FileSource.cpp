@@ -41,6 +41,7 @@
 #include "storage/LegacyIndexFileIO.h"
 #include "folly/coro/WithCancellation.h"
 #include "folly/coro/BlockingWait.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/MemFileManagerImpl.h"
 #include "storage/ThreadPools.h"
@@ -770,6 +771,8 @@ class V1RemoteSource::Impl {
             co_await folly::coro::co_current_cancellation_token);
         ThrowIfCancelled(token, "V1/V2 artifact materialization");
         const auto backend = AsyncFileIO::GetBackend();
+        const auto order = GetLoadOrder(
+            co_await folly::coro::co_current_executor, nullptr, load_priority);
         std::vector<StagedLocalFile> staged;
         staged.reserve(paths.size());
         std::exception_ptr failure;
@@ -789,11 +792,12 @@ class V1RemoteSource::Impl {
             co_await InspectSourcesAsync(physical_paths);
             co_await RunLocalFileWriteAsync(
                 [&] {
+                    ThrowIfCancelled(token, "V1/V2 artifact staging");
                     for (const auto& path : paths) {
                         staged.emplace_back(path);
                     }
                 },
-                load_priority,
+                order,
                 backend);
             for (size_t i = 0; i < paths.size(); ++i) {
                 std::vector<LegacyIndexFile> files;
@@ -814,7 +818,7 @@ class V1RemoteSource::Impl {
                     ThrowIfCancelled(token, "V1/V2 artifact publication");
                     CommitAll(staged);
                 },
-                load_priority,
+                order,
                 backend);
         } catch (...) {
             failure = std::current_exception();
@@ -822,7 +826,7 @@ class V1RemoteSource::Impl {
         if (failure) {
             if (!staged.empty()) {
                 co_await RunLocalFileWriteAsync(
-                    [&] { staged.clear(); }, load_priority, backend);
+                    [&] { staged.clear(); }, order, backend);
             }
             std::rethrow_exception(failure);
         }

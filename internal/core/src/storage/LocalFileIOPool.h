@@ -51,7 +51,7 @@ RunLocalFileWriteAsync(folly::coro::Task<void> operation,
 // Blocking callbacks include cleanup and always drain.
 folly::coro::Task<void>
 RunLocalFileWriteAsync(std::function<void()> operation,
-                       proto::common::LoadPriority priority,
+                       LoadOrder order,
                        AsyncFileIO::Backend backend);
 
 // Owns the dedicated executor used for blocking local-file finalization.

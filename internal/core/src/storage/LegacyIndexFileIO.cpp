@@ -835,8 +835,10 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
     }
     if (failure) {
         if (disk && disk->staging->Prepared()) {
+            const auto order = GetLoadOrder(
+                co_await folly::coro::co_current_executor, nullptr, priority);
             co_await RunLocalFileWriteAsync(
-                [&] { disk->staging->Cleanup(); }, priority, backend);
+                [&] { disk->staging->Cleanup(); }, order, backend);
         }
         std::rethrow_exception(failure);
     }
