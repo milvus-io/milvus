@@ -71,6 +71,7 @@ const (
 	DefaultThreadPoolMaxThreadsSize            = 16
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
+	DefaultPrewarmConcurrency                  = 1
 
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
@@ -5042,6 +5043,20 @@ type queryNodeConfig struct {
 	ExternalCollectionRawDataFactor    ParamItem `refreshable:"true"`
 
 	// query view recovery
+	PrewarmConcurrency ParamItem `refreshable:"false"`
+}
+
+// NormalizePrewarmConcurrency clamps a configured QueryNode prewarm concurrency
+// to [1, max(1, hardware.GetCPUNum())]. Values <= 0 fall back to 1.
+func NormalizePrewarmConcurrency(concurrency int) int {
+	if concurrency <= 0 {
+		return DefaultPrewarmConcurrency
+	}
+	maxConcurrency := max(1, hardware.GetCPUNum())
+	if concurrency > maxConcurrency {
+		return maxConcurrency
+	}
+	return concurrency
 }
 
 func formatDurationWithMillisecondFallback(v string) string {
@@ -6893,6 +6908,36 @@ configuration and read by QueryNodes; it is hot-updatable.`,
 		Export:       false,
 	}
 	p.ExternalCollectionRawDataFactor.Init(base.mgr)
+
+	p.PrewarmConcurrency = ParamItem{
+		Key:          "queryNode.prewarm.concurrency",
+		Version:      "3.1.0",
+		DefaultValue: strconv.Itoa(DefaultPrewarmConcurrency),
+		Doc: "Maximum number of concurrent LoadCollection prewarm requests and native prewarm worker threads per QueryNode process. " +
+			"Values <= 0 or invalid values fall back to 1; values above available CPU cores are clamped to max(1, CPU count). " +
+			"Startup-only; requires a QueryNode restart to take effect.",
+		Export: true,
+		Formatter: func(v string) string {
+			trimmed := strings.TrimSpace(v)
+			parsed, err := strconv.ParseInt(trimmed, 10, 64)
+			if err != nil || parsed <= 0 {
+				if trimmed != "" {
+					mlog.Warn(context.TODO(), "queryNode.prewarm.concurrency must be a positive integer, falling back to 1",
+						mlog.String("configured", v))
+				}
+				return strconv.Itoa(DefaultPrewarmConcurrency)
+			}
+			maxConcurrency := max(1, hardware.GetCPUNum())
+			if parsed > int64(maxConcurrency) {
+				mlog.Warn(context.TODO(), "queryNode.prewarm.concurrency exceeds available CPU cores, clamping to CPU count",
+					mlog.Int64("configured", parsed),
+					mlog.Int("clamped", maxConcurrency))
+				return strconv.Itoa(maxConcurrency)
+			}
+			return strconv.Itoa(NormalizePrewarmConcurrency(int(parsed)))
+		},
+	}
+	p.PrewarmConcurrency.Init(base.mgr)
 }
 
 // /////////////////////////////////////////////////////////////////////////////

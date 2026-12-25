@@ -50,6 +50,35 @@ func TestPChannelSegmentProviderRoutesToWAL(t *testing.T) {
 	}
 }
 
+func TestPChannelPrewarmRequiresPinnedWriter(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		raw := &fakeViewQueryWAL{}
+		manager := &fakeViewQueryWALManager{wal: raw}
+		if wrapped {
+			manager.wal = wrappedTestWAL{WAL: raw, raw: raw}
+		}
+		server := viewquery.NewFramework(NewPChannelSegmentProvider(manager), nil, nil)
+		req := &viewpb.PrewarmOnViewRequest{
+			ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: "p0_100v0"},
+			Version: testViewQueryVersion().IntoProto(),
+		}
+		route := types.PChannelInfo{Name: "p0", WALReplicaID: 42, AccessMode: types.AccessModeRW}
+		_, err := server.PrewarmOnView(newIncomingViewSyncContext(route), req)
+		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+		route.Term, route.AccessMode = 7, types.AccessModeRO
+		_, err = server.PrewarmOnView(newIncomingViewSyncContext(route), req)
+		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+		require.Nil(t, raw.warmed)
+
+		route.AccessMode = types.AccessModeRW
+		_, err = server.PrewarmOnView(newIncomingViewSyncContext(route), req)
+		require.NoError(t, err)
+		require.Equal(t, route, manager.channel)
+		require.Same(t, req, raw.warmed)
+		require.Zero(t, raw.releases, "prewarm must not open an MVCC scope")
+	}
+}
+
 func TestPChannelViewQueryServerRejectsMismatchedPChannelMetadata(t *testing.T) {
 	manager := &fakeViewQueryWALManager{wal: &fakeViewQueryWAL{}}
 	scheduler := sqscheduler.NewSQScheduler(0, metrics.StreamingNodeSQScheduler)
@@ -95,8 +124,16 @@ func (m *fakeViewQueryWALManager) GetAvailableRawWALByPChannel(string) (wal.WAL,
 
 type fakeViewQueryWAL struct {
 	wal.WAL
+	warmed   *viewpb.PrewarmOnViewRequest
 	scope    viewquery.ReadScope
 	releases int
+}
+
+var _ viewquery.SegmentHandleProvider = (*fakeViewQueryWAL)(nil)
+
+func (w *fakeViewQueryWAL) Prewarm(_ context.Context, req *viewpb.PrewarmOnViewRequest) error {
+	w.warmed = req
+	return nil
 }
 
 func (w *fakeViewQueryWAL) OpenScope(_ context.Context, scope viewquery.ReadScope) (*viewquery.OpenedReadScope, error) {

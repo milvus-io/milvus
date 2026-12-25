@@ -247,3 +247,32 @@ func TestBarrierUsesAdvertisedWriterInstance(t *testing.T) {
 	_, err = server.GetQueryPlan(ctx, req)
 	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
 }
+
+func (w *fakeProviderWAL) GetPrewarmPlan(context.Context, *viewpb.GetPrewarmPlanRequest) (*viewpb.GetPrewarmPlanResponse, error) {
+	return &viewpb.GetPrewarmPlanResponse{Plan: w.plan}, w.err
+}
+
+func TestServerPrewarmPlanUsesLocalWALAndPreservesFailure(t *testing.T) {
+	raw := &fakeProviderWAL{plan: &viewpb.QueryPlan{Version: &viewpb.QueryViewVersion{QueryVersion: 7}}}
+	manager := &fakeWALManager{wal: raw}
+	server := NewServer(manager)
+	req := &viewpb.GetPrewarmPlanRequest{ShardId: &viewpb.ShardID{ReplicaId: 1, Vchannel: testVChannel}}
+	route := types.PChannelInfo{Name: "by-dev-rootcoord-dml_0", WALReplicaID: 42, AccessMode: types.AccessModeRW}
+	incoming := func() context.Context {
+		md, _ := metadata.FromOutgoingContext(worknodehandler.EncodeQueryViewPChannelToOutgoingContext(t.Context(), route))
+		return metadata.NewIncomingContext(t.Context(), md)
+	}
+	_, err := server.GetPrewarmPlan(incoming(), req)
+	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+	route.Term, route.AccessMode = 7, types.AccessModeRO
+	_, err = server.GetPrewarmPlan(incoming(), req)
+	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+	route.AccessMode = types.AccessModeRW
+	resp, err := server.GetPrewarmPlan(incoming(), req)
+	require.NoError(t, err)
+	require.Same(t, raw.plan, resp.Plan)
+	require.Equal(t, route, manager.channel)
+	raw.err = merr.WrapErrCollectionNotLoaded(100)
+	_, err = server.GetPrewarmPlan(newIncomingPChannelContext("by-dev-rootcoord-dml_0"), req)
+	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+}

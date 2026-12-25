@@ -24,31 +24,41 @@ type Framework struct {
 	viewpb.UnimplementedViewQueryServiceServer
 	provider   SegmentHandleProvider
 	execution  nodeExecution
-	activeRPCs atomic.Int64
-	onFull     func()
+	activeRPCs rpcAdmission
+	// Background reads can be long-lived. Bound them independently so they
+	// cannot exhaust the admission slots for foreground queries.
+	activePrewarms rpcAdmission
+	onFull         func()
 }
 type nodeExecution interface {
+	prewarm(context.Context, *viewpb.PrewarmOnViewRequest) error
 	search(context.Context, *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error)
 	query(context.Context, *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error)
 	statistics(context.Context, *viewpb.StatisticsOnViewRequest) (int64, error)
 }
 
-// enterRPC counts each Phase 2 RPC through its final response, including stream sends.
+type rpcAdmission struct{ atomic.Int64 }
+
 func (s *Framework) enterRPC() error {
+	return s.activeRPCs.enter(s.onFull)
+}
+
+// enter counts each Phase 2 RPC through its final response, including stream sends.
+func (a *rpcAdmission) enter(onFull func()) error {
 	limit := paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize.GetAsInt64()
 	for {
-		active := s.activeRPCs.Load()
+		active := a.Load()
 		if limit > 0 && active >= limit {
-			if s.onFull != nil {
-				s.onFull()
+			if onFull != nil {
+				onFull()
 				// Cleanup wakes waiters. Only returning RPCs free capacity.
-				if s.activeRPCs.Load() < limit {
+				if a.Load() < limit {
 					continue
 				}
 			}
 			return merr.WrapErrTooManyRequests(int32(limit), "QueryView RPC concurrency limit reached")
 		}
-		if s.activeRPCs.CompareAndSwap(active, active+1) {
+		if a.CompareAndSwap(active, active+1) {
 			return nil
 		}
 	}
@@ -157,6 +167,21 @@ func subSelection(req *viewpb.SearchOnViewRequest, index int) *viewpb.SegmentSel
 		return req.GetSubSelections()[index]
 	}
 	return req.GetSegmentSelection()
+}
+
+// PrewarmOnView is a read operation: it does not publish or mutate a View.
+func (s *Framework) PrewarmOnView(ctx context.Context, req *viewpb.PrewarmOnViewRequest) (*viewpb.PrewarmOnViewResponse, error) {
+	if err := s.activePrewarms.enter(nil); err != nil {
+		return nil, err
+	}
+	defer s.activePrewarms.Add(-1)
+	if err := validateViewIdentity(req.GetShardId(), req.GetVersion()); err != nil {
+		return nil, err
+	}
+	if err := s.execution.prewarm(ctx, req); err != nil {
+		return nil, err
+	}
+	return &viewpb.PrewarmOnViewResponse{}, nil
 }
 
 var (

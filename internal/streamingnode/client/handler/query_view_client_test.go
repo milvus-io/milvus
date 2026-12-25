@@ -52,6 +52,57 @@ func TestHandlerClientGetQueryPlanRoutesByShardPChannel(t *testing.T) {
 	require.Same(t, planResp, resp)
 }
 
+func TestPrewarmPlanRequiresWriterAssignment(t *testing.T) {
+	client := newTestHandlerClient(nil, nil, nil)
+	shard := qviews.ShardID{VChannel: "p0_100v0"}
+	for _, writer := range []*types.PChannelInfoAssigned{
+		nil,
+		{Channel: types.PChannelInfo{Name: "p0", AccessMode: types.AccessModeRW, WALReplicaID: 5}},
+		{Channel: types.PChannelInfo{Name: "p0", AccessMode: types.AccessModeRO, Term: 7, WALReplicaID: 5}},
+	} {
+		client.watcher = fakeAssignmentWatcher{assignment: writer}
+		_, err := client.QueryViewClient().GetPrewarmPlan(t.Context(), shard, &viewpb.GetPrewarmPlanRequest{ShardId: shard.IntoProto()})
+		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+	}
+}
+
+func TestPrewarmKeepsPhysicalWriterAcrossBothRPCs(t *testing.T) {
+	shard := qviews.ShardID{VChannel: "p0_100v0"}
+	owner := types.PChannelInfoAssigned{
+		Channel: types.PChannelInfo{Name: "p0", Term: 7, AccessMode: types.AccessModeRW, WALReplicaID: 5},
+		Node:    types.StreamingNodeInfo{ServerID: 101},
+	}
+	var routes []types.PChannelInfo
+	checkRoute := func(ctx context.Context) {
+		serverID, ok := contextutil.GetPickServerID(ctx)
+		require.True(t, ok)
+		require.Equal(t, owner.Node.ServerID, serverID)
+		require.True(t, contextutil.IsFailFastPick(ctx))
+		channel, err := decodeOutgoingQueryViewPChannel(ctx)
+		require.NoError(t, err)
+		routes = append(routes, channel)
+	}
+	planner := &fakeQueryPlanServiceClient{getPrewarmPlan: func(ctx context.Context, _ *viewpb.GetPrewarmPlanRequest) (*viewpb.GetPrewarmPlanResponse, error) {
+		checkRoute(ctx)
+		return &viewpb.GetPrewarmPlanResponse{Plan: &viewpb.QueryPlan{}}, nil
+	}}
+	worker := &fakeViewQueryServiceClient{prewarmOnView: func(ctx context.Context, _ *viewpb.PrewarmOnViewRequest) (*viewpb.PrewarmOnViewResponse, error) {
+		checkRoute(ctx)
+		return &viewpb.PrewarmOnViewResponse{}, nil
+	}}
+	client := newTestHandlerClient(planner, worker, nil)
+	current := owner
+	client.watcher = fakeAssignmentWatcher{assignment: &current}
+	plan, err := client.QueryViewClient().GetPrewarmPlan(t.Context(), shard, &viewpb.GetPrewarmPlanRequest{ShardId: shard.IntoProto()})
+	require.NoError(t, err)
+	// A new physical replica may serve on the same node after planning.
+	current.Channel.Term++
+	current.Channel.WALReplicaID++
+	_, err = client.QueryViewClient().PrewarmOnView(t.Context(), plan.StreamingNode, &viewpb.PrewarmOnViewRequest{ShardId: shard.IntoProto()})
+	require.NoError(t, err)
+	require.Equal(t, []types.PChannelInfo{owner.Channel, owner.Channel}, routes)
+}
+
 func TestQueryPlanExecutionKeepsMVCCSourceAcrossAssignmentChange(t *testing.T) {
 	shard := qviews.ShardID{VChannel: "p0_100v0"}
 	source := types.PChannelInfoAssigned{
@@ -269,8 +320,14 @@ func (s fakeLazyService[T]) GetService(context.Context) (T, error) {
 func (s fakeLazyService[T]) Close() {}
 
 type fakeQueryPlanServiceClient struct {
+	viewpb.QueryPlanServiceClient
+	getPrewarmPlan   func(context.Context, *viewpb.GetPrewarmPlanRequest) (*viewpb.GetPrewarmPlanResponse, error)
 	getQueryPlan     func(context.Context, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 	getMVCCTimestamp func(context.Context, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error)
+}
+
+func (c *fakeQueryPlanServiceClient) GetPrewarmPlan(ctx context.Context, req *viewpb.GetPrewarmPlanRequest, _ ...grpc.CallOption) (*viewpb.GetPrewarmPlanResponse, error) {
+	return c.getPrewarmPlan(ctx, req)
 }
 
 func (c *fakeQueryPlanServiceClient) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest, _ ...grpc.CallOption) (*viewpb.GetQueryPlanResponse, error) {
@@ -283,10 +340,15 @@ func (c *fakeQueryPlanServiceClient) GetMVCCTimestamp(ctx context.Context, req *
 
 type fakeViewQueryServiceClient struct {
 	viewpb.ViewQueryServiceClient // Retain the unused Requery RPC contract.
+	prewarmOnView                 func(context.Context, *viewpb.PrewarmOnViewRequest) (*viewpb.PrewarmOnViewResponse, error)
 	searchOnView                  func(context.Context, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
 	searchOnViewStream            func(context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error)
 	queryOnView                   func(context.Context, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error)
 	queryOnViewStream             func(context.Context) (viewpb.ViewQueryService_QueryOnViewStreamClient, error)
+}
+
+func (c *fakeViewQueryServiceClient) PrewarmOnView(ctx context.Context, req *viewpb.PrewarmOnViewRequest, _ ...grpc.CallOption) (*viewpb.PrewarmOnViewResponse, error) {
+	return c.prewarmOnView(ctx, req)
 }
 
 func (c *fakeViewQueryServiceClient) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest, _ ...grpc.CallOption) (*viewpb.SearchOnViewResponse, error) {

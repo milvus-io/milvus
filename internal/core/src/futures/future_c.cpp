@@ -96,6 +96,25 @@ executor_set_load_thread_num(int thread_num) {
     CGO_CATCH_AND_LOG("executor_set_load_thread_num")
 }
 
+extern "C" int
+executor_set_prewarm_thread_num(int thread_num) {
+    try {
+        return milvus::futures::setPrewarmThreadNum(thread_num);
+    }
+    CGO_CATCH_AND_LOG("executor_set_prewarm_thread_num")
+    return 1;
+}
+
+extern "C" int
+executor_get_prewarm_thread_num() {
+    try {
+        return static_cast<int>(
+            milvus::futures::getPrewarmCPUExecutor()->numThreads());
+    }
+    CGO_CATCH_AND_LOG("executor_get_prewarm_thread_num")
+    return 1;
+}
+
 extern "C" CStatus
 executor_set_json_stats_build_thread_num(int thread_num) {
     auto normalized_thread_num = std::max(1, thread_num);

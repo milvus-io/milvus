@@ -82,7 +82,7 @@ func TestAddFieldSharesExistingStatisticsAndReclaimsLastOwner(t *testing.T) {
 	reads := map[int64]int{}
 	mockey.PatchConvey("reuse actual loaded statistics and single event application", t, func() {
 		mockey.Mock((*Provider).getSealedBM25Resources).Return([]*datapb.StreamingNodeBM25Resource{{SegmentId: 30, PartitionId: 10}}, nil).Build()
-		mockey.Mock((*Provider).loadSealedContributions).To(func(_ *Provider, _ context.Context, _ map[int64]*datapb.StreamingNodeBM25Resource, fields bm25Stats) (bm25Stats, error) {
+		mockey.Mock((*Provider).loadSealedContributions).To(func(_ *Provider, _ context.Context, _ map[int64]*datapb.StreamingNodeBM25Resource, fields bm25Stats, _ *warmReadDemand) (bm25Stats, error) {
 			result := make(bm25Stats)
 			for field := range fields {
 				reads[field]++

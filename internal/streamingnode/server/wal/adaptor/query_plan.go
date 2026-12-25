@@ -46,11 +46,7 @@ func (w *walAdaptorImpl) admitQuery(ctx context.Context) (context.Context, func(
 	if !w.writeAdmission.Enter() {
 		return nil, nil, viewerror.NewNotPrimaryError("WAL writer was sealed")
 	}
-	owner := w.writerCtx
-	if owner == nil {
-		owner = w.availableCtx
-	}
-	ctx, cancel := contextutil.MergeContext(ctx, owner)
+	ctx, cancel := contextutil.MergeContext(ctx, w.queryWriterContext())
 	return ctx, func() {
 		cancel()
 		w.writeAdmission.Leave()
