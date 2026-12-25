@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestInflightWindowReplay(t *testing.T) {
@@ -41,8 +43,7 @@ func TestInflightWindowReplay(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now()
-			var w inflightWindow
-			w.refresh(now, "enforce", ceiling)
+			w := inflightWindow{mode: "enforce", target: ceiling, ceiling: ceiling}
 			for _, peak := range []uint64{64, 48, 50} {
 				now = now.Add(inflightSamplePeriod)
 				w.sample(now, 0.85, 150*time.Millisecond, inflightInterval{peak: peak * mib, overlapped: true})
@@ -65,8 +66,7 @@ func TestInflightWindowReplay(t *testing.T) {
 func TestInflightWindowPressureRequiresConsecutiveSamples(t *testing.T) {
 	const ceiling = uint64(128 << 20)
 	now := time.Now()
-	var w inflightWindow
-	w.refresh(now, "observe", ceiling)
+	w := inflightWindow{mode: "observe", target: ceiling, ceiling: ceiling}
 	tick := func(used float64, wait time.Duration, overlap bool) {
 		now = now.Add(inflightSamplePeriod)
 		w.sample(now, used, wait, inflightInterval{peak: 48 << 20, overlapped: overlap})
@@ -89,7 +89,7 @@ func TestInflightWindowPressureRequiresConsecutiveSamples(t *testing.T) {
 	require.Equal(t, ceiling, w.target)
 	busy()
 	require.Equal(t, uint64(36<<20), w.target)
-	require.Equal(t, ceiling, w.refresh(now, "observe", ceiling))
+	require.Equal(t, ceiling, w.ceiling)
 	for range recoverySamples - 1 {
 		busy()
 	}
@@ -115,36 +115,44 @@ func TestInflightWindowResetAndBounds(t *testing.T) {
 	const ceiling = uint64(256 << 20)
 	const target = uint64(64 << 20)
 	window := inflightWindow{mode: "enforce", ceiling: ceiling, target: target, sampledAt: now}
-	w := window
-	require.Equal(t, target, w.refresh(now, "enforce", ceiling/2))
-	require.Equal(t, target/2, w.refresh(now, "enforce", target/2))
-	require.Equal(t, ceiling, w.refresh(now, "enforce", ceiling))
-	w = window
-	require.Equal(t, ceiling, w.refresh(now.Add(inflightStaleAfter+1), "enforce", ceiling))
-	require.Equal(t, ceiling, w.target)
-	for _, mode := range []string{"observe", "disabled", "unknown"} {
-		w = window
-		require.Equal(t, ceiling, w.refresh(now, mode, ceiling))
-		require.Equal(t, ceiling, w.refresh(now, "enforce", ceiling))
+	paramtable.Init()
+	cfg := paramtable.Get()
+	initial := cfg.QueryNodeCfg.LoadInitialInflightRatio.Key
+	require.NoError(t, cfg.Save(initial, "1"))
+	t.Cleanup(func() { require.NoError(t, cfg.Reset(initial)) })
+	p := segmentLoadPacer{window: window}
+	refresh := func(now time.Time, mode string, cap uint64) uint64 {
+		return p.refreshWindow(now, mode, cap, cap)
 	}
-	w = window
-	require.Zero(t, w.refresh(now, "enforce", 0))
-	require.Zero(t, w)
+	require.Equal(t, target, refresh(now, "enforce", ceiling/2))
+	require.Equal(t, target/2, refresh(now, "enforce", target/2))
+	require.Equal(t, ceiling, refresh(now, "enforce", ceiling))
+	p.window = window
+	require.Equal(t, ceiling, refresh(now.Add(inflightStaleAfter+1), "enforce", ceiling))
+	require.Equal(t, ceiling, p.window.target)
+	for _, mode := range []string{"observe", "disabled", "unknown"} {
+		p.window = window
+		require.Equal(t, ceiling, refresh(now, mode, ceiling))
+		require.Equal(t, ceiling, refresh(now, "enforce", ceiling))
+	}
+	p.window = window
+	require.Zero(t, refresh(now, "enforce", 0))
+	require.Zero(t, p.window)
 	for _, limit := range []uint64{16 << 20, math.MaxUint64} {
-		w.refresh(now, "enforce", limit)
+		refresh(now, "enforce", limit)
 		for range 3 {
 			now = now.Add(inflightSamplePeriod)
-			w.sample(now, 1, time.Second, inflightInterval{peak: limit, overlapped: true})
+			p.window.sample(now, 1, time.Second, inflightInterval{peak: limit, overlapped: true})
 		}
 		if limit == math.MaxUint64 {
-			require.Equal(t, uint64(math.MaxUint64*3/4), w.target)
+			require.Equal(t, uint64(math.MaxUint64*3/4), p.window.target)
 		} else {
-			require.Equal(t, limit, w.target)
+			require.Equal(t, limit, p.window.target)
 		}
 		for range 20 * recoverySamples {
 			now = now.Add(inflightSamplePeriod)
-			w.sample(now, 0, 0, inflightInterval{peak: limit, refused: true})
+			p.window.sample(now, 0, 0, inflightInterval{peak: limit, refused: true})
 		}
-		require.Equal(t, limit, w.target)
+		require.Equal(t, limit, p.window.target)
 	}
 }

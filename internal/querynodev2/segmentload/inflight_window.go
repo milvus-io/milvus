@@ -19,6 +19,7 @@ package segmentload
 import "time"
 
 const (
+	inflightFloor        = 32 << 20
 	inflightSamplePeriod = 250 * time.Millisecond
 	inflightStaleAfter   = 2 * time.Second
 	inflightCooldown     = 5 * time.Second
@@ -34,12 +35,13 @@ type inflightInterval struct {
 }
 
 type inflightWindow struct {
-	mode            string
-	ceiling, target uint64
-	sampledAt       time.Time
-	nextChange      time.Time
-	interval        inflightInterval
-	history         inflightHistory
+	mode                 string
+	capacity             uint64
+	ceiling, target      uint64
+	startedAt, sampledAt time.Time
+	nextChange           time.Time
+	interval             inflightInterval
+	history              inflightHistory
 }
 
 type inflightHistory struct {
@@ -51,27 +53,11 @@ type inflightHistory struct {
 }
 
 func (w *inflightWindow) stale(now time.Time) bool {
-	return !w.sampledAt.IsZero() && now.Sub(w.sampledAt) > inflightStaleAfter
-}
-
-// Refresh on admission as well as on ticks. A stalled sampler must not leave
-// a reduced limit in effect, even while a single oversized load is draining.
-func (w *inflightWindow) refresh(now time.Time, mode string, ceiling uint64) uint64 {
-	switch {
-	case ceiling == 0 || (mode != "observe" && mode != "enforce"):
-		*w = inflightWindow{}
-		return ceiling
-	case w.mode != mode || ceiling > w.ceiling || w.stale(now):
-		*w = inflightWindow{mode: mode, ceiling: ceiling, target: ceiling}
-	case ceiling < w.ceiling:
-		w.ceiling, w.target = ceiling, min(ceiling, w.target)
-		w.history = inflightHistory{}
-		w.interval = inflightInterval{}
+	last := w.sampledAt
+	if last.IsZero() {
+		last = w.startedAt
 	}
-	if mode == "enforce" {
-		return w.target
-	}
-	return ceiling
+	return !last.IsZero() && now.Sub(last) > inflightStaleAfter
 }
 
 // A positive oldest wait implies a pending native request. Saturation alone
@@ -93,7 +79,7 @@ func (w *inflightWindow) sample(now time.Time, utilization float64, oldestWait t
 		if peaks[0] != 0 && !now.Before(w.nextChange) {
 			peak := min(w.target, max(peaks[0], peaks[1], activity.peak))
 			// floor(3*peak/4) without overflowing the byte counter.
-			next = max(min(w.ceiling, 32<<20), peak/4*3+peak%4*3/4)
+			next = max(min(w.ceiling, inflightFloor), peak/4*3+peak%4*3/4)
 		}
 	case utilization < 0.70 && oldestWait < 5*time.Millisecond:
 		h.busyPeaks = [2]uint64{}

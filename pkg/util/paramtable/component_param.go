@@ -4961,8 +4961,9 @@ type queryNodeConfig struct {
 	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
 
-	LoadMaxInflightRatio    ParamItem `refreshable:"true"`
-	LoadDynamicInflightMode ParamItem `refreshable:"true"`
+	LoadMaxInflightRatio     ParamItem `refreshable:"true"`
+	LoadInitialInflightRatio ParamItem `refreshable:"true"`
+	LoadDynamicInflightMode  ParamItem `refreshable:"true"`
 
 	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
 	LoadMaxPendingPlans ParamItem `refreshable:"true"`
@@ -6384,6 +6385,12 @@ user-task-polling:
 	// TODO: Check the combined Go and native worker counts against the node's thread budget.
 	p.initPoolParams(base)
 
+	formatInflightRatio := func(value, fallback string) string {
+		if ratio, err := strconv.ParseFloat(value, 64); err != nil || ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+			return fallback
+		}
+		return value
+	}
 	p.LoadMaxInflightRatio = ParamItem{
 		Key:          "queryNode.load.scheduler.maxInflightRatio",
 		Version:      "3.1.0",
@@ -6391,13 +6398,22 @@ user-task-polling:
 		Export:       true,
 		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. The default of 0 disables the byte limit while retaining accounting and resource checks. With a positive limit, an oversized request can run only when idle. Changes do not cancel executing tasks. Invalid values use 0.",
 		Formatter: func(value string) string {
-			if ratio, err := strconv.ParseFloat(value, 64); err != nil || ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
-				return p.LoadMaxInflightRatio.DefaultValue
-			}
-			return value
+			return formatInflightRatio(value, p.LoadMaxInflightRatio.DefaultValue)
 		},
 	}
 	p.LoadMaxInflightRatio.Init(base.mgr)
+
+	p.LoadInitialInflightRatio = ParamItem{
+		Key:          "queryNode.load.scheduler.initialInflightRatio",
+		Version:      "3.1.0",
+		DefaultValue: "0.4",
+		Export:       true,
+		Doc:          "Initial target in observe and enforce modes as a ratio of QueryNode memory capacity. The 32 MiB minimum never exceeds the maxInflightRatio cap. Changes take effect when entering either mode or resuming after idle. Invalid or non-positive values use 0.4 (40%).",
+		Formatter: func(value string) string {
+			return formatInflightRatio(value, p.LoadInitialInflightRatio.DefaultValue)
+		},
+	}
+	p.LoadInitialInflightRatio.Init(base.mgr)
 
 	p.LoadDynamicInflightMode = ParamItem{
 		Key:          "queryNode.load.scheduler.dynamicInflightMode",

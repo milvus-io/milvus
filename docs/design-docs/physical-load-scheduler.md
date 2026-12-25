@@ -16,6 +16,7 @@ owns each reservation independently of the native plan lifetime.
 | `queryNode.load.scheduler.maxPendingPlans` | Plans being prepared or waiting to start execution. Unlimited by default. |
 | `queryNode.load.poolSizeFactor` | Concurrent admissions and executions sharing Go LoadPool slots. It also sizes the C++ LoadCPUExecutor. |
 | `queryNode.load.scheduler.maxInflightRatio` | Optional limit on estimated added bytes of provisional and admitted loads. Disabled by default (`0`). |
+| `queryNode.load.scheduler.initialInflightRatio` | Starting target for dynamic control as a fraction of QueryNode memory. Defaults to `0.4` (40%). |
 | `queryNode.load.scheduler.dynamicInflightMode` | [Dynamic inflight limit](#dynamic-inflight-limit) under sustained native queue pressure. Defaults to `disabled`. |
 | Pacer's `reserved` | Memory and disk demand of admitted loads, including capped shared overhead. The pacer combines this with measured usage for resource checks. |
 
@@ -358,7 +359,16 @@ until the queue clears. Worker counts, task priorities and existing
 reservations stay unchanged.
 
 `queryNode.load.scheduler.dynamicInflightMode` is refreshable. Both active
-modes require a positive `maxInflightRatio`. The target **W** starts at M.
+modes require a positive `maxInflightRatio`. The target **W** starts at
+`min(M, max(32 MiB, initialInflightRatio × QueryNode memory capacity))`.
+Both ratios use the same memory capacity. For example, on a 40 GiB QueryNode
+with `maxInflightRatio=5`, the default starting target is 16 GiB and the
+ceiling is 200 GiB. With `maxInflightRatio=0.2`, both are 8 GiB.
+
+The controller reads `initialInflightRatio` when entering an active mode
+or resuming after more than two seconds without a sample and no loads in
+flight. Changing the setting preserves the current target until the next
+start. Invalid or non-positive values use `0.4`.
 
 | Mode | Byte limit | Native sampling |
 | --- | --- | --- |
@@ -414,11 +424,11 @@ M but exceeds W. This check does not increment the refusal counter.
 
 A failed snapshot, unavailable capacity or sample taking over 250 ms resets
 the consecutive sample counts. A gap over 375 ms also discards the interval.
-The first admission starts with the static capacity estimate. If a later
-container lookup fails, the controller keeps M across switches between
-`observe` and `enforce`.
-After more than two seconds without a valid sample, the next limit check
-falls back to that M. Changing modes or confirming a larger M resets W to M.
+The first admission uses the static capacity estimate. If a later container
+lookup fails, the controller keeps the previous capacity and M across switches
+between `observe` and `enforce`. While loads are in flight, more than two
+seconds without a valid sample restores M at the next limit check, even if
+the first sample never arrived. Confirming a larger M also resets W to M.
 Lowering M clamps W. Static admission in `observe` and `disabled` retains
 the existing host-memory fallback.
 

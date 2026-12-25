@@ -41,10 +41,71 @@ func newControlledLoader(t *testing.T, tiered bool, mode string) *Loader {
 	t.Cleanup(func() { capacity.UnPatch() })
 	setInflightRatio(t, "131072") // The test loader reports 1,000 bytes of physical memory, giving a 125 MiB ceiling.
 	cfg := paramtable.Get()
+	initial := cfg.QueryNodeCfg.LoadInitialInflightRatio.Key
+	require.NoError(t, cfg.Save(initial, "131072"))
+	t.Cleanup(func() { require.NoError(t, cfg.Reset(initial)) })
 	key := cfg.QueryNodeCfg.LoadDynamicInflightMode.Key
 	require.NoError(t, cfg.Save(key, mode))
 	t.Cleanup(func() { require.NoError(t, cfg.Reset(key)) })
 	return l
+}
+
+func TestInitialInflightLimit(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	mode := cfg.QueryNodeCfg.LoadDynamicInflightMode.Key
+	initial := cfg.QueryNodeCfg.LoadInitialInflightRatio.Key
+	t.Cleanup(func() {
+		require.NoError(t, cfg.Reset(mode))
+		require.NoError(t, cfg.Reset(initial))
+	})
+	const capacity = 40 << 30
+	var p segmentLoadPacer
+	require.NoError(t, cfg.Save(mode, "observe"))
+	require.EqualValues(t, 200<<30, p.currentLimit(capacity, 5))
+	require.EqualValues(t, 16<<30, p.window.target)
+	require.NoError(t, cfg.Save(mode, "enforce"))
+	require.EqualValues(t, 16<<30, p.currentLimit(capacity, 5))
+	require.NoError(t, cfg.Save(initial, "0.25"))
+	require.EqualValues(t, 16<<30, p.currentLimit(capacity, 5), "a live window keeps its target")
+	p.window.startedAt = time.Now().Add(-inflightStaleAfter - time.Second)
+	require.EqualValues(t, 10<<30, p.currentLimit(capacity, 5), "restart after idle")
+	p.inflight.count = 1
+	p.window.startedAt = time.Now().Add(-inflightStaleAfter - time.Second)
+	require.EqualValues(t, 200<<30, p.currentLimit(capacity, 5), "no pressure sample during an active load")
+	p.inflight.count = 0
+	require.NoError(t, cfg.Save(mode, "disabled"))
+	require.EqualValues(t, 200<<30, p.currentLimit(capacity, 5))
+	require.NoError(t, cfg.Save(mode, "enforce"))
+	require.EqualValues(t, 10<<30, p.currentLimit(capacity, 5))
+	require.Zero(t, p.currentLimit(capacity, 0))
+	require.EqualValues(t, 8<<30, p.currentLimit(capacity, 0.2))
+}
+
+func TestInitialInflightAdmission(t *testing.T) {
+	for _, mode := range []string{"observe", "enforce"} {
+		t.Run(mode, func(t *testing.T) {
+			l := newControlledLoader(t, false, mode)
+			cfg := paramtable.Get()
+			require.NoError(t, cfg.Save(cfg.QueryNodeCfg.LoadInitialInflightRatio.Key, "65536"))
+			defer mockey.Mock(loadresource.LoadAdmissionPressure).Return(0.0, time.Duration(0), true).Build().UnPatch()
+			p := &l.pacer
+			p.sampleInflight(mode, inflightRatio(), 0)
+			require.EqualValues(t, 65536000, p.window.target)
+			first, err := admitInflight(t.Context(), l, 32<<20)
+			require.NoError(t, err)
+			defer first.admission.Release()
+			second, err := admitInflight(t.Context(), l, 32<<20)
+			if mode == "observe" {
+				require.NoError(t, err)
+				second.admission.Release()
+			} else {
+				require.ErrorIs(t, err, errInflightLimit)
+				require.True(t, second.RetryAdmission)
+			}
+			require.True(t, p.window.interval.refused)
+		})
+	}
 }
 
 func TestDynamicInflightAdmission(t *testing.T) {
@@ -362,8 +423,9 @@ func TestInflightFallbackMemoryCannotConfirmGrowth(t *testing.T) {
 	require.Zero(t, p.sampleInflight("enforce", 1, p.window.ceiling))
 	require.EqualValues(t, 48<<20, p.currentLimit(host, 1))
 	p.window.sampledAt = time.Now().Add(-inflightStaleAfter - time.Second)
-	require.EqualValues(t, 128<<20, p.currentLimit(host, 1), "fall back to the last confirmed ceiling")
-	require.EqualValues(t, 128<<20, p.currentLimit(host, 1), "a second failed lookup still cannot raise the ceiling")
+	initial := inflightLimit(128<<20, 0.4)
+	require.EqualValues(t, initial, p.currentLimit(host, 1), "restart at the last confirmed capacity")
+	require.EqualValues(t, initial, p.currentLimit(host, 1), "a second failed lookup still cannot raise the target")
 
 	require.NoError(t, cfg.Save(key, "observe"))
 	require.Equal(t, host, p.currentLimit(host, 1), "observation preserves static admission")
@@ -372,7 +434,7 @@ func TestInflightFallbackMemoryCannotConfirmGrowth(t *testing.T) {
 	require.Equal(t, float64(host), testutil.ToFloat64(gauge))
 	require.EqualValues(t, 128<<20, p.window.ceiling)
 	require.NoError(t, cfg.Save(key, "enforce"))
-	require.EqualValues(t, 128<<20, p.currentLimit(host, 1), "switching modes cannot confirm an expansion")
+	require.EqualValues(t, initial, p.currentLimit(host, 1), "switching modes cannot confirm an expansion")
 	t.Setenv("MEM_LIMIT", "256Mi")
 	require.EqualValues(t, 256<<20, p.currentLimit(hardware.GetMemoryCount(), 1))
 }

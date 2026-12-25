@@ -43,16 +43,45 @@ func (p *segmentLoadPacer) currentLimit(totalMemory uint64, ratio float64) uint6
 	// before letting an older reading erase a more recent reduction.
 	if mode != "disabled" && w.ceiling != 0 && ceiling > w.ceiling {
 		if current, ok := hardware.GetMemoryCountWithStatus(); ok && ratio == inflightRatio() {
+			totalMemory = current
 			ceiling = inflightLimit(current, ratio)
 		} else {
-			ceiling = w.ceiling
+			totalMemory, ceiling = w.capacity, w.ceiling
 		}
 	}
-	limit := w.refresh(time.Now(), mode, ceiling)
+	limit := p.refreshWindow(time.Now(), mode, totalMemory, ceiling)
 	if mode == "observe" {
 		return static
 	}
 	return limit
+}
+
+// Refresh on admission as well as on ticks. A stalled sampler must not leave
+// a reduced limit in effect, even while a single oversized load is draining.
+func (p *segmentLoadPacer) refreshWindow(now time.Time, mode string, capacity, ceiling uint64) uint64 {
+	w := &p.window
+	stale := w.stale(now)
+	switch {
+	case ceiling == 0 || (mode != "observe" && mode != "enforce"):
+		*w = inflightWindow{}
+		return ceiling
+	case w.mode != mode || (stale && p.inflight.count == 0):
+		initial := inflightLimit(capacity, paramtable.Get().QueryNodeCfg.LoadInitialInflightRatio.GetAsFloat())
+		target := min(ceiling, max(inflightFloor, initial))
+		*w = inflightWindow{mode: mode, ceiling: ceiling, target: target, startedAt: now}
+	case stale || ceiling > w.ceiling:
+		// Losing pressure samples during a load must not pin a reduced target.
+		*w = inflightWindow{mode: mode, ceiling: ceiling, target: ceiling, startedAt: now}
+	case ceiling < w.ceiling:
+		w.ceiling, w.target = ceiling, min(ceiling, w.target)
+		w.history = inflightHistory{}
+		w.interval = inflightInterval{}
+	}
+	w.capacity = capacity
+	if mode == "enforce" {
+		return w.target
+	}
+	return ceiling
 }
 
 func (w *inflightWindow) retryLimit() uint64 {
@@ -124,13 +153,13 @@ func (p *segmentLoadPacer) sampleInflight(mode string, ratio float64, previousCe
 		return scheduler.InflightHint{}
 	}
 	previous := w.retryLimit()
-	// A fallback to host memory cannot establish a larger container limit.
+	// Keep the capacity and ceiling together when the container lookup fails.
 	limit := inflightLimit(capacity, ratio)
-	ceiling := limit
-	if !confirmed {
-		ceiling = w.ceiling
+	if confirmed {
+		p.refreshWindow(now, mode, capacity, limit)
+	} else {
+		p.refreshWindow(now, mode, w.capacity, w.ceiling)
 	}
-	w.refresh(now, mode, ceiling)
 	before := w.target
 	activity := w.interval
 	w.interval = inflightInterval{}

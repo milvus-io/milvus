@@ -1111,6 +1111,24 @@ func TestQueryNodeLoadMaxInflightRatio(t *testing.T) {
 	require.Equal(t, "true", field.Tag.Get("refreshable"))
 }
 
+func TestQueryNodeLoadInitialInflightRatio(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	item := &params.QueryNodeCfg.LoadInitialInflightRatio
+	require.Equal(t, "queryNode.load.scheduler.initialInflightRatio", item.Key)
+	require.Equal(t, 0.4, item.GetAsFloat())
+	for _, value := range []string{"0", "-1", "NaN", "+Inf", "bad", "1e309"} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.Equal(t, 0.4, item.GetAsFloat(), value)
+	}
+	for _, value := range []string{"0.25", "2.0"} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.Equal(t, value, item.GetValue())
+	}
+}
+
 func TestQueryNodeLoadDynamicInflightMode(t *testing.T) {
 	params := &ComponentParam{}
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
