@@ -3522,7 +3522,6 @@ func TestLoadCollectionTaskPostExecuteSkipsFailedStatus(t *testing.T) {
 }
 
 func TestLoadPartitionsDefaultPriority(t *testing.T) {
-
 	ctx := context.Background()
 	params := paramtable.Get()
 	key := params.ProxyCfg.DefaultLoadPriority.Key
