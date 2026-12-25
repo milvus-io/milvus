@@ -377,7 +377,7 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 
 	router.POST(PartitionCategory+CreateAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.createPartition))))
 	router.POST(PartitionCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionReq{} }, wrapperTraceLog(h.dropPartition))))
-	router.POST(PartitionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionsReq{} }, wrapperTraceLog(h.loadPartitions))))
+	router.POST(PartitionCategory+LoadAction, timeoutMiddleware(wrapperPost(func() any { return &LoadPartitionsReq{} }, wrapperTraceLog(h.loadPartitions))))
 	router.POST(PartitionCategory+ReleaseAction, timeoutMiddleware(wrapperPost(func() any { return &PartitionsReq{} }, wrapperTraceLog(h.releasePartitions))))
 
 	router.POST(UserCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReq{} }, wrapperTraceLog(h.listUsers))))
@@ -3560,11 +3560,14 @@ func (h *HandlersV2) dropPartition(ctx context.Context, c *gin.Context, anyReq a
 }
 
 func (h *HandlersV2) loadPartitions(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	httpReq := anyReq.(*PartitionsReq)
+	httpReq := anyReq.(*LoadPartitionsReq)
 	req := &milvuspb.LoadPartitionsRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
 		PartitionNames: httpReq.PartitionNames,
+	}
+	if httpReq.Priority != "" {
+		req.LoadParams = map[string]string{common.LoadPriorityKey: httpReq.Priority}
 	}
 	c.Set(ContextRequest, req)
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/LoadPartitions", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {

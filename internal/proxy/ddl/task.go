@@ -3286,20 +3286,18 @@ func (t *LoadCollectionTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (t *LoadCollectionTask) resolveLoadPriority() (commonpb.LoadPriority, error) {
-	raw := t.LoadParams[LoadPriorityName]
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "":
-		if strings.EqualFold(strings.TrimSpace(paramtable.Get().QueryCoordCfg.DefaultLoadPriority.GetValue()), "low") {
-			return commonpb.LoadPriority_LOW, nil
-		}
-		return commonpb.LoadPriority_HIGH, nil
-	case "low":
+func resolveLoadPriority(raw string) (commonpb.LoadPriority, error) {
+	priority := strings.TrimSpace(raw)
+	if priority == "" {
+		priority = paramtable.Get().ProxyCfg.DefaultLoadPriority.GetValue()
+	}
+	switch {
+	case strings.EqualFold(priority, "low"):
 		return commonpb.LoadPriority_LOW, nil
-	case "high":
+	case strings.EqualFold(priority, "high"):
 		return commonpb.LoadPriority_HIGH, nil
 	default:
-		return commonpb.LoadPriority_HIGH, merr.WrapErrParameterInvalidMsg("invalid load priority %q, expected high or low", raw)
+		return commonpb.LoadPriority_HIGH, merr.WrapErrParameterInvalidMsg("invalid load priority, expected high or low")
 	}
 }
 
@@ -3320,7 +3318,7 @@ func fieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
 }
 
 func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
-	priority, err := t.resolveLoadPriority()
+	priority, err := resolveLoadPriority(t.LoadParams[LoadPriorityName])
 	if err != nil {
 		return err
 	}
@@ -3592,16 +3590,12 @@ func (t *LoadPartitionsTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (t *LoadPartitionsTask) GetLoadPriority() commonpb.LoadPriority {
-	loadPriority := commonpb.LoadPriority_HIGH
-	loadPriorityStr, ok := t.LoadParams[LoadPriorityName]
-	if ok && loadPriorityStr == "low" {
-		loadPriority = commonpb.LoadPriority_LOW
-	}
-	return loadPriority
-}
-
 func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
+	priority, err := resolveLoadPriority(t.LoadParams[LoadPriorityName])
+	if err != nil {
+		return err
+	}
+
 	var partitionIDs []int64
 	collID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
 	if err != nil {
@@ -3685,7 +3679,7 @@ func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
 		Refresh:        t.Refresh,
 		ResourceGroups: t.ResourceGroups,
 		LoadFields:     loadFields,
-		Priority:       t.GetLoadPriority(),
+		Priority:       priority,
 	}
 	mlog.Info(context.TODO(), "send LoadPartitionRequest to query coordinator",
 		mlog.FieldSchema(request.Schema),
