@@ -212,9 +212,10 @@ func (t *LevelZeroCompactionTask) openOutput(ctx context.Context, segment *datap
 		out.log.LogSize = int64(len(kvs[path]))
 		return t.Upload(ctx, kvs)
 	}
+	// Match flush so packed deltalogs remain readable without the plan's plugin context.
 	writer, err := storage.NewDeltalogWriter(ctx, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetSegmentID(),
 		logID, pkType, path, storage.WithUploader(upload), storage.WithStorageConfig(t.compactionParams.StorageConfig),
-		storage.WithVersion(version), storage.WithBufferSize(budget), storage.WithPluginContext(t.pluginContext))
+		storage.WithVersion(version), storage.WithBufferSize(budget))
 	if err != nil {
 		return nil, err
 	}
