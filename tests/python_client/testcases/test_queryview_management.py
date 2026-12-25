@@ -44,16 +44,18 @@ def test_queryview_manual_balance_keeps_queries_available(management_collection)
     collection.flush()
     # Establish stable PK-ready inputs (PK index or Sort Compaction replacement)
     # before testing manual migration, without disabling production compaction.
-    deadline = time.monotonic() + 60
+    handler, context = collection._get_connection()
     persistent = wait_for_compaction_eligible_segments(
-        collection._get_connection(),
+        handler,
         collection.name,
         minimum_segment_count=1,
         expected_rows=100,
         timeout=60,
+        context=context,
     )
     expected_segments = {item.segment_id for item in persistent}
     collection.load()
+    deadline = time.monotonic() + 60
     while True:
         info = utility.get_query_segment_info(collection.name, using=alias)
         if {item.segmentID for item in info} == expected_segments:
