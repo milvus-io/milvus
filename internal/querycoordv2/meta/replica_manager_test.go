@@ -174,29 +174,31 @@ func (suite *ReplicaManagerSuite) TestSpawnWithReplicaConfig() {
 func (suite *ReplicaManagerSuite) TestTransferReplicaPriority() {
 	ctx := suite.ctx
 	for _, tc := range []struct {
-		group    string
-		priority commonpb.LoadPriority
+		group         string
+		first, second commonpb.LoadPriority
 	}{
-		{"RG1", commonpb.LoadPriority_LOW},
-		{"RG2", commonpb.LoadPriority_HIGH},
-		{"RG1", commonpb.LoadPriority_LOW},
+		{"RG1", commonpb.LoadPriority_LOW, commonpb.LoadPriority_HIGH},
+		// A transfer may carry a different priority for an existing replica.
+		{"RG2", commonpb.LoadPriority_HIGH, commonpb.LoadPriority_LOW},
 	} {
 		replicas, err := suite.mgr.SpawnWithReplicaConfig(ctx, SpawnWithReplicaConfigParams{
 			CollectionID: 100,
 			Configs: []*messagespb.LoadReplicaConfig{
-				{ReplicaId: 1000, ResourceGroupName: tc.group, Priority: tc.priority},
+				{ReplicaId: 1000, ResourceGroupName: tc.group, Priority: tc.first},
+				{ReplicaId: 1001, ResourceGroupName: tc.group, Priority: tc.second},
 			},
 		})
 		suite.Require().NoError(err)
-		suite.Require().Len(replicas, 1)
-		suite.Equal(tc.priority, replicas[0].LoadPriority())
-
+		suite.Require().Len(replicas, 2)
 		recovered := NewReplicaManager(suite.idAllocator, suite.catalog)
 		suite.Require().NoError(recovered.Recover(ctx, lo.Keys(suite.collections)))
-		replica := recovered.Get(ctx, 1000)
-		suite.Require().NotNil(replica)
-		suite.Equal(tc.group, replica.GetResourceGroup())
-		suite.Equal(tc.priority, replica.LoadPriority())
+		for id, priority := range map[int64]commonpb.LoadPriority{1000: commonpb.LoadPriority_LOW, 1001: commonpb.LoadPriority_HIGH} {
+			for _, replica := range []*Replica{suite.mgr.Get(ctx, id), recovered.Get(ctx, id)} {
+				suite.Require().NotNil(replica)
+				suite.Equal(tc.group, replica.GetResourceGroup())
+				suite.Equal(priority, replica.LoadPriority(), "replica %d", id)
+			}
+		}
 	}
 }
 
